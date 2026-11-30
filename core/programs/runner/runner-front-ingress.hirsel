@@ -176,10 +176,12 @@ type ClientReadOrder: send = Assigned(u64) | ReadCredit(u64) | ReuseClient | Upg
 type ClientWriteOrder: send = WriteFrame(u64, Bytes) | RefuseHead(u16, Sender[()]) | CloseFrame(
     Bytes, bool)
 
-type FrontArrival: send = NetworkClient(Socket, Addr) | LocalClient(std.wsock.Dial,
+// NetworkClient's flag is false for a socket of a provided Net, which no shared receive
+// takes (NET-20): its connection's reader feeds the framed session instead.
+type FrontArrival: send = NetworkClient(Socket, Addr, bool) | LocalClient(std.wsock.Dial,
     std.wsock.Config)
 
-type FrontIntake: send = NetworkListener(Listener) | LocalDials(Inbox[std.wsock.Dial],
+type FrontIntake: send = NetworkListener(Listener) | ProvidedListener(Listener) | LocalDials(Inbox[std.wsock.Dial],
     std.wsock.Config)
 
 type FrontEvent: send = AcceptedClient(FrontArrival, u64) | ListenerEnded | AcceptInterrupted
@@ -216,8 +218,14 @@ pub fn withdraw_front_listener(take control: FrontControl) -> Result[Listener, N
 }
 
 fn release_front_listener(take intake: FrontIntake, reply: Sender[Listener]) {
-    if let NetworkListener(take listener) = take intake {
-        let _ = channel.try_send(reply, take listener)
+    match take intake {
+        NetworkListener(take listener) => {
+            let _ = channel.try_send(reply, take listener)
+        },
+        ProvidedListener(take listener) => {
+            let _ = channel.try_send(reply, take listener)
+        },
+        LocalDials(..) => {},
     }
 }
 
@@ -232,6 +240,7 @@ type FrontReadJob: send {
     mails: Receiver[ClientReadOrder],
     writes: Sender[ClientWriteOrder],
     events: Sender[FrontEvent],
+    shared: bool,
 }
 
 fn front_deliver_part(events: Sender[FrontEvent], session: u64, take data: Bytes) -> bool waits {
@@ -284,10 +293,34 @@ fn front_upgraded_reads(take source: std.wsock.In, take remainder: Bytes, mut_cr
     }
 }
 
+// A framed session whose socket no shared receive takes: this connection's reader feeds
+// its pieces in stream order, and the group's inbox bounds what the task holds.
+fn front_row_reads(take reader: ReadHalf, take tail: Bytes, session: u64, events: Sender[
+    FrontEvent]) waits {
+    let mut input = take reader
+    let mut part = take tail
+    loop {
+        if list.len(part) != 0u64 {
+            if let Error(_) = channel.send(events, RowBytes(session, take part)) {
+                return
+            }
+        }
+        part = list.new()
+        if let Error(_) = list.try_reserve(mut part, std.wsock.RECEIVE_LOAN_BYTES) {
+            return
+        }
+        match host.recv_bounded(mut input, mut part, std.wsock.RECEIVE_LOAN_BYTES, Never) {
+            Ok(0u64) => return,
+            Ok(_) => {},
+            Error(_) => return,
+        }
+    }
+}
+
 // False when the read half went to the group's shared receive: the connection lives on.
 fn read_front_exchanges(take job: FrontReadJob) -> bool waits {
     let FrontReadJob(connection, source: take source, peer, first, index: take index, cfg: take cfg,
-        clock, mails: take orders, writes: take writes, events: take events) = take job
+        clock, mails: take orders, writes: take writes, events: take events, shared) = take job
     let mut next = Some((take source, (list.new() : Bytes)))
     let mut at = first
     while let Some((take input, take prior)) = replace(mut next, None) {
@@ -326,6 +359,10 @@ fn read_front_exchanges(take job: FrontReadJob) -> bool waits {
                 },
                 FrameClient => {
                     let Some((take original, take tail)) = take_front_upgrade(take client) else {
+                        return true
+                    }
+                    if !shared {
+                        front_row_reads(take original, take tail, session, events)
                         return true
                     }
                     return match channel.send(events, Handed(session, take original, take tail)) {
@@ -564,12 +601,12 @@ fn start_front_client(mut group: FrontGroup, take arrival: FrontArrival, accepte
     // A Close frame the Front makes can queue behind the one frame in flight.
     let (writes, frames): (Sender[ClientWriteOrder], Receiver[ClientWriteOrder]) = channel.new(2u64)
     let (take output, take reading): (std.wsock.Out, Task[()]) = match take arrival {
-        NetworkClient(take socket, peer) => {
+        NetworkClient(take socket, peer, shared) => {
             let (take reader, take writer) = net.split(take socket)
             let job = FrontReadJob(connection: id, source: take reader, peer, first: accepted,
                 index: arc.share(group.index), cfg: clone(group.cfg), clock: group.clock,
                 mails: take inbox, writes: channel.sender(writes), events: channel.sender(
-                group.events))
+                group.events), shared)
             let Ok(take reader_task) = task.try_spawn(group.tasks, bytes group.limits.reader_bytes,
                 take job, front_read_until_close) else {
                 return true
@@ -1398,7 +1435,13 @@ fn front_accept(take job: FrontAcceptJob) waits {
         }
         let arrival_event: FrontEvent = match intake {
             NetworkListener(mut listener) => match host.accept(mut listener, until) {
-                Ok((take client, peer)) => AcceptedClient(NetworkClient(take client, peer),
+                Ok((take client, peer)) => AcceptedClient(NetworkClient(take client, peer, true),
+                    host.mono_ns(clock)),
+                Error(TimedOut) => AcceptInterrupted,
+                Error(_) => break,
+            },
+            ProvidedListener(mut listener) => match host.accept(mut listener, until) {
+                Ok((take client, peer)) => AcceptedClient(NetworkClient(take client, peer, false),
                     host.mono_ns(clock)),
                 Error(TimedOut) => AcceptInterrupted,
                 Error(_) => break,

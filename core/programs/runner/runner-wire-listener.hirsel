@@ -324,6 +324,9 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
         limit: limit, room_owner_bytes, bind_owner_bytes: bind_term, proxies: take proxies,
         publisher: take pub_to, inbox: take inbox, to: take to, only: only) = take seed
     let mut left = only
+    // With `only`: a session counts once its owner has ended and the Front has
+    // reported its Closed. True marks a Closed seen first, false an owner ended first.
+    let mut ending: Map[u64, bool] = map.new()
     let pool = std.wsock.pending(config.socket)?
     // Room for every session's requests at once; past it (owners being
     // reaped) a request is refused with 1013, never dropped.
@@ -527,6 +530,14 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
                     if let Some(seat) = map.get(seats, session) {
                         let _ = channel.try_send(seat, Gone(take cause))
                     }
+                    if let Some(n) = left {
+                        if let Some(false) = map.remove(mut ending, session) {
+                            left = Some(int.saturating_sub(n, 1u64))
+                            retiring = retiring || n <= 1u64
+                        } else {
+                            map.insert(mut ending, session, true)
+                        }
+                    }
                 },
                 _ => (),
             },
@@ -555,8 +566,12 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
                     let _ = task.join(take handle)
                     wire_retire(take retirement)
                     if let Some(n) = left {
-                        left = Some(int.saturating_sub(n, 1u64))
-                        retiring = retiring || n <= 1u64
+                        if let Some(true) = map.remove(mut ending, front) {
+                            left = Some(int.saturating_sub(n, 1u64))
+                            retiring = retiring || n <= 1u64
+                        } else {
+                            map.insert(mut ending, front, false)
+                        }
                     }
                     if let Some(mut tracked) = session_owners {
                         let reason: CloseCause = match map.remove(mut tracked.reasons, id) {
@@ -698,20 +713,32 @@ pub fn serve_wire[C: send](take listener: Listener, tasks: Tasks, clock: Clock,
     std.net.Prefix], bind_term: u64, make: scoped[view] fn() -> Service[C],
     take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16]) ->
     Result[(), std.wsock.Error] waits {
-    serve_wire_until(take listener, tasks, clock, to_publisher, c, max_sessions, take proxies,
-        bind_term, make, take allocate, None)
+    serve_wire_until(take listener, HostSockets, tasks, clock, to_publisher, c, max_sessions,
+        take proxies, bind_term, make, take allocate, None)
+}
+
+/// The sockets a listener accepts: the host's, or those of a provided Net, which no
+/// shared receive takes (NET-20).
+pub type WireSockets: send = HostSockets | ProvidedSockets
+
+/// What a task that calls `serve_wire` for `sessions` sessions must be able to fund.
+pub fn serve_wire_bytes(c: WireConfig, sessions: u64, bind_term: u64) -> Result[u64, Capacity] {
+    let serving = room_serving_bytes(c, sessions, 0u64, no_rooms(), bind_term, true)?
+    add_place_bytes(serving, wire_front_bytes(sessions, c.socket.max_frame)?)
 }
 
 /// Serves `sessions` sessions to their end and returns.
-pub fn serve_wire_sessions[C: send](take listener: Listener, tasks: Tasks, clock: Clock,
+pub fn serve_wire_sessions[C: send](take listener: Listener, sockets: WireSockets, tasks: Tasks,
+    clock: Clock,
     to_publisher: PublisherPost, c: WireConfig, sessions: u64, bind_term: u64,
     make: scoped[view] fn() -> Service[C], take allocate: own[send] fn(mut C,
     take ServiceAllocation) -> Result[ServicePlan, u16]) -> Result[(), std.wsock.Error] waits {
-    serve_wire_until(take listener, tasks, clock, to_publisher, c, sessions, list.new(), bind_term,
-        make, take allocate, Some(sessions))
+    serve_wire_until(take listener, sockets, tasks, clock, to_publisher, c, sessions, list.new(),
+        bind_term, make, take allocate, Some(sessions))
 }
 
-fn serve_wire_until[C: send](take listener: Listener, tasks: Tasks, clock: Clock,
+fn serve_wire_until[C: send](take listener: Listener, sockets: WireSockets, tasks: Tasks,
+    clock: Clock,
     to_publisher: PublisherPost, c: WireConfig, max_sessions: u64, take proxies: List[
     std.net.Prefix], bind_term: u64, make: scoped[view] fn() -> Service[C],
     take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
@@ -728,8 +755,12 @@ fn serve_wire_until[C: send](take listener: Listener, tasks: Tasks, clock: Clock
         Ok(total) => total,
         Error(cap) => return Error(Allocation(cap))
     }
-    let (take intake, take _ingress) = start_wire_front(NetworkListener(take listener),
-        max_sessions, c, tasks, clock) ?=> |problem| match problem {
+    let source: FrontIntake = match sockets {
+        HostSockets => NetworkListener(take listener),
+        ProvidedSockets => ProvidedListener(take listener),
+    }
+    let (take intake, take _ingress) = start_wire_front(take source, max_sessions, c, tasks,
+        clock) ?=> |problem| match problem {
         Full(short) => Allocation(start_room(short)),
         _ => Configuration,
     }

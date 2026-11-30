@@ -1741,7 +1741,8 @@ in input order and applies the remaining bound before growing a Call beyond scra
 binary message occupies one span on the Place connection. Shared receive can keep
 taking a socket while the Place has consumed its transport credit. The Front
 accounts for the excess per session and continues serving other sockets on a
-refusal. In-process dials feed the same decoder through their own reader.
+refusal. In-process dials feed the same decoder through their own reader, and so do the
+sockets of a provided Net, which no shared receive takes.
 [Runner session and credit rules](../../core/programs/runner/RUNNER-SPEC.md#3-sessions-principals-and-frames)
 
 **Recording.** The publication of the note and each take that returned a piece are inputs
