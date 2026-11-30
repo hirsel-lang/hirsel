@@ -7,8 +7,7 @@ type WireOwner[C: send]: send {
     clock: Clock,
     tasks: Tasks,
     managed: Option[OwnerControl],
-    allocate: Option[own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16]],
-    front: Option[FrontSeat]
+    front: FrontSeat
 }
 
 // Where a framed session's owner sends its Bound and Close.
@@ -20,15 +19,8 @@ type FrontPort: send {
 
 // One more inbound message may reach the owner. A framed session's reader takes the
 // grant on the queue it already waits on.
-fn wire_grant_read(port: Option[FrontPort], credit: Sender[()]) -> () {
-    match port {
-        Some(framed) => {
-            let _ = channel.try_send(framed.grant, Grant)
-        },
-        None => {
-            let _ = channel.try_send(credit, ())
-        },
-    }
+fn wire_grant_read(port: FrontPort) -> () {
+    let _ = channel.try_send(port.grant, Grant)
 }
 
 // A standalone connection owns its pool. Reserve its session work, a progress
@@ -102,7 +94,6 @@ type WireLoop[C: send] {
     pub_to: PublisherPost,
     to: Sender[WireEvent],
     inbox: Receiver[WireEvent],
-    credit: Sender[()],
     out: std.wsock.Outbound,
     first_write: Option[Sender[u64]],
     done: Option[WireEvent],
@@ -139,7 +130,7 @@ type WireLoop[C: send] {
     write_closed: bool,
     close_at: Option[u64],
     expired: bool,
-    front: Option[FrontPort],
+    front: FrontPort,
 }
 
 // What one step of the owner's loop asks of it: go on with this frame (if
@@ -175,8 +166,8 @@ fn wire_owner_setup[C: send](take x: WireOwner[C], pool: Sender[WireAllocation[C
     take returns: Sender[CreditRelease], read_window: u64) -> Result[(WireLoop[C], Box[Service[C]]),
     Result[(), std.wsock.Error]] waits {
     let WireOwner(upgraded: take up, service: take initial_service, publisher: take pub_to,
-        config: c, reclaim_ns, clock: clock, tasks: tasks, managed: take managed, allocate: _,
-        front: take front) = take x
+        config: c, reclaim_ns, clock: clock, tasks: tasks, managed: take managed,
+        front: take seat) = take x
     let std.wsock.Upgraded(reader: take reader, writer: take writer, source: source, timers: timers,
         pending: take pending, ..) = take up
     let lease = Some(take pending)
@@ -191,7 +182,6 @@ fn wire_owner_setup[C: send](take x: WireOwner[C], pool: Sender[WireAllocation[C
             return Error(Ok(()))
         }
     }
-    let (credit, credits): (Sender[()], Receiver[()]) = channel.new(WIRE_OWNER_INBOX)
     let (encoded_to, encoded_from): (Sender[Result[Bytes, std.wsock.Error]], Receiver[Result[Bytes,
         std.wsock.Error]]) = channel.new(1u64)
     let (allocation_to, allocation_from): (Sender[Option[AllocatedState[C]]], Receiver[Option[
@@ -207,31 +197,17 @@ fn wire_owner_setup[C: send](take x: WireOwner[C], pool: Sender[WireAllocation[C
         Error(e) => return Error(Error(e))
     }
     let window = new_credit_update()
-    let mut read_back: Option[Box[std.wsock.Reader]] = None
-    let mut port: Option[FrontPort] = None
-    let mut rh = match take front {
-        // The Front decodes a framed session; its virtual socket's read half stays idle.
-        Some(take seat) => {
-            port = Some(FrontPort(session: seat.session, output: channel.sender(seat.output),
-                grant: channel.sender(seat.grant)))
-            read_back = Some(box.new(take reader))
-            let taking = WireTake(seat: take seat, to: channel.sender(to),
-                clock: clock, config: clone(c.socket), window: latest.handle(window),
-                releases: channel.sender(returns), pool: channel.sender(pool))
-            let take_task: fn(take WireTake[C]) -> () waits = wire_take
-            task.spawn(tasks, bytes reader_bytes(), take taking, take_task)
-        },
-        None => {
-            let reading = WireRead(reader: box.new(take reader), to: channel.sender(to),
-                credits: take credits, clock: clock, config: clone(c.socket),
-                window: latest.handle(window), releases: channel.sender(returns),
-                pool: channel.sender(pool))
-            let read_task: fn(take WireRead[C]) -> () waits = wire_read
-            task.spawn(tasks, bytes reader_bytes(), take reading, read_task)
-        },
-    }
+    // The Front decodes the session; its virtual socket's read half stays idle.
+    let port = FrontPort(session: seat.session, output: channel.sender(seat.output),
+        grant: channel.sender(seat.grant))
+    let read_back = Some(box.new(take reader))
+    let taking = WireTake(seat: take seat, to: channel.sender(to), clock: clock,
+        config: clone(c.socket), window: latest.handle(window), releases: channel.sender(returns),
+        pool: channel.sender(pool))
+    let take_task: fn(take WireTake[C]) -> () waits = wire_take
+    let mut rh = task.spawn(tasks, bytes reader_bytes(), take taking, take_task)
     for _ in 0u64 .. read_window {
-        wire_grant_read(port, credit)
+        wire_grant_read(port)
     }
     let first_write = match managed {
         Some(life) => copy_write_notice(life.first_write),
@@ -259,7 +235,7 @@ fn wire_owner_setup[C: send](take x: WireOwner[C], pool: Sender[WireAllocation[C
     let st = WireLoop(apply_input: apply_input, work: take work, window_lease: None,
         credit_returns: take returns, credit_write: None, credit_sent: None, credit_end: None,
         credit_alarm: None, reclaim_ns, c: c, clock: clock, tasks: tasks, managed: take managed,
-        pub_to: take pub_to, to: take to, inbox: take inbox, credit: take credit, out: out,
+        pub_to: take pub_to, to: take to, inbox: take inbox, out: out,
         first_write: take first_write, done: None, encoded_to: take encoded_to,
         encoded_from: take encoded_from, allocation_to: take allocation_to,
         allocation_from: take allocation_from, call_to: take call_to, call_from: take call_from,
@@ -340,12 +316,12 @@ fn wire_owner_run[C: send, K: send](take job: WireSteady[C, K]) -> Result[(),
         let mut frame = match take received {
             Input(take f, at, take parts, take backing) => {
                 if st.closing {
-                    wire_grant_read(st.front, st.credit);
+                    wire_grant_read(st.front);
                     continue
                 }
                 // Taking a client frame is the session's last admission point.
                 if wire_auth_lapsed(mut st) {
-                    wire_grant_read(st.front, st.credit)
+                    wire_grant_read(st.front)
                     let refused: Option[Frame] = None
                     refused
                 } else {
@@ -768,7 +744,7 @@ fn wire_owner_input[C: send](mut st: WireLoop[C], take held: Box[Service[C]], po
                 take pending) else {
                 return None
             }
-            wire_grant_read(st.front, st.credit)
+            wire_grant_read(st.front)
             return Some((take kept, Go(take next)))
         }
     }
@@ -793,7 +769,7 @@ fn wire_owner_input[C: send](mut st: WireLoop[C], take held: Box[Service[C]], po
         },
     }
     if (service.ready)(service.context) {
-        wire_grant_read(st.front, st.credit)
+        wire_grant_read(st.front)
     } else {
         st.held_credit = true
     }
@@ -1007,7 +983,7 @@ fn wire_owner_call[C: send](mut st: WireLoop[C], take held: Box[Service[C]], poo
 
 fn wire_owner_control[C: send](mut st: WireLoop[C], op: u8, payload: Box[std.websocket.Control]) ->
     WireStep {
-    wire_grant_read(st.front, st.credit)
+    wire_grant_read(st.front)
     if st.closing {
         return Again
     }
@@ -1100,7 +1076,7 @@ fn wire_owner_poll[C: send](mut st: WireLoop[C], mut service: Box[Service[C]], m
         frame = None
     }
     if st.held_credit && (st.closing || (service.ready)(service.context)) {
-        wire_grant_read(st.front, st.credit);
+        wire_grant_read(st.front);
         st.held_credit = false
     }
     if !st.closing && map.len(st.work.state.timers) == 0u64 && wire_ready(st.busy) && list.len(
@@ -1257,17 +1233,14 @@ fn wire_owner_send[C: send](mut st: WireLoop[C], mut service: Box[Service[C]], p
             st.room_pass = None
             // A framed session's Close goes to the Front, which writes the frame and
             // holds the transport for the peer's answer.
-            if !none(st.front) && list.len(b) != 0u64 && b[0u64] & 15u8 == 8u8 {
+            if list.len(b) != 0u64 && b[0u64] & 15u8 == 8u8 {
                 let mut code = 1000u16
                 if list.len(b) >= 4u64 {
                     let high: u16 = int.widen(b[2u64])
                     let low: u16 = int.widen(b[3u64])
                     code = (high << 8u16) | low
                 }
-                let told = match st.front {
-                    Some(port) => queue_front_output(port.output, Close(port.session, code)),
-                    None => false,
-                }
+                let told = queue_front_output(st.front.output, Close(st.front.session, code))
                 st.write_closed = true
                 if !told || st.read_closed {
                     return Stop(Ok(()))
@@ -1280,12 +1253,8 @@ fn wire_owner_send[C: send](mut st: WireLoop[C], mut service: Box[Service[C]], p
         if let Some((take packed, welcome, check, credit)) = take data_frame {
             // The Front learns a grant before the frame that tells the peer of it.
             if let Some(issued) = credit {
-                let told = match st.front {
-                    Some(port) => queue_front_output(port.output, Bound(port.session,
-                        issued.grant.calls, issued.grant.byte_count)),
-                    None => true,
-                }
-                if !told {
+                if !queue_front_output(st.front.output, Bound(st.front.session,
+                    issued.grant.calls, issued.grant.byte_count)) {
                     return Stop(Ok(()))
                 }
             }
@@ -1368,7 +1337,7 @@ fn wire_owner_lost[C: send](take st: WireLoop[C]) -> Result[(), std.wsock.Error]
     // when the loop was inline.
     let WireLoop(window_lease: take _window_lease, credit_returns: take _credit_returns,
         pub_to: take pub_to, managed: take managed, lease: take lease, to: take to,
-        inbox: take inbox, credit: take credit, first_write: take first_write, done: take done,
+        inbox: take inbox, first_write: take first_write, done: take done,
         encoded_to: take encoded_to, encoded_from: take encoded_from,
         allocation_to: take allocation_to, allocation_from: take allocation_from,
         call_to: take _call_to, call_from: take _call_from, encoder: take encoder, rh: take rh,
@@ -1388,7 +1357,7 @@ fn wire_owner_end[C: send](take st: WireLoop[C], mut service: Box[Service[C]], t
     // loop was inline; only copyable fields are left out.
     let WireLoop(window_lease: take _window_lease, credit_returns: take _credit_returns,
         pub_to: take pub_to, managed: take managed, lease: take lease, to: take to,
-        inbox: take inbox, credit: take credit, first_write: take first_write, done: take done,
+        inbox: take inbox, first_write: take first_write, done: take done,
         encoded_to: take encoded_to, encoded_from: take encoded_from,
         allocation_to: take allocation_to, allocation_from: take allocation_from,
         call_to: take _call_to, call_from: take _call_from, encoder: take encoder, rh: take rh,
@@ -1396,7 +1365,7 @@ fn wire_owner_end[C: send](take st: WireLoop[C], mut service: Box[Service[C]], t
         credit_alarm: take _credit_alarm, deferred: take deferred, held: take held,
         control: take control, alarm: take alarm, read_back: take read_back,
         writer: take write_back, write_closed: write_closed, clock: clock, close_at: close_at,
-        expired: expired, front: take port, ..) = take st
+        expired: expired, front: take _front, ..) = take st
     if let Some(take h) = take alarm {
         let mut timing = take h
         task.cancel(mut timing)
@@ -1406,19 +1375,6 @@ fn wire_owner_end[C: send](take st: WireLoop[C], mut service: Box[Service[C]], t
         wire_join(take rh, take wh)
     }
     wire_room_done(take work)
-    if !expired && write_closed && none(port) && (match managed {
-        None => true,
-        _ => false
-    }) {
-        if let Some(take returned_reader) = take read_back {
-            if let Some(take returned_writer) = take write_back {
-                if let Some(deadline) = close_at {
-                    let _ = std.wsock.finish(box.unbox(take returned_writer), box.unbox(
-                        take returned_reader), clock, deadline)
-                }
-            }
-        }
-    }
     wire_finish_owner(mut service, pub_to)
     result
 }
