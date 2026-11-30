@@ -120,40 +120,60 @@ type EventLawBacklog: send {
     owner: WireOwner[WireSession[()]],
     round: Latest[RoundAt],
     fence: Latest[Fence],
+    to: Sender[ServeInput],
+    inbox: Receiver[ServeInput],
 }
 
-// Queue both events before the owner starts writing.
+// One row driven as the session task drives it. Queue both events before the row
+// starts writing.
 fn event_law_backlog_owner(take seed: EventLawBacklog) -> () waits {
-    let EventLawBacklog(owner: take owner, round: take register, fence: take fence) = take seed
+    let EventLawBacklog(owner: take owner, round: take register, fence: take fence, to: take to,
+        inbox: take inbox) = take seed
     let window = operator.call_window(operator.defaults())
     let places: Registry[(), ()] = registry()
     let allocate = allocate_event_wire(take places, owner.config.n_service)
-    let (take pool, take returns, take pooling) = result.unwrap(start_wire_pool(owner.tasks,
-        owner.config, owner.clock, wire_connection_pool_bytes(owner.config, window),
-        WIRE_SESSION_SLOTS, window, take allocate))
-    let (take initial, take app) = result.unwrap(wire_owner_setup(take owner, pool, take returns,
-        WIRE_OWNER_INBOX))
-    let mut st = take initial
-    let mut service = take app
-    st.work.state.round = Some(take register)
-    st.work.state.fence = Some(take fence)
-    st.hello_seen = true
+    let time = owner.clock
+    let mut shared = result.unwrap(wire_shared(owner.tasks, owner.config, time,
+        wire_connection_pool_bytes(owner.config, window), 1u64, window, to, take allocate))
+    let mut row = result.unwrap(wire_row_open(take owner, 1u64, false))
+    row.st.work.state.round = Some(take register)
+    row.st.work.state.fence = Some(take fence)
+    row.st.hello_seen = true
+    row.st.auth_end = Some(10u64)
+    let mut service = option.unwrap(replace(mut row.service, None))
     service.context.joined = Some(7u64)
     list.push(mut service.context.subs, (1u32, 4u64))
     map.insert(mut service.context.local_inflight, 22u64, None)
-    st.auth_end = Some(10u64)
     for i in 0u64 .. 2u64 {
         let owed = if i == 1u64 {
             Some(22u64)
         } else {
             None
         }
-        result.unwrap(wire_update(mut service.context, mut st.work, event_budget_update(1u32, 4u64,
-            6u64 + i, owed)))
+        result.unwrap(wire_update(mut service.context, mut row.st.work, event_budget_update(1u32,
+            4u64, 6u64 + i, owed)))
     }
-    st.done = Some(wire_event(JoinReady))
-    let _ = wire_owner_run(WireSteady(ingress: (), st: take st, service: take service,
-        pool: take pool, tail: Pooled(take pooling)))
+    row.service = Some(take service)
+    row.st.done = Some(wire_event(JoinReady))
+    let mut effects: Deque[ServeInput] = deque.new()
+    loop {
+        match wire_row_run(mut row, mut shared, mut effects) {
+            Waiting => {},
+            _ => break,
+        }
+        let limit: Until = match wire_owner_due(mut row.st) {
+            Some((at, _)) => At(time, at),
+            None => Never,
+        }
+        match channel.receive_until(inbox, limit) {
+            Ok(RowEvent(_, take arrived)) => deque.push_back(mut row.st.mail, take arrived),
+            Ok(CreditsBack(take batch)) => shared_released(mut shared, take batch),
+            Ok(_) => {},
+            Error(Empty) => {},
+            Error(_) => break,
+        }
+    }
+    let _ = wire_row_end(take row)
 }
 
 // Each scripted draw takes the largest legal fragment. The pipe capacity
@@ -195,11 +215,11 @@ type EventLawFront: send {
     clock: Clock,
     tasks: Tasks,
     output: Receiver[Bytes],
-    seat: Sender[FrontMessage],
+    seat: Sender[ServeInput],
 }
 
 // The session's place at the Front: its units and its Close go through the Front's
-// connection writer in link order, and each unit's Sent comes back to its seat.
+// connection writer in link order, and each unit's Sent comes back as its row's event.
 fn event_law_front(take job: EventLawFront) waits {
     let EventLawFront(sink: take sink, clock: time, tasks, output: take output, seat: take seat) =
         take job
@@ -217,7 +237,7 @@ fn event_law_front(take job: EventLawFront) waits {
                 let Ok(ToPlace(Sent(_))) = channel.receive(reports) else {
                     break
                 }
-                if let Error(_) = channel.send(seat, Wrote) {
+                if let Error(_) = channel.send(seat, RowEvent(1u64, wire_event(Sent))) {
                     break
                 }
             },
@@ -269,16 +289,17 @@ fn event_expiry_trial(tasks: Tasks, space: u64) -> Result[(), String] waits {
     let fence = latest.new(arc.new(std.http.ReleaseFence(prior: 0u64, latest: 0u64)))
     // The peer sends nothing, so the seat carries only the session's writes.
     let (seat_output, seat_sent): (Sender[Bytes], Receiver[Bytes]) = channel.new(4u64)
-    let (seat_grant, seat_messages): (Sender[FrontMessage], Receiver[FrontMessage]) =
-        channel.new(2u64 * WIRE_OWNER_INBOX + 4u64)
+    let (seat_grant, seat_messages): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(
+        serve_inbox_capacity(1u64))
     let fronting = task.spawn(tasks, bytes 1048576u64, EventLawFront(sink: take sink, clock: time,
         tasks, output: take seat_sent, seat: channel.sender(seat_grant)), event_law_front)
     let owner = WireOwner(upgraded: take up, service: box.new(take service), publisher: take pub_to,
-        config, reclaim_ns: 0u64, clock: time, tasks, managed: None, front: FrontSeat(
-        session: 1u64, output: take seat_output, grant: take seat_grant,
-        messages: take seat_messages))
+        config, reclaim_ns: 0u64, clock: time, tasks, managed: None, front: FrontPort(
+        session: 1u64, output: take seat_output), to: row_port(1u64, seat_grant),
+        read_window: WIRE_OWNER_INBOX)
     let running = task.spawn(tasks, bytes 16777216u64, EventLawBacklog(owner: take owner,
-        round: take register, fence: take fence), event_law_backlog_owner)
+        round: take register, fence: take fence, to: take seat_grant, inbox: take seat_messages),
+        event_law_backlog_owner)
     // Only the event write uses the binding's remaining 10 ms as a monotonic
     // deadline. The wall alarm waits separately.
     if clock.idle(mut timer) != Some(10000000u64) {
