@@ -487,7 +487,7 @@ def explore(name, mutant, machine=False):
 @dataclass(frozen=True)
 class Flight:
     size: int
-    head_done: bool = False
+    head: str = "deferred"
     row: str = "pending"
 
 
@@ -500,7 +500,7 @@ class CreditState:
     # Issued grant installed at the Front and spend accepted on that stream.
     bound: tuple = (0, 0)
     spent: tuple = (0, 0)
-    # Ordered Chunks and Windows in transit to the head. None marks a forfeit.
+    # Ordered messages and Windows in transit to the session task. None marks a forfeit.
     inbound: tuple = ()
     forfeited: bool = False
     flights: tuple = ()
@@ -535,7 +535,7 @@ def front_admits(remaining, calls, item_bytes):
 
 
 def model_stalled_credit(admits=front_admits):
-    """Explore two head rows, their Front grants and a stalled output stream."""
+    """Explore two session rows, the shared head inbox and a stalled output stream."""
     # Small call and byte windows preserve the independent credit dimensions.
     place = (3, 196)
     share = (2, 108)
@@ -552,11 +552,11 @@ def model_stalled_credit(admits=front_admits):
     def outstanding(window):
         return subtract_credit(window.granted, window.returned)
 
-    def advance_attempt(window, i, *, head_done=None, row=None):
+    def advance_attempt(window, i, *, head=None, row=None):
         item = window.flights[i]
-        item = replace(item, head_done=item.head_done if head_done is None else head_done,
+        item = replace(item, head=item.head if head is None else head,
                        row=item.row if row is None else row)
-        if item.head_done and item.row == "freed":
+        if item.head == "done" and item.row == "freed":
             returned = add_credit(window.returned, (1, item.size))
             return replace(window, returned=returned, flights=window.flights[:i] + window.flights[i + 1:])
         return replace(window, flights=window.flights[:i] + (item,) + window.flights[i + 1:])
@@ -574,9 +574,11 @@ def model_stalled_credit(admits=front_admits):
                 unused = subtract_credit(window.granted, window.arrived)
                 ending = replace(window, closed=True, returned=add_credit(window.returned, unused))
                 for i in range(len(ending.flights) - 1, -1, -1):
-                    ending = advance_attempt(ending, i, row="freed")
+                    # An unposted send ends here. A posted send keeps its backing.
+                    head = "done" if ending.flights[i].head == "deferred" else None
+                    ending = advance_attempt(ending, i, head=head, row="freed")
                 yield ending
-            # The head sends its cumulative Bound before the matching client Credit.
+            # The session task sends its cumulative Bound before the matching client Credit.
             if window.bound != window.granted:
                 yield install_bound(window, window.granted)
             if window.seen != window.bound:
@@ -601,9 +603,18 @@ def model_stalled_credit(admits=front_admits):
                     yield replace(taken, returned=add_credit(taken.returned, cost))
                 else:
                     yield replace(taken, flights=taken.flights + (Flight(first),))
+        # One inbox slot shared by the two sessions. A full slot leaves the
+        # batch on its funded row; it never parks the session task.
+        occupied = any(f.head == "posted" for w in (window, other) for f in w.flights)
         for i, item in enumerate(window.flights):
-            if not item.head_done:
-                yield advance_attempt(window, i, head_done=True,
+            if item.head == "deferred" and not occupied:
+                yield advance_attempt(window, i, head="posted")
+                # Deferred sends of this session retain their input order.
+                occupied = True
+            if item.head == "posted":
+                yield advance_attempt(window, i, head="running")
+            if item.head == "running":
+                yield advance_attempt(window, i, head="done",
                                       row="queued" if item.row == "pending" else item.row)
             if item.row == "pending":
                 yield advance_attempt(window, i, row="queued")
@@ -620,6 +631,9 @@ def model_stalled_credit(admits=front_admits):
         state = queue.popleft()
         total = (0, 0)
         charged = 0
+        inbox_count = sum(f.head == "posted" for w in state for f in w.flights)
+        assert inbox_count <= 1
+        head_drains_peer = False
         for i, window in enumerate(state):
             held = outstanding(window)
             assert credit_covers(window.granted, window.arrived)
@@ -662,16 +676,19 @@ def model_stalled_credit(admits=front_admits):
             for next_window in transitions(window, state[1 - i], stalled=i == 0):
                 if not next_window.closed:
                     live_step = True
+                if i == 0 and any(f.head == "posted" for f in window.flights):
+                    if not any(f.head == "posted" for f in next_window.flights):
+                        head_drains_peer = True
                 next_state = (next_window, state[1]) if i == 0 else (state[0], next_window)
                 if next_state not in all_states:
                     all_states.add(next_state)
                     queue.append(next_state)
-            # With the stalled peer frozen and disconnect excluded, every transition
+            # With the stalled socket frozen and disconnect excluded, every transition
             # advances a finite counter, delivery or flight. A maximal live path for
             # the healthy peer must execute and release all three calls.
             if i == 1 and not window.closed and (window.attempted < len(sizes)
                                                  or window.inbound or window.flights):
-                assert live_step, f"healthy session stalled: {window}"
+                assert live_step or head_drains_peer, f"healthy session stalled: {window}"
         assert credit_covers(place, total)
         assert charged <= backing(place) + len(state) * (budget + writer + floor)
         peak = max(peak, charged)
