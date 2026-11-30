@@ -173,8 +173,9 @@ type ClientReadOrder: send = Assigned(u64) | ReadCredit(u64) | ReuseClient | Upg
 
 // CloseFrame writes a WebSocket Close frame the Front made. With true the writer
 // then ends the connection; with false the Front waits for the peer's end.
+// WriteUnit writes the whole of a framed session's unit before it reports.
 type ClientWriteOrder: send = WriteFrame(u64, Bytes) | RefuseHead(u16, Sender[()]) | CloseFrame(
-    Bytes, bool)
+    Bytes, bool) | WriteUnit(u64, Option[u64], Bytes)
 
 // NetworkClient's flag is false for a socket of a provided Net, which no shared receive
 // takes (NET-20): its connection's reader feeds the framed session instead.
@@ -417,6 +418,28 @@ fn write_front_client(take job: FrontWriteJob) waits {
                     _ => return,
                 }
                 if let Error(_) = channel.send(events, ToPlace(Written(session, count))) {
+                    return
+                }
+            },
+            // No byte of a unit is written once its binding has expired. A unit that
+            // stays partly written at its deadline or its expiry ends the connection,
+            // so no later frame follows the partial one.
+            WriteUnit(session, auth_end, take data) => {
+                let stop = std.stream.release_deadline(clock, auth_end, deadline)
+                let mut at = 0u64
+                while at < list.len(data) {
+                    if std.stream.auth_lapsed(clock, auth_end) {
+                        return
+                    }
+                    match std.wsock.put(mut output, list.slice(data, at, list.len(data)), At(clock,
+                        stop)) {
+                        Ok(n) if n > 0u64 => {
+                            at += n
+                        },
+                        _ => return,
+                    }
+                }
+                if let Error(_) = channel.send(events, ToPlace(Sent(session))) {
                     return
                 }
             },
@@ -1381,6 +1404,31 @@ fn front_write_frames(mut group: FrontGroup, spans: List[(u64, u64)], data: Byte
     at == list.len(data)
 }
 
+// A unit for a session the Front already ended is discarded; that session's
+// Closed is its report.
+fn front_write_unit(mut group: FrontGroup, session: u64, auth_end: Option[u64], take data: Bytes,
+    out: Sender[FrontIn]) -> bool waits {
+    if session == 0u64 || session > group.last_session || list.len(data) == 0u64 {
+        return false
+    }
+    if front_row_state(group, session) != Some(Live) {
+        return true
+    }
+    let Some(id) = front_connection_of(group, session) else {
+        return true
+    }
+    let queued = {
+        let Some(client) = map.get(group.connections, id) else {
+            return false
+        }
+        channel.try_send(client.writes, WriteUnit(session, auth_end, take data))
+    }
+    if let Error(_) = take queued {
+        return finish_front_client(mut group, id, out)
+    }
+    true
+}
+
 fn on_place_output(mut group: FrontGroup, take msg: FrontOut, out: Sender[FrontIn]) -> bool waits {
     match take msg {
         Routes(_) => false,
@@ -1388,6 +1436,8 @@ fn on_place_output(mut group: FrontGroup, take msg: FrontOut, out: Sender[FrontI
         ResumeAccept(_) => false,
         Credit(session, grant) => front_grant(mut group, session, grant, out),
         Frames(take spans, take data) => front_write_frames(mut group, spans, data, out),
+        Unit(session, auth_end, take data) => front_write_unit(mut group, session, auth_end,
+            take data, out),
         Upgraded(session) => front_read_order(mut group, session, UpgradeClient, out),
         Framed(session, maximum, close_ms) => front_framed(mut group, session, maximum, close_ms,
             out),
