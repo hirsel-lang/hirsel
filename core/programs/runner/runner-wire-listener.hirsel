@@ -18,6 +18,7 @@ type WireAccept[C: send]: send {
     allocation: Sender[WireAllocation[C]],
     credit_returns: Sender[CreditRelease],
     report: Option[Stderr],
+    messages: Option[(Sender[FrontMessage], Receiver[FrontMessage])],
 }
 
 fn wire_accepted[C: send](take x: WireAccept[C]) -> Result[(), std.wsock.Error] waits {
@@ -33,7 +34,8 @@ fn accept_session[C: send, K: send](take x: WireAccept[C], take ingress: K) -> R
     let WireAccept(completion: take completion, arrival: take arrival, accepted: accepted,
         wire_slot: take wire_slot, proxies: take proxies, service: take service,
         publisher: take pub_to, c: c, reclaim_ns, clock: clock, tasks: tasks, control: take control,
-        allocation: take allocation, credit_returns: take credit_returns, report: report) = take x
+        allocation: take allocation, credit_returns: take credit_returns, report: report,
+        messages: take messages) = take x
     let admission = scoped fn(ip: Ip) -> bool {
         match control {
             Some(life) => !closing_at(life.drain, clock),
@@ -49,6 +51,9 @@ fn accept_session[C: send, K: send](take x: WireAccept[C], take ingress: K) -> R
             None => Ok(None),
         }
     }
+    // Once the 101 is written the Front decodes the session: Framed follows the 101
+    // on the link's ordered output.
+    let mut seat: Option[FrontSeat] = None
     let received = match take arrival {
         Web(take exchange) => {
             let std.http_front.Exchange(peer, target: take target, stream: take socket, ..) =
@@ -56,15 +61,35 @@ fn accept_session[C: send, K: send](take x: WireAccept[C], take ingress: K) -> R
             let result = std.wsock.server_with_site_report(take socket, take wire_slot, peer.ip,
                 proxies, c.socket, clock, accepted, c.site, raw, admission, report)
             if let Ok(Some(_)) = result {
-                if !std.http_front.front_decided(target.notice, Switched) {
-                    return Error(Eof)
+                match take messages {
+                    Some((take grant, take inbound)) => {
+                        if !queue_front_output(target.notice.responses, Framed(
+                            target.notice.session, c.socket.max_frame, c.socket.close_ms)) {
+                            return Error(Eof)
+                        }
+                        seat = Some(FrontSeat(session: target.notice.session,
+                            output: channel.sender(target.notice.responses),
+                            grant: take grant, messages: take inbound))
+                    },
+                    None => if !std.http_front.front_decided(target.notice, Switched) {
+                        return Error(Eof)
+                    },
                 }
             }
             take result
         },
         FrontDial(take exchange) => if admission(V4(0x7f000001u32)) {
             let FrontLocalExchange(stream: take stream, target: take target, ..) = take exchange
-            if !std.http_front.front_decided(target.notice, Switched) {
+            let framed = match take messages {
+                Some((take grant, take inbound)) => {
+                    seat = Some(FrontSeat(session: target.notice.session, output: channel.sender(
+                        target.notice.responses), grant: take grant, messages: take inbound))
+                    queue_front_output(target.notice.responses, Framed(target.notice.session,
+                        c.socket.max_frame, c.socket.close_ms))
+                },
+                None => std.http_front.front_decided(target.notice, Switched),
+            }
+            if !framed {
                 Error(Eof)
             } else {
                 let (take input, take output) = net.split(take stream)
@@ -84,8 +109,8 @@ fn accept_session[C: send, K: send](take x: WireAccept[C], take ingress: K) -> R
     let ended: Result[(), std.wsock.Error] = match take received {
         Ok(Some(take up)) => return wire_owner_selected(WireOwner(upgraded: take up,
             service: take service, publisher: take pub_to, config: c, reclaim_ns, clock: clock,
-            tasks: tasks, managed: take control, allocate: None), take allocation,
-            take credit_returns, take tail, take ingress),
+            tasks: tasks, managed: take control, allocate: None, front: take seat),
+            take allocation, take credit_returns, take tail, take ingress),
         Ok(None) => Ok(()),
         Error(e) => Error(e),
     }
@@ -97,7 +122,7 @@ type ServeInput: send = Arrived(Arrival, u64) | AcceptEnded(NetError) | OwnerRea
     WireEvent], Sender[()]) | OwnerEnded(u64, u64) | ServeStart | ServeWake | ServeRetire
     | CheckServeIdle | FrontParked(u64, u64, u64) | SessionOpening(Box[SessionOpening])
     | SessionDecided(Box[SessionOpen]) | SessionClosed(u64) | SessionEnding(u64, CloseCause)
-    | HttpReserve(Box[HttpReservation])
+    | HttpReserve(Box[HttpReservation]) | FrontTraffic(FrontIn)
 
 type OwnerControl: send {
     id: u64,
@@ -137,6 +162,7 @@ fn refuse_managed_socket(take seed: ManagedRefusal) -> () waits {
 }
 
 type SessionTask {
+    front: u64,
     handle: Task[Result[(), std.wsock.Error]],
     wake: Option[Sender[WireEvent]],
     retirement: Option[WireRetirement]
@@ -155,6 +181,7 @@ fn forward_front_admissions(take source: (Receiver[FrontAdmission], Sender[Serve
                 Arrived(FrontDial(take opened), at)
             },
             Parked(g, heads, active) => FrontParked(g, heads, active),
+            Traffic(take frame) => FrontTraffic(take frame),
         }
         if let Error(_) = channel.send(out, take message) {
             return
@@ -328,6 +355,8 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
     let mut accepting: Option[Task[()]] = Some(task.spawn(tasks, bytes 8192u64, (take incoming,
         channel.sender(to)), forward_front_admissions))
     let mut owners: Map[u64, SessionTask] = map.new()
+    // Each framed session's messages, by its Front session.
+    let mut seats: Map[u64, Sender[FrontMessage]] = map.new()
     let mut refusing: Map[u64, Task[()]] = map.new()
     let mut serial = 0u64
     let mut abandoned = 0u64
@@ -335,12 +364,13 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
     let mut idle = false
     let mut checking_idle = false
     let mut deferred: Option[ServeInput] = None
+    let mut drain_told = false
     loop {
         if retiring || serve_closing(lifecycle, time) {
-            if let Some(take accept_task) = replace(mut accepting, None) {
-                let mut counted = take accept_task
-                task.cancel(mut counted)
-                let _ = task.join(take counted)
+            // The forwarder also carries each framed session's end, so it runs until
+            // the last owner is gone; an arrival it brings now is dropped below.
+            if !drain_told {
+                drain_told = true
                 let _ = replace(mut refusing, map.new())
                 let mut closing_ids: List[u64] = list.new()
                 for (id, owner_task) in owners {
@@ -378,6 +408,9 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
                 None => true,
             }
             if map.len(owners) == 0u64 && settled {
+                if let Some(take accept_task) = replace(mut accepting, None) {
+                    let _ = task.cancel_join(take accept_task)
+                }
                 return Ok(abandoned)
             }
         }
@@ -449,6 +482,51 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
                 }
             },
             HttpReserve(_) => fail("HTTP reservation reached a socket listener"),
+            // The Front sends a session no more than its read credit and one end, and
+            // its channel has room for both, so a full channel is a session that ended.
+            FrontTraffic(take frame) => match take frame {
+                Messages(take spans, take data) => {
+                    let mut at = 0u64
+                    for (session, count) in spans {
+                        if count > list.len(data) - at {
+                            return Error(Network(Reset))
+                        }
+                        if let Some(seat) = map.get(seats, session) {
+                            let mut whole: Bytes = list.with_capacity(count)
+                            list.append(mut whole, list.slice(data, at, at + count))
+                            let _ = channel.try_send(seat, Message(take whole))
+                        }
+                        at += count
+                    }
+                },
+                Control(session, kind, take payload) => if let Some(seat) = map.get(seats,
+                    session) {
+                    let _ = channel.try_send(seat, Signal(kind, take payload))
+                },
+                Closed(session, take cause) => {
+                    // The Front answers a peer's Close itself, so the cause is latched
+                    // here, before the owner's own end can be read as a drain.
+                    let why = wire_front_cause(cause)
+                    let mut ended: Option[u64] = None
+                    for (id, owner_task) in owners {
+                        if owner_task.front == session {
+                            ended = Some(id)
+                        }
+                    }
+                    if let Some(id) = ended {
+                        if let Some(mut tracked) = session_owners {
+                            if map.contains(tracked.admissions, id) && !map.contains(
+                                tracked.reasons, id) {
+                                map.insert(mut tracked.reasons, id, why)
+                            }
+                        }
+                    }
+                    if let Some(seat) = map.get(seats, session) {
+                        let _ = channel.try_send(seat, Gone(take cause))
+                    }
+                },
+                _ => (),
+            },
             SessionOpening(take opening) => if let Some(mut tracked) = session_owners {
                 let allowed = map.contains(owners, opening.owner) && !retiring && !serve_closing(
                     lifecycle, time)
@@ -468,8 +546,9 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
             },
             OwnerEnded(id, count) => {
                 abandoned += count
-                if let Some(SessionTask(handle: take handle, wake: _,
+                if let Some(SessionTask(front, handle: take handle, wake: _,
                     retirement: take retirement)) = map.remove(mut owners, id) {
+                    let _ = map.remove(mut seats, front)
                     let _ = task.join(take handle)
                     wire_retire(take retirement)
                     if let Some(mut tracked) = session_owners {
@@ -500,6 +579,10 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
                 }
                 let id = serial
                 serial += 1u64
+                let front = match arrival {
+                    Web(exchange) => exchange.target.notice.session,
+                    FrontDial(exchange) => exchange.target.notice.session,
+                }
                 let reservation = match session_owners {
                     Some(tracked) => match admit_transport(tracked.limits) {
                         Some(take capacity) => Some(take capacity),
@@ -554,6 +637,8 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
                         first_write: copy_write_notice(life.first_write))),
                     _ => None,
                 }
+                let (seat, messages): (Sender[FrontMessage], Receiver[FrontMessage]) =
+                    channel.new(2u64 * WIRE_OWNER_INBOX + 3u64)
                 let job = WireAccept(arrival: take arrival, accepted: at, wire_slot: take wire_slot,
                     proxies: take prefixes, service: take boxed, publisher: share_post(pub_to),
                     c: clone(config), reclaim_ns: window.reclaim_ns, clock: time, tasks: tasks,
@@ -561,7 +646,7 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
                     allocation), credit_returns: channel.sender(returns), report: match lifecycle {
                     Some(life) => life.report,
                     None => None
-                })
+                }, messages: Some((channel.sender(seat), take messages)))
                 if let Some(mut tracked) = session_owners {
                     map.insert(mut tracked.admissions, id, AwaitBind)
                     map.insert(mut tracked.capacity, id, option.unwrap(take reservation))
@@ -573,7 +658,8 @@ fn serve_sockets[C: send](take seed: ServeTransport, take lifecycle: Option[Serv
                 } else {
                     task.spawn(tasks, bytes owner_bytes, take job, wire_accepted)
                 }
-                map.insert(mut owners, id, SessionTask(handle: take handle, wake: None,
+                map.insert(mut seats, front, take seat)
+                map.insert(mut owners, id, SessionTask(front, handle: take handle, wake: None,
                     retirement: take retirement))
             },
         }
