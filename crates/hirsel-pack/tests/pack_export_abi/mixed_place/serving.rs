@@ -111,16 +111,7 @@ macro_rules! write_probe {
             call: *const c_void,
         ) -> u8 {
             unsafe {
-                apply(
-                    ctx,
-                    out,
-                    binding,
-                    RunnerOperands::$operation(WriteOperands {
-                        draft,
-                        indexes,
-                        call,
-                    }),
-                )
+                apply(ctx, out, binding, RunnerOperands::$operation(WriteOperands { draft, indexes, call }))
             }
         }
     };
@@ -139,7 +130,9 @@ unsafe extern "C" fn query(
     binding: usize,
     call: *const c_void,
 ) -> u8 {
-    unsafe { apply(ctx, out, binding, RunnerOperands::Query { call }) }
+    let state = unsafe { &*(binding as *const ProbeState<'_, '_>) };
+    let declarations = state.call.query_declarations().expect("checked-out query");
+    unsafe { apply(ctx, out, binding, RunnerOperands::Query { declarations, call }) }
 }
 
 fn os_provider() -> hirsel_core_rt::os::OsProvider {
@@ -387,13 +380,7 @@ fn exercise_budget(
         (&probes.durable, TransactResume, 0, 7, reply),
         (&probes.trigger, TransactTrigger, 0, 7, reply),
         (&probes.attempt, TransactAttempt, 0, 7, reply),
-        (
-            &probes.fenced,
-            FencedAttempt,
-            0,
-            7,
-            if large { 931 } else { 733 },
-        ),
+        (&probes.fenced, FencedAttempt, 0, 7, if large { 931 } else { 733 }),
         (&probes.query, Query, 0, 7, if large { 0 } else { 7 }),
         (&probes.query, Query, 0, 8, if large { 8 } else { 0 }),
         (&probes.query, Query, 1, 9, 109),

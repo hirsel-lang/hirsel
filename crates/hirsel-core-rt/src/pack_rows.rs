@@ -33,6 +33,7 @@ mod functions {
     pub(super) use crate::media::*;
     pub(super) use crate::net::*;
     pub(super) use crate::process::*;
+    pub(super) use crate::runner_bindings::*;
     pub(super) use crate::provide::clock::*;
     pub(super) use crate::provide::payload::*;
     pub(super) use crate::provide::random::*;

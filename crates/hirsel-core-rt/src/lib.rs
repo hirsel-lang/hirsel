@@ -28,6 +28,7 @@ mod destination;
 #[cfg(not(feature = "standalone"))]
 pub mod embed;
 pub mod entry;
+pub mod runner_bindings;
 mod env;
 #[path = "host/exec_grant.rs"]
 mod exec;
