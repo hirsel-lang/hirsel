@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+lld=$1
+clang=$2
+output=$3
+runtime=${4:-}
+mkdir -p "$output"
+floor=$(python3 tools/buck2/apple_records.py macos floor)
+machine=$(uname -m)
+host=$(uname -s)
+launcher=()
+if [[ -n ${LLD_RUNNER:-} ]]; then launcher=("$LLD_RUNNER"); fi
+run_link() { env -i "${launcher[@]}" "$lld" "$@"; }
+
+for mode in gnu darwin wasm; do
+  version=$(run_link -flavor "$mode" --version)
+  [[ "$version" == 'LLD 23.1.5'* ]]
+done
+
+case "$host-$machine-${LLD_RUNNER:+emulated}" in
+  Linux-x86_64-) elf_host=x86_64 ;;
+  Linux-aarch64-|Linux-x86_64-emulated|Darwin-arm64-) elf_host=aarch64 ;;
+  *) exit 2 ;;
+esac
+if [[ "$elf_host" == x86_64 ]]; then
+  printf '.globl _start\n_start:\nmov $60, %%eax\nmov $42, %%edi\nsyscall\n' > "$output/elf.s"
+else
+  printf '.globl _start\n_start:\nmov x0, #42\nmov x8, #93\nsvc #0\n' > "$output/elf.s"
+fi
+"$clang" --target="$elf_host-linux-gnu" -c "$output/elf.s" -o "$output/elf.o"
+run_link -flavor gnu -pie --no-dynamic-linker -e _start "$output/elf.o" -o "$output/elf"
+if [[ "$host" == Linux ]]; then
+  elf=$(readelf --wide --file-header --program-headers --dynamic --version-info "$lld")
+  printf '%s\n' "$elf"
+  grep -Eq 'Type: +DYN' <<< "$elf"
+  grep -q 'Flags: PIE' <<< "$elf"
+  if [[ "$elf_host" == x86_64 ]]; then grep -q 'Machine:.*X86-64' <<< "$elf"; else grep -q 'Machine:.*AArch64' <<< "$elf"; fi
+  ! grep -Eq 'INTERP|\((NEEDED|RPATH|RUNPATH)\)|Version needs section' <<< "$elf"
+  status=0
+  "${launcher[@]}" "$output/elf" || status=$?
+  [[ $status == 42 ]]
+else
+  file "$output/elf" | grep -q 'ELF 64-bit .*ARM aarch64'
+fi
+
+printf 'int main(void) { return 42; }\n' > "$output/mach.c"
+"$clang" --target="arm64-apple-macos$floor" -c "$output/mach.c" -o "$output/mach.o"
+mach_flags=(-flavor darwin -arch arm64 -platform_version macos "$floor" "$floor" -e _main)
+if [[ "$host" == Darwin ]]; then
+  mach_flags+=(-syslibroot "$(xcrun --sdk macosx --show-sdk-path)" -lSystem)
+fi
+run_link "${mach_flags[@]}" "$output/mach.o" -o "$output/mach"
+if [[ "$host" == Darwin ]]; then
+  lib="$(dirname "$lld")/../lib/libLLVM.23.1.dylib"
+  for image in "$lld" "$lib"; do
+    codesign -v --strict "$image"
+    [[ "$(otool -l "$image" | awk '$1 == "minos" {print $2; exit}')" == "$floor" ]]
+    [[ -z "$(otool -L "$image" | awk 'NR > 1 {print $1}' | grep -Ev '^(@rpath/libLLVM\.23\.1\.dylib|/usr/lib/(libSystem\.B|libc\+\+\.1|libz\.1)\.dylib)$' || true)" ]]
+    otool -L "$image"
+  done
+  paths() { otool -l "$1" | awk '$1 == "cmd" {rpath = ($2 == "LC_RPATH")} rpath && $1 == "path" {print $2}'; }
+  [[ "$(paths "$lld")" == '@loader_path/../lib' ]]
+  [[ -z "$(paths "$lib")" ]]
+  status=0
+  "$output/mach" || status=$?
+  [[ $status == 42 ]]
+else
+  llvm-readobj --file-headers --macho-version-min "$output/mach" | tee "$output/mach.header"
+  grep -q "Version: $floor" "$output/mach.header"
+fi
+
+cat > "$output/wasm.c" <<'C'
+unsigned int raw_words(void) { return 1; }
+#ifdef RUNTIME
+extern unsigned int hirsel_core_crc32c(unsigned int, const unsigned char *, unsigned long long);
+unsigned int raw_call(unsigned int x) {
+    return hirsel_core_crc32c(x, (const unsigned char *)"123456789", 9);
+}
+#else
+unsigned int raw_call(unsigned int x) { return x * 2; }
+#endif
+C
+runtime_define=()
+runtime_input=()
+if [[ -n "$runtime" ]]; then runtime_define=(-DRUNTIME); runtime_input=("$runtime"); fi
+"$clang" --no-default-config --target=wasm32-unknown-unknown -mcpu=mvp -std=c11 -nostdinc \
+  -ffp-contract=off -ffreestanding -fno-strict-aliasing -fvisibility=hidden -Oz -flto=full -c \
+  -msign-ext -mbulk-memory -mnontrapping-fptoint "${runtime_define[@]}" "$output/wasm.c" -o "$output/wasm.bc"
+wasm_flags=(--no-entry --gc-sections --strip-all --compress-relocations --export-memory --lto-O2
+  --export=raw_words --export=raw_call --initial-memory=131072 --max-memory=131072)
+run_link -flavor wasm "${wasm_flags[@]}" "$output/wasm.bc" "${runtime_input[@]}" -o "$output/compute.wasm"
+node - "$output/compute.wasm" "$runtime" <<'JS'
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+assert.deepEqual(WebAssembly.Module.imports(module), []);
+assert.deepEqual(WebAssembly.Module.exports(module).map(({name}) => name).sort(),
+  ['memory', 'raw_call', 'raw_words']);
+const {exports} = new WebAssembly.Instance(module);
+assert.equal(exports.raw_words(), 1);
+assert.equal(exports.memory.buffer.byteLength, 131072);
+assert.throws(() => exports.memory.grow(1), RangeError);
+if (process.argv[3]) {
+  assert.equal(exports.raw_call(0) >>> 0, 0xe3069283);
+} else {
+  assert.equal(exports.raw_call(21), 42);
+}
+JS
+if [[ -n ${COMPUTE_BASELINE:-} ]]; then
+  env -i "$COMPUTE_BASELINE" "${wasm_flags[@]}" "$output/wasm.bc" "${runtime_input[@]}" -o "$output/baseline.wasm"
+  cmp "$output/compute.wasm" "$output/baseline.wasm"
+  echo 'Compute comparison produced identical Wasm bytes'
+fi
+shasum -a 256 "$lld" "$output/elf" "$output/mach" "$output/compute.wasm"
+echo 'ELF, Mach-O and Wasm link probes passed'
