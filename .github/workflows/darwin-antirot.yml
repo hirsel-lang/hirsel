@@ -1,4 +1,4 @@
-name: Lane 6532 native LLD asset checks
+name: Lane 6532 Darwin LLD producer qualification
 on:
   workflow_dispatch:
 permissions:
@@ -6,90 +6,64 @@ permissions:
 
 jobs:
   qualify:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-26]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 18
+    runs-on: macos-26
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Fetch and verify the host pins, then link on the native host
+      - name: Build and verify the three-port Darwin LLVM archive
         run: |
           set -euo pipefail
-          prefix="$RUNNER_TEMP/llvm"
-          export QUALIFICATION_PREFIX="$prefix"
+          tools/ci/mac_assert.sh
+          command -v cmake ninja
+          rustup toolchain install --no-self-update
+          HIRSEL_CONFIG_EXPORTER="$(python3 tools/buck2/bootstrap_config_exporter.py)"
+          export HIRSEL_CONFIG_EXPORTER
+          work="$RUNNER_TEMP/darwin-llvm"
+          mkdir -p "$work"
+          JOBS=4 tools/native-toolchain/build-libllvm-darwin "$work" || {
+            cat "$work/cmake.log" 2>/dev/null || true
+            tail -120 "$work/ninja.log" 2>/dev/null || true
+            exit 1
+          }
+          asset="$work/llvm-23.1.5-darwin-tools-macos26.0-arm64-objcopy-elf-macho-wasm.tar.xz"
+          mv "$work/llvm-darwin.tar.xz" "$asset"
+          shasum -a 256 "$asset" "$work/stage/bin/ld.lld" "$work/stage/lib/libLLVM.23.1.dylib"
+          stat -f '%z %N' "$asset"
+          tar -tf "$asset" > "$work/members.txt"
+          grep -Fx bin/llvm-objcopy "$work/members.txt"
+          export QUALIFICATION_PREFIX="$RUNNER_TEMP/llvm"
+          export QUALIFICATION_SOURCE="$work/src"
           python3 - <<'PY'
           import os, shutil, subprocess, sys, tarfile
           from pathlib import Path
-          sys.path.insert(0, 'tools/native-toolchain')
+          sys.path.insert(0, "tools/native-toolchain")
           from llvm_lock import parse_lock
-          from wasm32.runtime_archive import build, extract_source, fetch
+          from wasm32.runtime_archive import build, fetch
           lock = parse_lock(Path("tools/native-toolchain/llvm-23.lock").read_text())
           prefix = Path(os.environ["QUALIFICATION_PREFIX"])
-          scratch = prefix.parent / "inputs"
-          scratch.mkdir()
+          source = Path(os.environ["QUALIFICATION_SOURCE"])
           prefix.mkdir()
-
-          def asset(record):
-              sha, size, name = lock[record]
-              url = name if name.startswith("https://") else lock["asset_pool"][0] + "/" + name
-              path = scratch / url.rsplit("/", 1)[-1]
-              fetch(path, url, sha)
-              if path.stat().st_size != int(size):
-                  raise SystemExit(f"unexpected size for {record}")
-              print(record, path.name, size, sha, flush=True)
-              return path
-
-          if sys.platform == "darwin":
-              with tarfile.open(asset("darwin_llvm")) as archive:
-                  archive.extractall(prefix, filter="data")
-              raw_clang = asset("darwin_clang")
-              stem = raw_clang.name.removesuffix(".tar.xz")
-              relative = f"{stem}/bin/clang-23"
-              headers = f"{stem}/lib/clang/23/include"
-              with tarfile.open(raw_clang, "r|xz") as archive:
-                  assets = (entry for entry in archive
-                            if entry.name == relative or entry.name.startswith(headers + "/"))
-                  archive.extractall(scratch, members=assets, filter="data")
-              clang = prefix / "bin/clang"
-              shutil.copy2(scratch / relative, clang)
-              shutil.copytree(scratch / headers, prefix / "lib/clang/23/include")
-              subprocess.run(["install_name_tool", "-delete_rpath", "@loader_path/../lib", clang], check=True)
-              subprocess.run(["codesign", "--force", "--sign", "-", clang], check=True)
-          else:
-              with tarfile.open(asset("bootstrap_llvm_aarch64")) as archive:
-                  archive.extractall(prefix, filter="data")
-              linker = prefix / "bin/ld.lld"
-              shutil.copyfile(asset("static_lld_aarch64"), linker)
-              linker.chmod(0o755)
-          source = scratch / "llvm.tar.xz"
-          fetch(source, lock["source_url"][0], lock["source_sha256"][0])
-          extracted = scratch / "source"
-          extracted.mkdir()
-          extract_source(source, extracted, full=False)
-          (tree,) = extracted.iterdir()
-          build(tree, prefix / "bin", prefix / "compute-rt.a", 2)
+          shutil.copy2(source.parent / "stage/bin/llvm-ar", prefix)
+          sha, size, url = lock["darwin_clang"]
+          path = prefix / url.rsplit("/", 1)[-1]
+          fetch(path, url, sha)
+          if path.stat().st_size != int(size):
+              raise SystemExit("unexpected clang archive size")
+          stem = path.name.removesuffix(".tar.xz")
+          relative = f"{stem}/bin/clang-23"
+          headers = f"{stem}/lib/clang/23/include"
+          with tarfile.open(path, "r|xz") as archive:
+              assets = (entry for entry in archive
+                        if entry.name == relative or entry.name.startswith(headers + "/"))
+              archive.extractall(prefix, members=assets, filter="data")
+          tools = source.parent / "stage/bin"
+          shutil.copy2(prefix / relative, tools / "clang")
+          shutil.copytree(prefix / headers, tools.parent / "lib/clang/23/include")
+          subprocess.run(["install_name_tool", "-delete_rpath", "@loader_path/../lib", tools / "clang"], check=True)
+          subprocess.run(["codesign", "--force", "--sign", "-", tools / "clang"], check=True)
+          build(source, tools, prefix / "compute-rt.a", 2)
           PY
-          export PATH="$prefix/bin:$PATH"
-          if [[ $(uname -s) == Linux ]]; then export LD_LIBRARY_PATH="$prefix/lib"; fi
-          tools/native-toolchain/qualify-lld-6532 "$prefix/bin/ld.lld" "$prefix/bin/clang" \
-            "$RUNNER_TEMP/lld-probes" "$prefix/compute-rt.a"
-
-          if [[ $(uname -s) == Linux ]]; then
-            docker run --rm --network none \
-              -v "$prefix:/llvm:ro" -v "$RUNNER_TEMP/lld-probes:/probe:ro" \
-              quay.io/pypa/manylinux_2_28_aarch64@sha256:e54f92a88be36c7a085264875afa7d21251f20dd9dccc9e2fbddaa554f45ba82 \
-              bash -ec '[[ $(getconf GNU_LIBC_VERSION) == "glibc 2.28" ]]
-                /llvm/bin/ld.lld -flavor gnu -pie --no-dynamic-linker -e _start /probe/elf.o -o /tmp/floor
-                status=0
-                /tmp/floor || status=$?
-                [[ $status == 42 ]]
-                /llvm/bin/ld.lld -flavor wasm --no-entry --gc-sections --strip-all --compress-relocations \
-                  --export-memory --lto-O2 --export=raw_words --export=raw_call \
-                  --initial-memory=131072 --max-memory=131072 /probe/wasm.bc /llvm/compute-rt.a -o /tmp/floor.wasm
-                cmp /tmp/floor.wasm /probe/compute.wasm
-                echo "glibc 2.28 ELF execution and Wasm byte parity passed"'
-          fi
+          tools/native-toolchain/qualify-lld-6532 "$work/stage/bin/ld.lld" "$work/stage/bin/clang" \
+            "$RUNNER_TEMP/lld-probes" "$QUALIFICATION_PREFIX/compute-rt.a"
