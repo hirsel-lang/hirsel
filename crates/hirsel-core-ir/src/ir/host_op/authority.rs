@@ -120,6 +120,8 @@ impl HostOp {
             Self::CompileModule
             | Self::CompilerEvaluate
             | Self::CheckLibrary
+            | Self::CompilerLibraryPipe
+            | Self::CompilerCheckLibraryInput
             | Self::CompilerReadSource => &[GrantKind::Compiler],
             Self::PlacesCall | Self::PlacesNarrow => &[GrantKind::Places],
             Self::SeedRead => &[GrantKind::Seed],
