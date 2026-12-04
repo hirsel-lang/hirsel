@@ -4,6 +4,8 @@
 //! runtime archive's flags, links it with fixed memory and no imports, then runs it
 //! in raw Wasmtime beside the native schedule, sealer and opener.
 //! Usage: wasm_packet CHECKOUT COMPUTE_KIT
+#[path = "wasm_packet/lifecycle.rs"]
+mod lifecycle;
 #[path = "wasm_packet/native.rs"]
 mod native;
 #[path = "wasm_packet/vectors.rs"]
@@ -42,6 +44,7 @@ const ENTRIES: &[&str] = &[
     "hirsel_core_packet_schedule_release",
     "hirsel_core_packet_sealer_release",
     "hirsel_core_packet_opener_release",
+    "hirsel_core_packet_reset",
 ];
 
 // Provider codes. Refusal tags are the native adapters' (media::schedule::refusal,
@@ -127,8 +130,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     capacity(&mut fresh()?);
     isolation(&mut fresh()?, &mut fresh()?);
     zeroization(&mut fresh()?);
+    lifecycle::reset_and_exhaustion(&mut fresh()?);
     println!(
-        "wasm_packet: {} vectors and the provider rules match hirsel-core-net",
+        "wasm_packet: {} vectors match hirsel-core-net, provider rules and reset/exhaustion passed",
         vectors::VECTORS.len()
     );
     Ok(())
@@ -236,6 +240,7 @@ struct Wasm {
     #[allow(clippy::type_complexity)]
     open: TypedFunc<(u64, u64, u64, u32, u64, u32, u64, u32, u64, u32, u64, u32), u64>,
     release: [TypedFunc<u64, u64>; 3],
+    reset: TypedFunc<(), ()>,
 }
 
 impl Wasm {
@@ -265,6 +270,7 @@ impl Wasm {
             f(ENTRIES[5])?,
         );
         let release = [f(ENTRIES[6])?, f(ENTRIES[7])?, f(ENTRIES[8])?];
+        let reset = f("hirsel_core_packet_reset")?.typed(&store)?;
         Ok(Self {
             import: import.typed(&store)?,
             sealer: sealer.typed(&store)?,
@@ -277,6 +283,7 @@ impl Wasm {
                 release[1].typed(&store)?,
                 release[2].typed(&store)?,
             ],
+            reset,
             store,
             memory,
         })
@@ -405,6 +412,10 @@ impl Wasm {
 
     fn release(&mut self, kind: usize, handle: u64) -> u64 {
         self.release[kind].call(&mut self.store, handle).unwrap()
+    }
+
+    fn reset(&mut self) {
+        self.reset.call(&mut self.store, ()).unwrap();
     }
 
     fn snapshot(&self) -> Vec<u8> {
