@@ -397,6 +397,83 @@ jobs:
         with:
           name: mac-driver-inputs
           path: ${{ runner.temp }}/driver-inputs
+      - name: Probe the Darwin JIT loader calls (5312)
+        run: |
+          set -uo pipefail
+          sw_vers
+          sysctl kern.hv_vmm_present machdep.cpu.brand_string hw.model hw.pagesize kern.osversion || true
+          probe="$RUNNER_TEMP/jit-probe"
+          mkdir -p "$probe"
+          cat > "$probe/probe.c" <<'C'
+          #include <errno.h>
+          #include <libkern/OSCacheControl.h>
+          #include <pthread.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/mman.h>
+          #include <unistd.h>
+          int main(void) {
+            size_t bytes = (size_t)256 << 20;
+            int refused = 0;
+            int supported = pthread_jit_write_protect_supported_np();
+            printf("register: pthread_jit_write_protect_supported_np() = %d\n", supported);
+            if (supported == 0) refused = 1;
+            int flags = MAP_PRIVATE | MAP_ANON | MAP_JIT;
+            errno = 0;
+            void *at = mmap(NULL, 2 * bytes, PROT_NONE, flags, -1, 0);
+            printf("reserve: mmap(2*%zu, PROT_NONE, MAP_JIT) = %p errno=%d (%s)\n", bytes, at,
+                   at == MAP_FAILED ? errno : 0, at == MAP_FAILED ? strerror(errno) : "ok");
+            if (at == MAP_FAILED) {
+              errno = 0;
+              at = mmap(NULL, 2 * bytes, PROT_READ | PROT_WRITE | PROT_EXEC, flags, -1, 0);
+              printf("reserve: mmap(2*%zu, RWX, MAP_JIT) = %p errno=%d (%s)\n", bytes, at,
+                     at == MAP_FAILED ? errno : 0, at == MAP_FAILED ? strerror(errno) : "ok");
+              if (at == MAP_FAILED) return 3;
+              errno = 0;
+              int r = mprotect((char *)at + bytes, bytes, PROT_NONE);
+              printf("reserve: mprotect(data, NONE) = %d errno=%d (%s)\n", r, r ? errno : 0, r ? strerror(errno) : "ok");
+              if (r) refused = 1;
+            } else {
+              errno = 0;
+              int r = mprotect(at, bytes, PROT_READ | PROT_WRITE | PROT_EXEC);
+              printf("reserve: mprotect(text, RWX) = %d errno=%d (%s)\n", r, r ? errno : 0, r ? strerror(errno) : "ok");
+              if (r) refused = 1;
+            }
+            if (supported) {
+              uint32_t ret42[2] = {0x52800540u, 0xd65f03c0u}; /* mov w0,#42; ret */
+              pthread_jit_write_protect_np(0);
+              memcpy(at, ret42, sizeof ret42);
+              pthread_jit_write_protect_np(1);
+              sys_icache_invalidate(at, sizeof ret42);
+              int got = ((int (*)(void))at)();
+              printf("execute: written text returned %d\n", got);
+              if (got != 42) refused = 1;
+            }
+            return refused ? 2 : 0;
+          }
+          C
+          cat > "$probe/jit.plist" <<'P'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>
+          P
+          clang -O1 -o "$probe/adhoc" "$probe/probe.c"
+          cp "$probe/adhoc" "$probe/hardened"
+          codesign --force --sign - --options runtime --entitlements "$probe/jit.plist" "$probe/hardened"
+          status=0
+          for variant in adhoc hardened; do
+            echo "== $variant"
+            codesign -dvvv --entitlements - "$probe/$variant" 2>&1 | grep -E 'flags=|Signature|allow-jit|CodeDirectory' || true
+            "$probe/$variant"
+            code=$?
+            echo "$variant exit $code"
+            [[ $code == 0 ]] || status=1
+          done
+          if [[ $status != 0 ]]; then
+            echo "::error::Darwin JIT loader probe refused; the native packed-Place body would end in Loader(Unsupported)"
+            exit 1
+          fi
       - name: Build the native compiler for the Place fixture
         run: |
           tools/ci/mac_assert.sh
