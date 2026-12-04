@@ -16,6 +16,8 @@ import time
 from tls_fixture import serve
 
 HERE = Path(__file__).resolve().parent
+PIPE01_IOS_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-26-5"
+PIPE01_IOS_DEVICE = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"
 
 
 def run(*command, **kwargs):
@@ -27,15 +29,23 @@ def simctl(*args, **kwargs):
 
 
 @contextmanager
-def simulator(cert=None):
+def simulator(cert=None, *, pipe01=False):
     simctl("list", "runtimes")
     runtimes = json.loads(simctl("list", "runtimes", "--json", capture_output=True, text=True).stdout)
     ios = [row for row in runtimes["runtimes"]
            if row["isAvailable"] and row["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-")
            and tuple(int(n) for n in row["version"].split(".")) >= (26, 0)]
+    if pipe01:
+        ios = [row for row in ios if row["identifier"] == PIPE01_IOS_RUNTIME]
+        if not ios:
+            raise RuntimeError(f"Pipe01 requires simulator runtime {PIPE01_IOS_RUNTIME}")
     runtime = max(ios, key=lambda row: tuple(int(n) for n in row["version"].split(".")))
     devices = json.loads(simctl("list", "devicetypes", "--json", capture_output=True, text=True).stdout)
     phones = [device for device in devices["devicetypes"] if device["productFamily"] == "iPhone"]
+    if pipe01:
+        phones = [row for row in phones if row["identifier"] == PIPE01_IOS_DEVICE]
+        if not phones:
+            raise RuntimeError(f"Pipe01 requires simulator device {PIPE01_IOS_DEVICE}")
     # Prefer the newest phone supported by the installed runtime.
     version = [int(n) for n in runtime["version"].split(".")]
     major, minor, patch = (version + [0, 0])[:3]
@@ -99,7 +109,10 @@ def suspender(folder):
         thread.join()
 
 
-def test(work, logs, platform, destination, sanitizer=None):
+PIPE01 = "AbiTests/testPipe01StagedBeforeWaitRegistersWakesAtOnce"
+
+
+def test(work, logs, platform, destination, sanitizer=None, *, only_test=None):
     name = f"{platform}-{sanitizer}" if sanitizer else platform
     result = logs / f"{name}.xcresult"
     logfile = logs / f"{name}.log"
@@ -110,6 +123,8 @@ def test(work, logs, platform, destination, sanitizer=None):
     ]
     if sanitizer is not None:
         command.extend([f"-enable{sanitizer}Sanitizer", "YES"])
+    if only_test is not None:
+        command.append(f"-only-testing:GateTests_{platform}/{only_test}")
     folder = work / f"suspend-{name}"
     # xcodebuild hands TEST_RUNNER_-prefixed variables to the test host without the prefix.
     environment = {**os.environ, "TEST_RUNNER_HIRSEL_SUSPEND_DIR": str(folder)}
@@ -132,6 +147,12 @@ def test(work, logs, platform, destination, sanitizer=None):
                     print(f"- `{line}`", file=stream)
             else:
                 print("No measurement samples emitted.", file=stream)
+    if only_test is not None:
+        started = re.findall(r"^Test Case '-\[[^ ]+ (\w+)\]' started",
+                             logfile.read_text(), re.MULTILINE)
+        if started != [only_test.rsplit("/", 1)[1]]:
+            print(f"{name}: expected exactly one Pipe01 execution, observed {started}", flush=True)
+            return False
     return status == 0
 
 
@@ -158,7 +179,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path)
     parser.add_argument("logs", type=Path)
+    parser.add_argument("--only-pipe01", action="store_true")
     args = parser.parse_args()
+    only_test = PIPE01 if args.only_pipe01 else None
     logs = args.logs.resolve()
     logs.mkdir(parents=True, exist_ok=True)
     record_environment(logs)
@@ -184,10 +207,10 @@ def main():
         certs.mkdir()
         with serve(certs, resources) as cert:
             run("xcodegen", "generate", cwd=work)
-            asan = test(work, logs, "macOS", "platform=macOS,arch=arm64", "Address")
-            tsan = test(work, logs, "macOS", "platform=macOS,arch=arm64", "Thread")
-            with simulator(cert) as udid:
-                ios = test(work, logs, "iOS", f"platform=iOS Simulator,id={udid}")
+            asan = test(work, logs, "macOS", "platform=macOS,arch=arm64", "Address", only_test=only_test)
+            tsan = test(work, logs, "macOS", "platform=macOS,arch=arm64", "Thread", only_test=only_test)
+            with simulator(cert, pipe01=args.only_pipe01) as udid:
+                ios = test(work, logs, "iOS", f"platform=iOS Simulator,id={udid}", only_test=only_test)
         record_test_results(logs)
     return 0 if asan and tsan and ios else 1
 
