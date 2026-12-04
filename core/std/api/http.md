@@ -116,6 +116,16 @@ uses the next publication for its next head. Listener configuration, source reso
 and pre-head reservations belong to the ingress. Size its supervisor with
 `planned_supervisor_bytes`. The publisher funds the root and all live generations.
 
+A planned server can supply a `body_policy` with a step allowance and a
+non-waiting `decide(plan, head)` function. After lookup, the function borrows the
+captured plan and selected entry. The head supplies the method, effective authority,
+canonical origin target and validated framing. Return `KeepCap` to accept the
+registered limit, `LowerCap(n)` to use the smaller limit, or `RefuseBody` to send
+413 and close. A step or allocation refusal closes with 503. Temporary allocations
+use the remaining handler byte budget. Admission checks a known length before
+dispatch or Continue and applies the same cap to streaming reads. With
+`body_policy: None`, the entry's static limit applies.
+
 Build `routes` with [router](router.md). A raw handler receives an anchored
 `Request`, a scratch `Region`, a mutable `Responder` and a read-only
 view of shared state. The region's allocations
@@ -173,6 +183,13 @@ zero-based index in receipt order. Repeated fields retain their own positions.
 pub fn http.transport_peer(r: Request) -> TransportPeer
 pub fn http.relay_fields(r: Request, mut out: List[(Bytes, Bytes)])
 ```
+
+`relay_upload(mut body, take upstream, tasks, take block, response_max)` forwards the
+admitted request body to a started HTTP/1 connection. Supply a buffer with nonzero
+capacity. A final upstream head stops the upload even while a client read or upstream
+write is blocked. The returned connection owns that head and its response body.
+An unfinished request ends reuse. Errors identify the incoming body, upstream
+exchange or resource reservation that failed.
 
 `transport_peer` returns `IpPeer(ip)` or `UnixPeer` before source attribution. `relay_fields` appends end-to-end request fields
 in receipt order and preserves repetitions. It removes hop-by-hop fields,
