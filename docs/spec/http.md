@@ -142,6 +142,15 @@ and require no retirement. The connection and stream factories, driver, optional
 notification and upgrade factory are named fields. HTTP-15 accounts for the surviving state. A generated handler receives its relay endpoint
 in this state.
 
+After the original HTTP child joins, the supervisor checks `needs_retirement` and
+schedules `ConnectionLifecycle.retire` when requested, including after a socket transfer.
+After a managed stream child joins, the supervisor calls `PromotionConfig.retired`.
+WebSocket and CONNECT upgrades follow the protocol-task path. For a contextual upgrade,
+`make_session` can place an application per-IP claim in the owned `upgrade.Session.state`.
+A refused spawn drops that state. Once admitted, the protocol task owns its cleanup through
+startup, cancellation and completion. The built-in socket charge stays on the promoted
+slot until the child joins.
+
 TLS is a property of the ingress, not of the state mode. Every form that takes an
 `Ingress` serves HTTPS over `TlsListeners` with its own state: `serve`, `serve_with_stop`,
 `serve_connection_ingress` and `serve_ingress`. A CONNECT route with per-connection state
@@ -380,10 +389,13 @@ handover block. The group owns the socket before any head byte is written. The p
 decodes P under its own limit. Stream promotion discards the connection's pipelined tail.
 HTTP-15 accounts for blocks that survive promotion.
 
+After the request decoder finishes, clean input EOF leaves the promoted response running. A read fault, excess input, a failed write, and the stream deadline still settle their respective owners.
+
 **Relaying a response.** The handler uses `std.http_client` to dial, send and read the
 upstream head under the earlier of its own and the handler deadline. It owns the connection
 and chooses the downstream status and fields. Before an upstream head, `gateway_status` maps
-`Deadline` to 504 and other errors to 502. To deliver a 504 the upstream deadline must leave
+`Deadline` to 504, `TargetTooLarge` to 414, `FieldsTooLarge` to 431 and other errors to 502.
+`preflight` encodes the exact upstream head, generated fields included, before any dial. To deliver a 504 the upstream deadline must leave
 room before the handler's 503 deadline.
 
 `spec_relay(req, status, room, fields, upstream, idle_ms)` requires a fresh response head,
@@ -489,6 +501,14 @@ confer shareability.
 captures, and optional final `{name...}`. The most specific pattern wins, including a
 literal match over a capture. Overlapping patterns for one method with neither more specific
 fail build in either order. Raw and generated routes share this check.
+
+`http.serve_planned` reads one immutable `Arc[P]` from the application's `Latest[P]`
+when a complete head arrives, before source attribution. Both the router and the handler
+state come from that plan. A promoted stream or upgrade retains the same plan until its
+owner finishes. Each subsequent head on a keep-alive connection takes a fresh snapshot.
+The listener retains its source policy, pre-head limits and socket counts across publication.
+A new route limit counts outstanding claims for the same registered method and pattern
+across plan generations.
 
 An unknown path gives 404. A known path with an unrouted method gives 405 with `Allow`
 listing the routed methods. HEAD prefers an explicit HEAD route and otherwise runs GET with
@@ -629,7 +649,8 @@ chunk with no nonempty plain contribution gives `InvalidRequest` before sending:
 may encode to zero bytes, which would end the body.
 
 The head and the plain parts of a protected request or chunk must fit the client secret
-encoding buffer (`TooLarge` before output). Protected bytes do not count against its
+encoding buffer before output: an overlong request line gives `TargetTooLarge`, overlong
+fields give `FieldsTooLarge`, and overlong plain body parts give `TooLarge`. Protected bytes do not count against its
 capacity. Neither a secret's length nor the computed length reaches the program, a render or
 an error. Request and error renders show method, target and fields, substitute `[secret]`
 for each protected value and omit the body.

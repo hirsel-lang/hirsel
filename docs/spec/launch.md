@@ -1489,7 +1489,9 @@ fails after an install, NEW stays activated, dev reports `serving` with `sdk: "f
 cause, and retries from NEW's describe on the next wake without reinstalling.
 
 **Output.** Once the first generation serves, stdout carries the address lines described
-under **Addresses**. Compiler output and Place diagnostics go to stderr.
+under **Addresses**. Human output reports a build in progress on stderr. If the first build
+fails and dev keeps watching, stderr tells the developer to save a fix. Compiler output and
+Place diagnostics also go to stderr.
 
 With `--json`, stdout carries NDJSON. The first edit produces a snapshot, later edit
 attempts and results produce events, and a controlled stop produces one end record.
@@ -2597,10 +2599,11 @@ approval with the executor note, the nesting refusal and the describe check, the
 class child is granted at each start, the Front's Place route of a class child, fixed
 class template rollout, and the open line of a deploy (its allow list, its preview line, its
 hold on change and the refusal of a change between a recipe and `Open`). Open classes support
-`publish`, `on` and live-child `upgrade` over the `places` stream. Class lines support
+`publish`, `on` and `upgrade` over the `places` stream, including upgrades of parked
+children with an initialized Directory Store. Class lines support
 `retire: Delete`. The harness answers as for a fixed class.
 `hirsel.ai/tenants@1` records each directory row's template (TEN-2) and rolls out template changes
-(TEN-8). See "Open classes" for the cold-child wake still to build.*
+(TEN-8).*
 
 A **Place class** lets one group, the **Hub**, register Places from code. The operator
 approves the class once, in the Hub's deploy decision. Each Place of the class is a
@@ -2861,10 +2864,12 @@ and the template can change in one submission under one decision.
 *Built: the open line of a deploy and `publish`, including bounded source admission, the
 per-class template cache, tenant byte charges and collection roots. `on` selects a held
 template for `ensure` and `list`. Live-child upgrades use the deploy settler below.
-A child without a ready serving head currently answers `Busy`. An upgrade whose OLD
-template was revoked answers `Denied` and does not start OLD. The cold wake below
-uses the launcher and Runner Store-control mode described in "Child modes".
-The platform's cold-child upgrade dispatch is still pending.*
+A non-ready active generation can answer `Busy`. A parked child with a recorded
+Directory StoreId uses the launcher and Runner Store-control mode described in
+"Child modes", even when OLD's template has been revoked. Before genesis the child
+answers `Busy` while the class holds OLD and `Denied` after revocation. A parked
+child with a Fleet seat or Store claim is refused with
+`Denied("Store control requires a Directory Store")`.*
 
 A class line whose `template` is `Open` names no recipe. The Hub publishes the class's
 templates from source and chooses one for each child. The operator approves what any
@@ -3452,11 +3457,17 @@ read it from the same serving record. Fleet's claim protocol is specified in
      the publish and the `Admit` that names it (git's `gc.pruneExpire`, for the same
      reason). Only a publication left unadmitted beyond that grace may be removed, and its admission
      then fails (`AdmissionFailed`) until it is published again.
+  4. A `Bind` immediately after an active `Collect` may answer with its group-keyed
+     `Bound` or `BindFailed` during the sweep. An intervening request keeps `Bind` in
+     order. Start, Stage and other object-dependent requests still wait for the sweep.
+     Admission publication waits for sweep completion, and `Collected` follows
+     the end of the fence and application of the deferred releases.
 
   An object synced under a reservation is therefore either named by a pending row that was
-  durable before the host's snapshot, or still reserved when the launcher unlinks. A new
-  control session drops a fence without removing anything (RUNNER-SPEC §14.5), and a
-  launcher that has no current root set from the host removes nothing.
+  durable before the host's snapshot, or still reserved when the launcher unlinks. The
+  Launcher finishes an entered sweep before processing a replacement session. The
+  replacement drops any unused fence and receives no completion for its predecessor
+  (RUNNER-SPEC §14.5). A launcher without a current root set from the host removes nothing.
 
 **Restarts.** The launcher keeps no decision record, but a live launcher does know its
 children. The host learns them over the control session: `Hello` ends the old session, and
