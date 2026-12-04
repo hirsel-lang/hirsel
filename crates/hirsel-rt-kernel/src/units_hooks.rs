@@ -39,10 +39,10 @@ pub(super) struct PoolHooks {
     pub(super) file_request: unsafe fn(hirsel_core_net::FileEntry) -> std::io::Result<i32>,
 }
 
-static POOL_HOOKS: OnceLock<PoolHooks> = OnceLock::new();
+static POOL_HOOKS: OnceLock<&'static PoolHooks> = OnceLock::new();
 
 pub fn install_pool(pool: Pool) -> Result<(), String> {
-    let _ = POOL_HOOKS.set(PoolHooks {
+    static HOOKS: PoolHooks = PoolHooks {
         memory: pool_memory,
         heap: || {
             // SAFETY: the caller is executing this Unit's turn.
@@ -73,7 +73,8 @@ pub fn install_pool(pool: Pool) -> Result<(), String> {
         take_ready: super::poll::take_ready,
         file_poller: reply::current_file_poller,
         file_request: reply::file_request_pool,
-    });
+    };
+    let _ = POOL_HOOKS.set(&HOOKS);
     crate::extent::install_stock(|| {
         pool_memory().map(|memory| memory as Arc<dyn crate::extent::HeapStock>)
     });
