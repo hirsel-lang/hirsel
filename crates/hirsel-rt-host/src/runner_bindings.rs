@@ -105,6 +105,7 @@ pub struct ClassInstallInput {
     pub factory_revision: ContentHash,
     pub target: String,
     pub allowance: u64,
+    pub generation: u64,
     pub store_id: (u64, u64),
     pub claim: Vec<u8>,
     pub predecessor_activation: u64,
@@ -130,6 +131,7 @@ impl ClassInstall {
         let mut fields =
             Metadata::embedded(Some(input.digest.0), &input.target, input.allowance, false)
                 .with_launch_identity(Some(input.factory_revision.0), true)
+                .with_serving_generation(input.generation)
                 .with_store_id(Some(input.store_id))
                 .with_move_envelope(input.claim)
                 .serving_fields();

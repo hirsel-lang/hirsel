@@ -9,7 +9,11 @@ use crate::launcher::{
     session::{HostReply, InstallKind, Launch, Phase},
 };
 use hirsel_core_ids::ContentHash;
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 type StartResult = io::Result<(spawn::StartOutcome, PreparedChild)>;
 
@@ -68,6 +72,21 @@ impl ChildSupervisor {
                 return StartCheck::Refused(Refusal::Mismatch);
             }
         }
+        let deadline = match &launch.mode {
+            Mode::Install(_, InstallKind::Class { wall_ms, .. }, _) => {
+                if crate::launch_settings::CLASS_INSTALL_WALL
+                    .check(*wall_ms)
+                    .is_err()
+                {
+                    return StartCheck::Refused(Refusal::Mismatch);
+                }
+                let Some(at) = Instant::now().checked_add(Duration::from_millis(*wall_ms)) else {
+                    return StartCheck::Refused(Refusal::Mismatch);
+                };
+                Some(at)
+            }
+            _ => None,
+        };
         let candidate = match &launch.mode {
             Mode::Serving(_, serve) => serve.candidate,
             _ => None,
@@ -83,6 +102,9 @@ impl ChildSupervisor {
                 self.control.invalid("unexpected Store claim decision");
                 return StartCheck::Pending;
             }
+        }
+        if let Some(at) = deadline {
+            self.class_install_deadlines.insert(child.clone(), Some(at));
         }
         if matches!(launch.mode, Mode::StoreControl(..)) {
             return StartCheck::Ready(ChildProgram::StoreControl);
@@ -109,7 +131,41 @@ impl ChildSupervisor {
         }
     }
 
+    pub(in crate::launcher) fn class_install_timeout(&self) -> Option<Duration> {
+        self.class_install_deadlines
+            .values()
+            .filter_map(|&at| at)
+            .min()
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    pub(in crate::launcher) fn expire_class_installs(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<_> = self
+            .class_install_deadlines
+            .iter_mut()
+            .filter_map(|(child, deadline)| {
+                if deadline.is_some_and(|at| now >= at) {
+                    *deadline = None;
+                    Some(child.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for child in expired {
+            self.signal(&child, libc::SIGKILL);
+        }
+    }
+
+    pub(super) fn class_install_expired(&self, child: &Child) -> bool {
+        self.class_install_deadlines
+            .get(child)
+            .is_some_and(|deadline| deadline.is_none_or(|at| Instant::now() >= at))
+    }
+
     pub(in crate::launcher) fn release_claim(&mut self, child: &Child) {
+        self.class_install_deadlines.remove(child);
         self.control
             .dispatch(0, control::Input::ReleaseClaim(child));
     }
@@ -126,6 +182,12 @@ impl ChildSupervisor {
         pending_signal: Option<i32>,
         notices: &mut Vec<ChildNotice>,
     ) -> Option<StartResult> {
+        if self.class_install_expired(&launch.child()) {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "cold class Install expired",
+            )));
+        }
         let scratch = self.scratch_of(&launch.group);
         Some(match program {
             ChildProgram::Application(image) => {

@@ -446,4 +446,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "describe_packed_law.rs"]
-mod packed_law;
+pub(crate) mod packed_law;

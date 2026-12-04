@@ -589,6 +589,7 @@ fn exercise_class_install(artifacts: &Path) {
                         factory_revision: recipe.factory.revision,
                         target: "x86_64-unknown-linux-gnu".into(),
                         allowance: 262144,
+                        generation: 1,
                         store_id: (1, 2),
                         claim: vec![],
                         predecessor_activation: 3,

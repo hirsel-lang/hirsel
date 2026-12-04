@@ -123,6 +123,8 @@ pub(super) struct ChildSupervisor {
     children: FxHashMap<Child, Kept>,
     pending: FxHashMap<Child, PendingChild>,
     start_queue: FxHashMap<Child, QueuedStart>,
+    /// An expired helper still owns its claim until the existing reap path releases it.
+    class_install_deadlines: FxHashMap<Child, Option<Instant>>,
     group_live: FxHashMap<Group, usize>,
     group_serving: FxHashMap<Group, usize>,
     tokens: FxHashMap<u64, WatchTarget>,
@@ -174,6 +176,7 @@ impl ChildSupervisor {
             children: FxHashMap::default(),
             pending: FxHashMap::default(),
             start_queue: FxHashMap::default(),
+            class_install_deadlines: FxHashMap::default(),
             group_live: FxHashMap::default(),
             group_serving: FxHashMap::default(),
             tokens: FxHashMap::default(),
@@ -931,13 +934,15 @@ impl ChildSupervisor {
             process.install_target,
             process.triggers.take(),
         )?;
-        if let Some(reply) = saved_install
+        let expired = self.class_install_expired(child);
+        if !expired
+            && let Some(reply) = saved_install
             && let Some(kept) = self.children.get_mut(child)
         {
             kept.install_reply = Some(reply);
         }
-        for event in output_events {
-            notices.push(ChildNotice::Event(event));
+        if !expired {
+            notices.extend(output_events.into_iter().map(ChildNotice::Event));
         }
         let mut sample = false;
         if matches!(child.role, Role::Serving(_) | Role::StoreControl(_))

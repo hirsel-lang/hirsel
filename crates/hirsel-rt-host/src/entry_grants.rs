@@ -2,8 +2,9 @@
 //! its launch plan. Nothing is read from the process: no argv, environment,
 //! working directory, inherited descriptor or signal.
 use super::{
-    COMPILER, CRED, ENV, EXEC, FOREIGN, LOADER, Metadata, NET, OsConfig, OsProcess, OsProvider,
-    PLACES, SECRET, SEED, STDIN, Scope, ServingStartup, StopRequest, report_startup,
+    ARGS, CLOCK, COMPILER, CRED, DIR, ENV, EXEC, FOREIGN, LOADER, Metadata, NET, OsConfig,
+    OsProcess, OsProvider, PLACES, RANDOM, SECRET, SEED, STDIN, Scope, ServingStartup, StopRequest,
+    TASKS, report_startup,
 };
 use hirsel_core_ids::launch::READ_ONLY_DIR_PREFIX;
 use hirsel_core_net::{LaunchPlan, RuleView};
@@ -140,6 +141,69 @@ impl ExecutionGrants {
                 ..empty_scope(Box::new(prepare.launch))
             },
         )
+    }
+
+    /// Open only the Store and its support grants. The private Install entry
+    /// takes the original Serve ABI, so other parameters keep inert operands.
+    pub fn open_class_install(
+        plan: &LaunchPlan,
+        launch: Metadata,
+        store: OwnedFd,
+        seed: Option<UnixStream>,
+    ) -> Result<Self, ExecutionRefusal> {
+        if plan.directories != ["."] {
+            return Err(ExecutionRefusal::Designation(
+                "class Install needs Dir=.".into(),
+            ));
+        }
+        let allowed = |kind| matches!(kind, ARGS | CLOCK | DIR | RANDOM | SEED | TASKS);
+        let wants_seed = plan
+            .parameters
+            .iter()
+            .any(|parameter| parameter.kind == SEED);
+        if wants_seed && seed.is_none() {
+            return Err(ExecutionRefusal::Kind(SEED));
+        }
+        let mut restricted = plan.clone();
+        restricted.parameters.retain(|p| allowed(p.kind));
+        restricted.grant_mask &= (1 << CLOCK) | (1 << RANDOM) | (1 << TASKS);
+        restricted.net_rules.clear();
+        restricted.unix_roots.clear();
+        let workdir = store.try_clone().map_err(ExecutionRefusal::Startup)?;
+        let mut grants = Self::open_bound(
+            &restricted,
+            Scope {
+                workdir: Some(workdir),
+                inherited_store: Some(store),
+                places: seed.filter(|_| wants_seed).map(OwnedFd::from),
+                ..empty_scope(Box::new(launch))
+            },
+        )?;
+        let process = &mut grants.process;
+        let live = std::mem::take(&mut process.grants);
+        let mut metadata = std::mem::take(&mut process._metadata).into_vec();
+        let mut live = live.into_iter();
+        for parameter in &plan.parameters {
+            if allowed(parameter.kind) {
+                process
+                    .grants
+                    .push(live.next().expect("bound startup parameter"));
+            } else {
+                metadata.push(super::Grant {
+                    kind: parameter.kind,
+                    provider: std::ptr::null(),
+                    handle: 0,
+                    terminal: false,
+                });
+                process.grants.push(metadata.len() as u64);
+            }
+        }
+        process._metadata = metadata.into_boxed_slice();
+        process.config.capabilities = process._metadata.as_ptr();
+        process.config.capabilities_len = process._metadata.len();
+        process.config.grants = process.grants.as_ptr();
+        process.config.grants_len = process.grants.len();
+        Ok(grants)
     }
 
     fn open_scoped(

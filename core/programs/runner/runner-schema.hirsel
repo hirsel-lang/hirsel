@@ -33,14 +33,15 @@ fn head_prepare_registered[G: send, H: shareable + inert + send](mut db: store.D
     let launch = launch_env()
     let mut migrated = false
     head_prepare_for(mut db, selection, persistent, take registration, schema, n_place, tasks,
-        take prepared, standalone_fields(launch), predecessor_bytes(launch), mut migrated)
+        take prepared, standalone_fields(launch), predecessor_bytes(launch), None, mut migrated)
 }
 
 fn head_prepare_for[G: send, H: shareable + inert + send](mut db: store.Db, selection: Selection,
     persistent: bool, take registration: Result[Registry[G, H], RegisterError], schema: StaticFn[fn(
     mut store.Declare) -> Result[H, store.Error]], n_place: u64, tasks: Tasks,
     take prepared: Option[(Bytes, ReleaseRecord)], fields: ServingFields, predecessor: Option[
-    Bytes], mut migrated: bool) -> Result[(Registry[G, H], H, Bytes), OpenError] waits {
+    Bytes], candidate: Option[Bytes], mut migrated: bool) -> Result[(Registry[G, H], H, Bytes),
+    OpenError] waits {
     if !store.is_disk(db) {
         let reg = (take registration) ?=> Place
         let installing = match selection {
@@ -81,7 +82,10 @@ fn head_prepare_for[G: send, H: shareable + inert + send](mut db: store.Db, sele
     if persistent && list.len(fields.revision) == 0u64 {
         return Error(IdentityUnknown)
     }
-    let current = current_description(db) ?=> evolution_open_error
+    let current: Option[Bytes] = match selection {
+        ClassInstall(_) => None,
+        _ => current_description(db) ?=> evolution_open_error,
+    }
     let selected: Option[u64] = match selection {
         Install(_) => None,
         PlannedInstall(_, _) => None,
@@ -98,7 +102,7 @@ fn head_prepare_for[G: send, H: shareable + inert + send](mut db: store.Db, sele
         },
         ClassInstall(version) => {
             return install_class(mut db, take registration, schema, n_place, fields, predecessor,
-                version)
+                candidate, version)
         },
         InstallFrom(_) => {
             let Some(expected) = view predecessor else {
@@ -228,40 +232,52 @@ fn install_resident[G: send, H: shareable + inert + send](mut db: store.Db, reg:
 fn install_class[G: send, H: shareable + inert + send](mut db: store.Db, take registration: Result[
     Registry[G, H], RegisterError], schema: StaticFn[fn(mut store.Declare) -> Result[H,
     store.Error]], n_place: u64, fields: ServingFields, predecessor: Option[Bytes],
-    expected: u64) -> Result[(Registry[G, H], H, Bytes), OpenError] waits {
+    candidate: Option[Bytes], expected: u64) -> Result[(Registry[G, H], H, Bytes),
+    OpenError] waits {
     let Some(anchor) = view predecessor else {
         return Error(IdentityUnknown)
     }
-    let prior = activation_result(release_record(db, expected))? ?=> |_| IdentityUnknown
+    let prior = (release_record(db, expected) ?=> InstallUncertain) ?=> |_| IdentityUnknown
     if prior.binding != anchor {
         return Error(PredecessorChanged(clone(prior.binding)))
     }
     let reg = (take registration) ?=> Place
     let (take description, take record) = activation_of(reg, n_place, list.new(),
         release_image(fields)) ?=> Place
+    if let Some(binding) = candidate {
+        if record.binding != binding {
+            return Error(IdentityUnknown)
+        }
+    }
     let release: Bytes = clone(record.release)
-    let latest = activation_result(activation_version(db))?
+    let latest = activation_version(db) ?=> InstallUncertain
     if latest != expected {
         let codec: std.codec.Codec[ReleaseRecord] = std.codec.of()
         let table = store.system_table(db, "hirsel.runner.releases", std.codec.key_u64(),
-            codec) ?=> Store
-        let reader = store.reader(db, store.READER_PIN_MIN) ?=> Store
+            codec) ?=> InstallUncertain
+        let reader = store.reader(db, store.READER_PIN_MIN) ?=> InstallUncertain
         let mut rows = store.scan(reader, store.snapshot(db), table, Excluded(expected),
-            Unbounded) ?=> Store
-        let (version, installed) = (store.next(reader, mut rows) ?=> Store) ?=> |_| IdentityUnknown
+            Unbounded) ?=> InstallUncertain
+        let (version, installed) = (store.next(reader,
+            mut rows) ?=> InstallUncertain) ?=> |_| InstallUncertain(
+            store.Missing("class install successor"))
         if version != latest || installed.binding != record.binding || installed.digest !=
             record.digest {
             return Error(PredecessorChanged(clone(installed.binding)))
         }
     }
-    let h = open_place_schema(mut db, schema) ?=> Migrate
+    let h = if latest == expected {
+        open_place_schema(mut db, schema) ?=> Migrate
+    } else {
+        open_place_schema(mut db, schema) ?=> InstallUncertain
+    }
     if latest == expected {
         check_live_session_contract(db, reg) ?=> Store
         let expiry = allowed_reply_expiry(
             store.assess_replies(db, reply_declarations(reg.t.exported)) ?=> Store)?
         let stage = store.stage_current_layout(db) ?=> Store
-        let current = activation_result(current_description(db))?
-        let _ = commit_registered(mut db, take stage, InstallFrom(fate.none()), reg, h, current,
+        let current = current_description(db) ?=> InstallUncertain
+        let _ = commit_registered(mut db, take stage, ClassInstall(expected), reg, h, current,
             description, record, expiry)?
     }
     Ok((take reg, take h, take release))
@@ -281,11 +297,11 @@ fn commit_registered[G: send, H: shareable + inert + send](mut db: store.Db,
         store.stage_activation(mut stage, version, current, description, release_codec, record))?
     if let Error(take problem) = store.install_bound_activation(mut db, take stage, version,
         record.binding) {
-        if let InstallAt(_, _) = selection {
-            return Error(InstallUncertain(take problem))
-        }
-        if let InstallFrom(_) = selection {
-            return Error(InstallUncertain(take problem))
+        match selection {
+            InstallAt(_, _) => return Error(InstallUncertain(take problem)),
+            InstallFrom(_) => return Error(InstallUncertain(take problem)),
+            ClassInstall(_) => return Error(InstallUncertain(take problem)),
+            _ => (),
         }
         return Error(Store(take problem))
     }
@@ -512,7 +528,7 @@ fn operate_install[G: send, H: shareable + inert + send, S: send, A: send](take 
         return Error(Missing("disk store"))
     }
     let mut opening = options
-    let (take fields, take predecessor) = if class_install_projection() {
+    let (take fields, take predecessor, take candidate) = if class_install_projection() {
         let fields = class_install_fields(clock)?
         opening.claim_auth = decode_claim_auth(fields.image.move_envelope) ?=> |problem| Open(
             Store(take problem))
@@ -521,7 +537,8 @@ fn operate_install[G: send, H: shareable + inert + send, S: send, A: send](take 
             describe_layout: describe_version(), plan: None))
         let image: ServingFields = clone(fields.image)
         let prior: Bytes = clone(fields.predecessor)
-        (take image, Some(take prior))
+        let binding: Bytes = clone(fields.candidate)
+        (take image, Some(take prior), Some(take binding))
     } else {
         launch_open_auth(mut opening) ?=> |problem| Open(Store(take problem))
         let digest = match selection {
@@ -539,14 +556,14 @@ fn operate_install[G: send, H: shareable + inert + send, S: send, A: send](take 
         opening.evolution = Some(store.EvolutionOpen(describe_magic: DESCRIBE_MAGIC,
             describe_layout: describe_version(), plan: take digest))
         let launch = launch_env()
-        (standalone_fields(launch), predecessor_bytes(launch))
+        (standalone_fields(launch), predecessor_bytes(launch), None)
     }
     let expected = fields.store_id
     if let Some((hi, lo)) = expected {
         opening.expect = Some(store.StoreId(hi, lo))
     }
     let (take db, take temporary) = open_selected(take backing, opening, tasks, clock,
-        random) ?=> backing_start_error
+        random) ?=> |failure| install_open_error(take failure, class_install_projection())
     let mut opened = take db
     if let Some(id) = expected {
         let actual = store.identity_words(opened)
@@ -557,7 +574,8 @@ fn operate_install[G: send, H: shareable + inert + send, S: send, A: send](take 
     }
     let mut migrated = false
     let installed: Result[u64, StartError] = match head_prepare_for(mut opened, selection,
-        persistent, take head, schema, n_place, tasks, None, fields, predecessor, mut migrated) {
+        persistent, take head, schema, n_place, tasks, None, fields, predecessor, candidate,
+        mut migrated) {
         Ok(_) => if persistent {
             match activation_version(opened) {
                 Ok(version) => Ok(version),
@@ -567,13 +585,30 @@ fn operate_install[G: send, H: shareable + inert + send, S: send, A: send](take 
             Ok(0u64)
         },
         Error(take problem) => {
-            let _ = close_store(take opened)
+            if class_install_projection() {
+                store.close(take opened) ?=> |fault| Open(InstallUncertain(fault))
+            } else {
+                let _ = close_store(take opened)
+            }
             return Error(Open(take problem))
         },
     }
     store.close(take opened) ?=> |problem| Open(InstallUncertain(problem))
     let _ = take temporary
     take installed
+}
+
+fn install_open_error(take failure: BackingOpenError, class_install: bool) -> StartError {
+    let problem = backing_start_error(take failure)
+    if !class_install {
+        return take problem
+    }
+    // A failed open cannot establish which activation the Store has.
+    match take problem {
+        Open(Store(Foreign)) => Open(Store(Foreign)),
+        Open(Store(take fault)) => Open(InstallUncertain(take fault)),
+        _ => Open(InstallUncertain(store.Missing("class install Store open"))),
+    }
 }
 
 fn emit_install_reply(payload: Bytes) -> bool {
@@ -607,6 +642,7 @@ fn finish_install(take result: Result[u64, StartError]) -> Result[Ended, StartEr
             Open(Store(Full(_))) => InstallCapacity,
             Full(_) => InstallCapacity,
             Open(Store(_)) => InstallStore,
+            Open(StoreMismatch(_, _)) => InstallStore,
             Open(Place(_)) => InstallPlace,
             Open(Migrate(_)) => InstallMigration,
             Open(Refused(_)) => InstallMigration,

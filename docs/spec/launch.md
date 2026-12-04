@@ -3903,6 +3903,27 @@ host start. Every default is policy.
 | serving | the place | the group's store | none for HTTP/SSE | its private lifecycle endpoint (4) |
 | Store control | the installed Runner helper | the group's existing Directory Store | none | its lifecycle stream (0 and 1), Store (8) and scratch (9) |
 
+A cold class Install reserves the child's Store slot under its group incarnation
+and generation. The launcher pins the child's Store directory and the approved
+Packed module. The one-shot helper verifies the module digest, takes the factory
+revision from the module's admitted descriptor, and binds the StoreId, claim,
+predecessor activation and binding, and approved candidate binding to a fresh
+Execution. The Store setup receives empty Args, the declared child Seed and the
+Store support grants. Only a bounded Runner answer read after all Units retire can
+acknowledge the activation. The Catalog supplies
+[`host.places.class_install_wall_ms`](../launch-settings.md#host-places-class-install-wall-ms)
+for each helper. The launcher starts that monotonic budget when it reserves the
+Store slot. Duplicate starts and reattachment retain the same deadline. Expiry
+terminates the helper, keeps the slot through reap and discards late answers.
+A recovery helper can receive a new budget after the preceding helper retires.
+
+The Catalog retains both assemblies in its cold install intent. After interruption
+it can retry from the recorded predecessor or accept the stored version of the
+exact current successor. A different successor refuses. The generation-checked
+Catalog transaction publishes the selected assembly and binding before a serving
+wake opens that version. A missing reply or uncertain Store result leaves the
+intent pending and the route unavailable.
+
 A Store-control start names the StoreId, activation, release binding and allowance.
 The helper reads the active Describe from the Store after recovery under LOCK. The
 launcher opens the Store and scratch descriptors and holds the group's Store slot

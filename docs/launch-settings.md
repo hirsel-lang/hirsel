@@ -298,6 +298,14 @@ Accepts a `u64` in bytes from 1 through 9223372036854775807. Defaults to 6710886
 
 Bounds the assembled executable and packed serving module of one open class template.
 
+<a id="host-places-class-install-wall-ms"></a>
+
+## `host.places.class_install_wall_ms`
+
+Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 300000 milliseconds.
+
+Bounds each cold class Install helper from Store reservation through reply validation and retirement. Expiry ends the helper and leaves the install pending for recovery.
+
 <a id="host-places-publish-slots"></a>
 
 ## `host.places.publish.slots`

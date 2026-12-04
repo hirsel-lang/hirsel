@@ -892,6 +892,7 @@ impl<I: Images> Launcher<I> {
             self.bootstrap.as_ref().and_then(|b| b.timeout()),
             self.supervisor.ingress_timeout(),
             self.supervisor.cleanup_timeout(),
+            self.supervisor.class_install_timeout(),
             self.telemetry.as_ref().and_then(telemetry::Unit::timeout),
         ]
         .into_iter()
@@ -911,6 +912,7 @@ impl<I: Images> Launcher<I> {
             self.read_requests();
         }
         let mut notices = Vec::new();
+        self.supervisor.expire_class_installs();
         self.supervisor.step(&self.poll, events, &mut notices)?;
         self.apply_notices(notices);
         if let Some(unit) = &mut self.telemetry

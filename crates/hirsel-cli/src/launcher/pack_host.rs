@@ -9,6 +9,10 @@
 //! A candidate the head refuses is abandoned on the launcher's order. A
 //! replacement whose launch plan names other grants than its head's Execution
 //! was opened with is refused at Stage; the launcher replaces that Place cold.
+pub(super) mod class_install;
+pub use class_install::install_packed_class;
+#[cfg(test)]
+mod class_install_law;
 mod describe;
 pub use describe::inspect_packed_place;
 mod prepare;

@@ -21,6 +21,7 @@ pub(super) use crate::host::spawn::{ExecPoll, PendingSpawn, Spawned, StartOutcom
 /// Only verified application children receive the executable in this slot.
 pub(crate) const IMAGE_FD: RawFd = Application::Image as RawFd;
 
+mod class_install;
 pub(crate) mod layout;
 use layout::{Application, Destination, FdTable, Stdio, StoreControl};
 
@@ -336,6 +337,21 @@ pub(super) fn spawn_child(
                 cgroup_root,
                 &workdir,
                 scratch,
+                launch,
+                image,
+                packed,
+                pack_host,
+                #[cfg(test)]
+                stderr,
+            );
+        }
+        Artifact::Packed(packed)
+            if matches!(launch.mode, Mode::Install(_, InstallKind::Class { .. }, _)) =>
+        {
+            return class_install::spawn(
+                poll,
+                cgroup_root,
+                &workdir,
                 launch,
                 image,
                 packed,

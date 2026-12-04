@@ -61,6 +61,9 @@ pub(crate) unsafe fn capability_provider_and_handle(
             (grant.provider, grant.handle)
         } else {
             let grant = &*(*(*context).run).capabilities.add((handle - 1) as usize);
+            if grant.provider.is_null() {
+                hirsel_rt_kernel::run_stop::stop_static(b"GrantUnavailable");
+            }
             let key = if grant.kind == DIR {
                 grant.handle & !DIR_READ_ONLY
             } else {

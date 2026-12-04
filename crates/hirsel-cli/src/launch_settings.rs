@@ -110,6 +110,7 @@ pub(crate) struct HostPolicy {
     pub place_publish_wall_ms: u64,
     pub place_publish_slots: u64,
     pub place_image_bytes: u64,
+    pub class_install_wall_ms: u64,
 }
 
 /// `host.edge` as the launcher holds it: the sources it reads at every start of the
@@ -608,6 +609,10 @@ impl HostPolicy {
             place_publish_wall_ms: number(PLACE_PUBLISH_WALL, publish.and_then(|s| s.wall_ms))?,
             place_publish_slots: number(PLACE_PUBLISH_SLOTS, publish.and_then(|s| s.slots))?,
             place_image_bytes: number(PLACE_IMAGE_BYTES, places.and_then(|s| s.image_bytes))?,
+            class_install_wall_ms: number(
+                CLASS_INSTALL_WALL,
+                places.and_then(|s| s.class_install_wall_ms),
+            )?,
         };
         if policy.backoff_first > policy.max {
             return Err("host.restart.backoff_first exceeds host.restart.max".into());

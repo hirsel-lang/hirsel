@@ -42,6 +42,7 @@ layout!(Dev { Listener = 3, Control = resolver::SLOT, Store = 5, Front = FRONT_S
 layout!(Catalog { Operator = crate::launcher::bootstrap::OPERATOR_FD, Telemetry = TELEMETRY_SINK_FD,
     Resolver = resolver::SLOT, Secrets = FIRST_INHERITED_FD });
 layout!(Pack { Orders = crate::launcher::pack_host::ORDER_FD, Telemetry = TELEMETRY_SINK_FD });
+layout!(PackedInstall { Request = 3, Module = 4, Store = 5, Answer = 6, Seed = 7 });
 layout!(PackedPrepare { Control = resolver::SLOT, Places = FIRST_INHERITED_FD });
 layout!(Link { Udp = ingress::FLEET_UDP_FD });
 layout!(ArchiveExpiry { Resolver = resolver::SLOT, Secrets = FIRST_INHERITED_FD, Scratch = FIRST_INHERITED_FD + 1 });

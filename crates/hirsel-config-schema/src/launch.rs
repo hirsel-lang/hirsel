@@ -346,6 +346,15 @@ pub const PLACE_PUBLISH_MEMORY: Number = Number {
     omitted: "",
     effect: "Bounds the memory (`HIRSEL_MEMORY_LIMIT`) of each Source publish build child and law-gate child.",
 };
+pub const CLASS_INSTALL_WALL: Number = Number {
+    key: "host.places.class_install_wall_ms",
+    unit: "milliseconds",
+    min: 1,
+    max: TIME_MS_MAX,
+    default: Some(crate::host_v1::DEFAULT_CLASS_INSTALL_WALL_MS),
+    omitted: "",
+    effect: "Bounds each cold class Install helper from Store reservation through reply validation and retirement. Expiry ends the helper and leaves the install pending for recovery.",
+};
 pub const PLACE_PUBLISH_WALL: Number = Number {
     key: "host.places.publish.wall_ms",
     unit: "milliseconds",
@@ -705,6 +714,7 @@ pub const NUMERIC: &[Number] = &[
     PLACE_KEY_BYTES,
     PLACE_SEED_BYTES,
     PLACE_IMAGE_BYTES,
+    CLASS_INSTALL_WALL,
     PLACE_PUBLISH_SLOTS,
     PLACE_PUBLISH_CPU,
     PLACE_PUBLISH_MEMORY,

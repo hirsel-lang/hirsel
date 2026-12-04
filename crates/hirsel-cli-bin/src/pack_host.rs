@@ -19,6 +19,16 @@ fn main() {
     hirsel_cli::enable_wake_phases_from_env();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if let Some((first, rest)) = args.split_first() {
+        if first == "--class-install" && rest.is_empty() {
+            let _generation = generation_lease().unwrap_or_else(|error| {
+                eprintln!("hirsel pack host: {error}");
+                std::process::exit(1);
+            });
+            // SAFETY: the launcher transferred the private helper slots at exec.
+            std::process::exit(unsafe {
+                hirsel_cli::install_packed_class(hirsel_compiler_id::IDENTITY)
+            });
+        }
         if first == "--prepare" {
             let _generation = generation_lease().unwrap_or_else(|error| {
                 eprintln!("hirsel pack host: {error}");
