@@ -27,6 +27,17 @@ private struct PipeHandle: @unchecked Sendable {
         repeat {
             let observation = wait(interest, after: sequence, milliseconds: 5_000)
             guard observation.status == HIRSEL_OK else {
+                if observation.status == HIRSEL_ENDED, interest == UInt32(HIRSEL_READY_OPEN) {
+                    var record = Data(count: 8)
+                    var (status, count) = receive(&record)
+                    if status == HIRSEL_TOO_SMALL {
+                        record = Data(count: count)
+                        (status, count) = receive(&record)
+                    }
+                    let bytes = status == HIRSEL_ENDED ? Array(record.prefix(count)) : []
+                    throw GateFailure("wait for OPEN ended at \(observation.sequence) "
+                        + "ready \(observation.ready), recv \(status) length \(count), End bytes \(bytes)")
+                }
                 throw GateFailure("wait for \(interest) returned \(observation.status)")
             }
             if observation.ready & interest != 0 { return observation.sequence }
@@ -119,7 +130,12 @@ final class AbiTests: XCTestCase {
         // Each iteration takes the edge deterministically, so 1,000 sessions suffice where
         // an unforced race would need about 10^5 attempts.
         for iteration in 0..<1_000 {
-            let pipe = try dial(runtime)
+            let pipe: PipeHandle
+            do {
+                pipe = try dial(runtime)
+            } catch {
+                throw GateFailure("Pipe01 iteration \(iteration): \(error)")
+            }
             var empty = Data(count: 8)
             XCTAssertEqual(pipe.receive(&empty).0, HIRSEL_AGAIN)
             let before = pipe.wait(0, after: 0, milliseconds: 0).sequence
