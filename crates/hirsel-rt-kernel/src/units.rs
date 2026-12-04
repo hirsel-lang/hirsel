@@ -858,6 +858,8 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
             After::Run if u.execution().is_ended() => After::Done(0),
             other => other,
         };
+        // A terminal turn is the only path where a charged call outlives its
+        // guest. Drain the helper before releasing this turn's stack or seat.
         if matches!(after, After::Done(_) | After::Vacate(_))
             && let Some(call) = u.take_charged_call()
         {
