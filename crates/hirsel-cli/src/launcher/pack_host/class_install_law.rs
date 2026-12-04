@@ -1,5 +1,5 @@
 use super::super::{
-    Event, Image, Launcher, Request,
+    Event, Launcher, Request,
     cgroup::Lifecycle,
     laws::{Rig, group},
     objects::AssembledArtifact,
@@ -9,6 +9,7 @@ use super::super::{
     },
     stores::Stores,
 };
+use super::admit_packed;
 use hirsel_core_driver::AssemblyRecord;
 use hirsel_core_ids::ContentHash;
 use std::{
@@ -41,6 +42,7 @@ fn release(
     name: &str,
 ) -> Release {
     let output = state.join(format!("{name}.mod"));
+    let code = state.join("code");
     let built = Command::new(install.join("hirsel"))
         .arg("build")
         .arg(src)
@@ -53,7 +55,7 @@ fn release(
             "place.n_place=16777216",
             "--code-store",
         ])
-        .arg(state.join("code"))
+        .arg(&code)
         .arg("-o")
         .arg(&output)
         .env("HIRSEL_JOBS", "1")
@@ -71,17 +73,12 @@ fn release(
     records
         .put_assembly(&record, AssembledArtifact::Packed(&bytes))
         .unwrap();
-    let (_, revision, target) = Image::packed(
-        hirsel_compiler_id::IDENTITY,
-        state.join("code"),
-        output.clone(),
-        None,
-    )
-    .unwrap();
+    let (release, plan) = admit_packed(hirsel_compiler_id::IDENTITY, &code, root, None).unwrap();
+    let recipe = release.serving_recipe().unwrap().unwrap();
     let described = Command::new(helper)
         .current_dir(state)
         .arg("--describe")
-        .arg(state.join("code"))
+        .arg(&code)
         .arg(root.to_string())
         .arg(&output)
         .arg(N_PLACE.to_string())
@@ -96,11 +93,16 @@ fn release(
     assert_eq!(
         (
             desc.digest.as_slice(),
-            &desc.target,
+            desc.target.as_str(),
             desc.n_place,
-            &desc.revision
+            desc.revision.as_slice()
         ),
-        (record.digest.0.as_slice(), &target, N_PLACE, &revision)
+        (
+            record.digest.0.as_slice(),
+            plan.target.as_str(),
+            N_PLACE,
+            recipe.factory.revision.0.as_slice()
+        )
     );
     if name == "new" {
         assert!(
@@ -110,7 +112,7 @@ fn release(
         let preview = Command::new(helper)
             .current_dir(state)
             .arg("--preview")
-            .arg(state.join("code"))
+            .arg(&code)
             .arg(root.to_string())
             .arg(&output)
             .arg(N_PLACE.to_string())
