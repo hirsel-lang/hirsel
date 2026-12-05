@@ -27,7 +27,7 @@ pub fn off_slot<T: Send>(class: HostCall, call: impl FnOnce() -> T + Send) -> T 
     let mut call = Some(call);
     let mut answer = None;
     let mut run = || answer = Some((call.take().unwrap())());
-    if !(untied() && (pool_hooks().off_slot)(class, &mut run)) {
+    if !(untied() && matches!((pool_hooks().off_slot)(class, None, &mut run), Ok(true))) {
         run();
     }
     answer.unwrap()
@@ -44,7 +44,7 @@ pub fn off_slot_charged<T: Send>(
     let mut answer = None;
     let mut run = || answer = Some((call.take().unwrap())());
     if untied() {
-        (pool_hooks().off_slot_charged)(charge, &mut run)?;
+        (pool_hooks().off_slot)(HostCall::Bounded, Some(charge), &mut run)?;
     } else {
         run_while_live(charge, &mut run);
     }
@@ -388,36 +388,39 @@ fn erase_call_lifetime(call: &mut (dyn FnMut() + Send)) -> Call {
     unsafe { std::mem::transmute(call as *mut (dyn FnMut() + Send + '_)) }
 }
 
-pub(super) fn run_off_slot(class: HostCall, call: &mut (dyn FnMut() + Send)) -> bool {
-    if !in_unit() {
-        return false;
-    }
-    let reply = Reply::new();
-    let issued = Helpers::try_enqueue(
-        &pool(),
-        class,
-        HostJob(JobKind::Borrowed {
-            call: erase_call_lifetime(call),
-            reply: &reply,
-        }),
-    );
-    if let Err(stop) = issued {
-        run_stop::raise(stop);
-    }
-    reply.wait();
-    true
-}
-
-pub(super) fn run_off_slot_charged(
-    charge: Held,
+/// Run `call` on a helper when this thread runs a pool unit. An uncharged call
+/// reports whether it was taken; a charged call also admits the stackful seat
+/// and settles its charge on every path.
+pub(super) fn run_off_slot(
+    class: HostCall,
+    charge: Option<Held>,
     call: &mut (dyn FnMut() + Send),
-) -> Result<(), Stop> {
+) -> Result<bool, Stop> {
+    let Some(charge) = charge else {
+        if !in_unit() {
+            return Ok(false);
+        }
+        let reply = Reply::new();
+        let issued = Helpers::try_enqueue(
+            &pool(),
+            class,
+            HostJob(JobKind::Borrowed {
+                call: erase_call_lifetime(call),
+                reply: &reply,
+            }),
+        );
+        if let Err(stop) = issued {
+            run_stop::raise(stop);
+        }
+        reply.wait();
+        return Ok(true);
+    };
     if !in_unit() {
         run_while_live(charge, call);
-        return Ok(());
+        return Ok(true);
     }
     if run_stop::is_ended() {
-        return Ok(());
+        return Ok(true);
     }
     let p = pool();
     // SAFETY: this is the current Unit. Its local custody follows its stack
@@ -454,7 +457,7 @@ pub(super) fn run_off_slot_charged(
             unit.active_turn().stackful.set(false);
             p.memory.release_stackful();
         }
-        return issued.map(|_| ());
+        return issued.map(|_| true);
     }
     let pointer = Arc::as_ptr(&job);
     assert!(
@@ -480,7 +483,7 @@ pub(super) fn run_off_slot_charged(
         pool().memory.release_stackful();
     }
     drop(local.charged_call.take());
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn stop_pool(p: &Pool) {

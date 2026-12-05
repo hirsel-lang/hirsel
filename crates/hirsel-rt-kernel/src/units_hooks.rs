@@ -1,6 +1,6 @@
 //! Pool callbacks: the tied scheduler reaches the unit pool only through
 //! these, so an executable that never enables the pool keeps none of it.
-use super::host_calls::{HostCall, run_off_slot, run_off_slot_charged};
+use super::host_calls::{HostCall, run_off_slot};
 use super::{Pool, Ready, SharedMemory, park_unit, reply, wake_unit, yield_unit_if_needed};
 use crate::{run_stop::Stop, unit::ledger::charge::Held};
 use std::sync::{Arc, OnceLock};
@@ -30,8 +30,8 @@ pub(super) struct PoolHooks {
     pub(super) alone: fn() -> *const crate::tasks::Alone,
     pub(super) park: fn(Option<u64>),
     pub(super) maybe_yield: fn(),
-    pub(super) off_slot: fn(HostCall, &mut (dyn FnMut() + Send)) -> bool,
-    pub(super) off_slot_charged: fn(Held, &mut (dyn FnMut() + Send)) -> Result<(), Stop>,
+    pub(super) off_slot:
+        fn(HostCall, Option<Held>, &mut (dyn FnMut() + Send)) -> Result<bool, Stop>,
     pub(super) has_ready: fn() -> bool,
     pub(super) take_ready: fn(&mut dyn FnMut(u64, Ready)),
     pub(super) file_poller: fn() -> Option<Arc<hirsel_core_net::Poller>>,
@@ -59,7 +59,6 @@ pub fn install_pool(pool: Pool) -> Result<(), String> {
         park: park_unit,
         maybe_yield: yield_unit_if_needed,
         off_slot: run_off_slot,
-        off_slot_charged: run_off_slot_charged,
         has_ready: super::poll::has_ready,
         take_ready: super::poll::take_ready,
         file_poller: reply::current_file_poller,
