@@ -1146,11 +1146,13 @@ endpoint it stores:
 - On an AWS endpoint, one of that table's service hosts for the signing region,
   the founder must pass `--expected-bucket-owner ACCOUNT`, the AWS account that
   owns the bucket, exactly twelve ASCII digits.
-- On any other endpoint (Scaleway, Tigris, a loopback drill) it must pass none:
-  the header has no meaning there, so an owner is refused, not dropped.
+- On any other endpoint (Scaleway, Tigris) it must pass none: the header has
+  no meaning there, so an owner is refused, not dropped. Inspection needs
+  HTTPS, so a loopback HTTP drill enrolls with no owner and its lifecycle is
+  unknown.
 - A host under `amazonaws.com` or `amazonaws.com.cn` in no form of the table is
-  refused, as are virtual-only acceleration hosts, since inspection uses path
-  style.
+  refused, as are the virtual-only acceleration hosts, since inspection uses
+  path style.
 
 The founder stores the owner selection with the resolved endpoint, signing
 region, bucket and prefix. Resuming the same operation requires the same owner
