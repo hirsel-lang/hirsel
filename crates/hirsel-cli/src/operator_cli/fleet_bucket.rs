@@ -85,7 +85,7 @@ enum EndpointClass {
     Refused,
 }
 
-/// The one AWS-endpoint rule, an exact copy of s3 1.0.5's `endpoint_class`
+/// The one AWS-endpoint rule, an exact copy of s3 1.0.7's `endpoint_class`
 /// (SPEC.md "Lifecycle inspection › AWS endpoints"). Lifecycle inspection uses
 /// path-style addressing, so the virtual-only acceleration hosts are refused.
 /// The endpoint is the canonical form `Coordinates::fleet` stores, which is the
@@ -145,7 +145,7 @@ fn aws_service_host(host: &str, region: &str) -> bool {
     let Some(label) = host.strip_suffix(suffix) else {
         return false;
     };
-    if !china && label == "s3" {
+    if !china && (label == "s3" || label == "s3-external-1") {
         return region == "us-east-1";
     }
     // Acceleration is virtual-hosted only, so path style refuses it.
@@ -153,7 +153,7 @@ fn aws_service_host(host: &str, region: &str) -> bool {
         return false;
     }
     let forms: &[&str] = if china {
-        &["s3.", "s3-"]
+        &["s3.", "s3-", "s3.dualstack."]
     } else {
         &["s3.", "s3-", "s3.dualstack.", "s3-fips.", "s3-fips.dualstack."]
     };
@@ -682,7 +682,7 @@ mod tests {
         Coordinates, EndpointClass, check_enrollment, check_owner_binding, endpoint_class,
     };
 
-    // s3 1.0.5's lifecycle_classifies_endpoints_by_the_aws_grammar, path style, through
+    // s3 1.0.7's lifecycle_classifies_endpoints_by_the_aws_grammar, path style, through
     // the canonical endpoint `Coordinates::fleet` stores: it lowercases the host, drops a
     // trailing dot and the default port, so those spellings reach s3 in canonical form.
     #[test]
@@ -707,8 +707,10 @@ mod tests {
             ("https://s3.cn-north-1.amazonaws.com", "cn-north-1", Refused),
             ("https://s3.us-east-1.amazonaws.com.cn", "us-east-1", Refused),
             ("https://s3-fips.cn-north-1.amazonaws.com.cn", "cn-north-1", Refused),
-            // China has no dual-stack row in the SPEC table.
-            ("https://s3.dualstack.cn-north-1.amazonaws.com.cn", "cn-north-1", Refused),
+            ("https://s3.dualstack.cn-north-1.amazonaws.com.cn", "cn-north-1", Aws),
+            ("https://s3-external-1.amazonaws.com", "us-east-1", Aws),
+            ("https://s3-external-1.amazonaws.com", "eu-west-1", Refused),
+            ("https://s3.dualstack.cn-north-1.amazonaws.com", "cn-north-1", Refused),
             ("https://s3.amazonaws.com.cn", "cn-north-1", Refused),
             ("https://s3-accesspoint.us-east-1.amazonaws.com", "us-east-1", Refused),
             ("https://other.s3.us-east-1.amazonaws.com", "us-east-1", Refused),
@@ -735,8 +737,9 @@ mod tests {
             ("https://s3.us-east-1.amazonaws.com", "us-east-1", None, false),
             ("https://s3.us-east-1.amazonaws.com", "us-east-1", owner, true),
             ("https://S3.EU-WEST-1.AMAZONAWS.COM.:443/", "eu-west-1", owner, true),
-            ("https://s3.dualstack.cn-north-1.amazonaws.com.cn", "cn-north-1", owner, false),
+            ("https://s3.dualstack.cn-north-1.amazonaws.com.cn", "cn-north-1", owner, true),
             ("https://s3.dualstack.cn-north-1.amazonaws.com.cn", "cn-north-1", None, false),
+            ("https://s3-fips.cn-north-1.amazonaws.com.cn", "cn-north-1", owner, false),
             ("https://s3.notamazonaws.com", "us-east-1", None, true),
         ] {
             let location = Coordinates::fleet("s3://bucket/fleet", Some(endpoint), Some(region))
