@@ -87,7 +87,9 @@ enum EndpointClass {
 
 /// The one AWS-endpoint rule, an exact copy of s3 1.0.7's `endpoint_class`
 /// (SPEC.md "Lifecycle inspection › AWS endpoints"). Lifecycle inspection uses
-/// path-style addressing, so the virtual-only acceleration hosts are refused.
+/// path-style addressing (`style: Path` in `platform-archive-lifecycle.hirsel`), so
+/// the host it connects to is the endpoint host, a dotted bucket never joins it, and
+/// the virtual-only acceleration hosts are refused.
 /// The endpoint is the canonical form `Coordinates::fleet` stores, which is the
 /// URL s3 receives; its scheme is HTTPS or loopback HTTP.
 fn endpoint_class(endpoint: &str, aws_region: &str) -> EndpointClass {
@@ -95,7 +97,9 @@ fn endpoint_class(endpoint: &str, aws_region: &str) -> EndpointClass {
         return EndpointClass::Refused;
     };
     let authority = authority.split('/').next().unwrap_or_default();
+    // An empty port (`host:`) is the default port (RFC 3986 §6.2.3), not an explicit one.
     let (host, port) = match authority.rsplit_once(':') {
+        Some((host, "")) => (host, None),
         Some((host, port)) => (host, Some(port)),
         None => (authority, None),
     };
@@ -700,6 +704,13 @@ mod tests {
             ("https://s3.amazonaws.com", "eu-west-1", Refused),
             ("https://s3.us-west-2.amazonaws.com", "us-east-1", Refused),
             ("https://s3.us-east-1.amazonaws.com:8443", "us-east-1", Refused),
+            ("https://S3.US-EAST-1.AMAZONAWS.COM", "us-east-1", Refused),
+            ("https://s3.us-east-1.amazonaws.com.", "us-east-1", Refused),
+            ("https://s3.us-east-1.amazonaws.com:443", "us-east-1", Refused),
+            ("https://s3.us-east-1.amazonaws.com:", "us-east-1", Aws),
+            // lifecycle_classifies_the_host_it_connects_to: in path style a dotted bucket
+            // such as `s3.us-east-1.amazonaws` does not join the endpoint host `com`.
+            ("https://com", "us-east-1", Other),
             ("http://s3.us-east-1.amazonaws.com", "us-east-1", Refused),
             ("https://s3-accelerate.amazonaws.com", "us-west-2", Refused),
             ("https://s3-accelerate.dualstack.amazonaws.com", "eu-central-1", Refused),
@@ -741,6 +752,7 @@ mod tests {
             ("https://s3.dualstack.cn-north-1.amazonaws.com.cn", "cn-north-1", None, false),
             ("https://s3-fips.cn-north-1.amazonaws.com.cn", "cn-north-1", owner, false),
             ("https://s3.notamazonaws.com", "us-east-1", None, true),
+            ("https://s3.us-east-1.amazonaws.com:", "us-east-1", owner, true),
         ] {
             let location = Coordinates::fleet("s3://bucket/fleet", Some(endpoint), Some(region))
                 .unwrap_or_else(|_| panic!("{endpoint}"));

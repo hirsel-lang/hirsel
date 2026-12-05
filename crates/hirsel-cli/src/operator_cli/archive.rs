@@ -247,7 +247,9 @@ fn canonical_endpoint(text: &str) -> Option<String> {
         "http" => 80,
         _ => return None,
     };
+    // An empty port (`host:`) is the default port (RFC 3986 §6.2.3).
     let (host, port) = match authority.split_once(':') {
+        Some((host, "")) => (host, default),
         Some((host, port)) => (host, port.parse::<u16>().ok()?),
         None => (authority, default),
     };
