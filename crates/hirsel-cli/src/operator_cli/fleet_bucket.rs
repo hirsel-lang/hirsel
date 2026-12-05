@@ -74,6 +74,112 @@ fn coordinates(uri: &str) -> Result<Coordinates, Error> {
     )?)
 }
 
+/// Whether an enrolled endpoint takes the `x-amz-expected-bucket-owner` binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EndpointClass {
+    /// An AWS S3 service host: the expected owner is required.
+    Aws,
+    /// Any host outside the AWS domains: the expected owner has no meaning there.
+    Other,
+    /// A host under an AWS domain in no recognised form.
+    Refused,
+}
+
+/// The one AWS-endpoint rule, an exact copy of s3 1.0.5's `endpoint_class`
+/// (SPEC.md "Lifecycle inspection › AWS endpoints"). Lifecycle inspection uses
+/// path-style addressing, so the virtual-only acceleration hosts are refused.
+/// The endpoint is the canonical form `Coordinates::fleet` stores, which is the
+/// URL s3 receives; its scheme is HTTPS or loopback HTTP.
+fn endpoint_class(endpoint: &str, aws_region: &str) -> EndpointClass {
+    let Some((scheme, authority)) = endpoint.split_once("://") else {
+        return EndpointClass::Refused;
+    };
+    let authority = authority.split('/').next().unwrap_or_default();
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if !under_aws_suffix(host) {
+        return EndpointClass::Other;
+    }
+    if scheme == "https" && port.is_none() && aws_service_host(host, aws_region) {
+        EndpointClass::Aws
+    } else {
+        EndpointClass::Refused
+    }
+}
+
+fn ends_in_label(host: &[u8], suffix: &[u8]) -> bool {
+    host.len() >= suffix.len()
+        && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        && (host.len() == suffix.len() || host[host.len() - suffix.len() - 1] == b'.')
+}
+
+// Any host under an AWS DNS suffix, compared without case and trailing dots.
+fn under_aws_suffix(host: &str) -> bool {
+    let host = host.trim_end_matches('.').as_bytes();
+    ends_in_label(host, b"amazonaws.com") || ends_in_label(host, b"amazonaws.com.cn")
+}
+
+fn aws_region_name(region: &str) -> bool {
+    (1..=32).contains(&region.len())
+        && !region.starts_with('-')
+        && !region.ends_with('-')
+        && region
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+// The service-host grammar for a path-style request: the configured host is the
+// service host itself.
+fn aws_service_host(host: &str, region: &str) -> bool {
+    if !aws_region_name(region) {
+        return false;
+    }
+    let china = region.starts_with("cn-");
+    let suffix = if china {
+        ".amazonaws.com.cn"
+    } else {
+        ".amazonaws.com"
+    };
+    let Some(label) = host.strip_suffix(suffix) else {
+        return false;
+    };
+    if !china && label == "s3" {
+        return region == "us-east-1";
+    }
+    let forms: &[&str] = if china {
+        &["s3.", "s3-"]
+    } else {
+        &["s3.", "s3-", "s3.dualstack.", "s3-fips.", "s3-fips.dualstack."]
+    };
+    forms
+        .iter()
+        .any(|form| label.strip_prefix(form) == Some(region))
+}
+
+/// Refuse an owner selection the endpoint cannot carry, before any phase runs.
+fn check_owner_binding(location: &Coordinates, owner: Option<&str>) -> Result<(), Error> {
+    match (endpoint_class(&location.endpoint, &location.region), owner) {
+        (EndpointClass::Aws, Some(_)) | (EndpointClass::Other, None) => Ok(()),
+        (EndpointClass::Aws, None) => Err(format!(
+            "{} is an AWS endpoint, which requires --expected-bucket-owner ACCOUNT",
+            location.endpoint
+        )
+        .into()),
+        (EndpointClass::Other, Some(_)) => Err(format!(
+            "{} is not an AWS endpoint, so it takes no --expected-bucket-owner",
+            location.endpoint
+        )
+        .into()),
+        (EndpointClass::Refused, _) => Err(format!(
+            "{} is under an AWS domain in no recognised S3 endpoint form for region {}",
+            location.endpoint, location.region
+        )
+        .into()),
+    }
+}
+
 #[derive(Deserialize)]
 struct Credential<'a> {
     #[serde(rename = "AccessKeyId")]
@@ -153,9 +259,6 @@ pub(crate) fn inspection_scope(
         return Ok(None);
     }
     let p = plan(&dir)?;
-    let Some(owner) = p.expected_bucket_owner else {
-        return Ok(None);
-    };
     let attachment = hex::decode(&p.attachment)
         .filter(|id| id.len() == 16)
         .ok_or("invalid founder Bucket attachment ID")?;
@@ -168,7 +271,7 @@ pub(crate) fn inspection_scope(
             name: c.bucket,
             prefix: c.prefix,
         },
-        expected_owner: owner,
+        expected_owner: p.expected_bucket_owner,
     }))
 }
 
@@ -481,6 +584,7 @@ pub(crate) fn run(state: &Path, uri: &str, owner: Option<&str>) -> Result<(), Er
         return Err("--expected-bucket-owner requires a 12-digit AWS account ID".into());
     }
     let where_to = coordinates(uri)?;
+    check_owner_binding(&where_to, owner)?;
     if let Some(phase) = env::var_os(PHASE) {
         operator::check_state(state)?;
         check_enrollment(state, owner)?;
@@ -557,10 +661,81 @@ pub(crate) fn describe(dir: &Path) -> Result<String, Error> {
         c.endpoint,
         c.region,
         owner.unwrap_or("none"),
-        if owner.is_some() {
-            "bound to the expected owner"
-        } else {
-            "unavailable: no expected bucket owner is enrolled"
+        match (endpoint_class(&c.endpoint, &c.region), owner) {
+            (EndpointClass::Aws, Some(_)) => "bound to the expected owner",
+            (EndpointClass::Other, None) => "with the enrolled credentials; the endpoint takes no expected owner",
+            _ => "unavailable: the enrolled owner does not fit the endpoint",
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Coordinates, EndpointClass, check_owner_binding, endpoint_class};
+
+    // s3 1.0.5's lifecycle_classifies_endpoints_by_the_aws_grammar, path style, through
+    // the canonical endpoint `Coordinates::fleet` stores: it lowercases the host, drops a
+    // trailing dot and the default port, so those spellings reach s3 in canonical form.
+    #[test]
+    fn endpoint_rule_matches_the_s3_table() {
+        use EndpointClass::{Aws, Other, Refused};
+        for (endpoint, region, expected) in [
+            ("https://s3.us-east-1.amazonaws.com", "us-east-1", Aws),
+            ("https://s3-us-west-2.amazonaws.com", "us-west-2", Aws),
+            ("https://s3.amazonaws.com", "us-east-1", Aws),
+            ("https://s3.dualstack.us-east-2.amazonaws.com", "us-east-2", Aws),
+            ("https://s3-fips.us-gov-west-1.amazonaws.com", "us-gov-west-1", Aws),
+            ("https://s3-fips.dualstack.ca-central-1.amazonaws.com", "ca-central-1", Aws),
+            ("https://s3.cn-north-1.amazonaws.com.cn", "cn-north-1", Aws),
+            ("https://s3-cn-northwest-1.amazonaws.com.cn", "cn-northwest-1", Aws),
+            ("https://s3.amazonaws.com", "eu-west-1", Refused),
+            ("https://s3.us-west-2.amazonaws.com", "us-east-1", Refused),
+            ("https://s3.us-east-1.amazonaws.com:8443", "us-east-1", Refused),
+            ("http://s3.us-east-1.amazonaws.com", "us-east-1", Refused),
+            ("https://s3-accelerate.amazonaws.com", "us-west-2", Refused),
+            ("https://s3-accelerate.dualstack.amazonaws.com", "eu-central-1", Refused),
+            ("https://s3.cn-north-1.amazonaws.com", "cn-north-1", Refused),
+            ("https://s3.us-east-1.amazonaws.com.cn", "us-east-1", Refused),
+            ("https://s3-fips.cn-north-1.amazonaws.com.cn", "cn-north-1", Refused),
+            // China has no dual-stack row in the SPEC table.
+            ("https://s3.dualstack.cn-north-1.amazonaws.com.cn", "cn-north-1", Refused),
+            ("https://s3.amazonaws.com.cn", "cn-north-1", Refused),
+            ("https://s3-accesspoint.us-east-1.amazonaws.com", "us-east-1", Refused),
+            ("https://other.s3.us-east-1.amazonaws.com", "us-east-1", Refused),
+            ("https://amazonaws.com", "us-east-1", Refused),
+            ("https://s3.nl-ams.scw.cloud", "nl-ams", Other),
+            ("https://s3.fr-par.scw.cloud", "fr-par", Other),
+            ("https://fly.storage.tigris.dev", "auto", Other),
+            ("https://s3.us-east-1.amazonaws.com.example.test", "us-east-1", Other),
+            ("https://s3.notamazonaws.com", "us-east-1", Other),
+            ("http://127.0.0.1:7700", "us-east-1", Other),
+        ] {
+            assert_eq!(endpoint_class(endpoint, region), expected, "{endpoint} {region}");
+        }
+    }
+
+    // Enrollment refuses an owner selection the endpoint cannot carry, on the endpoint
+    // `fleet bucket` stores and sends to s3.
+    #[test]
+    fn enrollment_requires_the_owner_exactly_on_aws() {
+        let owner = Some("012345678901");
+        for (endpoint, region, selected, admitted) in [
+            ("https://s3.nl-ams.scw.cloud", "nl-ams", None, true),
+            ("https://s3.nl-ams.scw.cloud", "nl-ams", owner, false),
+            ("https://s3.us-east-1.amazonaws.com", "us-east-1", None, false),
+            ("https://s3.us-east-1.amazonaws.com", "us-east-1", owner, true),
+            ("https://S3.EU-WEST-1.AMAZONAWS.COM.:443/", "eu-west-1", owner, true),
+            ("https://s3.dualstack.cn-north-1.amazonaws.com.cn", "cn-north-1", owner, false),
+            ("https://s3.dualstack.cn-north-1.amazonaws.com.cn", "cn-north-1", None, false),
+            ("https://s3.notamazonaws.com", "us-east-1", None, true),
+        ] {
+            let location = Coordinates::fleet("s3://bucket/fleet", Some(endpoint), Some(region))
+                .unwrap_or_else(|_| panic!("{endpoint}"));
+            assert_eq!(
+                check_owner_binding(&location, selected).is_ok(),
+                admitted,
+                "{endpoint} {selected:?}"
+            );
+        }
+    }
 }
