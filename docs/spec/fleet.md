@@ -1158,8 +1158,10 @@ The founder stores the owner selection with the resolved endpoint, signing
 region, bucket and prefix. Resuming the same operation requires the same owner
 selection. A different owner, an owner selection the endpoint refuses, or a
 worker enrollment refuses the command before it stops a service or writes to
-S3. A Stack's archive selection whose enrolled owner does not fit its endpoint
-is refused `LifecycleOwnerMissing` or `LifecycleOwnerUnexpected`.
+S3. Such an enrollment predates this rule, and no retry of the command repairs it:
+`fleet bucket` refuses it and a Stack's archive selection is refused
+`LifecycleOwnerMissing` or `LifecycleOwnerUnexpected`, each naming the remedy, a
+redeploy of the host with fresh state and a new enrollment.
 
 On the installed founder, `sudo hirsel fleet bucket s3://BUCKET[/PREFIX]`
 moves the Fleet's managed Directory groups together. The command uses the host's
@@ -1167,7 +1169,9 @@ sealed `fleet_bucket` credential. To initialize one, supply `AWS_ACCESS_KEY_ID`
 and `AWS_SECRET_ACCESS_KEY` in the command environment. A session token requires
 `AWS_SESSION_TOKEN` and `AWS_CREDENTIAL_EXPIRATION`. An uninitialized host also
 requires its public `HIRSEL_FLEET_RECOVERY_RECIPIENT`. `AWS_REGION` and
-`AWS_ENDPOINT_URL_S3` select the region and endpoint.
+`AWS_ENDPOINT_URL_S3` select the region and endpoint; with no endpoint the
+region's own, `s3.<region>.amazonaws.com`, or `s3.<region>.amazonaws.com.cn` for a
+`cn-*` region.
 
 The founder checks every group's admitted backing capability before stopping
 service. During maintenance it holds the Directory writers, captures their

@@ -91,7 +91,9 @@ enum EndpointClass {
 /// the host it connects to is the endpoint host, a dotted bucket never joins it, and
 /// the virtual-only acceleration hosts are refused.
 /// The endpoint is the canonical form `Coordinates::fleet` stores, which is the
-/// URL s3 receives; its scheme is HTTPS or loopback HTTP.
+/// URL s3 receives; its scheme is HTTPS or loopback HTTP. One deliberate difference:
+/// s3 refuses any non-HTTPS endpoint, but loopback HTTP is `Other` here so a drill
+/// enrolls with no owner, and `describe` reports its inspection unavailable.
 fn endpoint_class(endpoint: &str, aws_region: &str) -> EndpointClass {
     let Some((scheme, authority)) = endpoint.split_once("://") else {
         return EndpointClass::Refused;
@@ -559,12 +561,25 @@ fn finish(state: &Path) -> Result<(), Error> {
 
 // Recovery may discard an uncommitted attachment before retrying its coordinates.
 // Check the enrolled owner before recovery touches the plan or stops the service.
+// An enrollment whose owner selection its endpoint does not fit was made before
+// the AWS-endpoint rule; no retry of `fleet bucket` can repair it.
+const PREDATES_RULE: &str = "this Fleet bucket enrollment predates the AWS-endpoint rule; \
+redeploy the host with fresh state and enroll the bucket again";
+
 fn check_enrollment(state: &Path, owner: Option<&str>) -> Result<(), Error> {
     if state.join("fleet/enrollment").try_exists()? {
         return Err("only a founder can enroll a Fleet bucket".into());
     }
     for dir in [profile(state), pending(state)] {
-        if dir.try_exists()? && plan(&dir)?.expected_bucket_owner.as_deref() != owner {
+        if !dir.try_exists()? {
+            continue;
+        }
+        let enrolled = plan(&dir)?;
+        let enrolled_owner = enrolled.expected_bucket_owner.as_deref();
+        if check_owner_binding(&enrolled.coordinates, enrolled_owner).is_err() {
+            return Err(PREDATES_RULE.into());
+        }
+        if enrolled_owner != owner {
             return Err("the Fleet already enrolled a different expected bucket owner".into());
         }
     }
@@ -675,7 +690,7 @@ pub(crate) fn describe(dir: &Path) -> Result<String, Error> {
                 "with the enrolled credentials; the endpoint takes no expected owner"
             }
             (EndpointClass::Other, None) => "unavailable: lifecycle inspection requires HTTPS",
-            _ => "unavailable: this enrollment predates the AWS-endpoint rule; redeploy it",
+            _ => "unavailable: this enrollment predates the AWS-endpoint rule; redeploy the host with fresh state and enroll the bucket again",
         },
     ))
 }
@@ -731,7 +746,6 @@ mod tests {
             ("https://fly.storage.tigris.dev", "auto", Other),
             ("https://s3.us-east-1.amazonaws.com.example.test", "us-east-1", Other),
             ("https://s3.notamazonaws.com", "us-east-1", Other),
-            ("http://127.0.0.1:7700", "us-east-1", Other),
         ] {
             assert_eq!(endpoint_class(endpoint, region), expected, "{endpoint} {region}");
         }
@@ -753,6 +767,9 @@ mod tests {
             ("https://s3-fips.cn-north-1.amazonaws.com.cn", "cn-north-1", owner, false),
             ("https://s3.notamazonaws.com", "us-east-1", None, true),
             ("https://s3.us-east-1.amazonaws.com:", "us-east-1", owner, true),
+            // Loopback HTTP is not an AWS endpoint for enrollment, unlike s3's refusal.
+            ("http://127.0.0.1:7700", "us-east-1", None, true),
+            ("http://127.0.0.1:7700", "us-east-1", owner, false),
         ] {
             let location = Coordinates::fleet("s3://bucket/fleet", Some(endpoint), Some(region))
                 .unwrap_or_else(|_| panic!("{endpoint}"));
@@ -779,6 +796,16 @@ mod tests {
         for other in [Some("012345678902"), None] {
             let refused = check_enrollment(state.path(), other).unwrap_err();
             assert!(refused.to_string().contains("different expected bucket owner"));
+        }
+        // An AWS enrollment saved with no owner, before the rule: no retry can repair it.
+        std::fs::write(
+            profile.join("plan"),
+            br#"{"coordinates":{"endpoint":"https://s3.us-east-1.amazonaws.com","region":"us-east-1","bucket":"b","prefix":"fleet/"},"expected_bucket_owner":null,"attachment":"11111111111111111111111111111111","places":[],"recipients":[]}"#,
+        )
+        .unwrap();
+        for retry in [Some("012345678901"), None] {
+            let refused = check_enrollment(state.path(), retry).unwrap_err();
+            assert!(refused.to_string().contains("predates the AWS-endpoint rule"));
         }
     }
 }

@@ -194,7 +194,10 @@ impl Coordinates {
             return Err(Failure::input("bucket", "invalid S3 signing region"));
         }
         let endpoint = endpoint.map_or_else(
-            || format!("https://s3.{region}.amazonaws.com"),
+            || {
+                let suffix = if region.starts_with("cn-") { ".cn" } else { "" };
+                format!("https://s3.{region}.amazonaws.com{suffix}")
+            },
             str::to_owned,
         );
         let endpoint = canonical_endpoint(&endpoint).ok_or_else(|| {
