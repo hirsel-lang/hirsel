@@ -297,7 +297,7 @@ the toolchain and part of its identity. The rule is the same on every target.
 - A list records the library's identity as the host loader knows it, its install name on
   Darwin and its soname on Linux, and a floor version. It holds only symbols that the floor
   version exports.
-- A list holds the symbols its install name defines, together with those it re-exports from a private library: one the SDK does not ship as a public framework or library. A symbol that a public library defines is listed only under that library, never under a library that re-exports it.
+- A list holds the symbols its install name defines, together with those it re-exports from a private library: one the SDK does not ship as a public framework or library. A subframework of an umbrella framework, such as HIServices inside ApplicationServices, is private in this sense, because a link cannot name it. A symbol that a public library defines is listed only under that library, never under a library that re-exports it.
 - Each target has a **base list**, its C library, which every archive may import from and
   no row declares: libSystem on Darwin, and on the Linux targets the glibc libraries that
   every image links. The Darwin base list holds the blocks runtime, the dispatch queues,
@@ -320,6 +320,11 @@ The initial lists are these. A manifest row names a library by the first column.
 | | `AudioToolbox` | `AudioToolbox.framework` | audio units and their render callbacks |
 | | `IOKit` | `IOKit.framework` | HID devices and power assertions |
 | | `GameController` | `GameController.framework` | game controllers |
+| | `ScreenCaptureKit` | `ScreenCaptureKit.framework` | display capture streams and their frame attachments |
+| | `CoreMedia` | `CoreMedia.framework` | sample buffers and their audio and image contents |
+| | `ApplicationServices` | `ApplicationServices.framework` | the Accessibility trust check |
+| | `Carbon` | `Carbon.framework` | the current keyboard layout (Text Input Sources) |
+| | `CoreServices` | `CoreServices.framework` | `UCKeyTranslate` |
 | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | `vulkan` | `libvulkan.so.1` | the Vulkan loader's instance bootstrap and its two `vkGet*ProcAddr` lookups |
 | | `wayland-client` | `libwayland-client.so.0` | the display connection, proxies, and the core protocol's `wl_*_interface` data objects |
 | | `xkbcommon` | `libxkbcommon.so.0` | keymaps and key state, with the library's symbol versions |
