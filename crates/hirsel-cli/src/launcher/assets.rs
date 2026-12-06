@@ -1,17 +1,27 @@
 //! Static-asset staging for `deploy.assets` (`B10`).
 //!
-//! Blobs are stored content-addressed under `STATE/assets/blobs/<sha256>` and materialized
-//! read-only (`0o444` files, `0o555` directories) at `<workdir>/<to>` via sibling temp
-//! directory swap. Every path component is validated against traversal and symlink escapes.
+//! Blobs are stored content-addressed under `STATE/assets/blobs/<sha256>`. A staged manifest
+//! becomes an immutable generation `STATE/assets/generations/<digest>/`: `manifest` holds the
+//! canonical bytes `digest` is the SHA-256 of, and `tree/<root>/...` the read-only files
+//! (`0o444` files, `0o555` directories). A generation is built in a sibling `.stage-*`
+//! directory and published whole by one no-replace rename, so a generation name never
+//! names a partial tree. Staging never touches the workdir: a start links each
+//! `<workdir>/<root>` to its generation's tree ([`link`]), so a failed or abandoned staging
+//! attempt leaves what serves untouched. Every path component is validated against
+//! traversal and symlink escapes.
 use super::session::{Attempt, Event, Group, ManifestFile};
 use hirsel_core_ids::hex;
 use hirsel_host_tools::durable_publish;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+
+mod generation;
+pub(crate) use generation::link;
+use generation::{check_served_roots, materialize};
 
 /// Maximum number of missing blob digests in one `AssetsNeed` frame.
 const NEED_PART: usize = 4096;
@@ -41,7 +51,6 @@ struct ActiveWrite {
 }
 
 struct PendingStage {
-    workdir: PathBuf,
     roots: Vec<String>,
     files: Vec<(String, [u8; 32], u64)>,
     missing: Vec<MissingBlob>,
@@ -49,15 +58,27 @@ struct PendingStage {
     active: Option<ActiveWrite>,
 }
 
+/// The record of the roots a start linked, NUL-separated, at `<workdir>/.hirsel-assets`.
+/// No asset root component may begin with this name, so neither it nor the temporary
+/// names beside it collide with a served root.
+const LINKED: &str = ".hirsel-assets";
+
 pub(crate) struct AssetStager {
     blobs_dir: PathBuf,
+    generations_dir: PathBuf,
     pending: HashMap<Attempt, PendingStage>,
+}
+
+/// The directory that holds every staged generation on this host.
+pub(crate) fn generations_dir(state: &Path) -> PathBuf {
+    state.join("assets").join("generations")
 }
 
 impl AssetStager {
     pub(crate) fn new(state: &Path) -> Self {
         Self {
             blobs_dir: state.join("assets").join("blobs"),
+            generations_dir: generations_dir(state),
             pending: HashMap::new(),
         }
     }
@@ -70,11 +91,11 @@ impl AssetStager {
     }
 
     pub(crate) fn cancel(&mut self, attempt: Attempt) {
-        if let Some(mut p) = self.pending.remove(&attempt) {
-            if let Some(active) = p.active.take() {
-                drop(active.file);
-                let _ = fs::remove_file(&active.tmp_path);
-            }
+        if let Some(mut p) = self.pending.remove(&attempt)
+            && let Some(active) = p.active.take()
+        {
+            drop(active.file);
+            let _ = fs::remove_file(&active.tmp_path);
         }
     }
 
@@ -103,6 +124,8 @@ impl AssetStager {
     ) -> Result<Vec<Event>, String> {
         let workdir_path = validate_workdir(workdir)?;
         validate_roots(&roots)?;
+        // A start would refuse to link over these: fail the deploy now instead.
+        check_served_roots(&self.generations_dir, &workdir_path, &roots)?;
         if files.len() > MAX_ASSET_FILES {
             return Err(format!(
                 "asset manifest exceeds maximum file count ({MAX_ASSET_FILES})"
@@ -147,14 +170,15 @@ impl AssetStager {
                     format!("asset bundle exceeds maximum size ({MAX_ASSET_BYTES} bytes)")
                 })?;
             seen_paths.insert(f.path.as_str());
-            if f.len > 0 && missing_digests.insert(digest) {
-                if !cached_blob_intact(&self.blob_path(&digest), &digest, f.len) {
-                    missing.push(MissingBlob {
-                        path: f.path.clone(),
-                        digest,
-                        len: f.len,
-                    });
-                }
+            if f.len > 0
+                && missing_digests.insert(digest)
+                && !cached_blob_intact(&self.blob_path(&digest), &digest, f.len)
+            {
+                missing.push(MissingBlob {
+                    path: f.path.clone(),
+                    digest,
+                    len: f.len,
+                });
             }
             parsed_files.push((f.path.clone(), digest, f.len));
         }
@@ -171,14 +195,14 @@ impl AssetStager {
         }
 
         if missing.is_empty() {
-            materialize(
+            let digest = materialize(
                 &self.blobs_dir,
-                &workdir_path,
+                &self.generations_dir,
                 attempt,
                 &roots,
                 &parsed_files,
             )?;
-            return Ok(vec![Event::AssetsStaged(attempt)]);
+            return Ok(vec![Event::AssetsStaged(attempt, digest)]);
         }
 
         let mut events = Vec::new();
@@ -193,7 +217,6 @@ impl AssetStager {
         self.pending.insert(
             attempt,
             PendingStage {
-                workdir: workdir_path,
                 roots,
                 files: parsed_files,
                 missing,
@@ -308,12 +331,12 @@ impl AssetStager {
         }
         match materialize(
             &self.blobs_dir,
-            &pending.workdir,
+            &self.generations_dir,
             attempt,
             &pending.roots,
             &pending.files,
         ) {
-            Ok(()) => vec![Event::AssetsStaged(attempt)],
+            Ok(digest) => vec![Event::AssetsStaged(attempt, digest)],
             Err(why) => vec![Event::AssetsFailed(attempt, why)],
         }
     }
@@ -348,6 +371,11 @@ fn validate_roots(roots: &[String]) -> Result<(), String> {
         if !plain_rel_path(root) {
             return Err(format!(
                 "asset target directory `{root}` is not a plain relative path"
+            ));
+        }
+        if root.split('/').any(|comp| comp.starts_with(LINKED)) {
+            return Err(format!(
+                "asset target directory `{root}` uses the reserved name `{LINKED}`"
             ));
         }
         for prior in &roots[..i] {
@@ -478,149 +506,11 @@ fn copy_hashed(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<(u
     }
 }
 
-fn materialize(
-    blobs_dir: &Path,
-    workdir: &Path,
-    attempt: Attempt,
-    roots: &[String],
-    files: &[(String, [u8; 32], u64)],
-) -> Result<(), String> {
-    let mut by_root: BTreeMap<&str, Vec<(&str, [u8; 32], u64)>> = BTreeMap::new();
-    for root in roots {
-        by_root.insert(root.as_str(), Vec::new());
-    }
-    for (path, digest, len) in files {
-        let root = roots
-            .iter()
-            .find(|r| under_root(path, r))
-            .expect("validated file belongs to a root");
-        let rel = &path[root.len() + 1..];
-        by_root
-            .get_mut(root.as_str())
-            .expect("root entry present")
-            .push((rel, *digest, *len));
-    }
-
-    for (idx, root) in roots.iter().enumerate() {
-        reject_symlinks_under(workdir, root)?;
-        let target = workdir.join(root);
-        let parent = target
-            .parent()
-            .ok_or_else(|| format!("asset target `{root}` has no parent"))?;
-        fs::create_dir_all(parent).map_err(|e| format!("create parent for `{root}`: {e}"))?;
-        // Re-verify no symlink was introduced along `parent`.
-        if let Some(parent_rel) = Path::new(root).parent().and_then(Path::to_str)
-            && !parent_rel.is_empty()
-        {
-            reject_symlinks_under(workdir, parent_rel)?;
-        }
-
-        let stage_dir = parent.join(format!(
-            ".hirsel-assets-stage-{:016x}{:016x}-{idx}",
-            attempt.hi, attempt.lo
-        ));
-        if stage_dir.exists() {
-            make_tree_writable(&stage_dir);
-            let _ = fs::remove_dir_all(&stage_dir);
-        }
-        fs::DirBuilder::new()
-            .mode(0o755)
-            .create(&stage_dir)
-            .map_err(|e| format!("create staging dir for `{root}`: {e}"))?;
-
-        let entries = by_root.get(root.as_str()).map(Vec::as_slice).unwrap_or(&[]);
-        for (rel, digest, len) in entries {
-            let dest = stage_dir.join(rel);
-            if let Some(dir) = dest.parent() {
-                fs::create_dir_all(dir)
-                    .map_err(|e| format!("create subdir for `{root}/{rel}`: {e}"))?;
-            }
-            if *len == 0 {
-                let f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o444)
-                    .open(&dest)
-                    .map_err(|e| format!("create empty asset `{root}/{rel}`: {e}"))?;
-                f.sync_all()
-                    .map_err(|e| format!("sync empty asset `{root}/{rel}`: {e}"))?;
-            } else {
-                let src = blobs_dir.join(hex::encode(digest));
-                // Prefer copy (so chmod/ownership on staged tree never mutates shared blob cache).
-                let mut reader = File::open(&src)
-                    .map_err(|e| format!("open cached blob for `{root}/{rel}`: {e}"))?;
-                let mut writer = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o644)
-                    .open(&dest)
-                    .map_err(|e| format!("create staged asset `{root}/{rel}`: {e}"))?;
-                let copied = copy_hashed(&mut reader, &mut writer)
-                    .map_err(|e| format!("copy asset `{root}/{rel}`: {e}"))?;
-                if copied != (*len, *digest) {
-                    // A corrupt blob is never served: removing it makes the next staging
-                    // attempt fetch it again.
-                    let _ = fs::remove_file(&src);
-                    return Err(format!(
-                        "cached blob for `{root}/{rel}` does not match its SHA-256 digest"
-                    ));
-                }
-                writer
-                    .sync_all()
-                    .map_err(|e| format!("sync staged asset `{root}/{rel}`: {e}"))?;
-            }
-        }
-
-        // Apply read-only permissions (0o444 files, 0o555 directories) bottom-up before swap.
-        make_tree_readonly(&stage_dir).map_err(|e| format!("chmod read-only on `{root}`: {e}"))?;
-
-        let backup_dir = parent.join(format!(
-            ".hirsel-assets-old-{:016x}{:016x}-{idx}",
-            attempt.hi, attempt.lo
-        ));
-        if backup_dir.exists() {
-            make_tree_writable(&backup_dir);
-            let _ = fs::remove_dir_all(&backup_dir);
-        }
-        let had_existing = match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    make_tree_writable(&stage_dir);
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    return Err(format!("asset target `{root}` is a symbolic link"));
-                }
-                true
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(e) => {
-                make_tree_writable(&stage_dir);
-                let _ = fs::remove_dir_all(&stage_dir);
-                return Err(format!("inspect existing `{root}`: {e}"));
-            }
-        };
-        if had_existing {
-            fs::rename(&target, &backup_dir)
-                .map_err(|e| format!("rotate prior asset dir `{root}`: {e}"))?;
-        }
-        if let Err(e) = fs::rename(&stage_dir, &target) {
-            if had_existing {
-                let _ = fs::rename(&backup_dir, &target);
-            }
-            make_tree_writable(&stage_dir);
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err(format!("swap staged asset dir `{root}`: {e}"));
-        }
-        if had_existing {
-            make_tree_writable(&backup_dir);
-            let _ = fs::remove_dir_all(&backup_dir);
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::generation::FAIL_AT;
     use super::*;
+    use std::collections::BTreeMap;
     use std::os::unix::fs::symlink;
 
     /// A cached blob whose bytes no longer match its digest is never served: staging asks
@@ -659,21 +549,140 @@ mod tests {
             [Event::AssetsNeed(a1, vec![digest.to_vec()], true)]
         );
         assert!(stager.data(a1, body).is_empty());
-        assert_eq!(stager.end(a1), [Event::AssetsStaged(a1)]);
+        let staged = stager.end(a1);
+        assert!(matches!(staged.as_slice(), [Event::AssetsStaged(a, _)] if *a == a1));
 
         // Same length, other bytes: a length check alone would serve it.
         let blob = state.join("assets/blobs").join(hex::encode(&digest));
         fs::set_permissions(&blob, fs::Permissions::from_mode(0o644)).unwrap();
-        fs::write(&blob, b"<h1>corrupt</h1>"[..body.len()].to_vec()).unwrap();
+        fs::write(&blob, &b"<h1>corrupt</h1>"[..body.len()]).unwrap();
         let a2 = Attempt { hi: 0, lo: 2 };
         assert_eq!(
             stage(&mut stager, a2),
             [Event::AssetsNeed(a2, vec![digest.to_vec()], true)]
         );
         assert!(stager.data(a2, body).is_empty());
-        assert_eq!(stager.end(a2), [Event::AssetsStaged(a2)]);
+        let digest = staged_digest(stager.end(a2), a2);
+        link(&state, &workdir, Some(&digest[..])).unwrap();
         assert_eq!(fs::read(workdir.join("web/index.html")).unwrap(), body);
-        make_tree_writable(&workdir);
+        make_tree_writable(&state);
+    }
+
+    fn staged_digest(events: Vec<Event>, attempt: Attempt) -> Vec<u8> {
+        match events.as_slice() {
+            [Event::AssetsStaged(a, digest)] if *a == attempt => digest.clone(),
+            other => panic!("expected AssetsStaged({attempt:?}), got {other:?}"),
+        }
+    }
+
+    /// Every file served under `workdir/web`, by path, read through the link.
+    fn served(workdir: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = format!("{rel}/{}", entry.file_name().to_str().unwrap());
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), &name, out);
+                } else {
+                    out.insert(name, fs::read(entry.path()).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(&workdir.join("web"), "web", &mut out);
+        out
+    }
+
+    fn manifest_of(files: &[(&str, &[u8])]) -> Vec<ManifestFile> {
+        files
+            .iter()
+            .map(|(path, body)| ManifestFile {
+                path: (*path).into(),
+                digest: Sha256::digest(body).to_vec(),
+                len: body.len() as u64,
+            })
+            .collect()
+    }
+
+    /// Staging a new generation that fails at any step leaves the served tree byte for
+    /// byte what the previous generation's manifest names and reports no `AssetsStaged`;
+    /// an interrupted swap of the served directory could serve neither generation.
+    #[test]
+    fn a_failed_staging_leaves_the_served_generation_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let workdir = tmp.path().join("work");
+        let mut stager = AssetStager::new(&state);
+        let group = Group {
+            name: "hub".into(),
+            incarnation: 1,
+        };
+        let workdir_arg: String = workdir.to_str().unwrap().into();
+        let stage = |stager: &mut AssetStager, attempt: Attempt, files: &[(&str, &[u8])]| {
+            let events = stager.start(
+                group.clone(),
+                attempt,
+                workdir_arg.clone(),
+                vec!["web".into()],
+                manifest_of(files),
+                10_000,
+            );
+            let [Event::AssetsNeed(_, digests, true)] = events.as_slice() else {
+                return events;
+            };
+            for digest in digests {
+                let (_, body) = files
+                    .iter()
+                    .find(|(_, body)| Sha256::digest(body).as_slice() == digest.as_slice())
+                    .unwrap();
+                assert!(stager.data(attempt, body).is_empty());
+            }
+            stager.end(attempt)
+        };
+        let old: &[(&str, &[u8])] = &[("web/a/b.txt", b"x"), ("web/index.html", b"one")];
+        let new: &[(&str, &[u8])] = &[("web/index.html", b"two"), ("web/new.txt", b"n")];
+        let expect = |files: &[(&str, &[u8])]| -> BTreeMap<String, Vec<u8>> {
+            files
+                .iter()
+                .map(|(path, body)| ((*path).to_owned(), body.to_vec()))
+                .collect()
+        };
+        let a0 = Attempt { hi: 9, lo: 0 };
+        let first = staged_digest(stage(&mut stager, a0, old), a0);
+        link(&state, &workdir, Some(&first[..])).unwrap();
+        assert_eq!(served(&workdir), expect(old));
+
+        let generations = generations_dir(&state);
+        let mut k = 0;
+        let second = loop {
+            let attempt = Attempt {
+                hi: 9,
+                lo: k as u64 + 1,
+            };
+            FAIL_AT.with(|at| at.set(Some(k)));
+            let events = stage(&mut stager, attempt, new);
+            if FAIL_AT.with(|at| at.replace(None)).is_some() {
+                break staged_digest(events, attempt);
+            }
+            assert!(
+                matches!(events.as_slice(), [Event::AssetsFailed(a, _)] if *a == attempt),
+                "step {k}: {events:?}"
+            );
+            assert_eq!(served(&workdir), expect(old), "step {k}");
+            let names: Vec<_> = fs::read_dir(&generations)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(names, [hex::encode(&first)], "step {k}");
+            k += 1;
+        };
+        // Every step through the publish failed once before staging succeeded.
+        assert!(k > new.len() + 3, "only {k} failpoints");
+        link(&state, &workdir, Some(&second[..])).unwrap();
+        assert_eq!(served(&workdir), expect(new));
+        link(&state, &workdir, Some(&first[..])).unwrap();
+        assert_eq!(served(&workdir), expect(old));
+        make_tree_writable(&state);
     }
 
     #[test]
@@ -728,7 +737,8 @@ mod tests {
         stream.extend_from_slice(body2);
         assert!(stager.data(a1, &stream[..10]).is_empty());
         assert!(stager.data(a1, &stream[10..]).is_empty());
-        assert_eq!(stager.end(a1), vec![Event::AssetsStaged(a1)]);
+        let digest = staged_digest(stager.end(a1), a1);
+        link(&state, &workdir, Some(&digest[..])).unwrap();
 
         // Verify dotfile preserved, contents exact, and permissions read-only (0o444 / 0o555).
         let dotfile = workdir.join("web/.svelte-kit/immutable/entry.js");
@@ -758,7 +768,29 @@ mod tests {
             files,
             20_000,
         );
-        assert_eq!(events2, vec![Event::AssetsStaged(a2)]);
+        assert_eq!(events2, vec![Event::AssetsStaged(a2, digest)]);
+
+        // A start without assets removes the links an earlier start made.
+        link(&state, &workdir, None).unwrap();
+        assert!(fs::symlink_metadata(workdir.join("web")).is_err());
+        assert!(fs::symlink_metadata(workdir.join(LINKED)).is_err());
+
+        // A directory the launcher did not link is never replaced.
+        let workdir3 = tmp.path().join("work-dir");
+        fs::create_dir_all(workdir3.join("web")).unwrap();
+        let a5 = Attempt { hi: 0, lo: 5 };
+        let events5 = stager.start(
+            group.clone(),
+            a5,
+            workdir3.to_str().unwrap().into(),
+            vec!["web".into()],
+            Vec::new(),
+            50_000,
+        );
+        assert!(
+            matches!(events5.as_slice(), [Event::AssetsFailed(a, why)] if *a == a5 && why.contains("does not own")),
+            "expected directory refusal, got {events5:?}"
+        );
 
         // Negative control: symlink at workdir/<to> is refused.
         let workdir2 = tmp.path().join("work-symlink");
@@ -800,6 +832,6 @@ mod tests {
         );
 
         // Clean up read-only dirs so tempdir drops cleanly.
-        make_tree_writable(&workdir);
+        make_tree_writable(&state);
     }
 }

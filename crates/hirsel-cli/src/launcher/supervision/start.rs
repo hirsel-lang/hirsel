@@ -129,6 +129,19 @@ impl ChildSupervisor {
         let scratch = self.scratch_of(&launch.group);
         Some(match program {
             ChildProgram::Application(image) => {
+                // A describing child opens no slots, so it serves no assets.
+                if !matches!(launch.mode, Mode::Describe(_)) {
+                    let state = self.scratch.parent().expect("host state contains scratch");
+                    let workdir = match &image.edge {
+                        Some(edge) => edge.state.clone(),
+                        None => state.join(&launch.workdir),
+                    };
+                    if let Err(why) =
+                        crate::launcher::assets::link(state, &workdir, launch.assets.as_deref())
+                    {
+                        return Some(Err(io::Error::other(why)));
+                    }
+                }
                 let (launch, image, journal) =
                     self.start_packed(poll, launch, image, journal, pending_signal, notices)?;
                 spawn_child(

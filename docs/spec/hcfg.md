@@ -790,7 +790,10 @@ group.
 
 A `Deploy` or `StackMember` (for `Root` or `Job` roles; not `Template`) may declare
 `assets: Some([Asset(from: "web/build", to: "web")])` to stage local static-asset
-directories into `<workdir>/<to>` on the host before release admission. Asset paths
+directories before release admission. The host builds them into an immutable
+generation named by the manifest's SHA-256, and each start of that release links
+`<workdir>/<to>` to it. The host refuses a real file or directory at `<to>`, and any
+symbolic link there that it did not make. Asset paths
 preserve dot-prefixed directories and files (such as `.svelte-kit/` and
 `.well-known/`), are streamed content-addressed and decoupled from
 `host.operator.source_bytes`, reject symlinks and path traversal, and are

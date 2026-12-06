@@ -184,6 +184,7 @@ fn switch(install: &Path, work: &Path) {
             args: vec!["--origin".into(), "http://127.0.0.1:1".into()],
             mode: Mode::Serving(1, serve),
             recording: None,
+            assets: None,
         },
         code: first.code.clone(),
         root: first.root,

@@ -292,8 +292,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
         write_ans(&mut s, Answer::Need(op_id.clone(), attempt, needed, true));
 
         // Receive streamed `Ask::Data` frames on the same socket until `Ask::End`.
-        let mut staged = false;
-        loop {
+        let staged = loop {
             match read_ask(&mut s) {
                 Ask::Data(id, a, chunk) => {
                     assert_eq!(id, op_id);
@@ -308,8 +307,11 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
                     assert_eq!(id, op_id);
                     assert_eq!(a, attempt);
                     let evs = stager.end(attempt);
-                    assert_eq!(evs, vec![Event::AssetsStaged(attempt)]);
-                    staged = true;
+                    let [Event::AssetsStaged(a, digest)] = evs.as_slice() else {
+                        panic!("expected AssetsStaged, got {evs:?}");
+                    };
+                    assert_eq!(*a, attempt);
+                    let staged = digest.clone();
                     write_ans(
                         &mut s,
                         Answer::State(
@@ -330,13 +332,12 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
                             ),
                         ),
                     );
-                    break;
+                    break staged;
                 }
                 other => panic!("unexpected Ask during asset stream: {other:?}"),
             }
-        }
-        assert!(staged);
-        registration.workdir
+        };
+        (registration.workdir, staged)
     });
 
     let args = vec![
@@ -358,8 +359,10 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     assert_eq!(env.exit, 0, "expected exit 0, got: {:?}", env.error);
     assert_eq!(env.outcome["kind"], "Completed");
 
-    let staged_workdir = server.join().unwrap();
+    let (staged_workdir, generation) = server.join().unwrap();
     let workdir = Path::new(&staged_workdir);
+    // A start links the staged generation at `workdir/web`.
+    crate::launcher::assets::link(&state, workdir, Some(&generation[..])).unwrap();
 
     // Verify staged files on disk: dotfiles preserved, large payload intact, read-only modes.
     let staged_svelte = workdir.join("web/.svelte-kit/immutable/entry.js");
@@ -393,4 +396,5 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
 
     // Restore writable permissions so `tempfile::TempDir` cleans up cleanly.
     make_writable(workdir);
+    make_writable(&state);
 }

@@ -279,6 +279,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
             args: Vec::new(),
             mode: Mode::Serving(1, serve),
             recording: None,
+            assets: None,
         },
         code,
         root,

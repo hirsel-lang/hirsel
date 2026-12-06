@@ -812,6 +812,7 @@ impl Packed {
                 },
             ),
             recording: None,
+            assets: None,
         };
         let child = launch.child();
         self.launcher.handle(Request::Start(launch));
