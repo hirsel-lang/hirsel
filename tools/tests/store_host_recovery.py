@@ -280,15 +280,18 @@ def check_bucket_tool_env(hirsel, work, objects):
         "BUCKET_TOOL_HOST_STREAM_ENDPOINT": "",
         "BUCKET_TOOL_PLACE_MODE": "",
     }
-    # A static writer and a temporary one both reach the Bucket (exits 74 reading the missing
-    # inventory, not 2).
+    # A static writer and a temporary one both reach the Bucket: the empty child prefix has no
+    # head, so the horizon read is refused NotFound (exit 1, not 2) with no request denied.
     for label, rights in (
         ("static writer", writer),
         ("temporary writer", [credential_right(BUCKET_WRITER, "child", key, "drill-token",
                                                "2099-01-01T00:00:00Z")]),
     ):
-        res = run_tool(child_base, rights, "fleet-commit")
-        assert res.returncode == 74, f"{label} failed: {res}"
+        asked, denied = len(objects.requests), len(objects.denied)
+        res = run_tool(child_base, rights, "horizon-bucket")
+        assert res.returncode == 1 and "refused: NotFound" in res.stderr, f"{label} failed: {res}"
+        assert len(objects.requests) > asked, f"{label} never reached the Bucket"
+        assert len(objects.denied) == denied, f"{label} was denied: {objects.denied[denied:]}"
 
     place_base = {
         "PATH": os.environ.get("PATH", ""),
@@ -312,7 +315,7 @@ def check_bucket_tool_env(hirsel, work, objects):
     # Every Exit(2) path names the refused setting, right or argument in one line on stderr.
     assert_refused(run_tool(child_base, writer), "verb")
     for missing_key, argv in (
-        ("BUCKET_TOOL_CHILD_ENDPOINT", ("fleet-commit",)),
+        ("BUCKET_TOOL_CHILD_ENDPOINT", ("horizon-bucket",)),
         ("BUCKET_TOOL_CHILD_LEVEL", ("plan-bucket", "latest", "-", "-")),
         ("BUCKET_TOOL_CODE_ENDPOINT", ("plan-place", "latest", "-", "-")),
     ):
@@ -323,7 +326,7 @@ def check_bucket_tool_env(hirsel, work, objects):
     # other one, the helper refuses.
     legacy = {"BUCKET_TOOL_CHILD_ACCESS": "child", "HIRSEL_CHILD_SECRET": key}
     for rights in (None, [], reader):
-        assert_refused(run_tool({**child_base, **legacy}, rights, "fleet-commit"),
+        assert_refused(run_tool({**child_base, **legacy}, rights, "horizon-bucket"),
                        "credential right writer")
     assert_refused(run_tool(place_base, writer, "plan-place", "latest", "-", "-"),
                    "credential right reader")
