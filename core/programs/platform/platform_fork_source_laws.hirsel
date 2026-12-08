@@ -17,10 +17,24 @@ fn admitted_bucket_fork(
     c: Clock,
     rnd: Random,
 ) -> (Rig, runner.ForkHandoff, u64, launcher.Child, launcher.Child, u64) waits {
+    admitted_bucket_fork_with(c, rnd, None)
+}
+
+// As `admitted_bucket_fork`, with the class pinned to `identity` and its image when given.
+fn admitted_bucket_fork_with(
+    c: Clock,
+    rnd: Random,
+    take image: Option[(Bytes, ClassImage)],
+) -> (Rig, runner.ForkHandoff, u64, launcher.Child, launcher.Child, u64) waits {
     let mut r = fleet_class_rig(c, rnd)
     let mut line = approved_line(repos_class())
     line.fork = Some(true)
-    must(class_approve(mut r.h, repos(), line), "approve fork")
+    if let Some((take identity, take built)) = take image {
+        line.code = Pinned(take identity)
+        approve_class_image(mut r, line, take built)
+    } else {
+        must(class_approve(mut r.h, repos(), line), "approve fork")
+    }
     fleet_r1(mut r)
     let wanted = option.unwrap(place_need_of(mut r, 0))
     refuse_place(mut r, refusal_signed(rnd, FLEET_PKCS8, wanted.request, Taken))
@@ -325,6 +339,16 @@ fn settle_and_pin_bucket(
     issuer: launcher.Child,
     place: u64,
 ) -> (operator.ForkSourceQuery, store.RestorePoint, List[launcher.Request]) waits {
+    settle_and_pin_bucket_at(mut r, rnd, issuer, place, [13; 32])
+}
+
+fn settle_and_pin_bucket_at(
+    mut r: Rig,
+    rnd: Random,
+    issuer: launcher.Child,
+    place: u64,
+    binding: Inline[u8, 32],
+) -> (operator.ForkSourceQuery, store.RestorePoint, List[launcher.Request]) waits {
     let (q, reads) = settle_bucket(mut r, rnd, issuer, place)
     let point = store.RestorePoint(
         token: store.RestoreToken(
@@ -346,7 +370,7 @@ fn settle_and_pin_bucket(
         main_version: 3,
         main_at: 7,
         activation: 1,
-        binding: [13; 32],
+        binding: binding,
         recipe: [0; 32],
     )
     let mut pinned: List[launcher.Request] = list.new()
@@ -732,5 +756,211 @@ fn catalog_ends_a_bucket_fork_the_host_cannot_broker(
             && list.slice(refused2, 41, list.len(refused2)) == plan_bytes(unsupported),
     )
     close_rig(take r2)
+    Ok(())
+}
+
+type FinishCase = FleetOrders | FleetConflicts
+
+// The founder's verified claim alone publishes nothing: the Catalog asks the Fleet to finish
+// the fork, the Hub answers 131 only after the Fleet's signed restored order, and the Hub's
+// ChildSeated, asked again after a lost answer, seats exactly one group, drains the founder and
+// withdraws no number. A signed SeatConflict instead ends the fork with 132 and the same drain.
+@test
+fn catalog_publishes_a_founded_bucket_fork_after_the_restored_order(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    exercise_bucket_finish(c, rnd, FleetOrders)
+}
+
+@test
+fn catalog_ends_a_founded_bucket_fork_the_fleet_refuses(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    exercise_bucket_finish(c, rnd, FleetConflicts)
+}
+
+fn exercise_bucket_finish(c: Clock, rnd: Random, scenario: FinishCase) -> Result[(), ()] waits {
+    let activation = describe_of(image())
+    let saved = result.unwrap(runner.encode_describe(activation))
+    let mut description = take activation
+    description.tables = [store.DeclaredCollection(name: "kv", id: 1, owner: 0, kind: 1)]
+    let described = result.unwrap(runner.encode_describe(description))
+    let identity = result.unwrap(runner.identity_digest(description))
+    let mut binding: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        binding[i] = identity[i]
+    }
+    let mut built = harness_class_image(identity)
+    built.descriptions = Some(class_describe_digests(clone(description), described))
+    let (
+        take base,
+        handoff,
+        serial,
+        issuer,
+        hub,
+        place,
+    ) = admitted_bucket_fork_with(c, rnd, Some((clone(identity), take built)))
+    let mut r = take base
+    let dest = view handoff.destination
+    let (q, _, pinned) = settle_and_pin_bucket_at(mut r, rnd, issuer, place, binding)
+    let tag = bytebuf.view_inline(q.attempt, 0, 16)
+    let attempt = launcher.Attempt(hi: list.word_le(tag, 0), lo: list.word_le(tag, 8))
+    let plans = founder_asks(pinned, 0, attempt)
+    assert(list.len(plans) == 1)
+    let job = clone(plans[0].job)
+    let gen = r.h.node.incarnation
+    let keys: List[String] = ["restore-reservation", "head", "p-1"]
+    let planned: runner.BucketFoundation = BucketWriteKeys(clone(keys))
+    let _ = apply(mut r, Got(BucketForkFounded(attempt, gen, 0, founder_reply(job, planned))))
+    let held = pending_fork_reservation(mut r)
+    let proof = fleet_signed_by_key(rnd, operator.reserved_fork_message(held, ForkHeld))
+    link_send(mut r, 930, ForkReserveReplyAsk(clone(held), ForkHeld, take proof))
+    let claim = store.Claim(epoch: 1, holder: b"0123456789abcdef")
+    let founded: runner.BucketFoundation = BucketFounded(clone(claim), clone(saved))
+    let _ = apply(
+        mut r,
+        Got(BucketForkFounded(attempt, gen, held.place, founder_reply(job, founded))),
+    )
+    let at = list.len(r.got)
+    link_send(mut r, 931, ForkSeatNeedAsk(None))
+    let (body, sig) = {
+        let ForkSeatNeedAnswer(Some(FinishNumber(asked, s)), Some(_)) = view r.got[at].answer else {
+            fail("no signed FinishFork for a verified founder claim")
+        }
+        (clone(asked), clone(s))
+    }
+    assert(
+        body.reservation == held
+            && body.predecessor == claim
+            && ed25519.verify(
+                must(catalog_public_key(r.h), "Catalog key"),
+                operator.finish_fork_message(body),
+                sig,
+            ),
+    )
+    // Without the Fleet's answer the Hub is not told the child is seated.
+    open_place_ask(mut r, hub, 42, begin_fork_frame(handoff, serial))
+    assert(option.unwrap(open_place_answer(r, hub, 42))[0] != 131u8)
+    // A signature over another body, or another body however signed, changes nothing.
+    let mut other = clone(body)
+    other.predecessor = store.Claim(epoch: 2, holder: b"0123456789abcdef")
+    let version = catalog_version(r)
+    let over_other = fleet_signed_by_key(rnd, operator.restored_fork_order_message(other))
+    link_send(mut r, 932, ForkFinishReplyAsk(clone(body), None, clone(over_other)))
+    link_send(mut r, 933, ForkFinishReplyAsk(clone(other), None, take over_other))
+    assert(catalog_version(r) == version)
+    if let FleetConflicts = scenario {
+        let why: operator.ForkFinishWhy = SeatConflict
+        let refusal = fleet_signed_by_key(rnd, operator.refused_fork_order_message(body, why))
+        let n = list.len(r.asked)
+        link_send(mut r, 934, ForkFinishReplyAsk(clone(body), Some(why), take refusal))
+        for _ in 0u64 .. 4 {
+            at_mono(mut r, r.now.mono_ns + 2u64 * SECOND_NS)
+        }
+        let mut drained = false
+        for i in n .. list.len(r.asked) {
+            if let DrainForkReader(child, dst, a, _) = clone(r.asked[i]) {
+                assert(child == issuer && dst.name == dest && a == attempt)
+                drained = true
+            }
+        }
+        expect(drained, "a refused finish kept the founder's scratch")
+        let conflict: places.ForkRefused = Conflict
+        open_place_ask(mut r, hub, 43, begin_fork_frame(handoff, serial))
+        let refused = option.unwrap(open_place_answer(r, hub, 43))
+        assert(
+            refused[0] == 132u8
+                && list.slice(refused, 41, list.len(refused)) == plan_bytes(conflict)
+                && !has_group(r, dest),
+        )
+        close_rig(take r)
+        return Ok(())
+    }
+    let signed = fleet_signed_by_key(rnd, operator.restored_fork_order_message(body))
+    link_send(mut r, 934, ForkFinishReplyAsk(clone(body), None, clone(signed)))
+    let ordered = catalog_version(r)
+    assert(ordered != version)
+    link_send(mut r, 935, ForkFinishReplyAsk(clone(body), None, take signed))
+    assert(catalog_version(r) == ordered)
+    let quiet = list.len(r.got)
+    link_send(mut r, 936, ForkSeatNeedAsk(None))
+    if let ForkSeatNeedAnswer(Some(_), _) = view r.got[quiet].answer {
+        fail("an ordered fork asked the Fleet again")
+    }
+    open_place_ask(mut r, hub, 44, begin_fork_frame(handoff, serial))
+    let reply = option.unwrap(open_place_answer(r, hub, 44))
+    assert(
+        reply[0] == 131u8
+            && list.slice(reply, 1, 33) == digest_of(plan_bytes(handoff))
+            && list.word_le(reply, 33) == serial
+            && !has_group(r, dest),
+    )
+    let rc: std.codec.Codec[runner.ForkReceipt] = std.codec.of()
+    let receipt = result.unwrap(std.codec.decode(rc, list.slice(reply, 41, list.len(reply))))
+    assert(
+        receipt.describe == digest_of(described)
+            && receipt.binding == binding
+            && std.sha256.hash(plan_bytes(receipt)) == body.receipt,
+    )
+    let good = digest_of(plan_bytes(receipt))
+    let n = list.len(r.asked)
+    // The first status answer is lost; the next probe's ChildSeated seats the child once.
+    let mut old = 0u64
+    for round in 0u64 .. 2 {
+        let mut probe: Option[u64] = None
+        for _ in 0u64 .. 5 {
+            let Some(due) = timers(r.h).mono_ns else {
+                fail("an ordered fork has no status deadline")
+            }
+            r.now.mono_ns = order.max(r.now.mono_ns, due)
+            for req in tick(mut r.h, r.now) {
+                if let Command(child, HostForkStatus(key, ask, ..)) = req {
+                    assert(child == hub && key == dest)
+                    probe = Some(ask)
+                }
+            }
+            if option.is_some(probe) {
+                break
+            }
+            r.now.mono_ns = int.saturating_add(r.now.mono_ns, LOOKUP_ANSWER_NS)
+        }
+        let Some(ask) = probe else {
+            fail("Catalog did not ask the Hub for the ordered fork")
+        }
+        assert(ask > old)
+        old = ask
+        if round == 0 {
+            r.now.mono_ns += LOOKUP_ANSWER_NS
+            continue
+        }
+        for req in apply(
+            mut r,
+            Got(Placed(clone(hub), PlaceChild(string.from(dest), ask, ChildSeated(clone(good))))),
+        ) {
+            if let Start(_) = req {
+                fail("seating started an idle child")
+            }
+        }
+    }
+    assert(has_group(r, dest) && launches(r, dest) == 0)
+    for _ in 0u64 .. 4 {
+        at_mono(mut r, r.now.mono_ns + 2u64 * SECOND_NS)
+    }
+    let mut drained = false
+    for i in n .. list.len(r.asked) {
+        if let DrainForkReader(child, dst, a, _) = clone(r.asked[i]) {
+            assert(child == issuer && dst.name == dest && a == attempt)
+            drained = true
+        }
+    }
+    expect(drained, "the seated fork kept the founder's scratch")
+    let last_need = list.len(r.got)
+    link_send(mut r, 937, ForkSeatNeedAsk(None))
+    if let ForkSeatNeedAnswer(Some(_), _) = view r.got[last_need].answer {
+        fail("a seated fork withdrew or re-asked its number")
+    }
+    close_rig(take r)
     Ok(())
 }

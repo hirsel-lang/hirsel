@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod wire;
-pub use wire::InlineBytes;
+pub use wire::{InlineBytes, StoreClaim};
 include!(concat!(env!("OUT_DIR"), "/operator_wire.rs"));
 
 impl CeilingBinding {

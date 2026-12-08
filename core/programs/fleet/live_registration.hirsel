@@ -184,6 +184,10 @@ fn receive_registration(
     Ok(size)
 }
 
+// What lets a Catalog's class seat stand: the Place's ordinary signed Order, or the
+// restored order a founded fork's Catalog finished with.
+type SeatAuthority: send = SeatOrder(Order) | SeatForkOrder(platform.operator.ForkFinish)
+
 fn record_class_seat(
     mut db: store.Db,
     tables: ControlTables,
@@ -205,21 +209,50 @@ fn record_class_seat(
     let Some(public) = store.get(reader, snap, d.tables.catalog_keys, node) ?=> |_| Storage else {
         return Ok(())
     }
-    // The Place's scope never changes, so its signed Order names the one this controller holds.
-    let Some(held) = store.get(reader, snap, d.tables.orders, binding.place) ?=> |_| Storage else {
+    if !ed25519.verify(public, platform.operator.class_seat_message(binding), seat.signature) {
         return Ok(())
     }
-    let original = Order(
-        group: clone(binding.child),
-        place: binding.place,
-        node,
-        incarnation: binding.incarnation,
-        generation: binding.generation,
-        scope: clone(held.order.scope),
-    )
-    if !ed25519.verify(public, platform.operator.class_seat_message(binding), seat.signature)
-        || !ed25519.verify(d.signer.public, order_message(original), seat.assignment_signature) {
-        return Ok(())
+    // The Place's scope never changes, so its signed Order names the one this controller holds.
+    // A founded fork holds P under the restored order instead, which binds the same seat.
+    let held = store.get(reader, snap, d.tables.orders, binding.place) ?=> |_| Storage
+    let forked = store.get(reader, snap, tables.fork_orders, binding.place) ?=> |_| Storage
+    let authority: SeatAuthority = match (take held, take forked) {
+        (Some(h), _) => {
+            let original = Order(
+                group: clone(binding.child),
+                place: binding.place,
+                node,
+                incarnation: binding.incarnation,
+                generation: binding.generation,
+                scope: clone(h.order.scope),
+            )
+            if !ed25519.verify(
+                d.signer.public,
+                order_message(original),
+                seat.assignment_signature,
+            ) {
+                return Ok(())
+            }
+            SeatOrder(take original)
+        },
+        (None, Some((body, _))) => {
+            let q = view body.reservation
+            if q.node != node
+                || q.place != binding.place
+                || q.incarnation != binding.incarnation
+                || q.generation != binding.generation
+                || q.group != binding.child
+                || q.group_incarnation != binding.group_incarnation
+                || !ed25519.verify(
+                    d.signer.public,
+                    platform.operator.restored_fork_order_message(body),
+                    seat.assignment_signature,
+                ) {
+                return Ok(())
+            }
+            SeatForkOrder(clone(body))
+        },
+        (None, None) => return Ok(()),
     }
     let requested = match view seat.retirement {
         Some(
@@ -235,7 +268,7 @@ fn record_class_seat(
             store.copy_env(tables),
             store.copy_env(d.tables.orders),
             store.copy_env(seat),
-            store.copy_env(original),
+            store.copy_env(authority),
             requested,
         ),
         fn(mut tx, e) -> Result[(), store.Error] {
@@ -267,10 +300,17 @@ fn record_class_seat(
                     store.put(mut tx, e.0.class_seats, p, clone(e.2))?
                 }
             } else {
-                let Some(delivered) = store.fetch(tx, e.1, p)? else {
-                    return Ok(())
+                let current = match view e.3 {
+                    SeatOrder(o) => match store.fetch(tx, e.1, p)? {
+                        Some(delivered) => delivered.order == o,
+                        None => false,
+                    },
+                    SeatForkOrder(b) => match store.fetch(tx, e.0.fork_orders, p)? {
+                        Some((body, _)) => body == b,
+                        None => false,
+                    },
                 }
-                if removing || delivered.order != e.3 {
+                if removing || !current {
                     return Ok(())
                 }
                 store.put(mut tx, e.0.class_seats, p, clone(e.2))?

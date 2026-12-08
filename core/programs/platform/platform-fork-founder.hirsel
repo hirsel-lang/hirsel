@@ -8,10 +8,149 @@ type BucketFounder: codec + send {
     charged: List[String],
     founded: Option[(store.Claim, Bytes)],
     failed: Option[places.ForkRefused],
+    // The receipt and first launch checked against the class line when founded.
+    seat: Option[(runner.ForkReceipt, RestoredLaunch)],
+    // The Fleet's signature over the restored order for this seat. Only then
+    // does the Hub hear 131.
+    order: Option[Bytes],
 }
 
 fn opened_founder() -> BucketFounder {
-    BucketFounder(keys: None, place: 0, charged: [], founded: None, failed: None)
+    BucketFounder(
+        keys: None,
+        place: 0,
+        charged: [],
+        founded: None,
+        failed: None,
+        seat: None,
+        order: None,
+    )
+}
+
+// The seat a founded Describe earns under the current class line, or None when
+// the line no longer admits it.
+fn founded_seat(
+    h: Host,
+    tag: Bytes,
+    describe: Bytes,
+) -> Result[Option[(runner.ForkReceipt, RestoredLaunch)], Refused] waits {
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let saved = st(store.get(rd, snap, h.t.bucket_fork_sources, tag))? ?=> |_| Unknown
+    let Some(plan) = view saved.pinned else {
+        return Ok(None)
+    }
+    let job = st(store.get(rd, snap, h.t.fork_jobs, saved.destination))? ?=> |_| Unknown
+    let line = st(store.get(rd, snap, h.t.classes, saved.class))? ?=> |_| Retiring
+    if !approved_fork_point(line, job, plan.point) {
+        return Ok(None)
+    }
+    let source = group_of(job.handoff.intent.source, job.source_incarnation)
+    let target = group_of(saved.destination, job.incarnation)
+    Ok(verified_fork_seat(line, job, source, target, plan, describe))
+}
+
+// The body the Catalog signs to ask the Fleet for the restored order. Every field
+// comes from this Catalog's own rows, so a reply is checked against a recomputed body.
+fn bucket_finish(
+    tx: store.Tx,
+    t: Tables,
+    tag: Bytes,
+) -> Result[Option[operator.ForkFinish], Refused] {
+    let Some(IssuedNumber(q, Some(_))) = st(store.fetch(tx, t.fork_numbers, tag))? else {
+        return Ok(None)
+    }
+    let Some(source) = st(store.fetch(tx, t.bucket_fork_sources, tag))? else {
+        return Ok(None)
+    }
+    let Some(plan) = view source.pinned else {
+        return Ok(None)
+    }
+    let Some(founder) = st(store.fetch(tx, t.bucket_founders, tag))? else {
+        return Ok(None)
+    }
+    let Some((claim, _)) = view founder.founded else {
+        return Ok(None)
+    }
+    let Some((receipt, _)) = view founder.seat else {
+        return Ok(None)
+    }
+    if option.is_some(founder.failed) || founder.place != q.place {
+        return Ok(None)
+    }
+    Ok(Some(operator.ForkFinish(
+        reservation: clone(q),
+        plan: plan_bytes(plan),
+        predecessor: clone(claim),
+        receipt: std.sha256.hash(plan_bytes(receipt)),
+    )))
+}
+
+fn record_fork_order(
+    mut tx: store.Tx,
+    t: Tables,
+    body: operator.ForkFinish,
+    why: Option[operator.ForkFinishWhy],
+    proof: Bytes,
+) -> Result[(), Refused] {
+    let tag = bytebuf.view_inline(body.reservation.attempt, 0, 16)
+    if bucket_finish(tx, t, tag)? != Some(clone(body)) {
+        return Ok(())
+    }
+    let Some(take found) = st(store.fetch(tx, t.bucket_founders, tag))? else {
+        return Ok(())
+    }
+    if option.is_some(found.order) {
+        return Ok(())
+    }
+    let refusal: places.ForkRefused = match why {
+        None => {
+            let mut f = take found
+            f.order = Some(clone(proof))
+            return st(store.put(mut tx, t.bucket_founders, tag, take f))
+        },
+        Some(SeatUnavailable) => return Ok(()),
+        Some(SeatDenied) => Denied,
+        Some(SeatConflict) => Conflict,
+    }
+    let source = st(store.fetch(tx, t.bucket_fork_sources, tag))? ?=> |_| Unknown
+    let mut f = take found
+    f.failed = Some(clone(refusal))
+    st(store.put(mut tx, t.bucket_founders, tag, take f))?
+    refuse_bucket_founder(mut tx, t, tag, string.from(source.destination), refusal)
+}
+
+// The Fleet's signed answer to this Catalog's FinishFork. A refusal is terminal;
+// SeatUnavailable leaves the request due.
+fn fork_finish_reply(
+    mut h: Host,
+    body: operator.ForkFinish,
+    why: Option[operator.ForkFinishWhy],
+    sig: Bytes,
+) -> Result[operator.Answer, Refused] waits {
+    let q = view body.reservation
+    let message = match view why {
+        None => operator.restored_fork_order_message(body),
+        Some(w) => operator.refused_fork_order_message(body, clone(w)),
+    }
+    if q.incarnation != h.node.incarnation
+        || enrolled(h) != Some(q.node)
+        || !fleet_signed(h, message, sig) {
+        return Error(Unknown)
+    }
+    let made = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), store.copy_env(body), store.copy_env(why), clone(sig)),
+        fn(
+            mut tx: store.Tx,
+            e: (Tables, operator.ForkFinish, Option[operator.ForkFinishWhy], Bytes),
+        ) -> Result[(), Refused] {
+            record_fork_order(mut tx, e.0, clone(e.1), clone(e.2), clone(e.3))
+        },
+    )
+    decided(mut h, take made)?
+    Ok(ForkSeatRecordedAnswer)
 }
 
 fn fork_assembly(line: ClassRow, job: ForkJob) -> Option[Bytes] {
@@ -301,7 +440,17 @@ fn record_founder(
             if place == 0 || place != f.place {
                 return Ok(false)
             }
-            f.founded = Some((claim, describe))
+            match founded_seat(h, tag, clone(describe))? {
+                Some(take seat) => {
+                    f.seat = Some(take seat)
+                    f.founded = Some((claim, describe))
+                },
+                // A founded Describe the class line does not admit can never open.
+                None => {
+                    f.failed = Some(Unverified)
+                    refused = Some(Unverified)
+                },
+            }
         },
         // The founder's scratch is gone; plan the same point again and charge any new key.
         ReadPinnedSource => {

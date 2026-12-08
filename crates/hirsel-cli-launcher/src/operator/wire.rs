@@ -205,6 +205,27 @@ impl<A: Wire, B: Wire, C: Wire> Wire for (A, B, C) {
     }
 }
 
+// A Store head claim (`store.Claim`): its epoch, then its holder bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreClaim {
+    pub epoch: u64,
+    pub holder: Vec<u8>,
+}
+
+impl Wire for StoreClaim {
+    fn put(&self, w: &mut Writer) {
+        self.epoch.put(w);
+        self.holder.put(w);
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            epoch: u64::get(r)?,
+            holder: Vec::get(r)?,
+        })
+    }
+}
+
 impl<T: Wire> Wire for Box<T> {
     fn put(&self, w: &mut Writer) {
         self.as_ref().put(w);

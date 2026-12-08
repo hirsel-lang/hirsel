@@ -1,0 +1,196 @@
+// A Live answer to the HostChild lookup turns a privately seated Bucket fork
+// into a group. The Fleet already holds P under the restored order, so the group
+// takes that seat and the founder's claim; its first wake opens the founded head.
+fn cache_bucket_fork(
+    mut h: Host,
+    class: ClassId,
+    place: String,
+    proof: Bytes,
+) -> Result[Option[GroupRow], Refused] waits {
+    let attempt = fresh_claim_attempt(h)
+    let made = store.run(
+        mut h.db,
+        None,
+        (
+            store.copy_env(h.t),
+            store.copy_env(class),
+            string.from(place),
+            store.copy_env(proof),
+            store.copy_env(h.catalog_instance),
+            take attempt,
+        ),
+        fn(mut tx, e) -> Result[Option[GroupRow], Refused] {
+            let t = view e.0
+            let Some(job) = st(store.fetch(tx, t.fork_jobs, e.2))? else {
+                return Ok(None)
+            }
+            let w = view job.handoff
+            let tag = bytebuf.view_inline(w.intent.attempt, 0, 16)
+            let Some(founder) = st(store.fetch(tx, t.bucket_founders, tag))? else {
+                return Ok(None)
+            }
+            let Some((claim, _)) = view founder.founded else {
+                return Error(Unknown)
+            }
+            let Some((receipt, launch)) = view founder.seat else {
+                return Error(Unknown)
+            }
+            let Some(IssuedNumber(q, Some(_))) = st(store.fetch(tx, t.fork_numbers, tag))? else {
+                return Error(Unknown)
+            }
+            let source = st(store.fetch(tx, t.bucket_fork_sources, tag))? ?=> |_| Unknown
+            let Some(plan) = view source.pinned else {
+                return Error(Unknown)
+            }
+            let mut line = st(store.fetch(tx, t.classes, e.1))? ?=> |_| Retiring
+            let hub = st(store.fetch(tx, t.groups, e.1.hub))? ?=> |_| Retiring
+            if option.is_none(founder.order)
+                || option.is_some(founder.failed)
+                || option.is_some(job.refusal)
+                || founder.place != q.place
+                || !same_class(source.class, e.1)
+                || source.destination != e.2
+                || q.group != e.2
+                || q.group_incarnation != job.incarnation
+                || w.grant.catalog != e.4
+                || w.grant.hub_incarnation != hub.incarnation
+                || hub.store_id != Some((w.grant.hub_store.hi, w.grant.hub_store.lo))
+                || hub.tenant != w.grant.tenant
+                || line.incarnation != w.grant.class_incarnation
+                || option.is_some(hub.retiring)
+                || option.is_some(line.ending)
+                || option.is_some(line.pending)
+                || digest_of(plan_bytes(receipt)) != e.3
+                || !approved_fork_point(line, job, plan.point) {
+                return Error(Denied("fork seat no longer matches the Hub lookup"))
+            }
+            // A sibling leaves its parent serving: only the child's Store and Place are unique.
+            {
+                let mut peers = store.range(tx, t.groups, Unbounded, Unbounded)
+                    ?=> |e| Store(take e)
+                while let Some((_, peer)) = st(store.next_in(tx, mut peers))? {
+                    if peer.store_id == Some((receipt.child.hi, receipt.child.lo)) {
+                        return Error(Exists)
+                    }
+                }
+            }
+            if option.is_some(st(store.fetch(tx, t.assignment_places, q.place))?) {
+                return Error(Exists)
+            }
+            let chosen = match view w.grant.template {
+                None => None,
+                Some(key) => held_template(line, key)
+            }
+            let spec = NewGroup(
+                name: string.from(e.2),
+                tenant: string.from(hub.tenant),
+                author: if option.is_some(chosen) {
+                    Untrusted
+                } else {
+                    hub.author
+                },
+                listen: "",
+                fronts: [],
+                memory: line.memory,
+                assembly: clone(launch.assembly),
+                activation: receipt.activation,
+                args: [],
+                record: None,
+            )
+            let mut g = add_group_rows(
+                mut tx,
+                t,
+                spec,
+                None,
+                Some(clone(e.1)),
+                Some(((claim.epoch, clone(claim.holder)), clone(e.5))),
+                Some(job.incarnation),
+            )?
+            let fill = runner.ChildFill(
+                key: clone(w.key),
+                seed: clone(w.seed),
+                digest: clone(w.intent.seed_digest),
+                template: clone(w.grant.template),
+                handed: Same,
+            )
+            let Some(order) = view founder.order else {
+                return Error(Unknown)
+            }
+            // The restored order stands where an ordinary seat keeps its Order signature.
+            let class_seat = operator.ClassSeatBinding(
+                place: q.place,
+                catalog: q.node,
+                incarnation: q.incarnation,
+                generation: q.generation,
+                hub: string.from(e.1.hub),
+                param: string.from(e.1.param),
+                child: string.from(e.2),
+                group_incarnation: q.group_incarnation,
+                revision: 0,
+                delete: false,
+            )
+            let class_seat = Some((class_seat_revision(class_seat, line), clone(order)))
+            fill_class_settings(mut tx, t, e.1, fill, hub, mut line, chosen, mut g)?
+            g.store_id = Some((receipt.child.hi, receipt.child.lo))
+            g.open_binding = Some(clone(launch.binding))
+            st(store.put(mut tx, t.groups, e.2, clone(g)))?
+            st(store.put(mut tx, t.restored_groups, g.incarnation, clone(launch)))?
+            let seat = AssignmentRow(
+                place: q.place,
+                incarnation: q.incarnation,
+                generation: q.generation,
+                group_incarnation: g.incarnation,
+                class_seat: take class_seat,
+                class_removal_owed: false,
+                journal_store: None,
+                seated_at: q.generation,
+                scope: clone(q.scope),
+            )
+            st(store.put(mut tx, t.assignment_places, q.place, string.from(e.2)))?
+            st(store.put(mut tx, t.assignments, e.2, take seat))?
+            settle_bucket_fork(mut tx, t, tag, e.2, job)?
+            Ok(Some(take g))
+        },
+    )
+    decided(mut h, take made)
+}
+
+// The published child owns P from here: the founder ledger, number and source
+// rows go, and only the reader's scratch drain stays charged.
+fn settle_bucket_fork(
+    mut tx: store.Tx,
+    t: Tables,
+    tag: Bytes,
+    place: String,
+    job: ForkJob,
+) -> Result[(), Refused] {
+    let tenant = view job.handoff.grant.tenant
+    if let Some(holder) = st(store.fetch(tx, t.bucket_readers, tag))? {
+        st(store.put(
+            mut tx,
+            t.fork_cleanup,
+            tag,
+            ForkCleanup(
+                tenant: string.from(tenant),
+                source: clone(holder),
+                target: group_of(place, job.incarnation),
+                expected: job.source_store,
+                capture: job.capture_bytes,
+                reseal: job.reseal_bytes,
+                fenced: true,
+                discard_destination: false,
+            ),
+        ))?
+    } else {
+        let mut u = usage_of(tx, t, tenant)?
+        u.fork_workers -= 1
+        u.fork_capture_bytes -= job.capture_bytes
+        u.fork_reseal_bytes -= job.reseal_bytes
+        st(store.put(mut tx, t.usage, tenant, take u))?
+    }
+    let _ = st(store.delete(mut tx, t.fork_numbers, tag))?
+    let _ = st(store.delete(mut tx, t.bucket_fork_sources, tag))?
+    let _ = st(store.delete(mut tx, t.bucket_founders, tag))?
+    let _ = st(store.delete(mut tx, t.fork_jobs, place))?
+    Ok(())
+}

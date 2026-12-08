@@ -143,6 +143,7 @@ impl<'a> Schema<'a> {
                     [self.offset + span.start as usize..self.offset + span.end as usize];
                 match text {
                     "StoreId" | "store.StoreId" => "CatalogStore".into(),
+                    "store.Claim" => "StoreClaim".into(),
                     "Bytes" => "Vec<u8>".into(),
                     "launcher.Attempt" => "Attempt".into(),
                     "launcher.Group" => "Group".into(),
