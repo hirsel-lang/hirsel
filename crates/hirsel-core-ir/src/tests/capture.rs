@@ -14,7 +14,7 @@ use crate::capture::{self, Frame, Name};
 /// 24 and slot `s0` at 32, 40 bytes in all. `f1` has no site and keeps no
 /// frame.
 #[test]
-fn capture_frame_homes_what_is_live_across_each_site() {
+pub(super) fn capture_frame_homes_what_is_live_across_each_site() {
     let source = r#"core v1
 sig g0 = (u64, u64) -> (u64, u64)
 sig g1 = (u64) -> (u64)

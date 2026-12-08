@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn frame_refunds_consume_only_the_admitted_charge() {
+pub(super) fn frame_refunds_consume_only_the_admitted_charge() {
     let fixture = r#"core v1
 sig g0 = () -> ()
 inst n0 = p@0/m/f [] []
@@ -59,7 +59,7 @@ b3:
 /// A release partition has its own row table. Its resumed runtime calls must
 /// use that table for task layout just as their signatures do for arguments.
 #[test]
-fn returnable_calls_use_the_partition_type_numbers() {
+pub(super) fn returnable_calls_use_the_partition_type_numbers() {
     struct Partition;
     impl renumber::Renumber for Partition {
         fn ty(&mut self, ty: TypeId) -> TypeId {
@@ -111,7 +111,7 @@ fn returnable_calls_use_the_partition_type_numbers() {
 /// A last-holder or erased-payload drop can unwind the activation. Its
 /// failure edge must refund bytes admitted for a live frame first.
 #[test]
-fn frame_obligations_require_refund_edges_for_nested_drop_failures() {
+pub(super) fn frame_obligations_require_refund_edges_for_nested_drop_failures() {
     for (field, fallible) in [
         ("rc t0", true),
         ("arc t0", true),

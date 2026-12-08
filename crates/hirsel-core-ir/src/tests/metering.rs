@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn metering_requires_a_step_on_each_source_loop_path() {
+pub(super) fn metering_requires_a_step_on_each_source_loop_path() {
     // Both paths advance the induction variable. Only one records its iteration.
     let source = r#"core v1
 sig g0 = (bool) -> ()
@@ -35,7 +35,7 @@ b5:
 }
 
 #[test]
-fn metering_requires_a_step_before_recursive_descent() {
+pub(super) fn metering_requires_a_step_before_recursive_descent() {
     let source = r#"core v1
 sig g0 = (u64) -> ()
 inst n0 = sample@1/count/down [] []
@@ -61,7 +61,7 @@ b2:
 }
 
 #[test]
-fn metering_checks_the_bound_and_precharge_of_a_scalar_repeat() {
+pub(super) fn metering_checks_the_bound_and_precharge_of_a_scalar_repeat() {
     let source = r#"core v1
 type t0 = own "sample@1/count/Array" { items: array 513 u64 }
 sig g0 = () -> () dest t0
@@ -127,7 +127,7 @@ b3:
 }
 
 #[test]
-fn sum_to_requires_its_user_loop_charge() {
+pub(super) fn sum_to_requires_its_user_loop_charge() {
     let sample = include_str!("../../samples/control.core");
     wf::module(&load("sum_to", sample)).unwrap();
     let unpaid = load("sum_to", &sample.replace("  step\n", ""));
@@ -284,7 +284,7 @@ fn sum_to_requires_its_user_loop_charge() {
 }
 
 #[test]
-fn strict_accepts_a_byte_fill_bounded_by_the_prepaid_ssa_count() {
+pub(super) fn strict_accepts_a_byte_fill_bounded_by_the_prepaid_ssa_count() {
     let source = r#"core v1
 type t0 = own "sample@1/count/Buf" { bytes: seq u8 }
 sig g0 = (&mut t0, u64, u8) -> ()
@@ -375,7 +375,7 @@ b4:
 }
 
 #[test]
-fn aggregate_repeat_pays_for_the_logical_size_of_each_copied_element() {
+pub(super) fn aggregate_repeat_pays_for_the_logical_size_of_each_copied_element() {
     let source = r#"core v1
 type t0 = own "sample@1/count/Pair" { x: u64, y: u64 }
 type t1 = own "sample@1/count/Pairs" { items: array 513 t0 }
@@ -423,7 +423,7 @@ b3:
 }
 
 #[test]
-fn a_dynamic_fill_is_paid_by_a_saturating_charge_on_its_count() {
+pub(super) fn a_dynamic_fill_is_paid_by_a_saturating_charge_on_its_count() {
     let source = r#"core v1
 type t0 = own "sample@1/count/Pair" { x: u64, y: u64 }
 type t1 = own "sample@1/count/Pairs" { items: seq t0 }
@@ -478,7 +478,7 @@ b4:
 }
 
 #[test]
-fn a_zero_sized_repeat_is_an_unpaid_cycle_until_its_instance_drops_it() {
+pub(super) fn a_zero_sized_repeat_is_an_unpaid_cycle_until_its_instance_drops_it() {
     // A generic fill at a zero-sized element: the charge is count x 0 units and the
     // latch has no store left, so nothing pays for its count iterations.
     let source = r#"core v1
@@ -527,7 +527,7 @@ b3:
 }
 
 #[test]
-fn a_clear_consumes_one_successful_copy_precharge() {
+pub(super) fn a_clear_consumes_one_successful_copy_precharge() {
     let source = r#"core v1
 sig g0 = (ptr(storage seq u8), u64) -> ()
 sig g1 = (u64, u64, u64) -> ()
@@ -574,7 +574,7 @@ b0(v0: ptr(storage seq u8), v1: u64):
 }
 
 #[test]
-fn strict_checks_mutual_calls_across_function_bodies() {
+pub(super) fn strict_checks_mutual_calls_across_function_bodies() {
     let source = r#"core v1
 sig g0 = (bool) -> ()
 inst n0 = sample@1/count/first [] []
@@ -606,7 +606,7 @@ b0(v0: bool):
 }
 
 #[test]
-fn strict_checks_sha_block_bytes_even_in_a_stepped_body() {
+pub(super) fn strict_checks_sha_block_bytes_even_in_a_stepped_body() {
     let source = r#"core v1
 type t0 = own "H" { w: array 5 u32 }
 sig g0 = (ptr(place t0), ptr(storage seq u8)) -> ()
@@ -643,7 +643,7 @@ b0(v0: ptr(place t0), v1: ptr(storage seq u8)):
 }
 
 #[test]
-fn slot_cursor_needs_a_paid_bound_and_positive_nonwrapping_progress() {
+pub(super) fn slot_cursor_needs_a_paid_bound_and_positive_nonwrapping_progress() {
     let source = r#"core v1
 sig g0 = (u64) -> ()
 sig g1 = (u64, u64, u64) -> ()
@@ -741,7 +741,7 @@ b3:
 }
 
 #[test]
-fn failure_drain_uses_the_initialized_allocation_and_its_paid_count() {
+pub(super) fn failure_drain_uses_the_initialized_allocation_and_its_paid_count() {
     let source = r#"core v1
 type t0 = own "sample@1/count/Element" { x: u64 }
 type t1 = own "sample@1/count/List" { items: seq t0 }
@@ -857,7 +857,7 @@ b8:
 }
 
 #[test]
-fn prepaid_phases_share_one_nonwrapping_cursor() {
+pub(super) fn prepaid_phases_share_one_nonwrapping_cursor() {
     let source = r#"core v1
 sig g0 = (u64, ptr(place u64)) -> ()
 sig g1 = (u64, u64, u64) -> ()
@@ -964,7 +964,7 @@ b6:
 }
 
 #[test]
-fn fused_room_binds_the_copy_to_one_fill() {
+pub(super) fn fused_room_binds_the_copy_to_one_fill() {
     let mut module = load("fill", include_str!("../../samples/steps.core"));
     residue::specialize(&mut module, None);
     residue::version(&mut module);
@@ -1023,7 +1023,7 @@ fn fused_room_binds_the_copy_to_one_fill() {
 }
 
 #[test]
-fn residue_projects_the_native_row_of_an_option_view() {
+pub(super) fn residue_projects_the_native_row_of_an_option_view() {
     let source = r#"core v1
 item i0 = sample@1/m/second
 type t0 = own "Row" { cells: array 2 u64 }

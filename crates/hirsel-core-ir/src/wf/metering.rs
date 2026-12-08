@@ -104,6 +104,8 @@ pub fn metering_checks_with_budget(
     budget: &Debit<'_>,
     checks: Checks,
 ) -> Result<(), Error> {
+    #[cfg(test)]
+    super::guard_kill::record(m, Some(checks));
     structural(m, budget, false)?;
     for f in &m.functions {
         if let Some(b) = &f.body {
@@ -130,6 +132,8 @@ pub fn specialized_module(m: &Module) -> R {
 
 /// Recheck a separately emitted unit against its resolved dependency contracts.
 pub fn specialized_unit(m: &Module, imported: &crate::extent::ViewImports) -> R {
+    #[cfg(test)]
+    super::guard_kill::record(m, None);
     structural(m, &crate::decode::DecodeBudget::built().debit(), true)
         .map_err(|e| e.to_string())?;
     for b in m.functions.iter().filter_map(|f| f.body.as_ref()) {

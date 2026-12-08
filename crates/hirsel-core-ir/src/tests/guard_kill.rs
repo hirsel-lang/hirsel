@@ -1,0 +1,139 @@
+//! PR-1: every guard of `wf.rs` refuses some body no other guard refuses. Each module
+//! the tests below hand `wf` is replayed with one `need` site silenced at a time; the
+//! site is killed when some outcome changes (another refusal, an acceptance, a panic).
+//! A site no body reaches, or whose silencing changes nothing, is a refusal no test
+//! names, or one an earlier guard already makes.
+
+use super::*;
+use crate::wf::guard_kill::{Site, recording, replay};
+use std::collections::BTreeMap;
+
+/// The tests whose bodies make the corpus, beside `own_proof::TESTS`.
+const CORPUS: &[fn()] = &[
+    hostile::wf_refuses_each_hostile_module_by_the_rule_it_breaks,
+    slot_markers_follow_liveness_round_loops_joins_and_failure_edges,
+    closed_type_identity_has_one_row_and_keeps_its_package,
+    every_sample_is_well_formed,
+    shared_slots_keep_every_use_inside_its_storage,
+    sharing_preserves_conditional_initialization,
+    well_formedness_rejects_producer_mistakes,
+    instance_identity_separates_closures_and_dictionaries,
+    only_core_marks_slots_and_finalizes_own_rows,
+    residue_joins_private_inputs_and_keeps_open_entries_unrestricted,
+    wf_pointer_root_refuses_cycles_and_charges_depth_budget,
+    injected_native_entry_failure_reaches_direct_callers,
+    mechanical_drop_proof_stops_at_handles_and_finalizers,
+    residue_admits_byte_step_into_vector_places,
+    capture::capture_frame_homes_what_is_live_across_each_site,
+    frame::frame_refunds_consume_only_the_admitted_charge,
+    frame::returnable_calls_use_the_partition_type_numbers,
+    frame::frame_obligations_require_refund_edges_for_nested_drop_failures,
+    metering::metering_requires_a_step_on_each_source_loop_path,
+    metering::metering_requires_a_step_before_recursive_descent,
+    metering::metering_checks_the_bound_and_precharge_of_a_scalar_repeat,
+    metering::sum_to_requires_its_user_loop_charge,
+    metering::strict_accepts_a_byte_fill_bounded_by_the_prepaid_ssa_count,
+    metering::aggregate_repeat_pays_for_the_logical_size_of_each_copied_element,
+    metering::a_dynamic_fill_is_paid_by_a_saturating_charge_on_its_count,
+    metering::a_zero_sized_repeat_is_an_unpaid_cycle_until_its_instance_drops_it,
+    metering::a_clear_consumes_one_successful_copy_precharge,
+    metering::strict_checks_mutual_calls_across_function_bodies,
+    metering::strict_checks_sha_block_bytes_even_in_a_stepped_body,
+    metering::slot_cursor_needs_a_paid_bound_and_positive_nonwrapping_progress,
+    metering::failure_drain_uses_the_initialized_allocation_and_its_paid_count,
+    metering::prepaid_phases_share_one_nonwrapping_cursor,
+    metering::fused_room_binds_the_copy_to_one_fill,
+    metering::residue_projects_the_native_row_of_an_option_view,
+    provenance::lent_frame_capacity_is_bounded_by_the_frame_slot,
+    provenance::lent_frame_carrier_index_cannot_pass_the_slot,
+    provenance::derived_address_keeps_the_byte_step_access_width,
+    provenance::descriptor_byte_steps_are_refused,
+    provenance::computed_static_byte_steps_are_refused,
+    provenance::stores_through_a_static_carrier_are_refused,
+    provenance::stores_through_a_slice_of_a_static_carrier_are_refused,
+    provenance::stores_through_a_maybe_static_carrier_are_refused,
+    provenance::length_read_before_a_shortening_store_does_not_bound_the_index,
+    provenance::length_read_before_grow_does_not_bound_the_index,
+];
+
+const WF: &str = include_str!("../wf.rs");
+
+/// The `need(` calls of `wf.rs`, as `(line, column)`, 1-based, and the first string
+/// of each call's message.
+fn sites(source: &str) -> BTreeMap<(u32, u32), String> {
+    let mut sites = BTreeMap::new();
+    for (i, line) in source.lines().enumerate() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        for (at, _) in line.match_indices("need(") {
+            let before = line[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                || line[..at].ends_with("fn ")
+            {
+                continue;
+            }
+            let offset = source.lines().take(i).map(|l| l.len() + 1).sum::<usize>() + at;
+            let message = source[offset..].split('"').nth(1).unwrap_or_default();
+            let column = line[..at].chars().count() + 1;
+            sites.insert((i as u32 + 1, column as u32), message.to_string());
+        }
+    }
+    sites
+}
+
+fn in_wf(site: Site) -> bool {
+    site.file().ends_with("src/wf.rs")
+}
+
+#[test]
+fn every_wf_guard_refuses_a_body_no_other_guard_refuses() {
+    let recorded = recording(|| {
+        let own = own_proof::TESTS.iter().map(|&(_, _, test)| test);
+        CORPUS.iter().copied().chain(own).for_each(|test| test());
+    });
+    let sites = sites(WF);
+    let mut reached: BTreeMap<(u32, u32), (Site, Vec<usize>)> = BTreeMap::new();
+    let mut outcomes = Vec::with_capacity(recorded.len());
+    for (i, module) in recorded.iter().enumerate() {
+        let (outcome, fired) = replay(module, None);
+        for site in fired.into_iter().filter(|&s| in_wf(s)) {
+            let key = (site.line(), site.column());
+            assert!(
+                sites.contains_key(&key),
+                "wf.rs:{}:{} refused but is no need( call the scan found",
+                key.0,
+                key.1
+            );
+            let (_, at) = reached.entry(key).or_insert((site, Vec::new()));
+            if at.last() != Some(&i) {
+                at.push(i);
+            }
+        }
+        outcomes.push(outcome);
+    }
+    let (mut unreached, mut redundant) = (Vec::new(), Vec::new());
+    for (&(line, column), message) in &sites {
+        let Some(&(site, ref modules)) = reached.get(&(line, column)) else {
+            unreached.push(format!("wf.rs:{line}: {message}"));
+            continue;
+        };
+        let killed = modules
+            .iter()
+            .any(|&i| replay(&recorded[i], Some(site)).0 != outcomes[i]);
+        if !killed {
+            redundant.push(format!("wf.rs:{line}: {message}"));
+        }
+    }
+    assert!(
+        unreached.is_empty() && redundant.is_empty(),
+        "{} of {} guards over {} bodies: no body reaches {}:\n{}\nsilencing changes no outcome for {}:\n{}",
+        unreached.len() + redundant.len(),
+        sites.len(),
+        recorded.len(),
+        unreached.len(),
+        unreached.join("\n"),
+        redundant.len(),
+        redundant.join("\n"),
+    );
+}

@@ -1,7 +1,7 @@
 use super::*;
 
 /// Each test of `tests/own*.rs`: its file, its name and the test.
-const TESTS: &[(&str, &str, fn())] = &[
+pub(super) const TESTS: &[(&str, &str, fn())] = &[
     (
         "own",
         "ownership_rejects_a_drop_repeated_on_its_failure_edge",

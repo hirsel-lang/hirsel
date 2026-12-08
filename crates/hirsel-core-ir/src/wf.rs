@@ -15,11 +15,15 @@ mod columns;
 use columns::field_wf;
 mod constant;
 mod descriptor;
+mod entry;
+pub use entry::{entry_params, entry_params_mut};
 mod error;
 use error::refuse;
 pub use error::{Error, Refusal, RefusalKind};
 pub(crate) mod facts;
 mod frame;
+#[cfg(test)]
+pub(crate) mod guard_kill;
 pub mod metering;
 mod own;
 pub(crate) mod own_flow;
@@ -34,7 +38,12 @@ mod written;
 
 type R = Result<(), String>;
 
+/// `Ok` when `ok`, else the refusal `msg` gives. Every refusal of a condition goes
+/// through here, so the guard-kill law can silence each site alone.
+#[cfg_attr(test, track_caller)]
 fn need(ok: bool, msg: impl FnOnce() -> String) -> R {
+    #[cfg(test)]
+    let ok = ok || guard_kill::silenced(std::panic::Location::caller());
     if ok { Ok(()) } else { Err(msg()) }
 }
 
@@ -285,43 +294,6 @@ fn core_fn(m: &Module, f: u32) -> bool {
         .is_some_and(|k| k.definition.package_is("core", "1"))
 }
 
-/// The value types a signature's entry block receives.
-pub fn entry_params(m: &Module, s: &Signature) -> Vec<Ty> {
-    let place_ptr = |place: PlaceTy| {
-        let pt = m
-            .pointees
-            .iter()
-            .position(|p| *p == Pointee::Place(place))
-            .map_or(PtRef(u32::MAX), |i| PtRef(i as u32));
-        Ty::Ptr(pt)
-    };
-    s.dest
-        .map(|t| place_ptr(PlaceTy::Declared(t)))
-        .into_iter()
-        .chain(s.params.iter().map(|p| match *p {
-            Param::Value(t) => t,
-            Param::Address { place, .. } => place_ptr(place),
-        }))
-        .collect()
-}
-
-/// The value types a signature's entry block receives, interning any missing place pointees.
-pub fn entry_params_mut(m: &mut Module, s: &Signature) -> Vec<Ty> {
-    let mut out = Vec::with_capacity(usize::from(s.dest.is_some()) + s.params.len());
-    if let Some(t) = s.dest {
-        out.push(Ty::Ptr(
-            m.intern_pointee(Pointee::Place(PlaceTy::Declared(t))),
-        ));
-    }
-    for p in &s.params {
-        out.push(match *p {
-            Param::Value(t) => t,
-            Param::Address { place, .. } => Ty::Ptr(m.intern_pointee(Pointee::Place(place))),
-        });
-    }
-    out
-}
-
 struct Ctx<'a> {
     m: &'a Module,
     b: &'a Body,
@@ -450,9 +422,9 @@ impl Ctx<'_> {
     /// reading it into its own slot or by dropping it in place, and writes it
     /// no other way.
     fn writes(&self, a: AddressId) -> R {
-        if self.ats.get(a.index()).is_some_and(|w| w.readonly) {
-            return Err(format!("a{}: writes a read-only place", a.0));
-        }
+        need(!self.ats.get(a.index()).is_some_and(|w| w.readonly), || {
+            format!("a{}: writes a read-only place", a.0)
+        })?;
         let loan = match self.root(a) {
             Some((AddressBase::Value(v), path)) if !path.contains(&Step::Deref) => {
                 self.views.iter().find(|&&(w, _)| w == v).map(|&(_, l)| l)
@@ -625,11 +597,8 @@ fn body_with_layouts(
                 need(s.index() < b.slots.len(), || format!("a{i}: unknown slot"))
                     .map_err(Error::Invalid)?
             }
-            AddressBase::Value(v) => need(
-                matches!(c.ty(v).map_err(Error::Invalid)?, Ty::Ptr(_)),
-                || format!("a{i}: base is not a pointer"),
-            )
-            .map_err(Error::Invalid)?,
+            // `places::address` refuses a base value out of range or not a pointer.
+            AddressBase::Value(_) => {}
             AddressBase::Address(x) => need(x.index() < i, || {
                 format!("a{i}: base address must come first")
             })
@@ -759,12 +728,12 @@ fn body_with_layouts(
         "instructions outside every block".into()
     })
     .map_err(Error::Invalid)?;
-    if let Some(v) = c.defined.iter().position(|n| *n != 1) {
-        return Err(Error::Invalid(format!(
-            "v{v} defined {} times",
-            c.defined[v]
-        )));
-    }
+    let twice = c.defined.iter().position(|n| *n != 1);
+    need(twice.is_none(), || {
+        let v = twice.unwrap_or_default();
+        format!("v{v} defined {} times", c.defined[v])
+    })
+    .map_err(Error::Invalid)?;
     let ats = c.ats;
     let roots = c.roots;
     drop(scratch);
@@ -1158,12 +1127,13 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
             c.writes(address)?;
             let info = &c.b.addresses[address.index()];
             let steps = info.steps.get(&c.b.pools.steps).unwrap_or_default();
-            if let Some(&Step::Seq(SeqWord::Data | SeqWord::Cap)) = steps.last() {
-                return Err(format!(
+            let word = matches!(steps.last(), Some(Step::Seq(SeqWord::Data | SeqWord::Cap)));
+            need(!word, || {
+                format!(
                     "a{}: carrier data and cap words are written only by carrier or grow",
                     address.0
-                ));
-            }
+                )
+            })?;
             need(c.place(address)? == PlaceTy::Value(c.ty(value)?), || {
                 "store type".into()
             })

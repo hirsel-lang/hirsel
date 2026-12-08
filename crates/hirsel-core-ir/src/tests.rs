@@ -3,6 +3,8 @@
 
 mod capture;
 mod frame;
+mod guard_kill;
+mod hostile;
 mod metering;
 mod own;
 mod own_proof;
@@ -777,20 +779,6 @@ b0:
 ";
     let err = wf::module(&parse(forged_len).unwrap()).expect_err("forged carrier length");
     assert!(err.contains("store to carrier len"), "{err}");
-}
-
-/// Bug: a constant silently truncated to its type (300 read as 44 in a u8).
-#[test]
-fn constants_out_of_range_are_refused() {
-    let m = |c: &str| {
-        let t = format!(
-            "core v1\nsig g0 = () -> (u8)\ninst n0 = p@0/m/f [] []\nfn f0 = n0 g0 {{\nb0:\n  v0: u8 = const {c}\n  return v0\n}}\n"
-        );
-        parse(&t)
-    };
-    assert!(m("255").is_ok());
-    assert!(m("256").is_err());
-    assert!(m("-1").is_err());
 }
 
 /// Bug: two instances of one generic share a link name (closures or dictionaries left

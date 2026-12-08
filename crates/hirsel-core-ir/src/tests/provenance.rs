@@ -17,7 +17,7 @@ fn accepted(text: &str) {
 /// `frame + round8(capacity × stride)`; nothing bounded it by the 152-byte slot.
 /// The bound is the frame list's 128 bytes: 16 `u64` elements.
 #[test]
-fn lent_frame_capacity_is_bounded_by_the_frame_slot() {
+pub(super) fn lent_frame_capacity_is_bounded_by_the_frame_slot() {
     let lent = "core v1
 type t0 = own \"FrameBytes\" { w: array 19 u64 }
 type t1 = scoped \"Buf\" { items: seq u64 }
@@ -51,7 +51,7 @@ b0:
 /// Bug (G-96 P0): a carrier over an unbounded lent frame block indexed past the
 /// slot. The block's bound is its alloc capacity, so the alloc is the refusal.
 #[test]
-fn lent_frame_carrier_index_cannot_pass_the_slot() {
+pub(super) fn lent_frame_carrier_index_cannot_pass_the_slot() {
     let lent = "core v1
 type t0 = own \"FrameBytes\" { w: array 19 u64 }
 type t1 = scoped \"Buf\" { items: seq u64 }
@@ -102,7 +102,7 @@ b2:
 /// base step as a 1-byte access; the derived field of a 800-byte row then wrote
 /// 792 bytes past the storage after only `v + 1 <= len`.
 #[test]
-fn derived_address_keeps_the_byte_step_access_width() {
+pub(super) fn derived_address_keeps_the_byte_step_access_width() {
     let mut fields = String::new();
     for i in 0..100 {
         fields.push_str(&format!("{}f{i}: u64", if i == 0 { "" } else { ", " }));
@@ -148,7 +148,7 @@ b3:
 
 /// Bug (G-96 P1): a `byte` step into a descriptor read any offset from it.
 #[test]
-fn descriptor_byte_steps_are_refused() {
+pub(super) fn descriptor_byte_steps_are_refused() {
     let read = "core v1
 static d0 = align 1 hex 6964
 sig g0 = (u64) -> (u64)
@@ -173,7 +173,7 @@ b0(v0: u64):
 
 /// Bug (G-96 P1): a `byte` step into a computed static read any offset from it.
 #[test]
-fn computed_static_byte_steps_are_refused() {
+pub(super) fn computed_static_byte_steps_are_refused() {
     let read = "core v1
 static d0 = computed u64 p@0/m/K
 sig g0 = (u64) -> (u64)
@@ -193,7 +193,7 @@ b0(v0: u64):
 
 /// Bug (G-96 P2): a store through a static carrier's storage wrote static data.
 #[test]
-fn stores_through_a_static_carrier_are_refused() {
+pub(super) fn stores_through_a_static_carrier_are_refused() {
     let write = "core v1
 type t0 = scoped \"Buf\" { items: seq u8 }
 static d0 = align 1 hex 6869
@@ -225,7 +225,7 @@ b0:
 /// Bug (G-96 P2): a slice of a static carrier has capacity `hi - lo`, so a store
 /// proven within that capacity still wrote static data.
 #[test]
-fn stores_through_a_slice_of_a_static_carrier_are_refused() {
+pub(super) fn stores_through_a_slice_of_a_static_carrier_are_refused() {
     let write = "core v1
 type t0 = scoped \"Buf\" { items: seq u8 }
 static d0 = align 1 hex 6869
@@ -264,7 +264,7 @@ b0:
 /// Bug (G-96 P2): a static carrier on one arm and an owned block on the other
 /// still reach the store after the join: the static fact is a may-fact.
 #[test]
-fn stores_through_a_maybe_static_carrier_are_refused() {
+pub(super) fn stores_through_a_maybe_static_carrier_are_refused() {
     let write = "core v1
 type t0 = scoped \"Buf\" { items: seq u8 }
 static d0 = align 1 hex 6869
@@ -317,7 +317,7 @@ b7:
 /// Bug (provenance slice 5): a length read before the carrier is shortened no
 /// longer bounds its storage.
 #[test]
-fn length_read_before_a_shortening_store_does_not_bound_the_index() {
+pub(super) fn length_read_before_a_shortening_store_does_not_bound_the_index() {
     let stale = "core v1
 type t0 = own \"List\" { items: seq u64 }
 sig g0 = (&mut t0, u64) -> (u64)
@@ -347,7 +347,7 @@ b2:
 /// Bug (provenance slice 5): a length read before `grow` no longer bounds the
 /// carrier's storage after it.
 #[test]
-fn length_read_before_grow_does_not_bound_the_index() {
+pub(super) fn length_read_before_grow_does_not_bound_the_index() {
     let stale = "core v1
 type t0 = own \"List\" { items: seq u64 }
 sig g0 = (&mut t0, u64, u64) -> (u64)
