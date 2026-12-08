@@ -59,6 +59,32 @@ def until(what, check, limit=60.0, interval=0.05):
     raise AssertionError(what)
 
 
+# `hirsel dev` stays up after a failed first build, watching for a fix, so the
+# wait must read these lines rather than run out its whole startup deadline.
+DEV_FIRST_BUILD_FAILED = re.compile(
+    r"^hirsel dev: (?:install )?build failed:|^hirsel dev .*: watching for changes\. Save a fix to try again\.$",
+    re.MULTILINE,
+)
+DEV_LISTENING = re.compile(r"service=public address=(127\.0\.0\.1:[0-9]+)")
+
+
+def wait_dev_listening(proc, log, limit=300.0, interval=0.05):
+    """Return the public address `hirsel dev` prints, failing as soon as it exits or its build fails."""
+    deadline = time.monotonic() + limit
+    while True:
+        text = log.read_text(errors="replace")
+        if match := DEV_LISTENING.search(text):
+            return match[1]
+        code = proc.poll()
+        if code is not None:
+            raise AssertionError(f"hirsel dev exited {code} before it listened\n{text}")
+        if failed := DEV_FIRST_BUILD_FAILED.search(text):
+            raise AssertionError(f"hirsel dev failed its first build ({failed[0]!r})\n{text}")
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"hirsel dev did not listen within {limit:.0f}s\n{text}")
+        time.sleep(interval)
+
+
 def run_cli(hirsel, env, *args, expected_code=0, stdin=None, binary_stdin=None, cwd=None):
     data = binary_stdin if binary_stdin is not None else (stdin.encode() if stdin is not None else None)
     proc = subprocess.run(
@@ -323,17 +349,8 @@ def scaffold_dev(hirsel, env, work):
             stdout=output, stderr=output,
         )
         try:
-            def listening():
-                text = log.read_text(errors="replace")
-                assert proc.poll() is None, text
-                match = re.search(r"service=public address=(127\.0\.0\.1:[0-9]+)", text)
-                return match[1] if match else None
-
-            try:
-                # Match the installed Place starter laws' cold dev startup deadline.
-                addr = until("scaffolded Place did not listen", listening, limit=300.0)
-            except AssertionError as err:
-                raise AssertionError(f"{err}\n{log.read_text(errors='replace')}") from err
+            # Match the installed Place starter laws' cold dev startup deadline.
+            addr = wait_dev_listening(proc, log, limit=300.0)
             wait_ready(addr, on_fail=lambda: log.read_text(errors="replace"))
             token, _ = run_cli(hirsel, env, "dev", "token", cwd=project)
             client_env = dict(env, HIRSEL_STARTER_TOKEN=token.strip().encode().hex())
