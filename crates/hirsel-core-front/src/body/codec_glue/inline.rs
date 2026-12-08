@@ -1,4 +1,5 @@
 use super::*;
+use hirsel_core_ir::CopyLen;
 
 impl Derive<'_> {
     /// The element and count of an `Inline[T, n]`, or of a `Simd[T, n]`, whose codec is
@@ -168,6 +169,10 @@ impl Derive<'_> {
                 &[Step::CaseField { case: 0, field: 0 }],
                 lane_place,
             );
+            c.inst(Inst::SetCase {
+                address: result,
+                case: 0,
+            });
             let offset = c.constant(index * v.lane().size());
             let to = Self::address(
                 c,
@@ -232,33 +237,47 @@ impl Derive<'_> {
             Self::unless_failed(c, slot, failed);
             let next = c.current();
             c.start(failed);
+            c.inst(Inst::SetCase {
+                address: result,
+                case: 0,
+            });
             if drop {
+                let arr_steps: &[Step] = if wrapped {
+                    &[Step::CaseField { case: 0, field: 0 }, Step::Field(0)]
+                } else {
+                    &[Step::CaseField { case: 0, field: 0 }]
+                };
+                let arr = Self::address(
+                    c,
+                    AddressBase::Address(result),
+                    arr_steps,
+                    PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+                );
+                let head = c.block(&[Ty::Scalar(Scalar::U64)]);
+                let body = c.block(&[]);
+                let done = c.block(&[]);
+                c.jump(head, &[index]);
+                c.start(head);
+                let j = c.params(head)[0];
+                let zero = c.constant(0);
+                let more = c.compare(CompareOp::Gt, j, zero);
+                c.branch(more, body, done);
+                c.start(body);
                 let one = c.constant(1);
-                for_elements(c, index, |c, i| {
-                    let remaining = c.binary(BinaryOp::Sub, index, i);
-                    let earlier = c.binary(BinaryOp::Sub, remaining, one);
-                    let steps: &[Step] = if wrapped {
-                        &[
-                            Step::CaseField { case: 0, field: 0 },
-                            Step::Field(0),
-                            Step::Index(earlier),
-                        ]
-                    } else {
-                        &[Step::CaseField { case: 0, field: 0 }, Step::Index(earlier)]
-                    };
-                    let address = Self::address(
-                        c,
-                        AddressBase::Address(result),
-                        steps,
-                        PlaceTy::Declared(part.ty),
-                    );
-                    c.inst(Inst::Drop {
-                        address,
-                        ty: part.ty,
-                        fail: None,
-                    });
-                    Ok(())
-                })?;
+                let earlier = c.binary(BinaryOp::Sub, j, one);
+                let address = Self::address(
+                    c,
+                    AddressBase::Address(arr),
+                    &[Step::Index(earlier)],
+                    PlaceTy::Declared(part.ty),
+                );
+                c.inst(Inst::Drop {
+                    address,
+                    ty: part.ty,
+                    fail: None,
+                });
+                c.jump(head, &[earlier]);
+                c.start(done);
             }
             Self::decode_error(c, slot, result, error);
             Self::returns(c);
@@ -271,6 +290,10 @@ impl Derive<'_> {
                     &[Step::CaseField { case: 0, field: 0 }],
                     place,
                 );
+                c.inst(Inst::SetCase {
+                    address: result,
+                    case: 0,
+                });
                 let steps: &[Step] = if wrapped {
                     &[
                         Step::CaseField { case: 0, field: 0 },
@@ -284,7 +307,7 @@ impl Derive<'_> {
                 c.inst(Inst::Copy {
                     to,
                     from,
-                    bytes: stride,
+                    len: CopyLen::Whole,
                 });
             }
             Ok(())
@@ -294,16 +317,19 @@ impl Derive<'_> {
     }
 
     pub(super) fn decode_error(c: &mut Code, slot: AddressId, result: AddressId, error: TypeId) {
+        let field = [Step::CaseField { case: 1, field: 0 }];
+        let place = PlaceTy::Declared(error);
+        let from = Self::address(c, AddressBase::Address(slot), &field, place);
         c.inst(Inst::SetCase {
             address: result,
             case: 1,
         });
-        let field = [Step::CaseField { case: 1, field: 0 }];
-        let place = PlaceTy::Declared(error);
         let to = Self::address(c, AddressBase::Address(result), &field, place);
-        let from = Self::address(c, AddressBase::Address(slot), &field, place);
-        let bytes = c.field_size(&FieldTy::Inline(TypeRef(error.0)));
-        c.inst(Inst::Copy { to, from, bytes });
+        c.inst(Inst::Copy {
+            to,
+            from,
+            len: CopyLen::Whole,
+        });
     }
 }
 

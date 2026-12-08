@@ -21,6 +21,7 @@ enum At<'a> {
     Env(TypeId),
     PtrVal(c::PtId),
     Array(&'a FieldTy, u64),
+    Words,
 }
 
 fn fixed(layouts: &[RecipeRow], id: TypeId) -> Result<&Fixed> {
@@ -49,6 +50,12 @@ fn field_at<'a>(input: &c::Module, t: &'a FieldTy) -> At<'a> {
         FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t) => At::Counted(TypeId(t.0)),
         FieldTy::Ptr(pt) => At::PtrVal(*pt),
         FieldTy::Array(e, n) => At::Array(e, *n),
+        FieldTy::Locator(_)
+        | FieldTy::Text
+        | FieldTy::FixedSpan(_)
+        | FieldTy::SeqSpan(_)
+        | FieldTy::IndexedSpan(_)
+        | FieldTy::FrozenBytes => At::Words,
         _ => At::Other,
     }
 }
@@ -112,7 +119,11 @@ impl<'c> Function<'_, '_, 'c> {
     }
     fn next_at(&self, at: At<'c>, step: Step, ty: PlaceTy) -> Result<At<'c>> {
         Ok(match step {
-            Step::Byte(_) | Step::Index(_) => place_at(self.input, ty),
+            Step::Byte(_) => place_at(self.input, ty),
+            Step::Index(_) => match at {
+                At::Array(e, _) => field_at(self.input, e),
+                _ => place_at(self.input, ty),
+            },
             Step::Seq(_) => At::Other,
             Step::Deref => match at {
                 At::Pointer(t) => At::Declared(t),
@@ -137,6 +148,7 @@ impl<'c> Function<'_, '_, 'c> {
                     1 => At::Declared(t),
                     _ => unreachable!("env payload field"),
                 },
+                At::Words => At::Other,
                 At::Declared(t) => field_at(
                     self.input,
                     &self.input.types[t.index()].fields(None).unwrap()[f as usize].ty,
@@ -212,6 +224,7 @@ impl<'c> Function<'_, '_, 'c> {
                         1 => self.offset_address(ptr, 8),
                         _ => unreachable!("env payload field"),
                     },
+                    At::Words => self.offset_address(ptr, u64::from(f) * 8),
                     At::Declared(t) => {
                         let offset = fixed(self.layouts, t)?.offsets[0][f as usize];
                         self.offset_address(ptr, offset)
@@ -226,7 +239,12 @@ impl<'c> Function<'_, '_, 'c> {
                     self.offset_address(ptr, offset)
                 }
                 Step::Index(v) => {
-                    let stride = storage(self.input, self.layouts, a.ty)?.0;
+                    let stride = match at {
+                        At::Array(e, _) => {
+                            hirsel_core_layout::field_size(&self.input.types, self.layouts, e).0
+                        }
+                        _ => storage(self.input, self.layouts, a.ty)?.0,
+                    };
                     let index = self.get(v);
                     let index = self.resize(index, types::I64, false);
                     let offset = self.b.ins().imul_imm_s(index, stride as i64);

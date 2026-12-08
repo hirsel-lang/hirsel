@@ -60,14 +60,14 @@ impl ReturnSlots {
                 .iter()
                 .rposition(|i| !matches!(i, Inst::StorageDead { .. }));
             if let Some(j) = last
-                && let Inst::Copy {
-                    to,
-                    from,
-                    bytes: size,
-                } = code[j]
+                && let Inst::Copy { to, from, len } = code[j]
                 && b.addresses[to.index()].ty == place
                 && b.addresses[from.index()].ty == place
-                && constants[size.index()] == Some(bytes)
+                && match len {
+                    CopyLen::Whole => true,
+                    CopyLen::Bytes(size) => constants[size.index()] == Some(bytes),
+                    CopyLen::Elements(_) => false,
+                }
             {
                 ends.push((block.insts.start as usize + j, to, from));
             }

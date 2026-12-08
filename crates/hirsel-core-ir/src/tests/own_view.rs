@@ -33,7 +33,7 @@ b1:
   live s0
   address a3
   v4: u64 = held_size t2
-  copy a3, a2, v4
+  copy a3, a2, whole
   live s1
   address a4
   v5: bool = const true
@@ -110,12 +110,12 @@ b0(v0: u64, v1: ptr(place t0)):
   branch v2, b1, b2
 b1:
   live s0
-  copy a0, a1, v7
+  copy a0, a1, whole
   v3: ptr(place t0) = pointer a0
   jump b3(v3)
 b2:
   live s1
-  copy a2, a1, v7
+  copy a2, a1, whole
   v5: ptr(place t0) = pointer a2
   jump b3(v5)
 b3(v4: ptr(place t0)):
@@ -127,7 +127,7 @@ b4:
 {clear}  jump b6(v4)
 b5:
   live s2
-  copy a3, a1, v7
+  copy a3, a1, whole
   v11: ptr(place t0) = pointer a3
   jump b6(v11)
 b6(v6: ptr(place t0)):
@@ -181,14 +181,14 @@ b0(v0: ptr(place t1), v1: ptr(place t1), v2: u64):
   v4: bool = eq v2, v3
   v5: u64 = held_size t1
   live s0
-  copy a2, a0, v5
+  copy a2, a0, whole
   branch v4, b1, b2
 b1:
 {rewrite}  v6: ptr(place t1) = pointer a2
   jump b3(v6)
 b2:
   live s1
-  copy a3, a1, v5
+  copy a3, a1, whole
   v7: ptr(place t1) = pointer a3
   jump b3(v7)
 b3(v8: ptr(place t1)):
@@ -204,5 +204,5 @@ b3(v8: ptr(place t1)):
         error.contains("b3: a4: drops a view-derived place"),
         "{error}"
     );
-    wf::module(&load("rewritten", &body("  copy a2, a1, v5\n"))).unwrap();
+    wf::module(&load("rewritten", &body("  copy a2, a1, whole\n"))).unwrap();
 }

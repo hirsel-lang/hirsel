@@ -15,10 +15,10 @@ fn check_unaligned_copies() {
             source,
             "fn f{size} = n{size} g0 {{
   slot s0 = t0
-  addr a0 = s0 byte v8 : u8
+  addr a0 = s0 field 0 index v8 : u8
   addr a1 = s0 byte v3 : u8
   addr a2 = v7 byte v3 : u8
-  addr a3 = s0 byte v13 : u8
+  addr a3 = s0 field 0 index v13 : u8
   addr a4 = s0 byte v2 : u8
   addr a5 = s0 byte v4 : u8
 b0(v0: u64):
@@ -50,8 +50,8 @@ b3:
   store a5, v12
   address a1
   address a2
-  copy a1, a2, v1
-  jump b4(v2, v2)
+  v25: bool = lt v1, v4
+  branch v25, b7, b8
 b4(v13: u64, v14: u64):
   v15: bool = lt v13, v5
   branch v15, b5, b6
@@ -71,6 +71,11 @@ b6:
   v23: u8 = read a5
   dead s0
   return v14, v22, v23
+b7:
+  copy a1, a2, bytes v1
+  jump b4(v2, v2)
+b8:
+  raise bounds
 }}"
         )
         .unwrap();
@@ -119,7 +124,7 @@ b0(v0: ptr(place t0)):
   address a1
   set_case a0, 0
   v1: u64 = const 1048577
-  copy a1, a0, v1
+  copy a1, a0, whole
   dead s0
   return
 }
@@ -149,7 +154,7 @@ b0(v0: ptr(place t1), v1: u64, v2: u64):
   address a6
   store a6, v1
   v5: u64 = const 24
-  copy a1, a0, v5
+  copy a1, a0, whole
   dead s0
   return
 }

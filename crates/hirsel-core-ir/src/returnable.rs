@@ -978,11 +978,10 @@ fn build(
         saved.insert(address, (evaluated, cell, saved_ptr_ty));
     }
     // A return copies the result out of the record.
-    let dest_out = dest.map(|(d, t, home, size)| {
-        let bytes = b.konst(u64_, size);
+    let dest_out = dest.map(|(d, t, home, _size)| {
         let to = b.address(AddressBase::Value(d), &[], PlaceTy::Declared(t));
         let from = b.address(AddressBase::Value(home), &[], PlaceTy::Declared(t));
-        (to, from, bytes)
+        (to, from)
     });
     let (_, pointers) = prologue_plan(old);
     for &k in &pointers {
@@ -1509,7 +1508,7 @@ fn build(
                 }
             }
             Terminator::Return(r) => {
-                if let Some((to, from, bytes)) = dest_out {
+                if let Some((to, from)) = dest_out {
                     b.emit(Inst::Address {
                         address: to,
                         fail: None,
@@ -1518,7 +1517,11 @@ fn build(
                         address: from,
                         fail: None,
                     });
-                    b.emit(Inst::Copy { to, from, bytes });
+                    b.emit(Inst::Copy {
+                        to,
+                        from,
+                        len: CopyLen::Whole,
+                    });
                 }
                 let values: Vec<ValueId> = r
                     .get(&old.pools.values)

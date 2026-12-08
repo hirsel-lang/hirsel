@@ -528,9 +528,43 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         Some(())
     }
     fn frame_copy(&mut self, to: ValueId, from: ValueId, bytes: ValueId, n: NodeId) {
-        let bytes_ty = PlaceTy::Value(Ty::Scalar(Scalar::U8));
-        let to = self.address(AddressBase::Value(to), &[], bytes_ty, n);
-        let from = self.address(AddressBase::Value(from), &[], bytes_ty, n);
-        self.inst(Inst::Copy { to, from, bytes }, n);
+        let place_for = |e: &Emitter, ty: Ty| match e.pointee_of(ty) {
+            Some(Pointee::Place(p)) => *p,
+            _ => PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+        };
+        let to_place = place_for(&self.e, self.b.values[to.index()]);
+        let from_place = place_for(&self.e, self.b.values[from.index()]);
+        let fixed_side = matches!(
+            self.e.pointee_of(self.b.values[to.index()]),
+            Some(Pointee::Place(_))
+        ) || matches!(
+            self.e.pointee_of(self.b.values[from.index()]),
+            Some(Pointee::Place(_))
+        );
+        if fixed_side {
+            let max = self
+                .konst(
+                    Ty::Scalar(Scalar::U64),
+                    hirsel_core_layout::FRAME_LIST_BYTES,
+                    n,
+                )
+                .unwrap();
+            let fits = self.list_compare(CompareOp::Le, bytes, max, n);
+            let (ok, bad) = (self.new_block(&[]), self.new_block(&[]));
+            self.list_branch(fits, ok, bad, n);
+            self.start(bad);
+            self.end(Terminator::Unreachable, Some(n));
+            self.start(ok);
+        }
+        let to = self.address(AddressBase::Value(to), &[], to_place, n);
+        let from = self.address(AddressBase::Value(from), &[], from_place, n);
+        self.inst(
+            Inst::Copy {
+                to,
+                from,
+                len: hirsel_core_ir::CopyLen::Bytes(bytes),
+            },
+            n,
+        );
     }
 }

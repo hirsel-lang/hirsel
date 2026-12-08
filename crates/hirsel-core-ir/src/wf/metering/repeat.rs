@@ -120,21 +120,30 @@ fn unit(
                 _ => return Ok(None),
             },
             // One element's bytes, sized by the copied place's own type.
-            Inst::Copy { to, bytes, .. } => {
-                match (body.addresses[to.index()].ty, facts.definition(bytes)) {
-                    (
-                        PlaceTy::Declared(t),
+            Inst::Copy { to, len, .. } => match (body.addresses[to.index()].ty, len) {
+                (PlaceTy::Declared(t), CopyLen::Whole) => match layouts.logical(m, t)? {
+                    Some(bytes) => Some(bytes),
+                    None => return Ok(None),
+                },
+                (PlaceTy::Value(Ty::Scalar(s)), CopyLen::Whole) => Some(s.size()),
+                (PlaceTy::Value(Ty::Ptr(_)), CopyLen::Whole) => Some(8),
+                (PlaceTy::Value(Ty::Vector(v)), CopyLen::Whole) => Some(v.size()),
+                (PlaceTy::Declared(t), CopyLen::Bytes(bytes))
+                    if matches!(
+                        facts.definition(bytes),
                         Some(Inst::LayoutConst {
                             query: LayoutQuery::HeldSize(held),
                             ..
-                        }),
-                    ) if *held == t => match layouts.logical(m, t)? {
+                        }) if *held == t
+                    ) =>
+                {
+                    match layouts.logical(m, t)? {
                         Some(bytes) => Some(bytes),
                         None => return Ok(None),
-                    },
-                    _ => return Ok(None),
+                    }
                 }
-            }
+                _ => return Ok(None),
+            },
             Inst::Binary {
                 result,
                 op: BinaryOp::Add,

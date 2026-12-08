@@ -3323,8 +3323,7 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `ownership_rejects_dead_anchor_and_escaping_local_returns/escape_dest_view`: refused by a check the model does not have: b0: returns a view anchored on a local slot
 * `memmove_requires_plain_operands_and_preserves_plain_sources/plain`: tracks no place, so the analysis checks nothing
 * `memmove_requires_plain_operands_and_preserves_plain_sources/resource`: refused before the analysis has tables: a1: move requires plain operands
-* `memmove_requires_plain_operands_and_preserves_plain_sources/resource_2`: refused before the analysis has tables: a0: move requires plain operands
-* `memmove_requires_plain_operands_and_preserves_plain_sources/resource_3`: refused before the analysis has tables: a0: move requires plain operands
+* `memmove_requires_plain_operands_and_preserves_plain_sources/resource_2`: refused before the analysis has tables: a1: move requires plain operands
 * `mutable_call_checks_the_places_carried_by_block_parameters/siblings`: tracks no place, so the analysis checks nothing
 * `mutable_call_checks_the_places_carried_by_block_parameters/same`: refused before the analysis has tables: a3: a mut place overlaps argument 1
 * `an_edge_into_the_entry_block_keeps_each_pointer_parameter/rebound`: refused before the analysis has tables: an edge into b0 gives pointer parameter v1 v7

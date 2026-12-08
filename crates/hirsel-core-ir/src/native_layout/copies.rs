@@ -32,8 +32,11 @@ pub fn split(
     sig: Option<&Signature>,
     to: AddressId,
     from: AddressId,
-    bytes: Option<u64>,
+    len: crate::CopyLen,
 ) -> Option<Split> {
+    if len != crate::CopyLen::Whole {
+        return None;
+    }
     let PlaceTy::Declared(t) = body.addresses[to.index()].ty else {
         return None;
     };
@@ -42,7 +45,6 @@ pub fn split(
     };
     if body.addresses[from.index()].ty != PlaceTy::Declared(t)
         || matches!(module.types[t.index()].repr, Repr::Resource | Repr::Region)
-        || bytes != Some(f.size)
     {
         return None;
     }

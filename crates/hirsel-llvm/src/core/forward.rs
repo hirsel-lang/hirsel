@@ -178,12 +178,14 @@ impl<'a> Forwarding<'a> {
                     address,
                     fail: None,
                 } if self.body.addresses[address.index()].steps.len == 0 => {}
-                Inst::Copy { to, from, bytes } => {
+                Inst::Copy { to, from, len } => {
                     let (source, target, size) = staged.take()?;
-                    if self.root(from) != Some(source)
-                        || self.root(to) != Some(target)
-                        || constants[bytes.index()] != Some(size)
-                    {
+                    let len_ok = match len {
+                        CopyLen::Whole => true,
+                        CopyLen::Bytes(bytes) => constants[bytes.index()] == Some(size),
+                        CopyLen::Elements(_) => false,
+                    };
+                    if self.root(from) != Some(source) || self.root(to) != Some(target) || !len_ok {
                         return None;
                     }
                 }

@@ -253,12 +253,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             value: off,
         });
         let from = self.address(AddressBase::Value(t.value), &[], PlaceTy::Declared(t.id), n);
-        let bytes = self.native_size(t.id, n);
         self.inst(
             Inst::Copy {
                 to: storage,
                 from,
-                bytes,
+                len: hirsel_core_ir::CopyLen::Whole,
             },
             n,
         );
@@ -350,12 +349,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 Some(at) => at,
                 None => self.address(AddressBase::Value(t.value), &[], PlaceTy::Declared(t.id), n),
             };
-            let bytes = self.native_size(t.id, n);
             self.inst(
                 Inst::Copy {
                     to: storage,
                     from,
-                    bytes,
+                    len: hirsel_core_ir::CopyLen::Whole,
                 },
                 n,
             );

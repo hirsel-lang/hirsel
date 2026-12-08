@@ -34,11 +34,17 @@ pub(super) fn scalar_copies(module: &Module, recipes: &[RecipeRow], body: &mut B
         for i in range.start as usize..(range.start + range.len) as usize {
             c.anchor = anchors[i];
             match old[i] {
-                Inst::Copy { bytes, .. } if constants.get(&bytes) == Some(&0) => {}
-                Inst::Copy { to, from, bytes }
-                    if let Some(t) = place_scalar(module, c.body.addresses[to.index()].ty)
-                        && place_scalar(module, c.body.addresses[from.index()].ty) == Some(t)
-                        && constants.get(&bytes) == Some(&width(t)) =>
+                Inst::Copy {
+                    len:
+                        hirsel_core_ir::CopyLen::Bytes(bytes) | hirsel_core_ir::CopyLen::Elements(bytes),
+                    ..
+                } if constants.get(&bytes) == Some(&0) => {}
+                Inst::Copy {
+                    to,
+                    from,
+                    len: hirsel_core_ir::CopyLen::Whole,
+                } if let Some(t) = place_scalar(module, c.body.addresses[to.index()].ty)
+                    && place_scalar(module, c.body.addresses[from.index()].ty) == Some(t) =>
                 {
                     let value = c.load(from, t);
                     c.store(to, value);

@@ -684,8 +684,21 @@ impl Dfn<'_, '_> {
                 let at = self.reach(&p, wsize(t));
                 self.store(&ty(t), &x, &at, 1);
             }
-            Inst::Copy { to, from, bytes } | Inst::Move { to, from, bytes } => {
-                let n = self.word(bytes);
+            Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+                let to_ty = body.addresses[to.index()].ty;
+                let n = match len {
+                    CopyLen::Whole => int(self.place(to_ty)?.0),
+                    CopyLen::Elements(count) => {
+                        let stride = self.place(to_ty)?.0;
+                        let c = self.word(count);
+                        if stride == 1 {
+                            c
+                        } else {
+                            self.bin(Binary::Mul, &Type::I64, &c, &int(stride))
+                        }
+                    }
+                    CopyLen::Bytes(bytes) => self.word(bytes),
+                };
                 let to = self.addr(to);
                 let from = self.addr(from);
                 let to = self.checked_span(&to, &n);
@@ -995,6 +1008,7 @@ impl Dfn<'_, '_> {
                         };
                         (int(0), int(0), int(if zst { u64::MAX } else { 0 }))
                     }
+                    CarrierKind::MapStrongEmpty => (int(1), int(0), int(0)),
                     CarrierKind::Block {
                         block,
                         len,

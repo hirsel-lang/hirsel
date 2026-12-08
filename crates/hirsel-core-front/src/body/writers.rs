@@ -371,6 +371,21 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     }
     /// `Ok(child)` of the frame `{blob, start}` into `to`.
     fn ok_child(&mut self, to: AddressId, blob: ValueId, start: ValueId, n: NodeId) -> Option<()> {
+        let id = if matches!(self.b.values[blob.index()], Ty::Ptr(_)) {
+            let bits = self.value(Ty::Scalar(Scalar::U64));
+            self.inst(
+                Inst::Convert {
+                    result: bits,
+                    flag: None,
+                    operand: blob,
+                    mode: ConvertMode::PtrToInt,
+                },
+                n,
+            );
+            bits
+        } else {
+            blob
+        };
         self.inst(
             Inst::SetCase {
                 address: to,
@@ -379,7 +394,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             n,
         );
         let ok = [Step::CaseField { case: 0, field: 0 }];
-        self.put_word(AddressBase::Address(to), &ok, 0, blob, n)?;
+        self.put_word(AddressBase::Address(to), &ok, 0, id, n)?;
         self.put_word(AddressBase::Address(to), &ok, 8, start, n)
     }
     fn poison_writer(&mut self, state: ValueId, n: NodeId) -> Option<()> {
@@ -518,15 +533,25 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(good);
         let blob_ty = self.e.byte_storage_ptr();
         let child = [Step::CaseField { case: 0, field: 0 }];
-        let id = self.word_at(AddressBase::Address(at), &child, 0, blob_ty, n)?;
-        let id = self.read_bits(id, blob_ty, n);
+        let id = self.word_at(AddressBase::Address(at), &child, 0, u64t, n)?;
+        let id = self.read_bits(id, u64t, n);
         let offset = self.word_at(AddressBase::Address(at), &child, 8, u64t, n)?;
         let offset = self.read_bits(offset, u64t, n);
         let blob = self.state_word(state, 0, blob_ty, n)?;
+        let blob_id = self.value(u64t);
+        self.inst(
+            Inst::Convert {
+                result: blob_id,
+                flag: None,
+                operand: blob,
+                mode: ConvertMode::PtrToInt,
+            },
+            n,
+        );
         let start = self.frame_word(frame, 1, u64t, n);
         let done = self.frame_word(frame, 3, u64t, n);
         // MEM-4: the child must be the one of the frame handed out.
-        let same = self.test(CompareOp::Eq, id, blob, n);
+        let same = self.test(CompareOp::Eq, id, blob_id, n);
         self.or_bounds(same, n);
         let here = self.test(CompareOp::Eq, offset, start, n);
         self.or_bounds(here, n);
@@ -782,7 +807,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Inst::Copy {
                 to,
                 from,
-                bytes: len,
+                len: hirsel_core_ir::CopyLen::Bytes(len),
             },
             n,
         );
@@ -1139,7 +1164,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Inst::Copy {
                 to: data,
                 from,
-                bytes,
+                len: hirsel_core_ir::CopyLen::Bytes(bytes),
             },
             n,
         );
@@ -1433,8 +1458,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
         }
     }
-    /// The case of the `Option[Child]` at `o` (1 is `Some`) and its payload's address.
-    fn opt_child(&mut self, o: ValueId, ty: TyId, n: NodeId) -> Option<(ValueId, AddressId)> {
+    /// The case of the `Option[Child]` at `o` (1 is `Some`), its address and payload row.
+    fn opt_child(
+        &mut self,
+        o: ValueId,
+        ty: TyId,
+        n: NodeId,
+    ) -> Option<(ValueId, AddressId, TypeId)> {
         let id = self.place_row(ty, "a built-in operand without a place is not built", n)?;
         let at = self.address(AddressBase::Value(o), &[], PlaceTy::Declared(id), n);
         let case = self.value(Ty::Scalar(Scalar::U32));
@@ -1449,13 +1479,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let some = self.test(CompareOp::Eq, case, one, n);
         let words = self.t.mk(TyKind::Array(scalar(Scalar::U64), 2));
         let wid = self.place_row(words, "a builder's words without a place are not built", n)?;
-        let payload = self.address(
-            AddressBase::Address(at),
-            &[Step::CaseField { case: 1, field: 0 }],
-            PlaceTy::Declared(wid),
-            n,
-        );
-        Some((some, payload))
+        Some((some, at, wid))
     }
     /// Go on only when the child at `base` is one of the destination `id` (MEM-4).
     fn check_child(&mut self, base: AddressBase, id: ValueId, n: NodeId) -> Option<()> {
@@ -1611,10 +1635,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             match *p {
                 Piece::Link(c) => self.check_child(AddressBase::Value(c), id, n)?,
                 Piece::OptLink(o, ty) => {
-                    let (some, payload) = self.opt_child(o, ty, n)?;
+                    let (some, at, wid) = self.opt_child(o, ty, n)?;
                     let (yes, after) = (self.new_block(&[]), self.new_block(&[]));
                     self.branch(some, yes, after, n);
                     self.start(yes);
+                    let payload = self.address(
+                        AddressBase::Address(at),
+                        &[Step::CaseField { case: 1, field: 0 }],
+                        PlaceTy::Declared(wid),
+                        n,
+                    );
                     self.check_child(AddressBase::Address(payload), id, n)?;
                     self.jump(after, &[], n);
                     self.start(after);
@@ -1681,7 +1711,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     w
                 }
                 Piece::OptLink(o, ty) => {
-                    let (some, payload) = self.opt_child(o, ty, n)?;
+                    let (some, at, wid) = self.opt_child(o, ty, n)?;
                     let (yes, no, after) = (
                         self.new_block(&[]),
                         self.new_block(&[]),
@@ -1689,6 +1719,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     );
                     self.branch(some, yes, no, n);
                     self.start(yes);
+                    let payload = self.address(
+                        AddressBase::Address(at),
+                        &[Step::CaseField { case: 1, field: 0 }],
+                        PlaceTy::Declared(wid),
+                        n,
+                    );
                     self.store_link(blob, pos, w, AddressBase::Address(payload), n)?;
                     self.jump(after, &[], n);
                     self.start(no);

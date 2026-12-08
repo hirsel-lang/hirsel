@@ -1132,26 +1132,19 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         ty: Ty,
         n: NodeId,
     ) -> ValueId {
-        // Past a gap or a diverging point nothing is emitted, and the value is unused.
-        let Some(offset) = self.konst(Ty::Scalar(Scalar::U64), offset, n) else {
-            return self.value(ty);
-        };
-        let address = self.address(
-            AddressBase::Value(header),
-            &[Step::Byte(offset)],
-            PlaceTy::Value(ty),
-            n,
-        );
-        let result = self.value(ty);
-        self.inst(
-            Inst::Read {
-                result,
-                address,
-                mode: ReadMode::Bits,
-            },
-            n,
-        );
-        result
+        if let Some(address) = self.word_at(AddressBase::Value(header), &[], offset, ty, n) {
+            let result = self.value(ty);
+            self.inst(
+                Inst::Read {
+                    result,
+                    address,
+                    mode: ReadMode::Bits,
+                },
+                n,
+            );
+            return result;
+        }
+        self.value(ty)
     }
     pub(super) fn field_ty(&mut self, ty: TyId, i: u32) -> Option<TyId> {
         match self.t.kind(self.bare(ty)).clone() {

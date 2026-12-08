@@ -884,6 +884,7 @@ pub fn version_unit(m: &mut Module, imported: &crate::extent::ViewImports) {
 }
 
 fn insert_all(m: &mut Module) {
+    let recipes = hirsel_core_layout::compute(&m.types).unwrap_or_default();
     for i in 0..m.functions.len() {
         if !m.functions[i]
             .body
@@ -892,9 +893,16 @@ fn insert_all(m: &mut Module) {
         {
             continue;
         }
-        let mut body = m.functions[i].body.take().unwrap();
+        let sig_id = m.functions[i].signature;
+        let orig = m.functions[i].body.take().unwrap();
+        let mut body = orig.clone();
         insert(m, &mut body);
-        m.functions[i].body = Some(body);
+        let sig = &m.signatures[sig_id.index()];
+        if wf::facts::check_body_facts(m, sig, &body, &recipes).is_err() {
+            m.functions[i].body = Some(orig);
+        } else {
+            m.functions[i].body = Some(body);
+        }
     }
 }
 

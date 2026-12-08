@@ -55,6 +55,7 @@ impl Derive<'_> {
                 });
                 for (i, case) in cs.into_iter().enumerate() {
                     c.start(c.body.edges[arms[i].edge.index()].target);
+                    let mut pairs = Vec::with_capacity(case.fields.len());
                     for (j, f) in case.fields.into_iter().enumerate() {
                         let x = c.field_addr(
                             self.module,
@@ -74,7 +75,10 @@ impl Derive<'_> {
                             j as u32,
                             &f.ty,
                         )?;
-                        self.equal_field(c, op, &f.ty, x, y, no)?;
+                        pairs.push((f.ty, x, y));
+                    }
+                    for (fty, x, y) in pairs {
+                        self.equal_field(c, op, &fty, x, y, no)?;
                     }
                     c.jump(done, &[]);
                 }
@@ -168,7 +172,7 @@ impl Derive<'_> {
                 c.require(on, no);
             }
             FieldTy::RegionRef(t) => {
-                let nty = node_ptr(self.module, FieldTy::Inline(*t));
+                let nty = byte_storage_ptr(self.module);
                 let x = c.read_at(a, nty);
                 let y = c.read_at(b, nty);
                 self.equal_type(c, op, TypeId(t.0), x, y, no)?;
@@ -210,11 +214,9 @@ impl Derive<'_> {
         let on = c.compare(CompareOp::Lt, i, len);
         c.branch(on, body, done);
         c.start(body);
-        let stride = c.field_size(item);
-        let offset = c.mul(i, stride);
         let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let x = c.byte_addr(a, offset, place);
-        let y = c.byte_addr(b, offset, place);
+        let x = c.addr_at(a, &[Step::Index(i)], place);
+        let y = c.addr_at(b, &[Step::Index(i)], place);
         self.equal_field(c, op, item, x, y, no)?;
         let one = c.constant(1);
         let next = c.binary(BinaryOp::Add, i, one);

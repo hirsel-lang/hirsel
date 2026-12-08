@@ -245,7 +245,7 @@ fn roles_hold_or_stop_the_run() {
     // another carrier: element 0 is written through s0's data and read back (5)
     // through s1's, the same bytes under two carriers.
     let moved = run(
-        "sig g0 = () -> (u8)\ninst n0 = core@1/m/k [] []\nfn f0 = n0 g0 {\n  slot s0 = t0\n  slot s1 = t0\n  addr a0 = s0 field 0 seq data : ptr(storage seq u8)\n  addr a1 = s0 field 0 seq len : u64\n  addr a2 = s0 field 0 seq cap : u64\n  addr a3 = v6 index v0 : u8\n  addr a4 = s1 : t0\n  addr a5 = s0 : t0\n  addr a6 = s1 field 0 seq data : ptr(storage seq u8)\n  addr a7 = v9 index v0 : u8\nb0:\n  live s0\n  live s1\n  v0: u64 = const 0\n  v1: u64 = const 8\n  v2: u64 = const 16\n  v3: u64 = const 1\n  v4: ptr(storage seq u8), v5: u64 = alloc for seq u8 capacity v1 align 8 charge v1\n  address a0\n  address a1\n  address a2\n  store a0, v4\n  store a1, v3\n  store a2, v1\n  v6: ptr(storage seq u8) = read a0\n  v7: u8 = const 5\n  address a3\n  store a3, v7\n  v8: u64 = const 24\n  address a4\n  address a5\n  copy a4, a5, v8\n  address a6\n  v9: ptr(storage seq u8) = read a6\n  address a7\n  v10: u8 = read a7\n  free v4 charge v1\n  dead s1\n  dead s0\n  return v10\n}\n",
+        "sig g0 = () -> (u8)\ninst n0 = core@1/m/k [] []\nfn f0 = n0 g0 {\n  slot s0 = t0\n  slot s1 = t0\n  addr a0 = s0 field 0 seq data : ptr(storage seq u8)\n  addr a1 = s0 field 0 seq len : u64\n  addr a2 = s0 field 0 seq cap : u64\n  addr a3 = v6 index v0 : u8\n  addr a4 = s1 : t0\n  addr a5 = s0 : t0\n  addr a6 = s1 field 0 seq data : ptr(storage seq u8)\n  addr a7 = v9 index v0 : u8\nb0:\n  live s0\n  live s1\n  v0: u64 = const 0\n  v1: u64 = const 8\n  v2: u64 = const 16\n  v3: u64 = const 1\n  v4: ptr(storage seq u8), v5: u64 = alloc for seq u8 capacity v1 align 8 charge v1\n  address a0\n  address a1\n  address a2\n  store a0, v4\n  store a1, v3\n  store a2, v1\n  v6: ptr(storage seq u8) = read a0\n  v7: u8 = const 5\n  address a3\n  store a3, v7\n  v8: u64 = const 24\n  address a4\n  address a5\n  copy a4, a5, whole\n  address a6\n  v9: ptr(storage seq u8) = read a6\n  address a7\n  v10: u8 = read a7\n  free v4 charge v1\n  dead s1\n  dead s0\n  return v10\n}\n",
         0,
         &[],
     );
@@ -276,7 +276,7 @@ fn roles_hold_or_stop_the_run() {
             "static d0 = align 1 hex 05\nsig g0 = (&mut t0, &mut t0) -> (u8)\nsig g1 = () -> (u8)\nsig g2 = (&mut t0, &mut t0) -> ()\ninst n0 = core@1/m/f [] []\ninst n1 = core@1/m/main [] []\ninst n2 = core@1/m/swap [] []\n\
              fn f0 = n0 g0 {{\n  addr a0 = v0 field 0 seq data : ptr(storage seq u8)\n  addr a1 = v1 field 0 seq data : ptr(storage seq u8)\n  addr a2 = v3 index v2 : u8\n{head}b0(v0: ptr(place t0), v1: ptr(place t0)):\n  v2: u64 = const 0\n  address a0\n  address a1\n  v3: ptr(storage seq u8) = read a0\n  address a2\n  v4: u8 = read a2\n{mid}{tail}}}\n\
              fn f1 = n1 g1 {{\n  slot s0 = t0\n  slot s1 = t0\n  addr a0 = s0 : t0\n  addr a1 = s0 field 0 seq data : ptr(storage seq u8)\n  addr a2 = s0 field 0 seq len : u64\n  addr a3 = s0 field 0 seq cap : u64\n  addr a4 = s1 : t0\n  addr a5 = s1 field 0 seq data : ptr(storage seq u8)\n  addr a6 = s1 field 0 seq len : u64\n  addr a7 = s1 field 0 seq cap : u64\n{extra_addrs}b0:\n  live s0\n  live s1\n  v0: u64 = const 0\n  v1: u64 = const 8\n  v2: u64 = const 16\n  v3: u64 = const 1\n  address a0\n  address a1\n  address a2\n  address a3\n  address a4\n  address a5\n  address a6\n  address a7\n{setup}  {res}: u8 = call f0 g0 (&a0, &a4)\n{fini}  dead s1\n  dead s0\n  return {res}\n}}\n\
-             fn f2 = n2 g2 {{\n  slot s0 = t0\n  addr a0 = s0 : t0\n  addr a1 = v0 : t0\n  addr a2 = v1 : t0\nb0(v0: ptr(place t0), v1: ptr(place t0)):\n  live s0\n  v2: u64 = const 24\n  address a0\n  address a1\n  address a2\n  copy a0, a1, v2\n  copy a1, a2, v2\n  copy a2, a0, v2\n  dead s0\n  return\n}}\n"
+             fn f2 = n2 g2 {{\n  slot s0 = t0\n  addr a0 = s0 : t0\n  addr a1 = v0 : t0\n  addr a2 = v1 : t0\nb0(v0: ptr(place t0), v1: ptr(place t0)):\n  live s0\n  v2: u64 = const 24\n  address a0\n  address a1\n  address a2\n  copy a0, a1, whole\n  copy a1, a2, whole\n  copy a2, a0, whole\n  dead s0\n  return\n}}\n"
         );
         let r = run(&text, 1, &[]);
         (text, r)
@@ -376,7 +376,7 @@ fn roles_hold_or_stop_the_run() {
     // Bug: a carrier copied whole stays sealed. b := a, then b[0] is a's 5.
     let (_, copied) = two(
         &format!("{}  addr a4 = v0 : t0\n  addr a5 = v1 : t0\n", read_b(6)),
-        "  address a4\n  address a5\n  v5: u64 = const 24\n  copy a5, a4, v5\n",
+        "  address a4\n  address a5\n  v5: u64 = const 24\n  copy a5, a4, whole\n",
         &sum(6),
         false,
     );

@@ -672,7 +672,7 @@ signature each callable row states and the pointee each pointer states. A reader
 Each value has exactly one encoding: a reader refuses a LEB128 number with a redundant byte,
 an unknown tag, a list out of its required order or with a repeat, or bytes left over at the
 end. Decoding and re-encoding a body gives the same bytes. Its
-**body hash** is `H("hirsel.code-body.v8", body)`. Positions and hints go to the body's
+**body hash** is `H("hirsel.code-body.v9", body)`. Positions and hints go to the body's
 **annex** instead, in the body's order: each entry names a position of that body, and an annex
 whose entries do not match its body's instructions, terminators and calls in number and kind is
 malformed. Each terminator's entry also says whether it is a source decision (a coverage site,
@@ -796,7 +796,7 @@ The current code domains are:
 | input | domain |
 |---|---|
 | annex | `hirsel.code-annex.v10` |
-| body | `hirsel.code-body.v8` |
+| body | `hirsel.code-body.v9` |
 | group | `hirsel.code-group.v2` |
 | address | `hirsel.code-address.v1` |
 | builtin | `hirsel.code-builtin.v1` |

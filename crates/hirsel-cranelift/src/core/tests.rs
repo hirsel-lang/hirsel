@@ -248,7 +248,7 @@ fn fixed_append_copy_does_not_spill_the_index_through_a_libc_call() {
         "core v1\nsig g0 = (ptr(storage seq u8), ptr(storage seq u8), u64) -> (u64)\n\
         inst n0 = test@0/append/copy [] []\nfn f0 = n0 g0 {\n\
         addr a0 = v0 index v2 : u8\naddr a1 = v1 : u8\nb0(v0: ptr(storage seq u8), v1: ptr(storage seq u8), v2: u64):\n\
-        v3: u64 = const 88\naddress a0\naddress a1\ncopy a0, a1, v3\n\
+        v3: u64 = const 88\naddress a0\naddress a1\ncopy a0, a1, bytes v3\n\
         v4: u64 = const 1\nv5: u64 = wrapping_add v2, v4\nreturn v5\n}\n",
     )
     .unwrap();

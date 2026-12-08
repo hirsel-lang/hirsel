@@ -55,12 +55,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             n,
         );
         let at = self.runtime_field(to, &[Step::CaseField { case: 1, field: 0 }], payload, n)?;
-        let bytes = self.konst(word, 24, n)?;
         self.inst(
             Inst::Copy {
                 to: at,
                 from: rev,
-                bytes,
+                len: hirsel_core_ir::CopyLen::Whole,
             },
             n,
         );

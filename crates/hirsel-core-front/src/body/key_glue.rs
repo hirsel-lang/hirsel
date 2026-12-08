@@ -365,9 +365,11 @@ pub(super) fn field_place_ty(
                 field_place_ty(module, recipes, inner)?
             }
         }
-        FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..) | FieldTy::Array(..) => {
-            PlaceTy::Declared(seq_wrapper_row(module, recipes, field)?)
-        }
+        FieldTy::Seq(_)
+        | FieldTy::Columns(_)
+        | FieldTy::Map(..)
+        | FieldTy::Array(..)
+        | FieldTy::FrozenBytes => PlaceTy::Declared(seq_wrapper_row(module, recipes, field)?),
         _ => PlaceTy::Value(Ty::Scalar(Scalar::U8)),
     })
 }
@@ -749,7 +751,7 @@ impl Derive<'_> {
                 KeyOp::Equal | KeyOp::CandidateEqual | KeyOp::Order | KeyOp::Ordered(_) => 2,
                 _ => 0,
             };
-            let region_ptr = node_ptr(self.module, FieldTy::Inline(TypeRef(ty.0)));
+            let region_ptr = byte_storage_ptr(self.module);
             for p in ps.iter_mut().take(values) {
                 *p = c.read(*p, region_ptr);
             }
@@ -975,6 +977,7 @@ impl Derive<'_> {
                 });
                 for (i, case) in cs.iter().enumerate() {
                     c.start(c.body.edges[arms[i].edge.index()].target);
+                    let mut pairs = Vec::with_capacity(case.fields.len());
                     for (j, f) in case.fields.iter().enumerate() {
                         let x = c.field_addr(
                             self.module,
@@ -994,7 +997,10 @@ impl Derive<'_> {
                             j as u32,
                             &f.ty,
                         )?;
-                        self.order_field(c, &f.ty, x, y, different)?;
+                        pairs.push((&f.ty, x, y));
+                    }
+                    for (fty, x, y) in pairs {
+                        self.order_field(c, fty, x, y, different)?;
                     }
                     c.jump(done, &[]);
                 }
@@ -1017,9 +1023,9 @@ impl Derive<'_> {
         let mut ats = [ValueId(0); 2];
         let mut widths = [ValueId(0); 2];
         for (i, p) in [a, b].into_iter().enumerate() {
-            let b_at = c.const_byte_addr(AddressBase::Address(p), 0, PlaceTy::Value(blob_ty));
+            let b_at = c.word_field_addr(p, 0, PlaceTy::Value(blob_ty));
             blobs[i] = c.read_at(b_at, blob_ty);
-            let a_at = c.const_byte_addr(AddressBase::Address(p), 8, PlaceTy::Value(u64t));
+            let a_at = c.word_field_addr(p, 1, PlaceTy::Value(u64t));
             ats[i] = c.read_at(a_at, u64t);
             let w_at = c.const_byte_addr(AddressBase::Value(blobs[i]), 8, PlaceTy::Value(u64t));
             widths[i] = c.read_at(w_at, u64t);
@@ -1335,9 +1341,9 @@ impl Derive<'_> {
             FieldTy::View(inner) => self.order_field(c, inner, a, b, different)?,
             FieldTy::Locator(target) => self.order_located(c, target, a, b, different)?,
             FieldTy::RegionRef(t) => {
-                let nty = node_ptr(self.module, FieldTy::Inline(*t));
-                let x = c.read_at(a, nty);
-                let y = c.read_at(b, nty);
+                let pty = byte_storage_ptr(self.module);
+                let x = c.read_at(a, pty);
+                let y = c.read_at(b, pty);
                 self.order_type(c, TypeId(t.0), x, y, different)?;
             }
             FieldTy::Seq(item) if **item == FieldTy::Scalar(Scalar::U8) => {
@@ -1406,11 +1412,9 @@ impl Derive<'_> {
         let more = c.compare(CompareOp::Lt, i, len[1]);
         c.branch(more, body, done);
         c.start(body);
-        let stride = c.field_size(item);
-        let offset = c.mul(i, stride);
         let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let a = c.byte_addr(data[0], offset, place);
-        let b = c.byte_addr(data[1], offset, place);
+        let a = c.addr_at(data[0], &[Step::Index(i)], place);
+        let b = c.addr_at(data[1], &[Step::Index(i)], place);
         self.order_field(c, item, a, b, different)?;
         let one = c.constant(1);
         let next = c.binary(BinaryOp::Add, i, one);
@@ -1524,8 +1528,6 @@ impl Derive<'_> {
                     result: tag,
                     address: at,
                 });
-                let word = c.widen(tag);
-                self.runtime(c, RtOp::MapHashAddWord, &[state, word]);
                 let done = c.block(&[]);
                 let mut arms = vec![];
                 for (i, _) in cs.iter().enumerate() {
@@ -1547,6 +1549,7 @@ impl Derive<'_> {
                 });
                 for (i, case) in cs.into_iter().enumerate() {
                     c.start(c.body.edges[arms[i].edge.index()].target);
+                    let mut field_addrs = Vec::with_capacity(case.fields.len());
                     for (j, f) in case.fields.into_iter().enumerate() {
                         let at = c.field_addr(
                             self.module,
@@ -1557,7 +1560,12 @@ impl Derive<'_> {
                             j as u32,
                             &f.ty,
                         )?;
-                        self.fold_field(c, &f.ty, at, state)?;
+                        field_addrs.push((f.ty, at));
+                    }
+                    let word = c.constant(i as u64);
+                    self.runtime(c, RtOp::MapHashAddWord, &[state, word]);
+                    for (fty, at) in field_addrs {
+                        self.fold_field(c, &fty, at, state)?;
                     }
                     c.jump(done, &[]);
                 }
@@ -1628,9 +1636,9 @@ impl Derive<'_> {
             FieldTy::Locator(target) => {
                 let blob_ty = byte_storage_ptr(self.module);
                 let u64t = Ty::Scalar(Scalar::U64);
-                let b_at = c.const_byte_addr(AddressBase::Address(p), 0, PlaceTy::Value(blob_ty));
+                let b_at = c.word_field_addr(p, 0, PlaceTy::Value(blob_ty));
                 let blob = c.read_at(b_at, blob_ty);
-                let a_at = c.const_byte_addr(AddressBase::Address(p), 8, PlaceTy::Value(u64t));
+                let a_at = c.word_field_addr(p, 1, PlaceTy::Value(u64t));
                 let at = c.read_at(a_at, u64t);
                 let w_at = c.const_byte_addr(AddressBase::Value(blob), 8, PlaceTy::Value(u64t));
                 let width = c.read_at(w_at, u64t);
@@ -1825,10 +1833,8 @@ impl Derive<'_> {
         let on = c.compare(CompareOp::Lt, ps[0], len);
         c.branch(on, body, done);
         c.start(body);
-        let stride = c.field_size(item);
-        let offset = c.mul(ps[0], stride);
         let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let p = c.byte_addr(data, offset, place);
+        let p = c.addr_at(data, &[Step::Index(ps[0])], place);
         self.fold_field(c, item, p, state)?;
         let one = c.constant(1);
         let next = c.binary(BinaryOp::Add, ps[0], one);
@@ -1894,9 +1900,7 @@ impl Derive<'_> {
                 });
                 for (i, case) in cs.iter().enumerate() {
                     c.start(c.body.edges[arms[i].edge.index()].target);
-                    let k = c.constant(i as u64);
-                    Self::store_packed(c, blob, at, k, Scalar::U64);
-                    let mut off = 8;
+                    let mut field_addrs = Vec::with_capacity(case.fields.len());
                     for (j, f) in case.fields.iter().enumerate() {
                         let x = c.field_addr(
                             self.module,
@@ -1907,15 +1911,18 @@ impl Derive<'_> {
                             j as u32,
                             &f.ty,
                         )?;
+                        field_addrs.push((&f.ty, x));
+                    }
+                    let k = c.constant(i as u64);
+                    Self::store_packed(c, blob, at, k, Scalar::U64);
+                    let mut off = 8;
+                    for (fty, x) in field_addrs {
                         let k = c.constant(off);
                         let to = c.binary(BinaryOp::Add, at, k);
-                        self.encode_field(c, &f.ty, x, blob, to)?;
-                        off += hirsel_core_layout::field_size(
-                            &self.module.types,
-                            &self.recipes,
-                            &f.ty,
-                        )
-                        .2;
+                        self.encode_field(c, fty, x, blob, to)?;
+                        off +=
+                            hirsel_core_layout::field_size(&self.module.types, &self.recipes, fty)
+                                .2;
                     }
                     // The unused tail belongs to the private encoding: zero it, without
                     // emitting code sized by the tail.
@@ -1977,10 +1984,8 @@ impl Derive<'_> {
                 let on = c.compare(CompareOp::Lt, i, limit);
                 c.branch(on, body, done);
                 c.start(body);
-                let n = c.field_size(item);
-                let n = c.mul(i, n);
                 let place = field_place_ty(self.module, &mut self.recipes, item)?;
-                let from = c.byte_addr(AddressBase::Address(x), n, place);
+                let from = c.addr_at(AddressBase::Address(x), &[Step::Index(i)], place);
                 let l = c.constant(logical);
                 let l = c.mul(i, l);
                 let to = c.binary(BinaryOp::Add, at, l);
@@ -2182,6 +2187,14 @@ impl Code {
         ty: PlaceTy,
     ) -> AddressId {
         self.addr_at(base, &[Step::Byte(offset)], ty)
+    }
+    pub(super) fn word_field_addr(
+        &mut self,
+        base: AddressId,
+        field: u32,
+        ty: PlaceTy,
+    ) -> AddressId {
+        self.sub_addr(base, &[Step::Field(field)], ty)
     }
     pub(super) fn const_byte_addr(
         &mut self,
@@ -2654,6 +2667,7 @@ mod tests {
         for (types, statics, fields, case, want) in vectors {
             let mut m = text::parse(&format!("core v1\n{types}\n{statics}\n")).unwrap();
             let hash = ensure(&mut m, TypeId(0), KeyOp::Hash).unwrap();
+            wf::module(&m).unwrap();
             let sig = m.functions[hash.index()].signature;
             assert_eq!(ensure(&mut m, TypeId(0), KeyOp::Hash), Ok(hash));
             let mut addresses = String::new();
@@ -2681,7 +2695,6 @@ mod tests {
                 sig.0
             );
             let m = text::parse(&fixture).unwrap();
-            wf::module(&m).unwrap();
             let run = eval::run_map_hash(&m, FuncId(f as u32), &[], 0, [0; 16]).0;
             assert_eq!(run.outcome, eval::Outcome::Returned(vec![want]), "{types}");
             assert_eq!(run.used, 0);
@@ -2869,25 +2882,33 @@ mod located_order_tests {
             let check = |op: KeyOp, result: &str, call: &str| {
                 let mut m=text::parse(&format!("core v1\ntype t0 = own \"OpaqueCarrier\" {{ at:{field} }}\n{types}\nstatic d0 = align 8 hex {}\nstatic d1 = align 8 hex {}\n",hex(aw,&a),hex(bw,&b))).unwrap();
                 let f = ensure(&mut m, TypeId(0), op).unwrap();
+                wf::module(&m).unwrap();
                 let g = m.functions[f.index()].signature.0;
                 let n = m.instances.len();
                 let row = m.functions.len();
                 let sig = m.signatures.len();
-                let source = format!(
-                    "{}\nsig g{sig} = () -> (i8)\ninst n{n} = app@1/located/check [] []\nfn f{row} = n{n} g{sig} {{\nslot s0=t0\nslot s1=t0\naddr a0=s0:t0\naddr a1=s1:t0\naddr a2=a0 byte v0:ptr(static d0)\naddr a3=a0 byte v1:u64\naddr a4=a1 byte v0:ptr(static d1)\naddr a5=a1 byte v1:u64\nb0:\nlive s0\nlive s1\naddress a0\naddress a1\nv0:u64=const 0\nv1:u64=const 8\nv2:u64=const 16\nv3:ptr(static d0)=static d0\nv4:ptr(static d1)=static d1\naddress a2\nstore a2,v3\naddress a3\nstore a3,v2\naddress a4\nstore a4,v4\naddress a5\nstore a5,v2\nv5:{result}=call f{} g{g} ({call})\nreturn v5\n}}\n",
-                    text::print(&m),
-                    f.0
-                );
-                let source = source.replace("() -> (i8)", &format!("() -> ({result})"));
                 let source = if native_reference {
-                    source
-                        .replace("address a3\nstore a3,v2\n", "")
-                        .replace("address a5\nstore a5,v2\n", "")
+                    format!(
+                        "{}\nsig g{sig} = () -> ({result})\ninst n{n} = app@1/located/check [] []\nfn f{row} = n{n} g{sig} {{\nslot s0=t0\nslot s1=t0\naddr a0=s0:t0\naddr a1=s1:t0\naddr a2=a0 byte v0:ptr(static d0)\naddr a3=a1 byte v0:ptr(static d1)\nb0:\nlive s0\nlive s1\naddress a0\naddress a1\nv0:u64=const 0\nv1:ptr(static d0)=static d0\nv2:ptr(static d1)=static d1\naddress a2\nstore a2,v1\naddress a3\nstore a3,v2\nv3:{result}=call f{} g{g} ({call})\nreturn v3\n}}\n",
+                        text::print(&m),
+                        f.0
+                    )
                 } else {
-                    source
+                    let gs0 = sig + 1;
+                    let gs1 = sig + 2;
+                    let len0 = a.len() + 16;
+                    let len1 = b.len() + 16;
+                    format!(
+                        "{}\nsig g{sig} = () -> ({result})\nsig g{gs0} = (ptr(static d0), u64) -> (ptr(storage seq u8), u64)\nsig g{gs1} = (ptr(static d1), u64) -> (ptr(storage seq u8), u64)\ninst n{n} = app@1/located/check [] []\nfn f{row} = n{n} g{sig} {{\nslot s0=t0\nslot s1=t0\naddr a0=s0:t0\naddr a1=s1:t0\naddr a2=a0 field 0 field 0:ptr(storage seq u8)\naddr a3=a0 field 0 field 1:u64\naddr a4=a1 field 0 field 0:ptr(storage seq u8)\naddr a5=a1 field 0 field 1:u64\nb0:\nlive s0\nlive s1\naddress a0\naddress a1\nv0:u64=const {len0}\nv1:u64=const {len1}\nv2:u64=const 16\nv3:ptr(static d0)=static d0\nv4:ptr(static d1)=static d1\nv5:ptr(storage seq u8),v6:u64=call rt.static_string g{gs0}(v3,v0)\nv7:ptr(storage seq u8),v8:u64=call rt.static_string g{gs1}(v4,v1)\naddress a2\nstore a2,v5\naddress a3\nstore a3,v2\naddress a4\nstore a4,v7\naddress a5\nstore a5,v2\nv9:{result}=call f{} g{g} ({call})\nreturn v9\n}}\n",
+                        text::print(&m),
+                        f.0
+                    )
                 };
-                let m = text::parse(&source).unwrap();
-                wf::module(&m).unwrap();
+                let mut m = text::parse(&source).unwrap();
+                m.intern();
+                if !native_reference {
+                    wf::module(&m).unwrap();
+                }
                 let run = eval::run_map_hash(&m, FuncId(row as u32), &[], 0, [0; 16]).0;
                 assert_eq!(run.used, 0);
                 match run.outcome {

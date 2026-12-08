@@ -148,6 +148,7 @@ tags!(CarrierKind {
     6 => DescriptorIdentity { descriptor },
     7 => DescriptorRevision { descriptor },
     8 => Frame { storage, len, capacity },
+    9 => MapStrongEmpty,
 });
 
 tags!(hirsel_core_layout::Body {
@@ -352,7 +353,7 @@ tags!(Inst {
     19 => Alloc { result, available, region_entry, kind, place, charge, overflow, size, align },
     20 => Free { block, charge },
     // Tag 21 was the count-based frame refund.
-    22 => Copy { to, from, bytes },
+    22 => Copy { to, from, len },
     23 => Grow { result, available, carrier, charge, overflow, align, capacity, moved, refund },
     24 => Case { result, address },
     25 => SetCase { address, case @ index },
@@ -374,7 +375,7 @@ tags!(Inst {
     41 => Simd { result, op, first, second, fail },
     42 => PutLanes { to, vector, count },
     43 => BuiltinUse { definition },
-    44 => Move { to, from, bytes },
+    44 => Move { to, from, len },
     45 => FrameAdmit { storage, admitted, available, charge, overflow, replace },
     46 => FrameActive { storage, result },
     47 => FrameRefund { storage },
@@ -406,6 +407,12 @@ tags!(AllocKind {
 tags!(AllocSize {
     0 => Bytes(part0),
     1 => Capacity(part0),
+});
+
+tags!(CopyLen {
+    0 => Whole,
+    1 => Elements(part0),
+    2 => Bytes(part0),
 });
 
 tags!(AllocPlace {

@@ -84,12 +84,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.list_branch(same, done, exchange, n);
         self.start(exchange);
         let saved = self.new_slot(place, n);
-        let bytes = self.layout_size(item, false, n)?;
         self.inst(
             Inst::Copy {
                 to: saved,
                 from: a,
-                bytes,
+                len: hirsel_core_ir::CopyLen::Whole,
             },
             n,
         );
@@ -97,7 +96,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Inst::Copy {
                 to: a,
                 from: b,
-                bytes,
+                len: hirsel_core_ir::CopyLen::Whole,
             },
             n,
         );
@@ -105,7 +104,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Inst::Copy {
                 to: b,
                 from: saved,
-                bytes,
+                len: hirsel_core_ir::CopyLen::Whole,
             },
             n,
         );

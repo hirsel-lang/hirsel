@@ -73,6 +73,8 @@ pub(super) enum At {
     Array(Box<FieldTy>, u64),
     /// The `seq` field of a carrier row, with its element.
     Seq(Box<FieldTy>),
+    /// A built-in multi-word field (`Locator`, `Text`, `*Span`, `FrozenBytes`): 8-byte words.
+    Words,
     Other,
 }
 impl FunctionEmitter<'_> {
@@ -131,6 +133,12 @@ impl FunctionEmitter<'_> {
             FieldTy::Ptr(pt) => At::PtrVal(*pt),
             FieldTy::Array(e, n) => At::Array(e.clone(), *n),
             FieldTy::Seq(e) => At::Seq(e.clone()),
+            FieldTy::Locator(_)
+            | FieldTy::Text
+            | FieldTy::FixedSpan(_)
+            | FieldTy::SeqSpan(_)
+            | FieldTy::IndexedSpan(_)
+            | FieldTy::FrozenBytes => At::Words,
             _ => At::Other,
         }
     }
@@ -367,7 +375,10 @@ impl FunctionEmitter<'_> {
                 Step::Byte(_) | Step::Deref => return 1,
                 _ if align == 1 => return 1,
                 Step::Seq(word) => word.offset(),
-                Step::Index(_) => self.place_layout(info.ty).0,
+                Step::Index(_) => match self.walk(address, step_index) {
+                    At::Array(item, _) => field_size(&self.module.types, self.recipes, &item).0,
+                    _ => self.place_layout(info.ty).0,
+                },
                 Step::Element(_) => {
                     let At::Array(item, _) = self.walk(address, step_index) else {
                         unreachable!("producer array projection")
@@ -379,10 +390,11 @@ impl FunctionEmitter<'_> {
                         Step::CaseField { case, .. } => case as usize,
                         _ => 0,
                     };
-                    let At::Declared(t) = self.walk(address, step_index) else {
-                        unreachable!("producer declared projection")
-                    };
-                    self.fixed(t).offsets[case][field as usize]
+                    match self.walk(address, step_index) {
+                        At::Declared(t) => self.fixed(t).offsets[case][field as usize],
+                        At::Node(_) | At::Env(_) | At::Words => u64::from(field) * 8,
+                        _ => unreachable!("producer declared projection"),
+                    }
                 }
             };
             align = align.min(1u64 << displacement.trailing_zeros().min(63));
@@ -438,7 +450,11 @@ impl FunctionEmitter<'_> {
                         At::PtrVal(pt) => self.pointee_kind(pt),
                         _ => At::Other,
                     },
-                    Step::Index(_) | Step::Byte(_) => self.place_kind(info.ty),
+                    Step::Byte(_) => self.place_kind(info.ty),
+                    Step::Index(_) => match at {
+                        At::Array(element, _) => self.field_kind(&element),
+                        _ => self.place_kind(info.ty),
+                    },
                     Step::Seq(_) => At::Other,
                     Step::Element(_) => {
                         let At::Array(element, _) = at else {
@@ -456,6 +472,7 @@ impl FunctionEmitter<'_> {
                             1 => At::Declared(t),
                             _ => unreachable!("the environment link holds one environment field"),
                         },
+                        At::Words => At::Other,
                         At::Declared(t) => self.field_kind(
                             &self.module.types[t.index()].fields(None).unwrap()[field as usize].ty,
                         ),
@@ -528,10 +545,16 @@ impl FunctionEmitter<'_> {
                     at = self.place_kind(info.ty);
                 }
                 Step::Index(v) => {
-                    let stride = self.place_layout(info.ty).0;
+                    let (stride, next_at) = match &at {
+                        At::Array(e, _) => (
+                            field_size(&self.module.types, self.recipes, e).0,
+                            self.field_kind(e),
+                        ),
+                        _ => (self.place_layout(info.ty).0, self.place_kind(info.ty)),
+                    };
                     let i = self.index_word(v);
                     p = self.gep(&Type::bytes(stride), &p, &i, false);
-                    at = self.place_kind(info.ty);
+                    at = next_at;
                 }
                 Step::Element(v) => {
                     let At::Array(e, n) = at else {
@@ -563,6 +586,10 @@ impl FunctionEmitter<'_> {
                         }
                         _ => panic!("env payload field"),
                     },
+                    At::Words => {
+                        p = self.offset_with_bounds(&p, u64::from(field) * 8, in_place);
+                        at = At::Other;
+                    }
                     At::Declared(t) => {
                         let offset = self.fixed(t).offsets[0][field as usize];
                         p = self.offset_with_bounds(&p, offset, in_place);
@@ -974,11 +1001,12 @@ impl FunctionEmitter<'_> {
             Inst::FrameAdmit { .. } | Inst::FrameActive { .. } | Inst::FrameRefund { .. } => {
                 self.frame(inst);
             }
-            Inst::Copy { to, from, bytes } => self.copy_places(to, from, bytes),
+            Inst::Copy { to, from, len } => self.copy_places(to, from, len),
             // No alias scopes: the two places may be the same storage.
-            Inst::Move { to, from, bytes } => {
+            Inst::Move { to, from, len } => {
+                let to_ty = self.body.addresses[to.index()].ty;
                 let (to, from) = (self.address(to), self.address(from));
-                let n = self.numeric(bytes);
+                let n = self.copy_byte_count(to_ty, len);
                 self.intrinsic_void(
                     "llvm.memmove.p0.p0.i64",
                     &[ptr(to), ptr(from), word(n), arg(Type::I1, FALSE)],

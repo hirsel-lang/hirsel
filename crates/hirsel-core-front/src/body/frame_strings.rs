@@ -145,7 +145,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let admitted = self.list_compare(CompareOp::Ne, block, null, n);
         self.raise_unless(admitted, charge, available, n);
 
-        let data = self.byte_word(AddressBase::Value(source), 0, storage_ty, n)?;
+        let data = self.address(
+            AddressBase::Value(source),
+            &[Step::Seq(SeqWord::Data)],
+            PlaceTy::Value(storage_ty),
+            n,
+        );
         let data = self.read_bits(data, storage_ty, n);
         let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
         let from = self.address(AddressBase::Value(data), &[], byte, n);
@@ -154,7 +159,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Inst::Copy {
                 to: dst,
                 from,
-                bytes: length,
+                len: hirsel_core_ir::CopyLen::Bytes(length),
             },
             n,
         );

@@ -15,6 +15,7 @@ mod columns;
 use columns::field_wf;
 mod constant;
 mod descriptor;
+pub(crate) mod facts;
 mod frame;
 pub mod metering;
 mod own;
@@ -764,12 +765,15 @@ fn body_with_layouts(
             c.defined[v]
         )));
     }
-    drop((c, scratch));
+    let ats = c.ats;
+    let roots = c.roots;
+    drop(scratch);
     alloc_size::check(m, b, layouts.recipes()?, budget)?;
     no_catch(b, budget)?;
     available::check(b, budget)?;
     frame::obligations(m, b, budget)?;
     written::check(m, b, budget)?;
+    facts::check(m, sig, b, &ats, &roots, layouts.recipes()?, budget)?;
     own_flow::check(m, sig, b, layouts, budget)?;
     own::ended(b, &m.signatures, budget)
 }
@@ -1334,11 +1338,126 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
             c.writes(carrier)?;
             c.place(carrier).map(|_| ())
         }
-        Inst::Copy { to, from, bytes } | Inst::Move { to, from, bytes } => {
+        Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+            use hirsel_core_layout::FieldTy as F;
             c.writes(to)?;
-            c.range(to)?;
-            c.range(from)?;
-            c.is(bytes, Ty::Scalar(Scalar::U64))
+            let is_move = matches!(inst, Inst::Move { .. });
+            match len {
+                CopyLen::Whole => {
+                    let to_ty = c.place(to)?;
+                    let from_ty = c.place(from)?;
+                    let to_at = places::unwrap(c.m, c.ats[to.index()].at.clone());
+                    let from_at = places::unwrap(c.m, c.ats[from.index()].at.clone());
+                    let compatible = to_ty == from_ty
+                        || (to_at != places::At::Untyped
+                            && from_at != places::At::Untyped
+                            && to_at == from_at)
+                        || matches!(
+                            (&from_at, &to_at),
+                            (
+                                places::At::Field(F::OwnFn(g1)),
+                                places::At::Field(F::ScopedFn(g2)),
+                            ) if g1 == g2
+                        );
+                    need(compatible, || {
+                        format!(
+                            "copy whole: incompatible places a{} ({to_ty:?}) and a{} ({from_ty:?})",
+                            to.0, from.0
+                        )
+                    })?;
+                    if let PlaceTy::Declared(t) = to_ty
+                        && !matches!(
+                            c.m.types[t.index()].repr,
+                            hirsel_core_layout::Repr::Resource | hirsel_core_layout::Repr::Region
+                        )
+                    {
+                        need(
+                            matches!(
+                                c.recipes[t.index()].layout,
+                                hirsel_core_layout::Layout::Fixed(_)
+                            ),
+                            || "copy whole requires a fixed-size place".into(),
+                        )?;
+                    }
+                    Ok(())
+                }
+                CopyLen::Elements(n) => {
+                    c.is(n, Ty::Scalar(Scalar::U64))?;
+                    let to_ty = c.place(to)?;
+                    let from_ty = c.place(from)?;
+                    let to_at = places::unwrap(c.m, c.ats[to.index()].at.clone());
+                    let from_at = places::unwrap(c.m, c.ats[from.index()].at.clone());
+                    need(
+                        to_ty == from_ty
+                            || (to_at != places::At::Untyped
+                                && from_at != places::At::Untyped
+                                && to_at == from_at),
+                        || {
+                            format!(
+                                "copy elements: element types differ (a{} vs a{})",
+                                to.0, from.0
+                            )
+                        },
+                    )?;
+                    if is_move {
+                        need(crate::ir::runtime_types::is_plain_place(c.m, to_ty), || {
+                            "move elements requires a plain element type".into()
+                        })?;
+                    }
+                    let elem_side = |a: AddressId| -> bool {
+                        let w = &c.ats[a.index()];
+                        if !w.typed {
+                            return true;
+                        }
+                        let info = &c.b.addresses[a.index()];
+                        let steps = info.steps.get(&c.b.pools.steps).unwrap_or_default();
+                        matches!(steps.last(), Some(Step::Index(_)))
+                    };
+                    need(elem_side(to) && elem_side(from), || {
+                        "copy elements requires indexed array or storage places".into()
+                    })
+                }
+                CopyLen::Bytes(n) => {
+                    c.is(n, Ty::Scalar(Scalar::U64))?;
+                    c.range(to)?;
+                    c.range(from)?;
+                    let check_plain_side = |a: AddressId| -> R {
+                        let w = &c.ats[a.index()];
+                        if !w.typed {
+                            return Ok(());
+                        }
+                        if matches!(w.at, places::At::Static(_) | places::At::Descriptor(_)) {
+                            return Ok(());
+                        }
+                        let info = &c.b.addresses[a.index()];
+                        let plain_at = match &w.at {
+                            places::At::Value(Ty::Scalar(_) | Ty::Vector(_)) => true,
+                            places::At::Declared(t) => c.recipes.get(t.index()).is_some_and(|r| {
+                                r.plain
+                                    && matches!(
+                                        r.layout,
+                                        hirsel_core_layout::Layout::Fixed(ref f) if f.tag.is_none()
+                                    )
+                                    && !matches!(
+                                        c.m.types[t.index()].repr,
+                                        hirsel_core_layout::Repr::Resource
+                                            | hirsel_core_layout::Repr::Region
+                                    )
+                            }),
+                            places::At::Array(e, _) => {
+                                crate::ir::runtime_types::is_plain_field(c.m, e, 0)
+                            }
+                            _ => false,
+                        };
+                        need(
+                            plain_at && crate::ir::runtime_types::is_plain_place(c.m, info.ty),
+                            || "a typed place is copied whole".into(),
+                        )
+                    };
+                    check_plain_side(to)?;
+                    check_plain_side(from)
+                }
+            }
         }
         Inst::Case { result, address } => {
             c.def(result)?;
@@ -1586,6 +1705,9 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
             )?;
             match kind {
                 CarrierKind::Empty => Ok(()),
+                CarrierKind::MapStrongEmpty => need(matches!(to_ft, F::Map(..)), || {
+                    format!("a{}: carrier map_strong_empty requires a map target", to.0)
+                }),
                 CarrierKind::Block {
                     block,
                     len,

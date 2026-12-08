@@ -206,35 +206,150 @@ fn declare(module: &mut Module, path: &str, ty: TypeId, signature: SigId) -> Fun
     FuncId(module.functions.len() as u32 - 1)
 }
 
-/// The row of a frame of `words` words: scoped storage with no cleanup.
-fn frame_type(module: &mut Module, words: u64) -> TypeId {
-    let name = format!("$hirsel.capture.frame.{words}");
-    if let Some(row) = module.types.iter().position(|row| row.name == name) {
-        return TypeId(row as u32);
+/// Typed field map for a rewritten capture frame row.
+struct FrameFields {
+    ty: TypeId,
+    site: u32,
+    values: BTreeMap<ValueId, (u32, bool)>,
+    addresses: BTreeMap<AddressId, u32>,
+    slots: Vec<Option<u32>>,
+}
+
+/// Build a typed `Repr::Scoped` record whose fields match `frame`'s exact byte offsets.
+fn frame_type(
+    module: &mut Module,
+    recipes: &[hirsel_core_layout::RecipeRow],
+    body: &Body,
+    func_index: usize,
+    frame: &Frame,
+) -> FrameFields {
+    use hirsel_core_layout::{Body as RowBody, Carried, Field, FieldTy, Repr, Shape, TypeRef};
+
+    #[derive(Clone)]
+    enum Entry {
+        Value(ValueId, Ty, bool),
+        Address(AddressId, crate::PtRef),
+        Slot(usize, PlaceTy),
     }
-    module
-        .types
-        .push(std::sync::Arc::new(hirsel_core_layout::Shape {
-            presentation: Default::default(),
-            name,
-            repr: hirsel_core_layout::Repr::Scoped,
-            carried: hirsel_core_layout::Carried::Address,
-            body: hirsel_core_layout::Body::Record(vec![hirsel_core_layout::Field {
-                name: "words".into(),
-                ty: hirsel_core_layout::FieldTy::Array(
-                    Box::new(hirsel_core_layout::FieldTy::Scalar(Scalar::U64)),
-                    words,
-                ),
-            }]),
-            finalizer: None,
-            clone: None,
-            codec: None,
-            key_codec: None,
-            grant: 0,
-            send: false,
-            held: None,
-        }));
-    TypeId(module.types.len() as u32 - 1)
+
+    let mut items: Vec<(u64, u64, Entry)> = Vec::new();
+    for (&v, &off) in &frame.values {
+        let ty = body.values[v.index()];
+        let (sz, raw_vec) = match ty {
+            Ty::Scalar(s) => (s.size(), false),
+            Ty::Ptr(_) => (8, false),
+            Ty::Vector(vec_ty) => (vec_ty.size(), off % vec_ty.size() != 0),
+        };
+        items.push((off, sz, Entry::Value(v, ty, raw_vec)));
+    }
+    for (&a, &off) in &frame.addresses {
+        let place = body.addresses[a.index()].ty;
+        let pt = module.intern_pointee(crate::Pointee::Place(place));
+        items.push((off, 8, Entry::Address(a, pt)));
+    }
+    for (s, &off) in frame.slots.iter().enumerate() {
+        if let Some(off) = off {
+            let slot_ty = body.slots[s];
+            let (sz, _) = crate::returnable::place_layout(module, recipes, slot_ty)
+                .expect("placed capture slot has fixed layout");
+            items.push((off, sz, Entry::Slot(s, slot_ty)));
+        }
+    }
+    items.sort_by_key(|(off, _, _)| *off);
+
+    let mut fields = vec![
+        Field {
+            name: "site".into(),
+            ty: FieldTy::Scalar(Scalar::U64),
+        },
+        Field {
+            name: "parent".into(),
+            ty: FieldTy::Scalar(Scalar::U64),
+        },
+    ];
+    let mut cursor = HOMES;
+    let mut pad_n = 0u32;
+    let mut values = BTreeMap::new();
+    let mut addresses = BTreeMap::new();
+    let mut slots = vec![None; frame.slots.len()];
+
+    for (off, sz, entry) in items {
+        if cursor < off {
+            fields.push(Field {
+                name: format!("pad_{pad_n}"),
+                ty: FieldTy::Array(Box::new(FieldTy::Scalar(Scalar::U8)), off - cursor),
+            });
+            pad_n += 1;
+        }
+        let idx = fields.len() as u32;
+        match entry {
+            Entry::Value(v, ty, raw_vec) => {
+                let fty = match ty {
+                    Ty::Scalar(s) => FieldTy::Scalar(s),
+                    Ty::Ptr(pt) => FieldTy::Ptr(pt),
+                    Ty::Vector(vec_ty) if !raw_vec => FieldTy::Vector(vec_ty),
+                    Ty::Vector(vec_ty) => {
+                        FieldTy::Array(Box::new(FieldTy::Scalar(Scalar::U8)), vec_ty.size())
+                    }
+                };
+                fields.push(Field {
+                    name: format!("v{}", v.0),
+                    ty: fty,
+                });
+                values.insert(v, (idx, raw_vec));
+            }
+            Entry::Address(a, pt) => {
+                fields.push(Field {
+                    name: format!("a{}", a.0),
+                    ty: FieldTy::Ptr(pt),
+                });
+                addresses.insert(a, idx);
+            }
+            Entry::Slot(s, place) => {
+                let fty = match place {
+                    PlaceTy::Value(Ty::Scalar(sc)) => FieldTy::Scalar(sc),
+                    PlaceTy::Value(Ty::Vector(v)) => FieldTy::Vector(v),
+                    PlaceTy::Value(Ty::Ptr(pt)) => FieldTy::Ptr(pt),
+                    PlaceTy::Declared(t) => FieldTy::Inline(TypeRef(t.0)),
+                };
+                fields.push(Field {
+                    name: format!("s{s}"),
+                    ty: fty,
+                });
+                slots[s] = Some(idx);
+            }
+        }
+        cursor = off + sz;
+    }
+    if cursor < frame.size {
+        fields.push(Field {
+            name: format!("pad_{pad_n}"),
+            ty: FieldTy::Array(Box::new(FieldTy::Scalar(Scalar::U8)), frame.size - cursor),
+        });
+    }
+
+    let name = format!("$hirsel.capture.frame.f{func_index}");
+    module.types.push(std::sync::Arc::new(Shape {
+        presentation: Default::default(),
+        name,
+        repr: Repr::Scoped,
+        carried: Carried::Address,
+        body: RowBody::Record(fields),
+        finalizer: None,
+        clone: None,
+        codec: None,
+        key_codec: None,
+        grant: 0,
+        send: false,
+        held: None,
+    }));
+    FrameFields {
+        ty: TypeId(module.types.len() as u32 - 1),
+        site: 0,
+        values,
+        addresses,
+        slots,
+    }
 }
 
 /// Builds a body's instructions again, in block order.
@@ -289,20 +404,27 @@ impl Build<'_> {
         self.emit(Inst::Pointer { result, address });
         result
     }
-    /// A pointer `offset` bytes into the frame at `frame`, typed for `place`.
-    fn at(&mut self, frame: ValueId, offset: u64, place: PlaceTy) -> ValueId {
-        let offset = self.konst(offset);
-        let address = self.address(AddressBase::Value(frame), &[Step::Byte(offset)], place);
+    /// A pointer to field `field` in the frame at `frame`, typed for `place`.
+    fn at_field(&mut self, frame: ValueId, field: u32, place: PlaceTy) -> ValueId {
+        let address = self.address(AddressBase::Value(frame), &[Step::Field(field)], place);
         self.pointer(address)
     }
-    /// The place of type `ty` at `offset` in the frame.
-    fn home(&mut self, frame: ValueId, offset: u64, ty: Ty) -> AddressId {
-        let offset = self.konst(offset);
-        self.address(
-            AddressBase::Value(frame),
-            &[Step::Byte(offset)],
-            PlaceTy::Value(ty),
-        )
+    /// The place of type `ty` at field `field` in the frame.
+    fn home_field(&mut self, frame: ValueId, field: u32, ty: Ty, raw_vec: bool) -> AddressId {
+        if raw_vec {
+            let zero = self.konst(0);
+            self.address(
+                AddressBase::Value(frame),
+                &[Step::Field(field), Step::Byte(zero)],
+                PlaceTy::Value(ty),
+            )
+        } else {
+            self.address(
+                AddressBase::Value(frame),
+                &[Step::Field(field)],
+                PlaceTy::Value(ty),
+            )
+        }
     }
     fn call(&mut self, callee: FuncId, frame: ValueId) {
         let args = PoolRange::push(&mut self.body.pools.args, [Arg::Value(frame)]);
@@ -319,12 +441,12 @@ impl Build<'_> {
     }
 }
 
-/// Rewrite `body` to keep `frame`, a slot of row `ty`.
+/// Rewrite `body` to keep `frame`, a slot of row `fields.ty`.
 fn rewrite(
     body: &mut Body,
     pointees: &mut Vec<crate::Pointee>,
     frame: &Frame,
-    ty: TypeId,
+    fields: &FrameFields,
     [enter, leave]: [FuncId; 2],
     signature: SigId,
 ) -> Result<(), String> {
@@ -349,7 +471,7 @@ fn rewrite(
     }
     let originals = body.addresses.len();
     let slot = SlotId(body.slots.len() as u32);
-    body.slots.push(PlaceTy::Declared(ty));
+    body.slots.push(PlaceTy::Declared(fields.ty));
     let mut b = Build {
         body,
         pointees,
@@ -359,24 +481,24 @@ fn rewrite(
     };
     // The prologue: the frame, every home's place, and the link.
     b.emit(Inst::StorageLive { slot });
-    let whole = b.address(AddressBase::Slot(slot), &[], PlaceTy::Declared(ty));
+    let whole = b.address(AddressBase::Slot(slot), &[], PlaceTy::Declared(fields.ty));
     let base = b.pointer(whole);
-    let site_word = b.home(base, SITE_WORD, Ty::Scalar(Scalar::U64));
+    let site_word = b.home_field(base, fields.site, Ty::Scalar(Scalar::U64), false);
     let mut value_homes = BTreeMap::new();
-    for (&value, &offset) in &frame.values {
+    for (&value, &(field, raw_vec)) in &fields.values {
         let ty = b.body.values[value.index()];
-        value_homes.insert(value, b.home(base, offset, ty));
+        value_homes.insert(value, b.home_field(base, field, ty, raw_vec));
     }
     let mut address_homes = BTreeMap::new();
-    for (&address, &offset) in &frame.addresses {
+    for (&address, &field) in &fields.addresses {
         let place = b.body.addresses[address.index()].ty;
         let ptr_ty = b.intern_place(place);
-        address_homes.insert(address, b.home(base, offset, ptr_ty));
+        address_homes.insert(address, b.home_field(base, field, ptr_ty, false));
     }
-    let mut placed = Vec::with_capacity(frame.slots.len());
-    for (s, &offset) in frame.slots.iter().enumerate() {
+    let mut placed = Vec::with_capacity(fields.slots.len());
+    for (s, &field) in fields.slots.iter().enumerate() {
         let slot_ty = b.body.slots[s];
-        placed.push(offset.map(|offset| b.at(base, offset, slot_ty)));
+        placed.push(field.map(|field| b.at_field(base, field, slot_ty)));
     }
     b.call(enter, base);
     for info in &mut b.body.addresses[..originals] {
@@ -457,6 +579,7 @@ fn rewrite(
 
 /// Run the capture rewrite on every body of `module`.
 pub fn apply(module: &mut Module) -> Result<(), String> {
+    let recipes = hirsel_core_layout::compute(&module.types).map_err(|e| format!("{e:?}"))?;
     let frames = layout(module)?;
     for (f, frame) in frames.iter().enumerate() {
         // A body with no site is never suspended and calls nothing: no
@@ -464,7 +587,9 @@ pub fn apply(module: &mut Module) -> Result<(), String> {
         let Some(frame) = frame.as_ref().filter(|frame| !frame.sites.is_empty()) else {
             continue;
         };
-        let ty = frame_type(module, frame.size / 8);
+        let body_ref = module.functions[f].body.take().expect("a laid out body");
+        let fields = frame_type(module, &recipes, &body_ref, f, frame);
+        let ty = fields.ty;
         let frame_ptr =
             Ty::Ptr(module.intern_pointee(crate::Pointee::Place(PlaceTy::Declared(ty))));
         let signature = sig_id(
@@ -475,12 +600,12 @@ pub fn apply(module: &mut Module) -> Result<(), String> {
             declare(module, ENTER_PATH, ty, signature),
             declare(module, LEAVE_PATH, ty, signature),
         ];
-        let mut body = module.functions[f].body.take().expect("a laid out body");
+        let mut body = body_ref;
         let res = rewrite(
             &mut body,
             &mut module.pointees,
             frame,
-            ty,
+            &fields,
             entries,
             signature,
         );

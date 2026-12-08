@@ -148,14 +148,25 @@ impl Cursor {
                 }
                 // Moving a fixed-size carrier may prepare an output. A COPY
                 // payment spent on this transfer is no longer available.
-                Inst::Copy { bytes, .. }
-                    if matches!(
-                        f.definition(bytes),
-                        Some(Inst::LayoutConst {
-                            query: LayoutQuery::HeldSize(_),
-                            ..
-                        })
-                    ) =>
+                Inst::Copy {
+                    len: CopyLen::Whole,
+                    ..
+                } => {
+                    if payment.is_some_and(|(_, _, row)| row == table::COPY) {
+                        payment = None;
+                    }
+                    initial = None;
+                }
+                Inst::Copy {
+                    len: CopyLen::Bytes(bytes),
+                    ..
+                } if matches!(
+                    f.definition(bytes),
+                    Some(Inst::LayoutConst {
+                        query: LayoutQuery::HeldSize(_),
+                        ..
+                    })
+                ) =>
                 {
                     if payment.is_some_and(|(_, _, row)| row == table::COPY) {
                         payment = None;

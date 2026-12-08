@@ -582,7 +582,7 @@ impl Function<'_, '_, '_> {
                     .ins()
                     .stack_store(types::I64, inactive, obligation, 8);
             }
-            Inst::Copy { to, from, bytes } => {
+            Inst::Copy { to, from, len } => {
                 let split = c::native_layout::copies::split(
                     self.input,
                     self.layouts,
@@ -590,14 +590,30 @@ impl Function<'_, '_, '_> {
                     Some(self.core_signature),
                     to,
                     from,
-                    self.constants[bytes.index()],
+                    len,
                 );
+                let to_ty = self.body.addresses[to.index()].ty;
                 let to = self.addr(to);
                 let from = self.addr(from);
                 if let Some(split) = split {
                     self.piece_copy(to, from, &split.pieces);
                 } else {
-                    let bytes = self.get(bytes);
+                    let bytes = match len {
+                        c::CopyLen::Whole => {
+                            let sz = super::place::storage(self.input, self.layouts, to_ty)?.0;
+                            self.b.ins().iconst(types::I64, sz as i64)
+                        }
+                        c::CopyLen::Elements(n) => {
+                            let stride = super::place::storage(self.input, self.layouts, to_ty)?.0;
+                            let count = self.get(n);
+                            if stride == 1 {
+                                count
+                            } else {
+                                self.b.ins().imul_imm_s(count, stride as i64)
+                            }
+                        }
+                        c::CopyLen::Bytes(bytes) => self.get(bytes),
+                    };
                     if !self.small_copy(to, from, bytes) {
                         // The ranges may overlap (`Inst::Copy`); the piece and
                         // small copies above load every byte before storing.
@@ -605,10 +621,26 @@ impl Function<'_, '_, '_> {
                     }
                 }
             }
-            Inst::Move { to, from, bytes } => {
+            Inst::Move { to, from, len } => {
+                let to_ty = self.body.addresses[to.index()].ty;
                 let to = self.addr(to);
                 let from = self.addr(from);
-                let bytes = self.get(bytes);
+                let bytes = match len {
+                    c::CopyLen::Whole => {
+                        let sz = super::place::storage(self.input, self.layouts, to_ty)?.0;
+                        self.b.ins().iconst(types::I64, sz as i64)
+                    }
+                    c::CopyLen::Elements(n) => {
+                        let stride = super::place::storage(self.input, self.layouts, to_ty)?.0;
+                        let count = self.get(n);
+                        if stride == 1 {
+                            count
+                        } else {
+                            self.b.ins().imul_imm_s(count, stride as i64)
+                        }
+                    }
+                    c::CopyLen::Bytes(bytes) => self.get(bytes),
+                };
                 self.c_call(native_import::memmove, &[p, p, u], &[p], &[to, from, bytes])?;
             }
             // Full-new admission and install-before-refund are unchanged.

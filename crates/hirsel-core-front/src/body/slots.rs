@@ -49,7 +49,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let index = if kind == SlotPush::Heap {
             len
         } else {
-            let head = self.read_sequence_word(header, 24, word, n);
+            let head_at = self.address(
+                AddressBase::Value(header),
+                &[Step::Field(1)],
+                PlaceTy::Value(word),
+                n,
+            );
+            let head = self.read_bits(head_at, word, n);
             let past = match kind {
                 SlotPush::Front => {
                     self.list_arith(ArithOp::Sub, ArithMode::Wrapping, cap, one, n)
@@ -249,14 +255,23 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 };
                 let (source, ty) = self.slots_at(item, source_header, vals[1]?, n)?;
                 let (target, _) = self.slots_at(item, target_header, to, n)?;
-                let stride = self.layout_size(item, false, n)?;
-                let (bytes, _) =
-                    self.list_arith(ArithOp::Mul, ArithMode::Wrapping, count, stride, n);
+                let edge = self.edge_field(item, n)?;
+                let storage_ty = self.e.storage_ptr(FieldTy::Seq(Box::new(edge)));
+                let source_data = self.read_sequence_word(source_header, 0, storage_ty, n);
+                let target_data = self.read_sequence_word(target_header, 0, storage_ty, n);
+                let source_copy = self.address(
+                    AddressBase::Value(source_data),
+                    &[Step::Index(vals[1]?)],
+                    ty,
+                    n,
+                );
+                let target_copy =
+                    self.address(AddressBase::Value(target_data), &[Step::Index(to)], ty, n);
                 self.inst(
                     Inst::Copy {
-                        to: target,
-                        from: source,
-                        bytes,
+                        to: target_copy,
+                        from: source_copy,
+                        len: hirsel_core_ir::CopyLen::Elements(count),
                     },
                     n,
                 );

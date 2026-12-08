@@ -616,11 +616,10 @@ impl Cx<'_, '_, '_> {
         let u64_ty = Ty::Scalar(Scalar::U64);
         let bound = self.konst(u64_ty, len, n)?;
         self.lanes_within(at, bound, shape, n)?;
-        let offset = self.lane_bytes(at, shape, n)?;
         let address = self.address(
             AddressBase::Value(data?),
-            &[Step::Byte(offset)],
-            PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+            &[Step::Index(at)],
+            PlaceTy::Value(Ty::Scalar(shape.lane())),
             n,
         );
         if write {

@@ -11,7 +11,7 @@ pub(super) struct Roots {
 }
 
 #[derive(Clone, Copy)]
-enum Hop {
+pub(super) enum Hop {
     Pointer,
     Loaded,
 }
@@ -46,32 +46,22 @@ impl Roots {
     }
 }
 
-impl Ctx<'_> {
-    /// The address `a`'s base resolves through, and whether the hop reads a
-    /// holder word: its base address, the address a `pointer` result was
-    /// taken from, or the holder word a pointer was read out of. `None` at a
-    /// root (a slot, an address parameter, or a pointer of unknown origin).
-    /// [`Self::chains`] refuses a cycle of these and charges every hop before
-    /// any check follows them.
-    fn up(&self, a: AddressId) -> Option<(AddressId, Option<Hop>)> {
-        match self.b.addresses.get(a.index())?.base {
+impl Roots {
+    pub(super) fn up(&self, b: &Body, a: AddressId) -> Option<(AddressId, Option<Hop>)> {
+        match b.addresses.get(a.index())?.base {
             AddressBase::Address(x) => Some((x, None)),
-            AddressBase::Value(v) => self.roots.hops.get(&v).map(|&(x, h)| (x, Some(h))),
+            AddressBase::Value(v) => self.hops.get(&v).map(|&(x, h)| (x, Some(h))),
             AddressBase::Slot(_) => None,
         }
     }
-    /// The place `a` names: the root (a slot or an incoming pointer) and every
-    /// step from it, following [`Self::up`]. A pointer read out of a holder
-    /// word adds the `deref` of that word, so `a deref field k` and a walk from
-    /// a pointer read out of `a` are one place, with one path. `None` at an
-    /// address out of range.
-    pub(super) fn root(&self, mut a: AddressId) -> Option<(AddressBase, Vec<Step>)> {
+
+    pub(super) fn resolve(&self, b: &Body, mut a: AddressId) -> Option<(AddressBase, Vec<Step>)> {
         let mut path = Vec::new();
         loop {
-            let info = self.b.addresses.get(a.index())?;
-            let steps = info.steps.get(&self.b.pools.steps).unwrap_or_default();
+            let info = b.addresses.get(a.index())?;
+            let steps = info.steps.get(&b.pools.steps).unwrap_or_default();
             path.extend(steps.iter().rev().copied());
-            match self.up(a) {
+            match self.up(b, a) {
                 Some((x, hop)) => {
                     if let Some(Hop::Loaded) = hop {
                         path.push(Step::Deref);
@@ -84,6 +74,26 @@ impl Ctx<'_> {
                 }
             }
         }
+    }
+}
+
+impl Ctx<'_> {
+    /// The address `a`'s base resolves through, and whether the hop reads a
+    /// holder word: its base address, the address a `pointer` result was
+    /// taken from, or the holder word a pointer was read out of. `None` at a
+    /// root (a slot, an address parameter, or a pointer of unknown origin).
+    /// [`Self::chains`] refuses a cycle of these and charges every hop before
+    /// any check follows them.
+    fn up(&self, a: AddressId) -> Option<(AddressId, Option<Hop>)> {
+        self.roots.up(self.b, a)
+    }
+    /// The place `a` names: the root (a slot or an incoming pointer) and every
+    /// step from it, following [`Self::up`]. A pointer read out of a holder
+    /// word adds the `deref` of that word, so `a deref field k` and a walk from
+    /// a pointer read out of `a` are one place, with one path. `None` at an
+    /// address out of range.
+    pub(super) fn root(&self, a: AddressId) -> Option<(AddressBase, Vec<Step>)> {
+        self.roots.resolve(self.b, a)
     }
     /// Every address reaches its root in finitely many hops. A base address comes
     /// first, but a `pointer` or loaded result may name an address based on

@@ -208,8 +208,10 @@ impl Cx<'_, '_, '_> {
             return None;
         };
         let res_id = self.runtime_type(result, n)?;
-        let bytes32_ty = self.t.mk(TyKind::Array(scalar(Scalar::U8), 32));
-        let bytes32_id = self.runtime_type(bytes32_ty, n)?;
+        let str_ty = self
+            .t
+            .mk(TyKind::Adt(self.p.core_decl("String").unwrap(), vec![]));
+        let str_id = self.runtime_type(str_ty, n)?;
         let sig_static = self.e.static_bytes(&sig_hash.0);
         let sig_ty = self.e.static_ptr(sig_static);
         let sig_ptr = self.value(sig_ty);
@@ -227,7 +229,7 @@ impl Cx<'_, '_, '_> {
         let out_code_ptr = self.pointer(out_code_slot, n);
         let out_word_slot = self.new_slot(PlaceTy::Value(Ty::Scalar(Scalar::U64)), n);
         let out_word_ptr = self.pointer(out_word_slot, n);
-        let out_bytes_slot = self.new_slot(PlaceTy::Declared(bytes32_id), n);
+        let out_bytes_slot = self.new_slot(PlaceTy::Declared(str_id), n);
         let out_bytes_ptr = self.pointer(out_bytes_slot, n);
 
         let [tag, ..] = self.runtime_row(
@@ -313,10 +315,6 @@ impl Cx<'_, '_, '_> {
                 );
                 match case_idx {
                     1 | 2 => {
-                        let str_ty = self
-                            .t
-                            .mk(TyKind::Adt(self.p.core_decl("String").unwrap(), vec![]));
-                        let str_id = self.runtime_type(str_ty, n)?;
                         let s_addr = self.address(
                             AddressBase::Address(err),
                             &[Step::CaseField {
@@ -326,12 +324,11 @@ impl Cx<'_, '_, '_> {
                             PlaceTy::Declared(str_id),
                             n,
                         );
-                        let len = self.konst(Ty::Scalar(Scalar::U64), 24, n)?;
                         self.inst(
                             Inst::Copy {
                                 to: s_addr,
                                 from: out_bytes_slot,
-                                bytes: len,
+                                len: hirsel_core_ir::CopyLen::Whole,
                             },
                             n,
                         );
@@ -537,6 +534,13 @@ impl Cx<'_, '_, '_> {
         let (call_dest, scalar_tmp) = match (adapter_sig.dest, ret_rep) {
             (Some(dest_row), Rep::Place(_)) => {
                 // Direct construction right into Result::Ok payload (zero copy!).
+                self.inst(
+                    Inst::SetCase {
+                        address: to,
+                        case: 0,
+                    },
+                    n,
+                );
                 let ok_payload = self.address(
                     AddressBase::Address(to),
                     &[Step::CaseField { case: 0, field: 0 }],
@@ -568,11 +572,6 @@ impl Cx<'_, '_, '_> {
         if result == NEVER {
             self.end(Terminator::Unreachable, Some(n));
         } else {
-            if let Some((tmp, t)) = scalar_tmp {
-                let at = self.address(AddressBase::Address(tmp), &[], PlaceTy::Value(t), n);
-                let v = self.read_bits(at, t, n);
-                self.runtime_store(to, &[Step::CaseField { case: 0, field: 0 }], t, v, n);
-            }
             self.inst(
                 Inst::SetCase {
                     address: to,
@@ -580,6 +579,11 @@ impl Cx<'_, '_, '_> {
                 },
                 n,
             );
+            if let Some((tmp, t)) = scalar_tmp {
+                let at = self.address(AddressBase::Address(tmp), &[], PlaceTy::Value(t), n);
+                let v = self.read_bits(at, t, n);
+                self.runtime_store(to, &[Step::CaseField { case: 0, field: 0 }], t, v, n);
+            }
             self.jump(join, &[], n);
         }
 

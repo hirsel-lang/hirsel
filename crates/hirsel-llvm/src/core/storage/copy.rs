@@ -3,11 +3,34 @@
 use super::*;
 
 impl FunctionEmitter<'_> {
-    pub(super) fn copy_places(&mut self, to: AddressId, from: AddressId, bytes: ValueId) {
+    pub(super) fn copy_byte_count(&mut self, place: PlaceTy, len: CopyLen) -> Value {
+        match len {
+            CopyLen::Whole => int(self.place_layout(place).0),
+            CopyLen::Elements(n) => {
+                let stride = self.place_layout(place).0;
+                let count = self.numeric(n);
+                if stride == 1 {
+                    count
+                } else {
+                    self.bin(Binary::Mul, &Type::I64, &count, &int(stride))
+                }
+            }
+            CopyLen::Bytes(bytes) => self.numeric(bytes),
+        }
+    }
+
+    pub(super) fn copy_places(&mut self, to: AddressId, from: AddressId, len: CopyLen) {
         let sig = self
             .function
             .map(|f| &self.module.signatures[self.module.functions[f.index()].signature.index()]);
-        let length = self.constants[bytes.index()];
+        let to_ty = self.body.addresses[to.index()].ty;
+        let length = match len {
+            CopyLen::Whole => Some(self.place_layout(to_ty).0),
+            CopyLen::Elements(n) => {
+                self.constants[n.index()].map(|k| k.wrapping_mul(self.place_layout(to_ty).0))
+            }
+            CopyLen::Bytes(bytes) => self.constants[bytes.index()],
+        };
         let pieces = hirsel_core_ir::native_layout::copies::split(
             self.module,
             self.recipes,
@@ -15,7 +38,7 @@ impl FunctionEmitter<'_> {
             sig,
             to,
             from,
-            length,
+            len,
         );
         let scopes = self.access_facts(&[to, from]);
         let to = self.address(to);
@@ -37,7 +60,7 @@ impl FunctionEmitter<'_> {
             _ => None,
         };
         let Some((pieces, align)) = pieces else {
-            let n = self.numeric(bytes);
+            let n = self.copy_byte_count(to_ty, len);
             self.intrinsic_void_with_attrs(
                 "llvm.memmove.p0.p0.i64",
                 &[ptr(to), ptr(from), word(n), arg(Type::I1, FALSE)],

@@ -96,6 +96,7 @@ impl FastReachState<'_, '_> {
                         self.visit_static(data.index());
                     }
                     CarrierKind::Empty
+                    | CarrierKind::MapStrongEmpty
                     | CarrierKind::Block { .. }
                     | CarrierKind::DescriptorIdentity { .. }
                     | CarrierKind::DescriptorRevision { .. } => {}

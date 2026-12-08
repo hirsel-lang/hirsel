@@ -2,6 +2,51 @@
 use super::*;
 
 impl Cx<'_, '_, '_> {
+    pub(super) fn assert_case(&mut self, subject: Subject, case: u32, n: NodeId) {
+        if !self.live() || self.compact_adt(subject.ty).is_some() {
+            return;
+        }
+        if let (Some(value), Ok(Some(ty))) = (subject.value, self.rep(subject.ty).map(Rep::pointee))
+        {
+            let a = self.fields_of(AddressBase::Value(value), ty, n);
+            let tag = self.value(Ty::Scalar(Scalar::U32));
+            self.inst(
+                Inst::Case {
+                    result: tag,
+                    address: a,
+                },
+                n,
+            );
+            let right = self
+                .konst(Ty::Scalar(Scalar::U32), u64::from(case), n)
+                .unwrap();
+            let condition = self.value(Ty::Scalar(Scalar::Bool));
+            self.inst(
+                Inst::Compare {
+                    result: condition,
+                    op: CompareOp::Eq,
+                    left: tag,
+                    right,
+                },
+                n,
+            );
+            let yes = self.new_block(&[]);
+            let dead = self.new_block(&[]);
+            let ye = self.edge(yes, &[]);
+            let ne = self.edge(dead, &[]);
+            self.end(
+                Terminator::Branch {
+                    condition,
+                    yes: ye,
+                    no: ne,
+                },
+                Some(n),
+            );
+            self.start(dead);
+            self.end(Terminator::Unreachable, Some(n));
+            self.start(yes);
+        }
+    }
     pub(super) fn pattern_compare(
         &mut self,
         value: Option<ValueId>,
@@ -149,32 +194,41 @@ impl Cx<'_, '_, '_> {
                         (subject.value, self.rep(subject.ty).map(Rep::pointee))
                     && self.live()
                 {
-                    let a = self.fields_of(AddressBase::Value(value), ty, pat.site);
-                    let tag = self.value(Ty::Scalar(Scalar::U32));
-                    self.inst(
-                        Inst::Case {
-                            result: tag,
-                            address: a,
-                        },
-                        pat.site,
-                    );
-                    self.pattern_compare(
-                        Some(tag),
-                        Ty::Scalar(Scalar::U32),
-                        u64::from(case),
-                        CompareOp::Eq,
-                        no,
-                        pat.site,
-                    );
+                    if no.is_some() {
+                        let a = self.fields_of(AddressBase::Value(value), ty, pat.site);
+                        let tag = self.value(Ty::Scalar(Scalar::U32));
+                        self.inst(
+                            Inst::Case {
+                                result: tag,
+                                address: a,
+                            },
+                            pat.site,
+                        );
+                        self.pattern_compare(
+                            Some(tag),
+                            Ty::Scalar(Scalar::U32),
+                            u64::from(case),
+                            CompareOp::Eq,
+                            no,
+                            pat.site,
+                        );
+                    } else {
+                        self.assert_case(subject, case, pat.site);
+                    }
                 }
+                let mut tested_any = false;
                 for i in 0..pat.fields.len {
                     let child = self.patterns.fields[(pat.fields.start + i) as usize];
                     if matches!(self.pat_head(child), Head::Any | Head::Bind(..)) {
                         continue;
                     }
+                    if tested_any && let Some(case) = case {
+                        self.assert_case(subject, case, pat.site);
+                    }
                     let ty = self.pat(child).ty;
                     let field = self.pattern_at(subject, case, i, ty, pat.site);
                     self.pattern_tests(child, field, no);
+                    tested_any = true;
                 }
             }
             _ => {}

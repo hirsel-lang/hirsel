@@ -1786,8 +1786,14 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
             _ => PlaceTy::Declared(id),
         };
         let from = self.address(AddressBase::Value(from), &[], from_place, n);
-        let bytes = self.native_size(id, n);
-        self.inst(Inst::Copy { to, from, bytes }, n);
+        self.inst(
+            Inst::Copy {
+                to,
+                from,
+                len: hirsel_core_ir::CopyLen::Whole,
+            },
+            n,
+        );
     }
     /// A fresh place holding a copy of the value `from` points at; its pointer.
     /// Install at `to` the view of the `elem` value at `pointer`: its own bytes, a

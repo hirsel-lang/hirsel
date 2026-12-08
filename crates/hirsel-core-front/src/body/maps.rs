@@ -293,10 +293,37 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             "strong_empty" | "set_strong_empty" => {
                 let (carrier, marker) = (vals[0]?, self.map_u64(idx::STRONG_EMPTY, n)?);
                 if name == "strong_empty" {
-                    let data = self.read_sequence_word(carrier, 0, Ty::Scalar(Scalar::U64), n);
+                    let map_field = FieldTy::Map(
+                        Box::new(self.edge_field(types[0], n)?),
+                        Box::new(self.edge_field(types[1], n)?),
+                    );
+                    let storage_ty = self.e.storage_ptr(map_field);
+                    let data_ptr = self.read_sequence_word(carrier, 0, storage_ty, n);
+                    let data = self.value(Ty::Scalar(Scalar::U64));
+                    self.inst(
+                        Inst::Convert {
+                            result: data,
+                            flag: None,
+                            operand: data_ptr,
+                            mode: ConvertMode::PtrToInt,
+                        },
+                        n,
+                    );
                     Some(Some(self.map_compare(CompareOp::Eq, data, marker, n)))
                 } else {
-                    self.sequence_word(carrier, 0, Ty::Scalar(Scalar::U64), marker, n);
+                    let Some(Pointee::Place(place)) =
+                        self.e.pointee_of(self.b.values[carrier.index()]).cloned()
+                    else {
+                        return None;
+                    };
+                    let to = self.address(AddressBase::Value(carrier), &[], place, n);
+                    self.inst(
+                        Inst::Carrier {
+                            to,
+                            kind: hirsel_core_ir::CarrierKind::MapStrongEmpty,
+                        },
+                        n,
+                    );
                     Some(None)
                 }
             }
@@ -530,7 +557,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let allocated = self.new_block(&[storage_ty, u, Ty::Scalar(Scalar::Bool)]);
         self.map_branch(empty, first, growth, n);
         self.start(first);
-        let mark = self.read_sequence_word(header, 0, u, n); // a mark at cap 0, not an address
+        let mark_ptr = self.read_sequence_word(header, 0, storage_ty, n);
+        let mark = self.value(u);
+        self.inst(
+            Inst::Convert {
+                result: mark,
+                flag: None,
+                operand: mark_ptr,
+                mode: ConvertMode::PtrToInt,
+            },
+            n,
+        );
         let strong_empty = self.map_u64(idx::STRONG_EMPTY, n)?;
         let was_strong = self.map_compare(CompareOp::Eq, mark, strong_empty, n);
         let class = self.key_operation(key_glue::KeyOp::Class, types[0], &[], n)?;
@@ -656,7 +693,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Inst::Copy {
                 to,
                 from: source,
-                bytes: stride,
+                len: hirsel_core_ir::CopyLen::Whole,
             },
             n,
         );

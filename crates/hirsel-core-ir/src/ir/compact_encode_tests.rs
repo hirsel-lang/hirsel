@@ -225,6 +225,25 @@ fn direct_compact_encoding_matches_serde_byte_for_byte() {
                 to: AddressId(0),
                 kind: CarrierKind::Empty,
             },
+            Inst::Carrier {
+                to: AddressId(0),
+                kind: CarrierKind::MapStrongEmpty,
+            },
+            Inst::Copy {
+                to: AddressId(0),
+                from: AddressId(0),
+                len: CopyLen::Whole,
+            },
+            Inst::Copy {
+                to: AddressId(0),
+                from: AddressId(0),
+                len: CopyLen::Elements(ValueId(0)),
+            },
+            Inst::Move {
+                to: AddressId(0),
+                from: AddressId(0),
+                len: CopyLen::Bytes(ValueId(0)),
+            },
         ],
         inst_anchors: vec![
             None,
@@ -233,6 +252,10 @@ fn direct_compact_encoding_matches_serde_byte_for_byte() {
                 start: 1,
                 end: 300,
             }),
+            None,
+            None,
+            None,
+            None,
             None,
             None,
             None,

@@ -147,11 +147,10 @@ impl Cx<'_, '_, '_> {
         n: NodeId,
     ) -> Option<()> {
         if self.is_locator(ty) {
-            for (off, value) in [(0, blob), (8, at)] {
-                let off = self.konst(Ty::Scalar(Scalar::U64), off, n)?;
+            for (word, value) in [(0u32, blob), (1u32, at)] {
                 let field = self.address(
                     AddressBase::Address(to),
-                    &[Step::Byte(off)],
+                    &[Step::Field(0), Step::Field(word)],
                     PlaceTy::Value(self.b.values[value.index()]),
                     n,
                 );

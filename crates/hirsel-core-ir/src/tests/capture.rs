@@ -94,8 +94,20 @@ b0(v0: u64):
         [(frame, capture::ENTER), (frame, capture::LEAVE)],
         "one link at entry and one unlink at the return"
     );
+    let recipes = hirsel_core_layout::compute(&module.types).unwrap();
+    let frame_ty = match body.values[frame.index()] {
+        Ty::Ptr(pt) => match module.pointees[pt.index()] {
+            Pointee::Place(PlaceTy::Declared(t)) => t,
+            ref other => panic!("unexpected frame pointee {other:?}"),
+        },
+        other => panic!("unexpected frame type {other:?}"),
+    };
+    let frame_offsets = match &recipes[frame_ty.index()].layout {
+        hirsel_core_layout::Layout::Fixed(fixed) => &fixed.offsets[0],
+        other => panic!("unexpected frame layout {other:?}"),
+    };
     // The frame offset a store writes at: its place is `frame` plus a
-    // constant byte step, directly or through that place's pointer.
+    // field step, directly or through that place's pointer.
     let offset = |address: AddressId| {
         let mut info = &body.addresses[address.index()];
         loop {
@@ -103,13 +115,10 @@ b0(v0: u64):
                 return None;
             };
             if base == frame {
-                let &[Step::Byte(bytes)] = info.steps.get(&body.pools.steps)? else {
+                let &[Step::Field(field), ..] = info.steps.get(&body.pools.steps)? else {
                     return None;
                 };
-                let Some(&Inst::Const { bits, .. }) = defined(bytes) else {
-                    return None;
-                };
-                return Some(bits);
+                return frame_offsets.get(field as usize).copied();
             }
             info = &body.addresses[pointer_of(base)?.index()];
         }

@@ -43,6 +43,13 @@ impl Cx<'_, '_, '_> {
         };
         let payload = match self.rep(t) {
             Ok(Rep::Place(p)) => {
+                self.inst(
+                    Inst::SetCase {
+                        address: to,
+                        case: 0,
+                    },
+                    n,
+                );
                 Some(self.field_destination(to, &[Step::CaseField { case: 0, field: 0 }], p, n))
             }
             _ => None,

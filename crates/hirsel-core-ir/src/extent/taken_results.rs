@@ -223,18 +223,14 @@ fn lower_calls(b: &mut Body, signatures: &[Signature], entries: &[Option<Entry>]
             b.insts.push(old[k].clone());
             b.inst_anchors.push(anchors[k]);
             if let Inst::Call { call } = old[k]
-                && let Some((to, from, t)) = moves[call.index()]
+                && let Some((to, from, _t)) = moves[call.index()]
             {
-                let bytes = ValueId(b.values.len() as u32);
-                b.values.push(Ty::Scalar(hirsel_core_layout::Scalar::U64));
-                b.insts.extend([
-                    Inst::LayoutConst {
-                        result: bytes,
-                        query: LayoutQuery::HeldSize(t),
-                    },
-                    Inst::Copy { to, from, bytes },
-                ]);
-                b.inst_anchors.extend([anchors[k]; 2]);
+                b.insts.push(Inst::Copy {
+                    to,
+                    from,
+                    len: CopyLen::Whole,
+                });
+                b.inst_anchors.push(anchors[k]);
             }
         }
         block.insts = PoolRange::new(start as u32, (b.insts.len() - start) as u32);

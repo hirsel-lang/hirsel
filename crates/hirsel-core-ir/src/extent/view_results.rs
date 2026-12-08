@@ -119,15 +119,20 @@ pub(super) fn publications(
             .iter()
             .rposition(|i| !matches!(i, Inst::StorageDead { .. }))?;
         let publish = block.insts.start as usize + tail;
-        let Inst::Copy { to, from, bytes } = b.insts[publish] else {
+        let Inst::Copy { to, from, len } = b.insts[publish] else {
             return None;
         };
         let target = &b.addresses[to.index()];
+        let len_ok = match len {
+            CopyLen::Whole => true,
+            CopyLen::Bytes(bytes) => sizes[bytes.index()] == Some(layout.size),
+            CopyLen::Elements(_) => false,
+        };
         if target.base != AddressBase::Value(dest)
             || target.steps.len != 0
             || target.ty != PlaceTy::Declared(t)
             || b.addresses[from.index()].ty != target.ty
-            || sizes[bytes.index()] != Some(layout.size)
+            || !len_ok
         {
             return None;
         }
@@ -310,21 +315,15 @@ fn lower_calls(b: &mut Body, signatures: &[Signature], changes: &[Option<SigId>]
                             ty: PlaceTy::Declared(ty),
                             steps: PoolRange::EMPTY,
                         });
-                        let bytes = ValueId(b.values.len() as u32);
-                        b.values.push(Ty::Scalar(hirsel_core_layout::Scalar::U64));
                         b.insts.extend([
                             Inst::Address {
                                 address: from,
                                 fail: None,
                             },
-                            Inst::LayoutConst {
-                                result: bytes,
-                                query: LayoutQuery::HeldSize(ty),
-                            },
                             Inst::Copy {
                                 to: dest,
                                 from,
-                                bytes,
+                                len: CopyLen::Whole,
                             },
                         ]);
                     }

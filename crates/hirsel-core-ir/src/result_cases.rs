@@ -285,11 +285,18 @@ impl<'a> Places<'a> {
                     | Inst::PromoteFrame { carrier: address } => {
                         written = access(address).map(|a| (a.slot, BOTH));
                     }
-                    Inst::Copy { to, from, bytes } | Inst::Move { to, from, bytes } => {
+                    Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
                         written = access(to).map(|a| {
+                            let len_ok = match len {
+                                CopyLen::Whole => true,
+                                CopyLen::Bytes(bytes) => {
+                                    self.constants[bytes.index()] == Some(self.layouts[a.slot].size)
+                                }
+                                CopyLen::Elements(_) => false,
+                            };
                             let mask = if a.whole
                                 && body.addresses[to.index()].ty == body.addresses[from.index()].ty
-                                && self.constants[bytes.index()] == Some(self.layouts[a.slot].size)
+                                && len_ok
                             {
                                 at(from).map_or(BOTH, |j| state[j])
                             } else {

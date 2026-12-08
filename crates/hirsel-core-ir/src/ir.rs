@@ -168,6 +168,27 @@ pub struct AddressInfo {
 mod scalar;
 pub use scalar::*;
 
+/// What a `copy` or `move` transfers (COREIR-POINTER-PROVENANCE §6 item 4).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum CopyLen {
+    /// One whole place: both addresses agree on one fixed type; the engine uses that type's size.
+    Whole,
+    /// `n` consecutive elements of one element type; both sides are `index` walks into
+    /// storage or inline arrays. The engine multiplies `n` by the element stride.
+    Elements(ValueId),
+    /// `n` plain bytes; both sides are byte storage or a fixed place whose covered bytes are plain.
+    Bytes(ValueId),
+}
+
+impl CopyLen {
+    pub const fn value(self) -> Option<ValueId> {
+        match self {
+            Self::Whole => None,
+            Self::Elements(v) | Self::Bytes(v) => Some(v),
+        }
+    }
+}
+
 /// An instruction. A `fail` block is the failure successor of an operation that
 /// can fail; the block takes no parameters in FORM v0 and what it does (cause
 /// storage, cleanup, propagation) is FORM v1.
@@ -339,16 +360,14 @@ pub enum Inst {
     FrameRefund {
         storage: AddressId,
     },
-    /// Copy `bytes` bytes from the place `from` to the place `to` as if through a
-    /// temporary buffer: the two ranges may overlap, as no check of an admitted
-    /// body can prove two runtime places apart, so every engine reads the whole
-    /// source before it writes. A move of a non-plain value is this copy; the
-    /// source is then moved out and its drop flag cleared by the producer. Growth
-    /// copies the old storage.
+    /// Copy from the place `from` to the place `to` as if through a
+    /// temporary buffer: the two ranges may overlap, so every engine reads the whole
+    /// source before it writes. `len` states whether the copy is one whole place,
+    /// `n` elements of one type, or `n` plain bytes.
     Copy {
         to: AddressId,
         from: AddressId,
-        bytes: ValueId,
+        len: CopyLen,
     },
     /// `grow` (crate docs, "Growth"): replace the storage the sequence carrier at
     /// `carrier` owns (its capacity is not 0) with a block for `capacity`
@@ -541,13 +560,13 @@ pub enum Inst {
     },
     /// Completion of a user loop iteration. This marker has no runtime effect.
     LoopIteration,
-    /// Copy `bytes` bytes from the place `from` to the place `to` as if through a
-    /// temporary buffer, so the two ranges may overlap (memmove). Plain bytes only;
-    /// it moves no ownership. Last, so no stored variant index moves (FORM #112).
+    /// Copy from the place `from` to the place `to` as if through a
+    /// temporary buffer, so the two ranges may overlap (memmove). Plain bytes or
+    /// plain elements only; it moves no ownership. Last, so no stored variant index moves (FORM #112).
     Move {
         to: AddressId,
         from: AddressId,
-        bytes: ValueId,
+        len: CopyLen,
     },
     /// A read hint for the byte `offset` (wrapping) past the pointer `data`. The
     /// address need not lie in any storage: it is not an access, it never fails and

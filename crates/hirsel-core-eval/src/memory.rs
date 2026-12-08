@@ -553,6 +553,12 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     .expect("collected"),
             ),
             FieldTy::Seq(e) => At::Seq(field_size(&self.m.types, &self.recipes, e).2),
+            FieldTy::Locator(_)
+            | FieldTy::Text
+            | FieldTy::FixedSpan(_)
+            | FieldTy::SeqSpan(_)
+            | FieldTy::IndexedSpan(_)
+            | FieldTy::FrozenBytes => At::Words,
             _ => At::Other,
         }
     }

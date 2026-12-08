@@ -63,6 +63,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.free_owner(subject.value, pat.ty, pat.site);
         let mut fields = vec![None; pat.fields.len as usize];
         // Begun last to first, so they are cleaned in declaration order.
+        let is_resource = matches!(
+            self.rep(subject.ty),
+            Ok(Rep::Place(r)) if self.e.is_resource(r)
+        );
+        let mut snapshotted = false;
         for i in (0..pat.fields.len).rev() {
             let child = self.patterns.fields[(pat.fields.start + i) as usize];
             // A literal tests the field without taking ownership of it.
@@ -73,13 +78,21 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             {
                 let ty = self.pattern_field_ty(pat.ty, case, i as usize);
                 if self.drop_id(ty).is_some() {
+                    if snapshotted && let Some(case) = case {
+                        self.assert_case(subject, case, pat.site);
+                    }
                     let field = self.pattern_at(subject, case, i, ty, pat.site);
+                    snapshotted |= is_resource;
                     self.temp(ty, field.value);
                 }
                 continue;
             }
+            if snapshotted && let Some(case) = case {
+                self.assert_case(subject, case, pat.site);
+            }
             let c = self.pat(child);
             let field = self.pattern_at(subject, case, i, c.ty, pat.site);
+            snapshotted |= is_resource;
             if !c.viewed
                 && matches!(
                     c.head,

@@ -216,7 +216,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     Inst::Copy {
                         to: dst,
                         from,
-                        bytes: length,
+                        len: hirsel_core_ir::CopyLen::Bytes(length),
                     },
                     n,
                 );
@@ -267,8 +267,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         ty: Ty,
         n: NodeId,
     ) -> Option<AddressId> {
-        let offset = self.konst(Ty::Scalar(Scalar::U64), index * 8, n)?;
-        Some(self.address(base, &[Step::Byte(offset)], PlaceTy::Value(ty), n))
+        self.word_at(base, &[], index * 8, ty, n)
     }
 
     /// A static computed constant's value (LANG-20, PROG-10), read from `static_id`.
@@ -371,7 +370,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Inst::Copy {
                 to: dst,
                 from,
-                bytes: length,
+                len: hirsel_core_ir::CopyLen::Bytes(length),
             },
             n,
         );
@@ -614,9 +613,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(copy);
         let data = self.carrier_word(header, carrier, SeqWord::Data, n);
         let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
-        let to = self.address(AddressBase::Value(data), &[Step::Byte(length)], byte, n);
-        let from = self.address(AddressBase::Value(source), &[Step::Byte(start)], byte, n);
-        self.inst(Inst::Copy { to, from, bytes }, n);
+        let to = self.address(AddressBase::Value(data), &[Step::Index(length)], byte, n);
+        let from = self.address(AddressBase::Value(source), &[Step::Index(start)], byte, n);
+        self.inst(
+            Inst::Copy {
+                to,
+                from,
+                len: hirsel_core_ir::CopyLen::Elements(bytes),
+            },
+            n,
+        );
         let (len, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, length, bytes, n);
         self.set_carrier_word(header, carrier, SeqWord::Len, len, n);
         self.jump(done, &[], n);

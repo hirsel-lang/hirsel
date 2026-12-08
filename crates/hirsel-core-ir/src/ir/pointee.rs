@@ -135,4 +135,6 @@ pub enum CarrierKind {
         len: ValueId,
         capacity: ValueId,
     },
+    /// `{1, 0, 0}` on a `Map` carrier (strong-hash empty sentinel).
+    MapStrongEmpty,
 }

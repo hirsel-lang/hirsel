@@ -670,11 +670,11 @@ impl Cx<'_, '_, '_> {
         };
         let payload = arguments[0];
         let handle = self.runtime_handle(code?, n);
+        let payload_id = self.runtime_type(self.bare(payload), n)?;
+        let rev = self.new_slot(PlaceTy::Declared(payload_id), n);
+        let payload_ptr = self.pointer(rev, n);
         let res_id = self.runtime_type(result, n)?;
         let to = self.result_slot(PlaceTy::Declared(res_id), n);
-        let payload_addr =
-            self.runtime_field(to, &[Step::CaseField { case: 1, field: 0 }], payload, n)?;
-        let payload_ptr = self.pointer(payload_addr, n);
         let [present, ..] = self.runtime_row(
             RtOp::CodeRevision,
             &[Arg::Value(handle), Arg::Value(payload_ptr)],
@@ -691,6 +691,16 @@ impl Cx<'_, '_, '_> {
             Inst::SetCase {
                 address: to,
                 case: 1,
+            },
+            n,
+        );
+        let payload_addr =
+            self.runtime_field(to, &[Step::CaseField { case: 1, field: 0 }], payload, n)?;
+        self.inst(
+            Inst::Copy {
+                to: payload_addr,
+                from: rev,
+                len: hirsel_core_ir::CopyLen::Whole,
             },
             n,
         );

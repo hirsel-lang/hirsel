@@ -98,7 +98,10 @@ pub(super) fn map_uses(inst: &Inst, f: &mut impl FnMut(ValueId) -> ValueId) -> I
             }
         }
         Inst::FrameActive { .. } | Inst::FrameRefund { .. } => {}
-        Inst::Copy { bytes, .. } | Inst::Move { bytes, .. } => *bytes = f(*bytes),
+        Inst::Copy { len, .. } | Inst::Move { len, .. } => match len {
+            CopyLen::Whole => {}
+            CopyLen::Elements(v) | CopyLen::Bytes(v) => *v = f(*v),
+        },
         Inst::Prefetch { data, offset } => {
             *data = f(*data);
             *offset = f(*offset);
@@ -141,6 +144,7 @@ pub(super) fn map_uses(inst: &Inst, f: &mut impl FnMut(ValueId) -> ValueId) -> I
         }
         Inst::Carrier { kind, .. } => match kind {
             CarrierKind::Empty
+            | CarrierKind::MapStrongEmpty
             | CarrierKind::Column { .. }
             | CarrierKind::Static { .. }
             | CarrierKind::StaticComputed { .. } => {}

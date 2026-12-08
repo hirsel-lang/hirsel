@@ -933,7 +933,7 @@ impl RtOp {
                     V(u8_),
                     V(RtTy::Ptr(RtPtr::OutPackHandle)),
                     V(u64_place),
-                    V(RtTy::Ptr(RtPtr::PlainMut(32))),
+                    V(RtTy::Ptr(RtPtr::ByteCarrier)),
                 ],
                 vec![u8_],
             ),

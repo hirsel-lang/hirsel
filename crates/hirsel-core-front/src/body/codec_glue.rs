@@ -2,6 +2,7 @@
 //! Each instance names the type closures it reads.
 use super::key_glue::{Code, signature_id};
 use super::*;
+use hirsel_core_ir::CopyLen;
 use hirsel_core_layout::{Body as ShapeBody, FieldTy};
 
 mod describe;
@@ -790,14 +791,21 @@ impl Derive<'_> {
                 &[Step::Field(i as u32)],
                 place,
             );
+            c.inst(Inst::SetCase {
+                address: slot,
+                case: 0,
+            });
             let from = Self::address(
                 c,
                 AddressBase::Address(slot),
                 &[Step::CaseField { case: 0, field: 0 }],
                 place,
             );
-            let bytes = c.field_size(&fields[i].ty);
-            c.inst(Inst::Copy { to, from, bytes });
+            c.inst(Inst::Copy {
+                to,
+                from,
+                len: CopyLen::Whole,
+            });
         }
         Self::returns(c);
         Ok(())

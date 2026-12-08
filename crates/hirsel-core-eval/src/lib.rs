@@ -471,6 +471,8 @@ enum At {
     Array(usize),
     /// A `seq` field, by its element's logical size (MEM-24's charge unit).
     Seq(u64),
+    /// A built-in multi-word field (`Locator`, `Text`, `*Span`, `FrozenBytes`): 8-byte words.
+    Words,
     /// A word of a `seq` field whose element has this logical size (FORM #113).
     Word(SeqWord, u64),
     Other,

@@ -356,23 +356,56 @@ fn well_formedness_rejects_producer_mistakes() {
         .expect("a resource block the size of its row is well formed");
     let short = wf::module(&parse(&resource(1)).unwrap()).unwrap_err();
     assert!(short.contains("does not cover its 8 bytes"), "{short}");
-    // A `String` carrier's data word is reached by its `seq` word (FORM #113)
-    // or a byte step over it; a bare field step names the whole 24-byte carrier.
+    // A `String` carrier's data word is reached by its `seq` word (FORM #113);
+    // a byte step over a carrier is refused (slice 4), and a bare field step
+    // names the whole 24-byte carrier.
     let carrier = |step: &str| {
         format!(
             "core v1\ntype t0 = own \"String\" {{ bytes: seq u8 }}\nsig g0 = () -> ()\ninst n0 = p@0/m/s [] []\nfn f0 = n0 g0 {{\n  slot s0 = t0\n  addr a0 = s0 field 0{step} : ptr(storage seq u8)\nb0:\n  live s0\n  v0: u64 = const 0\n  v1: ptr(storage seq u8) = const 0x0\n  address a0\n  store a0, v1\n  dead s0\n  return\n}}\n"
         )
     };
-    for step in [" seq data", " byte v0"] {
-        wf::module(&parse(&carrier(step)).unwrap())
-            .expect("a carrier's data word through its seq word or a byte step");
-    }
+    wf::module(&parse(&carrier(" seq data")).unwrap())
+        .expect("a carrier's data word through its seq word");
+    let byte_on_carrier = wf::module(&parse(&carrier(" byte v0")).unwrap()).unwrap_err();
+    assert!(
+        byte_on_carrier.contains("byte step into a word, carrier, or headed block"),
+        "{byte_on_carrier}"
+    );
     // Bug (VCMP-01, producer): the data pointer stored over the carrier itself.
     let whole = wf::module(&parse(&carrier("")).unwrap()).unwrap_err();
     assert!(
         whole.contains("where its place is Field(Seq(Scalar(U8)))"),
         "{whole}"
     );
+    // Bug (provenance 4): an 8-byte `bytes` copy from one carrier's `data` word
+    // onto another carrier must be refused: a typed place is copied whole.
+    let part_carrier_copy = "core v1
+type t0 = own \"String\" { bytes: seq u8 }
+sig g0 = () -> ()
+inst n0 = p@0/m/c [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  slot s1 = t0
+  addr a0 = s0 : t0
+  addr a1 = s1 : t0
+  addr a2 = s0 field 0 seq data : ptr(storage seq u8)
+b0:
+  live s0
+  live s1
+  address a0
+  address a1
+  address a2
+  carrier a0 empty
+  carrier a1 empty
+  v0: u64 = const 8
+  copy a1, a2, bytes v0
+  dead s1
+  dead s0
+  return
+}
+";
+    let err = wf::module(&parse(part_carrier_copy).unwrap()).unwrap_err();
+    assert!(err.contains("a typed place is copied whole"), "{err}");
     let aliased_mut = boxed(8, "  call f2 g4 (&a1, &a2)\n");
     let ok =
         "b0(v0: i32, v1: i32):\n  v2: i32 = add v0, v1 fail b1\n  return v2\nb1:\n  propagate\n}\n";
@@ -558,6 +591,26 @@ fn well_formedness_rejects_producer_mistakes() {
         (
             "slot s0 = t1\naddr a0 = s0 field 0 byte v2 : u8\nb0(v0: i32, v1: i32):\n  live s0\n  v2: u64 = const 0\n  address a0\n  dead s0\n  return v0\n}\n",
             "a0: byte step into a word",
+        ),
+        // Bug (VCMP-01): `index` step on a scalar slot that is neither array nor storage.
+        (
+            "slot s0 = u8\naddr a0 = s0 index v2 : u64\nb0(v0: i32, v1: i32):\n  live s0\n  v2: u64 = const 0\n  address a0\n  v3: u64 = const 7\n  store a0, v3\n  dead s0\n  return v0\n}\n",
+            "index step on a place that is no array or storage",
+        ),
+        // Bug (VCMP-04): `index` step on a u64 slot forging a Holder and dereferencing it.
+        (
+            "slot s0 = u64\naddr a0 = s0 : u64\naddr a1 = s0 index v2 : t1\naddr a2 = a1 field 0 deref : t0\nb0(v0: i32, v1: i32):\n  live s0\n  address a0\n  v2: u64 = const 0\n  store a0, v2\n  address a1\n  address a2\n  dead s0\n  return v0\n}\n",
+            "index step on a place that is no array or storage",
+        ),
+        // Bug (provenance 4): a 4096-byte `bytes` copy into a 1-byte `u8` slot.
+        (
+            "slot s0 = u8\nslot s1 = u8\naddr a0 = s0 : u8\naddr a1 = s1 : u8\nb0(v0: i32, v1: i32):\n  live s0\n  live s1\n  address a0\n  address a1\n  v2: u8 = const 1\n  store a1, v2\n  v3: u64 = const 4096\n  copy a0, a1, bytes v3\n  dead s1\n  dead s0\n  return v0\n}\n",
+            "copy longer than its place",
+        ),
+        // Bug (provenance 4): `case_field 1` where the variant is known to be case 0.
+        (
+            "slot s0 = t0\naddr a0 = s0 : t0\naddr a1 = s0 case 1 0 : ptr(node box t0)\nb0(v0: i32, v1: i32):\n  live s0\n  address a0\n  set_case a0, 0\n  address a1\n  dead s0\n  return v0\n}\n",
+            "case_field 1 where the case is not known",
         ),
     ];
     // An address evaluated on each arm before the join is defined on every path.

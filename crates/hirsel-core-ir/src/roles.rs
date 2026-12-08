@@ -841,10 +841,12 @@ impl<'a> Seal<'a> {
             // A hint reads nothing and keeps no pointer: the buffer neither escapes
             // nor leaves its carrier.
             Inst::Prefetch { offset, .. } => self.used(offset, Use::Other),
-            Inst::Copy { to, from, bytes } | Inst::Move { to, from, bytes } => {
+            Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
                 self.whole(to);
                 self.whole(from);
-                self.used(bytes, Use::Other);
+                if let Some(v) = len.value() {
+                    self.used(v, Use::Other);
+                }
             }
             Inst::Call { call } => {
                 let site = &b.calls[call.index()];
@@ -937,6 +939,7 @@ impl<'a> Seal<'a> {
                 self.whole(to);
                 match kind {
                     crate::CarrierKind::Empty
+                    | crate::CarrierKind::MapStrongEmpty
                     | crate::CarrierKind::Static { .. }
                     | crate::CarrierKind::StaticComputed { .. } => {}
                     crate::CarrierKind::Block {

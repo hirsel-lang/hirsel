@@ -420,7 +420,7 @@ impl Derive<'_> {
     ) -> Result<(), &'static str> {
         // As at the row's entry: a region value's place holds its block pointer.
         if self.module.types[u.index()].repr == LRepr::Region {
-            let region_ptr = node_ptr(self.module, FieldTy::Inline(TypeRef(u.0)));
+            let region_ptr = byte_storage_ptr(self.module);
             a = c.read(a, region_ptr);
             b = if m.walk == Walk::Fold {
                 a
@@ -466,10 +466,7 @@ impl Derive<'_> {
                         c.require(on, m.fail.unwrap());
                     }
                     Walk::Order => self.order_scalars(c, tags[0], tags[1], m.fail.unwrap()),
-                    Walk::Fold => {
-                        let word = c.widen(tags[0]);
-                        self.runtime(c, RtOp::MapHashAddWord, &[m.state, word]);
-                    }
+                    Walk::Fold => {}
                 }
                 let mut arms = vec![];
                 for i in 0..cs.len() {
@@ -512,26 +509,81 @@ impl Derive<'_> {
         mut a: ValueId,
         mut b: ValueId,
     ) -> Result<(), &'static str> {
-        for (j, field) in fields.iter().enumerate() {
-            let x = c.field_addr(self.module, &mut self.recipes, a, u, case, j as u32, field)?;
-            let y = if m.walk == Walk::Fold {
-                x
-            } else {
-                c.field_addr(self.module, &mut self.recipes, b, u, case, j as u32, field)?
-            };
-            if !self.leads_in(m, field) {
-                self.field_once(c, m, field, x, y)?;
-                continue;
+        let mut idx = 0;
+        let mut hash_tag = (m.walk == Walk::Fold).then_some(case).flatten();
+        while idx < fields.len() {
+            // Find the end of the current run (up to and including the next recursive field).
+            let mut end = idx;
+            while end < fields.len() {
+                let rec = self.leads_in(m, &fields[end]);
+                end += 1;
+                if rec {
+                    break;
+                }
             }
-            if j + 1 == fields.len() {
-                self.walk_field(c, m, field, x, y, None)?;
-                return Ok(());
+            // Pre-compute all field addresses in this run while `Case(a, k)` / `Case(b, k)` hold,
+            // before any `field_once` or `MapHashAddWord` call kills non-private case facts.
+            let mut addrs = Vec::with_capacity(end - idx);
+            for (j, field) in fields[idx..end].iter().enumerate() {
+                let field_i = (idx + j) as u32;
+                let x = c.field_addr(self.module, &mut self.recipes, a, u, case, field_i, field)?;
+                let y = if m.walk == Walk::Fold {
+                    x
+                } else {
+                    c.field_addr(self.module, &mut self.recipes, b, u, case, field_i, field)?
+                };
+                addrs.push((idx + j, field, x, y));
             }
-            let zero = c.constant(0);
-            let [ra, rb, _] = self
-                .walk_field(c, m, field, x, y, Some([a, b, zero]))?
-                .unwrap();
-            (a, b) = (ra, rb);
+            if let Some(tag) = hash_tag.take() {
+                let word = c.constant(u64::from(tag));
+                self.runtime(c, RtOp::MapHashAddWord, &[m.state, word]);
+            }
+            for (j, field, x, y) in addrs {
+                if !self.leads_in(m, field) {
+                    self.field_once(c, m, field, x, y)?;
+                    continue;
+                }
+                if j + 1 == fields.len() {
+                    self.walk_field(c, m, field, x, y, None)?;
+                    return Ok(());
+                }
+                let zero = c.constant(0);
+                let [ra, rb, _] = self
+                    .walk_field(c, m, field, x, y, Some([a, b, zero]))?
+                    .unwrap();
+                (a, b) = (ra, rb);
+                // Re-establish the variant case on resumed pointers from `GluePop`.
+                if let Some(k) = case {
+                    let want = c.typed_constant(Scalar::U32, u64::from(k));
+                    let at_a = c.address(a, PlaceTy::Declared(u));
+                    let ta = c.value(Ty::Scalar(Scalar::U32));
+                    c.inst(Inst::Case {
+                        result: ta,
+                        address: at_a,
+                    });
+                    let ok_a = c.compare(CompareOp::Eq, ta, want);
+                    let next_a = c.block(&[]);
+                    c.branch(ok_a, next_a, m.dispatch);
+                    c.start(next_a);
+                    if m.walk != Walk::Fold {
+                        let at_b = c.address(b, PlaceTy::Declared(u));
+                        let tb = c.value(Ty::Scalar(Scalar::U32));
+                        c.inst(Inst::Case {
+                            result: tb,
+                            address: at_b,
+                        });
+                        let ok_b = c.compare(CompareOp::Eq, tb, want);
+                        let next_b = c.block(&[]);
+                        c.branch(ok_b, next_b, m.dispatch);
+                        c.start(next_b);
+                    }
+                }
+            }
+            idx = end;
+        }
+        if let Some(tag) = hash_tag.take() {
+            let word = c.constant(u64::from(tag));
+            self.runtime(c, RtOp::MapHashAddWord, &[m.state, word]);
         }
         c.jump(m.dispatch, &[]);
         Ok(())
@@ -714,7 +766,11 @@ impl Derive<'_> {
             .is_none()
             .then(|| storage_ptr(self.module, field.clone()));
         let base_of = |c: &mut Code, header: AddressId| match data_ty {
-            None => AddressBase::Address(header),
+            None => AddressBase::Address(c.sub_addr(
+                header,
+                &[Step::Field(0)],
+                PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+            )),
             Some(ty) => AddressBase::Value(c.read_seq_word(header, SeqWord::Data, ty)),
         };
         let da = base_of(c, ha_addr);
@@ -735,14 +791,12 @@ impl Derive<'_> {
             c.branch(more, body, done);
         }
         c.start(body);
-        let stride = c.field_size(item);
-        let offset = c.mul(i, stride);
         let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let px = c.byte_addr(da, offset, place);
+        let px = c.addr_at(da, &[Step::Index(i)], place);
         let py = if fold {
             px
         } else {
-            c.byte_addr(db, offset, place)
+            c.addr_at(db, &[Step::Index(i)], place)
         };
         let one = c.constant(1);
         let next = c.binary(BinaryOp::Add, i, one);

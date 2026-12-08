@@ -60,7 +60,7 @@ pub(super) fn forward_body(
     for (j, inst) in entry.insts.get(&body.insts)?.iter().enumerate() {
         match *inst {
             Inst::Pointer { result, address } => pointers[result.index()] = Some(address),
-            Inst::Copy { to, from, bytes } => {
+            Inst::Copy { to, from, len } => {
                 let source = return_slots::whole_base(body, &pointers, from);
                 let (input, parent) = match source {
                     Some(AddressBase::Value(v)) if inputs.contains_key(&v) => (v, None),
@@ -78,10 +78,15 @@ pub(super) fn forward_body(
                     continue;
                 };
                 let place = PlaceTy::Declared(ty);
+                let len_ok = match len {
+                    CopyLen::Whole => true,
+                    CopyLen::Bytes(bytes) => constants[bytes.index()] == Some(size),
+                    CopyLen::Elements(_) => false,
+                };
                 if body.addresses[from.index()].ty == place
                     && body.addresses[to.index()].ty == place
                     && body.slots[slot.index()] == place
-                    && constants[bytes.index()] == Some(size)
+                    && len_ok
                 {
                     candidates.insert(slot, (input, entry.insts.start as usize + j));
                     if let Some(parent) = parent {

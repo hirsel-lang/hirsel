@@ -12,7 +12,7 @@ pub(super) type Steps = Vec<(u8, u32, u32)>;
 
 /// A root and its static steps; `cut` when a run-time offset stands for some part
 /// of the place before it, or a byte window ends the steps.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Pl {
     pub(super) root: usize,
     pub(super) steps: Steps,
@@ -62,7 +62,7 @@ fn reach(p: &mut Pl, steps: &[Step], nodes: &[u32]) {
 /// window `p` lies in. Past [`DEEP`], or after a run-time step, `p` is already
 /// ended; a counted node is then kept as `(7, node, 0)`, so [`overlap`] still
 /// sees it.
-fn enter(p: &mut Pl, node: u32) {
+pub(super) fn enter(p: &mut Pl, node: u32) {
     if opened(p).is_some_and(|w| p.steps[w].0 == 3) {
         p.cut = false;
     }

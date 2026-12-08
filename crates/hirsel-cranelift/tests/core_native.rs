@@ -237,7 +237,7 @@ b0(v0: u64):
   v13: u64 = const 2
   v7: ptr(storage seq u64), v8: u64 = alloc for seq u64 capacity v13 align 8 charge v4 like v2
   address a1
-  copy a1, a0, v1
+  copy a1, a0, whole
   free v2 charge v1
   limit_exit
   v9: u64 = read a1
@@ -326,9 +326,9 @@ b0(v0: u64):
   address a1
   address a2
   address a3
-  address a4
   call f1 g1 (&a0, v0)
   set_case a3, 1
+  address a4
   store a4, v0
   v1: u8 = read a1
   v2: u64 = read a2
@@ -606,9 +606,9 @@ fn string_literals_grow_and_clean_in_dev_and_speed() {
     let source = include_str!("support/literal-storage.core");
     for counted in ["rc", "arc"] {
         let source = source
-            .replace("for rc t1", &format!("for {counted} t1"))
-            .replace("node rc t1", &format!("node {counted} t1"))
-            .replace("release v12 rc", &format!("release v12 {counted}"));
+            .replace("for rc t2", &format!("for {counted} t2"))
+            .replace("node rc t2", &format!("node {counted} t2"))
+            .replace("release v2 rc", &format!("release v2 {counted}"));
         let module = text::parse(&source).unwrap();
         wf::module(&module).unwrap();
         let mut runs = Vec::new();

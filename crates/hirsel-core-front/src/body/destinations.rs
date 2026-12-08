@@ -116,6 +116,13 @@ impl Cx<'_, '_, '_> {
             return None;
         };
         let to = self.new_slot(PlaceTy::Declared(result_id), n);
+        self.inst(
+            Inst::SetCase {
+                address: to,
+                case: 0,
+            },
+            n,
+        );
         let payload = self.field_destination(to, &[Step::CaseField { case: 0, field: 0 }], id, n);
         self.wrapping = Some(Wrapping {
             built: Some((ty, to, payload)),

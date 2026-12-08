@@ -1726,6 +1726,10 @@ impl FunctionEmitter<'_> {
                         };
                         (Value::Null, int(0), int(if zst { u64::MAX } else { 0 }))
                     }
+                    CarrierKind::MapStrongEmpty => {
+                        let one = self.cast(Cast::IntToPtr, &Type::I64, &int(1), &Type::Ptr);
+                        (one, int(0), int(0))
+                    }
                     CarrierKind::Block {
                         block,
                         len,

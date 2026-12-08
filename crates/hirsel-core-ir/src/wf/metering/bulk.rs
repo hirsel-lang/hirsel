@@ -268,6 +268,35 @@ impl<'a> Facts<'a> {
         Ok(false)
     }
 
+    fn copy_bytes(
+        &self,
+        m: &Module,
+        layouts: &mut repeat::Layouts<'_, '_>,
+        place: PlaceTy,
+        len: CopyLen,
+    ) -> Result<Bytes, Error> {
+        let place_size =
+            |layouts: &mut repeat::Layouts<'_, '_>, place: PlaceTy| -> Result<u64, Error> {
+                Ok(match place {
+                    PlaceTy::Value(Ty::Scalar(s)) => s.size(),
+                    PlaceTy::Value(Ty::Ptr(_)) => 8,
+                    PlaceTy::Value(Ty::Vector(v)) => v.size(),
+                    PlaceTy::Declared(t) => layouts.logical(m, t)?.unwrap_or(0),
+                })
+            };
+        match len {
+            CopyLen::Whole => Ok(Bytes::Fixed(place_size(layouts, place)?)),
+            CopyLen::Elements(n) => {
+                let stride = place_size(layouts, place)?;
+                Ok(match self.constant(n) {
+                    Some(k) => Bytes::Fixed(k.saturating_mul(stride)),
+                    None => Bytes::Wrap(n, stride),
+                })
+            }
+            CopyLen::Bytes(bytes) => Ok(self.bytes(bytes)),
+        }
+    }
+
     pub(super) fn check_operations(
         &self,
         m: &Module,
@@ -298,8 +327,9 @@ impl<'a> Facts<'a> {
                     }
                     // A paid repeat's charge covers the element its latch copies.
                     Inst::Copy { .. } if paid[bi] => continue,
-                    Inst::Copy { bytes, .. } | Inst::Move { bytes, .. } if checks.copies => {
-                        (self.bytes(bytes), table::COPY)
+                    Inst::Copy { to, len, .. } | Inst::Move { to, len, .. } if checks.copies => {
+                        let place = b.addresses[to.index()].ty;
+                        (self.copy_bytes(m, layouts, place, len)?, table::COPY)
                     }
                     Inst::Alloc {
                         size: AllocSize::Bytes(size),

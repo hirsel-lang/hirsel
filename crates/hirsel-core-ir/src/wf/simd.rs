@@ -145,9 +145,13 @@ pub(super) fn instruction(c: &mut Ctx, inst: &Inst) -> R {
         Inst::PutLanes { to, vector, count } => {
             c.writes(to)?;
             c.is(count, Ty::Scalar(Scalar::U64))?;
+            let Ty::Vector(v) = c.ty(vector)? else {
+                return Err("put_lanes operand types".into());
+            };
+            let place = c.place(to)?;
             need(
-                c.place(to)? == PlaceTy::Value(Ty::Scalar(Scalar::U8))
-                    && matches!(c.ty(vector)?, Ty::Vector(_)),
+                place == PlaceTy::Value(Ty::Scalar(Scalar::U8))
+                    || place == PlaceTy::Value(Ty::Scalar(v.lane())),
                 || "put_lanes operand types".into(),
             )
         }

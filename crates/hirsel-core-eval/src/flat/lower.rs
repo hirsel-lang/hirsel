@@ -634,6 +634,10 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         }
                         _ => return None,
                     },
+                    At::Words => {
+                        add_offset(&mut pieces, u64::from(field) * 8);
+                        at = At::Other;
+                    }
                     At::Decl(t) => {
                         let off;
                         (off, at) = self.field_step_checked(t, None, field)?;
@@ -673,11 +677,20 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     };
                 }
                 Step::Index(i) => {
-                    pieces.push(Piece::Scaled {
-                        index: i.0,
-                        size: self.place_size(info.ty),
-                    });
-                    at = typed();
+                    if let At::Array(k) = at {
+                        let (stride, element) = self.array_steps[k];
+                        pieces.push(Piece::Scaled {
+                            index: i.0,
+                            size: stride,
+                        });
+                        at = element;
+                    } else {
+                        pieces.push(Piece::Scaled {
+                            index: i.0,
+                            size: self.place_size(info.ty),
+                        });
+                        at = typed();
+                    }
                 }
             }
         }

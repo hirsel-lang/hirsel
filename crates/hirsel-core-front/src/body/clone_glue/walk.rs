@@ -201,8 +201,9 @@ impl Derive<'_> {
         a: ValueId,
         b: ValueId,
     ) -> Result<(), &'static str> {
-        let size = c.field_size(&FieldTy::Inline(TypeRef(u.0)));
-        copy_value(c, b, a, size);
+        let fa = c.address(a, PlaceTy::Declared(u));
+        let fb = c.address(b, PlaceTy::Declared(u));
+        copy_addr(c, fb, fa);
         match self.module.types[u.index()].body.clone() {
             ShapeBody::Record(fs) => {
                 let fields = fs.into_iter().map(|f| f.ty).collect::<Vec<_>>();
@@ -277,37 +278,85 @@ impl Derive<'_> {
         mut a: ValueId,
         mut b: ValueId,
     ) -> Result<(), &'static str> {
+        let owned: Vec<(u32, FieldTy)> = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| self.owns(field, &mut vec![]))
+            .map(|(j, field)| (j as u32, field.clone()))
+            .collect();
         let mut done: Vec<(u32, FieldTy)> = vec![];
-        for (j, field) in fields.iter().enumerate() {
-            let j = j as u32;
-            if !self.owns(field, &mut vec![]) {
-                continue;
+        let mut idx = 0;
+        while idx < owned.len() {
+            if let Some(k) = case
+                && idx > 0
+            {
+                let base_a = c.address(a, PlaceTy::Declared(u));
+                let tag = c.value(Ty::Scalar(Scalar::U32));
+                c.inst(Inst::Case {
+                    result: tag,
+                    address: base_a,
+                });
+                let want = c.value(Ty::Scalar(Scalar::U32));
+                c.inst(Inst::Const {
+                    result: want,
+                    bits: k as u64,
+                });
+                let ok = c.compare(CompareOp::Eq, tag, want);
+                let cont = c.block(&[]);
+                c.branch(ok, cont, m.dispatch);
+                c.start(cont);
             }
-            let x = self.field_place(c, u, case, a, j, field)?;
-            let y = self.field_place(c, u, case, b, j, field)?;
-            if !self.descends(m, field) {
-                // A refusal inside drops this node's complete parts, then unwinds.
-                let fail = c.block(&[]);
-                let here = detour(c);
-                c.start(fail);
-                self.drop_done(c, u, case, &done, b)?;
-                c.jump(m.unwind, &[]);
-                c.start(here);
-                self.clone_field(c, field, x, y, fail)?;
+            let mut end = idx;
+            while end < owned.len() {
+                let descends = self.descends(m, &owned[end].1);
+                end += 1;
+                if descends {
+                    break;
+                }
+            }
+            let mut srcs = Vec::with_capacity(end - idx);
+            for (j, field) in &owned[idx..end] {
+                let x = self.field_place(c, u, case, a, *j, field)?;
+                srcs.push((*j, field, x));
+            }
+            if let Some(k) = case {
+                let base_b = c.address(b, PlaceTy::Declared(u));
+                c.inst(Inst::SetCase {
+                    address: base_b,
+                    case: k,
+                });
+            }
+            let mut places = Vec::with_capacity(srcs.len());
+            for (j, field, x) in srcs {
+                let y = self.field_place(c, u, case, b, j, field)?;
+                places.push((j, field, x, y));
+            }
+            for (j, field, x, y) in places {
+                if !self.descends(m, field) {
+                    // A refusal inside drops this node's complete parts, then unwinds.
+                    let fail = c.block(&[]);
+                    let here = detour(c);
+                    c.start(fail);
+                    self.drop_done(c, u, case, &done, b)?;
+                    c.jump(m.unwind, &[]);
+                    c.start(here);
+                    self.clone_field(c, field, x, y, fail)?;
+                    done.push((j, field.clone()));
+                    continue;
+                }
+                let zero = c.constant(0);
+                let undo = Undo::Node {
+                    u,
+                    case,
+                    done: done.clone(),
+                    at: (j, field.clone()),
+                };
+                let r = self.push_frame(c, m, [a, b, zero], undo);
+                self.clone_descend(c, m, field, x, y)?;
+                [a, b, _] = resume(c, r);
                 done.push((j, field.clone()));
-                continue;
             }
-            let zero = c.constant(0);
-            let undo = Undo::Node {
-                u,
-                case,
-                done: done.clone(),
-                at: (j, field.clone()),
-            };
-            let r = self.push_frame(c, m, [a, b, zero], undo);
-            self.clone_descend(c, m, field, x, y)?;
-            [a, b, _] = resume(c, r);
-            done.push((j, field.clone()));
+            idx = end;
         }
         c.jump(m.dispatch, &[]);
         Ok(())
@@ -464,11 +513,9 @@ impl Derive<'_> {
         let more = c.compare(CompareOp::Lt, i, len);
         c.branch(more, body, m.dispatch);
         c.start(body);
-        let stride = c.field_size(item);
-        let offset = c.mul(i, stride);
         let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let px = c.byte_addr(dx, offset, place);
-        let py = c.byte_addr(dy, offset, place);
+        let px = c.addr_at(dx, &[Step::Index(i)], place);
+        let py = c.addr_at(dy, &[Step::Index(i)], place);
         let undo = Undo::Items {
             field: field.clone(),
             item: item.clone(),
@@ -493,8 +540,22 @@ impl Derive<'_> {
         done: &[(u32, FieldTy)],
         b: ValueId,
     ) -> Result<(), &'static str> {
+        if done.is_empty() {
+            return Ok(());
+        }
+        if let Some(k) = case {
+            let base_b = c.address(b, PlaceTy::Declared(u));
+            c.inst(Inst::SetCase {
+                address: base_b,
+                case: k,
+            });
+        }
+        let mut ys = Vec::with_capacity(done.len());
         for (j, field) in done.iter().rev() {
             let y = self.field_place(c, u, case, b, *j, field)?;
+            ys.push((y, field));
+        }
+        for (y, field) in ys {
             self.drop_field(c, field, y)?;
         }
         Ok(())
@@ -523,6 +584,32 @@ impl Derive<'_> {
         match undo {
             Undo::Node { u, case, done, at } => {
                 if let FieldTy::Box(t) = &at.1 {
+                    let after_free = if let Some(k) = *case {
+                        let base_w1 = c.address(w1, PlaceTy::Declared(*u));
+                        c.inst(Inst::SetCase {
+                            address: base_w1,
+                            case: k,
+                        });
+                        let base_w0 = c.address(w0, PlaceTy::Declared(*u));
+                        let tag = c.value(Ty::Scalar(Scalar::U32));
+                        c.inst(Inst::Case {
+                            result: tag,
+                            address: base_w0,
+                        });
+                        let want = c.value(Ty::Scalar(Scalar::U32));
+                        c.inst(Inst::Const {
+                            result: want,
+                            bits: k as u64,
+                        });
+                        let ok = c.compare(CompareOp::Eq, tag, want);
+                        let yes = c.block(&[]);
+                        let join = c.block(&[]);
+                        c.branch(ok, yes, join);
+                        c.start(yes);
+                        Some(join)
+                    } else {
+                        None
+                    };
                     let x = self.field_place(c, *u, *case, w0, at.0, &at.1)?;
                     let y = self.field_place(c, *u, *case, w1, at.0, &at.1)?;
                     let nty = node_ptr(self.module, at.1.clone());
@@ -530,6 +617,10 @@ impl Derive<'_> {
                     let block = c.read_at(y, nty);
                     let charge = c.constant(self.box_charge(TypeId(t.0)));
                     Self::free_replaced(c, old, block, charge);
+                    if let Some(join) = after_free {
+                        c.jump(join, &[]);
+                        c.start(join);
+                    }
                 }
                 self.drop_done(c, *u, *case, done, w1)
             }
@@ -539,13 +630,21 @@ impl Derive<'_> {
                 array,
                 wrap,
             } => {
-                let (dx, dy, _) = self.items_base(c, field, *array, *wrap, w0, w1);
+                let (dx, dy, len) = self.items_base(c, field, *array, *wrap, w0, w1);
+                let after_items = if array.is_some() {
+                    let ok = c.compare(CompareOp::Lt, i, len);
+                    let yes = c.block(&[]);
+                    let join = c.block(&[]);
+                    c.branch(ok, yes, join);
+                    c.start(yes);
+                    Some(join)
+                } else {
+                    None
+                };
                 if let FieldTy::Box(t) = item {
-                    let stride = c.field_size(item);
-                    let offset = c.mul(i, stride);
                     let place = field_place_ty(self.module, &mut self.recipes, item)?;
-                    let px = c.byte_addr(dx, offset, place);
-                    let py = c.byte_addr(dy, offset, place);
+                    let px = c.addr_at(dx, &[Step::Index(i)], place);
+                    let py = c.addr_at(dy, &[Step::Index(i)], place);
                     let nty = node_ptr(self.module, item.clone());
                     let old = c.read_at(px, nty);
                     let block = c.read_at(py, nty);
@@ -553,6 +652,10 @@ impl Derive<'_> {
                     Self::free_replaced(c, old, block, charge);
                 }
                 self.drop_items(c, item, dy, i)?;
+                if let Some(join) = after_items {
+                    c.jump(join, &[]);
+                    c.start(join);
+                }
                 if array.is_none() {
                     let wy = c.address(w1, PlaceTy::Declared(*wrap));
                     let cap = c.read_seq_word(wy, SeqWord::Cap, Ty::Scalar(Scalar::U64));
@@ -580,11 +683,23 @@ impl Derive<'_> {
         let ax = c.address(hx, PlaceTy::Declared(wrap));
         let ay = c.address(hy, PlaceTy::Declared(wrap));
         match array {
-            Some(n) => (
-                AddressBase::Address(ax),
-                AddressBase::Address(ay),
-                c.constant(n),
-            ),
+            Some(n) => {
+                let arr_x = c.sub_addr(
+                    ax,
+                    &[Step::Field(0)],
+                    PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+                );
+                let arr_y = c.sub_addr(
+                    ay,
+                    &[Step::Field(0)],
+                    PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+                );
+                (
+                    AddressBase::Address(arr_x),
+                    AddressBase::Address(arr_y),
+                    c.constant(n),
+                )
+            }
             None => {
                 let data_ty = storage_ptr(self.module, field.clone());
                 let dx = c.read_seq_word(ax, SeqWord::Data, data_ty);

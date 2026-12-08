@@ -361,7 +361,7 @@ fn round(m: &Module, recipes: &[RecipeRow], b: &Body) -> Vec<Merge> {
             .iter()
             .enumerate()
         {
-            let Inst::Copy { to, from, bytes } = *inst else {
+            let Inst::Copy { to, from, len } = *inst else {
                 continue;
             };
             let (Some(dst), Some(src)) = (&roots[to.index()], &roots[from.index()]) else {
@@ -381,10 +381,15 @@ fn round(m: &Module, recipes: &[RecipeRow], b: &Body) -> Vec<Merge> {
             } else {
                 continue;
             };
+            let len_matches = match len {
+                CopyLen::Whole => true,
+                CopyLen::Bytes(bytes) => constants[bytes.index()] == sizes[slot.slot],
+                CopyLen::Elements(_) => false,
+            };
             if sizes[slot.slot].is_none()
                 || sizes[home.slot].is_none()
                 || row_at(m, b.slots[home.slot], &home.path).map(PlaceTy::Declared) != Some(ty)
-                || constants[bytes.index()] != sizes[slot.slot]
+                || !len_matches
             {
                 continue;
             }
@@ -606,12 +611,21 @@ fn accesses(
                                 ..
                             }
                             | Inst::Case { address, .. } => (u != n + address.index(), false),
-                            Inst::Copy { to, from, bytes } => {
-                                let whole = from != to
-                                    && u == n + to.index()
-                                    && constants[bytes.index()].is_some()
-                                    && constants[bytes.index()]
-                                        == fixed_size(m, recipes, b.addresses[to.index()].ty);
+                            Inst::Copy { to, from, len } => {
+                                let whole_len = match len {
+                                    CopyLen::Whole => true,
+                                    CopyLen::Bytes(bytes) => {
+                                        constants[bytes.index()].is_some()
+                                            && constants[bytes.index()]
+                                                == fixed_size(
+                                                    m,
+                                                    recipes,
+                                                    b.addresses[to.index()].ty,
+                                                )
+                                    }
+                                    CopyLen::Elements(_) => false,
+                                };
+                                let whole = from != to && u == n + to.index() && whole_len;
                                 (from == to || u != n + from.index(), whole)
                             }
                             _ => (true, false),

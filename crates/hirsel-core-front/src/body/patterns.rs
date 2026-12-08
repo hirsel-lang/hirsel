@@ -867,19 +867,27 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     )));
                     self.push_refusal(r);
                 }
+                if let Some(case) = case {
+                    self.assert_case(subject, case, pat.site);
+                }
                 if subject.owned && !subject.viewed {
                     self.destructure(pat, case, subject, mutable);
                     return;
                 }
+                let mut bound_any = false;
                 for at in 0..self.pattern_count(pat) {
                     let i = self.pattern_index(pat, at);
                     let child = self.patterns.fields[(pat.fields.start + i) as usize];
                     if child == 0 {
                         continue;
                     }
+                    if bound_any && let Some(case) = case {
+                        self.assert_case(subject, case, pat.site);
+                    }
                     let ty = self.pat(child).ty;
                     let field = self.pattern_at(subject, case, i, ty, pat.site);
                     self.bind_pattern(child, field, mutable);
+                    bound_any = true;
                 }
             }
             Head::Any => self.bind_refused(id),

@@ -1717,6 +1717,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         )?;
         self.jump(join, &[], n);
         self.start(resolve_rule);
+        let is_resolve = self.runtime_compare(Ty::Scalar(Scalar::U32), tag, 2, n)?;
+        let resolve_ok = self.new_block(&[]);
+        let resolve_dead = self.new_block(&[]);
+        self.runtime_branch(is_resolve, resolve_ok, resolve_dead, n);
+        self.start(resolve_dead);
+        self.end(Terminator::Unreachable, Some(n));
+        self.start(resolve_ok);
         let names = self.net_read_case(ty, at, 2, 0, n)?;
         self.runtime_row(
             RtOp::Host(HostOp::NetNarrowResolve),
@@ -1758,15 +1765,20 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Ty::Scalar(Scalar::U64),
         ]);
         for case in 0..5 {
-            let next = if case != 4 {
+            let next = {
                 let matches = self.runtime_compare(Ty::Scalar(Scalar::U32), tag, case, n)?;
                 let yes = self.new_block(&[]);
                 let no = self.new_block(&[]);
                 self.runtime_branch(matches, yes, no, n);
-                self.start(yes);
-                Some(no)
-            } else {
-                None
+                if case == 4 {
+                    self.start(no);
+                    self.end(Terminator::Unreachable, Some(n));
+                    self.start(yes);
+                    None
+                } else {
+                    self.start(yes);
+                    Some(no)
+                }
             };
             let name = self.net_read_case(ty, at, case as u32, 0, n)?;
             let arg = if matches!(case, 0 | 4) {

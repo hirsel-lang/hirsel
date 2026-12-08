@@ -224,8 +224,11 @@ pub(crate) fn visit_operands(
         Inst::FrameRefund { storage } => uses.push(a(storage)),
         Inst::Prefetch { data, offset } => uses.extend([v(data), v(offset)]),
         Inst::PromoteFrame { carrier } => uses.push(a(carrier)),
-        Inst::Copy { to, from, bytes } | Inst::Move { to, from, bytes } => {
-            uses.extend([a(to), a(from), v(bytes)])
+        Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+            uses.extend([a(to), a(from)]);
+            if let Some(val) = len.value() {
+                uses.push(v(val));
+            }
         }
         Inst::Grow {
             result,
@@ -277,6 +280,7 @@ pub(crate) fn visit_operands(
             uses.push(a(to));
             match kind {
                 CarrierKind::Empty
+                | CarrierKind::MapStrongEmpty
                 | CarrierKind::Static { .. }
                 | CarrierKind::StaticComputed { .. } => {}
                 CarrierKind::Block {

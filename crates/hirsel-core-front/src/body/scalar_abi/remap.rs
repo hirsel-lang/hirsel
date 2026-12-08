@@ -184,7 +184,10 @@ pub(super) fn values(inst: &mut Inst, definitions: bool, f: &mut impl FnMut(&mut
         }
         Inst::FrameActive { result, .. } => f(result),
         Inst::FrameRefund { .. } => {}
-        Inst::Copy { bytes, .. } | Inst::Move { bytes, .. } => f(bytes),
+        Inst::Copy { len, .. } | Inst::Move { len, .. } => match len {
+            hirsel_core_ir::CopyLen::Whole => {}
+            hirsel_core_ir::CopyLen::Elements(v) | hirsel_core_ir::CopyLen::Bytes(v) => f(v),
+        },
         Inst::Prefetch { data, offset } => {
             f(data);
             f(offset);
@@ -267,6 +270,7 @@ pub(super) fn values(inst: &mut Inst, definitions: bool, f: &mut impl FnMut(&mut
         }
         Inst::Carrier { kind, .. } => match kind {
             hirsel_core_ir::CarrierKind::Empty
+            | hirsel_core_ir::CarrierKind::MapStrongEmpty
             | hirsel_core_ir::CarrierKind::Column { .. }
             | hirsel_core_ir::CarrierKind::Static { .. }
             | hirsel_core_ir::CarrierKind::StaticComputed { .. } => {}

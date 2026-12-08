@@ -898,7 +898,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Inst::Copy {
                 to: to_data,
                 from,
-                bytes: moved,
+                len: hirsel_core_ir::CopyLen::Bytes(moved),
             },
             n,
         );
@@ -1350,7 +1350,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         n: NodeId,
     ) -> Option<()> {
         let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
-        let key = self.address(AddressBase::Value(secret), &[Step::Byte(offset)], byte, n);
+        let key = self.address(AddressBase::Value(secret), &[Step::Index(offset)], byte, n);
         let key = self.pointer(key, n);
         self.runtime_row(
             hirsel_core_ir::RtOp::Xxh3Stripes,
@@ -1517,10 +1517,56 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         count: ValueId,
         n: NodeId,
     ) -> Option<()> {
-        let stride = self.layout_size(item, false, n)?;
-        let (bytes, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, count, stride, n);
+        let is_inline = matches!(
+            self.e.pointee_of(self.b.values[dst.index()]),
+            Some(Pointee::Place(_))
+        );
         self.charge_elements(table::COPY, item, count, n)?;
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
+        if is_inline {
+            let elem_place = self.rep_at(item, n)?.stored()?;
+            let copying = self.list_compare(CompareOp::Ne, count, zero, n);
+            let copy = self.new_block(&[]);
+            let done = self.new_block(&[]);
+            self.list_branch(copying, copy, done, n);
+            self.start(copy);
+            let to = self.address(AddressBase::Value(dst), &[Step::Index(at)], elem_place, n);
+            match within {
+                None => {
+                    let from =
+                        self.address(AddressBase::Value(src), &[Step::Index(zero)], elem_place, n);
+                    self.inst(
+                        Inst::Copy {
+                            to,
+                            from,
+                            len: hirsel_core_ir::CopyLen::Elements(count),
+                        },
+                        n,
+                    );
+                }
+                Some(within) => {
+                    let from = self.address(
+                        AddressBase::Value(src),
+                        &[Step::Index(within)],
+                        elem_place,
+                        n,
+                    );
+                    self.inst(
+                        Inst::Move {
+                            to,
+                            from,
+                            len: hirsel_core_ir::CopyLen::Elements(count),
+                        },
+                        n,
+                    );
+                }
+            }
+            self.jump(done, &[], n);
+            self.start(done);
+            return Some(());
+        }
+        let stride = self.layout_size(item, false, n)?;
+        let (bytes, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, count, stride, n);
         let copying = self.list_compare(CompareOp::Ne, bytes, zero, n);
         let copy = self.new_block(&[]);
         let done = self.new_block(&[]);
@@ -1532,13 +1578,27 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         match within {
             None => {
                 let from = self.address(AddressBase::Value(src), &[], byte, n);
-                self.inst(Inst::Copy { to, from, bytes }, n);
+                self.inst(
+                    Inst::Copy {
+                        to,
+                        from,
+                        len: hirsel_core_ir::CopyLen::Bytes(bytes),
+                    },
+                    n,
+                );
             }
             Some(within) => {
                 let (offset, _) =
                     self.list_arith(ArithOp::Mul, ArithMode::Wrapping, within, stride, n);
                 let from = self.address(AddressBase::Value(src), &[Step::Byte(offset)], byte, n);
-                self.inst(Inst::Move { to, from, bytes }, n);
+                self.inst(
+                    Inst::Move {
+                        to,
+                        from,
+                        len: hirsel_core_ir::CopyLen::Bytes(bytes),
+                    },
+                    n,
+                );
             }
         }
         self.jump(done, &[], n);

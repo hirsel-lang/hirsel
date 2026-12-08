@@ -219,10 +219,13 @@ impl Rename {
                 v(mask);
             }
             Inst::Call { call } => call.0 += self.call,
-            Inst::Copy { to, from, bytes } | Inst::Move { to, from, bytes } => {
+            Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
                 *to = self.a(*to);
                 *from = self.a(*from);
-                v(bytes);
+                match len {
+                    CopyLen::Whole => {}
+                    CopyLen::Elements(val) | CopyLen::Bytes(val) => v(val),
+                }
             }
             Inst::SetCase { address, .. } => *address = self.a(*address),
             Inst::Prefetch { data, offset } => {

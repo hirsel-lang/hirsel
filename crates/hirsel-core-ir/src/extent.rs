@@ -425,6 +425,7 @@ fn escaping(
                     CarrierKind::Frame { storage, .. } => mark(n + storage.index()),
                     CarrierKind::Slice { from, .. } => mark(n + from.index()),
                     CarrierKind::Empty
+                    | CarrierKind::MapStrongEmpty
                     | CarrierKind::Static { .. }
                     | CarrierKind::StaticComputed { .. }
                     | CarrierKind::Block { .. }

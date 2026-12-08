@@ -3,7 +3,7 @@ use super::*;
 fn forward(i: usize, callee: usize, ground: bool) -> String {
     let continuation = 1 + usize::from(ground);
     let edge = if ground {
-        "  branch v2, b1, b2\nb1:\n  copy a0, a1, v3\n  return"
+        "  branch v2, b1, b2\nb1:\n  copy a0, a1, whole\n  return"
     } else {
         "  jump b1"
     };
@@ -26,7 +26,7 @@ b{continuation}:
   call f{callee} g0 (&a2, &a1, v2)
   v4: ptr(place t0) = pointer a2
   address a3
-  copy a0, a3, v3
+  copy a0, a3, whole
   dead s0
   return
 }}
@@ -61,7 +61,7 @@ b0(v0: ptr(place t0), v1: ptr(place t0), v2: ptr(place t0)):
   address a0
   address a1
   v3: u64 = held_size t0
-  copy a0, a1, v3
+  copy a0, a1, whole
   return
 }
 fn f6 = n6 g0 extern
@@ -76,7 +76,7 @@ b0(v0: ptr(place t0), v1: ptr(place t0)):
   address a0
   address a1
   v2: u64 = held_size t0
-  copy a0, a1, v2
+  copy a0, a1, whole
   return
 }
 fn f9 = n9 g3 {
@@ -94,9 +94,9 @@ b0(v0: ptr(place t0), v1: ptr(place t0)):
   address a2
   address a3
   v2: u64 = held_size t0
-  copy a2, a1, v2
+  copy a2, a1, whole
   call f8 g2 (&a3, &a2)
-  copy a0, a3, v2
+  copy a0, a3, whole
   dead s1
   dead s0
   return

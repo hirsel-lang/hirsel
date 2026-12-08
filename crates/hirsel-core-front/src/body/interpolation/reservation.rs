@@ -84,7 +84,7 @@ impl Cx<'_, '_, '_> {
                     Inst::Copy {
                         from,
                         to,
-                        bytes: count,
+                        len: hirsel_core_ir::CopyLen::Bytes(count),
                     },
                     site,
                 );

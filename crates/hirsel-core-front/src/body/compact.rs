@@ -115,12 +115,11 @@ impl Cx<'_, '_, '_> {
     ) -> Option<AddressId> {
         let id = self.place_row(ty, "a locator without a place is not built", n)?;
         let to = self.new_slot(PlaceTy::Declared(id), n);
-        for (offset, v) in [(0, blob), (8, at)] {
-            let o = self.konst(Ty::Scalar(Scalar::U64), offset, n)?;
+        for (word, v) in [(0u32, blob), (1u32, at)] {
             let t = self.b.values[v.index()];
             let a = self.address(
                 AddressBase::Address(to),
-                &[Step::Byte(o)],
+                &[Step::Field(0), Step::Field(word)],
                 PlaceTy::Value(t),
                 n,
             );

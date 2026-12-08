@@ -67,14 +67,14 @@ b2:
   live s0
   address a0
   address a1
-  copy a0, a1, v7
+  copy a0, a1, whole
   v3: ptr(place t0) = pointer a0
   jump b4(v3)
 b3:
   live s1
   address a2
   address a1
-  copy a2, a1, v7
+  copy a2, a1, whole
   v5: ptr(place t0) = pointer a2
   jump b4(v5)
 b4(v4: ptr(place t0)):
@@ -93,9 +93,9 @@ fn f1 = n1 g1 extern
     let twice = format!("{drop}  drop a3 t0\n{again}");
     let err = wf::module(&load("twice", &module("", &twice))).unwrap_err();
     assert!(err.contains("may be dropped already"), "{err}");
-    let write = "  live s0\n  address a0\n  address a1\n  copy a0, a1, v7\n";
+    let write = "  live s0\n  address a0\n  address a1\n  copy a0, a1, whole\n";
     let after =
-        "  address a0\n  drop a0 t0\n  address a3\n  address a1\n  copy a1, a3, v7\n  jump b5\n";
+        "  address a0\n  drop a0 t0\n  address a3\n  address a1\n  copy a1, a3, whole\n  jump b5\n";
     let err = wf::module(&load("after", &module(write, after))).unwrap_err();
     assert!(err.contains("is used where it may be dropped"), "{err}");
 }
@@ -239,7 +239,7 @@ b0(v0: u64, v1: ptr(place t0)):
   live s1
   address a2
   address a1
-  copy a2, a1, v7
+  copy a2, a1, whole
   v5: ptr(place t0) = pointer a2
   live s2
   address a4
@@ -250,7 +250,7 @@ b1:
   live s0
   address a0
   address a1
-  copy a0, a1, v7
+  copy a0, a1, whole
   v3: ptr(place t0) = pointer a0
   jump b3(v3)
 b2:
@@ -281,7 +281,7 @@ fn f1 = n1 g1 extern
     let double_drop = "drops s1 where it may be dropped already";
     let dangling_read = "*v4 is used where it may be dropped";
     check("  drop a3 t0\n", "", double_drop);
-    check("", "  copy a1, a3, v7\n", dangling_read);
+    check("", "  copy a1, a3, whole\n", dangling_read);
 }
 
 /// Soundness regressions surfaced by the Lean 4 formalization of `wf::own` (lane 3390):
@@ -342,7 +342,7 @@ b0(v0: u64, v1: ptr(place t0)):
   live s0
   address a0
   address a1
-  copy a0, a1, v2
+  copy a0, a1, whole
   live s1
   address a2
   live s2
@@ -385,7 +385,7 @@ b3:
         "copy_into_flag",
         &flag(
             &format!(
-                "  store a2, v4\n  store a3, v3\n  copy a2, a3, v5\n{drop_s0}  v6: bool = read a2\n"
+                "  store a2, v4\n  store a3, v3\n  copy a2, a3, whole\n{drop_s0}  v6: bool = read a2\n"
             ),
             drop_s0,
             "",
@@ -396,7 +396,7 @@ b3:
 
     // 4. Partial write to `s0.0` must not re-begin the dropped parent `s0`.
     let partial_text = format!(
-        "{head}fn f0 = n0 g2 {{\n  slot s0 = t1\n  addr a0 = s0 : t1\n  addr a1 = v1 : t1\n  addr a2 = s0 field 0 : t0\n  addr a3 = s0 field 1 : t0\n  addr a4 = a1 field 0 : t0\nb0(v0: u64, v1: ptr(place t1)):\n  v2: u64 = held_size t1\n  v3: u64 = held_size t0\n  live s0\n  address a0\n  address a1\n  copy a0, a1, v2\n  drop a0 t1\n  address a2\n  address a4\n  copy a2, a4, v3\n  address a3\n  drop a3 t0\n  return v0\n}}\n{tail}"
+        "{head}fn f0 = n0 g2 {{\n  slot s0 = t1\n  addr a0 = s0 : t1\n  addr a1 = v1 : t1\n  addr a2 = s0 field 0 : t0\n  addr a3 = s0 field 1 : t0\n  addr a4 = a1 field 0 : t0\nb0(v0: u64, v1: ptr(place t1)):\n  v2: u64 = held_size t1\n  v3: u64 = held_size t0\n  live s0\n  address a0\n  address a1\n  copy a0, a1, whole\n  drop a0 t1\n  address a2\n  address a4\n  copy a2, a4, whole\n  address a3\n  drop a3 t0\n  return v0\n}}\n{tail}"
     );
     let err = wf::module(&load("partial_write", &partial_text)).unwrap_err();
     assert!(err.contains("may be dropped already"), "{err}");
@@ -527,7 +527,7 @@ b0(v0: u64, v1: ptr(place t0)):
   live s0
   address a0
   address a1
-  copy a0, a1, v2
+  copy a0, a1, whole
   drop a0 t0
   dead s0
   return v0
@@ -580,15 +580,15 @@ b0(v0: ptr(place {to}), v1: ptr(place {from})):
   v2: u64 = const 0
   address a0
   address a1
-  move a0, a1, v2
-  move a0, a1, v2
+  move a0, a1, whole
+  move a0, a1, whole
   return
 }}
 "#
         )
     };
     wf::module(&load("plain", &body("own", "t0", "t0"))).unwrap();
-    for (to, from) in [("u64", "t0"), ("t0", "u64"), ("ptr(place u64)", "u64")] {
+    for (to, from) in [("t0", "t0"), ("ptr(place u64)", "ptr(place u64)")] {
         let err = wf::module(&load("resource", &body("resource", to, from))).unwrap_err();
         assert!(err.contains("move requires plain operands"), "{err}");
     }
@@ -657,7 +657,7 @@ b2:
 "#
         )
     };
-    let init = "  copy a0, a1, v2\n";
+    let init = "  copy a0, a1, whole\n";
     wf::module(&load("reuse", &body(init, ""))).unwrap();
     let err = wf::module(&load("dead", &body(init, "  drop a0 t0\n"))).unwrap_err();
     assert!(err.contains("may be dropped already"), "{err}");
@@ -727,7 +727,7 @@ b0(v0: ptr(place t0), v1: bool):
   live s0
   address a0
   address a1
-  copy a0, a1, v2
+  copy a0, a1, whole
   drop a0 t0
   branch v1, b1, b2
 b1:
@@ -748,7 +748,7 @@ fn f1 = n1 g1 extern
     };
     let built = "  store a3, v6\n  store a4, v6\n  drop a2 t0\n";
     wf::module(&load("built", &body("  live s0\n", built))).unwrap();
-    let revived = "  copy a2, a1, v2\n  drop a0 t0\n";
+    let revived = "  copy a2, a1, whole\n  drop a0 t0\n";
     let err = wf::module(&load("revived", &body("", revived))).unwrap_err();
     assert!(
         err.contains("drops s0 where it may be dropped already"),
@@ -781,7 +781,7 @@ b0(v0: u64, v1: ptr(place t0), v2: ptr(place t0), v3: ptr(place t0)):
   v6: u64 = held_size t0
   address a0
   address a2
-  copy a0, a2, v6
+  copy a0, a2, whole
   branch v5, b1, b2
 b1:
   drop a0 t0
@@ -836,10 +836,10 @@ b0(v0: u64, v1: ptr(place t0)):
   live s0
   address a0
   address a1
-  copy a0, a1, v7
+  copy a0, a1, whole
   live s1
   address a2
-  copy a2, a1, v7
+  copy a2, a1, whole
   drop a2 t0
   branch v2, b1, b2
 b1:
@@ -860,7 +860,7 @@ fn f2 = n2 g2 extern
     };
     let heap = "  v5: ptr(place t0) = call f2 g2 ()\n";
     let remade = "  address a3\n  v9: ptr(place t0) = pointer a3\n";
-    let revive = "  copy a4, a1, v7\n  drop a2 t0\n";
+    let revive = "  copy a4, a1, whole\n  drop a2 t0\n";
     let laundered = body("v4 : t0", heap, remade, "v9", revive);
     let err = wf::module(&load("laundered", &laundered)).unwrap_err();
     assert!(
@@ -868,7 +868,7 @@ fn f2 = n2 g2 extern
         "{err}"
     );
     let slot = "  v5: ptr(place t0) = pointer a0\n";
-    let forwarded = body("s0 : t0", slot, "", "v4", "  copy a1, a4, v7\n");
+    let forwarded = body("s0 : t0", slot, "", "v4", "  copy a1, a4, whole\n");
     let err = wf::module(&load("forwarded", &forwarded)).unwrap_err();
     assert!(err.contains("is used where it may be dropped"), "{err}");
 }
@@ -903,13 +903,13 @@ b0(v0: u64, v1: ptr(place t0)):
   live s0
   address a0
   address a1
-  copy a0, a1, v7
+  copy a0, a1, whole
   live s1
   address a2
   call f2 g2 (&a2, &a0)
   live s2
   address a3
-  copy a3, a1, v7
+  copy a3, a1, whole
   branch v2, b1, b2
 b1:
   v3: ptr(place t0) = pointer a2
@@ -927,7 +927,7 @@ fn f2 = n2 g2 extern
 "#
         )
     };
-    let read = "  copy a1, a4, v7\n";
+    let read = "  copy a1, a4, whole\n";
     wf::module(&load("before", &body(read, ""))).unwrap();
     let err = wf::module(&load("after", &body("", read))).unwrap_err();
     assert!(err.contains("is used where it may be dropped"), "{err}");

@@ -96,6 +96,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             n,
             |cx, to, block| {
                 cx.record_resource_origin(rid, block, n);
+                cx.inst(
+                    Inst::SetCase {
+                        address: to,
+                        case: 0,
+                    },
+                    n,
+                );
                 let holder = cx.address(
                     AddressBase::Address(to),
                     &[Step::CaseField { case: 0, field: 0 }],
@@ -747,6 +754,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         && let Ok(Rep::Place(id)) = self.rep(ty)
                     {
                         let to = *destination.get_or_insert_with(|| self.result_place(ty, id, n));
+                        if let Some(case) = case {
+                            self.inst(Inst::SetCase { address: to, case }, n);
+                        }
                         let address = self.field_destination(to, &[field_step(case, i)], field, e);
                         field_places.push((i, address));
                         Some(address)

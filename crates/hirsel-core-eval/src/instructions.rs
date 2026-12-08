@@ -98,6 +98,11 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         }
                         _ => panic!("environment block payload is field 1"),
                     },
+                    At::Words => {
+                        p += u64::from(f) * 8;
+                        at = At::Other;
+                        continue;
+                    }
                     _ => (None, f),
                 },
                 Step::CaseField { case, field } => (Some(case), field),
@@ -131,9 +136,15 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     continue;
                 }
                 Step::Index(i) => {
-                    // Raw storage of elements of the address's type.
-                    p += vals[i.index()] * self.place_size(info.ty);
-                    at = self.at_place(info.ty);
+                    if let At::Array(k) = at {
+                        let (stride, element) = self.array_steps[k];
+                        p += vals[i.index()] * stride;
+                        at = element;
+                    } else {
+                        // Raw storage of elements of the address's type.
+                        p += vals[i.index()] * self.place_size(info.ty);
+                        at = self.at_place(info.ty);
+                    }
                     continue;
                 }
             };
@@ -676,8 +687,14 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     return Err(Stop::Chained);
                 }
             }
-            Inst::Copy { to, from, bytes } => {
-                let bytes = vals[bytes.index()];
+            Inst::Copy { to, from, len } => {
+                let bytes = match len {
+                    CopyLen::Whole => self.place_size(b.addresses[to.index()].ty),
+                    CopyLen::Elements(n) => {
+                        vals[n.index()].wrapping_mul(self.place_size(b.addresses[to.index()].ty))
+                    }
+                    CopyLen::Bytes(bytes) => vals[bytes.index()],
+                };
                 self.copies += u64::from(self.copy_size == Some(bytes));
                 let n = bytes as usize;
                 if n == 0 {
@@ -701,8 +718,15 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     self.put(t, &src);
                 }
             }
-            Inst::Move { to, from, bytes } => {
-                let n = vals[bytes.index()] as usize;
+            Inst::Move { to, from, len } => {
+                let bytes = match len {
+                    CopyLen::Whole => self.place_size(b.addresses[to.index()].ty),
+                    CopyLen::Elements(n) => {
+                        vals[n.index()].wrapping_mul(self.place_size(b.addresses[to.index()].ty))
+                    }
+                    CopyLen::Bytes(bytes) => vals[bytes.index()],
+                };
+                let n = bytes as usize;
                 if n == 0 {
                     return Ok(());
                 }
@@ -855,6 +879,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         };
                         (0, 0, if zst { u64::MAX } else { 0 })
                     }
+                    CarrierKind::MapStrongEmpty => (1, 0, 0),
                     CarrierKind::Block {
                         block,
                         len,

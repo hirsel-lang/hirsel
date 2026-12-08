@@ -380,9 +380,24 @@ impl<'a> Origins<'a> {
                         followed.insert(env.index());
                     }
                 }
-                Inst::Copy { to, from, bytes } | Inst::Move { to, from, bytes } => {
+                Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
                     followed.extend([values + to.index(), values + from.index()]);
-                    let len = s.constant(bytes);
+                    let place_len = |p: PlaceTy| match p {
+                        PlaceTy::Declared(t) => {
+                            recipes.get(t.index()).and_then(|r| match &r.layout {
+                                Layout::Fixed(layout) => Some(layout.size),
+                                _ => None,
+                            })
+                        }
+                        PlaceTy::Value(t) => Some(width(t, physical)),
+                    };
+                    let len = match len {
+                        CopyLen::Whole => place_len(body.addresses[to.index()].ty),
+                        CopyLen::Elements(n) => s
+                            .constant(n)
+                            .and_then(|k| place_len(body.addresses[to.index()].ty).map(|e| k * e)),
+                        CopyLen::Bytes(bytes) => s.constant(bytes),
+                    };
                     if len != Some(0) {
                         s.write(to, len, Source::Copy(from));
                         if aliases {

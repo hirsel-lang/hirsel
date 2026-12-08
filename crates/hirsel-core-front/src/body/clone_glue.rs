@@ -18,6 +18,7 @@ use super::key_glue::{
 };
 use super::*;
 use hirsel_core_ids::work_steps::table;
+use hirsel_core_ir::CopyLen;
 use hirsel_core_layout::{Body as ShapeBody, FieldTy};
 
 mod walk;
@@ -121,8 +122,9 @@ impl Derive<'_> {
             // A clone keeps the regions of its region parts (MEM-17): a region value,
             // a root or an element of a cloned container, is copied as its holder,
             // the block pointer, and its block is shared, not copied (FORM #117).
-            let size = c.field_size(&FieldTy::RegionRef(TypeRef(ty.0)));
-            copy_value(c, to, from, size);
+            let from_at = c.address(from, PlaceTy::Declared(ty));
+            let to_at = c.address(to, PlaceTy::Declared(ty));
+            copy_addr(c, to_at, from_at);
             ret(c, &[]);
             return Ok(());
         }
@@ -130,8 +132,9 @@ impl Derive<'_> {
             // A type that owns itself is copied in constant stack (FAIL-17).
             return self.clone_walk(c, ty, from, to);
         }
-        let size = c.field_size(&FieldTy::Inline(TypeRef(ty.0)));
-        copy_value(c, to, from, size);
+        let from_at = c.address(from, PlaceTy::Declared(ty));
+        let to_at = c.address(to, PlaceTy::Declared(ty));
+        copy_addr(c, to_at, from_at);
         if let Some(f) = self.module.types[ty.index()].clone {
             let f = FuncId(f.0);
             let signature = self.module.functions[f.index()].signature;
@@ -260,7 +263,7 @@ impl Derive<'_> {
         case: Option<u32>,
         fail: BlockId,
     ) -> Result<(), &'static str> {
-        let mut undo = fail;
+        let mut srcs = Vec::new();
         for (i, field) in fields.iter().enumerate() {
             let f = &field.ty;
             if !self.owns(f, &mut vec![]) {
@@ -268,8 +271,21 @@ impl Derive<'_> {
             }
             let x =
                 c.project_field_addr(self.module, &mut self.recipes, places[0], case, i as u32, f)?;
-            let y =
-                c.project_field_addr(self.module, &mut self.recipes, places[1], case, i as u32, f)?;
+            srcs.push((i as u32, f, x));
+        }
+        if let Some(k) = case {
+            c.inst(Inst::SetCase {
+                address: places[1],
+                case: k,
+            });
+        }
+        let mut owned = Vec::with_capacity(srcs.len());
+        for (i, f, x) in srcs {
+            let y = c.project_field_addr(self.module, &mut self.recipes, places[1], case, i, f)?;
+            owned.push((f, x, y));
+        }
+        let mut undo = fail;
+        for (f, x, y) in owned {
             self.clone_field(c, f, x, y, undo)?;
             // A later refusal drops this field, then what came before it.
             let next = c.block(&[]);
@@ -373,7 +389,7 @@ impl Derive<'_> {
                 let (item, len) = if let FieldTy::Seq(item) = field {
                     (&**item, c.read_seq_word(from, SeqWord::Len, u))
                 } else {
-                    let at = c.const_byte_addr(AddressBase::Address(from), 8, PlaceTy::Value(u));
+                    let at = c.word_field_addr(from, 1, PlaceTy::Value(u));
                     let meta = c.read_at(at, u);
                     // A native static carrier is immutable and owns no charge.
                     // The evaluator's charged static carrier takes the copy path.
@@ -383,8 +399,7 @@ impl Derive<'_> {
                     let (share, copy) = (c.block(&[]), c.block(&[]));
                     c.branch(shareable, share, copy);
                     c.start(share);
-                    let carrier_bytes = c.constant(24);
-                    copy_addr(c, to, from, carrier_bytes);
+                    copy_addr(c, to, from);
                     c.jump(done, &[]);
                     c.start(copy);
                     let one = c.constant(1);
@@ -394,7 +409,7 @@ impl Derive<'_> {
                     let (static_len, heap_len, join) = (c.block(&[]), c.block(&[]), c.block(&[u]));
                     c.branch(static_data, static_len, heap_len);
                     c.start(static_len);
-                    let at = c.const_byte_addr(AddressBase::Address(from), 16, PlaceTy::Value(u));
+                    let at = c.word_field_addr(from, 2, PlaceTy::Value(u));
                     let len = c.read_at(at, u);
                     c.jump(join, &[len]);
                     c.start(heap_len);
@@ -415,12 +430,11 @@ impl Derive<'_> {
                     bits: 0,
                 });
                 if is_frozen {
-                    let d_at =
-                        c.const_byte_addr(AddressBase::Address(to), 0, PlaceTy::Value(data_ty));
+                    let d_at = c.word_field_addr(to, 0, PlaceTy::Value(data_ty));
                     c.store_at(d_at, null);
-                    let meta = c.const_byte_addr(AddressBase::Address(to), 8, PlaceTy::Value(u));
+                    let meta = c.word_field_addr(to, 1, PlaceTy::Value(u));
                     c.store_at(meta, zero);
-                    let cap = c.const_byte_addr(AddressBase::Address(to), 16, PlaceTy::Value(u));
+                    let cap = c.word_field_addr(to, 2, PlaceTy::Value(u));
                     c.store_at(cap, zero);
                 } else {
                     let d_at = c.seq_word(to, SeqWord::Data, data_ty);
@@ -449,22 +463,20 @@ impl Derive<'_> {
                 let block =
                     alloc_kind(self.module, c, kind, charge, AllocSize::Capacity(len), fail);
                 let old = if is_frozen {
-                    let a =
-                        c.const_byte_addr(AddressBase::Address(from), 0, PlaceTy::Value(data_ty));
+                    let a = c.word_field_addr(from, 0, PlaceTy::Value(data_ty));
                     c.read_at(a, data_ty)
                 } else {
                     c.read_seq_word(from, SeqWord::Data, data_ty)
                 };
                 copy_value(c, block, old, bytes);
                 if is_frozen {
-                    let d_at =
-                        c.const_byte_addr(AddressBase::Address(to), 0, PlaceTy::Value(data_ty));
+                    let d_at = c.word_field_addr(to, 0, PlaceTy::Value(data_ty));
                     c.store_at(d_at, block);
-                    let meta = c.const_byte_addr(AddressBase::Address(to), 8, PlaceTy::Value(u));
+                    let meta = c.word_field_addr(to, 1, PlaceTy::Value(u));
                     let two = c.constant(2);
                     let length = c.mul(len, two);
                     c.store_at(meta, length);
-                    let cap = c.const_byte_addr(AddressBase::Address(to), 16, PlaceTy::Value(u));
+                    let cap = c.word_field_addr(to, 2, PlaceTy::Value(u));
                     c.store_at(cap, len);
                 } else {
                     let d_at = c.seq_word(to, SeqWord::Data, data_ty);
@@ -544,7 +556,7 @@ impl Derive<'_> {
                     c.inst(Inst::Copy {
                         to: target,
                         from: source,
-                        bytes: column,
+                        len: CopyLen::Bytes(column),
                     });
                     let old_column = c.mul(old_cap, s);
                     let old_column = round8_value(c, old_column);
@@ -601,11 +613,9 @@ impl Derive<'_> {
         let on = c.compare(CompareOp::Lt, i, len);
         c.branch(on, body, done);
         c.start(body);
-        let stride = c.field_size(item);
-        let at = c.mul(i, stride);
         let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let x = c.byte_addr(from, at, place);
-        let y = c.byte_addr(to, at, place);
+        let x = c.addr_at(from, &[Step::Index(i)], place);
+        let y = c.addr_at(to, &[Step::Index(i)], place);
         let fail = c.block(&[]);
         self.clone_field(c, item, x, y, fail)?;
         let one = c.constant(1);
@@ -640,10 +650,8 @@ impl Derive<'_> {
         c.start(body);
         let one = c.constant(1);
         let j = c.binary(BinaryOp::Sub, i, one);
-        let stride = c.field_size(item);
-        let off = c.mul(j, stride);
         let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let p = c.byte_addr(at, off, place);
+        let p = c.addr_at(at, &[Step::Index(j)], place);
         self.drop_field(c, item, p)?;
         c.jump(head, &[j]);
         c.start(done);
@@ -712,8 +720,8 @@ impl Derive<'_> {
                     storage_ptr(self.module, field.clone())
                 };
                 let (block, cap) = if is_frozen {
-                    let b = c.const_byte_addr(AddressBase::Address(at), 0, PlaceTy::Value(data_ty));
-                    let cp = c.const_byte_addr(AddressBase::Address(at), 16, PlaceTy::Value(u));
+                    let b = c.word_field_addr(at, 0, PlaceTy::Value(data_ty));
+                    let cp = c.word_field_addr(at, 2, PlaceTy::Value(u));
                     (c.read_at(b, data_ty), c.read_at(cp, u))
                 } else {
                     (
@@ -829,13 +837,21 @@ fn ret(c: &mut Code, values: &[ValueId]) {
     let returns = PoolRange::push(&mut c.body.pools.values, values.iter().copied());
     c.end(Terminator::Return(returns));
 }
-fn copy_addr(c: &mut Code, to: AddressId, from: AddressId, bytes: ValueId) {
-    c.inst(Inst::Copy { to, from, bytes });
+fn copy_addr(c: &mut Code, to: AddressId, from: AddressId) {
+    c.inst(Inst::Copy {
+        to,
+        from,
+        len: CopyLen::Whole,
+    });
 }
 fn copy_value(c: &mut Code, to: ValueId, from: ValueId, bytes: ValueId) {
     let to = c.address(to, PlaceTy::Value(Ty::Scalar(Scalar::U8)));
     let from = c.address(from, PlaceTy::Value(Ty::Scalar(Scalar::U8)));
-    c.inst(Inst::Copy { to, from, bytes });
+    c.inst(Inst::Copy {
+        to,
+        from,
+        len: CopyLen::Bytes(bytes),
+    });
 }
 fn alloc_result_ty(module: &mut Module, kind: &AllocKind) -> Ty {
     match kind {

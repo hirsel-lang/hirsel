@@ -18,7 +18,12 @@ enum Rewrite {
     Element(AddressId),
 }
 
-fn decide(f: &Facts, s: &State, inst: &Inst) -> Option<Rewrite> {
+fn decide(
+    f: &Facts,
+    s: &State,
+    inst: &Inst,
+    proven_elements: &BTreeSet<AddressId>,
+) -> Option<Rewrite> {
     let b = f.b;
     match *inst {
         Inst::Compare {
@@ -40,6 +45,9 @@ fn decide(f: &Facts, s: &State, inst: &Inst) -> Option<Rewrite> {
             }))
         }
         Inst::Address { address, .. } => {
+            if !proven_elements.contains(&address) {
+                return None;
+            }
             let a = &b.addresses[address.index()];
             let &Step::Element(index) = a.steps.get(&b.pools.steps)?.last()? else {
                 return None;
@@ -144,35 +152,6 @@ fn rewrite(b: &mut Body, mut edits: BTreeMap<usize, Rewrite>) {
         }
     }
     edits.retain(|_, edit| !matches!(edit, Rewrite::Element(address) if checked.contains(address)));
-    // Keep base + index * stride + displacement as one address. A checked
-    // addition may be distributed only after its exact sum was proved. Both
-    // terms are unsigned words, so neither intermediate leaves the array.
-    let constants = failure::constants(b);
-    let offsets: BTreeMap<_, _> = edits
-        .values()
-        .filter_map(|edit| {
-            let Rewrite::Arithmetic {
-                result,
-                op: ArithOp::Add,
-                left,
-                right,
-                ..
-            } = *edit
-            else {
-                return None;
-            };
-            if b.values[result.index()] != Ty::Scalar(Scalar::U64) {
-                return None;
-            }
-            [(left, right), (right, left)]
-                .into_iter()
-                .find_map(|(index, displacement)| {
-                    (constants[index.index()].is_none()
-                        && constants[displacement.index()].is_some())
-                    .then_some((result, (index, displacement)))
-                })
-        })
-        .collect();
     for &address in candidates.difference(&checked) {
         let addr = &mut b.addresses[address.index()];
         let mut steps = addr.steps.get(&b.pools.steps).unwrap().to_vec();
@@ -180,12 +159,7 @@ fn rewrite(b: &mut Body, mut edits: BTreeMap<usize, Rewrite>) {
         let Step::Element(index) = *last else {
             unreachable!("the array-element rewrite selects a terminal element step")
         };
-        if let Some(&(base, displacement)) = offsets.get(&index) {
-            *last = Step::Index(base);
-            steps.push(Step::Index(displacement));
-        } else {
-            *last = Step::Index(index);
-        }
+        *last = Step::Index(index);
         addr.steps = PoolRange::push(&mut b.pools.steps, steps);
     }
     let mut old = std::mem::take(&mut b.insts)
@@ -323,11 +297,14 @@ pub(super) fn checked(pass: &str, verify: impl FnOnce() -> Result<(), String>) {
 }
 
 fn plan(m: &mut Module, roots: Option<&[FuncId]>) {
+    let recipes = hirsel_core_layout::compute(&m.types).unwrap_or_default();
     let mut edits = BTreeMap::<FuncId, BTreeMap<usize, Rewrite>>::new();
     bodies(m, roots, |id, f, returns| {
+        let sig = &m.signatures[m.functions[id.index()].signature.index()];
+        let proven_elements = wf::facts::proven_element_addresses(m, sig, f.b, &recipes);
         observe(f, returns, |_, at, s| {
             if let Some(i) = at
-                && let Some(change) = decide(f, s, &f.b.insts[i])
+                && let Some(change) = decide(f, s, &f.b.insts[i], &proven_elements)
             {
                 edits.entry(id).or_default().insert(i, change);
             }
@@ -336,6 +313,13 @@ fn plan(m: &mut Module, roots: Option<&[FuncId]>) {
     })
     .unwrap_or_else(|never| match never {});
     for (id, changes) in edits {
+        let sig_id = m.functions[id.index()].signature;
+        let orig = m.functions[id.index()].body.as_ref().unwrap().clone();
         rewrite(m.functions[id.index()].body.as_mut().unwrap(), changes);
+        let sig = &m.signatures[sig_id.index()];
+        let body = m.functions[id.index()].body.as_ref().unwrap();
+        if wf::facts::check_body_facts(m, sig, body, &recipes).is_err() {
+            m.functions[id.index()].body = Some(orig);
+        }
     }
 }

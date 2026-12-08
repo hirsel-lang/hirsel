@@ -114,6 +114,14 @@ impl Dfn<'_, '_> {
                         1 => 8,
                         _ => return None,
                     },
+                    Some(WalkTy::Field(
+                        FieldTy::Locator(_)
+                        | FieldTy::Text
+                        | FieldTy::FixedSpan(_)
+                        | FieldTy::SeqSpan(_)
+                        | FieldTy::IndexedSpan(_)
+                        | FieldTy::FrozenBytes,
+                    )) => u64::from(field) * 8,
                     Some(WalkTy::Field(FieldTy::Inline(row))) => {
                         let Layout::Fixed(layout) = &self.input.recipes[row.index()].layout else {
                             return None;
@@ -412,7 +420,13 @@ impl Dfn<'_, '_> {
         let types = &self.module().types;
         Ok(match step {
             Step::Seq(_) => None,
-            Step::Byte(_) | Step::Index(_) => Self::place_walk(result),
+            Step::Byte(_) => Self::place_walk(result),
+            Step::Index(_) => match ty {
+                Some(WalkTy::Field(FieldTy::Array(item, _))) => {
+                    Some(WalkTy::Field(item.projection_type(types).clone()))
+                }
+                _ => Self::place_walk(result),
+            },
             Step::Element(_) => match ty {
                 Some(WalkTy::Field(FieldTy::Array(item, _))) => {
                     Some(WalkTy::Field(item.projection_type(types).clone()))
@@ -441,6 +455,14 @@ impl Dfn<'_, '_> {
                     1 => Some(WalkTy::Field(FieldTy::Inline(t))),
                     _ => return Err(Lowering("env field out of range".into())),
                 },
+                Some(WalkTy::Field(
+                    FieldTy::Locator(_)
+                    | FieldTy::Text
+                    | FieldTy::FixedSpan(_)
+                    | FieldTy::SeqSpan(_)
+                    | FieldTy::IndexedSpan(_)
+                    | FieldTy::FrozenBytes,
+                )) => None,
                 Some(WalkTy::Field(FieldTy::Inline(row))) => Some(WalkTy::Field(
                     types[row.index()].fields(None).unwrap()[field as usize]
                         .ty
@@ -518,7 +540,19 @@ impl Dfn<'_, '_> {
                 }
                 Step::Index(index) | Step::Byte(index) | Step::Element(index) => {
                     let stride = match *step {
-                        Step::Index(_) => self.place(info.ty)?.0,
+                        Step::Index(_) => match &ty {
+                            Some(WalkTy::Field(FieldTy::Array(item, _))) => {
+                                PHYSICAL
+                                    .held_size(
+                                        &self.module().types,
+                                        self.input.recipes,
+                                        Repr::Own,
+                                        item,
+                                    )
+                                    .0
+                            }
+                            _ => self.place(info.ty)?.0,
+                        },
                         Step::Byte(_) => 1,
                         _ => {
                             let Some(WalkTy::Field(FieldTy::Array(item, n))) = &ty else {
@@ -562,6 +596,16 @@ impl Dfn<'_, '_> {
                         1 => p = self.offset_word(&p, 8),
                         _ => return Err(Lowering("env field out of range".into())),
                     },
+                    Some(WalkTy::Field(
+                        FieldTy::Locator(_)
+                        | FieldTy::Text
+                        | FieldTy::FixedSpan(_)
+                        | FieldTy::SeqSpan(_)
+                        | FieldTy::IndexedSpan(_)
+                        | FieldTy::FrozenBytes,
+                    )) => {
+                        p = self.offset_word(&p, u64::from(field) * 8);
+                    }
                     Some(WalkTy::Field(FieldTy::Inline(row))) => {
                         let Layout::Fixed(layout) = &self.input.recipes[row.index()].layout else {
                             return refuse("a field of a compact row");

@@ -62,6 +62,219 @@ impl Cx<'_, '_, '_> {
         }
     }
 
+    fn word_step_kind(&self, base: AddressBase, steps: &[Step], offset: u64) -> Option<Vec<Step>> {
+        if !offset.is_multiple_of(8) {
+            return None;
+        }
+        let types = &self.e.module.types;
+        fn field_word_size(
+            types: &[hirsel_core_layout::Row],
+            fty: &FieldTy,
+            depth: usize,
+        ) -> Option<u64> {
+            if depth > types.len() {
+                return None;
+            }
+            match fty.projection_type(types) {
+                FieldTy::Ptr(_)
+                | FieldTy::Scalar(Scalar::U64 | Scalar::I64 | Scalar::F64)
+                | FieldTy::Handle(_)
+                | FieldTy::Dest
+                | FieldTy::Writer
+                | FieldTy::Fn(_)
+                | FieldTy::Descriptor(_)
+                | FieldTy::Code(_)
+                | FieldTy::CodeSlot(_)
+                | FieldTy::Box(_)
+                | FieldTy::Rc(_)
+                | FieldTy::Arc(_)
+                | FieldTy::Shared(_)
+                | FieldTy::RegionRef(_) => Some(8),
+                FieldTy::Locator(_)
+                | FieldTy::Text
+                | FieldTy::FixedSpan(_)
+                | FieldTy::SeqSpan(_)
+                | FieldTy::IndexedSpan(_) => Some(16),
+                FieldTy::FrozenBytes | FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..) => {
+                    Some(24)
+                }
+                FieldTy::Inline(inner) => {
+                    let row = types.get(inner.index())?;
+                    if matches!(
+                        row.repr,
+                        hirsel_core_layout::Repr::Resource | hirsel_core_layout::Repr::Region
+                    ) {
+                        return Some(8);
+                    }
+                    let hirsel_core_layout::Body::Record(fields) = &row.body else {
+                        return None;
+                    };
+                    let mut sum = 0u64;
+                    for f in fields {
+                        sum = sum.checked_add(field_word_size(types, &f.ty, depth + 1)?)?;
+                    }
+                    Some(sum)
+                }
+                _ => None,
+            }
+        }
+        fn step_into_field(
+            types: &[hirsel_core_layout::Row],
+            fty: &FieldTy,
+            offset: u64,
+            out: &mut Vec<Step>,
+            depth: usize,
+        ) -> Option<()> {
+            if depth > types.len() {
+                return None;
+            }
+            let word = (offset / 8) as u32;
+            match fty.projection_type(types) {
+                FieldTy::Locator(_)
+                | FieldTy::Text
+                | FieldTy::FixedSpan(_)
+                | FieldTy::SeqSpan(_)
+                | FieldTy::IndexedSpan(_)
+                    if word < 2 =>
+                {
+                    out.push(Step::Field(word));
+                    Some(())
+                }
+                FieldTy::FrozenBytes if word < 3 => {
+                    out.push(Step::Field(word));
+                    Some(())
+                }
+                FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..) if word < 3 => {
+                    let w = match word {
+                        0 => SeqWord::Data,
+                        1 => SeqWord::Len,
+                        2 => SeqWord::Cap,
+                        _ => return None,
+                    };
+                    out.push(Step::Seq(w));
+                    Some(())
+                }
+                FieldTy::RegionRef(_)
+                | FieldTy::Ptr(_)
+                | FieldTy::Scalar(Scalar::U64 | Scalar::I64 | Scalar::F64)
+                | FieldTy::Handle(_)
+                | FieldTy::Dest
+                | FieldTy::Writer
+                | FieldTy::Fn(_)
+                | FieldTy::Descriptor(_)
+                | FieldTy::Code(_)
+                | FieldTy::CodeSlot(_)
+                | FieldTy::Box(_)
+                | FieldTy::Rc(_)
+                | FieldTy::Arc(_)
+                | FieldTy::Shared(_)
+                    if word == 0 =>
+                {
+                    Some(())
+                }
+                FieldTy::Inline(inner) => {
+                    step_into_row(types, TypeId(inner.0), offset, out, depth + 1)
+                }
+                _ => None,
+            }
+        }
+        fn step_into_row(
+            types: &[hirsel_core_layout::Row],
+            row_id: TypeId,
+            offset: u64,
+            out: &mut Vec<Step>,
+            depth: usize,
+        ) -> Option<()> {
+            if depth > types.len() {
+                return None;
+            }
+            let row = types.get(row_id.index())?;
+            if matches!(
+                row.repr,
+                hirsel_core_layout::Repr::Resource | hirsel_core_layout::Repr::Region
+            ) {
+                return (offset == 0).then_some(());
+            }
+            let hirsel_core_layout::Body::Record(fields) = &row.body else {
+                return None;
+            };
+            if fields.len() == 1 {
+                let fty = fields[0].ty.projection_type(types);
+                if matches!(
+                    fty,
+                    FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)
+                ) {
+                    return step_into_field(types, fty, offset, out, depth + 1);
+                }
+                out.push(Step::Field(0));
+                return step_into_field(types, fty, offset, out, depth + 1);
+            }
+            let mut off = 0u64;
+            for (fi, f) in fields.iter().enumerate() {
+                let sz = field_word_size(types, &f.ty, depth + 1)?;
+                if offset >= off && offset < off + sz {
+                    out.push(Step::Field(fi as u32));
+                    return step_into_field(types, &f.ty, offset - off, out, depth + 1);
+                }
+                off += sz;
+            }
+            None
+        }
+        enum Cur<'a> {
+            Place(PlaceTy),
+            Field(&'a FieldTy),
+        }
+        let mut cur = match base {
+            AddressBase::Address(a) => Cur::Place(self.b.addresses[a.index()].ty),
+            AddressBase::Slot(s) => Cur::Place(self.b.slots[s.index()]),
+            AddressBase::Value(v) => match self.e.pointee_of(self.b.values[v.index()]) {
+                Some(Pointee::Place(p)) => Cur::Place(*p),
+                Some(Pointee::Node(FieldTy::Inline(t) | FieldTy::Box(t))) => {
+                    Cur::Place(PlaceTy::Declared(TypeId(t.0)))
+                }
+                Some(Pointee::Static(d)) => match self.e.module.statics.get(d.index()) {
+                    Some(hirsel_core_ir::Static::Aggregate { ty, .. }) => {
+                        Cur::Place(PlaceTy::Declared(*ty))
+                    }
+                    Some(hirsel_core_ir::Static::Computed {
+                        ty: FieldTy::Inline(t),
+                        ..
+                    }) => Cur::Place(PlaceTy::Declared(TypeId(t.0))),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+        };
+        for step in steps {
+            let Cur::Place(PlaceTy::Declared(t)) = cur else {
+                return None;
+            };
+            let shape = types.get(t.index())?;
+            let field = match *step {
+                Step::Field(f) => shape.fields(None)?.get(f as usize)?,
+                Step::CaseField { case, field: f } => shape.fields(Some(case))?.get(f as usize)?,
+                _ => return None,
+            };
+            let fty = field.ty.projection_type(types);
+            cur = match fty {
+                FieldTy::Inline(next) => Cur::Place(PlaceTy::Declared(TypeId(next.0))),
+                other => Cur::Field(other),
+            };
+        }
+        let mut all = steps.to_vec();
+        match cur {
+            Cur::Field(f) => {
+                step_into_field(types, f, offset, &mut all, 0)?;
+                Some(all)
+            }
+            Cur::Place(PlaceTy::Declared(row_id)) => {
+                step_into_row(types, row_id, offset, &mut all, 0)?;
+                Some(all)
+            }
+            Cur::Place(PlaceTy::Value(_)) => None,
+        }
+    }
+
     pub(super) fn word_at(
         &mut self,
         base: AddressBase,
@@ -70,6 +283,9 @@ impl Cx<'_, '_, '_> {
         t: Ty,
         n: NodeId,
     ) -> Option<AddressId> {
+        if let Some(all) = self.word_step_kind(base, steps, offset) {
+            return Some(self.address(base, &all, PlaceTy::Value(t), n));
+        }
         let o = self.konst(Ty::Scalar(Scalar::U64), offset, n)?;
         let mut all = steps.to_vec();
         all.push(Step::Byte(o));
@@ -321,7 +537,7 @@ impl Cx<'_, '_, '_> {
             Inst::Copy {
                 to: into,
                 from,
-                bytes,
+                len: hirsel_core_ir::CopyLen::Bytes(bytes),
             },
             n,
         );
@@ -593,9 +809,23 @@ impl Cx<'_, '_, '_> {
         let mut bytes = vec![0u8; HEAD as usize];
         bytes[8] = 8;
         let d = self.e.static_bytes(&bytes);
-        let s_ty = self.e.static_ptr(d);
-        let s = self.value(s_ty);
-        self.inst(Inst::ReadStatic { result: s, data: d }, n);
+        let bytes_ty = self.byte_literal_ty()?;
+        let bytes_row = self.runtime_type(bytes_ty, n)?;
+        let tmp = self.new_slot(PlaceTy::Declared(bytes_row), n);
+        self.inst(
+            Inst::Carrier {
+                to: tmp,
+                kind: hirsel_core_ir::CarrierKind::Static { data: d, len: HEAD },
+            },
+            n,
+        );
+        let data_at = self.address(
+            AddressBase::Address(tmp),
+            &[Step::Seq(SeqWord::Data)],
+            PlaceTy::Value(blob_ty),
+            n,
+        );
+        let s = self.read_bits(data_at, blob_ty, n);
         self.put_word(AddressBase::Address(to), &[], 0, s, n)?;
         self.jump(done, &[], n);
         self.start(some);

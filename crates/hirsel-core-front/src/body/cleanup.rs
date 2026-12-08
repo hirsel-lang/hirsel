@@ -315,12 +315,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             _ => return Some(None),
         };
         let to = self.new_slot(PlaceTy::Declared(id), n);
-        let bytes = self.layout_size(ty, false, n)?;
         self.inst(
             Inst::Copy {
                 to,
                 from: address,
-                bytes,
+                len: hirsel_core_ir::CopyLen::Whole,
             },
             n,
         );

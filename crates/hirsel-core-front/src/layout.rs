@@ -453,9 +453,40 @@ impl<T: TyRead> Shapes<'_, T> {
                         let body = record(vec![("handle", field.clone())]);
                         return self.fill(r, ty, LRepr::Own, body, None, Some(field));
                     }
-                    Some(role @ (Role::SpanBuilder | Role::Builder | Role::Child)) => {
-                        let k = if role == Role::Builder { 5 } else { 2 };
-                        let words = FieldTy::Array(Box::new(FieldTy::Scalar(Scalar::U64)), k);
+                    Some(Role::SpanBuilder) => {
+                        let blob_pt = self.intern_pointee(Pointee::Storage(FieldTy::Seq(
+                            Box::new(FieldTy::Scalar(Scalar::U8)),
+                        )));
+                        let region_pt = self.intern_pointee(Pointee::Token(TokenKind::Region));
+                        let body = record(vec![
+                            ("blob", FieldTy::Ptr(hirsel_core_layout::PtRef(blob_pt.0))),
+                            (
+                                "region",
+                                FieldTy::Ptr(hirsel_core_layout::PtRef(region_pt.0)),
+                            ),
+                        ]);
+                        return self.fill(r, ty, LRepr::Scoped, body, None, None);
+                    }
+                    Some(Role::Builder) => {
+                        let blob_pt = self.intern_pointee(Pointee::Storage(FieldTy::Seq(
+                            Box::new(FieldTy::Scalar(Scalar::U8)),
+                        )));
+                        let region_pt = self.intern_pointee(Pointee::Token(TokenKind::Region));
+                        let u64t = FieldTy::Scalar(Scalar::U64);
+                        let body = record(vec![
+                            ("blob", FieldTy::Ptr(hirsel_core_layout::PtRef(blob_pt.0))),
+                            ("root", u64t.clone()),
+                            ("used", u64t.clone()),
+                            (
+                                "region",
+                                FieldTy::Ptr(hirsel_core_layout::PtRef(region_pt.0)),
+                            ),
+                            ("entry", u64t),
+                        ]);
+                        return self.fill(r, ty, LRepr::Scoped, body, None, None);
+                    }
+                    Some(Role::Child) => {
+                        let words = FieldTy::Array(Box::new(FieldTy::Scalar(Scalar::U64)), 2);
                         let held = Some(words.clone());
                         let body = record(vec![("words", words)]);
                         return self.fill(r, ty, LRepr::Own, body, None, held);
@@ -882,10 +913,8 @@ impl<T: TyRead> Shapes<'_, T> {
                     let pt = self.intern_pointee(Pointee::Place(PlaceTy::Declared(frame_row)));
                     FieldTy::Ptr(hirsel_core_layout::PtRef(pt.0))
                 }
-                Some(Role::Child | Role::SpanBuilder) => {
-                    FieldTy::Array(Box::new(FieldTy::Scalar(Scalar::U64)), 2)
-                }
-                Some(Role::Builder) => FieldTy::Array(Box::new(FieldTy::Scalar(Scalar::U64)), 5),
+                Some(Role::SpanBuilder | Role::Builder) => FieldTy::Inline(self.shape(ty)?),
+                Some(Role::Child) => FieldTy::Array(Box::new(FieldTy::Scalar(Scalar::U64)), 2),
                 Some(Role::Unique | Role::Site) => FieldTy::Scalar(Scalar::U64),
                 Some(_) => return None,
                 None if compact

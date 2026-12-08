@@ -459,7 +459,7 @@ b0(v0: ptr(place t0), v1: ptr(place t1)):
   address a1
   address a2
   v2: u64 = held_size t0
-  copy a0, a2, v2
+  copy a0, a2, whole
   return
 }
 "#,

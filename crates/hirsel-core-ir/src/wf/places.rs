@@ -70,10 +70,9 @@ pub(super) fn stated(m: &Module, p: PlaceTy) -> At {
     }
 }
 
-fn field_at(m: &Module, f: &FieldTy) -> At {
+pub(super) fn field_at(m: &Module, f: &FieldTy) -> At {
     match f.projection_type(&m.types) {
-        FieldTy::Inline(t) => held(m, TypeId(t.0)),
-        FieldTy::RegionRef(t) => At::Pointer(FieldTy::Inline(*t)),
+        FieldTy::Inline(t) | FieldTy::RegionRef(t) => held(m, TypeId(t.0)),
         FieldTy::Box(t) => At::Pointer(FieldTy::Box(*t)),
         FieldTy::Rc(t) => At::Counted(FieldTy::Rc(*t)),
         FieldTy::Arc(t) => At::Counted(FieldTy::Arc(*t)),
@@ -84,6 +83,18 @@ fn field_at(m: &Module, f: &FieldTy) -> At {
         FieldTy::Ptr(pt) => At::Value(Ty::Ptr(*pt)),
         other => At::Field(other.clone()),
     }
+}
+
+pub(super) fn byte_storage_pt(m: &Module) -> Option<PtId> {
+    m.pointees
+        .iter()
+        .position(|p| {
+            matches!(
+                p,
+                Pointee::Storage(FieldTy::Seq(e)) if **e == FieldTy::Scalar(Scalar::U8)
+            )
+        })
+        .map(|idx| PtRef(idx as u32))
 }
 
 fn pointee_walk(m: &Module, pt: PtId, i: usize) -> Result<(At, bool, bool), String> {
@@ -154,31 +165,51 @@ pub(super) fn agrees(m: &Module, at: &At, ty: PlaceTy) -> bool {
     match (&walked, &stated) {
         (At::Untyped, _) => true,
         _ if walked == stated => true,
+        (At::Pointer(FieldTy::Inline(t)), At::Value(Ty::Ptr(pt)))
+            if m.types
+                .get(t.index())
+                .is_some_and(|r| r.repr == Repr::Region) =>
+        {
+            pt_is(
+                *pt,
+                &Pointee::Storage(FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8)))),
+            )
+        }
         (At::Pointer(ft) | At::Counted(ft), At::Value(Ty::Ptr(pt))) => {
             pt_is(*pt, &Pointee::Node(ft.clone()))
         }
-        (At::Field(FieldTy::Fn(g)), At::Value(Ty::Ptr(pt))) => {
+        (At::Field(FieldTy::Fn(g)), At::Value(Ty::Ptr(pt)))
+        | (At::Value(Ty::Ptr(pt)), At::Field(FieldTy::Fn(g))) => {
             pt_is(*pt, &Pointee::Function(SigId(g.0)))
         }
-        (At::Field(FieldTy::Descriptor(g)), At::Value(Ty::Ptr(pt))) => {
+        (At::Field(FieldTy::Descriptor(g)), At::Value(Ty::Ptr(pt)))
+        | (At::Value(Ty::Ptr(pt)), At::Field(FieldTy::Descriptor(g))) => {
             pt_is(*pt, &Pointee::Descriptor(SigId(g.0)))
         }
-        (At::Field(FieldTy::Code(g)), At::Value(Ty::Ptr(pt))) => {
+        (At::Field(FieldTy::Code(g)), At::Value(Ty::Ptr(pt)))
+        | (At::Value(Ty::Ptr(pt)), At::Field(FieldTy::Code(g))) => {
             pt_is(*pt, &Pointee::Pack(SigId(g.0)))
         }
-        (At::Field(FieldTy::CodeSlot(g)), At::Value(Ty::Ptr(pt))) => {
+        (At::Field(FieldTy::CodeSlot(g)), At::Value(Ty::Ptr(pt)))
+        | (At::Value(Ty::Ptr(pt)), At::Field(FieldTy::CodeSlot(g))) => {
             pt_is(*pt, &Pointee::PackSlot(SigId(g.0)))
         }
-        (At::Field(FieldTy::Dest), At::Value(Ty::Ptr(pt))) => {
+        (At::Field(FieldTy::Dest), At::Value(Ty::Ptr(pt)))
+        | (At::Value(Ty::Ptr(pt)), At::Field(FieldTy::Dest)) => {
             pt_is(*pt, &Pointee::Token(TokenKind::Dest))
         }
-        (At::Field(FieldTy::Writer), At::Value(Ty::Ptr(pt))) => {
+        (At::Field(FieldTy::Writer), At::Value(Ty::Ptr(pt)))
+        | (At::Value(Ty::Ptr(pt)), At::Field(FieldTy::Writer)) => {
             pt_is(*pt, &Pointee::Token(TokenKind::Writer))
         }
-        (At::Field(FieldTy::Handle(h)), At::Value(Ty::Ptr(pt))) if !is_u64_handle(*h) => {
+        (At::Field(FieldTy::Handle(h)), At::Value(Ty::Ptr(pt)))
+        | (At::Value(Ty::Ptr(pt)), At::Field(FieldTy::Handle(h)))
+            if !is_u64_handle(*h) =>
+        {
             pt_is(*pt, &Pointee::Token(TokenKind::Handle(*h)))
         }
         (At::Field(FieldTy::Handle(h)), At::Value(Ty::Scalar(Scalar::U64)))
+        | (At::Value(Ty::Scalar(Scalar::U64)), At::Field(FieldTy::Handle(h)))
             if is_u64_handle(*h) =>
         {
             true
@@ -186,7 +217,7 @@ pub(super) fn agrees(m: &Module, at: &At, ty: PlaceTy) -> bool {
         (At::Field(FieldTy::RegionRef(t)), At::Value(Ty::Ptr(pt))) => {
             pt_is(*pt, &Pointee::Place(PlaceTy::Declared(TypeId(t.0))))
         }
-        (At::Declared(t), At::Value(v)) => m
+        (At::Declared(t), At::Value(v)) | (At::Value(v), At::Declared(t)) => m
             .types
             .get(t.index())
             .is_some_and(|r| r.carried == Carried::Value(*v)),
@@ -315,30 +346,34 @@ pub(super) fn address(
                     format!("a{i}: index is not an integer")
                 })?;
                 match (*s, at) {
-                    // Raw storage the producer lays out: never a scalar or a
-                    // pointer word, whose bytes beyond would be another place.
-                    // A vector place is contiguous plain scalar lanes in memory.
-                    (
-                        Step::Byte(_),
-                        At::Value(Ty::Scalar(_) | Ty::Ptr(_))
-                        | At::Pointer(_)
-                        | At::Counted(_)
-                        | At::Node(_)
-                        | At::Env(_),
-                    ) => {
-                        return Err(format!("a{i}: byte step into a word or headed block"));
-                    }
+                    (Step::Byte(_), At::Untyped) => At::Untyped,
                     (Step::Byte(_), At::Static(_) | At::Descriptor(_)) => {
                         need(crate::ir::runtime_types::is_plain_place(m, a.ty), || {
                             format!("a{i}: non-plain byte step into static or descriptor")
                         })?;
                         stated(m, a.ty)
                     }
-                    (Step::Index(_), At::Static(_) | At::Descriptor(_)) => {
-                        return Err(format!("a{i}: index step into static or descriptor"));
+                    (Step::Byte(_), At::Declared(_) | At::Array(..) | At::Value(Ty::Vector(_))) => {
+                        need(crate::ir::runtime_types::is_plain_place(m, a.ty), || {
+                            format!("a{i}: byte step into a non-plain place")
+                        })?;
+                        stated(m, a.ty)
                     }
-                    (Step::Byte(_) | Step::Index(_), _) => stated(m, a.ty),
-                    (_, At::Array(e, len)) => {
+                    (Step::Byte(_), _) => {
+                        return Err(format!(
+                            "a{i}: byte step into a word, carrier, or headed block"
+                        ));
+                    }
+                    (Step::Index(_), At::Untyped) => At::Untyped,
+                    (Step::Index(_), cur) => match unwrap(m, cur) {
+                        At::Array(e, _) => field_at(m, &e),
+                        _ => {
+                            return Err(format!(
+                                "a{i}: index step on a place that is no array or storage"
+                            ));
+                        }
+                    },
+                    (Step::Element(_), At::Array(e, len)) => {
                         element(v, len, &e);
                         field_at(m, &e)
                     }
@@ -378,6 +413,12 @@ pub(super) fn address(
             Step::Deref => match at {
                 At::Pointer(FieldTy::Inline(t)) => {
                     counted.push(None);
+                    if m.types
+                        .get(t.index())
+                        .is_some_and(|r| r.repr == Repr::Region)
+                    {
+                        readonly = true;
+                    }
                     At::Declared(TypeId(t.0))
                 }
                 At::Pointer(FieldTy::Box(t)) => {
@@ -409,9 +450,6 @@ pub(super) fn address(
                         .and_then(|r| r.fields(None))
                         .and_then(|fs| fs.get(f as usize))
                         .ok_or_else(|| format!("a{i}: t{} has no such field", t.0))?;
-                    if matches!(field.ty, FieldTy::RegionRef(_)) {
-                        readonly = true;
-                    }
                     field_at(m, &field.ty)
                 }
                 At::Node(FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t)) => match f {
@@ -426,6 +464,32 @@ pub(super) fn address(
                     1 => At::Declared(t),
                     _ => return Err(format!("a{i}: environment block payload is field 1")),
                 },
+                At::Field(
+                    FieldTy::Locator(_)
+                    | FieldTy::Text
+                    | FieldTy::FixedSpan(_)
+                    | FieldTy::SeqSpan(_)
+                    | FieldTy::IndexedSpan(_),
+                ) => match f {
+                    0 => {
+                        let pt = byte_storage_pt(m).ok_or_else(|| {
+                            format!("a{i}: locator field 0 needs byte storage pointee")
+                        })?;
+                        At::Value(Ty::Ptr(pt))
+                    }
+                    1 => At::Value(Ty::Scalar(Scalar::U64)),
+                    _ => return Err(format!("a{i}: locator has only fields 0 and 1")),
+                },
+                At::Field(FieldTy::FrozenBytes) => match f {
+                    0 => {
+                        let pt = byte_storage_pt(m).ok_or_else(|| {
+                            format!("a{i}: frozen bytes field 0 needs byte storage pointee")
+                        })?;
+                        At::Value(Ty::Ptr(pt))
+                    }
+                    1 | 2 => At::Value(Ty::Scalar(Scalar::U64)),
+                    _ => return Err(format!("a{i}: frozen bytes has only fields 0, 1, and 2")),
+                },
                 _ => return Err(format!("a{i}: field step on a place with no declared row")),
             },
             Step::CaseField { case, field: f } => {
@@ -438,9 +502,6 @@ pub(super) fn address(
                     .and_then(|r| r.fields(Some(case)))
                     .and_then(|fs| fs.get(f as usize))
                     .ok_or_else(|| format!("a{i}: t{} has no such field", t.0))?;
-                if matches!(field.ty, FieldTy::RegionRef(_)) {
-                    readonly = true;
-                }
                 field_at(m, &field.ty)
             }
         };

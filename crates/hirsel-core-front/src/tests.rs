@@ -702,8 +702,8 @@ fn causes_iteration_reads_complete_cells_and_preserves_order() {
             "v{data_off}: u64 = const 0\nv{next_off}: u64 = const 32\naddress a{data_at}\naddress a{next_at}\nstore a{data_at}, v6\nstore a{next_at}, v3\naddress a0\naddress a1\nstore a1, v1\nv{result}: u64 = call f{} g{} (&a0, v8) fail b1\nfree v6 charge v5\nfree v3 charge v0\nfree v1 charge v0\nreturn v{result}\nb1:\nfree v6 charge v5\nfree v3 charge v0\nfree v1 charge v0\npropagate\n}}",
             target.0, sig.0
         );
+        wf::module(m).unwrap_or_else(|e| panic!("{e}\n{}", text::print(m)));
         let module = text::parse(&fixture).unwrap();
-        wf::module(&module).unwrap_or_else(|e| panic!("{e}\n{}", text::print(&module)));
         let report = eval::run(&module, FuncId(entry as u32), &[], 10000);
         assert_eq!(report.outcome, expected, "{source}");
         assert_eq!(report.used, 0, "{source}: fixture storage leaked");
@@ -874,35 +874,38 @@ fn packed_iteration_uses_one_cursor_for_variable_records() {
                     }
                 }
                 let data = emitter.module.statics.len();
+                let blob_len = blob.len();
                 emitter.module.statics.push(Static::Bytes {
                     align: 8,
                     bytes: blob,
                 });
                 let g = emitter.module.signatures.len();
+                let g_static = g + 1;
                 let inst = emitter.module.instances.len();
                 let entry = emitter.module.functions.len();
                 let fixture = format!(
                     r#"{}
 sig g{g} = () -> (u64)
+sig g{g_static} = (ptr(static d{data}), u64) -> (ptr(storage seq u8), u64)
 inst n{inst} = app@1/fixture/entry [] []
 fn f{entry} = n{inst} g{g} {{
  slot s0 = t{ty}
  addr a0 = s0 : t{ty}
- addr a1 = a0 byte v1 : ptr(static d{data})
- addr a2 = a0 byte v2 : u64
+ addr a1 = a0 field 0 field 0 : ptr(storage seq u8)
+ addr a2 = a0 field 0 field 1 : u64
  b0:
   live s0
   v0: ptr(static d{data}) = static d{data}
-  v1: u64 = const 0
-  v2: u64 = const 8
-  v3: u64 = const 16
+  v1: u64 = const {blob_len}
+  v2: ptr(storage seq u8), v3: u64 = call rt.static_string g{g_static} (v0, v1)
+  v4: u64 = const 16
   address a0
   address a1
   address a2
-  store a1, v0
-  store a2, v3
-  v4: u64 = call f{} g{} (&a0)
-  return v4
+  store a1, v2
+  store a2, v4
+  v5: u64 = call f{} g{} (&a0)
+  return v5
 }}
 "#,
                     text::print(&emitter.module),
@@ -910,7 +913,8 @@ fn f{entry} = n{inst} g{g} {{
                     sig.0,
                     ty = ty.0
                 );
-                let module = text::parse(&fixture).unwrap();
+                let mut module = text::parse(&fixture).unwrap();
+                module.intern();
                 wf::module(&module).unwrap();
                 let report = eval::run(&module, FuncId(entry as u32), &[], u64::MAX);
                 assert_eq!(

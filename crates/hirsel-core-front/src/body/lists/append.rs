@@ -29,9 +29,10 @@ impl Cx<'_, '_, '_> {
         let done = self.new_block(&[]);
         self.list_branch(copying, copy, done, n);
         self.start(copy);
-        let target = self.list_element(item, header, old_len, n)?;
+        let dst_data = self.carrier_word(header, carrier, SeqWord::Data, n);
         let data = self.carrier_word(source, carrier, SeqWord::Data, n);
         let stride = self.layout_size(item, false, n)?;
+        let (offset, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, old_len, stride, n);
         let (bytes, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, count, stride, n);
         let from = self.address(
             AddressBase::Value(data),
@@ -40,12 +41,19 @@ impl Cx<'_, '_, '_> {
             n,
         );
         let to = self.address(
-            AddressBase::Value(target),
-            &[],
+            AddressBase::Value(dst_data),
+            &[Step::Byte(offset)],
             PlaceTy::Value(Ty::Scalar(Scalar::U8)),
             n,
         );
-        self.inst(Inst::Copy { to, from, bytes }, n);
+        self.inst(
+            Inst::Copy {
+                to,
+                from,
+                len: hirsel_core_ir::CopyLen::Bytes(bytes),
+            },
+            n,
+        );
         let (len, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, old_len, count, n);
         self.set_carrier_word(header, carrier, SeqWord::Len, len, n);
         self.jump(done, &[], n);

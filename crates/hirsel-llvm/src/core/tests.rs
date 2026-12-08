@@ -247,13 +247,12 @@ b0(v0: ptr(place t0)):
 }
 fn f1 = n1 g1 {
   addr a0 = v0 : t0
-  addr a1 = a0 field 0 byte v1 : u64
+  addr a1 = a0 field 0 seq len : u64
 b0(v0: ptr(place t0)):
-  v1: u64 = const 8
   address a0
   address a1
-  v2: u64 = read a1
-  return v2
+  v1: u64 = read a1
+  return v1
 }
 "#,
     )
@@ -790,7 +789,7 @@ fn numerical_chains_observe_bits_after_memory_copies_and_calls() {
             let i = source.matches("\nfn ").count();
             // Memory, byte copies, edges and calls carry floats transparently.
             // Typed float reads followed by reinterpret observe their bits.
-            writeln!(source, "inst n{i} = tests@0/numeric/{kind}_{op} [] []\nfn f{i} = n{i} g{} {{\n slot s0 = {kind}\n slot s1 = {kind}\n slot s2 = {kind}\n slot s3 = {kind}\n addr a0 = s0 : {kind}\n addr a1 = v9 index v8 : {kind}\n addr a2 = s1 : {kind}\n addr a3 = s2 : {kind}\n addr a4 = s3 : {kind}\nb0(v0: {kind}, v1: {kind}):\n v2: {kind} = {op} v0, v1\n jump b1(v2)\nb1(v3: {kind}):\n v4: {kind} = neg v3\n v5: {kind} = abs v4\n v6: {kind} = sqrt v5\n v7: {kind} = mul_add v6, v6, v3\n live s0\n address a0\n store a0, v7\n live s1\n live s2\n live s3\n address a2\n address a3\n address a4\n store a2, v7\n store a3, v7\n v13: u64 = const {bytes}\n copy a4, a3, v13\n v14: {kind} = read a2\n v15: {word} = reinterpret v14\n v16: {kind} = read a4\n v17: {word} = reinterpret v16\n v8: u64 = const 0\n v9: ptr(place {kind}) = pointer a0\n address a1\n v10: {kind} = read a1\n v18: {word} = reinterpret v10\n v11: {word} = reinterpret v7\n v12: {kind} = call f{identity} g{g_id} (v7)\n dead s3\n dead s2\n dead s1\n dead s0\n return v12, v18, v11, v15, v17\n}}", g_id + 1).unwrap();
+            writeln!(source, "inst n{i} = tests@0/numeric/{kind}_{op} [] []\nfn f{i} = n{i} g{} {{\n slot s0 = {kind}\n slot s1 = {kind}\n slot s2 = {kind}\n slot s3 = {kind}\n addr a0 = s0 : {kind}\n addr a1 = v9 : {kind}\n addr a2 = s1 : {kind}\n addr a3 = s2 : {kind}\n addr a4 = s3 : {kind}\nb0(v0: {kind}, v1: {kind}):\n v2: {kind} = {op} v0, v1\n jump b1(v2)\nb1(v3: {kind}):\n v4: {kind} = neg v3\n v5: {kind} = abs v4\n v6: {kind} = sqrt v5\n v7: {kind} = mul_add v6, v6, v3\n live s0\n address a0\n store a0, v7\n live s1\n live s2\n live s3\n address a2\n address a3\n address a4\n store a2, v7\n store a3, v7\n v13: u64 = const {bytes}\n copy a4, a3, whole\n v14: {kind} = read a2\n v15: {word} = reinterpret v14\n v16: {kind} = read a4\n v17: {word} = reinterpret v16\n v8: u64 = const 0\n v9: ptr(place {kind}) = pointer a0\n address a1\n v10: {kind} = read a1\n v18: {word} = reinterpret v10\n v11: {word} = reinterpret v7\n v12: {kind} = call f{identity} g{g_id} (v7)\n dead s3\n dead s2\n dead s1\n dead s0\n return v12, v18, v11, v15, v17\n}}", g_id + 1).unwrap();
             for &a in &inputs {
                 for &b in &inputs {
                     cases.push(Case {
@@ -906,9 +905,9 @@ inst n0 = samples@1/twin/empty [] []
 inst n1 = samples@1/twin/entry [] []
 fn f0 = n0 g0 {
   addr a0 = v0 : t0
-  addr a1 = a0 field 0 byte v1 : ptr(storage seq u64)
-  addr a2 = a0 field 0 byte v2 : u64
-  addr a3 = a0 field 0 byte v3 : u64
+  addr a1 = a0 field 0 seq data : ptr(storage seq u64)
+  addr a2 = a0 field 0 seq len : u64
+  addr a3 = a0 field 0 seq cap : u64
   addr a4 = v4 byte v1 : u64
 b0(v0: ptr(place t0)):
   v1: u64 = const 0
@@ -929,9 +928,9 @@ b0(v0: ptr(place t0)):
 fn f1 = n1 g1 {
   slot s0 = t0
   addr a0 = s0 : t0
-  addr a1 = s0 field 0 byte v0 : ptr(storage seq u64)
-  addr a2 = s0 field 0 byte v1 : u64
-  addr a3 = s0 field 0 byte v2 : u64
+  addr a1 = s0 field 0 seq data : ptr(storage seq u64)
+  addr a2 = s0 field 0 seq len : u64
+  addr a3 = s0 field 0 seq cap : u64
   addr a4 = v4 byte v0 : u64
   addr a5 = v4 byte v1 : u64
 b0:
@@ -1410,7 +1409,7 @@ fn text_fixed_span_and_pointer_views_use_packed_unaligned_bytes() {
 fn counted_strings_release_their_dynamic_byte_buffer() {
     let source = include_str!("../../tests/core_runtime/callable.core")
         .replace("  addr a6 = v4 byte v1 : u8", "  addr a6 = v4 byte v1 : u8\n  addr a7 = v10 field 1 : t1")
-        .replace("  raise fail a0", "  v9: u64 = const 32\n  v10: ptr(node rc t1), v11: u64 = alloc for rc t1 v9 align 8 charge v9\n  address a7\n  v12: u64 = const 24\n  copy a7, a0, v12\n  release v10 rc t1\n  return");
+        .replace("  raise fail a0", "  v9: u64 = const 32\n  v10: ptr(node rc t1), v11: u64 = alloc for rc t1 v9 align 8 charge v9\n  address a7\n  v12: u64 = const 24\n  copy a7, a0, whole\n  release v10 rc t1\n  return");
     let module = text::parse(&source).unwrap();
     wf::module(&module).unwrap();
     agree_cases(
@@ -1538,7 +1537,7 @@ fn terminal_results_forward_without_abandoning_cleanup_or_local_arguments() {
     // FAIL-8/OWN-12: a pending result stays local until its caller's
     // finalizers have succeeded. Even an infallible drop ends forwarding.
     let cleanup = include_str!("../../tests/core_runtime/forward.core")
-        .replace("  copy a1, a0, v2", "  drop a0 t0\n  copy a1, a0, v2");
+        .replace("  copy a1, a0, whole", "  drop a0 t0\n  copy a1, a0, whole");
     let cleanup = text::parse(&cleanup).unwrap();
     let body = cleanup.functions[1].body.as_ref().unwrap();
     assert!(

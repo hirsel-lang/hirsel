@@ -265,7 +265,11 @@ fn sum_to_requires_its_user_loop_charge() {
         })
         .expect("the nest is admitted only up to its three cells");
     *cap = 4;
-    assert!(refused(&widened));
+    let err = wf::specialized_module(&widened).unwrap_err();
+    assert!(
+        err.contains("step room") || err.contains("not proven below inline array length"),
+        "{err}"
+    );
 
     // Asking for room for some other amount than the loop's own count would
     // let a nonempty loop run past the window it was granted.
@@ -385,7 +389,7 @@ b2:
   address a1
   address a2
   v9: u64 = held_size t0
-  copy a1, a2, v9
+  copy a1, a2, whole
   v10: u64 = wrapping_add v7, v6
   jump b1(v10)
 b3:
@@ -431,7 +435,7 @@ b2:
   address a0
   address a1
   v11: u64 = held_size t0
-  copy a0, a1, v11
+  copy a0, a1, whole
   v12: u64 = wrapping_add v8, v7
   jump b1(v12)
 b3:
@@ -747,7 +751,7 @@ b1:
   address a1
   address a2
   call rt.work_steps g1 (v6, v3, v2) fail b6
-  move a1, a2, v6
+  move a1, a2, elements v0
   raise bounds cleanup b2
 b2:
   jump b3
@@ -790,7 +794,7 @@ b7:
         source.replace("lt v10, v0", "lt v10, v6"),
         source.replace("addr a3 = v7 index", "addr a3 = v1 index"),
         source.replace(" = mul v0, v5", " = wrapping_mul v0, v5"),
-        source.replace("move a1, a2, v6", "move a1, a2, v2"),
+        source.replace("move a1, a2, elements v0", "move a1, a2, elements v2"),
         source.replace("store a0, v2", "store a0, v0"),
         source.replace("branch v9, b1, b7", "branch v9, b7, b1"),
     ] {
@@ -981,11 +985,19 @@ fn f0 = n0 g0 {
   addr a2 = a1 field 0 element v1 : u64
 b0(v0: ptr(place t1)):
   address a0
+  v3: u32 = case a0
+  v4: u32 = const 1
+  v5: bool = eq v3, v4
+  branch v5, b1, b2
+b1:
   address a1
   v1: u64 = const 1
   address a2 at i0 1..2
   v2: u64 = read a2
   return v2
+b2:
+  v6: u64 = const 0
+  return v6
 }
 "#;
     let mut m = load("option view", source);

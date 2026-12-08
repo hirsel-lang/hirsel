@@ -206,6 +206,7 @@ pub(super) fn slots(body: &Body, flow: &flow::Flow<'_>) -> Vec<bool> {
                         read(capacity);
                     }
                     CarrierKind::Empty
+                    | CarrierKind::MapStrongEmpty
                     | CarrierKind::Column { .. }
                     | CarrierKind::Static { .. }
                     | CarrierKind::StaticComputed { .. } => {}
@@ -237,9 +238,12 @@ pub(super) fn slots(body: &Body, flow: &flow::Flow<'_>) -> Vec<bool> {
                         read(v);
                     }
                 }
-                Inst::Copy { bytes, .. }
-                | Inst::Move { bytes, .. }
-                | Inst::LimitEnter { bytes, .. } => read(bytes),
+                Inst::Copy { len, .. } | Inst::Move { len, .. } => {
+                    if let Some(v) = len.value() {
+                        read(v);
+                    }
+                }
+                Inst::LimitEnter { bytes, .. } => read(bytes),
                 Inst::Trim {
                     block,
                     region,

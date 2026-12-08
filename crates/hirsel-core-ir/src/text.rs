@@ -584,11 +584,21 @@ impl Printer {
                     }
                     Inst::FrameRefund { storage } => format!("frame_refund a{}", storage.0),
                     Inst::PromoteFrame { carrier } => format!("promote_frame a{}", carrier.0),
-                    Inst::Copy { to, from, bytes } => {
-                        format!("copy a{}, a{}, {}", to.0, from.0, v(bytes))
+                    Inst::Copy { to, from, len } => {
+                        let tail = match len {
+                            CopyLen::Whole => "whole".to_string(),
+                            CopyLen::Elements(n) => format!("elements {}", v(n)),
+                            CopyLen::Bytes(n) => format!("bytes {}", v(n)),
+                        };
+                        format!("copy a{}, a{}, {tail}", to.0, from.0)
                     }
-                    Inst::Move { to, from, bytes } => {
-                        format!("move a{}, a{}, {}", to.0, from.0, v(bytes))
+                    Inst::Move { to, from, len } => {
+                        let tail = match len {
+                            CopyLen::Whole => "whole".to_string(),
+                            CopyLen::Elements(n) => format!("elements {}", v(n)),
+                            CopyLen::Bytes(n) => format!("bytes {}", v(n)),
+                        };
+                        format!("move a{}, a{}, {tail}", to.0, from.0)
                     }
                     Inst::Prefetch { data, offset } => {
                         format!("prefetch {}, {}", v(data), v(offset))
@@ -636,6 +646,7 @@ impl Printer {
                     Inst::Carrier { to, kind } => {
                         let kind = match kind {
                             CarrierKind::Empty => "empty".into(),
+                            CarrierKind::MapStrongEmpty => "map_strong_empty".into(),
                             CarrierKind::Block {
                                 block,
                                 len,
@@ -1283,11 +1294,25 @@ impl BodyParser {
                 l.expect(",")?;
                 let from = AddressId(l.id('a')?);
                 l.expect(",")?;
-                let bytes = l.value()?;
+                let len = match l.peek() {
+                    Some("whole") => {
+                        l.next()?;
+                        CopyLen::Whole
+                    }
+                    Some("elements") => {
+                        l.next()?;
+                        CopyLen::Elements(l.value()?)
+                    }
+                    Some("bytes") => {
+                        l.next()?;
+                        CopyLen::Bytes(l.value()?)
+                    }
+                    _ => return Err("expected copy length: whole, elements, or bytes".into()),
+                };
                 return Ok(if overlap {
-                    Inst::Move { to, from, bytes }
+                    Inst::Move { to, from, len }
                 } else {
-                    Inst::Copy { to, from, bytes }
+                    Inst::Copy { to, from, len }
                 });
             }
             Some("prefetch") => {
@@ -1355,6 +1380,7 @@ impl BodyParser {
                 let to = l.addr()?;
                 let kind = match l.next()? {
                     "empty" => CarrierKind::Empty,
+                    "map_strong_empty" => CarrierKind::MapStrongEmpty,
                     "block" => {
                         let block = l.value()?;
                         l.expect(",")?;

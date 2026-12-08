@@ -83,8 +83,13 @@ pub(super) fn paid(
             }
             _ => continue,
         };
-        let Inst::Move { to, bytes, .. } = *transferred else {
+        let Inst::Move { to, len, .. } = *transferred else {
             return Ok(false);
+        };
+        let bytes_val = match len {
+            CopyLen::Bytes(bytes) => Some(bytes),
+            CopyLen::Elements(count) if count == c.bound => None,
+            _ => return Ok(false),
         };
         let dst = &b.addresses[to.index()];
         if dst.base != AddressBase::Value(data) || dst.steps.len != 0 || dst.ty != place.ty {
@@ -141,34 +146,55 @@ pub(super) fn paid(
         {
             return Ok(false);
         }
-        let mut sized = false;
-        for row in prefix {
-            budget.check()?;
-            if let Inst::Binary {
-                result,
-                op: BinaryOp::Mul,
-                left,
-                right,
-                ..
-            } = *row
-                && result == bytes
-                && left == c.bound
-                && matches!(f.definition(right), Some(Inst::LayoutConst {query: LayoutQuery::HeldSize(t), ..}) if t == ty)
-            {
-                sized = true;
+        let (sized, needed) = match bytes_val {
+            Some(bytes) => {
+                let mut sized = false;
+                for row in prefix {
+                    budget.check()?;
+                    if let Inst::Binary {
+                        result,
+                        op: BinaryOp::Mul,
+                        left,
+                        right,
+                        ..
+                    } = *row
+                        && result == bytes
+                        && left == c.bound
+                        && matches!(f.definition(right), Some(Inst::LayoutConst {query: LayoutQuery::HeldSize(t), ..}) if t == ty)
+                    {
+                        sized = true;
+                    }
+                }
+                (sized, f.bytes(bytes))
             }
-        }
+            None => {
+                let mut checked_bytes = None;
+                for row in prefix {
+                    budget.check()?;
+                    if let Inst::Binary {
+                        result,
+                        op: BinaryOp::Mul,
+                        left,
+                        right,
+                        ..
+                    } = *row
+                        && left == c.bound
+                        && matches!(f.definition(right), Some(Inst::LayoutConst {query: LayoutQuery::HeldSize(t), ..}) if t == ty)
+                    {
+                        checked_bytes = Some(result);
+                    }
+                }
+                if let Some(bytes) = checked_bytes {
+                    (true, f.bytes(bytes))
+                } else {
+                    let stride = layouts.logical(m, *ty)?.unwrap_or(0);
+                    (true, super::bulk::Bytes::Exact(c.bound, stride))
+                }
+            }
+        };
         return Ok(sized
             && starts_at_zero(b, f, c, alloc, prefix, budget)?
-            && f.prepaid(
-                b,
-                alloc,
-                prefix.len(),
-                f.bytes(bytes),
-                None,
-                table::COPY,
-                budget,
-            )?
+            && f.prepaid(b, alloc, prefix.len(), needed, None, table::COPY, budget)?
             && c.private(b, budget)?);
     }
     Ok(false)

@@ -110,8 +110,8 @@ type t0 = own "List[u8]" { items: seq u8 }
 sig g0 = (&view t0, &mut t0, u64) -> (u8)
 inst n0 = core@1/m/move_slot [] []
 fn f0 = n0 g0 {
-  addr a0 = v0 byte v3 : ptr(storage seq u8)
-  addr a1 = v1 byte v3 : ptr(storage seq u8)
+  addr a0 = v0 field 0 seq data : ptr(storage seq u8)
+  addr a1 = v1 field 0 seq data : ptr(storage seq u8)
   addr a2 = v4 index v3 : u8
   addr a3 = v5 index v3 : u8
 b0(v0: ptr(place t0), v1: ptr(place t0), v2: u64):
@@ -122,14 +122,14 @@ b0(v0: ptr(place t0), v1: ptr(place t0), v2: u64):
   v5: ptr(storage seq u8) = read a1
   address a2
   address a3
-  copy a2, a3, v2
+  copy a2, a3, elements v2
   mark a2, v2, live : u8
   v6: u8 = read a2
   return v6
 }
 "#;
     let read = source
-        .replace("  copy a2, a3, v2", "")
+        .replace("  copy a2, a3, elements v2", "")
         .replace("  mark a2, v2, live : u8", "");
     let ordinary = text::parse(&read).unwrap();
     wf::module(&ordinary).unwrap();

@@ -368,12 +368,21 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         Some(n),
                     );
                     self.start(yes);
+                    let mut fields = Vec::new();
                     for (j, x) in tys.into_iter().enumerate() {
+                        let Some(place) = self.place_of(x, n) else {
+                            continue;
+                        };
                         let step = Step::CaseField {
                             case: k as u32,
                             field: j as u32,
                         };
-                        self.component(a, b, step, x, join, eq_only, n);
+                        let fa = self.address(AddressBase::Address(a), &[step], place, n);
+                        let fb = self.address(AddressBase::Address(b), &[step], place, n);
+                        fields.push((fa, fb, x));
+                    }
+                    for (fa, fb, x) in fields {
+                        self.walk(fa, fb, x, join, eq_only, n);
                     }
                     self.jump(after, &[], n);
                     self.start(next);

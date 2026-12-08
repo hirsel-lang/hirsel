@@ -1045,6 +1045,10 @@ impl Function<'_, '_, '_> {
                         };
                         (zero, zero, cap)
                     }
+                    c::CarrierKind::MapStrongEmpty => {
+                        let one = self.b.ins().iconst(types::I64, 1);
+                        (one, zero, zero)
+                    }
                     c::CarrierKind::Block {
                         block,
                         len,

@@ -27,7 +27,7 @@ pub(super) struct Cols {
 /// Both cursors advance before a drop, so a failed drop resumes after it.
 #[derive(Clone)]
 pub(super) struct ColumnDrain {
-    columns: Vec<(ValueId, TypeId)>,
+    columns: Vec<(ValueId, ValueId, ValueId, TypeId)>,
     row: AddressId,
     column: AddressId,
     end: ValueId,
@@ -202,13 +202,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let (offsets, _) = self.column_offsets(cols, cap, n)?;
         let mut columns = Vec::new();
         for (k, id) in owning {
-            let at = self.address(
-                AddressBase::Value(data),
-                &[Step::Byte(offsets[k])],
-                PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-                n,
-            );
-            columns.push((self.pointer(at, n), id));
+            columns.push((data, offsets[k], cols.strides[k], id));
         }
         let row = self.new_slot(PlaceTy::Value(U64), n);
         self.inst(
@@ -259,7 +253,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let one = self.konst(U64, 1, n).unwrap();
         let zero = self.konst(U64, 0, n).unwrap();
         let last = d.columns.len() - 1;
-        for (j, &(base, id)) in d.columns.iter().enumerate() {
+        for (j, &(data, offset, stride, id)) in d.columns.iter().enumerate() {
             // The last owning column takes any cursor past the others.
             let this = self.new_block(&[]);
             let next = (j != last).then(|| self.new_block(&[]));
@@ -297,9 +291,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     n,
                 );
             }
+            let (scaled, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, row, stride, n);
+            let (byte_off, _) =
+                self.list_arith(ArithOp::Add, ArithMode::Wrapping, offset, scaled, n);
             let element = self.address(
-                AddressBase::Value(base),
-                &[Step::Index(row)],
+                AddressBase::Value(data),
+                &[Step::Byte(byte_off)],
                 PlaceTy::Declared(id),
                 n,
             );
@@ -354,16 +351,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         index: ValueId,
         n: NodeId,
     ) -> AddressId {
-        let base = self.address(
-            AddressBase::Value(data),
-            &[Step::Byte(offset)],
-            PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-            n,
-        );
-        let base = self.pointer(base, n);
+        let (scaled, _) =
+            self.list_arith(ArithOp::Mul, ArithMode::Wrapping, index, cols.strides[k], n);
+        let (byte_off, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, offset, scaled, n);
         self.address(
-            AddressBase::Value(base),
-            &[Step::Index(index)],
+            AddressBase::Value(data),
+            &[Step::Byte(byte_off)],
             cols.places[k],
             n,
         )
@@ -426,8 +419,14 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         for (k, &to) in to.iter().enumerate() {
             let from = self.row_part(cols, value, k, n);
-            let bytes = cols.strides[k];
-            self.inst(Inst::Copy { to, from, bytes }, n);
+            self.inst(
+                Inst::Copy {
+                    to,
+                    from,
+                    len: hirsel_core_ir::CopyLen::Whole,
+                },
+                n,
+            );
         }
         Some(())
     }
@@ -450,8 +449,14 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let row = self.pointer(to, n);
         for (k, &from) in from.iter().enumerate() {
             let to = self.row_part(cols, row, k, n);
-            let bytes = cols.strides[k];
-            self.inst(Inst::Copy { to, from, bytes }, n);
+            self.inst(
+                Inst::Copy {
+                    to,
+                    from,
+                    len: hirsel_core_ir::CopyLen::Whole,
+                },
+                n,
+            );
         }
         Some(())
     }
@@ -490,12 +495,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.list_branch(differ, copy, done, n);
         self.start(copy);
         for k in 0..cols.tys.len() {
-            let bytes = cols.strides[k];
             self.inst(
                 Inst::Copy {
                     to: target[k],
                     from: source[k],
-                    bytes,
+                    len: hirsel_core_ir::CopyLen::Whole,
                 },
                 n,
             );
@@ -669,7 +673,14 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             );
             let (bytes, _) =
                 self.list_arith(ArithOp::Mul, ArithMode::Wrapping, len, cols.strides[k], n);
-            self.inst(Inst::Copy { to, from, bytes }, n);
+            self.inst(
+                Inst::Copy {
+                    to,
+                    from,
+                    len: hirsel_core_ir::CopyLen::Bytes(bytes),
+                },
+                n,
+            );
         }
         self.jump(copied, &[], n);
         self.start(copied);

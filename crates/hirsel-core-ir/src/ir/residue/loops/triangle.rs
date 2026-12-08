@@ -273,7 +273,7 @@ impl Triangle {
             (
                 Inst::Compare {
                     result: done,
-                    op: CompareOp::Eq,
+                    op: CompareOp::Ge,
                     left: index,
                     right: self.limit,
                 },

@@ -279,11 +279,21 @@ impl FastVec<'_> {
                 self.u8_u(23);
                 self.var_u32_u(storage.0);
             }
-            Inst::Copy { to, from, bytes } => {
+            Inst::Copy { to, from, len } => {
                 self.u8_u(24);
                 self.var_u32_u(to.0);
                 self.var_u32_u(from.0);
-                self.var_u32_u(bytes.0);
+                match *len {
+                    CopyLen::Whole => self.u8_u(0),
+                    CopyLen::Elements(v) => {
+                        self.u8_u(1);
+                        self.var_u32_u(v.0);
+                    }
+                    CopyLen::Bytes(v) => {
+                        self.u8_u(2);
+                        self.var_u32_u(v.0);
+                    }
+                }
             }
             Inst::Grow {
                 result,
@@ -508,11 +518,21 @@ impl FastVec<'_> {
                 self.def_path(definition);
             }
             Inst::LoopIteration => self.u8_u(49),
-            Inst::Move { to, from, bytes } => {
+            Inst::Move { to, from, len } => {
                 self.u8_u(50);
                 self.var_u32_u(to.0);
                 self.var_u32_u(from.0);
-                self.var_u32_u(bytes.0);
+                match *len {
+                    CopyLen::Whole => self.u8_u(0),
+                    CopyLen::Elements(v) => {
+                        self.u8_u(1);
+                        self.var_u32_u(v.0);
+                    }
+                    CopyLen::Bytes(v) => {
+                        self.u8_u(2);
+                        self.var_u32_u(v.0);
+                    }
+                }
             }
             Inst::Prefetch { data, offset } => {
                 self.u8_u(51);
@@ -534,6 +554,7 @@ impl FastVec<'_> {
                 self.var_u32_u(to.0);
                 match *kind {
                     CarrierKind::Empty => self.u8_u(0),
+                    CarrierKind::MapStrongEmpty => self.u8_u(9),
                     CarrierKind::Block {
                         block,
                         len,

@@ -50,6 +50,13 @@ impl Cx<'_, '_, '_> {
         self.runtime_branch(entered, body_block, refused_block, n);
 
         self.start(body_block);
+        self.inst(
+            Inst::SetCase {
+                address: to,
+                case: 0,
+            },
+            n,
+        );
         let inside = self.address(
             AddressBase::Address(to),
             &[Step::CaseField { case: 0, field: 0 }],
@@ -58,12 +65,21 @@ impl Cx<'_, '_, '_> {
         );
         let rep = self.rep(payload).ok();
         let payload_at = match rep {
-            Some(Rep::Place(id)) => Some(self.field_destination(
-                inside,
-                &[Step::CaseField { case: 0, field: 0 }],
-                id,
-                n,
-            )),
+            Some(Rep::Place(id)) => {
+                self.inst(
+                    Inst::SetCase {
+                        address: inside,
+                        case: 0,
+                    },
+                    n,
+                );
+                Some(self.field_destination(
+                    inside,
+                    &[Step::CaseField { case: 0, field: 0 }],
+                    id,
+                    n,
+                ))
+            }
             _ => None,
         };
         let outer = std::mem::replace(&mut self.destination, payload_at.map(|at| (n, at, fresh)));

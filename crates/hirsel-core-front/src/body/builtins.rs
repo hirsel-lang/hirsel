@@ -567,14 +567,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         value: ValueId,
         n: NodeId,
     ) {
-        let offset = self.konst(Ty::Scalar(Scalar::U64), offset, n).unwrap();
-        let address = self.address(
-            AddressBase::Value(pointer),
-            &[Step::Byte(offset)],
-            PlaceTy::Value(ty),
-            n,
-        );
-        self.inst(Inst::Store { address, value }, n);
+        if let Some(address) = self.word_at(AddressBase::Value(pointer), &[], offset, ty, n) {
+            self.inst(Inst::Store { address, value }, n);
+        }
     }
 
     pub(super) fn replace_value(
