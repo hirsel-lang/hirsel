@@ -120,7 +120,7 @@ impl<I: Images> Launcher<I> {
         };
         self.emit(Event::Placed(
             child,
-            HostReply::HubAnswer(call.ticket, vec![refusal]),
+            HostReply::CallAnswer(call.ticket, vec![refusal]),
         ));
     }
 
@@ -131,13 +131,13 @@ impl<I: Images> Launcher<I> {
         {
             flight.cancelled = true;
             self.supervisor
-                .send_command(child, &HostCommand::HubCancel(ticket));
+                .send_command(child, &HostCommand::CallCancel(ticket));
         }
     }
 
     pub(super) fn hub_answer(&mut self, child: Child, ticket: HubTicket, reply: Vec<u8>) {
         if self.hub_calls.release(ticket, &child) && !self.hub_calls.detached {
-            self.emit(Event::Placed(child, HostReply::HubAnswer(ticket, reply)));
+            self.emit(Event::Placed(child, HostReply::CallAnswer(ticket, reply)));
         }
         self.finish_hub_drain();
     }
@@ -165,7 +165,7 @@ impl<I: Images> Launcher<I> {
                 }
                 flight.cancelled = true;
                 self.supervisor
-                    .send_command(&flight.target, &HostCommand::HubCancel(*ticket));
+                    .send_command(&flight.target, &HostCommand::CallCancel(*ticket));
             }
         }
         self.finish_hub_drain();

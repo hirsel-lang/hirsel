@@ -74,27 +74,6 @@ impl Launch {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct HubTicket {
-    pub session: [u8; 16],
-    pub sequence: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HubCall {
-    pub ticket: HubTicket,
-    pub caller: String,
-    pub group_inc: u64,
-    pub generation: u64,
-    pub source_class: String,
-    pub source_fence: Vec<u8>,
-    pub store: (u64, u64),
-    pub activation: u64,
-    pub binding: u32,
-    pub end_ns: u64,
-    pub arg: Vec<u8>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassCountKey {
     pub tag: Vec<u8>,
@@ -155,9 +134,12 @@ pub enum HostCommand {
     RegistryCounts(Vec<u8>, Vec<ClassCountKey>, Option<Vec<u32>>),
     RegistryCountsRelease(Vec<u8>),
     HubCall(HubCall),
-    HubCancel(HubTicket),
+    CallCancel(HubTicket),
     FenceForkCapture(u64, u64, [u8; 16]),
     ForkStatus(String, u64, Vec<u8>, u64, u64),
+    PinOwned(HubTicket, OwnerStamp, u64),
+    ChildCall(ChildCall),
+    FinishOwned(HubTicket, bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,11 +247,14 @@ pub enum HostReply {
     /// Exact Store witness from the holder's completed settle barrier.
     ForkSettled([u8; 16], u64, Result<Vec<u8>, Vec<u8>>),
     RegistryCounts(Vec<u8>, Option<(Vec<u32>, bool)>),
-    HubAnswer(HubTicket, Vec<u8>),
+    CallAnswer(HubTicket, Vec<u8>),
     MailboxDepth(u64, u64),
     ForkCaptured([u8; 16], u64, u64, u64),
     ForkRefused([u8; 16], Vec<u8>),
     ForkFenced([u8; 16], u64, u64),
+    OwnedPin(HubTicket, PinResult),
+    OwnedClosing(HubTicket),
+    OwnedFinished(HubTicket, bool),
 }
 
 pub use super::places::InstallRefusal;
@@ -752,6 +737,12 @@ impl Wire for Launch {
         })
     }
 }
+
+#[path = "session_calls.rs"]
+mod session_calls;
+pub use session_calls::{
+    CallExecution, CallScope, ChildCall, HubCall, HubTicket, OwnerStamp, PinResult,
+};
 
 #[path = "session_host.rs"]
 mod session_host;

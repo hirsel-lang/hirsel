@@ -228,11 +228,11 @@ orders.recv(4)
     assert!(
         !observed
             .iter()
-            .any(|e| matches!(e, Event::Placed(_, HostReply::HubAnswer(..))))
+            .any(|e| matches!(e, Event::Placed(_, HostReply::CallAnswer(..))))
     );
     let answer = Event::Placed(
         targets[1].clone(),
-        HostReply::HubAnswer(fresh, vec![0, b's']),
+        HostReply::CallAnswer(fresh, vec![0, b's']),
     );
     let mut events = rig.ask(Request::Command(targets[1].clone(), command(fresh)));
     if !events.contains(&answer) {

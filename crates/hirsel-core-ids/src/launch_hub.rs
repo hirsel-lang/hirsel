@@ -61,10 +61,16 @@ impl HubClassScope {
 }
 
 impl HubBindings {
-    /// Resolve a descriptor from Current(0) once the genesis Store reports its
-    /// activation. The source rows follow this header and keep their original bytes.
+    /// Resolve a `CallTables` descriptor's Hub table from Current(0) once the genesis
+    /// Store reports its activation. Everything after this header keeps its bytes.
     pub fn bind_genesis(bytes: &mut [u8], hub: &str, version: u64) -> bool {
-        let Some((length, rest)) = bytes.split_at_mut_checked(4) else {
+        let Some((present, rest)) = bytes.split_at_mut_checked(4) else {
+            return false;
+        };
+        if present != 1u32.to_le_bytes() {
+            return false;
+        }
+        let Some((length, rest)) = rest.split_at_mut_checked(4) else {
             return false;
         };
         if u32::from_le_bytes(length.try_into().expect("four bytes")) as usize != hub.len() {
@@ -118,14 +124,17 @@ impl HubBindings {
 }
 
 impl super::Metadata {
-    /// Install the effective incoming calls selected by the private serving assignment.
+    /// Install the effective incoming calls selected by the private serving assignment,
+    /// as a `CallTables` descriptor with no ChildCall rows.
     pub fn with_hub_bindings(mut self, bindings: HubBindings) -> Self {
         self.hub_bindings.clear();
+        self.hub_bindings.extend_from_slice(&1u32.to_le_bytes());
         bindings.encode_into(&mut self.hub_bindings);
+        self.hub_bindings.extend_from_slice(&[0; 8]);
         self
     }
 
-    /// The Catalog has encoded this exact activation table. Runner decodes and
+    /// The Catalog has encoded this exact `CallTables` descriptor. Runner decodes and
     /// validates it together with its class fences at serving startup.
     pub fn with_hub_binding_bytes(mut self, bytes: Vec<u8>) -> Self {
         self.hub_bindings = bytes;

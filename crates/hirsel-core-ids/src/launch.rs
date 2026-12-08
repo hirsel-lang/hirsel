@@ -706,8 +706,12 @@ impl Metadata {
         }
         bytes(&mut out, &self.retention);
         out.extend_from_slice(&self.source_window.get().to_le_bytes());
-        out.extend_from_slice(&u32::from(!self.hub_bindings.is_empty()).to_le_bytes());
-        out.extend_from_slice(&self.hub_bindings);
+        // The Catalog's `CallTables` descriptor is the exact tail; none installs no tables.
+        if self.hub_bindings.is_empty() {
+            out.extend_from_slice(&[0; 12]);
+        } else {
+            out.extend_from_slice(&self.hub_bindings);
+        }
         out
     }
 

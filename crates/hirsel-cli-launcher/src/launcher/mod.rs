@@ -490,7 +490,7 @@ impl<I: Images> Launcher<I> {
                     self.emit(event);
                 }
                 ChildNotice::ClaimReleased(child) => self.supervisor.release_claim(&child),
-                ChildNotice::Reply(child, HostReply::HubAnswer(ticket, body)) => {
+                ChildNotice::Reply(child, HostReply::CallAnswer(ticket, body)) => {
                     self.hub_answer(child, ticket, body);
                 }
                 ChildNotice::Reply(child, reply) => {
@@ -782,7 +782,12 @@ impl<I: Images> Launcher<I> {
         }
         match command {
             HostCommand::HubCall(call) => return self.forward_hub(child, command, call),
-            HostCommand::HubCancel(ticket) => return self.cancel_hub(&child, *ticket),
+            HostCommand::CallCancel(ticket) => return self.cancel_hub(&child, *ticket),
+            // G-122 Cut 1: no host ledger admits a ChildCall yet, so refuse before dispatch.
+            HostCommand::ChildCall(call) => {
+                let refusal = HostReply::CallAnswer(call.ticket, vec![4]);
+                return self.emit(Event::Placed(child, refusal));
+            }
             _ => (),
         }
         let cutover = matches!(command, HostCommand::Cutover(..));

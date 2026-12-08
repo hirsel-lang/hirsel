@@ -3,21 +3,8 @@ use super::{
     AwakeWhy, ChildAnswer, ChildFill, ClaimClass, CutoverAnswer, Handed, HostCommand, HostReply,
     InstallRefusal, Origin, PlaceReady, Reader, Wire, Writer, malformed,
 };
-use super::{ClassCountKey, HubCall, HubTicket};
+use super::{ChildCall, ClassCountKey, HubCall, HubTicket, OwnerStamp, PinResult};
 use std::io;
-
-impl Wire for HubTicket {
-    fn put(&self, w: &mut Writer) {
-        w.0.extend_from_slice(&self.session);
-        w.u64(self.sequence);
-    }
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            session: r.take(16)?.try_into().unwrap(),
-            sequence: r.u64()?,
-        })
-    }
-}
 
 fn put_counts(w: &mut Writer, counts: &[u32]) {
     w.len(counts.len());
@@ -30,47 +17,7 @@ fn get_counts(r: &mut Reader<'_>) -> io::Result<Vec<u32>> {
     (0..r.count(4)?).map(|_| r.u32()).collect()
 }
 
-use hirsel_core_ids::launch::exchange::MAX_ARGUMENT as HUB_PAYLOAD_MAX;
 pub(in crate::launcher) use hirsel_core_ids::launch::exchange::valid_reply as valid_hub_reply;
-
-impl Wire for HubCall {
-    fn put(&self, w: &mut Writer) {
-        self.ticket.put(w);
-        w.bytes(self.caller.as_bytes());
-        w.u64(self.group_inc);
-        w.u64(self.generation);
-        w.bytes(self.source_class.as_bytes());
-        w.bytes(&self.source_fence);
-        w.u64(self.store.0);
-        w.u64(self.store.1);
-        w.u64(self.activation);
-        w.u32(self.binding);
-        w.u64(self.end_ns);
-        w.bytes(&self.arg);
-    }
-
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            ticket: HubTicket::get(r)?,
-            caller: r.string()?,
-            group_inc: r.u64()?,
-            generation: r.u64()?,
-            source_class: r.string()?,
-            source_fence: r.bytes()?,
-            store: (r.u64()?, r.u64()?),
-            activation: r.u64()?,
-            binding: r.u32()?,
-            end_ns: r.u64()?,
-            arg: {
-                let arg = r.slice()?;
-                if arg.len() > HUB_PAYLOAD_MAX {
-                    return Err(malformed("oversized Hub argument"));
-                }
-                arg.to_vec()
-            },
-        })
-    }
-}
 
 /// `store.DeskBoundary`: one boundary of a two-boundary dev diff target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,9 +345,24 @@ impl Wire for HostCommand {
                 w.u32(22);
                 call.put(w);
             }
-            Self::HubCancel(ticket) => {
+            Self::CallCancel(ticket) => {
                 w.u32(23);
                 ticket.put(w);
+            }
+            Self::PinOwned(ticket, stamp, end_ns) => {
+                w.u32(26);
+                ticket.put(w);
+                stamp.put(w);
+                w.u64(*end_ns);
+            }
+            Self::ChildCall(call) => {
+                w.u32(27);
+                call.put(w);
+            }
+            Self::FinishOwned(ticket, release) => {
+                w.u32(28);
+                ticket.put(w);
+                w.bool(*release);
             }
             Self::ForkStatus(key, ask, owner, hi, lo) => {
                 w.u32(25);
@@ -502,9 +464,12 @@ impl Wire for HostCommand {
             }
             21 => Self::RegistryCountsRelease(r.bytes()?),
             22 => Self::HubCall(HubCall::get(r)?),
-            23 => Self::HubCancel(HubTicket::get(r)?),
+            23 => Self::CallCancel(HubTicket::get(r)?),
             25 => Self::ForkStatus(r.string()?, r.u64()?, r.bytes()?, r.u64()?, r.u64()?),
             24 => Self::FenceForkCapture(r.u64()?, r.u64()?, fork_attempt(r)?),
+            26 => Self::PinOwned(HubTicket::get(r)?, OwnerStamp::get(r)?, r.u64()?),
+            27 => Self::ChildCall(ChildCall::get(r)?),
+            28 => Self::FinishOwned(HubTicket::get(r)?, r.bool()?),
             _ => return Err(malformed("host command tag")),
         })
     }
@@ -771,7 +736,7 @@ impl Wire for HostReply {
                     w.bool(*fenced);
                 });
             }
-            Self::HubAnswer(ticket, reply) => {
+            Self::CallAnswer(ticket, reply) => {
                 w.u32(30);
                 ticket.put(w);
                 w.bytes(reply);
@@ -793,6 +758,20 @@ impl Wire for HostReply {
                 w.bytes(attempt);
                 w.u64(*hi);
                 w.u64(*lo);
+            }
+            Self::OwnedPin(ticket, pin) => {
+                w.u32(35);
+                ticket.put(w);
+                pin.put(w);
+            }
+            Self::OwnedClosing(ticket) => {
+                w.u32(36);
+                ticket.put(w);
+            }
+            Self::OwnedFinished(ticket, released) => {
+                w.u32(37);
+                ticket.put(w);
+                w.bool(*released);
             }
             Self::ForkRefused(attempt, reason) => {
                 w.u32(33);
@@ -909,12 +888,15 @@ impl Wire for HostReply {
                 if !valid_hub_reply(reply) {
                     return Err(malformed("Hub answer"));
                 }
-                Self::HubAnswer(ticket, reply.to_vec())
+                Self::CallAnswer(ticket, reply.to_vec())
             }
             31 => Self::MailboxDepth(r.u64()?, r.u64()?),
             34 => Self::ForkFenced(fork_attempt(r)?, r.u64()?, r.u64()?),
             32 => Self::ForkCaptured(fork_attempt(r)?, r.u64()?, r.u64()?, r.u64()?),
             33 => Self::ForkRefused(fork_attempt(r)?, fork_holder_reason(r)?),
+            35 => Self::OwnedPin(HubTicket::get(r)?, PinResult::get(r)?),
+            36 => Self::OwnedClosing(HubTicket::get(r)?),
+            37 => Self::OwnedFinished(HubTicket::get(r)?, r.bool()?),
             _ => return Err(malformed("host reply tag")),
         })
     }
