@@ -1,0 +1,134 @@
+// hirsel-lang/hirsel#26: one commit of 10,000 rows of 1,000 B (a COMMIT frame
+// of about 10.3 MB, over the default 4 MiB `group_bytes` and under
+// FRAME_LIMIT) is a singleton group. Under `default_settings()` it commits,
+// becomes durable and reopens with every row on a Directory and on a Bucket
+// alike. On a Bucket the singleton's entry buffers are on demand, charged to
+// the committing caller before the frame is accepted (§12.9 "entry buffers"),
+// so `durable` never fails for the journal worker's fixed grant. The 64 KiB
+// `group_bytes` case gives the worker a grant of about 1.7 MB, which any
+// worker-side growth of a 10 MB entry exceeds.
+
+const LARGE_COMMIT_ROWS: u64 = 10000
+
+const LARGE_COMMIT_VALUE: u64 = 1000
+
+// The sim keeps every version of the ~10 MB entry beside its 32 MiB default.
+const LARGE_COMMIT_SIM_BYTES: u64 = 134217728
+
+fn large_commit_value(k: u64) -> Bytes {
+    let mut v: Bytes = list.with_capacity(LARGE_COMMIT_VALUE)
+    list.fill(mut v, LARGE_COMMIT_VALUE, int.truncate(k % 251))
+    list.put_word_le(mut v, k)
+    v
+}
+
+// One `store.run` of every row, then `durable` on its ticket.
+fn large_commit_write(mut db: Db) -> Result[(), Error] waits {
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let outcome = run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx, call_env) -> Result[(), Error] {
+            for k in 0u64 .. LARGE_COMMIT_ROWS {
+                put(mut tx, call_env, k, large_commit_value(k))?
+            }
+            Ok(())
+        },
+    )?
+    let Committed(done) = outcome else {
+        fail("the large commit was not committed")
+    }
+    durable(mut db, done.ticket)
+}
+
+fn large_commit_check(mut db: Db) -> Result[(), Error] waits {
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let now = snapshot(db)
+    let read = reader(db)?
+    for k in 0u64 .. LARGE_COMMIT_ROWS {
+        if get(read, now, rows, k)? != Some(large_commit_value(k)) {
+            fail("a reopened store lost or changed a row of the large commit")
+        }
+    }
+    if get(read, now, rows, LARGE_COMMIT_ROWS)? != None {
+        fail("a reopened store holds a row the large commit never wrote")
+    }
+    Ok(())
+}
+
+@test
+fn large_commit_directory_default(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let at = disk_test_directory(d)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let mut db = open_funded(tasks, at, c, r, options)?
+    large_commit_write(mut db)?
+    close(take db)?
+    let mut reopened = open_funded(tasks, at, c, r, options)?
+    large_commit_check(mut reopened)?
+    close(take reopened)
+}
+
+fn large_commit_bucket(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    sim: s3.bucket.Bucket,
+    group: Option[u32],
+) -> Result[(), Error] waits {
+    let first = bucket_law_https_client(sim, tasks, "s3.test", 1)?
+    let mut options = object_law_options(0)
+    if let Some(bytes_n) = group {
+        options.group_bytes = bytes_n
+    }
+    let mut db = open_authority_funded(
+        tasks,
+        object_authority(take first, "bucket", BUCKET_LAW_OP_MS),
+        c,
+        r,
+        options,
+    )
+        ?=> |Refusal(error: take problem, ..)| take problem
+    large_commit_write(mut db)?
+    let store = db.store
+    close(take db)?
+    let next = bucket_law_client_with(sim, tasks, "s3.test", 2, true)?
+    options.create = false
+    options.expect = Some(store)
+    let mut reopened = open_authority_funded(
+        tasks,
+        object_authority(take next, "bucket", BUCKET_LAW_OP_MS),
+        c,
+        r,
+        options,
+    )
+        ?=> |Refusal(error: take problem, ..)| take problem
+    large_commit_check(mut reopened)?
+    close(take reopened)
+}
+
+@test
+fn large_commit_bucket_default(c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let mut spec = s3.bucket.spec(2601)
+    spec.server_bytes = LARGE_COMMIT_SIM_BYTES
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let outcome = large_commit_bucket(c, r, tasks, sim, None)
+    let _ = bucket_law_finish(take sim)
+    outcome
+}
+
+@test
+fn large_commit_bucket_small_group(c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let mut spec = s3.bucket.spec(2602)
+    spec.server_bytes = LARGE_COMMIT_SIM_BYTES
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let outcome = large_commit_bucket(c, r, tasks, sim, Some(65536u32))
+    let _ = bucket_law_finish(take sim)
+    outcome
+}

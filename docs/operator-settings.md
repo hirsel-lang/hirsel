@@ -312,7 +312,7 @@ Store binds this `u64` at open. Directory and Bucket. Defaults to the smaller of
 
 ## `store.group_bytes`
 
-Store binds this `u64` at open. All writers. Defaults to 4194304 bytes. Accepts 1 through 4294967295. Disk writers must fund both journal buffers and their worker.
+Store binds this `u64` at open. All writers. Defaults to 4194304 bytes. Accepts 1 through 4294967295. Disk writers must fund both journal buffers and their worker. It bounds a group, not a commit: a frame larger than `group_bytes` is written alone, and a Bucket writer's committing caller funds that frame's entry buffers before the commit is accepted.
 
 <a id="store-group-commits"></a>
 
