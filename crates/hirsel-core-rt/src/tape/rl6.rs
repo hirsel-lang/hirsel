@@ -403,7 +403,8 @@ fn take_cases() {
             (1, None, 5, 4, 48)
         ]
     );
-    survivor[9] = 7;
+    // Origin kind 9 is past KemShared (8).
+    survivor[9] = 9;
     assert_eq!(
         Decoder::default().block(&take(0, &survivor), false),
         Err(Corrupt)
@@ -569,7 +570,8 @@ fn designation_and_returned_value() {
     assert_eq!(result.bytes(), full);
     assert_eq!(result.canonical(), canonical);
 
-    full[6] = 7;
+    // Origin kind 9 is past KemShared (8).
+    full[6] = 9;
     assert_eq!(Value::decode(&full), Err(Corrupt));
 }
 

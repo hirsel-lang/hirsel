@@ -90,8 +90,9 @@ fn front_stream_is_taken_once_by_its_place() {
             let mut fields = std::mem::MaybeUninit::uninit();
             crate::process::hirsel_core_serving_fields(ctx, fields.as_mut_ptr());
             let first = fields.assume_init();
-            // The generation is followed by two flags and the empty class list's count.
-            let generation_tail = size_of::<u64>() + 2 * size_of::<u8>() + size_of::<u32>();
+            // The generation is followed by two flags, the empty class list's count,
+            // the empty retention's length and the absent Hub bindings' flag.
+            let generation_tail = size_of::<u64>() + 2 * size_of::<u8>() + 3 * size_of::<u32>();
             if (first.len as usize) < size_of::<u64>() + generation_tail {
                 return 1;
             }
