@@ -9,6 +9,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -137,6 +138,8 @@ if stale:
     sys.exit(2)
 ''')
         self.write('tools/check_doc_refs.py', '')
+        self.write('tools/check_env_vars.py', '')
+        self.write('tools/check_unreachable_rationale.py', '')
         self.write('tools/skill_primer.py', '')
         self.write('tools/doc_gate.py', '')
         self.write('core/tools/settings_reference.py', '''import os, sys
@@ -152,7 +155,7 @@ if __name__ == '__main__':
 ''')
         self.write('editors/tree-sitter-hirsel/check-local', '''import os, sys
 if status := os.environ.get('FIXTURE_PARSER_STATUS'):
-    print('parser corpus')
+    print('parser corpus', sys.argv[1:])
     sys.exit(int(status))
 ''')
         self.write('core/std/API-INDEX.md', 'current')
@@ -177,8 +180,10 @@ sys.exit(index.read_text() != 'current')
         self.git('update-ref', 'refs/remotes/origin/main', self.base)
         self.preflights = dict(SOURCE_CHECKS,
                                apple_check=SimpleNamespace(rust_changed=lambda: True, command=lambda: ['true']))
+        receipts = tempfile.TemporaryDirectory()
+        self.addCleanup(receipts.cleanup)
         actives = [patch.multiple(fmt, **self.preflights),
-                   patch.multiple(fmt, ROOT=self.root, BUCK2=buck, RUSTFMT=rustfmt)]
+                   patch.multiple(fmt, ROOT=self.root, BUCK2=buck, RUSTFMT=rustfmt, RECEIPTS=receipts.name)]
         if not self.receipts:
             # These cases vary a fake check's status, which no receipt keys on, between runs of one tree.
             actives.append(patch.object(fmt.Receipts, 'passed', return_value=False))
@@ -246,7 +251,22 @@ class ChangedCases(Fixture):
         for check in GATED + ('Darwin archive import law', 'parser corpus'):
             self.assertNotIn(check, output)
 
+    def test_ci_reach_runs_on_what_defines_the_test_universe_and_its_lanes(self):
+        for path, runs in (('.github/workflows/linux-ci.yml', True), ('tools/ci/reach.toml', True),
+                           ('crates/hirsel-cli/Cargo.toml', True), ('crates/hirsel-cli/tests/new.rs', True),
+                           ('src/lib.rs', False), ('docs/INSTALL.md', False)):
+            with self.subTest(path=path):
+                self.write(path, 'changed\n')
+                try:
+                    status, output = self.run_fmt_result('--check')
+                finally:
+                    self.git('reset', '-q', '--hard')
+                    self.git('clean', '-qfd')
+                self.assertEqual(status, 0, output)
+                self.assertEqual('ci reach' in self.ran(output), runs, output)
+
     def test_editor_and_corpus_changes_propagate_parser_failure(self):
+        # The local check parses only the changed corpus files; a grammar change parses them all.
         for path in ('editors/tree-sitter-hirsel/grammar.js', 'core/front/cases/new.hirsel',
                      'docs/spec/syntax.md', 'docs/PRIMER.md', 'core/programs/new/hirsel.hcfg'):
             with self.subTest(path=path):
@@ -255,7 +275,8 @@ class ChangedCases(Fixture):
                     with patch.dict(os.environ, {'FIXTURE_PARSER_STATUS': '7'}):
                         status, output = self.run_fmt_result('--check')
                     self.assertEqual(status, 7, output)
-                    self.assertIn('parser corpus', output)
+                    selected = [] if path.startswith('editors/') else ['--paths', path]
+                    self.assertIn(f'parser corpus {selected!r}', output)
                 finally:
                     changed.unlink()
         (self.root / 'core/front/cases/deleted.hirsel').unlink()
@@ -289,6 +310,7 @@ class ChangedCases(Fixture):
             ('docs/launch-settings.md', launch, launch),
             ('core/std/api/file.md', api, api),
             ('core/core/int.hirsel', api, api),
+            ('core/std/tests/case.hirsel', api, set()),
             ('crates/hirsel-core-rt/BUCK', set(GATED), set()),
             ('tools/buck2/pins.json', set(GATED), set()),
             ('crates/hirsel-core-rt/rules.bzl', set(GATED), set()),
@@ -300,6 +322,7 @@ class ChangedCases(Fixture):
                         environment = dict.fromkeys(reds.values(), '0')
                         environment[reds[check]] = '7'
                         self.write(path, {'core/core/int.hirsel': 'pub fn f(x: u64) -> u64\n',
+                                          'core/std/tests/case.hirsel': 'fn f() {}\n',
                                           'core/programs/store/cache.hirsel': 'fn f() {}\n'}.get(path, 'changed\n'))
                         try:
                             with patch.dict(os.environ, environment):
@@ -640,6 +663,15 @@ class StagesAndReceipts(Fixture):
         status, output = self.run_fmt_result('--check', '--heavy')
         self.assertEqual(status, 0, output)
         self.assertNotIn(self.OPENAT2, output)
+        self.assertIn('openat2 suite: passed before', output)
+        # Another worktree of the same tree, in another lane's scratch, shares the receipt.
+        other = Path(self.temp.name + '-other')
+        shutil.copytree(self.root, other, symlinks=True)
+        self.addCleanup(shutil.rmtree, other)
+        with patch.multiple(fmt, ROOT=other, BUCK2=other / '.buck2/bin/buck2', RUSTFMT=other / '.buck2/bin/rustfmt'), \
+                patch.dict(os.environ, {'TMPDIR': str(other)}):
+            status, output = self.run_fmt_result('--check', '--heavy')
+        self.assertEqual(status, 0, output)
         self.assertIn('openat2 suite: passed before', output)
         for change in (lambda: self.write('crates/hirsel-core-rt/src/runtime.rs', 'fn two() {}\n'),
                        lambda: self.write('.buckconfig.local', '[hirsel]\nremote_properties = worker-2\n'),

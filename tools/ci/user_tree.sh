@@ -69,8 +69,17 @@ case "${1:-}" in
       "$(cat "$app/cgroup.subtree_control" 2> /dev/null || true)"
     memlock
     [[ -z "$problem" ]] || echo "::error::user_tree.sh: $problem; delegated-cgroup and user-scope laws will fail"
-    # Buck2's daemon, and so every test, inherits the cgroup it starts in: stop one started outside.
-    [[ ! -x .buck2/bin/buck2 ]] || .buck2/bin/buck2 kill > /dev/null 2>&1 || true
+    # Buck2's daemon, and so every test, inherits the cgroup it starts in: stop one started outside
+    # app.slice (a hosted runner's, or one a prepare step started), and keep a warm one an earlier
+    # shard started inside it.
+    if [[ -x .buck2/bin/buck2 ]]; then
+      daemon=$(.buck2/bin/buck2 status 2> /dev/null |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["process_info"]["pid"])' 2> /dev/null || true)
+      if [[ "${HOSTED_RUNNER:-}" == true || -z "$daemon" ||
+        $(cat "/proc/$daemon/cgroup" 2> /dev/null || true) != "0::$user_group/"* ]]; then
+        .buck2/bin/buck2 kill > /dev/null 2>&1 || true
+      fi
+    fi
     exec "$@"
     ;;
   *)

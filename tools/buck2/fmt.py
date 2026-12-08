@@ -26,8 +26,9 @@ and the static-PIE openat2 suite, the std operation index and recipes, and the l
 reference run when the change touches what they read: their targets' Buck inputs, the build
 graph, and the files the check scripts read. A full run runs them all.
 Use `--darwin-import-law` to run that check by itself during a lint fallback.
-The editor parser checks the corpus when its grammar or corpus inputs change.
-Explicit
+The editor parser checks the changed corpus files; a grammar change or a full run checks the whole
+corpus. The CI reach census runs on changes to the build graph, workflows and test plans (and on
+added or deleted crate files, which add or drop test targets). Explicit
 expectation comments exclude refusal/gap fixtures to preserve diagnostic coordinates.
 
 The checks run as stages: formatting and build file synchronization, then every source check
@@ -41,7 +42,10 @@ generated build inputs, toolchain receipts, config projections, the execution co
 with the pool's worker fingerprint, Python and the environment. A later run with the same
 key reports the stage as passed without running it. A failure, a stopped stage or one that
 did not run records nothing. Only stages that build or test Buck targets keep receipts: hashing
-the tree and the tools would cost a source check more than running it.
+the tree and the tools would cost a source check more than running it. Receipts live in
+$XDG_CACHE_HOME/hirsel/fmt-receipts, one file per stage and key written atomically, and the key
+names no checkout path, lane scratch or other unrelated environment, so worktrees of one tree on
+one host share them. An unwritable cache is a miss, never a failure.
 """
 
 import argparse
@@ -124,13 +128,26 @@ LAUNCH_SETTINGS_PATHS = ('crates/hirsel-cli/src/request/dispatch.rs', 'crates/hi
 # `--libraries core` reads core and std whole; the scripts read the std API contracts and index there.
 COMPILER_METADATA_PATHS = ('core/core', 'core/std', 'core/tools/std_api_index.py',
                            'core/tools/check_std_api_recipes.py')
+# The local check gates on what can change the std interface or a recipe's check: library sources,
+# manifests and API contracts, not the package tests (no std API module lives under `tests`).
+COMPILER_METADATA_SUFFIXES = ('.hirsel', '.hcfg', '.md')
+# What the CI reach census reads beside the build graph: workflows, the reach and known-red
+# declarations, the full-tests universe, the proof cells and the census itself.
+CI_REACH_ROOTS = ('.github', 'tools/ci', 'tools/tests', 'proofs', 'tools/toolchain-dist/full-tests',
+                  'tools/check_ci_reach.py')
 # Every Buck target a stage's receipt keys on, queried once.
 QUERIED = (OPENAT2_SUITE, COMPILER, LAUNCH_SETTINGS, DARWIN_IMPORT_LAW,
            SYNTAX, RUNTIME_PIC, APPLE_CHECK, RELEASE_ARCHIVES)
 
 
-RECEIPTS = Path('.buck2/fmt-receipts.json')
-RECEIPTS_PER_STAGE = 16
+# The receipt directory; None is $XDG_CACHE_HOME/hirsel/fmt-receipts.
+RECEIPTS = None
+RECEIPTS_PER_STAGE = 256
+# The environment a stage's tools read. Lane scratch (TMPDIR), terminal and agent variables are not
+# keyed, so checkouts and lanes share receipts.
+ENVIRONMENT = {'PATH', 'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'CC', 'CXX',
+               'AR', 'LD', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'RUSTFLAGS', 'RUSTC_WRAPPER', 'PYTHONPATH'}
+ENVIRONMENT_PREFIXES = ('HIRSEL', 'BUCK', 'LLVM_SYS', 'CARGO', 'RUSTUP')
 # The exit status of a run the budget stopped, as timeout(1) reports it.
 INCOMPLETE = 124
 
@@ -207,6 +224,13 @@ def changed_paths(*paths):
     base = git_output('merge-base', 'HEAD', 'origin/main').strip()
     files = set(git_output('diff', '--name-only', '--no-renames', '--diff-filter=ACMRD', '-z',
                           base, '--', *paths).split('\0'))
+    files.update(git_output('ls-files', '--others', '--exclude-standard', '-z', '--', *paths).split('\0'))
+    return sorted(path for path in files if path)
+
+
+def added_or_deleted(*paths):
+    base = git_output('merge-base', 'HEAD', 'origin/main').strip()
+    files = set(git_output('diff', '--name-only', '--no-renames', '--diff-filter=AD', '-z', base, '--', *paths).split('\0'))
     files.update(git_output('ls-files', '--others', '--exclude-standard', '-z', '--', *paths).split('\0'))
     return sorted(path for path in files if path)
 
@@ -345,9 +369,9 @@ def build_executable(target):
     return ROOT / json.loads(built)[target]
 
 
-def check_compiler_metadata():
+def check_compiler_metadata(build=build_executable):
     """The std operation index and std API recipes match the compiler built from this tree."""
-    compiler = build_executable(COMPILER)
+    compiler = build(COMPILER)
     with tempfile.TemporaryDirectory(prefix='hirsel-api-index-') as work:
         config = Path(work) / 'config'
         config.mkdir()
@@ -367,17 +391,17 @@ def settings_module():
     return settings_reference
 
 
-def check_settings_reference(launch, operator):
+def check_settings_reference(launch, operator, build=build_executable):
     """docs/launch-settings.md matches the compiler and docs/operator-settings.md matches its
     declarations, each as selected."""
-    compiler = build_executable(COMPILER)
+    compiler = build(COMPILER)
     command = [sys.executable, str(ROOT / 'core/tools/settings_reference.py'), '--check', '--compiler', str(compiler)]
     if launch:
         command.append('launch')
     with tempfile.TemporaryDirectory(prefix='hirsel-settings-config-') as config:
         env = dict(os.environ, XDG_CONFIG_HOME=config)
         if operator:
-            runtime = build_executable(RUNTIME_PIC)
+            runtime = build(RUNTIME_PIC)
             command.extend(('operator', '--runtime', str(runtime)))
             # The bare driver links the probe with the prepared LLVM, not an installed toolchain's.
             env['LLVM_SYS_231_PREFIX'] = str(ROOT / 'tools/buck2/toolchains/llvm-files')
@@ -455,14 +479,29 @@ def workspace_paths():
     return set(filter(None, git_output('ls-files', '--cached', '--others', '--exclude-standard', '-z').split('\0')))
 
 
-def file_digest(path):
+def portable(path):
+    """`path` with this checkout's root spelled `<root>`, so worktrees of one tree key alike."""
+    text, root = str(path), str(ROOT)
+    return '<root>' + text[len(root):] if text == root or text.startswith(root + os.sep) else text
+
+
+def file_digest(path, normalize=None):
     try:
-        link = os.readlink(path) if path.is_symlink() else None
+        link = portable(os.readlink(path)) if path.is_symlink() else None
         with open(path, 'rb') as source:
             mode = stat.S_IMODE(os.fstat(source.fileno()).st_mode)
-            return (link, mode, hashlib.file_digest(source, 'sha256').hexdigest())
+            digest = (hashlib.sha256(normalize(source.read())) if normalize
+                      else hashlib.file_digest(source, 'sha256')).hexdigest()
+            return (link, mode, digest)
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
         return ''
+
+
+def local_buckconfig(data):
+    """.buckconfig.local without its checkout paths and lane telemetry header, which select nothing
+    a stage builds."""
+    data = data.replace(str(ROOT).encode(), b'<root>')
+    return b''.join(line for line in data.splitlines(keepends=True) if not line.startswith(b'http_headers'))
 
 
 def file_identity(path, *, follow_symlinks=True):
@@ -482,14 +521,15 @@ def tool_digests(paths, cache):
         if identity != previous:
             digest = file_digest(path)
             cache[path] = (identity, digest)
-        result[str(path)] = (str(resolved), digest)
+        result[portable(path)] = (portable(resolved), digest)
     return result
 
 
 def environment(cache):
     """What every stage runs with besides the tracked files it reads: this script, the ignored
     build inputs, toolchain receipts and config projections that prepare.py writes, the
-    execution configuration with the pool's worker fingerprint, Python, and the environment."""
+    execution configuration with the pool's worker fingerprint, Python, and the environment the
+    tools read."""
     import generated
 
     files = [Path(__file__).resolve(), *(ROOT / name for name in generated.BUILD_INPUTS),
@@ -502,8 +542,11 @@ def environment(cache):
              *BUCK2.parent.glob('buck2-*'), *(ROOT / '.buck2/prelude').rglob('*.bzl'),
              *(ROOT / 'tools/buck2/toolchains').glob('*/bin/*')]
     return {'python': sys.version, 'host': tuple(os.uname()), 'uid': os.getuid(),
-            'files': {str(path): file_digest(path) for path in files},
-            'tools': tool_digests(tools, cache), 'environment': dict(os.environ)}
+            'files': {portable(path): file_digest(path, local_buckconfig if path.name == '.buckconfig.local' else None)
+                      for path in files},
+            'tools': tool_digests(tools, cache),
+            'environment': {name: value for name, value in os.environ.items()
+                            if name in ENVIRONMENT or name.startswith(ENVIRONMENT_PREFIXES)}}
 
 
 class Reads:
@@ -526,29 +569,32 @@ class Reads:
 
 
 class Receipts:
-    """Keys of stages that passed, newest last. Only a stage that ran to completion and passed is
-    recorded: never a failure, a stage the budget stopped, or one that did not run."""
+    """Keys of stages that passed, one file each under the stage's directory, shared by every
+    checkout on the host. Only a stage that ran to completion and passed is recorded: never a
+    failure, a stage the budget stopped, or one that did not run."""
 
     def __init__(self):
-        self.path = ROOT / RECEIPTS
+        cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+        self.directory = Path(RECEIPTS) if RECEIPTS else cache / 'hirsel/fmt-receipts'
 
-    def load(self):
-        try:
-            receipts = json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            return {}
-        return ({name: keys for name, keys in receipts.items() if isinstance(keys, list)}
-                if isinstance(receipts, dict) else {})
+    def file(self, stage, key):
+        return self.directory / re.sub(r'[^\w.-]+', '-', stage) / key
 
     def passed(self, stage, key):
-        return key in self.load().get(stage, [])
+        return self.file(stage, key).is_file()
 
     def record(self, stage, key):
-        import generated
-
-        receipts = self.load()
-        receipts[stage] = [*(k for k in receipts.get(stage, []) if k != key), key][-RECEIPTS_PER_STAGE:]
-        generated.write(self.path, json.dumps(receipts, sort_keys=True) + '\n')
+        target = self.file(stage, key)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix='.receipt-')
+            os.close(descriptor)
+            os.replace(temporary, target)
+            kept = sorted(target.parent.glob('[0-9a-f]*'), key=lambda path: path.stat().st_mtime, reverse=True)
+            for stale in kept[RECEIPTS_PER_STAGE:]:
+                stale.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class Plan:
@@ -563,6 +609,13 @@ class Plan:
         self.roots = None
         self.cases = None
         self.tool_cache = {}
+        self.executables = {}
+
+    def executable(self, target):
+        """`target` built once per run: the settings reference and std metadata share the compiler."""
+        if target not in self.executables:
+            self.executables[target] = build_executable(target)
+        return self.executables[target]
 
     def rust_roots(self):
         if self.roots is None:
@@ -613,6 +666,22 @@ def corpus_applies(plan):
     return plan.change.paths is None or any(map(editor_corpus_input, plan.change.paths))
 
 
+def run_editor_corpus(plan):
+    """The whole corpus on a full run or a grammar change; otherwise only the changed corpus files."""
+    command = [sys.executable, str(ROOT / 'editors/tree-sitter-hirsel/check-local')]
+    paths = plan.change.paths
+    if paths is not None and not any(under(path, 'editors/tree-sitter-hirsel') for path in paths):
+        command += ['--paths', *(path for path in paths if editor_corpus_input(path) and (ROOT / path).is_file())]
+    return call(command, cwd=ROOT).returncode
+
+
+def ci_reach_applies(plan):
+    paths = plan.change.paths
+    return (paths is None or any(build_graph(path) or any(under(path, root) for root in CI_REACH_ROOTS)
+                                 for path in paths)
+            or any(path.endswith('.rs') for path in added_or_deleted('crates')))
+
+
 def release_archives_applies(plan):
     return bool(changed_paths(*RELEASE_ARCHIVE_INPUTS))
 
@@ -644,8 +713,14 @@ def cases_reads(plan):
 
 
 def compiler_metadata_applies(plan):
-    """A heavy run follows every Buck input of the compiler; the local check only direct edits."""
-    return plan.change.reads((COMPILER,) if plan.heavy else (), COMPILER_METADATA_PATHS)
+    """A heavy run follows every Buck input of the compiler and every edit under core and std; the
+    local check only direct edits to the library sources, manifests and contracts."""
+    if plan.heavy:
+        return plan.change.reads((COMPILER,), COMPILER_METADATA_PATHS)
+    return any(path in COMPILER_METADATA_PATHS
+               or (any(under(path, root) for root in COMPILER_METADATA_PATHS[:2])
+                   and 'tests' not in Path(path).parts and path.endswith(COMPILER_METADATA_SUFFIXES))
+               for path in plan.change.paths)
 
 
 # FORMAT runs in every mode; SOURCE and CHECK only under `--check`; HEAVY only under `--check` with
@@ -683,10 +758,10 @@ STAGES = (
     source('doc references', script('tools/check_doc_refs.py')),
     source('skill primer', script('tools/skill_primer.py', '--check')),
     source('doc gate', script('tools/doc_gate.py')),
-    source('ci reach', preflight(lambda: check_ci_reach(ROOT))),
+    source('ci reach', preflight(lambda: check_ci_reach(ROOT)), ci_reach_applies),
     source('target', lambda plan: preflight(lambda: check_target(ROOT, paths=plan.change.paths))(plan)),
     source('runners', preflight(lambda: check_runners(ROOT))),
-    source('editor corpus', script('editors/tree-sitter-hirsel/check-local'), corpus_applies),
+    source('editor corpus', run_editor_corpus, corpus_applies),
     Stage('apple check', lambda plan: call(apple_check.command(), cwd=ROOT).returncode, lambda plan: apple_check.rust_changed(),
           lambda plan: Reads((APPLE_CHECK,), paths=('tools/apple_check.py',)), HEAVY),
     Stage('darwin import law', lambda plan: check_darwin_import_law(), lambda plan: darwin_import_changed(plan.change),
@@ -695,9 +770,9 @@ STAGES = (
           lambda plan: plan.change.reads((OPENAT2_SUITE,)), lambda plan: Reads((OPENAT2_SUITE,)), HEAVY),
     Stage('release archives', run_release_archives, release_archives_applies,
           lambda plan: Reads((RELEASE_ARCHIVES,)), HEAVY),
-    Stage('settings reference', lambda plan: check_settings_reference(*settings_selection(plan)),
+    Stage('settings reference', lambda plan: check_settings_reference(*settings_selection(plan), plan.executable),
           lambda plan: any(settings_selection(plan)), settings_reads),
-    Stage('compiler metadata', lambda plan: check_compiler_metadata(), compiler_metadata_applies,
+    Stage('compiler metadata', lambda plan: check_compiler_metadata(plan.executable), compiler_metadata_applies,
           lambda plan: Reads((COMPILER,), COMPILER_METADATA_PATHS)),
     Stage('cases', lambda plan: check_cases(plan.case_modes()), lambda plan: bool(plan.case_modes()), cases_reads),
 )
