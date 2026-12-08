@@ -22,9 +22,37 @@ pub(super) enum ResolvedAddr {
 /// and Pass-2 reuse diffing.
 #[derive(Clone, Copy)]
 pub(super) struct DefinedGlobal {
-    pub(super) object: usize,
-    pub(super) symbol: usize,
-    pub(super) resolved: Option<ResolvedAddr>,
+    hash: u64,
+    object: u32,
+    symbol: u32,
+    resolved: Option<ResolvedAddr>,
+}
+
+impl DefinedGlobal {
+    pub(super) fn location(self) -> (usize, SymbolIndex) {
+        (self.object as usize, SymbolIndex(self.symbol as usize))
+    }
+
+    fn name<'a>(self, headers: &'a HeaderStore<'_>) -> PrehashedName<'a> {
+        let (object, symbol) = self.location();
+        let header = headers.get(object);
+        header.symbol_hashed_name(header.symbol(symbol).expect("retained global symbol"))
+    }
+}
+
+impl layout::Names {
+    pub(super) fn get(
+        &self,
+        headers: &HeaderStore<'_>,
+        name: PrehashedName<'_>,
+    ) -> Option<DefinedGlobal> {
+        let first = self.defined.partition_point(|def| def.hash < name.hash);
+        self.defined[first..]
+            .iter()
+            .copied()
+            .take_while(|def| def.hash == name.hash)
+            .find(|def| def.name(headers) == name)
+    }
 }
 
 /// Compact per-link metadata retained on `layout::Linked` for Pass-2 reuse.
@@ -50,7 +78,7 @@ pub(super) struct ReuseMeta {
 
 /// Result of preparing Pass-2 reuse against a prior retained link.
 pub(super) struct PreparedReuse {
-    pub(super) text: Vec<u8>,
+    pub(super) text: text::TextBuffer,
     pub(super) data: Vec<u8>,
     pub(super) text_fixups: Vec<Fixup>,
     pub(super) data_fixups: Vec<Fixup>,
@@ -220,37 +248,27 @@ fn push_blocks(out: &mut Vec<usize>, start: usize, end: usize) {
 
 /// Diff Pass 1's new `kept_sections`, `globals`, and `at` against `prior`, reuse
 /// unchanged relocated section bytes and fixups, and return the dirty sections that
-/// still need Pass 2 relocation. Returns `None` if `prior` is incompatible.
+/// still need Pass 2 relocation.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_reuse(
-    arch: Arch,
-    header: Header,
-    imports: Imports,
+fn prepare_reuse(
     loaded: &[Arc<LinkMember>],
     headers: &HeaderStore<'_>,
     globals: &PrehashedMap<'_, (usize, SymbolIndex, bool)>,
     at: &Placement,
     kept_sections: &[KeptSectionSpec],
     ordered_row_stubs: &[u32],
-    new_text_len: usize,
+    mut text: text::TextBuffer,
     new_data_len: usize,
     stub_fixups_cap: usize,
     pointer_cells_cap: usize,
     text_fixups_cap: usize,
     data_fixups_cap: usize,
     mut prior: Layout,
-) -> Option<PreparedReuse> {
-    if imports != Imports::Rows {
-        return None;
-    }
+) -> PreparedReuse {
     let write_id = prior.write_id;
     let prev_edit_dirty = prior.prev_dirty.take();
     let prior_members = std::mem::take(&mut prior.members);
-    let linked = prior.linked.take()?;
-    if linked.image.header.target != header.target || linked.image.header.density != header.density
-    {
-        return None;
-    }
+    let linked = prior.linked.take().expect("compatible retained link");
 
     // 1. Match new members to prior members by `Arc::as_ptr` identity.
     let mut prior_by_ptr: FxHashMap<usize, usize> =
@@ -291,21 +309,27 @@ pub(super) fn prepare_reuse(
             }
         }
     };
-    for (name, &(obj, sym, _)) in globals {
-        let new_addr = resolve_global_addr(headers, at, obj, sym);
-        let unchanged = linked
-            .names
-            .defined
-            .get(name.bytes)
-            .is_some_and(|def| def.resolved == new_addr);
+    let prior_headers = HeaderStore::Loaded(&prior_members);
+    // Only globals with prior readers can make a retained member dirty.
+    // Compare removals and moves by walking the prior definitions once.
+    for &def in &linked.names.defined {
+        if !linked.reuse.global_readers.contains_key(&def.hash) {
+            continue;
+        }
+        let name = def.name(&prior_headers);
+        let unchanged = globals.get(&name).is_some_and(|&(obj, sym, _)| {
+            resolve_global_addr(headers, at, obj, sym) == def.resolved
+        });
         if !unchanged {
             mark_hash_readers(name.hash, &mut old_member_dirty);
         }
     }
-    for old_name in linked.names.defined.keys() {
-        let key = PrehashedName::from_bytes(old_name);
-        if !globals.contains_key(&key) {
-            mark_hash_readers(key.hash, &mut old_member_dirty);
+    // A formerly undefined name might now resolve to a new definition.
+    for name in globals.keys() {
+        if linked.reuse.global_readers.contains_key(&name.hash)
+            && linked.names.get(&prior_headers, *name).is_none()
+        {
+            mark_hash_readers(name.hash, &mut old_member_dirty);
         }
     }
 
@@ -352,9 +376,10 @@ pub(super) fn prepare_reuse(
     }
 
     // 6. Reuse or allocate `text` and `data` buffers.
-    let prior_text = linked.image.text.into_vec();
+    let prior_text = linked.image.text;
     let prior_data = linked.image.data;
-    let same_len = prior_text.len() == new_text_len && prior_data.len() == new_data_len;
+    let same_len =
+        hirsel_mod::TextBand::byte_len(&prior_text) == text.len && prior_data.len() == new_data_len;
     let mut dirty = (same_len && write_id != 0).then(|| ReuseDirty {
         base_id: write_id,
         text: Vec::new(),
@@ -371,13 +396,11 @@ pub(super) fn prepare_reuse(
         d.data_fixups_parts.extend(prev.data_fixups_parts);
     }
 
-    let (text, data) = if same_len {
-        let mut text = prior_text;
+    let data = if same_len {
         let mut data = prior_data;
-        // Wipe removed/moved prior stubs in text back to trap bytes.
+        // Old stubs are absent from fresh text. Tell the writer which slots changed.
         for &row in &linked.reuse.row_stubs {
             let start = 16 * row as usize;
-            pass2::fill_trap(arch, &mut text[start..start + 16]);
             if let Some(d) = &mut dirty {
                 if ordered_row_stubs.binary_search(&row).is_err() {
                     d.text.push(start..start + 16);
@@ -406,7 +429,7 @@ pub(super) fn prepare_reuse(
                 );
             }
         }
-        // Wipe every non-reused prior kept section so removed or moved slots are clean.
+        // Clear old data slots and mark old text and data ranges for the writer.
         for old_spec in &linked.reuse.kept {
             if reused_old_parts.contains(&old_spec.part) {
                 continue;
@@ -414,7 +437,6 @@ pub(super) fn prepare_reuse(
             let end = old_spec.buf_start + old_spec.len;
             match old_spec.band {
                 Band::Text => {
-                    pass2::fill_trap(arch, &mut text[old_spec.buf_start..end]);
                     if let Some(d) = &mut dirty {
                         d.text.push(old_spec.buf_start..end);
                         push_blocks(&mut d.text_fixups_parts, old_spec.buf_start, end);
@@ -454,20 +476,23 @@ pub(super) fn prepare_reuse(
                 }
             }
         }
-        (text, data)
+        data
     } else {
-        let mut text = vec![0u8; new_text_len];
-        pass2::fill_trap(arch, &mut text);
         let mut data = vec![0u8; new_data_len];
-        for &(_, _, band, buf_start, len) in &reused {
-            let range = buf_start..buf_start + len;
-            match band {
-                Band::Text => text[range.clone()].copy_from_slice(&prior_text[range]),
-                Band::Data => data[range.clone()].copy_from_slice(&prior_data[range]),
+        for &(_, _, band, start, len) in &reused {
+            if band == Band::Data {
+                data[start..start + len].copy_from_slice(&prior_data[start..start + len]);
             }
         }
-        (text, data)
+        data
     };
+    for &(_, _, band, start, len) in &reused {
+        if band == Band::Text && len != 0 {
+            let at = text.packed_start(start);
+            hirsel_mod::TextBand::copy_range(&prior_text, start, &mut text.bytes[at..at + len]);
+        }
+    }
+    drop(prior_text);
 
     // 7. Copy applied fixups for every reused section.
     let mut text_fixups = Vec::with_capacity(stub_fixups_cap + text_fixups_cap);
@@ -495,7 +520,7 @@ pub(super) fn prepare_reuse(
         }
     }
 
-    Some(PreparedReuse {
+    PreparedReuse {
         text,
         data,
         text_fixups,
@@ -505,14 +530,13 @@ pub(super) fn prepare_reuse(
         reused_count: reused.len(),
         text_align_4k_parts,
         dirty,
-    })
+    }
 }
 
 /// Initialize Pass-2 buffers, reusing unchanged relocated sections from `prior` when
 /// available and compatible, or allocating fresh bands otherwise.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn init_pass2(
-    arch: Arch,
     header: Header,
     imports: Imports,
     loaded: Option<&[Arc<LinkMember>]>,
@@ -521,7 +545,7 @@ pub(super) fn init_pass2(
     at: &Placement,
     kept_sections: &[KeptSectionSpec],
     ordered_row_stubs: &[u32],
-    new_text_len: usize,
+    text: text::TextBuffer,
     new_data_len: usize,
     stub_fixups_cap: usize,
     pointer_cells_cap: usize,
@@ -530,29 +554,27 @@ pub(super) fn init_pass2(
     prior: Option<Layout>,
 ) -> PreparedReuse {
     if let (Some(prior_layout), Some(objects)) = (prior, loaded)
-        && let Some(prep) = prepare_reuse(
-            arch,
-            header,
-            imports,
+        && imports == Imports::Rows
+        && prior_layout.linked.as_ref().is_some_and(|link| {
+            link.image.header.target == header.target && link.image.header.density == header.density
+        })
+    {
+        return prepare_reuse(
             objects,
             headers,
             globals,
             at,
             kept_sections,
             ordered_row_stubs,
-            new_text_len,
+            text,
             new_data_len,
             stub_fixups_cap,
             pointer_cells_cap,
             text_fixups_cap,
             data_fixups_cap,
             prior_layout,
-        )
-    {
-        return prep;
+        );
     }
-    let mut text = vec![0u8; new_text_len];
-    pass2::fill_trap(arch, &mut text);
     PreparedReuse {
         text,
         data: vec![0u8; new_data_len],
@@ -573,21 +595,23 @@ pub(super) fn build_names(
     globals: &PrehashedMap<'_, (usize, SymbolIndex, bool)>,
     shared: FxHashSet<&[u8]>,
 ) -> layout::Names {
+    let mut defined: Vec<_> = globals
+        .iter()
+        .map(|(name, &(object, symbol, _))| DefinedGlobal {
+            hash: name.hash,
+            object: u32::try_from(object).expect("member index fits a module"),
+            symbol: u32::try_from(symbol.0).expect("object symbol index"),
+            resolved: resolve_global_addr(headers, at, object, symbol),
+        })
+        .collect();
+    defined.sort_unstable_by_key(|def| def.hash);
     layout::Names {
-        defined: globals
-            .iter()
-            .map(|(name, &(object, symbol, _))| {
-                (
-                    name.bytes.into(),
-                    DefinedGlobal {
-                        object,
-                        symbol: symbol.0,
-                        resolved: resolve_global_addr(headers, at, object, symbol),
-                    },
-                )
-            })
+        defined,
+        shared_aliases: shared
+            .into_iter()
+            .filter(|name| name.starts_with(member::DEBUG_ALIAS))
+            .map(Into::into)
             .collect(),
-        shared: shared.into_iter().map(Into::into).collect(),
     }
 }
 

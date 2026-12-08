@@ -33,6 +33,7 @@ use tables::{
     resolve_symbol,
 };
 mod layout;
+mod text;
 pub use layout::{Layout, Text};
 mod entries;
 use entries::{finish_bindings, identity, local_callables};
@@ -732,7 +733,6 @@ where
         mut text_align_4k_parts,
         dirty: reuse_dirty,
     } = reuse::init_pass2(
-        arch,
         header,
         imports,
         loaded,
@@ -741,7 +741,13 @@ where
         &at,
         &kept_sections,
         &ordered_row_stubs,
-        new_text_len,
+        text::TextBuffer::new(
+            arch,
+            new_text_len,
+            &kept_sections,
+            16 * at.row_count as usize,
+            retain_layout,
+        ),
         new_data_len,
         stub_fixups,
         pointer_cells.len(),
@@ -753,7 +759,13 @@ where
 
     // Emit one indirect-jump stub in `.text` for each runtime row called through a
     // direct PLT/PC-relative branch (e.g. LLVM PIC calls / synthesized libcalls).
-    emit_stubs(arch, &at, &ordered_row_stubs, &mut text, &mut text_fixups)?;
+    emit_stubs(
+        arch,
+        &at,
+        &ordered_row_stubs,
+        &mut text.bytes,
+        &mut text_fixups,
+    )?;
 
     let mut new_pointer_ranges = Vec::new();
     for (cell, &start) in data_cells.iter().zip(&cell_starts) {
@@ -853,7 +865,11 @@ where
         cfi: Vec::new(),
         sites: Vec::new(),
         names: Vec::with_capacity(spans.len()),
-        text,
+        text: if retain_layout {
+            Text::shared(text)
+        } else {
+            Text::owned(text.bytes)
+        },
         data,
     };
     if let Some((object, symbol)) = activation {
@@ -926,13 +942,6 @@ where
             host_names[slot as usize] = String::from_utf8_lossy(name.bytes).into_owned();
         }
     }
-    let mut image = image.map_text(|text| {
-        if retain_layout {
-            Text::shared(text)
-        } else {
-            Text::owned(text)
-        }
-    });
     let sections = if imports == Imports::Executable {
         slab::placements(headers, &resolved.at)
     } else {

@@ -42,9 +42,13 @@ impl Dev {
             let observed = monotonic_ns().unwrap();
             let record: Value = serde_json::from_str(&line).unwrap();
             // The first Serving generation announces each bound service once.
-            if record["kind"] != "address" {
-                return (observed, record);
+            if record["kind"] == "event"
+                && record["operation"].is_null()
+                && record["payload"]["event"] == "address"
+            {
+                continue;
             }
+            return (observed, record);
         }
     }
 
@@ -617,7 +621,7 @@ fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathB
         credential: String::new(),
         project: dev.source.parent().unwrap().to_owned(),
     };
-    let lock = store.join("LOCK");
+    let lock = store.join("fleet/catalog/LOCK");
     let inode = fs::metadata(&lock).unwrap().ino();
     let mut text = fs::read_to_string(&dev.source).unwrap();
     probe.refresh_credential(run);

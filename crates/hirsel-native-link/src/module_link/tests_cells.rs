@@ -394,3 +394,29 @@ fn pass2_reuse_across_member_add_remove_and_constant_change_matches_clean() {
         link(h, &raw_rm, &root(), vec![], None).unwrap().encode()
     );
 }
+
+#[test]
+fn edit_text_stores_only_live_bytes_and_reads_across_trap_gaps() {
+    use super::super::{Band, KeptSectionSpec, text::TextBuffer};
+    let section = KeptSectionSpec {
+        part: (0, 0),
+        band: Band::Text,
+        buf_start: 256 * 1024,
+        len: 5,
+    };
+    let end = section.buf_start + section.len + 6;
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        let mut sparse = TextBuffer::new(arch, end, &[section], 16, true);
+        let mut dense = TextBuffer::new(arch, end, &[section], 16, false);
+        assert_eq!(sparse.bytes.len(), 16 + section.len);
+        for band in [&mut dense, &mut sparse] {
+            let at = band.packed_start(section.buf_start);
+            band.bytes[at..at + 5].copy_from_slice(b"abcde");
+        }
+        for start in section.buf_start - 5..end {
+            let mut bytes = vec![0; end - start];
+            sparse.copy_range(start, &mut bytes);
+            assert_eq!(bytes, dense.bytes[start..], "{arch:?} at {start}");
+        }
+    }
+}

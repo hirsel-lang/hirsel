@@ -3,13 +3,14 @@
 //! over the existing control socket protocol with zero wire-tag changes.
 use super::ObjectKind;
 use crate::code_store::CodeStore;
+use crate::instances::BodyCode;
 pub(crate) use hirsel_code_admission::packed::decode_pack;
 #[cfg(test)]
 pub(crate) use hirsel_code_admission::packed::decompress_pack;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::normal::PackedClosureBuilder;
 use hirsel_core_ir::release_recipe::ObjectRef;
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, io, io::Read, sync::Arc};
 
 /// Zstd compression level for release closure pack chunks: fast to publish
 /// (~15-30x reduction on pooled HIR closures) and fast to decompress on admission.
@@ -39,8 +40,32 @@ pub(crate) fn compress_pack(raw: &[u8]) -> io::Result<Vec<u8>> {
     hirsel_zstd::encode(raw, PACK_ZSTD_LEVEL)
 }
 
-/// One recipe pair to pack: its body and annex references and bytes.
+/// Local bytes for a newly prepared pair. An absent payload is in the store.
+pub(crate) type Payload = (BodyCode, Arc<[u8]>);
+pub(crate) type PackInput = (ObjectRef, ObjectRef, Option<Payload>);
+
+pub(crate) fn read(store: &CodeStore, kind: ObjectKind, object: ObjectRef) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    store.open(kind, object.hash)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
 pub(crate) type PackItem = (ObjectRef, ObjectRef, Arc<[u8]>, Arc<[u8]>);
+
+#[cfg(test)]
+pub(crate) fn pack_body_bytes(
+    store: &CodeStore,
+    items: Vec<PackItem>,
+) -> io::Result<(Vec<ObjectRef>, BTreeMap<ContentHash, u32>)> {
+    pack_bodies(
+        store,
+        items
+            .into_iter()
+            .map(|(body, annex, code, sites)| (body, annex, Some((code.into(), sites))))
+            .collect(),
+    )
+}
 
 /// Pack canonical pairs into zstd-compressed `PackedClosure` chunks, store
 /// each chunk in `store` under `ObjectKind::Body`, and return
@@ -49,7 +74,7 @@ pub(crate) type PackItem = (ObjectRef, ObjectRef, Arc<[u8]>, Arc<[u8]>);
 /// encoded for the same members instead of encoding them again.
 pub(crate) fn pack_bodies(
     store: &CodeStore,
-    mut items: Vec<PackItem>,
+    mut items: Vec<PackInput>,
 ) -> io::Result<(Vec<ObjectRef>, BTreeMap<ContentHash, u32>)> {
     let _phase = crate::meter::trace::span("recipe pack encode and store");
     if items.is_empty() {
@@ -94,7 +119,7 @@ pub(crate) fn pack_bodies(
 /// resident publisher encoded for exactly these member references.
 fn pack_chunk(
     store: &CodeStore,
-    items: &[PackItem],
+    items: &[PackInput],
     members: Vec<usize>,
 ) -> io::Result<(ObjectRef, Vec<ContentHash>)> {
     let mut refs = Vec::with_capacity(members.len() * 80);
@@ -116,9 +141,16 @@ fn pack_chunk(
     let mut builder = PackedClosureBuilder::default();
     let mut raw = 0u64;
     for &idx in &members {
-        let (body, annex, body_bytes, annex_bytes) = &items[idx];
+        let (body, annex, payload) = &items[idx];
+        let (body_bytes, annex_bytes) = match payload {
+            Some((code, sites)) => (code.bytes(), Cow::Borrowed(sites.as_ref())),
+            None => (
+                Cow::Owned(read(store, ObjectKind::Body, *body)?),
+                Cow::Owned(read(store, ObjectKind::Annex, *annex)?),
+            ),
+        };
         builder
-            .add_body(body.hash, body_bytes, annex_bytes)
+            .add_body(body.hash, &body_bytes, &annex_bytes)
             .map_err(|e| io::Error::other(format!("pack body {}: {e}", body.hash)))?;
         raw += body.len + annex.len;
     }

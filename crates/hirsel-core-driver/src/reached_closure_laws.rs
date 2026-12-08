@@ -103,7 +103,7 @@ fn check_reached_closures(part: usize) {
                 for instance in reached {
                     let (parallel, serial) = (set.get(instance), serial.get(instance));
                     assert!(
-                        parallel.code == serial.code
+                        parallel.code.bytes() == serial.code.bytes()
                             && parallel.slots == serial.slots
                             && parallel.signatures == serial.signatures
                             && parallel.described == serial.described,

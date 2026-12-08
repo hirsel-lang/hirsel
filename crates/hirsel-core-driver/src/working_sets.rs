@@ -30,6 +30,10 @@ pub fn serving() -> bool {
     MODE.load(Ordering::Relaxed) == Mode::Resident as u8
 }
 
+pub(crate) fn building_dev() -> bool {
+    MODE.load(Ordering::Relaxed) == Mode::Dev as u8
+}
+
 pub(crate) fn retaining() -> bool {
     let mode = MODE.load(Ordering::Relaxed);
     mode == Mode::Resident as u8 || mode == Mode::Dev as u8
@@ -109,6 +113,18 @@ impl Drop for DevRequest {
         // it reads.
         crate::code_store::settle_packs();
         crate::store::packs::settle::settle_packs();
+        release_unused_pages();
+    }
+}
+
+/// The published Place recipe now owns the assembly inputs. Do not carry the
+/// frontend's instance bodies and type closures into emission as well. Keep
+/// the check, recipe and link state that the next edit can reuse.
+pub(crate) fn finish_dev_materialisation() {
+    if building_dev() {
+        let (id, _) = current();
+        MATERIALISED.release(&|owner, _| owner == id);
+        TYPE_CLOSURES.release(&|owner, _| owner == id);
         release_unused_pages();
     }
 }

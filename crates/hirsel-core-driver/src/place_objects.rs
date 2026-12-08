@@ -18,9 +18,9 @@ use std::sync::{Mutex, OnceLock};
 
 pub(super) type Member = Arc<LinkMember>;
 
-/// A member handle carried between emission and linking: retained dev links keep
-/// decoded `LinkMember`s in memory, while cold Place links keep only the 40-byte
-/// CAS blob reference and stream object bytes in two passes during linking.
+/// A member handle carried between emission and linking. Newly emitted
+/// members are staged as blobs. Retained links decode them once and keep the
+/// checked pack ranges; cold links stream the blobs.
 #[derive(Clone)]
 pub(super) enum PlaceMember {
     Loaded(Member),
@@ -28,6 +28,22 @@ pub(super) enum PlaceMember {
 }
 
 impl PlaceMember {
+    pub(super) fn into_loaded(
+        self,
+        store: &Store,
+        reads: &super::place_members::Reads,
+    ) -> Result<Member, NativeStop> {
+        match self {
+            Self::Loaded(member) => Ok(member),
+            Self::Blob(bare) => {
+                let entry = store.get_blob(bare)?.ok_or_else(|| {
+                    NativeStop::Module(format!("missing stored Place object {}", bare.address))
+                })?;
+                reads.decode_backed(entry).map_err(NativeStop::Module)
+            }
+        }
+    }
+
     pub(super) fn as_loaded(&self) -> Option<&Member> {
         match self {
             Self::Loaded(member) => Some(member),
@@ -105,9 +121,11 @@ impl<'a> Cleanups<'a> {
         let member = match self.prior.and_then(|p| p.get(&(optimized, identity))) {
             Some(member) => PlaceMember::Loaded(member.clone()),
             None => match self.store.get_blob(blob)? {
-                Some(bytes) if self.retain => {
-                    PlaceMember::Loaded(self.reads.decode(&bytes).map_err(NativeStop::Module)?)
-                }
+                Some(bytes) if self.retain => PlaceMember::Loaded(
+                    self.reads
+                        .decode_backed(bytes)
+                        .map_err(NativeStop::Module)?,
+                ),
                 Some(bytes) => {
                     drop(bytes);
                     PlaceMember::Blob(blob)
@@ -147,7 +165,7 @@ impl<'a> Cleanups<'a> {
                 },
                 (None, Some((bare, bytes))) => {
                     let member = if self.retain {
-                        PlaceMember::Loaded(self.reads.decode(&bytes)?)
+                        PlaceMember::Loaded(self.reads.decode_backed(bytes)?)
                     } else {
                         drop(bytes);
                         PlaceMember::Blob(bare)
@@ -160,12 +178,7 @@ impl<'a> Cleanups<'a> {
                 (None, None) => {
                     let bytes = emit()?;
                     let bare = self.store.put_keyed_blob(key, &bytes).map_err(io)?;
-                    let member = if self.retain {
-                        PlaceMember::Loaded(self.reads.decode_shared(Arc::from(bytes))?)
-                    } else {
-                        drop(bytes);
-                        PlaceMember::Blob(bare)
-                    };
+                    let member = PlaceMember::Blob(bare);
                     Held {
                         member,
                         blob: Some(bare),
@@ -239,7 +252,12 @@ pub(super) fn read(
         };
     }
     let member = if cleanups.retain {
-        PlaceMember::Loaded(cleanups.reads.decode(&object).map_err(NativeStop::Module)?)
+        PlaceMember::Loaded(
+            cleanups
+                .reads
+                .decode_backed(object)
+                .map_err(NativeStop::Module)?,
+        )
     } else {
         drop(object);
         PlaceMember::Blob(record.object)

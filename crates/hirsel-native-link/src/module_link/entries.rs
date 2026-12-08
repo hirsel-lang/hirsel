@@ -118,7 +118,10 @@ fn append_private_descriptor<Text>(
     Ok(())
 }
 
-pub(super) fn local_callables(link: &ResolvedLink<'_>, image: &mut Image) -> Result<(), String> {
+pub(super) fn local_callables(
+    link: &ResolvedLink<'_>,
+    image: &mut Image<impl Sized>,
+) -> Result<(), String> {
     let named: FxHashSet<u32> = image.entries.iter().map(|row| row.descriptor).collect();
     let text_targets: FxHashMap<u32, i64> = image
         .data_fixups

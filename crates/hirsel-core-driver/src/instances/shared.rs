@@ -22,7 +22,7 @@ pub(crate) struct Shared {
     instances: Once<Materialised>,
     views: Once<Views>,
     closures: Mutex<HashMap<ContentHash, Weak<hirsel_core_ir::Closure>>>,
-    bodies: Mutex<HashMap<ContentHash, Weak<[u8]>>>,
+    bodies: Mutex<HashMap<ContentHash, Weak<super::code::Storage>>>,
 }
 
 impl Shared {
@@ -54,12 +54,12 @@ impl Shared {
 
     /// Share one encoded body slice per PROG-10 body digest across every unit
     /// and identity in the request.
-    pub(super) fn intern_body(&self, digest: ContentHash, code: Arc<[u8]>) -> Arc<[u8]> {
+    pub(super) fn intern_body(&self, digest: ContentHash, code: BodyCode) -> BodyCode {
         let mut bodies = self.bodies.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(shared) = bodies.get(&digest).and_then(Weak::upgrade) {
-            return shared;
+            return BodyCode(shared);
         }
-        bodies.insert(digest, Arc::downgrade(&code));
+        bodies.insert(digest, Arc::downgrade(&code.0));
         code
     }
 
@@ -192,10 +192,10 @@ mod tests {
         let second: Arc<[u8]> = Arc::from(b"HIRBODY\0\0\0payload".as_slice());
         assert!(!Arc::ptr_eq(&first, &second));
 
-        let a = shared.intern_body(digest, Arc::clone(&first));
-        let b = shared.intern_body(digest, second);
-        assert!(Arc::ptr_eq(&a, &first));
-        assert!(Arc::ptr_eq(&a, &b));
+        let a = shared.intern_body(digest, first.clone().into());
+        let b = shared.intern_body(digest, second.into());
+        assert!(Arc::ptr_eq(&a.shared(), &first));
+        assert!(Arc::ptr_eq(&a.0, &b.0));
 
         drop(first);
         drop(a);
@@ -272,7 +272,7 @@ fn second() -> u64 { shared_helper(2u64) }
         assert!(!r1.has_decoded_modules() && !r2.has_decoded_modules());
         let b1 = r1.materialized.get(&helper);
         let b2 = r2.materialized.get(&helper);
-        assert!(Arc::ptr_eq(&b1.code, &b2.code));
+        assert!(Arc::ptr_eq(&b1.code.0, &b2.code.0));
         assert!(Arc::ptr_eq(&b1.pass, &b2.pass));
     }
 }

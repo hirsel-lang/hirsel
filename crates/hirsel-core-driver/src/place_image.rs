@@ -75,7 +75,10 @@ impl Publication {
         let root = self.root();
         drop(self);
         let verified = match retained.as_deref_mut() {
-            Some(link) => link.admission.admit(options.compiler, store, root)?,
+            Some(link) => {
+                crate::working_sets::finish_dev_materialisation();
+                link.admission.admit(options.compiler, store, root)?
+            }
             None => admit_local(
                 options.compiler,
                 store,
@@ -278,7 +281,8 @@ impl VerifiedRelease {
             .identity
             .clone();
         let source = self.source();
-        // A dev request reads each pack once, from admission through emission.
+        // Reuse the authenticated pack bytes through emission, decoding only
+        // the chunks the current pass needs.
         let _hold = source.hold_request();
         let serving = self.serving(retained.is_some());
         let mut export = class_install::ordinary(&serving, &ordinary, &source);
@@ -296,7 +300,7 @@ impl VerifiedRelease {
         let root = self.root();
         let toolchain = self.recipe().toolchain.clone();
         let files = self.recipe().sources.clone();
-        let body_source = published.map(|_| self.source());
+        let body_source = (published.is_some() || retained.is_some()).then(|| Arc::clone(&source));
         drop(self);
         assemble_place_closure(
             root,
@@ -658,7 +662,8 @@ fn assemble_place_closure(
             .units
             .into_iter()
             .zip(&facts)
-            .map(|((identity, unit), facts)| (identity, unit, &**facts))
+            .enumerate()
+            .map(|(index, ((identity, unit), facts))| (index, identity, unit, &**facts))
             .collect();
         let placed = members.units(
             retained.as_deref(),

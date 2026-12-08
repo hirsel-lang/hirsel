@@ -164,7 +164,10 @@ impl CheckProduct {
         let positions = sources.positions();
         for identity in &instances {
             let instance = materialized.get(identity);
-            prepared.verify_unit(&instance.code, instance.annex(&positions)?.encode())?;
+            prepared.verify_unit(
+                &instance.code.shared(),
+                instance.annex(&positions)?.encode(),
+            )?;
         }
         let (objects, _) =
             self.emit_instances(&instances, &materialized, &inputs, None, options)?;

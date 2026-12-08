@@ -9,11 +9,13 @@ use hirsel_core_materialize::{Child, Published, Resolver};
 use std::collections::BTreeSet;
 
 mod body_stops;
+mod code;
 mod materialise;
 mod shared;
 mod step;
 mod teardown;
 pub(crate) mod view_results;
+pub use code::BodyCode;
 pub(crate) use materialise::{Bindings, Materialised, bind_values};
 use materialise::{MaterializedModule, materialise};
 pub(crate) use shared::Shared;
@@ -319,7 +321,7 @@ pub struct InstanceBody {
     /// The module's PROG-10 body hash.
     pub body: ContentHash,
     /// The normal-form body bytes `body` hashes; the module is their decoding.
-    pub code: Arc<[u8]>,
+    pub code: BodyCode,
     pub slots: Arc<[Identity]>,
     pub signatures: Arc<CodeSignatures>,
     pub adapters: Arc<[Adapter]>,
@@ -402,7 +404,7 @@ impl InstanceBody {
         use hirsel_core_ir::normal;
         match self.module.as_deref() {
             Some(module) => {
-                let mut ir = normal::assembly_module(&self.code);
+                let mut ir = normal::assembly_module(&self.code.bytes());
                 bind_values(&mut ir, self.values.as_deref().unwrap_or_default());
                 Ok((module.sites.annex(sources), ir))
             }

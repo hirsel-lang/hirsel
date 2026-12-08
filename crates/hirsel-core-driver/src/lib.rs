@@ -288,16 +288,13 @@ impl Driver {
             p.intern(&mut symbols);
         }
         let resident_parse = working_sets::serving() && editor.is_none() && dev.is_none();
-        let revision = dev
-            .as_ref()
-            .map(|(build, _)| build.session.parse.revision());
         let parse = meter::trace::span("parse");
         use parse_cache::SourcesCache;
         let front_threads = if MEASURE { 1 } else { body_pool::workers() };
         let parse_cache = if let Some((cache, _)) = &mut editor {
             SourcesCache::Session(&mut cache.parse)
         } else if let Some((build, _)) = &mut dev {
-            SourcesCache::Session(&mut build.session.parse)
+            SourcesCache::Dev(&mut build.session.parse)
         } else if resident_parse {
             SourcesCache::Resident
         } else {
@@ -327,9 +324,6 @@ impl Driver {
                 syntax_resources.push((file, r));
             }
             modules.push(output.syntax);
-        }
-        if let (Some(start), Some((build, _))) = (revision, &mut dev) {
-            build.session.parse.finish_revision(start);
         }
         meter.finish_parse::<MEASURE>(trace_work, sources.len(), &parsed_files, &modules);
         drop(parse);

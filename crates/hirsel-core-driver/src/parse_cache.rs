@@ -43,8 +43,6 @@ pub(crate) struct LocalParse {
     syntax: Arc<SyntaxFile>,
     names: Box<[Box<str>]>,
     bindings: Box<[Symbol]>,
-    // Token index and index into names, including tokens in generated items.
-    relocations: Box<[(u32, u32)]>,
 }
 
 pub(crate) fn key(
@@ -81,14 +79,10 @@ impl Pending {
         let clean =
             retain && self.output.diagnostics.is_empty() && self.output.resource_refusal.is_none();
         let bindings: Box<[_]> = self.names.iter().map(|name| symbols.intern(name)).collect();
-        let mut relocations = Vec::new();
         let file = &mut self.output.syntax;
-        for (i, token) in file.tree.tokens.iter_mut().enumerate() {
+        for token in &mut file.tree.tokens {
             if let Some(slot) = (token.symbol.0 as usize).checked_sub(self.base) {
                 token.symbol = bindings[slot];
-                if clean {
-                    relocations.push((i as u32, slot as u32));
-                }
             }
         }
         if retain {
@@ -104,7 +98,6 @@ impl Pending {
             syntax: Arc::clone(&bound.syntax),
             names: self.names,
             bindings,
-            relocations: relocations.into_boxed_slice(),
         });
         (bound, parsed)
     }
@@ -112,16 +105,22 @@ impl Pending {
 
 impl LocalParse {
     pub(crate) fn attach(&mut self, symbols: &mut Symbols) -> Bound {
-        let mut changed = false;
+        // File-local spellings are distinct and do not include the fixed
+        // symbols, so a moved binding can be applied once by its old ID.
+        // Keep no per-token relocation table between requests.
+        let mut moved = rustc_hash::FxHashMap::default();
         for (name, prior) in self.names.iter().zip(&mut self.bindings) {
             let id = symbols.intern(name);
-            changed |= *prior != id;
-            *prior = id;
+            if *prior != id {
+                moved.insert(*prior, id);
+                *prior = id;
+            }
         }
-        if changed {
-            let syntax = Arc::make_mut(&mut self.syntax);
-            for &(token, slot) in &self.relocations {
-                syntax.tree.tokens[token as usize].symbol = self.bindings[slot as usize];
+        if !moved.is_empty() {
+            for token in &mut Arc::make_mut(&mut self.syntax).tree.tokens {
+                if let Some(&id) = moved.get(&token.symbol) {
+                    token.symbol = id;
+                }
             }
         }
         Bound {
@@ -147,7 +146,6 @@ impl LocalParse {
             + allocation(&syntax.tree.tokens)
             + allocation(&syntax.tree.nodes)
             + allocation(&syntax.tree.edges)
-            + std::mem::size_of_val(&*self.relocations)
             + std::mem::size_of_val(&*self.bindings)
             + std::mem::size_of_val(&*self.names)
             + self.names.iter().map(|s| s.len()).sum::<usize>()
@@ -164,13 +162,9 @@ impl ParseCache {
         }
     }
 
-    pub(crate) fn revision(&self) -> u64 {
-        self.clock
-    }
-
-    pub(crate) fn finish_revision(&mut self, start: u64) {
-        self.parsed.retain(|_, rev| {
-            if rev.used > start {
+    fn retain_live(&mut self, live: &BTreeSet<ContentHash>) {
+        self.parsed.retain(|key, rev| {
+            if live.contains(key) {
                 return true;
             }
             self.bytes -= rev.bytes;
@@ -233,6 +227,7 @@ impl ParseCache {
 pub(super) enum SourcesCache<'a> {
     Uncached,
     Session(&'a mut ParseCache),
+    Dev(&'a mut ParseCache),
     Resident,
 }
 
@@ -240,7 +235,7 @@ impl SourcesCache<'_> {
     fn contains(&self, key: &ContentHash) -> bool {
         match self {
             Self::Uncached => false,
-            Self::Session(cache) => cache.parsed.contains_key(key),
+            Self::Session(cache) | Self::Dev(cache) => cache.parsed.contains_key(key),
             Self::Resident => crate::working_sets::parsed_file(key).is_some(),
         }
     }
@@ -278,9 +273,11 @@ impl Source<'_> {
                 };
                 (bound, true)
             }
-            SourcesCache::Session(cache) => cache.bind(self.key.unwrap(), symbols, || {
-                pending.unwrap_or_else(|| self.parse())
-            }),
+            SourcesCache::Session(cache) | SourcesCache::Dev(cache) => {
+                cache.bind(self.key.unwrap(), symbols, || {
+                    pending.unwrap_or_else(|| self.parse())
+                })
+            }
             SourcesCache::Resident => {
                 let key = self.key.unwrap();
                 if let Some(hit) = crate::working_sets::parsed_file(&key) {
@@ -324,18 +321,22 @@ pub(super) fn parse_sources(
     let keyed = !matches!(cache, SourcesCache::Uncached);
     let mut keys = Vec::new();
     let mut outputs = Vec::with_capacity(sources.len());
+    let inputs = sources
+        .iter()
+        .map(|input| source(input, has_std, keyed))
+        .collect::<io::Result<Vec<_>>>()?;
+    if let SourcesCache::Dev(cache) = &mut cache {
+        // An edited file can occur before all the unchanged ones. Reclaim
+        // its old entry before its replacement can evict an unread hit.
+        cache.retain_live(&inputs.iter().filter_map(|input| input.key).collect());
+    }
     if threads <= 1 || sources.len() <= 1 {
-        for input in sources {
-            let input = source(input, has_std, keyed)?;
+        for input in inputs {
             keys.extend(input.key);
             outputs.push(input.bind(symbols, &mut cache, None));
         }
         return Ok((outputs, keys));
     }
-    let inputs = sources
-        .iter()
-        .map(|input| source(input, has_std, keyed))
-        .collect::<io::Result<Vec<_>>>()?;
     let mut seen = BTreeSet::new();
     let tasks = inputs
         .iter()
@@ -444,43 +445,62 @@ mod tests {
     }
     #[test]
     fn hundred_revisions_keep_only_the_live_parse_working_set() {
+        use crate::checked::CapturedSource;
+        use hirsel_core_ids::PackageId;
+        use hirsel_core_resolve::ModulePath;
+
+        let capture = |module: &str, text: String| -> CapturedSource {
+            let bytes = bytes::Bytes::from(text);
+            let hash = ContentHash::of_bytes(&bytes);
+            (
+                ModulePath {
+                    package: PackageId::v1("app"),
+                    modules: vec![module.into()],
+                },
+                ParseMode::Source,
+                bytes,
+                hash,
+                None,
+                false,
+                module.into(),
+            )
+        };
         let mut cache = ParseCache::new(128 << 20);
-        let mut initial = 0;
-        let mut peak = 0;
         for revision in 0..100 {
             let mut symbols = Symbols::default();
-            let start = cache.revision();
-            let edit = format!(
-                "fn read() -> u64 {{ let local_{revision:02} = 9u64; local_{revision:02} }}"
+            let sources = [
+                capture("head", "fn head() -> u64 { 0u64 }".into()),
+                capture(
+                    "edit",
+                    format!(
+                        "fn read() -> u64 {{ let local_{revision:02} = 9u64; local_{revision:02} }}"
+                    ),
+                ),
+                capture("tail", "fn tail() -> u64 { 7u64 }".into()),
+            ];
+            let (outputs, _) = parse_sources(
+                &sources,
+                &mut symbols,
+                SourcesCache::Dev(&mut cache),
+                false,
+                2,
+            )
+            .unwrap();
+            assert!(
+                outputs
+                    .iter()
+                    .all(|(bound, _)| bound.diagnostics.is_empty())
             );
-            for (source, miss) in [
-                (edit.as_str(), true),
-                ("fn tail() -> u64 { 7u64 }", revision == 0),
-            ] {
-                let (output, parsed) = cache
-                    .parse(
-                        &mut symbols,
-                        ContentHash::of_bytes(source.as_bytes()),
-                        source.as_bytes(),
-                        ParseMode::Source,
-                        None,
-                    )
-                    .unwrap();
-                assert!(output.diagnostics.is_empty());
-                assert_eq!(parsed, miss);
-            }
-            cache.finish_revision(start);
-            if revision == 0 {
-                initial = cache.retained_bytes();
-            }
-            peak = peak.max(cache.retained_bytes());
             assert_eq!(
-                cache.retained_bytes(),
-                initial,
-                "equal-width names on revision {revision}"
+                outputs.iter().map(|(_, miss)| *miss).collect::<Vec<_>>(),
+                [revision == 0, true, revision == 0],
             );
+            if revision == 0 {
+                // The next edit must fit without evicting the unread tail.
+                cache.budget = cache.retained_bytes();
+            }
+            assert_eq!(cache.retained_bytes(), cache.budget);
         }
-        eprintln!("100 fresh names: {peak} peak retained parse bytes");
     }
 }
 

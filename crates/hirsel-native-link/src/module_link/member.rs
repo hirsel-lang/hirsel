@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 /// A decoded object member borrowing its section payloads directly from `raw`
 /// without per-section `Box<[u8]>` copies.
 pub struct LinkMember {
-    pub(super) raw: Arc<[u8]>,
+    raw: Arc<dyn AsRef<[u8]> + Send + Sync>,
     pub(super) header: MemberHeader,
 }
 
@@ -649,8 +649,16 @@ impl LinkMember {
     }
 
     pub fn read_shared(raw: Arc<[u8]>) -> Result<Self, String> {
-        let header = MemberHeader::parse(&raw)?;
-        Ok(Self { raw, header })
+        Self::read_backed(raw)
+    }
+
+    /// Retain the object's byte owner, for example an immutable mapped pack entry.
+    pub fn read_backed(raw: impl AsRef<[u8]> + Send + Sync + 'static) -> Result<Self, String> {
+        let header = MemberHeader::parse(raw.as_ref())?;
+        Ok(Self {
+            raw: Arc::new(raw),
+            header,
+        })
     }
 
     /// Decode a batch of shared object buffers in parallel via `hirsel_guard::in_order`,
@@ -681,12 +689,12 @@ impl LinkMember {
         Ok(decoded.into_iter().flatten().collect())
     }
 
-    pub fn raw_bytes(&self) -> Arc<[u8]> {
+    pub fn raw_bytes(&self) -> Arc<dyn AsRef<[u8]> + Send + Sync> {
         Arc::clone(&self.raw)
     }
 
     pub(crate) fn raw(&self) -> &[u8] {
-        &self.raw
+        self.raw.as_ref().as_ref()
     }
 
     pub(super) fn format(&self) -> ObjectFormat {
@@ -714,7 +722,7 @@ impl LinkMember {
     }
 
     pub(super) fn section_bytes(&self, section: &Section) -> Result<&[u8], String> {
-        section.bytes_in(&self.raw)
+        section.bytes_in(self.raw())
     }
 
     pub(super) fn rip_fields<'a>(&self, section: &'a Section) -> Result<&'a [(u64, u8)], String> {

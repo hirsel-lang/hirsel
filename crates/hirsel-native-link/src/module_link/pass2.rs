@@ -32,19 +32,6 @@ pub(super) struct RelocatedPass {
     pub(super) text_align_4k_parts: FxHashSet<Part>,
 }
 
-pub(super) fn fill_trap(arch: Arch, slice: &mut [u8]) {
-    match arch {
-        Arch::X86_64 => slice.fill(0xcc),
-        Arch::Aarch64 => {
-            // `brk #0`. Code sections are instruction-aligned, so a gap is whole words.
-            let brk = 0xd420_0000u32.to_le_bytes();
-            for chunk in slice.chunks_exact_mut(4) {
-                chunk.copy_from_slice(&brk);
-            }
-        }
-    }
-}
-
 /// Write the stub of each row a direct branch calls at the text offset its slot
 /// fixes: `16 * slot`. The text around them already traps.
 pub(super) fn emit_stubs(
@@ -199,7 +186,7 @@ pub(super) fn relocate_pass<'a, B, F>(
     retain_layout: bool,
     slots: u64,
     kept_sections: &[KeptSectionSpec],
-    text: &mut [u8],
+    text: &mut text::TextBuffer,
     data: &mut [u8],
     text_fixups: &mut Vec<Fixup>,
     data_fixups: &mut Vec<Fixup>,
@@ -209,16 +196,25 @@ where
     B: AsRef<[u8]>,
     F: Fn(usize) -> Result<B, String> + Sync,
 {
-    let text_len = text.len() as u64;
+    let text_len = text.len as u64;
     let data_len = data.len() as u64;
 
     // Carve `text` and `data` into disjoint mutable section slices in offset order,
     // then group them by member (zero unsafe).
-    let mut order: Vec<&KeptSectionSpec> = kept_sections.iter().collect();
-    order.sort_unstable_by_key(|spec| (spec.band, spec.buf_start));
+    let mut order = kept_sections.to_vec();
+    for spec in &mut order {
+        if spec.band == Band::Text {
+            spec.buf_start = if spec.len == 0 {
+                0
+            } else {
+                text.packed_start(spec.buf_start)
+            };
+        }
+    }
+    order.sort_unstable_by_key(|spec| (spec.band, spec.buf_start, spec.len));
     let mut slices: Vec<(Part, Band, &mut [u8])> = Vec::with_capacity(order.len());
     {
-        let (mut text_rem, mut text_pos) = (&mut text[..], 0usize);
+        let (mut text_rem, mut text_pos) = (&mut text.bytes[..], 0usize);
         let (mut data_rem, mut data_pos) = (&mut data[..], 0usize);
         for spec in order {
             let (rem, pos) = match spec.band {

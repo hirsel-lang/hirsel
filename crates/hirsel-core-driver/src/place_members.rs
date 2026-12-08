@@ -10,10 +10,10 @@ type Definitions = BTreeMap<ContentHash, Member>;
 type PlaceDefinitions = BTreeMap<ContentHash, PlaceMember>;
 type Unit = crate::code_admission::AssemblyUnit<crate::code_admission::AdmittedModule>;
 
-/// Cold launcher misses can reopen their admitted inputs from the published
-/// store. A retained dev link already owns decoded frames for the next edit.
+/// Cold links can reopen admitted frames in pack order. Other misses carry
+/// their assembly unit, which may still be lazy.
 enum PendingUnit<'a> {
-    Decoded(Unit),
+    Decoded(Box<Unit>),
     Stored {
         source: &'a crate::code_admission::BodySource,
         code: BodyRef,
@@ -188,7 +188,7 @@ impl ProjectionSources {
             .map_err(|e| NativeStop::Module(e.to_string()))?;
         let symbols = crate::native_entry::emit_site_symbols(target, &map)
             .map_err(|e| NativeStop::Module(e.to_string()))?;
-        let table = reads.decode(&symbols).map_err(NativeStop::Module)?;
+        let table = reads.decode_backed(symbols).map_err(NativeStop::Module)?;
         Ok(Self {
             target,
             bound,
@@ -270,8 +270,15 @@ impl Reads {
     }
 
     pub(super) fn decode_shared(&self, bytes: Arc<[u8]>) -> Result<Member, String> {
-        self.observe(&bytes);
-        LinkMember::read_shared(bytes).map(Arc::new)
+        self.decode_backed(bytes)
+    }
+
+    pub(super) fn decode_backed(
+        &self,
+        bytes: impl AsRef<[u8]> + Send + Sync + 'static,
+    ) -> Result<Member, String> {
+        self.observe(bytes.as_ref());
+        LinkMember::read_backed(bytes).map(Arc::new)
     }
 
     pub(super) fn report(&self) {
@@ -349,7 +356,7 @@ impl Members {
         prior: Option<&PlaceLink>,
         environment: ContentHash,
         (store, published): (&Store, Option<&crate::code_admission::BodySource>),
-        units: Vec<(Identity, Unit, &Facts)>,
+        mut units: Vec<(usize, Identity, Unit, &Facts)>,
         options: &NativeOptions,
         contracts: &ViewContracts,
     ) -> Result<Vec<(Identity, PlaceMember, Arc<binding::Bound>)>, NativeStop> {
@@ -367,9 +374,12 @@ impl Members {
             environment,
             &self.reads,
         );
-        let mut placed = Vec::with_capacity(units.len());
+        // Annex misses open the same packs as body misses. Prepare them by
+        // pack too, but keep each member's slot in the original link order.
+        let mut placed: Vec<_> = (0..units.len()).map(|_| None).collect();
+        units.sort_unstable_by_key(|(index, _, unit, _)| (unit.code.pack, *index));
         let mut misses = Vec::new();
-        for (identity, unit, facts) in units {
+        for (index, identity, unit, facts) in units {
             // The annex binds unit-local site ordinals. Their final locations
             // and all transitive revision words are supplied by this recipe's
             // support.
@@ -425,7 +435,9 @@ impl Members {
             if product.is_none() {
                 let pending = match published {
                     Some(source)
-                        if !unit.module.is_owned() || unit.module.module().functions.is_empty() =>
+                        if !self.retain
+                            && (!unit.module.is_owned()
+                                || unit.module.module().functions.is_empty()) =>
                     {
                         PendingUnit::Stored {
                             source,
@@ -433,20 +445,12 @@ impl Members {
                             values: unit.values,
                         }
                     }
-                    _ => PendingUnit::Decoded(unit),
+                    _ => PendingUnit::Decoded(Box::new(unit)),
                 };
-                misses.push((
-                    placed.len(),
-                    key,
-                    optimized,
-                    identity.clone(),
-                    pending,
-                    imports,
-                ));
+                misses.push((index, key, optimized, identity.clone(), pending, imports));
             }
-            placed.push((identity, key, optimized, product));
+            placed[index] = Some((identity, key, optimized, product));
         }
-        let retain = self.retain;
         misses.sort_by_key(|(_, _, _, _, pending, _)| pending.pack());
         if let Some(source) = published {
             source.clear_pack_cache();
@@ -496,16 +500,16 @@ impl Members {
                         &required.definitions,
                         sites.anchored.clone(),
                     )?;
-                    let large = !retain && object.bytes.len() >= 1 << 20;
-                    let member = match (retain, written) {
-                        (false, Some(bare)) => {
+                    let large = object.bytes.len() >= 1 << 20;
+                    let member = match written {
+                        Some(bare) => {
                             drop(object);
                             PlaceMember::Blob(bare)
                         }
-                        _ => PlaceMember::Loaded(
+                        None => PlaceMember::Loaded(
                             cleanups
                                 .reads
-                                .decode_shared(Arc::from(object.bytes))
+                                .decode_backed(object.bytes)
                                 .map_err(NativeStop::Module)?,
                         ),
                     };
@@ -523,45 +527,41 @@ impl Members {
             )?;
             emitted_count += emitted.len();
             for (index, product) in emitted {
-                placed[index].3 = Some(product);
+                placed[index].as_mut().expect("prepared miss").3 = Some(product);
             }
         }
         drop(cleanups);
-        if !self.retain {
-            crate::working_sets::release_unused_pages();
+        if let Some(source) = published {
+            source.release_request_packs();
         }
+        if self.retain && emitted_count != 0 {
+            // New objects have been staged as blobs, so emission doesn't
+            // overlap a generation of decoded linker inputs. Pin their pack
+            // ranges, not a second heap copy of the object bytes.
+            store.commit()?;
+        }
+        crate::working_sets::release_unused_pages();
         self.emitted += emitted_count;
         let mut members = Vec::with_capacity(placed.len());
-        for (identity, key, optimized, product) in placed {
+        for slot in placed {
+            let (identity, key, optimized, product) = slot.expect("every slot was prepared");
             let product = product.expect("every miss was emitted");
-            for (&hash, definition) in &product.definitions {
-                if self.retain {
-                    let loaded = definition
-                        .as_loaded()
-                        .expect("retained Place definitions are loaded")
-                        .clone();
-                    self.definitions.entry((optimized, hash)).or_insert(loaded);
-                }
-                self.glue.entry(hash).or_insert_with(|| definition.clone());
-            }
             if self.retain {
-                let loaded = product
-                    .member
-                    .as_loaded()
-                    .expect("retained Place members are loaded")
-                    .clone();
-                let retained_defs: Definitions = product
-                    .definitions
-                    .into_iter()
-                    .map(|(h, m)| {
-                        (
-                            h,
-                            m.as_loaded()
-                                .expect("retained Place definitions are loaded")
-                                .clone(),
-                        )
-                    })
-                    .collect();
+                let loaded = product.member.into_loaded(store, &self.reads)?;
+                let mut retained_defs = Definitions::new();
+                for (hash, definition) in product.definitions {
+                    use std::collections::btree_map::Entry;
+                    let member = match self.definitions.entry((optimized, hash)) {
+                        Entry::Occupied(entry) => entry.get().clone(),
+                        Entry::Vacant(entry) => entry
+                            .insert(definition.into_loaded(store, &self.reads)?)
+                            .clone(),
+                    };
+                    self.glue
+                        .entry(hash)
+                        .or_insert_with(|| PlaceMember::Loaded(member.clone()));
+                    retained_defs.insert(hash, member);
+                }
                 members.push((
                     identity,
                     PlaceMember::Loaded(loaded.clone()),
@@ -577,6 +577,9 @@ impl Members {
                     },
                 );
             } else {
+                for (hash, definition) in product.definitions {
+                    self.glue.entry(hash).or_insert(definition);
+                }
                 members.push((identity, product.member, product.sites));
             }
         }

@@ -165,7 +165,7 @@ impl Installed {
                             return Err(InstanceStop::OutsideReached(id.definition.clone()));
                         }
                     };
-                    let unit = Some((instance.code.clone(), annex));
+                    let unit = Some((instance.code.shared(), annex));
                     walked.insert(
                         id.clone(),
                         Some(Walked {

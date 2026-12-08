@@ -44,22 +44,14 @@ impl BodyPackCache {
     }
 }
 
-/// The packs one dev request has read, each read from the store once. Admission
-/// takes the verified bytes; projection, facts and emission take the decoded
-/// chunk. [`RequestHold`] drops both at the reply.
-#[derive(Default)]
-struct RequestPacks {
-    bytes: BTreeMap<ContentHash, Arc<[u8]>>,
-    decoded: BTreeMap<u32, Arc<PackedClosure>>,
-}
-
 pub(crate) struct BodySource {
     backend: BodySourceBackend,
     packs: Arc<[ObjectRef]>,
     pack_cache: Mutex<BodyPackCache>,
-    /// A dev request's held packs, from [`Self::store_request`] until its
-    /// [`RequestHold`] drops; reads after that take `pack_cache`.
-    request: Mutex<Option<RequestPacks>>,
+    /// Only verified compressed bytes cross assembly phases. Decoded chunks
+    /// (including on dev requests) are only held by the single-pack cache
+    /// and its in-flight readers.
+    request: Mutex<Option<BTreeMap<ContentHash, Arc<[u8]>>>>,
 }
 
 /// Drops a dev request's packs when the request ends, however it ends.
@@ -67,7 +59,7 @@ pub(crate) struct RequestHold<'a>(&'a BodySource);
 
 impl Drop for RequestHold<'_> {
     fn drop(&mut self) {
-        *self.0.request.lock().unwrap() = None;
+        self.0.release_request_packs();
     }
 }
 
@@ -85,15 +77,15 @@ impl BodySource {
         }
     }
 
-    /// A store source for one dev request: every pack it reads is held, read
-    /// once, until its [`RequestHold`] drops.
+    /// A store source for one dev request: keep each pack's verified compressed
+    /// bytes until its [`RequestHold`] drops, so later phases need no store read.
     pub(crate) fn store_request(
         store: CodeStore,
         prepared: Option<CodeStore>,
         packs: &[ObjectRef],
     ) -> Self {
         Self {
-            request: Mutex::new(Some(RequestPacks::default())),
+            request: Mutex::new(Some(BTreeMap::new())),
             ..Self::store(store, prepared, packs)
         }
     }
@@ -214,7 +206,12 @@ impl BodySource {
         self.pack_cache.lock().unwrap().recent = None;
     }
 
-    /// Hold this request's packs until the returned guard drops.
+    pub(crate) fn release_request_packs(&self) {
+        *self.request.lock().unwrap() = None;
+        self.clear_pack_cache();
+    }
+
+    /// Hold this request's packs until assembly finishes using them or the guard drops.
     pub(crate) fn hold_request(&self) -> RequestHold<'_> {
         RequestHold(self)
     }
@@ -231,11 +228,7 @@ impl BodySource {
         if kind != ObjectKind::Body || !self.packs.contains(object) {
             return read(kind, object, budget);
         }
-        let held = match &*self.request.lock().unwrap() {
-            None => return read(kind, object, budget),
-            Some(request) => request.bytes.get(&object.hash).cloned(),
-        };
-        if let Some(bytes) = held {
+        if let Some(bytes) = self.held_pack(object.hash) {
             budget.check().map_err(|e| {
                 AdmissionError::from(e).with_limit_context(None, Some(kind), Some(object.hash))
             })?;
@@ -243,11 +236,13 @@ impl BodySource {
         }
         let bytes = read(kind, object, budget)?;
         if let Some(request) = &mut *self.request.lock().unwrap() {
-            request
-                .bytes
-                .insert(object.hash, Arc::from(bytes.as_slice()));
+            request.insert(object.hash, Arc::from(bytes.as_slice()));
         }
         Ok(bytes)
+    }
+
+    fn held_pack(&self, hash: ContentHash) -> Option<Arc<[u8]>> {
+        self.request.lock().unwrap().as_ref()?.get(&hash).cloned()
     }
 
     #[cfg(test)]
@@ -260,45 +255,29 @@ impl BodySource {
             .packs
             .get(pack_idx as usize)
             .ok_or(AdmissionError::Malformed("body pack index out of range"))?;
-        let held = self
-            .request
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|request| request.decoded.get(&pack_idx).cloned());
-        if let Some(held) = held {
-            if let Some(pack) = held {
-                return Ok(pack);
-            }
-            let compressed = self.read_held(
-                ObjectKind::Body,
-                pack_ref,
-                &crate::code_admission::limits::local_budget().debit(),
-                |kind, object, _| self.read_verified(kind, object),
-            )?;
-            let decoded = Arc::new(packed::decode_pack(
-                &compressed,
-                pack_ref.hash,
-                &crate::code_admission::limits::local_budget().debit(),
-            )?);
-            if let Some(request) = &mut *self.request.lock().unwrap() {
-                request.bytes.remove(&pack_ref.hash);
-                return Ok(Arc::clone(
-                    request.decoded.entry(pack_idx).or_insert(decoded),
-                ));
-            }
-            return Ok(decoded);
-        }
         let slot = self.pack_cache.lock().unwrap().slot(pack_idx);
         let mut loaded = slot.lock().unwrap();
         if let Some(pack) = &*loaded {
             return Ok(Arc::clone(pack));
         }
-        let compressed = self.read_verified(ObjectKind::Body, pack_ref)?;
+        let held = self.held_pack(pack_ref.hash);
+        let read;
+        let compressed = match held.as_deref() {
+            Some(bytes) => bytes,
+            None => {
+                read = self.read_held(
+                    ObjectKind::Body,
+                    pack_ref,
+                    &crate::code_admission::limits::local_budget().debit(),
+                    |kind, object, _| self.read_verified(kind, object),
+                )?;
+                &read
+            }
+        };
         #[cfg(test)]
         self.pack_cache.lock().unwrap().loads.push(pack_idx);
         let decoded = Arc::new(packed::decode_pack(
-            &compressed,
+            compressed,
             pack_ref.hash,
             &crate::code_admission::limits::local_budget().debit(),
         )?);

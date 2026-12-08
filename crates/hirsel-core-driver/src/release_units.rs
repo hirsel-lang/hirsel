@@ -174,7 +174,7 @@ impl CheckProduct {
                         .expect("a kept row without a memo was made");
                     raw_bodies.insert(
                         made.code.body.hash,
-                        (Arc::clone(&instance.code), Arc::clone(&made.bytes)),
+                        (instance.code.clone(), Arc::clone(&made.bytes)),
                     );
                     codes.insert(identity.clone(), made.code);
                     next.insert(identity.clone(), row);
@@ -218,7 +218,7 @@ impl CheckProduct {
                 (
                     instance.annex(&sources)?,
                     Some(UnitModule::Encoded(
-                        Arc::clone(&instance.code),
+                        instance.code.shared(),
                         instance.values.clone(),
                     )),
                 )
@@ -242,7 +242,7 @@ impl CheckProduct {
             let annex_bytes: Arc<[u8]> = annex.encode().into();
             let code = if write_loose {
                 BodyRef::loose(
-                    store.put_shared(ObjectKind::Body, instance.body, &instance.code)?,
+                    store.put_shared(ObjectKind::Body, instance.body, &instance.code.shared())?,
                     store.put(ObjectKind::Annex, &annex_bytes)?,
                 )
             } else {
@@ -270,7 +270,7 @@ impl CheckProduct {
                     unit_row(instance, anchored, key, Some(made)),
                 );
             }
-            raw_bodies.insert(code.body.hash, (Arc::clone(&instance.code), annex_bytes));
+            raw_bodies.insert(code.body.hash, (instance.code.clone(), annex_bytes));
             codes.insert(identity.clone(), code);
             if let Some(module) = module {
                 units.insert(

@@ -45,6 +45,58 @@ fn concurrent_pack_readers_share_one_decoded_chunk() {
 }
 
 #[test]
+fn dev_request_keeps_verified_bytes_not_decoded_packs_between_phases() {
+    let fixture = Fixture::leaf();
+    let pair = fixture.recipe.bodies[0];
+    let body = &fixture.objects[&ObjectKey {
+        kind: ObjectKind::Body,
+        hash: pair.body.hash,
+    }];
+    let annex = &fixture.objects[&ObjectKey {
+        kind: ObjectKind::Annex,
+        hash: pair.annex.hash,
+    }];
+    let mut builder = hirsel_core_ir::normal::PackedClosureBuilder::default();
+    builder.add_body(pair.body.hash, body, annex).unwrap();
+    let compressed = packed::compress_pack(&builder.encode()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = CodeStore::new(dir.path());
+    let kind = ObjectKind::Body;
+    let object = store.put(kind, &compressed).unwrap();
+    let source = BodySource::store_request(store.clone(), None, &[object]);
+    let hold = source.hold_request();
+    let budget = crate::code_admission::limits::local_budget();
+    source
+        .read_held(kind, &object, &budget.debit(), |kind, object, budget| {
+            read_stored_object(&store, kind, object, budget)
+        })
+        .unwrap();
+    // Assembly uses the bytes admission authenticated, even if the store
+    // cannot reopen the pack between phases.
+    std::fs::remove_file(store.path(kind, object.hash)).unwrap();
+
+    let first = source.load_pack(0).unwrap();
+    let weak = Arc::downgrade(&first);
+    assert_eq!(
+        first.annex_bytes(first.find_body(pair.body.hash).unwrap()),
+        annex
+    );
+    drop(first);
+    source.clear_pack_cache();
+    assert!(weak.upgrade().is_none(), "phase kept a decoded pack alive");
+    let reread = source.load_pack(0).unwrap();
+    assert_eq!(
+        reread.annex_bytes(reread.find_body(pair.body.hash).unwrap()),
+        annex
+    );
+    drop(hold);
+    assert!(matches!(
+        source.load_pack(0),
+        Err(AdmissionError::Missing(_))
+    ));
+}
+
+#[test]
 fn retained_serve_entry_releases_its_wire_debit() {
     let mut fixture = Fixture::leaf();
     let pair = fixture.recipe.bodies[0];
@@ -241,7 +293,7 @@ fn streaming_verify_bounds_live_decoded_bytes_and_formats_rich_limit_context() {
 /// member-local cut rule, and a fresh publisher's output for the same items.
 #[test]
 fn an_edited_member_reencodes_only_its_pack_chunk() {
-    use crate::code_admission::packed::{PackItem, pack_bodies};
+    use crate::code_admission::packed::{PackItem, pack_body_bytes};
     let items = |edited: usize| -> Vec<PackItem> {
         (0..64)
             .map(|i| {
@@ -271,18 +323,18 @@ fn an_edited_member_reencodes_only_its_pack_chunk() {
     };
     let dir = tempfile::tempdir().unwrap();
     let store = CodeStore::new(dir.path());
-    let (before, _) = pack_bodies(&store, items(usize::MAX)).unwrap();
+    let (before, _) = pack_body_bytes(&store, items(usize::MAX)).unwrap();
     assert!(before.len() >= 4, "{} chunks", before.len());
-    let (after, assignment) = pack_bodies(&store, items(7)).unwrap();
+    let (after, assignment) = pack_body_bytes(&store, items(7)).unwrap();
     let kept = after.iter().filter(|pack| before.contains(pack)).count();
     assert_eq!((after.len(), kept), (before.len(), before.len() - 1));
 
     let resident_dir = tempfile::tempdir().unwrap();
     let resident = CodeStore::new(resident_dir.path());
     let request = crate::working_sets::DevRequest::begin();
-    pack_bodies(&resident, items(usize::MAX)).unwrap();
+    pack_body_bytes(&resident, items(usize::MAX)).unwrap();
     crate::meter::trace::begin();
-    let (warm, warm_assignment) = pack_bodies(&resident, items(7)).unwrap();
+    let (warm, warm_assignment) = pack_body_bytes(&resident, items(7)).unwrap();
     let encoded = crate::meter::trace::work("recipe packs encoded");
     drop(request);
     assert_eq!((warm, warm_assignment, encoded), (after, assignment, 1));
@@ -297,7 +349,7 @@ fn an_edited_member_reencodes_only_its_pack_chunk() {
 #[test]
 fn resident_admission_replays_unchanged_packs_and_keeps_durable_refusals() {
     use crate::code_admission::DevFrames;
-    use crate::code_admission::packed::{PackItem, pack_bodies};
+    use crate::code_admission::packed::{PackItem, pack_body_bytes};
     use crate::meter::trace;
     use hirsel_core_ir::address::{Group, Member};
     use hirsel_core_ir::release_recipe::InlineGroup;
@@ -414,7 +466,7 @@ fn resident_admission_replays_unchanged_packs_and_keeps_durable_refusals() {
     let publish_packs = |recipe: &mut Recipe, items: &[PackItem]| {
         let mut packs = Vec::new();
         for chunk in items.chunks(10) {
-            let (chunk_packs, _) = pack_bodies(&store, chunk.to_vec()).unwrap();
+            let (chunk_packs, _) = pack_body_bytes(&store, chunk.to_vec()).unwrap();
             assert_eq!(chunk_packs.len(), 1);
             packs.push((
                 chunk_packs[0],
@@ -698,7 +750,7 @@ fn packed_closure_and_inline_groups_collapse_objects_and_bytes_with_exact_refusa
     let store_dir = tempfile::tempdir().unwrap();
     let store = CodeStore::new(store_dir.path());
     let (packs, body_to_pack) =
-        crate::code_admission::packed::pack_bodies(&store, to_pack.clone()).unwrap();
+        crate::code_admission::packed::pack_body_bytes(&store, to_pack.clone()).unwrap();
     assert!(
         !packs.is_empty() && packs.len() <= 4,
         "40-body closure collapses into a handful of pack chunks (got {})",

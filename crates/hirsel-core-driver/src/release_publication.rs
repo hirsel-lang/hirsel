@@ -536,7 +536,7 @@ impl CheckProduct {
                     )?;
                     inline_groups.insert(inline_group.hash, inline_group);
                     bodies.insert(adapter.code.body.hash, adapter.code);
-                    raw_bodies.insert(adapter.code.body.hash, (adapter_body, adapter_annex));
+                    raw_bodies.insert(adapter.code.body.hash, (adapter_body.into(), adapter_annex));
                 }
                 toolchain.extend(
                     released
@@ -640,31 +640,29 @@ impl CheckProduct {
         }
         drop(prepared_phase);
         let pack_phase = crate::meter::trace::span("recipe pack inputs");
+        use crate::code_admission::packed;
         let mut to_pack = Vec::new();
         for (&hash, pair) in &bodies {
-            let (body_bytes, annex_bytes) = if let Some(payload) = raw_bodies.remove(&hash) {
-                payload
-            } else {
-                use std::io::Read;
-                let mut body = Vec::new();
-                store
-                    .open(ObjectKind::Body, pair.body.hash)?
-                    .read_to_end(&mut body)?;
-                let mut annex = Vec::new();
-                store
-                    .open(ObjectKind::Annex, pair.annex.hash)?
-                    .read_to_end(&mut annex)?;
-                (Arc::from(body), Arc::from(annex))
-            };
-            if covered_by_prepared.contains(&hash) {
+            let covered = covered_by_prepared.contains(&hash);
+            let mut payload = raw_bodies.remove(&hash);
+            if payload.is_none() && (covered || !store.is_cache()) {
+                // Durable stores must still read loose files. A cache memo has
+                // already checked both pack entries; read them only on a miss.
+                payload = Some((
+                    Arc::<[u8]>::from(packed::read(store, ObjectKind::Body, pair.body)?).into(),
+                    packed::read(store, ObjectKind::Annex, pair.annex)?.into(),
+                ));
+            }
+            if covered {
+                let (body, annex) = payload.expect("prepared coverage has loose bytes");
                 if !store.contains(ObjectKind::Body, pair.body)? {
-                    store.put_shared(ObjectKind::Body, hash, &body_bytes)?;
+                    store.put_shared(ObjectKind::Body, hash, &body.shared())?;
                 }
                 if !store.contains(ObjectKind::Annex, pair.annex)? {
-                    store.put(ObjectKind::Annex, &annex_bytes)?;
+                    store.put(ObjectKind::Annex, &annex)?;
                 }
             } else {
-                to_pack.push((pair.body, pair.annex, body_bytes, annex_bytes));
+                to_pack.push((pair.body, pair.annex, payload));
             }
         }
         drop(pack_phase);
@@ -835,7 +833,7 @@ pub(super) struct Released {
     memos: Hits,
     groups: Vec<ObjectRef>,
     inline_groups: Vec<wire::InlineGroup>,
-    raw_bodies: BTreeMap<ContentHash, (Arc<[u8]>, Arc<[u8]>)>,
+    raw_bodies: BTreeMap<ContentHash, crate::code_admission::packed::Payload>,
     addresses: Arc<BTreeMap<Identity, ContentHash>>,
     /// The source rows of the files the units' sites are in.
     pub(super) files: Vec<wire::SourceRow>,

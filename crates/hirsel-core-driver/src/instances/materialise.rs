@@ -40,9 +40,9 @@ impl MaterializedModule {
     pub(super) fn is_decoded(&self) -> bool {
         self.decoded.get().is_some()
     }
-    pub(super) fn ir(&self, code: &[u8], values: &Bindings) -> &Module {
+    pub(super) fn ir(&self, code: &BodyCode, values: &Bindings) -> &Module {
         self.decoded.get_or_init(|| {
-            let mut module = self.sites.restore(code);
+            let mut module = self.sites.restore(&code.bytes());
             bind_values(&mut module, values.as_deref().unwrap_or_default());
             module
         })
@@ -51,13 +51,13 @@ impl MaterializedModule {
     /// recipe shared by the request's tests never holds its decoding.
     pub(super) fn transient<'a>(
         &'a self,
-        code: &[u8],
+        code: &BodyCode,
         values: &Bindings,
     ) -> std::borrow::Cow<'a, Module> {
         use std::borrow::Cow;
         self.decoded.get().map_or_else(
             || {
-                let mut module = self.sites.restore(code);
+                let mut module = self.sites.restore(&code.bytes());
                 bind_values(&mut module, values.as_deref().unwrap_or_default());
                 Cow::Owned(module)
             },
@@ -76,7 +76,7 @@ pub(crate) struct Materialised {
     pub(super) children: Arc<[Child]>,
     pub(super) externals: Arc<[(hirsel_core_ir::FuncId, Identity)]>,
     pub(super) body: ContentHash,
-    pub(super) code: Arc<[u8]>,
+    pub(super) code: BodyCode,
     pub(super) slots: Arc<[Identity]>,
     pub(super) signatures: Arc<CodeSignatures>,
     pub(super) adapters: Arc<[Adapter]>,
@@ -263,7 +263,7 @@ pub(super) fn materialise(
         children: built.children.into(),
         externals: externals.into(),
         body,
-        code: built.code.bytes.into(),
+        code: BodyCode::new(built.code.bytes),
         slots: slots.into(),
         signatures: Arc::new(signatures),
         adapters: adapters.into(),

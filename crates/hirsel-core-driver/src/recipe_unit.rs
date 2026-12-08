@@ -165,9 +165,10 @@ pub(in crate::native) fn prepare_std_unit(
             len: bytes.len() as u64,
         },
     );
+    let body_bytes = instance.code.shared();
     let unit = Unit {
         code,
-        module: UnitModule::Encoded(Arc::clone(&instance.code), instance.values.clone()),
+        module: UnitModule::Encoded(Arc::clone(&body_bytes), instance.values.clone()),
         values: instance.values.clone(),
         annex: Arc::new(annex),
         builtins: instance_builtins(instance),
@@ -185,7 +186,7 @@ pub(in crate::native) fn prepare_std_unit(
             .into_iter()
             .collect(),
         code,
-        body: spool.put(&instance.code, crate::store::checksum(&instance.code))?,
+        body: spool.put(&body_bytes, crate::store::checksum(&body_bytes))?,
         annex: spool.put(&bytes, crate::store::checksum(&bytes))?,
         builtins: unit.builtins,
         values: unit.values,

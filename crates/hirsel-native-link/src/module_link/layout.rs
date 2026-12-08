@@ -11,7 +11,7 @@ pub struct Text(TextStorage);
 enum TextStorage {
     Owned(Vec<u8>),
     Shared {
-        base: Arc<Vec<u8>>,
+        base: Arc<text::TextBuffer>,
         patches: Vec<(usize, Vec<u8>)>,
     },
 }
@@ -21,7 +21,7 @@ impl Text {
         Self(TextStorage::Owned(bytes))
     }
 
-    pub(super) fn shared(bytes: Vec<u8>) -> Self {
+    pub(super) fn shared(bytes: text::TextBuffer) -> Self {
         Self(TextStorage::Shared {
             base: Arc::new(bytes),
             patches: Vec::new(),
@@ -34,26 +34,13 @@ impl Text {
         };
         bytes
     }
-
-    pub(super) fn into_vec(self) -> Vec<u8> {
-        match self.0 {
-            TextStorage::Owned(bytes) => bytes,
-            TextStorage::Shared { base, patches } => {
-                let mut bytes = Arc::try_unwrap(base).unwrap_or_else(|arc| (*arc).clone());
-                for (start, patch) in patches {
-                    bytes[start..start + patch.len()].copy_from_slice(&patch);
-                }
-                bytes
-            }
-        }
-    }
 }
 
 impl hirsel_mod::TextBand for Text {
     fn byte_len(&self) -> usize {
         match &self.0 {
             TextStorage::Owned(bytes) => bytes.len(),
-            TextStorage::Shared { base, .. } => base.len(),
+            TextStorage::Shared { base, .. } => base.len,
         }
     }
 
@@ -61,37 +48,40 @@ impl hirsel_mod::TextBand for Text {
         match self.0 {
             TextStorage::Owned(bytes) => out.write_all(&bytes),
             TextStorage::Shared { base, patches } => {
-                let mut end = 0;
-                for (start, bytes) in patches {
-                    out.write_all(&base[end..start])?;
-                    out.write_all(&bytes)?;
-                    end = start + bytes.len();
+                let mut scratch = vec![0; base.len.min(hirsel_mod::BLOCK)];
+                for start in (0..base.len).step_by(hirsel_mod::BLOCK) {
+                    let len = scratch.len().min(base.len - start);
+                    let block = &mut scratch[..len];
+                    base.copy_range(start, block);
+                    patch_range(&patches, start, block);
+                    out.write_all(block)?;
                 }
-                out.write_all(&base[end..])
+                Ok(())
             }
         }
     }
 
     fn copy_range(&self, start: usize, dst: &mut [u8]) {
-        let end = start + dst.len();
         match &self.0 {
-            TextStorage::Owned(bytes) => dst.copy_from_slice(&bytes[start..end]),
+            TextStorage::Owned(bytes) => dst.copy_from_slice(&bytes[start..start + dst.len()]),
             TextStorage::Shared { base, patches } => {
-                dst.copy_from_slice(&base[start..end]);
-                let first =
-                    patches.partition_point(|(p_start, p_bytes)| p_start + p_bytes.len() <= start);
-                for (p_start, p_bytes) in &patches[first..] {
-                    if *p_start >= end {
-                        break;
-                    }
-                    let p_end = p_start + p_bytes.len();
-                    let lo = (*p_start).max(start);
-                    let hi = p_end.min(end);
-                    dst[lo - start..hi - start]
-                        .copy_from_slice(&p_bytes[lo - p_start..hi - p_start]);
-                }
+                base.copy_range(start, dst);
+                patch_range(patches, start, dst);
             }
         }
+    }
+}
+
+fn patch_range(patches: &[(usize, Vec<u8>)], start: usize, dst: &mut [u8]) {
+    let end = start + dst.len();
+    let first = patches.partition_point(|(offset, bytes)| offset + bytes.len() <= start);
+    for (offset, bytes) in &patches[first..] {
+        if *offset >= end {
+            break;
+        }
+        let lo = (*offset).max(start);
+        let hi = (offset + bytes.len()).min(end);
+        dst[lo - start..hi - start].copy_from_slice(&bytes[lo - offset..hi - offset]);
     }
 }
 
@@ -244,10 +234,10 @@ impl Layout {
 /// other member's resolution can read the old or the new name.
 #[derive(Default)]
 pub(super) struct Names {
-    /// The definition every global name resolved to.
-    pub(super) defined: FxHashMap<Box<[u8]>, reuse::DefinedGlobal>,
-    /// The names a member leaves undefined or more than one member defines.
-    pub(super) shared: FxHashSet<Box<[u8]>>,
+    /// Global definitions in name-hash order; their bytes live in the members.
+    pub(super) defined: Vec<reuse::DefinedGlobal>,
+    /// Debug aliases a member leaves undefined or more than one member defines.
+    pub(super) shared_aliases: FxHashSet<Box<[u8]>>,
 }
 
 pub(super) struct Linked {
@@ -348,8 +338,9 @@ impl Layout {
                     }
             })
         };
+        let headers = HeaderStore::Loaded(&self.members);
         let read = |name: &[u8]| {
-            linked.names.shared.contains(name) || name.ends_with(suffix) || rooted(name)
+            linked.names.shared_aliases.contains(name) || name.ends_with(suffix) || rooted(name)
         };
         let mut renamed = FxHashSet::default();
         let mut patches = Vec::new();
@@ -399,10 +390,12 @@ impl Layout {
                 if old.global()
                     && (linked
                         .names
-                        .defined
-                        .get(old_name)
-                        .is_none_or(|def| def.object != object || def.symbol != index)
-                        || linked.names.defined.contains_key(new_name)
+                        .get(&headers, prior.header.symbol_hashed_name(old))
+                        .is_none_or(|def| def.location() != (object, SymbolIndex(index)))
+                        || linked
+                            .names
+                            .get(&headers, next.header.symbol_hashed_name(new))
+                            .is_some()
                         || read(old_name)
                         || read(new_name)
                         || !renamed.insert(new_name))
@@ -487,13 +480,11 @@ impl Layout {
         let mut text_align = u64::from(image.header.text_align);
         // The compared relocations name the prior link's symbols, so resolve them
         // through its members and names as that link did.
-        let headers = HeaderStore::Loaded(&self.members);
         let global = |name: PrehashedName<'_>| {
             linked
                 .names
-                .defined
-                .get(name.bytes)
-                .map(|def| (def.object, SymbolIndex(def.symbol)))
+                .get(&headers, name)
+                .map(reuse::DefinedGlobal::location)
         };
         let mut edit_dirty = EditDirty::default();
         for (band, range, raw, relocated) in patches {
