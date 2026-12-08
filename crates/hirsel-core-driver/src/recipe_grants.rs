@@ -355,6 +355,7 @@ mod tests {
             })
             .collect();
         let parameters = fields.map(|(_, ty, name)| EntryParameter {
+            hub: None,
             ty: ty.into(),
             name: name.into(),
         });

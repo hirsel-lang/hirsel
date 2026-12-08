@@ -45,8 +45,12 @@ pub(crate) fn bind_entry(p: &mut Program<'_>, entry: &DefPath) -> EntryBinding {
                     ty.push_str(&p.decls[interface.index()].path.to_string());
                     ty.push(']');
                 }
+                let hub = (ty == "core@1/places/Hub")
+                    .then(|| crate::compute::hub_schemas(p, args))
+                    .transpose()?;
                 Ok(EntryParameter {
                     ty,
+                    hub,
                     name: p.index.symbols.text(param.name).to_owned(),
                 })
             })
@@ -91,7 +95,7 @@ pub struct EntryRecord {
     pub abi: Result<EntryAbi, String>,
     pub(super) cleanup: Option<Identity>,
 }
-pub(super) const ENTRY_SCHEMA: u32 = 2;
+pub(super) const ENTRY_SCHEMA: u32 = 3;
 pub fn entry_record(store: &Store, key: ContentHash) -> io::Result<Option<EntryRecord>> {
     let record: Option<EntryRecord> = store.get(key)?.as_deref().and_then(crate::decode);
     Ok(record.filter(|r| r.schema == ENTRY_SCHEMA))

@@ -24,17 +24,27 @@ pub(super) fn checked(
     codecs: &mut BTreeSet<Identity>,
     resolver: &mut Resolver,
 ) -> Result<Schema, &'static str> {
-    let mut builder = Builder {
-        program,
-        codecs,
-        types: Local::new(&program.types),
-        resolver,
-        depth: 0,
-        indexes: BTreeMap::new(),
-        definitions: Vec::new(),
+    Builder::new(program, Some((codecs, resolver))).schema(ty)
+}
+
+/// Preserve both sides of a typed Hub slot before entry lowering erases its arguments.
+pub(crate) fn hub_schemas(
+    program: &Program<'_>,
+    types: &[TyId],
+) -> Result<hirsel_core_ir::normal::HubSchemas, &'static str> {
+    let [argument, result] = types else {
+        return Err("Hub requires its argument and result types");
     };
-    let root = builder.ty(ty)?;
-    Ok(Schema::value(root, builder.definitions))
+    let schema = |ty| {
+        Builder::new(program, None)
+            .schema(ty)?
+            .to_bytes()
+            .map_err(|_| "invalid Hub codec schema")
+    };
+    Ok(hirsel_core_ir::normal::HubSchemas {
+        argument: schema(*argument)?,
+        result: schema(*result)?,
+    })
 }
 
 /// The frame an open returns: nothing, or `Result[(), E]` for an open that
@@ -45,34 +55,43 @@ pub(super) fn opened(
     codecs: &mut BTreeSet<Identity>,
     resolver: &mut Resolver,
 ) -> Result<Schema, &'static str> {
-    let mut builder = Builder {
-        program,
-        codecs,
-        types: Local::new(&program.types),
-        resolver,
-        depth: 0,
-        indexes: BTreeMap::new(),
-        definitions: Vec::new(),
-    };
+    let mut builder = Builder::new(program, Some((codecs, resolver)));
     let mut ty = builder.types.mk(TyKind::Unit);
     if let Some((result, error)) = error {
         ty = builder.types.mk(TyKind::Adt(result, vec![ty, error]));
     }
-    let root = builder.ty(ty)?;
-    Ok(Schema::value(root, builder.definitions))
+    builder.schema(ty)
 }
 
 struct Builder<'a, 'p> {
     program: &'a Program<'p>,
-    codecs: &'a mut BTreeSet<Identity>,
-    resolver: &'a mut Resolver,
+    implementations: Option<(&'a mut BTreeSet<Identity>, &'a mut Resolver)>,
     types: Local<'a>,
     depth: u32,
     indexes: BTreeMap<TyId, usize>,
     definitions: Vec<Value>,
 }
 
-impl Builder<'_, '_> {
+impl<'a, 'p> Builder<'a, 'p> {
+    fn new(
+        program: &'a Program<'p>,
+        implementations: Option<(&'a mut BTreeSet<Identity>, &'a mut Resolver)>,
+    ) -> Self {
+        Self {
+            program,
+            types: Local::new(&program.types),
+            implementations,
+            depth: 0,
+            indexes: BTreeMap::new(),
+            definitions: Vec::new(),
+        }
+    }
+
+    fn schema(mut self, ty: TyId) -> Result<Schema, &'static str> {
+        let root = self.ty(ty)?;
+        Ok(Schema::value(root, self.definitions))
+    }
+
     fn ty(&mut self, ty: TyId) -> Result<Value, &'static str> {
         if self.depth == hirsel_core_front::TYPE_DEPTH {
             return Err("compiler resource limit on value schema nesting");
@@ -164,12 +183,15 @@ impl Builder<'_, '_> {
             }
             _ => return Err("no owned value codec"),
         };
+        let Some((codecs, _)) = &mut self.implementations else {
+            return Ok(row);
+        };
         for action in ["take", "put"] {
             let path = DefPath::from_full(&format!("std@1/codec/{action}_{name}")).unwrap();
             if p.function(&path).is_none() {
                 return Err("missing toolchain value codec");
             }
-            self.codecs.insert(Identity::plain(path));
+            codecs.insert(Identity::plain(path));
         }
         Ok(row)
     }
@@ -180,8 +202,11 @@ impl Builder<'_, '_> {
     }
 
     fn function(&mut self, path: DefPath, args: &[TyId]) -> Result<(), &'static str> {
+        let Some((codecs, resolver)) = &mut self.implementations else {
+            return Ok(());
+        };
         if args.is_empty() {
-            self.codecs.insert(Identity::plain(path));
+            codecs.insert(Identity::plain(path));
         } else {
             let mut emitter = hirsel_core_front::Emitter::new();
             let function = emitter.closed_function(self.program, &mut self.types, &path, args)?;
@@ -190,9 +215,8 @@ impl Builder<'_, '_> {
                 &emitter.module,
                 &[hirsel_core_ir::normal::Slot::External(function)],
             );
-            self.resolver.add(&children);
-            self.codecs
-                .insert(children.into_iter().next().unwrap().identity);
+            resolver.add(&children);
+            codecs.insert(children.into_iter().next().unwrap().identity);
         }
         Ok(())
     }
@@ -204,7 +228,7 @@ impl Builder<'_, '_> {
         let decl = &self.program.decls[id.index()];
         let codec = decl
             .codec()
-            .filter(|c| c.maker.is_some())
+            .filter(|c| self.implementations.is_none() || c.maker.is_some())
             .ok_or(NOT_CODEC)?;
         let index = self.definitions.len();
         self.indexes.insert(ty, index);

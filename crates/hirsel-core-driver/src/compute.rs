@@ -12,6 +12,7 @@ mod calls;
 #[cfg(test)]
 mod packet_fixture;
 mod schema;
+pub(crate) use schema::hub_schemas;
 mod signature;
 mod walk;
 

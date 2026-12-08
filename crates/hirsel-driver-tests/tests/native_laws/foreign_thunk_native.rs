@@ -245,6 +245,7 @@ fn f5 = n5 g5 extern
     let plan_abi = fixture_entry_abi(
         hirsel_core_layout::Recipe::clone(&hirsel_core_layout::compute(&module.types).unwrap()[0]),
         vec![EntryParameter {
+            hub: None,
             ty: "core@1/core/Foreign[ffi_laws@1/laws/Laws]".into(),
             name: "f".into(),
         }],

@@ -85,7 +85,7 @@ fn append_entry[T](mut out: Bytes, c: std.codec.Codec[T]) {
         .unwrap();
     }
     source.push_str(
-        "pub fn std_schemas(out: Stdout) -> Result[(), Exit] waits {\n    let mut buf: Bytes = list.new()\n",
+        "pub fn std_schemas(out: Stdout, vendor: places.Hub[Sum, Rec]) -> Result[(), Exit] waits {\n    let mut buf: Bytes = list.new()\n",
     );
     for (name, ty) in &types {
         writeln!(
@@ -149,6 +149,10 @@ fn append_entry[T](mut out: Bytes, c: std.codec.Codec[T]) {
         checked.resources,
         checked.incomplete
     );
+    let slots = &checked.entry_decl(&entry).unwrap().parameters;
+    assert!(slots[0].hub.is_none());
+    assert_eq!(slots[1].name, "vendor");
+    let vendor = slots[1].hub.as_ref().unwrap();
     let root = Identity::plain(entry);
     let units = checked.units([root.clone()], 100_000).unwrap();
     let mut revisions: hirsel_core_eval::Revisions = units
@@ -176,7 +180,7 @@ fn append_entry[T](mut out: Bytes, c: std.codec.Codec[T]) {
     let report = hirsel_core_eval::run_entry(
         &module,
         function,
-        &[0],
+        &[0, 0],
         u64::MAX,
         hirsel_core_eval::Nans::Canonical,
         (dest_size > 0).then_some(destination.as_mut_slice()),
@@ -212,9 +216,16 @@ fn append_entry[T](mut out: Bytes, c: std.codec.Codec[T]) {
             export.parameters[0], oracle,
             "{name}: compute ABI schema differs from std.codec.of()"
         );
+        assert_eq!(
+            export.parameters[0].to_bytes().unwrap(),
+            schema_bytes,
+            "{name}: canonical checked schema bytes differ from std.codec.schema"
+        );
         std_results.insert(name.clone(), (schema_bytes, fp));
     }
     assert_eq!(at, raw.len());
+    assert_eq!(vendor.argument, std_results["sum"].0);
+    assert_eq!(vendor.result, std_results["rec"].0);
 
     for (simd_name, arr_name) in &simd_pairs {
         assert_eq!(

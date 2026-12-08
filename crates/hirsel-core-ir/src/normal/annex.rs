@@ -34,11 +34,33 @@ impl Wire for ExportDeclaration {
     }
 }
 
+/// The exact value codecs required by one child-to-Hub parameter.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HubSchemas {
+    pub argument: Vec<u8>,
+    pub result: Vec<u8>,
+}
+
+impl Wire for HubSchemas {
+    fn write(&self, out: &mut Write<'_, '_, '_>) {
+        self.argument.write(out);
+        self.result.write(out);
+    }
+
+    fn read(input: &mut Read<'_, '_>) -> DecodeResult<Self> {
+        Ok(Self {
+            argument: Wire::read(input)?,
+            result: Wire::read(input)?,
+        })
+    }
+}
+
 /// A parameter of the checked entry declaration, before lowering to a word.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntryParameter {
     pub ty: String,
     pub name: String,
+    pub hub: Option<HubSchemas>,
 }
 
 impl EntryParameter {
@@ -73,13 +95,17 @@ impl Wire for EntryParameter {
     fn write(&self, out: &mut Write<'_, '_, '_>) {
         self.ty.write(out);
         self.name.write(out);
+        self.hub.write(out);
     }
 
     fn read(input: &mut Read<'_, '_>) -> DecodeResult<Self> {
-        Ok(Self {
-            ty: Wire::read(input)?,
-            name: Wire::read(input)?,
-        })
+        let ty = String::read(input)?;
+        let name = String::read(input)?;
+        let hub = Option::<HubSchemas>::read(input)?;
+        if (ty == "core@1/places/Hub") != hub.is_some() {
+            return Err(DecodeError::Malformed("Hub parameter schema pair"));
+        }
+        Ok(Self { ty, name, hub })
     }
 }
 

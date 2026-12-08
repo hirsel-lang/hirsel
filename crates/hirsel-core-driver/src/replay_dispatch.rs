@@ -60,6 +60,7 @@ impl Publication {
             .into_iter()
             .zip(grants)
             .map(|(name, kind)| EntryParameter {
+                hub: None,
                 ty: format!("core@1/core/{}", grant_name(kind)),
                 name: name.into(),
             })

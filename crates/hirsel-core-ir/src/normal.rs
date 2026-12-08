@@ -40,8 +40,8 @@ pub(crate) fn closure_hash(
 
 pub const VERSION: u16 = 8;
 pub const BODY_HASH_DOMAIN: &str = "hirsel.code-body.v8";
-pub const ANNEX_HASH_DOMAIN: &str = "hirsel.code-annex.v9";
-const ANNEX_MAGIC: &[u8] = b"HIRANNEX\0\x09\x00";
+pub const ANNEX_HASH_DOMAIN: &str = "hirsel.code-annex.v10";
+const ANNEX_MAGIC: &[u8] = b"HIRANNEX\0\x0a\x00";
 const SIGNATURE_DOMAIN: &str = "hirsel.code-signature.v3";
 
 mod plan;
@@ -57,7 +57,7 @@ pub use retained::{assembly_module, prepare_retained_assembly, retain, retained_
 mod annex;
 pub(crate) mod wire;
 use annex::annex_in_order;
-pub use annex::{Annex, EntryParameter, ExportDeclaration, Site};
+pub use annex::{Annex, EntryParameter, ExportDeclaration, HubSchemas, Site};
 use charge::{PlanMeter, reserve};
 pub(crate) use charge::{charge_identity, charge_shape};
 use wire::{Read, StreamSink, Tagged, Wire, Write};

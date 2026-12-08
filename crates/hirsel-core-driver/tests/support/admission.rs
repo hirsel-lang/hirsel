@@ -310,6 +310,7 @@ impl Fixture {
             externs,
             code,
             vec![EntryParameter {
+                hub: None,
                 ty: format!("core@1/core/Foreign[{interface}]"),
                 name: "f".into(),
             }],

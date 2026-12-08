@@ -19,6 +19,7 @@ pub mod hirsel;
 mod protocol;
 mod publish;
 mod rust;
+mod schema_wire;
 use binding::{BindingIr, EntryBinding};
 pub use binding::{CollectionKind, EntryKind, HookRole, SlotKind};
 mod describe;
