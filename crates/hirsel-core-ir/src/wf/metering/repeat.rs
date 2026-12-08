@@ -297,7 +297,8 @@ fn repeat_shape(
         return Ok(None);
     };
     // The trip count: `bound` from zero, or `count` from `initial` to
-    // `initial + count` (a wrapped end runs no iteration). An unknown count is
+    // `initial + count`. An overflowed end, wrapped or checked, is below
+    // `initial + count`, so it runs fewer iterations. An unknown count is
     // an SSA value; the charge must name that same value with nothing
     // redefining it in between, so no memory read stands in for the charge.
     let elements = |count: ValueId| match facts.constant(count) {
@@ -308,7 +309,7 @@ fn repeat_shape(
         (
             Some(Inst::IntArith {
                 op: ArithOp::Add,
-                mode: ArithMode::Wrapping,
+                mode: ArithMode::Wrapping | ArithMode::Checked,
                 left,
                 right: count,
                 ..

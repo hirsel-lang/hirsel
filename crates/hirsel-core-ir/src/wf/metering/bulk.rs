@@ -203,8 +203,11 @@ impl<'a> Facts<'a> {
         work: Work,
         budget: &Debit<'_>,
     ) -> Result<bool, Error> {
-        // `after`, when given, must be defined between the charge and the use.
+        // `after`, when given, must be defined on the chain that the charge and
+        // the use share: between them, or above the charge. No block on that
+        // chain repeats, so `after` and the charged length are one activation.
         let mut defined = after.is_none();
+        let mut paid = false;
         // The length's defining activation must survive from the charge to use.
         // A repeated block on a unique-predecessor chain has no other entry.
         for _ in 0..=b.blocks.len() {
@@ -213,6 +216,14 @@ impl<'a> Facts<'a> {
             let rows = block.insts.get(&b.insts).unwrap_or_default();
             for row in rows[..before].iter().rev() {
                 budget.check()?;
+                let defines_after =
+                    matches!(row, Inst::IntArith { result, .. } if Some(*result) == after);
+                if paid {
+                    if defines_after {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 if let Inst::Call { call } = row {
                     let call = &b.calls[call.index()];
                     let Some([Arg::Value(units), Arg::Value(shift), Arg::Value(weight)]) =
@@ -220,11 +231,18 @@ impl<'a> Facts<'a> {
                     else {
                         return Ok(false);
                     };
-                    return Ok(call.callee == Callee::Runtime(RtOp::WorkSteps)
-                        && defined
+                    if !(call.callee == Callee::Runtime(RtOp::WorkSteps)
                         && self.bytes(*units).covers(needed)
                         && self.constant(*shift) == Some(u64::from(work.shift))
-                        && self.constant(*weight) == Some(work.weight));
+                        && self.constant(*weight) == Some(work.weight))
+                    {
+                        return Ok(false);
+                    }
+                    if defined {
+                        return Ok(true);
+                    }
+                    paid = true;
+                    continue;
                 }
                 if !matches!(
                     row,
@@ -240,7 +258,7 @@ impl<'a> Facts<'a> {
                 ) {
                     return Ok(false);
                 }
-                defined |= matches!(row, Inst::IntArith { result, .. } if Some(*result) == after);
+                defined |= defines_after;
                 if let Some(n) = needed.count() {
                     if matches!(row,
                         Inst::Const{result,..} | Inst::Unary{result,..} | Inst::Binary{result,..} | Inst::IntArith{result,..}
@@ -252,7 +270,7 @@ impl<'a> Facts<'a> {
                     }
                 }
             }
-            if let Some(n) = needed.count() {
+            if !paid && let Some(n) = needed.count() {
                 for param in block.params.get(&b.pools.values).unwrap_or_default() {
                     budget.check()?;
                     if *param == n {

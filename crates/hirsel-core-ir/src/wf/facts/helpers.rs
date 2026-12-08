@@ -281,7 +281,7 @@ pub(super) fn is_sole_carrier_wrapper(m: &Module, t: TypeId) -> bool {
 }
 
 pub(super) fn build_pl(m: &Module, b: &Body, ats: &[Walked], roots: &Roots, a: AddressId) -> Pl {
-    let mut chunks: Vec<(bool, &[Step])> = Vec::new();
+    let mut chunks: Vec<(bool, AddressId)> = Vec::new();
     let mut cur = a;
     let base = loop {
         let Some(info) = b.addresses.get(cur.index()) else {
@@ -291,15 +291,14 @@ pub(super) fn build_pl(m: &Module, b: &Body, ats: &[Walked], roots: &Roots, a: A
                 cut: true,
             };
         };
-        let steps = info.steps.get(&b.pools.steps).unwrap_or_default();
         match roots.up(b, cur) {
             Some((x, hop)) => {
                 let loaded = matches!(hop, Some(super::super::roots::Hop::Loaded));
-                chunks.push((loaded, steps));
+                chunks.push((loaded, cur));
                 cur = x;
             }
             None => {
-                chunks.push((false, steps));
+                chunks.push((false, cur));
                 break info.base;
             }
         }
@@ -315,7 +314,10 @@ pub(super) fn build_pl(m: &Module, b: &Body, ats: &[Walked], roots: &Roots, a: A
         steps: Vec::new(),
         cut: false,
     };
-    let mut at = match base {
+    // An address not behind a loaded word starts at its base's walked place, as
+    // `places::address` types it: a pointer's place is its pointee's, not the
+    // place it was taken from, which can name the same storage as another row.
+    let base_at = |base: AddressBase| match base {
         AddressBase::Slot(s) => Some(places::stated(m, b.slots[s.index()])),
         AddressBase::Address(x) => Some(ats[x.index()].at.clone()),
         AddressBase::Value(v) => match b.values[v.index()] {
@@ -323,8 +325,11 @@ pub(super) fn build_pl(m: &Module, b: &Body, ats: &[Walked], roots: &Roots, a: A
             _ => None,
         },
     };
+    let mut at = None;
     let mut derefs = ats[a.index()].counted.iter().copied();
-    for (loaded, steps) in chunks {
+    for (loaded, chunk) in chunks {
+        let info = &b.addresses[chunk.index()];
+        let steps = info.steps.get(&b.pools.steps).unwrap_or_default();
         if loaded {
             let cur_at = at.take();
             let node = match &cur_at {
@@ -338,6 +343,8 @@ pub(super) fn build_pl(m: &Module, b: &Body, ats: &[Walked], roots: &Roots, a: A
                 }
                 other => deref_at(m, other),
             });
+        } else {
+            at = base_at(info.base);
         }
         for s in steps {
             let cur_at = at.take();
