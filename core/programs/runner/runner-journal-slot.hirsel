@@ -1,13 +1,16 @@
 // The private Fleet local_slot pair. A data stream begins with Bind, or with a park
 // wake's Lease (store, epoch, holder, prefix) and its Admit, then Bind when the wake
 // is refused (STORE-SPEC §12.11.16). Each Frame header is followed by exactly width raw
-// bytes. The other stream carries only reports towards the helper and only Store
+// bytes. A Sign (store, generation, epoch, digest) comes between frames once the slot
+// is bound, and the helper answers it on the data stream's other direction (§15.3).
+// The other stream carries only reports towards the helper and only Store
 // decisions towards the Place.
 type JournalData: codec + send =
     Bind(u64, u64, u64, String)
     | Frame(u64, u64)
     | Lease(u64, u64, u64, u64, u64, String)
     | Admit(bool)
+    | Sign(u64, u64, u64, u64, Inline[u8, 48])
 
 // A Store decision towards the Place: an ack, or a lease's answer.
 type JournalDecision: codec + send =
@@ -35,15 +38,19 @@ const SLOT_SEND_FRAMES_OVERHEAD: u64 = 1024
 const SLOT_HEADER_PUMP_BYTES: u64 = 4096
 
 // Helper-side `receive_frames` holds one assembled frame (`max_batch_bytes`),
-// one copied chunk (`slot_bytes / 2`), and the opening/wake prefix + reply
-// connections.
-const SLOT_RECEIVE_FRAMES_BYTES: u64 = 6144
+// one copied chunk (`slot_bytes / 2`), the opening/wake prefix + reply
+// connections, and one sign answer with its record and message (§15.3).
+const SLOT_RECEIVE_FRAMES_BYTES: u64 = 6144 + 2 * store.host_stream.SIGN_ANSWER_BYTES
 
 // Fixed-size `SlotReport` (`ReportHead` <= 264 B) and `JournalDecision`
 // (`WireLeased` <= 96 B) relay pump grants on both ends.
 const SLOT_REPORT_PUMP_BYTES: u64 = 2048
 
 const SLOT_DECISION_PUMP_BYTES: u64 = 1024
+
+// Child-side `receive_signs` holds one encoded `SignAnswer` (at most
+// `SIGN_ANSWER_BYTES`), its decoded copy and its reply route.
+const SLOT_SIGN_PUMP_BYTES: u64 = 3072
 
 // Parent task room in `export_journal_slot` for `SlotGrant`, its wire encoding,
 // and the three one-slot coordination channels.
@@ -68,7 +75,9 @@ pub fn import_slot_pump_bytes(slot_bytes: u64) -> u64 {
     charged_task(send_frames_grant(slot_bytes))
         + charged_task(SLOT_REPORT_PUMP_BYTES)
         + charged_task(SLOT_DECISION_PUMP_BYTES)
+        + charged_task(SLOT_SIGN_PUMP_BYTES)
         + option.unwrap(charge.channel(bytes[SeatRoute], 1u64))
+        + option.unwrap(charge.channel(bytes[core.Client[store.host_stream.SignAnswer]], 1u64))
 }
 
 pub fn export_slot_budget(max_batch_bytes: u64, slot_bytes: u64) -> Option[u64] {
@@ -108,37 +117,94 @@ type SlotBinding: send {
     inc: u64
 }
 
+// The custody signer the helper signs a bound Place's base MANIFESTs with (§15.3):
+// present only when the Place's tenant is the custody's.
+type SlotSigner: send {
+    sign: Option[store.CheckpointSign],
+    random: Random
+}
+
 type ReceiveFrames: send {
     local_slot: store.host_stream.ServiceSlotHandle,
     id: store.types.StoreKey,
     prefix: String,
     maximum: u64,
     input: ReadHalf,
+    // The data stream's other direction: the helper's sign answers.
+    answers: WriteHalf,
+    signer: SlotSigner,
     ready: Sender[DecisionFeed],
     binding: Sender[SlotBinding],
     done: Sender[()]
 }
 
-// Relays frames until the Place's data stream ends or a frame is refused.
+// The helper's answer to a bound Place's Sign: a signature only for the slot's own
+// Store, and only with the custody signer for the Place's tenant.
+fn sign_answer(
+    id: store.types.StoreKey,
+    signer: SlotSigner,
+    ask: store.host_stream.SignAsk,
+) -> store.host_stream.SignAnswer {
+    if ask.store.hi != id.hi || ask.store.lo != id.lo {
+        return SignRefused
+    }
+    let Some(sign) = view signer.sign else {
+        return NoCustody
+    }
+    match store.sign_slot_manifest(sign, id, ask, signer.random) {
+        Ok(take raw) => Signed(take raw),
+        Error(_) => SignRefused,
+    }
+}
+
+// Relays frames and answers sign asks until the Place's data stream ends or a
+// frame is refused.
 fn relay_frames(
     local_slot: store.host_stream.ServiceSlotHandle,
+    id: store.types.StoreKey,
+    signer: SlotSigner,
     mut r: ReadHalf,
+    mut answers: WriteHalf,
     co: std.codec.Codec[JournalData],
     maximum: u64,
 ) waits {
-    while let Some(Frame(width, seq)) = journal_read(mut r, co, SLOT_HEADER_BYTES) {
-        if width < 16 || width > maximum {
-            break
-        }
-        let mut raw: Bytes = list.new()
-        if let Error(_) = list.try_reserve(mut raw, width) {
-            break
-        }
-        if !read_exact(mut r, mut raw, width, Never) {
-            break
-        }
-        if let Error(_) = store.host_stream.transfer_frame(local_slot, raw, seq) {
-            break
+    let answer_co: std.codec.Codec[store.host_stream.SignAnswer] = std.codec.of()
+    // Unbounded: one round per frame or sign ask the Place sends.
+    loop forever {
+        match journal_read(mut r, co, SLOT_HEADER_BYTES) {
+            Some(Frame(width, seq)) => {
+                if width < 16 || width > maximum {
+                    break
+                }
+                let mut raw: Bytes = list.new()
+                if let Error(_) = list.try_reserve(mut raw, width) {
+                    break
+                }
+                if !read_exact(mut r, mut raw, width, Never) {
+                    break
+                }
+                if let Error(_) = store.host_stream.transfer_frame(local_slot, raw, seq) {
+                    break
+                }
+            },
+            Some(Sign(hi, lo, generation, epoch, digest)) => {
+                let ask = store.host_stream.SignAsk(
+                    store: store.types.StoreKey(hi, lo),
+                    generation,
+                    epoch,
+                    digest,
+                )
+                let answer = sign_answer(id, signer, ask)
+                if !journal_write(
+                    mut answers,
+                    answer_co,
+                    answer,
+                    store.host_stream.SIGN_ANSWER_BYTES,
+                ) {
+                    break
+                }
+            },
+            _ => break,
         }
     }
 }
@@ -217,11 +283,14 @@ fn receive_frames(take work: ReceiveFrames) waits {
         prefix: take prefix,
         maximum,
         input: take input,
+        answers: take answer_output,
+        signer: take signer,
         ready: take ready,
         binding: take binding,
         done: take done,
     ) = take work
     let mut r = take input
+    let mut answers = take answer_output
     let co: std.codec.Codec[JournalData] = std.codec.of()
     // A refused wake is followed by the claim's Bind; each wake takes one Lease.
     let mut opening = journal_read(mut r, co, SLOT_HEADER_BYTES)
@@ -239,7 +308,7 @@ fn receive_frames(take work: ReceiveFrames) waits {
         let holder = store.types.StoreKey(hi: holder_hi, lo: holder_lo)
         match relay_wake(local_slot, id, epoch, holder, prefix, mut r, co, ready, binding) {
             WakeAdmitted => {
-                relay_frames(local_slot, mut r, co, maximum)
+                relay_frames(local_slot, id, signer, mut r, mut answers, co, maximum)
                 break
             },
             WakeRefused => {
@@ -270,7 +339,7 @@ fn receive_frames(take work: ReceiveFrames) waits {
                 }
                 if let Ok(()) = started {
                     let _ = channel.send(ready, FeedAcks(Some(take first), take acks))
-                    relay_frames(local_slot, mut r, co, maximum)
+                    relay_frames(local_slot, id, signer, mut r, mut answers, co, maximum)
                 }
             }
         }
@@ -375,6 +444,9 @@ pub type ExportSlot: send {
     id: store.StoreId,
     genesis: bool,
     predecessor: store.host_stream.StreamPredecessor,
+    // The custody signer for the Place's tenant, when the host holds one (§15.3).
+    sign: Option[store.CheckpointSign],
+    random: Random,
     admission: Sender[bool]
 }
 
@@ -388,6 +460,8 @@ pub fn export_journal_slot(take work: ExportSlot) waits {
         id,
         genesis,
         predecessor: take predecessor,
+        sign: take sign,
+        random,
         admission: take admission,
     ) = take work
     let local_slot = store.transfer_slot(take local)
@@ -421,6 +495,8 @@ pub fn export_journal_slot(take work: ExportSlot) waits {
         prefix: take prefix,
         maximum: grant.max_batch_bytes - store.format.stream_batch_overhead(1),
         input: take data,
+        answers: take unused,
+        signer: SlotSigner(sign: take sign, random),
         ready: take ready,
         binding: take bind_tx,
         done: channel.sender(done),
@@ -484,13 +560,47 @@ type SeatRoute: send =
 type SendFrames: send {
     output: WriteHalf,
     messages: Inbox[store.host_stream.SlotMsg],
-    routes: Sender[SeatRoute]
+    routes: Sender[SeatRoute],
+    signs: Sender[core.Client[store.host_stream.SignAnswer]]
+}
+
+// Routes a sign ask's answer, then writes its Sign. Only between frames: a Sign
+// inside a frame's bytes would corrupt the stream.
+fn write_sign(
+    mut w: WriteHalf,
+    co: std.codec.Codec[JournalData],
+    signs: Sender[core.Client[store.host_stream.SignAnswer]],
+    take ask: store.host_stream.SignAsk,
+    take reply: core.Client[store.host_stream.SignAnswer],
+) -> bool waits {
+    if let Error(_) = channel.send(signs, take reply) {
+        return false
+    }
+    journal_write(
+        mut w,
+        co,
+        Sign(ask.store.hi, ask.store.lo, ask.generation, ask.epoch, ask.digest),
+        SLOT_HEADER_BYTES,
+    )
 }
 
 fn send_frames(take work: SendFrames) waits {
-    let SendFrames(output: take output, messages: take messages, routes: take routes) = take work
+    let SendFrames(
+        output: take output,
+        messages: take messages,
+        routes: take routes,
+        signs: take signs,
+    ) = take work
     let mut w = take output
     let co: std.codec.Codec[JournalData] = std.codec.of()
+    // The bytes of the current frame still to come: the slot pump sends a frame's
+    // chunks as separate messages, and a sign ask from the writer can land
+    // between them. It waits here until the frame ends (one at a time: the cut
+    // waits for its answer).
+    let mut remaining = 0u64
+    let mut held: Option[
+        (store.host_stream.SignAsk, core.Client[store.host_stream.SignAnswer]),
+    ] = None
     while let Ok(take msg) = conn.receive(messages) {
         match take msg {
             SlotAttach(hi, lo, epoch, take prefix, take client) => {
@@ -535,16 +645,51 @@ fn send_frames(take work: SendFrames) waits {
                 if !write_exact(mut w, piece, Never) {
                     return
                 }
+                remaining = width - order.min(width, list.len(piece))
             },
             SlotMore(take piece) => {
                 if !write_exact(mut w, piece, Never) {
                     return
                 }
+                remaining -= order.min(remaining, list.len(piece))
             },
             // A seat's link is its object socket, never a local one: the
             // dropped clients refuse the ask.
             SlotServe(..) => (),
+            SlotSign(take ask, take reply) => {
+                if remaining > 0 {
+                    held = Some((take ask, take reply))
+                } else if !write_sign(mut w, co, signs, take ask, take reply) {
+                    return
+                }
+            },
         }
+        if remaining == 0 {
+            if let Some((take ask, take reply)) = replace(mut held, None) {
+                if !write_sign(mut w, co, signs, take ask, take reply) {
+                    return
+                }
+            }
+        }
+    }
+}
+
+type ReceiveSigns: send {
+    input: ReadHalf,
+    signs: Receiver[core.Client[store.host_stream.SignAnswer]]
+}
+
+// Each sign answer goes to the ask `send_frames` routed before writing its Sign.
+fn receive_signs(take work: ReceiveSigns) waits {
+    let ReceiveSigns(input: take input, signs: take signs) = take work
+    let mut r = take input
+    let co: std.codec.Codec[store.host_stream.SignAnswer] = std.codec.of()
+    while let Some(take answer) = journal_read(mut r, co, store.host_stream.SIGN_ANSWER_BYTES) {
+        let Ok(take reply) = channel.receive(signs) else {
+            return
+        }
+        // try_send-drop-ok: requester-owned reply; failure means it gave up
+        let _ = conn.try_send(reply, take answer)
     }
 }
 
@@ -669,7 +814,8 @@ fn receive_acks(take work: ReceiveAcks) waits {
 pkg type JournalSlotRelay {
     frames: Task[()],
     reports: Task[()],
-    acks: Task[()]
+    acks: Task[()],
+    signs: Task[()]
 }
 
 pkg fn import_journal_slot(
@@ -690,7 +836,7 @@ pkg fn import_journal_slot(
         take journal_slot,
         take relay,
     ) = store.transferred_slot(take frames, grant)?
-    let (take _unused_read, take data_out) = net.split(take data_socket)
+    let (take answer_in, take data_out) = net.split(take data_socket)
     let store.host_stream.SlotRelay(
         data: take msg_inbox,
         bells: take bell_inbox,
@@ -698,10 +844,22 @@ pkg fn import_journal_slot(
         heads: take head_inbox,
     ) = take relay
     let (ack_tx, ack_rx): (Sender[SeatRoute], Receiver[SeatRoute]) = channel.new(1u64)
+    let (
+        sign_tx,
+        sign_rx,
+    ): (
+        Sender[core.Client[store.host_stream.SignAnswer]],
+        Receiver[core.Client[store.host_stream.SignAnswer]],
+    ) = channel.new(1u64)
     let frames_task = task.try_spawn(
         tasks,
         bytes send_frames_grant(slot_bytes),
-        SendFrames(output: take data_out, messages: take msg_inbox, routes: take ack_tx),
+        SendFrames(
+            output: take data_out,
+            messages: take msg_inbox,
+            routes: take ack_tx,
+            signs: take sign_tx,
+        ),
         send_frames,
     )
         ?=> |(cap, _)| Full(Allocation(cap))
@@ -724,6 +882,13 @@ pkg fn import_journal_slot(
         receive_acks,
     )
         ?=> |(cap, _)| Full(Allocation(cap))
+    let signs_task = task.try_spawn(
+        tasks,
+        bytes SLOT_SIGN_PUMP_BYTES,
+        ReceiveSigns(input: take answer_in, signs: take sign_rx),
+        receive_signs,
+    )
+        ?=> |(cap, _)| Full(Allocation(cap))
     Ok((
         take journal_slot,
         take object,
@@ -731,6 +896,7 @@ pkg fn import_journal_slot(
             frames: take frames_task,
             reports: take reports_task,
             acks: take acks_task,
+            signs: take signs_task,
         ),
     ))
 }

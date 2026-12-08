@@ -79,7 +79,13 @@ pub(super) fn rights(
     if launch.recording.is_some() {
         return Err(io::Error::other("a Fleet seat cannot be recorded"));
     }
-    let mut checkpoint = checkpoint_rights(state, tenant)?;
+    // A streamed seat never holds the custody key: the host's journal helper signs its
+    // base MANIFESTs for the Store the Catalog bound to its slot (STORE-SPEC §15.3).
+    let mut checkpoint = if streamed {
+        Vec::new()
+    } else {
+        checkpoint_rights(state, Some(tenant))?
+    };
     let mut rights = if streamed {
         // A streamed seat's set-3 right carries only its bucket coordinates; object
         // traffic travels over its journal slot's third descriptor (the object link),
@@ -109,7 +115,12 @@ pub(super) fn rights(
     Ok(rights)
 }
 
-pub(super) fn checkpoint_rights(state: &Path, tenant: &str) -> io::Result<Vec<SecretRight>> {
+/// The host custody's checkpoint key and its record texts in set 3, for a seat of `tenant`,
+/// or for the journal helper (`None`), which signs only for Places of the custody's tenant.
+pub(super) fn checkpoint_rights(
+    state: &Path,
+    tenant: Option<&str>,
+) -> io::Result<Vec<SecretRight>> {
     use crate::operator_cli::{
         store_custody::read_custody_record,
         store_process::{BackupRight, is_recording_or_replaying, resolve_backup_right},
@@ -122,7 +133,7 @@ pub(super) fn checkpoint_rights(state: &Path, tenant: &str) -> io::Result<Vec<Se
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    if custody.tenant != tenant {
+    if tenant.is_some_and(|tenant| custody.tenant != tenant) {
         return Ok(Vec::new());
     }
     let mut key = resolve_backup_right(&Vault::at(state), BackupRight::Seal)?;

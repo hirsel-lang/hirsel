@@ -1,9 +1,10 @@
 //! The Fleet host journal helper (`libexec/hirsel/fleet_janitor`): one helper per host
 //! incarnation, started on `Request::StartJournal`, given a private catalog stream over
-//! `STATE/fleet-journal.sock`, bucket seat rights, and an `IngressStart` channel over which
-//! the launcher transfers connected per-Place journal slot triples (data, control, object link).
+//! `STATE/fleet-journal.sock`, bucket seat rights with the host custody's checkpoint key,
+//! and an `IngressStart` channel over which the launcher transfers connected per-Place
+//! journal slot triples (data, control, object link).
 use super::ready::{NONE, READ, Readiness, ReadyEvent, WRITE, Watch};
-use super::seat::{Credentials, bucket_rights};
+use super::seat::{Credentials, bucket_rights, checkpoint_rights};
 use super::secret_rights::SecretDelivery;
 use super::session::{Child, End, Event, Launch, Refusal, Seat, Status};
 use super::supervision::{ChildProgram, StartCheck};
@@ -375,7 +376,10 @@ impl Journal {
             config.janitor_share.to_string(),
         ]);
         let mut resolver = hirsel_launch::resolver::Ceiling::default();
-        let seat_rights = bucket_rights(seat, bucket, &mut resolver, &self.cwd)?;
+        let mut seat_rights = bucket_rights(seat, bucket, &mut resolver, &self.cwd)?;
+        // The helper holds the custody key its streamed seats never see, and signs each
+        // seat's base MANIFESTs for that seat's own Store (STORE-SPEC §15.3).
+        seat_rights.extend(checkpoint_rights(&self.cwd, None)?);
         let null = File::options().read(true).open("/dev/null")?;
         let mut slots = vec![
             (above_launch_slots(null.as_raw_fd())?, JournalSlot::Stdin),

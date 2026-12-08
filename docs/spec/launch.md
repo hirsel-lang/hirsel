@@ -4752,9 +4752,15 @@ operator's settings decide. A secret right can.
   A Store-opening seat carries the tenant from its Catalog group row. When that tenant
   matches the host backup custody record, the launcher delivers the checkpoint key (16)
   under `sign(ed25519)`, deployment (17), tenant (18) and public signer hex (19) in
-  the seat. The runtime verifies the public signer against the key. Runner supplies
+  a standalone seat. The runtime verifies the public signer against the key. Runner supplies
   Store with the signing callback when it opens the Bucket so subsequent cuts can sign
   their base manifests. Other tenants receive no checkpoint key.
+  A streamed seat, dedicated or packed, never receives the checkpoint key: the runtime
+  refuses (16) beside a journal slot. The journal helper receives (16) to (19) from the
+  host custody instead, and signs a streamed seat's base manifests over the seat's slot
+  (STORE-SPEC §15.3): only for the Store the Catalog bound to that slot, and only when
+  the Catalog's tenant for the Place matches the custody's. A sign ask for another Store
+  is refused; a Place of another tenant gets no signature and its manifests stay unsigned.
   Runner's private getters read those records from the current Execution. The public
   `runner.secret_rights()` getter cannot see set 3. A packed Start passes the read end
   on its order stream. The launcher streams the descriptor while the pack host reads it,

@@ -19,7 +19,7 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
         let wake = case != "non-wake";
         // SAFETY: isolated child process startup thread.
         let result = unsafe { inspect_streamed_bootstrap_for_test(wake) };
-        if case == "valid" || case == "signed" {
+        if case == "valid" {
             result.unwrap();
         } else {
             assert!(result.is_err(), "case {case} unexpectedly succeeded");
@@ -94,7 +94,9 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
         }
         records
     };
-    SeatRights::receive(send_pipe(&signed(&key.public)), true).unwrap();
+    // A streamed seat never holds the custody key, even a well-formed one: its journal
+    // helper signs its base MANIFESTs for its own Store (STORE-SPEC §15.3).
+    assert!(SeatRights::receive(send_pipe(&signed(&key.public)), true).is_err());
     assert!(SeatRights::receive(send_pipe(&signed(&other.public)), true).is_err());
     let mut valid_packed = SeatRights::receive(send_pipe(&base_coords()), true).unwrap();
     let (d1, _d2) = UnixStream::pair().unwrap();

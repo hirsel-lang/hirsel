@@ -647,10 +647,13 @@ def check_unnamed_stream(fd):
             .unwrap();
         let fingerprint = hirsel_core_ids::hex::encode(&Sha256::digest(&key));
         let signer = hirsel_core_net::key_wrap::ed25519_public(&key).unwrap();
-        format!("{} {}", fingerprint, hirsel_core_ids::hex::encode(&signer))
+        (
+            format!("{} {}", fingerprint, hirsel_core_ids::hex::encode(&signer)),
+            hirsel_core_ids::hex::encode(&key),
+        )
     };
     let streamed_bucket = init_vault(&streamed_state);
-    let streamed_checkpoint = init_checkpoint(&streamed_state);
+    let (streamed_checkpoint, streamed_key) = init_checkpoint(&streamed_state);
     let _catalog_sock = UnixListener::bind(streamed_state.join("fleet-journal.sock")).unwrap();
 
     let janitor_path = streamed_work.join("fleet_janitor");
@@ -662,7 +665,8 @@ def check_unnamed_stream(fd):
 import sys
 assert os.environ["HIRSEL_JOURNAL"] == f"{os.getppid()}:3:6"
 raw, rights = read_secret_rights(5)
-# The journal helper itself keeps the host bucket credential and Net in set 3.
+# The journal helper itself keeps the host bucket credential, Net and custody key in set 3.
+receipt = checkpoint_receipt(rights)
 assert set(rights.keys()) == {(3, 0), (3, 1), (3, 2), (3, 3), (3, 5), (3, 7), (3, 9)}, rights.keys()
 assert b"SYNTHETIC_BUCKET_SECRET" in raw
 
@@ -688,7 +692,7 @@ while True:
         s.sendall(tag)
         kept.append(s)
     with open("janitor-ok", "w") as f:
-        f.write("ok")
+        f.write(receipt)
 "#
         ),
     )
@@ -699,10 +703,11 @@ while True:
     fs::write(
         &streamed_child,
         format!(
-            "#!/usr/bin/env python3\n{parse_rights_py}\n{}",
+            "#!/usr/bin/env python3\n{parse_rights_py}\nCUSTODY_KEY = bytes.fromhex(\"{streamed_key}\")\n{}",
             r#"
 raw, rights = read_secret_rights(3)
-receipt = checkpoint_receipt(rights)
+# The custody key stays with the journal helper (STORE-SPEC §15.3).
+assert CUSTODY_KEY not in raw, "streamed seat leaked the custody key"
 assert b"SYNTHETIC_BUCKET_SECRET" not in raw, "streamed seat leaked bucket credential"
 assert (3, 5) not in rights, "streamed seat must not carry Net"
 assert (3, 7) not in rights, "streamed seat must not carry Cred source"
@@ -723,7 +728,7 @@ for fd, expected in [(10, b"slot-data-ok"), (11, b"slot-control-ok"), (14, b"slo
     got = s.recv(len(expected), socket.MSG_WAITALL)
     assert got == expected, (fd, got, expected)
 with open("streamed-ok", "w") as f:
-    f.write(receipt)
+    f.write("ok")
 "#
         ),
     )
@@ -807,11 +812,11 @@ with open("streamed-ok", "w") as f:
     );
     assert_eq!(
         fs::read_to_string(streamed_state.join("places/1/1/streamed-ok")).unwrap(),
-        streamed_checkpoint
+        "ok"
     );
     assert_eq!(
         fs::read_to_string(streamed_state.join("janitor-ok")).unwrap(),
-        "ok"
+        streamed_checkpoint
     );
 
     // A seated Store-control helper takes the same journal decision and the same slot: no
@@ -921,7 +926,7 @@ with open("control-ok", "w") as f:
     fs::create_dir_all(&standalone_work).unwrap();
     let standalone_state = super::private_dir(standalone_work.join("state")).unwrap();
     let standalone_bucket = init_vault(&standalone_state);
-    let standalone_checkpoint = init_checkpoint(&standalone_state);
+    let (standalone_checkpoint, _) = init_checkpoint(&standalone_state);
     let standalone_child = standalone_work.join("standalone-child");
     fs::write(
         &standalone_child,

@@ -282,8 +282,10 @@ impl SeatRights {
         let seat = (has_seat && !streamed)
             .then(|| load(FLEET_SEAT))
             .transpose()?;
+        // A streamed seat never holds the custody key: its journal helper signs its
+        // base MANIFESTs for the Store the Catalog bound to its slot (STORE-SPEC §15.3).
         let checkpoint_key = match get(FLEET_SEAT, SEAT_CHECKPOINT_KEY) {
-            Some(right) if has_seat && right.policy == "sign(ed25519)" => {
+            Some(right) if has_seat && !streamed && right.policy == "sign(ed25519)" => {
                 for (field, slot) in [
                     (SEAT_CHECKPOINT_DEPLOYMENT, 6),
                     (SEAT_CHECKPOINT_TENANT, 7),
