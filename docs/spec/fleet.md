@@ -1293,7 +1293,12 @@ pinned plan digest, expected child StoreId and release binding. Fleet checks bot
 host caps and the node's placement capacity. Before replying with a signed `Reserved`,
 Fleet persists the exclusive hold and charges one host request and one reserved node slot.
 The hold issues no stream grant or genesis Order. A matching retry can recover it at
-capacity. A different intent or ordinary want for that number receives `Taken`.
+capacity. After reopening, the Catalog signs the reservation for its new authenticated
+incarnation and current stream in the same root. Fleet checks every other field
+against the hold. It renews the hold in place and, if already finished, re-signs
+the verified order with the same predecessor and receipt. Fleet records the new
+stream in the same commit and retains the original entry for retirement clearance.
+A different intent or ordinary want for that number receives `Taken`.
 An outstanding hold consumes one reserved slot. A private restored order makes that
 slot count as held in the incumbent node's score and drain status. Controller startup
 rebuilds both counts from the durable hold and order. The verified terminal pin
@@ -1307,7 +1312,7 @@ Place number. It compares the verified predecessor before committing the signed
 this private order even after first open has claimed the head. A conflicting finish
 cannot replace it. The restored order grants no public route or ordinary genesis.
 
-The Catalog signs `AbortFork` over the same reservation in its own domain and
+The Catalog signs `AbortFork` over the original reservation and its current authenticated incarnation and
 returns Fleet's reservation signature. Fleet signs
 `Aborted` over the reservation and the durable removal generation. An issued hold
 follows the terminal-head path even when founding never wrote a head. A bound head must

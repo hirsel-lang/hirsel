@@ -55,6 +55,36 @@ fn fork_law_source(
     id
 }
 
+// A new link session uses the enrolled Catalog key but cannot replay an old
+// session's signed allocation request.
+fn restart_fork_catalog(mut cl: MoveCluster, clock: Clock, random: Random, incarnation: u64) waits {
+    result.unwrap(host_links.shutdown(mut cl.b.hub, mut cl.b.socket, clock))
+    cl
+        .b
+        .hub = result
+        .unwrap(host_links.open_links(
+        clock,
+        random,
+        1,
+        incarnation,
+        0,
+        copy_key(cl.spare_key),
+        clone(cl.initial),
+        host_links.transport_defaults(),
+        host_links.compute_transport_defaults(),
+    ))
+    let start = host.mono_ns(clock)
+    while !host_links.connected(cl.b.hub, 0)
+        || !host_links.connected(cl.root.hub, 1)
+        || host_links.member(cl.b.hub, 1) != host_links.member(cl.root.hub, 1)
+        || host_links.health(cl.root.hub, 1) != Healthy
+        || host_links.health(cl.b.hub, 0) != Healthy
+        || option.unwrap(host_links.member(cl.root.hub, 1)).incarnation != incarnation {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "Catalog did not rejoin the Fleet")
+    }
+}
+
 fn submit_finish(
     mut cl: MoveCluster,
     r: Random,
@@ -112,7 +142,7 @@ fn fleet_finishes_only_the_reserved_unclaimed_fork(
     let co: std.codec.Codec[store.ForkRestorePlan] = std.codec.of()
     let mut encoded: Bytes = list.new()
     result.unwrap(std.codec.encode(co, mut encoded, plan))
-    let q = platform.operator.ForkReservation(
+    let mut q = platform.operator.ForkReservation(
         fleet: unhex(FLEET_PUBLIC),
         request: clone(a.request),
         place: a.place,
@@ -131,6 +161,24 @@ fn fleet_finishes_only_the_reserved_unclaimed_fork(
     )
     let incumbent_count = drain_of(cl, q.node).held
     assert(send_fork_reserve(mut cl, clock, random, key, q) == ForkHeld)
+    let before_restart = clone(q)
+    restart_fork_catalog(mut cl, clock, random, 7)
+    q.incarnation = 7
+    let mut stale: Bytes = list.with_capacity(64)
+    let _ = result
+        .unwrap(secret.sign(
+        key,
+        Ed25519,
+        random,
+        platform.operator.reserve_fork_message(before_restart),
+        mut stale,
+    ))
+    live.send_stream(mut cl.b.hub, 0, ReserveForkWant(clone(before_restart), take stale))
+    let mut wrong = clone(q)
+    wrong.child = store.StoreId(hi: plan.child.hi, lo: plan.child.lo ^ 1u64)
+    assert(send_fork_reserve(mut cl, clock, random, key, wrong) == ForkReserveRefused(Taken))
+    assert(send_fork_reserve(mut cl, clock, random, key, q) == ForkHeld)
+    assert(held_count(cl) == 1 && orders_for(cl, q.group, q.place) == 0)
     let mut dst = result
         .unwrap(live.place_client(
         place_bucket(network, cl.port, cl.key, a.place),
@@ -154,7 +202,7 @@ fn fleet_finishes_only_the_reserved_unclaimed_fork(
         15000,
     ))
     let pair = result.unwrap(store.verify_restored_bucket(mut dst, receipt, 15000))
-    let completion = platform.operator.ForkFinish(
+    let mut completion = platform.operator.ForkFinish(
         reservation: clone(q),
         plan: take encoded,
         predecessor: clone(pair),
@@ -168,7 +216,7 @@ fn fleet_finishes_only_the_reserved_unclaimed_fork(
     changed.predecessor.holder = unhex(KID_B)
     submit_finish(mut cl, random, key, changed)
     assert(send_fork_reserve(mut cl, clock, random, key, q) == ForkHeld)
-    let entry = platform.operator.StreamEntry(
+    let mut entry = platform.operator.StreamEntry(
         place: q.place,
         node: q.node,
         incarnation: q.incarnation,
@@ -264,6 +312,23 @@ fn fleet_finishes_only_the_reserved_unclaimed_fork(
             if let Ok(_) = store.verify_restored_bucket(mut dst, receipt, 15000) {
                 fail("opener did not claim the restored head")
             }
+            restart_fork_catalog(mut cl, clock, random, 9)
+            q.incarnation = 9
+            q.stream = (clone(q.stream.0), q.stream.1, q.stream.2 + 1)
+            assert(send_fork_reserve(mut cl, clock, random, key, q) == ForkHeld)
+            completion.reservation = clone(q)
+            assert(
+                result
+                    .unwrap(store.get(
+                    result.unwrap(store.reader(cl.db)),
+                    store.snapshot(cl.db),
+                    cl.deliveries.tables.streams,
+                    entry,
+                ))
+                    == Some(q.generation),
+            )
+            entry.incarnation = q.incarnation
+            entry.stream_lo = q.stream.2
         }
         reopen_controller(mut cl, random)
         assert(drain_of(cl, q.node).held == incumbent_count + 1)

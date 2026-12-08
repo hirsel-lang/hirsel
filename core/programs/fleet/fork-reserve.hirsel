@@ -68,7 +68,7 @@ fn reserve_fork(
         if old == q {
             ForkHeld
         } else {
-            ForkReserveRefused(Taken)
+            renew_fork_hold(mut c, d, mut db, old, q)?
         }
     } else if option.is_some(store.get(reader, snap, c.tables.places, q.place) ?=> |_| Storage)
         || option.is_some(store.get(reader, snap, d.tables.orders, q.place) ?=> |_| Storage) {
@@ -112,6 +112,88 @@ fn reserve_fork(
     Ok(())
 }
 
+// A Catalog reopen advances the authenticated link incarnation. The new
+// session signs the same intent and may name its current stream in the same root.
+fn renewed_fork(
+    old: platform.operator.ForkReservation,
+    next: platform.operator.ForkReservation,
+) -> bool {
+    if next.incarnation <= old.incarnation || next.stream.0 != old.stream.0 {
+        return false
+    }
+    let mut expected = clone(old)
+    expected.incarnation = next.incarnation
+    expected.stream = clone(next.stream)
+    expected == next
+}
+
+fn renew_fork_hold(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    old: platform.operator.ForkReservation,
+    next: platform.operator.ForkReservation,
+) -> Result[platform.operator.ForkReserveResult, MoveError] waits {
+    if !renewed_fork(old, next) {
+        return Ok(ForkReserveRefused(Taken))
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let saved = store.get(reader, snap, c.tables.fork_orders, old.place) ?=> |_| Storage
+    let order: Option[(platform.operator.ForkFinish, Bytes)] = match saved {
+        None => None,
+        Some((body, _)) => {
+            if body.reservation != old || !(stream_history_complete(snap) ?=> |_| Storage) {
+                return Error(Storage)
+            }
+            let mut renewed = clone(body)
+            renewed.reservation = clone(next)
+            let proof = sign_bytes(d.signer, platform.operator.restored_fork_order_message(renewed))
+                ?=> |_| Storage
+            Some((take renewed, take proof))
+        },
+    }
+    let env = (
+        store.copy_env(c.tables),
+        store.copy_env(d.tables),
+        store.copy_env(old),
+        store.copy_env(next),
+        store.copy_env(order),
+    )
+    let (
+        ticket,
+        changed,
+    ) = commit_place(
+        mut c,
+        mut db,
+        old.place,
+        ForkLedger,
+        env,
+        fn(mut tx, e) -> Result[bool, store.Error] {
+            let n = view e.3
+            if store.fetch(tx, e.0.fork_holds, n.place)? != Some(clone(e.2))
+                || option.is_some(store.fetch(tx, e.0.removals, n.place)?) {
+                return Ok(false)
+            }
+            if let Some((body, proof)) = view e.4 {
+                let entry = fork_stream_entry(n)
+                if !stream_root_matches(tx, e.1, entry)? {
+                    return Ok(false)
+                }
+                store.put(mut tx, e.1.streams, take entry, n.generation)?
+                store.put(mut tx, e.0.fork_orders, n.place, (clone(body), clone(proof)))?
+            }
+            store.put(mut tx, e.0.fork_holds, n.place, clone(n))?
+            Ok(true)
+        },
+    )?
+    if !changed {
+        return Ok(ForkReserveRefused(Taken))
+    }
+    store.durable(mut db, ticket) ?=> |_| Storage
+    Ok(ForkHeld)
+}
+
 fn abort_fork(
     mut c: Control,
     mut d: Deliveries,
@@ -125,7 +207,8 @@ fn abort_fork(
 ) -> Result[(), MoveError] waits {
     if !host_links.can_configure(hub)
         || q.node != from
-        || q.incarnation != incarnation
+        || q.incarnation == 0
+        || q.incarnation > incarnation
         || q.fleet != d.signer.public
         || list.len(signature) != 64 {
         return Ok(())
@@ -149,11 +232,11 @@ fn abort_fork(
     let Some(key) = store.get(reader, snap, d.tables.catalog_keys, from) ?=> |_| Storage else {
         return Ok(())
     }
-    if !ed25519.verify(key, platform.operator.abort_fork_message(q), signature) {
+    if !ed25519.verify(key, platform.operator.abort_fork_message(q, incarnation), signature) {
         return Ok(())
     }
     match store.get(reader, snap, c.tables.fork_holds, q.place) ?=> |_| Storage {
-        Some(prior) if prior != q => return Ok(()),
+        Some(prior) if prior != q && !renewed_fork(q, prior) => return Ok(()),
         Some(_) => (),
         None => {
             let Some(
