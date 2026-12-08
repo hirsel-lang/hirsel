@@ -86,7 +86,7 @@ fn desk_verbs_write_nothing(
     let ask = scoped fn(
         request: store.desk_frame.Request,
     ) -> Result[store.desk_frame.Reply, store.desk_frame.Refusal] waits {
-        exchange(ro, c, source, request)
+        exchange(ro, c, source, request, false)
     }
     let printed: core.Cell[u64] = cell.new(0)
     let out = scoped fn(line: String) -> Result[(), Exit] {
@@ -194,7 +194,7 @@ fn desk_verbs_write_nothing(
             list.slice(sent, 4, list.len(sent)),
             mut back,
             scoped fn() -> store.desk_frame.Reply waits {
-                directory_stats(ro, c)
+                directory_stats(ro, c, false)
             },
         ) {
             fail("desk law could not encode a reply")
@@ -281,7 +281,7 @@ fn stats_prints_persisted_scrub_round(
     let ask = scoped fn(
         request: store.desk_frame.Request,
     ) -> Result[store.desk_frame.Reply, store.desk_frame.Refusal] waits {
-        exchange(ro, c, source, request)
+        exchange(ro, c, source, request, false)
     }
     let printed: core.Cell[List[String]] = cell.new(list.new())
     let stated = stats(
@@ -394,7 +394,7 @@ fn desk_least_share_opens_tiered(
     let ask = scoped fn(
         request: store.desk_frame.Request,
     ) -> Result[store.desk_frame.Reply, store.desk_frame.Refusal] waits {
-        exchange(ro, c, source, request)
+        exchange(ro, c, source, request, false)
     }
     let lines: core.Cell[u64] = cell.new(0)
     let out = scoped fn(line: String) -> Result[(), Exit] {
@@ -421,6 +421,145 @@ fn desk_least_share_opens_tiered(
     }
     if let Error(_) = stats(ask, out, err) {
         fail("V5 (a): store stats answers at the least share")
+    }
+    Ok(())
+}
+
+// One transaction over `t`: each (key, raw width) puts that many bytes, and width 0 deletes.
+fn desk_values_write(
+    mut db: store.Db,
+    t: store.Table[u64, Bytes],
+    take rows: List[(u64, u64)],
+) -> Result[(), store.Error] waits {
+    // A Tiered table's transaction is bounded (§13.3).
+    let wrote = store.run(
+        mut db,
+        Some(100000u64),
+        (clone(t), take rows),
+        fn(
+            mut tx: store.Tx,
+            call_env: (store.Table[u64, Bytes], List[(u64, u64)]),
+        ) -> Result[(), store.Error] {
+            for (key, width) in call_env.1 {
+                if width == 0 {
+                    let _ = store.delete(mut tx, call_env.0, key)?
+                } else {
+                    let mut value: Bytes = list.with_capacity(width)
+                    list.fill(mut value, width, 7u8)
+                    store.put(mut tx, call_env.0, key, take value)?
+                }
+            }
+            Ok(())
+        },
+    )?
+    desk_law_ticket(mut db, wrote)
+}
+
+// #28: `stats --values` counts each table's out-of-line values exactly (AP8) from the
+// Directory's Values capture: the cut's row trees, then the journal suffix after the cut.
+// Hand-derived: a raw `Bytes` value of 1,018 bytes is a 1,024-byte stored value and inline;
+// 1,019 bytes is out of line. Tiered "wide" holds keys 0..49 at the cut, the odd keys below 40
+// and keys 40..49 out of line: 30 of 50. After the cut key 50 goes in inline, key 51 out of
+// line, key 1 is overwritten inline, key 0 out of line, and out-of-line key 3 is deleted: 30 of
+// 51, most, so a note follows. Memory "narrow" holds 2 of 3 out of line at the cut and gains an
+// out-of-line key 3 after it: 3 of 4, most, but not Tiered, so no note. The writer closes first,
+// so the suffix is in the journal Describe reads.
+@test
+fn desk_stats_counts_out_of_line_values(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "desk-values-")
+    let dir = result.unwrap(host.mkdtemp(d, mut name))
+    let mut sizes = store.default_settings()
+    sizes.resident_limit = Some(200135528u64 + 1048576u64)
+    let written = store.directory_writer_need(sizes)
+    let mut db = store.open(tasks, dir, c, r, store.writer_opening(Directory, written, sizes))?
+    let mut schema = store.declare(db, Migrate)?
+    let declared = store.declare_table(
+        mut schema,
+        "wide",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let wide = store.finish(mut schema, take declared)?
+    let declared = store.declare_table(
+        mut schema,
+        "narrow",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let narrow = store.finish(mut schema, take declared)?
+    let _ = store.seal(mut db, take schema)?
+    let mut cut: List[(u64, u64)] = list.new()
+    for k in 0 .. 50u64 {
+        let out = k >= 40 || k % 2 == 1
+        list.push(
+            mut cut,
+            (
+                k,
+                if out {
+                    1019u64
+                } else {
+                    1018u64
+                },
+            ),
+        )
+    }
+    desk_values_write(mut db, wide, take cut)?
+    desk_values_write(mut db, narrow, [(0u64, 1019u64), (1u64, 1018u64), (2u64, 4000u64)])?
+    let (_, id) = store.table_identity(wide)
+    store.set_residency(mut db, id, Tiered)?
+    let _ = store.checkpoint(mut db)?
+    desk_values_write(
+        mut db,
+        wide,
+        [(50u64, 1018u64), (51u64, 1019u64), (1u64, 8u64), (0u64, 2000u64), (3u64, 0u64)],
+    )?
+    desk_values_write(mut db, narrow, [(3u64, 1019u64)])?
+    store.close(take db)?
+    let ro = host.read_only(dir)
+    let Sized(_, _, plain) = directory_stats(ro, c, false) else {
+        fail("#28: stats answers without --values")
+    }
+    for line in plain {
+        if string.starts_with(line, "values ") || string.starts_with(line, "note: ") {
+            fail("#28: stats without --values walks no row tree")
+        }
+    }
+    let Sized(_, _, lines) = directory_stats(ro, c, true) else {
+        fail("#28: stats --values answers")
+    }
+    let expected = [
+        "values table narrow: 3 of 4 out of line",
+        "values table wide: 30 of 51 out of line",
+        "note: most of Tiered wide's values are out of line, each its own pager frame; a value encoding at most store.INLINE_VALUE_MAX (1022) bytes stays inline",
+    ]
+    let mut found = 0u64
+    let mut folded = false
+    for line in lines {
+        // The two commits after the cut are the suffix the count folds.
+        folded = folded
+            || string.starts_with(line, "journal: ") && string.ends_with(line, " 2 frames")
+        if string.starts_with(line, "values ") || string.starts_with(line, "note: ") {
+            let mut known = false
+            for one in expected {
+                known = known || one == line
+            }
+            if !known {
+                fail("#28: unexpected values line: \(line)")
+            }
+            found += 1
+        }
+    }
+    if !folded {
+        fail("#28: the law's two commits after the cut are a journal suffix")
+    }
+    if found != 3 {
+        fail("#28: stats --values prints one line per table and one note")
     }
     Ok(())
 }
@@ -531,7 +670,7 @@ fn desk_least_share_funds_the_account(
     let ask = scoped fn(
         request: store.desk_frame.Request,
     ) -> Result[store.desk_frame.Reply, store.desk_frame.Refusal] waits {
-        exchange(ro, c, source, request)
+        exchange(ro, c, source, request, false)
     }
     let printed: core.Cell[List[String]] = cell.new(list.new())
     let out = scoped fn(line: String) -> Result[(), Exit] {

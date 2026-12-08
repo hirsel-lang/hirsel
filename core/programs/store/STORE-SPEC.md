@@ -6503,7 +6503,7 @@ Two kinds of command read a store for an operator. `inspect`, `stats`, `rows` an
 |---|---|---|
 | `hirsel store inspect SOURCE` | `store_desk`, the `Catalog` frame | prints `store <id> head <H>`, then one line per collection: its form, name, exact row count and, for indexes and aggregates, state and composite identity (§1.2) |
 | `hirsel store inspect SOURCE --schema` | `store_desk`, the `Catalog` frame | every retained value schema as generated declarations (`std.codec_source`), each module headed `// package.module` |
-| `hirsel store stats SOURCE [--memory BYTES]` | `store_desk`, the `Stats` frame (a Directory answers it from a prepared Describe capture; its capture opens at `read_only_opening`'s least share, or at BYTES, refused `Memory(requested, minimum)` below that share) | the `inspect` lines with each collection's charged bytes, plus the journal prefix, the last complete scrub round (if any), the account at the cut, pins and pack rows |
+| `hirsel store stats SOURCE [--memory BYTES] [--values]` | `store_desk`, the `Stats` frame (a Directory answers it from a prepared Describe capture, a `Values` capture with `--values`; its capture opens at `read_only_opening`'s least share, or at BYTES, refused `Memory(requested, minimum)` below that share) | the `inspect` lines with each collection's charged bytes, plus the journal prefix, the last complete scrub round (if any), the account at the cut, pins and pack rows; with `--values`, each table's out-of-line count and a note for a Tiered table where most values are out of line |
 | `hirsel store rows SOURCE COLLECTION` | `store_desk`, `Page` frames | the collection's rows in key order, one `KEY VALUE` line each (§15.9) |
 | `hirsel store horizon SOURCE [--state DIR]` | `store_desk` (Directory / `--state DIR`), `bucket_tool` (`@PROFILE.json` Bucket Place) | lists every holder that retains bytes for `SOURCE` and the earliest instant at which all of them have let go ("Erasure horizon" below); read-only, zero LISTs, never deletes |
 | `hirsel store verify DIR` | `store_tool`, a prepared Check on a copy | checks the listed packs, the checkpoint graph and the selected journal; prints each fault and the Check totals below |
@@ -6523,6 +6523,14 @@ location. It retains counts, not the lists. Describe opens packs only when it re
 checks AP20 on the pages it reads and holds those file handles through rendering. A missing pack
 with a changed MANIFEST restarts. A missing pack with unchanged MANIFEST is corruption. Describe
 opens no collection's row tree. Application point reads still use the §11.19 read-only opener.
+
+**Values.** A `Values` capture is a Describe that also counts, for each Table and SeqTable,
+the leaf entries whose value is a BlobRef (AP8), exactly. Before the first line it walks each
+row tree from its descriptor's root, class 3 for a Tiered tree and 0 otherwise, and reads no
+BLOB frame. It opens a page's pack only while it reads it, so a retired pack restarts the
+capture as Describe's acquisition does. Its need adds one page path and 64 bytes per name.
+The suffix fold adds one for a put or direct put whose stored width is above the MANIFEST
+`inline` threshold and subtracts one for a nonzero prior whose width (prior less one) is.
 
 **Suffix and output.** Describe checksums frames through the fixed bounds and checks consecutive
 main versions. It skips FORK, non-main commits, stream ops and keyed edits. The main data

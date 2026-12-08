@@ -71,7 +71,9 @@ pub fn run(invocation: Request<O>) -> Result<i32, Error> {
         "export" => {
             "store export SOURCE [COLLECTION…] [--state DIR | --context NAME] [--at SELECTOR] --format jsonl|csv|parquet --out DIR [--since MANIFEST] [--json]"
         }
-        _ => "store stats SOURCE [--state DIR | --context NAME] [--at SELECTOR] [--memory BYTES]",
+        _ => {
+            "store stats SOURCE [--state DIR | --context NAME] [--at SELECTOR] [--memory BYTES] [--values]"
+        }
     };
     let misuse = || -> Error { format!("usage: hirsel {usage}").into() };
     let collection = match (verb, &invocation.arguments[..]) {
@@ -89,6 +91,7 @@ pub fn run(invocation: Request<O>) -> Result<i32, Error> {
     let mut export_options = ExportOptions::default();
     let mut flags: Vec<String> = Vec::new();
     let mut memory = None;
+    let mut values = false;
     for option in invocation.options {
         let (flag, value) = match option {
             O::DeskAt(text) => {
@@ -140,6 +143,10 @@ pub fn run(invocation: Request<O>) -> Result<i32, Error> {
                 memory = Some(bytes);
                 continue;
             }
+            O::DeskValues => {
+                values = true;
+                continue;
+            }
             O::DeskKey(key) => ("--key", Some(key)),
             O::DeskLo(key) => ("--lo", Some(key)),
             O::DeskHi(key) => ("--hi", Some(key)),
@@ -181,8 +188,9 @@ pub fn run(invocation: Request<O>) -> Result<i32, Error> {
     {
         return Err(misuse());
     }
-    // `--memory` funds the helper's own capture of a directory at latest, and nothing else.
-    if memory.is_some()
+    // `--memory` funds, and `--values` widens, the helper's own capture of a directory at latest,
+    // and nothing else.
+    if (memory.is_some() || values)
         && (is_dev
             || source.starts_with("group:")
             || source.starts_with('@')
@@ -291,9 +299,12 @@ pub fn run(invocation: Request<O>) -> Result<i32, Error> {
     let latest = selectors.iter().all(|words| words[0] == "latest");
     if latest && !incremental {
         let dir = open_dir(source)?;
-        // Only the helper's own capture takes a budget: `stats --memory BYTES`.
-        if let Some(bytes) = memory {
-            tail = vec!["--memory".to_owned(), bytes];
+        // Only the helper's own capture takes these, in this order: `stats --memory BYTES --values`.
+        if memory.is_some() || values {
+            tail = memory.map_or_else(Vec::new, |bytes| vec!["--memory".to_owned(), bytes]);
+            if values {
+                tail.push("--values".to_owned());
+            }
         }
         let mut command = store_process::desk_command(&dir)?;
         command.arg(verb).args(&tail);

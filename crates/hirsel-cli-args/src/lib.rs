@@ -478,8 +478,8 @@ commands! {
     "store inspect", "store inspect SOURCE [--state DIR | --context NAME] [--at SELECTOR] [--schema]", "List the store's tables, indexes (kind, state, revision), cells and logs, or with --schema the Hirsel declarations of its retained schemas, read-only beside a live writer. SOURCE is a store directory, dev[:DIR], or group:NAME[@INCARNATION] for a group its host serves.";
         Store(StoreOption), One: HELP, DeskAt as Once, DeskSchema as Once, HostState as Once, Context as Once;
         exits Finite [] forwards;
-    "store stats", "store stats SOURCE [--state DIR | --context NAME] [--at SELECTOR] [--memory BYTES]", "Print each collection's rows and bytes and the store's journal and pack files, read-only beside a live writer. SOURCE is a store directory, dev[:DIR], or group:NAME[@INCARNATION] for a group its host serves.";
-        Store(StoreOption), One: HELP, DeskAt as Once, DeskMemory as Once, HostState as Once, Context as Once;
+    "store stats", "store stats SOURCE [--state DIR | --context NAME] [--at SELECTOR] [--memory BYTES] [--values]", "Print each collection's rows and bytes and the store's journal and pack files, read-only beside a live writer; with --values, also each table's count of out-of-line values. SOURCE is a store directory, dev[:DIR], or group:NAME[@INCARNATION] for a group its host serves.";
+        Store(StoreOption), One: HELP, DeskAt as Once, DeskMemory as Once, DeskValues as Once, HostState as Once, Context as Once;
         exits Finite [] forwards;
     "store rows", "store rows SOURCE COLLECTION [--state DIR | --context NAME] [--at SELECTOR] [--key KEY] [--lo KEY] [--hi KEY] [--limit N] [--json]", "Print a collection's rows in key order, each decoded by the schema it was written with, read-only beside a live writer. SOURCE is a store directory, dev[:DIR], or group:NAME[@INCARNATION] for a group its host serves.";
         [StoreRead] Store(StoreOption), Pair: HELP, DeskAt as Once, DeskKey as Once, DeskLo as Once, DeskHi as Once, DeskLimit as Once, Json as Once, HostState as Once, Context as Once;

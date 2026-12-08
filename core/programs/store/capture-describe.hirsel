@@ -2,13 +2,15 @@ pub type DescribeDelta {
     rows: i64,
     charge: i64,
     next: u64,
-    floor: u64
+    floor: u64,
+    out: i64
 }
 
 pub type DescribeFold {
     deltas: List[DescribeDelta],
     head: u64,
-    value_limit: u64
+    value_limit: u64,
+    inline: u64
 }
 
 fn describe_signed(
@@ -115,7 +117,19 @@ fn describe_delta(
     } else {
         0u64
     }
+    // AP8: a stored value wider than the MANIFEST's threshold is out of line.
+    let out_added = if is_put && value_len > folded.inline {
+        1u64
+    } else {
+        0u64
+    }
+    let out_removed = if prior > 0 && prior - 1 > folded.inline {
+        1u64
+    } else {
+        0u64
+    }
     folded.deltas[i].rows = describe_signed(path, at, folded.deltas[i].rows, added, removed)?
+    folded.deltas[i].out = describe_signed(path, at, folded.deltas[i].out, out_added, out_removed)?
     folded.deltas[i].charge = describe_signed(path, at, folded.deltas[i].charge, plus, minus)?
     folded.deltas[i].next = order.max(folded.deltas[i].next, observed_next)
     folded.deltas[i].floor = order.max(folded.deltas[i].floor, floor)
@@ -152,8 +166,35 @@ pub type DescribeName {
     name: String
 }
 
+/// A table's row tree and, once a Values capture has walked it, its out-of-line values.
+pub type DescribeRoot {
+    id: u32,
+    root: page_layout.PagePtr,
+    class: u8,
+    out: u64
+}
+
 type DescribeCatalogWalk {
-    names: List[DescribeName]
+    names: List[DescribeName],
+    roots: List[DescribeRoot]
+}
+
+/// The out-of-line count of `id`'s table at the cut, if a Values capture walked it.
+pub fn describe_out(roots: List[DescribeRoot], id: u32) -> Option[u64] {
+    let mut lo = 0u64
+    let mut hi = list.len(roots)
+    while lo < hi limit int.saturating_sub(hi, lo) {
+        let mid = lo + (hi - lo) / 2
+        if roots[mid].id < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == list.len(roots) || roots[lo].id != id {
+        return None
+    }
+    Some(roots[lo].out)
 }
 
 pub fn describe_owner(names: List[DescribeName], id: u32) -> Result[String, types.Failure] {
@@ -176,10 +217,20 @@ pub fn describe_owner(names: List[DescribeName], id: u32) -> Result[String, type
 fn describe_collect(
     mut packs: CapturePacks,
     p: PreparedState,
+    values: bool,
 ) -> Result[DescribeCatalogWalk, types.Failure] waits {
     let m = view p.manifest
     let collection_root = m.branches[0].roots.collections
-    let mut walk = DescribeCatalogWalk(names: list.with_capacity(p.names))
+    let mut walk = DescribeCatalogWalk(
+        names: list.with_capacity(p.names),
+        roots: list.with_capacity(
+            if values {
+                p.names
+            } else {
+                0
+            },
+        ),
+    )
     let mut pages = 0u64
     capture_walk_pages(
         mut packs,
@@ -200,7 +251,17 @@ fn describe_collect(
             if cat.id >= m.next_table {
                 return Error(format.disk_fault(path, at, Malformed))
             }
-            let _ = describe_descriptor(mut source, collection_root, cat.id)?
+            let descriptor = describe_descriptor(mut source, collection_root, cat.id)?
+            let table = match cat.record {
+                CatalogTable => true,
+                CatalogSeqTable(_) => true,
+                _ => false,
+            }
+            if values && table {
+                if let Some(record) = view descriptor {
+                    list.push(mut found.roots, describe_root(path, at, cat.id, record)?)
+                }
+            }
             match cat.record {
                 CatalogIndex(_) => {},
                 _ => {
@@ -217,7 +278,65 @@ fn describe_collect(
             order.compare(a.id, b.id)
         },
     )
+    list.sort(
+        mut walk.roots,
+        fn(a: DescribeRoot, b: DescribeRoot) -> Order {
+            order.compare(a.id, b.id)
+        },
+    )
     Ok(take walk)
+}
+
+// A table's descriptor starts with its row tree's root; a Tiered tree is in class-3 packs.
+fn describe_root(
+    path: String,
+    at: u64,
+    id: u32,
+    record: Bytes,
+) -> Result[DescribeRoot, types.Failure] {
+    let descriptor = page_descriptor.collection_descriptor(record)
+        ?=> |_| format.disk_fault(path, at, Malformed)
+    let root = page_layout.decode_ptr(list.slice(record, 0, 36))
+        ?=> |_| format.disk_fault(path, at, Malformed)
+    let class = if descriptor.residency == ResidentTiered {
+        3u8
+    } else {
+        0u8
+    }
+    Ok(DescribeRoot(id: id, root: root, class: class, out: 0))
+}
+
+// AP8: counts the leaf entries of a row tree whose value is a BlobRef. No BLOB frame is read.
+fn describe_count(
+    mut packs: CapturePacks,
+    ptr: page_layout.PagePtr,
+    class: u8,
+    expected_level: Option[u8],
+) -> Result[u64, types.Failure] waits {
+    if ptr.stamp == 0 {
+        return Ok(0)
+    }
+    let path = manifest.paged_pack_path(ptr.pack)?
+    let image = capture_page(mut packs, ptr, Collection, class, expected_level)?
+    let height = page_layout.level(image)
+    let mut found = 0u64
+    for i in 0u64 .. page_layout.count(image) {
+        match page_layout.owning_edge(image, i) {
+            Some(PageEdge(child)) if height != 0 => {
+                format.page_edge_order(path, ptr, child)?
+                found = capture_add(
+                    found,
+                    describe_count(mut packs, child, class, Some(height - 1))?,
+                )
+            },
+            Some(BlobEdge(_)) if height == 0 => {
+                found += 1
+            },
+            None if height == 0 => {},
+            _ => return Error(format.disk_fault(path, ptr.offset, Malformed)),
+        }
+    }
+    Ok(found)
 }
 
 pub fn describe_descriptor(
@@ -231,9 +350,19 @@ pub fn describe_descriptor(
 pub fn describe_acquire(
     mut packs: CapturePacks,
     p: PreparedState,
+    values: bool,
 ) -> Result[DescribeCatalogWalk, types.Failure] waits {
     let _ = capture_lists(mut packs, p.manifest)?
-    let names = describe_collect(mut packs, p)?
+    let mut walk = describe_collect(mut packs, p, values)?
     capture_pack_classes(mut packs, p.manifest)?
-    Ok(take names)
+    if values {
+        // Row trees reach every data pack, so the count opens each page's pack only while it
+        // reads it. A pack retired meanwhile fails here, before the first line.
+        let mut trees = capture_packs(p.dir, p.id, p.manifest, false, 0)
+        for i in 0 .. list.len(walk.roots) {
+            let counted = describe_count(mut trees, walk.roots[i].root, walk.roots[i].class, None)?
+            walk.roots[i].out = counted
+        }
+    }
+    Ok(take walk)
 }

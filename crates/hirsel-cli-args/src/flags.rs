@@ -310,6 +310,7 @@ flags! {
     DeskHi ["--hi"] "KEY" => "Read below this key, written as --key takes it.";
     DeskLimit ["--limit"] "N" => "Print at most N rows, then `next` and the first unread key.";
     DeskMemory ["--memory"] "BYTES" => "Open a directory SOURCE at latest with this many bytes, at least the least share a read-only open of the store admits. Without it the open takes exactly that least share.";
+    DeskValues ["--values"] => "Also count each table's values stored out of line (an encoding longer than store.INLINE_VALUE_MAX, 1,022 bytes) by walking its row tree, and note a Tiered table where most are. Directory SOURCE at latest only.";
     DeskSchema ["--schema"] => "Print the Hirsel declarations of every retained value schema.";
     DeskFrom ["--from"] "SELECTOR" => "The boundary the diff starts from, written as --at takes it.";
     DeskTo ["--to"] "SELECTOR" => "The boundary the diff ends at, written as --at takes it.";

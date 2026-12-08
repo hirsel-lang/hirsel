@@ -6,7 +6,10 @@ pub type DescribeEntry: key + shareable + send {
     state: u8,
     revision: Bytes,
     rows: u64,
-    charge: u64
+    charge: u64,
+    tiered: bool,
+    // A Values capture's count of the table's out-of-line values (AP8), else None.
+    out_of_line: Option[u64]
 }
 
 pub type DescribeTotals: key + shareable + send {
@@ -30,6 +33,7 @@ pub type DescribeLine: key + shareable + send =
 fn describe_collection(
     mut packs: capture.CapturePacks,
     names: List[capture.DescribeName],
+    trees: List[capture.DescribeRoot],
     root: page_layout.PagePtr,
     deltas: List[capture.DescribeDelta],
     path: String,
@@ -74,7 +78,7 @@ fn describe_collection(
     }
     let is_log = indexes.catalog_kind(cat.record) == LogCollection
     let desc = failure_result_from_rep(capture.describe_descriptor(mut packs, root, cat.id))?
-    let (rows, charge, log_first, log_next) = if let Some(record) = view desc {
+    let (rows, charge, tiered, log_first, log_next) = if let Some(record) = view desc {
         let descriptor = page_descriptor.collection_descriptor(record)
             ?=> |_| failure_from_rep(format.disk_fault(path, at, Malformed))
         if is_log && descriptor.kind != LogCollection {
@@ -87,9 +91,9 @@ fn describe_collection(
         } else {
             pages.LogBoundsRep(first: 0, next: 0)
         }
-        (rows, charge, limits.first, limits.next)
+        (rows, charge, descriptor.residency == ResidentTiered, limits.first, limits.next)
     } else {
-        (0u64, 0u64, 0u64, 0u64)
+        (0u64, 0u64, false, 0u64, 0u64)
     }
     let slot: u64 = int.widen(cat.id)
     let delta = deltas[slot]
@@ -106,6 +110,12 @@ fn describe_collection(
         charge,
         delta.charge,
     ))?
+    let out_of_line = match capture.describe_out(trees, cat.id) {
+        Some(
+            at_cut,
+        ) => Some(failure_result_from_rep(capture.describe_adjust(path, at, at_cut, delta.out))?),
+        None => None,
+    }
     let indexes.Catalog(id: id, revision: take revision, ..) = take cat
     Ok(DescribeEntry(
         id: id,
@@ -116,6 +126,8 @@ fn describe_collection(
         revision: take revision,
         rows: final_rows,
         charge: final_charge,
+        tiered: tiered,
+        out_of_line: out_of_line,
     ))
 }
 
@@ -139,7 +151,11 @@ pub fn describe_capture(
     )
     // Complete all lazy acquisitions before the first line. A reader whose
     // generation was retired can then retry without partial output.
-    let collected = failure_result_from_rep(capture.describe_acquire(mut packs, selected.state))
+    let collected = failure_result_from_rep(capture.describe_acquire(
+        mut packs,
+        selected.state,
+        selected.purpose == Values,
+    ))
     let names = match take collected {
         Ok(take found) => take found,
         Error(Io(NotFound)) => {
@@ -158,7 +174,7 @@ pub fn describe_capture(
         Error(take problem) => return Error(take problem),
     }
     let summary = describe_suffix(mut selected)?
-    describe_lines(selected, mut packs, names.names, summary.0, summary.1, line)?;
+    describe_lines(selected, mut packs, names.names, names.roots, summary.0, summary.1, line)?;
     Ok(summary.0)
 }
 
@@ -169,11 +185,12 @@ fn describe_suffix(
         deltas: list.with_capacity(int.widen(capture.prepared_manifest(p.state).next_table)),
         head: capture.prepared_manifest(p.state).branches[0].version,
         value_limit: capture.prepared_manifest(p.state).limits.value,
+        inline: capture.prepared_manifest(p.state).inline,
     )
     list.fill(
         mut folded.deltas,
         int.widen(capture.prepared_manifest(p.state).next_table),
-        capture.DescribeDelta(rows: 0, charge: 0, next: 0, floor: 0),
+        capture.DescribeDelta(rows: 0, charge: 0, next: 0, floor: 0, out: 0),
     )
     let segs = capture.prepared_segment_count(p.state)
     let mut frame_count = 0u64
@@ -207,6 +224,7 @@ fn describe_lines(
     p: PreparedCapture,
     mut packs: capture.CapturePacks,
     names: List[capture.DescribeName],
+    trees: List[capture.DescribeRoot],
     summary: DescribeTotals,
     deltas: List[capture.DescribeDelta],
     line: scoped[view] fn(DescribeLine) -> Result[(), Error] waits,
@@ -233,6 +251,7 @@ fn describe_lines(
             let row = failure_result_to_rep(describe_collection(
                 mut source,
                 names,
+                trees,
                 roots.collections,
                 deltas,
                 path,

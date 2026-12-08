@@ -525,6 +525,7 @@ pub enum StoreOption {
     DeskLimit(String),
     DeskSchema,
     DeskMemory(String),
+    DeskValues,
     DeskFrom(String),
     DeskTo(String),
     DeskLast,
