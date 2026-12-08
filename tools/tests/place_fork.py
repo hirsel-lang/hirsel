@@ -1,4 +1,8 @@
-"""Fork a live Directory Place through its deployed Hub."""
+"""Fork a live Place through its deployed Hub, on a Directory host or a local_bucket Fleet.
+
+HIRSEL_FORK_BACKING=local_bucket starts the host as a single-box Fleet founder (a loopback
+host.control_listen), so class children are Bucket Places and ensure_from takes the founder,
+FinishFork and Hub publication path; any other value forks a Directory Place."""
 
 import json
 import os
@@ -14,7 +18,7 @@ from deploy_e2e_golden_path import (
 )
 
 
-def directory_fork_law(hirsel, work):
+def place_fork_law(hirsel, work, backing):
     """Call ensure_from in the served Hub and observe two independent writable Stores."""
     state = work / "host"
     state.mkdir(mode=0o700)
@@ -46,7 +50,8 @@ def directory_fork_law(hirsel, work):
     run_cli(hirsel, env, "secret", "init", "--state", state, "--recovery-recipient", recovery.strip())
     addr = free_address()
     http = f"http://{addr}"
-    with running_launcher(hirsel, state, env, work / "launcher.log"):
+    settings = [f"host.control_listen={free_address()}"] if backing == "local_bucket" else []
+    with running_launcher(hirsel, state, env, work / "launcher.log", settings=settings):
         run_cli(hirsel, env, "secret", "set", SECRET_NAME, binary_stdin=SECRET_VALUE)
         run_cli(hirsel, env, "host", "quota", "set", "golden", "--groups", "4", "--live", "4",
                 "--fork-capture-bytes", "134217728", "--fork-reseal-bytes", "134217728",
@@ -121,11 +126,16 @@ def directory_fork_law(hirsel, work):
         assert route("fork", **args) == {"status": "exists", "base": result["base"]}
         assert read(child) == "child-only"
         assert [row["key"] for row in http_json(f"{http}/children")] == ["dest"]
-    print("directory_fork_law: PASS", flush=True)
+        if backing == "local_bucket":
+            # Publication hands the founder's attempt-private scratch to the drain.
+            until("founder scratch outlived publication",
+                  lambda: not any((state / "forks").glob("bucket-*")))
+    print(f"place_fork_law[{backing}]: PASS", flush=True)
 
 
 if __name__ == "__main__":
     hirsel = (Path(sys.argv[1]) if len(sys.argv) > 1
               else Path(os.environ["HIRSEL_TOOLCHAIN_BUNDLE"]) / "hirsel").resolve()
-    with tempfile.TemporaryDirectory(prefix="directory-fork-", dir=os.environ.get("HIRSEL_OPERATOR_TEST_ROOT")) as tmp:
-        directory_fork_law(hirsel, Path(tmp))
+    backing = os.environ.get("HIRSEL_FORK_BACKING", "directory")
+    with tempfile.TemporaryDirectory(prefix=f"{backing}-fork-", dir=os.environ.get("HIRSEL_OPERATOR_TEST_ROOT")) as tmp:
+        place_fork_law(hirsel, Path(tmp), backing)

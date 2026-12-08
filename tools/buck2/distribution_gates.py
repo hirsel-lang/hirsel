@@ -501,11 +501,12 @@ def distribution_gates(out, call, Raw, reads, slots):
                                script="tools/tests/deploy_e2e_golden_path.py", host=True,
                                data=golden_fixtures,
                                files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
-    out.append("\n" + call("hirsel_script_test", name="directory-place-fork",
-                            script="tools/tests/directory_fork.py", host=True,
-                            extra_env={"HIRSEL_TEST_OPERATOR_ROOT": "1"},
-                            data=["tools/tests/deploy_e2e_golden_path.py", *golden_fixtures],
-                            files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
+    for name, backing in [("directory-place-fork", "directory"), ("local-bucket-place-fork", "local_bucket")]:
+        out.append("\n" + call("hirsel_script_test", name=name,
+                                script="tools/tests/place_fork.py", host=True,
+                                extra_env={"HIRSEL_TEST_OPERATOR_ROOT": "1", "HIRSEL_FORK_BACKING": backing},
+                                data=["tools/tests/deploy_e2e_golden_path.py", *golden_fixtures],
+                                files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
     out.append("\n" + call("hirsel_script_test", name="check-installer", script="//tools/toolchain-dist:check-installer",
                             # The installer's transport is the host's curl; the pool has none.
                             args=["sh"], host=True,

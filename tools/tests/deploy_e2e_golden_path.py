@@ -198,7 +198,7 @@ def product_env(env):
 
 
 @contextmanager
-def running_launcher(hirsel, state, env, log_path, idle_ms=300000):
+def running_launcher(hirsel, state, env, log_path, idle_ms=300000, settings=()):
     cmd = [
         str(hirsel),
         "dev",
@@ -214,6 +214,7 @@ def running_launcher(hirsel, state, env, log_path, idle_ms=300000):
         "--set",
         f"host.idle_ms={idle_ms}",
     ]
+    cmd += [arg for setting in settings for arg in ("--set", setting)]
     with log_path.open("ab") as err_log:
         proc = subprocess.Popen(cmd, env=product_env(env), stdout=err_log, stderr=err_log)
         try:
