@@ -75,6 +75,24 @@ impl Blocks {
         let slot = chunk.slots[id % BLOCK_CHUNK];
         (slot != 0).then_some(slot.wrapping_sub(1) as usize)
     }
+    /// Memmove without allocating temporary storage proportional to a guest length.
+    pub(super) fn copy_bytes(&mut self, from: (usize, usize), to: (usize, usize), len: usize) {
+        let (src, start) = from;
+        let (dst, at) = to;
+        if src == dst {
+            self[dst].bytes.copy_within(start..start + len, at);
+        } else {
+            let slots = [
+                self.slot(src).expect("live source"),
+                self.slot(dst).expect("live destination"),
+            ];
+            let [source, dest] = self
+                .entries
+                .get_disjoint_mut(slots)
+                .expect("distinct live blocks");
+            dest.1.bytes[at..at + len].copy_from_slice(&source.1.bytes[start..start + len]);
+        }
+    }
     pub(super) fn remove(&mut self, id: usize) -> Blk {
         let slot = self.slot(id).expect("free of a non-block");
         let chunk = self.chunks[id / BLOCK_CHUNK].as_mut().unwrap();

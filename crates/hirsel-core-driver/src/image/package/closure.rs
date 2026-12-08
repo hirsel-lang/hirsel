@@ -390,6 +390,9 @@ pub fn use_package_images(
     if imaged.is_empty() || toolchain.composition.is_some() {
         return Ok(None);
     }
+    // Validate explicit inputs for the base before publishing any children over
+    // it. Each child key below then commits to this base and its own bindings.
+    crate::checked::resolution_inputs(request, Some(&*toolchain.directory()?))?;
     let images_builder = Images {
         compiler,
         request,

@@ -615,7 +615,7 @@ impl<'m> Machine<'m, Pure<'m>> {
                 }
                 let Some(op) = ops.get(pc) else {
                     debug_assert_ne!(self.owed, 0);
-                    return Err(Stop::Run(PureStop::OutOfTime));
+                    return Err(Stop::Run(PureStop::Instructions));
                 };
                 let r = match *op {
                     Op::Int {

@@ -1,7 +1,7 @@
 //! Source corpus assertions over per-definition products and reached units.
 mod budgets;
 mod callables;
-use crate::{Checked, package, repo};
+use crate::{Checked, core_dir, package, repo};
 use hirsel_core_eval as eval;
 use hirsel_core_front::*;
 use hirsel_core_ids::{DefPath, ForeignThread};
@@ -30,10 +30,6 @@ use case_source::DiagnosticExpectation;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/front")
-}
-
-fn core_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/core")
 }
 
 pub(crate) fn program_inputs(source: &str) -> (NameIndex, Vec<ModuleInput>) {
@@ -1175,6 +1171,7 @@ fn recovered_header_cases() -> Vec<String> {
         } else {
             packages.push(crate::std_manifest());
             packages.push(PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: package("app"),
                 dependencies: vec![package("core"), package("std")],
@@ -1246,6 +1243,7 @@ fn flow_transform_rejects() {
         .dependencies
         .push(package("dep"));
     inputs.packages.push(PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: package("dep"),
         dependencies: vec![package("core")],
@@ -1320,6 +1318,7 @@ pub fn worker() -> u64 { 0 }
         })
         .collect();
     inputs.packages.push(PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: package("dep"),
         dependencies: vec![package("core")],

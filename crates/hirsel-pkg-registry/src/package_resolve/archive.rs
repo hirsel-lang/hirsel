@@ -9,6 +9,7 @@ pub(super) fn git_archive(
 ) -> Result<(Bytes, PackageArchive), String> {
     let head = member_root(members, encoded, id)?;
     let reached = archive_entries(published, encoded, libraries, head)?;
+    minimums::pack_minimums(members, &reached)?;
     let bytes = Bytes::from(PackageArchive::encode(head, &reached, None)?);
     let decoded = PackageArchive::decode_as(bytes.clone(), members[id].is_toolchain())?;
     Ok((bytes, decoded))
@@ -131,7 +132,7 @@ impl Resolution {
         });
         let head = member_root(&self.workspace.members, &mut self.encoded, id)?;
         let entries = archive_entries(&self.published, &self.encoded, &self.libraries, head)?;
-        self.pack_minimums(&entries)?;
+        minimums::pack_minimums(&self.workspace.members, &entries)?;
         let docs = match dir {
             Some(dir) => crate::package_docs::PackageDocs::capture(dir, head)
                 .map_err(|refusal| format!("pack: {}: {refusal}", dir.display()))?,

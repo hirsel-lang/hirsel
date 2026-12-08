@@ -119,7 +119,8 @@ pub(crate) fn unbound(
     let dir = tempfile::tempdir()?;
     let kinds = hirsel_core_driver::reachability::authority::card::names(ceiling);
     let manifest = format!(
-        "pkg_v1.Package(name: \"local/consumer\", version: \"1.0.0\", min_hirsel: \"0.4.4\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"subject\", Published(package: {}, major: {}, root: \"{root}\", locator: Registry(\"{origin}\"), authority: [{}]))])",
+        "pkg_v1.Package(name: \"local/consumer\", version: \"1.0.0\", min_hirsel: \"{}\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"subject\", Published(package: {}, major: {}, root: \"{root}\", locator: Registry(\"{origin}\"), authority: [{}]))])",
+        hirsel_pkg::package_content::encoding_first_reader(),
         hirsel_config_schema::quote(&id.name),
         id.major,
         kinds.join(", ")

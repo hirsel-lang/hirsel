@@ -332,6 +332,7 @@ fn add_runner_host(request: &mut crate::CheckRequest, dir: &Path) {
     )
     .unwrap();
     request.inputs.packages.push(crate::PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: crate::package("runner"),
         sources: vec![hirsel_core_resolve::ModuleSource {

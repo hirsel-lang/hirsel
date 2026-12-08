@@ -1044,7 +1044,7 @@ bytes:
 
 There is no second representation: no program can tell a static computed constant from the
 literal with the same bytes, by content, length, capacity or charge.
-[MEM-34](budgets.md#mem-34-constant-budgets) defines the static-value budget.
+[MEM-34](budgets.md#mem-34-constant-budgets) defines admission under the defining package’s byte allowance; there is no independent static-value cap.
 A `String`'s bytes are UTF-8 because the run built a `String`.
 
 **Refusal.** An initialiser that reaches a refused body does not run. The checker

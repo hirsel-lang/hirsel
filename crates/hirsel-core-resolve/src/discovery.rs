@@ -79,6 +79,8 @@ impl ModuleSource {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PackageManifest {
     pub package: PackageId,
+    #[serde(default)]
+    pub comptime: hirsel_core_ids::ComptimeEnvelope,
     pub sources: Vec<ModuleSource>,
     pub dependencies: Vec<PackageId>,
     #[serde(skip)]
@@ -408,6 +410,7 @@ impl PackageManifest {
             dependencies,
             namespace: None,
             toolchain: false,
+            comptime: Default::default(),
         }
     }
 
@@ -463,6 +466,7 @@ impl PackageManifest {
             dependencies: vec![],
             namespace: None,
             toolchain: false,
+            comptime: Default::default(),
         })
     }
     pub fn read(&self, symbols: &mut Symbols, has_std: bool) -> std::io::Result<Vec<ParsedModule>> {
@@ -578,6 +582,7 @@ impl NameIndex {
             })
             .collect();
         for (m, &p) in manifests.iter().zip(&packages) {
+            self.packages[p.0 as usize].comptime = m.comptime;
             self.packages[p.0 as usize].stated_loops =
                 m.namespace.as_ref().is_some_and(|n| n.stated_loops);
             let mut deps = Vec::with_capacity(m.dependencies.len());

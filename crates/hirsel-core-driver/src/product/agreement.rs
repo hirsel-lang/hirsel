@@ -120,6 +120,7 @@ fn front_cases_agree_with_published_core(part: usize) {
             packages: vec![
                 core.clone(),
                 PackageManifest {
+                    comptime: Default::default(),
                     namespace: None,
                     package: package("app"),
                     dependencies: vec![package("core")],

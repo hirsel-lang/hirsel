@@ -1,4 +1,42 @@
 #[test]
+fn comptime_fields_are_finite_and_package_owned() {
+    use crate::package_manifest::Manifest;
+    use hirsel_core_ids::hirsel_version::HirselVersion;
+    let running = HirselVersion::from_release(None).unwrap();
+    let read = |fields: &str| {
+        let text = format!(
+            r#"pkg_v1.Workspace(members: [], root_package: Some(Package(name: "local/demo", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, dependencies: [], sources: [("a.hirsel", "a")], comptime: Some(Comptime({fields})))))"#
+        );
+        Manifest::classify_as(
+            text.as_bytes(),
+            std::path::Path::new("hirsel.hcfg"),
+            &running,
+        )
+        .1
+        .map(|m| m.package.unwrap().comptime)
+    };
+    let policy = read("bytes: 0, activations: 4294967295, steps: 18446744073709551615").unwrap();
+    assert_eq!(
+        (
+            policy.bytes,
+            policy.activations,
+            policy.steps,
+            policy.package_steps
+        ),
+        (0, u32::MAX, u64::MAX, 33554432)
+    );
+    for field in [
+        "steps: -1",
+        "bytes: 18446744073709551616",
+        "activations: 4294967296",
+        "steps: true",
+        "unlimited: 1",
+    ] {
+        assert!(read(field).is_err(), "{field}");
+    }
+}
+
+#[test]
 fn minimum_hirsel_is_read_before_the_schema() {
     use crate::package_manifest::Manifest;
     use hirsel_core_ids::hirsel_version::HirselVersion;

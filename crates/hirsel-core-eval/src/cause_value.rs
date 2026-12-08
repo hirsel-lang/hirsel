@@ -106,12 +106,12 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
     /// A chain as the run time delivers it, a `Causes` owning `cells`: one cell per
     /// cause, each a `Cause` in core's layout then the next cell (crate docs,
     /// "Causes"). The head cell.
-    pub(super) fn deliver(&mut self, chain: Vec<Cause>, cells: Vec<(Limit, u64)>) -> u64 {
+    pub(super) fn deliver(&mut self, chain: Vec<Cause>, cells: Vec<(Limit, u64)>) -> X<u64> {
         let mut head = 0;
         for c in chain.iter().rev() {
             let detail = c.detail.as_str().as_bytes();
             let payload = CELL_NEXT + 8;
-            let cell = self.block(payload + detail.len() as u64, None, 0, None);
+            let cell = self.try_block(payload + detail.len() as u64, None, 0, None)?;
             let tag = CAUSE_KINDS.iter().position(|k| *k == c.kind).unwrap();
             if c.kind == "Fail" {
                 for (j, w) in c.message.into_iter().enumerate() {
@@ -138,6 +138,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             head = cell;
         }
         self.causes.insert(head, cells);
-        head
+        Ok(head)
     }
 }

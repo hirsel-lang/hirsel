@@ -242,7 +242,7 @@ impl Machine<'_> {
                     }
                     self.park_task(t, Condition::Join(i));
                 }
-                self.joined(i, r, a[1])
+                self.joined(i, r, a[1])?
             }
             RtOp::TryJoin { r } => {
                 let i = self.child(a[0]);
@@ -252,7 +252,7 @@ impl Machine<'_> {
                     self.event(JOIN, id, JOIN_RUNNING);
                     return Ok(vec![JOIN_RUNNING, 0]);
                 }
-                self.joined(i, r, a[1])
+                self.joined(i, r, a[1])?
             }
             RtOp::Cancel => {
                 let i = self.child(a[0]);
@@ -766,7 +766,7 @@ impl Machine<'_> {
     }
 
     /// Join ended child `i`: its result to `to`, or its chain; `[status, causes]`.
-    fn joined(&mut self, i: usize, r: TypeId, to: u64) -> Vec<u64> {
+    fn joined(&mut self, i: usize, r: TypeId, to: u64) -> X<Vec<u64>> {
         let id = self.host.sched.tasks[i + 1].id;
         let status = self.host.children[i].status;
         let mut moved = 0;
@@ -783,12 +783,12 @@ impl Machine<'_> {
         }
         self.event(JOIN, id, u64::from(status != 0));
         let cells = self.settle_child(i, moved);
-        if status == 0 {
+        Ok(if status == 0 {
             vec![0, 0]
         } else {
             let chain = std::mem::take(&mut self.host.children[i].chain);
-            vec![u64::from(status), self.deliver(chain, cells)]
-        }
+            vec![u64::from(status), self.deliver(chain, cells)?]
+        })
     }
 
     pub(super) fn child_end_taken(&mut self, child: usize) -> bool {

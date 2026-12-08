@@ -2,6 +2,10 @@
 use super::*;
 
 impl NameIndex {
+    pub fn module_package(&self, module: ModuleId) -> PackageKey {
+        self.modules[module.0 as usize].package
+    }
+
     pub fn mark_test_source(&mut self, source: SourceId) {
         self.test_sources.insert(source);
     }
@@ -113,6 +117,7 @@ impl NameIndex {
             dependencies: Rows::default(),
             toolchain,
             stated_loops: false,
+            comptime: Default::default(),
         });
         self.package_ids.insert((name, version), id);
         id

@@ -837,7 +837,11 @@ outcomes, fixed for that build but not the same on every engine
 A computed constant's run is the exception: it counts steps by the reference count and
 charges by the logical charges on every build
 ([MEM-34](budgets.md#mem-34-constant-budgets)), so whether its budget refuses it is a
-meaning of the program.
+meaning of the program. Reusing a run requires the same checker, retained initializer closure
+(including bound value hashes), charge schedule and all four defining-package limits.
+Code address and value hash remain separate: the latter names the typed value, not its
+admission policy. An admitted image also covers the ordered whole-package fold and the
+exact dependency-image closure. An implementation refusal is never such evidence.
 A package's dependencies are fixed before the compiler runs ([packages](packages.md)): a
 published library by its root, a workspace member by its captured files, and a toolchain
 package by the toolchain, so `--locked`, `--offline` and `--frozen` decide only whether a command

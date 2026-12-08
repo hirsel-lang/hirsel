@@ -1,9 +1,7 @@
 use crate::cases::inputs_with_core;
+use crate::core_dir;
 use hirsel_core_eval as eval;
 use hirsel_core_front::Program;
-fn core_dir() -> std::path::PathBuf {
-    crate::repo().join("core/core")
-}
 
 /// Capacity and charge stay bounded by peak live entries even after mass removal.
 /// This overlay only exposes the private capacity word to the law's source.

@@ -13,6 +13,7 @@ fn one_name_does_not_walk_unrelated_library_rows() {
         let inputs = CorpusManifest {
             core: package("core"),
             packages: vec![PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: package("core"),
                 dependencies: vec![],

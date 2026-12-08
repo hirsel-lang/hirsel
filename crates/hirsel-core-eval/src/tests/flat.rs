@@ -17,7 +17,7 @@ pub(super) fn budget(
 ) {
     let sig = &m.signatures[m.functions[f.index()].signature.index()];
     let want = if want.trim() == "exhausted" {
-        eval::Outcome::Stopped(eval::PureStop::OutOfTime)
+        eval::Outcome::Stopped(eval::PureStop::Instructions)
     } else {
         outcome(&sig.results, want, pure_stop)
     };
@@ -120,7 +120,7 @@ b0(v0: ptr(place t0), v1: {width}):
                         eval::PureInput {
                             engine,
                             checks,
-                            ..eval::PureInput::constant()
+                            ..eval::PureInput::constant(Default::default())
                         },
                     );
                     assert_eq!(

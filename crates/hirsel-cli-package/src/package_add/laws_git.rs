@@ -17,7 +17,7 @@ const R3: &str = "e6844cb151027c05c6e006450b1d9fab1a4a801b";
 const R4: &str = "1de3ca52b73b27d49034be43ab3d9bb948678fee";
 const R5: &str = "762c6ceb4788b2166a01f8b2400fab5a3b9c1ada";
 const R6: &str = "1e9048d71fb05b321d0789b1f880b56885e4a44d";
-const PACKAGE_W2: &str = "sha256:f25e7c600470d98048d70c91c227b4498462edd0e53b2032ac4fe6a7b6c67288";
+const PACKAGE_W2: &str = "sha256:d55f6a6670be569c51df79df1e0739623e6dfaff695a85fcb84bf1219703ea06";
 
 const JSON_MANIFEST: &str = "pkg_v1.Package(name: \"fixture.test/json\", version: \"1.0.0\", min_hirsel: \"0.5.0\", charge: ChargeV1, sources: [(\"json.hirsel\", \"json\")], dependencies: [])\n";
 const WRAP_MANIFEST: &str = r#"pkg_v1.Package(

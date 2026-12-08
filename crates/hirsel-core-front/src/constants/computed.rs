@@ -12,13 +12,15 @@ impl Program<'_> {
         if self.checked_bodies().is_empty() {
             return Vec::new();
         }
-        (self.constants.base_len()..self.constants.len())
+        let mut ordered: Vec<_> = (self.constants.base_len()..self.constants.len())
             .filter(|&i| self.constants[i].computed && self.constants[i].ty != ERROR)
             .map(|i| {
                 let c = &self.constants[i];
                 (c.path.clone(), self.site(c.at, self.item(c.at).root))
             })
-            .collect()
+            .collect();
+        ordered.sort_by_key(|(_, s)| (s.module, s.source, s.item));
+        ordered
     }
 
     /// Whether constant `i`'s initialiser calls a function or names a computed

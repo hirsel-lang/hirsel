@@ -263,6 +263,7 @@ const EVENT_BYTES_MAX: u64 = 65536",
     req.inputs.packages.insert(
         0,
         PackageManifest {
+            comptime: Default::default(),
             namespace: None,
             package: runner,
             dependencies: vec![],

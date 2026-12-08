@@ -80,13 +80,32 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
     }
 
     /// Place the module's statics, each a fixed block.
-    pub(super) fn install_statics(&mut self) {
+    pub(super) fn install_statics(&mut self) -> X<()> {
         for s in &self.m.statics {
-            let (_, bytes) = s.native(&self.m.types, &self.recipes);
-            let p = self.block(bytes.len() as u64, None, 0, None);
-            self.mem[split(p).0].bytes.copy_from_slice(&bytes);
+            let p = match s {
+                Static::Bytes { bytes, .. } => {
+                    let p = self.try_block(bytes.len() as u64, None, 0, None)?;
+                    self.mem[split(p).0].bytes.copy_from_slice(bytes);
+                    p
+                }
+                Static::Aggregate { ty, value } => {
+                    let t = TypeRef(ty.0);
+                    let p = self.try_block(self.fixed(t).size, None, 0, None)?;
+                    static_data::write(
+                        hirsel_core_layout::PhysicalLayout::Native64,
+                        value,
+                        &FieldTy::Inline(t),
+                        &mut self.mem[split(p).0].bytes,
+                        &self.m.types,
+                        &self.recipes,
+                    );
+                    p
+                }
+                Static::Computed { .. } => return Err(Stop::Run(PureStop::Code)),
+            };
             self.mem[split(p).0].fixed = true;
         }
+        Ok(())
     }
 
     /// The root task, its primary obligation cell prepaid by `primary_charge`.
@@ -114,16 +133,17 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
 
     /// The root call's destination for `f`, if its result is an aggregate: a
     /// block of the result's size, or of `given`'s with its bytes.
-    pub(super) fn destination(&mut self, f: FuncId, given: Option<&[u8]>) -> Option<u64> {
+    pub(super) fn destination(&mut self, f: FuncId, given: Option<&[u8]>) -> X<Option<u64>> {
         let signature = &self.m.signatures[self.m.functions[f.index()].signature.index()];
-        signature.dest.map(|ty| {
-            let size = given.map_or_else(|| self.held(TypeRef(ty.0)), |bytes| bytes.len() as u64);
-            let p = self.block(size, None, 0, None);
-            if let Some(bytes) = given {
-                self.mem[split(p).0].bytes.copy_from_slice(bytes);
-            }
-            p
-        })
+        let Some(ty) = signature.dest else {
+            return Ok(None);
+        };
+        let size = given.map_or_else(|| self.held(TypeRef(ty.0)), |bytes| bytes.len() as u64);
+        let p = self.try_block(size, None, 0, None)?;
+        if let Some(bytes) = given {
+            self.mem[split(p).0].bytes.copy_from_slice(bytes);
+        }
+        Ok(Some(p))
     }
 }
 
@@ -148,19 +168,27 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         // An admitted block the host cannot provide is a run stop, as for
         // `hirsel_core_alloc_admitted`, never `Capacity`: a refusal is the limit's
         // (give the run `limit N`).
-        assert!(
-            size <= HOST_BYTES,
-            "host out of memory: a block of {size} bytes was admitted (a run stop, not Capacity)"
-        );
-        let bytes = match self.spare.pop() {
-            Some(mut bytes) => {
-                bytes.clear();
-                bytes.resize(size as usize, 0);
-                bytes
-            }
-            None => vec![0; size as usize],
-        };
-        self.block_with_bytes(bytes, limit, charge, res)
+        self.try_block(size, limit, charge, res)
+            .expect("host cannot allocate admitted block")
+    }
+
+    pub(super) fn try_block(
+        &mut self,
+        size: u64,
+        limit: Option<Limit>,
+        charge: u64,
+        res: Option<Res>,
+    ) -> X<u64> {
+        let failed = || Stop::Run(PureStop::HostMemory);
+        if size > HOST_BYTES || self.mem.next >= u32::MAX as usize {
+            return Err(failed());
+        }
+        let size = usize::try_from(size).map_err(|_| failed())?;
+        let mut bytes = self.spare.pop().unwrap_or_default();
+        bytes.clear();
+        bytes.try_reserve_exact(size).map_err(|_| failed())?;
+        bytes.resize(size, 0);
+        Ok(self.block_with_bytes(bytes, limit, charge, res))
     }
     pub(super) fn get(&self, p: u64, n: usize) -> &[u8] {
         let (b, o) = split(p);
@@ -175,6 +203,10 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         let mut x = [0u8; 8];
         x[..n].copy_from_slice(bytes);
         u64::from_le_bytes(x)
+    }
+    pub(super) fn copy_bytes(&mut self, from: u64, to: u64, len: usize) {
+        let dst = self.check_write(to, len);
+        self.mem.copy_bytes(split(from), dst, len);
     }
     pub(super) fn put(&mut self, p: u64, bytes: &[u8]) {
         let (b, o) = self.check_write(p, bytes.len());

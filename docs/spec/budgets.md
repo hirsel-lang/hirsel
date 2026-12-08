@@ -675,10 +675,12 @@ fn grow(mut xs: List[u64], k: u64) -> Result[(), OutOfTime] {
 ### MEM-34: Constant budgets
 
 A computed constant ([LANG-20](language.md#lang-20-constants)) is evaluated under a
-**computed constant evaluation budget**, the same for every computed constant and build: its own root
-step bound of **16,777,216** steps (2^24), its own root limit of **67,108,864** bytes (64 MiB)
-and at most **4,096** activations. Each assertion (`const _`) has a budget of its own, as
-every other computed constant has. The budget is part of the meaning of the program
+**computed constant evaluation budget** owned by its defining package. By default its root
+has `steps: 16777216` (u64), `bytes: 67108864` (u64) and `activations: 4096` (u32).
+Every value in the declared width is finite and inclusive; zero admits zero. Each
+assertion (`const _`) starts its own run. A call into another package uses this run's
+budget; a read of a dependency constant requires that constant's own admission.
+The budget is part of the meaning of the program
 ([PROG-6](programs.md#prog-6-one-meaning)), so it is counted the same way on every build:
 
 - **Steps** are the reference count (MEM-30), not a build's own count. An engine that counts
@@ -700,10 +702,10 @@ The constant is refused, and its run ends, at the first of these:
 - an admission or reservation against the root limit larger than what it has left, which
   elsewhere raises `Capacity` or returns it as a value: a `bound bytes` entry, an
   `isolate`'s entry, a resource literal or a `try_` operation (MEM-21);
-- an entry that would make a 4,097th activation.
+- an entry beyond `activations`, counting the initializer itself after its entry step.
 
 **The package budget.** A package's computed constants and assertions also share one
-**package comptime budget** of **33,554,432** steps (2^25), twice one constant's. Each
+**package comptime budget**, `package_steps` (u64, default 33,554,432). Each
 constant whose run returns spends the steps that run took, counted as above, the entry
 included; a constant another one reads runs once, and its reader spends only its own steps,
 and a constant of a dependency is its own package's. Taken in the order the package declares
@@ -713,25 +715,21 @@ as its cause, the same refusal as a step past its own root bound; each constant 
 keeps its value. A constant whose steps depend on the target is counted per target, and the
 refusal names the first target past the budget when the constant it reaches differs between
 targets. A constant refused for any other cause spends nothing, since its package is refused
-already. The package budget, like the per-constant one, sets no value, so raising it turns
-only refusals into acceptances. Both budgets apply: no constant runs past its own 2^24
-steps, whatever its package has left.
+already. A memoized success spends the same steps as a fresh evaluation, once per declaration.
+Neither step allowance overrides the other.
 
 The refusal names `OutOfTime`, `Capacity` or the activation budget as its cause. It is not
 a failure of the run (FAIL-2): no scope and no `isolate` in the initialiser sees it, and no
 `Result` it returns holds it. A refusal by a bound the initialiser made itself, inside the
 root, is ordinary: its value or failure is the one MEM-25 or MEM-30 says, because its size is
 written in the program, not set by this rule. So no constant's value depends on the
-budget's numbers, and raising them turns only refusals into acceptances.
-
-The numbers are for a constant evaluated once per build, not for a hot path. A table a
-program builds once in its initialiser, such as CRC tables, a compiled regular expression,
-or a lookup array of 64 KiB, fits with room to spare. Work that is too much for these
-numbers belongs at run time, under the run's own bounds.
+budget's numbers. Increasing allowances preserves every previously admitted value and step count;
+it can expose a later failure. Host resource exhaustion is not a language refusal.
 
 **The size of a static value.** A static computed constant (a `String` or `FrozenBytes`,
-LANG-20) returns bytes that its run admitted under the root limit, so its value is at most
-67,108,864 bytes less what else the run holds when it returns. That is its only size limit.
+LANG-20) returns the bytes the initializer admitted under the defining package's byte
+allowance. There is no separate 64 MiB value cap. A host that cannot represent or store
+an admitted result reports an implementation limit, not a language refusal.
 Once stored, the value is static: a read admits only what the literal with the same bytes
 admits ([core](core.md)), and the run's charge for building it ends with the run.
 

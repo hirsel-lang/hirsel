@@ -93,7 +93,7 @@ fn package_known_roots() {
         let version = if dir == "jx" { "1.0.0" } else { "1.0.1" };
         assert_eq!(stdout, format!("fixture.test/json@1 {version} {root}\n"));
         let content = std::fs::read(law.path(&package_entry("packages", root))).unwrap();
-        assert_eq!(content.len(), 91);
+        assert_eq!(content.len(), 105);
     }
     // A local name is never published (packages.md section 1): pack writes no archive.
     law.library("lx", "local/json", "1.0.0", PACKAGE_X_SOURCE, "");
@@ -439,8 +439,8 @@ fn package_bad_compressed_entry() {
         ),
         (dictionary, "needs a dictionary"),
         (bad_checksum, "checksum mismatch"),
-        (wrong_size, "inflates to 91 bytes, not 92"),
-        (too_much, "inflates to 91 bytes, not 90"),
+        (wrong_size, "inflates to 105 bytes, not 106"),
+        (too_much, "inflates to 105 bytes, not 104"),
     ] {
         law.write(
             "app/json.hpkg",

@@ -35,6 +35,16 @@ pub fn frame_encoder() -> Result<hirsel_zstd::Encoder, String> {
 }
 
 impl PackageArchive {
+    pub fn expect_root(&self, expected: &Id, pin: Root, source: &str) -> Result<(), String> {
+        if self.head != pin {
+            return Err(format!(
+                "{expected}: {source} holds {}, but the binding pins {pin}",
+                self.head
+            ));
+        }
+        check_identity(expected, pin, &self.entries[&self.head].content.id)
+    }
+
     /// Opens the package archive at `path`; `toolchain` admits a toolchain package's own
     /// bare name, as [`Content::decode_as`] does.
     pub fn open(path: &Path, toolchain: bool) -> Result<Self, Box<dyn std::error::Error>> {
@@ -904,7 +914,7 @@ mod short_reads {
             "archive",
             "reviewed_short_reads",
             "zstd-frame",
-            "package-content-v5",
+            "package-content-v6",
         )
         .unwrap();
         let mut success_cells = 0;

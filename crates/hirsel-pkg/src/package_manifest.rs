@@ -81,6 +81,7 @@ pub struct Package {
     /// LANG-16: every `loop` and `while` in this package's own sources states
     /// `limit` or `forever`. Outside canonical library content.
     pub stated_loops: bool,
+    pub comptime: hirsel_core_ids::ComptimeEnvelope,
     pub inherit_charge: bool,
     pub sources: BTreeMap<String, Vec<String>>,
     pub test_sources: BTreeMap<String, Vec<String>>,
@@ -325,6 +326,7 @@ impl Manifest {
     }
 
     fn package(mut package: cfg::Package, tolerant: bool) -> Result<Package, String> {
+        let comptime = package.comptime_envelope();
         // The toolchain owns std@1's source inventory and binds it only to core@1.
         if package.name == "std" {
             return Err(
@@ -673,6 +675,7 @@ impl Manifest {
             version,
             min_hirsel,
             description: package.description,
+            comptime,
             stated_loops: package.stated_loops.unwrap_or(false),
             inherit_charge,
             sources,

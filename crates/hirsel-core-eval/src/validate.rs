@@ -187,7 +187,7 @@ impl Rules for Executor {
         self.spent += canonical + taken;
         Ok(match run.outcome {
             Outcome::Returned(_) => Exit::Returned,
-            Outcome::Stopped(PureStop::OutOfTime) => Exit::Steps,
+            Outcome::Stopped(PureStop::OutOfTime | PureStop::Instructions) => Exit::Steps,
             Outcome::Stopped(PureStop::Capacity) => Exit::Bytes,
             Outcome::Stopped(PureStop::Activations) => Exit::Activations,
             Outcome::Stopped(PureStop::HostMemory) => {
@@ -216,7 +216,7 @@ pub fn witness_artifact(module: Module, entry: FuncId) -> Result<(Vec<u8>, Vec<u
     let run = run_embedded(
         &module,
         entry,
-        PureInput::constant(),
+        PureInput::constant(Default::default()),
         &account,
         &mut witness,
     );
@@ -285,7 +285,7 @@ pub fn evaluate(
             Some(output) => Evaluated::Returned(output),
             None => Evaluated::Failed(vec!["the adapter returned no bytes".into()]),
         },
-        Outcome::Stopped(PureStop::OutOfTime) => Evaluated::OutOfTime,
+        Outcome::Stopped(PureStop::OutOfTime | PureStop::Instructions) => Evaluated::OutOfTime,
         Outcome::Stopped(PureStop::Capacity) => Evaluated::Capacity,
         Outcome::Failed(causes) => Evaluated::Failed(causes),
         other => Evaluated::Failed(vec![format!("{other:?}")]),

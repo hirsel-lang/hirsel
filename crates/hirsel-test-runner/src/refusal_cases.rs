@@ -49,6 +49,7 @@ pub fn request(
         .as_deref()
         .map_or_else(|| case.path.clone().into(), |root| root.join(&case.path));
     request.inputs.packages.push(PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: package(CASE_PACKAGE),
         dependencies: dependencies.to_vec(),

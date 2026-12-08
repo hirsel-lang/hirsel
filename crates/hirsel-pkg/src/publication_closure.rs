@@ -43,7 +43,11 @@ pub fn write_member_prefix(out: &mut impl Write, key: Key, len: usize) -> io::Re
     out.write_all(&prefix)
 }
 
-pub(crate) fn write_number(mut number: usize, mut write: impl FnMut(&[u8])) {
+pub(crate) fn write_number(number: usize, write: impl FnMut(&[u8])) {
+    write_u64(number as u64, write);
+}
+
+pub(crate) fn write_u64(mut number: u64, mut write: impl FnMut(&[u8])) {
     while number >= 128 {
         write(&[(number as u8 & 127) | 128]);
         number >>= 7;

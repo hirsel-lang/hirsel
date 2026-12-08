@@ -217,6 +217,7 @@ fn materialize(
             "core" => PackageProduct::bundled_manifest(&checkout().join("core/core")),
             "std" => PackageProduct::bundled_std_manifest(&checkout().join("core/std")),
             spec => PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: package_id(spec),
                 dependencies: vec![],

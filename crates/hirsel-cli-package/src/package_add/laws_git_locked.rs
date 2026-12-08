@@ -177,7 +177,7 @@ fn l34_locked_builds_use_the_commit() {
     empty(&law, "s");
     PackageLaw::refuse(
         server.run(&law, &["check", "app", "--frozen"], "s"),
-        "fixture.test/wrap@1 sha256:7e742dd408aafff057a3b0439b2d1b911dd8852806776aa2d87a9523e46a7036 is not in the package store, and --offline does not fetch (source git:https://alpha.test/r1#1f49119bdd93be5d704afef76b1582707a24ef3c/wrap)",
+        "fixture.test/wrap@1 sha256:657564d835ebfa7cce8753482be24d290637563f7849abf9fdf591246b9a6ee2 is not in the package store, and --offline does not fetch (source git:https://alpha.test/r1#1f49119bdd93be5d704afef76b1582707a24ef3c/wrap)",
     );
     assert_eq!(server.log(), Vec::<String>::new());
 
@@ -311,14 +311,14 @@ fn l54_warm_and_cold_stores_agree() {
 #[test]
 fn l67_a_vendored_root_answers_only_its_recorded_commit() {
     // L59's pin: a root the toolchain vendors with no commit record for alpha.test.
-    const PINNED: &str = "sha256:a20c04d2f98ed6a62712f21fb5d07456e0ac6a7e8ab830ed159c8780796b5a9d";
+    const PINNED: &str = "sha256:69d7d4c6559906f39e0970daf34512acc46fb6a3c5fd1d7c78a68665228ca44a";
     let law = PackageLaw::new();
     let server = GitServer::start(&law);
     let tree = Tree::default()
         .file("hirsel.hcfg", "pkg_v1.Workspace(members: [\"media_bits\"])\n")
         .file(
             "media_bits/hirsel.hcfg",
-            "pkg_v1.Package(name: \"hirsel.ai/media_bits\", version: \"1.0.0\", min_hirsel: \"0.4.4\", charge: ChargeV1, sources: [(\"media_bits.hirsel\", \"media_bits\")], dependencies: [])\n",
+            "pkg_v1.Package(name: \"hirsel.ai/media_bits\", version: \"1.0.0\", min_hirsel: \"0.5.0\", charge: ChargeV1, sources: [(\"media_bits.hirsel\", \"media_bits\")], dependencies: [])\n",
         )
         .file("media_bits/media_bits.hirsel", WRAP_V1);
     let mut objects = Objects::default();

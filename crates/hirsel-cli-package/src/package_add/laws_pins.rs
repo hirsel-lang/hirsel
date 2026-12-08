@@ -79,7 +79,7 @@ fn package_l59_toolchain_pin_builds_offline() {
         r#"pkg_v1.Package(name: "replay", version: "1.0.0", charge: ChargeV1,
             sources: [("replay.hirsel", "replay")],
             dependencies: [("media_bits", Published(package: "hirsel.ai/media_bits", major: 1,
-                root: "sha256:a20c04d2f98ed6a62712f21fb5d07456e0ac6a7e8ab830ed159c8780796b5a9d",
+                root: "sha256:69d7d4c6559906f39e0970daf34512acc46fb6a3c5fd1d7c78a68665228ca44a",
                 locator: Store, authority: []))])"#,
     );
     law.write(

@@ -606,6 +606,7 @@ impl PackageDir {
             }
         }
         PackageManifest {
+            comptime: content.comptime,
             namespace: Some(PackageNamespace {
                 version: Some(content.version.to_string()),
                 authority: Vec::new(),

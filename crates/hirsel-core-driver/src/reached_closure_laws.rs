@@ -140,6 +140,7 @@ fn m2b_requests(root: &Path, dir: &Path) -> Vec<(String, CheckRequest)> {
     )
     .unwrap();
     let installed = |name: &str, dependencies: Vec<PackageId>| PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: package(name),
         sources: corpus_files(&root.join("core").join(name), false)

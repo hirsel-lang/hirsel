@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn comptime_policy_matches_workspace_and_packed_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.hirsel"), "pub fn f() {}\n").unwrap();
+    let capture = |field: &str| {
+        let text = format!(
+            r#"pkg_v1.Package(name: "fixture.test/demo", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, sources: [("a.hirsel", "a")], dependencies: []{field})"#
+        );
+        std::fs::write(dir.path().join(MANIFEST), text).unwrap();
+        let workspace = crate::package_workspace::Workspace::discover(dir.path())
+            .unwrap()
+            .unwrap();
+        let member = workspace.members.values().next().unwrap();
+        let (root, bytes) = member.content.inventory().unwrap().encode().unwrap();
+        let packed = Content::decode_as(&bytes.into(), false).unwrap();
+        let input = PackageDir::manifest_from_content(
+            &packed,
+            None,
+            Some(root),
+            content_bindings(&packed),
+            None,
+        );
+        assert_eq!(input.comptime, member.package.comptime);
+        (root, input.comptime)
+    };
+    let default = capture("");
+    assert_eq!(
+        default,
+        capture(
+            ", comptime: Some(Comptime(steps: 16777216, bytes: 67108864, activations: 4096, package_steps: 33554432))"
+        )
+    );
+    let mut roots = std::collections::BTreeSet::from([default.0]);
+    for field in [
+        "steps: 0",
+        "bytes: 18446744073709551615",
+        "activations: 4294967295",
+        "package_steps: 1",
+    ] {
+        let (root, policy) = capture(&format!(", comptime: Some(Comptime({field}))"));
+        assert!(roots.insert(root));
+        assert_ne!(policy, default.1);
+    }
+}
+
+#[test]
 fn test_runs_resolve_relative_secret_file_grants_against_manifest_dir() {
     let manifest = PathBuf::from("/tmp/certs-pkg/hirsel.hcfg");
     let secret = |parameter: &str, source: cfg::Binding| cfg::Grant::Secret {

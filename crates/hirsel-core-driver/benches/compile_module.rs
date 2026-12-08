@@ -56,6 +56,7 @@ fn evaluate(root: &Path, dir: &Path) -> (serde_json::Value, (ContentHash, String
         .inputs
         .packages
         .push(hirsel_core_resolve::PackageManifest {
+            comptime: Default::default(),
             namespace: None,
             package: package("p"),
             sources: vec![hirsel_core_resolve::ModuleSource {

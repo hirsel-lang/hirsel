@@ -256,7 +256,7 @@ pub(super) fn run_world(
     if input.omit_cleanup_trace {
         mach.trace = None;
     }
-    mach.install_statics();
+    mach.install_statics().expect("host cannot install statics");
     launch::install(&mut mach, f, input.revisions);
     mach.install_startup(input.startup);
     for a in input.argv {
@@ -278,7 +278,8 @@ pub(super) fn run_world(
                 .push((name, name_view, value_view));
         }
     }
-    mach.install_descriptors(input.revisions);
+    mach.install_descriptors(input.revisions)
+        .expect("host cannot install descriptors");
     mach.host.world.serving.place = input.serving.take();
     let root = mach.root().clone();
     let primary_charge = if input.process_entry {
@@ -296,7 +297,9 @@ pub(super) fn run_world(
     // A host caller still receives an aggregate when it only inspects the
     // status. Forwarding a return may lend this place before writing to it.
     let signature = &m.signatures[m.functions[f.index()].signature.index()];
-    let destination = mach.destination(f, input.destination.as_deref());
+    let destination = mach
+        .destination(f, input.destination.as_deref())
+        .expect("host cannot allocate the root call's destination");
     let arguments = destination
         .into_iter()
         .chain(args.iter().copied())

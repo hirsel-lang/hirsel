@@ -171,6 +171,8 @@ pub struct CheckProduct {
     headers: Arc<reuse::Headers>,
     /// Each computed constant's evaluation, by path and target (LANG-20).
     constant_values: Arc<comptime::Values>,
+    /// The checker did not finish comptime admission on this host. No reply may stand in for a retry.
+    comptime_resource_stop: bool,
     /// HCFG-VALIDATE-1: each own validation hook's artifact identity and source map.
     pub validation: Vec<validation::Artifact>,
     pub(crate) manifest_file: Option<(PathBuf, bytes::Bytes)>,
@@ -215,8 +217,16 @@ impl Driver {
         let prepared_image = self.take_prepared_library(image.as_deref());
         let image_directory = image.as_ref().map(|i| i.directory()).transpose()?;
 
-        let resolution_inputs =
-            checked::resolution_inputs(&request.inputs, image_directory.as_deref())?;
+        if image_directory
+            .as_ref()
+            .is_some_and(|d| d.compiler != self.compiler.checker().0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incompatible checker for library image",
+            ));
+        }
+        let resolution_inputs = checked::resolution_inputs(&request, image_directory.as_deref())?;
         let environment = reuse::environment(&resolution_inputs, compiler, self.schema_limits)?;
         let produce = request.library.produces();
         let reachable_only = matches!(request.library, LibraryInput::ReachableImage(_));
@@ -794,7 +804,7 @@ impl Driver {
             result.check_body_constraints(produce, |definition, site| {
                 keys.bind_site(&definition.anchors, site);
             })?;
-            result.admit_checked_code(&p.computed_constants(), &p.validation_hooks());
+            result.admit_checked_code(&p.computed_constants(), &p.validation_hooks())?;
             let test_sources = modules
                 .iter()
                 .zip(&sources)

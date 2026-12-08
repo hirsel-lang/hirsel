@@ -88,6 +88,7 @@ impl CheckProduct {
             program_exports: None,
             headers: Arc::default(),
             constant_values: Arc::default(),
+            comptime_resource_stop: false,
             validation: Vec::new(),
             manifest_file: None,
             shared: Arc::default(),
@@ -188,17 +189,15 @@ pub struct RejectedCheck {
 }
 
 impl RejectedCheck {
-    pub(crate) fn with_product(product: CheckProduct, error: io::Error) -> io::Error {
+    pub(crate) fn with_product(
+        product: impl Into<Arc<CheckProduct>>,
+        error: io::Error,
+    ) -> io::Error {
+        let product = product.into();
         if product.accepted() {
             error
         } else {
-            io::Error::new(
-                error.kind(),
-                Self {
-                    product: Arc::new(product),
-                    error,
-                },
-            )
+            io::Error::new(error.kind(), Self { product, error })
         }
     }
 }
@@ -660,17 +659,36 @@ impl Driver {
 }
 
 pub(super) fn resolution_inputs(
-    inputs: &CorpusManifest,
+    request: &CheckRequest,
     directory: Option<&crate::image::ImageDirectory>,
 ) -> io::Result<CorpusManifest> {
-    let mut resolution_inputs = inputs.clone();
+    let mut resolution_inputs = request.inputs.clone();
     if let Some(directory) = directory {
         for package in &directory.inputs.packages {
-            if !resolution_inputs
+            if let Some(requested) = resolution_inputs
                 .packages
                 .iter()
-                .any(|p| p.package == package.package)
+                .find(|p| p.package == package.package)
             {
+                let stamp = directory
+                    .stamps
+                    .get(&package.package)
+                    .ok_or_else(|| io::Error::other("image package is missing its stamp"))?;
+                if requested.comptime != package.comptime
+                    || requested.toolchain != package.toolchain
+                    || requested.dependencies != package.dependencies
+                    || crate::encode(&requested.namespace)? != crate::encode(&stamp.namespace)?
+                    || (!requested.sources.is_empty() && !stamp.matches(requested, request)?)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "incompatible inputs for image package {}@{}",
+                            package.package.name, package.package.version
+                        ),
+                    ));
+                }
+            } else {
                 let mut package = package.clone();
                 package.sources.clear();
                 package.namespace = directory

@@ -20,6 +20,10 @@ use libraries::load_libraries;
 pub fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
+#[cfg(test)]
+fn core_dir() -> PathBuf {
+    repo().join("core/core")
+}
 pub fn package(name: &str) -> hirsel_core_ids::PackageId {
     hirsel_core_driver::package(name)
 }
@@ -54,6 +58,7 @@ pub fn source_manifest(source: &str, path: PathBuf, core: &Path, module: &str) -
     }
     packages.extend(load_libraries(dependencies.iter().cloned()));
     packages.push(PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: package("app"),
         dependencies,
@@ -165,6 +170,7 @@ fn fixture_packages(source: &str, inputs: &mut CorpusManifest) {
                 .rfind(|p| p.package == package("app"));
             app.unwrap().dependencies.push(id.clone());
             inputs.packages.push(PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: id.clone(),
                 dependencies: vec![package("core")],
@@ -313,6 +319,7 @@ pub(crate) fn checked_inputs(
         let package = packages
             .entry(path.package.clone())
             .or_insert_with(|| PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 dependencies: if path.package == core {
                     vec![]

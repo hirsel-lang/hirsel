@@ -30,7 +30,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
     /// word then the 32 bytes from `revisions` or an intrinsic's revision,
     /// else zeros.
     /// Then note every inline array field type.
-    pub(super) fn install_descriptors(&mut self, revisions: Option<&Revisions>) {
+    pub(super) fn install_descriptors(&mut self, revisions: Option<&Revisions>) -> X<()> {
         let mut by_code = HashMap::new();
         let mut carriers = HashMap::new();
         for body in self.m.functions.iter().filter_map(|f| f.body.as_ref()) {
@@ -49,8 +49,11 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     at
                 } else {
                     let root = self.m.revision_root(function);
-                    let carrier = *carriers.entry(root.identity().digest()).or_insert_with(|| {
-                        let at = self.block(40, None, 0, None);
+                    let key = root.identity().digest();
+                    let carrier = if let Some(&at) = carriers.get(&key) {
+                        at
+                    } else {
+                        let at = self.try_block(40, None, 0, None)?;
                         let revision = match &root {
                             RevisionRoot::Item(identity) => {
                                 revisions.and_then(|r| r.get(&identity.digest())).copied()
@@ -63,17 +66,17 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                             bytes[8..].copy_from_slice(&revision.0);
                         }
                         self.mem[split(at).0].fixed = true;
+                        carriers.insert(key, at);
                         at
-                    });
+                    };
                     let bytes = self.m.statics[identity.index()].literal_bytes().unwrap();
-                    let at = self.block(24 + bytes.len() as u64, None, 0, None);
+                    let at = self.try_block(24 + bytes.len() as u64, None, 0, None)?;
                     let token = FN_BASE + u64::from(function.0);
-                    let mut block = Vec::with_capacity(24 + bytes.len());
-                    block.extend_from_slice(&token.wrapping_sub(at).to_le_bytes());
-                    block.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                    block.extend_from_slice(&carrier.wrapping_sub(at).to_le_bytes());
-                    block.extend_from_slice(bytes);
-                    self.mem[split(at).0].bytes = block;
+                    let block = &mut self.mem[split(at).0].bytes;
+                    block[..8].copy_from_slice(&token.wrapping_sub(at).to_le_bytes());
+                    block[8..16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    block[16..24].copy_from_slice(&carrier.wrapping_sub(at).to_le_bytes());
+                    block[24..].copy_from_slice(bytes);
                     self.mem[split(at).0].fixed = true;
                     by_code.insert(code, at);
                     at
@@ -109,6 +112,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         self.array_steps = (self.arrays.iter())
             .map(|(e, _)| (self.stride(e), self.at_field(e)))
             .collect();
+        Ok(())
     }
 }
 

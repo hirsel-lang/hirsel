@@ -663,6 +663,7 @@ fn build_check_request(
         };
         let head_id = PackageId::v1("local/eval");
         let head = PackageManifest {
+            comptime: Default::default(),
             package: head_id.clone(),
             sources: Vec::new(),
             dependencies: vec![

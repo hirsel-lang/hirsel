@@ -9,12 +9,13 @@ fn published_toolchain_edge_unifies_with_trusted_workspace_member() {
         major: 1,
     };
     let content = Content {
+        comptime: Default::default(),
         id: Id {
             name: "fixture.test/mcp".into(),
             major: 1,
         },
         version: hirsel_pkg::package_manifest::name::Version::parse("1.0.0").unwrap(),
-        min_hirsel: hirsel_core_ids::hirsel_version::Core::new(0, 4, 4),
+        min_hirsel: hirsel_core_ids::hirsel_version::Core::new(0, 5, 0),
         bindings: BTreeMap::from([("jwtbind".into(), (jwtbind, Binding::Toolchain))]),
         files: BTreeMap::from([(
             "mcp.hirsel".into(),
@@ -351,7 +352,7 @@ fn package_foreign_roots_and_decoder_domain() {
         format!("fixture.test/demo@1 1.0.0 {PACKAGE_D}\n")
     );
     let content = law.encoded(PACKAGE_D);
-    assert_eq!(content.len(), 448);
+    assert_eq!(content.len(), 462);
     // Section 12's item 7 frames, located by their literal wire bytes.
     let position = |pattern: &[u8]| {
         content
@@ -366,7 +367,7 @@ fn package_foreign_roots_and_decoder_domain() {
     let swapped = [&content[..aa], &content[b..], &content[aa..b]].concat();
     assert_eq!(
         hirsel_pkg::package_content::Root::of(&swapped).to_string(),
-        "sha256:3a54a62c298a5688360df4df2c1ec9312fc3eb09cefeae615a3ff28b690686bf"
+        "sha256:15874d26c1d00f1bee71d9c7918cb98201a7a61c62b103d4d50ff39193888c47"
     );
     let rows_swapped = [
         &content[..arm],
@@ -418,7 +419,7 @@ fn package_foreign_roots_and_decoder_domain() {
     .concat();
     let std_pin = [b"\x01\x03std\x03std\x01\x01".as_slice(), x.as_slice()].concat();
     law.app("app", &format!("dependencies: [(\"json\", Published(package: \"fixture.test/json\", major: 1, root: \"{PACKAGE_X}\", locator: Archive(\"jx.hpkg\"), authority: []))],"));
-    let charge = b"\x09charge-v1";
+    let charge = b"\x09charge-v1\x80\x80\x80\x08\x80\x80\x80 \x80 \x80\x80\x80\x10";
     let start = content
         .windows(charge.len())
         .position(|window| window == charge)

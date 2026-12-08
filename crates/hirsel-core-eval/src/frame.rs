@@ -25,7 +25,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         for slot in &b.slots {
             let size = self.place_size(*slot);
             frame_bytes += size;
-            slots.push(self.block(size, None, 0, None));
+            slots.push(self.try_block(size, None, 0, None)?);
         }
         t.frame_bytes += frame_bytes;
         self.enter_frame(t, f);
@@ -100,10 +100,11 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
     }
 
     /// A frame slot of each size, pushed to `slots`.
-    pub(super) fn frame_slots(&mut self, slots: &mut Vec<u64>, sizes: &[u64]) {
+    pub(super) fn frame_slots(&mut self, slots: &mut Vec<u64>, sizes: &[u64]) -> X<()> {
         for &size in sizes {
-            slots.push(self.block(size, None, 0, None));
+            slots.push(self.try_block(size, None, 0, None)?);
         }
+        Ok(())
     }
 
     /// `f`'s activation's site record, popped when it ends.
@@ -163,7 +164,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         let r = 'blocks: loop {
             if self.instructions == 0 {
                 if H::PURE {
-                    break 'blocks Err(Stop::Run(PureStop::OutOfTime));
+                    break 'blocks Err(Stop::Run(PureStop::Instructions));
                 }
                 panic!("evaluator instruction budget exhausted");
             }
@@ -195,7 +196,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 }
                 if self.instructions == 0 {
                     if H::PURE {
-                        break 'blocks Err(Stop::Run(PureStop::OutOfTime));
+                        break 'blocks Err(Stop::Run(PureStop::Instructions));
                     }
                     panic!("evaluator instruction budget exhausted");
                 }

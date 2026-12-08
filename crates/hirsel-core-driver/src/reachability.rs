@@ -854,7 +854,9 @@ impl CheckProduct {
                 InstanceStop::Unsupported(stop) => {
                     (stop.chain.last().expect("a chain"), stop.to_string())
                 }
-                InstanceStop::Resource { .. } | InstanceStop::RecursiveInstantiation { .. } => {
+                InstanceStop::EvaluatorResource { .. }
+                | InstanceStop::Resource { .. }
+                | InstanceStop::RecursiveInstantiation { .. } => {
                     unreachable!("a resource refusal, above")
                 }
             };

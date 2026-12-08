@@ -58,13 +58,17 @@ impl CheckRequest {
         Ok(())
     }
     pub fn source_std(root: &Path) -> io::Result<PackageManifest> {
-        Ok(PackageManifest::mapped(
-            root,
-            package("std"),
-            hirsel_config_schema::std_sources(root)?,
-            true,
-            vec![package("core")],
-        ))
+        let std = hirsel_config_schema::std_package(root)?;
+        Ok(PackageManifest {
+            comptime: std.comptime_envelope(),
+            ..PackageManifest::mapped(
+                root,
+                package("std"),
+                std.sources,
+                true,
+                vec![package("core")],
+            )
+        })
     }
 
     fn library_packages(

@@ -17,7 +17,8 @@ def source_inputs(work, root_package):
     """A --source-core inputs file: core, std and the root package's path dependencies."""
     core, std = {'name': 'core', 'version': '1'}, {'name': 'std', 'version': '1'}
     packages = [{'package': core, 'dependencies': [], 'sources': hcfg.library_sources(ROOT / 'core/core', True)},
-                {'package': std, 'dependencies': [core], 'sources': hcfg.library_sources(ROOT / 'core/std', False)}]
+                {'package': std, 'comptime': hcfg.package(ROOT / 'core/std')['comptime'],
+                 'dependencies': [core], 'sources': hcfg.library_sources(ROOT / 'core/std', False)}]
     done = {}
 
     def visit(directory):
@@ -30,7 +31,8 @@ def source_inputs(work, root_package):
             dependencies.append(visit(directory / dep['path']) if 'path' in dep
                                 else {'name': name, 'version': str(dep['major'])})
         package = {'name': manifest['name'], 'version': str(manifest['version'].split('.')[0])}
-        packages.append({'package': package, 'dependencies': dependencies, 'toolchain': False, 'sources': [
+        packages.append({'package': package, 'comptime': manifest['comptime'],
+                         'dependencies': dependencies, 'toolchain': False, 'sources': [
             {'file': str(directory / file), 'modules': module.split('.'), 'signatures': False}
             for file, module in manifest['sources'].items()]})
         done[directory] = package
@@ -43,6 +45,17 @@ def source_inputs(work, root_package):
 
 
 class ToolchainPackages(unittest.TestCase):
+    def test_captured_policy_uses_lossless_compiler_input_integers(self):
+        compiler = Path(os.environ['HIRSEL_PACK_COMPILER']).resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'hirsel.hcfg').write_text(
+                'pkg_v1.Package(name: "probe", version: "1.0.0", charge: ChargeV1, '
+                'sources: [], dependencies: [], comptime: Some(Comptime('
+                'steps: 18446744073709551615, activations: 0)))\n')
+            self.assertEqual(hcfg.package(root, compiler)['comptime'], {
+                'steps': (1 << 64) - 1, 'bytes': 1 << 26, 'activations': 0, 'package_steps': 1 << 25})
+
     def test_vendored_store_is_what_the_pins_regenerate(self):
         """Bug: core/vendor keeps an entry no in-tree pin reaches (or lacks one a pin does), so
         the next repin's regenerate deletes or adds entries that repin never touched.

@@ -451,7 +451,7 @@ impl Value {
         } else {
             product.diagnostics.iter().any(|d| d.unresolved.is_some())
         };
-        if has_lookup {
+        if has_lookup || product.comptime_resource_stop {
             return None;
         }
         Some(Self::from_answer(answer))

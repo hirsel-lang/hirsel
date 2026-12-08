@@ -7,6 +7,8 @@
 pub mod cgroup;
 
 pub mod binding;
+pub mod comptime;
+pub use comptime::ComptimeEnvelope;
 pub mod darwin_abi;
 pub mod dev_diag;
 pub mod dir_port;

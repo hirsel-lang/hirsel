@@ -419,6 +419,7 @@ pub fn environment(
                     )
                 }),
                 package.toolchain,
+                package.comptime.policy(),
             )
         })
         .collect();

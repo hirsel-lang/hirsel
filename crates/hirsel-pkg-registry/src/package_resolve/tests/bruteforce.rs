@@ -28,7 +28,6 @@ use crate::package_manifest::name::Version;
 use crate::package_resolve::Resolution;
 use crate::package_sources::PackageSources;
 use crate::package_workspace::Workspace;
-use hirsel_core_ids::hirsel_version::Core;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -608,9 +607,10 @@ fn build(model: &Model, dir: &Path) -> Built {
             .collect();
         let k = release.id;
         let content = Content {
+            comptime: Default::default(),
             id: model.id(k),
             version: Version::parse(&release.version.text(model.packages[k].major)).unwrap(),
-            min_hirsel: Core::new(0, 4, 4),
+            min_hirsel: crate::package_content::encoding_first_reader(),
             bindings,
             files: BTreeMap::from([(
                 format!("p{k}.hirsel"),
@@ -657,7 +657,7 @@ fn build(model: &Model, dir: &Path) -> Built {
         let minimum = if package.toolchain {
             ""
         } else {
-            " min_hirsel: \"0.4.4\","
+            " min_hirsel: \"0.5.0\","
         };
         std::fs::write(
             directory.join("hirsel.hcfg"),

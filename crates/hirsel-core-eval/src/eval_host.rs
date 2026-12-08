@@ -341,7 +341,7 @@ pub fn run_eval(
     } else {
         match run.outcome {
             Outcome::Returned(_) => EvalStatus::Returned,
-            Outcome::Stopped(PureStop::OutOfTime) => EvalStatus::OutOfTime,
+            Outcome::Stopped(PureStop::OutOfTime | PureStop::Instructions) => EvalStatus::OutOfTime,
             Outcome::Stopped(PureStop::Capacity) => EvalStatus::Capacity,
             Outcome::Stopped(PureStop::Activations) => EvalStatus::Activations,
             Outcome::Stopped(PureStop::HostMemory) => EvalStatus::HostMemory,

@@ -613,7 +613,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                             AllocKind::Own { edge } if **edge == FieldTy::FrozenBytes
                         ) =>
                     {
-                        let receipt = self.block(0, Some(l), n, None);
+                        let receipt = self.try_block(0, Some(l), n, None)?;
                         (vals[result.index()], vals[available.index()]) = (receipt | 1, 0);
                     }
                     Ok(()) => {
@@ -631,7 +631,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         } else {
                             bytes
                         };
-                        let p = self.block(size, Some(l.clone()), n, res);
+                        let p = self.try_block(size, Some(l.clone()), n, res)?;
                         self.mem[split(p).0].align = align;
                         self.mem[split(p).0].private = place == AllocPlace::PrivateBytes
                             || kind.private_resource(&self.m.types);
@@ -683,12 +683,11 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         let payer = slot.limit.take();
                         let class = slot.class.take();
                         let marks = std::mem::take(&mut slot.marks);
-                        let src = slot.bytes[..bytes].to_vec();
-                        let data = self.block(size, payer, charge, None);
+                        let data = self.try_block(size, payer, charge, None)?;
                         let heap = &mut self.mem[split(data).0];
                         heap.class = class;
                         heap.marks = marks;
-                        self.put(data, &src);
+                        self.copy_bytes(old, data, bytes);
                         self.store(at, 8, data);
                     }
                 }
@@ -784,14 +783,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 self.read_marked(f, n);
                 // The whole source is read before the target is written: the
                 // ranges may overlap.
-                let mut small = [0u8; 64];
-                if n <= small.len() {
-                    small[..n].copy_from_slice(self.get(f, n));
-                    self.put(t, &small[..n]);
-                } else {
-                    let src = self.get(f, n).to_vec();
-                    self.put(t, &src);
-                }
+                self.copy_bytes(f, t, n);
             }
             Inst::Move { to, from, len } => {
                 let bytes = match len {
@@ -811,8 +803,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 work_tally::bytes(n as u64);
                 self.read_marked(f, n);
                 // Read the whole source first, so an overlapping target sees the old bytes.
-                let src = self.get(f, n).to_vec();
-                self.put(places[to.index()].0, &src);
+                self.copy_bytes(f, places[to.index()].0, n);
             }
             Inst::Grow {
                 result,
@@ -872,14 +863,13 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                             len <= new_cap && bytes <= size,
                             "grow to a block that does not hold the carrier's elements"
                         );
-                        let p = self.block(size, Some(l.clone()), n, None);
+                        let p = self.try_block(size, Some(l.clone()), n, None)?;
                         let nb = split(p).0;
                         self.mem[nb].class =
                             Some(cleanup_class(&self.m.types, &self.recipes, &edge));
                         // The elements move with their liveness shadow (crate docs, "Slot
                         // kernels"); what the old block marks past them is still its own.
-                        let src = self.get(old, bytes as usize).to_vec();
-                        self.put(p, &src);
+                        self.copy_bytes(old, p, bytes as usize);
                         let shadow: Vec<_> = self.mem[ob]
                             .marks
                             .range(..bytes as usize)

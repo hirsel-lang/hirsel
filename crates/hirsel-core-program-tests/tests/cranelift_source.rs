@@ -275,7 +275,7 @@ fn check_constant_budget(program: &c::Module, render: FuncId) {
             &[4],
             eval::PureInput {
                 limit,
-                ..eval::PureInput::constant()
+                ..eval::PureInput::constant(Default::default())
             },
         )
     };

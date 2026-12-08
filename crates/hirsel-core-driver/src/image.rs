@@ -228,6 +228,7 @@ fn stamp(
             [
                 &encode(&(&package.package, &package.dependencies, &namespace))?[..],
                 &[package.toolchain as u8],
+                &package.comptime.policy().0,
                 files,
                 &encode(&owner)?,
             ],
@@ -288,6 +289,7 @@ impl ImageInput {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ImageRoot {
+    pub format: u32,
     pub compiler: ContentHash,
     pub directory: ContentHash,
     pub namespace: ContentHash,
@@ -354,7 +356,10 @@ impl CoreImage {
         let Some(root) = decode::<ImageRoot>(&bytes) else {
             return Ok(None);
         };
-        if root.compiler != compiler.checker().0 || root.imports.is_some() {
+        if root.format != package::FORMAT
+            || root.compiler != compiler.checker().0
+            || root.imports.is_some()
+        {
             return Ok(None);
         }
         let indexed = Arc::new(crate::image_index::DiskIndex::new(path)?);
@@ -690,6 +695,7 @@ fn source_package_image_uses_the_captured_text_and_name() {
         let inputs = CorpusManifest {
             core: core.clone(),
             packages: vec![PackageManifest {
+                comptime: Default::default(),
                 package: core,
                 dependencies: vec![],
                 namespace,
@@ -796,7 +802,12 @@ impl Driver {
         let Some(library) = product.library.clone() else {
             return Ok((product, None));
         };
-        if require_complete && !product.accepted() {
+        // A partial toolchain image may retain unrelated body diagnostics, but
+        // it must never stand in for a package whose constants failed admission.
+        if (require_complete && !product.accepted())
+            || product.comptime_resource_stop
+            || product.diagnostics.iter().any(|r| r.rule == "LANG-20")
+        {
             return Ok((product, None));
         }
         let store = Store::cas_artifact(&store_path)?;
@@ -895,6 +906,7 @@ impl Driver {
         let (sections, pages) = writer.finish(&store)?;
         let sections_hash = store.put(&sections.encode()?)?;
         let identity = ImageRoot {
+            format: package::FORMAT,
             compiler: self.compiler.checker().0,
             directory: directory_hash,
             namespace,

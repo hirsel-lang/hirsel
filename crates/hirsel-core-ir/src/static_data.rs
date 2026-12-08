@@ -240,7 +240,8 @@ pub fn value_bytes(
     }
 }
 
-fn write(
+/// Place a checked constant in a caller-provided zeroed slot.
+pub fn write(
     physical: PhysicalLayout,
     value: &StaticValue,
     ty: &FieldTy,
@@ -356,6 +357,19 @@ pub fn value_hash(
     shapes: &[Row],
     recipes: &[RecipeRow],
 ) -> ContentHash {
+    if let StaticValue::Bytes(bytes) = value {
+        // Frame the PROG-10 length word and payload as one part, without a
+        // second allocation the size of the admitted result.
+        let len = bytes.len() as u64;
+        return ContentHash::of_parts_stream(VALUE_HASH_DOMAIN, |hash| {
+            hash.part_with(32, |w| w.write_all(&closure.0))?;
+            hash.part_with(8 + len, |w| {
+                w.write_all(&len.to_le_bytes())?;
+                w.write_all(bytes)
+            })
+        })
+        .expect("fixed-size hash parts");
+    }
     let mut bytes = Vec::new();
     value_bytes(ty, value, shapes, recipes, &mut bytes);
     ContentHash::of_parts(VALUE_HASH_DOMAIN, [closure.0.as_slice(), &bytes])

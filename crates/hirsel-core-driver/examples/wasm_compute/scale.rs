@@ -103,6 +103,7 @@ pub fn measure(checkout: &Path, kit: &ComputeKit, units: usize) -> Result<(), Bo
         let mut request =
             CheckRequest::libraries(&checkout.join("core"), &temp.path().join("store"))?;
         request.inputs.packages.push(PackageManifest {
+            comptime: Default::default(),
             namespace: None,
             package: package.clone(),
             dependencies: vec![hirsel_core_driver::package("core")],

@@ -28,6 +28,7 @@ fn prebuild_corpus(image: &Arc<CoreImage>, store: &Path) -> (Arc<CheckProduct>, 
     let libraries = prebuild_libraries(image);
     let packages = vec![
         PackageManifest {
+            comptime: Default::default(),
             namespace: None,
             package: package("bfs"),
             sources: vec![
@@ -38,6 +39,7 @@ fn prebuild_corpus(image: &Arc<CoreImage>, store: &Path) -> (Arc<CheckProduct>, 
             toolchain: false,
         },
         PackageManifest {
+            comptime: Default::default(),
             namespace: None,
             package: package("m1"),
             sources: vec![source(m1.join("support.hirsel"), "support")],

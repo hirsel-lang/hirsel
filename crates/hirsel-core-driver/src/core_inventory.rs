@@ -193,6 +193,7 @@ mod tests {
         )
         .unwrap();
         let lib = PackageManifest {
+            comptime: Default::default(),
             namespace: None,
             package: package("lib"),
             dependencies: vec![package("core"), package("std")],

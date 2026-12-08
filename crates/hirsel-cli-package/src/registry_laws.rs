@@ -162,7 +162,7 @@ fn release_row(root: Root) -> Vec<u8> {
         "release",
         format!("{TARGET}@1"),
         "1.2.3",
-        "0.4.4",
+        "0.5.0",
         hex(&root.0),
         "fixture",
         null,
@@ -256,7 +256,7 @@ fn proofs(server: &Server, cache: &Path, target: Root) {
     server.serve(
         ALPHA,
         "/versions/fixture.test/tenant/wrap",
-        br#"[["1.2.3","0.4.4","256","257"]]"#.to_vec(),
+        br#"[["1.2.3","0.5.0","256","257"]]"#.to_vec(),
     );
     let mut full_tile = vec![0; 256 * 32];
     full_tile[..32].copy_from_slice(&merkle(&log[..256]));
@@ -474,9 +474,10 @@ fn content(name: &str, bindings: BTreeMap<String, (Id, Binding)>) -> (Id, Root, 
         bytes: "pub fn value() -> u64 { 7u64 }\n".into(),
     };
     let value = Content {
+        comptime: Default::default(),
         id: id.clone(),
         version: Version::parse("1.2.3").unwrap(),
-        min_hirsel: hirsel_core_ids::hirsel_version::Core::minimum_base(),
+        min_hirsel: hirsel_core_ids::hirsel_version::Core::new(0, 5, 0),
         bindings,
         files: [("lib.hirsel".into(), file)].into(),
         foreign: BTreeMap::new(),

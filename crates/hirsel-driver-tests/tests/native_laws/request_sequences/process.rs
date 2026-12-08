@@ -103,6 +103,7 @@ fn checkout_for(root: &Path, step: &Step) -> PathBuf {
         packages: vec![
             PackageProduct::bundled_manifest(&core),
             PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: package_id("app"),
                 dependencies: vec![package("core")],

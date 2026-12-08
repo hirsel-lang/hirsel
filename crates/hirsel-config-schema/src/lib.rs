@@ -114,12 +114,30 @@ pub fn read_bounded(input: impl std::io::Read) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+impl pkg_v1::Package {
+    pub fn comptime_envelope(&self) -> hirsel_core_ids::ComptimeEnvelope {
+        self.comptime
+            .as_ref()
+            .map(|c| hirsel_core_ids::ComptimeEnvelope {
+                steps: c.steps,
+                bytes: c.bytes,
+                activations: c.activations,
+                package_steps: c.package_steps,
+            })
+            .unwrap_or_default()
+    }
+}
+
 /// The source inventory of the toolchain's std@1 package, in physical path order.
 pub fn std_sources(root: &std::path::Path) -> std::io::Result<Vec<(String, String)>> {
+    Ok(std_package(root)?.sources)
+}
+
+pub fn std_package(root: &std::path::Path) -> std::io::Result<pkg_v1::Package> {
     use std::io::{Error, ErrorKind};
     let path = root.join("hirsel.hcfg");
     let bytes = read_bounded(std::fs::File::open(&path)?)?;
-    let manifest = pkg_v1::Package::structure(&bytes)
+    let mut manifest = pkg_v1::Package::structure(&bytes)
         .map_err(|report| Error::new(ErrorKind::InvalidData, report.render(Some(&path), &bytes)))?;
     if manifest.name != "std" || manifest.version != "1.0.0" || !manifest.dependencies.is_empty() {
         return Err(Error::new(
@@ -127,9 +145,8 @@ pub fn std_sources(root: &std::path::Path) -> std::io::Result<Vec<(String, Strin
             "the std source inventory must describe the dependency-free std@1 package",
         ));
     }
-    let mut sources = manifest.sources;
-    sources.sort_unstable();
-    for (file, module) in &sources {
+    manifest.sources.sort_unstable();
+    for (file, module) in &manifest.sources {
         let path_part = |part: &str| {
             let mut bytes = part.bytes();
             bytes
@@ -158,7 +175,7 @@ pub fn std_sources(root: &std::path::Path) -> std::io::Result<Vec<(String, Strin
             ));
         }
     }
-    Ok(sources)
+    Ok(manifest)
 }
 
 /// Read a file against one pinned, built-in descriptor.

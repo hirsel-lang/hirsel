@@ -58,15 +58,16 @@ impl CheckProduct {
         &mut self,
         constants: &[(DefPath, hirsel_core_resolve::Site)],
         hooks: &[ValidationHook],
-    ) {
-        let refusals = self.constant_refusals(constants);
+    ) -> std::io::Result<()> {
+        let refusals = self.constant_refusals(constants)?;
         self.diagnostics.extend(refusals);
         if hooks.is_empty() {
-            return;
+            return Ok(());
         }
         let (artifacts, refusals) = self.validation(hooks);
         self.validation = artifacts;
         self.diagnostics.extend(refusals);
+        Ok(())
     }
 
     /// Admit each hook's code and record its artifact. A hook whose code a

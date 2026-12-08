@@ -8,6 +8,7 @@ use std::path::PathBuf;
 pub(crate) fn desk_package() -> PackageManifest {
     let id = PackageId::v1("desk");
     PackageManifest {
+        comptime: Default::default(),
         package: id,
         sources: vec![ModuleSource {
             file: PathBuf::from("desk.hirsel"),

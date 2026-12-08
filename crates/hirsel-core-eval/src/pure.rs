@@ -11,6 +11,8 @@ pub enum PureStop {
     Capacity,
     Activations,
     HostMemory,
+    /// The evaluator instruction guard, distinct from MEM-30 reference steps.
+    Instructions,
     /// An address formed through a null pointer (FAIL-15).
     Null,
     /// A worklist frame mismatch or malformed runtime code invariant (`Code`).
@@ -140,7 +142,7 @@ pub struct PureInput {
     pub activations: usize,
     /// The test-mode loan and role checks.
     pub checks: bool,
-    /// The run's executed-instruction budget; exhaustion stops the run with OutOfTime.
+    /// The run's executed-instruction budget; exhaustion stops the run with Instructions.
     pub instructions: u64,
     pub engine: Engine,
     /// The run's map hash key; a fresh one when `None`.
@@ -156,12 +158,12 @@ pub struct PureInput {
 }
 
 impl PureInput {
-    /// MEM-34's constant budget: 2^24 steps, 64 MiB and 4,096 activations.
-    pub fn constant() -> Self {
+    /// The defining package's MEM-34 initializer bounds.
+    pub fn constant(policy: hirsel_core_ids::ComptimeEnvelope) -> Self {
         Self {
-            limit: 64 << 20,
-            activations: 4096,
-            steps: Some(1 << 24),
+            limit: policy.bytes,
+            activations: policy.activations as usize,
+            steps: Some(policy.steps),
             ..Self::default()
         }
     }
@@ -390,9 +392,9 @@ fn pure_root<'m>(
     }
     let mut destination = None;
     let run = (|| {
-        mach.install_statics();
-        mach.install_descriptors(None);
-        destination = mach.destination(f, None);
+        mach.install_statics()?;
+        mach.install_descriptors(None)?;
+        destination = mach.destination(f, None)?;
         let installed = match &mut embed {
             Some(embed) => embed.install(&mut mach),
             None => args.to_vec(),
@@ -407,7 +409,7 @@ fn pure_root<'m>(
     if let Some(embed) = &mut embed {
         embed.finish(&mach, destination);
     }
-    let outcome = match run {
+    let mut outcome = match run {
         Ok(()) => Outcome::Returned(std::mem::take(&mut mach.results)),
         Err(Stop::Run(reason)) => Outcome::Stopped(reason),
         Err(_) => Outcome::Failed(
@@ -431,7 +433,14 @@ fn pure_root<'m>(
     #[cfg(feature = "host-instructions")]
     let host = counter.read().unwrap() - before;
     let held_bytes = match (&outcome, destination) {
-        (Outcome::Returned(_), Some(at)) => mach.held_bytes(f, at),
+        (Outcome::Returned(_), Some(at)) => match mach.held_bytes(f, at) {
+            Ok(bytes) => bytes,
+            Err(stop) => {
+                outcome = Outcome::Stopped(stop);
+                destination = None;
+                None
+            }
+        },
         _ => None,
     };
     PureRun {
@@ -471,9 +480,11 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
     /// `String` (`{data, length, capacity}`) or a `FrozenBytes` (`{data,
     /// metadata, capacity}`, its length in the capacity word when the metadata's
     /// low bit marks static storage, else the metadata halved).
-    fn held_bytes(&self, f: FuncId, at: u64) -> Option<Vec<u8>> {
+    fn held_bytes(&self, f: FuncId, at: u64) -> Result<Option<Vec<u8>>, PureStop> {
         let signature = &self.m.signatures[self.m.functions[f.index()].signature.index()];
-        let ty = signature.dest?;
+        let Some(ty) = signature.dest else {
+            return Ok(None);
+        };
         let frozen = match &self.m.types[ty.index()].held {
             Some(FieldTy::Seq(item))
                 if **item == FieldTy::Scalar(hirsel_core_layout::Scalar::U8) =>
@@ -481,7 +492,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 false
             }
             Some(FieldTy::FrozenBytes) => true,
-            _ => return None,
+            _ => return Ok(None),
         };
         let data = self.load(at, 8);
         let word = self.load(at + 8, 8);
@@ -491,9 +502,21 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             true => word >> 1,
         };
         if len == 0 {
-            return Some(Vec::new());
+            return Ok(Some(Vec::new()));
         }
-        Some(self.get(data, len as usize).to_vec())
+        let len = usize::try_from(len).map_err(|_| PureStop::HostMemory)?;
+        let (block, offset) = split(data);
+        let bytes = self.mem[block]
+            .bytes
+            .get(offset..)
+            .and_then(|tail| tail.get(..len))
+            .ok_or(PureStop::Code)?;
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(len)
+            .map_err(|_| PureStop::HostMemory)?;
+        result.extend_from_slice(bytes);
+        Ok(Some(result))
     }
 }
 
@@ -542,7 +565,7 @@ fn admit_frame(
     activations: usize,
 ) -> Result<Option<FrameReservation<'_>>, PureStop> {
     if instructions == 0 && has_body {
-        return Err(PureStop::OutOfTime);
+        return Err(PureStop::Instructions);
     }
     let lease = if let Some(scope) = scope {
         scope

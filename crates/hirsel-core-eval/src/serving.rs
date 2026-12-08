@@ -220,7 +220,7 @@ impl Machine<'_> {
             return Ok(self.take_host_results(entry));
         };
         let table = self
-            .destination(activation.activate, None)
+            .destination(activation.activate, None)?
             .ok_or(Stop::Cause("NoEntry"))?;
         if let Err(error) = self.call(task, activation.activate, &[table, activation.n_place]) {
             self.free(table);
@@ -278,7 +278,9 @@ impl Machine<'_> {
         refused: &'static str,
         resolve: impl Fn(&Self, BindingOperation, u64) -> Option<(FuncId, Option<ContentHash>)>,
     ) -> X<Vec<InstalledRow>> {
-        let out = self.destination(fact, None).ok_or(Stop::Cause("NoEntry"))?;
+        let out = self
+            .destination(fact, None)?
+            .ok_or(Stop::Cause("NoEntry"))?;
         let result = (|| {
             let mut word = |cx: &mut Self, row, field| -> X<u64> {
                 cx.call(task, fact, &[out, table, row, field])?;

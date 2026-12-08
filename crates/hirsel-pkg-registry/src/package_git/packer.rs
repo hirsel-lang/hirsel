@@ -646,6 +646,7 @@ impl Graph<'_> {
                 );
             }
             let content = Content {
+                comptime: draft.package.comptime,
                 id: member_id.clone(),
                 version: draft.package.version.clone(),
                 min_hirsel: draft

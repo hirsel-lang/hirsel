@@ -56,7 +56,7 @@ impl Catalog<'_> {
         time: u64,
         bindings: BTreeMap<String, (Id, Binding)>,
     ) -> Root {
-        self.publish_at(name, version, source, time, bindings, "0.4.4")
+        self.publish_at(name, version, source, time, bindings, "0.5.0")
     }
 
     fn publish_at(
@@ -122,7 +122,7 @@ fn library(
     source: &str,
     bindings: BTreeMap<String, (Id, Binding)>,
 ) -> (Id, Version, Root, Vec<u8>) {
-    library_at(name, version, source, bindings, "0.4.4")
+    library_at(name, version, source, bindings, "0.5.0")
 }
 
 fn library_at(
@@ -139,6 +139,7 @@ fn library_at(
     };
     let module = name.rsplit('/').next().unwrap();
     let content = Content {
+        comptime: Default::default(),
         id: id.clone(),
         version: version.clone(),
         min_hirsel: hirsel_core_ids::hirsel_version::Core::parse(minimum).unwrap(),
@@ -241,7 +242,7 @@ fn update_plan_names_exact_pin_even_when_binder_hints_are_missing() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     config(dir, false);
-    fs::write(dir.join("hirsel.hcfg"), "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.4.4\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
+    fs::write(dir.join("hirsel.hcfg"), "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.5.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
     fs::write(dir.join("main.hirsel"), APP).unwrap();
     let mut catalog = Catalog {
         server: &server,
@@ -297,7 +298,7 @@ fn g6_cli_named_add_update_audit() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     config(dir, false);
-    fs::write(dir.join("hirsel.hcfg"),"pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.4.4\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
+    fs::write(dir.join("hirsel.hcfg"),"pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.5.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
     fs::write(dir.join("main.hirsel"), APP).unwrap();
     let mut catalog = Catalog {
         server: &server,
@@ -664,7 +665,7 @@ fn cold_floor_proofs_reuse_the_authenticated_release_bundle() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     config(dir, false);
-    fs::write(dir.join("hirsel.hcfg"), "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.4.4\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
+    fs::write(dir.join("hirsel.hcfg"), "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.5.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
     fs::write(dir.join("main.hirsel"), APP).unwrap();
     let mut catalog = Catalog {
         server: &server,
@@ -725,7 +726,7 @@ fn decimal_hints_skip_skew_and_unrelated_advisory_lag() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     config(dir, false);
-    fs::write(dir.join("hirsel.hcfg"), "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.4.4\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
+    fs::write(dir.join("hirsel.hcfg"), "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.5.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
     fs::write(dir.join("main.hirsel"), APP).unwrap();
     let mut catalog = Catalog {
         server: &server,
@@ -754,13 +755,13 @@ fn decimal_hints_skip_skew_and_unrelated_advisory_lag() {
     server.serve(
         HOST,
         &format!("/versions/{NAME}"),
-        br#"[["4.0.0","0.4.4","8","9"],["3.0.0","0.4.4","1","4"],["2.0.0","0.4.4","0","1"],["1.0.0","0.4.4","1","2"]]"#.to_vec(),
+        br#"[["4.0.0","0.5.0","8","9"],["3.0.0","0.5.0","1","4"],["2.0.0","0.5.0","0","1"],["1.0.0","0.5.0","1","2"]]"#.to_vec(),
     );
     invoke(&server, dir, NOW, &["add", NAME], 0);
     server.serve(
         HOST,
         &nested_path,
-        br#"[["1.0.0","0.4.4","0","1"]]"#.to_vec(),
+        br#"[["1.0.0","0.5.0","0","1"]]"#.to_vec(),
     );
     invoke(&server, dir, NOW, &["add", nested], 0);
     let audit = invoke(&server, dir, NOW, &["audit", "--frozen"], 2);
@@ -776,7 +777,7 @@ fn young_only_add_names_the_exact_add_that_works() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     config(dir, false);
-    fs::write(dir.join("hirsel.hcfg"), "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.4.4\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
+    fs::write(dir.join("hirsel.hcfg"), "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.5.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
     fs::write(dir.join("main.hirsel"), APP).unwrap();
     let mut catalog = Catalog {
         server: &server,
@@ -828,7 +829,7 @@ fn add_leaves_unrelated_member_rows_unverified() {
         ),
     ] {
         fs::create_dir(dir.join(member)).unwrap();
-        fs::write(dir.join(member).join("hirsel.hcfg"), format!("pkg_v1.Package(name: \"local/{member}\", version: \"1.0.0\", min_hirsel: \"0.4.4\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [{dependencies}])\n")).unwrap();
+        fs::write(dir.join(member).join("hirsel.hcfg"), format!("pkg_v1.Package(name: \"local/{member}\", version: \"1.0.0\", min_hirsel: \"0.5.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [{dependencies}])\n")).unwrap();
         fs::write(dir.join(member).join("main.hirsel"), APP).unwrap();
     }
     let mut catalog = Catalog {
@@ -864,7 +865,7 @@ fn add_writes_a_reach_only_under_a_covering_allow() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     config(dir, false);
-    fs::write(dir.join("hirsel.hcfg"),"pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.4.4\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
+    fs::write(dir.join("hirsel.hcfg"),"pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.5.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
     fs::write(dir.join("main.hirsel"), APP).unwrap();
     let mut catalog = Catalog {
         server: &server,

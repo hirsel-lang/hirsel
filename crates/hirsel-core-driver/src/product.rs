@@ -34,6 +34,11 @@ impl PackageProduct {
         dependencies: Vec<PackageId>,
     ) -> PackageManifest {
         PackageManifest {
+            comptime: if name == "std" {
+                hirsel_bundled::STD_COMPTIME
+            } else {
+                Default::default()
+            },
             namespace: None,
             package: package(name),
             dependencies,
@@ -221,7 +226,7 @@ impl PackageProduct {
         let (checked, image) =
             Driver::new(compiler).produce_package(input, meter, false, source_stamp)?;
         let image = image.ok_or_else(|| {
-            io::Error::other(format!(
+            let error = io::Error::other(format!(
                 "package product incomplete: {} refusals, {} gaps; first: {}",
                 checked.diagnostics.len(),
                 checked.incomplete.len(),
@@ -229,9 +234,11 @@ impl PackageProduct {
                     .diagnostics
                     .first()
                     .map(|d| d.message.as_str())
+                    .or_else(|| checked.resources.first().map(|r| r.message.as_str()))
                     .or_else(|| checked.incomplete.first().map(|g| g.message.as_str()))
                     .unwrap_or("unavailable")
-            ))
+            ));
+            crate::checked::RejectedCheck::with_product(checked, error)
         })?;
         Ok(Self {
             image,
@@ -374,7 +381,10 @@ fn bundled_std_selection(
     input: &PackageManifest,
     inventory: &[LibrarySource],
 ) -> Option<Vec<LibrarySource>> {
-    if input.package != package("std") || input.dependencies != [package("core")] {
+    if input.package != package("std")
+        || input.dependencies != [package("core")]
+        || input.comptime != hirsel_bundled::STD_COMPTIME
+    {
         return None;
     }
     let mut selected = Vec::with_capacity(input.sources.len());
@@ -413,6 +423,7 @@ fn matches_bundle(
     dependencies: &[PackageId],
 ) -> bool {
     if input.package != package(name)
+        || input.comptime != Default::default()
         || input.dependencies != dependencies
         || input.sources.len() != sources.len()
     {
@@ -490,21 +501,24 @@ mod tests {
         let (path, name, text) = hirsel_bundled::STD_SOURCES[0];
         let file = dir.path().join("elsewhere.hirsel");
         std::fs::write(&file, text).unwrap();
-        let manifest = PackageManifest {
-            namespace: None,
-            package: package("std"),
-            dependencies: vec![package("core")],
-            sources: vec![ModuleSource {
-                package_path: Some(path.into()),
-                foreign: None,
-                captured: None,
-                file: file.clone(),
-                modules: vec![name.into()],
-                signatures: true,
-            }],
-            toolchain: false,
-        };
+        let mut manifest = PackageManifest::mapped(
+            dir.path(),
+            package("std"),
+            vec![(path.into(), name.replace('/', "."))],
+            true,
+            vec![package("core")],
+        );
+        manifest.comptime = hirsel_bundled::STD_COMPTIME;
+        manifest.sources[0].file = file.clone();
         assert!(bundled_std_selection(&manifest, hirsel_bundled::STD_SOURCES).is_some());
+        std::fs::write(dir.path().join(path), text).unwrap();
+        let changed = hirsel_bundled::STD_COMPTIME.steps ^ 1;
+        std::fs::write(dir.path().join("hirsel.hcfg"), format!(
+            "pkg_v1.Package(name: \"std\", version: \"1.0.0\", charge: ChargeV1, sources: [({path:?}, {name:?})], dependencies: [], comptime: Some(Comptime(steps: {changed})))"
+        )).unwrap();
+        let std = CheckRequest::source_std(dir.path()).unwrap();
+        assert_eq!(std.comptime.steps, changed);
+        assert!(bundled_std_selection(&std, hirsel_bundled::STD_SOURCES).is_none());
         std::fs::write(&file, format!("{text} ")).unwrap();
         assert!(bundled_std_selection(&manifest, hirsel_bundled::STD_SOURCES).is_none());
     }
@@ -515,6 +529,7 @@ mod tests {
         CorpusManifest {
             core: package("core"),
             packages: vec![PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: package("core"),
                 dependencies: vec![],
@@ -904,7 +919,7 @@ mod tests {
             (warm.image.decoded_files(), warm.image.decoded_bodies()),
             (0, 0)
         );
-        for foreign_compiler in [false, true] {
+        for mismatch in ["source", "checker", "format"] {
             let mut root: crate::image::ImageRoot = decode(
                 &first
                     .image
@@ -914,10 +929,10 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            if foreign_compiler {
-                root.compiler = ContentHash::of_bytes(b"foreign compiler");
-            } else {
-                root.source_stamp = ContentHash::of_bytes(b"different std revision");
+            match mismatch {
+                "format" => root.format = 3,
+                "checker" => root.compiler = ContentHash::of_bytes(b"foreign compiler"),
+                _ => root.source_stamp = ContentHash::of_bytes(b"different std revision"),
             }
             let changed = first.image.store.put(&encode(&root).unwrap()).unwrap();
             first.image.store.select("image-root", changed).unwrap();

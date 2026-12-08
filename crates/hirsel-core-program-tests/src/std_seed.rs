@@ -106,6 +106,7 @@ fn core_contract_directory_is_not_part_of_the_std_seed() {
     assert_eq!(selected.len(), 1);
     let mut symbols = hirsel_core_syntax::Symbols::default();
     let package = PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: package("core"),
         sources: selected,
@@ -147,6 +148,7 @@ fn manifest() -> CorpusManifest {
         core: core.clone(),
         packages: vec![
             PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: core.clone(),
                 sources: sources(&root.join("core/core"), &[], true),
@@ -154,6 +156,7 @@ fn manifest() -> CorpusManifest {
                 toolchain: false,
             },
             PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: package("stdtests"),
                 sources: annotated,

@@ -49,12 +49,13 @@ The identity's major is `MAJOR`. The version, including its prerelease, enters `
 **Encoding.** In `C`, a number is unsigned LEB128 with no redundant byte, and a text is its
 byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
 
-1. the encoding version, the number 5;
+1. the encoding version, the number 6;
 2. the package's minimum Hirsel: `MAJOR`, `MINOR` and `PATCH` as numbers. Every later
    encoding version keeps items 1 and 2 at these positions;
 3. the package's name, a text, then its version: `MAJOR`, `MINOR` and `PATCH` as numbers and
    `PRE` as a text, empty for none;
-4. its charge policy (PROG-1), the text `charge-v1`;
+4. its charge policy (PROG-1), the text `charge-v1`, then its normalized comptime
+   `steps`, `bytes`, `activations`, and `package_steps` as four unsigned numbers;
 5. its **bindings**: their count, then each binding, sorted by alias bytewise. A binding is
    the **alias** its sources name the dependency by (a text), the dependency's package name (a
    text) and major (a number), then a tag:
@@ -148,7 +149,7 @@ store. It refuses, and its first failure is reported in these words:
 
 | refused | first decoding failure |
 |---|---|
-| an encoding version below 5, or above 5 with a satisfied minimum | `unknown version <n>` |
+| an encoding version below 6, or above 6 with a satisfied minimum | `unknown version <n>` |
 | a minimum below the [minimum base](#minimum-hirsel) | `bad minimum <min>` |
 | a number with a redundant byte, or above its range (a major, minor or patch above 4294967295) | `bad number at byte <offset>` |
 | a text that is not UTF-8 | `bad text at byte <offset>` |
@@ -177,7 +178,7 @@ two packages with one root have one meaning, and a reader never admits a package
 manifest could publish. The decoder does not parse an archive's bytes: whether they are an
 indexed `ar` archive is FFI-3's check at link time.
 
-A decoder reads items 1 and 2 first. For an encoding version of 5 or more, a minimum the
+A decoder reads items 1 and 2 first. For an encoding version of 6 or more, a minimum the
 running toolchain does not satisfy is the `minimum unsatisfied` refusal of section 9 and
 not a decoding failure, whatever follows it in `C`.
 
@@ -208,13 +209,20 @@ by package identity. Raise the member's `min_hirsel` or select a dependency that
 dependency rows and the highest dependency minimum reached by each audited member.
 
 A pack or registry publication must use a minimum at least as new as the first reader
-of the package encoding (MIN-6). For encoding 5 that reader is Hirsel 0.5.0. Before
+of the package encoding (MIN-6). For encoding 6 that reader is Hirsel 0.5.0. Before
 signing, `registry publish` checks the planned package and its captured closure with the
 single authenticated tagged compiler whose numeric core equals the declaration, using
 that compiler's bundled libraries. No matching signed release or a failed check refuses
 publication. A local, nightly or canary compiler cannot supply this proof.
 
 ## 2. `hirsel.hcfg`
+
+A package, including a workspace root package, may declare
+`comptime: Some(Comptime(steps: 50000000, package_steps: 80000000))`.
+Omitted fields and an omitted record take the defaults in [MEM-34](budgets.md#mem-34-constant-budgets).
+Explicit defaults produce identical content. A workspace, build, test or dependency binding
+cannot supply another package’s limits. A changed tuple requires a new root and new image;
+only the publisher can repack an old source archive.
 
 The [HCFG specification](hcfg.md#project-and-workspace-manifests) defines the
 package and workspace roots, their fields, and how the reader checks them.

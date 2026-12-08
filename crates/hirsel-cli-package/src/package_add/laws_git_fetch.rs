@@ -149,6 +149,29 @@ fn l30_git_package_with_sibling_path() {
     assert_eq!(stored(&law, "packages"), roots(&[PACKAGE_X, PACKAGE_W]));
 }
 
+/// A commit with otherwise valid sources cannot publish C v6 under an older minimum.
+#[test]
+fn git_snapshot_checks_the_first_reader_before_writing() {
+    let law = PackageLaw::new();
+    let server = GitServer::start(&law);
+    let (repo, rev) = built(
+        Tree::default()
+            .file("hirsel.hcfg", JSON_MANIFEST.replace("0.5.0", "0.4.4"))
+            .file("json.hirsel", PACKAGE_X_SOURCE),
+    );
+    server.serve("alpha.test/low", repo);
+    app_at(&law, "app");
+    let before = manifest_text(&law, "app");
+    let (code, _, err) = server.add(&law, "app", &[&format!("git+https://alpha.test/low#{rev}")]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("writes package encoding 6, which Hirsel 0.5.0 first reads"),
+        "{err}"
+    );
+    assert_eq!(before, manifest_text(&law, "app"));
+    law.empty_store();
+}
+
 /// `rj`: a server-built commit J holding `jx` at the top of its tree.
 fn rj_repo() -> (Repo, String) {
     let mut objects = Objects::default();

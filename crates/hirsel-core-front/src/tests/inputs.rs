@@ -38,6 +38,7 @@ fn inputs_with_libraries(
 ) -> (NameIndex, Vec<ModuleInput>) {
     let mut symbols = Symbols::default();
     let app = PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: package(name),
         sources: vec![ModuleSource {

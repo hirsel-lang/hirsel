@@ -208,10 +208,8 @@ impl fmt::Display for Root {
     }
 }
 
-/// Canonical library content's encoding version (packages section 1). Version 5
-/// carries each native foreign module's thread declaration and each archive row's
-/// declared system libraries.
-pub const CONTENT_VERSION: u64 = 5;
+/// Canonical package content, including the defining package's MEM-34 policy.
+pub const CONTENT_VERSION: u64 = 6;
 
 /// The first Hirsel that reads [`CONTENT_VERSION`]: `pack` refuses a member whose
 /// minimum is below it (MIN-6), so an older Hirsel meeting this encoding always
@@ -273,6 +271,7 @@ pub fn archive_digest(bytes: &[u8]) -> [u8; 32] {
 
 #[derive(Clone)]
 pub struct Content {
+    pub comptime: hirsel_core_ids::ComptimeEnvelope,
     pub id: Id,
     pub version: Version,
     /// The package's minimum Hirsel (MIN-1); `0.0.0` for a toolchain package, which
@@ -394,7 +393,7 @@ impl Content {
     }
 
     /// `decode_as` as the toolchain `running` reads it. Items 1 and 2 come first, and
-    /// decide in order (MIN-3): an encoding version below 5 is unknown; a minimum
+    /// decide in order (MIN-3): an encoding version below 6 is unknown; a minimum
     /// `running` does not satisfy is refused whatever follows it; a later encoding
     /// is unknown.
     pub fn decode_for(
@@ -440,6 +439,12 @@ impl Content {
         if charge != CHARGE {
             return Err(format!("unknown charge policy {charge:?}"));
         }
+        let comptime = hirsel_core_ids::ComptimeEnvelope {
+            steps: input.number(u64::MAX)?,
+            bytes: input.number(u64::MAX)?,
+            activations: input.number(u32::MAX.into())? as u32,
+            package_steps: input.number(u64::MAX)?,
+        };
         let mut bindings: BTreeMap<String, (Id, Binding)> = BTreeMap::new();
         let mut identities: BTreeMap<Id, Binding> = BTreeMap::new();
         for _ in 0..input.count()? {
@@ -600,6 +605,7 @@ impl Content {
             id,
             version,
             min_hirsel,
+            comptime,
             bindings,
             files,
             foreign,
@@ -621,6 +627,15 @@ impl ContentInventory<'_> {
         out.number(content.version.patch as usize);
         out.text(&content.version.pre);
         out.text(CHARGE);
+        let policy = content.comptime;
+        for number in [
+            policy.steps,
+            policy.bytes,
+            policy.activations.into(),
+            policy.package_steps,
+        ] {
+            crate::publication_closure::write_u64(number, |bytes| out.raw(bytes));
+        }
         out.number(content.bindings.len());
         for (alias, (bound, binding)) in &content.bindings {
             out.text(alias);
@@ -924,18 +939,6 @@ pub struct PackageArchive {
     pub entries: BTreeMap<Root, Library>,
     /// The head's authenticated publisher documents (G-51), outside every root.
     pub docs: Option<crate::package_docs::PackageDocs>,
-}
-
-impl PackageArchive {
-    pub fn expect_root(&self, expected: &Id, pin: Root, source: &str) -> Result<(), String> {
-        if self.head != pin {
-            return Err(format!(
-                "{expected}: {source} holds {}, but the binding pins {pin}",
-                self.head
-            ));
-        }
-        check_identity(expected, pin, &self.entries[&self.head].content.id)
-    }
 }
 
 /// Derive the exact closure from the tested bindings, with no cache lookup.

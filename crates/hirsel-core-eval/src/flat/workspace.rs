@@ -67,7 +67,7 @@ impl<'m> Machine<'m, Pure<'m>> {
         let l =
             self.host.lowered[f.index()].get_or_init(|| self.lower(body, self.null_guard(f, body)));
         let mut slots = self.take_words();
-        self.frame_slots(&mut slots, &l.sizes);
+        self.frame_slots(&mut slots, &l.sizes)?;
         t.frame_bytes += l.slot_bytes;
         self.enter_frame(t, f);
         self.begin_roles(f);

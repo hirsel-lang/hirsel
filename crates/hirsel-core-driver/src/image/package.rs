@@ -16,7 +16,7 @@ use producing::Producing;
 const KINDS: usize = Kind::ALL.len();
 type Counts = [u32; KINDS];
 /// The image format an image key names.
-const FORMAT: u32 = 3;
+pub(super) const FORMAT: u32 = 4;
 
 /// One composed package image: where its records are and how they are read.
 #[derive(Clone)]
@@ -172,7 +172,10 @@ impl PackageImage {
         let Some(root) = store.get(identity)?.and_then(|b| decode::<ImageRoot>(&b)) else {
             return Ok(None);
         };
-        if root.compiler != compiler.checker().0 || root.source_stamp != key {
+        if root.format != FORMAT
+            || root.compiler != compiler.checker().0
+            || root.source_stamp != key
+        {
             return Ok(None);
         }
         let Some(imports) = root
@@ -530,6 +533,17 @@ impl Driver {
         let scratch = tempfile::tempdir()?;
         request.store = scratch.path().to_owned();
         let product = self.check(request, meter)?;
+        if product.comptime_resource_stop {
+            let error = io::Error::other(
+                product
+                    .resources
+                    .iter()
+                    .map(|r| r.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
+            return Err(crate::checked::RejectedCheck::with_product(product, error));
+        }
         let Some(library) = product.library.clone().filter(|_| product.accepted()) else {
             return Ok(None);
         };
@@ -662,6 +676,7 @@ impl Driver {
         let imports = store.put(&encode(&imports)?)?;
         let sections_hash = store.put(&sections.encode()?)?;
         let identity = ImageRoot {
+            format: FORMAT,
             compiler: self.compiler.checker().0,
             directory,
             namespace,

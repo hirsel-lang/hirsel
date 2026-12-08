@@ -20,7 +20,7 @@ pub fn refusal_and_next_constant() {
     ))
     .unwrap();
     let admission = PureModule::new(&admission);
-    let constant = PureInput::constant();
+    let constant = PureInput::constant(Default::default());
     // Entry and each recursive edge cost one step. depth(4095) needs 4096
     // activations. The last of these returns without calling again.
     for (n, input, want) in [
@@ -121,7 +121,7 @@ pub fn refusal_and_next_constant() {
         )
         .outcome
     };
-    assert_eq!(run(2), Outcome::Stopped(PureStop::OutOfTime));
+    assert_eq!(run(2), Outcome::Stopped(PureStop::Instructions));
     assert_eq!(run(3), Outcome::Failed(vec!["Overflow".into()]));
 
     // A deep mechanical traversal needs more scratch than its two live
@@ -145,6 +145,17 @@ pub fn refusal_and_next_constant() {
         );
         assert_eq!(scope.room.get(), room);
     }
+    // A host representation limit after successful logical admission is not a guest refusal.
+    let huge = run_pure(
+        &admission,
+        FuncId(0),
+        &[1u64 << 33],
+        PureInput {
+            limit: u64::MAX,
+            ..constant
+        },
+    );
+    assert_eq!(huge.outcome, Outcome::Stopped(PureStop::HostMemory));
     // twice(40) owns both 40-byte blocks before freeing either one.
     for (limit, want) in [
         (79, Outcome::Stopped(PureStop::Capacity)),

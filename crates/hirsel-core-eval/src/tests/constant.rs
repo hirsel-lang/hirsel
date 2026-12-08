@@ -17,7 +17,7 @@ pub(super) fn run(
     expected: &str,
     checks: &[&str],
 ) {
-    let mut input = eval::PureInput::constant();
+    let mut input = eval::PureInput::constant(Default::default());
     let mut words = head.split_whitespace();
     while let Some(word) = words.next() {
         let n: u64 = words.next().unwrap().parse().unwrap();
@@ -76,7 +76,7 @@ fn only_a_pure_run_stops_at_a_closed_function() {
     for engine in [eval::Engine::Tree, eval::Engine::Flat] {
         let input = eval::PureInput {
             engine,
-            ..eval::PureInput::constant()
+            ..eval::PureInput::constant(Default::default())
         };
         let fresh = eval::run_pure(&prepared, FuncId(0), &[], input);
         assert_eq!(
@@ -200,7 +200,7 @@ fn f3 = n3 g4 extern
     for engine in [eval::Engine::Flat, eval::Engine::Tree] {
         let input = eval::PureInput {
             engine,
-            ..eval::PureInput::constant()
+            ..eval::PureInput::constant(Default::default())
         };
         for (f, embedded) in [
             (FuncId(0), eval::Outcome::Returned(vec![0])),

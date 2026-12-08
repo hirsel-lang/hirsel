@@ -157,6 +157,8 @@ def package(directory, compiler=None):
 
 def package_fields(data):
     data['sources'] = dict(data['sources'])
+    # Config JSON quotes u64 for precision; compiler inputs use JSON integers.
+    data['comptime'] = {field: int(value) for field, value in (option(data['comptime']) or {}).items()}
     data['dependencies'] = {alias: dep['fields'] for alias, dep in data['dependencies']}
     tests = option(data['tests']) or {}
     tests['sources'] = dict(tests.get('sources', []))

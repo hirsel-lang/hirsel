@@ -480,6 +480,7 @@ fn check_fences<'a>(fences: &[&'a Fence]) -> Vec<(Option<&'a Fence>, String)> {
             }));
             libraries.extend(dependencies.iter().skip(1).cloned());
             packages.push(PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: name.clone(),
                 sources: vec![source],

@@ -30,6 +30,7 @@ fn image_definition_requires_available_source() {
         CorpusManifest {
             core: core.clone(),
             packages: vec![PackageManifest {
+                comptime: Default::default(),
                 package: core.clone(),
                 dependencies: vec![],
                 toolchain: true,

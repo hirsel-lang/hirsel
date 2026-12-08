@@ -317,6 +317,7 @@ pub(super) fn capture_member(
         );
     }
     let content = Content {
+        comptime: package.comptime,
         id: id.clone(),
         version: package.version.clone(),
         min_hirsel: package

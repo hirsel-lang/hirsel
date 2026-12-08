@@ -318,6 +318,7 @@ fn record_and_variant_constructor_collision_waits_for_expected_type() {
 fn clean_measurement_keeps_valid_members_of_a_partly_refused_module() {
     let manifests = vec![
         PackageManifest {
+            comptime: Default::default(),
             namespace: None,
             package: package("core"),
             sources: vec![ModuleSource::disk(
@@ -329,6 +330,7 @@ fn clean_measurement_keeps_valid_members_of_a_partly_refused_module() {
             toolchain: false,
         },
         PackageManifest {
+            comptime: Default::default(),
             namespace: None,
             package: package("app"),
             sources: vec![ModuleSource::disk(
@@ -599,14 +601,9 @@ fn a_local_wins_at_the_start_of_a_dotted_path() {
 
 #[test]
 fn clean_measurement_preserves_module_ids_after_removing_a_whole_file() {
-    let mut core = PackageManifest {
-        namespace: None,
-        package: package("core"),
-        sources: vec![],
-        dependencies: vec![],
-        toolchain: false,
-    };
+    let mut core = empty_manifest("core");
     let mut app = PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: package("app"),
         sources: vec![],
@@ -977,6 +974,7 @@ fn lang_1_prog_7_columns_count_scalars_and_one_per_tab() {
             core: package("core"),
             packages: vec![
                 PackageManifest {
+                    comptime: Default::default(),
                     namespace: None,
                     package: package("core"),
                     sources: vec![],
@@ -984,6 +982,7 @@ fn lang_1_prog_7_columns_count_scalars_and_one_per_tab() {
                     toolchain: false,
                 },
                 PackageManifest {
+                    comptime: Default::default(),
                     namespace: None,
                     package: package("app"),
                     sources: vec![ModuleSource::disk(

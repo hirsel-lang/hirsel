@@ -223,6 +223,7 @@ fn inspect_reads_a_local_toolchain_package_archive() {
 
     let law = PackageLaw::new();
     let content = Content {
+        comptime: Default::default(),
         id: Id {
             name: "runner".into(),
             major: 1,

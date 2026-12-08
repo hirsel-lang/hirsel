@@ -6,11 +6,14 @@ fn floor_fixture(
     source: &str,
     floor: Option<(&str, [u8; 3], &str)>,
 ) -> Vec<u8> {
-    let mut bytes = vec![5, 0, 5, 0];
+    let mut bytes = vec![6, 0, 5, 0];
     wire_text(&format!("fixture.test/{name}"), &mut bytes);
     bytes.extend(version);
     wire_text(pre, &mut bytes);
     wire_text("charge-v1", &mut bytes);
+    for limit in [16777216, 67108864, 4096, 33554432] {
+        number(limit, &mut bytes);
+    }
     bytes.push(u8::from(floor.is_some()));
     if let Some((child, [major, minor, patch], tested)) = floor {
         wire_text(child, &mut bytes);
@@ -65,7 +68,7 @@ fn l1b_selected_floor_and_version_collision() {
     let w = fixture_root(&wrap);
     assert_eq!(
         w,
-        "sha256:88d2c0c88ef4e306aa7bf6c8705c83c2f6ae469feb9cec7c5b58f0c9d50e8755"
+        "sha256:b4905017540e5e8f32cae179acdd7aa9e8011e9a2e1a38c0fe432016726f935b"
     );
     law.write("app/wrap.hpkg", package_bundle(&[&wrap, &json]));
     let tail = |root| {
@@ -90,7 +93,7 @@ fn l1b_selected_floor_and_version_collision() {
     let pin = fixture_root(&z);
     assert_eq!(
         pin,
-        "sha256:da25ab90700d46aabeb4d6e66b2bbfdfda3fc079d3de292ca1ae760ef64ef73b"
+        "sha256:a638d717d2ccdf3c2c17e5518e384892a3577660357b520df117a802d4f7990f"
     );
     law.write("app/json.hpkg", package_bundle(&[&z]));
     let reason = format!(

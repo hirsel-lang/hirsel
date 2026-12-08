@@ -79,6 +79,7 @@ fn check_app(
         inputs: CorpusManifest {
             core: pkg("core"),
             packages: vec![PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: pkg("app"),
                 dependencies: vec![pkg("core")],

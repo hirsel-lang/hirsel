@@ -107,6 +107,7 @@ fn make_fake_prefix(dir: &Path, compiler_bytes: &[u8]) -> PathBuf {
 
 fn write_synthetic_toolchain_hpkg(prefix: &Path, pkg_name: &str, source: &'static [u8]) {
     let content = Content {
+        comptime: Default::default(),
         id: Id {
             name: pkg_name.into(),
             major: 1,
@@ -549,6 +550,7 @@ fn locked_dependency_overlay_is_read_only_labels_third_party_and_never_loads_pro
         major: 1,
     };
     let present_content = Content {
+        comptime: Default::default(),
         id: present_id.clone(),
         version: hirsel_pkg::package_manifest::name::Version::parse("1.2.3").unwrap(),
         min_hirsel: hirsel_core_ids::hirsel_version::Core::new(0, 4, 4),
@@ -571,6 +573,7 @@ fn locked_dependency_overlay_is_read_only_labels_third_party_and_never_loads_pro
         major: 1,
     };
     let absent_content = Content {
+        comptime: Default::default(),
         id: absent_id.clone(),
         version: hirsel_pkg::package_manifest::name::Version::parse("1.0.0").unwrap(),
         min_hirsel: hirsel_core_ids::hirsel_version::Core::new(0, 4, 4),

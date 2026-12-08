@@ -569,6 +569,7 @@ pub(super) fn app_request(
     }
     let app_pkg_id = hirsel_core_driver::package("app");
     packages.push(PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: app_pkg_id.clone(),
         dependencies: deps,

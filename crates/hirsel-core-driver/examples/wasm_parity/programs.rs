@@ -444,6 +444,7 @@ pub fn run_awfy(
     let pkg_id = PackageId::v1("awfy");
     let mut request = CheckRequest::libraries(&libraries, &temp.path().join("store"))?;
     request.inputs.packages.push(PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: pkg_id.clone(),
         dependencies: vec![
@@ -625,6 +626,7 @@ pub fn run_langarena(
         let pkg_id = PackageId::v1("langarena");
         let mut request = CheckRequest::libraries(&libraries, &temp.path().join("store"))?;
         request.inputs.packages.push(PackageManifest {
+            comptime: Default::default(),
             namespace: None,
             package: pkg_id.clone(),
             dependencies: vec![
@@ -678,6 +680,7 @@ pub fn run_frame(env: &ParityEnv) -> Result<CorpusReport, Box<dyn Error>> {
     let mut request =
         CheckRequest::libraries(&env.checkout.join("core"), &temp.path().join("store"))?;
     request.inputs.packages.push(PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: pkg_id.clone(),
         dependencies: vec![hirsel_core_driver::package("core")],

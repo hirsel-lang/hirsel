@@ -233,6 +233,7 @@ fn runner_request(
         .dependencies
         .push(package("runner"));
     request.inputs.packages.push(PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: package("runner"),
         sources: vec![hirsel_core_resolve::ModuleSource {

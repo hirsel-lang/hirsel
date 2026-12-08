@@ -9,7 +9,7 @@ fn package_network_feedback_at_the_cli() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     config(dir, false);
-    fs::write(dir.join("hirsel.hcfg"), "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.4.4\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
+    fs::write(dir.join("hirsel.hcfg"), "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.5.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n").unwrap();
     fs::write(dir.join("main.hirsel"), APP).unwrap();
     let mut catalog = Catalog {
         server: &server,

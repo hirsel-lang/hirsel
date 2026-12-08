@@ -1,3 +1,147 @@
+/// Only hirsel.hcfg changes. Compare both directions with an empty-cache process;
+/// in particular a resident refusal is not evidence against a larger envelope.
+#[test]
+fn resident_hcfg_comptime_policy_matches_fresh_checks() {
+    let law = PackageLaw::new();
+    let root = law.dir.path();
+    let runtime = root.join("runtime");
+    let shared = |cmd: &mut Command| {
+        cmd.env("XDG_RUNTIME_DIR", &runtime)
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("HIRSEL_NO_RESIDENT", "0");
+    };
+    let server = start_resident(&runtime, root, shared);
+    let args = ["check", "app", "--json"];
+    let source = "fn count(n: u64) -> u64 { let mut i: u64 = 0; while i < n { i += 1 }; i }\nconst Z: u64 = count(3)\nconst A: u64 = count(3)\nfn reserve() -> u64 { let _ = bound bytes 32 { 1u64 }; 3 }\nconst B: u64 = reserve()\n";
+    law.write("app/main.hirsel", source);
+    let mut comparisons = vec![];
+    for (field, small, large, cause) in [
+        ("steps", 4, 5, "OutOfTime"),
+        ("activations", 1, 2, "Activations"),
+        ("bytes", 31, 32, "Capacity"),
+        ("package_steps", 9, 12, "package_steps=9"),
+    ] {
+        let mut fresh_answers = std::collections::BTreeMap::new();
+        for limit in [small, large, small, large, large] {
+            law.manifest("app", "local/app", "1.0.0", &format!("sources: [(\"main.hirsel\", \"main\")], dependencies: [], comptime: Some(Comptime({field}: {limit}))"));
+            let fresh = fresh_answers.entry(limit).or_insert_with(|| {
+                let cache = tempfile::tempdir().unwrap();
+                let mut cmd = law.command(&args, "packages");
+                cmd.env("XDG_CACHE_HOME", cache.path())
+                    .env("HIRSEL_NO_RESIDENT", "1");
+                PackageLaw::output(cmd)
+            });
+            let mut cmd = law.command(&args, "packages");
+            shared(&mut cmd);
+            comparisons.push((
+                field,
+                limit,
+                large,
+                cause,
+                fresh.clone(),
+                PackageLaw::output(cmd),
+            ));
+        }
+    }
+    stop_resident(&runtime, root, server);
+    for (field, limit, large, cause, (want, output, err), (got, reply, resident_err)) in comparisons
+    {
+        assert_eq!(
+            want == Some(0),
+            limit == large,
+            "{field}={limit}: {output} {err}"
+        );
+        if limit != large {
+            assert!(output.contains(cause), "{output} {err}");
+        }
+        let semantic = |s: &str| {
+            let mut v: serde_json::Value = serde_json::from_str(s).unwrap();
+            for row in v["diagnostics"].as_array_mut().unwrap() {
+                // A recorded reply need not repeat the optional human rendering.
+                row.as_object_mut().unwrap().remove("rendered");
+            }
+            (
+                v["result"]["accepted"].clone(),
+                v["result"]["root"].clone(),
+                v["diagnostics"].clone(),
+            )
+        };
+        assert_eq!(
+            (got, semantic(&reply)),
+            (want, semantic(&output)),
+            "{field}={limit}: {resident_err}"
+        );
+    }
+}
+
+/// Changing only a published producer's aggregate invalidates the whole image,
+/// even when every individual initializer returned. Make the archive directly:
+/// `pack` itself rightly refuses to publish the below-budget fixture.
+#[test]
+fn published_comptime_policy_matches_source_and_composed_images() {
+    use hirsel_pkg::package_content::{Content, Id, Library, PackageArchive, Source};
+    let law = PackageLaw::new();
+    let mut warmed = std::collections::BTreeSet::new();
+    for (i, limit) in [9, 10, 9, 11, 10].into_iter().enumerate() {
+        let content = Content {
+            comptime: hirsel_core_ids::ComptimeEnvelope { package_steps: limit, ..Default::default() },
+            id: Id { name: "fixture.test/dep".into(), major: 1 },
+            version: hirsel_pkg::package_manifest::name::Version::parse("1.0.0").unwrap(),
+            min_hirsel: hirsel_core_ids::hirsel_version::Core::new(0, 5, 0),
+            files: [("dep.hirsel".into(), Source { module: vec!["dep".into()], bytes: "fn count(n: u64) -> u64 { let mut i: u64 = 0; while i < n { i += 1 }; i }\npub const Z: u64 = count(3)\npub const A: u64 = count(3)\n".into() })].into(),
+            bindings: Default::default(), foreign: Default::default(),
+        };
+        let (root, encoded) = content.inventory().unwrap().encode().unwrap();
+        let archive = PackageArchive::encode(
+            root,
+            &[(
+                root,
+                Library {
+                    content,
+                    encoded: encoded.into(),
+                },
+            )]
+            .into(),
+            None,
+        )
+        .unwrap();
+        law.write("app/dep.hpkg", archive);
+        law.app("app", &format!("dependencies: [(\"dep\", Published(package: \"fixture.test/dep\", major: 1, root: \"{root}\", locator: Archive(\"dep.hpkg\"), authority: []))],"));
+        // Fresh consumer body so neither recorded replies nor a resident can mask an image miss.
+        law.write(
+            "app/main.hirsel",
+            format!("pub fn read() -> u64 {{ dep.Z + dep.A + {i}u64 }}\n"),
+        );
+        for source in [false, true] {
+            let mut args = vec!["check", "app", "--json", "--metrics", "meter.json"];
+            if source {
+                args.push("--source-core");
+            }
+            let mut command = law.command(&args, "packages");
+            command.env("HIRSEL_NO_RESIDENT", "1");
+            let (status, out, err) = PackageLaw::output(command);
+            let reply: serde_json::Value = serde_json::from_str(&out).unwrap();
+            if limit == 9 {
+                assert_eq!(status, Some(1), "{out} {err}");
+                let d = &reply["diagnostics"][0];
+                assert_eq!(d["rule"], "LANG-20");
+                assert!(d["message"].as_str().unwrap().contains("dep@1/dep/A is refused: it exceeds its package's budget (OutOfTime, MEM-34, package_steps=9)"));
+            } else {
+                assert_eq!(status, Some(0), "{out} {err}");
+                if !source {
+                    let metrics: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(law.path("meter.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(metrics["image_selection"], "image used: package images");
+                    if !warmed.insert(limit) {
+                        assert_eq!(metrics["counters"]["constant_runs"], 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn constant_call_unrelated_body_sequence() -> Seq {
     let request = |other| {
         build(app(&[

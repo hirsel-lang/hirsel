@@ -9,6 +9,16 @@ pub(super) fn package(name: &str) -> PackageId {
         version: "1".into(),
     }
 }
+pub(super) fn empty_manifest(name: &str) -> PackageManifest {
+    PackageManifest {
+        comptime: Default::default(),
+        namespace: None,
+        package: package(name),
+        sources: vec![],
+        dependencies: vec![],
+        toolchain: false,
+    }
+}
 pub(super) type Files = Vec<(ModuleId, SyntaxFile, SourceId)>;
 pub(super) fn fixture(sources: &[(&str, &str)]) -> (NameIndex, Files) {
     packages(
@@ -30,13 +40,7 @@ pub(super) fn packages(sources: &[(&str, &str, &str)], mut symbols: Symbols) -> 
             .iter()
             .any(|m: &PackageManifest| m.package.name == pkg)
         {
-            manifests.push(PackageManifest {
-                namespace: None,
-                package: package(pkg),
-                sources: vec![],
-                dependencies: vec![],
-                toolchain: false,
-            });
+            manifests.push(empty_manifest(pkg));
         }
     }
     let deps = manifests

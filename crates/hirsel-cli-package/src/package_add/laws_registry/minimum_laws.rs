@@ -7,7 +7,7 @@ fn add_and_update_hold_a_verified_release_above_the_member_minimum() {
     let dir = scratch.path();
     config(dir, false);
     let manifest = dir.join("hirsel.hcfg");
-    fs::write(&manifest, r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [])"#).unwrap();
+    fs::write(&manifest, r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [])"#).unwrap();
     fs::write(dir.join("main.hirsel"), APP).unwrap();
     let mut catalog = Catalog {
         server: &server,
@@ -15,11 +15,11 @@ fn add_and_update_hold_a_verified_release_above_the_member_minimum() {
         hints: BTreeMap::new(),
     };
     let first = catalog.publish(NAME, "1.0.0", LIB, NOW - WAIT - 2, BTreeMap::new());
-    let later = catalog.publish_at(NAME, "1.1.0", LIB, NOW - WAIT - 1, BTreeMap::new(), "0.5.0");
+    let later = catalog.publish_at(NAME, "1.1.0", LIB, NOW - WAIT - 1, BTreeMap::new(), "0.5.1");
     serve_log(&server, Log::Status, &[], true);
     let out = invoke(&server, dir, NOW, &["add", NAME, "--as", "j"], 0);
     assert!(
-        out.contains("held at 1.0.0: 1.1.0 requires Hirsel 0.5.0"),
+        out.contains("held at 1.0.0: 1.1.0 requires Hirsel 0.5.1"),
         "{out}"
     );
     let before = snapshot(dir);
@@ -28,7 +28,7 @@ fn add_and_update_hold_a_verified_release_above_the_member_minimum() {
     assert_eq!(receipt["result"]["plan"]["held"][0]["held"], "1.1.0");
     let refusal = invoke(&server, dir, NOW, &["update", "j@1.1.0", "--plan"], 2);
     assert!(
-        refusal.contains("no release of fixture.test/json fits min_hirsel 0.4.4 of local/app@1"),
+        refusal.contains("no release of fixture.test/json fits min_hirsel 0.5.0 of local/app@1"),
         "{refusal}"
     );
     assert_eq!(snapshot(dir), before);
@@ -48,7 +48,7 @@ fn workspace_add_uses_the_least_inheriting_member_minimum() {
         r#"pkg_v1.Workspace(members: ["newer", "older"])"#,
     )
     .unwrap();
-    for (name, minimum) in [("newer", "0.5.0"), ("older", "0.4.4")] {
+    for (name, minimum) in [("newer", "0.5.1"), ("older", "0.5.0")] {
         let member = dir.join(name);
         fs::create_dir(&member).unwrap();
         fs::write(member.join("main.hirsel"), APP).unwrap();
@@ -71,7 +71,7 @@ fn workspace_add_uses_the_least_inheriting_member_minimum() {
         &["add", NAME, "--as", "j", "--workspace"],
         0,
     );
-    catalog.publish_at(NAME, "1.1.0", LIB, NOW - WAIT - 1, BTreeMap::new(), "0.5.0");
+    catalog.publish_at(NAME, "1.1.0", LIB, NOW - WAIT - 1, BTreeMap::new(), "0.5.1");
     let result = invoke_at(
         &server,
         dir,
@@ -98,7 +98,7 @@ fn transitive_update_uses_the_reaching_member_minimum_and_does_not_replace_a_ret
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     config(dir, false);
-    fs::write(dir.join("hirsel.hcfg"), r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [])"#).unwrap();
+    fs::write(dir.join("hirsel.hcfg"), r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [])"#).unwrap();
     fs::write(dir.join("main.hirsel"), APP).unwrap();
     let mut catalog = Catalog {
         server: &server,
@@ -128,7 +128,7 @@ fn transitive_update_uses_the_reaching_member_minimum_and_does_not_replace_a_ret
         )]
         .into(),
     );
-    catalog.publish_at(NAME, "1.1.0", LIB, NOW - WAIT - 1, BTreeMap::new(), "0.5.0");
+    catalog.publish_at(NAME, "1.1.0", LIB, NOW - WAIT - 1, BTreeMap::new(), "0.5.1");
     serve_log(&server, Log::Status, &[], true);
     invoke(&server, dir, NOW, &["add", wrapper], 0);
     let before = snapshot(dir);
@@ -154,7 +154,7 @@ fn transitive_update_uses_the_reaching_member_minimum_and_does_not_replace_a_ret
         "{refusal}"
     );
     assert!(
-        refusal.contains("no release of fixture.test/json fits min_hirsel 0.4.4 of local/app@1"),
+        refusal.contains("no release of fixture.test/json fits min_hirsel 0.5.0 of local/app@1"),
         "{refusal}"
     );
     assert_eq!(snapshot(dir), before);

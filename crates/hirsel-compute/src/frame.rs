@@ -47,6 +47,7 @@ pub fn install(
     }
     let std = PackageId::v1("std");
     inputs.packages.push(PackageManifest {
+        comptime: Default::default(),
         package,
         sources: vec![ModuleSource {
             package_path: None,

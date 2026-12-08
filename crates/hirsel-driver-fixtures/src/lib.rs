@@ -28,6 +28,7 @@ pub fn request_inputs(source: &str, dir: &Path) -> CorpusManifest {
     CorpusManifest {
         core: PackageId::v1("core"),
         packages: vec![PackageManifest {
+            comptime: Default::default(),
             namespace: None,
             package: PackageId::v1("app"),
             sources: vec![ModuleSource {
@@ -50,6 +51,7 @@ pub fn native_source_inputs(source: &str, dir: &Path) -> CorpusManifest {
     std::fs::write(&core, "pub type Result[T, E] = Ok(T) | Error(E)\npub type Exit: key { status: u8 }\npub opaque type Args\npub opaque type Stdout\npub opaque type Dir\npub opaque type Net\npub opaque type Clock\npub opaque type Random\npub opaque type Stderr\npub opaque type Stdin\npub opaque type Env\npub opaque type Process\npub opaque type Tasks\n").unwrap();
     inputs.packages[0].dependencies.push(PackageId::v1("core"));
     inputs.packages.push(PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: PackageId::v1("core"),
         sources: vec![hirsel_core_resolve::ModuleSource {
@@ -275,9 +277,9 @@ impl<C: PackageCommand> PackageLaw<C> {
 }
 
 pub const PACKAGE_X: &str =
-    "sha256:bdc59640da37001cd0e4e50c90e836a1c388e8262ed62a0a48a0f09c60b88df4";
+    "sha256:94029bebeffb0ac71e2be073de3326b1616260d678c52969a0473224db800900";
 pub const PACKAGE_Y: &str =
-    "sha256:b53312b9ae6eedeb2cfebca299ee90576dde68e76bb23d18193450ff2948b5b4";
+    "sha256:0fbb5ab683f8b4de5e9f235fcc6ee784ef523d50cd4b8ff5d88bdbfd7ffcd66f";
 pub const PACKAGE_X_SOURCE: &str = "pub fn version() -> u64 { 1u64 }\n";
 pub const PACKAGE_Y_SOURCE: &str = "pub fn version() -> u64 { 2u64 }\n";
 pub const PACKAGE_MAIN: &str = "pub fn main() -> Result[(), Exit] { Ok(()) }\n";
@@ -323,9 +325,9 @@ fn falsified() -> Result[(), ()] {
 "#;
 
 pub const PACKAGE_W: &str =
-    "sha256:7e742dd408aafff057a3b0439b2d1b911dd8852806776aa2d87a9523e46a7036";
+    "sha256:657564d835ebfa7cce8753482be24d290637563f7849abf9fdf591246b9a6ee2";
 pub const PACKAGE_D: &str =
-    "sha256:d6b977b9aac2eff6221bc0c8ce7a483e0ce8a59de9ea87d02a637fb306e85e29";
+    "sha256:51192b7cd6dc8c48d4754aae8f96c06c0de766e810f6dc7d204ce6a8dbbff842";
 
 pub fn package_frame(entry: &[u8]) -> Vec<u8> {
     // RFC 8878: one single-segment frame with a raw last block.
@@ -507,6 +509,7 @@ pub fn langarena_inputs(root: &Path, core: &Path, langarena: &Path) -> CorpusMan
         core: PackageId::v1("core"),
         packages: vec![
             PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: PackageId::v1("core"),
                 sources: corpus_files(core, false),
@@ -515,6 +518,7 @@ pub fn langarena_inputs(root: &Path, core: &Path, langarena: &Path) -> CorpusMan
             },
             std_manifest(root),
             PackageManifest {
+                comptime: Default::default(),
                 namespace: None,
                 package: PackageId::v1("langarena"),
                 sources: corpus_files(langarena, true),

@@ -78,6 +78,10 @@ impl Units {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InstanceStop {
+    EvaluatorResource {
+        next: Identity,
+        resource: &'static str,
+    },
     Resource {
         limit: usize,
         next: Identity,
@@ -129,6 +133,7 @@ impl InstanceStop {
 
     pub(crate) fn resource_bound(&self) -> Option<(&Identity, usize, &'static str)> {
         match self {
+            Self::EvaluatorResource { next, resource } => Some((next, 0, resource)),
             Self::Resource { next, limit } => Some((next, *limit, "instances")),
             Self::RecursiveInstantiation { next } => Some((
                 next,
@@ -142,6 +147,11 @@ impl InstanceStop {
 impl std::fmt::Display for InstanceStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::EvaluatorResource { next, resource } => write!(
+                f,
+                "host exhausted {resource} for initializer {}",
+                next.definition
+            ),
             Self::Resource { limit, next } => write!(
                 f,
                 "`{}` needs instance {} past the limit of {limit}",

@@ -723,24 +723,29 @@ fn reachable_build_keeps_the_declaration_refusal(source: &str) {
     );
 }
 
+fn add_core_signature(req: &mut CheckRequest, library: PathBuf, module: &str) {
+    req.inputs.packages[0].dependencies.push(package("core"));
+    req.inputs.packages.push(PackageManifest {
+        comptime: Default::default(),
+        namespace: None,
+        package: package("core"),
+        sources: vec![hirsel_core_resolve::ModuleSource::disk(
+            library,
+            vec![module.into()],
+            true,
+        )],
+        dependencies: vec![],
+        toolchain: false,
+    });
+}
+
 #[test]
 fn reachable_census_retains_a_named_function_without_a_native_body() {
     let dir = tempfile::tempdir().unwrap();
     let mut req = request("fn answer() -> u8 { external() }\n", dir.path());
     let library = dir.path().join("core.hirsel");
     std::fs::write(&library, "pub fn external() -> u8\n").unwrap();
-    req.inputs.packages[0].dependencies.push(package("core"));
-    req.inputs.packages.push(PackageManifest {
-        namespace: None,
-        package: package("core"),
-        sources: vec![hirsel_core_resolve::ModuleSource::disk(
-            library,
-            vec!["core".into()],
-            true,
-        )],
-        dependencies: vec![],
-        toolchain: false,
-    });
+    add_core_signature(&mut req, library, "core");
     let product = Driver::new(hirsel_compiler_id::IDENTITY)
         .check(req, &mut Meter::new(false))
         .unwrap();
@@ -957,18 +962,7 @@ fn lowered_runtime_operation_needs_no_outside_body() {
     );
     let core = dir.path().join("task.hirsel");
     std::fs::write(&core, "pub fn check_cancel()\n").unwrap();
-    req.inputs.packages[0].dependencies.push(package("core"));
-    req.inputs.packages.push(PackageManifest {
-        namespace: None,
-        package: package("core"),
-        sources: vec![hirsel_core_resolve::ModuleSource::disk(
-            core,
-            vec!["task".into()],
-            true,
-        )],
-        dependencies: vec![],
-        toolchain: false,
-    });
+    add_core_signature(&mut req, core, "task");
     let product = Driver::new(hirsel_compiler_id::IDENTITY)
         .check(req, &mut Meter::new(false))
         .unwrap();
@@ -1069,6 +1063,7 @@ fn indexed_combined_libraries_keep_existing_module_extensions() {
         let file = dir.join(format!("{name}-{module}.hirsel"));
         std::fs::write(&file, body).unwrap();
         PackageManifest {
+            comptime: Default::default(),
             namespace: None,
             package: package(name),
             dependencies: deps,
@@ -1727,6 +1722,7 @@ fn modules_request(files: &[(&str, &str)], dir: &Path, store: &Path) -> CheckReq
                 req.inputs.packages.insert(
                     0,
                     PackageManifest {
+                        comptime: Default::default(),
                         namespace: None,
                         package: package(owner),
                         sources: vec![],

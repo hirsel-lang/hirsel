@@ -323,6 +323,7 @@ pub struct Package {
     /// The manifest's `stated_loops`: each `loop` and `while` in the package's own
     /// sources states `limit` or `forever` (LANG-16).
     pub stated_loops: bool,
+    pub comptime: hirsel_core_ids::ComptimeEnvelope,
 }
 /// One compilation's flat header index. No body or owning path is stored here.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -538,9 +539,6 @@ impl NameIndex {
             self.foreign_modules.resize(id + 1, None);
         }
         self.foreign_modules[id] = Some(how);
-    }
-    pub fn module_package(&self, module: ModuleId) -> PackageKey {
-        self.modules[module.0 as usize].package
     }
     pub fn reachable(&self, from: ModuleId, package: PackageKey) -> bool {
         self.reachable_from(self.module_package(from), package)

@@ -75,7 +75,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 }
                 let (chain, cells) = (std::mem::take(&mut t.chain), std::mem::take(&mut t.cells));
                 (t.chain, t.cells) = (r.chain, r.cells);
-                let head = self.deliver(chain, cells);
+                let head = self.deliver(chain, cells)?;
                 let top = t.obligations.last_mut().expect("an obligation");
                 if top.is_none() {
                     *top = Some(Cell {
@@ -272,10 +272,9 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     // words before them are the runtime's (CONC-15).
                     let item = TypeRef(item.0);
                     let size = self.held(item);
-                    let node = self.block(8 + size, Some(cur.clone()), a[1], None);
+                    let node = self.try_block(8 + size, Some(cur.clone()), a[1], None)?;
                     self.store(node, 8, 1);
-                    let bytes = self.get(a[0], size as usize).to_vec();
-                    self.put(node + 8, &bytes);
+                    self.copy_bytes(a[0], node + 8, size as usize);
                     vec![node, 0]
                 }
             },

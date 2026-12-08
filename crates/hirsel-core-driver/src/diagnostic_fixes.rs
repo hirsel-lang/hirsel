@@ -760,6 +760,7 @@ fn dependency_syntax_refusal_keeps_its_span_across_targets() {
     let mut request = request("pub fn root() -> u64 { dep.leaf.value() }\n", dir.path());
     request.inputs.packages[0].dependencies.push(dep.clone());
     request.inputs.packages.push(PackageManifest {
+        comptime: Default::default(),
         namespace: None,
         package: dep,
         sources: vec![hirsel_core_resolve::ModuleSource {

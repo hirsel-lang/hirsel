@@ -239,8 +239,11 @@ fn main() {
     core_sources_list.sort_unstable_by(|a, b| a.1.cmp(&b.1));
     let core = package(&core_root, "SOURCES", &core_sources_list, &mut generated);
     let std_root = root.join("std");
-    let mut std_sources = hirsel_config_schema::std_sources(&std_root)
+    let std_manifest = hirsel_config_schema::std_package(&std_root)
         .unwrap_or_else(|error| panic!("{}: {error}", std_root.display()));
+    let policy = std_manifest.comptime_envelope();
+    writeln!(generated, "pub const STD_COMPTIME: hirsel_core_ids::ComptimeEnvelope = hirsel_core_ids::ComptimeEnvelope {{ steps: {}, bytes: {}, activations: {}, package_steps: {} }};", policy.steps, policy.bytes, policy.activations, policy.package_steps).unwrap();
+    let mut std_sources = std_manifest.sources;
     for (_, module) in &mut std_sources {
         *module = module.replace('.', "/");
     }
@@ -264,7 +267,8 @@ fn main() {
     let schema = fs::read(frame_schema).unwrap();
     generated.push_str(&format!("pub const FRAME_SCHEMA: &[u8] = &{schema:?};\n"));
     let mut combined = Sha256::new();
-    combined.update(b"hirsel.bundled-core-std.v1");
+    combined.update(b"hirsel.bundled-core-std.v2");
+    combined.update(policy.policy().0);
     combined.update(core);
     combined.update(std);
     generated.push_str(&format!(

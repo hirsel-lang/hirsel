@@ -54,6 +54,7 @@ fn compile(
             core: package("core"),
             packages: vec![
                 PackageManifest {
+                    comptime: Default::default(),
                     namespace: None,
                     package: package("builtin"),
                     sources: vec![ModuleSource {

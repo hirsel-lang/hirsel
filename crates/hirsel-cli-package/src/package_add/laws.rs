@@ -528,14 +528,17 @@ fn wire_text(field: &str, output: &mut Vec<u8>) {
 fn archive_memory_limits() {
     use sha2::{Digest, Sha256};
 
-    /// `C` v5 (packages.md section 1) up to the one file's bytes: minimum 0.5.0, version 1.0.0, each child
+    /// `C` v6 (packages.md section 1) up to the one file's bytes: minimum 0.5.0, version 1.0.0, each child
     /// bound exactly (tag 1) under its short name, one file `source.hirsel` of module `source`.
     fn prefix(name: &str, bindings: &[(String, [u8; 32], Vec<u8>)], len: usize) -> Vec<u8> {
-        let mut bytes = vec![5, 0, 5, 0];
+        let mut bytes = vec![6, 0, 5, 0];
         wire_text(&format!("fixture.test/{name}"), &mut bytes);
         bytes.extend_from_slice(&[1, 0, 0]);
         wire_text("", &mut bytes);
         wire_text("charge-v1", &mut bytes);
+        for limit in [16777216, 67108864, 4096, 33554432] {
+            number(limit, &mut bytes);
+        }
         number(bindings.len(), &mut bytes);
         for (child, root, _) in bindings {
             wire_text(child, &mut bytes);
@@ -866,13 +869,14 @@ fn s6_add_protocol() {
     archive_memory_limits();
 }
 
-const WFLOOR_ROOT: &str = "sha256:88d2c0c88ef4e306aa7bf6c8705c83c2f6ae469feb9cec7c5b58f0c9d50e8755";
+const WFLOOR_ROOT: &str = "sha256:b4905017540e5e8f32cae179acdd7aa9e8011e9a2e1a38c0fe432016726f935b";
 
 /// The hand-encoded floor head from L1b in VERIFICATION.md.
 fn wfloor() -> Vec<u8> {
-    "05 00 05 00 11 666978747572652e746573742f77726170 01 00 00 00 09 6368617267652d7631
+    "06 00 05 00 11 666978747572652e746573742f77726170 01 00 00 00 09 6368617267652d7631
+    80808008 80808020 8020 80808010
     01 04 6a736f6e 11 666978747572652e746573742f6a736f6e 01
-    02 bdc59640da37001cd0e4e50c90e836a1c388e8262ed62a0a48a0f09c60b88df4 00 00
+    02 94029bebeffb0ac71e2be073de3326b1616260d678c52969a0473224db800900 00 00
     01 0b 777261702e68697273656c 01 04 77726170
     1d 70756220666e206f6e652829202d3e20753634207b2031753634207d0a 00"
         .split_whitespace()
@@ -891,7 +895,7 @@ fn package_l1b_floor_roots() {
     use hirsel_pkg::package_content::{Binding, Content, Root};
 
     let wfloor = wfloor();
-    assert_eq!(wfloor.len(), 146);
+    assert_eq!(wfloor.len(), 160);
     assert_eq!(Root::of(&wfloor).to_string(), WFLOOR_ROOT);
     let content = Content::decode_as(&bytes::Bytes::from(wfloor), false).unwrap();
     let (id, binding) = &content.bindings["json"];
@@ -909,7 +913,7 @@ fn package_l1b_floor_roots() {
     law.library("jz", "fixture.test/json", "1.0.0", PACKAGE_Y_SOURCE, "");
     assert_eq!(
         law.fixture("jz", "jz.hpkg"),
-        "fixture.test/json@1 1.0.0 sha256:da25ab90700d46aabeb4d6e66b2bbfdfda3fc079d3de292ca1ae760ef64ef73b\n"
+        "fixture.test/json@1 1.0.0 sha256:a638d717d2ccdf3c2c17e5518e384892a3577660357b520df117a802d4f7990f\n"
     );
 }
 

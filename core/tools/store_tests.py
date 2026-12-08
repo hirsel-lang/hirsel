@@ -85,7 +85,8 @@ def _decode_vendored(path, expected_hex):
     def read_module():
         return [read_text() for _ in range(read_num())]
 
-    _ver = read_num()
+    if (version := read_num()) != 6:
+        raise ValueError(f'{path}: unknown version {version}; publisher must repack')
     _min = (read_num(), read_num(), read_num())
     name = read_text()
     major = read_num()
@@ -93,6 +94,7 @@ def _decode_vendored(path, expected_hex):
     _patch = read_num()
     _pre = read_text()
     _charge = read_text()
+    comptime = {name: read_num() for name in ('steps', 'bytes', 'activations', 'package_steps')}
     deps = []
     for _ in range(read_num()):
         _alias = read_text()
@@ -115,14 +117,14 @@ def _decode_vendored(path, expected_hex):
         body = read_frame()
         files.append((rel, mod, body))
     assert at <= n
-    return name, major, deps, files
+    return name, major, comptime, deps, files
 
 
 def _vendored_corpus(root, hex_digest):
     """The corpus package of one `core/vendor` copy, its files written under
     .buck2/vendor-sources/<digest>, and the roots of the pins it binds."""
     blob = root / 'core/vendor' / hex_digest[:2] / hex_digest[2:]
-    name, major, deps, files = _decode_vendored(blob, hex_digest)
+    name, major, comptime, deps, files = _decode_vendored(blob, hex_digest)
     dest_root = root / '.buck2/vendor-sources' / hex_digest
     sources = []
     for rel, mod, body in files:
@@ -135,6 +137,7 @@ def _vendored_corpus(root, hex_digest):
         sources.append({'file': str(dest), 'modules': mod, 'signatures': False})
     package = {
         'package': {'name': name, 'version': str(major)},
+        'comptime': comptime,
         'dependencies': [{'name': 'core', 'version': '1'}] +
                         [{'name': dep_name, 'version': str(dep_major)}
                          for dep_name, dep_major, _ in deps],
@@ -170,6 +173,7 @@ def inputs(root, tests=False, package='store', with_tests=(), compiler=None):
     for name in ('core', 'std'):
         packages.append({
             'package': {'name': name, 'version': '1'},
+            'comptime': {} if name == 'core' else hcfg.package(root / 'core/std', compiler)['comptime'],
             'dependencies': [] if name == 'core' else [{'name': 'core', 'version': '1'}],
             'sources': library_sources(root / 'core' / name, name == 'core', compiler=compiler)})
     placed = set()
@@ -206,6 +210,7 @@ def inputs(root, tests=False, package='store', with_tests=(), compiler=None):
                 raise ValueError(f"{manifest['name']}: --inputs cannot carry alias {alias} for {dep['package']}")
         packages.append({
             'package': {'name': manifest['name'], 'version': str(manifest['version'].split('.')[0])},
+            'comptime': manifest['comptime'],
             'dependencies': [{'name': 'core', 'version': '1'}] +
                             [{'name': dep['package'], 'version': str(dep['major'])}
                              for dep in manifest['dependencies'].values()],

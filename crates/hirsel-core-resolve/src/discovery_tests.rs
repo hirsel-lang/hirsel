@@ -32,6 +32,7 @@ fn sem_10_scoped_package_schema_paths_keep_the_whole_name() {
 #[test]
 fn inputs_naming_an_unlisted_dependency_are_refused_not_indexed() {
     let manifest = |package: PackageId, dependencies: Vec<PackageId>| PackageManifest {
+        comptime: Default::default(),
         package,
         sources: vec![],
         dependencies,

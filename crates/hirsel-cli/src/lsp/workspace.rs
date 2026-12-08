@@ -592,6 +592,7 @@ impl EditorSession {
             .into_owned();
         let text = snapshot.origins[path].clone();
         request.inputs.packages.push(PackageManifest {
+            comptime: Default::default(),
             package: package.clone(),
             sources: vec![ModuleSource {
                 package_path: None,

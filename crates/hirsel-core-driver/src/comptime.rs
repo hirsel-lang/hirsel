@@ -23,9 +23,49 @@ pub(crate) struct Value {
     pub steps: u64,
 }
 
-/// MEM-34's package comptime budget: the steps all of a package's constants
-/// and assertions take together, 2^25, twice one constant's budget.
-pub(crate) const PACKAGE_STEPS: u64 = 1 << 25;
+use crate::instances::InstanceStop;
+use hirsel_core_ids::ComptimeEnvelope;
+
+/// Only deterministic language outcomes may enter a run memo. Instance collection,
+/// storage, and physical host failures stay on their implementation channels.
+#[derive(Clone, Debug)]
+pub(crate) enum Failure {
+    Language(Arc<str>),
+    Budget {
+        kind: &'static str,
+        limit: u64,
+        stop: hirsel_core_eval::PureStop,
+        chain: String,
+    },
+    Implementation(Arc<InstanceStop>),
+}
+pub(crate) type Run = Result<Arc<Value>, Failure>;
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Language(s) => f.write_str(s),
+            Self::Budget {
+                kind,
+                limit,
+                stop,
+                chain,
+            } => write!(
+                f,
+                "it exceeds its budget ({stop:?}, MEM-34, {kind}={limit}){chain}"
+            ),
+            Self::Implementation(error) => error.fmt(f),
+        }
+    }
+}
+
+fn spend(spent: &mut u64, steps: u64, budget: u64) -> bool {
+    if steps > budget - *spent {
+        return false;
+    }
+    *spent += steps;
+    true
+}
 
 /// An evaluation: the initialiser's code address on the target, when every
 /// instance it reaches has one, and its value or the cause that refused it.
@@ -33,7 +73,7 @@ pub(crate) const PACKAGE_STEPS: u64 = 1 << 25;
 #[derive(Clone, Debug)]
 pub(crate) struct Evaluation {
     pub address: Option<ContentHash>,
-    pub value: Result<Arc<Value>, Arc<str>>,
+    pub value: Run,
     /// The initialiser reaches a body refused or not built already, or reads
     /// a constant that does: that report stands for the constant's.
     pub refused_elsewhere: bool,
@@ -42,15 +82,15 @@ pub(crate) struct Evaluation {
 }
 
 /// Each constant's evaluation for one product, by path and target, and each
-/// run's result by the initialiser's code address.
+/// run's result by its checker-, closure- and policy-qualified key.
 #[derive(Default)]
 pub(crate) struct Values {
     evaluations: Mutex<HashMap<(DefPath, Target), Evaluation>>,
-    runs: Mutex<HashMap<ContentHash, Result<Arc<Value>, Arc<str>>>>,
+    runs: Mutex<HashMap<ContentHash, Run>>,
 }
 
 impl Values {
-    /// The values a library image stores: every run that returned, by address.
+    /// The values a library image stores: every returning run, by exact run key.
     pub(crate) fn published(&self) -> hirsel_core_ids::published::Map<ContentHash, Value> {
         let mut map = hirsel_core_ids::published::Map::default();
         for (address, run) in self.runs.lock().unwrap().iter() {
@@ -84,7 +124,9 @@ impl CheckProduct {
             // Not remembered: the cycle's outermost constant is refused with it.
             return Evaluation {
                 address: None,
-                value: Err(format!("its value depends on itself: {cycle}").into()),
+                value: Err(Failure::Language(
+                    format!("its value depends on itself: {cycle}").into(),
+                )),
                 refused_elsewhere: false,
                 target_independent: false,
             };
@@ -92,6 +134,11 @@ impl CheckProduct {
         ACTIVE.with_borrow_mut(|active| active.push(key.clone()));
         let done = self.evaluate(path, target);
         ACTIVE.with_borrow_mut(|active| active.pop());
+        if matches!(&done.value, Err(Failure::Implementation(_)))
+            || (done.address.is_none() && done.value.is_err())
+        {
+            return done;
+        }
         let mut evaluations = self.constant_values.evaluations.lock().unwrap();
         if done.target_independent {
             for other in Target::ALL.into_iter().filter(|&other| other != target) {
@@ -118,7 +165,7 @@ impl CheckProduct {
                             steps: 0,
                         })
                     })
-                    .map_err(Into::into),
+                    .map_err(|e| Failure::Language(e.into())),
                 refused_elsewhere: rules.refused_elsewhere,
                 target_independent: false,
             };
@@ -148,17 +195,16 @@ impl CheckProduct {
                     _ => false,
                 };
                 let cause = match stop {
-                    crate::instances::InstanceStop::Incomplete {
+                    InstanceStop::Incomplete {
                         definition,
                         message,
-                    } => {
-                        format!("{message}, in {definition}")
-                    }
-                    stop => stop.to_string(),
+                    } => Failure::Language(format!("{message}, in {definition}").into()),
+                    InstanceStop::Unsupported(_) => Failure::Language(stop.to_string().into()),
+                    stop => Failure::Implementation(Arc::new(stop)),
                 };
                 return Evaluation {
                     address: None,
-                    value: Err(cause.into()),
+                    value: Err(cause),
                     refused_elsewhere,
                     target_independent: false,
                 };
@@ -171,29 +217,50 @@ impl CheckProduct {
             .addresses(&reached, None)
             .and_then(|addresses| addresses.get(&root).copied());
         let target_independent = address.is_some() && set.is_target_independent();
-        // The run reads only the code its address names: a target whose code
-        // agrees with one run already takes its result.
-        let known = address.and_then(|a| {
-            let run = self.constant_values.runs.lock().unwrap().get(&a).cloned();
-            run.or_else(|| {
-                let image = self.image.as_ref()?.constant_value(&a).ok()??;
-                Some(Ok(Arc::new(image)))
+        let module = self
+            .index
+            .module_at(&path.0.package, &[])
+            .expect("a retained initializer belongs to an indexed package");
+        let policy = self.index.packages[self.index.module_package(module).0 as usize].comptime;
+        let key = address.map(|code| {
+            ContentHash::of_parts(
+                "hirsel.comptime-run.v1",
+                [
+                    &self.compiler.checker().0.0[..],
+                    &code.0,
+                    &policy.policy().0,
+                ],
+            )
+        });
+        let known = key.and_then(|key| {
+            let run = self.constant_values.runs.lock().unwrap().get(&key).cloned();
+            run.or_else(|| match self.image.as_ref()?.constant_value(&key) {
+                Ok(value) => value.map(|v| Ok(Arc::new(v))),
+                Err(e) => Some(Err(Failure::Implementation(Arc::new(
+                    InstanceStop::from_io(path.clone(), e),
+                )))),
             })
         });
         let value = known.unwrap_or_else(|| {
-            let value = crate::working_sets::CONSTANTS
-                .get_or(address, || {
-                    Ok::<_, std::convert::Infallible>(run(&Units::new(reached, set), &root))
-                })
-                .unwrap_or_else(|never| match never {});
-            if let Some(a) = address {
-                self.constant_values
-                    .runs
-                    .lock()
-                    .unwrap()
-                    .insert(a, value.clone());
+            let value = crate::working_sets::CONSTANTS.get_or(key, || {
+                match run(&Units::new(reached, set), &root, policy) {
+                    Err(f @ Failure::Implementation(_)) => Err(f),
+                    other => Ok(other),
+                }
+            });
+            match value {
+                Err(transient) => Err(transient),
+                Ok(value) => {
+                    if let Some(key) = key {
+                        self.constant_values
+                            .runs
+                            .lock()
+                            .unwrap()
+                            .insert(key, value.clone());
+                    }
+                    value
+                }
             }
-            value
         });
         Evaluation {
             address,
@@ -205,13 +272,32 @@ impl CheckProduct {
 }
 
 /// Run the initialiser `root` names over `units`' joined module.
-fn run(units: &Units, root: &Identity) -> Result<Arc<Value>, Arc<str>> {
-    let modules = units.modules().map_err(|e| e.to_string())?;
-    let (module, entry) = hirsel_core_materialize::join(&modules, root)?;
+fn run(units: &Units, root: &Identity, policy: ComptimeEnvelope) -> Run {
+    #[cfg(test)]
+    if tests::fail_host_once(&root.definition) {
+        return Err(Failure::Implementation(Arc::new(
+            InstanceStop::EvaluatorResource {
+                next: root.clone(),
+                resource: "available host memory",
+            },
+        )));
+    }
+    let tool = |message| {
+        Failure::Implementation(Arc::new(InstanceStop::Input {
+            definition: root.definition.clone(),
+            message,
+        }))
+    };
+    let modules = units.modules().map_err(|e| tool(e.to_string()))?;
+    let (module, entry) = hirsel_core_materialize::join(&modules, root).map_err(tool)?;
     let pure = hirsel_core_eval::PureModule::new(&module);
     crate::meter::count(crate::meter::Count::ConstantRuns, 1);
-    let mut run =
-        hirsel_core_eval::run_pure(&pure, entry, &[], hirsel_core_eval::PureInput::constant());
+    let mut run = hirsel_core_eval::run_pure(
+        &pure,
+        entry,
+        &[],
+        hirsel_core_eval::PureInput::constant(policy),
+    );
     let signature = &module.signatures[module.functions[entry.index()].signature.index()];
     let ty = match (signature.dest, signature.results.first()) {
         (Some(t), _) => Some(FieldTy::Inline(hirsel_core_layout::TypeRef(t.0))),
@@ -225,10 +311,17 @@ fn run(units: &Units, root: &Identity) -> Result<Arc<Value>, Arc<str>> {
             .definition
             .to_string()
     };
+    let chain = || {
+        if run.calls.is_empty() {
+            String::new()
+        } else {
+            format!(", in {}", call_chain(run.calls.iter().map(|&f| name(f))))
+        }
+    };
     let cause = match &run.outcome {
         hirsel_core_eval::Outcome::Returned(bits) => {
             let recipes =
-                hirsel_core_layout::compute(&module.types).map_err(|e| format!("{e:?}"))?;
+                hirsel_core_layout::compute(&module.types).map_err(|e| tool(format!("{e:?}")))?;
             let value = match (&ty, &run.destination) {
                 // A String or FrozenBytes: its bytes, stored static (LANG-20).
                 (Some(FieldTy::Inline(_)), Some(_)) if run.held_bytes.is_some() => {
@@ -289,16 +382,39 @@ fn run(units: &Units, root: &Identity) -> Result<Arc<Value>, Arc<str>> {
             "it reaches foreign function {}",
             run.foreign.map_or_else(|| "?".to_owned(), name)
         ),
-        hirsel_core_eval::Outcome::Stopped(budget) => {
-            format!("it exceeds its budget ({budget:?}, MEM-34)")
+        hirsel_core_eval::Outcome::Stopped(stop) => {
+            use hirsel_core_eval::PureStop::*;
+            let (kind, limit) = match stop {
+                OutOfTime => ("steps", policy.steps),
+                Capacity => ("bytes", policy.bytes),
+                Activations => ("activations", policy.activations.into()),
+                HostMemory | Instructions => {
+                    return Err(Failure::Implementation(Arc::new(
+                        InstanceStop::EvaluatorResource {
+                            next: root.clone(),
+                            resource: if *stop == HostMemory {
+                                "available host memory"
+                            } else {
+                                "evaluator instructions"
+                            },
+                        },
+                    )));
+                }
+                Code | Enclosing | WorldOperation | WorldHandle => {
+                    return Err(tool(format!("initializer evaluator stopped: {stop:?}")));
+                }
+                Null => return Err(Failure::Language("it fails with Null".into())),
+                Closed | Foreign => unreachable!("handled above"),
+            };
+            return Err(Failure::Budget {
+                kind,
+                limit,
+                stop: *stop,
+                chain: chain(),
+            });
         }
     };
-    let mut text = cause;
-    if !run.calls.is_empty() {
-        text.push_str(", in ");
-        text.push_str(&call_chain(run.calls.iter().map(|&f| name(f))));
-    }
-    Err(text.into())
+    Err(Failure::Language(format!("{cause}{}", chain()).into()))
 }
 
 /// The calls of a stopped run, innermost first: a run of calls to one
@@ -348,9 +464,9 @@ impl CheckProduct {
     /// evaluated on every target; one that depends on the target, its code
     /// address differing between targets, names the first target that fails.
     pub(crate) fn constant_refusals(
-        &self,
+        &mut self,
         constants: &[(DefPath, hirsel_core_resolve::Site)],
-    ) -> Vec<hirsel_core_resolve::Refusal> {
+    ) -> io::Result<Vec<hirsel_core_resolve::Refusal>> {
         let mut out = Vec::new();
         let refuse = |path: &DefPath, site, cause: &str, target| hirsel_core_resolve::Refusal {
             rule: "LANG-20".into(),
@@ -375,14 +491,38 @@ impl CheckProduct {
                 .map(|&t| (t, self.computed(path, t)))
                 .collect();
             for (i, (_, e)) in runs.iter().enumerate() {
-                if let Ok(value) = &e.value {
-                    spent[i] = spent[i].saturating_add(value.steps);
-                    if spent[i] > PACKAGE_STEPS && past[i].is_none() {
-                        past[i] = Some(at);
-                    }
+                let owner = self.index.module_package(site.module);
+                if let Ok(value) = &e.value
+                    && past[i].is_none()
+                    && !spend(
+                        &mut spent[i],
+                        value.steps,
+                        self.index.packages[owner.0 as usize].comptime.package_steps,
+                    )
+                {
+                    past[i] = Some(at);
                 }
             }
             let depends = runs.windows(2).any(|w| w[0].1.address != w[1].1.address);
+            if let Some(stop) = runs.iter().find_map(|(_, e)| match &e.value {
+                Err(Failure::Implementation(s)) => Some(s),
+                _ => None,
+            }) {
+                let Some((_, limit, unit)) = stop.resource_bound() else {
+                    return Err(io::Error::other(stop.to_string()));
+                };
+                self.comptime_resource_stop = true;
+                self.resources.push(crate::ResourceRefusal {
+                    primary: *site,
+                    message: stop.to_string(),
+                    budget: hirsel_core_front::ResourceBudget::new(
+                        limit as u128 + 1,
+                        limit as u64,
+                        unit,
+                    ),
+                });
+                continue;
+            }
             if runs.iter().any(|(_, e)| e.refused_elsewhere) {
                 continue;
             }
@@ -392,7 +532,12 @@ impl CheckProduct {
             else {
                 continue;
             };
-            out.push(refuse(path, *site, &cause, depends.then_some(target)));
+            out.push(refuse(
+                path,
+                *site,
+                &cause.to_string(),
+                depends.then_some(target),
+            ));
         }
         for (_, past) in packages.values() {
             let Some(first) = past.iter().flatten().min().copied() else {
@@ -407,11 +552,16 @@ impl CheckProduct {
             out.push(refuse(
                 path,
                 *site,
-                "it exceeds its package's budget (OutOfTime, MEM-34)",
+                &format!(
+                    "it exceeds its package's budget (OutOfTime, MEM-34, package_steps={})",
+                    self.index.packages[self.index.module_package(site.module).0 as usize]
+                        .comptime
+                        .package_steps
+                ),
                 target.filter(|_| depends),
             ));
         }
-        out
+        Ok(out)
     }
 }
 
@@ -456,13 +606,14 @@ impl CheckProduct {
             .iter()
             .map(|path| match self.computed(path, target).value {
                 Ok(value) => Ok((path.clone(), value)),
+                Err(Failure::Implementation(stop)) => Err((*stop).clone()),
                 Err(cause) => Err(crate::instances::InstanceStop::Incomplete {
                     definition: definition.clone(),
                     // A cycle names its constants already.
                     message: if ACTIVE.with_borrow(|a| a.iter().any(|(p, _)| p == path)) {
                         cause.to_string()
                     } else {
-                        refusal(path, &cause, None)
+                        refusal(path, &cause.to_string(), None)
                     },
                 }),
             })
