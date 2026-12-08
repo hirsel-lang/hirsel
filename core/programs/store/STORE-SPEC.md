@@ -203,6 +203,12 @@ pub type Why: shareable + cross = Checksum | Truncated | Flags | Kind(u64) | Hea
 
 There is **no `Cancelled` case.** A cancellation is a failure that `isolate` does not catch, so it never reaches a caller as a value (C5, §3.7).
 
+**Refusal text.** `refusal_text(e)` is the one line `hirsel store` prints for a refusal. It writes the variant with every payload in constructor form, for example `Missing("steps")`, `Limit(Value)` or `Superseded(Claim(epoch: 4, holder: ab), None, 7)`, then `: ` and what the refusal means. Where this spec names a remedy, the line gives it: `Missing("steps")` says to pass `Some(n)` as steps, and `Limit(Value)` names `store.limits.value`. `Full` is `full_refusal`'s line. `Endpoint`, `Tiered`, `Stream`, `Latched` and `NewStore` add `endpoint_refusal_text`, `tiered_refusal_text`, `stream_refusal_text`, `stream_latch_text` and `new_store_text`. `Remote(e)` holds `s3.error_text(e)`, which shows an S3 status by its code and the reply's `<Code>` and renders nothing else from the reply body. `refusal_name(e)` keeps the bare variant name (law `refusal_text_renders_the_issue_cases`).
+
+```hirsel signatures store/store
+pub fn refusal_text(e: Error) -> String
+```
+
 **Limits.** Genesis records the [frame](../../../docs/operator-settings.md#store-limits-frame), [value](../../../docs/operator-settings.md#store-limits-value) and [metadata](../../../docs/operator-settings.md#store-limits-meta) limits of [`store.limits`](../../../docs/operator-settings.md#store-limits) in the MANIFEST. AP4 and AP4a define the write and decode limits. One transaction's COMMIT payload (the frame's `len`, head excluded) is limited to the frame limit less 16 bytes in a store with a journal, the same as §2.7's COMMIT row (U1). A `memory` store has no frame and no transaction size limit: its resident account (§1.11) and the caller's byte bound limit a transaction (Spec Q4). The format fixes a tree key, table prefix included, at 4096 bytes, branch, pin and table names at 255 bytes and node fan-out at 16–32 entries. These are not settings.
 
 A cursor can advance through the entire range.
