@@ -5,7 +5,8 @@
 //! `grow` whose result is proven non-null.
 //!
 //! Hirsel gap: a callee writing through a `mut` parameter that holds a static
-//! carrier is not seen here; each body is checked alone.
+//! carrier, and a write through a raw pointer taken from its storage, are not
+//! seen here; each body is checked alone.
 
 use super::*;
 
@@ -38,48 +39,58 @@ impl<'a> Analysis<'a> {
         match *inst {
             Inst::Carrier { to, kind } => {
                 let c = self.addr_pl[to.index()].clone();
+                // `Some(strict)` when `c` may now hold static storage.
                 let from_static = match kind {
                     CarrierKind::Static { .. }
                     | CarrierKind::StaticComputed { .. }
                     | CarrierKind::DescriptorIdentity { .. }
-                    | CarrierKind::DescriptorRevision { .. } => true,
-                    CarrierKind::Block { block, .. } => {
-                        self.static_string_res.contains_key(&block.0)
-                    }
+                    | CarrierKind::DescriptorRevision { .. } => Some(false),
+                    // `rt.static_string`'s capacity result is 0; a stated one may not be.
+                    CarrierKind::Block {
+                        block, capacity, ..
+                    } => self
+                        .static_string_res
+                        .get(&block.0)
+                        .map(|&(_, cap)| cap != capacity),
+                    // A view's capacity word is its length.
                     CarrierKind::Slice { from, .. }
                     | CarrierKind::Column { from, .. }
                     | CarrierKind::MapGroups { from }
-                    | CarrierKind::FrozenView { from } => {
-                        self.tainted(st, &self.addr_pl[from.index()])
-                    }
-                    _ => false,
+                    | CarrierKind::FrozenView { from } => self
+                        .tainted(st, &self.addr_pl[from.index()])
+                        .then_some(true),
+                    _ => None,
                 };
                 st.mem.static_carriers.retain(|k, _| !within(&c, k));
-                if from_static {
-                    st.mem.static_carriers.insert(c, None);
+                if let Some(strict) = from_static {
+                    let grown = None;
+                    st.mem.static_carriers.insert(c, Taint { grown, strict });
                 }
             }
             Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
                 let to_pl = &self.addr_pl[to.index()];
                 let from_pl = &self.addr_pl[from.index()];
-                let mut made: Vec<Pl> = Vec::new();
-                for t in st.mem.static_carriers.keys() {
+                let from_ty = self.b.addresses[from.index()].ty;
+                let mut made: Vec<(Pl, bool)> = Vec::new();
+                for (t, taint) in &st.mem.static_carriers {
                     if within(from_pl, t) {
                         let mut moved = to_pl.clone();
                         moved
                             .steps
                             .extend_from_slice(&t.steps[from_pl.steps.len()..]);
                         moved.cut |= t.cut;
-                        made.push(moved);
-                    } else if within(t, from_pl) {
-                        made.push(to_pl.clone());
+                        made.push((moved, taint.strict));
+                    } else if within(t, from_pl) && type_may_contain_carrier(self.m, from_ty) {
+                        // Carriers read out of static storage: their words are unknown.
+                        made.push((to_pl.clone(), true));
                     }
                 }
                 if matches!(len, CopyLen::Whole) {
                     st.mem.static_carriers.retain(|k, _| !within(to_pl, k));
                 }
-                for g in made {
-                    st.mem.static_carriers.insert(g, None);
+                for (g, strict) in made {
+                    let grown = None;
+                    st.mem.static_carriers.insert(g, Taint { grown, strict });
                 }
             }
             Inst::Grow {
@@ -87,14 +98,14 @@ impl<'a> Analysis<'a> {
             } => {
                 let c = &self.addr_pl[carrier.index()];
                 if let Some(o) = st.mem.static_carriers.get_mut(c) {
-                    *o = Some(result.0);
+                    o.grown = Some(result.0);
                 }
             }
             _ => {}
         }
     }
 
-    /// A static carrier's capacity word is 0 (eval `carrier static`,
+    /// A non-strict static carrier's capacity word is 0 (eval `carrier static`,
     /// `rt.static_string`), so an access proven within the capacity word, not
     /// the length, cannot be one into static storage.
     fn within_capacity(&self, st: &State, acc: &StorageAccess, range: Option<Term>) -> bool {
@@ -124,7 +135,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// Refuse a write landing in, or reaching through, static carrier storage
-    /// unless it is proven within the carrier's capacity.
+    /// unless the carrier is not strict and the write is proven within its capacity.
     pub(super) fn verify_static_writes(
         &self,
         bi: usize,
@@ -198,8 +209,11 @@ impl<'a> Analysis<'a> {
                     | StorageAccess::Byte { carrier, .. } => carrier,
                     StorageAccess::DirectMapGroups => return false,
                 };
-                st.mem.static_carriers.keys().any(|t| may_reach(t, carrier))
-                    && !self.within_capacity(st, s, range)
+                st.mem.static_carriers.iter().any(|(t, taint)| {
+                    // A carrier inside static storage has unknown words.
+                    let strict = taint.strict || t != carrier;
+                    may_reach(t, carrier) && (strict || !self.within_capacity(st, s, range))
+                })
             });
             need(!hit, || {
                 format!("b{bi}: a{}: writes static carrier storage", a.0)

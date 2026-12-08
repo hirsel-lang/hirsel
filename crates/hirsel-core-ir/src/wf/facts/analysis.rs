@@ -424,7 +424,7 @@ impl<'a> Analysis<'a> {
                             };
                             if let Some(v) = non_null_v {
                                 st.val.non_null.insert(v);
-                                st.mem.static_carriers.retain(|_, o| *o != Some(v));
+                                st.mem.static_carriers.retain(|_, o| o.grown != Some(v));
                                 if let Some((c_pl, cap)) = st.mem.pending_grow.remove(&v) {
                                     let mut set = BTreeSet::new();
                                     set.insert(cap);

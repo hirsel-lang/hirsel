@@ -222,6 +222,45 @@ b0:
     );
 }
 
+/// Bug (G-96 P2): a slice of a static carrier has capacity `hi - lo`, so a store
+/// proven within that capacity still wrote static data.
+#[test]
+fn stores_through_a_slice_of_a_static_carrier_are_refused() {
+    let write = "core v1
+type t0 = scoped \"Buf\" { items: seq u8 }
+static d0 = align 1 hex 6869
+sig g0 = () -> ()
+inst n0 = p@0/m/poke [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  slot s1 = t0
+  addr a0 = s0 : t0
+  addr a1 = s1 : t0
+  addr a2 = s1 field 0 deref byte v0 : u8
+b0:
+  live s0
+  live s1
+  address a0
+  carrier a0 static d0 len 2
+  v0: u64 = const 0
+  v1: u8 = const 7
+  v2: u64 = const 2
+  address a1
+  carrier a1 slice a0, v0, v2
+  address a2
+  ACCESS
+  dead s1
+  dead s0
+  return
+}
+";
+    accepted(&write.replace("ACCESS", "v3: u8 = read a2"));
+    refused(
+        &write.replace("ACCESS", "store a2, v1"),
+        "writes static carrier storage",
+    );
+}
+
 /// Bug (G-96 P2): a static carrier on one arm and an owned block on the other
 /// still reach the store after the join: the static fact is a may-fact.
 #[test]

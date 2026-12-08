@@ -43,9 +43,18 @@ struct MemFacts {
     slot_u64: BTreeMap<usize, BTreeSet<Term>>,
     /// Pending `grow` result `v` -> `(carrier_pl, new_capacity)`: applied as `Is(cap, C.cap)` on `v != null`.
     pending_grow: BTreeMap<u32, (Pl, Term)>,
-    /// May-fact: carrier `P` may hold read-only static storage, unless `Some(v)`
-    /// and the `grow` result `v` is non-null (`readonly`).
-    static_carriers: BTreeMap<Pl, Option<u32>>,
+    /// May-fact: carrier `P` may hold read-only static storage (`readonly`).
+    static_carriers: BTreeMap<Pl, Taint>,
+}
+
+/// How a carrier in `MemFacts::static_carriers` may hold static storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Taint {
+    /// The carrier is owned again once this `grow` result is proven non-null.
+    grown: Option<u32>,
+    /// Its capacity word may be nonzero (a view, or a stated capacity), so no
+    /// capacity proof excludes static storage.
+    strict: bool,
 }
 
 impl MemFacts {
@@ -87,16 +96,16 @@ impl MemFacts {
             keep
         });
         for (k, o) in &other.static_carriers {
-            match self.static_carriers.get(k) {
-                None => {
-                    self.static_carriers.insert(k.clone(), *o);
-                    changed = true;
-                }
-                Some(s) if s.is_some() && s != o => {
-                    self.static_carriers.insert(k.clone(), None);
-                    changed = true;
-                }
-                Some(_) => {}
+            let merged = match self.static_carriers.get(k) {
+                None => *o,
+                Some(s) => Taint {
+                    grown: s.grown.filter(|g| o.grown == Some(*g)),
+                    strict: s.strict || o.strict,
+                },
+            };
+            if self.static_carriers.get(k) != Some(&merged) {
+                self.static_carriers.insert(k.clone(), merged);
+                changed = true;
             }
         }
         changed
@@ -108,8 +117,8 @@ impl MemFacts {
         let tv = Term::Val(v);
         self.pending_grow.retain(|_, (_, cap)| *cap != tv);
         for o in self.static_carriers.values_mut() {
-            if *o == Some(v) {
-                *o = None;
+            if o.grown == Some(v) {
+                o.grown = None;
             }
         }
         self.carrier_words.retain(|_, vs| {
