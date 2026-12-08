@@ -357,7 +357,15 @@ pub(super) fn address(
                         })?;
                         stated(m, a.ty)
                     }
-                    (Step::Byte(_), At::Static(_) | At::Descriptor(_)) => {
+                    (Step::Byte(_), At::Descriptor(_)) => {
+                        return Err(format!("a{i}: byte step into a descriptor"));
+                    }
+                    (Step::Byte(_), At::Static(d))
+                        if !matches!(m.statics.get(d.index()), Some(Static::Bytes { .. })) =>
+                    {
+                        return Err(format!("a{i}: byte step into a computed static"));
+                    }
+                    (Step::Byte(_), At::Static(_)) => {
                         need(crate::ir::runtime_types::is_plain_place(m, a.ty), || {
                             format!("a{i}: non-plain byte step into static or descriptor")
                         })?;

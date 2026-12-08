@@ -9,6 +9,7 @@ mod own_proof;
 mod own_remade_join;
 mod own_view;
 mod own_windows;
+mod provenance;
 
 use crate::text::{parse, print};
 use crate::*;
@@ -776,35 +777,6 @@ b0:
 ";
     let err = wf::module(&parse(forged_len).unwrap()).expect_err("forged carrier length");
     assert!(err.contains("store to carrier len"), "{err}");
-    // Bug (provenance slice 5): stale length proof after carrier is shortened.
-    let stale_pair = "core v1
-type t0 = own \"List\" { items: seq u64 }
-sig g0 = (&mut t0, u64) -> (u64)
-inst n0 = p@0/m/stale [] []
-fn f0 = n0 g0 {
-  addr a0 = v0 field 0 seq len : u64
-  addr a1 = v0 field 0 deref index v1 : u64
-b0(v0: ptr(place t0), v1: u64):
-  address a0
-  v2: u64 = read a0
-  v3: bool = lt v1, v2
-  branch v3, b1, b2
-b1:
-  v4: u64 = const 0
-  store a0, v4
-  address a1
-  v5: u64 = read a1
-  return v5
-b2:
-  v6: u64 = const 0
-  return v6
-}
-";
-    let err = wf::module(&parse(stale_pair).unwrap()).expect_err("stale carrier length fact");
-    assert!(
-        err.contains("not proven below carrier length or capacity"),
-        "{err}"
-    );
 }
 
 /// Bug: a constant silently truncated to its type (300 read as 44 in a u8).

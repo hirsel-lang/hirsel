@@ -2,33 +2,6 @@
 
 use super::*;
 
-pub(super) fn needs_fact_verify(inst: &Inst) -> bool {
-    matches!(
-        inst,
-        Inst::Address { .. }
-            | Inst::Read { .. }
-            | Inst::Store { .. }
-            | Inst::Copy { .. }
-            | Inst::Move { .. }
-            | Inst::Carrier { .. }
-            | Inst::PutLanes { .. }
-            | Inst::Simd {
-                op: SimdOp::From | SimdOp::Lanes,
-                ..
-            }
-            | Inst::Drop { .. }
-            | Inst::Call { .. }
-            | Inst::Pointer { .. }
-            | Inst::Case { .. }
-            | Inst::SetCase { .. }
-            | Inst::Closure { .. }
-            | Inst::Grow { .. }
-            | Inst::PromoteFrame { .. }
-            | Inst::Mark { .. }
-            | Inst::Unmark { .. }
-    )
-}
-
 /// Precomputed body metadata for the facts pass.
 pub(super) struct Analysis<'a> {
     pub(super) m: &'a Module,
@@ -317,7 +290,7 @@ impl<'a> Analysis<'a> {
             let pl = build_pl(m, b, ats, roots, a);
             addr_pl.push(pl);
         }
-        let addr_storage = compute_addr_storage(m, b, ats, &addr_pl, scratch)?;
+        let addr_storage = compute_addr_storage(m, b, ats, &addr_pl, recipes, scratch)?;
 
         // Compute entry address-parameter roots (including `dest`).
         let mut addr_param_roots = BTreeSet::new();
@@ -451,6 +424,7 @@ impl<'a> Analysis<'a> {
                             };
                             if let Some(v) = non_null_v {
                                 st.val.non_null.insert(v);
+                                st.mem.static_carriers.retain(|_, o| *o != Some(v));
                                 if let Some((c_pl, cap)) = st.mem.pending_grow.remove(&v) {
                                     let mut set = BTreeSet::new();
                                     set.insert(cap);
@@ -689,6 +663,7 @@ impl<'a> Analysis<'a> {
     }
 
     pub(super) fn step_inst(&self, st: &mut State, inst: &Inst) {
+        self.step_static(st, inst);
         match *inst {
             Inst::Const { result, bits } => {
                 if self.b.values[result.index()].int().is_some() {

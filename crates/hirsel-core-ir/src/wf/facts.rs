@@ -17,6 +17,7 @@ mod analysis;
 mod check;
 mod helpers;
 mod lemmas;
+mod readonly;
 #[cfg(test)]
 mod tests;
 
@@ -42,6 +43,9 @@ struct MemFacts {
     slot_u64: BTreeMap<usize, BTreeSet<Term>>,
     /// Pending `grow` result `v` -> `(carrier_pl, new_capacity)`: applied as `Is(cap, C.cap)` on `v != null`.
     pending_grow: BTreeMap<u32, (Pl, Term)>,
+    /// May-fact: carrier `P` may hold read-only static storage, unless `Some(v)`
+    /// and the `grow` result `v` is non-null (`readonly`).
+    static_carriers: BTreeMap<Pl, Option<u32>>,
 }
 
 impl MemFacts {
@@ -82,6 +86,19 @@ impl MemFacts {
             changed |= !keep;
             keep
         });
+        for (k, o) in &other.static_carriers {
+            match self.static_carriers.get(k) {
+                None => {
+                    self.static_carriers.insert(k.clone(), *o);
+                    changed = true;
+                }
+                Some(s) if s.is_some() && s != o => {
+                    self.static_carriers.insert(k.clone(), None);
+                    changed = true;
+                }
+                Some(_) => {}
+            }
+        }
         changed
     }
 
@@ -90,6 +107,11 @@ impl MemFacts {
         self.pending_grow.remove(&v);
         let tv = Term::Val(v);
         self.pending_grow.retain(|_, (_, cap)| *cap != tv);
+        for o in self.static_carriers.values_mut() {
+            if *o == Some(v) {
+                *o = None;
+            }
+        }
         self.carrier_words.retain(|_, vs| {
             vs.remove(&tv);
             !vs.is_empty()
@@ -328,7 +350,7 @@ pub(super) fn check(
             continue;
         };
         let insts = b.blocks[bi].insts.get(&b.insts).unwrap_or_default();
-        let needs_verify = insts.iter().any(analysis::needs_fact_verify);
+        let needs_verify = insts.iter().any(needs_fact_verify);
         if !needs_verify {
             continue;
         }
@@ -336,7 +358,7 @@ pub(super) fn check(
         analysis.deduce_cases(&mut st);
         for inst in insts {
             scratch.check()?;
-            if analysis::needs_fact_verify(inst) {
+            if needs_fact_verify(inst) {
                 if analysis.verify_inst(bi, &st, inst).is_err() {
                     // Ensure derived facts from recent instructions inside this block are closed.
                     close_lemmas(&mut st.val, &analysis.adds, &analysis.subs);
@@ -462,4 +484,35 @@ fn apply_edge_params(b: &Body, edge: &Edge, st: &mut State) {
     let pairs: Vec<(u32, u32)> = args.iter().zip(params).map(|(a, p)| (a.0, p.0)).collect();
     st.val.project_params(&pairs);
     st.mem.project_params(&pairs);
+}
+
+fn needs_fact_verify(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Address { .. }
+            | Inst::Read { .. }
+            | Inst::Store { .. }
+            | Inst::Copy { .. }
+            | Inst::Move { .. }
+            | Inst::Carrier { .. }
+            | Inst::PutLanes { .. }
+            | Inst::Simd {
+                op: SimdOp::From | SimdOp::Lanes,
+                ..
+            }
+            | Inst::Drop { .. }
+            | Inst::Call { .. }
+            | Inst::Pointer { .. }
+            | Inst::Case { .. }
+            | Inst::SetCase { .. }
+            | Inst::Closure { .. }
+            | Inst::Grow { .. }
+            | Inst::PromoteFrame { .. }
+            | Inst::Mark { .. }
+            | Inst::Unmark { .. }
+            | Inst::Alloc {
+                place: AllocPlace::LentFrame(_),
+                ..
+            }
+    )
 }

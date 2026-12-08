@@ -4,6 +4,7 @@ use super::*;
 
 impl<'a> Analysis<'a> {
     pub(super) fn verify_inst(&self, bi: usize, st: &State, inst: &Inst) -> Result<(), String> {
+        self.verify_static_writes(bi, st, inst)?;
         match *inst {
             Inst::Address { address, .. } => self.verify_address(bi, st, address),
             Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
@@ -26,6 +27,13 @@ impl<'a> Analysis<'a> {
             }
             | Inst::PromoteFrame { carrier: address } => self.check_addr_access(bi, st, address),
             Inst::Carrier { to, kind } => self.verify_carrier(bi, st, to, kind),
+            Inst::Alloc {
+                place: AllocPlace::LentFrame(_),
+                kind: AllocKind::Own { ref edge },
+                size: AllocSize::Capacity(capacity),
+                ..
+            } => self.verify_lent_frame(bi, st, edge, capacity),
+            Inst::Alloc { .. } => Err(format!("b{bi}: lent frame alloc requires seq capacity")),
             Inst::PutLanes { to, vector, count } => {
                 self.verify_put_lanes(bi, st, to, vector, count)
             }
@@ -49,6 +57,34 @@ impl<'a> Analysis<'a> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The runtime links a lent frame's 24-byte entry at `round8(capacity × stride)`
+    /// inside the slot `alloc_size` checks for FRAME_LIST_BYTES + link bytes.
+    fn verify_lent_frame(
+        &self,
+        bi: usize,
+        st: &State,
+        edge: &FieldTy,
+        capacity: ValueId,
+    ) -> Result<(), String> {
+        let FieldTy::Seq(elem) = edge else {
+            return Err(format!("b{bi}: lent frame alloc requires seq storage"));
+        };
+        let stride = hirsel_core_layout::field_size(&self.m.types, self.recipes, elem).0;
+        let frame_cap = hirsel_core_layout::FRAME_LIST_BYTES
+            .checked_div(stride)
+            .unwrap_or(u64::MAX);
+        need(
+            st.val
+                .proves_le(self.term_of(capacity), Term::Const(frame_cap)),
+            || {
+                format!(
+                    "b{bi}: lent frame capacity v{} exceeds frame capacity {frame_cap}",
+                    capacity.0
+                )
+            },
+        )
     }
 
     fn carrier_bounds<'s>(&self, st: &'s State, carrier: &Pl) -> impl Iterator<Item = Term> + 's {
@@ -75,7 +111,6 @@ impl<'a> Analysis<'a> {
         st: &State,
         addr: AddressId,
         acc: &StorageAccess,
-        access_bytes: u64,
     ) -> Result<(), String> {
         match acc {
             StorageAccess::Index { carrier, idx } => {
@@ -114,14 +149,24 @@ impl<'a> Analysis<'a> {
                     )
                 })
             }
-            StorageAccess::Byte { carrier, off } => {
+            StorageAccess::Byte {
+                carrier,
+                off,
+                width,
+            } => {
+                let Some(width) = *width else {
+                    return Err(format!(
+                        "b{bi}: a{}: byte step v{} into storage has no fixed access width",
+                        addr.0, off.0
+                    ));
+                };
                 let t = self.term_of(*off);
                 let ok = self
                     .carrier_bounds(st, carrier)
-                    .any(|bound| st.val.proves_range_in(t, Term::Const(access_bytes), bound));
+                    .any(|bound| st.val.proves_range_in(t, Term::Const(width), bound));
                 need(ok, || {
                     format!(
-                        "b{bi}: a{}: byte step v{} (size {access_bytes}) not proven within carrier length or capacity",
+                        "b{bi}: a{}: byte step v{} (size {width}) not proven within carrier length or capacity",
                         addr.0, off.0
                     )
                 })
@@ -159,7 +204,7 @@ impl<'a> Analysis<'a> {
                     )
                 })
             }
-            StorageAccess::Byte { carrier, off } => {
+            StorageAccess::Byte { carrier, off, .. } => {
                 let t = self.term_of(*off);
                 let ok = (st.val.canon(len) == Term::Const(0)
                     && (st.val.canon(t) == Term::Const(0)
@@ -190,12 +235,10 @@ impl<'a> Analysis<'a> {
     fn check_addr_access(&self, bi: usize, st: &State, addr: AddressId) -> Result<(), String> {
         let st_acc = &self.addr_storage[addr.index()];
         for acc in &st_acc.prefix {
-            self.check_storage_single(bi, st, addr, acc, 1)?;
+            self.check_storage_single(bi, st, addr, acc)?;
         }
         if let Some(ref trailing) = st_acc.trailing {
-            let sz = place_fixed_size(self.m, self.recipes, self.b.addresses[addr.index()].ty)
-                .unwrap_or(0);
-            self.check_storage_single(bi, st, addr, trailing, sz)?;
+            self.check_storage_single(bi, st, addr, trailing)?;
         }
         Ok(())
     }
@@ -408,7 +451,7 @@ impl<'a> Analysis<'a> {
         })?;
         let st_acc = &self.addr_storage[to.index()];
         for acc in &st_acc.prefix {
-            self.check_storage_single(bi, st, to, acc, 1)?;
+            self.check_storage_single(bi, st, to, acc)?;
         }
         if let Some(ref trailing) = st_acc.trailing {
             match trailing {
@@ -438,7 +481,7 @@ impl<'a> Analysis<'a> {
                     };
                     return self.check_storage_range(bi, st, to, trailing, k_lanes);
                 }
-                _ => return self.check_storage_single(bi, st, to, trailing, vshape.size()),
+                _ => return self.check_storage_single(bi, st, to, trailing),
             }
         }
         if let Some((idx, arr_len)) = self.inline_array_index(to) {
@@ -495,7 +538,7 @@ impl<'a> Analysis<'a> {
         if let Some(a) = self.ptr_source[first.index()] {
             let st_acc = &self.addr_storage[a.index()];
             for acc in &st_acc.prefix {
-                self.check_storage_single(bi, st, a, acc, 1)?;
+                self.check_storage_single(bi, st, a, acc)?;
             }
             if let Some(ref trailing) = st_acc.trailing {
                 return match trailing {
@@ -505,7 +548,7 @@ impl<'a> Analysis<'a> {
                     StorageAccess::Byte { .. } => {
                         self.check_storage_range(bi, st, a, trailing, Term::Const(vshape.size()))
                     }
-                    _ => self.check_storage_single(bi, st, a, trailing, vshape.size()),
+                    _ => self.check_storage_single(bi, st, a, trailing),
                 };
             }
             if let Some((idx, arr_len)) = self.inline_array_index(a) {
@@ -558,7 +601,7 @@ impl<'a> Analysis<'a> {
         }
         // Check non-trailing storage accesses on the prefix of `addr`.
         for acc in &self.addr_storage[addr.index()].prefix {
-            self.check_storage_single(bi, st, addr, acc, 1)?;
+            self.check_storage_single(bi, st, addr, acc)?;
         }
         // Reconstruct prefix `At` and `Pl` as we walk `addr`'s own steps.
         let mut at = match info.base {
@@ -657,30 +700,38 @@ impl<'a> Analysis<'a> {
                             at = Some(places::stated(self.m, info.ty));
                         }
                         At::Static(d) => {
-                            if let Some(Static::Bytes { bytes, .. }) = self.m.statics.get(d.index())
-                                && si + 1 == steps.len()
-                            {
-                                let access =
-                                    place_fixed_size(self.m, self.recipes, info.ty).unwrap_or(0);
-                                let bound = bytes.len() as u64;
-                                need(
-                                    st.val.proves_range_in(
-                                        self.term_of(off),
-                                        Term::Const(access),
-                                        Term::Const(bound),
-                                    ),
-                                    || {
-                                        format!(
-                                            "b{bi}: a{}: byte step v{} exceeds static d{} ({bound} bytes)",
-                                            addr.0, off.0, d.0
-                                        )
-                                    },
-                                )?;
-                            }
+                            let Some(Static::Bytes { bytes, .. }) = self.m.statics.get(d.index())
+                            else {
+                                return Err(format!(
+                                    "b{bi}: a{}: byte step into a computed static",
+                                    addr.0
+                                ));
+                            };
+                            let Some(access) = place_fixed_size(self.m, self.recipes, info.ty)
+                            else {
+                                return Err(format!(
+                                    "b{bi}: a{}: byte step into a static has no fixed width",
+                                    addr.0
+                                ));
+                            };
+                            let bound = bytes.len() as u64;
+                            need(
+                                st.val.proves_range_in(
+                                    self.term_of(off),
+                                    Term::Const(access),
+                                    Term::Const(bound),
+                                ),
+                                || {
+                                    format!(
+                                        "b{bi}: a{}: byte step v{} exceeds static d{} ({bound} bytes)",
+                                        addr.0, off.0, d.0
+                                    )
+                                },
+                            )?;
                             at = Some(places::stated(self.m, info.ty));
                         }
                         At::Descriptor(_) => {
-                            at = Some(places::stated(self.m, info.ty));
+                            return Err(format!("b{bi}: a{}: byte step into a descriptor", addr.0));
                         }
                         _ => {
                             let Some(access) = place_fixed_size(self.m, self.recipes, info.ty)
@@ -781,7 +832,7 @@ impl<'a> Analysis<'a> {
                 for a in [to, from] {
                     let st_acc = &self.addr_storage[a.index()];
                     for acc in &st_acc.prefix {
-                        self.check_storage_single(bi, st, a, acc, 1)?;
+                        self.check_storage_single(bi, st, a, acc)?;
                     }
                     if let Some(ref trailing) = st_acc.trailing {
                         self.check_storage_range(bi, st, a, trailing, self.term_of(n))?;
@@ -806,7 +857,7 @@ impl<'a> Analysis<'a> {
                 for a in [to, from] {
                     let st_acc = &self.addr_storage[a.index()];
                     for acc in &st_acc.prefix {
-                        self.check_storage_single(bi, st, a, acc, 1)?;
+                        self.check_storage_single(bi, st, a, acc)?;
                     }
                     if let Some(ref trailing) = st_acc.trailing {
                         self.check_storage_range(bi, st, a, trailing, self.term_of(n))?;

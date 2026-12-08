@@ -14,8 +14,14 @@ pub(super) enum StorageAccess {
     Index { carrier: Pl, idx: ValueId },
     /// `Step::Index(idx)` on `Map` region 1 (4 `u64` words; requires `idx < 4` and `cap > 0`).
     MapHeader { carrier: Pl, idx: ValueId },
-    /// `Step::Byte(off)` on `u8` storage of `Seq(u8)` (bound: `carrier.len` or `carrier.cap`).
-    Byte { carrier: Pl, off: ValueId },
+    /// `Step::Byte(off)` on `u8` storage of `Seq(u8)` (bound: `carrier.len` or
+    /// `carrier.cap`). `width` is the owning address's fixed size: a derived
+    /// address still accesses that many bytes from `off`.
+    Byte {
+        carrier: Pl,
+        off: ValueId,
+        width: Option<u64>,
+    },
     /// Direct `Map` region 2 access (must use `CarrierKind::MapGroups` instead).
     DirectMapGroups,
 }
@@ -32,6 +38,7 @@ pub(super) fn compute_addr_storage(
     b: &Body,
     ats: &[Walked],
     addr_pl: &[Pl],
+    recipes: &[RecipeRow],
     scratch: &Debit<'_>,
 ) -> Result<Vec<AddrStorage>, Error> {
     let mut addr_storage: Vec<AddrStorage> = Vec::new();
@@ -209,7 +216,13 @@ pub(super) fn compute_addr_storage(
                     match cur_at {
                         At::Storage(FieldTy::Seq(ref e)) if **e == FieldTy::Scalar(Scalar::U8) => {
                             if let Some(c) = cur_carrier.clone() {
-                                push_acc(StorageAccess::Byte { carrier: c, off }, &mut st_acc);
+                                let width = place_fixed_size(m, recipes, info.ty);
+                                let acc = StorageAccess::Byte {
+                                    carrier: c,
+                                    off,
+                                    width,
+                                };
+                                push_acc(acc, &mut st_acc);
                             }
                         }
                         At::StorageRegion {

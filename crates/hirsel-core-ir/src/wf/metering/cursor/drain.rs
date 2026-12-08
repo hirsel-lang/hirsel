@@ -277,34 +277,48 @@ fn carrier_index_target(b: &Body, a: AddressId) -> Option<(AddressId, ValueId)> 
     }
 }
 
+/// The carrier slot holds only this allocation's block: an allow-list. A place
+/// reached from `slot` through no `deref` is the carrier itself; it is bound
+/// once by `carrier_addr`, and otherwise only addressed or read in place.
 fn unique_carrier_slot(
     b: &Body,
     slot: SlotId,
     carrier_addr: AddressId,
     budget: &Debit<'_>,
 ) -> Result<bool, Error> {
+    let n = b.values.len();
+    let in_place = |a: usize| -> bool {
+        let mut a = AddressId(a as u32);
+        loop {
+            let info = &b.addresses[a.index()];
+            if info
+                .steps
+                .get(&b.pools.steps)
+                .unwrap_or_default()
+                .contains(&Step::Deref)
+            {
+                return false;
+            }
+            match info.base {
+                AddressBase::Slot(s) => return s == slot,
+                AddressBase::Address(x) => a = x,
+                AddressBase::Value(_) => return false,
+            }
+        }
+    };
     let mut writes = 0usize;
     for inst in &b.insts {
         budget.check()?;
+        let mut touched = false;
+        crate::extent::visit_operands(b, inst, |u| touched |= u >= n && in_place(u - n), |_| {});
+        if !touched {
+            continue;
+        }
         match *inst {
-            Inst::Carrier { to, .. } => {
-                if to == carrier_addr {
-                    writes += 1;
-                } else if b.addresses[to.index()].base == AddressBase::Slot(slot) {
-                    return Ok(false);
-                }
-            }
-            Inst::Pointer { address, .. }
-            | Inst::Store { address, .. }
-            | Inst::Grow {
-                carrier: address, ..
-            }
-            | Inst::PromoteFrame { carrier: address } => {
-                if b.addresses[address.index()].base == AddressBase::Slot(slot) {
-                    return Ok(false);
-                }
-            }
-            _ => {}
+            Inst::Carrier { to, .. } if to == carrier_addr => writes += 1,
+            Inst::Address { .. } => {}
+            Inst::Read { mode, .. } if mode != ReadMode::Take => {}
+            _ => return Ok(false),
         }
     }
     Ok(writes == 1)
