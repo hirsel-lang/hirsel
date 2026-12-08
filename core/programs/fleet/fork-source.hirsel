@@ -114,6 +114,27 @@ fn fork_source_lookup(
     Ok(Some(ForkHolder(p, k.incumbent_node, k.incumbent_incarnation, k.known_head.pair.epoch)))
 }
 
+fn signed_fork_source(
+    c: Control,
+    d: Deliveries,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    from: u64,
+    incarnation: u64,
+    query: platform.operator.ForkSourceQuery,
+    signature: Bytes,
+) -> Result[Option[(platform.operator.ForkSourceState, Bytes)], MoveError] waits {
+    let answer = match fork_source_lookup(c, d, db, hub, from, incarnation, query, signature) {
+        Ok(Some(take found)) => take found,
+        Ok(None) => return Ok(None),
+        Error(Storage) => ForkSourceUnavailable,
+        Error(take why) => return Error(take why),
+    }
+    let signed = sign_bytes(d.signer, platform.operator.fork_source_reply_message(query, answer))
+        ?=> |_| Storage
+    Ok(Some((take answer, take signed)))
+}
+
 fn answer_fork_source(
     c: Control,
     d: Deliveries,
@@ -124,14 +145,63 @@ fn answer_fork_source(
     query: platform.operator.ForkSourceQuery,
     signature: Bytes,
 ) -> Result[(), MoveError] waits {
-    let answer = match fork_source_lookup(c, d, db, hub, from, incarnation, query, signature) {
-        Ok(Some(take found)) => take found,
-        Ok(None) => return Ok(()),
-        Error(Storage) => ForkSourceUnavailable,
-        Error(take why) => return Error(take why),
+    let Some(
+        (take answer, take signed),
+    ) = signed_fork_source(c, d, db, hub, from, incarnation, query, signature)? else {
+        return Ok(())
     }
-    let signed = sign_bytes(d.signer, platform.operator.fork_source_reply_message(query, answer))
-        ?=> |_| Storage
     send_stream(mut hub, from, ForkSourceReply(clone(query), take answer, take signed))
+    Ok(())
+}
+
+// The founder has no controller link to itself. Resolve its signed queries over
+// the same local operator socket used for Place allocation and enrollment.
+pub fn founder_fork_source_pump(
+    c: Control,
+    mut d: Deliveries,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    clock: Clock,
+) -> Result[(), MoveError] waits {
+    let Some(net) = d.local_catalog_net else {
+        return Ok(())
+    }
+    let Some((incarnation, _)) = c.founder else {
+        return Ok(())
+    }
+    let now = host.mono_ns(clock)
+    if now - d.fork_source_asked_ns < ASSIGN_RESEND_NS {
+        return Ok(())
+    }
+    d.fork_source_asked_ns = now
+    let Some(
+        ForkSourceNeedAnswer(work, after),
+    ) = platform.operator.exchange(
+        net,
+        "fleet",
+        "operator.sock",
+        ForkSourceNeedAsk(clone(d.fork_source_cursor)),
+        REGISTRATION_FRAME,
+        At(clock, std.clock.deadline_after_ms(now, HEAD_OP_MS)),
+    ) else {
+        return Ok(())
+    }
+    d.fork_source_cursor = take after
+    let Some((take q, take sig)) = take work else {
+        return Ok(())
+    }
+    let Some(
+        (take state, take signed),
+    ) = signed_fork_source(c, d, db, hub, host_links.local_node(hub), incarnation, q, sig)? else {
+        return Ok(())
+    }
+    let _ = platform.operator.exchange(
+        net,
+        "fleet",
+        "operator.sock",
+        ForkSourceObservedAsk(take q, take state, take signed),
+        REGISTRATION_FRAME,
+        At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HEAD_OP_MS)),
+    )
     Ok(())
 }
