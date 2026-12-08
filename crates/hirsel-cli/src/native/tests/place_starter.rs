@@ -336,7 +336,7 @@ fn packed_dev_keeps_the_selected_store_on_a_body_edit() {
     dev.stop();
 }
 
-fn serving_event(dev: &Dev) -> Value {
+pub(super) fn serving_event(dev: &Dev) -> Value {
     let events = fs::read_to_string(&dev.output).unwrap();
     let serving = events
         .lines()

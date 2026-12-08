@@ -35,7 +35,8 @@ mod desk;
 mod eval_control;
 pub(crate) use eval_control::{eval_on_dev, has_live_dev};
 use hirsel_cli_launcher::dev_client::{
-    DESK_HEADER_BYTES, DESK_PREFIX, IO_WAIT, MESSAGE_BYTES, outcome, project, query, write_record,
+    DESK_HEADER_BYTES, DESK_PREFIX, IO_WAIT, MESSAGE_BYTES, outcome, present_edit_diagnostic,
+    project, query, write_record,
 };
 pub(super) use hirsel_cli_launcher::dev_client::{Outcome, at_socket, record, socket_path};
 pub(crate) use hirsel_cli_launcher::dev_client::{desk_exchange, query_waiting};
@@ -613,6 +614,7 @@ pub(crate) fn run(req: hirsel_cli_args::Request<hirsel_cli_args::DevControlOptio
     if let Err(failure) = action() {
         env.fail(failure);
     }
+    present_edit_diagnostic(&mut env);
     env.render(machine)
 }
 

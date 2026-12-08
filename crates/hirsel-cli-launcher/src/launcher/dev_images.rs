@@ -38,6 +38,10 @@ impl DevImages {
         self.0.borrow_mut().insert(image.digest, image);
     }
 
+    pub(super) fn remove(&self, digest: [u8; 32]) {
+        self.0.borrow_mut().remove(&digest);
+    }
+
     /// Keep only the image at `digest`.
     pub(super) fn retain(&self, digest: [u8; 32]) {
         self.0.borrow_mut().retain(|kept, _| *kept == digest);

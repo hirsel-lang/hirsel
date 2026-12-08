@@ -81,6 +81,12 @@ pub(super) fn check_failed_edit() {
     assert_eq!(code, Some(0), "{ready}");
     let active = &ready["result"]["active"];
     assert!(!active.is_null(), "{ready}");
+    let serving = place_starter::serving_event(&dev);
+    let address = serving["listen"].as_str().unwrap();
+    diff_law::dev_call_entry(&fixture, address, "runner/dev_fixture_seed", &[]);
+    let store = loopback_law::store_id(&fixture.store());
+    let read = || diff_law::dev_call_entry(&fixture, address, "runner/dev_fixture_read", &[]);
+    assert_eq!(read()["value"].as_u64(), Some(271828));
     let children = dev.children();
     let mut saved = tempfile::NamedTempFile::new_in(&target_dir).unwrap();
     saved.write_all(FIXTURE.as_bytes()).unwrap();
@@ -106,6 +112,9 @@ pub(super) fn check_failed_edit() {
         rejected["result"]["attempted"]
     );
     assert_eq!(cli(&["status", "--context", "dev", "--ready"]).0, Some(0));
+    assert_eq!(read()["value"].as_u64(), Some(271828));
+    assert_eq!(loopback_law::store_id(&fixture.store()), store);
+    assert_eq!(place_starter::serving_event(&dev), serving);
     let private = format!("DEV_SYNTHETIC_{}", "PRIVATE".repeat(300));
     fixture.law.write(
         "runner/dev_place.hirsel",
@@ -120,12 +129,20 @@ pub(super) fn check_failed_edit() {
         redacted["result"]["attempted"]["edit"],
         rejected["result"]["attempted"]["edit"]
     );
-    fixture.release(2);
+    fixture.law.write(
+        "runner/dev_place.hirsel",
+        FIXTURE.replace("value + DEV_FIXTURE_RELEASE", "value + 2u64"),
+    );
     let (code, repaired) = cli(&["dev", "wait"]);
     assert_eq!(code, Some(0), "{repaired}");
     assert_eq!(repaired["result"]["state"], "Activated", "{repaired}");
     assert_eq!(&repaired["result"]["superseded"], active);
     assert!(repaired["result"]["cause"].is_null());
+    let updated = place_starter::serving_event(&dev);
+    assert_eq!(updated["pid"], serving["pid"], "{}", dev.log());
+    assert_ne!(updated["generation"], serving["generation"]);
+    assert_eq!(read()["value"].as_u64(), Some(271830));
+    assert_eq!(loopback_law::store_id(&fixture.store()), store);
     assert_eq!(cli(&["dev", "stop"]).0, Some(0));
     assert!(dev.status().success(), "{}", dev.log());
     let output = fs::read_to_string(&dev.output).unwrap();

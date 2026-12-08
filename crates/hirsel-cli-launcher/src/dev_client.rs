@@ -120,6 +120,13 @@ pub fn project(directory: Option<&str>, env: &mut Envelope) -> Result<PathBuf, F
     Ok(socket)
 }
 
+pub fn present_edit_diagnostic(env: &mut Envelope) {
+    if let Some(message) = env.result_ref()["cause"]["diagnostic"]["message"].as_str() {
+        let line = format!("cause message {message:?}");
+        env.text.push(line);
+    }
+}
+
 pub fn status(directory: Option<&str>, ready: bool, env: &mut Envelope) -> Result<(), Failure> {
     let socket = project(directory, env)?;
     let reply = query(&socket, b"status")?
@@ -127,6 +134,7 @@ pub fn status(directory: Option<&str>, ready: bool, env: &mut Envelope) -> Resul
     let active = !reply["active"].is_null() && reply["stopping"] == false;
     let failed = outcome(&reply)? == Some(Outcome::Failed) || reply["stopping"] == true;
     env.set_result(reply);
+    present_edit_diagnostic(env);
     if ready && !active {
         if failed {
             return Err(Failure::negative(

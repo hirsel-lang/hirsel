@@ -1,6 +1,6 @@
 use crate::launch_settings::DevTiming;
 use crate::launcher::{
-    dev::{self as launcher, DevChild, Open, Packed, Packing},
+    dev::{self as launcher, DevChild, Open, Packed, PackedStage, Packing},
     session::{HostReply, InstallRefusal, PlaceReady, Status},
     store_open::{CurrentStore, StoreId},
 };
@@ -582,7 +582,6 @@ impl<'a> Supervisor<'a> {
         self.locator.pending = Some(pending);
         self.directory.save(&self.locator)?;
         generation.keep();
-        self.stop_place()?;
         if stopped() {
             return Ok(());
         }
@@ -593,8 +592,16 @@ impl<'a> Supervisor<'a> {
             let executable = self.directory.executable(number);
             let args = std::mem::take(&mut self.executable_args);
             if let Err(error) = self.compile_executable(&args) {
-                self.broken("install build failed", &error);
-                self.recover(pending, None)?;
+                if self.active.is_some() {
+                    self.reject_candidate(
+                        candidate.reference.number,
+                        "install build failed",
+                        error,
+                    )?;
+                } else {
+                    self.broken("install build failed", error);
+                    self.recover(pending, None)?;
+                }
                 return Ok(());
             }
             executable
@@ -603,6 +610,10 @@ impl<'a> Supervisor<'a> {
         };
         let image = crate::launcher::Image::dev_executable(&executable, self.options.n_place)?;
         self.ensure_place_launcher()?;
+        self.stop_place()?;
+        if stopped() {
+            return Ok(());
+        }
         let reply = self.packed.as_mut().expect("launched Catalog").install(
             image,
             &self.options.arguments,

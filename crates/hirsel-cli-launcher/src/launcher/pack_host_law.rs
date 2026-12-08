@@ -9,9 +9,9 @@ mod packed_prepare_law;
 /// Started under the child the launcher named, sends the Place's open report on the
 /// lifecycle stream that came with the order, reports a clean end when ordered to stop,
 /// and exits without answering a last Start. It takes one Stage order, which it reports
-/// staged; it saves what the lifecycle stream carried after it staged, answers there as
-/// a head that refuses the candidate, and requires the abandon order next. It refuses the
-/// Publish order that follows. It refuses a second Stage for naming other grants, requires
+/// staged; it saves what the lifecycle stream carried after it staged. It then tests two
+/// head refusals, requiring an abandon after each. It refuses the Publish order that
+/// follows. It refuses a Stage for naming other grants, requires
 /// the head's stop, ends it, and requires the start of the staged release (assembly 2)
 /// under the same child, which it serves until ordered to stop. It fails if the lifecycle
 /// stream carried anything at another time.
@@ -49,16 +49,17 @@ while True:
     life = socket.socket(fileno=fds[0])
     life.sendall(open("opened", "rb").read())
     if not cold:
-        tag, body, _ = order()
-        assert tag == 4 and body[4:4 + len(child)] == child and quiet()
-        tell(struct.pack("<I", 4) + child)
-        head = life.recv(4, socket.MSG_WAITALL)
-        frame = head + life.recv(struct.unpack("<I", head)[0], socket.MSG_WAITALL)
-        open("relayed.part", "wb").write(frame)
-        os.rename("relayed.part", "relayed")
-        life.sendall(open("refusal", "rb").read())
-        tag, body, _ = order()
-        assert tag == 6 and body[4:] == child
+        for refusal in ("refusal", "busy"):
+            tag, body, _ = order()
+            assert tag == 4 and body[4:4 + len(child)] == child and quiet()
+            tell(struct.pack("<I", 4) + child)
+            head = life.recv(4, socket.MSG_WAITALL)
+            frame = head + life.recv(struct.unpack("<I", head)[0], socket.MSG_WAITALL)
+            open("relayed.part", "wb").write(frame)
+            os.rename("relayed.part", "relayed")
+            life.sendall(open(refusal, "rb").read())
+            tag, body, _ = order()
+            assert tag == 6 and body[4:] == child
         tag, body, _ = order()
         assert tag == 5 and body[4:] == child
         why = b"no replacement is staged"
@@ -246,6 +247,9 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
     )
     .unwrap();
     fs::write(work.join("refusal"), refusal).unwrap();
+    let mut busy = Vec::new();
+    write_frame(&mut busy, &HostReply::Refused("StageBusy".into())).unwrap();
+    fs::write(work.join("busy"), busy).unwrap();
     let packed = serving(3);
     fs::write(work.join("child"), packed.encode()).unwrap();
     let host = work.join("pack-host");
@@ -301,6 +305,11 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
             .iter()
             .any(|e| matches!(e, Event::Placed(c, HostReply::InstallRefused(_)) if c == &packed))
     });
+    let mut events = rig.ask(Request::Command(packed.clone(), stage(0)));
+    if !refusal(&events) {
+        events.extend(rig.until(refusal));
+    }
+    assert_eq!(refused(events).as_deref(), Some("StageBusy"));
     rig.ask(Request::Command(packed.clone(), HostCommand::Published));
     assert_eq!(
         refused(rig.until(refusal)).as_deref(),

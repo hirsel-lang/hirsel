@@ -94,10 +94,7 @@ fn package_dev_loopback_serves_a_streamed_store() {
     );
     let source = fixture.law.path("runner/dev_place.hirsel");
     let old = fs::read_to_string(&source).unwrap();
-    let edit = old.replace(
-        "DEV_FIXTURE_RELEASE: u64 = 0u64",
-        "DEV_FIXTURE_RELEASE: u64 = 2u64",
-    );
+    let edit = old.replace("value + DEV_FIXTURE_RELEASE", "value + 2u64");
     assert_ne!(edit, old);
     fs::write(&source, edit).unwrap();
     dev.wait_for("hirsel dev: serving generation 2,");
@@ -105,6 +102,7 @@ fn package_dev_loopback_serves_a_streamed_store() {
     head(&fixture.store().join("fleet"), Some(&prior));
     let log = dev.stop();
     assert!(log.contains("(objects@1)"), "{log}");
+    assert!(!log.contains("installed activation"), "{log}");
     assert!(!fixture.store().join("LOCK").exists());
 
     let mut restarted = fixture.dev("streamed-restart", &[]);
@@ -117,7 +115,7 @@ fn package_dev_loopback_serves_a_streamed_store() {
 
     let active = fixture.state()[2]["active"]["identity"].clone();
     let edit = fs::read_to_string(&source).unwrap().replace(
-        "DEV_FIXTURE_RELEASE: u64 = 2u64",
+        "DEV_FIXTURE_RELEASE: u64 = 0u64",
         "DEV_FIXTURE_RELEASE: u64 = 4u64",
     );
     fs::write(&source, edit).unwrap();

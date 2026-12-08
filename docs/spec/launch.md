@@ -1254,7 +1254,8 @@ can declare TS/ESM and Swift outputs for each serving Place in its package manif
 `SERVER` is a package directory with a server entry and defaults to the current directory.
 The loop also accepts `--set build.root_limit=BYTES` and the build options `--grant`, `--dir`, `--backend`,
 `--libraries`, `--runtime`, `--source-core` and `--source-std`, and passes arguments after `--`
-to the place. With `program: Some(Program(…))`, dev uses the usual build rules for
+to the place. [`--set host.compiler.retired_code_bytes=BYTES`](../launch-settings.md#host-compiler-retired-code-bytes)
+sets the pack host's retirement budget. With `program: Some(Program(…))`, dev uses the usual build rules for
 [`Program.grants`](hcfg.md#program) and command-line grants. Otherwise dev puts the
 store's `--dir` first, followed by the user's `--dir` and `--grant`, and adds `Clock`,
 `Random`, `Tasks`, `Process` and `Stderr`. It also adds `Net=Listen 127.0.0.1/32 0-65535`
@@ -1473,7 +1474,13 @@ Rules:
    that owns the Store. Staging leaves OLD callable. The staged registration alone
    supplies no proof of a Store activation.
 6. **Swap.** Record OLD's and the candidate's immutable paths in `gen/` and `state.json` before
-   the cut. Send OLD SIGTERM, poll at [`host.dev.poll`](../launch-settings.md#host-dev-poll)
+   the cut. For a compatible packed edit, Stage reserves retirement headroom and the
+   serving Runner commits the activation on its current Store writer. Dev then orders
+   Publish through the Catalog and selects NEW when the Runner acknowledges it. OLD's
+   code stays pinned while its sessions drain. A Stage refusal before the activation
+   leaves OLD serving. A change of Room, grants or schema uses the cold path.
+
+   For a cold swap, send OLD SIGTERM, poll at [`host.dev.poll`](../launch-settings.md#host-dev-poll)
    for up to [`host.dev.stop_grace`](../launch-settings.md#host-dev-stop-grace), send SIGKILL, and reap it. Then install NEW
    through the launcher's child path with two install words: the **expected predecessor
    identity digest**, which the runner compares with the store's current activation binding

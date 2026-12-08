@@ -7,6 +7,7 @@ pub(super) struct Stageable {
     pub(super) digest: [u8; 32],
     pub(super) revision: Vec<u8>,
     pub(super) target: String,
+    pub(super) schema: ContentHash,
     /// The admitted image, until dev's launcher holds it.
     pub(super) host: Option<crate::launcher::Image>,
 }
@@ -84,7 +85,7 @@ impl Image {
         root_limit: u64,
         frames: &mut hirsel_core_driver::code_admission::DevFrames,
     ) -> Result<Self, String> {
-        let (image, revision, target) = crate::launcher::Image::packed(
+        let (image, recipe, target) = crate::launcher::Image::packed(
             compiler,
             code.to_path_buf(),
             path.to_path_buf(),
@@ -92,8 +93,9 @@ impl Image {
         )?;
         let packed = Stageable {
             digest: image.digest,
-            revision,
+            revision: recipe.factory.revision.0.to_vec(),
             target,
+            schema: recipe.schema,
             host: Some(image),
         };
         Ok(Self {
@@ -170,6 +172,7 @@ impl<'a> Supervisor<'a> {
                 &self.options.workdir,
                 self.options.platform_host.as_deref(),
                 self.options.timing,
+                self.options.retired_code_bytes,
                 self.telemetry.clone(),
                 stopped,
             )?);
@@ -254,9 +257,6 @@ impl<'a> Supervisor<'a> {
             }
             Packing::Refused(reply) => Open::Refused(reply),
             Packing::Unproved(why) => Open::Unproved(why),
-            Packing::Staged(..) | Packing::Cold => {
-                Open::Unproved("a start answered as a stage".into())
-            }
         })
     }
 
@@ -272,6 +272,19 @@ impl<'a> Supervisor<'a> {
         };
         let old = active.image.reference;
         let store = (proof.store_hi, proof.store_lo);
+        let active_schema = active.image.packed.as_ref().expect("packed head").schema;
+        let stageable = candidate.packed.as_ref().expect("packed candidate");
+        // A resident Runner keeps the schema function and handles of its open Store.
+        if stageable.schema != active_schema {
+            return self.migrate(
+                candidate,
+                generation,
+                (store, proof.version, old.identity),
+                Some(old),
+            );
+        }
+        let facts = (stageable.revision.clone(), stageable.target.clone());
+        let digest = stageable.digest;
         let pending = Pending {
             old: Some(old),
             predecessor: old.identity,
@@ -280,18 +293,15 @@ impl<'a> Supervisor<'a> {
             installed: None,
         };
         let host = self.host_image(&mut candidate)?;
-        let stageable = candidate.packed.as_ref().expect("packed candidate");
-        let facts = (stageable.revision.clone(), stageable.target.clone());
-        let digest = stageable.digest;
         self.locator.pending = Some(pending);
         self.directory.save(&self.locator)?;
         generation.preserve();
         self.current.lock().unwrap().switching(true);
         let packed = self.packed.as_mut().expect("a packed Place serves");
         let staged = packed.stage(host, facts, (store, proof.version, old.identity), stopped);
-        let staged = staged.unwrap_or_else(|error| Packing::Unproved(error.to_string()));
+        let staged = staged.unwrap_or_else(|error| PackedStage::Unproved(error.to_string()));
         match staged {
-            Packing::Staged(version, describe) => {
+            PackedStage::Staged(version, describe) => {
                 if version <= proof.version {
                     return self.recover_stage(pending, "the stage reported another activation");
                 }
@@ -320,31 +330,43 @@ impl<'a> Supervisor<'a> {
                 };
                 self.serve(candidate, None, Some(proof), None)
             }
-            Packing::Ready(ready) => {
-                candidate.reported(&ready.describe)?;
-                self.serve(candidate, None, Some(ready), None)
-            }
-            Packing::Refused(reply) => {
-                self.current.lock().unwrap().switching(false);
+            PackedStage::Refused(reply) => {
                 if let HostReply::InstallRefused(reason) = &reply {
                     self.control.failed(super::control::Cause::InstallRefused {
                         reason: reason.clone(),
                     });
                 }
-                self.locator.pending = None;
-                self.directory.save(&self.locator)?;
-                self.directory.discard(candidate.reference.number)?;
-                self.broken("stage refused", format!("{reply:?}"));
-                Ok(())
+                self.reject_candidate(
+                    candidate.reference.number,
+                    "stage refused",
+                    format!("{reply:?}"),
+                )
             }
-            Packing::Cold => self.migrate(
-                candidate,
-                generation,
-                (store, proof.version, old.identity),
-                Some(old),
-            ),
-            Packing::Unproved(why) => self.recover_stage(pending, why),
+            PackedStage::Cold => {
+                self.current.lock().unwrap().switching(false);
+                self.migrate(
+                    candidate,
+                    generation,
+                    (store, proof.version, old.identity),
+                    Some(old),
+                )
+            }
+            PackedStage::Unproved(why) => self.recover_stage(pending, why),
         }
+    }
+
+    pub(super) fn reject_candidate(
+        &mut self,
+        number: u64,
+        reason: &'static str,
+        detail: impl std::fmt::Display,
+    ) -> Result<(), Error> {
+        self.current.lock().unwrap().switching(false);
+        self.locator.pending = None;
+        self.directory.save(&self.locator)?;
+        self.directory.discard(number)?;
+        self.broken(reason, detail);
+        Ok(())
     }
 
     fn recover_stage(

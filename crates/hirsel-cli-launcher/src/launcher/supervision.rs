@@ -907,11 +907,7 @@ impl ChildSupervisor {
         for reply in process.report.read(conn, &child.group.name, |reply| {
             super::flight::consume(flight, reply)
         }) {
-            match reply {
-                HostReply::Installed(..) => staged = Some(true),
-                HostReply::InstallRefused(_) => staged = Some(false),
-                _ => {}
-            }
+            staged = dev::stage_verdict(&reply).or(staged);
             if let HostReply::Opened(ready) = &reply {
                 match self.control.opening(control::Open::Ready(child, ready)) {
                     Some(control::Effect::OpenChecked(Ok(()))) => {

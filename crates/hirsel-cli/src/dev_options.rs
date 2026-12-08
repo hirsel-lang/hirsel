@@ -10,6 +10,7 @@ pub(super) struct Options {
     build: Vec<OsString>,
     pub(super) build_root: Option<u64>,
     pub(super) release_memory: Option<u64>,
+    pub(super) retired_code_bytes: u64,
     net: bool,
     pub(super) arguments: Vec<String>,
     pub(super) store: Option<PathBuf>,
@@ -71,6 +72,9 @@ impl Options {
         };
         let mut options = Self {
             release_memory: desired.as_ref().and_then(|plan| plan.registration.memory),
+            retired_code_bytes: settings
+                .number(settings::MODULE_RETIRED)?
+                .unwrap_or_else(|| settings::MODULE_RETIRED.default.unwrap()),
             desired_digest: desired
                 .as_ref()
                 .map(|plan| hirsel_core_ids::hex::encode(&plan.desired_digest)),

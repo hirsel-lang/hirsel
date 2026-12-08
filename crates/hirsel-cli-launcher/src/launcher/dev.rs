@@ -512,10 +512,15 @@ impl Image {
     }
 }
 
-/// How a packed open or stage ended.
+/// How the Catalog's serving open ended.
 pub enum Packing {
-    /// The Place opened, or staged and published the candidate: its report and Describe.
     Ready(PlaceReady),
+    Refused(HostReply),
+    Unproved(String),
+}
+
+/// The verdict on a candidate before publication.
+pub enum PackedStage {
     Staged(u64, Vec<u8>),
     Cold,
     Refused(HostReply),
@@ -549,6 +554,7 @@ impl Packed {
         workdir: &Path,
         program: Option<&Path>,
         timing: DevTiming,
+        retired_code_bytes: u64,
         telemetry: dev_telemetry::Session,
         stopped: impl Fn() -> bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -582,6 +588,7 @@ impl Packed {
         launcher.supervise_ingress(program.clone(), ingress, None, Vec::new(), WAKE_WAITERS)?;
         let pack_host = crate::operator_cli::installed("pack_host")
             .map_err(|error| io::Error::other(error.to_string()))?;
+        launcher.supervisor.retired_code_bytes = retired_code_bytes;
         launcher
             .supervisor
             .supervise_dev_pack_host(pack_host, state.clone(), workdir, app_dir)?;
@@ -665,7 +672,11 @@ impl Packed {
                         if &c == child
                             && !matches!(
                                 reply,
-                                HostReply::WriteAck(_) | HostReply::WakeReport(_)
+                                HostReply::WriteAck(_)
+                                    | HostReply::WakeReport(_)
+                                    | HostReply::Owed(_)
+                                    | HostReply::Awake(_)
+                                    | HostReply::HorizonTimeAsk(_)
                             ) =>
                     {
                         answer.get_or_insert(Ok(reply));
@@ -843,7 +854,7 @@ impl Packed {
         (revision, target): (Vec<u8>, String),
         (store, activation, predecessor): (StoreId, u64, [u8; 32]),
         stopped: impl Fn() -> bool,
-    ) -> io::Result<Packing> {
+    ) -> io::Result<PackedStage> {
         let child = self
             .child
             .clone()
@@ -864,20 +875,32 @@ impl Packed {
             self.timing,
             &stopped,
         )?;
-        Ok(match self.answer(&child, &stopped)? {
-            Ok(HostReply::Staged(version, describe)) => Packing::Staged(version, describe),
+        let result = match self.answer(&child, &stopped)? {
+            Ok(_) if self.child.is_none() => {
+                PackedStage::Unproved("the Place ended during stage".into())
+            }
+            Ok(HostReply::Staged(version, describe)) => PackedStage::Staged(version, describe),
             Ok(HostReply::Refused(why))
                 if why == "the replacement names other grants than its head" =>
             {
-                Packing::Cold
+                PackedStage::Cold
             }
-            Ok(reply @ HostReply::InstallRefused(_)) => Packing::Refused(reply),
-            Ok(HostReply::Refused(why)) if matches!(why.as_str(), "StageBusy" | "StageExpired") => {
-                Packing::Refused(HostReply::Refused(why))
+            Ok(HostReply::Refused(why))
+                if why == "the child has no live endpoint"
+                    || why.starts_with("the pack host was lost") =>
+            {
+                PackedStage::Unproved(why)
             }
-            Ok(reply) => Packing::Unproved(format!("{reply:?}")),
-            Err(why) => Packing::Unproved(why),
-        })
+            Ok(reply @ (HostReply::InstallRefused(_) | HostReply::Refused(_))) => {
+                PackedStage::Refused(reply)
+            }
+            Ok(reply) => PackedStage::Unproved(format!("{reply:?}")),
+            Err(why) => PackedStage::Unproved(why),
+        };
+        if matches!(result, PackedStage::Refused(_) | PackedStage::Cold) {
+            self.images.remove(digest);
+        }
+        Ok(result)
     }
 
     /// Stop the serving child, if one serves, and wait for its end.

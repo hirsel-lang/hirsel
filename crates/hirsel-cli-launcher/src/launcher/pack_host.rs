@@ -104,7 +104,7 @@ impl super::Image {
         code: PathBuf,
         module: PathBuf,
         frames: Option<&mut hirsel_core_driver::code_admission::DevFrames>,
-    ) -> Result<(Self, Vec<u8>, String), String> {
+    ) -> Result<(Self, hirsel_mod::ServingRecipe, String), String> {
         // The launcher names the module by its head/block-table digest; the pack host verifies blocks on open.
         let (header, digest) = File::open(&module)
             .map_err(hirsel_mod::Refused::from)
@@ -151,7 +151,7 @@ impl super::Image {
             edge: None,
             env: None,
         };
-        Ok((image, recipe.factory.revision.0.to_vec(), plan.target))
+        Ok((image, recipe, plan.target))
     }
 }
 

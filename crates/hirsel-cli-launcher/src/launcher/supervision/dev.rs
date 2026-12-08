@@ -1,5 +1,5 @@
 //! Package dev's dedicated child observations.
-use super::{Child, ChildSupervisor, Process, spawn};
+use super::{Child, ChildSupervisor, HostReply, Process, spawn};
 
 impl Process {
     pub(super) fn drain_dev_trace(&mut self, ended: bool) {
@@ -24,5 +24,17 @@ impl ChildSupervisor {
     pub(in crate::launcher) fn dedicated_pid(&self, child: &Child) -> Option<libc::pid_t> {
         let process = self.children.get(child)?.process.as_ref()?.child.as_ref()?;
         Some(process.process.pid())
+    }
+}
+
+/// Whether a reply settles dev's pending Stage: staged, or refused before publication.
+pub(super) fn stage_verdict(reply: &HostReply) -> Option<bool> {
+    match reply {
+        HostReply::Staged(..) => Some(true),
+        HostReply::InstallRefused(_) => Some(false),
+        HostReply::Refused(why) => {
+            matches!(why.as_str(), "StageBusy" | "StageExpired").then_some(false)
+        }
+        _ => None,
     }
 }
