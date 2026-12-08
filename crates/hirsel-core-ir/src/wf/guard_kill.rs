@@ -1,5 +1,5 @@
 //! The guard-kill law's hooks (tests only). Each module a test hands `wf` is
-//! recorded with its entry; `replay` runs it again with one `need` site silenced and
+//! recorded with its entry; `replay` runs it again with one `need` or `refuse` site silenced and
 //! reports the sites that refused on the way, so a law can ask whether each guard
 //! changes some outcome.
 
@@ -9,7 +9,7 @@ use crate::decode::{DecodeBudget, DecodeLimits};
 use std::cell::{Cell, RefCell};
 use std::panic::Location;
 
-/// A `need` site.
+/// A `need` or `refuse` site.
 pub(crate) type Site = &'static Location<'static>;
 
 /// A module a test verified, and its entry: the metering laws it ran under, or

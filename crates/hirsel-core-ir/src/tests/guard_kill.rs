@@ -1,5 +1,5 @@
-//! PR-1: every guard of `wf.rs` refuses some body no other guard refuses. Each module
-//! the tests below hand `wf` is replayed with one `need` site silenced at a time; the
+//! PR-1: every guard of `wf` refuses some body no other guard refuses. Each module
+//! the tests below hand `wf` is replayed with one `need` or `refuse` site silenced at a time; the
 //! site is killed when some outcome changes (another refusal, an acceptance, a panic).
 //! A site no body reaches, or whose silencing changes nothing, is a refusal no test
 //! names, or one an earlier guard already makes.
@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 /// The tests whose bodies make the corpus, beside `own_proof::TESTS`.
 const CORPUS: &[fn()] = &[
     hostile::wf_refuses_each_hostile_module_by_the_rule_it_breaks,
+    hostile::constants_out_of_range_are_refused,
     slot_markers_follow_liveness_round_loops_joins_and_failure_edges,
     closed_type_identity_has_one_row_and_keeps_its_package,
     every_sample_is_well_formed,
@@ -56,17 +57,81 @@ const CORPUS: &[fn()] = &[
     provenance::length_read_before_grow_does_not_bound_the_index,
 ];
 
-const WF: &str = include_str!("../wf.rs");
+/// The sources of `wf` the law holds for, by path under `src/`: every guard in
+/// them is killed by some body. A source joins once all of its guards are.
+const SOURCES: &[(&str, &str)] = &[
+    ("wf.rs", include_str!("../wf.rs")),
+    ("wf/available.rs", include_str!("../wf/available.rs")),
+    ("wf/columns.rs", include_str!("../wf/columns.rs")),
+    ("wf/constant.rs", include_str!("../wf/constant.rs")),
+    ("wf/descriptor.rs", include_str!("../wf/descriptor.rs")),
+    ("wf/entry.rs", include_str!("../wf/entry.rs")),
+    ("wf/error.rs", include_str!("../wf/error.rs")),
+    ("wf/facts.rs", include_str!("../wf/facts.rs")),
+    (
+        "wf/facts/analysis.rs",
+        include_str!("../wf/facts/analysis.rs"),
+    ),
+    (
+        "wf/facts/helpers.rs",
+        include_str!("../wf/facts/helpers.rs"),
+    ),
+    ("wf/facts/lemmas.rs", include_str!("../wf/facts/lemmas.rs")),
+    (
+        "wf/facts/readonly.rs",
+        include_str!("../wf/facts/readonly.rs"),
+    ),
+    ("wf/metering.rs", include_str!("../wf/metering.rs")),
+    (
+        "wf/metering/bulk.rs",
+        include_str!("../wf/metering/bulk.rs"),
+    ),
+    (
+        "wf/metering/cursor.rs",
+        include_str!("../wf/metering/cursor.rs"),
+    ),
+    (
+        "wf/metering/cursor/drain.rs",
+        include_str!("../wf/metering/cursor/drain.rs"),
+    ),
+    (
+        "wf/metering/cursor/phases.rs",
+        include_str!("../wf/metering/cursor/phases.rs"),
+    ),
+    (
+        "wf/metering/repeat.rs",
+        include_str!("../wf/metering/repeat.rs"),
+    ),
+    (
+        "wf/metering/scopes.rs",
+        include_str!("../wf/metering/scopes.rs"),
+    ),
+    ("wf/own/acts.rs", include_str!("../wf/own/acts.rs")),
+    ("wf/own_flow.rs", include_str!("../wf/own_flow.rs")),
+    ("wf/own_proof.rs", include_str!("../wf/own_proof.rs")),
+    (
+        "wf/private_kernel.rs",
+        include_str!("../wf/private_kernel.rs"),
+    ),
+    ("wf/raised.rs", include_str!("../wf/raised.rs")),
+    ("wf/roots.rs", include_str!("../wf/roots.rs")),
+    ("wf/signatures.rs", include_str!("../wf/signatures.rs")),
+    ("wf/simd.rs", include_str!("../wf/simd.rs")),
+    ("wf/written.rs", include_str!("../wf/written.rs")),
+];
 
-/// The `need(` calls of `wf.rs`, as `(line, column)`, 1-based, and the first string
-/// of each call's message.
+/// The guard calls (`need(`, `refuse(`) of one source, as `(line, column)`, 1-based,
+/// and the first string of each call's message.
 fn sites(source: &str) -> BTreeMap<(u32, u32), String> {
     let mut sites = BTreeMap::new();
     for (i, line) in source.lines().enumerate() {
         if line.trim_start().starts_with("//") {
             continue;
         }
-        for (at, _) in line.match_indices("need(") {
+        for (at, call) in line
+            .match_indices("need(")
+            .chain(line.match_indices("refuse("))
+        {
             let before = line[..at].chars().next_back();
             if before.is_some_and(|c| c.is_alphanumeric() || c == '_')
                 || line[..at].ends_with("fn ")
@@ -74,7 +139,10 @@ fn sites(source: &str) -> BTreeMap<(u32, u32), String> {
                 continue;
             }
             let offset = source.lines().take(i).map(|l| l.len() + 1).sum::<usize>() + at;
-            let message = source[offset..].split('"').nth(1).unwrap_or_default();
+            let message = source[offset + call.len()..]
+                .split('"')
+                .nth(1)
+                .unwrap_or_default();
             let column = line[..at].chars().count() + 1;
             sites.insert((i as u32 + 1, column as u32), message.to_string());
         }
@@ -82,8 +150,13 @@ fn sites(source: &str) -> BTreeMap<(u32, u32), String> {
     sites
 }
 
-fn in_wf(site: Site) -> bool {
-    site.file().ends_with("src/wf.rs")
+/// The source a site is in, if the law holds for it.
+fn source(site: Site) -> Option<&'static str> {
+    let file = site.file().replace('\\', "/");
+    SOURCES
+        .iter()
+        .map(|&(path, _)| path)
+        .find(|path| file.ends_with(&format!("src/{path}")))
 }
 
 #[test]
@@ -92,18 +165,24 @@ fn every_wf_guard_refuses_a_body_no_other_guard_refuses() {
         let own = own_proof::TESTS.iter().map(|&(_, _, test)| test);
         CORPUS.iter().copied().chain(own).for_each(|test| test());
     });
-    let sites = sites(WF);
-    let mut reached: BTreeMap<(u32, u32), (Site, Vec<usize>)> = BTreeMap::new();
+    let sites: BTreeMap<_, _> = SOURCES
+        .iter()
+        .flat_map(|&(path, text)| {
+            sites(text)
+                .into_iter()
+                .map(move |((line, column), message)| ((path, line, column), message))
+        })
+        .collect();
+    let mut reached: BTreeMap<(&str, u32, u32), (Site, Vec<usize>)> = BTreeMap::new();
     let mut outcomes = Vec::with_capacity(recorded.len());
     for (i, module) in recorded.iter().enumerate() {
         let (outcome, fired) = replay(module, None);
-        for site in fired.into_iter().filter(|&s| in_wf(s)) {
-            let key = (site.line(), site.column());
+        for site in fired {
+            let Some(path) = source(site) else { continue };
+            let key = (path, site.line(), site.column());
             assert!(
                 sites.contains_key(&key),
-                "wf.rs:{}:{} refused but is no need( call the scan found",
-                key.0,
-                key.1
+                "{site} refused but is no need( or refuse( call the scan found"
             );
             let (_, at) = reached.entry(key).or_insert((site, Vec::new()));
             if at.last() != Some(&i) {
@@ -113,16 +192,16 @@ fn every_wf_guard_refuses_a_body_no_other_guard_refuses() {
         outcomes.push(outcome);
     }
     let (mut unreached, mut redundant) = (Vec::new(), Vec::new());
-    for (&(line, column), message) in &sites {
-        let Some(&(site, ref modules)) = reached.get(&(line, column)) else {
-            unreached.push(format!("wf.rs:{line}: {message}"));
+    for (&(path, line, column), message) in &sites {
+        let Some(&(site, ref modules)) = reached.get(&(path, line, column)) else {
+            unreached.push(format!("{path}:{line}: {message}"));
             continue;
         };
         let killed = modules
             .iter()
             .any(|&i| replay(&recorded[i], Some(site)).0 != outcomes[i]);
         if !killed {
-            redundant.push(format!("wf.rs:{line}: {message}"));
+            redundant.push(format!("{path}:{line}: {message}"));
         }
     }
     assert!(

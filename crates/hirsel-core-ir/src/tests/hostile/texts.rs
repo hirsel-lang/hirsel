@@ -101,3 +101,39 @@ b0(v0: i32, v1: i32):
   return v2
 }
 ";
+
+/// Lanes put and loaded at an inline array index (`a0`, `a2`) and at a byte of a
+/// fixed place (`a1`, `a3`); `v7` points at a single byte.
+pub(super) const PACKET: &str = "core v1
+type t0 = own \"Bytes\" { words: array 32 u8 }
+sig g0 = (u8, ptr(place u8)) -> (u8)
+inst n0 = p@0/m/f [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  addr a0 = s0 field 0 index v1 : u8
+  addr a1 = s0 byte v9 : u8
+  addr a2 = s0 field 0 index v10 : u8
+  addr a3 = s0 byte v11 : u8
+b0(v0: u8, v7: ptr(place u8)):
+  v1: u64 = const 0
+  v2: u64 = const 16
+  v9: u64 = const 0
+  v10: u64 = const 0
+  v11: u64 = const 0
+  v3: v16xu8 = simd splat v0
+  live s0
+  address a0
+  put_lanes a0, v3, v2
+  address a1
+  put_lanes a1, v3, v2
+  address a2
+  v5: ptr(place u8) = pointer a2
+  v6: v16xu8 = simd lanes v5
+  address a3
+  v12: ptr(place u8) = pointer a3
+  v8: v16xu8 = simd lanes v12
+  v4: u8 = read a0
+  dead s0
+  return v4
+}
+";

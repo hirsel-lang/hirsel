@@ -117,11 +117,14 @@ impl std::fmt::Display for Refusal {
 }
 
 /// `Ok` when `ok`, else the refusal of `kind` with the text `msg` gives.
+#[cfg_attr(test, track_caller)]
 pub(super) fn refuse(
     ok: bool,
     kind: RefusalKind,
     msg: impl FnOnce() -> String,
 ) -> Result<(), Refusal> {
+    #[cfg(test)]
+    let ok = ok || super::guard_kill::silenced(std::panic::Location::caller());
     if ok {
         Ok(())
     } else {

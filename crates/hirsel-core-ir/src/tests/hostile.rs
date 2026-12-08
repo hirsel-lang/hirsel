@@ -66,6 +66,8 @@ macro_rules! first {
     }};
 }
 
+mod walks;
+
 /// A value of type `ty` no instruction defines (refused only at the body's end).
 fn fresh(b: &mut Body, ty: Ty) -> ValueId {
     b.values.push(ty);
@@ -898,7 +900,7 @@ fn grow(m: &mut Module, ty: Ty, align: u64) {
 #[test]
 pub(super) fn wf_refuses_each_hostile_module_by_the_rule_it_breaks() {
     let mut wrong = Vec::new();
-    for &(why, text, mutate) in MUTATIONS {
+    for &(why, text, mutate) in MUTATIONS.iter().chain(walks::MUTATIONS) {
         let mut module =
             parse(text).unwrap_or_else(|e| panic!("{why}: line {}: {}", e.line, e.message));
         let mutated =
@@ -915,7 +917,7 @@ pub(super) fn wf_refuses_each_hostile_module_by_the_rule_it_breaks() {
 
 /// Bug: a constant silently truncated to its type (300 read as 44 in a u8).
 #[test]
-fn constants_out_of_range_are_refused() {
+pub(super) fn constants_out_of_range_are_refused() {
     let m = |c: &str| {
         let t = format!(
             "core v1\nsig g0 = () -> (u8)\ninst n0 = p@0/m/f [] []\nfn f0 = n0 g0 {{\nb0:\n  v0: u8 = const {c}\n  return v0\n}}\n"
