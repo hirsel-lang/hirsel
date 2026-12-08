@@ -226,25 +226,30 @@ Given a Reader and Snapshot from `runner.trigger_snapshot(ctx)?`, call
 child reading a label issued by its parent gets `Foreign`. A later write to another key
 leaves this cut unchanged.
 
-`client.start(mut c, e, a, deadline_ms, tag) -> Result[(), CallError]` starts a recovered
-`client.transact_entry` call and returns without waiting
-([RUNNER-SPEC §3 "Started calls"](../../programs/runner/RUNNER-SPEC.md#3-sessions-principals-and-frames)).
-`client.notify(mut c, to, note) -> bool` registers the caller's own `Sender[u64]` once: the
-client's reader puts `note` on it, without waiting, whenever something is ready for the
-client. After each message taken from that channel the caller calls
-`client.finished(mut c) -> Option[Finished]` until it returns `None`. `finished` does not wait
-for the place. `client.finished_tag(done)` is the tag given to `start`, and
-`client.outcome_of(e, done)` is the `Result[Replied[R], CallError]` that `call` would have
-returned. Results come in start order, each once. A client sends one call at a time, so a
-started call waits for those started before it, and its deadline runs from `start`. At most
-`client.STARTED_MAX` (64) started calls await `finished`: a further `start` returns
-`Error(Backlog(64))` and queues nothing. `finished` never reconnects. On a lost connection
-the sent call returns `Error(Unsettled(pending))`, or `Error(LocallyUnknown)` under an
-anonymous Caller, each unsent call returns `Error(Closed)`, and `start` returns
-`Error(Closed)` until `client.reopen(mut c, within_ms)` or a waiting call connects again.
-`client.due(c)` is the earliest started call's deadline as a `host.mono_ns` reading, for the
-caller's own timer. `call` and `settle` use the same queue, so a waiting call's reply follows
-every call started before it. A started call cannot be cancelled.
+`client.open(..., route, lanes, ...)` opens one Wire session with 1 to 32 lanes.
+`client.start(mut c, lane, e, a, deadline_ms, tag)` starts a transact call
+without waiting for its reply. Lane indexes are zero-based. An invalid
+count returns `LaneCount(lanes)`, and an invalid index returns
+`LaneIndex(lane, lanes)`.
+[RUNNER-SPEC §3](../../programs/runner/RUNNER-SPEC.md#3-sessions-principals-and-frames)
+
+Register a `Sender[u64]` with `client.notify(mut c, to, note)`. When the
+reader sends a note, drain `client.finished(mut c)` until it returns `None`.
+`client.finished_tag(done)` returns the tag from `start` and
+`client.outcome_of(e, done)` decodes the outcome. Calls and results stay in
+start order within each lane. Independent lanes can have calls on the wire
+at the same time. The deadline starts at `start`, and `client.due(c)` returns
+the earliest lane head's deadline for the caller's timer. The client holds
+at most `client.STARTED_MAX` (64) started calls across all lanes, including
+completed results awaiting `finished`. Further starts return `Backlog(64)`.
+
+After connection loss, `finished` returns what is known for each lane.
+A sent recovered call returns `Unsettled(pending)` under a bound Caller
+or `LocallyUnknown` under an anonymous Caller. An unsent call returns
+`Closed`. `client.reopen(mut c, within_ms)` opens a new connection.
+`call` queues on lane zero, and `settle` queues on the lane that names
+the pending stream, or lane zero when that stream has retired. Started
+calls have a deadline and cannot be cancelled.
 
 `fixture.relay(tasks, network, upstream)`
 is a law fixture that forwards one TCP address to another. After `relay_cut`, the relay

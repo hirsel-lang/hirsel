@@ -216,11 +216,11 @@ fn render_place(ir: &BindingIr<'_>, planned: &[PlannedEntry]) -> Result<String, 
          \x20   pending: runner.client.PendingBook\n\
          }\n\n\
          pub fn open_route(tasks: Tasks, budget: runner.client.WorkerBudget,\n\
-         \x20   take route: runner.wire_client.Route, clock: Clock, random: Random,\n\
+         \x20   take route: runner.wire_client.Route, lanes: u32, clock: Clock, random: Random,\n\
          \x20   socket: std.wsock.Config, take source: runner.credential.Credential,\n\
          \x20   resume: Option[runner.wire_client.Resume], within_ms: u64) -> Result[Api,\n\
          \x20   runner.client.CallError] waits {\n\
-         \x20   let client = runner.client.client_route(tasks, budget, take route, clock, random,\n\
+         \x20   let client = runner.client.open(tasks, budget, take route, lanes, clock, random,\n\
          \x20       entry_keys(), socket, take source, resume, within_ms)?\n\
          \x20   Ok(Api(client: take client, pending: runner.client.pending_book()))\n\
          }\n\n\
@@ -355,9 +355,9 @@ fn emit_call_entry(
         let name_lit = hirsel_string_literal(&entry.key.to_string());
         writeln!(
             out,
-            "pub fn start_{fn_name}(mut api: Api, {arg_param}, deadline_ms: u32) -> Result[\n\
+            "pub fn start_{fn_name}(mut api: Api, lane: u64, {arg_param}, deadline_ms: u32) -> Result[\n\
              \x20   runner.client.IntentId, runner.client.CallError] waits {{\n\
-             \x20   runner.client.start_tracked(mut api.client, mut api.pending, {fn_name}_entry(),\n\
+             \x20   runner.client.start_tracked(mut api.client, mut api.pending, lane, {fn_name}_entry(),\n\
              \x20       string.from({name_lit}), {arg_fwd}, deadline_ms)\n\
              }}\n"
         )?;

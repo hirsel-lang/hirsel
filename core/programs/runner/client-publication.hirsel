@@ -48,48 +48,86 @@ pub scoped type ReplyTarget =
     | ConnectionLocal(u64, ReplyCheck)
     | NoReply
 
-fn inspect_reply(
-    want: ReplyTarget,
-    take done: List[runner.Done],
-    take local: List[runner.LocalDone],
-) -> Result[Option[runner.Outcome], PublicationError] {
-    let mut reply: Option[runner.Outcome] = None
-    if let Stored(on, position, _, check) = want {
-        for take answer in take done {
-            if answer.stream == on && answer.p == position {
-                let runner.Done(outcome: take outcome, ..) = take answer
-                stage_reply(mut reply, take outcome, check)?
-            }
-        }
-    }
-    if let ConnectionLocal(id, check) = want {
-        for take answer in take local {
-            if answer.id == id {
-                let runner.LocalDone(outcome: take outcome, ..) = take answer
-                stage_reply(mut reply, take outcome, check)?
-            }
-        }
-    }
-    Ok(take reply)
+pub type ReplyId = StreamReply(store.StreamId, u64) | LocalReply(u64)
+
+pub type ReplyRow {
+    lane: u64,
+    outcome: runner.Outcome,
 }
 
-fn stage_reply(
-    mut reply: Option[runner.Outcome],
+pub type ReplyMatch = scoped[view] fn(
+    ReplyId,
+    runner.Outcome,
+) -> Result[Option[u64], PublicationError]
+
+pub fn match_reply(
+    want: ReplyTarget,
+    id: ReplyId,
+    outcome: runner.Outcome,
+) -> Result[bool, PublicationError] {
+    if let Stored(on, p, _, check) = want {
+        if let StreamReply(stream, position) = id {
+            if on == stream && p == position {
+                return validate_reply(outcome, check)
+            }
+        }
+    }
+    if let ConnectionLocal(local, check) = want {
+        if let LocalReply(found) = id {
+            if local == found {
+                return validate_reply(outcome, check)
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn inspect_replies(
+    select: ReplyMatch,
+    take done: List[runner.Done],
+    take local: List[runner.LocalDone],
+) -> Result[List[ReplyRow], PublicationError] {
+    let mut replies: List[ReplyRow] = list.new()
+    let mut seen: u64 = 0u64
+    for take answer in take done {
+        let runner.Done(stream, p, outcome: take outcome) = take answer
+        append_reply(mut replies, mut seen, select, StreamReply(stream, p), take outcome)?
+    }
+    for take answer in take local {
+        let runner.LocalDone(id, outcome: take outcome) = take answer
+        append_reply(mut replies, mut seen, select, LocalReply(id), take outcome)?
+    }
+    Ok(take replies)
+}
+
+fn append_reply(
+    mut replies: List[ReplyRow],
+    mut seen: u64,
+    select: ReplyMatch,
+    id: ReplyId,
     take outcome: runner.Outcome,
-    check: scoped fn(Bytes) -> Result[(), std.codec.DecodeError],
 ) -> Result[(), PublicationError] {
+    if let Some(lane) = select(id, outcome)? {
+        let bit = 1u64 << lane
+        if seen & bit != 0u64 {
+            return Error(Protocol("duplicate call outcome"))
+        }
+        seen |= bit
+        list.push(mut replies, ReplyRow(lane, outcome: take outcome))
+    }
+    Ok(())
+}
+
+fn validate_reply(
+    outcome: runner.Outcome,
+    check: scoped fn(Bytes) -> Result[(), std.codec.DecodeError],
+) -> Result[bool, PublicationError] {
     match outcome {
-        Returned(raw) => {
-            check(raw) ?=> Decode
-        },
+        Returned(raw) => check(raw) ?=> Decode,
         InDoubt => return Error(Protocol("InDoubt")),
         _ => (),
     }
-    if let Some(_) = reply {
-        return Error(Protocol("duplicate call outcome"))
-    }
-    reply = Some(take outcome)
-    Ok(())
+    Ok(true)
 }
 
 // Groups apply in wire order: a Complete replaces the sub's image, a Delta edits it.
@@ -162,8 +200,8 @@ pub type PublicationError =
     | Closed
 
 pub type Publication =
-    Applied(List[EventOccurrence], Option[runner.Outcome])
-    | Invalidated(u64, List[u32], List[runner.Frame], Option[runner.Outcome])
+    Applied(List[EventOccurrence], List[ReplyRow])
+    | Invalidated(u64, List[u32], List[runner.Frame], List[ReplyRow])
     | SubscriptionClosed(u32, runner.Outcome)
     | NoContent
 
@@ -171,7 +209,7 @@ pub type Publication =
 pub fn publish(
     mut images: PublicationState,
     take frame: runner.Frame,
-    want: ReplyTarget,
+    select: ReplyMatch,
 ) -> Result[Publication, PublicationError] {
     match take frame {
         Batch(
@@ -184,13 +222,13 @@ pub fn publish(
         ) if version < images.version => Error(Protocol("reset version decreased")),
         Ended(id, _) if id >= images.next_sub => Error(Protocol("unknown subscription instance")),
         Batch(version, _, _, take groups, take done, take local) => {
-            let reply = inspect_reply(want, take done, take local)?
+            let reply = inspect_replies(select, take done, take local)?
             let events = validate_groups(images, groups)?
             apply(mut images, version, take groups)
             Ok(Applied(take events, take reply))
         },
         Reset(version, _, _, take done, take local) => {
-            let reply = inspect_reply(want, take done, take local)?
+            let reply = inspect_replies(select, take done, take local)?
             let ids = subscription_ids(images)
             let gaps = clear_images(mut images, ids, true)
             let previous = replace(mut images.version, version)

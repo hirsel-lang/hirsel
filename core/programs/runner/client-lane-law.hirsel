@@ -1,0 +1,224 @@
+fn start_entry() -> (Callee[u8, u8], List[Bytes]) {
+    let key = entry_key(compute_entry(code.describe(event_client_unrelated)))
+    let mut keys: List[Bytes] = list.new()
+    list.push(mut keys, clone(key))
+    (
+        Callee(
+            key: take key,
+            kind: Transact,
+            local: false,
+            args: std.codec.of_u8(),
+            reply: std.codec.of_u8(),
+        ),
+        take keys,
+    )
+}
+
+type LanePeer: send {
+    listener: Listener,
+    clock: Clock,
+    lanes: u64,
+}
+
+// Withhold every reply until all lanes have sent one item. The next wave must use
+// exactly the same streams and the next position. Return each batch in reverse order.
+fn lane_peer(take job: LanePeer) waits {
+    let mut peer = take job
+    let config = std.wsock.defaults(std.http_origin.native_origin())
+    let pool = result.unwrap(std.wsock.pending(config))
+    let pending = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
+    let (take socket, remote) = result.unwrap(host.accept(mut peer.listener, Never))
+    let std.wsock.Upgraded(
+        reader: take reader,
+        writer: take writer,
+        pending: take opening,
+        ..,
+    ) = result
+        .unwrap(std.wsock.server(
+        take socket,
+        take pending,
+        remote.ip,
+        config,
+        peer.clock,
+        host.mono_ns(peer.clock),
+    ))
+    let mut r = take reader
+    let mut w = take writer
+    let mut out = result.unwrap(std.wsock.outbound(Server, config, None))
+    let Hello(
+        ..,
+    ) = result.unwrap(wire_client.receive(mut r, mut w, mut out, peer.clock, Never)) else {
+        fail("expected one Hello")
+    }
+    std.wsock.hello_accepted(take opening)
+    event_client_send(
+        mut w,
+        mut out,
+        peer.clock,
+        Welcome(
+            store.Caller(issuer: 2u8, subject: b"lanes"),
+            1u64,
+            runner.CallCredit(calls: 0u64, byte_count: 0u64, share_calls: 0u32, share_bytes: 0u64),
+            65536u32,
+            65536u64,
+            b"",
+            "lanes",
+            1048576u64,
+            1u64,
+            10000u64,
+            store.StoreId(hi: 0u64, lo: 0u64),
+            0u32,
+        ),
+    )
+    event_client_send(mut w, mut out, peer.clock, Placed(Ready(0u32)))
+    let mut streams: Map[u64, store.StreamId] = map.new()
+    let mut distinct: std.set.Set[store.StreamId] = std.set.new()
+    for wave in 0u64 .. 2u64 {
+        let mut replies: List[runner.Done] = list.new()
+        let mut seen: std.set.Set[u64] = std.set.new()
+        while list.len(replies) < peer.lanes {
+            match result.unwrap(wire_client.receive(mut r, mut w, mut out, peer.clock, Never)) {
+                Window(epoch, want, spent_calls, spent_bytes) if want.calls > 0u32 => {
+                    event_client_send(
+                        mut w,
+                        mut out,
+                        peer.clock,
+                        Credit(
+                            epoch,
+                            runner.CallCredit(
+                                calls: spent_calls + int.widen(want.calls),
+                                byte_count: spent_bytes + want.byte_count,
+                                share_calls: want.calls,
+                                share_bytes: want.byte_count,
+                            ),
+                        ),
+                    )
+                },
+                Call(take stored, local) => {
+                    assert(list.len(local) == 0u64)
+                    for take item in take stored {
+                        assert(item.p == wave && list.len(item.arg) == 1u64)
+                        let arg: u64 = int.widen(item.arg[0u64])
+                        let index = arg % peer.lanes
+                        assert(arg / peer.lanes == wave && !std.set.contains(seen, index))
+                        std.set.insert(mut seen, index)
+                        if wave == 0u64 {
+                            assert(!std.set.contains(distinct, item.stream))
+                            std.set.insert(mut distinct, item.stream)
+                            map.insert(mut streams, index, item.stream)
+                        } else {
+                            assert(option.copied(map.get(streams, index)) == Some(item.stream))
+                        }
+                        let runner.CallItem(stream, p, arg: take raw, ..) = take item
+                        list.push(mut replies, runner.Done(stream, p, outcome: Returned(take raw)))
+                    }
+                },
+                _ => (),
+            }
+        }
+        let mut reversed: List[runner.Done] = list.new()
+        while let Some(take done) = list.pop(mut replies) {
+            list.push(mut reversed, take done)
+        }
+        event_client_send(
+            mut w,
+            mut out,
+            peer.clock,
+            Batch(wave + 1u64, Holder, 0u64, list.new(), take reversed, list.new()),
+        )
+    }
+    let _ = wire_client.receive(mut r, mut w, mut out, peer.clock, Never)
+}
+
+fn lane_client(
+    tasks: Tasks,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    address: Addr,
+    keys: List[Bytes],
+    lanes: u32,
+) -> Result[Client, CallError] waits {
+    open(
+        tasks,
+        worker_cost(SocketWorkers),
+        Tcp(net, address, b"127.0.0.1", "/hirsel"),
+        lanes,
+        clock,
+        random,
+        keys,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        Anonymous,
+        None,
+        5000u64,
+    )
+}
+
+/// The peer must observe K distinct streams before releasing any reply. Each stream has
+/// exactly one item in each wave, even with both waves queued and the Done rows reordered.
+@test
+fn started_wire_lanes(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
+    let (entry, keys) = start_entry()
+    for k in [1u64, 8u64, 32u64] {
+        let (
+            take listener,
+            address,
+        ) = result.unwrap(host.listen(net, std.net.localhost(0u16), 1u16))
+        let Error(
+            LaneCount(0u32),
+        ) = lane_client(tasks, net, clock, random, address, keys, 0u32) else {
+            fail("accepted zero lanes")
+        }
+        let Error(
+            LaneCount(33u32),
+        ) = lane_client(tasks, net, clock, random, address, keys, 33u32) else {
+            fail("accepted 33 lanes")
+        }
+        let peer = task.spawn(
+            tasks,
+            bytes 1048576u64,
+            LanePeer(listener: take listener, clock, lanes: k),
+            lane_peer,
+        )
+        let mut c = result
+            .unwrap(lane_client(tasks, net, clock, random, address, keys, int.narrow(k)))
+        let Error(LaneIndex(index, count)) = start(mut c, k, entry, 0u8, 5000u32, 0u64) else {
+            fail("accepted out-of-range lane")
+        }
+        assert(index == k && int.widen(count) == k)
+        let (nudge, woken): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+        assert(notify(mut c, nudge, 1u64))
+        for tag in 0u64 .. 2u64 * k {
+            result.unwrap(start(mut c, tag % k, entry, int.narrow(tag), 5000u32, tag))
+        }
+        let mut next: Map[u64, u64] = map.new()
+        let mut completed = 0u64
+        let until = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+        while completed < 2u64 * k {
+            while let Some(take done) = finished(mut c) {
+                let tag = finished_tag(done)
+                let lane = tag % k
+                let wave = option.unwrap_or(option.copied(map.get(next, lane)), 0u64)
+                assert(tag / k == wave && wave < 2u64)
+                let Ok(Replied(answer: Returned(value), ..)) = outcome_of(entry, take done) else {
+                    fail("a lane lost its reply")
+                }
+                assert(int.widen(value) == tag)
+                map.insert(mut next, lane, wave + 1u64)
+                completed += 1u64
+            }
+            if completed < 2u64 * k {
+                let _ = result.unwrap(channel.receive_until(woken, At(clock, until)))
+            }
+        }
+        assert(option.is_none(finished(mut c)))
+        close(take c)
+        result.unwrap(task.join(take peer))
+    }
+    Ok(())
+}

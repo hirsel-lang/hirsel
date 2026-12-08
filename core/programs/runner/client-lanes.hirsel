@@ -1,0 +1,364 @@
+fn item_bytes(f: Flight) -> u64 {
+    (
+        if f.local {
+            runner.LOCAL_ITEM_HEADER_BYTES
+        } else {
+            runner.CALL_ITEM_HEADER_BYTES
+        }
+    )
+        + list.len(f.arg)
+}
+
+fn load_head(mut lane: Lane) {
+    if let None = lane.head {
+        lane.head = deque.pop_front(mut lane.queue)
+    }
+}
+
+// Expiry after a possible send cuts the shared carrier. Other lanes retain their
+// original request identity for reconnect, or report uncertainty to finished.
+fn expire(mut c: Client, visit: EventVisitor) waits {
+    let now = host.mono_ns(c.clock)
+    for lane in 0u64 .. list.len(c.lanes) {
+        loop {
+            load_head(mut c.lanes[lane])
+            if let Some(f) = c.lanes[lane].head {
+                if now < f.until {
+                    break
+                }
+            }
+            let Some(take f) = replace(mut c.lanes[lane].head, None) else {
+                break
+            }
+            if f.sent {
+                disconnect(mut c, visit)
+                let cut = unresolved(mut c, lane, f)
+                land(mut c, take f, Error(take cut))
+            } else {
+                let ms = f.ms
+                land(mut c, take f, Error(Deadline(ms)))
+            }
+        }
+    }
+}
+
+fn end_disconnected(mut c: Client, changed: bool) {
+    for lane in 0u64 .. list.len(c.lanes) {
+        loop {
+            load_head(mut c.lanes[lane])
+            let Some(take f) = replace(mut c.lanes[lane].head, None) else {
+                break
+            }
+            let why = if f.sent {
+                unresolved(mut c, lane, f)
+            } else if changed {
+                CallerChanged
+            } else {
+                Closed
+            }
+            land(mut c, take f, Error(take why))
+        }
+    }
+}
+
+fn ready_head(mut c: Client, lane: u64, now: u64, maximum: u64) -> bool {
+    loop {
+        load_head(mut c.lanes[lane])
+        let Some(take f) = replace(mut c.lanes[lane].head, None) else {
+            return false
+        }
+        if f.on_wire || (f.sent && now >= f.until) {
+            c.lanes[lane].head = Some(take f)
+            return false
+        }
+        let amount = item_bytes(f)
+        let result: Result[Landed, CallError] = if now >= f.until {
+            Error(Deadline(f.ms))
+        } else if f.slot == None {
+            Ok(Landed(outcome: Refused(NoEntry), version: c.images.version))
+        } else if amount + runner.CALL_FRAME_HEADER_BYTES > maximum {
+            Error(WindowRefused(
+                int.narrow(order.min(amount, 4294967295u64)),
+                int.narrow(int.saturating_sub(maximum, runner.CALL_FRAME_HEADER_BYTES)),
+            ))
+        } else {
+            c.lanes[lane].head = Some(take f)
+            return true
+        }
+        let settled = if f.sent {
+            // A new connection can refuse a request without answering its previous send.
+            Error(unresolved(mut c, lane, f))
+        } else {
+            take result
+        }
+        land(mut c, take f, take settled)
+    }
+}
+
+fn add_want(mut want: runner.WindowWant, amount: u64) {
+    if want.calls == 0u32 {
+        want.head_bytes = int.narrow(amount)
+    }
+    want.calls += 1u32
+    want.byte_count += amount
+}
+
+fn report_demand(mut c: Client, next: runner.WindowWant, keep: runner.WindowWant) -> bool waits {
+    let frame = wire_client.report_window(mut c.window, next, keep)
+    c.demand = next
+    if let Error(_) = write(mut c, take frame) {
+        return false
+    }
+    true
+}
+
+// Pack the credit-backed prefix of eligible lane heads. Each item retains its own
+// position and remaining deadline. A ready singleton needs no additional arrival.
+fn advance(mut c: Client) -> bool waits {
+    if let None = c.conn {
+        return true
+    }
+    let count = list.len(c.lanes)
+    let maximum: u64 = int.widen(c.window.frame_max)
+    loop {
+        let now = host.mono_ns(c.clock)
+        let mut chosen: List[u64] = list.new()
+        let mut sent = wire_client.IDLE_WINDOW
+        let mut want = wire_client.IDLE_WINDOW
+        for offset in 0u64 .. count {
+            let lane = (c.send_from + offset) % count
+            if !ready_head(mut c, lane, now, maximum) {
+                continue
+            }
+            let Some(f) = view c.lanes[lane].head else {
+                fail("client: ready lane has no head")
+            }
+            let amount = item_bytes(f)
+            let total = sent.byte_count + amount
+            if want.calls == 0u32
+                && int.widen(sent.calls) < c.window.grant.calls - c.window.spent_calls
+                && total <= c.window.grant.byte_count - c.window.spent_bytes
+                && total + runner.CALL_FRAME_HEADER_BYTES <= maximum {
+                add_want(mut sent, amount)
+                list.push(mut chosen, lane)
+            } else {
+                add_want(mut want, amount)
+            }
+        }
+        let keep = runner.WindowWant(
+            calls: sent.calls + want.calls,
+            byte_count: sent.byte_count + want.byte_count,
+            head_bytes: 0u32,
+        )
+        if want.calls != c.demand.calls
+            || want.byte_count != c.demand.byte_count
+            || want.head_bytes != c.demand.head_bytes
+            || c.window.grant.calls - c.window.spent_calls > int.widen(keep.calls)
+            || c.window.grant.byte_count - c.window.spent_bytes > keep.byte_count {
+            if !report_demand(mut c, want, keep) {
+                return false
+            }
+        }
+        if sent.calls == 0u32 {
+            return true
+        }
+        if !send_calls(mut c, chosen, now, sent) {
+            return false
+        }
+        c.send_from = (chosen[list.len(chosen) - 1u64] + 1u64) % count
+    }
+}
+
+fn send_calls(mut c: Client, chosen: List[u64], now: u64, charge: runner.WindowWant) -> bool waits {
+    let mut stored: List[runner.CallItem] = list.new()
+    let mut local: List[runner.LocalItem] = list.new()
+    for lane in chosen {
+        let stream_at = (c.lanes[lane].stream, c.lanes[lane].next_p)
+        let mut f = option.unwrap(replace(mut c.lanes[lane].head, None))
+        let slot = option.unwrap(f.slot)
+        let deadline_ms: u32 = int.narrow((f.until - now + 999999u64) / 1000000u64)
+        if f.local {
+            c.next_local += 1u64
+            f.local_id = c.next_local
+            list.push(
+                mut local,
+                runner.LocalItem(id: f.local_id, slot, deadline_ms, arg: clone(f.arg), trace: None),
+            )
+        } else {
+            let (stream, p) = option.unwrap_or(f.at, stream_at)
+            f.at = Some((stream, p))
+            list.push(
+                mut stored,
+                runner.CallItem(stream, p, slot, deadline_ms, arg: clone(f.arg), trace: None),
+            )
+        }
+        c.lanes[lane].head = Some(take f)
+    }
+    if let Error(_) = write(mut c, Call(take stored, take local)) {
+        return false
+    }
+    c.window.spent_calls += int.widen(charge.calls)
+    c.window.spent_bytes += charge.byte_count
+    for lane in chosen {
+        if let Some(mut f) = c.lanes[lane].head {
+            f.on_wire = true
+            f.sent = true
+        }
+    }
+    true
+}
+
+fn tend(mut c: Client, visit: EventVisitor) waits {
+    expire(mut c, visit)
+    if !advance(mut c) {
+        disconnect(mut c, visit)
+    }
+}
+
+fn reply_lane(
+    lanes: List[Lane],
+    id: ReplyId,
+    outcome: runner.Outcome,
+) -> Result[Option[u64], PublicationError] {
+    for lane in 0u64 .. list.len(lanes) {
+        let Some(f) = view lanes[lane].head else {
+            continue
+        }
+        if !f.on_wire {
+            continue
+        }
+        let want: ReplyTarget = if f.local {
+            ConnectionLocal(f.local_id, f.validate)
+        } else {
+            match f.at {
+                Some((on, p)) => Stored(on, p, f.kind, f.validate),
+                None => NoReply,
+            }
+        }
+        if match_reply(want, id, outcome)? {
+            return Ok(Some(lane))
+        }
+    }
+    Ok(None)
+}
+
+fn accept_replies(mut c: Client, take replies: List[ReplyRow]) {
+    let version = c.images.version
+    for take row in take replies {
+        let ReplyRow(lane, outcome: take answer) = take row
+        let f = option.unwrap(replace(mut c.lanes[lane].head, None))
+        if f.local {
+            if let Abandoned = answer {
+                land(mut c, take f, Error(LocallyUnknown))
+                continue
+            }
+        } else if let Some((on, p)) = f.at {
+            if on == c.lanes[lane].stream
+                && p == c.lanes[lane].next_p
+                && wire_client.consumed(f.kind, answer) {
+                c.lanes[lane].next_p = p + 1u64
+            }
+        }
+        land(mut c, take f, Ok(Landed(outcome: take answer, version)))
+    }
+}
+
+fn refuse_demand(mut c: Client, size: u32, limit: u32) {
+    let count = list.len(c.lanes)
+    for offset in 0u64 .. count {
+        let lane = (c.send_from + offset) % count
+        let matches = match c.lanes[lane].head {
+            Some(f) => !f.on_wire && item_bytes(f) == int.widen(size),
+            None => false,
+        }
+        if matches {
+            let flight = option.unwrap(replace(mut c.lanes[lane].head, None))
+            let why = if flight.sent {
+                unresolved(mut c, lane, flight)
+            } else {
+                WindowRefused(size, limit)
+            }
+            land(mut c, take flight, Error(take why))
+            return
+        }
+    }
+}
+
+fn publish_lanes(
+    mut images: PublicationState,
+    lanes: List[Lane],
+    take frame: runner.Frame,
+) -> Result[Publication, PublicationError] {
+    let select: ReplyMatch = scoped fn(
+        id: ReplyId,
+        answer: runner.Outcome,
+    ) -> Result[Option[u64], PublicationError] {
+        reply_lane(lanes, id, answer)
+    }
+    publish(mut images, take frame, select)
+}
+
+// One publication may complete several lanes. Validate the entire frame before
+// installing its version or landing any of its replies.
+fn absorb(
+    mut c: Client,
+    take frame: runner.Frame,
+    visit: EventVisitor,
+) -> Result[(), CallError] waits {
+    match frame {
+        Credit(epoch, value) => {
+            wire_client.grant(mut c.window, epoch, value)
+            return Ok(())
+        },
+        WindowRefused(
+            epoch,
+            size,
+            limit,
+        ) if epoch == c.window.epoch && size == c.demand.head_bytes => {
+            refuse_demand(mut c, size, limit)
+            return Ok(())
+        },
+        _ => (),
+    }
+    match publish_lanes(mut c.images, c.lanes, take frame) {
+        Ok(Applied(take events, take replies)) => {
+            let version = c.images.version
+            remember(mut c, version)
+            accept_replies(mut c, take replies)
+            visit_events(c, version, take events, visit)
+        },
+        Ok(Invalidated(previous, take gaps, take frames, take replies)) => {
+            remember(mut c, c.images.version)
+            accept_replies(mut c, take replies)
+            for id in gaps {
+                (visit)(c, Gap(id, previous))
+            }
+            if let Error(_) = resubscribe(mut c, take frames) {
+                disconnect(mut c, visit)
+            }
+        },
+        Ok(_) => (),
+        Error(take why) => {
+            // A malformed publication proves no completion for any of the sent items.
+            let mut in_flight = false
+            for lane in 0u64 .. list.len(c.lanes) {
+                if let Some(f) = c.lanes[lane].head {
+                    if !f.sent {
+                        continue
+                    }
+                } else {
+                    continue
+                }
+                let f = option.unwrap(replace(mut c.lanes[lane].head, None))
+                let cut = unresolved(mut c, lane, f)
+                land(mut c, take f, Error(take cut))
+                in_flight = true
+            }
+            disconnect(mut c, visit)
+            if !in_flight {
+                return Error(publication_error(take why))
+            }
+        },
+    }
+    Ok(())
+}

@@ -954,17 +954,18 @@ Caller. If it cannot resolve that position before the deadline, `call` returns
 `client.settle` asks again with the same bytes. An anonymous Caller gets
 `LocallyUnknown`.
 
-The native client also starts a recovered transaction without waiting for it.
-`client.start(mut c, e, a, deadline_ms, tag)` queues the call, and
-`client.notify(mut c, to, note)` names one channel the caller already owns.
-The client's reader puts `note` there when anything is ready, without ever
-waiting on it, and the caller then takes results from `client.finished` until
-it returns `None`. Results come out in start order, each once, with the caller's
-tag. One client keeps one call on the wire at a time, so started calls run in
-start order, and at most 64 await `finished` before `start` returns `Backlog`.
-`finished` does not reconnect: on a lost connection the sent call ends
-`Unsettled(pending)` and each unsent one ends `Closed`, and `client.reopen`
-connects again. RUNNER-SPEC §3 "Started calls" is the contract.
+The native client opens one session over `client.open(..., route, lanes, ...)`
+with 1 to 32 lanes. `client.start(mut c, lane, e, a, deadline_ms, tag)` queues a
+call on the selected zero-based lane. Each lane sends one call at a time and
+returns its results in start order. Independent lanes can overlap. At most
+64 calls await `finished` across all lanes.
+
+Register one channel with `client.notify(mut c, to, note)`, then drain
+`client.finished` until `None` after each note. Results carry the tag from
+`start`. On connection loss, sent recovered calls end `Unsettled(pending)`
+under a bound Caller, or `LocallyUnknown` under an anonymous Caller. Unsent
+calls end `Closed`. `finished` never reconnects. `client.reopen` connects again.
+See RUNNER-SPEC §3 "Started calls".
 
 A binding that cannot decide answers Close 1013 before Welcome or HTTP 503 at
 bind (RUNNER-SPEC §15.6, J2). It is not a credential failure (J5). The client

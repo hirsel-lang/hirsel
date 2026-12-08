@@ -867,7 +867,10 @@ fn sdk_hirsel_generates_typed_bindings_without_server_bodies() {
     // Disambiguated entry names (`entry_main__board__z` vs `entry_extra__board__z`), typed APIs, pending & acknowledge.
     assert!(source.has("pub fn subscribe_entry_main__board__z("));
     assert!(source.has("pub fn entry_main__write_note__z("));
-    assert!(source.has("pub fn start_entry_main__write_note__z("));
+    assert!(source.has("pub fn start_entry_main__write_note__z(mut api: Api, lane: u64,"));
+    assert!(source.has("runner.client.start_tracked(mut api.client, mut api.pending, lane,"));
+    assert!(source.has("take route: runner.wire_client.Route, lanes: u32,"));
+    assert!(source.has("runner.client.open(tasks, budget, take route, lanes,"));
     assert!(source.has("pub fn settle_entry_main__write_note__z("));
     assert!(source.has("pub fn entry_main__secret_ping__z("));
     assert!(source.has("pub fn subscribe_entry_main__updates__z("));

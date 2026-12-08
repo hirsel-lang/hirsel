@@ -1,0 +1,87 @@
+/// The first lost reply proves at least one of the concurrent increments reached
+/// the release gate. After cancellation and Directory reopen, settle precisely
+/// the uncertain items. Never-sent items must leave no increment.
+@test
+fn settle_wire_lanes_after_reopen(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let count = 8u64
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let entry = client.transact_entry(code.describe(bump))
+    let read = client.transact_entry(code.describe(bump_seen))
+    let credential = ingress_fixture.credential(random)
+    let (take running, _stop, address) = settle_start(dir, clock, random, tasks, net, trace_sink)
+    let relay = result.unwrap(fixture.relay(tasks, net, address, clock, random))
+    let mut c = settle_client(
+        tasks,
+        fixture.relay_address(relay),
+        clock,
+        random,
+        net,
+        clone(credential),
+        int.narrow(count),
+    )
+    let (note, ready): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    assert(client.notify(mut c, note, 1u64))
+    fixture.relay_cut(relay)
+    for lane in 0u64 .. count {
+        result.unwrap(client.start(mut c, lane, entry, (), 5000u32, lane))
+    }
+    let mut pending: List[client.Pending] = list.new()
+    let mut seen: std.set.Set[u64] = std.set.new()
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), 6000u64)
+    while std.set.len(seen) < count {
+        while let Some(take done) = client.finished(mut c) {
+            let tag = client.finished_tag(done)
+            assert(tag < count && std.set.insert(mut seen, tag))
+            match client.outcome_of(entry, take done) {
+                Error(Unsettled(take handle)) => list.push(mut pending, take handle),
+                Error(Closed) => (),
+                _ => fail("cut call did not retain its recovery identity or prove it was unsent"),
+            }
+        }
+        if std.set.len(seen) < count {
+            let _ = result.unwrap(channel.receive_until(ready, At(clock, until)))
+        }
+    }
+    assert(list.len(pending) > 0u64)
+    client.close(take c)
+    fixture.relay_end(take relay)
+    let _ = task.cancel_join(take running)
+
+    let (take reopened, stop, again) = settle_start(dir, clock, random, tasks, net, trace_sink)
+    let mut d = settle_client(tasks, again, clock, random, net, take credential, int.narrow(count))
+    let want = list.len(pending)
+    let Ok(
+        client.Replied(answer: Returned(Ok(durable)), ..),
+    ) = client.call(mut d, read, (), 5000u32) else {
+        fail("could not read the reopened counter")
+    }
+    assert(durable > 0u64 && durable <= want)
+    let mut replies: std.set.Set[u64] = std.set.new()
+    for take handle in take pending {
+        let Ok(
+            client.Replied(answer: Returned(Ok(value)), ..),
+        ) = client.settle(mut d, entry, take handle, 5000u32) else {
+            fail("settle did not return the increment's receipt")
+        }
+        assert(value >= 1u64 && value <= want && std.set.insert(mut replies, value))
+    }
+    let Ok(
+        client.Replied(answer: Returned(Ok(stored)), ..),
+    ) = client.call(mut d, read, (), 5000u32) else {
+        fail("could not read the settled counter")
+    }
+    assert(stored == want)
+    client.close(take d)
+    result.unwrap(channel.send(stop, ()))
+    let _ = result.unwrap(result.unwrap(task.join(take reopened)))
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
