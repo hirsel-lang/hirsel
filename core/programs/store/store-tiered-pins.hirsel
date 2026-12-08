@@ -1,7 +1,7 @@
 // A pin map's scope (§13.3 "A capture change starts an empty map"): the
 // primary's store open, branch, generation and map stamp, and each
 // selectable tail base of the capture with its own.
-pub type TieredPinRoot: key + send {
+pub type TieredPinRoot: key + shareable + send {
     domain: u64,
     branch: u32,
     generation: u64,
@@ -11,18 +11,23 @@ pub type TieredPinRoot: key + send {
 
 // One tail base of a capture: its pin version, its inventory generation,
 // which a cut that relocates or seals it changes, and its map stamp.
-pub type TieredTailRoot: key + send {
+pub type TieredTailRoot: key + shareable + send {
     version: u64,
     generation: u64,
     root_stamp: u64
 }
 
-pub type TieredPins: send {
+pub type TieredPins: shareable + send {
     root: TieredPinRoot,
     frames: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    // The pins in eviction order from `head` on, oldest first: first the
+    // `carried` frames a Reader's earlier reads left in its map (§13.3 "The
+    // Reader's pin map"), then the read's own. Slots before `head` are spent.
     ordered: List[TieredCacheKey],
+    head: u64,
     retained: u64,
     partition: u64,
+    carried: u64,
     // Deliveries installed since the pins were last emptied: the call's
     // demands so far, which set its next attempt's sibling window.
     demands: u64,
@@ -35,8 +40,14 @@ const TIERED_SCAN_WINDOW: u64 = 8
 
 // An attempt's sibling window: 8 pages, doubled per demand already served.
 pub fn tiered_window(pins: TieredPins) -> u64 {
+    // From 64 doublings on the window is saturated.
+    let doublings = if pins.demands < 64 {
+        pins.demands
+    } else {
+        64
+    }
     let mut window = TIERED_SCAN_WINDOW
-    for _ in 0 .. pins.demands {
+    for _ in 0 .. doublings {
         window = int.saturating_mul(window, 2)
     }
     window
@@ -47,8 +58,10 @@ pub fn empty_tiered_pins(root: TieredPinRoot, partition: u64) -> TieredPins {
         root: clone(root),
         frames: map.new(),
         ordered: list.new(),
+        head: 0,
         retained: 0,
         partition: partition,
+        carried: 0,
         demands: 0,
         faults: 0,
     )
@@ -60,24 +73,99 @@ pub fn tiered_reset_pins(mut pins: TieredPins, root: TieredPinRoot) {
     }
 }
 
-// Plan the newest-first eviction without disturbing the pins if the
-// protected targets already fill too much of the partition.
-fn tiered_pin_eviction(pins: TieredPins, touched: Map[u64, ()], needed: u64) -> Option[u64] {
-    let mut oldest = list.len(pins.ordered)
+// A Reader's map at the start of its next read (§13.3 "The Reader's pin
+// map"): the frames of an earlier read at the same root and partition are
+// carried, and the read's own demands start at `demands`.
+pub fn tiered_carry_pins(
+    take pins: TieredPins,
+    root: TieredPinRoot,
+    partition: u64,
+    demands: u64,
+) -> TieredPins {
+    let mut carried = take pins
+    if carried.root != root || carried.partition != partition {
+        carried = empty_tiered_pins(root, partition)
+    }
+    // Spent slots are dropped once they outnumber the live ones.
+    if carried.head * 2 > list.len(carried.ordered) {
+        list.drop_prefix(mut carried.ordered, carried.head)
+        carried.head = 0
+    }
+    carried.carried = list.len(carried.ordered) - carried.head
+    carried.demands = demands
+    carried.faults = 0
+    take carried
+}
+
+// Plan the eviction without disturbing the pins if the protected targets
+// already fill too much of the partition: untouched carried frames go
+// first, oldest first, then this read's own newest-first. It is how many
+// carried slots to spend and the first own slot to evict.
+fn tiered_pin_eviction(pins: TieredPins, touched: Map[u64, ()], needed: u64) -> Option[(u64, u64)] {
     let mut left = needed
-    // Unbounded: spends a budget whose passes may spend nothing.
-    while left != 0 && oldest != 0 forever {
+    let mut spent = 0u64
+    while left != 0 && spent < pins.carried limit pins.carried {
+        left = int.saturating_sub(left, tiered_pin_free(pins, touched, pins.head + spent))
+        spent += 1
+    }
+    let own = pins.head + pins.carried
+    let mut oldest = list.len(pins.ordered)
+    while left != 0 && oldest > own limit oldest {
         oldest -= 1
-        let key = pins.ordered[oldest]
-        let frame = option.unwrap(map.get(pins.frames, key))
-        if !map.contains(touched, frame.identity.stamp) {
-            left = int.saturating_sub(left, tiered_frame_charge(frame))
-        }
+        left = int.saturating_sub(left, tiered_pin_free(pins, touched, oldest))
     }
     if left == 0 {
-        Some(oldest)
+        Some((spent, oldest))
     } else {
         None
+    }
+}
+
+// What evicting the pin at `slot` frees: nothing when the attempt touched it.
+fn tiered_pin_free(pins: TieredPins, touched: Map[u64, ()], slot: u64) -> u64 {
+    let frame = option.unwrap(map.get(pins.frames, pins.ordered[slot]))
+    if map.contains(touched, frame.identity.stamp) {
+        0
+    } else {
+        tiered_frame_charge(frame)
+    }
+}
+
+// Whether the pin at `slot` is protected, and its charge.
+fn tiered_pin_state(pins: TieredPins, touched: Map[u64, ()], slot: u64) -> (bool, u64) {
+    let frame = option.unwrap(map.get(pins.frames, pins.ordered[slot]))
+    (map.contains(touched, frame.identity.stamp), tiered_frame_charge(frame))
+}
+
+// Evicts the untouched own pins in [from, end of `ordered`), last first.
+fn tiered_evict_own(mut pins: TieredPins, touched: Map[u64, ()], from: u64) {
+    let mut slot = list.len(pins.ordered)
+    while slot > from limit int.saturating_sub(slot, from) {
+        slot -= 1
+        let (protected, width) = tiered_pin_state(pins, touched, slot)
+        if !protected {
+            let key = list.remove(mut pins.ordered, slot)
+            let _ = map.remove(mut pins.frames, key)
+            pins.retained -= width
+        }
+    }
+}
+
+// Spends the `count` oldest carried slots: an untouched frame is evicted,
+// and one the read touched becomes the read's own newest.
+fn tiered_spend_carried(mut pins: TieredPins, touched: Map[u64, ()], count: u64) {
+    for _ in 0 .. count {
+        let slot = pins.head
+        let (protected, width) = tiered_pin_state(pins, touched, slot)
+        let key = pins.ordered[slot]
+        pins.head += 1
+        pins.carried -= 1
+        if protected {
+            list.push(mut pins.ordered, key)
+        } else {
+            let _ = map.remove(mut pins.frames, key)
+            pins.retained -= width
+        }
     }
 }
 
@@ -106,25 +194,13 @@ pub fn tiered_install_pin(
         return Ok(false)
     }
     let needed = int.saturating_sub(charge, pins.partition - pins.retained)
-    let Some(oldest) = tiered_pin_eviction(pins, touched, needed) else {
+    let Some((spent, oldest)) = tiered_pin_eviction(pins, touched, needed) else {
         return Ok(false)
     }
     types.capacity(map.try_reserve(mut pins.frames, 1))?
-    types.capacity(list.try_reserve(mut pins.ordered, 1))?
-    let mut slot = list.len(pins.ordered)
-    while slot > oldest limit int.saturating_sub(slot, oldest) {
-        slot -= 1
-        let key = pins.ordered[slot]
-        let (protected, width) = {
-            let prior = option.unwrap(map.get(pins.frames, key))
-            (map.contains(touched, prior.identity.stamp), tiered_frame_charge(prior))
-        }
-        if !protected {
-            let _ = map.remove(mut pins.frames, key)
-            let _ = list.remove(mut pins.ordered, slot)
-            pins.retained -= width
-        }
-    }
+    types.capacity(list.try_reserve(mut pins.ordered, spent + 1))?
+    tiered_evict_own(mut pins, touched, oldest)
+    tiered_spend_carried(mut pins, touched, spent)
     pins.retained += charge
     map.insert(mut pins.frames, target_key, arc.share(frame))
     list.push(mut pins.ordered, target_key)

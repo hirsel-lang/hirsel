@@ -23,7 +23,11 @@ pub opaque type ReaderState: send {
     holder: Option[HolderRead],
     observed: Option[pages.BucketObservations],
     directory: Option[Dir],
-    place_mount: Option[PlaceMountWitness]
+    place_mount: Option[PlaceMountWitness],
+    // The Reader's pin map (§13.3 "The Reader's pin map"): a read takes it,
+    // leaving `spare` behind, and returns it when it ends.
+    pins: Latest[pager.TieredPins],
+    spare: Arc[pager.TieredPins]
 }
 
 type ReadAccess {
@@ -55,7 +59,44 @@ fn make_reader(store: types.StoreKey, opened: u64, take pool: Option[ReaderPool]
         observed: None,
         directory: None,
         place_mount: None,
+        pins: latest.new(arc.new(no_reader_pins())),
+        spare: arc.new(no_reader_pins()),
     )
+}
+
+// The map a Reader holds before its first Tiered read: no capture's root,
+// and no partition, so the first read starts an empty map of its own.
+fn no_reader_pins() -> pager.TieredPins {
+    let root = pager.TieredPinRoot(
+        domain: 0,
+        branch: 0,
+        generation: 0,
+        root_stamp: 0,
+        tails: list.new(),
+    )
+    pager.empty_tiered_pins(root, 0)
+}
+
+// Takes the Reader's pin map for one read at `root`: its frames are kept
+// when the read's root and partition match the map's. A read nested inside
+// another, which finds the map taken, starts an empty one.
+pub fn take_reader_pins(
+    r: ReaderState,
+    root: pager.TieredPinRoot,
+    partition: u64,
+    demands: u64,
+) -> pager.TieredPins {
+    let held = latest.read(r.pins)
+    latest.publish(r.pins, arc.share(r.spare))
+    match arc.try_unwrap(take held) {
+        Ok(take pins) => pager.tiered_carry_pins(take pins, root, partition, demands),
+        Error(_) => pager.tiered_carry_pins(no_reader_pins(), root, partition, demands),
+    }
+}
+
+// Returns a read's pin map to its Reader, however the read ended.
+pub fn keep_reader_pins(r: ReaderState, take pins: pager.TieredPins) {
+    latest.publish(r.pins, arc.new(take pins))
 }
 
 // `tiered` is whether the capture holds a Tiered collection: only then is a
@@ -586,7 +627,19 @@ pub fn snapshot_point[R](
     if let Some(
         (take source, take witness, take grant, root),
     ) = snapshot_point_tiered(r, lease, tree, opened, branch, logical)? {
-        return read_tiered_point(source, witness, grant, root, tree, logical, decode_row)
+        let mut pins = take_reader_pins(r, root, grant.pin_bytes, 0)
+        let read = read_tiered_point_pinned(
+            source,
+            witness,
+            grant,
+            root,
+            mut pins,
+            tree,
+            logical,
+            decode_row,
+        )
+        keep_reader_pins(r, take pins)
+        return take read
     }
     decode_row(pages.get_page_row(tree, logical))
 }

@@ -1,7 +1,9 @@
 type TieredScanLeaf {
     key: Bytes,
     page: Arc[page_layout.Page],
-    slot: u64
+    slot: u64,
+    // The leaf's edge as its parent names it: the next row's position hint.
+    edge: page_layout.Slot
 }
 
 pub fn tiered_scan_edge(
@@ -51,7 +53,12 @@ pub fn tiered_scan_edge(
         }
         let mut key: Bytes = list.new()
         assert(page_layout.key_at(mut key, image, selected))
-        return Ok(Some(TieredScanLeaf(key: take key, page: arc.share(page), slot: selected)))
+        return Ok(Some(TieredScanLeaf(
+            key: take key,
+            page: arc.share(page),
+            slot: selected,
+            edge: clone(edge),
+        )))
     }
     let start = option.unwrap(page_layout.descend(image, low))
     for offset in 0 .. int.saturating_sub(stop, start) {
@@ -69,6 +76,67 @@ pub fn tiered_scan_edge(
         }
     }
     Ok(None)
+}
+
+// The next row of a scan found in the leaf of its previous row, without a
+// descent from the top edge (§13.3 "The Reader's pin map"). The leaf is used
+// only when the attempt's map holds it and the row lies strictly inside it,
+// so no other leaf can hold a key between the bound and the row; otherwise
+// the scan descends as usual. The lookup touches the leaf like any other.
+fn tiered_scan_hinted(
+    attempt: core.Cell[TieredTouchSet],
+    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    hint: page_layout.Slot,
+    low: Bytes,
+    high: Option[View[Bytes]],
+    reverse: bool,
+) -> Result[Option[TieredScanLeaf], types.Failure] {
+    if let ColdPage(ptr) = view hint {
+        if !map.contains(
+            visible,
+            tiered_cache_key(format.tiered_frame_id(TieredPage(clone(ptr)))),
+        ) {
+            return Ok(None)
+        }
+    }
+    let page = tiered_point_page(attempt, visible, hint, Some(0))?
+    let image = page_layout.image_of(page)
+    let n = page_layout.count(image)
+    let selected = if reverse {
+        let Some(upper) = high else {
+            return Ok(None)
+        }
+        let (stop, _) = page_layout.search(image, upper)
+        if stop == 0 || stop >= n {
+            return Ok(None)
+        }
+        stop - 1
+    } else {
+        let (start, _) = page_layout.search(image, low)
+        if start == 0 || start >= n {
+            return Ok(None)
+        }
+        start
+    }
+    let mut key: Bytes = list.new()
+    assert(page_layout.key_at(mut key, image, selected))
+    let inside = if reverse {
+        key >= low
+    } else {
+        match high {
+            Some(upper) => key < upper,
+            None => true,
+        }
+    }
+    if !inside {
+        return Ok(None)
+    }
+    Ok(Some(TieredScanLeaf(
+        key: take key,
+        page: arc.share(page),
+        slot: selected,
+        edge: clone(hint),
+    )))
 }
 
 // Siblings are hints computed after the latch, named here when the missed
@@ -173,8 +241,6 @@ fn tiered_scan_overlay(
     None
 }
 
-// The closest overlay put caps the Cold search. A Cold key present in the
-// overlay is masked before its value is touched.
 pub fn tiered_scan_row(
     attempt: core.Cell[TieredTouchSet],
     visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
@@ -184,6 +250,24 @@ pub fn tiered_scan_row(
     low: Bytes,
     high: Bytes,
     reverse: bool,
+) -> Result[Option[(Bytes, Arc[Bytes])], types.Failure] {
+    let leaf: core.Cell[Option[page_layout.Slot]] = cell.new(None)
+    tiered_scan_row_at(attempt, visible, edge, collection, overlay, low, high, reverse, leaf)
+}
+
+// The closest overlay put caps the Cold search. A Cold key present in the
+// overlay is masked before its value is touched. `leaf` holds the leaf of
+// the scan's previous Cold row, where the next is sought first.
+pub fn tiered_scan_row_at(
+    attempt: core.Cell[TieredTouchSet],
+    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    edge: page_layout.Slot,
+    collection: u32,
+    overlay: Option[View[Arc[pages.ReplayOverlay]]],
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+    leaf: core.Cell[Option[page_layout.Slot]],
 ) -> Result[Option[(Bytes, Arc[Bytes])], types.Failure] {
     let staged = if let Some(edits) = overlay {
         tiered_scan_overlay(edits, low, high, reverse)
@@ -216,11 +300,29 @@ pub fn tiered_scan_row(
             } else {
                 None
             }
-            tiered_scan_edge(attempt, visible, edge, None, cold_low, cold_high, reverse)?
+            let hinted = match cell.replace(leaf, None) {
+                Some(
+                    take hint,
+                ) => tiered_scan_hinted(attempt, visible, take hint, cold_low, cold_high, reverse)?,
+                None => None,
+            }
+            match take hinted {
+                Some(take row) => Some(take row),
+                None => tiered_scan_edge(
+                    attempt,
+                    visible,
+                    edge,
+                    None,
+                    cold_low,
+                    cold_high,
+                    reverse,
+                )?,
+            }
         }
         let Some(take row) = take found else {
             break
         }
+        cell.set(leaf, Some(clone(row.edge)))
         let mut logical = catalog.logical_key(collection, row.key)?
         if let Some(edits) = overlay {
             if let Some(_) = replay_overlay_at(edits, logical) {
