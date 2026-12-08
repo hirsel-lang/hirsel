@@ -193,36 +193,6 @@ fn check_carrier_layout(
                 || format!("a{}: carrier frame requires a plain element type", to.0),
             )?;
         }
-        CarrierKind::Static { data, len } => {
-            let to_ty = b.addresses[to.index()].ty;
-            let super::places::At::Field(FieldTy::Seq(elem)) =
-                super::places::unwrap(m, super::places::stated(m, to_ty))
-            else {
-                return Err(format!(
-                    "a{}: carrier static requires a sequence place",
-                    to.0
-                ));
-            };
-            let bytes = m
-                .statics
-                .get(data.index())
-                .and_then(Static::literal_bytes)
-                .ok_or_else(|| format!("d{}: carrier static requires literal bytes", data.0))?;
-            let stride = hirsel_core_layout::PhysicalLayout::Native64
-                .held_size(&m.types, recipes, hirsel_core_layout::Repr::Own, &elem)
-                .0;
-            let need_bytes = len
-                .checked_mul(stride)
-                .ok_or_else(|| format!("a{}: carrier static byte length overflows", to.0))?;
-            need(need_bytes <= bytes.len() as u64, || {
-                format!(
-                    "a{}: carrier static needs {need_bytes} bytes but d{} has {}",
-                    to.0,
-                    data.0,
-                    bytes.len()
-                )
-            })?;
-        }
         _ => {}
     }
     Ok(())

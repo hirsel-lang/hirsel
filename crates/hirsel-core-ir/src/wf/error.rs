@@ -58,8 +58,6 @@ pub enum RefusalKind {
     ReturnsDroppedAnchor,
     /// An edge into the entry block that rebinds a pointer parameter.
     EntryEdgePointer,
-    /// An address whose base comes after it.
-    BaseOutOfRange,
     /// A `mut` argument overlapping another argument.
     MutOverlapsArgument,
     /// A `mut` argument overlapping the closure called.

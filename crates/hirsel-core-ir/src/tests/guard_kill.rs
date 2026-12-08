@@ -57,10 +57,10 @@ const CORPUS: &[fn()] = &[
     provenance::length_read_before_grow_does_not_bound_the_index,
 ];
 
-/// The sources of `wf` the law holds for, by path under `src/`: every guard in
-/// them is killed by some body. A source joins once all of its guards are.
+/// Every source of `wf`, by its path under `src/`.
 const SOURCES: &[(&str, &str)] = &[
     ("wf.rs", include_str!("../wf.rs")),
+    ("wf/alloc_size.rs", include_str!("../wf/alloc_size.rs")),
     ("wf/available.rs", include_str!("../wf/available.rs")),
     ("wf/columns.rs", include_str!("../wf/columns.rs")),
     ("wf/constant.rs", include_str!("../wf/constant.rs")),
@@ -72,6 +72,7 @@ const SOURCES: &[(&str, &str)] = &[
         "wf/facts/analysis.rs",
         include_str!("../wf/facts/analysis.rs"),
     ),
+    ("wf/facts/check.rs", include_str!("../wf/facts/check.rs")),
     (
         "wf/facts/helpers.rs",
         include_str!("../wf/facts/helpers.rs"),
@@ -81,6 +82,7 @@ const SOURCES: &[(&str, &str)] = &[
         "wf/facts/readonly.rs",
         include_str!("../wf/facts/readonly.rs"),
     ),
+    ("wf/frame.rs", include_str!("../wf/frame.rs")),
     ("wf/metering.rs", include_str!("../wf/metering.rs")),
     (
         "wf/metering/bulk.rs",
@@ -106,9 +108,12 @@ const SOURCES: &[(&str, &str)] = &[
         "wf/metering/scopes.rs",
         include_str!("../wf/metering/scopes.rs"),
     ),
+    ("wf/own.rs", include_str!("../wf/own.rs")),
     ("wf/own/acts.rs", include_str!("../wf/own/acts.rs")),
     ("wf/own_flow.rs", include_str!("../wf/own_flow.rs")),
+    ("wf/own_names.rs", include_str!("../wf/own_names.rs")),
     ("wf/own_proof.rs", include_str!("../wf/own_proof.rs")),
+    ("wf/places.rs", include_str!("../wf/places.rs")),
     (
         "wf/private_kernel.rs",
         include_str!("../wf/private_kernel.rs"),
@@ -150,7 +155,7 @@ fn sites(source: &str) -> BTreeMap<(u32, u32), String> {
     sites
 }
 
-/// The source a site is in, if the law holds for it.
+/// The source a site is in, if it is one of `wf`'s.
 fn source(site: Site) -> Option<&'static str> {
     let file = site.file().replace('\\', "/");
     SOURCES
@@ -178,7 +183,7 @@ fn every_wf_guard_refuses_a_body_no_other_guard_refuses() {
     for (i, module) in recorded.iter().enumerate() {
         let (outcome, fired) = replay(module, None);
         for site in fired {
-            let Some(path) = source(site) else { continue };
+            let path = source(site).unwrap_or_else(|| panic!("{site} refused outside wf"));
             let key = (path, site.line(), site.column());
             assert!(
                 sites.contains_key(&key),

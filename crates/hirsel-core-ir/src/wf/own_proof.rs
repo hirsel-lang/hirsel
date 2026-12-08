@@ -106,7 +106,6 @@ fn verdict(refusal: &Refusal) -> Result<Verdict, String> {
         | K::ReturnsLocalAnchor
         | K::ReturnsDroppedAnchor
         | K::EntryEdgePointer
-        | K::BaseOutOfRange
         | K::MutOverlapsArgument
         | K::MutOverlapsCallee
         | K::MoveNotPlain

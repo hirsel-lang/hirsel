@@ -532,15 +532,8 @@ fn holders(m: &Module, b: &Body, scratch: &Debit<'_>) -> Result<Holders, Error> 
     scratch.reserve(&mut ats, b.addresses.len())?;
     for (i, a) in b.addresses.iter().enumerate() {
         scratch.check()?;
-        let before = match a.base {
-            AddressBase::Address(x) => x.index() < i,
-            AddressBase::Slot(s) => s.index() < b.slots.len(),
-            AddressBase::Value(_) => true,
-        };
-        refuse(before, Kind::BaseOutOfRange, || {
-            format!("a{i}: base out of range")
-        })
-        .map_err(Error::Own)?;
+        // `wf::body` has refused a base slot out of range or a base address
+        // that does not come first.
         places::address(m, b, &mut ats, i, a, |_, _, _| {}).map_err(Error::Invalid)?;
     }
     let node = |t: Option<TypeId>| t.map_or(0, |t| t.0 + 1);
