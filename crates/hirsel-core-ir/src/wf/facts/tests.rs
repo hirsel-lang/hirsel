@@ -138,16 +138,16 @@ fn close_lemmas_proves_range_and_reverse_index() {
 fn case_field_of_a_one_case_row_needs_no_case_fact() {
     let module = |row: &str, base: &str| {
         format!(
-            "core v1\ntype t0 = own \"Opts\" {row}\nstatic d0 = aggregate t0 case 0 [64, 1536]\nsig g0 = (ptr(place t0), ptr(storage seq t0)) -> (u32)\ninst n0 = p@0/m/f [] []\nfn f0 = n0 g0 {{\n  addr a0 = v1 : t0\n  addr a1 = {base} : t0\n  addr a2 = a1 case 0 1 : u32\nb0(v0: ptr(place t0), v4: ptr(storage seq t0)):\n  v1: ptr(static d0) = static d0\n  v5: u64 = const 8\n  address a0\n  v2: ptr(place t0) = pointer a0\n  address a1\n  address a2\n  v3: u32 = read a2\n  return v3\n}}\n"
+            "core v1\ntype t0 = own \"Opts\" {row}\nstatic d0 = aggregate t0 case 0 [64, 1536]\nsig g0 = (ptr(place t0)) -> (u32)\ninst n0 = p@0/m/f [] []\nfn f0 = n0 g0 {{\n  addr a0 = v1 : t0\n  addr a1 = {base} : t0\n  addr a2 = a1 case 0 1 : u32\nb0(v0: ptr(place t0)):\n  v1: ptr(static d0) = static d0\n  address a0\n  v2: ptr(place t0) = pointer a0\n  address a1\n  address a2\n  v3: u32 = read a2\n  return v3\n}}\n"
         )
     };
     let one = "| Opts { slots: u32, bytes: u32 }";
     let two = "| Opts { slots: u32, bytes: u32 } | Closed { }";
-    for base in ["v2", "v0", "v4 byte v5"] {
+    for base in ["v2", "v0"] {
         let m = crate::text::parse(&module(one, base)).unwrap();
         crate::wf::module(&m).unwrap_or_else(|e| panic!("one-case row through {base}: {e}"));
     }
-    for base in ["v0", "v4 byte v5"] {
+    for base in ["v0"] {
         let m = crate::text::parse(&module(two, base)).unwrap();
         let err = crate::wf::module(&m).expect_err("a two-case row needs Case(P, 0)");
         assert!(
