@@ -169,6 +169,7 @@ impl From<hirsel_core_ir::wf::Error> for AdmissionError {
     fn from(error: hirsel_core_ir::wf::Error) -> Self {
         match error {
             hirsel_core_ir::wf::Error::Invalid(reason) => Self::InvalidCoreIr(reason),
+            hirsel_core_ir::wf::Error::Own(refusal) => Self::InvalidCoreIr(refusal.to_string()),
             hirsel_core_ir::wf::Error::Limit(limit) => Self::from(DecodeError::Limit(limit)),
         }
     }

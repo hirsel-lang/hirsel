@@ -94,6 +94,11 @@ const TESTS: &[(&str, &str, fn())] = &[
     ),
     (
         "own_view",
+        "ownership_refuses_to_drop_a_view_parameters_place",
+        own_view::ownership_refuses_to_drop_a_view_parameters_place,
+    ),
+    (
+        "own_view",
         "a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it",
         own_view::a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it,
     ),

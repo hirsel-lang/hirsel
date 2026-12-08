@@ -99,7 +99,49 @@ impl Own<'_> {
                     out.push(Act::Lend(k, sig.dest.is_none()));
                 }
             }
-            _ => {}
+            // Scalar and vector values: no place is read or written.
+            Inst::Const { .. }
+            | Inst::ReadStatic { .. }
+            | Inst::FunctionRef { .. }
+            | Inst::DescriptorRef { .. }
+            | Inst::Unary { .. }
+            | Inst::Binary { .. }
+            | Inst::Compare { .. }
+            | Inst::Convert { .. }
+            | Inst::IntArith { .. }
+            | Inst::MulAdd { .. }
+            | Inst::ScalarUnary { .. }
+            | Inst::UpdateMask { .. }
+            | Inst::LayoutConst { .. }
+            | Inst::CompactWidth { .. }
+            | Inst::Simd { .. }
+            | Inst::SimdTernary { .. }
+            | Inst::SimdShuffle { .. }
+            | Inst::SimdExtract { .. } => {}
+            // A place's address as a value is no access: a later access through it is
+            // an `address` whose base dereferences it (`deref_hits`).
+            Inst::Pointer { .. } | Inst::Prefetch { .. } => {}
+            // Blocks, regions, limits and counted nodes are values, not tracked places;
+            // their storage is the memory checker's, not this pass's.
+            Inst::Alloc { .. }
+            | Inst::Free { .. }
+            | Inst::RegionOpen { .. }
+            | Inst::RegionClose { .. }
+            | Inst::Trim { .. }
+            | Inst::LimitEnter { .. }
+            | Inst::LimitExit
+            | Inst::Share { .. }
+            | Inst::Release { .. }
+            | Inst::TryUnwrap { .. } => {}
+            // A frame slot's charge record, not the value it holds.
+            Inst::FrameAdmit { .. } | Inst::FrameActive { .. } | Inst::FrameRefund { .. } => {}
+            // Core's slot-kernel liveness shadow: no run-time effect.
+            Inst::Mark { .. } | Inst::Unmark { .. } => {}
+            // Markers and budget checks: no place.
+            Inst::Step { .. }
+            | Inst::StackCheck { .. }
+            | Inst::BuiltinUse { .. }
+            | Inst::LoopIteration => {}
         }
     }
 }

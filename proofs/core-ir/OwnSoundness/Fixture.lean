@@ -108,4 +108,18 @@ theorem rejected_of_faults {P : Prog} {ks : List Fault} {fuel : Nat}
     · cases h
   · cases h
 
+/-- A body `faults` runs to the one fault `k` reaches `k`. -/
+theorem reachable_of_faults {P : Prog} {k : Fault} {fuel : Nat}
+    (h : faults P [k] fuel = true) : Reachable P (.fault k) := by
+  unfold faults at h
+  split at h
+  · rename_i wr ms _
+    split at h
+    · rename_i k' hk
+      have hk' : k' = k := by simpa using h
+      subst hk'
+      exact reach_of_exec wr ms hk
+    · cases h
+  · cases h
+
 end Hirsel.CoreIR.Own

@@ -15,6 +15,9 @@ mod columns;
 use columns::field_wf;
 mod constant;
 mod descriptor;
+mod error;
+use error::refuse;
+pub use error::{Error, Refusal, RefusalKind};
 pub(crate) mod facts;
 mod frame;
 pub mod metering;
@@ -28,23 +31,6 @@ mod roots;
 mod signatures;
 mod simd;
 mod written;
-
-#[derive(Debug, Eq, PartialEq)]
-pub enum Error {
-    Invalid(String),
-    Limit(DecodeLimit),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Invalid(reason) => f.write_str(reason),
-            Self::Limit(limit) => write!(f, "verification limit: {limit:?}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
 
 type R = Result<(), String>;
 
@@ -252,10 +238,7 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
                 &mut layouts,
                 &scratch,
             )
-            .map_err(|e| match e {
-                Error::Invalid(msg) => Error::Invalid(format!("f{i}: {msg}")),
-                Error::Limit(limit) => Error::Limit(limit),
-            })?;
+            .map_err(|e| e.within(format_args!("f{i}")))?;
             need(
                 core_fn(m, i as u32)
                     || !b
@@ -792,7 +775,7 @@ fn body_with_layouts(
     written::check(m, b, budget)?;
     facts::check(m, sig, b, &ats, &roots, layouts.recipes()?, budget)?;
     own_flow::check(m, sig, b, layouts, budget)?;
-    own::ended(b, &m.signatures, budget)
+    own_flow::ended(b, &m.signatures, budget)
 }
 
 /// Whether block `bi` opens with `rt.isolate_catch`: a handler (crate docs,

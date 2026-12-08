@@ -1,6 +1,7 @@
 use super::own::{Act, D, F, Own, T, Z, begun, dropped, halves, prepare};
 use super::own_names::{DEEP, Layouts, Pl, covers, overlap, ptr_args};
 use super::*;
+use super::{Refusal, RefusalKind as Kind, refuse};
 use crate::decode::Debit;
 
 #[cfg(test)]
@@ -200,7 +201,7 @@ impl Own<'_> {
                 }
                 for a in &acts {
                     self.apply(m, &mut now, a, check, &mut seen)
-                        .map_err(|e| Error::Invalid(format!("b{bi}: {e}")))?;
+                        .map_err(|e| Error::Own(e.in_block(bi)))?;
                 }
                 if !check && let (Some(f), true) = (fail, matches!(i, Inst::Drop { .. })) {
                     send(start, queued, work, f.index(), &now)?;
@@ -226,30 +227,33 @@ impl Own<'_> {
                 if let Terminator::Raise { cause, .. } = b.terminators[bi] {
                     for a in cause.addresses() {
                         self.apply(m, &mut now, &Act::Use(a), check, &mut seen)
-                            .map_err(|e| Error::Invalid(format!("b{bi}: {e}")))?;
+                            .map_err(|e| Error::Own(e.in_block(bi)))?;
                     }
                 }
                 if check && let Terminator::Return(r) = b.terminators[bi] {
                     for v in r.get(&b.pools.values).unwrap_or_default() {
                         for p in &self.n.vals[v.index()] {
-                            need(p.root >= self.slots, || {
-                                format!(
-                                    "b{bi}: v{}: returns a pointer into local slot s{}",
-                                    v.0, p.root
-                                )
+                            refuse(p.root >= self.slots, Kind::ReturnsSlotPointer, || {
+                                format!("v{}: returns a pointer into local slot s{}", v.0, p.root)
                             })
-                            .map_err(Error::Invalid)?;
+                            .map_err(|e| Error::Own(e.in_block(bi)))?;
                         }
                     }
-                    if self.has_dest && now[self.dest_escaped] != 0 {
-                        return Err(Error::Invalid(format!(
-                            "b{bi}: returns a view anchored on a local slot"
-                        )));
-                    }
-                    if self.has_dest && self.dest_may_be_dropped(&now) {
-                        return Err(Error::Invalid(format!(
-                            "b{bi}: returns a dest view whose anchor may be dropped"
-                        )));
+                    let anchor = if !self.has_dest {
+                        None
+                    } else if now[self.dest_escaped] != 0 {
+                        Some((Kind::ReturnsLocalAnchor, "a view anchored on a local slot"))
+                    } else if self.dest_may_be_dropped(&now) {
+                        Some((
+                            Kind::ReturnsDroppedAnchor,
+                            "a dest view whose anchor may be dropped",
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((kind, what)) = anchor {
+                        let refusal = Refusal::new(kind, format!("returns {what}"));
+                        return Err(Error::Own(refusal.in_block(bi)));
                     }
                 }
                 if !check {
@@ -505,5 +509,18 @@ impl Own<'_> {
         for (t, vd) in derive {
             now[self.derived + t] = vd;
         }
+    }
+}
+
+/// No use of a slot, or of a pointer to it, follows its last storage end.
+pub(super) fn ended(b: &Body, signatures: &[Signature], budget: &Debit<'_>) -> Result<(), Error> {
+    match crate::extent::use_after_end_with_budget(b, signatures, budget)? {
+        Some(((bi, _), s)) => {
+            let text = format!("s{s} is used after its storage ends");
+            Err(Error::Own(
+                Refusal::new(Kind::SlotAfterEnd, text).in_block(bi as usize),
+            ))
+        }
+        None => Ok(()),
     }
 }

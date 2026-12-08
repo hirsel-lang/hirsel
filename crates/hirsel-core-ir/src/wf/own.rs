@@ -59,6 +59,7 @@ use super::own_names::{
 pub(super) use super::own_names::{anchors, is_flag_slot};
 use super::*;
 use crate::decode::Debit;
+use RefusalKind as Kind;
 
 const ZT: u8 = 1;
 const ZF: u8 = 2;
@@ -227,7 +228,7 @@ impl Own<'_> {
         act: &Act,
         check: bool,
         seen: &mut Vec<usize>,
-    ) -> R {
+    ) -> Result<(), Refusal> {
         match *act {
             Act::Use(a) => {
                 if check {
@@ -235,7 +236,7 @@ impl Own<'_> {
                         .iter()
                         .chain(&self.deref_hits[a.index()])
                     {
-                        need(!self.may_drop(now, q), || {
+                        refuse(!self.may_drop(now, q), Kind::UseDropped, || {
                             format!(
                                 "a{}: {} is used where it may be dropped",
                                 a.0,
@@ -254,7 +255,7 @@ impl Own<'_> {
                 };
                 for (q, place) in self.tracked.iter().enumerate() {
                     if places.iter().any(|p| overlap(p, place)) {
-                        need(!self.may_drop(now, q), || {
+                        refuse(!self.may_drop(now, q), Kind::PacketReadDropped, || {
                             format!(
                                 "v{}: packet reads {} where it may be dropped",
                                 v.0,
@@ -269,12 +270,12 @@ impl Own<'_> {
                 let roots = &self.n.addrs[a.index()];
                 if check {
                     for r in roots {
-                        need(!self.is_view(r), || {
+                        refuse(!self.is_view(r), Kind::DropViewParam, || {
                             format!("a{}: drops a view parameter's place", a.0)
                         })?;
                     }
                     for &q in &self.hits[a.index()] {
-                        need(now[self.derived + q] == 0, || {
+                        refuse(now[self.derived + q] == 0, Kind::DropDerived, || {
                             format!(
                                 "a{}: drops a view-derived place {}",
                                 a.0,
@@ -283,7 +284,7 @@ impl Own<'_> {
                         })?;
                     }
                     for &q in &self.hits[a.index()] {
-                        need(!self.may_drop(now, q), || {
+                        refuse(!self.may_drop(now, q), Kind::DoubleDrop, || {
                             format!(
                                 "a{}: drops {} where it may be dropped already",
                                 a.0,
@@ -473,16 +474,6 @@ impl Own<'_> {
     }
 }
 
-/// No use of a slot, or of a pointer to it, follows its last storage end.
-pub(super) fn ended(b: &Body, signatures: &[Signature], budget: &Debit<'_>) -> Result<(), Error> {
-    match crate::extent::use_after_end_with_budget(b, signatures, budget)? {
-        Some(((bi, _), s)) => Err(Error::Invalid(format!(
-            "b{bi}: s{s} is used after its storage ends"
-        ))),
-        None => Ok(()),
-    }
-}
-
 pub(super) fn prepare<'a>(
     m: &Module,
     sig: &Signature,
@@ -579,10 +570,10 @@ pub(super) fn prepare<'a>(
                     .iter()
                     .chain(&j.addrs[to.index()])
                     .any(|p| tracked.iter().any(|t| overlap(p, t)));
-                need(!is_dropped, || {
+                refuse(!is_dropped, Kind::SliceIntoDropping, || {
                     format!("a{}: carrier slice targets a dropping place", to.0)
                 })
-                .map_err(Error::Invalid)?;
+                .map_err(Error::Own)?;
             }
         }
     }

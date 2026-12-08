@@ -70,6 +70,44 @@ fn f1 = n1 g1 extern
     assert!(error.contains("drops a view-derived place"), "{error}");
 }
 
+/// R3: a callee drops no place it was lent `view`, which would run the caller's
+/// cleanup on a resource the caller still holds, even through a pointer to it carried
+/// across an edge (which the direct-drop check of `wf.rs` does not see); the same drop
+/// of a place it was handed `take` is the callee's to make.
+#[test]
+pub(super) fn ownership_refuses_to_drop_a_view_parameters_place() {
+    let body = |loan: &str| {
+        format!(
+            r#"core v1
+type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
+sig g0 = (&{loan} t0) -> ()
+sig g1 = (ptr(node t0)) -> ()
+inst n0 = p@0/m/f [] []
+inst n1 = p@0/m/R [] []
+fn f0 = n0 g0 {{
+  addr a0 = v0 : t0
+  addr a1 = v2 : t0
+b0(v0: ptr(place t0)):
+  address a0
+  v1: ptr(place t0) = pointer a0
+  jump b1(v1)
+b1(v2: ptr(place t0)):
+  address a1
+  drop a1 t0
+  return
+}}
+fn f1 = n1 g1 extern
+"#
+        )
+    };
+    let err = wf::module(&load("dropped", &body("view"))).unwrap_err();
+    assert!(
+        err.contains("b1: a1: drops a view parameter's place"),
+        "{err}"
+    );
+    wf::module(&load("taken", &body("take"))).unwrap();
+}
+
 /// Bug (store's `bucket_cache_samples`): a value chosen among slots (one join) moves
 /// into a second join with its drop flag cleared; cleanup drops the second, then the
 /// first under the flag. The drop through the second marked the first dropped whatever

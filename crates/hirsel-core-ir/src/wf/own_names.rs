@@ -1,4 +1,5 @@
 use super::*;
+use super::{Refusal, RefusalKind as Kind, refuse};
 use crate::decode::Debit;
 
 /// Steps by kind: `(0, field, 0)`, `(1, case, field)`, `(2, width, 0)`, the byte
@@ -434,10 +435,12 @@ pub(super) fn names(
         for (a, p) in ptr_args(b, e) {
             // The entry block's pointer parameters are the caller's places: the
             // join rule below does not visit it, so no edge may rebind one.
-            need(e.target.index() != 0 || a == p, || {
-                format!("an edge into b0 gives pointer parameter v{} v{}", p.0, a.0)
-            })
-            .map_err(Error::Invalid)?;
+            refuse(
+                e.target.index() != 0 || a == p,
+                Kind::EntryEdgePointer,
+                || format!("an edge into b0 gives pointer parameter v{} v{}", p.0, a.0),
+            )
+            .map_err(Error::Own)?;
             scratch.reserve(&mut edges, 1)?;
             edges.push((a.index(), p.index()));
         }
@@ -534,7 +537,10 @@ fn holders(m: &Module, b: &Body, scratch: &Debit<'_>) -> Result<Holders, Error> 
             AddressBase::Slot(s) => s.index() < b.slots.len(),
             AddressBase::Value(_) => true,
         };
-        need(before, || format!("a{i}: base out of range")).map_err(Error::Invalid)?;
+        refuse(before, Kind::BaseOutOfRange, || {
+            format!("a{i}: base out of range")
+        })
+        .map_err(Error::Own)?;
         places::address(m, b, &mut ats, i, a, |_, _, _| {}).map_err(Error::Invalid)?;
     }
     let node = |t: Option<TypeId>| t.map_or(0, |t| t.0 + 1);
@@ -835,23 +841,25 @@ pub(super) fn check_call(
             };
             for p in &n.addrs[a.index()] {
                 scratch.check()?;
-                if places.iter().any(|q| overlap(p, q)) {
-                    return Err(Error::Invalid(format!(
-                        "a{}: a mut place overlaps argument {j}",
-                        a.0
-                    )));
-                }
+                refuse(
+                    !places.iter().any(|q| overlap(p, q)),
+                    Kind::MutOverlapsArgument,
+                    || format!("a{}: a mut place overlaps argument {j}", a.0),
+                )
+                .map_err(Error::Own)?;
             }
         }
         if let Callee::Closure(closure_addr) = site.callee {
             for p in &n.addrs[a.index()] {
                 scratch.check()?;
-                if n.addrs[closure_addr.index()].iter().any(|q| overlap(p, q)) {
-                    return Err(Error::Invalid(format!(
+                let apart = !n.addrs[closure_addr.index()].iter().any(|q| overlap(p, q));
+                refuse(apart, Kind::MutOverlapsCallee, || {
+                    format!(
                         "a{}: a mut place overlaps closure callee a{}",
                         a.0, closure_addr.0
-                    )));
-                }
+                    )
+                })
+                .map_err(Error::Own)?;
             }
         }
     }
@@ -866,26 +874,19 @@ pub(super) fn check_moves(b: &Body, layouts: &mut Layouts<'_, '_>) -> Result<(),
         };
         for a in [from, to] {
             let t = match b.addresses[a.index()].ty {
-                PlaceTy::Declared(t) => t,
+                PlaceTy::Declared(t) => Some(t),
                 // A scalar's bytes own nothing; a pointer may be an owner.
-                PlaceTy::Value(Ty::Ptr(_)) => {
-                    return Err(Error::Invalid(format!(
-                        "a{}: move requires plain operands",
-                        a.0
-                    )));
-                }
+                PlaceTy::Value(Ty::Ptr(_)) => None,
                 PlaceTy::Value(_) => continue,
             };
-            if !layouts
-                .rows()?
-                .get(t.index())
-                .is_some_and(|recipe| recipe.plain)
-            {
-                return Err(Error::Invalid(format!(
-                    "a{}: move requires plain operands",
-                    a.0
-                )));
-            }
+            let plain = match t {
+                Some(t) => layouts.rows()?.get(t.index()).is_some_and(|r| r.plain),
+                None => false,
+            };
+            refuse(plain, Kind::MoveNotPlain, || {
+                format!("a{}: move requires plain operands", a.0)
+            })
+            .map_err(Error::Own)?;
         }
     }
     Ok(())
@@ -907,19 +908,23 @@ pub(super) fn ptr_args(b: &Body, e: &Edge) -> Vec<(ValueId, ValueId)> {
 
 /// A dest view's anchors (OWN-20) name, ascending, address parameters of a
 /// signature with a `dest`.
-pub(super) fn anchors(s: &Signature, specialized: bool) -> R {
-    need(
+pub(super) fn anchors(s: &Signature, specialized: bool) -> Result<(), Refusal> {
+    refuse(
         s.anchors.is_empty()
             || s.dest.is_some()
             || specialized && matches!(s.results.as_slice(), [Ty::Ptr(_)]),
+        Kind::AnchorsNoDest,
         || "anchors a result with no dest".into(),
     )?;
-    need(s.anchors.windows(2).all(|w| w[0] < w[1]), || {
-        "anchors are not ascending".into()
-    })?;
+    refuse(
+        s.anchors.windows(2).all(|w| w[0] < w[1]),
+        Kind::AnchorsNotAscending,
+        || "anchors are not ascending".into(),
+    )?;
     for &k in &s.anchors {
-        need(
+        refuse(
             matches!(s.params.get(k as usize), Some(Param::Address { .. })),
+            Kind::AnchorNotAddress,
             || format!("anchor {k} is not an address parameter"),
         )?;
     }

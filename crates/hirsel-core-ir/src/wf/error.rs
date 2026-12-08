@@ -1,0 +1,130 @@
+//! What `wf` refuses: a structural rule's diagnostic, an ownership refusal of a kind
+//! the pass names (`own.rs`, `own_flow.rs`, `own_names.rs`), or a verification limit.
+
+use crate::decode::DecodeLimit;
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Error {
+    Invalid(String),
+    Own(Refusal),
+    Limit(DecodeLimit),
+}
+
+impl Error {
+    /// The error under the item `prefix` names (`f3`).
+    pub(super) fn within(self, prefix: impl std::fmt::Display) -> Self {
+        match self {
+            Self::Invalid(msg) => Self::Invalid(format!("{prefix}: {msg}")),
+            Self::Own(refusal) => Self::Own(refusal.within(prefix)),
+            Self::Limit(limit) => Self::Limit(limit),
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::Own(refusal) => refusal.fmt(f),
+            Self::Limit(limit) => write!(f, "verification limit: {limit:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The rule a refused body breaks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefusalKind {
+    /// A use of a place that may be dropped (R2).
+    UseDropped,
+    /// A packet read of a place that may be dropped (R2).
+    PacketReadDropped,
+    /// A drop of a `view` parameter's place (R3).
+    DropViewParam,
+    /// A drop of a place a `view` parameter's payload was copied into (R3).
+    DropDerived,
+    /// A drop of a place that may be dropped already (R1).
+    DoubleDrop,
+    /// A use of a slot after its storage ends.
+    SlotAfterEnd,
+    /// A carrier slice into a place some drop reaches.
+    SliceIntoDropping,
+    /// A return of a pointer into a local slot.
+    ReturnsSlotPointer,
+    /// A return of a dest view anchored on a local slot.
+    ReturnsLocalAnchor,
+    /// A return of a dest view whose anchor may be dropped.
+    ReturnsDroppedAnchor,
+    /// An edge into the entry block that rebinds a pointer parameter.
+    EntryEdgePointer,
+    /// An address whose base comes after it.
+    BaseOutOfRange,
+    /// A `mut` argument overlapping another argument.
+    MutOverlapsArgument,
+    /// A `mut` argument overlapping the closure called.
+    MutOverlapsCallee,
+    /// A `move` of a place that is not plain bytes.
+    MoveNotPlain,
+    /// A signature anchoring a result it has no `dest` for.
+    AnchorsNoDest,
+    /// A signature whose anchors are not ascending.
+    AnchorsNotAscending,
+    /// A signature anchoring a parameter that is not an address.
+    AnchorNotAddress,
+}
+
+/// A refusal of the ownership pass: its kind, the block whose check fails (for the
+/// flow's checks), and the diagnostic.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Refusal {
+    pub kind: RefusalKind,
+    pub block: Option<u32>,
+    text: String,
+}
+
+impl Refusal {
+    pub(super) fn new(kind: RefusalKind, text: String) -> Self {
+        Self {
+            kind,
+            block: None,
+            text,
+        }
+    }
+
+    /// The refusal of block `bi`'s check.
+    pub(super) fn in_block(self, bi: usize) -> Self {
+        Self {
+            block: Some(bi as u32),
+            text: format!("b{bi}: {}", self.text),
+            ..self
+        }
+    }
+
+    /// The refusal under the item `prefix` names (`f3`, `g1`).
+    pub(super) fn within(self, prefix: impl std::fmt::Display) -> Self {
+        Self {
+            text: format!("{prefix}: {}", self.text),
+            ..self
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// `Ok` when `ok`, else the refusal of `kind` with the text `msg` gives.
+pub(super) fn refuse(
+    ok: bool,
+    kind: RefusalKind,
+    msg: impl FnOnce() -> String,
+) -> Result<(), Refusal> {
+    if ok {
+        Ok(())
+    } else {
+        Err(Refusal::new(kind, msg()))
+    }
+}

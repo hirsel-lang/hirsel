@@ -2997,6 +2997,92 @@ set_option maxRecDepth 100000 in
 theorem «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».refused : refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».start 1 = true := by
   decide +kernel
 
+/-- `ownership_refuses_to_drop_a_view_parameters_place/dropped`: refused at `b1`, faulting [.viewDrop]. -/
+def «ownership_refuses_to_drop_a_view_parameters_place».«dropped» : Prog where
+  slots := 0
+  roots := 1
+  views := [true]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (2, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+    ], .other [] [⟨1, [(2, .ptr 0 ⟨[], false⟩)]⟩]⟩,
+    ⟨[
+      ⟨[.drop 1], none, true⟩,
+    ], .other [] []⟩,
+  ]
+
+/-- `solve`'s block start states. -/
+def «ownership_refuses_to_drop_a_view_parameters_place».«dropped».start : Nat → Option AState := table «ownership_refuses_to_drop_a_view_parameters_place».«dropped» [
+    some ⟨[3], [], [], [false]⟩,
+    some ⟨[3], [], [], [false]⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «ownership_refuses_to_drop_a_view_parameters_place».«dropped».refused : refuses «ownership_refuses_to_drop_a_view_parameters_place».«dropped» «ownership_refuses_to_drop_a_view_parameters_place».«dropped».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «ownership_refuses_to_drop_a_view_parameters_place».«dropped».rejected : ¬ Accepted «ownership_refuses_to_drop_a_view_parameters_place».«dropped» :=
+  rejected_of_faults (ks := [.viewDrop]) (fuel := 40) (by decide +kernel)
+
+/-- `ownership_refuses_to_drop_a_view_parameters_place/taken`: accepted. -/
+def «ownership_refuses_to_drop_a_view_parameters_place».«taken» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (2, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+    ], .other [] [⟨1, [(2, .ptr 0 ⟨[], false⟩)]⟩]⟩,
+    ⟨[
+      ⟨[.drop 1], none, true⟩,
+    ], .other [] []⟩,
+  ]
+
+/-- `solve`'s block start states. -/
+def «ownership_refuses_to_drop_a_view_parameters_place».«taken».start : Nat → Option AState := table «ownership_refuses_to_drop_a_view_parameters_place».«taken» [
+    some ⟨[3], [], [], [false]⟩,
+    some ⟨[3], [], [], [false]⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «ownership_refuses_to_drop_a_view_parameters_place».«taken».accepted : Accepted «ownership_refuses_to_drop_a_view_parameters_place».«taken» :=
+  ⟨«ownership_refuses_to_drop_a_view_parameters_place».«taken».start, by decide +kernel⟩
+
 /-- `a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it/moved`: accepted. -/
 def «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«moved» : Prog where
   slots := 4
@@ -3348,6 +3434,35 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `replacing_a_frame_view_ends_its_old_borrow/stale_4`: names byte windows; the model's places overlap by prefix only
 -/
 
+/-! ## Each fault, reached alone -/
+
+set_option maxRecDepth 100000 in
+/-- `ownership_rejects_a_drop_repeated_on_its_failure_edge/twice` runs to `.doubleDrop` alone. -/
+theorem canary.doubleDrop : faults «ownership_rejects_a_drop_repeated_on_its_failure_edge».«twice» [.doubleDrop] 40 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+/-- `ownership_follows_a_joined_pointer_along_its_edge/after` runs to `.useAfterDrop` alone. -/
+theorem canary.useAfterDrop : faults «ownership_follows_a_joined_pointer_along_its_edge».«after» [.useAfterDrop] 40 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+/-- `ownership_refuses_to_drop_a_view_parameters_place/dropped` runs to `.viewDrop` alone. -/
+theorem canary.viewDrop : faults «ownership_refuses_to_drop_a_view_parameters_place».«dropped» [.viewDrop] 40 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+/-- `rewriting_an_anchor_ends_the_view_at_the_write/after` runs to `.danglingView` alone. -/
+theorem canary.danglingView : faults «rewriting_an_anchor_ends_the_view_at_the_write».«after» [.danglingView] 40 = true := by
+  decide +kernel
+
+/-- Every fault of the machine is reached by a body above. -/
+theorem every_fault_has_canary : ∀ f : Fault, ∃ P : Prog, Reachable P (.fault f)
+  | .doubleDrop => ⟨«ownership_rejects_a_drop_repeated_on_its_failure_edge».«twice», reachable_of_faults canary.doubleDrop⟩
+  | .useAfterDrop => ⟨«ownership_follows_a_joined_pointer_along_its_edge».«after», reachable_of_faults canary.useAfterDrop⟩
+  | .viewDrop => ⟨«ownership_refuses_to_drop_a_view_parameters_place».«dropped», reachable_of_faults canary.viewDrop⟩
+  | .danglingView => ⟨«rewriting_an_anchor_ends_the_view_at_the_write».«after», reachable_of_faults canary.danglingView⟩
+
 /-- Every verdict above, for the axiom audit in `OwnSoundness.lean`. -/
 theorem verdicts :
     Accepted «ownership_rejects_a_drop_repeated_on_its_failure_edge».«once» ∧
@@ -3425,11 +3540,15 @@ theorem verdicts :
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy».start 1 = true ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2».start 2 = true ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».start 1 = true ∧
+    refuses «ownership_refuses_to_drop_a_view_parameters_place».«dropped» «ownership_refuses_to_drop_a_view_parameters_place».«dropped».start 1 = true ∧
+    ¬ Accepted «ownership_refuses_to_drop_a_view_parameters_place».«dropped» ∧
+    Accepted «ownership_refuses_to_drop_a_view_parameters_place».«taken» ∧
     Accepted «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«moved» ∧
     refuses «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept» «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept».start 7 = true ∧
     ¬ Accepted «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept» ∧
     refuses «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound» «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound».start 3 = true ∧
-    Accepted «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten» :=
+    Accepted «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten» ∧
+    ∀ f : Fault, ∃ P : Prog, Reachable P (.fault f) :=
   ⟨«ownership_rejects_a_drop_repeated_on_its_failure_edge».«once».accepted,
     «ownership_rejects_a_drop_repeated_on_its_failure_edge».«twice».refused,
     «ownership_rejects_a_drop_repeated_on_its_failure_edge».«twice».rejected,
@@ -3505,10 +3624,14 @@ theorem verdicts :
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy».refused,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2».refused,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».refused,
+    «ownership_refuses_to_drop_a_view_parameters_place».«dropped».refused,
+    «ownership_refuses_to_drop_a_view_parameters_place».«dropped».rejected,
+    «ownership_refuses_to_drop_a_view_parameters_place».«taken».accepted,
     «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«moved».accepted,
     «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept».refused,
     «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept».rejected,
     «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound».refused,
-    «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».accepted⟩
+    «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».accepted,
+    every_fault_has_canary⟩
 
 end Hirsel.CoreIR.Own.Fixture

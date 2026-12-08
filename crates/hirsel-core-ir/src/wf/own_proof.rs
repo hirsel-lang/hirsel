@@ -18,6 +18,7 @@
 use crate::decode::DecodeBudget;
 use crate::wf::own::{self, Act, Own};
 use crate::wf::own_names::{Layouts, Pl, covers, ptr_args, step};
+use crate::wf::{Error, Refusal, RefusalKind};
 use crate::{AddressBase, AddressId, Arg, Body, EdgeId, Inst, Module, Terminator, ValueId};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -46,9 +47,90 @@ open Hirsel.CoreIR.Own
 enum Verdict {
     Accepted,
     /// Refused at the block, for a fault the machine has: one of these.
-    Faults(usize, &'static str),
+    Faults(usize, &'static [Fault]),
     /// Refused at the block for a drop of a view-derived place.
     Derived(usize),
+}
+
+/// Lean's `Fault`, the machine's faults.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    DoubleDrop,
+    UseAfterDrop,
+    ViewDrop,
+    DanglingView,
+}
+
+impl Fault {
+    const ALL: [Self; 4] = [
+        Self::DoubleDrop,
+        Self::UseAfterDrop,
+        Self::ViewDrop,
+        Self::DanglingView,
+    ];
+
+    fn lean(self) -> &'static str {
+        match self {
+            Self::DoubleDrop => "doubleDrop",
+            Self::UseAfterDrop => "useAfterDrop",
+            Self::ViewDrop => "viewDrop",
+            Self::DanglingView => "danglingView",
+        }
+    }
+
+    /// The body the machine runs to this fault alone: its canary.
+    fn canary(self) -> &'static str {
+        match self {
+            Self::DoubleDrop => "ownership_rejects_a_drop_repeated_on_its_failure_edge/twice",
+            Self::UseAfterDrop => "ownership_follows_a_joined_pointer_along_its_edge/after",
+            Self::ViewDrop => "ownership_refuses_to_drop_a_view_parameters_place/dropped",
+            Self::DanglingView => "rewriting_an_anchor_ends_the_view_at_the_write/after",
+        }
+    }
+}
+
+/// The faults the machine may reach in a body the checker refuses for `refusal`, or
+/// why the model does not decide it.
+fn verdict(refusal: &Refusal) -> Result<Verdict, String> {
+    use Fault::*;
+    use RefusalKind as K;
+    let faults: &'static [Fault] = match refusal.kind {
+        K::DoubleDrop => &[DoubleDrop, DanglingView],
+        K::UseDropped => &[UseAfterDrop, DanglingView],
+        K::DropViewParam => &[ViewDrop],
+        K::DropDerived => &[],
+        K::PacketReadDropped
+        | K::SlotAfterEnd
+        | K::SliceIntoDropping
+        | K::ReturnsSlotPointer
+        | K::ReturnsLocalAnchor
+        | K::ReturnsDroppedAnchor
+        | K::EntryEdgePointer
+        | K::BaseOutOfRange
+        | K::MutOverlapsArgument
+        | K::MutOverlapsCallee
+        | K::MoveNotPlain
+        | K::AnchorsNoDest
+        | K::AnchorsNotAscending
+        | K::AnchorNotAddress => {
+            return Err(format!(
+                "refused by a check the model does not have: {refusal}"
+            ));
+        }
+    };
+    let block = refusal
+        .block
+        .expect("a refusal of the flow names its block") as usize;
+    Ok(if faults.is_empty() {
+        Verdict::Derived(block)
+    } else {
+        Verdict::Faults(block, faults)
+    })
+}
+
+fn fault_list(faults: &[Fault]) -> String {
+    let faults = faults.iter().map(|f| format!(".{}", f.lean()));
+    format!("[{}]", faults.collect::<Vec<_>>().join(", "))
 }
 
 struct Lowered {
@@ -64,6 +146,7 @@ pub(crate) fn prog_fixture(cases: &[(String, Module)]) -> String {
     let mut out = String::from(HEADER);
     let mut statements = Vec::new();
     let mut skipped = Vec::new();
+    let mut rejected = Vec::new();
     for (case, module) in cases {
         let lowered = match lower(module) {
             Ok(lowered) => lowered,
@@ -75,7 +158,9 @@ pub(crate) fn prog_fixture(cases: &[(String, Module)]) -> String {
         let name = ident(case);
         let what = match lowered.verdict {
             Verdict::Accepted => "accepted".to_owned(),
-            Verdict::Faults(bi, faults) => format!("refused at `b{bi}`, faulting {faults}"),
+            Verdict::Faults(bi, faults) => {
+                format!("refused at `b{bi}`, faulting {}", fault_list(faults))
+            }
             Verdict::Derived(bi) => format!("refused at `b{bi}`: a view-derived place's drop"),
         };
         let beside = lowered.beside.map_or_else(String::new, |e| {
@@ -100,12 +185,14 @@ pub(crate) fn prog_fixture(cases: &[(String, Module)]) -> String {
             }
             Verdict::Faults(bi, faults) => {
                 refused(&mut out, &mut statements, &name, bi);
+                let ks = fault_list(faults);
                 writeln!(
                     out,
-                    "set_option maxRecDepth 100000 in\ntheorem {name}.rejected : ¬ Accepted {name} :=\n  rejected_of_faults (ks := {faults}) (fuel := {FUEL}) (by decide +kernel)\n"
+                    "set_option maxRecDepth 100000 in\ntheorem {name}.rejected : ¬ Accepted {name} :=\n  rejected_of_faults (ks := {ks}) (fuel := {FUEL}) (by decide +kernel)\n"
                 )
                 .unwrap();
                 statements.push((format!("{name}.rejected"), format!("¬ Accepted {name}")));
+                rejected.push((case.as_str(), faults));
             }
             Verdict::Derived(bi) => refused(&mut out, &mut statements, &name, bi),
         }
@@ -114,7 +201,9 @@ pub(crate) fn prog_fixture(cases: &[(String, Module)]) -> String {
     for line in &skipped {
         writeln!(out, "{line}").unwrap();
     }
-    out.push_str("-/\n\n/-- Every verdict above, for the axiom audit in `OwnSoundness.lean`. -/\n");
+    out.push_str("-/\n\n");
+    canaries(&mut out, &mut statements, &rejected);
+    out.push_str("/-- Every verdict above, for the axiom audit in `OwnSoundness.lean`. -/\n");
     let (proofs, props): (Vec<_>, Vec<_>) = statements.into_iter().unzip();
     writeln!(
         out,
@@ -124,6 +213,40 @@ pub(crate) fn prog_fixture(cases: &[(String, Module)]) -> String {
     )
     .unwrap();
     out
+}
+
+/// For each fault, a refused body the machine runs to that fault alone, and the
+/// theorem that every fault has one: a fault no body reaches is a rule no test checks.
+fn canaries(
+    out: &mut String,
+    statements: &mut Vec<(String, String)>,
+    rejected: &[(&str, &[Fault])],
+) {
+    out.push_str("/-! ## Each fault, reached alone -/\n\n");
+    let mut arms = String::new();
+    for fault in Fault::ALL {
+        let (case, f) = (fault.canary(), fault.lean());
+        assert!(
+            rejected
+                .iter()
+                .any(|&(c, ks)| c == case && ks.contains(&fault)),
+            "the canary of .{f}, `{case}`, is no body refused for .{f}"
+        );
+        let name = ident(case);
+        writeln!(
+            out,
+            "set_option maxRecDepth 100000 in\n/-- `{case}` runs to `.{f}` alone. -/\ntheorem canary.{f} : faults {name} [.{f}] {FUEL} = true := by\n  decide +kernel\n"
+        )
+        .unwrap();
+        writeln!(arms, "  | .{f} => ⟨{name}, reachable_of_faults canary.{f}⟩").unwrap();
+    }
+    let prop = "∀ f : Fault, ∃ P : Prog, Reachable P (.fault f)";
+    writeln!(
+        out,
+        "/-- Every fault of the machine is reached by a body above. -/\ntheorem every_fault_has_canary : {prop}\n{arms}"
+    )
+    .unwrap();
+    statements.push(("every_fault_has_canary".into(), prop.into()));
 }
 
 fn refused(out: &mut String, statements: &mut Vec<(String, String)>, name: &str, bi: usize) {
@@ -168,28 +291,10 @@ fn lower(module: &Module) -> Result<Lowered, String> {
     };
     let mut start = Vec::new();
     let solved = own.solve(module, width, &budget, &mut start);
-    let at = |e: &str| -> usize {
-        let digits: String = e[1..].chars().take_while(char::is_ascii_digit).collect();
-        digits
-            .parse()
-            .unwrap_or_else(|_| panic!("an analysis error names its block: {e}"))
-    };
     let verdict = match &solved {
         Ok(()) => Verdict::Accepted,
-        Err(e) => {
-            let e = e.to_string();
-            if e.contains("where it may be dropped already") {
-                Verdict::Faults(at(&e), "[.doubleDrop, .danglingView]")
-            } else if e.contains("is used where it may be dropped") {
-                Verdict::Faults(at(&e), "[.useAfterDrop, .danglingView]")
-            } else if e.contains("drops a view parameter's place") {
-                Verdict::Faults(at(&e), "[.viewDrop]")
-            } else if e.contains("drops a view-derived place") {
-                Verdict::Derived(at(&e))
-            } else {
-                return Err(format!("refused by a check the model does not have: {e}"));
-            }
-        }
+        Err(Error::Own(refusal)) => verdict(refusal)?,
+        Err(e) => return Err(format!("refused by a check the model does not have: {e}")),
     };
     let beside = match (&solved, checked) {
         (Ok(()), Err(e)) => Some(e),

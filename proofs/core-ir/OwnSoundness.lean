@@ -45,7 +45,8 @@ out, and maps each definition to the Rust it models.
 * `ProgFixture`: every body of `crates/hirsel-core-ir/src/tests/own*.rs`, written by
   `crates/hirsel-core-ir/src/wf/own_proof.rs` from the Rust checker's own tables. Each
   one the pass accepts is `Accepted`; each one it rejects fails the model's checks where
-  the Rust does, and runs to the fault the Rust names, so is not `Accepted`.
+  the Rust does, and runs to the fault the Rust names, so is not `Accepted`. Each
+  `Fault` has a canary body that runs to it alone (`every_fault_has_canary`).
 
 ## Axioms
 
