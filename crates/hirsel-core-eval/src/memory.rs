@@ -25,6 +25,8 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             causes: HashMap::new(),
             arrays: Vec::new(),
             array_steps: Vec::new(),
+            carriers: Vec::new(),
+            carrier_regions: Vec::new(),
             trace: Some(Vec::new()),
             dests: 0,
             glue: Vec::new(),
@@ -552,36 +554,49 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     .position(|(x, k)| x == &**e && k == n)
                     .expect("collected"),
             ),
-            FieldTy::Seq(e) => At::Seq(field_size(&self.m.types, &self.recipes, e).2),
+            FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..) => {
+                let ft = f.projection_type(&self.m.types);
+                At::Carrier(
+                    self.carriers
+                        .iter()
+                        .position(|c| c == ft)
+                        .expect("collected carrier"),
+                )
+            }
             FieldTy::Locator(_)
             | FieldTy::Text
             | FieldTy::FixedSpan(_)
             | FieldTy::SeqSpan(_)
-            | FieldTy::IndexedSpan(_)
-            | FieldTy::FrozenBytes => At::Words,
+            | FieldTy::IndexedSpan(_) => At::Locator,
+            FieldTy::FrozenBytes => At::Words,
             _ => At::Other,
         }
     }
-    pub(super) fn unwrap_seq(&self, mut at: At) -> Option<Option<u64>> {
+    pub(super) fn unwrap_at(&self, mut at: At) -> At {
         for _ in 0..=self.m.types.len() {
-            match at {
-                At::Seq(size) => return Some(Some(size)),
-                At::Other => return Some(None),
-                At::Decl(t) => {
-                    let shape = self.shape(t);
-                    if matches!(shape.repr, Repr::Own | Repr::Scoped)
-                        && let Shaped::Record(fields) = &shape.body
-                        && fields.len() == 1
-                    {
-                        at = self.at_field(&fields[0].ty);
-                        continue;
-                    }
-                    return None;
-                }
-                _ => return None,
+            let At::Decl(t) = at else { break };
+            let shape = self.shape(t);
+            if matches!(shape.repr, Repr::Own | Repr::Scoped)
+                && let Shaped::Record(fields) = &shape.body
+                && fields.len() == 1
+            {
+                at = self.at_field(&fields[0].ty);
+                continue;
             }
+            break;
         }
-        None
+        at
+    }
+    pub(super) fn unwrap_seq(&self, at: At) -> Option<Option<u64>> {
+        match self.unwrap_at(at) {
+            At::Carrier(idx) => match &self.carriers[idx] {
+                FieldTy::Seq(e) => Some(Some(field_size(&self.m.types, &self.recipes, e).2)),
+                FieldTy::Columns(_) | FieldTy::Map(..) => Some(None),
+                _ => None,
+            },
+            At::Other => Some(None),
+            _ => None,
+        }
     }
     /// FORM #113: an own `List` or `String` carrier reached through a typed word
     /// holds `len <= capacity <= charge::seq_len_bound(size)` for its element's

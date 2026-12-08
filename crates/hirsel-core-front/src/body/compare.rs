@@ -437,13 +437,23 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let (blob, at, w) = self.locator(header, n)?;
         let len = self.word_in(blob, at, w, n)?;
         let data = self.add(at, w, n);
-        let bytes = self.address(
-            AddressBase::Value(blob),
-            &[Step::Byte(data)],
-            PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-            n,
-        );
-        Some([self.pointer(bytes, n), len])
+        let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
+        let byte_ptr = self.e.place_ptr(byte);
+        let zero = self.u64k(0, n)?;
+        let nonempty = self.test(CompareOp::Ne, len, zero, n);
+        let has = self.new_block(&[]);
+        let empty = self.new_block(&[]);
+        let join = self.new_block(&[byte_ptr]);
+        self.branch(nonempty, has, empty, n);
+        self.start(empty);
+        let null = self.konst(byte_ptr, 0, n)?;
+        self.jump(join, &[null], n);
+        self.start(has);
+        let bytes = self.byte_at(blob, data, byte, n)?;
+        let ptr = self.pointer(bytes, n);
+        self.jump(join, &[ptr], n);
+        self.start(join);
+        Some([self.block_params(join)[0], len])
     }
     /// Two byte runs: `rt.compare_bytes` over their data and lengths; a nonzero
     /// ordering jumps to `join` with it.

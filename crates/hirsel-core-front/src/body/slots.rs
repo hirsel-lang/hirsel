@@ -100,13 +100,33 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         if !self.live() || value.and_then(|v| self.pointer_address(v)) != Some(prepared.slot) {
             return self.emit_call(f, &[item], &[Some(header), value], result, n);
         }
+        let owner = self.temp_index(value).map(|i| {
+            let cleanup::Owner::Temp(temp) = self.owners[i] else {
+                unreachable!("the index names a temporary");
+            };
+            (i, temp.avail)
+        });
         let full = self.new_block(&[]);
         let spare = self.new_block(&[]);
         let join = self.new_result_join();
         self.list_branch(prepared.full, full, spare, n);
         self.start(full);
-        let built = self.emit_call(f, &[item], &[Some(header), value], result, n);
+        let mark = self.owner_mark();
+        let call_val = if let Ok(Rep::Place(ty)) = self.rep(item) {
+            let tmp = self.new_slot(PlaceTy::Declared(ty), n);
+            self.install(tmp, Rep::Place(ty), value, n);
+            let ptr = self.pointer(tmp, n);
+            self.temp(item, Some(ptr));
+            Some(ptr)
+        } else {
+            value
+        };
+        let built = self.emit_call(f, &[item], &[Some(header), call_val], result, n);
+        self.end_owners(mark, None, true, n);
         self.goto(join, result, built, n);
+        if let Some((owner, state)) = owner {
+            self.set_temp(owner, state);
+        }
         self.start(spare);
         self.consume(value, n);
         let helper = if prepared.kind == SlotPush::Heap {
@@ -255,26 +275,53 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 };
                 let (source, ty) = self.slots_at(item, source_header, vals[1]?, n)?;
                 let (target, _) = self.slots_at(item, target_header, to, n)?;
-                let edge = self.edge_field(item, n)?;
-                let storage_ty = self.e.storage_ptr(FieldTy::Seq(Box::new(edge)));
-                let source_data = self.read_sequence_word(source_header, 0, storage_ty, n);
-                let target_data = self.read_sequence_word(target_header, 0, storage_ty, n);
-                let source_copy = self.address(
-                    AddressBase::Value(source_data),
-                    &[Step::Index(vals[1]?)],
-                    ty,
-                    n,
-                );
-                let target_copy =
-                    self.address(AddressBase::Value(target_data), &[Step::Index(to)], ty, n);
-                self.inst(
-                    Inst::Copy {
-                        to: target_copy,
-                        from: source_copy,
-                        len: hirsel_core_ir::CopyLen::Elements(count),
-                    },
-                    n,
-                );
+                let src_cap =
+                    self.read_sequence_word(source_header, 16, Ty::Scalar(Scalar::U64), n);
+                let dst_cap =
+                    self.read_sequence_word(target_header, 16, Ty::Scalar(Scalar::U64), n);
+                let (src_end, src_over) =
+                    self.list_arith(ArithOp::Add, ArithMode::Checked, vals[1]?, count, n);
+                let (dst_end, dst_over) =
+                    self.list_arith(ArithOp::Add, ArithMode::Checked, to, count, n);
+                let src_no_over = self.emit_unary(UnaryOp::Not, BOOL, src_over, n)?;
+                let dst_no_over = self.emit_unary(UnaryOp::Not, BOOL, dst_over, n)?;
+                let src_fits = self.list_compare(CompareOp::Le, src_end, src_cap, n);
+                let dst_fits = self.list_compare(CompareOp::Le, dst_end, dst_cap, n);
+                let src_ok = self.list_bool(BinaryOp::BitAnd, src_no_over, src_fits, n);
+                let dst_ok = self.list_bool(BinaryOp::BitAnd, dst_no_over, dst_fits, n);
+                let both_ok = self.list_bool(BinaryOp::BitAnd, src_ok, dst_ok, n);
+                self.require_invariant(both_ok, n);
+                let carrier = self.list_carrier(item, n)?;
+                let emit_copy = |cx: &mut Self| {
+                    let source_copy =
+                        cx.carrier_deref_index(source_header, carrier, vals[1].unwrap(), ty, n);
+                    let target_copy = cx.carrier_deref_index(target_header, carrier, to, ty, n);
+                    cx.inst(
+                        Inst::Copy {
+                            to: target_copy,
+                            from: source_copy,
+                            len: hirsel_core_ir::CopyLen::Elements(count),
+                        },
+                        n,
+                    );
+                };
+                if !matches!(ty, PlaceTy::Declared(_)) {
+                    emit_copy(self);
+                } else {
+                    match self.list_storage(item, n)? {
+                        lists::ListStorage::Empty => {}
+                        lists::ListStorage::Stored => emit_copy(self),
+                        lists::ListStorage::Dynamic(is_zst) => {
+                            let do_copy = self.new_block(&[]);
+                            let after_copy = self.new_block(&[]);
+                            self.list_branch(is_zst, after_copy, do_copy, n);
+                            self.start(do_copy);
+                            emit_copy(self);
+                            self.jump(after_copy, &[], n);
+                            self.start(after_copy);
+                        }
+                    }
+                }
                 self.inst(
                     Inst::Mark {
                         address: source,
@@ -330,6 +377,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     fn slots_finish_list(&mut self, item: TyId, header: ValueId, n: NodeId) -> Option<()> {
         let count = self.read_sequence_word(header, 8, Ty::Scalar(Scalar::U64), n);
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
+        let nonempty = self.list_compare(CompareOp::Ne, count, zero, n);
+        let unmark = self.new_block(&[]);
+        let done = self.new_block(&[]);
+        self.list_branch(nonempty, unmark, done, n);
+        self.start(unmark);
         let (address, ty) = self.slots_at(item, header, zero, n)?;
         self.inst(
             Inst::Unmark {
@@ -340,6 +392,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
+        self.jump(done, &[], n);
+        self.start(done);
         Some(())
     }
 
@@ -430,11 +484,90 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
-        let value = self.list_with_capacity(item, count, result, n)?;
-        // List uses MAX capacity for ZSTs. A ring still needs its requested
-        // capacity, even though its slots occupy no bytes.
-        self.sequence_word(value, 16, Ty::Scalar(Scalar::U64), count, n);
-        Some(value)
+        let list_id = match self.rep(result) {
+            Ok(Rep::Place(id)) => id,
+            Err(what) => {
+                self.gap(n, what);
+                return None;
+            }
+            _ => return None,
+        };
+        let carrier = self.list_carrier(item, n)?;
+        let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
+        let emit_zst_slots = |cx: &mut Self, to: AddressId| -> Option<()> {
+            // List uses MAX capacity for ZSTs. Form a Slice(0..count) from an Empty ZST
+            // carrier so cap == count without any heap allocation or raw cap store, then
+            // reset len to 0.
+            let tmp = cx.new_slot(PlaceTy::Declared(carrier), n);
+            cx.inst(
+                Inst::Carrier {
+                    to: tmp,
+                    kind: hirsel_core_ir::CarrierKind::Empty,
+                },
+                n,
+            );
+            let tmp_ptr = cx.pointer(tmp, n);
+            let tmp_cap = cx.carrier_word(tmp_ptr, carrier, SeqWord::Cap, n);
+            let fits = cx.list_compare(CompareOp::Le, count, tmp_cap, n);
+            cx.require_invariant(fits, n);
+            cx.set_carrier_word(tmp_ptr, carrier, SeqWord::Len, count, n);
+            cx.inst(
+                Inst::Carrier {
+                    to,
+                    kind: hirsel_core_ir::CarrierKind::Slice {
+                        from: tmp,
+                        lo: zero,
+                        hi: count,
+                    },
+                },
+                n,
+            );
+            let out_ptr = cx.pointer(to, n);
+            cx.sequence_word(out_ptr, 8, Ty::Scalar(Scalar::U64), zero, n);
+            Some(())
+        };
+        match self.list_storage(item, n)? {
+            lists::ListStorage::Stored => self.list_with_capacity(item, count, result, n),
+            lists::ListStorage::Empty => {
+                let to = self.result_slot(PlaceTy::Declared(list_id), n);
+                emit_zst_slots(self, to)?;
+                let value = self.pointer(to, n);
+                self.temp(result, Some(value));
+                Some(value)
+            }
+            lists::ListStorage::Dynamic(is_zst) => {
+                let to = self.result_slot(PlaceTy::Declared(list_id), n);
+                let zst_blk = self.new_block(&[]);
+                let stored_blk = self.new_block(&[]);
+                let done = self.new_block(&[]);
+                self.list_branch(is_zst, zst_blk, stored_blk, n);
+                self.start(zst_blk);
+                emit_zst_slots(self, to)?;
+                self.jump(done, &[], n);
+                self.start(stored_blk);
+                let built = self.list_with_capacity(item, count, result, n)?;
+                self.consume(Some(built), n);
+                let src = self.address(
+                    AddressBase::Value(built),
+                    &[],
+                    PlaceTy::Declared(list_id),
+                    n,
+                );
+                self.inst(
+                    Inst::Copy {
+                        to,
+                        from: src,
+                        len: hirsel_core_ir::CopyLen::Whole,
+                    },
+                    n,
+                );
+                self.jump(done, &[], n);
+                self.start(done);
+                let value = self.pointer(to, n);
+                self.temp(result, Some(value));
+                Some(value)
+            }
+        }
     }
 
     fn slots_at(
@@ -444,21 +577,39 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         index: ValueId,
         n: NodeId,
     ) -> Option<(AddressId, PlaceTy)> {
-        let edge = self.edge_field(item, n)?;
-        let storage_ty = self.e.storage_ptr(FieldTy::Seq(Box::new(edge)));
-        let data = self.read_sequence_word(header, 0, storage_ty, n);
-        let stride = self.layout_size(item, false, n)?;
-        let (offset, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, index, stride, n);
+        let carrier = self.list_carrier(item, n)?;
         let place = self.place_ty(item, n)?;
-        let at = self.element_address(item, data, offset, place, n)?;
+        if matches!(place, PlaceTy::Declared(_))
+            && matches!(self.list_storage(item, n)?, lists::ListStorage::Empty)
+        {
+            return Some((self.new_slot(place, n), place));
+        }
+        let cap = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
+        let in_cap = self.list_compare(CompareOp::Lt, index, cap, n);
+        self.require_invariant(in_cap, n);
+        let at = self.element_address(item, header, carrier, index, place, n)?;
         Some((at, place))
     }
 
     fn slots_count(&mut self, header: ValueId, add: bool, by: ValueId, n: NodeId) -> Option<()> {
         let count = self.read_sequence_word(header, 8, Ty::Scalar(Scalar::U64), n);
-        let op = if add { ArithOp::Add } else { ArithOp::Sub };
-        let (count, _) = self.list_arith(op, ArithMode::Wrapping, count, by, n);
-        self.sequence_word(header, 8, Ty::Scalar(Scalar::U64), count, n);
+        let next = if add {
+            let cap = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
+            let (next, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, count, by, n);
+            let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+            let within = self.list_compare(CompareOp::Le, next, cap, n);
+            let ok = self.list_bool(BinaryOp::BitAnd, no_over, within, n);
+            self.require_invariant(ok, n);
+            next
+        } else {
+            let (next, over) = self.list_arith(ArithOp::Sub, ArithMode::Checked, count, by, n);
+            let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+            let within = self.list_compare(CompareOp::Le, next, count, n);
+            let ok = self.list_bool(BinaryOp::BitAnd, no_over, within, n);
+            self.require_invariant(ok, n);
+            next
+        };
+        self.sequence_word(header, 8, Ty::Scalar(Scalar::U64), next, n);
         Some(())
     }
 

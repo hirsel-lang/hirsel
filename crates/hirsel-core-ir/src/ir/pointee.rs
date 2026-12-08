@@ -137,4 +137,8 @@ pub enum CarrierKind {
     },
     /// `{1, 0, 0}` on a `Map` carrier (strong-hash empty sentinel).
     MapStrongEmpty,
+    /// Non-dropping `Seq(u8)` view of `from`'s region-2 map index groups.
+    MapGroups { from: AddressId },
+    /// Non-dropping `Seq(u8)` view of a `FrozenBytes` place `from`.
+    FrozenView { from: AddressId },
 }

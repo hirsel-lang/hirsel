@@ -13,7 +13,12 @@ impl Derive<'_> {
     ) -> Result<(), &'static str> {
         match self.module.types[ty.index()].body.clone() {
             ShapeBody::Record(fs) => {
-                for (i, f) in fs.into_iter().enumerate() {
+                let count = if is_seq_index_row(&self.module.types[ty.index()]) {
+                    1
+                } else {
+                    fs.len()
+                };
+                for (i, f) in fs.into_iter().take(count).enumerate() {
                     let x =
                         c.field_addr(self.module, &mut self.recipes, a, ty, None, i as u32, &f.ty)?;
                     let y =
@@ -24,7 +29,7 @@ impl Derive<'_> {
             ShapeBody::Variant(cs) => {
                 let mut tags = vec![];
                 for p in [a, b] {
-                    let at = c.address(p, PlaceTy::Declared(ty));
+                    let at = c.payload_addr(self.module, p, ty);
                     let tag = c.value(Ty::Scalar(Scalar::U32));
                     c.inst(Inst::Case {
                         result: tag,
@@ -132,34 +137,14 @@ impl Derive<'_> {
                 c.require(on, no);
             }
             FieldTy::Seq(item) => {
-                let data_ty = storage_ptr(self.module, field.clone());
-                let x = c.read_seq_word(a, SeqWord::Data, data_ty);
-                let y = c.read_seq_word(b, SeqWord::Data, data_ty);
                 let len = c.read_seq_word(a, SeqWord::Len, Ty::Scalar(Scalar::U64));
                 let other = c.read_seq_word(b, SeqWord::Len, Ty::Scalar(Scalar::U64));
                 let on = c.compare(CompareOp::Eq, len, other);
                 c.require(on, no);
-                self.equal_sequence(
-                    c,
-                    op,
-                    item,
-                    AddressBase::Value(x),
-                    AddressBase::Value(y),
-                    len,
-                    no,
-                )?;
+                self.equal_sequence(c, op, item, a, b, true, None, no)?;
             }
             FieldTy::Array(item, len) => {
-                let len = c.constant(*len);
-                self.equal_sequence(
-                    c,
-                    op,
-                    item,
-                    AddressBase::Address(a),
-                    AddressBase::Address(b),
-                    len,
-                    no,
-                )?;
+                self.equal_sequence(c, op, item, a, b, false, Some(*len), no)?;
             }
             FieldTy::Box(t) | FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t) => {
                 let nty = node_ptr(self.module, field.clone());
@@ -172,9 +157,8 @@ impl Derive<'_> {
                 c.require(on, no);
             }
             FieldTy::RegionRef(t) => {
-                let nty = byte_storage_ptr(self.module);
-                let x = c.read_at(a, nty);
-                let y = c.read_at(b, nty);
+                let x = c.pointer_of(self.module, a);
+                let y = c.pointer_of(self.module, b);
                 self.equal_type(c, op, TypeId(t.0), x, y, no)?;
             }
             FieldTy::View(inner) => self.equal_field(c, op, inner, a, b, no)?,
@@ -199,24 +183,46 @@ impl Derive<'_> {
         c: &mut Code,
         op: KeyOp,
         item: &FieldTy,
-        a: AddressBase,
-        b: AddressBase,
-        len: ValueId,
+        a: AddressId,
+        b: AddressId,
+        is_seq: bool,
+        fixed_len: Option<u64>,
         no: BlockId,
     ) -> Result<(), &'static str> {
+        let u = Ty::Scalar(Scalar::U64);
         let zero = c.constant(0);
-        let head = c.block(&[Ty::Scalar(Scalar::U64)]);
+        let head = c.block(&[u]);
         let body = c.block(&[]);
         let done = c.block(&[]);
         c.jump(head, &[zero]);
         c.start(head);
         let i = c.params(head)[0];
-        let on = c.compare(CompareOp::Lt, i, len);
-        c.branch(on, body, done);
-        c.start(body);
-        let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let x = c.addr_at(a, &[Step::Index(i)], place);
-        let y = c.addr_at(b, &[Step::Index(i)], place);
+        let (x, y) = if is_seq {
+            let la = c.read_seq_word(a, SeqWord::Len, u);
+            let on_a = c.compare(CompareOp::Lt, i, la);
+            let check_b = c.block(&[]);
+            c.branch(on_a, check_b, done);
+            c.start(check_b);
+            let lb = c.read_seq_word(b, SeqWord::Len, u);
+            let on_b = c.compare(CompareOp::Lt, i, lb);
+            c.branch(on_b, body, done);
+            c.start(body);
+            let place = field_place_ty(self.module, &mut self.recipes, item)?;
+            (
+                c.sub_addr(a, &[Step::Deref, Step::Index(i)], place),
+                c.sub_addr(b, &[Step::Deref, Step::Index(i)], place),
+            )
+        } else {
+            let len = c.constant(fixed_len.unwrap());
+            let on = c.compare(CompareOp::Lt, i, len);
+            c.branch(on, body, done);
+            c.start(body);
+            let place = field_place_ty(self.module, &mut self.recipes, item)?;
+            (
+                c.sub_addr(a, &[Step::Index(i)], place),
+                c.sub_addr(b, &[Step::Index(i)], place),
+            )
+        };
         self.equal_field(c, op, item, x, y, no)?;
         let one = c.constant(1);
         let next = c.binary(BinaryOp::Add, i, one);

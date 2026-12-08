@@ -61,14 +61,28 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             }
             AddressBase::Address(x) => places[x.index()],
         };
+        let mut carrier_cap: Option<u64> = None;
         for step in info.steps.get(&b.pools.steps).unwrap() {
             let (case, field) = match *step {
                 Step::Deref => {
+                    let uw = self.unwrap_at(at);
+                    if let At::Carrier(idx) = uw {
+                        let data = self.load(p, 8);
+                        if matches!(self.carriers[idx], FieldTy::Columns(_) | FieldTy::Map(..)) {
+                            carrier_cap = Some(self.load(p + 16, 8));
+                        } else {
+                            carrier_cap = None;
+                        }
+                        p = data;
+                        at = At::Storage(idx);
+                        continue;
+                    }
+                    carrier_cap = None;
                     let target = self.load(p, 8);
                     if target == 0 {
                         return self.null_walk();
                     }
-                    (p, at) = match at {
+                    (p, at) = match uw {
                         At::Ptr(t) => (target, At::Decl(t)),
                         At::Box(t) => (target, self.at_of(t)),
                         At::Counted(t) => (target + 8, self.at_of(t)),
@@ -78,6 +92,38 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     continue;
                 }
                 Step::Field(f) => match at {
+                    At::Storage(idx) => {
+                        let cap = carrier_cap.expect("multi-region storage deref loads cap");
+                        let region = &self.carrier_regions[idx][f as usize];
+                        let off = region.offset(cap);
+                        if off != 0 {
+                            p += off;
+                        }
+                        at = At::StorageRegion(idx, f);
+                        continue;
+                    }
+                    At::MapEntry(idx) => {
+                        let FieldTy::Map(ref k, ref v) = self.carriers[idx] else {
+                            unreachable!("MapEntry carrier is Map")
+                        };
+                        let me = hirsel_core_layout::map_entry(&self.m.types, &self.recipes, k, v);
+                        match f {
+                            0 => {
+                                p += me.meta;
+                                at = At::Other;
+                            }
+                            1 => {
+                                p += me.key;
+                                at = self.at_field(k);
+                            }
+                            2 => {
+                                p += me.value;
+                                at = self.at_field(v);
+                            }
+                            _ => panic!("map entry has only fields 0, 1, and 2"),
+                        }
+                        continue;
+                    }
                     At::Node(t) => match f {
                         0 => {
                             at = At::Other;
@@ -97,6 +143,18 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                             continue;
                         }
                         _ => panic!("environment block payload is field 1"),
+                    },
+                    At::Locator => match f {
+                        0 => {
+                            at = At::Carrier(0);
+                            continue;
+                        }
+                        1 => {
+                            p += 24;
+                            at = At::Other;
+                            continue;
+                        }
+                        _ => panic!("locator has only fields 0 and 1"),
                     },
                     At::Words => {
                         p += u64::from(f) * 8;
@@ -136,14 +194,31 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     continue;
                 }
                 Step::Index(i) => {
-                    if let At::Array(k) = at {
-                        let (stride, element) = self.array_steps[k];
-                        p += vals[i.index()] * stride;
-                        at = element;
-                    } else {
-                        // Raw storage of elements of the address's type.
-                        p += vals[i.index()] * self.place_size(info.ty);
-                        at = self.at_place(info.ty);
+                    let idx_val = vals[i.index()];
+                    match at {
+                        At::Array(k) => {
+                            let (stride, element) = self.array_steps[k];
+                            p += idx_val * stride;
+                            at = element;
+                        }
+                        At::Storage(ci) => {
+                            let region = &self.carrier_regions[ci][0];
+                            p += idx_val * region.stride;
+                            at = self.at_field(&region.element);
+                        }
+                        At::StorageRegion(ci, r) => {
+                            let region = &self.carrier_regions[ci][r as usize];
+                            p += idx_val * region.stride;
+                            at = match (&self.carriers[ci], r) {
+                                (FieldTy::Map(..), 0) => At::MapEntry(ci),
+                                (FieldTy::Map(..), _) => At::Other,
+                                _ => self.at_field(&region.element),
+                            };
+                        }
+                        _ => {
+                            p += idx_val * self.place_size(info.ty);
+                            at = self.at_place(info.ty);
+                        }
                     }
                     continue;
                 }
@@ -961,6 +1036,43 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         vals[len.index()],
                         vals[capacity.index()],
                     ),
+                    CarrierKind::MapGroups { from } => {
+                        let fp = places[from.index()].0;
+                        self.touch(from, fp, hirsel_core_layout::SEQ_CARRIER as usize, false);
+                        let src_data = self.read_scalar(fp, 8);
+                        let src_cap = self.read_scalar(fp + 16, 8);
+                        if src_cap == 0 || src_data == 0 {
+                            (0, 0, 0)
+                        } else if let Some(map_ft) =
+                            carrier_edge(&self.m.types, b.addresses[from.index()].ty)
+                        {
+                            let regions = hirsel_core_layout::storage::regions(
+                                hirsel_core_layout::PhysicalLayout::Native64,
+                                &self.m.types,
+                                &self.recipes,
+                                map_ft,
+                            )
+                            .expect("wf: map_groups requires a map carrier");
+                            let off = regions[2].offset(src_cap);
+                            let bytes = regions[2].count(src_cap);
+                            (src_data + off, bytes, bytes)
+                        } else {
+                            (0, 0, 0)
+                        }
+                    }
+                    CarrierKind::FrozenView { from } => {
+                        let fp = places[from.index()].0;
+                        self.touch(from, fp, hirsel_core_layout::SEQ_CARRIER as usize, false);
+                        let src_data = self.read_scalar(fp, 8);
+                        let meta = self.read_scalar(fp + 8, 8);
+                        let src_cap = self.read_scalar(fp + 16, 8);
+                        let len = if meta & 1 != 0 { src_cap } else { meta >> 1 };
+                        if len == 0 {
+                            (0, 0, 0)
+                        } else {
+                            (src_data, len, 0)
+                        }
+                    }
                 };
                 self.store(p, 8, data);
                 self.store(p + 8, 8, len);

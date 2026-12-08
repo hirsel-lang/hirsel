@@ -81,6 +81,8 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 self.descriptors[function.index()] = at;
             }
         }
+        self.carriers
+            .push(FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8))));
         for shape in &self.m.types {
             let fields: Vec<&hirsel_core_layout::Field> = match &shape.body {
                 Shaped::Record(f) => f.iter().collect(),
@@ -88,11 +90,52 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             };
             for f in fields {
                 collect_arrays(&f.ty, &mut self.arrays);
+                collect_carriers(&f.ty, &mut self.carriers);
             }
         }
+        self.carrier_regions = self
+            .carriers
+            .iter()
+            .map(|form| {
+                hirsel_core_layout::storage::regions(
+                    hirsel_core_layout::PhysicalLayout::Native64,
+                    &self.m.types,
+                    &self.recipes,
+                    form,
+                )
+                .unwrap_or_default()
+            })
+            .collect();
         self.array_steps = (self.arrays.iter())
             .map(|(e, _)| (self.stride(e), self.at_field(e)))
             .collect();
+    }
+}
+
+fn collect_carriers(ty: &FieldTy, out: &mut Vec<FieldTy>) {
+    match ty {
+        FieldTy::View(inner) | FieldTy::Array(inner, _) | FieldTy::Locator(inner) => {
+            collect_carriers(inner, out);
+        }
+        FieldTy::Seq(e) => {
+            if !out.contains(ty) {
+                out.push(ty.clone());
+            }
+            collect_carriers(e, out);
+        }
+        FieldTy::Columns(_) => {
+            if !out.contains(ty) {
+                out.push(ty.clone());
+            }
+        }
+        FieldTy::Map(k, v) => {
+            if !out.contains(ty) {
+                out.push(ty.clone());
+            }
+            collect_carriers(k, out);
+            collect_carriers(v, out);
+        }
+        _ => {}
     }
 }
 

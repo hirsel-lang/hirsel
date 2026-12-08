@@ -55,39 +55,13 @@ impl Cx<'_, '_, '_> {
         let storage = self.e.byte_storage_ptr();
         let null = self.konst(storage, 0, n)?;
         let empty = self.list_compare(CompareOp::Eq, count, zero, n);
+        let empty_blk = self.new_block(&[]);
         let allocate = self.new_block(&[]);
-        let made = self.new_block(&[storage]);
-        let done = self.new_block(&[]);
-        let yes = self.edge(made, &[null]);
-        let no = self.edge(allocate, &[]);
-        self.end(
-            Terminator::Branch {
-                condition: empty,
-                yes,
-                no,
-            },
-            Some(n),
-        );
-        self.start(allocate);
-        let plan = self.list_plan(bytes, count, None, n)?;
-        let (block, room) = self.list_allocate(&plan, AllocPlace::PrivateBytes, n);
-        let ok = self.list_compare(CompareOp::Ne, block, null, n);
+        let allocated = self.new_block(&[]);
         let refused = self.new_block(&[]);
-        let yes = self.edge(made, &[block]);
-        let no = self.edge(refused, &[]);
-        self.end(
-            Terminator::Branch {
-                condition: ok,
-                yes,
-                no,
-            },
-            Some(n),
-        );
-        self.start(refused);
-        self.list_refused(to, capacity, plan.charge, room, n);
-        self.jump(done, &[], n);
-        self.start(made);
-        let data = self.block_params(made)[0];
+        let done = self.new_block(&[]);
+        self.list_branch(empty, empty_blk, allocate, n);
+        self.start(empty_blk);
         self.inst(
             Inst::SetCase {
                 address: to,
@@ -101,7 +75,47 @@ impl Cx<'_, '_, '_> {
             PlaceTy::Declared(list),
             n,
         );
-        self.list_allocated(output, list, data, count, zero, n);
+        self.inst(
+            Inst::Carrier {
+                to: output,
+                kind: hirsel_core_ir::CarrierKind::Empty,
+            },
+            n,
+        );
+        self.jump(done, &[], n);
+        self.start(allocate);
+        let plan = self.list_plan(bytes, count, None, n)?;
+        let (block, room) = self.list_allocate(&plan, AllocPlace::PrivateBytes, n);
+        let ok = self.list_compare(CompareOp::Ne, block, null, n);
+        self.list_branch(ok, allocated, refused, n);
+        self.start(refused);
+        self.list_refused(to, capacity, plan.charge, room, n);
+        self.jump(done, &[], n);
+        self.start(allocated);
+        self.inst(
+            Inst::SetCase {
+                address: to,
+                case: 0,
+            },
+            n,
+        );
+        let output = self.address(
+            AddressBase::Address(to),
+            &[Step::CaseField { case: 0, field: 0 }],
+            PlaceTy::Declared(list),
+            n,
+        );
+        self.inst(
+            Inst::Carrier {
+                to: output,
+                kind: hirsel_core_ir::CarrierKind::Block {
+                    block,
+                    len: zero,
+                    capacity: count,
+                },
+            },
+            n,
+        );
         self.jump(done, &[], n);
         self.start(done);
         let value = self.pointer(to, n);

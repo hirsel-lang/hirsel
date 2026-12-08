@@ -6,7 +6,7 @@ impl Derive<'_> {
         &mut self,
         c: &mut Code,
         item: &FieldTy,
-        blobs: [ValueId; 2],
+        blobs: [AddressId; 2],
         ats: [ValueId; 2],
         widths: [ValueId; 2],
         count: u64,

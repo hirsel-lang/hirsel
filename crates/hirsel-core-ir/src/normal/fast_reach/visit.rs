@@ -86,7 +86,10 @@ impl FastReachState<'_, '_> {
             Inst::Carrier { to, kind } => {
                 self.visit_address(body, *to, bepoch, slots_seen, addrs_seen);
                 match *kind {
-                    CarrierKind::Slice { from, .. } | CarrierKind::Column { from, .. } => {
+                    CarrierKind::Slice { from, .. }
+                    | CarrierKind::Column { from, .. }
+                    | CarrierKind::MapGroups { from }
+                    | CarrierKind::FrozenView { from } => {
                         self.visit_address(body, from, bepoch, slots_seen, addrs_seen);
                     }
                     CarrierKind::Frame { storage, .. } => {

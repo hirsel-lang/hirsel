@@ -879,39 +879,36 @@ fn packed_iteration_uses_one_cursor_for_variable_records() {
                     align: 8,
                     bytes: blob,
                 });
+                let blob_row = emitter.blob_carrier_row();
                 let g = emitter.module.signatures.len();
-                let g_static = g + 1;
                 let inst = emitter.module.instances.len();
                 let entry = emitter.module.functions.len();
                 let fixture = format!(
                     r#"{}
 sig g{g} = () -> (u64)
-sig g{g_static} = (ptr(static d{data}), u64) -> (ptr(storage seq u8), u64)
 inst n{inst} = app@1/fixture/entry [] []
 fn f{entry} = n{inst} g{g} {{
  slot s0 = t{ty}
  addr a0 = s0 : t{ty}
- addr a1 = a0 field 0 field 0 : ptr(storage seq u8)
+ addr a1 = a0 field 0 field 0 : t{blob_row}
  addr a2 = a0 field 0 field 1 : u64
  b0:
   live s0
-  v0: ptr(static d{data}) = static d{data}
-  v1: u64 = const {blob_len}
-  v2: ptr(storage seq u8), v3: u64 = call rt.static_string g{g_static} (v0, v1)
-  v4: u64 = const 16
+  v0: u64 = const 16
   address a0
   address a1
   address a2
-  store a1, v2
-  store a2, v4
-  v5: u64 = call f{} g{} (&a0)
-  return v5
+  carrier a1 static d{data} len {blob_len}
+  store a2, v0
+  v1: u64 = call f{} g{} (&a0)
+  return v1
 }}
 "#,
                     text::print(&emitter.module),
                     target.0,
                     sig.0,
-                    ty = ty.0
+                    ty = ty.0,
+                    blob_row = blob_row.0
                 );
                 let mut module = text::parse(&fixture).unwrap();
                 module.intern();

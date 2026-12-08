@@ -1,18 +1,8 @@
 //! An address's steps: each index is an integer, a carrier word is a leaf, and
-//! a field step lands on a place whose declared row the walk from its root
-//! knows, as both native engines walk it. A record field typed as a holder
-//! (`arc t`, a box) is a counted or boxed pointer, not `t`'s row: a field of
-//! the payload follows a `deref` step, or a place rooted at the payload itself.
-//! Only a place that holds a pointer is dereferenced.
-//!
-//! Where a walk from a slot knows the place it reaches, an instruction that
-//! relies on an address's stated type (a read, a store, a drop, a loan)
-//! requires the two to agree ([`agrees`]). That catches producer mistakes; it
-//! is not a boundary against a hostile producer. A `byte` or `index` step
-//! takes its place from the address's stated type, even on a walk from a slot
-//! (`slot s0 = u8`, `s0 index v : u64` stores 8 bytes into 1), and a walk from
-//! a pointer value knows nothing of its pointee, so both are the producer's
-//! word.
+//! every step is typed by the place before it, as the engines walk it. A record
+//! field typed as a holder (`box t`, `arc t`, a resource/region row, or a
+//! sequence carrier) is dereferenced to enter its payload or storage. Every
+//! address agrees with its walk ([`agrees`]).
 
 use super::{Ctx, R, need};
 use crate::decode::Debit;
@@ -39,19 +29,25 @@ pub(super) enum At {
     Pack(SigId),
     Array(FieldTy, u64),
     Value(Ty),
-    /// A field form with no row of its own (a carrier, a handle, a callable).
+    /// A field form with no row of its own (a carrier, a handle, a callable, a locator).
     Field(FieldTy),
-    /// Behind a `Storage` pointer value (last remaining untyped base until slice 5).
-    Untyped,
+    /// The storage block entered by `deref` on a carrier (`Seq`, `Columns`, `Map`).
+    Storage(FieldTy),
+    /// One region of a multi-region carrier's storage (`Columns` or `Map`), picked by `field k`.
+    StorageRegion {
+        form: FieldTy,
+        region: u32,
+    },
+    /// One entry `(meta: u64, key: K, value: V)` of a `Map(K, V)`'s region 0.
+    MapEntry(FieldTy, FieldTy),
 }
 
-/// An address's place, whether the walk to it is typed from its root, whether
-/// the place is read-only, and, for each `deref` step from there in step order,
-/// the counted node type it enters (`None` for a box, or a walk from a pointer value).
+/// An address's place, whether the place is read-only, and, for each `deref`
+/// step from there in step order, the counted node type it enters (`None` for
+/// a box, carrier, or a walk from a pointer value).
 #[derive(Clone)]
 pub(super) struct Walked {
     pub(super) at: At,
-    pub(super) typed: bool,
     pub(super) readonly: bool,
     pub(super) counted: Vec<Option<TypeId>>,
 }
@@ -97,34 +93,34 @@ pub(super) fn byte_storage_pt(m: &Module) -> Option<PtId> {
         .map(|idx| PtRef(idx as u32))
 }
 
-fn pointee_walk(m: &Module, pt: PtId, i: usize) -> Result<(At, bool, bool), String> {
+fn pointee_walk(m: &Module, pt: PtId, i: usize) -> Result<(At, bool), String> {
     let p = m
         .pointees
         .get(pt.index())
         .ok_or_else(|| format!("a{i}: unknown pointee p{}", pt.0))?;
     match p {
-        Pointee::Place(place) => Ok((stated(m, *place), true, false)),
-        Pointee::Node(FieldTy::Inline(t)) => Ok((At::Declared(TypeId(t.0)), true, false)),
-        Pointee::Node(FieldTy::Box(t)) => Ok((held(m, TypeId(t.0)), true, false)),
+        Pointee::Place(place) => Ok((stated(m, *place), false)),
+        Pointee::Node(FieldTy::Inline(t)) => Ok((At::Declared(TypeId(t.0)), false)),
+        Pointee::Node(FieldTy::Box(t)) => Ok((held(m, TypeId(t.0)), false)),
         Pointee::Node(f @ (FieldTy::Rc(_) | FieldTy::Arc(_) | FieldTy::Shared(_))) => {
-            Ok((At::Node(f.clone()), true, false))
+            Ok((At::Node(f.clone()), false))
         }
         Pointee::Node(f) => Err(format!("a{i}: invalid node pointee {f:?}")),
-        Pointee::Env(t) => Ok((At::Env(*t), true, false)),
+        Pointee::Env(t) => Ok((At::Env(*t), false)),
         Pointee::Static(d) => match m.statics.get(d.index()) {
-            Some(Static::Aggregate { ty, .. }) => Ok((held(m, *ty), true, true)),
+            Some(Static::Aggregate { ty, .. }) => Ok((held(m, *ty), true)),
             Some(Static::Computed {
                 ty: FieldTy::Inline(t),
                 ..
-            }) => Ok((held(m, TypeId(t.0)), true, true)),
-            Some(Static::Bytes { .. } | Static::Computed { .. }) => {
-                Ok((At::Static(*d), true, true))
-            }
+            }) => Ok((held(m, TypeId(t.0)), true)),
+            Some(Static::Bytes { .. } | Static::Computed { .. }) => Ok((At::Static(*d), true)),
             None => Err(format!("a{i}: unknown static d{}", d.0)),
         },
-        Pointee::Descriptor(g) => Ok((At::Descriptor(*g), true, true)),
-        Pointee::Pack(g) => Ok((At::Pack(*g), true, true)),
-        Pointee::Storage(_) => Ok((At::Untyped, false, false)),
+        Pointee::Descriptor(g) => Ok((At::Descriptor(*g), true)),
+        Pointee::Pack(g) => Ok((At::Pack(*g), true)),
+        Pointee::Storage(_) => Err(format!(
+            "a{i}: a storage pointer is walked from its carrier"
+        )),
         Pointee::Function(_) | Pointee::PackSlot(_) | Pointee::PackEntry(_) | Pointee::Token(_) => {
             Err(format!("a{i}: base pointer cannot be walked"))
         }
@@ -163,17 +159,19 @@ pub(super) fn agrees(m: &Module, at: &At, ty: PlaceTy) -> bool {
     let (walked, stated) = (unwrap(m, at.clone()), unwrap(m, stated(m, ty)));
     let pt_is = |pt: PtId, want: &Pointee| m.pointees.get(pt.index()) == Some(want);
     match (&walked, &stated) {
-        (At::Untyped, _) => true,
         _ if walked == stated => true,
-        (At::Pointer(FieldTy::Inline(t)), At::Value(Ty::Ptr(pt)))
-            if m.types
-                .get(t.index())
-                .is_some_and(|r| r.repr == Repr::Region) =>
-        {
-            pt_is(
-                *pt,
-                &Pointee::Storage(FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8)))),
-            )
+        (At::MapEntry(k, v), At::Declared(t)) | (At::Declared(t), At::MapEntry(k, v)) => {
+            m.types.get(t.index()).is_some_and(|r| {
+                r.repr == Repr::Own
+                    && matches!(
+                        &r.body,
+                        RowBody::Record(fs)
+                            if fs.len() == 3
+                                && fs[0].ty == FieldTy::Scalar(Scalar::U64)
+                                && fs[1].ty == *k
+                                && fs[2].ty == *v
+                    )
+            })
         }
         (At::Pointer(ft) | At::Counted(ft), At::Value(Ty::Ptr(pt))) => {
             pt_is(*pt, &Pointee::Node(ft.clone()))
@@ -228,7 +226,12 @@ pub(super) fn agrees(m: &Module, at: &At, ty: PlaceTy) -> bool {
 impl Ctx<'_> {
     /// The type an instruction may rely on address `a` to name.
     pub(super) fn place(&self, a: AddressId) -> Result<PlaceTy, String> {
-        let ty = self.range(a)?;
+        let ty = self
+            .b
+            .addresses
+            .get(a.index())
+            .map(|a| a.ty)
+            .ok_or_else(|| format!("a{} out of range", a.0))?;
         if let Some(Some(at)) = self.disagrees.get(a.index()) {
             let extra = match ty {
                 PlaceTy::Declared(t) => self
@@ -246,19 +249,10 @@ impl Ctx<'_> {
         }
         Ok(ty)
     }
-    /// Address `a`'s stated type, for an instruction that takes only its bytes
-    /// (`address`, `pointer`, a `copy` of a stated length).
-    pub(super) fn range(&self, a: AddressId) -> Result<PlaceTy, String> {
-        self.b
-            .addresses
-            .get(a.index())
-            .map(|a| a.ty)
-            .ok_or_else(|| format!("a{} out of range", a.0))
-    }
 }
 
-/// Each address's [`describe`]d place where its walk is typed and its stated
-/// type disagrees ([`agrees`]), else `None`.
+/// Each address's [`describe`]d place where its stated type disagrees with its
+/// walk ([`agrees`]), else `None`.
 pub(super) fn disagreements(
     m: &Module,
     b: &Body,
@@ -270,7 +264,7 @@ pub(super) fn disagreements(
     out.extend(
         ats.iter()
             .zip(&b.addresses)
-            .map(|(w, a)| (w.typed && !agrees(m, &w.at, a.ty)).then(|| describe(m, &w.at))),
+            .map(|(w, a)| (!agrees(m, &w.at, a.ty)).then(|| describe(m, &w.at))),
     );
     Ok(())
 }
@@ -303,13 +297,11 @@ pub(super) fn address(
     let steps = a.steps.get(&b.pools.steps).ok_or("steps out of pool")?;
     let Walked {
         mut at,
-        mut typed,
         mut readonly,
         mut counted,
     } = match a.base {
         AddressBase::Slot(s) => Walked {
             at: stated(m, b.slots[s.index()]),
-            typed: true,
             readonly: false,
             counted: Vec::new(),
         },
@@ -323,10 +315,9 @@ pub(super) fn address(
             else {
                 return Err(format!("a{i}: base is not a pointer"));
             };
-            let (at, typed, readonly) = pointee_walk(m, pt, i)?;
+            let (at, readonly) = pointee_walk(m, pt, i)?;
             Walked {
                 at,
-                typed,
                 readonly,
                 counted: Vec::new(),
             }
@@ -346,7 +337,26 @@ pub(super) fn address(
                     format!("a{i}: index is not an integer")
                 })?;
                 match (*s, at) {
-                    (Step::Byte(_), At::Untyped) => At::Untyped,
+                    (Step::Byte(_), At::Storage(FieldTy::Seq(e)))
+                        if *e == FieldTy::Scalar(Scalar::U8) =>
+                    {
+                        need(crate::ir::runtime_types::is_plain_place(m, a.ty), || {
+                            format!("a{i}: byte step into non-plain place")
+                        })?;
+                        stated(m, a.ty)
+                    }
+                    (
+                        Step::Byte(_),
+                        At::StorageRegion {
+                            form: FieldTy::Map(..),
+                            region: 2,
+                        },
+                    ) => {
+                        need(crate::ir::runtime_types::is_plain_place(m, a.ty), || {
+                            format!("a{i}: byte step into non-plain place")
+                        })?;
+                        stated(m, a.ty)
+                    }
                     (Step::Byte(_), At::Static(_) | At::Descriptor(_)) => {
                         need(crate::ir::runtime_types::is_plain_place(m, a.ty), || {
                             format!("a{i}: non-plain byte step into static or descriptor")
@@ -364,7 +374,41 @@ pub(super) fn address(
                             "a{i}: byte step into a word, carrier, or headed block"
                         ));
                     }
-                    (Step::Index(_), At::Untyped) => At::Untyped,
+                    (Step::Index(_), At::Storage(FieldTy::Seq(e))) => field_at(m, &e),
+                    (
+                        Step::Index(_),
+                        At::StorageRegion {
+                            form: FieldTy::Columns(row),
+                            region,
+                        },
+                    ) => {
+                        let cols = hirsel_core_layout::columns(&m.types, &row);
+                        let col = cols
+                            .get(region as usize)
+                            .ok_or_else(|| format!("a{i}: column region {region} out of range"))?;
+                        field_at(m, col)
+                    }
+                    (
+                        Step::Index(_),
+                        At::StorageRegion {
+                            form: FieldTy::Map(k, v),
+                            region: 0,
+                        },
+                    ) => At::MapEntry(*k, *v),
+                    (
+                        Step::Index(_),
+                        At::StorageRegion {
+                            form: FieldTy::Map(..),
+                            region: 1,
+                        },
+                    ) => At::Value(Ty::Scalar(Scalar::U64)),
+                    (
+                        Step::Index(_),
+                        At::StorageRegion {
+                            form: FieldTy::Map(..),
+                            region: 2,
+                        },
+                    ) => At::Value(Ty::Scalar(Scalar::U8)),
                     (Step::Index(_), cur) => match unwrap(m, cur) {
                         At::Array(e, _) => field_at(m, &e),
                         _ => {
@@ -389,8 +433,7 @@ pub(super) fn address(
                 let ok = match (w, &carrier, a.ty) {
                     (
                         SeqWord::Len | SeqWord::Cap,
-                        At::Untyped
-                        | At::Field(FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)),
+                        At::Field(FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)),
                         PlaceTy::Value(Ty::Scalar(Scalar::U64)),
                     ) => true,
                     (
@@ -398,9 +441,6 @@ pub(super) fn address(
                         At::Field(ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))),
                         PlaceTy::Value(Ty::Ptr(pt)),
                     ) => m.pointees.get(pt.index()) == Some(&Pointee::Storage(ft.clone())),
-                    (SeqWord::Data, At::Untyped, PlaceTy::Value(Ty::Ptr(pt))) => {
-                        matches!(m.pointees.get(pt.index()), Some(Pointee::Storage(_)))
-                    }
                     _ => false,
                 };
                 need(ok, || {
@@ -410,7 +450,7 @@ pub(super) fn address(
                 })?;
                 stated(m, a.ty)
             }
-            Step::Deref => match at {
+            Step::Deref => match unwrap(m, at) {
                 At::Pointer(FieldTy::Inline(t)) => {
                     counted.push(None);
                     if m.types
@@ -429,16 +469,15 @@ pub(super) fn address(
                     counted.push(Some(TypeId(t.0)));
                     held(m, TypeId(t.0))
                 }
+                At::Field(ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))) => {
+                    counted.push(None);
+                    At::Storage(ft)
+                }
                 At::Value(Ty::Ptr(pt)) => {
                     counted.push(None);
-                    let (next_at, next_typed, next_ro) = pointee_walk(m, pt, i)?;
-                    typed = next_typed;
+                    let (next_at, next_ro) = pointee_walk(m, pt, i)?;
                     readonly |= next_ro;
                     next_at
-                }
-                At::Untyped => {
-                    counted.push(None);
-                    At::Untyped
                 }
                 _ => return Err(format!("a{i}: deref of a place that holds no pointer")),
             },
@@ -452,6 +491,31 @@ pub(super) fn address(
                         .ok_or_else(|| format!("a{i}: t{} has no such field", t.0))?;
                     field_at(m, &field.ty)
                 }
+                At::Storage(FieldTy::Columns(row)) => {
+                    let cols = hirsel_core_layout::columns(&m.types, &row);
+                    need((f as usize) < cols.len(), || {
+                        format!("a{i}: column region {f} out of range")
+                    })?;
+                    At::StorageRegion {
+                        form: FieldTy::Columns(row),
+                        region: f,
+                    }
+                }
+                At::Storage(ft @ FieldTy::Map(..)) => {
+                    need(f < 3, || {
+                        format!("a{i}: map storage has only regions 0, 1, and 2")
+                    })?;
+                    At::StorageRegion {
+                        form: ft,
+                        region: f,
+                    }
+                }
+                At::MapEntry(k, v) => match f {
+                    0 => At::Value(Ty::Scalar(Scalar::U64)),
+                    1 => field_at(m, &k),
+                    2 => field_at(m, &v),
+                    _ => return Err(format!("a{i}: map entry has only fields 0, 1, and 2")),
+                },
                 At::Node(FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t)) => match f {
                     0 => {
                         readonly = true;
@@ -471,12 +535,7 @@ pub(super) fn address(
                     | FieldTy::SeqSpan(_)
                     | FieldTy::IndexedSpan(_),
                 ) => match f {
-                    0 => {
-                        let pt = byte_storage_pt(m).ok_or_else(|| {
-                            format!("a{i}: locator field 0 needs byte storage pointee")
-                        })?;
-                        At::Value(Ty::Ptr(pt))
-                    }
+                    0 => At::Field(FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8)))),
                     1 => At::Value(Ty::Scalar(Scalar::U64)),
                     _ => return Err(format!("a{i}: locator has only fields 0 and 1")),
                 },
@@ -506,26 +565,11 @@ pub(super) fn address(
             }
         };
     }
-    // Behind a storage pointer the stated type is the producer's until slice 5.
-    if at == At::Untyped {
-        at = match a.ty {
-            PlaceTy::Declared(t) => At::Declared(t),
-            PlaceTy::Value(v) => At::Value(v),
-        };
-        ats.push(Walked {
-            at,
-            typed: false,
-            readonly,
-            counted,
-        });
-    } else {
-        ats.push(Walked {
-            at,
-            typed,
-            readonly,
-            counted,
-        });
-    }
+    ats.push(Walked {
+        at,
+        readonly,
+        counted,
+    });
     Ok(())
 }
 
@@ -668,7 +712,7 @@ pub(super) fn check_allocation_place(c: &mut Ctx, place: AllocPlace) -> R {
             || "byte backing partner must be byte storage".into(),
         )?,
         AllocPlace::LentFrame(addr) => {
-            c.range(addr)?;
+            c.place(addr)?;
         }
         AllocPlace::Current
         | AllocPlace::PrivateBytes

@@ -40,6 +40,8 @@ struct MemFacts {
     carrier_words: BTreeMap<(Pl, CarrierWord), BTreeSet<Term>>,
     /// Value(s) equal to the current contents of a private `u64` slot.
     slot_u64: BTreeMap<usize, BTreeSet<Term>>,
+    /// Pending `grow` result `v` -> `(carrier_pl, new_capacity)`: applied as `Is(cap, C.cap)` on `v != null`.
+    pending_grow: BTreeMap<u32, (Pl, Term)>,
 }
 
 impl MemFacts {
@@ -75,12 +77,19 @@ impl MemFacts {
             changed |= vs.len() != before;
             !vs.is_empty()
         });
+        self.pending_grow.retain(|k, v| {
+            let keep = other.pending_grow.get(k) == Some(v);
+            changed |= !keep;
+            keep
+        });
         changed
     }
 
     fn forget_val(&mut self, v: u32) {
         self.case_vals.remove(&v);
+        self.pending_grow.remove(&v);
         let tv = Term::Val(v);
+        self.pending_grow.retain(|_, (_, cap)| *cap != tv);
         self.carrier_words.retain(|_, vs| {
             vs.remove(&tv);
             !vs.is_empty()
@@ -319,12 +328,7 @@ pub(super) fn check(
             continue;
         };
         let insts = b.blocks[bi].insts.get(&b.insts).unwrap_or_default();
-        let needs_verify = insts.iter().any(|i| {
-            matches!(
-                i,
-                Inst::Address { .. } | Inst::Copy { .. } | Inst::Move { .. }
-            )
-        });
+        let needs_verify = insts.iter().any(analysis::needs_fact_verify);
         if !needs_verify {
             continue;
         }
@@ -332,10 +336,7 @@ pub(super) fn check(
         analysis.deduce_cases(&mut st);
         for inst in insts {
             scratch.check()?;
-            if matches!(
-                inst,
-                Inst::Address { .. } | Inst::Copy { .. } | Inst::Move { .. }
-            ) {
+            if analysis::needs_fact_verify(inst) {
                 if analysis.verify_inst(bi, &st, inst).is_err() {
                     // Ensure derived facts from recent instructions inside this block are closed.
                     close_lemmas(&mut st.val, &analysis.adds, &analysis.subs);

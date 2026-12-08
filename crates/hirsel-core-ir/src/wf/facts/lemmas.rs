@@ -52,6 +52,8 @@ pub(super) struct ValueFacts {
     pub(super) eq: BTreeSet<(Term, Term)>,
     pub(super) ne: BTreeSet<(Term, Term)>,
     pub(super) non_null: BTreeSet<u32>,
+    /// Allocated capacity/byte bound of a storage pointer value (`Inst::Alloc` / `StaticString`).
+    pub(super) alloc_bound: BTreeMap<u32, Term>,
     /// `(result, left, right)` where `result = left + right` did not wrap in `u64`.
     pub(super) no_wrap_add: BTreeSet<(u32, Term, Term)>,
     /// `(start, len, bound)` meaning `start + len <= bound` without `u64` wrap.
@@ -105,6 +107,10 @@ impl ValueFacts {
             self.lt.insert((a, b));
             self.le.insert((a, b));
             self.add_ne(a, b);
+            if !matches!(b, Term::Const(_)) {
+                self.lt.insert((Term::Const(0), b));
+                self.le.insert((Term::Const(1), b));
+            }
             if let Term::Const(x) = ca
                 && x < u64::MAX
                 && !matches!(b, Term::Const(_))
@@ -284,6 +290,9 @@ impl ValueFacts {
         if cl == Term::Const(0) && self.proves_le(start, bound) {
             return true;
         }
+        if cl == Term::Const(1) && self.proves_lt(start, bound) {
+            return true;
+        }
         if cs == Term::Const(0) && self.proves_le(len, bound) {
             return true;
         }
@@ -394,6 +403,10 @@ impl ValueFacts {
         let before = self.non_null.len();
         self.non_null.retain(|x| other.non_null.contains(x));
         changed |= self.non_null.len() != before;
+        let before = self.alloc_bound.len();
+        self.alloc_bound
+            .retain(|k, v| other.alloc_bound.get(k) == Some(v));
+        changed |= self.alloc_bound.len() != before;
         let before = self.no_wrap_add.len();
         self.no_wrap_add.retain(|x| other.no_wrap_add.contains(x));
         changed |= self.no_wrap_add.len() != before;
@@ -411,6 +424,8 @@ impl ValueFacts {
         self.eq.retain(|&(a, b)| a != t && b != t);
         self.ne.retain(|&(a, b)| a != t && b != t);
         self.non_null.remove(&v);
+        self.alloc_bound.remove(&v);
+        self.alloc_bound.retain(|_, b| *b != t);
         self.no_wrap_add
             .retain(|&(r, a, b)| r != v && a != t && b != t);
         self.range_in
@@ -453,6 +468,11 @@ impl ValueFacts {
             }
             if snap.non_null.contains(&a) {
                 self.non_null.insert(p);
+            }
+            if let Some(&bound) = snap.alloc_bound.get(&a)
+                && let Some(nb) = map_term(bound, &old_p)
+            {
+                self.alloc_bound.insert(p, nb);
             }
         }
         for &(x, y) in &snap.lt {

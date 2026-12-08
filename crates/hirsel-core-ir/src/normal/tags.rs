@@ -149,6 +149,8 @@ tags!(CarrierKind {
     7 => DescriptorRevision { descriptor },
     8 => Frame { storage, len, capacity },
     9 => MapStrongEmpty,
+    10 => MapGroups { from },
+    11 => FrozenView { from },
 });
 
 tags!(hirsel_core_layout::Body {

@@ -8,6 +8,230 @@ pub(super) enum WriteKind {
     SeqWord(SeqWord),
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum StorageAccess {
+    /// `Step::Index(idx)` on `Seq`, `Columns`, or `Map` region 0 (bound: `carrier.len` or `carrier.cap`).
+    Index { carrier: Pl, idx: ValueId },
+    /// `Step::Index(idx)` on `Map` region 1 (4 `u64` words; requires `idx < 4` and `cap > 0`).
+    MapHeader { carrier: Pl, idx: ValueId },
+    /// `Step::Byte(off)` on `u8` storage of `Seq(u8)` (bound: `carrier.len` or `carrier.cap`).
+    Byte { carrier: Pl, off: ValueId },
+    /// Direct `Map` region 2 access (must use `CarrierKind::MapGroups` instead).
+    DirectMapGroups,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct AddrStorage {
+    pub(super) prefix: Vec<StorageAccess>,
+    pub(super) trailing: Option<StorageAccess>,
+    pub(super) last_carrier: Option<Pl>,
+}
+
+pub(super) fn compute_addr_storage(
+    m: &Module,
+    b: &Body,
+    ats: &[Walked],
+    addr_pl: &[Pl],
+    scratch: &Debit<'_>,
+) -> Result<Vec<AddrStorage>, Error> {
+    let mut addr_storage: Vec<AddrStorage> = Vec::new();
+    scratch.reserve(&mut addr_storage, b.addresses.len())?;
+    for i in 0..b.addresses.len() {
+        scratch.check()?;
+        let info = &b.addresses[i];
+        let steps = info.steps.get(&b.pools.steps).unwrap_or_default();
+        let mut st_acc = match info.base {
+            AddressBase::Address(x) => {
+                let mut inherited = addr_storage[x.index()].clone();
+                if !steps.is_empty()
+                    && let Some(t) = inherited.trailing.take()
+                {
+                    inherited.prefix.push(t);
+                }
+                inherited
+            }
+            _ => AddrStorage::default(),
+        };
+        let mut at = match info.base {
+            AddressBase::Slot(s) => Some(places::stated(m, b.slots[s.index()])),
+            AddressBase::Address(x) => Some(ats[x.index()].at.clone()),
+            AddressBase::Value(v) => match b.values[v.index()] {
+                Ty::Ptr(pt) => pointee_at(m, pt),
+                _ => None,
+            },
+        };
+        let mut pl = match info.base {
+            AddressBase::Slot(s) => Pl {
+                root: s.index(),
+                steps: Vec::new(),
+                cut: false,
+            },
+            AddressBase::Address(x) => addr_pl[x.index()].clone(),
+            AddressBase::Value(v) => base_value_pl(b, ats, v, addr_pl),
+        };
+        let counted_start = match info.base {
+            AddressBase::Address(x) => ats[x.index()].counted.len(),
+            _ => 0,
+        };
+        let mut deref_i = counted_start;
+        let mut cur_carrier = st_acc.last_carrier.clone();
+        for (si, s) in steps.iter().enumerate() {
+            let is_last = si + 1 == steps.len();
+            let Some(cur_at) = at.take() else { break };
+            match *s {
+                Step::Deref => {
+                    let uw = places::unwrap(m, cur_at.clone());
+                    if matches!(
+                        uw,
+                        At::Field(FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))
+                    ) {
+                        cur_carrier = Some(pl.clone());
+                    } else {
+                        cur_carrier = None;
+                    }
+                    let node = ats[i]
+                        .counted
+                        .get(deref_i)
+                        .copied()
+                        .flatten()
+                        .map_or(0, |t| t.0 + 1);
+                    deref_i += 1;
+                    at = deref_at(m, cur_at);
+                    enter(&mut pl, node);
+                }
+                Step::Field(f) => {
+                    let transparent = f == 0
+                        && matches!(
+                            cur_at,
+                            At::Declared(t) if is_sole_carrier_wrapper(m, t)
+                        )
+                        || (f == 0
+                            && matches!(
+                                cur_at,
+                                At::Field(FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))
+                            ));
+                    at = field_step_at(m, cur_at, f);
+                    if !transparent {
+                        step(&mut pl, s);
+                    }
+                }
+                Step::CaseField { case, field: f } => {
+                    if let At::Declared(t) = cur_at
+                        && let Some(fs) = m.types[t.index()].fields(Some(case))
+                        && let Some(field) = fs.get(f as usize)
+                    {
+                        at = Some(places::field_at(m, &field.ty));
+                    }
+                    cur_carrier = None;
+                    step(&mut pl, s);
+                }
+                Step::Element(_) => {
+                    if let At::Array(e, _) = cur_at {
+                        at = Some(places::field_at(m, &e));
+                    }
+                    cur_carrier = None;
+                    step(&mut pl, s);
+                }
+                Step::Seq(_) => {
+                    at = Some(places::stated(m, info.ty));
+                    cur_carrier = None;
+                    step(&mut pl, s);
+                }
+                Step::Index(idx) => {
+                    let push_acc = |acc: StorageAccess, st_acc: &mut AddrStorage| {
+                        if is_last {
+                            st_acc.trailing = Some(acc);
+                        } else {
+                            st_acc.prefix.push(acc);
+                        }
+                    };
+                    match cur_at {
+                        At::Storage(FieldTy::Seq(e)) => {
+                            if let Some(c) = cur_carrier.clone() {
+                                push_acc(StorageAccess::Index { carrier: c, idx }, &mut st_acc);
+                            }
+                            at = Some(places::field_at(m, &e));
+                        }
+                        At::StorageRegion {
+                            form: FieldTy::Columns(ref row),
+                            region,
+                        } => {
+                            if let Some(c) = cur_carrier.clone() {
+                                push_acc(StorageAccess::Index { carrier: c, idx }, &mut st_acc);
+                            }
+                            let cols = hirsel_core_layout::columns(&m.types, row);
+                            at = cols
+                                .get(region as usize)
+                                .map(|col| places::field_at(m, col));
+                        }
+                        At::StorageRegion {
+                            form: FieldTy::Map(k, v),
+                            region: 0,
+                        } => {
+                            if let Some(c) = cur_carrier.clone() {
+                                push_acc(StorageAccess::Index { carrier: c, idx }, &mut st_acc);
+                            }
+                            at = Some(At::MapEntry(*k, *v));
+                        }
+                        At::StorageRegion {
+                            form: FieldTy::Map(..),
+                            region: 1,
+                        } => {
+                            if let Some(c) = cur_carrier.clone() {
+                                push_acc(StorageAccess::MapHeader { carrier: c, idx }, &mut st_acc);
+                            }
+                            at = Some(At::Value(Ty::Scalar(Scalar::U64)));
+                        }
+                        At::StorageRegion {
+                            form: FieldTy::Map(..),
+                            region: 2,
+                        } => {
+                            push_acc(StorageAccess::DirectMapGroups, &mut st_acc);
+                            at = Some(At::Value(Ty::Scalar(Scalar::U8)));
+                        }
+                        other => {
+                            if let At::Array(e, _) = places::unwrap(m, other) {
+                                at = Some(places::field_at(m, &e));
+                            }
+                        }
+                    }
+                    cur_carrier = None;
+                    step(&mut pl, s);
+                }
+                Step::Byte(off) => {
+                    let push_acc = |acc: StorageAccess, st_acc: &mut AddrStorage| {
+                        if is_last {
+                            st_acc.trailing = Some(acc);
+                        } else {
+                            st_acc.prefix.push(acc);
+                        }
+                    };
+                    match cur_at {
+                        At::Storage(FieldTy::Seq(ref e)) if **e == FieldTy::Scalar(Scalar::U8) => {
+                            if let Some(c) = cur_carrier.clone() {
+                                push_acc(StorageAccess::Byte { carrier: c, off }, &mut st_acc);
+                            }
+                        }
+                        At::StorageRegion {
+                            form: FieldTy::Map(..),
+                            region: 2,
+                        } => {
+                            push_acc(StorageAccess::DirectMapGroups, &mut st_acc);
+                        }
+                        _ => {}
+                    }
+                    at = Some(places::stated(m, info.ty));
+                    cur_carrier = None;
+                    step(&mut pl, s);
+                }
+            }
+        }
+        st_acc.last_carrier = cur_carrier;
+        addr_storage.push(st_acc);
+    }
+    Ok(addr_storage)
+}
+
 pub(super) fn negate_cmp(op: CompareOp) -> CompareOp {
     match op {
         CompareOp::Eq => CompareOp::Ne,
@@ -19,14 +243,55 @@ pub(super) fn negate_cmp(op: CompareOp) -> CompareOp {
     }
 }
 
-pub(super) fn build_pl(b: &Body, ats: &[Walked], roots: &Roots, a: AddressId) -> Pl {
-    let Some((base, steps)) = roots.resolve(b, a) else {
-        return Pl {
-            root: usize::MAX,
-            steps: Vec::new(),
-            cut: true,
+pub(super) fn is_sole_carrier_wrapper(m: &Module, t: TypeId) -> bool {
+    let mut cur = t;
+    for _ in 0..8 {
+        let Some(row) = m.types.get(cur.index()) else {
+            return false;
         };
+        if !matches!(row.repr, Repr::Own | Repr::Scoped) {
+            return false;
+        }
+        let hirsel_core_layout::Body::Record(fs) = &row.body else {
+            return false;
+        };
+        if fs.len() != 1 {
+            return false;
+        }
+        match fs[0].ty.projection_type(&m.types) {
+            FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..) => return true,
+            FieldTy::Inline(inner) => cur = TypeId(inner.0),
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub(super) fn build_pl(m: &Module, b: &Body, ats: &[Walked], roots: &Roots, a: AddressId) -> Pl {
+    let mut chunks: Vec<(bool, &[Step])> = Vec::new();
+    let mut cur = a;
+    let base = loop {
+        let Some(info) = b.addresses.get(cur.index()) else {
+            return Pl {
+                root: usize::MAX,
+                steps: Vec::new(),
+                cut: true,
+            };
+        };
+        let steps = info.steps.get(&b.pools.steps).unwrap_or_default();
+        match roots.up(b, cur) {
+            Some((x, hop)) => {
+                let loaded = matches!(hop, Some(super::super::roots::Hop::Loaded));
+                chunks.push((loaded, steps));
+                cur = x;
+            }
+            None => {
+                chunks.push((false, steps));
+                break info.base;
+            }
+        }
     };
+    chunks.reverse();
     let root = match base {
         AddressBase::Slot(s) => s.index(),
         AddressBase::Value(v) => b.slots.len() + v.index(),
@@ -37,13 +302,90 @@ pub(super) fn build_pl(b: &Body, ats: &[Walked], roots: &Roots, a: AddressId) ->
         steps: Vec::new(),
         cut: false,
     };
+    let mut at = match base {
+        AddressBase::Slot(s) => Some(places::stated(m, b.slots[s.index()])),
+        AddressBase::Address(x) => Some(ats[x.index()].at.clone()),
+        AddressBase::Value(v) => match b.values[v.index()] {
+            Ty::Ptr(pt) => pointee_at(m, pt),
+            _ => None,
+        },
+    };
     let mut derefs = ats[a.index()].counted.iter().copied();
-    for s in &steps {
-        if *s == Step::Deref {
-            let node = derefs.next().flatten().map_or(0, |t| t.0 + 1);
+    for (loaded, steps) in chunks {
+        if loaded {
+            let cur_at = at.take();
+            let node = match &cur_at {
+                Some(At::Counted(FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t))) => t.0 + 1,
+                _ => 0,
+            };
             enter(&mut pl, node);
-        } else {
-            step(&mut pl, s);
+            at = cur_at.and_then(|c| match places::unwrap(m, c) {
+                At::Counted(f @ (FieldTy::Rc(_) | FieldTy::Arc(_) | FieldTy::Shared(_))) => {
+                    Some(At::Node(f))
+                }
+                other => deref_at(m, other),
+            });
+        }
+        for s in steps {
+            let cur_at = at.take();
+            if *s == Step::Deref {
+                let node = derefs.next().flatten().map_or(0, |t| t.0 + 1);
+                enter(&mut pl, node);
+                at = cur_at.and_then(|c| deref_at(m, c));
+            } else {
+                let transparent = matches!(s, Step::Field(0))
+                    && (matches!(cur_at, Some(At::Declared(t)) if is_sole_carrier_wrapper(m, t))
+                        || matches!(
+                            cur_at,
+                            Some(At::Field(
+                                FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)
+                            ))
+                        ));
+                if !transparent {
+                    step(&mut pl, s);
+                }
+                at = cur_at.and_then(|c| match *s {
+                    Step::Field(f) => field_step_at(m, c, f),
+                    Step::CaseField { case, field: f } => {
+                        if let At::Declared(t) = c
+                            && let Some(fs) = m.types[t.index()].fields(Some(case))
+                            && let Some(field) = fs.get(f as usize)
+                        {
+                            Some(places::field_at(m, &field.ty))
+                        } else {
+                            None
+                        }
+                    }
+                    Step::Element(_) => match c {
+                        At::Array(e, _) => Some(places::field_at(m, &e)),
+                        _ => None,
+                    },
+                    Step::Index(_) => match c {
+                        At::Storage(FieldTy::Seq(e)) => Some(places::field_at(m, &e)),
+                        At::StorageRegion {
+                            form: FieldTy::Columns(ref row),
+                            region,
+                        } => {
+                            let cols = hirsel_core_layout::columns(&m.types, row);
+                            cols.get(region as usize)
+                                .map(|col| places::field_at(m, col))
+                        }
+                        At::StorageRegion {
+                            form: FieldTy::Map(k, v),
+                            region: 0,
+                        } => Some(At::MapEntry(*k, *v)),
+                        At::StorageRegion {
+                            form: FieldTy::Map(..),
+                            region: 1,
+                        } => Some(At::Value(Ty::Scalar(Scalar::U64))),
+                        other => match places::unwrap(m, other) {
+                            At::Array(e, _) => Some(places::field_at(m, &e)),
+                            _ => None,
+                        },
+                    },
+                    Step::Seq(_) | Step::Byte(_) | Step::Deref => None,
+                });
+            }
         }
     }
     pl
@@ -345,8 +687,8 @@ pub(super) fn compute_private_slots(
     Ok(private)
 }
 
-pub(super) fn pointee_at(m: &Module, pt: PtId) -> At {
-    match &m.pointees[pt.index()] {
+pub(super) fn pointee_at(m: &Module, pt: PtId) -> Option<At> {
+    Some(match &m.pointees[pt.index()] {
         Pointee::Place(p) => places::stated(m, *p),
         Pointee::Node(FieldTy::Inline(t)) => At::Declared(TypeId(t.0)),
         Pointee::Node(FieldTy::Box(t)) => places::stated(m, PlaceTy::Declared(TypeId(t.0))),
@@ -364,46 +706,69 @@ pub(super) fn pointee_at(m: &Module, pt: PtId) -> At {
         },
         Pointee::Descriptor(g) => At::Descriptor(*g),
         Pointee::Pack(g) => At::Pack(*g),
-        _ => At::Untyped,
-    }
+        _ => return None,
+    })
 }
 
-pub(super) fn deref_at(m: &Module, at: At) -> At {
-    match at {
+pub(super) fn deref_at(m: &Module, at: At) -> Option<At> {
+    Some(match places::unwrap(m, at) {
         At::Pointer(FieldTy::Inline(t)) => At::Declared(TypeId(t.0)),
         At::Pointer(FieldTy::Box(t))
         | At::Counted(FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t)) => {
             places::stated(m, PlaceTy::Declared(TypeId(t.0)))
         }
-        At::Value(Ty::Ptr(pt)) => pointee_at(m, pt),
-        _ => At::Untyped,
-    }
+        At::Field(ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))) => {
+            At::Storage(ft)
+        }
+        At::Value(Ty::Ptr(pt)) => return pointee_at(m, pt),
+        _ => return None,
+    })
 }
 
-pub(super) fn field_step_at(m: &Module, at: At, f: u32) -> At {
-    match at {
+pub(super) fn field_step_at(m: &Module, at: At, f: u32) -> Option<At> {
+    Some(match at {
         At::Declared(t) => {
-            let field = &m.types[t.index()].fields(None).unwrap()[f as usize];
+            let field = m.types[t.index()].fields(None)?.get(f as usize)?;
             places::field_at(m, &field.ty)
         }
+        At::Storage(ft @ FieldTy::Columns(_)) => At::StorageRegion {
+            form: ft,
+            region: f,
+        },
+        At::Storage(ft @ FieldTy::Map(..)) => At::StorageRegion {
+            form: ft,
+            region: f,
+        },
+        At::MapEntry(k, v) => match f {
+            0 => At::Value(Ty::Scalar(Scalar::U64)),
+            1 => places::field_at(m, &k),
+            2 => places::field_at(m, &v),
+            _ => return None,
+        },
         At::Node(FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t)) => match f {
             0 => At::Value(Ty::Scalar(Scalar::U64)),
             _ => places::stated(m, PlaceTy::Declared(TypeId(t.0))),
         },
         At::Env(t) => At::Declared(t),
+        At::Field(ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))) if f == 0 => {
+            At::Field(ft)
+        }
         At::Field(
             FieldTy::Locator(_)
             | FieldTy::Text
             | FieldTy::FixedSpan(_)
             | FieldTy::SeqSpan(_)
-            | FieldTy::IndexedSpan(_)
-            | FieldTy::FrozenBytes,
+            | FieldTy::IndexedSpan(_),
         ) => match f {
-            0 => places::byte_storage_pt(m).map_or(At::Untyped, |pt| At::Value(Ty::Ptr(pt))),
+            0 => At::Field(FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8)))),
             _ => At::Value(Ty::Scalar(Scalar::U64)),
         },
-        _ => At::Untyped,
-    }
+        At::Field(FieldTy::FrozenBytes) => match f {
+            0 => At::Value(Ty::Ptr(places::byte_storage_pt(m)?)),
+            _ => At::Value(Ty::Scalar(Scalar::U64)),
+        },
+        _ => return None,
+    })
 }
 
 pub(super) fn place_fixed_size(m: &Module, recipes: &[RecipeRow], p: PlaceTy) -> Option<u64> {
@@ -463,7 +828,9 @@ pub(super) fn plain_bytes_only(
         | At::Static(_)
         | At::Descriptor(_)
         | At::Pack(_)
-        | At::Untyped => false,
+        | At::Storage(_)
+        | At::StorageRegion { .. }
+        | At::MapEntry(..) => false,
         At::Array(e, n) => {
             let stride = hirsel_core_layout::field_size(&m.types, recipes, e).0;
             let Some(total) = n.checked_mul(stride) else {

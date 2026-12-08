@@ -99,24 +99,22 @@ pub enum PlaceTy {
 /// without `Slot` and `FlatAt`, which were library-unit and old-flat steps).
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Step {
-    /// Follow the pointer stored at this place.
+    /// The payload of a box or counted pointer, or the storage of a sequence carrier.
     Deref,
     Field(u32),
-    /// A field of one case of a variant (FORM v1b): the payload projection. The
-    /// producer tests the case first (`case`); the step itself checks nothing.
+    /// A field of case `case`; the place is known to be in that case.
     CaseField {
         case: u32,
         field: u32,
     },
-    /// Raw storage: the element at this index, at the stride of the address's place
-    /// type. Unchecked; a collection's producer tests its length first.
+    /// An element of an inline array or of sequence storage; the body proves the
+    /// index in bounds.
     Index(ValueId),
     /// An element of an inline array place (`Inline[T, n]`, SEM-9, FORM v1b): fails
     /// with `Bounds` when the index is not below `n`, at the `Address` instruction.
     Element(ValueId),
-    /// Compact data (FORM v1b): the place this many bytes further on. Blob bytes have
-    /// no alignment (MEM-9), so a read, store or copy through an address with a
-    /// `byte` step is unaligned. Unchecked.
+    /// Plain bytes at a constant offset inside a fixed place, or a proven range of
+    /// byte storage.
     Byte(ValueId),
     /// One word of the `seq` field this place is (FORM #113): last in its address,
     /// whose type is the word's (`ptr` data, `u64` len and capacity). An own `List`

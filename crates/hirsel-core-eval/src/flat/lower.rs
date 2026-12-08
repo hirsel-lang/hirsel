@@ -634,6 +634,14 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         }
                         _ => return None,
                     },
+                    At::Locator => match field {
+                        0 => at = At::Carrier(0),
+                        1 => {
+                            add_offset(&mut pieces, 24);
+                            at = At::Other;
+                        }
+                        _ => return None,
+                    },
                     At::Words => {
                         add_offset(&mut pieces, u64::from(field) * 8);
                         at = At::Other;

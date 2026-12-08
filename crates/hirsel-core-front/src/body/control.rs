@@ -709,30 +709,22 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         } else {
             self.slot(index_ty, start, n)
         };
-        // The source is frozen for the loop. Capture the carrier once; the
-        // header's index < limit edge then proves every element access.
-        let (list_carrier, list_data) = match sequence {
-            Some((collection, Some(header)))
+        let list_carrier = match sequence {
+            Some((collection, Some(_)))
                 if self.live() && matches!(self.role_of(collection), Some((Role::List, _))) =>
             {
-                match self.seq_carrier(collection, n) {
-                    Some(carrier) => {
-                        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-                        (Some(carrier), Some(data))
-                    }
-                    None => (None, None),
-                }
+                self.seq_carrier(collection, n)
             }
-            _ => (None, None),
+            _ => None,
         };
         if consuming
-            && let (Some((_, Some(header))), Some(next), Some(end), Some(carrier), Some(data)) =
-                (sequence, index_slot, limit, list_carrier, list_data)
+            && let (Some((_, Some(header))), Some(next), Some(end), Some(carrier)) =
+                (sequence, index_slot, limit, list_carrier)
             && self.live()
         {
             let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n).unwrap();
             self.set_carrier_word(header, carrier, SeqWord::Len, zero, n);
-            self.drain_owner(data, next, end, elem);
+            self.drain_owner(header, carrier, next, end, elem);
         }
         let packed_cursor = match sequence {
             Some((collection, Some(header))) if self.live() => match self.role_of(collection) {
@@ -779,7 +771,20 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             } else {
                 CompareOp::Lt
             };
-            let condition = self.range_comparison(rigid, index_ty, op, index, limit, n);
+            let condition =
+                if let (Some(carrier), Some((_, Some(header)))) = (list_carrier, sequence) {
+                    if consuming {
+                        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+                        let lt_end = self.list_compare(CompareOp::Lt, index, limit, n);
+                        let lt_cap = self.list_compare(CompareOp::Lt, index, cap, n);
+                        self.list_bool(BinaryOp::BitAnd, lt_end, lt_cap, n)
+                    } else {
+                        let cur_len = self.carrier_word(header, carrier, SeqWord::Len, n);
+                        self.list_compare(CompareOp::Lt, index, cur_len, n)
+                    }
+                } else {
+                    self.range_comparison(rigid, index_ty, op, index, limit, n)
+                };
             let yes = self.edge(body, &[]);
             let no = self.edge(out, &[]);
             self.decide(Terminator::Branch { condition, yes, no }, n);
@@ -855,13 +860,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     let element = self.place_ty(elem, n);
                     match (place, element) {
                         (Some(place), Some(element)) => {
-                            let at = if let Some(data) = list_data {
-                                Some(self.address(
-                                    AddressBase::Value(data),
-                                    &[Step::Index(index)],
-                                    element,
-                                    n,
-                                ))
+                            let at = if let Some(carrier) = list_carrier {
+                                Some(self.carrier_deref_index(pointer, carrier, index, element, n))
                             } else if matches!(self.t.kind(collection), TyKind::Array(..)) {
                                 let base = self.address(AddressBase::Value(pointer), &[], place, n);
                                 Some(self.address(

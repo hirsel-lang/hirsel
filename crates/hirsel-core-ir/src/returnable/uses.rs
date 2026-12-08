@@ -146,6 +146,8 @@ pub(super) fn map_uses(inst: &Inst, f: &mut impl FnMut(ValueId) -> ValueId) -> I
             CarrierKind::Empty
             | CarrierKind::MapStrongEmpty
             | CarrierKind::Column { .. }
+            | CarrierKind::MapGroups { .. }
+            | CarrierKind::FrozenView { .. }
             | CarrierKind::Static { .. }
             | CarrierKind::StaticComputed { .. } => {}
             CarrierKind::Block {

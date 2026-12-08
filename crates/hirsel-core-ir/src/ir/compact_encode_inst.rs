@@ -603,6 +603,14 @@ impl FastVec<'_> {
                         self.var_u32_u(len.0);
                         self.var_u32_u(capacity.0);
                     }
+                    CarrierKind::MapGroups { from } => {
+                        self.u8_u(10);
+                        self.var_u32_u(from.0);
+                    }
+                    CarrierKind::FrozenView { from } => {
+                        self.u8_u(11);
+                        self.var_u32_u(from.0);
+                    }
                 }
             }
         }

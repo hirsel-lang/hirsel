@@ -71,19 +71,36 @@ impl Cx<'_, '_, '_> {
             _ => None,
         }
     }
-    /// The blob, offset and `W` of the locator `header` points at.
+    /// The blob carrier, offset and `W` of the locator `header` points at.
     pub(super) fn locator(
         &mut self,
         header: ValueId,
         n: NodeId,
-    ) -> Option<(ValueId, ValueId, ValueId)> {
+    ) -> Option<(AddressId, ValueId, ValueId)> {
         if !self.live() {
             return None;
         }
-        let blob_ty = self.e.byte_storage_ptr();
-        let blob = self.read_sequence_word(header, 0, blob_ty, n);
-        let at = self.read_sequence_word(header, 8, Ty::Scalar(Scalar::U64), n);
-        let w = self.read_sequence_word(blob, 8, Ty::Scalar(Scalar::U64), n);
+        let Some(Pointee::Place(header_place)) =
+            self.e.pointee_of(self.b.values[header.index()]).cloned()
+        else {
+            return None;
+        };
+        let blob_row = self.e.blob_carrier_row();
+        let root = self.address(AddressBase::Value(header), &[], header_place, n);
+        let blob = self.address(
+            AddressBase::Address(root),
+            &[Step::Field(0), Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        );
+        let at_addr = self.address(
+            AddressBase::Address(root),
+            &[Step::Field(0), Step::Field(1)],
+            PlaceTy::Value(Ty::Scalar(Scalar::U64)),
+            n,
+        );
+        let at = self.read_bits(at_addr, Ty::Scalar(Scalar::U64), n);
+        let w = self.blob_get_u64(blob, 8, n)?;
         Some((blob, at, w))
     }
     /// The `W` of a blob holding a `ty`, from its header word `word`: tagged with
@@ -105,32 +122,50 @@ impl Cx<'_, '_, '_> {
         );
         result
     }
+    /// Store `{blob, at}` into a locator field reached by `prefix` from `base`.
+    pub(super) fn store_locator(
+        &mut self,
+        base: AddressBase,
+        prefix: &[Step],
+        blob: AddressId,
+        at: ValueId,
+        n: NodeId,
+    ) -> Option<()> {
+        let blob_row = self.e.blob_carrier_row();
+        let mut blob_steps = prefix.to_vec();
+        blob_steps.extend([Step::Field(0), Step::Field(0)]);
+        let dst_blob = self.address(base, &blob_steps, PlaceTy::Declared(blob_row), n);
+        self.inst(
+            Inst::Copy {
+                to: dst_blob,
+                from: blob,
+                len: hirsel_core_ir::CopyLen::Whole,
+            },
+            n,
+        );
+        let mut at_steps = prefix.to_vec();
+        at_steps.extend([Step::Field(0), Step::Field(1)]);
+        let dst_at = self.address(base, &at_steps, PlaceTy::Value(Ty::Scalar(Scalar::U64)), n);
+        self.inst(
+            Inst::Store {
+                address: dst_at,
+                value: at,
+            },
+            n,
+        );
+        Some(())
+    }
     /// A new locator of `ty` for `{blob, at}`.
     pub(super) fn new_locator(
         &mut self,
         ty: TyId,
-        blob: ValueId,
+        blob: AddressId,
         at: ValueId,
         n: NodeId,
     ) -> Option<AddressId> {
         let id = self.place_row(ty, "a locator without a place is not built", n)?;
         let to = self.new_slot(PlaceTy::Declared(id), n);
-        for (word, v) in [(0u32, blob), (1u32, at)] {
-            let t = self.b.values[v.index()];
-            let a = self.address(
-                AddressBase::Address(to),
-                &[Step::Field(0), Step::Field(word)],
-                PlaceTy::Value(t),
-                n,
-            );
-            self.inst(
-                Inst::Store {
-                    address: a,
-                    value: v,
-                },
-                n,
-            );
-        }
+        self.store_locator(AddressBase::Address(to), &[], blob, at, n)?;
         Some(to)
     }
     pub(super) fn add(&mut self, left: ValueId, right: ValueId, n: NodeId) -> ValueId {
@@ -216,7 +251,7 @@ impl Cx<'_, '_, '_> {
     /// The `W`-width word at `blob + at`, widened.
     pub(super) fn word_in(
         &mut self,
-        blob: ValueId,
+        blob: AddressId,
         at: ValueId,
         w: ValueId,
         n: NodeId,
@@ -224,16 +259,11 @@ impl Cx<'_, '_, '_> {
         self.packed_count(blob, at, w, n)
     }
     /// The scalar of width `s` at `blob + at`, widened to `u32` (a tag).
-    fn tag_at(&mut self, blob: ValueId, at: ValueId, s: Scalar, n: NodeId) -> ValueId {
-        let a = self.address(
-            AddressBase::Value(blob),
-            &[Step::Byte(at)],
-            PlaceTy::Value(Ty::Scalar(s)),
-            n,
-        );
+    fn tag_at(&mut self, blob: AddressId, at: ValueId, s: Scalar, n: NodeId) -> Option<ValueId> {
+        let a = self.byte_at(blob, at, PlaceTy::Value(Ty::Scalar(s)), n)?;
         let v = self.read_bits(a, Ty::Scalar(s), n);
         if s == Scalar::U32 {
-            return v;
+            return Some(v);
         }
         let wide = self.value(Ty::Scalar(Scalar::U32));
         self.inst(
@@ -245,7 +275,7 @@ impl Cx<'_, '_, '_> {
             },
             n,
         );
-        wide
+        Some(wide)
     }
     /// Blob, offset and W of element `index` of the packed sequence `header`
     /// (MEM-4). `index` is below the count. An `IndexedSpan` reads its offset
@@ -257,7 +287,7 @@ impl Cx<'_, '_, '_> {
         index: ValueId,
         indexed: bool,
         n: NodeId,
-    ) -> Option<(ValueId, ValueId, ValueId)> {
+    ) -> Option<(AddressId, ValueId, ValueId)> {
         let u64t = Ty::Scalar(Scalar::U64);
         let elem = self.bare(elem);
         let (blob, at, w) = self.locator(header, n)?;
@@ -299,13 +329,13 @@ impl Cx<'_, '_, '_> {
     pub(super) fn compact_tag(&mut self, header: ValueId, ty: TyId, n: NodeId) -> Option<ValueId> {
         let cases = self.variant_cases(ty)?;
         let (blob, at, _) = self.locator(header, n)?;
-        Some(self.tag_at(blob, at, Self::tag_scalar(cases), n))
+        self.tag_at(blob, at, Self::tag_scalar(cases), n)
     }
     /// The byte after the encoding of a `ty` at `blob + at` (MEM-9..12): work fixed by
     /// the type, never by the contents.
     pub(super) fn skip(
         &mut self,
-        blob: ValueId,
+        blob: AddressId,
         at: ValueId,
         w: ValueId,
         ty: TyId,
@@ -356,7 +386,7 @@ impl Cx<'_, '_, '_> {
                 return Some(self.packed_add(at, w, n));
             }
             let tag_s = Self::tag_scalar(cases);
-            let tag = self.tag_at(blob, at, tag_s, n);
+            let tag = self.tag_at(blob, at, tag_s, n)?;
             let start = self.packed_add_k(at, tag_s.size(), n)?;
             let done = self.new_block(&[Ty::Scalar(Scalar::U64)]);
             for c in 0..cases as u32 {
@@ -460,7 +490,7 @@ impl Cx<'_, '_, '_> {
     /// The value of type `fty` encoded at `blob + off`, as a place.
     pub(super) fn compact_value_at(
         &mut self,
-        blob: ValueId,
+        blob: AddressId,
         off: ValueId,
         w: ValueId,
         fty: TyId,
@@ -508,21 +538,41 @@ impl Cx<'_, '_, '_> {
                 n,
             );
             let target = self.link_target(off, distance, n);
-            let payload = [Step::CaseField { case: 1, field: 0 }];
-            self.put_word(AddressBase::Address(to), &payload, 0, blob, n)?;
-            self.put_word(AddressBase::Address(to), &payload, 8, target, n)?;
+            let blob_row = self.e.blob_carrier_row();
+            let dst_blob = self.address(
+                AddressBase::Address(to),
+                &[Step::CaseField { case: 1, field: 0 }, Step::Field(0)],
+                PlaceTy::Declared(blob_row),
+                n,
+            );
+            self.inst(
+                Inst::Copy {
+                    to: dst_blob,
+                    from: blob,
+                    len: hirsel_core_ir::CopyLen::Whole,
+                },
+                n,
+            );
+            let dst_at = self.address(
+                AddressBase::Address(to),
+                &[Step::CaseField { case: 1, field: 0 }, Step::Field(1)],
+                PlaceTy::Value(Ty::Scalar(Scalar::U64)),
+                n,
+            );
+            self.inst(
+                Inst::Store {
+                    address: dst_at,
+                    value: target,
+                },
+                n,
+            );
             self.jump(join, &[], n);
             self.start(join);
             return Some(to);
         }
         match self.rep(bare) {
             Ok(Rep::Scalar(t)) => {
-                let a = self.address(
-                    AddressBase::Value(blob),
-                    &[Step::Byte(off)],
-                    PlaceTy::Value(t),
-                    n,
-                );
+                let a = self.byte_at(blob, off, PlaceTy::Value(t), n)?;
                 let v = self.read_bits(a, t, n);
                 let to = self.new_slot(PlaceTy::Value(t), n);
                 self.inst(

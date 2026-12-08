@@ -54,19 +54,109 @@ impl Cx<'_, '_, '_> {
             _ => None,
         }
     }
+    pub(super) fn blob_len(&mut self, blob: AddressId, n: NodeId) -> ValueId {
+        let a = self.address(
+            AddressBase::Address(blob),
+            &[Step::Seq(SeqWord::Len)],
+            PlaceTy::Value(Ty::Scalar(Scalar::U64)),
+            n,
+        );
+        self.read_bits(a, Ty::Scalar(Scalar::U64), n)
+    }
+    pub(super) fn blob_data(&mut self, blob: AddressId, n: NodeId) -> ValueId {
+        let ty = self.e.byte_storage_ptr();
+        let a = self.address(
+            AddressBase::Address(blob),
+            &[Step::Seq(SeqWord::Data)],
+            PlaceTy::Value(ty),
+            n,
+        );
+        self.read_bits(a, ty, n)
+    }
+    pub(super) fn blob_get_u64(
+        &mut self,
+        blob: AddressId,
+        offset: u64,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let off = self.u64k(offset, n)?;
+        let a = self.byte_at(blob, off, PlaceTy::Value(Ty::Scalar(Scalar::U64)), n)?;
+        Some(self.read_bits(a, Ty::Scalar(Scalar::U64), n))
+    }
+    pub(super) fn blob_put_u64(
+        &mut self,
+        blob: AddressId,
+        offset: u64,
+        value: ValueId,
+        n: NodeId,
+    ) -> Option<()> {
+        let off = self.u64k(offset, n)?;
+        let a = self.byte_at(blob, off, PlaceTy::Value(Ty::Scalar(Scalar::U64)), n)?;
+        self.inst(Inst::Store { address: a, value }, n);
+        Some(())
+    }
+    pub(super) fn blob_range_at(
+        &mut self,
+        blob: AddressId,
+        offset: ValueId,
+        count: ValueId,
+        n: NodeId,
+    ) -> Option<AddressId> {
+        let len = self.blob_len(blob, n);
+        let (end, over) = self.list_arith(
+            hirsel_core_ir::ArithOp::Add,
+            hirsel_core_ir::ArithMode::Checked,
+            offset,
+            count,
+            n,
+        );
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let fits = self.test(CompareOp::Le, end, len, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
+        self.or_bounds(ok, n);
+        Some(self.address(
+            AddressBase::Address(blob),
+            &[Step::Deref, Step::Byte(offset)],
+            PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+            n,
+        ))
+    }
     pub(super) fn byte_at(
         &mut self,
-        base: ValueId,
+        blob: AddressId,
         offset: ValueId,
         ty: PlaceTy,
         n: NodeId,
-    ) -> AddressId {
-        self.address(AddressBase::Value(base), &[Step::Byte(offset)], ty, n)
+    ) -> Option<AddressId> {
+        let size = match ty {
+            PlaceTy::Value(Ty::Scalar(s)) => s.size(),
+            PlaceTy::Value(Ty::Vector(v)) => v.size(),
+            _ => 1,
+        };
+        let len = self.blob_len(blob, n);
+        let sz = self.u64k(size, n)?;
+        let (end, over) = self.list_arith(
+            hirsel_core_ir::ArithOp::Add,
+            hirsel_core_ir::ArithMode::Checked,
+            offset,
+            sz,
+            n,
+        );
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let fits = self.test(CompareOp::Le, end, len, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
+        self.or_bounds(ok, n);
+        Some(self.address(
+            AddressBase::Address(blob),
+            &[Step::Deref, Step::Byte(offset)],
+            ty,
+            n,
+        ))
     }
     /// W is a property of our blob, so selecting its load width needs no validation.
     pub(super) fn packed_count(
         &mut self,
-        blob: ValueId,
+        blob: AddressId,
         at: ValueId,
         w: ValueId,
         n: NodeId,
@@ -98,7 +188,7 @@ impl Cx<'_, '_, '_> {
                 let no = self.edge(next, &[]);
                 self.end(Terminator::Branch { condition, yes, no }, Some(n));
                 self.start(load);
-                let address = self.byte_at(blob, at, PlaceTy::Value(Ty::Scalar(scalar)), n);
+                let address = self.byte_at(blob, at, PlaceTy::Value(Ty::Scalar(scalar)), n)?;
                 let value = self.read_bits(address, Ty::Scalar(scalar), n);
                 let wide = self.value(Ty::Scalar(Scalar::U64));
                 self.inst(
@@ -113,7 +203,7 @@ impl Cx<'_, '_, '_> {
                 self.jump(done, &[wide], n);
                 self.start(next);
             } else {
-                let address = self.byte_at(blob, at, PlaceTy::Value(Ty::Scalar(scalar)), n);
+                let address = self.byte_at(blob, at, PlaceTy::Value(Ty::Scalar(scalar)), n)?;
                 let value = self.read_bits(address, Ty::Scalar(scalar), n);
                 self.jump(done, &[value], n);
             }
@@ -125,21 +215,15 @@ impl Cx<'_, '_, '_> {
         &mut self,
         header: ValueId,
         n: NodeId,
-    ) -> Option<(ValueId, ValueId, ValueId, ValueId)> {
-        if !self.live() {
-            return None;
-        }
-        let blob_ty = self.e.byte_storage_ptr();
-        let blob = self.read_sequence_word(header, 0, blob_ty, n);
-        let at = self.read_sequence_word(header, 8, Ty::Scalar(Scalar::U64), n);
-        let w = self.read_sequence_word(blob, 8, Ty::Scalar(Scalar::U64), n);
+    ) -> Option<(AddressId, ValueId, ValueId, ValueId)> {
+        let (blob, at, w) = self.locator(header, n)?;
         let count = self.packed_count(blob, at, w, n)?;
         Some((blob, at, w, count))
     }
     /// Decode the one packed encoding into the value's native representation.
     pub(super) fn decode_plain(
         &mut self,
-        blob: ValueId,
+        blob: AddressId,
         at: ValueId,
         w: ValueId,
         ty: TyId,
@@ -147,33 +231,19 @@ impl Cx<'_, '_, '_> {
         n: NodeId,
     ) -> Option<()> {
         if self.is_locator(ty) {
-            for (word, value) in [(0u32, blob), (1u32, at)] {
-                let field = self.address(
-                    AddressBase::Address(to),
-                    &[Step::Field(0), Step::Field(word)],
-                    PlaceTy::Value(self.b.values[value.index()]),
-                    n,
-                );
-                self.inst(
-                    Inst::Store {
-                        address: field,
-                        value,
-                    },
-                    n,
-                );
-            }
-            return Some(());
+            return self.store_locator(AddressBase::Address(to), &[], blob, at, n);
         }
         match self.rep_at(ty, n)? {
             Rep::Scalar(t) => {
-                let from = self.byte_at(blob, at, PlaceTy::Value(t), n);
+                let from = self.byte_at(blob, at, PlaceTy::Value(t), n)?;
                 let value = self.read_bits(from, t, n);
                 self.inst(Inst::Store { address: to, value }, n);
             }
             Rep::None => {}
             Rep::Place(_) => {
                 if let Some(cases) = self.private_variant_cases(ty) {
-                    let tag_at = self.byte_at(blob, at, PlaceTy::Value(Ty::Scalar(Scalar::U64)), n);
+                    let tag_at =
+                        self.byte_at(blob, at, PlaceTy::Value(Ty::Scalar(Scalar::U64)), n)?;
                     let tag = self.read_bits(tag_at, Ty::Scalar(Scalar::U64), n);
                     let done = self.new_block(&[]);
                     for case in 0..cases as u32 {

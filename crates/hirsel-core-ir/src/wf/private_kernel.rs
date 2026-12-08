@@ -185,12 +185,28 @@ pub fn check(
         AddressBase::Value(v) => pointers[v.index()].map_or(base, |a| origin(b, &pointers, a)),
         AddressBase::Slot(_) => base,
     };
+    let base_origin_fields = |base| match base {
+        AddressBase::Address(a) => projection_root(b, &pointers, a, true),
+        AddressBase::Value(v) => {
+            pointers[v.index()].map_or(base, |a| projection_root(b, &pointers, a, true))
+        }
+        AddressBase::Slot(_) => base,
+    };
     let public_header = |address: AddressId| {
         let a = &b.addresses[address.index()];
         matches!(base_origin(a.base), AddressBase::Value(v) if public_buffers.contains(&v))
             && matches!(
                 a.steps.get(&b.pools.steps).unwrap(),
                 [Step::Field(0), Step::Seq(_)] | [Step::Seq(_)]
+            )
+    };
+    let public_carrier_deref = |address: AddressId| {
+        let a = &b.addresses[address.index()];
+        matches!(base_origin_fields(a.base), AddressBase::Value(v) if public_buffers.contains(&v))
+            && matches!(
+                a.steps.get(&b.pools.steps).unwrap(),
+                [Step::Field(0), Step::Deref, Step::Index(_) | Step::Byte(_)]
+                    | [Step::Deref, Step::Index(_) | Step::Byte(_)]
             )
     };
     let writable = |address: AddressId| {
@@ -279,7 +295,7 @@ pub fn check(
                     .steps
                     .get(&b.pools.steps)
                     .unwrap();
-                if taint || steps.contains(&Step::Deref) {
+                if taint || (steps.contains(&Step::Deref) && !public_carrier_deref(address)) {
                     return Err("private address or unchecked pointer indirection".into());
                 }
             }

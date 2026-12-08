@@ -92,8 +92,10 @@ impl Cx<'_, '_, '_> {
         let carrier = self.list_carrier(scalar(Scalar::U8), n)?;
         let len = self.carrier_word(header, carrier, SeqWord::Len, n);
         self.require_word_range(at, len, word, n)?;
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-        Some(self.read_word(data, at, word, big_endian, n))
+        let ty = Ty::Scalar(word);
+        let address = self.carrier_deref_byte(header, carrier, at, PlaceTy::Value(ty), n);
+        let loaded = self.read_bits(address, ty, n);
+        Some(self.word_order(loaded, ty, big_endian, n))
     }
 
     /// SEM-4: the word width of an Inline byte array access, after its range

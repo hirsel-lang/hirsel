@@ -14,7 +14,8 @@ pub(super) enum Owner {
     /// Remaining elements of a consuming List. Its ordinary owner retains the
     /// original allocation with length zero, and is cleaned after this suffix.
     Drain {
-        data: ValueId,
+        header: ValueId,
+        carrier: TypeId,
         next: AddressId,
         end: ValueId,
         elem: TypeId,
@@ -401,12 +402,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             ),
 
             Owner::Drain {
-                data,
+                header,
+                carrier,
                 next,
                 end,
                 elem,
             } => {
-                self.clean_drain(data, next, end, elem, n);
+                self.clean_drain(header, carrier, next, end, elem, n);
                 return;
             }
             Owner::Free {
@@ -477,10 +479,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
         }
     }
-    pub(super) fn drain_owner(&mut self, data: ValueId, next: AddressId, end: ValueId, elem: TyId) {
+    pub(super) fn drain_owner(
+        &mut self,
+        header: ValueId,
+        carrier: TypeId,
+        next: AddressId,
+        end: ValueId,
+        elem: TyId,
+    ) {
         if let Some(elem) = self.drop_id(elem) {
             self.owners.push(Owner::Drain {
-                data,
+                header,
+                carrier,
                 next,
                 end,
                 elem,
@@ -490,7 +500,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     }
     fn clean_drain(
         &mut self,
-        data: ValueId,
+        header: ValueId,
+        carrier: TypeId,
         next: AddressId,
         end: ValueId,
         elem: TypeId,
@@ -510,26 +521,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        let condition = self.value(Ty::Scalar(Scalar::Bool));
-        self.inst(
-            Inst::Compare {
-                result: condition,
-                op: CompareOp::Lt,
-                left: index,
-                right: end,
-            },
-            n,
-        );
+        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+        let lt_end = self.list_compare(CompareOp::Lt, index, end, n);
+        let lt_cap = self.list_compare(CompareOp::Lt, index, cap, n);
+        let condition = self.list_bool(BinaryOp::BitAnd, lt_end, lt_cap, n);
         let yes = self.edge(body, &[]);
         let no = self.edge(out, &[]);
         self.end(Terminator::Branch { condition, yes, no }, Some(n));
         self.start(body);
-        let address = self.address(
-            AddressBase::Value(data),
-            &[Step::Index(index)],
-            PlaceTy::Declared(elem),
-            n,
-        );
+        let address = self.carrier_deref_index(header, carrier, index, PlaceTy::Declared(elem), n);
         let one = self.konst(Ty::Scalar(Scalar::U64), 1, n).unwrap();
         let after = self.value(Ty::Scalar(Scalar::U64));
         // The head's `index < end` proves this fits; a failing add would be

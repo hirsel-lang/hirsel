@@ -167,7 +167,7 @@ impl Show {
                 }
                 Node::Located => {
                     let blob = word(at);
-                    let start = blob + word(at + 8);
+                    let start = blob + word(at + 24);
                     let width = word(blob + 8) as usize;
                     let mut len = [0; 8];
                     memory.read(start, &mut len[..width]);

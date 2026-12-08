@@ -448,7 +448,7 @@ fn plain_elements_are_packed_and_only_packed_types_are_elements() {
         )
     };
     let r = compute(&[blob.clone(), located(FieldTy::Inline(TypeRef(0)))]).unwrap();
-    assert_eq!((fixed(&r[1]).size, r[1].logical_size), (16, Some(16)));
+    assert_eq!((fixed(&r[1]).size, r[1].logical_size), (32, Some(16)));
     // A locator names compact data (#63): a scalar or a native own type is not that.
     let own = record("O", Repr::Own, vec![field("n", u(Scalar::U8))]);
     for target in [u(Scalar::U64), FieldTy::Inline(TypeRef(2))] {
@@ -932,7 +932,7 @@ fn a_view_of_a_compact_type_is_its_locator() {
     );
     let out = compute(&[c, r]).unwrap();
     let f = fixed(&out[1]);
-    assert_eq!((f.size, f.align, &f.offsets[0][..]), (24, 8, &[0, 16][..]));
+    assert_eq!((f.size, f.align, &f.offsets[0][..]), (40, 8, &[0, 32][..]));
 }
 
 /// Bug: a `List[()]` is cleaned like a list with storage, freeing a block that was

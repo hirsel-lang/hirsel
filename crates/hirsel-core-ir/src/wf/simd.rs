@@ -50,7 +50,6 @@ pub(super) fn simd(
         From | Lanes => {
             let ptr_ok = match from {
                 Ty::Ptr(pt) => match c.m.pointees.get(pt.index()) {
-                    Some(Pointee::Storage(_)) => true,
                     Some(Pointee::Place(p)) => crate::ir::runtime_types::is_plain_place(c.m, *p),
                     Some(Pointee::Static(d)) => matches!(
                         c.m.statics.get(d.index()),

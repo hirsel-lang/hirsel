@@ -418,16 +418,6 @@ impl Derive<'_> {
         mut a: ValueId,
         mut b: ValueId,
     ) -> Result<(), &'static str> {
-        // As at the row's entry: a region value's place holds its block pointer.
-        if self.module.types[u.index()].repr == LRepr::Region {
-            let region_ptr = byte_storage_ptr(self.module);
-            a = c.read(a, region_ptr);
-            b = if m.walk == Walk::Fold {
-                a
-            } else {
-                c.read(b, region_ptr)
-            };
-        }
         if m.walk == Walk::Order {
             if matches!(self.recipes[u.index()].layout, Layout::Compact(_)) {
                 let target = FieldTy::Inline(TypeRef(u.0));
@@ -443,7 +433,12 @@ impl Derive<'_> {
         }
         match self.module.types[u.index()].body.clone() {
             ShapeBody::Record(fs) => {
-                let fields = fs.into_iter().map(|f| f.ty).collect::<Vec<_>>();
+                let count = if is_seq_index_row(&self.module.types[u.index()]) {
+                    1
+                } else {
+                    fs.len()
+                };
+                let fields = fs.into_iter().take(count).map(|f| f.ty).collect::<Vec<_>>();
                 self.walk_fields(c, m, u, None, &fields, a, b)
             }
             ShapeBody::Variant(cs) => {
@@ -453,7 +448,7 @@ impl Derive<'_> {
                         tags[1] = tags[0];
                         break;
                     }
-                    let at = c.address(p, PlaceTy::Declared(u));
+                    let at = c.payload_addr(self.module, p, u);
                     tags[i] = c.value(Ty::Scalar(Scalar::U32));
                     c.inst(Inst::Case {
                         result: tags[i],
@@ -555,7 +550,7 @@ impl Derive<'_> {
                 // Re-establish the variant case on resumed pointers from `GluePop`.
                 if let Some(k) = case {
                     let want = c.typed_constant(Scalar::U32, u64::from(k));
-                    let at_a = c.address(a, PlaceTy::Declared(u));
+                    let at_a = c.payload_addr(self.module, a, u);
                     let ta = c.value(Ty::Scalar(Scalar::U32));
                     c.inst(Inst::Case {
                         result: ta,
@@ -566,7 +561,7 @@ impl Derive<'_> {
                     c.branch(ok_a, next_a, m.dispatch);
                     c.start(next_a);
                     if m.walk != Walk::Fold {
-                        let at_b = c.address(b, PlaceTy::Declared(u));
+                        let at_b = c.payload_addr(self.module, b, u);
                         let tb = c.value(Ty::Scalar(Scalar::U32));
                         c.inst(Inst::Case {
                             result: tb,
@@ -762,26 +757,10 @@ impl Derive<'_> {
         } else {
             c.address(hb, PlaceTy::Declared(wrap))
         };
-        let data_ty = array
-            .is_none()
-            .then(|| storage_ptr(self.module, field.clone()));
-        let base_of = |c: &mut Code, header: AddressId| match data_ty {
-            None => AddressBase::Address(c.sub_addr(
-                header,
-                &[Step::Field(0)],
-                PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-            )),
-            Some(ty) => AddressBase::Value(c.read_seq_word(header, SeqWord::Data, ty)),
-        };
-        let da = base_of(c, ha_addr);
         let la = length(c, ha_addr);
-        let (db, lb) = if fold {
-            (da, la)
-        } else {
-            (base_of(c, hb_addr), length(c, hb_addr))
-        };
+        let lb = if fold { la } else { length(c, hb_addr) };
         let more = c.compare(CompareOp::Lt, i, la);
-        if m.walk == Walk::Order {
+        if m.walk == Walk::Order || (!fold && array.is_none()) {
             let check = c.block(&[]);
             c.branch(more, check, done);
             c.start(check);
@@ -792,11 +771,22 @@ impl Derive<'_> {
         }
         c.start(body);
         let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let px = c.addr_at(da, &[Step::Index(i)], place);
-        let py = if fold {
-            px
+        let (px, py) = if array.is_some() {
+            let px = c.sub_addr(ha_addr, &[Step::Field(0), Step::Index(i)], place);
+            let py = if fold {
+                px
+            } else {
+                c.sub_addr(hb_addr, &[Step::Field(0), Step::Index(i)], place)
+            };
+            (px, py)
         } else {
-            c.addr_at(db, &[Step::Index(i)], place)
+            let px = c.sub_addr(ha_addr, &[Step::Deref, Step::Index(i)], place);
+            let py = if fold {
+                px
+            } else {
+                c.sub_addr(hb_addr, &[Step::Deref, Step::Index(i)], place)
+            };
+            (px, py)
         };
         let one = c.constant(1);
         let next = c.binary(BinaryOp::Add, i, one);

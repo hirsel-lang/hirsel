@@ -503,12 +503,11 @@ impl Cx<'_, '_, '_> {
         let carrier = self.list_carrier(item, n)?;
         let len = self.carrier_word(header, carrier, SeqWord::Len, n);
         self.lanes_within(at, len, shape, n)?;
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-        let offset = self.lane_bytes(at, shape, n)?;
-        Some(self.address(
-            AddressBase::Value(data),
-            &[Step::Byte(offset)],
-            PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+        Some(self.carrier_deref_index(
+            header,
+            carrier,
+            at,
+            PlaceTy::Value(Ty::Scalar(shape.lane())),
             n,
         ))
     }
@@ -659,14 +658,19 @@ impl Cx<'_, '_, '_> {
         self.simd_bounds(valid, n);
 
         let carrier = self.list_carrier(item, n)?;
-        let len = self.carrier_word(header, carrier, SeqWord::Len, n);
         self.list_reserve(item, header, count, lists::Ask::Bounded, n)?;
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-        let offset = self.lane_bytes(len, shape, n)?;
-        let to = self.address(
-            AddressBase::Value(data),
-            &[Step::Byte(offset)],
-            PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+        let len = self.carrier_word(header, carrier, SeqWord::Len, n);
+        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+        let (end, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, len, count, n);
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let within = self.list_compare(CompareOp::Le, end, cap, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_over, within, n);
+        self.require_invariant(ok, n);
+        let to = self.carrier_deref_index(
+            header,
+            carrier,
+            len,
+            PlaceTy::Value(Ty::Scalar(shape.lane())),
             n,
         );
         let bytes = self.lane_bytes(count, shape, n)?;
@@ -678,8 +682,7 @@ impl Cx<'_, '_, '_> {
             },
             n,
         );
-        let (len, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, len, count, n);
-        self.set_carrier_word(header, carrier, SeqWord::Len, len, n);
+        self.set_carrier_word(header, carrier, SeqWord::Len, end, n);
         None
     }
 

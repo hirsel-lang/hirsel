@@ -432,9 +432,26 @@ impl Ctx<'_> {
     }
     /// The case count of the non-compact variant type the address names.
     fn cases(&self, a: AddressId) -> Result<usize, String> {
-        let PlaceTy::Declared(t) = self.place(a)? else {
+        let ty = self
+            .b
+            .addresses
+            .get(a.index())
+            .map(|a| a.ty)
+            .ok_or_else(|| format!("a{} out of range", a.0))?;
+        let PlaceTy::Declared(t) = ty else {
             return Err(format!("a{}: case of a scalar place", a.0));
         };
+        let walked = &self.ats[a.index()].at;
+        let ok = match walked {
+            places::At::Declared(w) => *w == t,
+            _ => {
+                self.place(a).is_ok()
+                    && matches!(places::unwrap(self.m, walked.clone()), places::At::Declared(w) if w == t)
+            }
+        };
+        need(ok, || {
+            format!("a{}: case requires a declared variant payload", a.0)
+        })?;
         let shape = self.m.types.get(t.index()).ok_or("unknown type")?;
         match (&shape.body, shape.repr) {
             (_, hirsel_core_layout::Repr::Compact(_)) => {
@@ -1144,7 +1161,9 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
             need(kind && t == c.ty(result)?, || format!("{op:?} on {t:?}"))
         }
         Inst::Address { address, fail } => {
-            c.range(address)?;
+            need(address.index() < c.b.addresses.len(), || {
+                format!("a{} out of range", address.0)
+            })?;
             c.fail(fail, inst.can_fail(c.b))
         }
         Inst::Read {
@@ -1154,6 +1173,14 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
         } => places::read(c, result, address, mode),
         Inst::Store { address, value } => {
             c.writes(address)?;
+            let info = &c.b.addresses[address.index()];
+            let steps = info.steps.get(&c.b.pools.steps).unwrap_or_default();
+            if let Some(&Step::Seq(SeqWord::Data | SeqWord::Cap)) = steps.last() {
+                return Err(format!(
+                    "a{}: carrier data and cap words are written only by carrier or grow",
+                    address.0
+                ));
+            }
             need(c.place(address)? == PlaceTy::Value(c.ty(value)?), || {
                 "store type".into()
             })
@@ -1349,9 +1376,7 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                     let to_at = places::unwrap(c.m, c.ats[to.index()].at.clone());
                     let from_at = places::unwrap(c.m, c.ats[from.index()].at.clone());
                     let compatible = to_ty == from_ty
-                        || (to_at != places::At::Untyped
-                            && from_at != places::At::Untyped
-                            && to_at == from_at)
+                        || to_at == from_at
                         || matches!(
                             (&from_at, &to_at),
                             (
@@ -1387,28 +1412,18 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                     let from_ty = c.place(from)?;
                     let to_at = places::unwrap(c.m, c.ats[to.index()].at.clone());
                     let from_at = places::unwrap(c.m, c.ats[from.index()].at.clone());
-                    need(
-                        to_ty == from_ty
-                            || (to_at != places::At::Untyped
-                                && from_at != places::At::Untyped
-                                && to_at == from_at),
-                        || {
-                            format!(
-                                "copy elements: element types differ (a{} vs a{})",
-                                to.0, from.0
-                            )
-                        },
-                    )?;
+                    need(to_ty == from_ty || to_at == from_at, || {
+                        format!(
+                            "copy elements: element types differ (a{} vs a{})",
+                            to.0, from.0
+                        )
+                    })?;
                     if is_move {
                         need(crate::ir::runtime_types::is_plain_place(c.m, to_ty), || {
                             "move elements requires a plain element type".into()
                         })?;
                     }
                     let elem_side = |a: AddressId| -> bool {
-                        let w = &c.ats[a.index()];
-                        if !w.typed {
-                            return true;
-                        }
                         let info = &c.b.addresses[a.index()];
                         let steps = info.steps.get(&c.b.pools.steps).unwrap_or_default();
                         matches!(steps.last(), Some(Step::Index(_)))
@@ -1419,17 +1434,16 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                 }
                 CopyLen::Bytes(n) => {
                     c.is(n, Ty::Scalar(Scalar::U64))?;
-                    c.range(to)?;
-                    c.range(from)?;
                     let check_plain_side = |a: AddressId| -> R {
-                        let w = &c.ats[a.index()];
-                        if !w.typed {
-                            return Ok(());
-                        }
+                        let w = c
+                            .ats
+                            .get(a.index())
+                            .ok_or_else(|| format!("a{} out of range", a.0))?;
                         if matches!(w.at, places::At::Static(_) | places::At::Descriptor(_)) {
                             return Ok(());
                         }
                         let info = &c.b.addresses[a.index()];
+                        c.place(a)?;
                         let plain_at = match &w.at {
                             places::At::Value(Ty::Scalar(_) | Ty::Vector(_)) => true,
                             places::At::Declared(t) => c.recipes.get(t.index()).is_some_and(|r| {
@@ -1766,16 +1780,27 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                         )
                     })
                 }
-                CarrierKind::Static { data, .. } => {
-                    need(matches!(to_ft, F::Seq(_)), || {
-                        format!("a{}: carrier static requires a seq target", to.0)
-                    })?;
-                    need(
+                CarrierKind::Static { data, len } => {
+                    let F::Seq(elem) = to_ft else {
+                        return Err(format!("a{}: carrier static requires a seq target", to.0));
+                    };
+                    let bytes =
                         c.m.statics
                             .get(data.index())
                             .and_then(Static::literal_bytes)
-                            .is_some(),
-                        || format!("d{}: carrier static requires literal bytes", data.0),
+                            .ok_or_else(|| {
+                                format!("d{}: carrier static requires literal bytes", data.0)
+                            })?;
+                    let stride = hirsel_core_layout::field_size(&c.m.types, c.recipes, &elem).0;
+                    need(
+                        len.checked_mul(stride)
+                            .is_some_and(|n| n <= bytes.len() as u64),
+                        || {
+                            format!(
+                                "a{}: carrier static length exceeds static d{}",
+                                to.0, data.0
+                            )
+                        },
                     )
                 }
                 CarrierKind::StaticComputed { data } => {
@@ -1819,12 +1844,40 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                     len,
                     capacity,
                 } => {
-                    c.range(storage)?;
+                    c.place(storage)?;
                     c.is(len, Ty::Scalar(Scalar::U64))?;
                     c.is(capacity, Ty::Scalar(Scalar::U64))?;
                     need(matches!(to_ft, F::Seq(_)), || {
                         format!("a{}: carrier frame requires a seq target", to.0)
                     })
+                }
+                CarrierKind::MapGroups { from } => {
+                    c.place(from)?;
+                    need(
+                        matches!(to_ft, F::Seq(ref e) if **e == F::Scalar(Scalar::U8)),
+                        || format!("a{}: carrier map_groups requires seq u8", to.0),
+                    )?;
+                    let from_walked = places::unwrap(c.m, c.ats[from.index()].at.clone());
+                    need(matches!(from_walked, places::At::Field(F::Map(..))), || {
+                        format!("a{}: carrier map_groups source is not a map place", from.0)
+                    })
+                }
+                CarrierKind::FrozenView { from } => {
+                    c.place(from)?;
+                    need(
+                        matches!(to_ft, F::Seq(ref e) if **e == F::Scalar(Scalar::U8)),
+                        || format!("a{}: carrier frozen_view requires seq u8", to.0),
+                    )?;
+                    let from_walked = places::unwrap(c.m, c.ats[from.index()].at.clone());
+                    need(
+                        matches!(from_walked, places::At::Field(F::FrozenBytes)),
+                        || {
+                            format!(
+                                "a{}: carrier frozen_view source is not a frozen_bytes place",
+                                from.0
+                            )
+                        },
+                    )
                 }
             }
         }

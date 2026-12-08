@@ -889,6 +889,38 @@
 //!
 //! # Values, slots and addresses
 //!
+//! A `ptr` value states its pointee: a place of a type, a box or counted node,
+//! an environment, a sequence's storage, a static, a function or descriptor of
+//! a signature, or a runtime token. The only `ptr` constant is null. No
+//! instruction makes a pointer from an integer.
+//!
+//! An address is a base and steps, and each step is typed by the place before
+//! it. `field` and `case_field` name a field of a declared row; `case_field`
+//! requires the place to be known in that case. `deref` enters what a holder
+//! holds: a box's or counted pointer's payload, or a sequence's storage.
+//! `element` is a bounds-checked element of an inline array. `index` is an
+//! element of an inline array or of sequence storage, and the body must have
+//! proven it below the length or capacity. `byte` is plain bytes only: a
+//! constant offset inside a fixed place, or a proven range of byte storage. A
+//! carrier word (`seq`) is a leaf. Every address agrees with its walk.
+//!
+//! A proof is a compare the body branched on. Facts about a value hold wherever
+//! the branch dominates. Facts about memory (a carrier's length or capacity, a
+//! variant's case) end at any instruction that may write that memory: a write
+//! to the same place or one that contains it; a call, unless the place is
+//! private; or a write of the same word form through another root, unless both
+//! places are private or both roots are address parameters. A place is private
+//! when it lies in a slot of the body whose address never left the body and is
+//! reached through no `deref`. Two run-time steps are taken to name the same
+//! element.
+//!
+//! A sequence carrier is written whole: by `carrier`, by `grow`, or by a copy
+//! of a whole carrier. Its length may be stored alone when proven at most its
+//! capacity or its current length. A callable's code and environment are
+//! written by `closure` and called by `call closure`. A copy is of one whole
+//! place, of whole elements of one type, or of plain bytes; a typed value is
+//! never copied in part. A block from `alloc` is zero.
+//!
 //! A value is defined once, by a block parameter or an instruction result, and is
 //! a scalar ([`Scalar`]) or a pointer. A slot is a typed piece of frame memory:
 //! `StorageLive` begins it unwritten, `StorageDead` ends it, reads and stores in

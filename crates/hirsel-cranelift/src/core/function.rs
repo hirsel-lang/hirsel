@@ -186,7 +186,9 @@ pub(super) fn emit(
                     used(to);
                     match kind {
                         c::CarrierKind::Slice { from, .. }
-                        | c::CarrierKind::Column { from, .. } => used(from),
+                        | c::CarrierKind::Column { from, .. }
+                        | c::CarrierKind::MapGroups { from }
+                        | c::CarrierKind::FrozenView { from } => used(from),
                         c::CarrierKind::Frame { storage, .. } => used(storage),
                         _ => {}
                     }
@@ -1152,6 +1154,47 @@ impl Function<'_, '_, '_> {
                         len,
                         capacity,
                     } => (self.addr(storage), self.get(len), self.get(capacity)),
+                    c::CarrierKind::MapGroups { from } => {
+                        let fp = self.addr(from);
+                        let src_data = self.b.ins().load(types::I64, MemFlags::new(), fp, 0);
+                        let src_cap = self.b.ins().load(types::I64, MemFlags::new(), fp, 16);
+                        let map_ft = c::carrier_edge(
+                            &self.input.types,
+                            self.body.addresses[from.index()].ty,
+                        )
+                        .expect("wf: map_groups source is map");
+                        let regions = hirsel_core_layout::storage::regions(
+                            hirsel_core_layout::PhysicalLayout::Native64,
+                            &self.input.types,
+                            self.layouts,
+                            map_ft,
+                        )
+                        .expect("map regions");
+                        let off = regions[2]
+                            .lower_offset(&mut super::storage::Steps(&mut self.b), &src_cap);
+                        let bytes = regions[2]
+                            .lower_count(&mut super::storage::Steps(&mut self.b), &src_cap);
+                        let cap_zero = self.b.ins().icmp_imm(IntCC::Equal, src_cap, 0);
+                        let data_zero = self.b.ins().icmp_imm(IntCC::Equal, src_data, 0);
+                        let empty = self.b.ins().bor(cap_zero, data_zero);
+                        let shifted = self.b.ins().iadd(src_data, off);
+                        let data = self.b.ins().select(empty, zero, shifted);
+                        let len = self.b.ins().select(empty, zero, bytes);
+                        (data, len, len)
+                    }
+                    c::CarrierKind::FrozenView { from } => {
+                        let fp = self.addr(from);
+                        let src_data = self.b.ins().load(types::I64, MemFlags::new(), fp, 0);
+                        let meta = self.b.ins().load(types::I64, MemFlags::new(), fp, 8);
+                        let src_cap = self.b.ins().load(types::I64, MemFlags::new(), fp, 16);
+                        let tag = self.b.ins().band_imm(meta, 1);
+                        let is_static = self.b.ins().icmp_imm(IntCC::NotEqual, tag, 0);
+                        let heap_len = self.b.ins().ushr_imm(meta, 1);
+                        let len = self.b.ins().select(is_static, src_cap, heap_len);
+                        let empty = self.b.ins().icmp_imm(IntCC::Equal, len, 0);
+                        let data = self.b.ins().select(empty, zero, src_data);
+                        (data, len, zero)
+                    }
                 };
                 self.b.ins().store(MemFlags::new(), data, dst, 0);
                 self.b.ins().store(MemFlags::new(), len, dst, 8);

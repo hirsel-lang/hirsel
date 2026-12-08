@@ -286,28 +286,34 @@ fn sum_to_requires_its_user_loop_charge() {
 #[test]
 fn strict_accepts_a_byte_fill_bounded_by_the_prepaid_ssa_count() {
     let source = r#"core v1
-sig g0 = (ptr(storage seq u8), u64, u8) -> ()
+type t0 = own "sample@1/count/Buf" { bytes: seq u8 }
+sig g0 = (&mut t0, u64, u8) -> ()
 sig g1 = (u64, u64, u64) -> ()
 inst n0 = sample@1/count/bytes [] []
 fn f0 = n0 g0 {
-  addr a0 = v0 byte v8 : u8
-b0(v0: ptr(storage seq u8), v1: u64, v2: u8):
+  addr a0 = v0 field 0 deref index v6 : u8
+  addr a1 = v0 field 0 seq len : u64
+b0(v0: ptr(place t0), v1: u64, v2: u8):
   v3: u64 = const 0
   v4: u64 = const 12
   v5: u64 = const 1
   call rt.work_steps g1 (v1, v4, v3)
-  jump b1(v3)
+  address a1
+  v9: u64 = read a1
+  v10: bool = le v1, v9
+  branch v10, b4, b3
 b1(v6: u64):
   v7: bool = lt v6, v1
   branch v7, b2, b3
 b2:
-  v8: u64 = wrapping_mul v6, v5
   address a0
   store a0, v2
-  v9: u64 = wrapping_add v6, v5
-  jump b1(v9)
+  v8: u64 = wrapping_add v6, v5
+  jump b1(v8)
 b3:
   return
+b4:
+  jump b1(v3)
 }
 "#;
     let verify = |s: &str| {
@@ -324,12 +330,19 @@ b3:
     // A count read from memory bounds the loop only through the charge that
     // names that very read: the debit pays for whatever the read returned.
     let loaded = source
-        .replace("sig g0", "type t0 = own \"sample@1/count/Header\" { word: u64, capacity: u64 }\nsig g0")
-        .replace("  addr a0", "  slot s0 = t0\n  addr a0")
-        .replace("b0(v0:", "  addr a1 = s0 byte v10 : u64\nb0(v0:")
-        .replace("  v3: u64 = const 0", "  live s0\n  v10: u64 = const 8\n  address a1\n  store a1, v1\n  v11: u64 = read a1\n  v3: u64 = const 0")
-        .replace("(v1, v4, v3)", "(v11, v4, v3)")
-        .replace("lt v6, v1", "lt v6, v11");
+        .replace(
+            "sig g0",
+            "type t1 = own \"sample@1/count/Header\" { word: u64, capacity: u64 }\nsig g0",
+        )
+        .replace("  addr a0", "  slot s0 = t1\n  addr a0")
+        .replace("b0(v0:", "  addr a2 = s0 byte v11 : u64\nb0(v0:")
+        .replace(
+            "  v3: u64 = const 0",
+            "  live s0\n  v11: u64 = const 8\n  address a2\n  store a2, v1\n  v12: u64 = read a2\n  v3: u64 = const 0",
+        )
+        .replace("(v1, v4, v3)", "(v12, v4, v3)")
+        .replace("le v1, v9", "le v12, v9")
+        .replace("lt v6, v1", "lt v6, v12");
     let fixture = load("locally read count", &loaded);
     wf::specialized_module(&fixture).unwrap();
     wf::metering_strict_with_budget(&fixture, &crate::decode::DecodeBudget::fixture().debit())
@@ -340,13 +353,13 @@ b3:
             loaded
                 .replace(
                     "  jump b1(v3)",
-                    "  store a1, v4\n  v12: u64 = read a1\n  jump b1(v3)",
+                    "  store a2, v4\n  v13: u64 = read a2\n  v14: bool = le v13, v9\n  branch v14, b5, b3\nb5:\n  jump b1(v3)",
                 )
-                .replace("lt v6, v11", "lt v6, v12"),
+                .replace("lt v6, v12", "lt v6, v13"),
             "re-read",
         ),
         // Paying for the value stored does not pay for the value read back.
-        (loaded.replace("(v11, v4, v3)", "(v1, v4, v3)"), "stored"),
+        (loaded.replace("(v12, v4, v3)", "(v1, v4, v3)"), "stored"),
     ] {
         let fixture = load(why, &forged);
         wf::specialized_module(&fixture).unwrap();
@@ -413,33 +426,39 @@ b3:
 fn a_dynamic_fill_is_paid_by_a_saturating_charge_on_its_count() {
     let source = r#"core v1
 type t0 = own "sample@1/count/Pair" { x: u64, y: u64 }
-sig g0 = (ptr(storage seq u8), ptr(place t0), u64) -> ()
+type t1 = own "sample@1/count/Pairs" { items: seq t0 }
+sig g0 = (&mut t1, ptr(place t0), u64) -> ()
 sig g1 = (u64, u64, u64) -> ()
 inst n0 = sample@1/count/fill [] []
 fn f0 = n0 g0 {
-  addr a0 = v0 byte v10 : t0
+  addr a0 = v0 field 0 deref index v8 : t0
   addr a1 = v1 : t0
-b0(v0: ptr(storage seq u8), v1: ptr(place t0), v2: u64):
+  addr a2 = v0 field 0 seq len : u64
+b0(v0: ptr(place t1), v1: ptr(place t0), v2: u64):
   v3: u64 = const 16
   v4: u64 = saturating_mul v2, v3
   v5: u64 = const 12
   v6: u64 = const 0
   call rt.work_steps g1 (v4, v5, v6)
   v7: u64 = const 1
-  jump b1(v6)
+  address a2
+  v12: u64 = read a2
+  v13: bool = le v2, v12
+  branch v13, b4, b3
 b1(v8: u64):
   v9: bool = lt v8, v2
   branch v9, b2, b3
 b2:
-  v10: u64 = wrapping_mul v8, v3
   address a0
   address a1
-  v11: u64 = held_size t0
+  v10: u64 = held_size t0
   copy a0, a1, whole
-  v12: u64 = wrapping_add v8, v7
-  jump b1(v12)
+  v11: u64 = wrapping_add v8, v7
+  jump b1(v11)
 b3:
   return
+b4:
+  jump b1(v6)
 }
 "#;
     let strict = |s: &str| {
@@ -725,33 +744,36 @@ b3:
 fn failure_drain_uses_the_initialized_allocation_and_its_paid_count() {
     let source = r#"core v1
 type t0 = own "sample@1/count/Element" { x: u64 }
-sig g0 = (u64, ptr(storage seq t0)) -> ()
+type t1 = own "sample@1/count/List" { items: seq t0 }
+sig g0 = (u64, &view t1) -> ()
 sig g1 = (u64, u64, u64) -> ()
 inst n0 = sample@1/count/drain [] []
 fn f0 = n0 g0 {
   slot s0 = u64
+  slot s1 = t1
   addr a0 = s0 : u64
-  addr a1 = v7 : t0
-  addr a2 = v1 : t0
-  addr a3 = v7 index v10 : t0
-b0(v0: u64, v1: ptr(storage seq t0)):
+  addr a1 = s1 : t1
+  addr a2 = v1 field 0 seq len : u64
+  addr a3 = a1 field 0 deref index v2 : t0
+  addr a4 = v1 field 0 deref index v2 : t0
+  addr a5 = a1 field 0 deref index v10 : t0
+b0(v0: u64, v1: ptr(place t1)):
   live s0
+  live s1
   address a0
+  address a1
   v2: u64 = const 0
   store a0, v2
-  v3: u64 = const 12
-  v4: ptr(storage seq t0) = const 0x0
-  v5: u64 = held_size t0
-  v6: u64 = mul v0, v5
-  call rt.work_steps g1 (v6, v3, v2)
-  v7: ptr(storage seq t0), v8: u64 = alloc for seq t0 capacity v0 align 8 charge v6
-  v9: bool = ne v7, v4
-  branch v9, b1, b7
-b1:
-  address a1
   address a2
+  v14: u64 = read a2
+  v15: bool = le v0, v14
+  branch v15, b8, b7
+b1:
+  carrier a1 block v7, v0, v0
+  address a3
+  address a4
   call rt.work_steps g1 (v6, v3, v2) fail b6
-  move a1, a2, elements v0
+  move a3, a4, elements v0
   raise bounds cleanup b2
 b2:
   jump b3
@@ -760,11 +782,11 @@ b3:
   v11: bool = lt v10, v0
   branch v11, b4, b5
 b4:
-  address a3
+  address a5
   v12: u64 = const 1
   v13: u64 = wrapping_add v10, v12
   store a0, v13
-  drop a3 t0
+  drop a5 t0
   jump b3
 b5:
   free v7 charge v6
@@ -774,11 +796,22 @@ b6:
   propagate
 b7:
   return
+b8:
+  v3: u64 = const 12
+  v4: ptr(storage seq t0) = const 0x0
+  v5: u64 = held_size t0
+  v6: u64 = mul v0, v5
+  call rt.work_steps g1 (v6, v3, v2)
+  v7: ptr(storage seq t0), v8: u64 = alloc for seq t0 capacity v0 align 8 charge v6
+  v9: bool = ne v7, v4
+  branch v9, b1, b7
 }
 "#;
-    let verify = |s: &str| {
+    let verify = |s: &str, check_wf: bool| {
         let m = load("allocation-paid drain", s);
-        wf::specialized_module(&m).unwrap();
+        if check_wf {
+            wf::specialized_module(&m).unwrap();
+        }
         wf::metering::metering_checks_with_budget(
             &m,
             &crate::decode::DecodeBudget::fixture().debit(),
@@ -788,19 +821,37 @@ b7:
             },
         )
     };
-    verify(source).unwrap();
-    for refused in [
-        source.replacen("  call rt.work_steps g1 (v6, v3, v2)\n", "", 1),
-        source.replace("lt v10, v0", "lt v10, v6"),
-        source.replace("addr a3 = v7 index", "addr a3 = v1 index"),
-        source.replace(" = mul v0, v5", " = wrapping_mul v0, v5"),
-        source.replace("move a1, a2, elements v0", "move a1, a2, elements v2"),
-        source.replace("store a0, v2", "store a0, v0"),
-        source.replace("branch v9, b1, b7", "branch v9, b7, b1"),
+    verify(source, true).unwrap();
+    for (refused, expected) in [
+        (
+            source.replacen("  call rt.work_steps g1 (v6, v3, v2)\n", "", 1),
+            "cycle",
+        ),
+        (source.replace("lt v10, v0", "lt v10, v6"), "storage index"),
+        (
+            source.replace(
+                "addr a5 = a1 field 0 deref index",
+                "addr a5 = v1 field 0 deref index",
+            ),
+            "cycle",
+        ),
+        (
+            source.replace(" = mul v0, v5", " = wrapping_mul v0, v5"),
+            "cycle",
+        ),
+        (
+            source.replace("move a3, a4, elements v0", "move a3, a4, elements v2"),
+            "cycle",
+        ),
+        (source.replace("store a0, v2", "store a0, v0"), "cycle"),
+        (
+            source.replace("branch v9, b1, b7", "branch v9, b7, b1"),
+            "not proven non-null",
+        ),
     ] {
         assert!(
-            matches!(verify(&refused), Err(wf::Error::Invalid(ref e)) if e.contains("cycle")),
-            "{refused}"
+            matches!(verify(&refused, false), Err(wf::Error::Invalid(ref e)) if e.contains(expected)),
+            "expected `{expected}` for:\n{refused}"
         );
     }
 }

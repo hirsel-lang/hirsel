@@ -8,7 +8,7 @@
 use super::*;
 use hirsel_core_ir::{ArithMode, ArithOp};
 
-/// A row type's columns: each column's type, place and native stride.
+/// A row type's columns: each column's type and place.
 #[derive(Clone)]
 pub(super) struct Cols {
     item: TyId,
@@ -16,7 +16,6 @@ pub(super) struct Cols {
     split: bool,
     tys: Vec<TyId>,
     places: Vec<PlaceTy>,
-    strides: Vec<ValueId>,
     /// The row's place, when it is held in one.
     row: Option<TypeId>,
     scalar: Option<Ty>,
@@ -27,7 +26,8 @@ pub(super) struct Cols {
 /// Both cursors advance before a drop, so a failed drop resumes after it.
 #[derive(Clone)]
 pub(super) struct ColumnDrain {
-    columns: Vec<(ValueId, ValueId, ValueId, TypeId)>,
+    carrier: ValueId,
+    columns: Vec<(usize, TypeId)>,
     row: AddressId,
     column: AddressId,
     end: ValueId,
@@ -68,9 +68,14 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 let one = self.konst(U64, 1, n)?;
                 self.columns_room(&cols, c, one, Refusal::Raise, n)?;
                 let len = self.read_sequence_word(c, 8, U64, n);
+                let cap = self.read_sequence_word(c, 16, U64, n);
+                let (next, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, len, one, n);
+                let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+                let fits = self.list_compare(CompareOp::Le, next, cap, n);
+                let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
+                self.require_invariant(ok, n);
                 self.columns_store(&cols, c, len, vals[1], n)?;
                 self.consume(vals[1], n);
-                let (next, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, len, one, n);
                 self.sequence_word(c, 8, U64, next, n);
                 None
             }
@@ -162,10 +167,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             vec![item]
         };
         let mut places = Vec::new();
-        let mut strides = Vec::new();
         for &ty in &tys {
             places.push(self.place_ty(ty, n)?);
-            strides.push(self.layout_size(ty, false, n)?);
         }
         Some(Cols {
             item,
@@ -173,7 +176,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             split,
             tys,
             places,
-            strides,
             row,
             scalar,
         })
@@ -196,14 +198,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         if owning.is_empty() {
             return Some(());
         }
-        let storage_ty = self.e.storage_ptr(cols.edge.clone());
-        let data = self.read_sequence_word(c, 0, storage_ty, n);
-        let cap = self.read_sequence_word(c, 16, U64, n);
-        let (offsets, _) = self.column_offsets(cols, cap, n)?;
-        let mut columns = Vec::new();
-        for (k, id) in owning {
-            columns.push((data, offsets[k], cols.strides[k], id));
-        }
         let row = self.new_slot(PlaceTy::Value(U64), n);
         self.inst(
             Inst::Store {
@@ -222,7 +216,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             n,
         );
         self.column_drains.push(ColumnDrain {
-            columns,
+            carrier: c,
+            columns: owning,
             row,
             column,
             end,
@@ -238,6 +233,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     /// Emit the loop of drain `i` (`ColumnDrain`), from where it stopped.
     pub(super) fn clean_columns(&mut self, i: u32, n: NodeId) {
         let d = self.column_drains[i as usize].clone();
+        let Some(Pointee::Place(c_place)) =
+            self.e.pointee_of(self.b.values[d.carrier.index()]).cloned()
+        else {
+            return;
+        };
         let (head, body, out) = (
             self.new_block(&[]),
             self.new_block(&[]),
@@ -246,14 +246,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.jump(head, &[], n);
         self.start(head);
         let row = self.read_bits(d.row, U64, n);
-        let more = self.list_compare(CompareOp::Lt, row, d.end, n);
+        let cap = self.read_sequence_word(d.carrier, 16, U64, n);
+        let lt_end = self.list_compare(CompareOp::Lt, row, d.end, n);
+        let lt_cap = self.list_compare(CompareOp::Lt, row, cap, n);
+        let more = self.list_bool(BinaryOp::BitAnd, lt_end, lt_cap, n);
         self.list_branch(more, body, out, n);
         self.start(body);
         let column = self.read_bits(d.column, U64, n);
         let one = self.konst(U64, 1, n).unwrap();
         let zero = self.konst(U64, 0, n).unwrap();
         let last = d.columns.len() - 1;
-        for (j, &(data, offset, stride, id)) in d.columns.iter().enumerate() {
+        for (j, &(col_idx, id)) in d.columns.iter().enumerate() {
             // The last owning column takes any cursor past the others.
             let this = self.new_block(&[]);
             let next = (j != last).then(|| self.new_block(&[]));
@@ -291,12 +294,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     n,
                 );
             }
-            let (scaled, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, row, stride, n);
-            let (byte_off, _) =
-                self.list_arith(ArithOp::Add, ArithMode::Wrapping, offset, scaled, n);
+            let root = self.address(AddressBase::Value(d.carrier), &[], c_place, n);
             let element = self.address(
-                AddressBase::Value(data),
-                &[Step::Byte(byte_off)],
+                AddressBase::Address(root),
+                &[Step::Deref, Step::Field(col_idx as u32), Step::Index(row)],
                 PlaceTy::Declared(id),
                 n,
             );
@@ -319,49 +320,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
     }
 
-    /// Each column's byte offset in a block of capacity `cap`, and the block size
-    /// (saturating, so a size past the address space fails at the host).
-    fn column_offsets(
-        &mut self,
-        cols: &Cols,
-        cap: ValueId,
-        n: NodeId,
-    ) -> Option<(Vec<ValueId>, ValueId)> {
-        let mut at = self.konst(U64, 0, n)?;
-        let mut offsets = Vec::new();
-        for &stride in &cols.strides {
-            offsets.push(at);
-            let (bytes, _) = self.list_arith(ArithOp::Mul, ArithMode::Saturating, cap, stride, n);
-            let seven = self.konst(U64, 7, n)?;
-            let (sum, _) = self.list_arith(ArithOp::Add, ArithMode::Saturating, bytes, seven, n);
-            let mask = self.konst(U64, !7, n)?;
-            let rounded = self.word_op(BinaryOp::BitAnd, sum, mask, n);
-            (at, _) = self.list_arith(ArithOp::Add, ArithMode::Saturating, at, rounded, n);
-        }
-        Some((offsets, at))
-    }
-
-    /// Element `index` of column `k`, whose column starts `offset` bytes into `data`.
-    fn column_element(
-        &mut self,
-        cols: &Cols,
-        k: usize,
-        data: ValueId,
-        offset: ValueId,
-        index: ValueId,
-        n: NodeId,
-    ) -> AddressId {
-        let (scaled, _) =
-            self.list_arith(ArithOp::Mul, ArithMode::Wrapping, index, cols.strides[k], n);
-        let (byte_off, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, offset, scaled, n);
-        self.address(
-            AddressBase::Value(data),
-            &[Step::Byte(byte_off)],
-            cols.places[k],
-            n,
-        )
-    }
-
     /// Every column element of row `index` of carrier `c`.
     fn row_elements(
         &mut self,
@@ -370,13 +328,21 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         index: ValueId,
         n: NodeId,
     ) -> Option<Vec<AddressId>> {
-        let storage_ty = self.e.storage_ptr(cols.edge.clone());
-        let data = self.read_sequence_word(c, 0, storage_ty, n);
-        let cap = self.read_sequence_word(c, 16, U64, n);
-        let (offsets, _) = self.column_offsets(cols, cap, n)?;
+        let Some(Pointee::Place(c_place)) = self.e.pointee_of(self.b.values[c.index()]).cloned()
+        else {
+            return None;
+        };
+        let root = self.address(AddressBase::Value(c), &[], c_place, n);
         Some(
             (0..cols.tys.len())
-                .map(|k| self.column_element(cols, k, data, offsets[k], index, n))
+                .map(|k| {
+                    self.address(
+                        AddressBase::Address(root),
+                        &[Step::Deref, Step::Field(k as u32), Step::Index(index)],
+                        cols.places[k],
+                        n,
+                    )
+                })
                 .collect(),
         )
     }
@@ -575,7 +541,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.list_branch(empty, none, some, n);
         self.start(none);
-        self.columns_header(to, null, zero, n);
+        self.inst(
+            Inst::Carrier {
+                to,
+                kind: hirsel_core_ir::CarrierKind::Empty,
+            },
+            n,
+        );
         self.jump(done, &[], n);
         self.start(some);
         let plan = self.columns_charge(cols, count, None, n)?;
@@ -651,33 +623,47 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let (install, refused) = (self.new_block(&[]), self.new_block(&[]));
         self.list_branch(ok, install, refused, n);
         self.start(install);
+        let c_ty = self.b.values[c.index()];
+        let Some(Pointee::Place(c_place)) = self.e.pointee_of(c_ty).cloned() else {
+            return None;
+        };
+        let c_addr = self.address(AddressBase::Value(c), &[], c_place, n);
+        let fits_new = self.list_compare(CompareOp::Le, len, new_cap, n);
+        self.require_invariant(fits_new, n);
         let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
         let (copy, copied) = (self.new_block(&[]), self.new_block(&[]));
         self.list_branch(nonempty, copy, copied, n);
         self.start(copy);
-        let (old_offsets, _) = self.column_offsets(cols, old_cap, n)?;
-        let (new_offsets, _) = self.column_offsets(cols, new_cap, n)?;
-        let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
+        let new_c = self.new_slot(c_place, n);
+        self.inst(
+            Inst::Carrier {
+                to: new_c,
+                kind: hirsel_core_ir::CarrierKind::Block {
+                    block,
+                    len,
+                    capacity: new_cap,
+                },
+            },
+            n,
+        );
         for k in 0..cols.tys.len() {
             let from = self.address(
-                AddressBase::Value(old_data),
-                &[Step::Byte(old_offsets[k])],
-                byte,
+                AddressBase::Address(c_addr),
+                &[Step::Deref, Step::Field(k as u32), Step::Index(zero)],
+                cols.places[k],
                 n,
             );
             let to = self.address(
-                AddressBase::Value(block),
-                &[Step::Byte(new_offsets[k])],
-                byte,
+                AddressBase::Address(new_c),
+                &[Step::Deref, Step::Field(k as u32), Step::Index(zero)],
+                cols.places[k],
                 n,
             );
-            let (bytes, _) =
-                self.list_arith(ArithOp::Mul, ArithMode::Wrapping, len, cols.strides[k], n);
             self.inst(
                 Inst::Copy {
                     to,
                     from,
-                    len: hirsel_core_ir::CopyLen::Bytes(bytes),
+                    len: hirsel_core_ir::CopyLen::Elements(len),
                 },
                 n,
             );
@@ -698,11 +684,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.jump(freed, &[], n);
         self.start(freed);
-        let c_ty = self.b.values[c.index()];
-        let Some(Pointee::Place(c_place)) = self.e.pointee_of(c_ty).cloned() else {
-            return None;
-        };
-        let c_addr = self.address(AddressBase::Value(c), &[], c_place, n);
         self.inst(
             Inst::Carrier {
                 to: c_addr,
@@ -791,10 +772,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let len = self.read_sequence_word(c, 8, U64, n);
         let zero = self.konst(U64, 0, n)?;
         let present = self.list_compare(CompareOp::Ne, len, zero, n);
-        self.columns_option(cols, c, out, present, n, |cx| {
+        self.columns_option(cols, c, out, present, true, n, |cx| {
             let one = cx.konst(U64, 1, n)?;
             let (last, _) = cx.list_arith(ArithOp::Sub, ArithMode::Wrapping, len, one, n);
-            cx.sequence_word(c, 8, U64, last, n);
             Some(last)
         })?;
         let value = self.pointer(out, n);
@@ -814,19 +794,21 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let out = self.result_slot(PlaceTy::Declared(id), n);
         let len = self.read_sequence_word(c, 8, U64, n);
         let present = self.list_compare(CompareOp::Lt, index, len, n);
-        self.columns_option(cols, c, out, present, n, |_| Some(index))?;
+        self.columns_option(cols, c, out, present, false, n, |_| Some(index))?;
         let value = self.pointer(out, n);
         self.temp(result, Some(value));
         Some(value)
     }
 
     /// `None`, or `Some` of the row `row` picks, into the option place `out`.
+    #[allow(clippy::too_many_arguments)]
     fn columns_option(
         &mut self,
         cols: &Cols,
         c: ValueId,
         out: AddressId,
         present: ValueId,
+        pop: bool,
         n: NodeId,
         row: impl FnOnce(&mut Self) -> Option<ValueId>,
     ) -> Option<()> {
@@ -862,6 +844,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             n,
         );
         self.columns_load(cols, c, index, to, n)?;
+        if pop {
+            self.sequence_word(c, 8, U64, index, n);
+        }
         self.jump(done, &[], n);
         self.start(done);
         Some(())
@@ -885,7 +870,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let (units, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, count, per, n);
         self.charge_work(hirsel_core_ids::work_steps::table::COLUMNS_FILL, units, n)?;
         let len = self.read_sequence_word(c, 8, U64, n);
-        let (end, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, len, count, n);
+        let cap = self.read_sequence_word(c, 16, U64, n);
+        let (end, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, len, count, n);
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let fits = self.list_compare(CompareOp::Le, end, cap, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
+        self.require_invariant(ok, n);
         let head = self.new_block(&[U64]);
         let (body, done) = (self.new_block(&[]), self.new_block(&[]));
         self.jump(head, &[len], n);

@@ -1131,6 +1131,52 @@ impl Dfn<'_, '_> {
                         len,
                         capacity,
                     } => (self.addr(storage), self.word(len), self.word(capacity)),
+                    CarrierKind::MapGroups { from } => {
+                        let fp = self.addr(from);
+                        let src_data_32 = self.load_at(&Type::I32, &fp, 4);
+                        let src_data = self.zext(&Type::I32, &src_data_32, &Type::I64);
+                        let cap_at = self.offset_word(&fp, 16);
+                        let src_cap = self.load_at(&Type::I64, &cap_at, 8);
+                        let map_ft = carrier_edge(
+                            &self.module().types,
+                            self.body.addresses[from.index()].ty,
+                        )
+                        .expect("wf: map_groups source is map");
+                        let regions = hirsel_core_layout::storage::regions(
+                            PHYSICAL,
+                            &self.module().types,
+                            self.input.recipes,
+                            map_ft,
+                        )
+                        .expect("map regions");
+                        let off =
+                            regions[2].lower_offset(&mut crate::core::build::Steps(self), &src_cap);
+                        let bytes =
+                            regions[2].lower_count(&mut crate::core::build::Steps(self), &src_cap);
+                        let cap_zero = self.cmp(Predicate::Eq, &Type::I64, &src_cap, &int(0));
+                        let data_zero = self.cmp(Predicate::Eq, &Type::I64, &src_data, &int(0));
+                        let empty = self.bin(Binary::Or, &Type::I1, &cap_zero, &data_zero);
+                        let shifted = self.bin(Binary::Add, &Type::I64, &src_data, &off);
+                        let data = self.select(&Type::I64, &empty, &int(0), &shifted);
+                        let len = self.select(&Type::I64, &empty, &int(0), &bytes);
+                        (data, len.clone(), len)
+                    }
+                    CarrierKind::FrozenView { from } => {
+                        let fp = self.addr(from);
+                        let src_data_32 = self.load_at(&Type::I32, &fp, 4);
+                        let src_data = self.zext(&Type::I32, &src_data_32, &Type::I64);
+                        let meta_at = self.offset_word(&fp, 8);
+                        let cap_at = self.offset_word(&fp, 16);
+                        let meta = self.load_at(&Type::I64, &meta_at, 8);
+                        let src_cap = self.load_at(&Type::I64, &cap_at, 8);
+                        let tag = self.bin(Binary::And, &Type::I64, &meta, &int(1));
+                        let is_static = self.cmp(Predicate::Ne, &Type::I64, &tag, &int(0));
+                        let heap_len = self.bin(Binary::LShr, &Type::I64, &meta, &int(1));
+                        let len = self.select(&Type::I64, &is_static, &src_cap, &heap_len);
+                        let empty = self.cmp(Predicate::Eq, &Type::I64, &len, &int(0));
+                        let data = self.select(&Type::I64, &empty, &int(0), &src_data);
+                        (data, len, int(0))
+                    }
                 };
                 let data_32 = self.cast(Cast::Trunc, &Type::I64, &data, &Type::I32);
                 self.store_at(&Type::I32, &data_32, &dst, 4);

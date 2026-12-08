@@ -15,6 +15,9 @@ pub(super) enum WalkTy {
     Field(FieldTy),
     Node(TypeRef),
     Env(TypeRef),
+    Storage(FieldTy),
+    StorageRegion(FieldTy, u32),
+    MapEntry(FieldTy, FieldTy),
 }
 
 /// What a run's address is an offset from.
@@ -119,9 +122,22 @@ impl Dfn<'_, '_> {
                         | FieldTy::Text
                         | FieldTy::FixedSpan(_)
                         | FieldTy::SeqSpan(_)
-                        | FieldTy::IndexedSpan(_)
-                        | FieldTy::FrozenBytes,
-                    )) => u64::from(field) * 8,
+                        | FieldTy::IndexedSpan(_),
+                    )) => match field {
+                        0 => 0,
+                        1 => 24,
+                        _ => return None,
+                    },
+                    Some(WalkTy::Field(FieldTy::FrozenBytes)) => u64::from(field) * 8,
+                    Some(WalkTy::MapEntry(k, v)) => {
+                        let me = PHYSICAL.map_entry(&self.module().types, self.input.recipes, k, v);
+                        match field {
+                            0 => me.meta,
+                            1 => me.key,
+                            2 => me.value,
+                            _ => return None,
+                        }
+                    }
                     Some(WalkTy::Field(FieldTy::Inline(row))) => {
                         let Layout::Fixed(layout) = &self.input.recipes[row.index()].layout else {
                             return None;
@@ -411,6 +427,24 @@ impl Dfn<'_, '_> {
         }
         Ok(ty)
     }
+    fn unwrap_walk_ty(&self, mut ty: Option<WalkTy>) -> Option<WalkTy> {
+        let types = &self.module().types;
+        for _ in 0..=types.len() {
+            let Some(WalkTy::Field(FieldTy::Inline(row))) = ty else {
+                break;
+            };
+            let shape = &types[row.index()];
+            if matches!(shape.repr, Repr::Own | Repr::Scoped)
+                && let hirsel_core_layout::Body::Record(fs) = &shape.body
+                && fs.len() == 1
+            {
+                ty = Some(WalkTy::Field(fs[0].ty.projection_type(types).clone()));
+                continue;
+            }
+            break;
+        }
+        ty
+    }
     pub(super) fn project(
         &self,
         ty: Option<WalkTy>,
@@ -422,9 +456,20 @@ impl Dfn<'_, '_> {
             Step::Seq(_) => None,
             Step::Byte(_) => Self::place_walk(result),
             Step::Index(_) => match ty {
-                Some(WalkTy::Field(FieldTy::Array(item, _))) => {
+                Some(WalkTy::Field(FieldTy::Array(item, _)))
+                | Some(WalkTy::Storage(FieldTy::Seq(item))) => {
                     Some(WalkTy::Field(item.projection_type(types).clone()))
                 }
+                Some(WalkTy::StorageRegion(FieldTy::Columns(row), region)) => {
+                    let cols = hirsel_core_layout::columns(types, &row);
+                    Some(WalkTy::Field(
+                        cols[region as usize].projection_type(types).clone(),
+                    ))
+                }
+                Some(WalkTy::StorageRegion(FieldTy::Map(k, v), 0)) => {
+                    Some(WalkTy::MapEntry(*k, *v))
+                }
+                Some(WalkTy::StorageRegion(FieldTy::Map(..), _)) => None,
                 _ => Self::place_walk(result),
             },
             Step::Element(_) => match ty {
@@ -433,7 +478,7 @@ impl Dfn<'_, '_> {
                 }
                 _ => return Err(Lowering("missing inline array layout".into())),
             },
-            Step::Deref => match ty {
+            Step::Deref => match self.unwrap_walk_ty(ty) {
                 Some(WalkTy::Field(
                     FieldTy::Box(t)
                     | FieldTy::Rc(t)
@@ -442,10 +487,20 @@ impl Dfn<'_, '_> {
                     | FieldTy::RegionRef(t)
                     | FieldTy::Inline(t),
                 )) => Some(WalkTy::Field(FieldTy::Inline(t))),
+                Some(WalkTy::Field(
+                    ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)),
+                )) => Some(WalkTy::Storage(ft)),
                 Some(WalkTy::Field(FieldTy::Ptr(pt))) => self.pointee_walk(pt),
                 _ => None,
             },
             Step::Field(field) => match ty {
+                Some(WalkTy::Storage(ft)) => Some(WalkTy::StorageRegion(ft, field)),
+                Some(WalkTy::MapEntry(k, v)) => match field {
+                    0 => None,
+                    1 => Some(WalkTy::Field(k.projection_type(types).clone())),
+                    2 => Some(WalkTy::Field(v.projection_type(types).clone())),
+                    _ => return Err(Lowering("map entry field out of range".into())),
+                },
                 Some(WalkTy::Node(t)) => match field {
                     0 => None,
                     1 => Some(WalkTy::Field(FieldTy::Inline(t))),
@@ -460,9 +515,14 @@ impl Dfn<'_, '_> {
                     | FieldTy::Text
                     | FieldTy::FixedSpan(_)
                     | FieldTy::SeqSpan(_)
-                    | FieldTy::IndexedSpan(_)
-                    | FieldTy::FrozenBytes,
-                )) => None,
+                    | FieldTy::IndexedSpan(_),
+                )) => match field {
+                    0 => Some(WalkTy::Field(FieldTy::Seq(Box::new(FieldTy::Scalar(
+                        Scalar::U8,
+                    ))))),
+                    _ => None,
+                },
+                Some(WalkTy::Field(FieldTy::FrozenBytes)) => None,
                 Some(WalkTy::Field(FieldTy::Inline(row))) => Some(WalkTy::Field(
                     types[row.index()].fields(None).unwrap()[field as usize]
                         .ty
@@ -521,27 +581,45 @@ impl Dfn<'_, '_> {
             }
         };
         let max = int(u32::MAX);
+        let mut carrier_cap: Option<Value> = None;
         for step in steps {
             match *step {
                 Step::Seq(w) => p = self.offset_word(&p, w.offset()),
                 Step::Deref => {
-                    let counted = matches!(
-                        ty,
-                        Some(WalkTy::Field(
-                            FieldTy::Rc(_) | FieldTy::Arc(_) | FieldTy::Shared(_)
-                        ))
-                    );
-                    let target = self.load_at(&Type::I32, &p, 4);
-                    p = self.zext(&Type::I32, &target, &Type::I64);
-                    self.null_check(&p);
-                    if counted {
-                        p = self.offset_word(&p, 8);
+                    let uw = self.unwrap_walk_ty(ty.clone());
+                    if let Some(WalkTy::Field(
+                        ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)),
+                    )) = uw
+                    {
+                        if matches!(ft, FieldTy::Columns(_) | FieldTy::Map(..)) {
+                            let cap_at = self.offset_word(&p, 16);
+                            carrier_cap = Some(self.load_at(&Type::I64, &cap_at, 8));
+                        } else {
+                            carrier_cap = None;
+                        }
+                        let target = self.load_at(&Type::I32, &p, 4);
+                        p = self.zext(&Type::I32, &target, &Type::I64);
+                    } else {
+                        carrier_cap = None;
+                        let counted = matches!(
+                            uw,
+                            Some(WalkTy::Field(
+                                FieldTy::Rc(_) | FieldTy::Arc(_) | FieldTy::Shared(_)
+                            ))
+                        );
+                        let target = self.load_at(&Type::I32, &p, 4);
+                        p = self.zext(&Type::I32, &target, &Type::I64);
+                        self.null_check(&p);
+                        if counted {
+                            p = self.offset_word(&p, 8);
+                        }
                     }
                 }
                 Step::Index(index) | Step::Byte(index) | Step::Element(index) => {
                     let stride = match *step {
                         Step::Index(_) => match &ty {
-                            Some(WalkTy::Field(FieldTy::Array(item, _))) => {
+                            Some(WalkTy::Field(FieldTy::Array(item, _)))
+                            | Some(WalkTy::Storage(FieldTy::Seq(item))) => {
                                 PHYSICAL
                                     .held_size(
                                         &self.module().types,
@@ -550,6 +628,16 @@ impl Dfn<'_, '_> {
                                         item,
                                     )
                                     .0
+                            }
+                            Some(WalkTy::StorageRegion(ft, region)) => {
+                                let regions = hirsel_core_layout::storage::regions(
+                                    PHYSICAL,
+                                    &self.module().types,
+                                    self.input.recipes,
+                                    ft,
+                                )
+                                .expect("carrier regions");
+                                regions[*region as usize].stride
                             }
                             _ => self.place(info.ty)?.0,
                         },
@@ -587,6 +675,33 @@ impl Dfn<'_, '_> {
                     }
                 }
                 Step::Field(field) => match &ty {
+                    Some(WalkTy::Storage(ft)) => {
+                        if field != 0 {
+                            let cap = carrier_cap
+                                .clone()
+                                .expect("multi-region storage deref loads cap");
+                            let regions = hirsel_core_layout::storage::regions(
+                                PHYSICAL,
+                                &self.module().types,
+                                self.input.recipes,
+                                ft,
+                            )
+                            .expect("carrier regions");
+                            let off = regions[field as usize]
+                                .lower_offset(&mut crate::core::build::Steps(self), &cap);
+                            p = self.bin(Binary::Add, &Type::I64, &p, &off);
+                        }
+                    }
+                    Some(WalkTy::MapEntry(k, v)) => {
+                        let me = PHYSICAL.map_entry(&self.module().types, self.input.recipes, k, v);
+                        let at = match field {
+                            0 => me.meta,
+                            1 => me.key,
+                            2 => me.value,
+                            _ => return Err(Lowering("map entry field out of range".into())),
+                        };
+                        p = self.offset_word(&p, at);
+                    }
                     Some(WalkTy::Node(_)) => match field {
                         0 => {}
                         1 => p = self.offset_word(&p, 8),
@@ -601,9 +716,13 @@ impl Dfn<'_, '_> {
                         | FieldTy::Text
                         | FieldTy::FixedSpan(_)
                         | FieldTy::SeqSpan(_)
-                        | FieldTy::IndexedSpan(_)
-                        | FieldTy::FrozenBytes,
-                    )) => {
+                        | FieldTy::IndexedSpan(_),
+                    )) => match field {
+                        0 => {}
+                        1 => p = self.offset_word(&p, 24),
+                        _ => return Err(Lowering("locator field out of range".into())),
+                    },
+                    Some(WalkTy::Field(FieldTy::FrozenBytes)) => {
                         p = self.offset_word(&p, u64::from(field) * 8);
                     }
                     Some(WalkTy::Field(FieldTy::Inline(row))) => {

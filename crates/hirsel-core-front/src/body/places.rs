@@ -974,8 +974,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     Some(n),
                 );
                 self.start(yes);
-                let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-                Some(self.address(AddressBase::Value(data), &[Step::Index(index)], element, n))
+                Some(self.carrier_deref_index(header, carrier, index, element, n))
             }
             _ => None,
         }

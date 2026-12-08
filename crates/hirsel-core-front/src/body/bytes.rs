@@ -197,6 +197,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     n,
                 );
             } else {
+                self.inst(
+                    Inst::Carrier {
+                        to,
+                        kind: hirsel_core_ir::CarrierKind::Block {
+                            block,
+                            len: length,
+                            capacity: length,
+                        },
+                    },
+                    n,
+                );
                 let source_ty = self.e.static_ptr(data_id);
                 let source = self.value(source_ty);
                 self.inst(
@@ -211,23 +222,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     return (ty, None);
                 };
                 let from = self.address(AddressBase::Value(source), &[Step::Byte(zero)], byte, n);
-                let dst = self.address(AddressBase::Value(block), &[], byte, n);
+                let dst = self.address(
+                    AddressBase::Address(to),
+                    &[Step::Deref, Step::Byte(zero)],
+                    byte,
+                    n,
+                );
                 self.inst(
                     Inst::Copy {
                         to: dst,
                         from,
                         len: hirsel_core_ir::CopyLen::Bytes(length),
-                    },
-                    n,
-                );
-                self.inst(
-                    Inst::Carrier {
-                        to,
-                        kind: hirsel_core_ir::CarrierKind::Block {
-                            block,
-                            len: length,
-                            capacity: length,
-                        },
                     },
                     n,
                 );
@@ -303,13 +308,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         let (uint, u) = (scalar(Scalar::U64), Ty::Scalar(Scalar::U64));
         let storage_ty = self.e.byte_storage_ptr();
-        let src_at = self.address(
-            AddressBase::Address(tmp),
-            &[Step::Seq(SeqWord::Data)],
-            PlaceTy::Value(storage_ty),
-            n,
-        );
-        let src = self.read_bits(src_at, storage_ty, n);
         let len_at = self.address(
             AddressBase::Address(tmp),
             &[Step::Seq(SeqWord::Len)],
@@ -363,9 +361,32 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             n,
         );
         self.raise_unless(admitted, charge, available, n);
+        let blob_row = self.e.blob_carrier_row();
+        let dst_c = self.new_slot(PlaceTy::Declared(blob_row), n);
+        self.inst(
+            Inst::Carrier {
+                to: dst_c,
+                kind: hirsel_core_ir::CarrierKind::Block {
+                    block,
+                    len: length,
+                    capacity: length,
+                },
+            },
+            n,
+        );
         let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
-        let from = self.address(AddressBase::Value(src), &[], byte, n);
-        let dst = self.address(AddressBase::Value(block), &[], byte, n);
+        let from = self.address(
+            AddressBase::Address(tmp),
+            &[Step::Deref, Step::Byte(zero)],
+            byte,
+            n,
+        );
+        let dst = self.address(
+            AddressBase::Address(dst_c),
+            &[Step::Deref, Step::Byte(zero)],
+            byte,
+            n,
+        );
         self.inst(
             Inst::Copy {
                 to: dst,
@@ -449,50 +470,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     ) -> Option<ValueId> {
         let id = self.place_row(result, "a frozen byte view needs its byte carrier", n)?;
         let to = self.result_slot(PlaceTy::Declared(id), n);
-        let uint = scalar(Scalar::U64);
-        let u = Ty::Scalar(Scalar::U64);
-        let storage_ty = self.e.byte_storage_ptr();
-        let p = AddressBase::Value(from);
-        let data = self.byte_word(p, 0, storage_ty, n)?;
-        let data = self.read_bits(data, storage_ty, n);
-        let metadata = self.byte_word(p, 1, u, n)?;
-        let metadata = self.read_bits(metadata, u, n);
-        let capacity = self.byte_word(p, 2, u, n)?;
-        let capacity = self.read_bits(capacity, u, n);
-        let one = self.konst(u, 1, n)?;
-        let zero = self.konst(u, 0, n)?;
-        let tag = self.arith("&", uint, Some(metadata), Some(one), n)?;
-        let static_data = self.value(Ty::Scalar(Scalar::Bool));
-        self.inst(
-            Inst::Compare {
-                result: static_data,
-                op: CompareOp::Ne,
-                left: tag,
-                right: zero,
-            },
-            n,
-        );
-        let static_len = self.new_block(&[]);
-        let heap_len = self.new_block(&[]);
-        let join = self.new_block(&[u]);
-        self.runtime_branch(static_data, static_len, heap_len, n);
-        self.start(static_len);
-        self.jump(join, &[capacity], n);
-        self.start(heap_len);
-        let heap_length = self.arith(">>", uint, Some(metadata), Some(one), n)?;
-        self.jump(join, &[heap_length], n);
-        self.start(join);
-        let length = self.b.blocks[join.index()]
-            .params
-            .get(&self.b.pools.values)?[0];
+        let Some(Pointee::Place(from_place)) =
+            self.e.pointee_of(self.b.values[from.index()]).cloned()
+        else {
+            return None;
+        };
+        let from_addr = self.address(AddressBase::Value(from), &[], from_place, n);
         self.inst(
             Inst::Carrier {
                 to,
-                kind: hirsel_core_ir::CarrierKind::Block {
-                    block: data,
-                    len: length,
-                    capacity,
-                },
+                kind: hirsel_core_ir::CarrierKind::FrozenView { from: from_addr },
             },
             n,
         );
@@ -518,14 +505,20 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         };
         let item = scalar(Scalar::U8);
         let carrier = self.list_carrier(item, n)?;
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-        let to = self.address(
-            AddressBase::Value(data),
-            &[Step::Byte(at)],
+        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+        let count = self.konst(Ty::Scalar(Scalar::U64), bytes, n)?;
+        let (end, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, at, count, n);
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let fits = self.list_compare(CompareOp::Le, end, cap, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
+        self.require_invariant(ok, n);
+        let to = self.carrier_deref_byte(
+            header,
+            carrier,
+            at,
             PlaceTy::Value(Ty::Scalar(Scalar::U8)),
             n,
         );
-        let count = self.konst(Ty::Scalar(Scalar::U64), bytes, n)?;
         self.inst(Inst::PutLanes { to, vector, count }, n);
         Some(())
     }
@@ -541,7 +534,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     ) -> Option<()> {
         let item = scalar(Scalar::U8);
         let carrier = self.list_carrier(item, n)?;
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
+        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
         let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
         let mut offset = at;
         for (index, value) in bytes.into_iter().enumerate() {
@@ -551,7 +544,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     .list_arith(ArithOp::Add, ArithMode::Wrapping, offset, one, n)
                     .0;
             }
-            let to = self.address(AddressBase::Value(data), &[Step::Byte(offset)], byte, n);
+            let in_cap = self.list_compare(CompareOp::Lt, offset, cap, n);
+            self.require_invariant(in_cap, n);
+            let to = self.carrier_deref_byte(header, carrier, offset, byte, n);
             self.inst(Inst::Store { address: to, value }, n);
         }
         Some(())
@@ -567,6 +562,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     ) -> Option<()> {
         let item = scalar(Scalar::U8);
         let carrier = self.list_carrier(item, n)?;
+        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+        let fits = self.list_compare(CompareOp::Le, len, cap, n);
+        self.require_invariant(fits, n);
         self.set_carrier_word(header, carrier, SeqWord::Len, len, n);
         Some(())
     }
@@ -601,9 +599,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let carrier = self.list_carrier(scalar(Scalar::U8), n)?;
         let length = self.carrier_word(header, carrier, SeqWord::Len, n);
         let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+        let owned = self.list_compare(CompareOp::Le, length, cap, n);
         let (room, _) = self.list_arith(ArithOp::Sub, ArithMode::Wrapping, cap, length, n);
         let (bytes, _) = self.list_arith(ArithOp::Sub, ArithMode::Wrapping, end, start, n);
-        let fits = self.list_compare(CompareOp::Le, bytes, room, n);
+        let fits_room = self.list_compare(CompareOp::Le, bytes, room, n);
+        let fits = self.emit_binary(BinaryOp::BitAnd, BOOL, Some(owned), Some(fits_room), n)?;
         let okay = self.emit_binary(BinaryOp::BitAnd, BOOL, Some(valid), Some(fits), n)?;
         let nonempty = self.list_compare(CompareOp::Ne, bytes, zero, n);
         let copying = self.emit_binary(BinaryOp::BitAnd, BOOL, Some(okay), Some(nonempty), n)?;
@@ -611,9 +611,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let done = self.new_block(&[]);
         self.runtime_branch(copying, copy, done, n);
         self.start(copy);
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
+        let (new_len, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, length, bytes, n);
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let within_cap = self.list_compare(CompareOp::Le, new_len, cap, n);
+        let ok_copy = self.list_bool(BinaryOp::BitAnd, no_over, within_cap, n);
+        self.require_invariant(ok_copy, n);
         let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
-        let to = self.address(AddressBase::Value(data), &[Step::Index(length)], byte, n);
+        let to = self.carrier_deref_index(header, carrier, length, byte, n);
         let from = self.address(AddressBase::Value(source), &[Step::Index(start)], byte, n);
         self.inst(
             Inst::Copy {
@@ -623,8 +627,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        let (len, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, length, bytes, n);
-        self.set_carrier_word(header, carrier, SeqWord::Len, len, n);
+        self.set_carrier_word(header, carrier, SeqWord::Len, new_len, n);
         self.jump(done, &[], n);
         self.start(done);
         Some(okay)

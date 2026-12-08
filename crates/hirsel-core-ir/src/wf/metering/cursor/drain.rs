@@ -45,17 +45,15 @@ pub(super) fn paid(
         return Ok(false);
     };
     let place = &b.addresses[address.index()];
-    let AddressBase::Value(data) = place.base else {
+    let Some((carrier_addr, place_idx)) = carrier_index_target(b, *address) else {
         return Ok(false);
     };
-    // A loaded carrier word has no allocation provenance.
-    if f.definition(data).is_some()
+    if place_idx != c.index
         || address != dropped
         || slot != &c.address
         || left != &c.index
         || right != one
         || value != next
-        || place.steps.get(&b.pools.steps) != Some(&[Step::Index(c.index)][..])
         || place.ty != PlaceTy::Declared(*ty)
         || f.incoming(c.yes) != 1
         || f.incoming(c.head) != 2
@@ -64,6 +62,12 @@ pub(super) fn paid(
         || !matches!(b.terminators[c.yes], Terminator::Jump(e) if b.edges[e.index()].target.index() == c.head)
         || !matches!(b.terminators[c.no], Terminator::Propagate)
     {
+        return Ok(false);
+    }
+    let AddressBase::Slot(carrier_slot) = b.addresses[carrier_addr.index()].base else {
+        return Ok(false);
+    };
+    if b.addresses[carrier_addr.index()].steps.len != 0 {
         return Ok(false);
     }
     for (success, term) in b.terminators.iter().enumerate() {
@@ -92,17 +96,37 @@ pub(super) fn paid(
             _ => return Ok(false),
         };
         let dst = &b.addresses[to.index()];
-        if dst.base != AddressBase::Value(data) || dst.steps.len != 0 || dst.ty != place.ty {
+        let Some((dst_carrier, dst_idx)) = carrier_index_target(b, to) else {
+            return Ok(false);
+        };
+        if dst_carrier != carrier_addr || f.constant(dst_idx) != Some(0) || dst.ty != place.ty {
             return Ok(false);
         }
+        let mut bound_data = None;
         for row in before {
             budget.check()?;
-            match row {
+            match *row {
                 Inst::Const { .. } | Inst::Address { .. } => {}
+                Inst::Carrier {
+                    to: c_to,
+                    kind: CarrierKind::Block { block, .. },
+                } if c_to == carrier_addr => {
+                    bound_data = Some(block);
+                }
                 Inst::Call { call }
                     if b.calls[call.index()].callee == Callee::Runtime(RtOp::WorkSteps) => {}
                 _ => return Ok(false),
             }
+        }
+        let Some(data) = bound_data else {
+            return Ok(false);
+        };
+        // A loaded carrier word has no allocation provenance; the carrier slot
+        // must hold only this allocation's block.
+        if f.definition(data).is_some()
+            || !unique_carrier_slot(b, carrier_slot, carrier_addr, budget)?
+        {
+            return Ok(false);
         }
         let Some(alloc) = f.predecessor(success) else {
             return Ok(false);
@@ -187,8 +211,7 @@ pub(super) fn paid(
                 if let Some(bytes) = checked_bytes {
                     (true, f.bytes(bytes))
                 } else {
-                    let stride = layouts.logical(m, *ty)?.unwrap_or(0);
-                    (true, super::bulk::Bytes::Exact(c.bound, stride))
+                    return Ok(false);
                 }
             }
         };
@@ -238,4 +261,51 @@ fn starts_at_zero<'b>(
         instructions = rows(b, block);
     }
     Ok(false)
+}
+
+fn carrier_index_target(b: &Body, a: AddressId) -> Option<(AddressId, ValueId)> {
+    let info = b.addresses.get(a.index())?;
+    let AddressBase::Address(carrier) = info.base else {
+        return None;
+    };
+    let steps = info.steps.get(&b.pools.steps)?;
+    match steps {
+        [Step::Deref, Step::Index(idx)] | [Step::Field(0), Step::Deref, Step::Index(idx)] => {
+            Some((carrier, *idx))
+        }
+        _ => None,
+    }
+}
+
+fn unique_carrier_slot(
+    b: &Body,
+    slot: SlotId,
+    carrier_addr: AddressId,
+    budget: &Debit<'_>,
+) -> Result<bool, Error> {
+    let mut writes = 0usize;
+    for inst in &b.insts {
+        budget.check()?;
+        match *inst {
+            Inst::Carrier { to, .. } => {
+                if to == carrier_addr {
+                    writes += 1;
+                } else if b.addresses[to.index()].base == AddressBase::Slot(slot) {
+                    return Ok(false);
+                }
+            }
+            Inst::Pointer { address, .. }
+            | Inst::Store { address, .. }
+            | Inst::Grow {
+                carrier: address, ..
+            }
+            | Inst::PromoteFrame { carrier: address } => {
+                if b.addresses[address.index()].base == AddressBase::Slot(slot) {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(writes == 1)
 }

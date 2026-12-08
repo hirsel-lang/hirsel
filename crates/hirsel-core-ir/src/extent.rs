@@ -430,6 +430,8 @@ fn escaping(
                     | CarrierKind::StaticComputed { .. }
                     | CarrierKind::Block { .. }
                     | CarrierKind::Column { .. }
+                    | CarrierKind::MapGroups { .. }
+                    | CarrierKind::FrozenView { .. }
                     | CarrierKind::DescriptorIdentity { .. }
                     | CarrierKind::DescriptorRevision { .. } => {}
                 }

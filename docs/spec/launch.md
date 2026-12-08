@@ -772,14 +772,19 @@ objects it lacks.
    passes FFI-3's format and symbol checks for the leaves that select it.
 8. Every `Builtin(n)` and every engine-operation tag is one the recipe's backend implements at
    exactly that number (`Unsupported`).
-9. Every decoded CoreIR body passes the well-formedness and ownership verifier (`wf::module`)
-   under the attempt's decode-memory and deadline budget before admission succeeds (`InvalidCoreIr`
-   or `Limit`). A matching pass from step 5 establishes that the same verifier accepted
+9. Every decoded CoreIR body passes the CoreIR verifier within the attempt's decode budget;
+   a failure is `Malformed`. In a body the verifier admits, every pointer states what it
+   points at, a place is used only at the type its row gives it, every step of an address
+   stays inside its slot, block or sequence storage, and an indirect call reaches only a
+   function of the call's signature. The verifier does not yet prove that memory is still
+   live when it is used, nor every loan exclusive: that each owned block has one owner, that
+   no pointer or view is used after what it came from is freed, and that no place is lent
+   `mut` while another pointer still reaches it, which it checks only against pointers whose
+   origin the body states. Until it does, a recipe's publisher is trusted for that (see
+   Threat model). A matching pass from step 5 establishes that the same verifier accepted
    each body with its constants bound. The attempt charges the lookup and digest checks
    and checks its own deadline before it succeeds. Native object and release-image emission
-   verify every final CoreIR module before handing it to Cranelift or LLVM. In a body the
-   verifier admits, no pointer is made from an integer: the only pointer constant is null, and
-   no conversion takes or gives a pointer.
+   verify every final CoreIR module before handing it to Cranelift or LLVM.
 
 A refusal, a disconnect or a host restart
 releases the attempt's reservations and discards its staging. Publication of outside source and

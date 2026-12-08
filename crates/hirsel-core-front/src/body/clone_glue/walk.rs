@@ -455,7 +455,6 @@ impl Derive<'_> {
         let wrap = seq_wrapper_row(self.module, &mut self.recipes, field)?;
         let wrap_ty = decl_ptr(self.module, wrap);
         if array.is_none() {
-            let data_ty = storage_ptr(self.module, field.clone());
             let len = c.read_seq_word(x, SeqWord::Len, u);
             let zero = c.constant(0);
             let empty = c.compare(CompareOp::Eq, len, zero);
@@ -463,15 +462,10 @@ impl Derive<'_> {
             c.branch(empty, none, some);
             // An empty copy allocates nothing (budgets.md).
             c.start(none);
-            let null = c.value(data_ty);
-            c.inst(Inst::Const {
-                result: null,
-                bits: 0,
+            c.inst(Inst::Carrier {
+                to: y,
+                kind: CarrierKind::Empty,
             });
-            let yd = c.seq_word(y, SeqWord::Data, data_ty);
-            c.store_at(yd, null);
-            let cap = c.seq_word(y, SeqWord::Cap, u);
-            c.store_at(cap, zero);
             c.jump(m.dispatch, &[]);
             c.start(some);
             // As a List's clone: work steps for its logical bytes and one per item,
@@ -481,8 +475,6 @@ impl Derive<'_> {
             let units = c.mul(len, logical);
             self.clone_work(c, table::COPY, units, m.unwind);
             self.clone_work(c, table::CLONE_ITEM, len, m.unwind);
-            let stride = c.field_size(item);
-            let bytes = c.mul(len, stride);
             let charge = self.seq_charge(c, item, len);
             let kind = AllocKind::own(FieldTy::Seq(Box::new(item.clone())));
             let block = alloc_kind(
@@ -493,12 +485,29 @@ impl Derive<'_> {
                 AllocSize::Capacity(len),
                 m.unwind,
             );
-            let old = c.read_seq_word(x, SeqWord::Data, data_ty);
-            copy_value(c, block, old, bytes);
-            let yd = c.seq_word(y, SeqWord::Data, data_ty);
-            c.store_at(yd, block);
-            let cap = c.seq_word(y, SeqWord::Cap, u);
-            c.store_at(cap, len);
+            c.inst(Inst::Carrier {
+                to: y,
+                kind: CarrierKind::Block {
+                    block,
+                    len,
+                    capacity: len,
+                },
+            });
+            let src_len = c.read_seq_word(x, SeqWord::Len, u);
+            let in_bounds = c.compare(CompareOp::Le, len, src_len);
+            let (copy_ok, trap) = (c.block(&[]), c.block(&[]));
+            c.branch(in_bounds, copy_ok, trap);
+            c.start(trap);
+            c.end(Terminator::Unreachable);
+            c.start(copy_ok);
+            let place = field_place_ty(self.module, &mut self.recipes, item)?;
+            let src = c.sub_addr(x, &[Step::Deref, Step::Index(zero)], place);
+            let dst = c.sub_addr(y, &[Step::Deref, Step::Index(zero)], place);
+            c.inst(Inst::Copy {
+                to: dst,
+                from: src,
+                len: CopyLen::Elements(len),
+            });
         }
         let xw = c.sub_addr(x, &[], PlaceTy::Declared(wrap));
         let yw = c.sub_addr(y, &[], PlaceTy::Declared(wrap));
@@ -509,13 +518,35 @@ impl Derive<'_> {
         let zero = c.constant(0);
         c.jump(head, &[hx_init, hy_init, zero]);
         let [hx, hy, i] = resume(c, head);
-        let (dx, dy, len) = self.items_base(c, field, array, wrap, hx, hy);
-        let more = c.compare(CompareOp::Lt, i, len);
-        c.branch(more, body, m.dispatch);
-        c.start(body);
-        let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let px = c.addr_at(dx, &[Step::Index(i)], place);
-        let py = c.addr_at(dy, &[Step::Index(i)], place);
+        let ax = c.address(hx, PlaceTy::Declared(wrap));
+        let ay = c.address(hy, PlaceTy::Declared(wrap));
+        let (px, py) = if let Some(n) = array {
+            let len = c.constant(n);
+            let more = c.compare(CompareOp::Lt, i, len);
+            c.branch(more, body, m.dispatch);
+            c.start(body);
+            let place = field_place_ty(self.module, &mut self.recipes, item)?;
+            (
+                c.sub_addr(ax, &[Step::Field(0), Step::Index(i)], place),
+                c.sub_addr(ay, &[Step::Field(0), Step::Index(i)], place),
+            )
+        } else {
+            let len_x = c.read_seq_word(ax, SeqWord::Len, u);
+            let more_x = c.compare(CompareOp::Lt, i, len_x);
+            let check_y = c.block(&[]);
+            c.branch(more_x, check_y, m.dispatch);
+            c.start(check_y);
+            let len_y = c.read_seq_word(ay, SeqWord::Len, u);
+            let more_y = c.compare(CompareOp::Lt, i, len_y);
+            c.branch(more_y, body, m.dispatch);
+            c.start(body);
+            let place = field_place_ty(self.module, &mut self.recipes, item)?;
+            let px_raw = c.sub_addr(ax, &[Step::Deref, Step::Index(i)], place);
+            let py_raw = c.sub_addr(ay, &[Step::Deref, Step::Index(i)], place);
+            let px_ptr = c.pointer_of(self.module, px_raw);
+            let py_ptr = c.pointer_of(self.module, py_raw);
+            (c.address(px_ptr, place), c.address(py_ptr, place))
+        };
         let undo = Undo::Items {
             field: field.clone(),
             item: item.clone(),
@@ -630,82 +661,61 @@ impl Derive<'_> {
                 array,
                 wrap,
             } => {
-                let (dx, dy, len) = self.items_base(c, field, *array, *wrap, w0, w1);
-                let after_items = if array.is_some() {
+                let u = Ty::Scalar(Scalar::U64);
+                let ax = c.address(w0, PlaceTy::Declared(*wrap));
+                let ay = c.address(w1, PlaceTy::Declared(*wrap));
+                if let Some(n) = *array {
+                    let len = c.constant(n);
                     let ok = c.compare(CompareOp::Lt, i, len);
                     let yes = c.block(&[]);
                     let join = c.block(&[]);
                     c.branch(ok, yes, join);
                     c.start(yes);
-                    Some(join)
-                } else {
-                    None
-                };
-                if let FieldTy::Box(t) = item {
-                    let place = field_place_ty(self.module, &mut self.recipes, item)?;
-                    let px = c.addr_at(dx, &[Step::Index(i)], place);
-                    let py = c.addr_at(dy, &[Step::Index(i)], place);
-                    let nty = node_ptr(self.module, item.clone());
-                    let old = c.read_at(px, nty);
-                    let block = c.read_at(py, nty);
-                    let charge = c.constant(self.box_charge(TypeId(t.0)));
-                    Self::free_replaced(c, old, block, charge);
-                }
-                self.drop_items(c, item, dy, i)?;
-                if let Some(join) = after_items {
+                    if let FieldTy::Box(t) = item {
+                        let place = field_place_ty(self.module, &mut self.recipes, item)?;
+                        let px = c.sub_addr(ax, &[Step::Field(0), Step::Index(i)], place);
+                        let py = c.sub_addr(ay, &[Step::Field(0), Step::Index(i)], place);
+                        let nty = node_ptr(self.module, item.clone());
+                        let old = c.read_at(px, nty);
+                        let block = c.read_at(py, nty);
+                        let charge = c.constant(self.box_charge(TypeId(t.0)));
+                        Self::free_replaced(c, old, block, charge);
+                    }
+                    self.drop_items(c, item, ay, &[Step::Field(0)], Some(n), i)?;
                     c.jump(join, &[]);
                     c.start(join);
-                }
-                if array.is_none() {
-                    let wy = c.address(w1, PlaceTy::Declared(*wrap));
-                    let cap = c.read_seq_word(wy, SeqWord::Cap, Ty::Scalar(Scalar::U64));
+                } else {
+                    if let FieldTy::Box(t) = item {
+                        let len_x = c.read_seq_word(ax, SeqWord::Len, u);
+                        let ok_x = c.compare(CompareOp::Lt, i, len_x);
+                        let check_y = c.block(&[]);
+                        let yes = c.block(&[]);
+                        let join = c.block(&[]);
+                        c.branch(ok_x, check_y, join);
+                        c.start(check_y);
+                        let len_y = c.read_seq_word(ay, SeqWord::Len, u);
+                        let ok_y = c.compare(CompareOp::Lt, i, len_y);
+                        c.branch(ok_y, yes, join);
+                        c.start(yes);
+                        let place = field_place_ty(self.module, &mut self.recipes, item)?;
+                        let px = c.sub_addr(ax, &[Step::Deref, Step::Index(i)], place);
+                        let py = c.sub_addr(ay, &[Step::Deref, Step::Index(i)], place);
+                        let nty = node_ptr(self.module, item.clone());
+                        let old = c.read_at(px, nty);
+                        let block = c.read_at(py, nty);
+                        let charge = c.constant(self.box_charge(TypeId(t.0)));
+                        Self::free_replaced(c, old, block, charge);
+                        c.jump(join, &[]);
+                        c.start(join);
+                    }
+                    self.drop_items(c, item, ay, &[Step::Deref], None, i)?;
+                    let data_ty = storage_ptr(self.module, field.clone());
+                    let block = c.read_seq_word(ay, SeqWord::Data, data_ty);
+                    let cap = c.read_seq_word(ay, SeqWord::Cap, u);
                     let charge = self.seq_charge(c, item, cap);
-                    let AddressBase::Value(block) = dy else {
-                        unreachable!("seq data base is a storage pointer");
-                    };
                     c.inst(Inst::Free { block, charge });
                 }
                 Ok(())
-            }
-        }
-    }
-
-    /// The data of the two headers and the length (a List's from the original's header).
-    fn items_base(
-        &mut self,
-        c: &mut Code,
-        field: &FieldTy,
-        array: Option<u64>,
-        wrap: TypeId,
-        hx: ValueId,
-        hy: ValueId,
-    ) -> (AddressBase, AddressBase, ValueId) {
-        let ax = c.address(hx, PlaceTy::Declared(wrap));
-        let ay = c.address(hy, PlaceTy::Declared(wrap));
-        match array {
-            Some(n) => {
-                let arr_x = c.sub_addr(
-                    ax,
-                    &[Step::Field(0)],
-                    PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-                );
-                let arr_y = c.sub_addr(
-                    ay,
-                    &[Step::Field(0)],
-                    PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-                );
-                (
-                    AddressBase::Address(arr_x),
-                    AddressBase::Address(arr_y),
-                    c.constant(n),
-                )
-            }
-            None => {
-                let data_ty = storage_ptr(self.module, field.clone());
-                let dx = c.read_seq_word(ax, SeqWord::Data, data_ty);
-                let dy = c.read_seq_word(ay, SeqWord::Data, data_ty);
-                let len = c.read_seq_word(ax, SeqWord::Len, Ty::Scalar(Scalar::U64));
-                (AddressBase::Value(dx), AddressBase::Value(dy), len)
             }
         }
     }

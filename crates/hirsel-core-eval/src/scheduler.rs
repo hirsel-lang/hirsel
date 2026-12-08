@@ -593,6 +593,8 @@ impl<'m> Machine<'m> {
             causes: HashMap::new(),
             arrays: Vec::new(),
             array_steps: Vec::new(),
+            carriers: Vec::new(),
+            carrier_regions: Vec::new(),
             trace: Some(Vec::new()),
             dests: 0,
             glue: Vec::new(),

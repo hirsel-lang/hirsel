@@ -675,6 +675,8 @@ impl Printer {
                                 len,
                                 capacity,
                             } => format!("frame a{}, {}, {}", storage.0, v(len), v(capacity)),
+                            CarrierKind::MapGroups { from } => format!("map_groups a{}", from.0),
+                            CarrierKind::FrozenView { from } => format!("frozen_view a{}", from.0),
                         };
                         format!("carrier a{} {kind}", to.0)
                     }
@@ -1428,6 +1430,8 @@ impl BodyParser {
                     "descriptor_revision" => CarrierKind::DescriptorRevision {
                         descriptor: l.value()?,
                     },
+                    "map_groups" => CarrierKind::MapGroups { from: l.addr()? },
+                    "frozen_view" => CarrierKind::FrozenView { from: l.addr()? },
                     "frame" => {
                         let storage = l.addr()?;
                         l.expect(",")?;

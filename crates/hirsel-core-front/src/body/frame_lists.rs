@@ -448,14 +448,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(refused);
         self.jump(error, &[plan.charge, available], n);
         self.start(copy);
+        let fits_new = self.list_compare(CompareOp::Le, len, new_cap, n);
+        self.require_invariant(fits_new, n);
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
         let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
         let (fill, commit) = (self.new_block(&[]), self.new_block(&[]));
         self.list_branch(nonempty, fill, commit, n);
         self.start(fill);
-        self.frame_copy(lent_block.unwrap_or(frame), data, moved, n);
-        self.jump(commit, &[], n);
-        self.start(commit);
         let commit_kind = match lent_block {
             Some(block) => hirsel_core_ir::CarrierKind::Block {
                 block,
@@ -468,6 +467,33 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 capacity: new_cap,
             },
         };
+        if let Some(elem_place) = self.rep_at(f.item, n)?.stored() {
+            let new_c = self.new_slot(PlaceTy::Declared(carrier), n);
+            self.inst(
+                Inst::Carrier {
+                    to: new_c,
+                    kind: commit_kind,
+                },
+                n,
+            );
+            let from = self.carrier_deref_index(header, carrier, zero, elem_place, n);
+            let to = self.address(
+                AddressBase::Address(new_c),
+                &[Step::Deref, Step::Index(zero)],
+                elem_place,
+                n,
+            );
+            self.inst(
+                Inst::Copy {
+                    to,
+                    from,
+                    len: hirsel_core_ir::CopyLen::Elements(len),
+                },
+                n,
+            );
+        }
+        self.jump(commit, &[], n);
+        self.start(commit);
         self.inst(
             Inst::Carrier {
                 to: header_addr,
@@ -491,6 +517,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(refused);
         self.jump(error, &[plan.charge, available], n);
         self.start(grown);
+        let fits_regrow = self.list_compare(CompareOp::Le, len, new_cap, n);
+        self.require_invariant(fits_regrow, n);
         self.inst(
             Inst::Carrier {
                 to: header_addr,
@@ -511,7 +539,44 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(refused);
         self.jump(error, &[plan.charge, available], n);
         self.start(moved_out);
-        self.frame_copy(block, frame, moved, n);
+        let fits_spill = self.list_compare(CompareOp::Le, len, new_cap, n);
+        self.require_invariant(fits_spill, n);
+        let spill_zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
+        let spill_nonempty = self.list_compare(CompareOp::Ne, len, spill_zero, n);
+        let (spill_copy, spill_commit) = (self.new_block(&[]), self.new_block(&[]));
+        self.list_branch(spill_nonempty, spill_copy, spill_commit, n);
+        self.start(spill_copy);
+        if let Some(elem_place) = self.rep_at(f.item, n)?.stored() {
+            let new_c = self.new_slot(PlaceTy::Declared(carrier), n);
+            self.inst(
+                Inst::Carrier {
+                    to: new_c,
+                    kind: hirsel_core_ir::CarrierKind::Block {
+                        block,
+                        len,
+                        capacity: new_cap,
+                    },
+                },
+                n,
+            );
+            let from = self.carrier_deref_index(header, carrier, spill_zero, elem_place, n);
+            let to = self.address(
+                AddressBase::Address(new_c),
+                &[Step::Deref, Step::Index(spill_zero)],
+                elem_place,
+                n,
+            );
+            self.inst(
+                Inst::Copy {
+                    to,
+                    from,
+                    len: hirsel_core_ir::CopyLen::Elements(len),
+                },
+                n,
+            );
+        }
+        self.jump(spill_commit, &[], n);
+        self.start(spill_commit);
         self.inst(
             Inst::Carrier {
                 to: header_addr,
@@ -525,46 +590,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.inst(Inst::FrameRefund { storage: f.bytes }, n);
         self.jump(success, &[], n);
+        let _ = (frame, moved);
         Some(())
-    }
-    fn frame_copy(&mut self, to: ValueId, from: ValueId, bytes: ValueId, n: NodeId) {
-        let place_for = |e: &Emitter, ty: Ty| match e.pointee_of(ty) {
-            Some(Pointee::Place(p)) => *p,
-            _ => PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-        };
-        let to_place = place_for(&self.e, self.b.values[to.index()]);
-        let from_place = place_for(&self.e, self.b.values[from.index()]);
-        let fixed_side = matches!(
-            self.e.pointee_of(self.b.values[to.index()]),
-            Some(Pointee::Place(_))
-        ) || matches!(
-            self.e.pointee_of(self.b.values[from.index()]),
-            Some(Pointee::Place(_))
-        );
-        if fixed_side {
-            let max = self
-                .konst(
-                    Ty::Scalar(Scalar::U64),
-                    hirsel_core_layout::FRAME_LIST_BYTES,
-                    n,
-                )
-                .unwrap();
-            let fits = self.list_compare(CompareOp::Le, bytes, max, n);
-            let (ok, bad) = (self.new_block(&[]), self.new_block(&[]));
-            self.list_branch(fits, ok, bad, n);
-            self.start(bad);
-            self.end(Terminator::Unreachable, Some(n));
-            self.start(ok);
-        }
-        let to = self.address(AddressBase::Value(to), &[], to_place, n);
-        let from = self.address(AddressBase::Value(from), &[], from_place, n);
-        self.inst(
-            Inst::Copy {
-                to,
-                from,
-                len: hirsel_core_ir::CopyLen::Bytes(bytes),
-            },
-            n,
-        );
     }
 }

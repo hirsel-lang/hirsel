@@ -323,10 +323,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             } else {
                 header.and_then(|header| {
                     let rep = self.rep_at(item, child)?;
-                    rep.stored()?;
+                    let place = rep.stored()?;
+                    let carrier = self.list_carrier(item, child)?;
                     let index = self.konst(Ty::Scalar(Scalar::U64), i as u64, child)?;
+                    let cap = self.carrier_word(header, carrier, SeqWord::Cap, child);
+                    let in_cap = self.list_compare(CompareOp::Lt, index, cap, child);
+                    self.require_invariant(in_cap, child);
                     let ptr = self.list_element(item, header, index, child)?;
-                    Some((self.pointer_address(ptr)?, rep))
+                    let at = self.address(AddressBase::Value(ptr), &[], place, child);
+                    Some((at, rep))
                 })
             };
             let (_, value) = self.expr_into_field(child, expect(item), slot.map(|s| s.0), true);
@@ -342,6 +347,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         self.list_carrier(item, n),
                         self.konst(Ty::Scalar(Scalar::U64), i as u64 + 1, child),
                     ) {
+                        let cap = self.carrier_word(header, carrier, SeqWord::Cap, child);
+                        let fits = self.list_compare(CompareOp::Le, len, cap, child);
+                        self.require_invariant(fits, child);
                         self.set_carrier_word(header, carrier, SeqWord::Len, len, child);
                     }
                 }

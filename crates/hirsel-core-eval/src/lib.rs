@@ -469,9 +469,17 @@ enum At {
     PtrVal(PtId),
     /// An inline array: its element type and length are `Machine::arrays[i]`.
     Array(usize),
-    /// A `seq` field, by its element's logical size (MEM-24's charge unit).
-    Seq(u64),
-    /// A built-in multi-word field (`Locator`, `Text`, `*Span`, `FrozenBytes`): 8-byte words.
+    /// A carrier field (`Seq`, `Columns`, `Map`): `Machine::carriers[i]`.
+    Carrier(usize),
+    /// Storage entered by `deref` on `Carrier(i)`.
+    Storage(usize),
+    /// Region `r` of `Storage(i)` (`Columns` or `Map`).
+    StorageRegion(usize, u32),
+    /// One entry `(meta, k, v)` of `Map` carrier `i`.
+    MapEntry(usize),
+    /// A 32-byte `Locator`: field 0 is `Seq(u8)` carrier @ 0, field 1 is `at: u64` @ 24.
+    Locator,
+    /// A built-in 8-byte-word field (`FrozenBytes`): fields at `8 * f`.
     Words,
     /// A word of a `seq` field whose element has this logical size (FORM #113).
     Word(SeqWord, u64),
@@ -500,6 +508,10 @@ struct Machine<'m, H = WorldHost<'m>> {
     arrays: Vec<(FieldTy, u64)>,
     /// By inline array, its element's stride and what an element holds.
     array_steps: Vec<(u64, At)>,
+    /// Every carrier field type (`Seq`, `Columns`, `Map`); index 0 is always `Seq(u8)`.
+    carriers: Vec<FieldTy>,
+    /// Precomputed storage regions for each carrier in `carriers`.
+    carrier_regions: Vec<Vec<hirsel_core_layout::storage::StorageRegion>>,
     trace: Option<Vec<u64>>,
     /// The last destination identity handed out (`rt.dest_id`).
     dests: u64,

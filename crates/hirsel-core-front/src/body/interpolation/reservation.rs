@@ -55,7 +55,12 @@ impl Cx<'_, '_, '_> {
         }
         // Every nonempty suffix now fits. All offsets through its end are
         // representable, even when a successful reserve moved the backing.
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
+        let write_body = self.new_block(&[]);
+        let finished = self.new_block(&[]);
+        let any_bytes = self.list_compare(CompareOp::Ne, total, zero, n);
+        self.list_branch(any_bytes, write_body, finished, n);
+        self.start(write_body);
+        let old = self.carrier_word(header, carrier, SeqWord::Len, n);
         let mut at = old;
         for piece in pieces {
             let count = piece.size?;
@@ -63,23 +68,28 @@ impl Cx<'_, '_, '_> {
             if matches!(piece.writer, FormatFunction::StringPush) {
                 self.charge_work(table::COPY, count, site)?;
                 let source = piece.arguments[0]?;
-                let src = if matches!(piece.render, Render::Literal(_)) {
-                    source
-                } else {
-                    self.carrier_word(source, carrier, SeqWord::Data, site)
-                };
                 let copying = self.new_block(&[]);
                 let done = self.new_block(&[]);
                 let nonempty = self.list_compare(CompareOp::Ne, count, zero, site);
                 self.list_branch(nonempty, copying, done, site);
                 self.start(copying);
+                let cap = self.carrier_word(header, carrier, SeqWord::Cap, site);
+                let (end_at, over) =
+                    self.list_arith(ArithOp::Add, ArithMode::Checked, at, count, site);
+                let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, site)?;
+                let fits = self.list_compare(CompareOp::Le, end_at, cap, site);
+                let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, site);
+                self.require_invariant(ok, site);
                 let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
                 let from = if matches!(piece.render, Render::Literal(_)) {
-                    self.address(AddressBase::Value(src), &[Step::Byte(zero)], byte, site)
+                    self.address(AddressBase::Value(source), &[Step::Byte(zero)], byte, site)
                 } else {
-                    self.address(AddressBase::Value(src), &[], byte, site)
+                    let src_len = self.carrier_word(source, carrier, SeqWord::Len, site);
+                    let src_fits = self.list_compare(CompareOp::Le, count, src_len, site);
+                    self.require_invariant(src_fits, site);
+                    self.carrier_deref_byte(source, carrier, zero, byte, site)
                 };
-                let to = self.address(AddressBase::Value(data), &[Step::Byte(at)], byte, site);
+                let to = self.carrier_deref_byte(header, carrier, at, byte, site);
                 self.inst(
                     Inst::Copy {
                         from,
@@ -96,13 +106,18 @@ impl Cx<'_, '_, '_> {
                 if matches!(piece.writer, FormatFunction::StringAlignedByte) {
                     self.charge_work(table::COPY, piece.arguments[2]?, site)?;
                 }
-                self.write_field_bytes(piece, data, at, count, zero)?;
+                self.write_field_bytes(piece, header, carrier, at, count, zero)?;
             }
             at = self
                 .list_arith(ArithOp::Add, ArithMode::Wrapping, at, count, site)
                 .0;
         }
+        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+        let fits_final = self.list_compare(CompareOp::Le, at, cap, n);
+        self.require_invariant(fits_final, n);
         self.set_carrier_word(header, carrier, SeqWord::Len, at, n);
+        self.jump(finished, &[], n);
+        self.start(finished);
         if let Some(room) = remaining {
             self.remember_room(header, room);
         }
@@ -112,7 +127,8 @@ impl Cx<'_, '_, '_> {
     fn write_field_bytes(
         &mut self,
         mut piece: Piece,
-        data: ValueId,
+        header: ValueId,
+        carrier: TypeId,
         at: ValueId,
         count: ValueId,
         zero: ValueId,
@@ -134,9 +150,13 @@ impl Cx<'_, '_, '_> {
         let offset = self
             .list_arith(ArithOp::Add, ArithMode::Wrapping, at, index, n)
             .0;
-        let address = self.address(
-            AddressBase::Value(data),
-            &[Step::Byte(offset)],
+        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+        let in_cap = self.list_compare(CompareOp::Lt, offset, cap, n);
+        self.require_invariant(in_cap, n);
+        let address = self.carrier_deref_byte(
+            header,
+            carrier,
+            offset,
             PlaceTy::Value(Ty::Scalar(Scalar::U8)),
             n,
         );

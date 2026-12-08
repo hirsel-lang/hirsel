@@ -10,9 +10,6 @@ impl Cx<'_, '_, '_> {
         n: NodeId,
     ) -> Option<ValueId> {
         let carrier = self.list_carrier(item, n)?;
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-        let stride = self.layout_size(item, false, n)?;
-        let (offset, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, index, stride, n);
         let place = match self.rep(item) {
             Ok(rep) => rep
                 .stored()
@@ -22,29 +19,32 @@ impl Cx<'_, '_, '_> {
                 return None;
             }
         };
-        let at = self.element_address(item, data, offset, place, n)?;
+        let at = self.element_address(item, header, carrier, index, place, n)?;
         Some(self.pointer(at, n))
     }
 
-    /// The address of an element of `item` at byte `offset` from `data`, or a
+    /// The address of an element of `item` at `index` in `header`, or a
     /// frame slot of `place` when `item` is zero-sized (since a zero-sized
     /// carrier's `data` stays null and a typed walk from null stops with `Null`).
     pub(in crate::body) fn element_address(
         &mut self,
         item: TyId,
-        data: ValueId,
-        offset: ValueId,
+        header: ValueId,
+        carrier: TypeId,
+        index: ValueId,
         place: PlaceTy,
         n: NodeId,
     ) -> Option<AddressId> {
-        if !matches!(place, PlaceTy::Declared(_)) {
-            return Some(self.address(AddressBase::Value(data), &[Step::Byte(offset)], place, n));
+        let storage = self.list_storage(item, n)?;
+        if matches!(storage, ListStorage::Empty) {
+            return Some(self.new_slot(place, n));
         }
-        Some(match self.list_storage(item, n)? {
-            ListStorage::Stored => {
-                self.address(AddressBase::Value(data), &[Step::Byte(offset)], place, n)
-            }
-            ListStorage::Empty => self.new_slot(place, n),
+        if !matches!(place, PlaceTy::Declared(_)) {
+            return Some(self.carrier_deref_index(header, carrier, index, place, n));
+        }
+        Some(match storage {
+            ListStorage::Stored => self.carrier_deref_index(header, carrier, index, place, n),
+            ListStorage::Empty => unreachable!("handled above"),
             ListStorage::Dynamic(on) => {
                 let place_ptr = self.e.place_ptr(place);
                 let zero_sized = self.new_block(&[]);
@@ -56,7 +56,7 @@ impl Cx<'_, '_, '_> {
                 let pointer = self.pointer(slot, n);
                 self.jump(done, &[pointer], n);
                 self.start(stored);
-                let at = self.address(AddressBase::Value(data), &[Step::Byte(offset)], place, n);
+                let at = self.carrier_deref_index(header, carrier, index, place, n);
                 let pointer = self.pointer(at, n);
                 self.jump(done, &[pointer], n);
                 self.start(done);

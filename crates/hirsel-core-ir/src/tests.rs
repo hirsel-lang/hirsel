@@ -356,16 +356,33 @@ fn well_formedness_rejects_producer_mistakes() {
         .expect("a resource block the size of its row is well formed");
     let short = wf::module(&parse(&resource(1)).unwrap()).unwrap_err();
     assert!(short.contains("does not cover its 8 bytes"), "{short}");
-    // A `String` carrier's data word is reached by its `seq` word (FORM #113);
-    // a byte step over a carrier is refused (slice 4), and a bare field step
-    // names the whole 24-byte carrier.
+    // A `String` carrier's data word is reached by its `seq` word (FORM #113) for
+    // reads; raw stores to `data`/`cap` are refused (slice 5), a byte step over a
+    // carrier is refused (slice 4), and a bare field step names the whole carrier.
+    let carrier_read = "core v1
+type t0 = own \"String\" { bytes: seq u8 }
+sig g0 = (&view t0) -> (ptr(storage seq u8))
+inst n0 = p@0/m/s [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq data : ptr(storage seq u8)
+b0(v0: ptr(place t0)):
+  address a0
+  v1: ptr(storage seq u8) = read a0
+  return v1
+}
+";
+    wf::module(&parse(carrier_read).unwrap())
+        .expect("reading a carrier's data word through its seq word");
     let carrier = |step: &str| {
         format!(
             "core v1\ntype t0 = own \"String\" {{ bytes: seq u8 }}\nsig g0 = () -> ()\ninst n0 = p@0/m/s [] []\nfn f0 = n0 g0 {{\n  slot s0 = t0\n  addr a0 = s0 field 0{step} : ptr(storage seq u8)\nb0:\n  live s0\n  v0: u64 = const 0\n  v1: ptr(storage seq u8) = const 0x0\n  address a0\n  store a0, v1\n  dead s0\n  return\n}}\n"
         )
     };
-    wf::module(&parse(&carrier(" seq data")).unwrap())
-        .expect("a carrier's data word through its seq word");
+    let raw_data_store = wf::module(&parse(&carrier(" seq data")).unwrap()).unwrap_err();
+    assert!(
+        raw_data_store.contains("carrier data and cap words are written only by carrier or grow"),
+        "{raw_data_store}"
+    );
     let byte_on_carrier = wf::module(&parse(&carrier(" byte v0")).unwrap()).unwrap_err();
     assert!(
         byte_on_carrier.contains("byte step into a word, carrier, or headed block"),
@@ -716,6 +733,78 @@ fn f1 = n1 g1 extern
 ";
     let err = wf::module(&parse(bad_ownfn_place).unwrap()).expect_err("ownfn given stack place");
     assert!(err.contains("incompatible with ownfn"), "{err}");
+    // Bug (provenance slice 5): walk from a storage pointer value.
+    let raw_storage_walk = "core v1
+type t0 = own \"List\" { items: seq u64 }
+sig g0 = (&view t0, u64) -> (u64)
+inst n0 = p@0/m/read_raw [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq data : ptr(storage seq u64)
+  addr a1 = v2 index v1 : u64
+b0(v0: ptr(place t0), v1: u64):
+  address a0
+  v2: ptr(storage seq u64) = read a0
+  address a1
+  v3: u64 = read a1
+  return v3
+}
+";
+    let err = wf::module(&parse(raw_storage_walk).unwrap()).expect_err("walk from storage value");
+    assert!(
+        err.contains("a storage pointer is walked from its carrier"),
+        "{err}"
+    );
+    // Bug (provenance slice 5): forged length store exceeding carrier capacity/length.
+    let forged_len = "core v1
+type t0 = own \"List\" { items: seq u64 }
+sig g0 = () -> ()
+inst n0 = p@0/m/forge [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  addr a0 = s0 : t0
+  addr a1 = s0 field 0 seq len : u64
+b0:
+  live s0
+  address a0
+  carrier a0 empty
+  v0: u64 = const 1000
+  address a1
+  store a1, v0
+  dead s0
+  return
+}
+";
+    let err = wf::module(&parse(forged_len).unwrap()).expect_err("forged carrier length");
+    assert!(err.contains("store to carrier len"), "{err}");
+    // Bug (provenance slice 5): stale length proof after carrier is shortened.
+    let stale_pair = "core v1
+type t0 = own \"List\" { items: seq u64 }
+sig g0 = (&mut t0, u64) -> (u64)
+inst n0 = p@0/m/stale [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v1 : u64
+b0(v0: ptr(place t0), v1: u64):
+  address a0
+  v2: u64 = read a0
+  v3: bool = lt v1, v2
+  branch v3, b1, b2
+b1:
+  v4: u64 = const 0
+  store a0, v4
+  address a1
+  v5: u64 = read a1
+  return v5
+b2:
+  v6: u64 = const 0
+  return v6
+}
+";
+    let err = wf::module(&parse(stale_pair).unwrap()).expect_err("stale carrier length fact");
+    assert!(
+        err.contains("not proven below carrier length or capacity"),
+        "{err}"
+    );
 }
 
 /// Bug: a constant silently truncated to its type (300 read as 44 in a u8).

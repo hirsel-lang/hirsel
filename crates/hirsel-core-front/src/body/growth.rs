@@ -127,18 +127,100 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         n: NodeId,
     ) -> AddressId {
         let ty = self.carrier_word_ty(carrier, word);
-        let row = self.address(
-            AddressBase::Value(header),
-            &[],
-            PlaceTy::Declared(carrier),
-            n,
-        );
+        let row = self.seq_carrier_root(header, carrier, n);
         self.address(
             AddressBase::Address(row),
             &[Step::Field(0), Step::Seq(word)],
             PlaceTy::Value(ty),
             n,
         )
+    }
+
+    pub(super) fn seq_carrier_root(
+        &mut self,
+        header: ValueId,
+        carrier: TypeId,
+        n: NodeId,
+    ) -> AddressId {
+        let mut steps = Vec::new();
+        let mut target = carrier;
+        if let Some(Pointee::Place(PlaceTy::Declared(mut cur))) =
+            self.e.pointee_of(self.b.values[header.index()]).cloned()
+        {
+            target = cur;
+            for _ in 0..8 {
+                let Some(row) = self.e.module.types.get(cur.index()) else {
+                    break;
+                };
+                let hirsel_core_layout::Body::Record(fields) = &row.body else {
+                    break;
+                };
+                let Some(first) = fields.first() else {
+                    break;
+                };
+                match first.ty.projection_type(&self.e.module.types) {
+                    FieldTy::Seq(_) => {
+                        target = cur;
+                        break;
+                    }
+                    FieldTy::Inline(next) => {
+                        steps.push(Step::Field(0));
+                        cur = TypeId(next.0);
+                        target = cur;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        self.address(
+            AddressBase::Value(header),
+            &steps,
+            PlaceTy::Declared(target),
+            n,
+        )
+    }
+
+    pub(super) fn carrier_deref_index(
+        &mut self,
+        header: ValueId,
+        carrier: TypeId,
+        index: ValueId,
+        place: PlaceTy,
+        n: NodeId,
+    ) -> AddressId {
+        let root = self.seq_carrier_root(header, carrier, n);
+        self.address(
+            AddressBase::Address(root),
+            &[Step::Deref, Step::Index(index)],
+            place,
+            n,
+        )
+    }
+
+    pub(super) fn carrier_deref_byte(
+        &mut self,
+        header: ValueId,
+        carrier: TypeId,
+        offset: ValueId,
+        place: PlaceTy,
+        n: NodeId,
+    ) -> AddressId {
+        let root = self.seq_carrier_root(header, carrier, n);
+        self.address(
+            AddressBase::Address(root),
+            &[Step::Deref, Step::Byte(offset)],
+            place,
+            n,
+        )
+    }
+
+    pub(super) fn require_invariant(&mut self, ok: ValueId, n: NodeId) {
+        let good = self.new_block(&[]);
+        let bad = self.new_block(&[]);
+        self.list_branch(ok, good, bad, n);
+        self.start(bad);
+        self.end(Terminator::Unreachable, Some(n));
+        self.start(good);
     }
 
     /// Read the used or capacity word of the sequence or map whose header

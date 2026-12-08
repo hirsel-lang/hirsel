@@ -17,11 +17,13 @@ impl Cx<'_, '_, '_> {
         } else {
             None
         };
-        let old_len = self.carrier_word(header, carrier, SeqWord::Len, n);
         let count = self.carrier_word(source, carrier, SeqWord::Len, n);
         if grow && remaining.is_none() {
             self.list_reserve_shared(item, header, count, Ask::Bounded, n)?;
         }
+        let old_len = self.carrier_word(header, carrier, SeqWord::Len, n);
+        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+        let src_len = self.carrier_word(source, carrier, SeqWord::Len, n);
         self.charge_elements(table::COPY, item, count, n)?;
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
         let copying = self.list_compare(CompareOp::Ne, count, zero, n);
@@ -29,32 +31,25 @@ impl Cx<'_, '_, '_> {
         let done = self.new_block(&[]);
         self.list_branch(copying, copy, done, n);
         self.start(copy);
-        let dst_data = self.carrier_word(header, carrier, SeqWord::Data, n);
-        let data = self.carrier_word(source, carrier, SeqWord::Data, n);
-        let stride = self.layout_size(item, false, n)?;
-        let (offset, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, old_len, stride, n);
-        let (bytes, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, count, stride, n);
-        let from = self.address(
-            AddressBase::Value(data),
-            &[],
-            PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-            n,
-        );
-        let to = self.address(
-            AddressBase::Value(dst_data),
-            &[Step::Byte(offset)],
-            PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-            n,
-        );
-        self.inst(
-            Inst::Copy {
-                to,
-                from,
-                len: hirsel_core_ir::CopyLen::Bytes(bytes),
-            },
-            n,
-        );
-        let (len, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, old_len, count, n);
+        let (len, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, old_len, count, n);
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let within = self.list_compare(CompareOp::Le, len, cap, n);
+        let in_src = self.list_compare(CompareOp::Le, count, src_len, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_over, within, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, ok, in_src, n);
+        self.require_invariant(ok, n);
+        if let Some(elem_place) = self.rep_at(item, n)?.stored() {
+            let from = self.carrier_deref_index(source, carrier, zero, elem_place, n);
+            let to = self.carrier_deref_index(header, carrier, old_len, elem_place, n);
+            self.inst(
+                Inst::Copy {
+                    to,
+                    from,
+                    len: hirsel_core_ir::CopyLen::Elements(count),
+                },
+                n,
+            );
+        }
         self.set_carrier_word(header, carrier, SeqWord::Len, len, n);
         self.jump(done, &[], n);
         self.start(done);

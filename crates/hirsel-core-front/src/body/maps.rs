@@ -186,9 +186,31 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let join = self.new_result_join();
         self.list_branch(insertion.existing, replace, absent, n);
         self.start(absent);
-        self.list_branch(insertion.full, full, spare, n);
+        let to_fallback = if direct_key {
+            self.list_bool(BinaryOp::BitOr, insertion.full, insertion.crowded, n)
+        } else {
+            insertion.full
+        };
+        self.list_branch(to_fallback, full, spare, n);
         self.start(full);
-        let built = self.emit_call(f, types, vals, result, n);
+        let mark = self.owner_mark();
+        let mut call_vals = vals.to_vec();
+        if direct_key && let Ok(Rep::Place(k_ty)) = self.rep(types[0]) {
+            let tmp = self.new_slot(PlaceTy::Declared(k_ty), n);
+            self.install(tmp, Rep::Place(k_ty), key, n);
+            let ptr = self.pointer(tmp, n);
+            self.temp(types[0], Some(ptr));
+            call_vals[1] = Some(ptr);
+        }
+        if direct_value && let Ok(Rep::Place(v_ty)) = self.rep(types[1]) {
+            let tmp = self.new_slot(PlaceTy::Declared(v_ty), n);
+            self.install(tmp, Rep::Place(v_ty), value, n);
+            let ptr = self.pointer(tmp, n);
+            self.temp(types[1], Some(ptr));
+            call_vals[2] = Some(ptr);
+        }
+        let built = self.emit_call(f, types, &call_vals, result, n);
+        self.end_owners(mark, None, true, n);
         self.goto(join, result, built, n);
         for &(owner, state) in owners.iter().flatten() {
             self.set_temp(owner, state);
@@ -203,25 +225,36 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             [direct_key, direct_value],
             n,
         )?;
-        let vacant = self.new_block(&[]);
-        let crowded = self.new_block(&[]);
-        let committed = self.new_block(&[]);
-        self.list_branch(insertion.crowded, crowded, vacant, n);
-        self.start(crowded);
-        let commit = self.p.core_helper(crate::CoreHelper::MapCommitCrowded)?;
-        self.emit_call(commit, types, &[Some(header), key], UNIT, n);
-        self.jump(committed, &[], n);
-        self.start(vacant);
-        let commit = self.p.core_helper(crate::CoreHelper::MapCommit)?;
-        self.emit_call(
-            commit,
-            types,
-            &[Some(header), Some(insertion.index), Some(insertion.hash)],
-            UNIT,
-            n,
-        );
-        self.jump(committed, &[], n);
-        self.start(committed);
+        if direct_key {
+            let commit = self.p.core_helper(crate::CoreHelper::MapCommit)?;
+            self.emit_call(
+                commit,
+                types,
+                &[Some(header), Some(insertion.index), Some(insertion.hash)],
+                UNIT,
+                n,
+            );
+        } else {
+            let vacant = self.new_block(&[]);
+            let crowded = self.new_block(&[]);
+            let committed = self.new_block(&[]);
+            self.list_branch(insertion.crowded, crowded, vacant, n);
+            self.start(crowded);
+            let commit = self.p.core_helper(crate::CoreHelper::MapCommitCrowded)?;
+            self.emit_call(commit, types, &[Some(header), key], UNIT, n);
+            self.jump(committed, &[], n);
+            self.start(vacant);
+            let commit = self.p.core_helper(crate::CoreHelper::MapCommit)?;
+            self.emit_call(
+                commit,
+                types,
+                &[Some(header), Some(insertion.index), Some(insertion.hash)],
+                UNIT,
+                n,
+            );
+            self.jump(committed, &[], n);
+            self.start(committed);
+        }
         let built = self.wrap_case(result, 0, UNIT, None, n);
         self.goto(join, result, built, n);
         for &(owner, state) in owners.iter().flatten() {
@@ -240,7 +273,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 self.emit_drop(AddressBase::Value(key), id, n);
             }
         } else {
-            let built = self.emit_call(f, types, vals, result, n);
+            let mark = self.owner_mark();
+            let mut call_vals = vals.to_vec();
+            if direct_key && let Ok(Rep::Place(k_ty)) = self.rep(types[0]) {
+                let tmp = self.new_slot(PlaceTy::Declared(k_ty), n);
+                self.install(tmp, Rep::Place(k_ty), key, n);
+                let ptr = self.pointer(tmp, n);
+                self.temp(types[0], Some(ptr));
+                call_vals[1] = Some(ptr);
+            }
+            let built = self.emit_call(f, types, &call_vals, result, n);
+            self.end_owners(mark, None, true, n);
             self.goto(join, result, built, n);
             return self.land(join);
         }
@@ -272,7 +315,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 let data = self.read_sequence_word(header, 0, storage_ty, n);
                 let cap = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
                 let stride = self.layout_size(entry.ty, false, n)?;
-                self.map_relocate(header, entry, data, cap, data, cap, stride, stride, None, n)?;
+                self.map_relocate(header, entry, data, cap, data, cap, stride, None, n)?;
                 Some(None)
             }
             "copy_entry" => {
@@ -577,8 +620,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let (block, available) = self.list_allocate(&plan, AllocPlace::Current, n);
         self.jump(allocated, &[block, available, strong], n);
         self.start(growth);
-        let old_header = self.map_header(header, entry, n)?;
-        let strong = self.map_mode_bit(old_header, idx::STRONG, n)?;
+        let strong = self.map_mode_bit(header, idx::STRONG, n)?;
         let (block, available) = self.list_allocate(&plan, AllocPlace::Like(old_data), n);
         self.jump(allocated, &[block, available, strong], n);
         self.start(allocated);
@@ -600,7 +642,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 old_cap,
                 block,
                 cap,
-                plan.stride,
                 plan.logical,
                 Some([groups, stride, mode]),
                 n,
@@ -641,16 +682,36 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         old_cap: ValueId,
         block: ValueId,
         cap: ValueId,
-        stride: ValueId,
         logical: ValueId,
         index: Option<[ValueId; 3]>,
         n: NodeId,
     ) -> Option<()> {
         let in_place = index.is_none();
         let u = Ty::Scalar(Scalar::U64);
+        let header_ty = self.b.values[header.index()];
+        let Some(Pointee::Place(header_place)) = self.e.pointee_of(header_ty).cloned() else {
+            return None;
+        };
         let slots = self.read_sequence_word(header, 8, u, n);
         let zero = self.konst(u, 0, n)?;
         let one = self.konst(u, 1, n)?;
+        let new_carrier = if in_place {
+            None
+        } else {
+            let tmp = self.new_slot(header_place, n);
+            self.inst(
+                Inst::Carrier {
+                    to: tmp,
+                    kind: hirsel_core_ir::CarrierKind::Block {
+                        block,
+                        len: zero,
+                        capacity: cap,
+                    },
+                },
+                n,
+            );
+            Some(tmp)
+        };
         let head = self.new_block(&[u, u]);
         let body = self.new_block(&[]);
         let copied = self.new_block(&[]);
@@ -674,12 +735,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let skip = self.new_block(&[]);
         self.map_branch(active, keep, skip, n);
         self.start(keep);
-        let to = self.address(
-            AddressBase::Value(block),
-            &[Step::Index(live)],
-            PlaceTy::Declared(entry.place),
-            n,
-        );
+        let to = if let Some(new_c) = new_carrier {
+            let in_new = self.map_compare(CompareOp::Lt, live, cap, n);
+            self.require_invariant(in_new, n);
+            self.address(
+                AddressBase::Address(new_c),
+                &[Step::Deref, Step::Field(0), Step::Index(live)],
+                PlaceTy::Declared(entry.place),
+                n,
+            )
+        } else {
+            self.map_entry_at(header, entry.collection, live, n)?
+        };
         // Distinct entry indices never overlap. Skip an unchanged prefix rather
         // than pass equal pointers to memcpy; later live entries move only left.
         let after_copy = in_place.then(|| self.new_block(&[]));
@@ -708,22 +775,26 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let next_i = self.map_binary(BinaryOp::Add, i, one, n);
         self.jump(head, &[next_i, live], n);
         self.start(copied);
-        let header_ty = self.b.values[header.index()];
-        let Some(Pointee::Place(header_place)) = self.e.pointee_of(header_ty).cloned() else {
-            return None;
-        };
         let header_addr = self.address(AddressBase::Value(header), &[], header_place, n);
-        self.inst(
-            Inst::Carrier {
-                to: header_addr,
-                kind: hirsel_core_ir::CarrierKind::Block {
-                    block,
-                    len: live,
-                    capacity: cap,
+        if in_place {
+            let fits_slots = self.map_compare(CompareOp::Le, live, slots, n);
+            self.require_invariant(fits_slots, n);
+            self.sequence_word(header, 8, u, live, n);
+        } else {
+            let fits_cap = self.map_compare(CompareOp::Le, live, cap, n);
+            self.require_invariant(fits_cap, n);
+            self.inst(
+                Inst::Carrier {
+                    to: header_addr,
+                    kind: hirsel_core_ir::CarrierKind::Block {
+                        block,
+                        len: live,
+                        capacity: cap,
+                    },
                 },
-            },
-            n,
-        );
+                n,
+            );
+        }
         let live_at = self.map_live_at(header, entry, n)?;
         self.inst(
             Inst::Store {
@@ -735,15 +806,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let Some([groups, group_stride, mode]) = index else {
             return Some(());
         };
-        let index_header = self.map_header(header, entry, n)?;
         let group_mask = self.map_binary(BinaryOp::Sub, groups, one, n);
-        let at = self.map_header_at(index_header, idx::GROUP_MASK, n);
+        let at = self.map_header_at(header, idx::GROUP_MASK, n)?;
         self.map_store(at, group_mask, n);
-        let at = self.map_header_at(index_header, idx::MODE, n);
+        let at = self.map_header_at(header, idx::MODE, n)?;
         self.map_store(at, mode, n);
-        let at = self.map_header_at(index_header, 24, n);
+        let at = self.map_header_at(header, 24, n)?;
         self.map_store(at, zero, n);
-        self.map_clear(index_header, groups, group_stride, n)?;
+        let groups_carrier = self.map_groups_carrier(header, n)?;
+        self.map_clear(groups_carrier, groups, group_stride, n)?;
         let has_old = self.map_compare(CompareOp::Ne, old_cap, zero, n);
         let free = self.new_block(&[]);
         let done = self.new_block(&[]);
@@ -844,31 +915,30 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.drop_map_key(key, types[0], n);
         value
     }
-    fn map_live_at(&mut self, header: ValueId, entry: MapEntry, n: NodeId) -> Option<AddressId> {
-        self.map_metadata_at(header, entry, 0, n)
+    fn map_root(&mut self, header: ValueId, n: NodeId) -> Option<AddressId> {
+        let Some(Pointee::Place(place)) = self.e.pointee_of(self.b.values[header.index()]).cloned()
+        else {
+            return None;
+        };
+        Some(self.address(AddressBase::Value(header), &[], place, n))
     }
-    fn map_metadata_at(
-        &mut self,
-        header: ValueId,
-        entry: MapEntry,
-        word: u64,
-        n: NodeId,
-    ) -> Option<AddressId> {
-        let storage_ty = self.carrier_storage_ptr(header);
-        let data = self.read_sequence_word(header, 0, storage_ty, n);
-        let cap = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
-        let stride = self.layout_size(entry.ty, false, n)?;
-        let (mut offset, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, cap, stride, n);
-        if word != 0 {
-            let extra = self.konst(Ty::Scalar(Scalar::U64), word * 8, n)?;
-            offset = self.map_binary(BinaryOp::Add, offset, extra, n);
-        }
-        Some(self.address(
-            AddressBase::Value(data),
-            &[Step::Byte(offset)],
-            PlaceTy::Value(Ty::Scalar(Scalar::U64)),
+
+    fn map_groups_carrier(&mut self, carrier: ValueId, n: NodeId) -> Option<AddressId> {
+        let from = self.map_root(carrier, n)?;
+        let blob_row = self.e.blob_carrier_row();
+        let to = self.new_slot(PlaceTy::Declared(blob_row), n);
+        self.inst(
+            Inst::Carrier {
+                to,
+                kind: hirsel_core_ir::CarrierKind::MapGroups { from },
+            },
             n,
-        ))
+        );
+        Some(to)
+    }
+
+    fn map_live_at(&mut self, header: ValueId, _entry: MapEntry, n: NodeId) -> Option<AddressId> {
+        self.map_header_at(header, 0, n)
     }
     fn map_type(&mut self, types: &[TyId]) -> Option<TyId> {
         Some(self.map_entry(types[0], types[1], self.header)?.collection)
@@ -932,45 +1002,29 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.inst(Inst::Store { address, value }, n);
     }
 
-    fn map_header(
-        &mut self,
-        carrier: ValueId,
-        entry: MapEntry,
-        n: NodeId,
-    ) -> Option<(ValueId, ValueId)> {
+    fn map_header_at(&mut self, carrier: ValueId, bytes: u64, n: NodeId) -> Option<AddressId> {
         let u = Ty::Scalar(Scalar::U64);
-        let storage_ty = self.carrier_storage_ptr(carrier);
-        let data = self.read_sequence_word(carrier, 0, storage_ty, n);
         let cap = self.read_sequence_word(carrier, 16, u, n);
-        let stride = self.layout_size(entry.ty, false, n)?;
-        let (entries, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, cap, stride, n);
-        Some((data, entries))
-    }
-
-    fn map_header_at(&mut self, header: (ValueId, ValueId), bytes: u64, n: NodeId) -> AddressId {
-        let offset = if bytes == 0 {
-            header.1
-        } else {
-            let delta = self
-                .map_u64(bytes, n)
-                .expect("Map header offset in a live block");
-            self.map_binary(BinaryOp::Add, header.1, delta, n)
-        };
-        self.address(
-            AddressBase::Value(header.0),
-            &[Step::Byte(offset)],
-            PlaceTy::Value(Ty::Scalar(Scalar::U64)),
+        let zero = self.map_u64(0, n)?;
+        let allocated = self.map_compare(CompareOp::Ne, cap, zero, n);
+        self.require_invariant(allocated, n);
+        let root = self.map_root(carrier, n)?;
+        let word = self.map_u64(bytes / 8, n)?;
+        Some(self.address(
+            AddressBase::Address(root),
+            &[Step::Deref, Step::Field(1), Step::Index(word)],
+            PlaceTy::Value(u),
             n,
-        )
+        ))
     }
 
-    fn map_header_word(&mut self, header: (ValueId, ValueId), bytes: u64, n: NodeId) -> ValueId {
-        let address = self.map_header_at(header, bytes, n);
-        self.read_bits(address, Ty::Scalar(Scalar::U64), n)
+    fn map_header_word(&mut self, carrier: ValueId, bytes: u64, n: NodeId) -> Option<ValueId> {
+        let address = self.map_header_at(carrier, bytes, n)?;
+        Some(self.read_bits(address, Ty::Scalar(Scalar::U64), n))
     }
 
-    fn map_mode_bit(&mut self, header: (ValueId, ValueId), bit: u64, n: NodeId) -> Option<ValueId> {
-        let mode = self.map_header_word(header, idx::MODE, n);
+    fn map_mode_bit(&mut self, carrier: ValueId, bit: u64, n: NodeId) -> Option<ValueId> {
+        let mode = self.map_header_word(carrier, idx::MODE, n)?;
         let bit = self.map_u64(bit, n)?;
         let mode = self.map_binary(BinaryOp::BitAnd, mode, bit, n);
         let zero = self.map_u64(0, n)?;
@@ -1001,31 +1055,30 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         Some(self.map_pick_u64(wide, wide_bytes, narrow_bytes, n))
     }
 
-    fn map_group(
-        &mut self,
-        header: (ValueId, ValueId),
-        group: ValueId,
-        stride: ValueId,
-        n: NodeId,
-    ) -> Option<(ValueId, ValueId)> {
-        let base = self.map_u64(idx::HEADER_BYTES, n)?;
-        let (bytes, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, group, stride, n);
-        let delta = self.map_binary(BinaryOp::Add, base, bytes, n);
-        let offset = self.map_binary(BinaryOp::Add, header.1, delta, n);
-        Some((header.0, offset))
+    fn map_group_offset(&mut self, group: ValueId, stride: ValueId, n: NodeId) -> ValueId {
+        self.list_arith(ArithOp::Mul, ArithMode::Wrapping, group, stride, n)
+            .0
     }
 
     fn map_control_mask(
         &mut self,
-        group: (ValueId, ValueId),
+        groups: AddressId,
+        group_off: ValueId,
         tag: Option<ValueId>,
         n: NodeId,
-    ) -> ValueId {
+    ) -> Option<ValueId> {
         use hirsel_core_ir::{SimdOp, Vector};
 
+        let sixteen = self.map_u64(16, n)?;
+        let g_len = self.blob_len(groups, n);
+        let (end, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, group_off, sixteen, n);
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let fits = self.map_compare(CompareOp::Le, end, g_len, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
+        self.require_invariant(ok, n);
         let addr = self.address(
-            AddressBase::Value(group.0),
-            &[Step::Byte(group.1)],
+            AddressBase::Address(groups),
+            &[Step::Deref, Step::Byte(group_off)],
             PlaceTy::Value(Ty::Scalar(Scalar::U8)),
             n,
         );
@@ -1080,28 +1133,30 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        result
+        Some(result)
     }
 
     fn map_bucket(
         &mut self,
-        header: (ValueId, ValueId),
+        carrier: ValueId,
         bucket: ValueId,
         n: NodeId,
-    ) -> Option<((ValueId, ValueId), ValueId, ValueId)> {
-        let wide = self.map_mode_bit(header, idx::WIDE, n)?;
+    ) -> Option<(AddressId, ValueId, ValueId, ValueId)> {
+        let wide = self.map_mode_bit(carrier, idx::WIDE, n)?;
         let stride = self.map_group_stride(wide, n)?;
         let four = self.map_u64(4, n)?;
         let low = self.map_u64(idx::GROUP_WIDTH as u64 - 1, n)?;
         let group = self.map_binary(BinaryOp::Shr, bucket, four, n);
         let lane = self.map_binary(BinaryOp::BitAnd, bucket, low, n);
-        let group = self.map_group(header, group, stride, n)?;
-        Some((group, lane, wide))
+        let group_off = self.map_group_offset(group, stride, n);
+        let groups = self.map_groups_carrier(carrier, n)?;
+        Some((groups, group_off, lane, wide))
     }
 
     fn map_bucket_entry(
         &mut self,
-        group: (ValueId, ValueId),
+        groups: AddressId,
+        group_off: ValueId,
         lane: ValueId,
         wide: ValueId,
         store: Option<ValueId>,
@@ -1120,13 +1175,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             let width = self.map_u64(idx::GROUP_WIDTH as u64, n)?;
             let (index, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, lane, bytes, n);
             let delta = self.map_binary(BinaryOp::Add, width, index, n);
-            let offset = self.map_binary(BinaryOp::Add, group.1, delta, n);
-            let at = self.address(
-                AddressBase::Value(group.0),
-                &[Step::Byte(offset)],
-                PlaceTy::Value(ty),
-                n,
-            );
+            let offset = self.map_binary(BinaryOp::Add, group_off, delta, n);
+            let at = self.byte_at(groups, offset, PlaceTy::Value(ty), n)?;
             if let Some(value) = store {
                 let value = if ty == word {
                     value
@@ -1152,8 +1202,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     fn map_advance(&mut self, carrier: ValueId, entry: MapEntry, n: NodeId) -> Option<()> {
         let u = Ty::Scalar(Scalar::U64);
         let count = self.read_sequence_word(carrier, 8, u, n);
+        let cap = self.read_sequence_word(carrier, 16, u, n);
         let one = self.map_u64(1, n)?;
-        let next = self.map_binary(BinaryOp::Add, count, one, n);
+        let (next, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, count, one, n);
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let fits = self.map_compare(CompareOp::Le, next, cap, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
+        self.require_invariant(ok, n);
         let at = self.map_live_at(carrier, entry, n)?;
         let live = self.read_bits(at, u, n);
         let live = self.map_binary(BinaryOp::Add, live, one, n);
@@ -1180,7 +1235,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
 
     fn map_clear(
         &mut self,
-        header: (ValueId, ValueId),
+        groups_carrier: AddressId,
         groups: ValueId,
         stride: ValueId,
         n: NodeId,
@@ -1188,6 +1243,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let u = Ty::Scalar(Scalar::U64);
         let zero = self.map_u64(0, n)?;
         let one = self.map_u64(1, n)?;
+        let eight = self.map_u64(8, n)?;
         let empty = self.map_u64(u64::MAX, n)?;
         let head = self.new_block(&[u]);
         let body = self.new_block(&[]);
@@ -1198,9 +1254,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let more = self.map_compare(CompareOp::Lt, index, groups, n);
         self.map_branch(more, body, done, n);
         self.start(body);
-        let group = self.map_group(header, index, stride, n)?;
-        let first = self.map_header_at(group, 0, n);
-        let second = self.map_header_at(group, 8, n);
+        let group_off = self.map_group_offset(index, stride, n);
+        let first = self.byte_at(groups_carrier, group_off, PlaceTy::Value(u), n)?;
+        let second_off = self.map_binary(BinaryOp::Add, group_off, eight, n);
+        let second = self.byte_at(groups_carrier, second_off, PlaceTy::Value(u), n)?;
         self.map_store(first, empty, n);
         self.map_store(second, empty, n);
         let next = self.map_binary(BinaryOp::Add, index, one, n);
@@ -1218,12 +1275,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     ) -> Option<ValueId> {
         let carrier = vals[0]?;
         let entry = self.map_entry(types[0], types[1], n)?;
-        let header = self.map_header(carrier, entry, n)?;
         match name {
-            "mode" => self.map_mode_bit(header, idx::STRONG, n),
-            "group_mask" => Some(self.map_header_word(header, idx::GROUP_MASK, n)),
+            "mode" => self.map_mode_bit(carrier, idx::STRONG, n),
+            "group_mask" => self.map_header_word(carrier, idx::GROUP_MASK, n),
             "set_strong" => {
-                let mode_at = self.map_header_at(header, idx::MODE, n);
+                let mode_at = self.map_header_at(carrier, idx::MODE, n)?;
                 let mode = self.read_bits(mode_at, Ty::Scalar(Scalar::U64), n);
                 let bit = self.map_u64(idx::STRONG, n)?;
                 let mode = self.map_binary(BinaryOp::BitOr, mode, bit, n);
@@ -1231,46 +1287,43 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 None
             }
             "group_match" | "group_empty" | "group_vacant" => {
-                let wide = self.map_mode_bit(header, idx::WIDE, n)?;
+                let wide = self.map_mode_bit(carrier, idx::WIDE, n)?;
                 let stride = self.map_group_stride(wide, n)?;
-                let group = self.map_group(header, vals[1]?, stride, n)?;
+                let group_off = self.map_group_offset(vals[1]?, stride, n);
+                let groups = self.map_groups_carrier(carrier, n)?;
                 let byte = Ty::Scalar(Scalar::U8);
                 let tag = match name {
                     "group_match" => Some(self.map_cast(byte, vals[2]?, ConvertMode::Truncate, n)),
                     "group_empty" => Some(self.konst(byte, u64::from(idx::EMPTY), n)?),
                     _ => None,
                 };
-                Some(self.map_control_mask(group, tag, n))
+                self.map_control_mask(groups, group_off, tag, n)
             }
             "clear_index" => {
-                let mask = self.map_header_word(header, idx::GROUP_MASK, n);
+                let mask = self.map_header_word(carrier, idx::GROUP_MASK, n)?;
                 let one = self.map_u64(1, n)?;
                 let groups = self.map_binary(BinaryOp::Add, mask, one, n);
-                let wide = self.map_mode_bit(header, idx::WIDE, n)?;
+                let wide = self.map_mode_bit(carrier, idx::WIDE, n)?;
                 let stride = self.map_group_stride(wide, n)?;
-                self.map_clear(header, groups, stride, n)?;
+                let groups_carrier = self.map_groups_carrier(carrier, n)?;
+                self.map_clear(groups_carrier, groups, stride, n)?;
                 None
             }
             "bucket_entry" | "install" | "erase" => {
-                let (group, lane, wide) = self.map_bucket(header, vals[1]?, n)?;
+                let (groups, group_off, lane, wide) = self.map_bucket(carrier, vals[1]?, n)?;
                 if name == "bucket_entry" {
-                    return self.map_bucket_entry(group, lane, wide, None, n);
+                    return self.map_bucket_entry(groups, group_off, lane, wide, None, n);
                 }
                 let byte = Ty::Scalar(Scalar::U8);
-                let control_off = self.map_binary(BinaryOp::Add, group.1, lane, n);
-                let control = self.address(
-                    AddressBase::Value(group.0),
-                    &[Step::Byte(control_off)],
-                    PlaceTy::Value(byte),
-                    n,
-                );
+                let control_off = self.map_binary(BinaryOp::Add, group_off, lane, n);
+                let control = self.byte_at(groups, control_off, PlaceTy::Value(byte), n)?;
                 if name == "install" {
                     let p = vals[2]?;
                     let i = vals[3]?;
                     let shift = self.map_u64(u64::from(idx::TAG_SHIFT), n)?;
                     let tag = self.map_binary(BinaryOp::Shr, p, shift, n);
                     let tag = self.map_cast(byte, tag, ConvertMode::Truncate, n);
-                    let _ = self.map_bucket_entry(group, lane, wide, Some(i), n);
+                    let _ = self.map_bucket_entry(groups, group_off, lane, wide, Some(i), n);
                     let at = self.map_entry_meta(carrier, entry, i, n)?;
                     let bit = self.map_u64(idx::LIVE_BIT, n)?;
                     let meta = self.map_binary(BinaryOp::BitOr, p, bit, n);
@@ -1281,7 +1334,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     let deleted = self.map_u64(u64::from(idx::DELETED), n)?;
                     let zero = self.map_u64(0, n)?;
                     let tag = self.map_cast(byte, empty, ConvertMode::Truncate, n);
-                    let mask = self.map_control_mask(group, Some(tag), n);
+                    let mask = self.map_control_mask(groups, group_off, Some(tag), n)?;
                     let has_empty = self.map_compare(CompareOp::Ne, mask, zero, n);
                     let tag = self.map_pick_u64(has_empty, empty, deleted, n);
                     let tag = self.map_cast(byte, tag, ConvertMode::Truncate, n);
@@ -1324,17 +1377,19 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return None;
         };
         let entry = self.map_entry(args[0], args[1], n)?;
-        let storage_ty = self.carrier_storage_ptr(header);
-        let data = self.read_sequence_word(header, 0, storage_ty, n);
+        let cap = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
+        let in_cap = self.map_compare(CompareOp::Lt, index, cap, n);
+        self.require_invariant(in_cap, n);
+        let root = self.map_root(header, n)?;
         Some(self.address(
-            AddressBase::Value(data),
-            &[Step::Index(index)],
+            AddressBase::Address(root),
+            &[Step::Deref, Step::Field(0), Step::Index(index)],
             PlaceTy::Declared(entry.place),
             n,
         ))
     }
 
-    fn map_len(&mut self, header: ValueId, entry: MapEntry, n: NodeId) -> Option<ValueId> {
+    fn map_len(&mut self, header: ValueId, _entry: MapEntry, n: NodeId) -> Option<ValueId> {
         let u64t = Ty::Scalar(Scalar::U64);
         let capacity = self.read_sequence_word(header, 16, u64t, n);
         let zero = self.konst(u64t, 0, n)?;
@@ -1364,17 +1419,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(yes);
         self.jump(done, &[zero], n);
         self.start(no);
-        let storage_ty = self.carrier_storage_ptr(header);
-        let data = self.read_sequence_word(header, 0, storage_ty, n);
-        let stride = self.layout_size(entry.ty, false, n)?;
-        let (offset, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, capacity, stride, n);
-        let at = self.address(
-            AddressBase::Value(data),
-            &[Step::Byte(offset)],
-            PlaceTy::Value(u64t),
-            n,
-        );
-        let live = self.read_bits(at, u64t, n);
+        let live = self.map_header_word(header, 0, n)?;
         self.jump(done, &[live], n);
         self.start(done);
         Some(self.block_params(done)[0])

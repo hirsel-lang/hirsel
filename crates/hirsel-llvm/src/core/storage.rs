@@ -71,9 +71,17 @@ pub(super) enum At {
     Env(TypeId),
     PtrVal(PtId),
     Array(Box<FieldTy>, u64),
-    /// The `seq` field of a carrier row, with its element.
-    Seq(Box<FieldTy>),
-    /// A built-in multi-word field (`Locator`, `Text`, `*Span`, `FrozenBytes`): 8-byte words.
+    /// A carrier field (`Seq`, `Columns`, `Map`).
+    Carrier(Box<FieldTy>),
+    /// Storage entered by `deref` on a carrier.
+    Storage(Box<FieldTy>),
+    /// Region `r` of a multi-region carrier's storage (`Columns` or `Map`).
+    StorageRegion(Box<FieldTy>, u32),
+    /// One entry `(meta, k, v)` of a `Map(k, v)`'s region 0.
+    MapEntry(Box<FieldTy>, Box<FieldTy>),
+    /// 32-byte `Locator`: field 0 is `Seq(u8)` carrier @ 0, field 1 is `at: u64` @ 24.
+    Locator,
+    /// A built-in 8-byte-word field (`FrozenBytes`): fields at `8 * f`.
     Words,
     Other,
 }
@@ -132,15 +140,31 @@ impl FunctionEmitter<'_> {
             FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t) => At::Counted(TypeId(t.0)),
             FieldTy::Ptr(pt) => At::PtrVal(*pt),
             FieldTy::Array(e, n) => At::Array(e.clone(), *n),
-            FieldTy::Seq(e) => At::Seq(e.clone()),
+            ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)) => {
+                At::Carrier(Box::new(ft.clone()))
+            }
             FieldTy::Locator(_)
             | FieldTy::Text
             | FieldTy::FixedSpan(_)
             | FieldTy::SeqSpan(_)
-            | FieldTy::IndexedSpan(_)
-            | FieldTy::FrozenBytes => At::Words,
+            | FieldTy::IndexedSpan(_) => At::Locator,
+            FieldTy::FrozenBytes => At::Words,
             _ => At::Other,
         }
+    }
+    fn unwrap_at(&self, mut at: At) -> At {
+        while let At::Declared(t) = at {
+            match &self.module.types[t.index()] {
+                r if matches!(r.repr, Repr::Own | Repr::Scoped) => match &r.body {
+                    hirsel_core_layout::Body::Record(fs) if fs.len() == 1 => {
+                        at = self.field_kind(&fs[0].ty);
+                    }
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        at
     }
     pub(super) fn place_layout(&self, t: PlaceTy) -> (u64, u64) {
         match t {
@@ -160,19 +184,11 @@ impl FunctionEmitter<'_> {
         let (Step::Seq(SeqWord::Len | SeqWord::Cap), before) = steps.split_last()? else {
             return None;
         };
-        let mut at = self.walk(address, before.len());
-        while let At::Declared(t) = at {
-            match &self.module.types[t.index()] {
-                r if matches!(r.repr, Repr::Own | Repr::Scoped) => match &r.body {
-                    hirsel_core_layout::Body::Record(fs) if fs.len() == 1 => {
-                        at = self.field_kind(&fs[0].ty);
-                    }
-                    _ => break,
-                },
-                _ => break,
-            }
-        }
-        let At::Seq(element) = at else {
+        let at = self.unwrap_at(self.walk(address, before.len()));
+        let At::Carrier(ft) = at else {
+            return None;
+        };
+        let FieldTy::Seq(element) = *ft else {
             return None;
         };
         let size = field_size(&self.module.types, self.recipes, &element).2;
@@ -230,6 +246,27 @@ impl FunctionEmitter<'_> {
         loop {
             let info = &self.body.addresses[address.index()];
             let steps = info.steps.get(&self.body.pools.steps).unwrap();
+            if let Some((Step::Deref, rest)) = steps.split_first()
+                && rest
+                    .iter()
+                    .all(|s| matches!(s, Step::Byte(_) | Step::Index(_)))
+            {
+                let before = self.walk(address, 0);
+                let carrier = match before {
+                    At::Carrier(ft) => Some(*ft),
+                    At::Declared(t) => match &self.module.types[t.index()].body {
+                        hirsel_core_layout::Body::Record(fs) if fs.len() == 1 => {
+                            Some(fs[0].ty.projection_type(&self.module.types).clone())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                return matches!(
+                    carrier,
+                    Some(FieldTy::Seq(element)) if matches!(*element, FieldTy::Scalar(_))
+                );
+            }
             if !steps
                 .iter()
                 .all(|s| matches!(s, Step::Byte(_) | Step::Index(_)))
@@ -251,7 +288,8 @@ impl FunctionEmitter<'_> {
                             };
                             return matches!(
                                 self.walk(source, before.len()),
-                                At::Seq(element) if matches!(*element, FieldTy::Scalar(_))
+                                At::Carrier(ft)
+                                    if matches!(&*ft, FieldTy::Seq(element) if matches!(**element, FieldTy::Scalar(_)))
                             );
                         }
                         Some(PointerOrigin::Parameter(_) | PointerOrigin::Static(_)) | None => {
@@ -443,16 +481,30 @@ impl FunctionEmitter<'_> {
             };
             for step in &steps[..take] {
                 at = match *step {
-                    Step::Deref => match at {
+                    Step::Deref => match self.unwrap_at(at) {
                         At::Pointer(t) => At::Declared(t),
                         At::Box(t) => self.kind_of(t),
                         At::Counted(t) => self.kind_of(t),
+                        At::Carrier(ft) => At::Storage(ft),
                         At::PtrVal(pt) => self.pointee_kind(pt),
                         _ => At::Other,
                     },
                     Step::Byte(_) => self.place_kind(info.ty),
                     Step::Index(_) => match at {
                         At::Array(element, _) => self.field_kind(&element),
+                        At::Storage(ft) => match *ft {
+                            FieldTy::Seq(element) => self.field_kind(&element),
+                            _ => self.place_kind(info.ty),
+                        },
+                        At::StorageRegion(ft, region) => match *ft {
+                            FieldTy::Columns(row) => {
+                                let cols = hirsel_core_layout::columns(&self.module.types, &row);
+                                self.field_kind(cols[region as usize])
+                            }
+                            FieldTy::Map(k, v) if region == 0 => At::MapEntry(k, v),
+                            FieldTy::Map(..) => At::Other,
+                            _ => self.place_kind(info.ty),
+                        },
                         _ => self.place_kind(info.ty),
                     },
                     Step::Seq(_) => At::Other,
@@ -463,6 +515,13 @@ impl FunctionEmitter<'_> {
                         self.field_kind(&element)
                     }
                     Step::Field(field) => match at {
+                        At::Storage(ft) => At::StorageRegion(ft, field),
+                        At::MapEntry(k, v) => match field {
+                            0 => At::Other,
+                            1 => self.field_kind(&k),
+                            2 => self.field_kind(&v),
+                            _ => unreachable!("map entry field"),
+                        },
                         At::Node(t) => match field {
                             0 => At::Other,
                             1 => self.kind_of(t),
@@ -471,6 +530,12 @@ impl FunctionEmitter<'_> {
                         At::Env(t) => match field {
                             1 => At::Declared(t),
                             _ => unreachable!("the environment link holds one environment field"),
+                        },
+                        At::Locator => match field {
+                            0 => At::Carrier(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
+                                Scalar::U8,
+                            ))))),
+                            _ => At::Other,
                         },
                         At::Words => At::Other,
                         At::Declared(t) => self.field_kind(
@@ -517,21 +582,36 @@ impl FunctionEmitter<'_> {
             self.null_check(&p);
         }
         let in_place = self.facts && self.fixed_projection(address);
+        let mut carrier_cap: Option<Value> = None;
         for step in info.steps.get(&self.body.pools.steps).unwrap() {
             match *step {
                 Step::Deref => {
-                    p = self.load(&Type::Ptr, &p, 1);
-                    self.null_check(&p);
-                    at = match at {
-                        At::Pointer(t) => At::Declared(t),
-                        At::Box(t) => self.kind_of(t),
-                        At::Counted(t) => {
-                            p = self.offset(&p, 8);
-                            self.kind_of(t)
+                    let uw = self.unwrap_at(at);
+                    if let At::Carrier(ft) = uw {
+                        let data = self.load(&Type::Ptr, &p, 1);
+                        if matches!(*ft, FieldTy::Columns(_) | FieldTy::Map(..)) {
+                            let cap_at = self.offset(&p, 16);
+                            carrier_cap = Some(self.load(&Type::I64, &cap_at, 1));
+                        } else {
+                            carrier_cap = None;
                         }
-                        At::PtrVal(pt) => self.pointee_kind(pt),
-                        _ => At::Other,
-                    };
+                        p = data;
+                        at = At::Storage(ft);
+                    } else {
+                        carrier_cap = None;
+                        p = self.load(&Type::Ptr, &p, 1);
+                        self.null_check(&p);
+                        at = match uw {
+                            At::Pointer(t) => At::Declared(t),
+                            At::Box(t) => self.kind_of(t),
+                            At::Counted(t) => {
+                                p = self.offset(&p, 8);
+                                self.kind_of(t)
+                            }
+                            At::PtrVal(pt) => self.pointee_kind(pt),
+                            _ => At::Other,
+                        };
+                    }
                 }
                 Step::Seq(w) => {
                     // The typed carrier owns data, length and capacity at
@@ -550,6 +630,35 @@ impl FunctionEmitter<'_> {
                             field_size(&self.module.types, self.recipes, e).0,
                             self.field_kind(e),
                         ),
+                        At::Storage(ft) => match &**ft {
+                            FieldTy::Seq(e) => (
+                                field_size(&self.module.types, self.recipes, e).0,
+                                self.field_kind(e),
+                            ),
+                            _ => (self.place_layout(info.ty).0, self.place_kind(info.ty)),
+                        },
+                        At::StorageRegion(ft, region) => {
+                            let regions = hirsel_core_layout::storage::regions(
+                                hirsel_core_layout::PhysicalLayout::Native64,
+                                &self.module.types,
+                                self.recipes,
+                                ft,
+                            )
+                            .expect("carrier regions");
+                            let stride = regions[*region as usize].stride;
+                            let next = match &**ft {
+                                FieldTy::Columns(row) => {
+                                    let cols = hirsel_core_layout::columns(&self.module.types, row);
+                                    self.field_kind(cols[*region as usize])
+                                }
+                                FieldTy::Map(k, v) if *region == 0 => {
+                                    At::MapEntry(k.clone(), v.clone())
+                                }
+                                FieldTy::Map(..) => At::Other,
+                                _ => self.place_kind(info.ty),
+                            };
+                            (stride, next)
+                        }
                         _ => (self.place_layout(info.ty).0, self.place_kind(info.ty)),
                     };
                     let i = self.index_word(v);
@@ -571,6 +680,43 @@ impl FunctionEmitter<'_> {
                     at = self.field_kind(&e);
                 }
                 Step::Field(field) => match at {
+                    At::Storage(ft) => {
+                        let cap = carrier_cap
+                            .clone()
+                            .expect("multi-region storage deref loads cap");
+                        let regions = hirsel_core_layout::storage::regions(
+                            hirsel_core_layout::PhysicalLayout::Native64,
+                            &self.module.types,
+                            self.recipes,
+                            &ft,
+                        )
+                        .expect("carrier regions");
+                        if field != 0 {
+                            let off = regions[field as usize]
+                                .lower_offset(&mut super::build::Steps(self), &cap);
+                            p = self.offset_by(&p, &off);
+                        }
+                        at = At::StorageRegion(ft, field);
+                    }
+                    At::MapEntry(k, v) => {
+                        let me =
+                            hirsel_core_layout::map_entry(&self.module.types, self.recipes, &k, &v);
+                        match field {
+                            0 => {
+                                p = self.offset_with_bounds(&p, me.meta, in_place);
+                                at = At::Other;
+                            }
+                            1 => {
+                                p = self.offset_with_bounds(&p, me.key, in_place);
+                                at = self.field_kind(&k);
+                            }
+                            2 => {
+                                p = self.offset_with_bounds(&p, me.value, in_place);
+                                at = self.field_kind(&v);
+                            }
+                            _ => panic!("map entry field"),
+                        }
+                    }
                     At::Node(t) => match field {
                         0 => at = At::Other,
                         1 => {
@@ -585,6 +731,18 @@ impl FunctionEmitter<'_> {
                             at = At::Declared(t);
                         }
                         _ => panic!("env payload field"),
+                    },
+                    At::Locator => match field {
+                        0 => {
+                            at = At::Carrier(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
+                                Scalar::U8,
+                            )))));
+                        }
+                        1 => {
+                            p = self.offset_with_bounds(&p, 24, in_place);
+                            at = At::Other;
+                        }
+                        _ => panic!("locator field"),
                     },
                     At::Words => {
                         p = self.offset_with_bounds(&p, u64::from(field) * 8, in_place);

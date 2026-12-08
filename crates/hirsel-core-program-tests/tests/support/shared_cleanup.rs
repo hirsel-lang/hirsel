@@ -110,9 +110,12 @@ fn separately_emitted_maps_share_cleanup_by_nested_plan() {
         .replace("slot s0 = t2", "slot s0 = t3")
         .replace("addr a0 = s0 : t2", "addr a0 = s0 field 1 : t2");
     for (last_address, outer) in [
-        ("addr a10 = v5 byte v26 : ptr(node t1)", 11),
-        ("addr a3 = v3 field 0 seq cap : u64", 4),
-        ("addr a3 = v2 field 0 seq cap : u64", 4),
+        (
+            "addr a7 = a0 field 0 deref field 0 index v13 field 2 : ptr(node t1)",
+            8,
+        ),
+        ("addr a1 = a0 field 0 seq cap : u64", 2),
+        ("addr a1 = a0 field 0 seq len : u64", 2),
     ] {
         moved = moved
             .replace(

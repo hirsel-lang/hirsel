@@ -229,6 +229,7 @@ impl<'a> Facts<'a> {
                 if !matches!(
                     row,
                     Inst::Const { .. }
+                        | Inst::Unary { .. }
                         | Inst::Binary { .. }
                         | Inst::IntArith { .. }
                         | Inst::Compare { .. }
@@ -242,7 +243,7 @@ impl<'a> Facts<'a> {
                 defined |= matches!(row, Inst::IntArith { result, .. } if Some(*result) == after);
                 if let Some(n) = needed.count() {
                     if matches!(row,
-                        Inst::Const{result,..} | Inst::Binary{result,..} | Inst::IntArith{result,..}
+                        Inst::Const{result,..} | Inst::Unary{result,..} | Inst::Binary{result,..} | Inst::IntArith{result,..}
                         | Inst::Compare{result,..} | Inst::Read{result,..} | Inst::Pointer{result,..}
                         | Inst::LayoutConst{result,..} if *result == n)
                         || matches!(row, Inst::IntArith{flag:Some(v),..} if *v==n)

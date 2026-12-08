@@ -956,7 +956,9 @@ impl<'a> Seal<'a> {
                         self.used(lo, Use::Other);
                         self.used(hi, Use::Other);
                     }
-                    crate::CarrierKind::Column { from, .. } => self.whole(from),
+                    crate::CarrierKind::Column { from, .. }
+                    | crate::CarrierKind::MapGroups { from }
+                    | crate::CarrierKind::FrozenView { from } => self.whole(from),
                     crate::CarrierKind::DescriptorIdentity { descriptor }
                     | crate::CarrierKind::DescriptorRevision { descriptor } => {
                         self.used(descriptor, Use::Other);

@@ -340,7 +340,7 @@ fn f0 = n0 g0 {
     // Literal v9 wire fields and hashes derived independently from PROG-10.
     // SHA-256 frames the domain and payload with u64le lengths.
     let body = hex(concat!(
-        "484952424f4459000900",               // HIRBODY, NUL, u16le version 9
+        "484952424f4459000a00",               // HIRBODY, NUL, u16le version 10
         "00010001000900000000",               // types, () -> u64 signature, pointees, statics
         "010c61707040312f6d61696e2f66000000", // instance app@1/main/f
         "01000000010100010000",               // one function and block, const v0
@@ -351,7 +351,7 @@ fn f0 = n0 g0 {
     let hash = encoded.hash();
     assert_eq!(
         hash.0.as_slice(),
-        hex("bed01f42d1a15aa64c310a608fb6102fb06ddae1bbb169e543e85cbaa6302ed8")
+        hex("94a21582112f53fcefb8a9fb581108eb3d956e1a6a753e0433bd59c2f2e5b828")
     );
     let identity = module.identity(module.functions[0].instance);
     let addresses = crate::address::code_groups(
@@ -366,7 +366,7 @@ fn f0 = n0 g0 {
         |group, _| {
             assert_eq!(
                 group.0.as_slice(),
-                hex("c9aca54a32a1bf797649e23b0e52c503c4a9c6d809415c7a7b3011ece27d6338"),
+                hex("3440625f46a8efd2ef61df867c97729a8aff8714f3d1fe4fea6c6a8f8d9fc5b4"),
             )
         },
     )
@@ -374,11 +374,11 @@ fn f0 = n0 g0 {
     let address = addresses[&identity];
     assert_eq!(
         address.0.as_slice(),
-        hex("14b1b4de317976ff78761845132ddabea2231784d945be30674ff0c1407306f1")
+        hex("02a85e9eb307aa471d01344e7d74a9a956c281f52aec1f6e5ec2c87bbf477e76")
     );
     assert_eq!(
         crate::code_revision(address).0.as_slice(),
-        hex("7d6057a2e3d89ace8efdf516dda32b0947e61667bc436afbc84932245703b339")
+        hex("b34d667865a6589945b4c5f60c6d77efd510c2c76841a9b0616940ca7b705b0d")
     );
     let widen = Identity::plain(DefPath::core("float.widen"));
     assert_eq!(

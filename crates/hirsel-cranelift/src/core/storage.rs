@@ -8,7 +8,7 @@ use cranelift_frontend::FunctionBuilder;
 use hirsel_core_layout::storage::{Arith, StorageBytes, zeroed_slot};
 
 /// [`Arith`] as Cranelift instructions.
-struct Steps<'s, 'b>(&'s mut FunctionBuilder<'b>);
+pub(super) struct Steps<'s, 'b>(pub(super) &'s mut FunctionBuilder<'b>);
 
 impl Arith for Steps<'_, '_> {
     type V = Value;

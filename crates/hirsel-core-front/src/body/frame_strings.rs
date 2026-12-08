@@ -145,24 +145,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let admitted = self.list_compare(CompareOp::Ne, block, null, n);
         self.raise_unless(admitted, charge, available, n);
 
-        let data = self.address(
-            AddressBase::Value(source),
-            &[Step::Seq(SeqWord::Data)],
-            PlaceTy::Value(storage_ty),
-            n,
-        );
-        let data = self.read_bits(data, storage_ty, n);
-        let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
-        let from = self.address(AddressBase::Value(data), &[], byte, n);
-        let dst = self.address(AddressBase::Value(block), &[], byte, n);
-        self.inst(
-            Inst::Copy {
-                to: dst,
-                from,
-                len: hirsel_core_ir::CopyLen::Bytes(length),
-            },
-            n,
-        );
         self.inst(
             Inst::Carrier {
                 to,
@@ -171,6 +153,26 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     len: length,
                     capacity: length,
                 },
+            },
+            n,
+        );
+        let zero = self.konst(u, 0, n)?;
+        let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
+        let src_len = self.carrier_word(source, id, SeqWord::Len, n);
+        let fits_src = self.list_compare(CompareOp::Le, length, src_len, n);
+        self.require_invariant(fits_src, n);
+        let from = self.carrier_deref_byte(source, id, zero, byte, n);
+        let dst = self.address(
+            AddressBase::Address(to),
+            &[Step::Deref, Step::Byte(zero)],
+            byte,
+            n,
+        );
+        self.inst(
+            Inst::Copy {
+                to: dst,
+                from,
+                len: hirsel_core_ir::CopyLen::Bytes(length),
             },
             n,
         );

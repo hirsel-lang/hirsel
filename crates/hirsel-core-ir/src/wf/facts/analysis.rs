@@ -2,6 +2,33 @@
 
 use super::*;
 
+pub(super) fn needs_fact_verify(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Address { .. }
+            | Inst::Read { .. }
+            | Inst::Store { .. }
+            | Inst::Copy { .. }
+            | Inst::Move { .. }
+            | Inst::Carrier { .. }
+            | Inst::PutLanes { .. }
+            | Inst::Simd {
+                op: SimdOp::From | SimdOp::Lanes,
+                ..
+            }
+            | Inst::Drop { .. }
+            | Inst::Call { .. }
+            | Inst::Pointer { .. }
+            | Inst::Case { .. }
+            | Inst::SetCase { .. }
+            | Inst::Closure { .. }
+            | Inst::Grow { .. }
+            | Inst::PromoteFrame { .. }
+            | Inst::Mark { .. }
+            | Inst::Unmark { .. }
+    )
+}
+
 /// Precomputed body metadata for the facts pass.
 pub(super) struct Analysis<'a> {
     pub(super) m: &'a Module,
@@ -10,6 +37,14 @@ pub(super) struct Analysis<'a> {
     pub(super) recipes: &'a [RecipeRow],
     /// Definite place `Pl` for each address (from `roots::resolve`).
     pub(super) addr_pl: Vec<Pl>,
+    /// Storage accesses along each address's walk.
+    pub(super) addr_storage: Vec<AddrStorage>,
+    /// For `Inst::Pointer { result, address }`, records `address`.
+    pub(super) ptr_source: Vec<Option<AddressId>>,
+    /// For `v = x * k` or `v = x << shift` with constant `k`, records `(x, k)`.
+    pub(super) mul_const: Vec<Option<(ValueId, u64)>>,
+    /// For `RtOp::StaticString(_, req_len) -> (ptr, cap_res)`, records `ptr.0 -> (req_len, cap_res)`.
+    pub(super) static_string_res: BTreeMap<u32, (Term, ValueId)>,
     /// Slot privacy: `true` when slot `s`'s address never leaves the body (§4.2).
     pub(super) slot_private: Vec<bool>,
     /// Entry values that are address parameters (`Param::Address` or `dest`).
@@ -44,12 +79,36 @@ impl<'a> Analysis<'a> {
         let mut bool_exprs = Vec::new();
         scratch.reserve(&mut bool_exprs, b.values.len())?;
         bool_exprs.resize(b.values.len(), None);
+        let mut ptr_source = Vec::new();
+        scratch.reserve(&mut ptr_source, b.values.len())?;
+        ptr_source.resize(b.values.len(), None);
+        let mut mul_const = Vec::new();
+        scratch.reserve(&mut mul_const, b.values.len())?;
+        mul_const.resize(b.values.len(), None);
+        let mut static_string_res = BTreeMap::new();
         let mut adds = Vec::new();
         let mut subs = Vec::new();
 
         for inst in &b.insts {
             scratch.check()?;
             match *inst {
+                Inst::Pointer { result, address } => {
+                    ptr_source[result.index()] = Some(address);
+                }
+                Inst::Call { call } => {
+                    let site = &b.calls[call.index()];
+                    if site.callee == Callee::Runtime(RtOp::StaticString) {
+                        let args = site.args.get(&b.pools.args).unwrap_or_default();
+                        let results = site.results.get(&b.pools.values).unwrap_or_default();
+                        if let (Some(&Arg::Value(req_len)), Some(&ptr), Some(&cap_res)) =
+                            (args.get(1), results.first(), results.get(1))
+                        {
+                            let req_term = init_consts[req_len.index()]
+                                .map_or(Term::Val(req_len.0), Term::Const);
+                            static_string_res.insert(ptr.0, (req_term, cap_res));
+                        }
+                    }
+                }
                 Inst::Const { result, bits } => {
                     let ty = b.values[result.index()];
                     if ty.int().is_some() {
@@ -57,6 +116,12 @@ impl<'a> Analysis<'a> {
                     } else if matches!(ty, Ty::Ptr(_)) && bits == 0 {
                         null_consts[result.index()] = true;
                     }
+                }
+                Inst::LayoutConst {
+                    result,
+                    query: ref query @ LayoutQuery::FrameCapacity(_),
+                } => {
+                    init_consts[result.index()] = Some(query.native(&m.types, recipes));
                 }
                 Inst::Compare {
                     result,
@@ -172,7 +237,52 @@ impl<'a> Analysis<'a> {
             }
         }
 
-        // Canonicalize constant operands inside AddDef / SubDef.
+        // Canonicalize constant operands inside AddDef / SubDef, and record mul/shl by constant.
+        for inst in &b.insts {
+            match *inst {
+                Inst::Binary {
+                    result,
+                    op: BinaryOp::Mul,
+                    left,
+                    right,
+                    ..
+                }
+                | Inst::IntArith {
+                    result,
+                    op: ArithOp::Mul,
+                    left,
+                    right,
+                    ..
+                } if b.values[result.index()] == Ty::Scalar(Scalar::U64) => {
+                    if let Some(k) = init_consts[right.index()] {
+                        mul_const[result.index()] = Some((left, k));
+                    } else if let Some(k) = init_consts[left.index()] {
+                        mul_const[result.index()] = Some((right, k));
+                    }
+                }
+                Inst::Binary {
+                    result,
+                    op: BinaryOp::Shl,
+                    left,
+                    right,
+                    ..
+                } if b.values[result.index()] == Ty::Scalar(Scalar::U64) => {
+                    if let Some(shift) = init_consts[right.index()]
+                        && shift < 64
+                    {
+                        mul_const[result.index()] = Some((left, 1u64 << shift));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (_, (req_term, _)) in static_string_res.iter_mut() {
+            if let Term::Val(v) = *req_term
+                && let Some(k) = init_consts[v as usize]
+            {
+                *req_term = Term::Const(k);
+            }
+        }
         for a in &mut adds {
             if let Term::Val(v) = a.left
                 && let Some(k) = init_consts[v as usize]
@@ -198,15 +308,16 @@ impl<'a> Analysis<'a> {
             }
         }
 
-        // Compute `Pl` for each address from `roots::resolve`.
+        // Compute `Pl` and storage accesses for each address.
         let mut addr_pl = Vec::new();
         scratch.reserve(&mut addr_pl, b.addresses.len())?;
         for i in 0..b.addresses.len() {
             scratch.check()?;
             let a = AddressId(i as u32);
-            let pl = build_pl(b, ats, roots, a);
+            let pl = build_pl(m, b, ats, roots, a);
             addr_pl.push(pl);
         }
+        let addr_storage = compute_addr_storage(m, b, ats, &addr_pl, scratch)?;
 
         // Compute entry address-parameter roots (including `dest`).
         let mut addr_param_roots = BTreeSet::new();
@@ -252,6 +363,10 @@ impl<'a> Analysis<'a> {
             ats,
             recipes,
             addr_pl,
+            addr_storage,
+            ptr_source,
+            mul_const,
+            static_string_res,
             slot_private,
             addr_param_roots,
             init_consts,
@@ -327,10 +442,20 @@ impl<'a> Analysis<'a> {
                 match ty {
                     Ty::Ptr(_) => {
                         if op == CompareOp::Ne {
-                            if self.null_consts[right.index()] {
-                                st.val.non_null.insert(left.0);
+                            let non_null_v = if self.null_consts[right.index()] {
+                                Some(left.0)
                             } else if self.null_consts[left.index()] {
-                                st.val.non_null.insert(right.0);
+                                Some(right.0)
+                            } else {
+                                None
+                            };
+                            if let Some(v) = non_null_v {
+                                st.val.non_null.insert(v);
+                                if let Some((c_pl, cap)) = st.mem.pending_grow.remove(&v) {
+                                    let mut set = BTreeSet::new();
+                                    set.insert(cap);
+                                    st.mem.carrier_words.insert((c_pl, CarrierWord::Cap), set);
+                                }
                             }
                         }
                     }
@@ -343,7 +468,14 @@ impl<'a> Analysis<'a> {
                             CompareOp::Gt => st.val.add_lt(b, a),
                             CompareOp::Ge => st.val.add_le(b, a),
                             CompareOp::Eq => st.val.add_eq(a, b),
-                            CompareOp::Ne => st.val.add_ne(a, b),
+                            CompareOp::Ne => {
+                                st.val.add_ne(a, b);
+                                if st.val.canon(a) == Term::Const(0) {
+                                    st.val.add_lt(Term::Const(0), b);
+                                } else if st.val.canon(b) == Term::Const(0) {
+                                    st.val.add_lt(Term::Const(0), a);
+                                }
+                            }
                         }
                     }
                     t if t.int().is_some() => {
@@ -430,7 +562,6 @@ impl<'a> Analysis<'a> {
         let w_priv = self.is_private(w_pl);
         let w_direct = self.is_direct_slot_or_param(w_pl);
         let w_ty = self.b.addresses[written.index()].ty;
-        let w_untyped = !self.ats[written.index()].typed;
 
         // Kill `cases` and `case_vals`.
         let kills_variant = |p: &Pl, var_ty: TypeId| -> bool {
@@ -453,9 +584,6 @@ impl<'a> Analysis<'a> {
             if w_priv || self.is_private(p) || (w_direct && self.is_direct_slot_or_param(p)) {
                 return false;
             }
-            if w_untyped {
-                return true;
-            }
             match write_kind {
                 WriteKind::SeqWord(_) => false,
                 WriteKind::General => type_may_contain_row(self.m, w_ty, var_ty),
@@ -468,8 +596,25 @@ impl<'a> Analysis<'a> {
             .case_vals
             .retain(|_, (p, var_ty)| !kills_variant(p, *var_ty));
 
-        // Kill `carrier_words`.
+        // Kill `carrier_words` and `pending_grow`.
+        let w_storage = &self.addr_storage[written.index()];
+        let inside_carrier_storage = |c_pl: &Pl| -> bool {
+            let matches_acc = |acc: &StorageAccess| match acc {
+                StorageAccess::Index { carrier, .. }
+                | StorageAccess::MapHeader { carrier, .. }
+                | StorageAccess::Byte { carrier, .. } => carrier == c_pl,
+                StorageAccess::DirectMapGroups => false,
+            };
+            w_storage.prefix.iter().any(matches_acc)
+                || w_storage.trailing.as_ref().is_some_and(matches_acc)
+        };
         let kills_carrier = |c_pl: &Pl, word: CarrierWord| -> bool {
+            if matches!(write_kind, WriteKind::General) && !type_may_contain_carrier(self.m, w_ty) {
+                return false;
+            }
+            if inside_carrier_storage(c_pl) {
+                return false;
+            }
             if w_pl.root == c_pl.root {
                 if !overlap(w_pl, c_pl) {
                     return false;
@@ -485,9 +630,6 @@ impl<'a> Analysis<'a> {
             if w_priv || self.is_private(c_pl) || (w_direct && self.is_direct_slot_or_param(c_pl)) {
                 return false;
             }
-            if w_untyped {
-                return true;
-            }
             match write_kind {
                 WriteKind::SeqWord(sw) => {
                     matches!(
@@ -501,6 +643,9 @@ impl<'a> Analysis<'a> {
         st.mem
             .carrier_words
             .retain(|(c_pl, word), _| !kills_carrier(c_pl, *word));
+        st.mem
+            .pending_grow
+            .retain(|_, (c_pl, _)| !kills_carrier(c_pl, CarrierWord::Cap));
         if w_pl.root < self.b.slots.len() && self.slot_private[w_pl.root] {
             st.mem.slot_u64.remove(&w_pl.root);
         }
@@ -513,6 +658,9 @@ impl<'a> Analysis<'a> {
         st.mem
             .carrier_words
             .retain(|(c_pl, _), _| self.is_private(c_pl));
+        st.mem
+            .pending_grow
+            .retain(|_, (c_pl, _)| self.is_private(c_pl));
 
         // Clause 1: mut / take / dest address arguments also kill overlapping facts.
         let sig = &self.m.signatures[call.signature.index()];
@@ -546,6 +694,13 @@ impl<'a> Analysis<'a> {
                 if self.b.values[result.index()].int().is_some() {
                     st.val.add_const(result.0, bits);
                 }
+            }
+            Inst::LayoutConst {
+                result,
+                query: ref query @ LayoutQuery::FrameCapacity(_),
+            } => {
+                st.val
+                    .add_const(result.0, query.native(&self.m.types, self.recipes));
             }
             Inst::Binary {
                 result,
@@ -708,19 +863,49 @@ impl<'a> Analysis<'a> {
             | Inst::PromoteFrame { carrier: address } => {
                 self.kill_write(st, address, WriteKind::General);
             }
-            Inst::Grow { carrier, .. } => {
+            Inst::Alloc { result, size, .. } => {
+                st.val
+                    .alloc_bound
+                    .insert(result.0, self.term_of(size.value()));
+            }
+            Inst::Grow {
+                result,
+                carrier,
+                capacity,
+                ..
+            } => {
                 self.kill_write(st, carrier, WriteKind::General);
+                let c_pl = self.addr_pl[carrier.index()].clone();
+                st.mem
+                    .pending_grow
+                    .insert(result.0, (c_pl, self.term_of(capacity)));
             }
             Inst::Carrier { to, kind } => {
+                let col_from_len = match kind {
+                    CarrierKind::Column { from, .. } => st
+                        .mem
+                        .carrier_words
+                        .get(&(self.addr_pl[from.index()].clone(), CarrierWord::Len))
+                        .cloned(),
+                    _ => None,
+                };
                 self.kill_write(st, to, WriteKind::General);
                 let c_pl = self.addr_pl[to.index()].clone();
                 match kind {
-                    CarrierKind::Empty | CarrierKind::MapStrongEmpty => {
+                    CarrierKind::Empty => {
                         let mut len_set = BTreeSet::new();
                         len_set.insert(Term::Const(0));
                         st.mem
                             .carrier_words
-                            .insert((c_pl.clone(), CarrierWord::Len), len_set);
+                            .insert((c_pl, CarrierWord::Len), len_set);
+                    }
+                    CarrierKind::MapStrongEmpty => {
+                        let mut z = BTreeSet::new();
+                        z.insert(Term::Const(0));
+                        st.mem
+                            .carrier_words
+                            .insert((c_pl.clone(), CarrierWord::Len), z.clone());
+                        st.mem.carrier_words.insert((c_pl, CarrierWord::Cap), z);
                     }
                     CarrierKind::Block { len, capacity, .. }
                     | CarrierKind::Frame { len, capacity, .. } => {
@@ -743,11 +928,95 @@ impl<'a> Analysis<'a> {
                             .insert((c_pl.clone(), CarrierWord::Len), ls);
                         st.mem.carrier_words.insert((c_pl, CarrierWord::Cap), cs);
                     }
+                    CarrierKind::Column { .. } => {
+                        if let Some(ls) = col_from_len {
+                            st.mem
+                                .carrier_words
+                                .insert((c_pl.clone(), CarrierWord::Len), ls.clone());
+                            st.mem.carrier_words.insert((c_pl, CarrierWord::Cap), ls);
+                        }
+                    }
+                    CarrierKind::Slice { lo, hi, .. } => {
+                        let lo_t = st.val.canon(self.term_of(lo));
+                        let hi_t = st.val.canon(self.term_of(hi));
+                        let mut ls = BTreeSet::new();
+                        if lo_t == Term::Const(0) {
+                            ls.insert(hi_t);
+                        }
+                        if let (Term::Const(a), Term::Const(b)) = (lo_t, hi_t)
+                            && a <= b
+                        {
+                            ls.insert(Term::Const(b - a));
+                        }
+                        for sub in &self.subs {
+                            if (sub.left == hi_t || st.val.canon(sub.left) == hi_t)
+                                && (sub.right == lo_t || st.val.canon(sub.right) == lo_t)
+                            {
+                                ls.insert(Term::Val(sub.result));
+                            }
+                        }
+                        if !ls.is_empty() {
+                            st.mem
+                                .carrier_words
+                                .insert((c_pl.clone(), CarrierWord::Len), ls.clone());
+                            st.mem.carrier_words.insert((c_pl, CarrierWord::Cap), ls);
+                        }
+                    }
                     _ => {}
                 }
             }
             Inst::Call { call } => {
-                self.kill_call(st, &self.b.calls[call.index()]);
+                let site = &self.b.calls[call.index()];
+                let pure_rt = matches!(
+                    site.callee,
+                    Callee::Runtime(
+                        RtOp::WorkSteps
+                            | RtOp::ByteCapacity { .. }
+                            | RtOp::ReleaseStaticBytes
+                            | RtOp::StaticString
+                            | RtOp::DestId
+                            | RtOp::ZeroBytes
+                    )
+                );
+                if site.callee == Callee::Runtime(RtOp::ZeroBytes) {
+                    let args = site.args.get(&self.b.pools.args).unwrap_or_default();
+                    if let Some(&Arg::Value(base)) = args.get(1)
+                        && let Some(addr) = self.ptr_source[base.index()]
+                    {
+                        self.kill_write(st, addr, WriteKind::General);
+                    }
+                } else if !pure_rt {
+                    self.kill_call(st, site);
+                }
+                match site.callee {
+                    Callee::Runtime(RtOp::StaticString) => {
+                        let args = site.args.get(&self.b.pools.args).unwrap_or_default();
+                        let results = site.results.get(&self.b.pools.values).unwrap_or_default();
+                        if let (Some(&Arg::Value(req_len)), Some(&ptr)) =
+                            (args.get(1), results.first())
+                        {
+                            st.val.non_null.insert(ptr.0);
+                            st.val.alloc_bound.insert(ptr.0, self.term_of(req_len));
+                        }
+                    }
+                    Callee::Runtime(RtOp::ByteCapacity { .. }) => {
+                        let args = site.args.get(&self.b.pools.args).unwrap_or_default();
+                        let results = site.results.get(&self.b.pools.values).unwrap_or_default();
+                        if let (Some(&Arg::Value(raw)), Some(&res)) =
+                            (args.first(), results.first())
+                        {
+                            let raw_t = self.term_of(raw);
+                            let res_t = Term::Val(res.0);
+                            st.val.add_le(res_t, raw_t);
+                            for ((_, word), terms) in &mut st.mem.carrier_words {
+                                if *word == CarrierWord::Cap && terms.contains(&raw_t) {
+                                    terms.insert(res_t);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }

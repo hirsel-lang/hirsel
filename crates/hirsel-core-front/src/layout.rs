@@ -399,16 +399,20 @@ impl<T: TyRead> Shapes<'_, T> {
                     // Compact text or a span held as a value: a region reference to
                     // compact data in its region (core.md), plain. The locator names
                     // what it locates (FORM #63), so key, equality and order read it.
-                    Some(
-                        Role::Text
-                        | Role::FixedSpan
-                        | Role::SeqSpan
-                        | Role::IndexedSpan
-                        | Role::SeqIndex,
-                    ) => {
+                    Some(Role::Text | Role::FixedSpan | Role::SeqSpan | Role::IndexedSpan) => {
                         let at = self.field(ty)?;
                         let held = Some(at.clone());
                         return self.fill(r, ty, LRepr::Own, record(vec![("at", at)]), None, held);
+                    }
+                    Some(Role::SeqIndex) => {
+                        let seq = FieldTy::Locator(Box::new(FieldTy::SeqSpan(Box::new(
+                            self.field_in(args[0], true)?,
+                        ))));
+                        let offsets = FieldTy::Locator(Box::new(FieldTy::FixedSpan(Box::new(
+                            FieldTy::Scalar(Scalar::U64),
+                        ))));
+                        let body = record(vec![("seq", seq), ("offsets", offsets)]);
+                        return self.fill(r, ty, LRepr::Own, body, None, None);
                     }
                     // A span builder held as a value: its region blob and its region
                     // (MEM-3); the blob lives in the region, so cleaning does nothing.
@@ -454,12 +458,12 @@ impl<T: TyRead> Shapes<'_, T> {
                         return self.fill(r, ty, LRepr::Own, body, None, Some(field));
                     }
                     Some(Role::SpanBuilder) => {
-                        let blob_pt = self.intern_pointee(Pointee::Storage(FieldTy::Seq(
-                            Box::new(FieldTy::Scalar(Scalar::U8)),
-                        )));
+                        let blob = FieldTy::View(Box::new(FieldTy::Seq(Box::new(
+                            FieldTy::Scalar(Scalar::U8),
+                        ))));
                         let region_pt = self.intern_pointee(Pointee::Token(TokenKind::Region));
                         let body = record(vec![
-                            ("blob", FieldTy::Ptr(hirsel_core_layout::PtRef(blob_pt.0))),
+                            ("blob", blob),
                             (
                                 "region",
                                 FieldTy::Ptr(hirsel_core_layout::PtRef(region_pt.0)),
@@ -468,13 +472,13 @@ impl<T: TyRead> Shapes<'_, T> {
                         return self.fill(r, ty, LRepr::Scoped, body, None, None);
                     }
                     Some(Role::Builder) => {
-                        let blob_pt = self.intern_pointee(Pointee::Storage(FieldTy::Seq(
-                            Box::new(FieldTy::Scalar(Scalar::U8)),
-                        )));
+                        let blob = FieldTy::View(Box::new(FieldTy::Seq(Box::new(
+                            FieldTy::Scalar(Scalar::U8),
+                        ))));
                         let region_pt = self.intern_pointee(Pointee::Token(TokenKind::Region));
                         let u64t = FieldTy::Scalar(Scalar::U64);
                         let body = record(vec![
-                            ("blob", FieldTy::Ptr(hirsel_core_layout::PtRef(blob_pt.0))),
+                            ("blob", blob),
                             ("root", u64t.clone()),
                             ("used", u64t.clone()),
                             (
@@ -894,9 +898,8 @@ impl<T: TyRead> Shapes<'_, T> {
                         FieldTy::Locator(Box::new(span))
                     }
                 }
-                // A SeqIndex is held by its table block, a fixed-layout region value
-                // (MEM-12, FORM M14).
-                Some(Role::SeqIndex) => FieldTy::RegionRef(self.seq_index_block(ty, args[0])?),
+                // A SeqIndex holds two locators: the indexed sequence and its offset table.
+                Some(Role::SeqIndex) => FieldTy::Inline(self.shape(ty)?),
                 Some(Role::Link) if compact => FieldTy::Link(self.compact_or_shape(args[0])?),
                 // A view field is the viewed type's own bytes, cleaned by nobody (FORM #56).
                 Some(Role::View) => view_field(self.field_in(args[0], compact)?),
@@ -1108,8 +1111,8 @@ fn temporary_shapes<'a, T: TyRead>(
 pub(crate) fn writer_state_row(
     shapes: &mut Vec<Row>,
     of: &mut ShapeNames,
-    pointees: &mut Vec<Pointee>,
-    pointee_map: &mut PointeeMap,
+    _pointees: &mut Vec<Pointee>,
+    _pointee_map: &mut PointeeMap,
     words: u64,
 ) -> TypeId {
     let which = usize::from(words == 6);
@@ -1120,15 +1123,12 @@ pub(crate) fn writer_state_row(
     if let Some(&r) = of.get(names[which]) {
         return TypeId(r.0);
     }
-    let blob_pt = intern_pointee(
-        pointees,
-        pointee_map,
-        Pointee::Storage(FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8)))),
-    );
     let mut fields = Vec::with_capacity(words as usize);
     fields.push(hirsel_core_layout::Field {
         name: "w0".into(),
-        ty: FieldTy::Ptr(hirsel_core_layout::PtRef(blob_pt.0)),
+        ty: FieldTy::View(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
+            Scalar::U8,
+        ))))),
     });
     for i in 1..words {
         fields.push(hirsel_core_layout::Field {
@@ -1145,6 +1145,37 @@ pub(crate) fn writer_state_row(
             repr: LRepr::Scoped,
             carried: Carried::Address,
             body: Body::Record(fields),
+            finalizer: None,
+            clone: None,
+            codec: None,
+            key_codec: None,
+            grant: 0,
+            send: false,
+            held: None,
+        },
+    );
+    TypeId(row.0)
+}
+
+pub(crate) fn blob_carrier_row(shapes: &mut Vec<Row>, of: &mut ShapeNames) -> TypeId {
+    const NAME: &str = "core@1/core/$blob_carrier";
+    if let Some(&r) = of.get(NAME) {
+        return TypeId(r.0);
+    }
+    let (row, _) = intern_shape(
+        shapes,
+        of,
+        Shape {
+            presentation: Default::default(),
+            name: NAME.into(),
+            repr: LRepr::Scoped,
+            carried: Carried::Address,
+            body: Body::Record(vec![hirsel_core_layout::Field {
+                name: "data".into(),
+                ty: FieldTy::View(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
+                    Scalar::U8,
+                ))))),
+            }]),
             finalizer: None,
             clone: None,
             codec: None,

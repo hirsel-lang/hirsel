@@ -24,7 +24,7 @@ pub(super) enum Ask {
 }
 
 #[derive(Clone, Copy)]
-enum ListStorage {
+pub(super) enum ListStorage {
     Empty,
     Stored,
     Dynamic(ValueId),
@@ -49,7 +49,7 @@ pub(super) struct ListPlan {
 }
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
-    fn list_storage(&mut self, item: TyId, n: NodeId) -> Option<ListStorage> {
+    pub(super) fn list_storage(&mut self, item: TyId, n: NodeId) -> Option<ListStorage> {
         match self.rep(item) {
             Ok(Rep::None) => Some(ListStorage::Empty),
             Ok(Rep::Scalar(_)) => Some(ListStorage::Stored),
@@ -109,21 +109,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             .get(&self.b.pools.values)
             .unwrap()[0]
     }
-    pub(super) fn list_new(&mut self, item: TyId, result: TyId, n: NodeId) -> Option<ValueId> {
-        let carrier = self.list_carrier(item, n)?;
-        let value = self.empty_list(result, n)?;
-        let storage = self.list_storage(item, n)?;
-        let cap = match storage {
-            ListStorage::Stored => return Some(value),
-            ListStorage::Empty => self.konst(Ty::Scalar(Scalar::U64), u64::MAX, n)?,
-            ListStorage::Dynamic(on) => {
-                let max = self.konst(Ty::Scalar(Scalar::U64), u64::MAX, n)?;
-                let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
-                self.list_choose(on, max, zero, n)
-            }
-        };
-        self.set_carrier_word(value, carrier, SeqWord::Cap, cap, n);
-        Some(value)
+    pub(super) fn list_new(&mut self, _item: TyId, result: TyId, n: NodeId) -> Option<ValueId> {
+        self.empty_list(result, n)
     }
     pub(super) fn list_refused(
         &mut self,
@@ -325,8 +312,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let carrier = self.list_carrier(scalar(Scalar::U8), n)?;
         let len = self.carrier_word(header, carrier, SeqWord::Len, n);
         self.require_word_range(at, len, width, n)?;
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-        self.write_word(data, at, word, width, big_endian, n);
+        let ty = Ty::Scalar(width);
+        let address = self.carrier_deref_byte(header, carrier, at, PlaceTy::Value(ty), n);
+        let value = self.word_order(word, ty, big_endian, n);
+        self.inst(Inst::Store { address, value }, n);
         Some(())
     }
 
@@ -345,16 +334,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             self.gap(n, "put_word without the Bytes carrier row is not built");
             return None;
         };
-        let len = self.carrier_word(header, carrier, SeqWord::Len, n);
         let width = self.konst(Ty::Scalar(Scalar::U64), word_scalar.size(), n)?;
         self.list_reserve(scalar(Scalar::U8), header, width, Ask::Bounded, n)?;
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-        let at = self.address(
-            AddressBase::Value(data),
-            &[Step::Byte(len)],
-            PlaceTy::Value(ty),
-            n,
-        );
+        let len = self.carrier_word(header, carrier, SeqWord::Len, n);
+        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+        let (end, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, len, width, n);
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let within = self.list_compare(CompareOp::Le, end, cap, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_over, within, n);
+        self.require_invariant(ok, n);
+        let at = self.carrier_deref_byte(header, carrier, len, PlaceTy::Value(ty), n);
         let word = self.word_order(word, ty, big_endian, n);
         self.inst(
             Inst::Store {
@@ -363,8 +352,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        let (len, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, len, width, n);
-        self.set_carrier_word(header, carrier, SeqWord::Len, len, n);
+        self.set_carrier_word(header, carrier, SeqWord::Len, end, n);
         Some(())
     }
 
@@ -416,8 +404,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let null = self.konst(storage_ty, 0, n)?;
         let storage = self.list_storage(item, n)?;
         if matches!(storage, ListStorage::Empty) {
-            let max = self.konst(Ty::Scalar(Scalar::U64), u64::MAX, n)?;
-            self.list_allocated(to, list_id, null, max, zero, n);
+            self.inst(
+                Inst::Carrier {
+                    to,
+                    kind: hirsel_core_ir::CarrierKind::Empty,
+                },
+                n,
+            );
             let value = self.pointer(to, n);
             self.temp(result, Some(value));
             return Some(value);
@@ -433,13 +426,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let done = self.new_block(&[]);
         self.list_branch(empty, yes, allocate, n);
         self.start(yes);
-        let cap = if let ListStorage::Dynamic(on) = storage {
-            let max = self.konst(Ty::Scalar(Scalar::U64), u64::MAX, n)?;
-            self.list_choose(on, max, zero, n)
-        } else {
-            zero
-        };
-        self.list_allocated(to, list_id, null, cap, zero, n);
+        self.inst(
+            Inst::Carrier {
+                to,
+                kind: hirsel_core_ir::CarrierKind::Empty,
+            },
+            n,
+        );
         self.jump(done, &[], n);
 
         self.start(allocate);
@@ -447,7 +440,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let (block, available) = self.list_allocate_aligned(&plan, place, align, n);
         let admitted = self.list_compare(CompareOp::Ne, block, null, n);
         self.raise_unless(admitted, plan.charge, available, n);
-        self.list_allocated(to, list_id, block, count, zero, n);
+        self.inst(
+            Inst::Carrier {
+                to,
+                kind: hirsel_core_ir::CarrierKind::Block {
+                    block,
+                    len: zero,
+                    capacity: count,
+                },
+            },
+            n,
+        );
         self.jump(done, &[], n);
         self.start(done);
         let value = self.pointer(to, n);
@@ -876,32 +879,48 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(refused_here);
         self.jump(refused, &[plan.charge, available], n);
         self.start(copy);
-        let old_data = self.carrier_word(header, carrier, SeqWord::Data, n);
+        let fits_new = self.list_compare(CompareOp::Le, len, new_cap, n);
+        let fits_new = if hint.is_some() {
+            let fits_alloc = self.list_compare(CompareOp::Le, new_cap, initial.capacity, n);
+            self.list_bool(BinaryOp::BitAnd, fits_new, fits_alloc, n)
+        } else {
+            fits_new
+        };
+        self.require_invariant(fits_new, n);
         let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
         let copy_data = self.new_block(&[]);
         let commit = self.new_block(&[]);
         self.list_branch(nonempty, copy_data, commit, n);
         self.start(copy_data);
-        let from = self.address(
-            AddressBase::Value(old_data),
-            &[],
-            PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-            n,
-        );
-        let to_data = self.address(
-            AddressBase::Value(block),
-            &[],
-            PlaceTy::Value(Ty::Scalar(Scalar::U8)),
-            n,
-        );
-        self.inst(
-            Inst::Copy {
-                to: to_data,
-                from,
-                len: hirsel_core_ir::CopyLen::Bytes(moved),
-            },
-            n,
-        );
+        if let Some(elem_place) = self.rep_at(item, n)?.stored() {
+            let new_c = self.new_slot(PlaceTy::Declared(carrier), n);
+            self.inst(
+                Inst::Carrier {
+                    to: new_c,
+                    kind: hirsel_core_ir::CarrierKind::Block {
+                        block,
+                        len,
+                        capacity: new_cap,
+                    },
+                },
+                n,
+            );
+            let from = self.carrier_deref_index(header, carrier, zero, elem_place, n);
+            let to_data = self.address(
+                AddressBase::Address(new_c),
+                &[Step::Deref, Step::Index(zero)],
+                elem_place,
+                n,
+            );
+            self.inst(
+                Inst::Copy {
+                    to: to_data,
+                    from,
+                    len: hirsel_core_ir::CopyLen::Elements(len),
+                },
+                n,
+            );
+        }
         self.jump(commit, &[], n);
         self.start(commit);
         if item == scalar(Scalar::U8) || self.e.generic_names.contains_key(&carrier) {
@@ -912,8 +931,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 n,
             )?;
         }
-        self.set_carrier_word(header, carrier, SeqWord::Data, block, n);
-        self.set_carrier_word(header, carrier, SeqWord::Cap, new_cap, n);
+        let header_addr = self.seq_carrier_root(header, carrier, n);
+        self.inst(
+            Inst::Carrier {
+                to: header_addr,
+                kind: hirsel_core_ir::CarrierKind::Block {
+                    block,
+                    len,
+                    capacity: new_cap,
+                },
+            },
+            n,
+        );
         self.jump(success, &[], n);
         // Owned storage is replaced by one `grow` (crate docs, "Growth"), which
         // admits like the old block and refunds its charge after the install.
@@ -986,6 +1015,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let full = self.full_test(header, carrier, n);
         let slot = self.choose_spare_slot(ty, full, n, |cx| {
             let len = cx.carrier_word(header, carrier, SeqWord::Len, n);
+            let cap = cx.carrier_word(header, carrier, SeqWord::Cap, n);
+            let has_room = cx.list_compare(CompareOp::Lt, len, cap, n);
+            cx.require_invariant(has_room, n);
             let element = cx.list_element(item, header, len, n)?;
             cx.pointer_address(element)
         })?;
@@ -1075,16 +1107,42 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.jump(store, &[], n);
         self.start(store);
         let len = self.carrier_word(header, carrier, SeqWord::Len, n);
+        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+        let has_room = self.list_compare(CompareOp::Lt, len, cap, n);
+        self.require_invariant(has_room, n);
         if let Some(place) = rep.stored() {
-            let element = self.list_element(item, header, len, n)?;
-            let at = self.address(AddressBase::Value(element), &[], place, n);
-            self.install(at, rep, value, n);
+            match self.list_storage(item, n)? {
+                ListStorage::Empty => {
+                    self.consume(value, n);
+                }
+                ListStorage::Stored => {
+                    let at = self.carrier_deref_index(header, carrier, len, place, n);
+                    self.install(at, rep, value, n);
+                }
+                ListStorage::Dynamic(on) => {
+                    let zero_sized = self.new_block(&[]);
+                    let stored = self.new_block(&[]);
+                    let installed = self.new_block(&[]);
+                    self.list_branch(on, zero_sized, stored, n);
+                    self.start(zero_sized);
+                    self.jump(installed, &[], n);
+                    self.start(stored);
+                    let at = self.carrier_deref_index(header, carrier, len, place, n);
+                    self.install(at, rep, value, n);
+                    self.jump(installed, &[], n);
+                    self.start(installed);
+                }
+            }
         }
         let len = if direct {
             self.jump(publish, &[], n);
             self.start(publish);
             self.consume(value, n);
-            self.carrier_word(header, carrier, SeqWord::Len, n)
+            let len = self.carrier_word(header, carrier, SeqWord::Len, n);
+            let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+            let has_room = self.list_compare(CompareOp::Lt, len, cap, n);
+            self.require_invariant(has_room, n);
+            len
         } else {
             len
         };
@@ -1106,9 +1164,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let len = self.carrier_word(dst, carrier, SeqWord::Len, n);
         let count = self.carrier_word(src, carrier, SeqWord::Len, n);
         self.require_copy_range(at, count, len, n);
-        let dst = self.carrier_word(dst, carrier, SeqWord::Data, n);
-        let src = self.carrier_word(src, carrier, SeqWord::Data, n);
-        self.copy_plain_range(item, dst, at, src, None, count, n)
+        self.copy_plain_range(item, Some(carrier), dst, at, src, None, count, n)
     }
 
     /// `list.copy_within`: Bounds unless both `src + count` and `dst + count`
@@ -1127,8 +1183,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let len = self.carrier_word(header, carrier, SeqWord::Len, n);
         self.require_copy_range(src, count, len, n);
         self.require_copy_range(dst, count, len, n);
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-        self.copy_plain_range(item, data, dst, data, Some(src), count, n)
+        self.copy_plain_range(
+            item,
+            Some(carrier),
+            header,
+            dst,
+            header,
+            Some(src),
+            count,
+            n,
+        )
     }
 
     /// `list.fill_slice`: Bounds unless `at + count <= len`, checked before any
@@ -1144,7 +1208,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     ) -> Option<()> {
         let carrier = self.list_carrier(item, n)?;
         let len = self.carrier_word(header, carrier, SeqWord::Len, n);
-        self.require_copy_range(at, count, len, n);
+        let (end, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, at, count, n);
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let fits = self.list_compare(CompareOp::Le, end, len, n);
+        let valid = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
+        self.list_require_element(valid, n);
         let rep = match self.rep(item) {
             Ok(rep) => rep,
             Err(what) => {
@@ -1167,16 +1235,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let done = self.new_block(&[]);
         self.list_branch(empty, done, setup, n);
         self.start(setup);
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-        let (end, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, at, count, n);
         self.jump(test, &[at], n);
         self.start(test);
         let index = self.block_params(test)[0];
         let more = self.list_compare(CompareOp::Lt, index, end, n);
         self.list_branch(more, store, done, n);
         self.start(store);
-        let (offset, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, index, stride, n);
-        let target = self.address(AddressBase::Value(data), &[Step::Byte(offset)], place, n);
+        let target = self.carrier_deref_index(header, carrier, index, place, n);
         self.install(target, rep, value, n);
         let (next, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, index, one, n);
         self.jump(test, &[next], n);
@@ -1201,7 +1266,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         // proves that count fits the source prefix.
         self.require_copy_range(at, count, bound, n);
         if len != 0 && self.list_storage_static(item) != Some(false) {
-            self.copy_plain_range(item, dst?, at, src?, None, count, n)?;
+            self.copy_plain_range(item, None, dst?, at, src?, None, count, n)?;
         }
         Some(())
     }
@@ -1225,7 +1290,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.require_copy_range(dst, count, bound, n);
         if len != 0 && self.list_storage_static(item) != Some(false) {
             let data = data?;
-            self.copy_plain_range(item, data, dst, data, Some(src), count, n)?;
+            self.copy_plain_range(item, None, data, dst, data, Some(src), count, n)?;
         }
         Some(())
     }
@@ -1463,10 +1528,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let done = self.new_block(&[]);
         self.list_branch(compressing, compress, done, n);
         self.start(compress);
-        let byte_storage = self.e.byte_storage_ptr();
-        let data = self.read_sequence_word(header, 0, byte_storage, n);
+        let in_len = self.list_compare(CompareOp::Lt, at, len, n);
+        self.require_invariant(in_len, n);
         let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
-        let from = self.address(AddressBase::Value(data), &[Step::Byte(at)], byte, n);
+        let from = self.carrier_deref_byte(header, carrier, at, byte, n);
         let from = self.pointer(from, n);
         self.runtime_row(
             op,
@@ -1510,6 +1575,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     fn copy_plain_range(
         &mut self,
         item: TyId,
+        carrier: Option<TypeId>,
         dst: ValueId,
         at: ValueId,
         src: ValueId,
@@ -1517,89 +1583,49 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         count: ValueId,
         n: NodeId,
     ) -> Option<()> {
-        let is_inline = matches!(
-            self.e.pointee_of(self.b.values[dst.index()]),
-            Some(Pointee::Place(_))
-        );
         self.charge_elements(table::COPY, item, count, n)?;
-        let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
-        if is_inline {
-            let elem_place = self.rep_at(item, n)?.stored()?;
-            let copying = self.list_compare(CompareOp::Ne, count, zero, n);
-            let copy = self.new_block(&[]);
-            let done = self.new_block(&[]);
-            self.list_branch(copying, copy, done, n);
-            self.start(copy);
-            let to = self.address(AddressBase::Value(dst), &[Step::Index(at)], elem_place, n);
-            match within {
-                None => {
-                    let from =
-                        self.address(AddressBase::Value(src), &[Step::Index(zero)], elem_place, n);
-                    self.inst(
-                        Inst::Copy {
-                            to,
-                            from,
-                            len: hirsel_core_ir::CopyLen::Elements(count),
-                        },
-                        n,
-                    );
-                }
-                Some(within) => {
-                    let from = self.address(
-                        AddressBase::Value(src),
-                        &[Step::Index(within)],
-                        elem_place,
-                        n,
-                    );
-                    self.inst(
-                        Inst::Move {
-                            to,
-                            from,
-                            len: hirsel_core_ir::CopyLen::Elements(count),
-                        },
-                        n,
-                    );
-                }
-            }
-            self.jump(done, &[], n);
-            self.start(done);
+        let Some(elem_place) = self.rep_at(item, n)?.stored() else {
             return Some(());
-        }
-        let stride = self.layout_size(item, false, n)?;
-        let (bytes, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, count, stride, n);
-        let copying = self.list_compare(CompareOp::Ne, bytes, zero, n);
+        };
+        let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
+        let copying = self.list_compare(CompareOp::Ne, count, zero, n);
         let copy = self.new_block(&[]);
         let done = self.new_block(&[]);
         self.list_branch(copying, copy, done, n);
         self.start(copy);
-        let (offset, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, at, stride, n);
-        let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
-        let to = self.address(AddressBase::Value(dst), &[Step::Byte(offset)], byte, n);
-        match within {
-            None => {
-                let from = self.address(AddressBase::Value(src), &[], byte, n);
-                self.inst(
-                    Inst::Copy {
-                        to,
-                        from,
-                        len: hirsel_core_ir::CopyLen::Bytes(bytes),
-                    },
+        let (to, from) = match carrier {
+            Some(c) => (
+                self.carrier_deref_index(dst, c, at, elem_place, n),
+                self.carrier_deref_index(src, c, within.unwrap_or(zero), elem_place, n),
+            ),
+            None => (
+                self.address(AddressBase::Value(dst), &[Step::Index(at)], elem_place, n),
+                self.address(
+                    AddressBase::Value(src),
+                    &[Step::Index(within.unwrap_or(zero))],
+                    elem_place,
                     n,
-                );
-            }
-            Some(within) => {
-                let (offset, _) =
-                    self.list_arith(ArithOp::Mul, ArithMode::Wrapping, within, stride, n);
-                let from = self.address(AddressBase::Value(src), &[Step::Byte(offset)], byte, n);
-                self.inst(
-                    Inst::Move {
-                        to,
-                        from,
-                        len: hirsel_core_ir::CopyLen::Bytes(bytes),
-                    },
-                    n,
-                );
-            }
+                ),
+            ),
+        };
+        if within.is_some() {
+            self.inst(
+                Inst::Move {
+                    to,
+                    from,
+                    len: hirsel_core_ir::CopyLen::Elements(count),
+                },
+                n,
+            );
+        } else {
+            self.inst(
+                Inst::Copy {
+                    to,
+                    from,
+                    len: hirsel_core_ir::CopyLen::Elements(count),
+                },
+                n,
+            );
         }
         self.jump(done, &[], n);
         self.start(done);
@@ -1649,7 +1675,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(yes);
         let one = self.konst(Ty::Scalar(Scalar::U64), 1, n)?;
         let (last, _) = self.list_arith(ArithOp::Sub, ArithMode::Wrapping, len, one, n);
-        self.set_carrier_word(header, carrier, SeqWord::Len, last, n);
         self.inst(
             Inst::SetCase {
                 address: out,
@@ -1674,6 +1699,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             );
             self.install(to, rep, Some(value), n);
         }
+        self.set_carrier_word(header, carrier, SeqWord::Len, last, n);
         self.jump(done, &[], n);
         self.start(done);
         let value = self.pointer(out, n);
@@ -1691,7 +1717,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         // Advancing that drain before each drop also resumes correctly on failure.
         self.set_carrier_word(header, carrier, SeqWord::Len, zero, n);
         if self.drop_id(item).is_some() {
-            let data = self.carrier_word(header, carrier, SeqWord::Data, n);
             let next = self.new_slot(PlaceTy::Value(Ty::Scalar(Scalar::U64)), n);
             self.inst(
                 Inst::Store {
@@ -1701,7 +1726,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 n,
             );
             let mark = self.owner_mark();
-            self.drain_owner(data, next, len, item);
+            self.drain_owner(header, carrier, next, len, item);
             self.end_owners(mark, None, false, n);
         }
     }
@@ -1721,7 +1746,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(cut);
         self.set_carrier_word(header, carrier, SeqWord::Len, keep, n);
         if self.drop_id(item).is_some() {
-            let data = self.carrier_word(header, carrier, SeqWord::Data, n);
             let next = self.new_slot(PlaceTy::Value(Ty::Scalar(Scalar::U64)), n);
             self.inst(
                 Inst::Store {
@@ -1731,7 +1755,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 n,
             );
             let mark = self.owner_mark();
-            self.drain_owner(data, next, len, item);
+            self.drain_owner(header, carrier, next, len, item);
             self.end_owners(mark, None, false, n);
         }
         self.jump(done, &[], n);
@@ -1919,20 +1943,5 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let value = self.pointer(out, n);
         self.temp(result, Some(value));
         Some(value)
-    }
-
-    fn list_allocated(
-        &mut self,
-        to: AddressId,
-        list_id: TypeId,
-        data: ValueId,
-        capacity: ValueId,
-        zero: ValueId,
-        n: NodeId,
-    ) {
-        let pointer = self.pointer(to, n);
-        self.set_carrier_word(pointer, list_id, SeqWord::Data, data, n);
-        self.set_carrier_word(pointer, list_id, SeqWord::Len, zero, n);
-        self.set_carrier_word(pointer, list_id, SeqWord::Cap, capacity, n);
     }
 }

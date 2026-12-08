@@ -215,7 +215,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Kernel::StringShorten => {
                 // A String's carrier is the List[u8] row's (stride 1, no bound).
                 let carrier = self.list_carrier(scalar(Scalar::U8), n)?;
-                self.set_carrier_word(vals[0]?, carrier, SeqWord::Len, vals[1]?, n);
+                let header = vals[0]?;
+                let new_len = vals[1]?;
+                let cur_len = self.carrier_word(header, carrier, SeqWord::Len, n);
+                let fits = self.list_compare(CompareOp::Le, new_len, cur_len, n);
+                self.require_invariant(fits, n);
+                self.set_carrier_word(header, carrier, SeqWord::Len, new_len, n);
                 None
             }
             Kernel::CarrierView => self.runtime_carrier_view(vals[0]?, result, n),
@@ -1582,7 +1587,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             self.runtime_row(RtOp::Host(HostOp::NetNarrowBegin), &[Arg::Value(net)], n)?;
         let u = Ty::Scalar(Scalar::U64);
         let carrier = self.list_carrier(item, n)?;
-        let len = self.carrier_word(rules, carrier, SeqWord::Len, n);
         let zero = self.konst(u, 0, n)?;
         let one = self.konst(u, 1, n)?;
         let head = self.new_block(&[u]);
@@ -1591,6 +1595,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.jump(head, &[zero], n);
         self.start(head);
         let index = self.block_params(head)[0];
+        let len = self.carrier_word(rules, carrier, SeqWord::Len, n);
         let more = self.list_compare(CompareOp::Lt, index, len, n);
         self.list_branch(more, body, done, n);
         self.start(body);

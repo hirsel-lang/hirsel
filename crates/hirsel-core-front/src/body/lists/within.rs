@@ -66,10 +66,20 @@ impl Cx<'_, '_, '_> {
         let fits = self.list_bool(BinaryOp::BitAnd, exact, holds, n);
         self.within(fits, n, |cx| {
             cx.charge_elements(table::COPY, u8_, total, n)?;
-            let data = cx.carrier_word(header, carrier, SeqWord::Data, n);
             let old_len = cx.carrier_word(header, carrier, SeqWord::Len, n);
-            let rep = cx.rep_at(u8_, n)?;
+            let cap = cx.carrier_word(header, carrier, SeqWord::Cap, n);
+            let (end, over) = cx.list_arith(ArithOp::Add, ArithMode::Checked, old_len, total, n);
+            let no_over = cx.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+            let within_cap = cx.list_compare(CompareOp::Le, end, cap, n);
+            let ok = cx.list_bool(BinaryOp::BitAnd, no_over, within_cap, n);
             let zero = cx.konst(u64_, 0, n)?;
+            let empty_total = cx.list_compare(CompareOp::Eq, total, zero, n);
+            let done_early = cx.new_block(&[]);
+            let run_fill = cx.new_block(&[]);
+            cx.list_branch(empty_total, done_early, run_fill, n);
+            cx.start(run_fill);
+            cx.require_invariant(ok, n);
+            let rep = cx.rep_at(u8_, n)?;
             let one = cx.konst(u64_, 1, n)?;
             let six = cx.konst(u64_, 6, n)?;
             let low = cx.konst(u64_, 0x3F, n)?;
@@ -82,16 +92,16 @@ impl Cx<'_, '_, '_> {
             let prefix = cx.word(BinaryOp::BitAnd, shifted, lead_mask, n);
             let single = cx.list_compare(CompareOp::Eq, width, one, n);
             let (last, _) = cx.list_arith(ArithOp::Sub, ArithMode::Wrapping, width, one, n);
-            // i counts bytes written, j is the byte's index within its scalar.
+            // at counts destination byte index (old_len..end), j is the byte's index within its scalar.
             let test = cx.new_block(&[u64_, u64_]);
             let store = cx.new_block(&[]);
             let commit = cx.new_block(&[]);
-            cx.jump(test, &[zero, zero], n);
+            cx.jump(test, &[old_len, zero], n);
             cx.start(test);
-            let [i, j] = cx.block_params(test)[..] else {
+            let [at, j] = cx.block_params(test)[..] else {
                 unreachable!("the loop header was constructed with the outer and inner indices")
             };
-            let more = cx.list_compare(CompareOp::Lt, i, total, n);
+            let more = cx.list_compare(CompareOp::Lt, at, end, n);
             cx.list_branch(more, store, commit, n);
             cx.start(store);
             let (rank, _) = cx.list_arith(ArithOp::Sub, ArithMode::Wrapping, last, j, n);
@@ -105,18 +115,18 @@ impl Cx<'_, '_, '_> {
             let byte = cx.list_choose(first, lead, cont, n);
             let byte =
                 cx.numeric_convert(Ty::Scalar(Scalar::U8), ConvertMode::Truncate, byte, n)?;
-            let (at, _) = cx.list_arith(ArithOp::Add, ArithMode::Wrapping, old_len, i, n);
             let stored = rep.stored()?;
-            let target = cx.address(AddressBase::Value(data), &[Step::Byte(at)], stored, n);
+            let target = cx.carrier_deref_byte(header, carrier, at, stored, n);
             cx.install(target, rep, Some(byte), n);
-            let (next, _) = cx.list_arith(ArithOp::Add, ArithMode::Wrapping, i, one, n);
+            let (next, _) = cx.list_arith(ArithOp::Add, ArithMode::Wrapping, at, one, n);
             let (after, _) = cx.list_arith(ArithOp::Add, ArithMode::Wrapping, j, one, n);
             let wraps = cx.list_compare(CompareOp::Eq, after, width, n);
             let after = cx.list_choose(wraps, zero, after, n);
             cx.jump(test, &[next, after], n);
             cx.start(commit);
-            let (len, _) = cx.list_arith(ArithOp::Add, ArithMode::Wrapping, old_len, total, n);
-            cx.set_carrier_word(header, carrier, SeqWord::Len, len, n);
+            cx.set_carrier_word(header, carrier, SeqWord::Len, end, n);
+            cx.jump(done_early, &[], n);
+            cx.start(done_early);
             Some(())
         })
     }

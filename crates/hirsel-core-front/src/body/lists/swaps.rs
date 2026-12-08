@@ -11,8 +11,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     ) -> Option<()> {
         let carrier = self.list_carrier(item, n)?;
         let len = self.carrier_word(header, carrier, SeqWord::Len, n);
-        let data = self.carrier_word(header, carrier, SeqWord::Data, n);
-        self.swap_elements(item, Some(data), len, [left, right], n)
+        self.swap_elements(item, Some(header), Some(carrier), len, [left, right], n)
     }
 
     pub(in crate::body) fn inline_swap(
@@ -27,7 +26,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return None;
         };
         let bound = self.konst(Ty::Scalar(Scalar::U64), len, n)?;
-        self.swap_elements(item, data, bound, [left, right], n)
+        self.swap_elements(item, data, None, bound, [left, right], n)
     }
 
     /// Both indices are checked before either element moves.
@@ -35,6 +34,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         &mut self,
         item: TyId,
         data: Option<ValueId>,
+        carrier: Option<TypeId>,
         len: ValueId,
         [left, right]: [ValueId; 2],
         n: NodeId,
@@ -47,8 +47,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let (Some(place), Some(data)) = (rep.stored(), data) else {
             return Some(());
         };
-        let a = self.address(AddressBase::Value(data), &[Step::Index(left)], place, n);
-        let b = self.address(AddressBase::Value(data), &[Step::Index(right)], place, n);
+        let (a, b) = match carrier {
+            Some(c) => (
+                self.carrier_deref_index(data, c, left, place, n),
+                self.carrier_deref_index(data, c, right, place, n),
+            ),
+            None => (
+                self.address(AddressBase::Value(data), &[Step::Index(left)], place, n),
+                self.address(AddressBase::Value(data), &[Step::Index(right)], place, n),
+            ),
+        };
         if let Rep::Scalar(ty) = rep {
             let [left, right] = [a, b].map(|address| {
                 let result = self.value(ty);

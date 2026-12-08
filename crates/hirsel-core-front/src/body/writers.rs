@@ -105,6 +105,21 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             n,
         ))
     }
+    fn state_blob(&mut self, state: ValueId, n: NodeId) -> Option<AddressId> {
+        let Some(Pointee::Place(PlaceTy::Declared(row))) =
+            self.e.pointee_of(self.b.values[state.index()]).cloned()
+        else {
+            return None;
+        };
+        let blob_row = self.e.blob_carrier_row();
+        let root = self.address(AddressBase::Value(state), &[], PlaceTy::Declared(row), n);
+        Some(self.address(
+            AddressBase::Address(root),
+            &[Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        ))
+    }
     fn store_state_word(
         &mut self,
         state: ValueId,
@@ -228,7 +243,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     /// Store the `W`-wide word `v` at `blob + at`.
     fn put_w(
         &mut self,
-        blob: ValueId,
+        blob: AddressId,
         at: ValueId,
         w: ValueId,
         v: ValueId,
@@ -251,12 +266,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             } else {
                 self.narrow(v, s, n)
             };
-            let a = self.address(
-                AddressBase::Value(blob),
-                &[Step::Byte(at)],
-                PlaceTy::Value(Ty::Scalar(s)),
-                n,
-            );
+            let a = self.byte_at(blob, at, PlaceTy::Value(Ty::Scalar(s)), n)?;
             self.inst(
                 Inst::Store {
                     address: a,
@@ -285,14 +295,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         r
     }
-    fn store_at(&mut self, blob: ValueId, at: ValueId, v: ValueId, n: NodeId) {
+    fn store_at(&mut self, blob: AddressId, at: ValueId, v: ValueId, n: NodeId) -> Option<()> {
         let t = self.b.values[v.index()];
-        let a = self.address(
-            AddressBase::Value(blob),
-            &[Step::Byte(at)],
-            PlaceTy::Value(t),
-            n,
-        );
+        let a = self.byte_at(blob, at, PlaceTy::Value(t), n)?;
         self.inst(
             Inst::Store {
                 address: a,
@@ -300,6 +305,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
+        Some(())
     }
 
     /// A new writer for a `ty` at the build's next byte, its header reserved.
@@ -531,13 +537,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let failed = self.failed(sinks, eid);
         self.jump(failed, &[e], n);
         self.start(good);
-        let blob_ty = self.e.byte_storage_ptr();
         let child = [Step::CaseField { case: 0, field: 0 }];
         let id = self.word_at(AddressBase::Address(at), &child, 0, u64t, n)?;
         let id = self.read_bits(id, u64t, n);
         let offset = self.word_at(AddressBase::Address(at), &child, 8, u64t, n)?;
         let offset = self.read_bits(offset, u64t, n);
-        let blob = self.state_word(state, 0, blob_ty, n)?;
+        let blob_addr = self.state_blob(state, n)?;
+        let blob = self.blob_data(blob_addr, n);
         let blob_id = self.value(u64t);
         self.inst(
             Inst::Convert {
@@ -565,9 +571,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     fn complete(&mut self, frame: ValueId, n: NodeId) -> Option<(ValueId, ValueId)> {
         let u64t = Ty::Scalar(Scalar::U64);
         let state_ty = self.writer_state_ptr(5);
-        let blob_ty = self.e.byte_storage_ptr();
         let state = self.frame_word(frame, 0, state_ty, n);
-        let blob = self.state_word(state, 0, blob_ty, n)?;
+        let blob_addr = self.state_blob(state, n)?;
+        let blob = self.blob_data(blob_addr, n);
         let start = self.frame_word(frame, 1, u64t, n);
         let one = self.u64k(1, n)?;
         self.put_frame_word(frame, 3, one, n);
@@ -648,9 +654,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 let size = self.u64k(s.size(), a)?;
                 let at = self.reserve(state, size, sinks, a)?;
                 let tag = self.konst(Ty::Scalar(s), u64::from(c), a)?;
-                let blob_ty = self.e.byte_storage_ptr();
-                let blob = self.state_word(state, 0, blob_ty, a)?;
-                self.store_at(blob, at, tag, a);
+                let blob = self.state_blob(state, a)?;
+                self.store_at(blob, at, tag, a)?;
             }
             for (i, (&e, f)) in args.iter().zip(fields).enumerate() {
                 let e = self.constructor_argument(e, f, labelled)?;
@@ -667,8 +672,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 let len = self.get_word(AddressBase::Value(s), 8, Ty::Scalar(Scalar::U64), a)?;
                 let k = self.add(w, len, a);
                 let at = self.reserve(state, k, sinks, a)?;
-                let blob_ty = self.e.byte_storage_ptr();
-                let blob = self.state_word(state, 0, blob_ty, a)?;
+                let blob = self.state_blob(state, a)?;
                 self.put_w(blob, at, w, len, a)?;
                 let data = self.add(at, w, a);
                 self.copy_string(blob, data, s, len, a)?;
@@ -689,8 +693,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 if let Some(size) = self.packed_plain_size(ty) {
                     let k = self.u64k(size, a)?;
                     let at = self.reserve(state, k, sinks, a)?;
-                    let blob_ty = self.e.byte_storage_ptr();
-                    let blob = self.state_word(state, 0, blob_ty, a)?;
+                    let blob = self.state_blob(state, a)?;
                     let r = self.rep_at(ty, a)?;
                     return self.encode_plain(blob, at, ty, r, v, a);
                 }
@@ -718,37 +721,29 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         };
         let r = self.rep_at(elem, a)?;
         let over = self.operand_over(sinks, mark);
-        let count = self.get_word(AddressBase::Value(xs), 8, u64t, a)?;
+        let list_carrier = self.list_carrier(elem, a)?;
+        let count = self.carrier_word(xs, list_carrier, SeqWord::Len, a);
         let w = self.state_word(state, 24, u64t, a)?;
         let stride = self.u64k(packed, a)?;
         let bytes = self.mul(count, stride, a);
         let k = self.add(w, bytes, a);
         let at = self.reserve(state, k, sinks, a)?;
-        let blob_ty = self.e.byte_storage_ptr();
-        let blob = self.state_word(state, 0, blob_ty, a)?;
+        let blob = self.state_blob(state, a)?;
         self.put_w(blob, at, w, count, a)?;
         let first = self.add(at, w, a);
-        let data_ty = self.carrier_storage_ptr(xs);
-        let data = self.get_word(AddressBase::Value(xs), 0, data_ty, a)?;
-        let size = self.layout_size(elem, false, a)?;
         let zero = self.u64k(0, a)?;
         let head = self.new_block(&[u64t]);
         let (body, done) = (self.new_block(&[]), self.new_block(&[]));
         self.jump(head, &[zero], a);
         self.start(head);
         let i = self.block_params(head)[0];
-        let more = self.test(CompareOp::Lt, i, count, a);
+        let cur_len = self.carrier_word(xs, list_carrier, SeqWord::Len, a);
+        let more = self.test(CompareOp::Lt, i, cur_len, a);
         self.branch(more, body, done, a);
         self.start(body);
-        let from = self.mul(i, size, a);
         let x = match r {
             Rep::Scalar(t) => {
-                let place = self.address(
-                    AddressBase::Value(data),
-                    &[Step::Byte(from)],
-                    PlaceTy::Value(t),
-                    a,
-                );
+                let place = self.carrier_deref_index(xs, list_carrier, i, PlaceTy::Value(t), a);
                 let x = self.value(t);
                 self.inst(
                     Inst::Read {
@@ -761,12 +756,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 x
             }
             Rep::Place(id) => {
-                let place = self.address(
-                    AddressBase::Value(data),
-                    &[Step::Byte(from)],
-                    PlaceTy::Declared(id),
-                    a,
-                );
+                let place = self.carrier_deref_index(xs, list_carrier, i, PlaceTy::Declared(id), a);
                 self.pointer(place, a)
             }
             _ => {
@@ -787,7 +777,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     /// Copy the `len` bytes of the `String` that `s` points at to `blob + at`.
     fn copy_string(
         &mut self,
-        blob: ValueId,
+        blob: AddressId,
         at: ValueId,
         s: ValueId,
         len: ValueId,
@@ -798,11 +788,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let (copy, after) = (self.new_block(&[]), self.new_block(&[]));
         self.branch(some, copy, after, n);
         self.start(copy);
-        let blob_ty = self.e.byte_storage_ptr();
-        let data = self.get_word(AddressBase::Value(s), 0, blob_ty, n)?;
+        let byte_carrier = self.list_carrier(scalar(Scalar::U8), n)?;
+        let src_len = self.carrier_word(s, byte_carrier, SeqWord::Len, n);
+        let src_fits = self.test(CompareOp::Le, len, src_len, n);
+        self.or_bounds(src_fits, n);
         let u8t = PlaceTy::Value(Ty::Scalar(Scalar::U8));
-        let to = self.address(AddressBase::Value(blob), &[Step::Byte(at)], u8t, n);
-        let from = self.address(AddressBase::Value(data), &[], u8t, n);
+        let to = self.blob_range_at(blob, at, len, n)?;
+        let from = self.carrier_deref_byte(s, byte_carrier, zero, u8t, n);
         self.inst(
             Inst::Copy {
                 to,
@@ -934,20 +926,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     ) -> Option<()> {
         let len = self.get_word(AddressBase::Value(s), 8, Ty::Scalar(Scalar::U64), n)?;
         let at = self.reserve(state, len, sinks, n)?;
-        let blob_ty = self.e.byte_storage_ptr();
-        let blob = self.state_word(state, 0, blob_ty, n)?;
+        let blob = self.state_blob(state, n)?;
         self.copy_string(blob, at, s, len, n)
     }
     /// Write a `Text` frame's byte count into its reserved header.
     fn close_text(&mut self, frame: ValueId, n: NodeId) -> Option<()> {
         let u64t = Ty::Scalar(Scalar::U64);
         let state_ty = self.writer_state_ptr(5);
-        let blob_ty = self.e.byte_storage_ptr();
         let state = self.frame_word(frame, 0, state_ty, n);
-        let (blob, used) = (
-            self.state_word(state, 0, blob_ty, n)?,
-            self.state_word(state, 8, u64t, n)?,
-        );
+        let blob = self.state_blob(state, n)?;
+        let used = self.state_word(state, 8, u64t, n)?;
         let w = self.state_word(state, 24, u64t, n)?;
         let start = self.frame_word(frame, 1, u64t, n);
         let body = self.add(start, w, n);
@@ -982,10 +970,28 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 self.build_stream_in(tys[0], vals[0]?, vals[1]?, fty, vals[2]?, result, n)
             }
             ("core", "finish") => {
-                let blob_ty = self.e.byte_storage_ptr();
-                let blob = self.get_word(AddressBase::Value(vals[0]?), 0, blob_ty, n)?;
-                let root =
-                    self.get_word(AddressBase::Value(vals[0]?), 8, Ty::Scalar(Scalar::U64), n)?;
+                let u64t = Ty::Scalar(Scalar::U64);
+                let builder = vals[0]?;
+                let Some(Pointee::Place(b_place)) =
+                    self.e.pointee_of(self.b.values[builder.index()]).cloned()
+                else {
+                    return None;
+                };
+                let blob_row = self.e.blob_carrier_row();
+                let b_root = self.address(AddressBase::Value(builder), &[], b_place, n);
+                let blob = self.address(
+                    AddressBase::Address(b_root),
+                    &[Step::Field(0)],
+                    PlaceTy::Declared(blob_row),
+                    n,
+                );
+                let root_addr = self.address(
+                    AddressBase::Address(b_root),
+                    &[Step::Field(1)],
+                    PlaceTy::Value(u64t),
+                    n,
+                );
+                let root = self.read_bits(root_addr, u64t, n);
                 let to = self.new_locator(tys[0], blob, root, n)?;
                 Some(self.pointer(to, n))
             }
@@ -993,20 +999,56 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 // MEM-24: lower the blob's charge from round8(n) to round8(used), then
                 // publish as `finish` does.
                 let u64t = Ty::Scalar(Scalar::U64);
-                let b = AddressBase::Value(vals[0]?);
-                let blob_ty = self.e.byte_storage_ptr();
-                let blob = self.get_word(b, 0, blob_ty, n)?;
-                let root = self.get_word(b, 8, u64t, n)?;
-                let used = self.get_word(b, 16, u64t, n)?;
+                let builder = vals[0]?;
+                let Some(Pointee::Place(b_place)) =
+                    self.e.pointee_of(self.b.values[builder.index()]).cloned()
+                else {
+                    return None;
+                };
+                let blob_row = self.e.blob_carrier_row();
+                let b_root = self.address(AddressBase::Value(builder), &[], b_place, n);
+                let blob = self.address(
+                    AddressBase::Address(b_root),
+                    &[Step::Field(0)],
+                    PlaceTy::Declared(blob_row),
+                    n,
+                );
+                let root_addr = self.address(
+                    AddressBase::Address(b_root),
+                    &[Step::Field(1)],
+                    PlaceTy::Value(u64t),
+                    n,
+                );
+                let root = self.read_bits(root_addr, u64t, n);
+                let used_addr = self.address(
+                    AddressBase::Address(b_root),
+                    &[Step::Field(2)],
+                    PlaceTy::Value(u64t),
+                    n,
+                );
+                let used = self.read_bits(used_addr, u64t, n);
                 let region_ty = self.e.token_ptr(IrTokenKind::Region);
-                let region = self.get_word(b, 24, region_ty, n)?;
-                let entry = self.get_word(b, 32, u64t, n)?;
-                let bytes = self.get_word(AddressBase::Value(blob), 0, u64t, n)?;
+                let region_addr = self.address(
+                    AddressBase::Address(b_root),
+                    &[Step::Field(3)],
+                    PlaceTy::Value(region_ty),
+                    n,
+                );
+                let region = self.read_bits(region_addr, region_ty, n);
+                let entry_addr = self.address(
+                    AddressBase::Address(b_root),
+                    &[Step::Field(4)],
+                    PlaceTy::Value(u64t),
+                    n,
+                );
+                let entry = self.read_bits(entry_addr, u64t, n);
+                let bytes = self.blob_get_u64(blob, 0, n)?;
                 let previous = self.round8(bytes, n)?;
                 let charge = self.round8(used, n)?;
+                let block_ptr = self.blob_data(blob, n);
                 self.inst(
                     Inst::Trim {
-                        block: blob,
+                        block: block_ptr,
                         region,
                         entry,
                         previous,
@@ -1100,38 +1142,143 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let u64t = Ty::Scalar(Scalar::U64);
         let ty = self.bare(ty);
         let head = self.u64k(HEAD, n)?;
-        let is_index = matches!(self.role_of(ty), Some((Role::SeqIndex, _)));
         let blob_ty = self.e.byte_storage_ptr();
-        let (source, start, bytes, locator) = if is_index {
-            // An index holds a reference to the same sequence and its own offset table.
-            let index = self.get_word(AddressBase::Value(from), 0, blob_ty, n)?;
-            let count = self.get_word(AddressBase::Value(index), 16, u64t, n)?;
-            let eight = self.u64k(8, n)?;
-            let slots = self.mul(count, eight, n);
-            (index, self.u64k(0, n)?, self.add_k(slots, 24, n)?, None)
-        } else {
-            let (blob, offset, w) = self.locator(from, n)?;
-            if has_bounds(&self.p.decls, &self.t, ty, &self.params) & crate::STREAMABLE != 0 {
-                let end = self.skip(blob, offset, w, ty, n)?;
-                (
-                    blob,
-                    offset,
-                    self.word_op(BinaryOp::Sub, end, offset, n),
-                    Some((head, w)),
-                )
-            } else {
-                let used = self.get_word(AddressBase::Value(blob), 0, u64t, n)?;
-                (blob, head, used, Some((offset, w)))
-            }
-        };
-        let charge = self.round8(bytes, n)?;
-        let size = if is_index {
-            bytes
-        } else {
-            self.add(bytes, head, n)
-        };
+        let blob_row = self.e.blob_carrier_row();
         let rid = self.place_row(result, "a built-in result without a place is not built", n)?;
         let to = self.new_slot(PlaceTy::Declared(rid), n);
+        if matches!(self.role_of(ty), Some((Role::SeqIndex, _))) {
+            // An index holds a reference to the same sequence and its own offset table.
+            let Some(Pointee::Place(from_place)) =
+                self.e.pointee_of(self.b.values[from.index()]).cloned()
+            else {
+                return None;
+            };
+            let from_root = self.address(AddressBase::Value(from), &[], from_place, n);
+            let from_seq_blob = self.address(
+                AddressBase::Address(from_root),
+                &[Step::Field(0), Step::Field(0)],
+                PlaceTy::Declared(blob_row),
+                n,
+            );
+            let from_seq_at_addr = self.address(
+                AddressBase::Address(from_root),
+                &[Step::Field(0), Step::Field(1)],
+                PlaceTy::Value(u64t),
+                n,
+            );
+            let from_seq_at = self.read_bits(from_seq_at_addr, u64t, n);
+            let from_offs_blob = self.address(
+                AddressBase::Address(from_root),
+                &[Step::Field(1), Step::Field(0)],
+                PlaceTy::Declared(blob_row),
+                n,
+            );
+            let count = self.blob_get_u64(from_offs_blob, 16, n)?;
+            let eight = self.u64k(8, n)?;
+            let slots = self.mul(count, eight, n);
+            let size = self.add_k(slots, 24, n)?;
+            let charge = self.round8(size, n)?;
+            let block = self.value(blob_ty);
+            let available = self.value(u64t);
+            self.inst(
+                Inst::Alloc {
+                    result: block,
+                    available,
+                    region_entry: None,
+                    kind: AllocKind::Region,
+                    place: AllocPlace::Region(region),
+                    charge,
+                    overflow: None,
+                    size: AllocSize::Bytes(size),
+                    align: 8,
+                },
+                n,
+            );
+            let null = self.konst(blob_ty, 0, n)?;
+            let admitted = self.test(CompareOp::Ne, block, null, n);
+            self.raise_unless(admitted, charge, available, n);
+            let to_seq_blob = self.address(
+                AddressBase::Address(to),
+                &[Step::Field(0), Step::Field(0)],
+                PlaceTy::Declared(blob_row),
+                n,
+            );
+            self.inst(
+                Inst::Copy {
+                    to: to_seq_blob,
+                    from: from_seq_blob,
+                    len: hirsel_core_ir::CopyLen::Whole,
+                },
+                n,
+            );
+            let to_seq_at = self.address(
+                AddressBase::Address(to),
+                &[Step::Field(0), Step::Field(1)],
+                PlaceTy::Value(u64t),
+                n,
+            );
+            self.inst(
+                Inst::Store {
+                    address: to_seq_at,
+                    value: from_seq_at,
+                },
+                n,
+            );
+            let to_offs_blob = self.address(
+                AddressBase::Address(to),
+                &[Step::Field(1), Step::Field(0)],
+                PlaceTy::Declared(blob_row),
+                n,
+            );
+            self.inst(
+                Inst::Carrier {
+                    to: to_offs_blob,
+                    kind: CarrierKind::Block {
+                        block,
+                        len: size,
+                        capacity: size,
+                    },
+                },
+                n,
+            );
+            let zero = self.u64k(0, n)?;
+            let src_bytes = self.blob_range_at(from_offs_blob, zero, size, n)?;
+            let dst_bytes = self.blob_range_at(to_offs_blob, zero, size, n)?;
+            self.inst(
+                Inst::Copy {
+                    to: dst_bytes,
+                    from: src_bytes,
+                    len: hirsel_core_ir::CopyLen::Bytes(size),
+                },
+                n,
+            );
+            let sixteen = self.u64k(16, n)?;
+            let to_offs_at = self.address(
+                AddressBase::Address(to),
+                &[Step::Field(1), Step::Field(1)],
+                PlaceTy::Value(u64t),
+                n,
+            );
+            self.inst(
+                Inst::Store {
+                    address: to_offs_at,
+                    value: sixteen,
+                },
+                n,
+            );
+            return Some(self.pointer(to, n));
+        }
+        let (blob, offset, w) = self.locator(from, n)?;
+        let (start, bytes, out_offset) =
+            if has_bounds(&self.p.decls, &self.t, ty, &self.params) & crate::STREAMABLE != 0 {
+                let end = self.skip(blob, offset, w, ty, n)?;
+                (offset, self.word_op(BinaryOp::Sub, end, offset, n), head)
+            } else {
+                let used = self.blob_get_u64(blob, 0, n)?;
+                (head, used, offset)
+            };
+        let charge = self.round8(bytes, n)?;
+        let size = self.add(bytes, head, n);
         let block = self.value(blob_ty);
         let available = self.value(u64t);
         self.inst(
@@ -1151,29 +1298,48 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let null = self.konst(blob_ty, 0, n)?;
         let admitted = self.test(CompareOp::Ne, block, null, n);
         self.raise_unless(admitted, charge, available, n);
-        let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
-        let from = self.address(AddressBase::Value(source), &[Step::Byte(start)], byte, n);
-        let steps = [Step::Byte(head)];
-        let data = self.address(
-            AddressBase::Value(block),
-            if is_index { &[] } else { &steps },
-            byte,
+        let dst_blob = self.address(
+            AddressBase::Address(to),
+            &[Step::Field(0), Step::Field(0)],
+            PlaceTy::Declared(blob_row),
             n,
         );
         self.inst(
+            Inst::Carrier {
+                to: dst_blob,
+                kind: CarrierKind::Block {
+                    block,
+                    len: size,
+                    capacity: size,
+                },
+            },
+            n,
+        );
+        let src_bytes = self.blob_range_at(blob, start, bytes, n)?;
+        let dst_bytes = self.blob_range_at(dst_blob, head, bytes, n)?;
+        self.inst(
             Inst::Copy {
-                to: data,
-                from,
+                to: dst_bytes,
+                from: src_bytes,
                 len: hirsel_core_ir::CopyLen::Bytes(bytes),
             },
             n,
         );
-        self.put_word(AddressBase::Address(to), &[], 0, block, n)?;
-        if let Some((offset, w)) = locator {
-            self.put_word(AddressBase::Value(block), &[], 0, bytes, n)?;
-            self.put_word(AddressBase::Value(block), &[], 8, w, n)?;
-            self.put_word(AddressBase::Address(to), &[], 8, offset, n)?;
-        }
+        self.blob_put_u64(dst_blob, 0, bytes, n)?;
+        self.blob_put_u64(dst_blob, 8, w, n)?;
+        let dst_at = self.address(
+            AddressBase::Address(to),
+            &[Step::Field(0), Step::Field(1)],
+            PlaceTy::Value(u64t),
+            n,
+        );
+        self.inst(
+            Inst::Store {
+                address: dst_at,
+                value: out_offset,
+            },
+            n,
+        );
         Some(self.pointer(to, n))
     }
 
@@ -1249,19 +1415,37 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.jump(join, &[], n);
         self.start(admit);
-        let (blob, entry) = self.admit_blob(region, bytes, true, n)?;
+        let (block, size, entry) = self.admit_blob(region, bytes, true, n)?;
         let wv = self.u64k(w, n)?;
         let head = self.u64k(HEAD, n)?;
-        self.put_word(AddressBase::Value(blob), &[], 0, bytes, n)?;
-        self.put_word(AddressBase::Value(blob), &[], 8, wv, n)?;
         let s = self.writer_state_slot(5, n);
+        let blob_row = self.e.blob_carrier_row();
+        let s_blob = self.address(
+            AddressBase::Address(s),
+            &[Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        );
+        self.inst(
+            Inst::Carrier {
+                to: s_blob,
+                kind: CarrierKind::Block {
+                    block,
+                    len: size,
+                    capacity: size,
+                },
+            },
+            n,
+        );
+        self.blob_put_u64(s_blob, 0, bytes, n)?;
+        self.blob_put_u64(s_blob, 8, wv, n)?;
         let end = self.add(bytes, head, n);
         let zero = self.u64k(0, n)?;
-        for (i, v) in [blob, head, end, wv, zero].into_iter().enumerate() {
+        for (i, v) in [head, end, wv, zero].into_iter().enumerate() {
             let t = self.b.values[v.index()];
             let at = self.address(
                 AddressBase::Address(s),
-                &[Step::Field(i as u32)],
+                &[Step::Field((i + 1) as u32)],
                 PlaceTy::Value(t),
                 n,
             );
@@ -1292,20 +1476,46 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         // The builder also keeps what `finish_trim` refunds against: the bytes used,
         // the region and the payer entry its blob was admitted under (MEM-24).
-        let ok = [Step::CaseField { case: 0, field: 0 }];
         let used = self.state_word(state, 8, u64t, n)?;
         let used = self.word_op(BinaryOp::Sub, used, head, n);
-        self.put_word(AddressBase::Address(to), &ok, 0, blob, n)?;
-        self.put_word(AddressBase::Address(to), &ok, 8, head, n)?;
-        self.put_word(AddressBase::Address(to), &ok, 16, used, n)?;
-        self.put_word(AddressBase::Address(to), &ok, 24, region, n)?;
-        self.put_word(AddressBase::Address(to), &ok, 32, entry?, n)?;
+        let dst_blob = self.address(
+            AddressBase::Address(to),
+            &[Step::CaseField { case: 0, field: 0 }, Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        );
+        self.inst(
+            Inst::Copy {
+                to: dst_blob,
+                from: s_blob,
+                len: hirsel_core_ir::CopyLen::Whole,
+            },
+            n,
+        );
+        for (fi, v) in [head, used, region, entry?].into_iter().enumerate() {
+            let t = self.b.values[v.index()];
+            let at = self.address(
+                AddressBase::Address(to),
+                &[
+                    Step::CaseField { case: 0, field: 0 },
+                    Step::Field((fi + 1) as u32),
+                ],
+                PlaceTy::Value(t),
+                n,
+            );
+            self.inst(
+                Inst::Store {
+                    address: at,
+                    value: v,
+                },
+                n,
+            );
+        }
         self.jump(join, &[], n);
         self.close_build_sinks(sinks, state, to, eid, join, n)
     }
     /// Admit a blob of `bytes` after its 16-byte head in `region`, charged round8(n)
-    /// (MEM-24). A refusal writes `Error(Capacity(c))` into `to` and goes to `join`; the
-    /// block left current is the admitted one.
+    /// (MEM-24). Returns `(block, size, region_entry)`.
     #[allow(clippy::too_many_arguments)]
     fn admit_blob(
         &mut self,
@@ -1313,7 +1523,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         bytes: ValueId,
         entry: bool,
         n: NodeId,
-    ) -> Option<(ValueId, Option<ValueId>)> {
+    ) -> Option<(ValueId, ValueId, Option<ValueId>)> {
         let u64t = Ty::Scalar(Scalar::U64);
         // A size past u64 is flagged as the charge's overflow, so the admission is
         // refused.
@@ -1356,7 +1566,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let null = self.konst(blob_ty, 0, n)?;
         let admitted = self.test(CompareOp::Ne, blob, null, n);
         self.raise_unless(admitted, charge, available, n);
-        Some((blob, region_entry))
+        Some((blob, size, region_entry))
     }
     /// `x` rounded up to a multiple of 8; `x` is below the blob cap, so it does not wrap.
     pub(super) fn round8(&mut self, x: ValueId, n: NodeId) -> Option<ValueId> {
@@ -1492,7 +1702,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     /// Store the distance back from `pos` to the child at `base` (MEM-10).
     fn store_link(
         &mut self,
-        blob: ValueId,
+        blob: AddressId,
         pos: ValueId,
         w: ValueId,
         base: AddressBase,
@@ -1684,14 +1894,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let mut sinks = Sinks::default();
         let join = self.new_block(&[]);
         let start = self.reserve(state, size, &mut sinks, n)?;
-        let blob_ty = self.e.byte_storage_ptr();
-        let blob = self.state_word(state, 0, blob_ty, n)?;
+        let blob = self.state_blob(state, n)?;
         let mut pos = start;
         for p in pieces {
             let k = match p {
                 Piece::Tag(s, c) => {
                     let tag = self.konst(Ty::Scalar(s), u64::from(c), n)?;
-                    self.store_at(blob, pos, tag, n);
+                    self.store_at(blob, pos, tag, n)?;
                     self.u64k(s.size(), n)?
                 }
                 Piece::Plain(ty, v, k) => {
@@ -1776,7 +1985,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.compact_root(ty, w, n)?;
         let (to, eid) = self.build_result(result, n)?;
         let join = self.new_block(&[]);
-        let (blob, _) = self.admit_blob(region, bytes, false, n)?;
+        let (block, size, _) = self.admit_blob(region, bytes, false, n)?;
         // The room a put may use: n, but never past the blob cap of W (MEM-9).
         let cap = if w == 8 {
             u64::MAX - HEAD
@@ -1800,11 +2009,29 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let head = self.u64k(HEAD, n)?;
         let zero = self.u64k(0, n)?;
         let s = self.writer_state_slot(6, n);
-        for (i, v) in [blob, head, end, wv, zero, id].into_iter().enumerate() {
+        let blob_row = self.e.blob_carrier_row();
+        let s_blob = self.address(
+            AddressBase::Address(s),
+            &[Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        );
+        self.inst(
+            Inst::Carrier {
+                to: s_blob,
+                kind: CarrierKind::Block {
+                    block,
+                    len: size,
+                    capacity: size,
+                },
+            },
+            n,
+        );
+        for (i, v) in [head, end, wv, zero, id].into_iter().enumerate() {
             let t = self.b.values[v.index()];
             let at = self.address(
                 AddressBase::Address(s),
-                &[Step::Field(i as u32)],
+                &[Step::Field((i + 1) as u32)],
                 PlaceTy::Value(t),
                 n,
             );
@@ -1879,8 +2106,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let root = self.get_word(AddressBase::Address(child), 8, u64t, n)?;
         let cursor = self.state_word(state, 8, u64t, n)?;
         let used = self.word_op(BinaryOp::Sub, cursor, head, n);
-        self.put_word(AddressBase::Value(blob), &[], 0, used, n)?;
-        self.put_word(AddressBase::Value(blob), &[], 8, wv, n)?;
+        self.blob_put_u64(s_blob, 0, used, n)?;
+        self.blob_put_u64(s_blob, 8, wv, n)?;
         self.inst(
             Inst::SetCase {
                 address: to,
@@ -1888,9 +2115,33 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        let okp = [Step::CaseField { case: 0, field: 0 }];
-        self.put_word(AddressBase::Address(to), &okp, 0, blob, n)?;
-        self.put_word(AddressBase::Address(to), &okp, 8, root, n)?;
+        let dst_blob = self.address(
+            AddressBase::Address(to),
+            &[Step::CaseField { case: 0, field: 0 }, Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        );
+        self.inst(
+            Inst::Copy {
+                to: dst_blob,
+                from: s_blob,
+                len: hirsel_core_ir::CopyLen::Whole,
+            },
+            n,
+        );
+        let dst_root = self.address(
+            AddressBase::Address(to),
+            &[Step::CaseField { case: 0, field: 0 }, Step::Field(1)],
+            PlaceTy::Value(u64t),
+            n,
+        );
+        self.inst(
+            Inst::Store {
+                address: dst_root,
+                value: root,
+            },
+            n,
+        );
         self.jump(join, &[], n);
         self.start(join);
         Some(self.pointer(to, n))
@@ -1983,8 +2234,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             };
             let k = self.u64k(len, n)?;
             let at = self.reserve(state, k, &mut sinks, n)?;
-            let blob_ty = self.e.byte_storage_ptr();
-            let blob = self.state_word(state, 0, blob_ty, n)?;
+            let blob = self.state_blob(state, n)?;
             let lead: u64 = [0, 0, 0xC0, 0xE0, 0xF0][len as usize];
             for i in 0..len {
                 let shift = 6 * (len - 1 - i);
@@ -2005,7 +2255,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 let byte = self.u32_op(BinaryOp::BitOr, bits, mk, n);
                 let byte = self.narrow(byte, Scalar::U8, n);
                 let off = self.add_k(at, i, n)?;
-                self.store_at(blob, off, byte, n);
+                self.store_at(blob, off, byte, n)?;
             }
             self.jump(done, &[], n);
             if let Some(no) = next {
@@ -2064,8 +2314,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         if shape == Shape::Text {
             self.close_text(frame, n)?;
         } else {
-            let blob_ty = self.e.byte_storage_ptr();
-            let blob = self.state_word(state, 0, blob_ty, n)?;
+            let blob = self.state_blob(state, n)?;
             let w = self.state_word(state, 24, u64t, n)?;
             let used = self.state_word(state, 8, u64t, n)?;
             let start = self.frame_word(frame, 1, u64t, n);
@@ -2111,29 +2360,26 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     fn as_string(&mut self, header: ValueId, n: NodeId) -> Option<ValueId> {
         let (blob, at, w) = self.locator(header, n)?;
         let len = self.word_in(blob, at, w, n)?;
-        let data = self.packed_add(at, w, n);
-        let end = self.packed_add(data, len, n);
+        let (data, data_over) = self.list_arith(ArithOp::Add, ArithMode::Checked, at, w, n);
+        let (end, end_over) = self.list_arith(ArithOp::Add, ArithMode::Checked, data, len, n);
+        let no_data_over = self.emit_unary(UnaryOp::Not, BOOL, data_over, n)?;
+        let no_end_over = self.emit_unary(UnaryOp::Not, BOOL, end_over, n)?;
+        let ordered = self.test(CompareOp::Le, data, end, n);
+        let total = self.blob_len(blob, n);
+        let within = self.test(CompareOp::Le, end, total, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_data_over, no_end_over, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, ok, ordered, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, ok, within, n);
+        self.or_bounds(ok, n);
         let string = self.prelude("String", n)?;
         let string = self.t.mk(TyKind::Adt(string, vec![]));
         let id = self.place_row(string, "a string without a place is not built", n)?;
-        let whole = self.new_slot(PlaceTy::Declared(id), n);
-        self.inst(
-            Inst::Carrier {
-                to: whole,
-                kind: CarrierKind::Block {
-                    block: blob,
-                    len: end,
-                    capacity: end,
-                },
-            },
-            n,
-        );
         let to = self.new_slot(PlaceTy::Declared(id), n);
         self.inst(
             Inst::Carrier {
                 to,
                 kind: CarrierKind::Slice {
-                    from: whole,
+                    from: blob,
                     lo: data,
                     hi: end,
                 },
@@ -2149,20 +2395,49 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let id = self.place_row(result, "a built-in result without a place is not built", n)?;
         let to = self.new_slot(PlaceTy::Declared(id), n);
         let len = self.get_word(AddressBase::Value(s), 8, u64t, n)?;
-        let (blob, available, charge) =
+        let (block, available, charge, size) =
             self.region_blob(region, len, super::spans::ElemSize::Known(1), n)?;
         let blob_ty = self.e.byte_storage_ptr();
         let null = self.konst(blob_ty, 0, n)?;
-        let admitted = self.test(CompareOp::Ne, blob, null, n);
+        let admitted = self.test(CompareOp::Ne, block, null, n);
         self.raise_unless(admitted, charge, available, n);
+        let blob_row = self.e.blob_carrier_row();
+        let dst_blob = self.address(
+            AddressBase::Address(to),
+            &[Step::Field(0), Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        );
+        self.inst(
+            Inst::Carrier {
+                to: dst_blob,
+                kind: CarrierKind::Block {
+                    block,
+                    len: size,
+                    capacity: size,
+                },
+            },
+            n,
+        );
         let w = self.u64k(8, n)?;
-        self.put_word(AddressBase::Value(blob), &[], 8, w, n)?;
-        self.put_word(AddressBase::Value(blob), &[], 16, len, n)?;
+        self.blob_put_u64(dst_blob, 8, w, n)?;
+        self.blob_put_u64(dst_blob, 16, len, n)?;
         let data = self.u64k(24, n)?;
-        self.copy_string(blob, data, s, len, n)?;
+        self.copy_string(dst_blob, data, s, len, n)?;
         let at = self.u64k(16, n)?;
-        self.put_word(AddressBase::Address(to), &[], 0, blob, n)?;
-        self.put_word(AddressBase::Address(to), &[], 8, at, n)?;
+        let dst_at = self.address(
+            AddressBase::Address(to),
+            &[Step::Field(0), Step::Field(1)],
+            PlaceTy::Value(u64t),
+            n,
+        );
+        self.inst(
+            Inst::Store {
+                address: dst_at,
+                value: at,
+            },
+            n,
+        );
         Some(self.pointer(to, n))
     }
 
@@ -2207,8 +2482,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         Some(self.pointer(to, n))
     }
     /// `seq.index_in(r, s)` (MEM-12): one region block in `r`, charged
-    /// round8(24 + 8 count) (MEM-24): `s`'s locator at 0, its count at 16, and each
-    /// element's offset from the first element byte at 24 + 8i, found by one walk.
+    /// round8(24 + 8 count) (MEM-24): `{capacity @0, W=8 @8, count @16, offsets[0..count] @24}`.
+    /// `SeqIndex` holds `{ seq: Locator(SeqSpan), offsets: Locator(FixedSpan(u64)) }`.
     /// A refusal is `Capacity` and charges nothing.
     pub(super) fn seq_index_in(
         &mut self,
@@ -2247,9 +2522,70 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let null = self.konst(blob_ty, 0, n)?;
         let admitted = self.test(CompareOp::Ne, block, null, n);
         self.raise_unless(admitted, size, available, n);
-        for (off, v) in [(0, blob), (8, at), (16, count)] {
-            self.put_word(AddressBase::Value(block), &[], off, v, n)?;
-        }
+        let blob_row = self.e.blob_carrier_row();
+        // Field 0: seq locator
+        let dst_seq_blob = self.address(
+            AddressBase::Address(to),
+            &[Step::Field(0), Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        );
+        self.inst(
+            Inst::Copy {
+                to: dst_seq_blob,
+                from: blob,
+                len: hirsel_core_ir::CopyLen::Whole,
+            },
+            n,
+        );
+        let dst_seq_at = self.address(
+            AddressBase::Address(to),
+            &[Step::Field(0), Step::Field(1)],
+            PlaceTy::Value(u64t),
+            n,
+        );
+        self.inst(
+            Inst::Store {
+                address: dst_seq_at,
+                value: at,
+            },
+            n,
+        );
+        // Field 1: offsets locator { offs_blob, 16 }
+        let offs_blob = self.address(
+            AddressBase::Address(to),
+            &[Step::Field(1), Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        );
+        self.inst(
+            Inst::Carrier {
+                to: offs_blob,
+                kind: CarrierKind::Block {
+                    block,
+                    len: size,
+                    capacity: size,
+                },
+            },
+            n,
+        );
+        self.blob_put_u64(offs_blob, 0, count, n)?;
+        self.blob_put_u64(offs_blob, 8, eight, n)?;
+        self.blob_put_u64(offs_blob, 16, count, n)?;
+        let sixteen = self.u64k(16, n)?;
+        let dst_offs_at = self.address(
+            AddressBase::Address(to),
+            &[Step::Field(1), Step::Field(1)],
+            PlaceTy::Value(u64t),
+            n,
+        );
+        self.inst(
+            Inst::Store {
+                address: dst_offs_at,
+                value: sixteen,
+            },
+            n,
+        );
         let second = self.add(at, w, n);
         let data = self.add(second, w, n);
         let zero = self.u64k(0, n)?;
@@ -2266,7 +2602,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let iw = self.mul(i, eight, n);
         let slot = self.add_k(iw, 24, n)?;
         let off = self.word_op(BinaryOp::Sub, el, data, n);
-        let a = self.byte_at(block, slot, PlaceTy::Value(u64t), n);
+        let a = self.byte_at(offs_blob, slot, PlaceTy::Value(u64t), n)?;
         self.inst(
             Inst::Store {
                 address: a,
@@ -2278,7 +2614,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let i1 = self.add_k(i, 1, n)?;
         self.jump(lp, &[i1, next], n);
         self.start(done);
-        self.put_word(AddressBase::Address(to), &[], 0, block, n)?;
         Some(self.pointer(to, n))
     }
     /// `seq.get(x, i)` (MEM-12): a bounds check against the block's count and one
@@ -2296,9 +2631,33 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return None;
         }
         let elem = self.bare(elem);
-        let blob_ty = self.e.byte_storage_ptr();
-        let block = self.read_sequence_word(index, 0, blob_ty, n);
-        let count = self.read_sequence_word(block, 16, u64t, n);
+        let Some(Pointee::Place(index_place)) =
+            self.e.pointee_of(self.b.values[index.index()]).cloned()
+        else {
+            return None;
+        };
+        let blob_row = self.e.blob_carrier_row();
+        let root = self.address(AddressBase::Value(index), &[], index_place, n);
+        let seq_blob = self.address(
+            AddressBase::Address(root),
+            &[Step::Field(0), Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        );
+        let seq_at_addr = self.address(
+            AddressBase::Address(root),
+            &[Step::Field(0), Step::Field(1)],
+            PlaceTy::Value(u64t),
+            n,
+        );
+        let seq_at = self.read_bits(seq_at_addr, u64t, n);
+        let offs_blob = self.address(
+            AddressBase::Address(root),
+            &[Step::Field(1), Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        );
+        let count = self.blob_get_u64(offs_blob, 16, n)?;
         // A zero-sized result has no value to build, and none is owed (FORM #120).
         let Some(place) = self.rep_at(result, n)?.stored() else {
             return None;
@@ -2312,16 +2671,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.branch(more, load, empty, n);
         self.start(load);
-        let (blob, at, w) = self.locator(block, n)?;
+        let w = self.blob_get_u64(seq_blob, 8, n)?;
         let eight = self.u64k(8, n)?;
         let iw = self.mul(i, eight, n);
         let slot = self.add_k(iw, 24, n)?;
-        let a = self.byte_at(block, slot, PlaceTy::Value(u64t), n);
+        let a = self.byte_at(offs_blob, slot, PlaceTy::Value(u64t), n)?;
         let off = self.read_bits(a, u64t, n);
-        let second = self.add(at, w, n);
+        let second = self.add(seq_at, w, n);
         let data = self.add(second, w, n);
         let el = self.add(data, off, n);
-        self.some_element(to, blob, el, w, elem, n)?;
+        self.some_element(to, seq_blob, el, w, elem, n)?;
         self.jump(done, &[], n);
         self.start(empty);
         self.inst(
@@ -2339,7 +2698,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     fn some_element(
         &mut self,
         to: AddressId,
-        blob: ValueId,
+        blob: AddressId,
         off: ValueId,
         w: ValueId,
         elem: TyId,
@@ -2404,8 +2763,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(load);
         let state_ty = self.writer_state_ptr(5);
         let state = self.frame_word(frame, 0, state_ty, n);
-        let blob_ty = self.e.byte_storage_ptr();
-        let blob = self.state_word(state, 0, blob_ty, n)?;
+        let blob = self.state_blob(state, n)?;
         let w = self.state_word(state, 24, u64t, n)?;
         let off = match index {
             None => self.frame_word(frame, 4, u64t, n),

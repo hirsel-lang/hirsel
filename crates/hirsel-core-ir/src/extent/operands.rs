@@ -289,7 +289,9 @@ pub(crate) fn visit_operands(
                     capacity,
                 } => uses.extend([v(block), v(len), v(capacity)]),
                 CarrierKind::Slice { from, lo, hi } => uses.extend([a(from), v(lo), v(hi)]),
-                CarrierKind::Column { from, .. } => uses.push(a(from)),
+                CarrierKind::Column { from, .. }
+                | CarrierKind::MapGroups { from }
+                | CarrierKind::FrozenView { from } => uses.push(a(from)),
                 CarrierKind::DescriptorIdentity { descriptor }
                 | CarrierKind::DescriptorRevision { descriptor } => uses.push(v(descriptor)),
                 CarrierKind::Frame {

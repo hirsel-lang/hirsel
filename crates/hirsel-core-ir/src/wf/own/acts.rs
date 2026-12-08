@@ -37,7 +37,11 @@ impl Own<'_> {
             | Inst::PutLanes { to: address, .. }
             | Inst::Closure { to: address, .. } => out.push(Act::Write(address)),
             Inst::Carrier { to, kind } => {
-                if let CarrierKind::Slice { from, .. } | CarrierKind::Column { from, .. } = kind {
+                if let CarrierKind::Slice { from, .. }
+                | CarrierKind::Column { from, .. }
+                | CarrierKind::MapGroups { from }
+                | CarrierKind::FrozenView { from } = kind
+                {
                     out.push(Act::Use(from));
                 }
                 out.push(Act::Write(to));

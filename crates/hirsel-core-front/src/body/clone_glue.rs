@@ -363,19 +363,7 @@ impl Derive<'_> {
                     &[node],
                 );
             }
-            FieldTy::Seq(_) if hirsel_core_layout::storage_free(&self.module.types, field) => {
-                let data_ty = storage_ptr(self.module, field.clone());
-                let null = c.value(data_ty);
-                c.inst(Inst::Const {
-                    result: null,
-                    bits: 0,
-                });
-                let d_at = c.seq_word(to, SeqWord::Data, data_ty);
-                c.store_at(d_at, null);
-                let cap = c.seq_word(to, SeqWord::Cap, Ty::Scalar(Scalar::U64));
-                let unlimited = c.constant(u64::MAX);
-                c.store_at(cap, unlimited);
-            }
+            FieldTy::Seq(_) if hirsel_core_layout::storage_free(&self.module.types, field) => {}
             FieldTy::Seq(_) | FieldTy::FrozenBytes => {
                 let u = Ty::Scalar(Scalar::U64);
                 let is_frozen = matches!(field, FieldTy::FrozenBytes);
@@ -424,12 +412,12 @@ impl Derive<'_> {
                 c.branch(empty, none, some);
                 // An empty copy allocates nothing (budgets.md).
                 c.start(none);
-                let null = c.value(data_ty);
-                c.inst(Inst::Const {
-                    result: null,
-                    bits: 0,
-                });
                 if is_frozen {
+                    let null = c.value(data_ty);
+                    c.inst(Inst::Const {
+                        result: null,
+                        bits: 0,
+                    });
                     let d_at = c.word_field_addr(to, 0, PlaceTy::Value(data_ty));
                     c.store_at(d_at, null);
                     let meta = c.word_field_addr(to, 1, PlaceTy::Value(u));
@@ -437,10 +425,10 @@ impl Derive<'_> {
                     let cap = c.word_field_addr(to, 2, PlaceTy::Value(u));
                     c.store_at(cap, zero);
                 } else {
-                    let d_at = c.seq_word(to, SeqWord::Data, data_ty);
-                    c.store_at(d_at, null);
-                    let cap = c.seq_word(to, SeqWord::Cap, u);
-                    c.store_at(cap, zero);
+                    c.inst(Inst::Carrier {
+                        to,
+                        kind: CarrierKind::Empty,
+                    });
                 }
                 c.jump(done, &[]);
                 c.start(some);
@@ -456,20 +444,68 @@ impl Derive<'_> {
                 if self.owns(item, &mut vec![]) {
                     self.clone_work(c, table::CLONE_ITEM, len, fail);
                 }
-                let k = c.field_size(item);
-                let bytes = c.mul(len, k);
                 let charge = self.seq_charge(c, item, len);
                 let kind = AllocKind::own(FieldTy::Seq(Box::new(item.clone())));
                 let block =
                     alloc_kind(self.module, c, kind, charge, AllocSize::Capacity(len), fail);
-                let old = if is_frozen {
-                    let a = c.word_field_addr(from, 0, PlaceTy::Value(data_ty));
-                    c.read_at(a, data_ty)
-                } else {
-                    c.read_seq_word(from, SeqWord::Data, data_ty)
-                };
-                copy_value(c, block, old, bytes);
                 if is_frozen {
+                    let blob_row = super::key_glue::blob_carrier_row_in(self.module);
+                    if self.recipes.len() < self.module.types.len() {
+                        hirsel_core_layout::extend(&self.module.types, &mut self.recipes)
+                            .map_err(|_| "blob carrier recipe is not built")?;
+                    }
+                    let src_slot = SlotId(c.body.slots.len() as u32);
+                    c.body.slots.push(PlaceTy::Declared(blob_row));
+                    c.inst(Inst::StorageLive { slot: src_slot });
+                    let src_addr = c.addr_at(
+                        AddressBase::Slot(src_slot),
+                        &[],
+                        PlaceTy::Declared(blob_row),
+                    );
+                    c.inst(Inst::Carrier {
+                        to: src_addr,
+                        kind: CarrierKind::FrozenView { from },
+                    });
+                    let dst_slot = SlotId(c.body.slots.len() as u32);
+                    c.body.slots.push(PlaceTy::Declared(blob_row));
+                    c.inst(Inst::StorageLive { slot: dst_slot });
+                    let dst_addr = c.addr_at(
+                        AddressBase::Slot(dst_slot),
+                        &[],
+                        PlaceTy::Declared(blob_row),
+                    );
+                    c.inst(Inst::Carrier {
+                        to: dst_addr,
+                        kind: CarrierKind::Block {
+                            block,
+                            len,
+                            capacity: len,
+                        },
+                    });
+                    let src_len = c.read_seq_word(src_addr, SeqWord::Len, u);
+                    let in_bounds = c.compare(CompareOp::Le, len, src_len);
+                    let (copy_ok, trap) = (c.block(&[]), c.block(&[]));
+                    c.branch(in_bounds, copy_ok, trap);
+                    c.start(trap);
+                    c.end(Terminator::Unreachable);
+                    c.start(copy_ok);
+                    let src_bytes = c.sub_addr(
+                        src_addr,
+                        &[Step::Deref, Step::Byte(zero)],
+                        PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+                    );
+                    let dst_bytes = c.sub_addr(
+                        dst_addr,
+                        &[Step::Deref, Step::Byte(zero)],
+                        PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+                    );
+                    c.inst(Inst::Copy {
+                        to: dst_bytes,
+                        from: src_bytes,
+                        len: CopyLen::Bytes(len),
+                    });
+                    c.inst(Inst::StorageDead { slot: dst_slot });
+                    c.inst(Inst::StorageDead { slot: src_slot });
                     let d_at = c.word_field_addr(to, 0, PlaceTy::Value(data_ty));
                     c.store_at(d_at, block);
                     let meta = c.word_field_addr(to, 1, PlaceTy::Value(u));
@@ -479,22 +515,33 @@ impl Derive<'_> {
                     let cap = c.word_field_addr(to, 2, PlaceTy::Value(u));
                     c.store_at(cap, len);
                 } else {
-                    let d_at = c.seq_word(to, SeqWord::Data, data_ty);
-                    c.store_at(d_at, block);
-                    let cap = c.seq_word(to, SeqWord::Cap, u);
-                    c.store_at(cap, len);
-                }
-                if self.owns(item, &mut vec![]) {
-                    // A refusal inside drops the elements already copied, then the block.
-                    self.each(
-                        c,
-                        item,
-                        AddressBase::Value(old),
-                        AddressBase::Value(block),
-                        len,
-                        Some((block, charge)),
-                        fail,
-                    )?;
+                    c.inst(Inst::Carrier {
+                        to,
+                        kind: CarrierKind::Block {
+                            block,
+                            len,
+                            capacity: len,
+                        },
+                    });
+                    let src_len = c.read_seq_word(from, SeqWord::Len, u);
+                    let in_bounds = c.compare(CompareOp::Le, len, src_len);
+                    let (copy_ok, trap) = (c.block(&[]), c.block(&[]));
+                    c.branch(in_bounds, copy_ok, trap);
+                    c.start(trap);
+                    c.end(Terminator::Unreachable);
+                    c.start(copy_ok);
+                    let place = field_place_ty(self.module, &mut self.recipes, item)?;
+                    let src = c.sub_addr(from, &[Step::Deref, Step::Index(zero)], place);
+                    let dst = c.sub_addr(to, &[Step::Deref, Step::Index(zero)], place);
+                    c.inst(Inst::Copy {
+                        to: dst,
+                        from: src,
+                        len: CopyLen::Elements(len),
+                    });
+                    if self.owns(item, &mut vec![]) {
+                        // A refusal inside drops the elements already copied, then the block.
+                        self.each(c, item, from, to, true, None, Some((block, charge)), fail)?;
+                    }
                 }
                 c.jump(done, &[]);
                 c.start(done);
@@ -507,28 +554,21 @@ impl Derive<'_> {
             }
             FieldTy::Columns(row) => {
                 let u = Ty::Scalar(Scalar::U64);
-                let data_ty = storage_ptr(self.module, field.clone());
                 let len = c.read_seq_word(from, SeqWord::Len, u);
-                let old_cap = c.read_seq_word(from, SeqWord::Cap, u);
                 let zero = c.constant(0);
                 let empty = c.compare(CompareOp::Eq, len, zero);
                 let (none, some, done) = (c.block(&[]), c.block(&[]), c.block(&[]));
                 c.branch(empty, none, some);
                 c.start(none);
-                let null = c.value(data_ty);
-                c.inst(Inst::Const {
-                    result: null,
-                    bits: 0,
+                c.inst(Inst::Carrier {
+                    to,
+                    kind: CarrierKind::Empty,
                 });
-                let d_at = c.seq_word(to, SeqWord::Data, data_ty);
-                c.store_at(d_at, null);
-                let cap = c.seq_word(to, SeqWord::Cap, u);
-                c.store_at(cap, zero);
                 c.jump(done, &[]);
                 c.start(some);
-                let strides: Vec<ValueId> = hirsel_core_layout::columns(&self.module.types, row)
+                let cols: Vec<FieldTy> = hirsel_core_layout::columns(&self.module.types, row)
                     .into_iter()
-                    .map(|k| c.field_size(k))
+                    .cloned()
                     .collect();
                 let logical =
                     hirsel_core_layout::field_size(&self.module.types, &self.recipes, row).2;
@@ -539,49 +579,37 @@ impl Derive<'_> {
                 let kind = AllocKind::own(field.clone());
                 let block =
                     alloc_kind(self.module, c, kind, charge, AllocSize::Capacity(len), fail);
-                let old = c.read_seq_word(from, SeqWord::Data, data_ty);
-                let (mut from_base, mut to_base) = (zero, zero);
-                for &s in &strides {
-                    let column = c.mul(len, s);
-                    let source = c.byte_addr(
-                        AddressBase::Value(old),
-                        from_base,
-                        PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+                c.inst(Inst::Carrier {
+                    to,
+                    kind: CarrierKind::Block {
+                        block,
+                        len,
+                        capacity: len,
+                    },
+                });
+                for (k, col) in cols.iter().enumerate() {
+                    let place = field_place_ty(self.module, &mut self.recipes, col)?;
+                    let source = c.sub_addr(
+                        from,
+                        &[Step::Deref, Step::Field(k as u32), Step::Index(zero)],
+                        place,
                     );
-                    let target = c.byte_addr(
-                        AddressBase::Value(block),
-                        to_base,
-                        PlaceTy::Value(Ty::Scalar(Scalar::U8)),
+                    let target = c.sub_addr(
+                        to,
+                        &[Step::Deref, Step::Field(k as u32), Step::Index(zero)],
+                        place,
                     );
                     c.inst(Inst::Copy {
                         to: target,
                         from: source,
-                        len: CopyLen::Bytes(column),
+                        len: CopyLen::Elements(len),
                     });
-                    let old_column = c.mul(old_cap, s);
-                    let old_column = round8_value(c, old_column);
-                    from_base = c.binary(BinaryOp::Add, from_base, old_column);
-                    let new_column = round8_value(c, column);
-                    to_base = c.binary(BinaryOp::Add, to_base, new_column);
                 }
-                let d_at = c.seq_word(to, SeqWord::Data, data_ty);
-                c.store_at(d_at, block);
-                let cap = c.seq_word(to, SeqWord::Cap, u);
-                c.store_at(cap, len);
                 c.jump(done, &[]);
                 c.start(done);
             }
             FieldTy::Array(item, n) => {
-                let len = c.constant(*n);
-                self.each(
-                    c,
-                    item,
-                    AddressBase::Address(from),
-                    AddressBase::Address(to),
-                    len,
-                    None,
-                    fail,
-                )?;
+                self.each(c, item, from, to, false, Some(*n), None, fail)?;
             }
             FieldTy::Map(..) => return Err("a clone of a Map is not built"),
             FieldTy::OwnFn(_) => return Err("a clone of an owning closure is not built"),
@@ -597,32 +625,56 @@ impl Derive<'_> {
         &mut self,
         c: &mut Code,
         item: &FieldTy,
-        from: AddressBase,
-        to: AddressBase,
-        len: ValueId,
+        from: AddressId,
+        to: AddressId,
+        is_seq: bool,
+        fixed_len: Option<u64>,
         free: Option<(ValueId, ValueId)>,
         undo: BlockId,
     ) -> Result<(), &'static str> {
+        let u = Ty::Scalar(Scalar::U64);
         let zero = c.constant(0);
-        let head = c.block(&[Ty::Scalar(Scalar::U64)]);
+        let head = c.block(&[u]);
         let body = c.block(&[]);
         let done = c.block(&[]);
         c.jump(head, &[zero]);
         c.start(head);
         let i = c.params(head)[0];
-        let on = c.compare(CompareOp::Lt, i, len);
-        c.branch(on, body, done);
-        c.start(body);
-        let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let x = c.addr_at(from, &[Step::Index(i)], place);
-        let y = c.addr_at(to, &[Step::Index(i)], place);
+        let (x, y) = if is_seq {
+            let len_from = c.read_seq_word(from, SeqWord::Len, u);
+            let on_from = c.compare(CompareOp::Lt, i, len_from);
+            let check_to = c.block(&[]);
+            c.branch(on_from, check_to, done);
+            c.start(check_to);
+            let len_to = c.read_seq_word(to, SeqWord::Len, u);
+            let on_to = c.compare(CompareOp::Lt, i, len_to);
+            c.branch(on_to, body, done);
+            c.start(body);
+            let place = field_place_ty(self.module, &mut self.recipes, item)?;
+            let x_raw = c.sub_addr(from, &[Step::Deref, Step::Index(i)], place);
+            let y_raw = c.sub_addr(to, &[Step::Deref, Step::Index(i)], place);
+            let x_ptr = c.pointer_of(self.module, x_raw);
+            let y_ptr = c.pointer_of(self.module, y_raw);
+            (c.address(x_ptr, place), c.address(y_ptr, place))
+        } else {
+            let len = c.constant(fixed_len.unwrap());
+            let on = c.compare(CompareOp::Lt, i, len);
+            c.branch(on, body, done);
+            c.start(body);
+            let place = field_place_ty(self.module, &mut self.recipes, item)?;
+            (
+                c.sub_addr(from, &[Step::Index(i)], place),
+                c.sub_addr(to, &[Step::Index(i)], place),
+            )
+        };
         let fail = c.block(&[]);
         self.clone_field(c, item, x, y, fail)?;
         let one = c.constant(1);
         let next = c.binary(BinaryOp::Add, i, one);
         c.jump(head, &[next]);
         c.start(fail);
-        self.drop_items(c, item, to, i)?;
+        let prefix: &[Step] = if is_seq { &[Step::Deref] } else { &[] };
+        self.drop_items(c, item, to, prefix, fixed_len, i)?;
         if let Some((block, charge)) = free {
             c.inst(Inst::Free { block, charge });
         }
@@ -635,10 +687,14 @@ impl Derive<'_> {
         &mut self,
         c: &mut Code,
         item: &FieldTy,
-        at: AddressBase,
+        at: AddressId,
+        prefix: &[Step],
+        fixed_len: Option<u64>,
         count: ValueId,
     ) -> Result<(), &'static str> {
-        let head = c.block(&[Ty::Scalar(Scalar::U64)]);
+        let u = Ty::Scalar(Scalar::U64);
+        let head = c.block(&[u]);
+        let step = c.block(&[]);
         let body = c.block(&[]);
         let done = c.block(&[]);
         c.jump(head, &[count]);
@@ -646,12 +702,23 @@ impl Derive<'_> {
         let i = c.params(head)[0];
         let zero = c.constant(0);
         let on = c.compare(CompareOp::Gt, i, zero);
-        c.branch(on, body, done);
-        c.start(body);
+        c.branch(on, step, done);
+        c.start(step);
         let one = c.constant(1);
         let j = c.binary(BinaryOp::Sub, i, one);
+        let bound = match fixed_len {
+            Some(n) => c.constant(n),
+            None => c.read_seq_word(at, SeqWord::Len, u),
+        };
+        let ok = c.compare(CompareOp::Lt, j, bound);
+        c.branch(ok, body, done);
+        c.start(body);
         let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let p = c.addr_at(at, &[Step::Index(j)], place);
+        let mut steps = prefix.to_vec();
+        steps.push(Step::Index(j));
+        let p_raw = c.sub_addr(at, &steps, place);
+        let p_ptr = c.pointer_of(self.module, p_raw);
+        let p = c.address(p_ptr, place);
         self.drop_field(c, item, p)?;
         c.jump(head, &[j]);
         c.start(done);
@@ -736,7 +803,7 @@ impl Derive<'_> {
                 c.start(yes);
                 if self.owns(item, &mut vec![]) {
                     let len = c.read_seq_word(at, SeqWord::Len, u);
-                    self.drop_items(c, item, AddressBase::Value(block), len)?;
+                    self.drop_items(c, item, at, &[Step::Deref], None, len)?;
                 }
                 let charge = self.seq_charge(c, item, cap);
                 c.inst(Inst::Free { block, charge });
@@ -761,8 +828,8 @@ impl Derive<'_> {
                 c.start(done);
             }
             FieldTy::Array(item, n) => {
-                let n = c.constant(*n);
-                self.drop_items(c, item, AddressBase::Address(at), n)?;
+                let len = c.constant(*n);
+                self.drop_items(c, item, at, &[], Some(*n), len)?;
             }
             _ => {}
         }
@@ -842,15 +909,6 @@ fn copy_addr(c: &mut Code, to: AddressId, from: AddressId) {
         to,
         from,
         len: CopyLen::Whole,
-    });
-}
-fn copy_value(c: &mut Code, to: ValueId, from: ValueId, bytes: ValueId) {
-    let to = c.address(to, PlaceTy::Value(Ty::Scalar(Scalar::U8)));
-    let from = c.address(from, PlaceTy::Value(Ty::Scalar(Scalar::U8)));
-    c.inst(Inst::Copy {
-        to,
-        from,
-        len: CopyLen::Bytes(bytes),
     });
 }
 fn alloc_result_ty(module: &mut Module, kind: &AllocKind) -> Ty {

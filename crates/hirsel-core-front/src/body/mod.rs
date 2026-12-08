@@ -405,6 +405,9 @@ impl Emitter {
             words,
         )
     }
+    pub(super) fn blob_carrier_row(&mut self) -> TypeId {
+        crate::layout::blob_carrier_row(&mut self.module.types, &mut self.types)
+    }
     pub(super) fn writer_frame_row(&mut self) -> TypeId {
         crate::layout::writer_frame_row(
             &mut self.module.types,
