@@ -361,6 +361,15 @@ pub const PLACE_WORKSPACE_HOLD: Number = Number {
     omitted: "",
     effect: "How long a packed Place may hold workspace bytes. A Place holding them longer is stopped and returns by a claim.",
 };
+pub const PLACE_PACK_PROCESSES: Number = Number {
+    key: "host.places.pack_processes",
+    unit: "processes",
+    min: 0,
+    max: u32::MAX as u64,
+    default: Some(crate::host_v1::DEFAULT_PLACE_PACK_PROCESSES),
+    omitted: "",
+    effect: "Caps the pack host processes one launcher runs across every serving pool, counting starting, serving and draining hosts until the operating system has reaped each. A start that needs another pack host when all are held is refused and retried; it never spills into another pool's host. Zero disables packed starts: an owner-pool Place then runs in its own process and a required pool is refused.",
+};
 pub const PLACE_PUBLISH_SLOTS: Number = Number {
     key: "host.places.publish.slots",
     unit: "admissions",
@@ -760,6 +769,7 @@ pub const NUMERIC: &[Number] = &[
     PLACE_WORKSPACE_BYTES,
     PLACE_WORKSPACE_RESERVE,
     PLACE_WORKSPACE_HOLD,
+    PLACE_PACK_PROCESSES,
     PLACE_PUBLISH_SLOTS,
     PLACE_PUBLISH_CPU,
     PLACE_PUBLISH_MEMORY,

@@ -77,6 +77,92 @@ while True:
     assert_eq!(pid(101), pid(103), "one room did not reuse its process");
 }
 
+/// `host.places.pack_processes` counts pack host processes across every pool, a pool's
+/// next start reuses its host's slot, and a lost host's slot comes back once it is reaped.
+/// Oracle: the setting's definition, with a limit of one.
+#[test]
+fn pack_processes_bound_hosts_across_pools_until_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = crate::launcher::private_dir(dir.path().join("state")).unwrap();
+    let launcher = Launcher::new(&state, Leader, || {
+        Ok(Modules(images(dir.path(), &["exit 91"])))
+    })
+    .unwrap();
+    let mut rig = Rig { dir, launcher };
+    let work = rig.work();
+    let host = work.join("slot-pack-host");
+    // The `first` host exits once it has started two Places.
+    fs::write(
+        &host,
+        r#"#!/usr/bin/env python3
+import socket, struct, sys
+from pathlib import Path
+orders = socket.socket(fileno=3)
+held = []
+started = 0
+while True:
+    header, rights, _, _ = socket.recv_fds(orders, 4, 8)
+    if not header:
+        break
+    body = orders.recv(struct.unpack("<I", header)[0], socket.MSG_WAITALL)
+    n = next(n for n in (101, 102, 103, 104) if struct.pack("<IQ", 1, n) in body)
+    Path(f"room-{n}").write_text(sys.argv[-1])
+    child = Path(f"child-{n}").read_bytes()
+    answer = struct.pack("<I", 1) + child
+    orders.sendall(struct.pack("<I", len(answer)) + answer)
+    held.extend(rights)
+    started += 1
+    if sys.argv[-1] == "first" and started == 2:
+        sys.exit(0)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
+    rig.launcher.supervisor.retired_code_bytes = 0;
+    rig.launcher.supervisor.pack_slots = crate::launcher::supervision::PackSlots::new(1);
+    rig.launcher.supervise_pack_host(
+        host,
+        crate::launcher::pack_host::WorkspaceSettings::DEFAULT,
+        3,
+        work.clone(),
+    );
+    let mut start = |rig: &mut Rig<Modules>, generation: u64, room: &str| {
+        let mut child = serving(generation);
+        child.group.name = format!("slot-{generation}");
+        let events = rig.ask(Request::Bind(child.group.clone(), "127.0.0.1:0".into()));
+        assert!(matches!(events.as_slice(), [Event::Bound(group, _)] if group == &child.group));
+        fs::write(work.join(format!("child-{generation}")), child.encode()).unwrap();
+        let mut serving = serve(0, None);
+        serving.room = crate::launcher::session::ServingRoom::OwnerPool(room.into());
+        let Request::Start(mut order) = launch(0, Mode::Serving(generation, serving)) else {
+            unreachable!()
+        };
+        order.group = child.group.clone();
+        rig.launcher.handle(Request::Start(order));
+        (rig.launcher.wait_start_reply(&child), child)
+    };
+    let (reply, child) = start(&mut rig, 101, "first");
+    assert_eq!(reply, Event::Launched(child, Phase::Started));
+    // A second pool needs a second process; the one slot is held.
+    let (reply, child) = start(&mut rig, 102, "second");
+    assert_eq!(reply, Event::Refused(child, Refusal::PackCapacity(1)));
+    assert!(
+        !work.join("room-102").exists(),
+        "a refused start reached a pack host"
+    );
+    // The held pool's host serves another Place without another slot.
+    let (reply, first) = start(&mut rig, 103, "first");
+    assert_eq!(reply, Event::Launched(first.clone(), Phase::Started));
+    // The `first` host now exits; once it is reaped its slot serves the other pool.
+    rig.until(|seen| {
+        seen.iter()
+            .any(|e| matches!(e, Event::Ended(c, _) if c == &first))
+    });
+    let (reply, child) = start(&mut rig, 104, "second");
+    assert_eq!(reply, Event::Launched(child, Phase::Started));
+    assert_eq!(fs::read_to_string(work.join("room-104")).unwrap(), "second");
+}
+
 /// Replace Catalog with one lifecycle worker in each of two Pools and a process.
 /// A reply carrying the other Room's ticket cannot release that Room's credit.
 #[test]

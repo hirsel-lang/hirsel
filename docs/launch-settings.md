@@ -330,6 +330,14 @@ Accepts a `u64` in milliseconds from 1 through 18446744073000. Defaults to 60000
 
 How long a packed Place may hold workspace bytes. A Place holding them longer is stopped and returns by a claim.
 
+<a id="host-places-pack-processes"></a>
+
+## `host.places.pack_processes`
+
+Accepts a `u64` in processes from 0 through 4294967295. Defaults to 64 processes.
+
+Caps the pack host processes one launcher runs across every serving pool, counting starting, serving and draining hosts until the operating system has reaped each. A start that needs another pack host when all are held is refused and retried; it never spills into another pool's host. Zero disables packed starts: an owner-pool Place then runs in its own process and a required pool is refused.
+
 <a id="host-places-publish-slots"></a>
 
 ## `host.places.publish.slots`

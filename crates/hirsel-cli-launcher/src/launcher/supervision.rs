@@ -32,7 +32,9 @@ mod dev;
 mod fixtures;
 mod front;
 mod listening;
+mod pack_slots;
 pub(super) mod packed;
+pub(in crate::launcher) use pack_slots::PackSlots;
 mod pending;
 mod places;
 mod start;
@@ -158,6 +160,8 @@ pub(super) struct ChildSupervisor {
     pack_config: Option<std::sync::Arc<packed::PackConfig>>,
     pub(super) retired_code_bytes: u64,
     named_packs: std::collections::BTreeMap<String, packed::PackHost>,
+    /// `host.places.pack_processes`: the pack host processes held across every pool.
+    pub(super) pack_slots: PackSlots,
     dev_workdir: Option<PathBuf>,
     pub(super) dev_trace: Option<crate::dev_telemetry::Session>,
     pub(super) bucket: Option<super::seat::Credentials>,
@@ -229,6 +233,7 @@ impl ChildSupervisor {
             pack_config: None,
             retired_code_bytes: hirsel_compiler::DEFAULT_RETIRED_BYTES,
             named_packs: Default::default(),
+            pack_slots: PackSlots::new(hirsel_config_schema::host_v1::DEFAULT_PLACE_PACK_PROCESSES),
             dev_workdir: None,
             dev_trace: None,
             bucket: None,

@@ -115,10 +115,17 @@ pub(super) struct PackConfig {
     sinks: Option<Sinks>,
 }
 
+use super::pack_slots::PackSlots;
+
 pub(in crate::launcher) struct PackHost {
     config: std::sync::Arc<PackConfig>,
     room: String,
     running: Option<Running>,
+    /// Whether this host holds a [`PackSlots`] slot: from before its first spawn until its
+    /// process is reaped.
+    slot: bool,
+    /// A process of this host outlived its kill: its slot is never given back.
+    unreaped: bool,
     /// Starts the pack host has not answered.
     pub(super) starting: FxHashMap<Child, PreparedChild>,
     serving: FxHashSet<Child>,
@@ -248,6 +255,8 @@ impl PackHost {
             config,
             room,
             running: None,
+            slot: false,
+            unreaped: false,
             starting: FxHashMap::default(),
             serving: FxHashSet::default(),
             launches: FxHashMap::default(),
@@ -260,6 +269,25 @@ impl PackHost {
     /// The running pack host's process id.
     pub(in crate::launcher) fn pid(&self) -> Option<libc::pid_t> {
         self.running.as_ref().map(|running| running.process.pid())
+    }
+
+    /// Kill and reap the running process, if any. One that outlives its kill marks the host
+    /// unreaped.
+    fn reap(&mut self) {
+        if let Some(running) = self.running.take() {
+            let _ = running.process.signal(libc::SIGKILL);
+            if wait_pid(running.process.pid()).is_err() {
+                self.unreaped = true;
+            }
+        }
+    }
+
+    /// Give this stopped host's slot back, unless one of its processes was never reaped.
+    fn release(&mut self, slots: &mut PackSlots) {
+        debug_assert!(self.running.is_none());
+        if std::mem::take(&mut self.slot) && !self.unreaped {
+            slots.give_back();
+        }
     }
 
     pub(super) fn holds(&self, child: &Child) -> bool {
@@ -280,7 +308,7 @@ impl PackHost {
         }
     }
 
-    fn start(&self, poll: &Readiness) -> io::Result<Running> {
+    fn start(&mut self, poll: &Readiness) -> io::Result<Running> {
         let (ours, theirs) = UnixStream::pair()?;
         let mut command = command(
             &self.config.program,
@@ -323,7 +351,9 @@ impl PackHost {
             }),
             Err(error) => {
                 let _ = process.signal(libc::SIGKILL);
-                let _ = wait_pid(process.pid());
+                if wait_pid(process.pid()).is_err() {
+                    self.unreaped = true;
+                }
                 Err(error)
             }
         }
@@ -333,6 +363,7 @@ impl PackHost {
     /// is treated as lost on the launcher's next turn.
     fn order(&mut self, poll: &Readiness, order: &Order, rights: Vec<OwnedFd>) -> io::Result<()> {
         if self.running.is_none() {
+            assert!(self.slot, "a pack host spawns only under a held slot");
             self.running = Some(self.start(poll)?);
         }
         let running = self.running.as_mut().expect("started above");
@@ -600,24 +631,34 @@ impl ChildSupervisor {
                 .args
                 .first()
                 .is_some_and(|w| w.starts_with("--hirsel-"));
-        if matches!(room, crate::launcher::session::ServingRoom::Required(_))
-            && (!packs || self.pack_config.is_none())
-        {
-            self.fail_active_start(
-                &launch.child(),
-                Refusal::Unbuilt("room: Pool requires a packed serving image".into()),
-                notices,
-            );
+        if !packs || self.pack_config.is_none() || self.pack_slots.limit == 0 {
+            if matches!(room, crate::launcher::session::ServingRoom::Required(_)) {
+                self.fail_active_start(
+                    &launch.child(),
+                    Refusal::Unbuilt("room: Pool requires a packed serving image".into()),
+                    notices,
+                );
+                return None;
+            }
+            return Some((launch, image, journal, assets));
+        }
+        // A pool with a host keeps its slot; a new one takes a slot before its map entry.
+        let held = self.named_packs.get(pool).is_some_and(|pack| pack.slot);
+        if !held && !self.pack_slots.try_take() {
+            let limit = self.pack_slots.limit;
+            self.fail_active_start(&launch.child(), Refusal::PackCapacity(limit), notices);
             return None;
         }
         let scratch = self.scratch_of(&launch.group);
-        let Some(config) = self.pack_config.as_ref().filter(|_| packs) else {
-            return Some((launch, image, journal, assets));
-        };
+        let config = self.pack_config.as_ref().expect("checked above");
         let pack = self
             .named_packs
             .entry(pool.to_owned())
             .or_insert_with_key(|name| PackHost::new(config.clone(), name.clone()));
+        if !held {
+            pack.slot = true;
+            pack.unreaped = false;
+        }
         let child = launch.child();
         let places = &self.places;
         let place_live = &self.place_live;
@@ -768,8 +809,10 @@ impl ChildSupervisor {
                 .named_packs
                 .get(&room)
                 .is_some_and(|pack| pack.starting.is_empty() && pack.serving.is_empty())
+                && let Some(mut pack) = self.named_packs.remove(&room)
             {
-                self.named_packs.remove(&room);
+                pack.reap();
+                pack.release(&mut self.pack_slots);
             }
         }
         Ok(())
@@ -804,9 +847,8 @@ impl ChildSupervisor {
         }
         let lost = running.orders.closed || running.exit.fired(events);
         if lost {
-            let running = pack.running.take().expect("checked above");
-            let _ = running.process.signal(libc::SIGKILL);
-            let _ = wait_pid(running.process.pid());
+            pack.reap();
+            pack.release(&mut self.pack_slots);
             eprintln!("hirsel launcher: the pack host was lost");
         }
         for notice in told {
@@ -933,41 +975,5 @@ fn cold_launch(head: &Launch, command: &HostCommand, image: &Image) -> Launch {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::memory_limit;
-    use hirsel_guard::DEFAULT_LIMIT;
-
-    const GIB: u64 = 1 << 30;
-
-    include!("packed_order_law.rs");
-
-    /// Keep room for the counted mappings and default heaps at 1,000 Store-backed Places.
-    #[test]
-    fn a_pack_host_has_room_for_its_places() {
-        let host_bytes = 64 * GIB + GIB / 2;
-        assert_eq!(memory_limit(None, 2008, host_bytes), 64 * GIB);
-        let limit = memory_limit(None, 1000, host_bytes);
-        assert_eq!(limit, 35 * GIB);
-        // The 9454 Serving snapshot counted 15,455,052 KiB of writable mappings.
-        let mapped_bytes = 15_455_052 << 10;
-        let heap_allowance = 1000 * hirsel_config_schema::launch::PLACE_DEFAULT_BYTES;
-        assert!(limit >= DEFAULT_LIMIT + mapped_bytes + heap_allowance);
-        assert_eq!(memory_limit(None, 64, 0), 6 * GIB, "the default 64 Places");
-        assert_eq!(memory_limit(None, 1000, 0), 35 * GIB, "an unknown host");
-    }
-
-    #[test]
-    fn a_pack_host_keeps_at_least_a_helpers_limit() {
-        assert_eq!(memory_limit(None, 0, 64 * GIB), DEFAULT_LIMIT);
-        assert_eq!(memory_limit(None, 1, 64 * GIB), DEFAULT_LIMIT);
-        assert_eq!(memory_limit(None, 1000, 2 * GIB), DEFAULT_LIMIT);
-        assert_eq!(memory_limit(None, u64::MAX, 0) % GIB, 0);
-    }
-
-    #[test]
-    fn an_operators_limit_holds() {
-        assert_eq!(memory_limit(Some(2 * GIB), 1000, 64 * GIB), 2 * GIB);
-        assert_eq!(memory_limit(Some(100 * GIB), 1, 64 * GIB), 100 * GIB);
-        assert_eq!(memory_limit(Some(3 << 20), 0, 0), 3 << 20);
-    }
-}
+#[path = "packed_memory_law.rs"]
+mod tests;

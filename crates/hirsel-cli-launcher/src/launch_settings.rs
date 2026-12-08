@@ -127,6 +127,8 @@ pub struct HostPolicy {
     pub place_publish_wall_ms: u64,
     pub place_publish_slots: u64,
     pub place_image_bytes: u64,
+    /// `host.places.pack_processes`: the pack host processes the launcher may hold at once.
+    pub place_pack_processes: u64,
     /// `host.places.workspace.*`, the pool each pack host keeps for its Places' phases.
     pub place_workspace: crate::launcher::pack_host::WorkspaceSettings,
     pub fleet_background: u64,
@@ -691,6 +693,10 @@ impl HostPolicy {
             place_publish_wall_ms: number(PLACE_PUBLISH_WALL, publish.and_then(|s| s.wall_ms))?,
             place_publish_slots: number(PLACE_PUBLISH_SLOTS, publish.and_then(|s| s.slots))?,
             place_image_bytes: number(PLACE_IMAGE_BYTES, places.and_then(|s| s.image_bytes))?,
+            place_pack_processes: number(
+                PLACE_PACK_PROCESSES,
+                places.and_then(|s| s.pack_processes),
+            )?,
             place_workspace: crate::launcher::pack_host::WorkspaceSettings {
                 bytes: number(PLACE_WORKSPACE_BYTES, workspace.and_then(|s| s.bytes))?,
                 reserve: number(PLACE_WORKSPACE_RESERVE, workspace.and_then(|s| s.reserve))?,

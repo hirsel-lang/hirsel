@@ -558,7 +558,12 @@ pub enum Refusal {
     Image(String),
     Spawn(String),
     Unbuilt(String),
-    FrontCapacity { requested: u64, available: u64 },
+    FrontCapacity {
+        requested: u64,
+        available: u64,
+    },
+    /// Every one of `host.places.pack_processes` pack host processes is held.
+    PackCapacity(u64),
 }
 
 impl Wire for Status {
@@ -634,6 +639,7 @@ impl Wire for Refusal {
                 w.u64(*requested);
                 w.u64(*available);
             }
+            Self::PackCapacity(limit) => (w.u32(8), w.u64(*limit)).1,
         }
     }
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
@@ -649,6 +655,7 @@ impl Wire for Refusal {
                 requested: r.u64()?,
                 available: r.u64()?,
             },
+            8 => Self::PackCapacity(r.u64()?),
             _ => return Err(malformed("refusal tag")),
         })
     }
