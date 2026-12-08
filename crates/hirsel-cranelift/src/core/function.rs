@@ -502,32 +502,32 @@ pub(super) fn emit(
                 otherwise,
             } => {
                 let value = f.get(*value);
+                // Arms are the scrutinee's bits, unsigned as in Eval (a wider one never
+                // matches); dense runs become a `br_table`. Entries carry no arguments,
+                // so each arm enters through a block that also sets its coverage flag.
+                let width = f.b.func.dfg.value_type(value).bits();
+                let fits = |v: u64| width >= 64 || v >> width == 0;
                 let mut args = std::mem::take(&mut f.calls.edges[0]);
                 let flags = f.decision(i);
-                for (n, arm) in arms.get(&body.pools.arms).unwrap().iter().enumerate() {
-                    let test =
-                        f.b.ins()
-                            .icmp_imm_s(ir::condcodes::IntCC::Equal, value, arm.value as i64);
-                    let next = f.b.create_block();
+                let arms = arms.get(&body.pools.arms).unwrap();
+                let mut switch = cranelift_frontend::Switch::new();
+                let mut entries = Vec::with_capacity(arms.len() + 1);
+                for (n, arm) in arms.iter().enumerate().filter(|(_, a)| fits(a.value)) {
+                    let entry = f.b.create_block();
+                    switch.set_entry(u128::from(arm.value), entry);
+                    entries.push((n as u32, arm.edge, entry));
+                }
+                let other = f.b.create_block();
+                switch.emit(&mut f.b, value, other);
+                entries.push((arms.len() as u32, *otherwise, other));
+                for (n, edge, entry) in entries {
+                    f.b.switch_to_block(entry);
                     if let Some(flag) = flags {
-                        // A coverage arm sets its flag on its own edge.
-                        let taken = f.b.create_block();
-                        f.b.ins().brif(test, taken, &[], next, &[]);
-                        f.b.switch_to_block(taken);
-                        f.set_flag(flag + n as u32, None);
-                        let target = f.edge(arm.edge, &mut args);
-                        f.b.ins().jump(target, &args);
-                    } else {
-                        let target = f.edge(arm.edge, &mut args);
-                        f.b.ins().brif(test, target, &args, next, &[]);
+                        f.set_flag(flag + n, None);
                     }
-                    f.b.switch_to_block(next);
+                    let target = f.edge(edge, &mut args);
+                    f.b.ins().jump(target, &args);
                 }
-                if let Some(flag) = flags {
-                    f.set_flag(flag + arms.len, None);
-                }
-                let target = f.edge(*otherwise, &mut args);
-                f.b.ins().jump(target, &args);
                 f.calls.edges[0] = args;
             }
             Terminator::Unreachable => {

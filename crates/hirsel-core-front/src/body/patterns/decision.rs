@@ -1,7 +1,117 @@
 //! Emit pattern tests before any bindings or moves.
 use super::*;
+use hirsel_core_ir::SwitchArm;
+use hirsel_core_layout::Body as ShapeBody;
+
+/// The fewest arms a `match` dispatches through one `Switch`.
+pub(super) const SWITCH_ARMS: usize = 4;
 
 impl Cx<'_, '_, '_> {
+    /// Dispatch a dense `match` through one `Switch` on the scrutinee's tag or integer:
+    /// every arm names one distinct case or integer, with no guard, and the last arm
+    /// takes the rest, as a wildcard or as the one case the others leave. The values
+    /// span at most twice the arms. Returns each arm's entry block; otherwise `None`,
+    /// and the arms test in turn.
+    pub(super) fn match_switch(
+        &mut self,
+        scrutinee: NodeId,
+        ids: &[u32],
+        subject: Subject,
+        n: NodeId,
+    ) -> Option<Vec<BlockId>> {
+        let value = subject.value?;
+        if ids.len() < SWITCH_ARMS
+            || !self.live()
+            || self.compact_adt(subject.ty).is_some()
+            || self.constant_branch(scrutinee).is_some()
+        {
+            return None;
+        }
+        let (last, tested) = ids.split_last().unwrap();
+        let rest = matches!(self.pat_head(*last), Head::Any | Head::Bind(..));
+        let tested = if rest { tested } else { ids };
+        let mut keys = Vec::with_capacity(tested.len());
+        let mut tag = None;
+        for &id in tested {
+            if self.erasable(id) {
+                return None;
+            }
+            let pat = self.pat(id);
+            match pat.head {
+                Head::Product(Some(case))
+                    if pat
+                        .fields
+                        .get(&self.patterns.fields)
+                        .unwrap()
+                        .iter()
+                        .all(|&f| matches!(self.pat_head(f), Head::Any | Head::Bind(..))) =>
+                {
+                    tag.get_or_insert(self.rep(subject.ty).ok()?.pointee()?);
+                    keys.push((i128::from(case), u64::from(case)));
+                }
+                Head::Range(lo, hi) if lo == hi && tag.is_none() => {
+                    let ty = self.ir_ty(pat.ty)?;
+                    let (_, w) = ty.int()?;
+                    if self.b.values[value.index()] != ty {
+                        return None;
+                    }
+                    keys.push((lo, (lo as u64) & (u64::MAX >> (64 - w))));
+                }
+                _ => return None,
+            }
+        }
+        if tag.is_some() && keys.len() != tested.len() {
+            return None;
+        }
+        let mut sorted: Vec<_> = keys.iter().map(|k| k.0).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let span = sorted.last()? - sorted.first()? + 1;
+        if sorted.len() != keys.len() || span > 2 * ids.len() as i128 {
+            return None;
+        }
+        if !rest {
+            // A last case arm is reached by elimination, so the arms name every case
+            // and the facts recover it from the others (`wf::facts`, 64 cases at most).
+            let ty = self.pattern_type(subject.ty);
+            let row = self.e.type_row(self.p, &mut self.t, ty)?;
+            let ShapeBody::Variant(cases) = &self.e.module.types[row.index()].body else {
+                return None;
+            };
+            if cases.len() != keys.len() || cases.len() > 64 {
+                return None;
+            }
+            keys.pop();
+        }
+        let value = match tag {
+            Some(ty) => {
+                let address = self.fields_of(AddressBase::Value(value), ty, n);
+                let result = self.value(Ty::Scalar(Scalar::U32));
+                self.inst(Inst::Case { result, address }, n);
+                result
+            }
+            None => value,
+        };
+        let entries: Vec<_> = ids.iter().map(|_| self.new_block(&[])).collect();
+        let mut cases = Vec::with_capacity(keys.len());
+        for (&(_, bits), &block) in keys.iter().zip(&entries) {
+            cases.push(SwitchArm {
+                value: bits,
+                edge: self.edge(block, &[]),
+            });
+        }
+        let arms = PoolRange::push(&mut self.b.pools.arms, cases);
+        let otherwise = self.edge(*entries.last().unwrap(), &[]);
+        self.decide(
+            Terminator::Switch {
+                value,
+                arms,
+                otherwise,
+            },
+            n,
+        );
+        Some(entries)
+    }
     pub(super) fn assert_case(&mut self, subject: Subject, case: u32, n: NodeId) {
         if !self.live() || self.compact_adt(subject.ty).is_some() {
             return;

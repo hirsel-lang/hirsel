@@ -951,6 +951,8 @@ fn def_path<'r>(decls: &'r Rows<TypeDecl>, fns: &'r Rows<FnDecl>, def: Def) -> &
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_match_switch;
+#[cfg(test)]
 mod tests_remade_join;
 
 pub use hirsel_core_ids::cost_scope;

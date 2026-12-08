@@ -1,3 +1,4 @@
+use super::decision::SWITCH_ARMS;
 use super::*;
 use hirsel_core_layout::{Body as ShapeBody, Row};
 
@@ -164,6 +165,13 @@ fn redirect(body: &mut Body, from: BlockId, to: Option<BlockId>) {
 }
 
 impl Cx<'_, '_, '_> {
+    /// Whether arm pattern `id` names a constructor erasure can empty.
+    pub(super) fn erasable(&mut self, id: u32) -> bool {
+        let mut constructors = Vec::new();
+        self.erasure_constructors(id, &mut constructors);
+        !constructors.is_empty()
+    }
+
     fn erasure_constructors(&mut self, id: u32, constructors: &mut Vec<Requirement>) {
         let pat = self.pat(id);
         if pat.head == Head::Or {
@@ -261,12 +269,42 @@ impl Cx<'_, '_, '_> {
         if c.len() == 1 {
             self.end(Terminator::Unreachable, Some(n));
         }
+        // Flat unguarded arms are built first, to see whether one `Switch` dispatches them.
+        let flat = c.len() > SWITCH_ARMS
+            && c[1..].iter().all(|&arm| {
+                let a = self.kids(arm);
+                a.len() == 2
+                    && matches!(
+                        self.kind(a[0]),
+                        NodeKind::ConstructorPattern
+                            | NodeKind::BindPattern
+                            | NodeKind::LiteralPattern
+                            | NodeKind::Wildcard
+                    )
+            });
+        let ids: Vec<_> = c[1..]
+            .iter()
+            .take_while(|_| flat)
+            .map(|&arm| self.pattern(self.kids(arm)[0], subject.ty))
+            .collect();
+        let entries = if flat {
+            self.match_switch(c[0], &ids, subject, n)
+        } else {
+            None
+        };
         for (i, &arm) in c[1..].iter().enumerate() {
             let a = self.kids(arm);
-            let id = self.pattern(a[0], subject.ty);
+            let id = match ids.get(i) {
+                Some(&id) => id,
+                None => self.pattern(a[0], subject.ty),
+            };
             self.check_lends(id, true);
             let guarded = a.len() == 3;
-            let no = (i + 2 < c.len() && self.live()).then(|| self.new_block(&[]));
+            if let Some(entries) = &entries {
+                self.start(entries[i]);
+            }
+            let no =
+                (i + 2 < c.len() && self.live() && entries.is_none()).then(|| self.new_block(&[]));
             let mut constructors = Vec::new();
             if self.live() {
                 self.erasure_constructors(id, &mut constructors);
@@ -278,7 +316,9 @@ impl Cx<'_, '_, '_> {
                 self.start(entry);
             }
             let before = self.cur;
-            self.arm_tests(c[0], id, subject, no);
+            if entries.is_none() {
+                self.arm_tests(c[0], id, subject, no);
+            }
             if let (Some(from), Some(to)) = (before, self.cur) {
                 arms.push(Arm {
                     gate,

@@ -647,3 +647,65 @@ fn frame_obligation_accesses_pass_the_cranelift_verifier() {
         }
     }
 }
+
+/// The CLIF of the fixture body, as built before lowering.
+#[derive(Default)]
+struct Clif(RefCell<String>);
+impl profile::Observer for Clif {
+    type Span = ();
+    fn enter(&self, _: &'static str) {}
+    fn compile(
+        &self,
+        object: &ObjectModule,
+        function: cranelift_module::FuncId,
+        isa: &dyn cranelift_codegen::isa::TargetIsa,
+        context: &mut cranelift_codegen::Context,
+    ) -> cranelift_codegen::CodegenResult<()> {
+        if fixture_body(object, function) {
+            *self.0.borrow_mut() = context.func.display().to_string();
+        }
+        profile::Observer::compile(&(), object, function, isa, context)
+    }
+}
+
+/// The CLIF of a body that switches its `ty` parameter over `arms` (values to `b1`).
+fn switch_clif(ty: &str, arms: &[u64]) -> String {
+    let arms: Vec<_> = arms.iter().map(|v| format!("{v} -> b1")).collect();
+    let source = format!(
+        "core v1\nsig g0 = ({ty}) -> (u64)\n\
+         inst n0 = test@0/switch/dispatch [] []\nfn f0 = n0 g0 {{\n\
+         b0(v0: {ty}):\n  switch v0 [{}] else b2\n\
+         b1:\n  v1: u64 = const 1\n  return v1\n\
+         b2:\n  v2: u64 = const 2\n  return v2\n}}\n",
+        arms.join(", ")
+    );
+    let clif = Clif::default();
+    emit_object_profiled(
+        &text::parse(&source).unwrap(),
+        &[],
+        &Options {
+            target: "x86_64-unknown-linux-gnu",
+            codegen: hirsel_core_ids::CodegenProfile::Dev,
+            debug_lines: false,
+        },
+        hirsel_core_ids::ContentHash([0x5c; 32]),
+        &clif,
+    )
+    .unwrap();
+    clif.0.into_inner()
+}
+
+/// Bug class: a dense `Switch` lowered as one compare and branch per arm, an arm read
+/// as a sign-extended immediate rather than the scrutinee's bits, or an arm wider than
+/// its scrutinee (wf admits it; it never matches, as in Eval) panicking the lowering.
+#[test]
+fn dense_switches_lower_to_a_jump_table() {
+    // -2 and -1 at i32 are 0xffff_fffe and 0xffff_ffff: a run apart from 0..=2.
+    let signed = switch_clif("i32", &[0xffff_fffe, 0xffff_ffff, 0, 1, 2]);
+    assert_eq!(signed.matches("br_table").count(), 2, "{signed}");
+    let narrow = switch_clif("u8", &[0, 1, 2, 3, 300]);
+    assert_eq!(narrow.matches("br_table").count(), 1, "{narrow}");
+    assert!(!narrow.contains("300"), "{narrow}");
+    let sparse = switch_clif("u64", &[1, 100, 10_000, 1_000_000]);
+    assert!(!sparse.contains("br_table"), "{sparse}");
+}

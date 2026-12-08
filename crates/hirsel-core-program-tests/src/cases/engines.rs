@@ -238,6 +238,7 @@ fn guarded_pattern_selection() {
         "patterns/tuple-missing.hirsel",
         "patterns/taken-arm-loop-return.hirsel",
         "patterns/taken-join.hirsel",
+        "patterns/switch-dispatch.hirsel",
         "own/view-join-if-let.hirsel",
         "own/view-join-guard.hirsel",
     ] {

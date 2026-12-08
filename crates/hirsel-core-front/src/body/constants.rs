@@ -343,7 +343,10 @@ impl Cx<'_, '_, '_> {
     }
 
     /// The scrutinee or condition at `n` as a constant expression, on each target.
-    fn constant_branch(&self, n: NodeId) -> Option<[crate::ConstValue; BuildTarget::ALL.len()]> {
+    pub(super) fn constant_branch(
+        &self,
+        n: NodeId,
+    ) -> Option<[crate::ConstValue; BuildTarget::ALL.len()]> {
         self.p.constant_branches.get(&(self.at, n)).copied()
     }
 
