@@ -119,6 +119,11 @@ struct QueuedStart {
     journal: Option<super::journal::SlotStreams>,
 }
 
+pub(super) struct InstalledCalls {
+    pub(super) bytes: Vec<u8>,
+    opening_genesis: bool,
+}
+
 pub(super) struct ChildSupervisor {
     control: control::Control,
     draining: FxHashMap<Child, Unconfirmed>,
@@ -141,7 +146,7 @@ pub(super) struct ChildSupervisor {
     pending: FxHashMap<Child, PendingChild>,
     start_queue: FxHashMap<Child, QueuedStart>,
     /// Catalog attachments can change while the execution that owns this table survives.
-    pub(super) hub_bindings: FxHashMap<Child, Vec<u8>>,
+    pub(super) hub_bindings: FxHashMap<Child, InstalledCalls>,
     /// The asset generation whose tree each started child was handed ([`Self::linked_generations`]).
     linked: FxHashMap<Child, [u8; 32]>,
     group_live: FxHashMap<Group, usize>,
@@ -889,7 +894,18 @@ impl ChildSupervisor {
             }
             if let HostReply::Opened(ready) = &reply {
                 match self.control.opening(control::Open::Ready(child, ready)) {
-                    Some(control::Effect::OpenChecked(Ok(()))) => {}
+                    Some(control::Effect::OpenChecked(Ok(()))) => {
+                        if let Some(table) = self.hub_bindings.get_mut(child)
+                            && std::mem::take(&mut table.opening_genesis)
+                            && !hirsel_core_ids::launch::HubBindings::bind_genesis(
+                                &mut table.bytes,
+                                &child.group.name,
+                                ready.version,
+                            )
+                        {
+                            table.bytes.clear();
+                        }
+                    }
                     Some(control::Effect::OpenChecked(Err(reason))) => {
                         process.report = ChildReport::ProtocolError;
                         refused = true;

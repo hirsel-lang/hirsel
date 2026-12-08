@@ -841,6 +841,11 @@ impl Recipe {
             {
                 return Err(invalid("a Loader grant takes one pool name"));
             }
+            if kind == GrantKind::Hub && !values.is_empty()
+                && !matches!(values.as_slice(), [name] if hirsel_core_ids::launch::valid_hub_entry(name))
+            {
+                return Err(invalid("a Hub grant takes one entry name"));
+            }
             let archive = if kind == GrantKind::Foreign {
                 let [interface] = values.as_slice() else {
                     return Err(invalid("a Foreign grant takes one interface"));

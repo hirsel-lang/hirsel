@@ -43,8 +43,13 @@ impl ChildSupervisor {
         if let Mode::Serving(_, serve) = &launch.mode
             && !serve.hub_bindings.is_empty()
         {
-            self.hub_bindings
-                .insert(child.clone(), serve.hub_bindings.clone());
+            self.hub_bindings.insert(
+                child.clone(),
+                super::InstalledCalls {
+                    bytes: serve.hub_bindings.clone(),
+                    opening_genesis: serve.activation == 0,
+                },
+            );
         }
         let activation = match &launch.mode {
             Mode::Serving(_, serve) => Some(serve.activation),

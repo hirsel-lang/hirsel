@@ -523,7 +523,10 @@ pub(super) fn installed_std_image(
 ) -> std::io::Result<Option<std::sync::Arc<hirsel_core_driver::CoreImage>>> {
     let installed_std = if !source_libraries
         && image_path.is_none()
-        && workspace_app.as_ref().is_none_or(|app| app.needs_std())
+        && workspace_app
+            .map(|app| app.needs_std())
+            .transpose()?
+            .unwrap_or(true)
         && let Some(installed) = installed
     {
         if let Some(build) = dev {

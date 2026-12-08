@@ -191,6 +191,7 @@ fn check_entry(
                     ok
                 }
             }
+            GrantKind::Hub => grants.hub_entries.contains_key(&param.name),
             GrantKind::Secret => grants.secrets.iter().any(|g| g.parameter() == param.name),
             GrantKind::Cred => grants.creds.iter().any(|g| g.parameter() == param.name),
             GrantKind::Loader => {
@@ -216,6 +217,10 @@ fn check_entry(
         let capability = GRANT_NAMES[kind as usize];
         let site = fd.params.get(i).map_or(fd.site, |p| p.site);
         let remedy = match (kind, fixtures.is_some()) {
+            (GrantKind::Hub, _) => format!(
+                "add a Hub grant naming parameter `{}` and its registered entry to `{manifest_key}`",
+                param.name
+            ),
             (GrantKind::Dir, true) => format!(
                 "pass `--fixture {}=<dir>` to `hirsel test`, or add a directory grant to `{manifest_key}` in `{MANIFEST}`",
                 param.name

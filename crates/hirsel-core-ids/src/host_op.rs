@@ -226,6 +226,7 @@ host_ops! {
     TLS_CONNECT_PROFILED = 220,
     TLS_ACCEPT_PROFILED = 221,
     PLACES_SCOPE = 222,
+    HUB_CALL = 223,
 }
 
 // OpenMode's appended case numbers. Existing cases and tape records keep

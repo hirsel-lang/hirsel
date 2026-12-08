@@ -27,12 +27,23 @@ impl Requirement {
             && self.index as u64 & hirsel_core_ids::launch::CALLED_PLACES != 0
     }
 
+    pub fn bound_hub(&self) -> bool {
+        self.is(hirsel_core_ids::launch::GrantKind::Hub)
+            && self.index as u64 & hirsel_core_ids::launch::CALLED_PLACES != 0
+    }
+
+    pub fn uses_places_stream(&self) -> bool {
+        self.is(hirsel_core_ids::launch::GrantKind::Places)
+            || self.is(hirsel_core_ids::launch::GrantKind::Seed)
+            || self.bound_hub()
+    }
+
     pub fn manager_places(&self) -> bool {
         self.is(hirsel_core_ids::launch::GrantKind::Places) && !self.called_places()
     }
 
     pub fn ordinal(&self) -> usize {
-        if self.called_places() {
+        if self.called_places() || self.bound_hub() {
             self.index & !(hirsel_core_ids::launch::CALLED_PLACES as usize)
         } else {
             self.index

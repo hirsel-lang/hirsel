@@ -62,3 +62,13 @@ pub(super) fn exchange(stream: &mut UnixStream, frame: &[u8], end: Instant) -> i
     remaining(end)?;
     Ok((tag[0], answer))
 }
+
+pub(super) fn frame(slot: u64, timeout: u32, arg: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(arg.len() + 21);
+    frame.push(9);
+    frame.extend_from_slice(&slot.to_le_bytes());
+    frame.extend_from_slice(&timeout.to_le_bytes());
+    frame.extend_from_slice(&(arg.len() as u64).to_le_bytes());
+    frame.extend_from_slice(arg);
+    frame
+}

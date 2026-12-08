@@ -195,6 +195,7 @@ pub(crate) struct Designation {
 enum Slot {
     Manager,
     Called(Option<Arc<[u8]>>),
+    Hub { serving: bool },
 }
 
 impl Designation {
@@ -291,17 +292,11 @@ pub(crate) fn start(
     requirements: &[hirsel_rt_kernel::entry::Requirement],
     launch: &hirsel_core_ids::launch::Metadata,
 ) -> Result<Started, &'static str> {
-    let params = (0..requirements.len() as u64)
-        .filter(|&n| requirements[n as usize].kind == GrantKind::Places as u8)
-        .collect();
     let seed = requirements.iter().any(|r| r.is(GrantKind::Seed));
-    let called: Vec<u64> = requirements
+    let needs_birth = requirements
         .iter()
-        .enumerate()
-        .filter(|(_, req)| req.called_places())
-        .map(|(i, _)| i as u64)
-        .collect();
-    let partition = if called.is_empty() {
+        .any(|r| r.called_places() || r.bound_hub());
+    let partition = if !needs_birth {
         None
     } else if let Some(name) = launch.caller_birth() {
         let raw = name.as_bytes();
@@ -320,7 +315,25 @@ pub(crate) fn start(
     } else {
         None
     };
-    let binding = Binding::start(stream.into(), params, seed, &called, partition)?;
+    let params = requirements
+        .iter()
+        .enumerate()
+        .filter_map(|(n, r)| {
+            let slot = if r.called_places() {
+                Slot::Called(partition.clone())
+            } else if r.manager_places() {
+                Slot::Manager
+            } else if r.bound_hub() {
+                Slot::Hub {
+                    serving: partition.is_some(),
+                }
+            } else {
+                return None;
+            };
+            Some((n as u64, slot))
+        })
+        .collect();
+    let binding = Binding::start(stream.into(), params, seed)?;
     let mut roots = binding.places.iter();
     #[expect(
         clippy::unwrap_used,
@@ -328,9 +341,9 @@ pub(crate) fn start(
     )]
     let handles = requirements
         .iter()
-        .filter(|r| matches!(r.grant(), Some(GrantKind::Places | GrantKind::Seed)))
+        .filter(|r| r.uses_places_stream())
         .map(|r| match r.grant() {
-            Some(GrantKind::Places) => roots.next().unwrap().handle(),
+            Some(GrantKind::Places | GrantKind::Hub) => roots.next().unwrap().handle(),
             _ => binding.seed.as_ref().unwrap().handle(),
         })
         .collect();
@@ -352,10 +365,8 @@ impl Binding {
     /// `main`; a refused or broken fetch is a startup error.
     fn start(
         stream: UnixStream,
-        params: Vec<u64>,
+        params: Vec<(u64, Slot)>,
         seed: bool,
-        called: &[u64],
-        partition: Option<Arc<[u8]>>,
     ) -> Result<Self, &'static str> {
         let mut stream = stream;
         let seed = if seed {
@@ -393,19 +404,18 @@ impl Binding {
         let places = if params.is_empty() {
             Vec::new()
         } else {
-            let service = Service::start(stream, !called.is_empty())
-                .map_err(|_| "the places helper did not start")?;
+            let called = params
+                .iter()
+                .any(|(_, slot)| !matches!(slot, Slot::Manager));
+            let service =
+                Service::start(stream, called).map_err(|_| "the places helper did not start")?;
             params
                 .into_iter()
-                .map(|param| {
+                .map(|(param, slot)| {
                     Box::new(Designation {
                         service: service.clone(),
                         param,
-                        slot: if called.contains(&param) {
-                            Slot::Called(partition.clone())
-                        } else {
-                            Slot::Manager
-                        },
+                        slot,
                         removes: true,
                         forks: true,
                         prefixes: Vec::new(),
@@ -510,6 +520,12 @@ pub unsafe extern "C" fn hirsel_core_places_call(
         } else {
             std::slice::from_raw_parts(input.data, input.len)
         };
+        if matches!(designation.slot, Slot::Hub { .. }) {
+            return Outcome {
+                value: DENIED,
+                ..Outcome::default()
+            };
+        }
         let called = matches!(designation.slot, Slot::Called(_));
         if !called && !designation.admits(request) {
             return Outcome {
@@ -531,6 +547,70 @@ pub unsafe extern "C" fn hirsel_core_places_call(
         } else {
             designation.frame(request)
         };
+        send_frame(
+            context,
+            designation,
+            grant,
+            frame,
+            end,
+            called.then(|| request[0]),
+            output,
+            site,
+        )
+    }
+}
+
+/// # Safety
+/// The running execution owns the Hub handle and the two value carriers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_hub_call(
+    context: *mut Context,
+    grant: u64,
+    input: *const hirsel_rt_kernel::process::View,
+    timeout_ms: u32,
+    output: *mut Buffer,
+    site: u64,
+) -> Outcome {
+    let start = std::time::Instant::now();
+    unsafe {
+        let d = designation(context, grant);
+        if !matches!(d.slot, Slot::Hub { serving: true }) {
+            return Outcome {
+                value: DENIED,
+                ..Outcome::default()
+            };
+        }
+        let input = *input;
+        if timeout_ms == 0 || input.len > 65_536 {
+            return Outcome {
+                value: if timeout_ms == 0 { 20 } else { 21 },
+                ..Outcome::default()
+            };
+        }
+        let timeout = timeout_ms.min(10_000);
+        let end = start + std::time::Duration::from_millis(u64::from(timeout));
+        let arg = if input.len == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(input.data, input.len)
+        };
+        let frame = bound::frame(d.param, timeout, arg);
+        send_frame(context, d, grant, frame, Some(end), None, output, site)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn send_frame(
+    context: *mut Context,
+    designation: &Designation,
+    grant: u64,
+    frame: Vec<u8>,
+    end: Option<std::time::Instant>,
+    delegate_op: Option<u8>,
+    output: *mut Buffer,
+    site: u64,
+) -> Outcome {
+    unsafe {
         let mut call = Call {
             operations: &OPERATIONS,
             frame,
@@ -558,12 +638,18 @@ pub unsafe extern "C" fn hirsel_core_places_call(
         }
         if outcome.error != IoError::OK {
             return Outcome {
-                value: if called { 24 } else { u64::from(UNAVAILABLE) },
+                value: if end.is_some() {
+                    24
+                } else {
+                    u64::from(UNAVAILABLE)
+                },
                 ..Outcome::default()
             };
         }
-        if called && outcome.value == 0 {
-            let Some((tag, payload)) = delegate::answer(request[0], &call.reply) else {
+        if let Some(op) = delegate_op
+            && outcome.value == 0
+        {
+            let Some((tag, payload)) = delegate::answer(op, &call.reply) else {
                 return Outcome {
                     value: 24,
                     ..Outcome::default()

@@ -224,6 +224,10 @@ impl Wire for EntryBinding {
         w.bytes(self.param.as_bytes());
         w.strings(&self.values);
         w.option(&self.policy, |w, hash| w.bytes(&hash.0));
+        w.option(&self.hub, |w, schemas| {
+            w.bytes(&schemas.argument);
+            w.bytes(&schemas.result);
+        });
     }
 
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
@@ -241,6 +245,12 @@ impl Wire for EntryBinding {
                     .try_into()
                     .map(ContentHash)
                     .map_err(|_| malformed("binding policy hash"))
+            })?,
+            hub: r.option(|r| {
+                Ok(hirsel_core_ir::normal::HubSchemas {
+                    argument: r.bytes()?,
+                    result: r.bytes()?,
+                })
             })?,
         })
     }

@@ -150,6 +150,7 @@ fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         net_rules,
         unix_roots,
         delegated_places,
+        hub_entries,
         secret_grants,
         cred_grants,
         foreign_grants,
@@ -192,6 +193,9 @@ fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         toolchain.image,
         toolchain.environment,
     ))?;
+    if !hub_entries.is_empty() {
+        tuple.extend(encode(&("hirsel.hub-entries.v1", hub_entries))?);
+    }
     if !delegated_places.is_empty() {
         tuple.extend(encode(&("hirsel.delegated-places.v1", delegated_places))?);
     }

@@ -27,6 +27,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from deploy_e2e_processes import descendants, fence_store_owner, store_holders
 from deploy_e2e_golden_manifest import SECRET_NAME, render_stack_manifest
 
 
@@ -170,41 +171,8 @@ def product_env(env):
     return env
 
 
-def store_holders(procs, store):
-    """The processes holding a descriptor inside Store directory `store`."""
-    holders = set()
-    for pid, _ in procs:
-        try:
-            fds = list(Path(f"/proc/{pid}/fd").iterdir())
-        except (FileNotFoundError, PermissionError):
-            continue
-        for fd in fds:
-            try:
-                target = os.readlink(fd)
-            except OSError:
-                continue
-            if target == str(store) or target.startswith(f"{store}/"):
-                holders.add(pid)
-    return holders
-
-
-def descendants(root_pid):
-    found, queue = [], [str(root_pid)]
-    while queue:
-        pid = queue.pop()
-        try:
-            children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
-            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-        except FileNotFoundError:
-            continue
-        queue.extend(children)
-        if pid != str(root_pid):
-            found.append((int(pid), [a.decode(errors="replace") for a in argv]))
-    return found
-
-
 @contextmanager
-def running_launcher(hirsel, state, env, log_path):
+def running_launcher(hirsel, state, env, log_path, idle_ms=300000):
     cmd = [
         str(hirsel),
         "dev",
@@ -218,7 +186,7 @@ def running_launcher(hirsel, state, env, log_path):
         "--set",
         "host.max_places=8",
         "--set",
-        "host.idle_ms=300000",
+        f"host.idle_ms={idle_ms}",
     ]
     with log_path.open("ab") as err_log:
         proc = subprocess.Popen(cmd, env=product_env(env), stdout=err_log, stderr=err_log)
@@ -428,7 +396,7 @@ def stop_process(proc):
             proc.wait(timeout=5)
 
 
-def run_golden_path(hirsel, work):
+def run_golden_path(hirsel, work, hub_calls_only=False):
     t0 = time.monotonic()
 
     def mark(label):
@@ -451,8 +419,9 @@ def run_golden_path(hirsel, work):
         TMPDIR=str(work),
     )
 
-    scaffold_dev(hirsel, env, work)
-    mark("called scaffolded Place from a path with a space")
+    if not hub_calls_only:
+        scaffold_dev(hirsel, env, work)
+        mark("called scaffolded Place from a path with a space")
 
     hub_grants = [
         "Clock",
@@ -461,7 +430,7 @@ def run_golden_path(hirsel, work):
         "Stderr",
         f"Secret:api_key=sealed:{SECRET_NAME} mac",
     ]
-    item_grants = ["Clock", "Random", "Tasks"]
+    item_grants = ["Clock", "Random", "Tasks", "Hub:vendor=attest", "Places:sessions=sessions"]
     sidecar_grants = ["Clock", "Random", "Tasks"]
 
     build_specs = [
@@ -471,6 +440,8 @@ def run_golden_path(hirsel, work):
         ("sidecar", "local/golden_sidecar@1/main/main", sidecar_grants),
         ("sidecar-v2", "local/golden_sidecar@1/main/main", sidecar_grants),
     ]
+    if hub_calls_only:
+        build_specs = [spec for spec in build_specs if not spec[0].endswith("-v2")]
     recipes = {}
     partial_stores = []
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -483,22 +454,25 @@ def run_golden_path(hirsel, work):
             recipes[name] = recipe
             partial_stores.append(partial)
     merge_code_stores(code_store, partial_stores)
-    hub_v1, hub_v2 = recipes["hub"], recipes["hub-v2"]
+    hub_v1 = recipes["hub"]
     item_v1 = recipes["item"]
-    sidecar_v1, sidecar_v2 = recipes["sidecar"], recipes["sidecar-v2"]
-    assert hub_v1 != hub_v2 and sidecar_v1 != sidecar_v2
-    mark("built 5 recipes")
+    sidecar_v1 = recipes["sidecar"]
+    mark(f"built {len(build_specs)} recipes")
 
     manifest_v1 = work / "stack-v1.hcfg"
     manifest_hub_v2 = work / "stack-hub-v2.hcfg"
     manifest_v2 = work / "stack-v2.hcfg"
-    for manifest, hub_recipe, hub_version, sidecar_recipe, sidecar_version in (
-        (manifest_v1, hub_v1, "1.0.0", sidecar_v1, "1.0.0"),
-        (manifest_hub_v2, hub_v2, "1.1.0", sidecar_v1, "1.0.0"),
-        (manifest_v2, hub_v2, "1.1.0", sidecar_v2, "1.1.0"),
-    ):
+    manifests = [(manifest_v1, hub_v1, "1.0.0", sidecar_v1, "1.0.0")]
+    if not hub_calls_only:
+        hub_v2, sidecar_v2 = recipes["hub-v2"], recipes["sidecar-v2"]
+        assert hub_v1 != hub_v2 and sidecar_v1 != sidecar_v2
+        manifests.extend([
+            (manifest_hub_v2, hub_v2, "1.1.0", sidecar_v1, "1.0.0"),
+            (manifest_v2, hub_v2, "1.1.0", sidecar_v2, "1.1.0"),
+        ])
+    for manifest, hub_recipe, hub_version, sidecar_recipe, sidecar_version in manifests:
         manifest.write_text(render_stack_manifest(
-            hub_recipe, hub_version, sidecar_recipe, sidecar_version, item_v1, "1.0.0",
+            hub_recipe, hub_version, sidecar_recipe, sidecar_version, item_v1, "1.0.0", sidecar_v1,
         ))
         run_cli(hirsel, env, "data", "check", manifest)
 
@@ -558,7 +532,9 @@ def run_golden_path(hirsel, work):
 
     with ExitStack() as stack:
         launcher_stack = stack.enter_context(ExitStack())
-        launcher_proc = launcher_stack.enter_context(running_launcher(hirsel, state, env, log_path))
+        launcher_proc = launcher_stack.enter_context(running_launcher(
+            hirsel, state, env, log_path, idle_ms=3000 if hub_calls_only else 300000,
+        ))
 
         contexts_file = config_home / "hirsel/contexts.json"
         assert contexts_file.is_file(), "hirsel login --local did not persist contexts.json"
@@ -678,6 +654,68 @@ def run_golden_path(hirsel, work):
         seed_v1 = ws_granted(hirsel, env, child_module, child_url, "main/get_seed")
         assert seed_v1 == ["v1", ITEM_KEY, ITEM_SEED], seed_v1
 
+        process = http_json(
+            f"http://{hub_addr}/spawn", method="POST",
+            headers={"X-Item-Key": ITEM_KEY, "X-Item-Seed": ITEM_SEED, "X-Item-Room": "process"},
+        )
+        assert process["status"] == "created", process
+        process_prefix = re.search(r"(/place/[^/]+)/hirsel$", process["base"]).group(1)
+        wait_ready(hub_addr, prefix=process_prefix, on_fail=diag)
+        births = [prefix.rsplit("/", 1)[1] for prefix in (child_prefix, process_prefix)]
+        assert births[0] != births[1]
+        sessions = {}
+        def hub_status_now():
+            return run_json(hirsel, env, "status", "--group", "hub", "--json")["result"]
+
+        for prefix, birth, forged in zip((child_prefix, process_prefix), births, reversed(births)):
+            if hub_calls_only:
+                # The child has a cached registration. Waking it via its own Front
+                # does not warm the owning Hub. Observe placement while it serves.
+                wait_ready(hub_addr, prefix=prefix, on_fail=diag)
+                procs = descendants(launcher_proc.pid)
+                pack = {pid for pid, argv in procs if argv and Path(argv[0]).name in {"pack_host", "hirsel-pack-host"}}
+                holders = store_holders(procs, state / "groups" / birth)
+                assert holders and (holders <= pack if prefix == child_prefix else holders.isdisjoint(pack)), (holders, pack)
+                cold = until("Hub never parked before child call", lambda: (row if (row := hub_status_now())["health"] == "Cold" else None))
+            answer = ws_granted(
+                hirsel, env, child_module, f"ws://{hub_addr}{prefix}/hirsel", "main/ask_hub", forged,
+            )
+            assert answer[:2] == [birth, forged], answer
+            session_key = (bytes([41]) + birth.encode("ascii") + b"\x02s1").hex()
+            sessions[session_key] = answer[2]
+            if hub_calls_only:
+                after = hub_status_now()
+                assert int(after["generation"]) == int(cold["generation"]) + 1, (cold, after)
+        observed = http_json(f"http://{hub_addr}/children", headers={"X-Sessions": "1"})
+        assert {r["key"]: r["base"].split("/")[-2] for r in observed} == sessions, observed
+        assert len(set(sessions.values())) == 2
+        if hub_calls_only:
+            mark("both child executions woke the Hub and created distinct birth-partitioned sessions")
+            key = (births[0] + "/debit-1").encode().hex()
+
+            def reserved_birth():
+                rows = http_json(f"http://{hub_addr}/children", headers={"X-Sessions": "1"})
+                return next((row["base"] for row in rows if row["key"] == key), None)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(ws_granted, hirsel, env, child_module, child_url, "main/ask_hub", "debit-1")
+                first = until("the application never reserved its debit", reserved_birth)
+                # The dedicated Hub owns exactly this Store in this launcher's process tree.
+                # Fence that process after an independent manager read sees the reservation.
+                fence_store_owner(launcher_proc.pid, state / "groups" / "hub", hub_status["digest"])
+                assert pending.result() == ["InDoubt", "", ""]
+            launcher_stack.close()
+            launcher_stack = stack.enter_context(ExitStack())
+            launcher_stack.enter_context(running_launcher(hirsel, state, env, log_path))
+            wait_ready(hub_addr, prefix=child_prefix, on_fail=diag)
+            assert reserved_birth() == first
+            explicit = ws_granted(hirsel, env, child_module, child_url, "main/ask_hub", "debit-1")
+            assert explicit == [births[0], "debit-1", "reserved"], explicit
+            rows = http_json(f"http://{hub_addr}/children", headers={"X-Sessions": "1"})
+            assert len(rows) == 3 and [r["base"] for r in rows if r["key"] == key] == [first], rows
+            mark("reply loss returned InDoubt and the explicit retry preserved the single reservation")
+            return
+
         assert (
             ws_call(
                 hirsel,
@@ -721,7 +759,9 @@ def run_golden_path(hirsel, work):
         groups = state / "groups"
         child_name = child_prefix.rsplit("/", 1)[-1]
         child_stores = {p.name for p in groups.iterdir() if re.fullmatch(r"c[a-z2-7]{40}", p.name)}
-        assert child_stores == {child_name}, child_stores
+        assert child_stores == set(births), child_stores
+        process_holders = store_holders(procs, groups / births[1])
+        assert process_holders and process_holders.isdisjoint(pack_hosts), (process_holders, procs)
         holders = store_holders(procs, groups / child_name)
         assert holders and holders <= pack_hosts, (holders, procs)
         mark(f"class child served Packed by pack host {sorted(holders)} at activation 1")
@@ -911,14 +951,13 @@ def run_golden_path(hirsel, work):
 
 
 def main():
-    hirsel = (
-        Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ["HIRSEL_TOOLCHAIN_BUNDLE"]) / "hirsel"
-    ).resolve()
+    args = [arg for arg in sys.argv[1:] if arg != "--hub-calls"]
+    hirsel = (Path(args[0]) if args else Path(os.environ["HIRSEL_TOOLCHAIN_BUNDLE"]) / "hirsel").resolve()
     with tempfile.TemporaryDirectory(
         prefix="deploy-golden-",
         dir=os.environ.get("HIRSEL_OPERATOR_TEST_ROOT"),
     ) as temp:
-        run_golden_path(hirsel, Path(temp).resolve())
+        run_golden_path(hirsel, Path(temp).resolve(), hub_calls_only="--hub-calls" in sys.argv[1:])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,16 @@
 //! Runner's immutable child-to-Hub call table for one serving activation.
 use super::launch_class::field;
 
+/// Runner host-only entry names in a child binding.
+pub fn valid_hub_entry(entry: &str) -> bool {
+    let bytes = entry.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubBindings {
     pub hub: String,
@@ -51,6 +61,28 @@ impl HubClassScope {
 }
 
 impl HubBindings {
+    /// Resolve a descriptor from Current(0) once the genesis Store reports its
+    /// activation. The source rows follow this header and keep their original bytes.
+    pub fn bind_genesis(bytes: &mut [u8], hub: &str, version: u64) -> bool {
+        let Some((length, rest)) = bytes.split_at_mut_checked(4) else {
+            return false;
+        };
+        if u32::from_le_bytes(length.try_into().expect("four bytes")) as usize != hub.len() {
+            return false;
+        }
+        let Some((name, rest)) = rest.split_at_mut_checked(hub.len()) else {
+            return false;
+        };
+        let Some(slot) = rest.get_mut(..8) else {
+            return false;
+        };
+        if name != hub.as_bytes() || slot != [0; 8] || version == 0 {
+            return false;
+        }
+        slot.copy_from_slice(&version.to_le_bytes());
+        true
+    }
+
     pub(super) fn encode_into(&self, out: &mut Vec<u8>) {
         field(out, self.hub.as_bytes());
         out.extend_from_slice(&self.activation.to_le_bytes());

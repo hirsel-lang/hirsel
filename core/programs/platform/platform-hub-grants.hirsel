@@ -3,7 +3,7 @@ type CalledSlot: send {
     template: Option[Inline[u8, 32]],
     parameter: String,
     position: u64,
-    target: String,
+    binding: launcher.Binding,
 }
 
 type HubGrants: send {
@@ -23,7 +23,7 @@ fn append_called_slots(
     bindings: List[launcher.Binding],
 ) -> Result[(), Refused] {
     for b in bindings {
-        if b.kind != Places || list.len(b.values) != 1u64 {
+        if (b.kind != Places && b.kind != Hub) || list.len(b.values) != 1u64 {
             continue
         }
         if option.is_some(unapproved_binding(ceiling, [clone(b)])) {
@@ -39,16 +39,137 @@ fn append_called_slots(
                 template,
                 parameter: string.from(b.param),
                 position: int.widen(b.slot),
-                target: string.from(b.values[0u64]),
+                binding: clone(b),
             ),
         )
     }
     Ok(())
 }
 
+fn needs_first_hub_description(begin: Bytes) -> bool {
+    let Some(RegisterAsk(_, spec, ..)) = operator.decode_ask(begin) else {
+        return false
+    }
+    for line in spec.classes {
+        for grant in line.ceiling {
+            if grant.kind == Hub {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn checked_hub_managers(begin: Bytes, bindings: List[launcher.Binding]) -> bool {
+    let Some(ask) = operator.decode_ask(begin) else {
+        return false
+    }
+    let spec = match ask {
+        RegisterAsk(_, registration, ..) => clone(registration),
+        BeginAsk(_, _, _, _, _, registration, _) => clone(registration),
+        _ => return true,
+    }
+    let mut called = false
+    for line in spec.classes {
+        for grant in line.ceiling {
+            if grant.kind == Hub || grant.kind == Places {
+                called = true
+            }
+        }
+    }
+    if !called {
+        return true
+    }
+    for line in spec.classes {
+        let mut count = 0u64
+        for binding in bindings {
+            if binding.kind == Places && binding.param == line.param && list.len(binding.values) == 0u64 {
+                count += 1u64
+            }
+        }
+        if count != 1u64 {
+            return false
+        }
+    }
+    true
+}
+
+fn first_hub_binding(
+    h: Host,
+    hub: String,
+    raw: Option[Bytes],
+    digest: Bytes,
+    summary: Option[launcher.Summary],
+) -> Result[Binding, Refused] waits {
+    let Some(body) = view raw else {
+        return Error(Denied("the Hub did not describe its entries"))
+    }
+    let Some(admitted) = view summary else {
+        return Error(Denied("missing Hub admission"))
+    }
+    let description = runner.decode_description(body) ?=> |_| Denied("invalid Hub Describe")
+    if description.digest != digest
+        || description.n_place != admitted.n_place
+        || description.target != admitted.target {
+        return Error(Denied("Describe does not match the admitted Hub"))
+    }
+    let Some(selected) = binding_of(description) else {
+        return Error(Denied("invalid Hub release identity"))
+    }
+    let _ = selected_hub_grants(h, hub, Some(clone(selected)))?
+    Ok(take selected)
+}
+
+fn selected_hub_entry(
+    binding: Option[Binding],
+    slot: launcher.Binding,
+) -> Option[runner.HubEntryBinding] {
+    if slot.kind != Hub || list.len(slot.values) != 1u64 {
+        return None
+    }
+    let Some(schemas) = view slot.hub else {
+        return None
+    }
+    let Some(selected) = view binding else {
+        return None
+    }
+    let Some(exports) = view selected.host_entries else {
+        return None
+    }
+    for export in exports {
+        let entry = view export.entry
+        if entry.name == slot.values[0u64] && entry.args == schemas.0 && entry.result == schemas.1 {
+            return Some(clone(entry))
+        }
+    }
+    None
+}
+
+fn valid_called_exports(selected: Option[Binding], bindings: List[launcher.Binding]) -> bool {
+    for slot in bindings {
+        if slot.kind == Hub && option.is_none(selected_hub_entry(selected, slot)) {
+            return false
+        }
+    }
+    true
+}
+
+fn hub_launch_grants(h: Host, hub: String) -> Result[HubGrants, Refused] waits {
+    let found = group_row(h, hub)?
+    let selected = match view found {
+        Some(g) => clone(g.open_binding),
+        None => None,
+    }
+    selected_hub_grants(h, hub, selected)
+}
+
 // The `ClassBound` list a Hub's serving launch carries (9424 §11.3). Refuses any live class
 // created before A4 (missing its `class_tags` routing entry).
-fn hub_launch_grants(h: Host, hub: String) -> Result[HubGrants, Refused] waits {
+fn selected_hub_grants(
+    h: Host,
+    hub: String,
+    selected: Option[Binding],
+) -> Result[HubGrants, Refused] waits {
     let reader = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
     let mut rows = st(store.scan(
@@ -68,6 +189,26 @@ fn hub_launch_grants(h: Host, hub: String) -> Result[HubGrants, Refused] waits {
         }
         if option.is_some(c.ending) {
             continue
+        }
+        for grant in c.ceiling {
+            if grant.kind != Hub {
+                continue
+            }
+            let Some(release) = view selected else {
+                return Error(Denied("missing Hub Describe"))
+            }
+            let Some(exports) = view release.host_entries else {
+                return Error(Denied("unregistered Hub entry"))
+            }
+            let name = grant.values[0u64]
+            if !list.any(
+                exports,
+                fn(export: runner.HubExport) -> bool {
+                    export.entry.name == name
+                },
+            ) {
+                return Error(Denied("unregistered Hub entry"))
+            }
         }
         let tag = runner.place_class_tag(k.hub, k.param)
         let registered = match st(store.get(reader, snap, h.t.class_tags, tag))? {
@@ -141,9 +282,16 @@ fn hub_launch_grants(h: Host, hub: String) -> Result[HubGrants, Refused] waits {
         let Some(source) = map.get(scopes, slot.source) else {
             return Error(Denied("missing calling class"))
         }
-        let Some(target) = map.get(scopes, slot.target) else {
-            // The target may have been retired since template admission.
-            continue
+        let endpoint: runner.HubEndpoint = if slot.binding.kind == Hub {
+            let Some(take entry) = selected_hub_entry(selected, slot.binding) else {
+                return Error(Denied("the Hub entry and child slot require equal registered codecs"))
+            }
+            HubEntry(take entry)
+        } else {
+            let Some(target) = map.get(scopes, slot.binding.values[0u64]) else {
+                continue
+            }
+            DelegatedPlaces(clone(target))
         }
         list.push(
             mut bindings,
@@ -152,7 +300,7 @@ fn hub_launch_grants(h: Host, hub: String) -> Result[HubGrants, Refused] waits {
                 source_template: slot.template,
                 parameter: string.from(slot.parameter),
                 position: slot.position,
-                endpoint: DelegatedPlaces(clone(target)),
+                endpoint: take endpoint,
             ),
         )
     }

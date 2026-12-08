@@ -10,7 +10,7 @@ type CalledGrant: codec + key + send {
     source_template: Option[Bytes],
     parameter: String,
     position: u64,
-    target: runner.HubClassScope,
+    target: runner.HubEndpoint,
 }
 
 type CallerWait: send = Awaiting | Cancelling | Abandoned
@@ -25,6 +25,7 @@ type PendingCall: send {
     local_end: u64,
     arg: Bytes,
     charged: u64,
+    refreshed: bool,
     stage: CallStage,
 }
 
@@ -64,7 +65,9 @@ fn begin_hub_session(mut h: Host) {
     for i in 0u64 .. 16u64 {
         session[i] = nonce[i]
     }
+    let relaunch = replace(mut h.calls.relaunch, map.new())
     h.calls = empty_hub_calls()
+    h.calls.relaunch = take relaunch
     h.calls.origin = origin
     h.calls.session = Some(session)
 }
@@ -99,25 +102,25 @@ fn call_class_scope(h: Host, id: ClassId) -> Result[runner.HubClassScope, u8] wa
     ))
 }
 
-fn delegated_target(
+fn granted_target(
     bindings: List[launcher.Binding],
     ceiling: List[operator.CeilingBinding],
     parameter: String,
     position: u64,
     source: String,
-) -> Result[String, u8] {
+) -> Result[launcher.Binding, u8] {
     for b in bindings {
         if int.widen(b.slot) != position
             || b.param != parameter
-            || b.kind != Places
+            || (b.kind != Places && b.kind != Hub)
             || list.len(b.values) != 1u64
-            || b.values[0u64] == source {
+            || (b.kind == Places && b.values[0u64] == source) {
             continue
         }
         if option.is_some(unapproved_binding(ceiling, [clone(b)])) {
             return Error(4u8)
         }
-        return Ok(string.from(b.values[0u64]))
+        return Ok(clone(b))
     }
     Error(4u8)
 }
@@ -127,7 +130,7 @@ type CalledSource: send {
     class: runner.HubClassScope,
     assembly: Bytes,
     template: Option[Bytes],
-    target: String,
+    target: launcher.Binding,
 }
 
 fn called_source(
@@ -177,7 +180,7 @@ fn called_source(
     }
     let target_name = match (view line.code, view row.class_template) {
         (Pinned(_), None) => match view row.class_called {
-            Some(slots) => delegated_target(slots, line.ceiling, parameter, position, class.param)?,
+            Some(slots) => granted_target(slots, line.ceiling, parameter, position, class.param)?,
             None => return Error(4u8),
         },
         (Published(roots, _), Some(recipe)) => {
@@ -188,7 +191,7 @@ fn called_source(
             if t.assembly != row.assembly || !template_allowed(t, line.ceiling, roots) {
                 return Error(4u8)
             }
-            delegated_target(t.bindings, line.ceiling, parameter, position, class.param)?
+            granted_target(t.bindings, line.ceiling, parameter, position, class.param)?
         },
         _ => return Error(4u8),
     }
@@ -248,10 +251,22 @@ fn current_call_grant(
             return Error(5u8)
         }
     }
-    let target = call_class_scope(
-        h,
-        ClassId(hub: string.from(source.hub), param: string.from(source.target)),
-    )?
+    let target: runner.HubEndpoint = if source.target.kind == Hub {
+        let Some(take entry) = selected_hub_entry(hub.open_binding, source.target) else {
+            return Error(4u8)
+        }
+        HubEntry(take entry)
+    } else {
+        DelegatedPlaces(
+            call_class_scope(
+                h,
+                ClassId(
+                    hub: string.from(source.hub),
+                    param: string.from(source.target.values[0u64]),
+                ),
+            )?,
+        )
+    }
     Ok(CalledGrant(
         hub: group_of(source.hub, hub.incarnation),
         activation: hub.activation,
@@ -271,7 +286,8 @@ fn hub_ready_child(h: Host, grant: CalledGrant) -> Option[launcher.Child] {
     let Some(run) = view v.run else {
         return None
     }
-    if serving_ready(h, grant.hub.name) != Some(run.gen)
+    if v.reprobe
+        || serving_ready(h, grant.hub.name) != Some(run.gen)
         || option.is_some(v.cut)
         || run.selected.assembly != grant.assembly
         || run.selected.activation != grant.activation {
@@ -287,7 +303,10 @@ fn class_has_hub_workers(h: Host, class: ClassId) -> bool noalloc {
             if call.grant.hub.name == class.hub
                 && (
                     call.grant.source.class_name == class.param
-                        || call.grant.target.class_name == class.param
+                        || match view call.grant.target {
+                            DelegatedPlaces(t) => t.class_name == class.param,
+                            HubEntry(_) => false
+                        }
                 ) {
                 return true
             }
@@ -392,6 +411,7 @@ fn issue_hub_call(
             local_end: deadline,
             arg: clone(field_bytes(packet, arg)),
             charged: charge,
+            refreshed: false,
             stage: Waiting,
         ),
     )
@@ -458,6 +478,15 @@ fn call_progress(h: Host, call: PendingCall) -> CallProgress waits {
 }
 
 fn schedule_hub_calls(mut h: Host, mut out: List[launcher.Request]) waits {
+    // Each reservation can dispatch at most once. Drain the last reservation
+    // before acquiring a new attachment nonce and resetting both counters.
+    if h.calls.reservation == 18446744073709551615u64
+        && map.len(h.calls.pending) == 0u64
+        && option.is_some(h.calls.session) {
+        h.calls.session = None
+        list.push(mut out, Hello)
+        return
+    }
     let mut ids: List[u64] = list.new()
     for (id, _) in h.calls.pending {
         list.push(mut ids, id)
@@ -520,10 +549,8 @@ fn installed_row(h: Host, table: runner.HubBindings, grant: CalledGrant) -> Opti
             (Some(hash), Some(want)) if bytebuf.view_inline(hash, 0, 32) == want => (),
             _ => continue,
         }
-        if let DelegatedPlaces(target) = view row.endpoint {
-            if target == grant.target {
-                return Some(int.narrow(i))
-            }
+        if row.endpoint == grant.target {
+            return Some(int.narrow(i))
         }
     }
     None
@@ -535,6 +562,45 @@ fn verify_call(h: Host, call: PendingCall, target: launcher.Child) -> Result[(),
         return Error(3u8)
     }
     Ok(())
+}
+
+// A newly published template may postdate the Hub's serving generation. Verify
+// its exact row in the table for a fresh launch before replacing a live Hub.
+fn refresh_published_binding(
+    mut h: Host,
+    target: launcher.Child,
+    id: u64,
+    mut out: List[launcher.Request],
+) -> bool waits {
+    let Some(call) = map.get(h.calls.pending, id) else {
+        return false
+    }
+    if call.refreshed || option.is_none(call.grant.source_template)
+        || group_has_hub_workers(h, target.group.name) {
+        return false
+    }
+    let Ok(HubGrants(table: Some(take rows), ..)) = hub_launch_grants(h, target.group.name) else {
+        return false
+    }
+    let mut table = take rows
+    table.activation = call.grant.activation
+    if option.is_none(installed_row(h, table, call.grant)) {
+        return false
+    }
+    let mut v = vol_read(h, target.group.name)
+    if v.reprobe || option.is_some(v.prep) || option.is_some(v.admit) {
+        return false
+    }
+    let Some(take saved) = map.remove(mut h.calls.pending, id) else {
+        return false
+    }
+    let mut waiting = take saved
+    waiting.refreshed = true
+    map.insert(mut h.calls.pending, id, take waiting)
+    v.reprobe = true
+    vol_put(mut h, target.group.name, take v)
+    list.push(mut out, SuspendServing(clone(target)))
+    true
 }
 
 fn installed_hub_bindings(
@@ -565,7 +631,7 @@ fn installed_hub_bindings(
         }
     }
     for id in ids {
-        let checked: Result[u32, u8] = {
+        let checked: Result[Option[u32], u8] = {
             let Some(call) = map.get(h.calls.pending, id) else {
                 continue
             }
@@ -574,16 +640,21 @@ fn installed_hub_bindings(
             } else if let Error(tag) = verify_call(h, call, child) {
                 Error(tag)
             } else if let Some(t) = view table {
-                match installed_row(h, t, call.grant) {
-                    Some(i) => Ok(i),
-                    None => Error(4u8)
-                }
+                Ok(installed_row(h, t, call.grant))
+            } else if list.len(raw) == 0u64 {
+                Ok(None)
             } else {
                 Error(4u8)
             }
         }
         let binding = match checked {
-            Ok(index) => index,
+            Ok(Some(index)) => index,
+            Ok(None) => {
+                if !refresh_published_binding(mut h, child, id, mut out) {
+                    release_hub_call(mut h, id, b"\x04", mut out)
+                }
+                continue
+            },
             Error(tag) => {
                 release_hub_call(mut h, id, place_tag(tag), mut out)
                 continue
@@ -675,7 +746,17 @@ fn hub_answer(
                     && s.class == g.source
                     && s.assembly == g.source_assembly
                     && s.template == g.source_template
-                    && s.target == g.target.class_name,
+                    && match view g.target {
+                        DelegatedPlaces(
+                            t,
+                        ) => s.target.kind == Places
+                            && s.target.values == [string.from(t.class_name)],
+                        HubEntry(
+                            e,
+                        ) => s.target.kind == Hub
+                            && s.target.values == [string.from(e.name)]
+                            && s.target.hub == Some((clone(e.args), clone(e.result))),
+                    },
                 Error(_) => false,
             }
         } else if let Forwarded(_, _, Awaiting) = view call.stage {
@@ -684,18 +765,27 @@ fn hub_answer(
             false
         }
     }
-    let (source_class, target_class, caller_name) = {
+    let (classes, caller_name, reply_bound) = {
         let Some(call) = map.get(h.calls.pending, id) else {
             return
         }
         let g = view call.grant
-        (
-            ClassId(hub: string.from(g.hub.name), param: string.from(g.source.class_name)),
-            ClassId(hub: string.from(g.hub.name), param: string.from(g.target.class_name)),
-            string.from(call.child.group.name),
-        )
+        let mut classes: List[
+            ClassId,
+        ] = [ClassId(hub: string.from(g.hub.name), param: string.from(g.source.class_name))]
+        let bound = match view g.target {
+            DelegatedPlaces(t) => {
+                list.push(
+                    mut classes,
+                    ClassId(hub: string.from(g.hub.name), param: string.from(t.class_name)),
+                )
+                65536u64
+            },
+            HubEntry(e) => e.reply_max,
+        }
+        (take classes, string.from(call.child.group.name), bound)
     }
-    let body = if allowed && list.len(reply) > 0u64 && list.len(reply) <= 65537u64 {
+    let body = if allowed && list.len(reply) > 0u64 && list.len(reply) - 1u64 <= reply_bound {
         if definitive || reply[0u64] == 0u8 || reply == b"\x17" || reply == b"\x18" {
             take reply
         } else {
@@ -706,7 +796,7 @@ fn hub_answer(
     }
     release_hub_call(mut h, id, take body, mut out)
     let now = Now(wall_ms: h.observed_ms, mono_ns: h.observed_mono_ns)
-    for class in [source_class, target_class] {
+    for class in classes {
         let driven = match class_record(h, class) {
             Ok(Some(c)) if option.is_some(c.ending) => class_drive(mut h, class, mut out),
             Error(take e) => Error(take e),

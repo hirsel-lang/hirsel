@@ -6,6 +6,8 @@ type HubApp: send {
     banner: String,
     api_key: Secret,
     items: places.Places,
+    process_items: places.Places,
+    sessions: places.Places,
 }
 
 fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
@@ -38,9 +40,56 @@ fn get_note(
     Ok(runner.Answer(value: take found, covers: runner.covers()))
 }
 
-fn place(mut reg: runner.Registry[(), Handles]) -> Result[(), runner.RegisterError] {
+fn place(mut reg: runner.Registry[places.Places, Handles]) -> Result[(), runner.RegisterError] {
     runner.query(mut reg, code.describe(get_note), runner.slots(), 65536u64, runner.DEFAULT_STEPS)?
-    runner.transact_recovered(mut reg, code.describe(put_note), 65536u64, runner.DEFAULT_STEPS)
+    runner.transact_recovered(mut reg, code.describe(put_note), 65536u64, runner.DEFAULT_STEPS)?
+    runner.hub_entry(mut reg, "attest", code.describe(attest), 524288u64, runner.DEFAULT_STEPS)
+}
+
+fn attest(
+    ledger: places.Places,
+    caller: places.PlaceKey,
+    take claim: String,
+) -> Result[(String, String), Capacity] waits {
+    if claim == "debit-1" {
+        let mut operation = string.from(places.key_text(caller))
+        string.push(mut operation, "/debit-1")
+        match result.unwrap(places.ensure(ledger, string.as_bytes(operation), b"1")) {
+            Created(_) => {
+                // Hold the first reply after the unit reservation commits. The host
+                // cancels this worker at the call deadline or fences its execution.
+                let (hold, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
+                let _ = channel.receive(wait)
+                let _ = take hold
+            },
+            Exists(_) => (),
+        }
+    }
+    Ok((string.from(places.key_text(caller)), take claim))
+}
+
+fn mint_attest(ledger: places.Places, _handles: Handles, _input: ()) -> Result[places.Places, Capacity] {
+    Ok(ledger)
+}
+
+fn hub_grants(ledger: places.Places) -> runner.Grants[places.Places, Handles, places.Places] {
+    let mut entries = runner.triggers.empty_entries()
+    let named = result.unwrap(runner.triggers.hub_entry(code.describe(attest)))
+    result.unwrap(runner.triggers.allow(mut entries, named))
+    runner.Grants(
+        attempt: None,
+        call: Some(runner.CallMint(
+            mint: runner.Mint(
+                seed: ledger,
+                mint: mint_attest,
+                mint_bytes: 65536u64,
+                mint_steps: runner.DEFAULT_STEPS,
+            ),
+            entries: take entries,
+        )),
+        claim: None,
+        bind: None,
+    )
 }
 
 fn flag_value(a: Args, flag: String, fallback: String) -> String {
@@ -71,14 +120,20 @@ fn hmac_hex(key: Secret, data: Bytes) -> String {
 }
 
 fn hub_connect(seed: HubApp) -> HubApp {
-    HubApp(banner: string.from(seed.banner), api_key: secret.share(seed.api_key), items: seed.items)
+    HubApp(
+        banner: string.from(seed.banner),
+        api_key: secret.share(seed.api_key),
+        items: seed.items,
+        process_items: seed.process_items,
+        sessions: seed.sessions,
+    )
 }
 
 fn info_route(
     _req: std.http.Request,
     _scratch: Region,
     mut _out: std.http.Responder,
-    state: runner.HttpConnection[(), Handles, HubApp],
+    state: runner.HttpConnection[places.Places, Handles, HubApp],
 ) -> Result[std.http.Outcome, std.http.HandlerError] {
     let app = runner.http_app(state)
     let message = "v2:\(app.banner)"
@@ -91,7 +146,7 @@ fn spawn_route(
     req: std.http.Request,
     _scratch: Region,
     mut _out: std.http.Responder,
-    state: runner.HttpConnection[(), Handles, HubApp],
+    state: runner.HttpConnection[places.Places, Handles, HubApp],
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let app = runner.http_app(state)
     let Some(key) = std.http.field(req, b"x-item-key") else {
@@ -100,7 +155,11 @@ fn spawn_route(
     let Some(seed) = std.http.field(req, b"x-item-seed") else {
         return Ok(Reply(std.http.response(400u16, b"missing x-item-seed", false)?))
     }
-    match places.ensure(app.items, key, seed) {
+    let class = match std.http.field(req, b"x-item-room") {
+        Some(v) if v == b"process" => app.process_items,
+        _ => app.items
+    }
+    match places.ensure(class, key, seed) {
         Ok(Created(reach)) => {
             let body = "{\"status\":\"created\",\"base\":\"\(reach.base)\"}"
             Ok(Reply(std.http.response(200u16, string.into_bytes(take body), false)?))
@@ -114,13 +173,22 @@ fn spawn_route(
 }
 
 fn children_route(
-    _req: std.http.Request,
+    req: std.http.Request,
     _scratch: Region,
     mut _out: std.http.Responder,
-    state: runner.HttpConnection[(), Handles, HubApp],
+    state: runner.HttpConnection[places.Places, Handles, HubApp],
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let app = runner.http_app(state)
-    let Ok(rows) = places.list(app.items, None, 16u32) else {
+    let sessions = match std.http.field(req, b"x-sessions") {
+        Some(v) => v == b"1",
+        None => false
+    }
+    let class = if sessions {
+        app.sessions
+    } else {
+        app.items
+    }
+    let Ok(rows) = places.list(class, None, 16u32) else {
         return Ok(Reply(std.http.response(500u16, b"places.list refused", false)?))
     }
     let mut body = string.from("[")
@@ -130,7 +198,13 @@ fn children_route(
             string.push(mut body, ",")
         }
         first = false
-        let key_text = result.unwrap(string.from_utf8(std.http.copy_bytes(row.key)))
+        let key_text = if sessions {
+            let mut hex = string.new()
+            std.hex.encode(mut hex, row.key)
+            take hex
+        } else {
+            result.unwrap(string.from_utf8(std.http.copy_bytes(row.key)))
+        }
         string.push(mut body, "{\"key\":\"\(key_text)\",\"base\":\"\(row.reach.base)\"}")
     }
     string.push(mut body, "]")
@@ -142,9 +216,11 @@ fn hub_http(
     errors: Stderr,
     api_key: Secret,
     items: places.Places,
-) -> runner.PlaceHttp[(), Handles, HubApp] {
+    process_items: places.Places,
+    sessions: places.Places,
+) -> runner.PlaceHttp[places.Places, Handles, HubApp] {
     let mut raw: std.router.Builder[
-        runner.HttpConnection[(), Handles, HubApp],
+        runner.HttpConnection[places.Places, Handles, HubApp],
     ] = std.router.builder()
     result.unwrap(std.router.add(mut raw, "GET", "/info", std.router.raw(info_route)))
     result.unwrap(std.router.add(mut raw, "POST", "/spawn", std.router.raw(spawn_route)))
@@ -184,6 +260,8 @@ fn hub_http(
         banner: flag_value(a, "--banner", "default"),
         api_key: secret.share(api_key),
         items,
+        process_items,
+        sessions,
     )
     runner.PlaceHttp(
         raw: take raw,
@@ -219,8 +297,9 @@ fn place_setup(
     random: Random,
     tasks: Tasks,
     args: Args,
-    take http: Option[runner.PlaceHttp[(), Handles, HubApp]],
-) -> Result[runner.HostedConfig[(), Handles, (), HubApp], Exit] {
+    ledger: places.Places,
+    take http: Option[runner.PlaceHttp[places.Places, Handles, HubApp]],
+) -> Result[runner.HostedConfig[places.Places, Handles, places.Places, HubApp], Exit] {
     Ok(runner.HostedConfig(
         directory: dir,
         sizes: store.default_settings(),
@@ -237,7 +316,7 @@ fn place_setup(
         random,
         stop: runner.Stop(lag_ms: 0u64, grace_ms: 2000u64),
         wire: None,
-        grants: None,
+        grants: Some(hub_grants(ledger)),
         triggers: None,
         idle: None,
         http: take http,
@@ -254,6 +333,8 @@ pub fn main(
     errors: Stderr,
     api_key: Secret,
     items: places.Places,
+    process_items: places.Places,
+    sessions: places.Places,
 ) -> Result[(), Exit] waits {
     let Some(
         _,
@@ -268,7 +349,7 @@ pub fn main(
     let _ = errors
     let _ = secret.share(api_key)
     let _ = items
-    runner.store_hosted(place_setup(dir, clock, random, tasks, args, None)?)
+    runner.store_hosted(place_setup(dir, clock, random, tasks, args, sessions, None)?)
 }
 
 fn serve(
@@ -280,9 +361,19 @@ fn serve(
     errors: Stderr,
     api_key: Secret,
     items: places.Places,
+    process_items: places.Places,
+    sessions: places.Places,
 ) -> Result[(), Exit] waits {
     runner.serve_hosted(
         args,
-        place_setup(dir, clock, random, tasks, args, Some(hub_http(args, errors, api_key, items)))?,
+        place_setup(
+            dir,
+            clock,
+            random,
+            tasks,
+            args,
+            sessions,
+            Some(hub_http(args, errors, api_key, items, process_items, sessions)),
+        )?,
     )
 }

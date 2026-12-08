@@ -98,6 +98,16 @@ impl HubCalls {
 }
 
 impl<I: Images> Launcher<I> {
+    pub(super) fn read_hub_bindings(&mut self, child: Child) {
+        let table = self
+            .supervisor
+            .hub_bindings
+            .get(&child)
+            .map(|table| table.bytes.clone())
+            .unwrap_or_default();
+        self.emit(Event::InstalledHubBindings(child, table));
+    }
+
     pub(super) fn forward_hub(&mut self, child: Child, command: &HostCommand, call: &HubCall) {
         let refusal = match self.hub_calls.reserve(&child, call) {
             Admission::Ignore => return,

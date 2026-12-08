@@ -399,6 +399,9 @@ unsafe extern "C" fn invoke(
             if req.is(GrantKind::TelemetrySource) {
                 return stopped(run, "the Telemetry Unit is outside every tape");
             }
+            if req.is(GrantKind::Hub) {
+                return stopped(run, "Hub grant recording and replay are unavailable");
+            }
             if req.is(GrantKind::Places) || req.is(GrantKind::Seed) {
                 return stopped(
                     run,

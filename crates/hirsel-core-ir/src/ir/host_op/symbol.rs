@@ -41,6 +41,7 @@ impl HostOp {
             }
             Self::AdmitModule => native_import::hirsel_core_admit_module,
             Self::CompileModule => native_import::hirsel_core_compile_module,
+            Self::HubCall => native_import::hirsel_core_hub_call,
             Self::PlacesCall => native_import::hirsel_core_places_call,
             Self::PlacesNarrow => native_import::hirsel_core_places_narrow,
             Self::SeedRead => native_import::hirsel_core_seed_read,

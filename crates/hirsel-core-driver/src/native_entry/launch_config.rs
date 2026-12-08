@@ -84,7 +84,7 @@ fn places(parameters: &[hirsel_core_net::LaunchParameter]) -> Option<hirsel_laun
     use hirsel_core_ids::launch::GrantKind;
     parameters
         .iter()
-        .any(|requirement| matches!(requirement.kind(), GrantKind::Places | GrantKind::Seed))
+        .any(|requirement| requirement.uses_places_stream())
         .then(|| hirsel_launch::PlacesService {
             seed: parameters
                 .iter()
@@ -95,6 +95,7 @@ fn places(parameters: &[hirsel_core_net::LaunchParameter]) -> Option<hirsel_laun
                     matches!(
                         param.binding,
                         hirsel_core_net::LaunchBinding::DelegatedPlaces(_)
+                            | hirsel_core_net::LaunchBinding::Hub(Some(_))
                     )
                 })
                 .map(|(position, param)| (position, param.name.clone()))

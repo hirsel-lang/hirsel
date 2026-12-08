@@ -85,6 +85,7 @@ fn fixed_class_projects_the_verified_secret_slots() {
             param: name.into(),
             values: vec!["sealed:churn_pin".into(), "mac".into()],
             policy: None,
+            hub: None,
         })
         .collect::<Vec<_>>();
     assert_eq!(summary.bindings, expected);

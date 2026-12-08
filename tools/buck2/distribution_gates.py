@@ -486,6 +486,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                   "tools/tests/fixtures/store-recovery-release/hirsel.hcfg"],
                             files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
     golden_fixtures = ["tools/tests/deploy_e2e_golden_manifest.py",
+                       "tools/tests/deploy_e2e_processes.py",
                        "tools/tests/fixtures/deploy-golden-path/hub/hirsel.hcfg",
                        "tools/tests/fixtures/deploy-golden-path/hub/main.hirsel",
                        "tools/tests/fixtures/deploy-golden-path/hub-v2/hirsel.hcfg",
@@ -494,10 +495,11 @@ def distribution_gates(out, call, Raw, reads, slots):
                        "tools/tests/fixtures/deploy-golden-path/item/main.hirsel",
                        "tools/tests/fixtures/deploy-golden-path/sidecar/hirsel.hcfg",
                        "tools/tests/fixtures/deploy-golden-path/sidecar/main.hirsel"]
-    out.append("\n" + call("hirsel_script_test", name="core-deploy-e2e-golden-path",
-                            script="tools/tests/deploy_e2e_golden_path.py", host=True,
-                            data=golden_fixtures,
-                            files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
+    for name, args in [("core-deploy-e2e-golden-path", []), ("core-hub-calls", ["--hub-calls"])]:
+        out.append("\n" + call("hirsel_script_test", name=name, args=args,
+                               script="tools/tests/deploy_e2e_golden_path.py", host=True,
+                               data=golden_fixtures,
+                               files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
     out.append("\n" + call("hirsel_script_test", name="directory-place-fork",
                             script="tools/tests/directory_fork.py", host=True,
                             extra_env={"HIRSEL_TEST_OPERATOR_ROOT": "1"},

@@ -101,7 +101,7 @@ impl CheckRequest {
         libraries: Option<&Path>,
         store: &Path,
     ) -> io::Result<Self> {
-        let mut packages = Self::library_packages(libraries, app.needs_std())?;
+        let mut packages = Self::library_packages(libraries, app.needs_std()?)?;
         packages.extend(app.dependencies);
         packages.push(app.package);
         Ok(Self {

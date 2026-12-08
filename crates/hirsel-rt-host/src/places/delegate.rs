@@ -111,13 +111,7 @@ pub(super) fn frame(d: &Designation, request: &[u8]) -> Result<Vec<u8>, u8> {
     if body.len() > MAX {
         return Err(TOO_LARGE);
     }
-    let mut frame = Vec::with_capacity(body.len() + 21);
-    frame.push(9);
-    frame.extend_from_slice(&d.param.to_le_bytes());
-    frame.extend_from_slice(&10_000u32.to_le_bytes());
-    frame.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    frame.extend_from_slice(&body);
-    Ok(frame)
+    Ok(super::bound::frame(d.param, 10_000, &body))
 }
 
 fn word(input: &mut &[u8]) -> Option<u32> {

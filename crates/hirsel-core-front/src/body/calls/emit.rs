@@ -102,7 +102,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 });
             }
         }
-        if !g.generics.is_empty() && g.body.is_none() && flags & crate::FN_CORE != 0 {
+        if !g.generics.is_empty()
+            && g.body.is_none()
+            && flags & crate::FN_CORE != 0
+            && hub_codec_body(&g.path).is_none()
+        {
             self.gap(n, "this generic core operation is not built");
             return None;
         }

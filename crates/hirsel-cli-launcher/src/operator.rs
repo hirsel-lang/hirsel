@@ -34,7 +34,7 @@ impl CeilingBinding {
         use hirsel_core_ids::launch::GrantKind::*;
         let kind = hirsel_pkg::grant::GRANT_NAMES[self.kind as usize];
         match self.kind {
-            Secret | Cred | Places => format!(
+            Secret | Cred | Places | Hub => format!(
                 "{kind}:{}={}",
                 self.parameter.as_deref().unwrap_or_default(),
                 self.values.join(" ")

@@ -58,7 +58,25 @@ pub(super) fn class_json(
     }) {
         warnings.push("tls_send: the peer can echo secret bytes back to this code");
     }
-    json!({
+    let mut calls = Vec::new();
+    for grant in &class.ceiling {
+        let (Some(parameter), [name]) = (&grant.parameter, grant.values.as_slice()) else {
+            continue;
+        };
+        match grant.kind {
+            GrantKind::Hub => calls.push(json!({
+                "parameter": parameter, "hub": app, "entry": name, "max_argument_bytes": 65536,
+                "max_reply_bytes": 65536,
+                "flow": "The child can send anything it can read and receive anything the Hub returns, within the entry's reply limit."
+            })),
+            GrantKind::Places => calls.push(json!({
+                "parameter": parameter, "hub": app, "class": name, "methods": ["ensure", "list"],
+                "partition": "child birth", "charged_to": name
+            })),
+            _ => {}
+        }
+    }
+    let mut shown = json!({
         "param": class.param,
         "code": code,
         "ceiling": class.ceiling.iter().map(|grant| grant.text()).collect::<Vec<_>>(),
@@ -68,7 +86,11 @@ pub(super) fn class_json(
         "children": if string_counts { json!(class.children.to_string()) } else { json!(class.children) },
         "memory_bytes": class.memory.map(|v| v.to_string()),
         "retire": disposal_name(class.retire),
-    })
+    });
+    if !calls.is_empty() {
+        shown["calls"] = calls.into();
+    }
+    shown
 }
 
 /// The decision a held request awaits, as `hirsel op decide` and State print it.

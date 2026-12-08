@@ -654,10 +654,27 @@ impl PackageDir {
         Ok(())
     }
 
-    pub fn needs_std(&self) -> bool {
-        std::iter::once(&self.package)
-            .chain(&self.dependencies)
+    pub fn needs_std(&self) -> io::Result<bool> {
+        let packages = std::iter::once(&self.package).chain(&self.dependencies);
+        if packages
+            .clone()
             .any(|package| package.dependencies.contains(&PackageId::v1("std")))
+        {
+            return Ok(true);
+        }
+        // A core-only caller of places.hub_call also links the standard value
+        // codec. Loading the toolchain modules adds no source namespace edge.
+        for source in packages.flat_map(|p| &p.sources) {
+            if source.foreign.is_none()
+                && source
+                    .read()?
+                    .windows(b"hub_call".len())
+                    .any(|name| name == b"hub_call")
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

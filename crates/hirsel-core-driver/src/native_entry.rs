@@ -252,6 +252,7 @@ pub fn policy(
         &[hirsel_core_net::SecretGrant],
         &[hirsel_core_net::CredGrant],
         &std::collections::BTreeMap<String, String>,
+        &std::collections::BTreeMap<String, String>,
     ),
     Option<&hirsel_core_net::EnvPatterns>,
     &[String],
@@ -271,6 +272,7 @@ pub fn policy(
             &options.secret_grants,
             &options.cred_grants,
             &options.delegated_places,
+            &options.hub_entries,
         ),
         options.env_patterns.as_ref(),
         &options.directories,
@@ -298,6 +300,11 @@ pub fn launch_plan(
     use hirsel_core_net::{LaunchBinding, LaunchParameter, MaskedGrant};
     crate::native::recipe_grants::refuse_unmatched_grants(identity, parameters, options)?;
     crate::native::recipe_grants::refuse_ungranted_foreign(parameters, options)?;
+    if !options.hub_entries.is_empty() && (options.recording || options.replay.is_some()) {
+        return Err(NativeStop::Entry(
+            "recording a Hub slot is unsupported".into(),
+        ));
+    }
     if !options.delegated_places.is_empty() && (options.recording || options.replay.is_some()) {
         return Err(NativeStop::Entry(
             "recording a delegated Places slot is unsupported".into(),
@@ -370,6 +377,7 @@ pub fn launch_plan(
                     Some(target) => LaunchBinding::DelegatedPlaces(target.clone()),
                     None => LaunchBinding::Places,
                 },
+                GrantKind::Hub => LaunchBinding::Hub(options.hub_entries.get(&p.name).cloned()),
                 GrantKind::Seed => LaunchBinding::Seed,
                 GrantKind::TelemetrySource => LaunchBinding::TelemetrySource,
                 other => LaunchBinding::Masked {

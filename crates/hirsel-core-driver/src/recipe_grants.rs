@@ -16,6 +16,7 @@ pub struct EntryBinding {
     pub param: String,
     pub values: Vec<String>,
     pub policy: Option<ContentHash>,
+    pub hub: Option<hirsel_core_ir::normal::HubSchemas>,
 }
 
 pub(super) fn entry_bindings(
@@ -39,6 +40,21 @@ pub(super) fn entry_bindings(
                 parameter.name
             ));
         }
+        if grant.kind == GrantKind::Hub
+            && (!matches!(grant.values.as_slice(), [] | [_])
+                || grant
+                    .values
+                    .first()
+                    .is_some_and(|s| !hirsel_core_ids::launch::valid_hub_entry(s))
+                || parameter.hub.is_none()
+                || grant.policy.is_some()
+                || grant.archive.is_some())
+        {
+            return Err(format!(
+                "invalid Hub binding for parameter {}",
+                parameter.name
+            ));
+        }
         // Host-installed Places and Seed parameters have no recipe values. Catalog
         // still needs their exact slots to authorize a child's request.
         if matches!(grant.kind, GrantKind::Places | GrantKind::Seed)
@@ -50,6 +66,7 @@ pub(super) fn entry_bindings(
                 param: parameter.name.clone(),
                 values: grant.values.clone(),
                 policy: grant.policy,
+                hub: parameter.hub.clone(),
             });
         }
     }
@@ -100,6 +117,12 @@ pub fn grant_units(recipe: &Recipe) -> BTreeSet<String> {
             GrantKind::Net | GrantKind::Env | GrantKind::Foreign | GrantKind::Loader => {
                 units.extend(grant.values.iter().map(|v| format!("{name}={v}")));
             }
+            GrantKind::Hub => units.extend(
+                grant
+                    .values
+                    .iter()
+                    .map(|entry| format!("Hub[{}]={entry}", grant.ordinal)),
+            ),
             // The program's own arguments, which every release reads.
             GrantKind::Args => {}
             _ => units.extend(grant.values.iter().cloned()),
@@ -186,6 +209,21 @@ pub(crate) fn refuse_unmatched_grants(
             (options.sim_providers.telemetry.is_some()
                 && counts[GrantKind::Telemetry as usize] == 0)
                 .then(|| "--grant SimTelemetry".to_owned())
+        })
+        .or_else(|| {
+            options
+                .hub_entries
+                .keys()
+                .find(|name| {
+                    parameters
+                        .iter()
+                        .filter(|p| {
+                            p.name == **name && p.ty == "core@1/places/Hub" && p.hub.is_some()
+                        })
+                        .count()
+                        != 1
+                })
+                .map(|name| format!("--grant Hub:{name}"))
         })
         .or_else(|| {
             options

@@ -878,7 +878,7 @@ fn compile(
         hirsel_core_driver::installation::installed_packages,
     )?;
     let store = tempfile::tempdir()?;
-    let needs_std = app.needs_std();
+    let needs_std = app.needs_std()?;
     let mut request = hirsel_core_driver::CheckRequest::from_app(app, None, store.path())?;
     request.entry = None;
     let mut meter = hirsel_core_driver::Meter::new(false);

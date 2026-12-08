@@ -129,6 +129,7 @@ impl HostOp {
             | Self::CompilerCheckLibraryInput
             | Self::CompilerReadSource => &[GrantKind::Compiler],
             Self::PlacesCall | Self::PlacesNarrow => &[GrantKind::Places],
+            Self::HubCall => &[GrantKind::Hub],
             Self::SeedRead => &[GrantKind::Seed],
             Self::PlacesScope => &[GrantKind::Places],
             Self::CredFetch => &[GrantKind::Cred],

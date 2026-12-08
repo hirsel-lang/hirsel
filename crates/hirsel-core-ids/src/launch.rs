@@ -72,7 +72,7 @@ pub const HUB_BINDINGS_FD: i32 = 16;
 pub const MAX_HUB_BINDINGS: u64 = 1 << 20;
 pub const MAX_RETENTION_DELIVERY: u64 = 16 << 20;
 /// CAP-4 grant names in runtime ABI order.
-pub const GRANT_NAMES: [&str; 21] = [
+pub const GRANT_NAMES: [&str; 22] = [
     "Dir",
     "Net",
     "Clock",
@@ -94,6 +94,7 @@ pub const GRANT_NAMES: [&str; 21] = [
     "Seed",
     "Telemetry",
     "TelemetrySource",
+    "Hub",
 ];
 
 /// The CAP-4 grant kinds; the discriminant is the runtime ABI byte.
@@ -125,6 +126,7 @@ pub enum GrantKind {
     /// The read side of every sink. No configuration names it: the host supplies it to
     /// the Telemetry Unit, the only entry that may declare it (CAP-11).
     TelemetrySource = 20,
+    Hub = 21,
 }
 
 impl GrantKind {
@@ -143,7 +145,7 @@ impl GrantKind {
         Self::Telemetry,
     ];
 
-    const KINDS: [Self; 21] = [
+    const KINDS: [Self; 22] = [
         Self::Dir,
         Self::Net,
         Self::Clock,
@@ -165,6 +167,7 @@ impl GrantKind {
         Self::Seed,
         Self::Telemetry,
         Self::TelemetrySource,
+        Self::Hub,
     ];
 
     pub fn from_tag(tag: u8) -> Option<Self> {
@@ -444,7 +447,9 @@ mod launch_class;
 pub use launch_class::LaunchClass;
 #[path = "launch_hub.rs"]
 mod launch_hub;
-pub use launch_hub::{HubBinding, HubBindings, HubClassScope, HubEndpoint, HubEntryBinding};
+pub use launch_hub::{
+    HubBinding, HubBindings, HubClassScope, HubEndpoint, HubEntryBinding, valid_hub_entry,
+};
 
 impl Metadata {
     #[cfg(any(target_os = "linux", target_os = "macos"))]

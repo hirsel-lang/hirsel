@@ -55,6 +55,7 @@ pub fn kind(name: &str) -> Option<u8> {
 /// are declared in core's `places` module; every other grant is in the prelude.
 pub fn kind_of_type(ty: &str) -> Option<u8> {
     match ty {
+        "core@1/places/Hub" => kind("Hub"),
         "core@1/places/Places" => kind("Places"),
         "core@1/places/Seed" => kind("Seed"),
         _ => ty.strip_prefix("core@1/core/").and_then(kind),

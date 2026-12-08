@@ -208,6 +208,7 @@ fn module_options(
         net_rules: Vec::new(),
         unix_roots: BTreeMap::new(),
         delegated_places: BTreeMap::new(),
+        hub_entries: BTreeMap::new(),
         secret_grants: Vec::new(),
         cred_grants: Vec::new(),
         foreign_grants: BTreeSet::new(),

@@ -438,3 +438,103 @@ pub fn main(sessions: places.Places) -> Result[(), Exit] waits {
     observer.join().unwrap();
     assert!(output.status.success(), "{output:?}");
 }
+
+/// A compiled caller names a Hub slot. Observe its serialized requests at the
+/// executor endpoint and inject a malformed success and loss after dispatch.
+#[test]
+fn typed_hub_calls_use_only_the_bound_slot_and_canonical_payload() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(
+        app.join("hirsel.hcfg"),
+        r#"pkg_v1.Package(
+        name: "local/calling", version: "1.0.0", min_hirsel: "0.4.4",
+        charge: ChargeV1, dependencies: [], sources: [("main.hirsel", "main")],
+    )"#,
+    )
+    .unwrap();
+    std::fs::write(app.join("main.hirsel"), r#"
+pub fn main(args: Args, vendor: places.Hub[u16, u32], mirror: places.Hub[u16, u32]) -> Result[(), Exit] waits {
+    let ask: fn(places.Hub[u16,u32], take u16, u32) -> Result[u32, places.HubError] waits = places.hub_call
+    let Error(Deadline) = ask(vendor, 123u16, 0u32) else { return Error(Exit(status: 1)) }
+    let Ok(value) = ask(vendor, 123u16, 10001u32) else { return Error(Exit(status: 2)) }
+    if value != 0x01020304u32 { return Error(Exit(status: 3)) }
+    let Error(InDoubt) = places.hub_call(vendor, 124u16, 3000u32) else { return Error(Exit(status: 4)) }
+    let Error(InDoubt) = places.hub_call(vendor, 125u16, 3000u32) else { return Error(Exit(status: 5)) }
+    Ok(())
+}
+"#).unwrap();
+    let request = hirsel_core_driver::CheckRequest::program(
+        &app,
+        &crate::support::workspace().join("core"),
+        &dir.path().join("store"),
+    )
+    .unwrap();
+    let entry = request.entry.clone().unwrap();
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(
+        product.accepted(),
+        "{:?} {:?}",
+        product.diagnostics,
+        product.incomplete
+    );
+    let mut options = native_options(Backend::Cranelift, dir.path());
+    options
+        .hub_entries
+        .insert("vendor".into(), "complete".into());
+    let incomplete = product.build(&entry, &options).unwrap();
+    let (mut probe, endpoint) = UnixStream::pair().unwrap();
+    let refused = Command::new(&incomplete.executable)
+        .env_clear()
+        .env(hirsel_core_ids::launch::PLACES_ENV, "0")
+        .arg(format!("--hirsel-caller=c{}", "a".repeat(40)))
+        .stdin(std::os::fd::OwnedFd::from(endpoint))
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("parameter `mirror`"),
+        "{refused:?}"
+    );
+    assert_eq!(probe.read(&mut [0]).unwrap(), 0);
+
+    options.hub_entries.insert("mirror".into(), "echo".into());
+    let built = product.build(&entry, &options).unwrap();
+    let (mut host, child) = UnixStream::pair().unwrap();
+    let observer = std::thread::spawn(move || {
+        for (arg, timeout, answer) in [
+            (123u16, 10000u32, &[0, 4, 3, 2, 1][..]),
+            (124, 3000, &[0, 4, 3, 2, 1, 0][..]),
+            (125, 3000, &[][..]),
+        ] {
+            let mut observed = [0; 31];
+            host.read_exact(&mut observed).unwrap();
+            let mut expected = 23u64.to_le_bytes().to_vec();
+            expected.push(9);
+            expected.extend_from_slice(&1u64.to_le_bytes());
+            expected.extend_from_slice(&timeout.to_le_bytes());
+            expected.extend_from_slice(&2u64.to_le_bytes());
+            expected.extend_from_slice(&arg.to_le_bytes());
+            assert_eq!(observed.as_slice(), expected);
+            if !answer.is_empty() {
+                host.write_all(&(answer.len() as u64).to_le_bytes())
+                    .unwrap();
+                host.write_all(answer).unwrap();
+            }
+        }
+    });
+    let output = Command::new(&built.executable)
+        .env_clear()
+        .env(hirsel_core_ids::launch::PLACES_ENV, "0")
+        .arg(format!("--hirsel-caller=c{}", "a".repeat(40)))
+        .stdin(std::os::fd::OwnedFd::from(child))
+        .output()
+        .unwrap();
+    observer.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}

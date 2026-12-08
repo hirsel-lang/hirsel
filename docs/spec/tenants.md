@@ -147,8 +147,9 @@ See the [`effects` module](https://github.com/hirsel-lang/durable/blob/main/tena
 - **The answer is recorded by the fold.** `drive` runs the call as one keyed step and then
   the application's `fold` as one fenced transaction. The fold calls `settle`, which
   applies `Ensured(e, reach)` or `Refused(e, r)` through TEN-3 to the entry
-  named by the job. A successful ensure for an ended membership stages removal of
-  the returned PlaceKey. A remove answer changes no row. An
+  named by the job. Each key has at most one outstanding ensure. A re-add waits
+  for the previous membership's answer, removes its exact birth if one was
+  created, then ensures the new membership with the unchanged application seed. A remove answer changes no row. An
   answer to an `Upgrade` is recorded as TEN-8 states.
 - **A lost answer is safe.** Both calls change the catalog or do not, and calling again
   with the same arguments is safe ([CAP-5](capabilities.md#cap-5-provider-operations)).
@@ -185,6 +186,7 @@ See the [`reconcile` module](https://github.com/hirsel-lang/durable/blob/main/te
 
 The operator can approve a `Hub(parameter, entry)` grant for a typed entry of the child's
 owning Hub ([Launch, "Child calls to the Hub"](launch.md#child-calls-to-the-hub)). The
+child invokes it with `places.hub_call(slot, take arg, timeout_ms)`. The
 handler receives the platform-stamped birth `PlaceKey` separately from the request data.
 When a call requires an active membership, the Hub checks that its directory row is
 `Active` and its recorded `Reach.place` matches that `PlaceKey` (TEN-3). An application key

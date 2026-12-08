@@ -255,6 +255,7 @@ pub enum HostOp {
     PlacesNarrow = hirsel_core_ids::host_op::PLACES_NARROW as isize,
     /// CAP-4: one part of a class child's `Seed`.
     SeedRead = hirsel_core_ids::host_op::SEED_READ as isize,
+    HubCall = hirsel_core_ids::host_op::HUB_CALL as isize,
     PlacesScope = hirsel_core_ids::host_op::PLACES_SCOPE as isize,
     RenameDir = hirsel_core_ids::host_op::RENAME_DIR as isize,
     DirWindowsBacked = hirsel_core_ids::host_op::DIR_WINDOWS_BACKED as isize,
@@ -463,6 +464,7 @@ impl HostOp {
         HostOp::PlacesNarrow,
         HostOp::SeedRead,
         HostOp::PlacesScope,
+        HostOp::HubCall,
         HostOp::NetNarrowResolve,
         HostOp::UnixConnect,
         HostOp::UnixListen,

@@ -798,6 +798,7 @@ tags!(HostOp {
     250 => PlacesScope,
     251 => MlKemDraw,
     252 => MlKemShared,
+    253 => HubCall,
 });
 
 tags!(RaiseCause {

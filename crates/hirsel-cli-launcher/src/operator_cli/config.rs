@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 fn grant(g: G) -> String {
     match g {
+        G::Hub { parameter, entry } => format!("Hub:{parameter}={entry}"),
         G::Places { parameter, class } => format!("Places:{parameter}={class}"),
         G::Dir(p) => format!("Dir={p}"),
         G::ReadOnlyDir(p) => format!("ReadOnlyDir={p}"),
@@ -159,6 +160,9 @@ fn ceiling(grants: Vec<G>) -> Result<Vec<CeilingBinding>, Error> {
             None,
             [request.file].into_iter().chain(request.names).collect(),
         );
+    }
+    for (parameter, entry) in grants.hub_entries {
+        push(Kind::Hub, Some(parameter), vec![entry]);
     }
     for (parameter, class) in grants.delegated_places {
         push(Kind::Places, Some(parameter), vec![class]);

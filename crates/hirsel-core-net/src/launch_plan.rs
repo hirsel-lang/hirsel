@@ -46,6 +46,7 @@ impl MaskedGrant {
             | GrantKind::Exec
             | GrantKind::Cred
             | GrantKind::Loader
+            | GrantKind::Hub
             | GrantKind::Places
             | GrantKind::Seed
             | GrantKind::TelemetrySource => None,
@@ -94,6 +95,7 @@ pub enum LaunchBinding {
     /// A `Places` parameter served by the launcher's `places` stream.
     Places,
     DelegatedPlaces(String),
+    Hub(Option<String>),
     /// A `places.Seed` parameter served by the launcher's `places` stream.
     Seed,
     /// `TelemetrySource`, supplied by the host to the Telemetry Unit.
@@ -111,6 +113,7 @@ impl LaunchBinding {
             Self::Args => GrantKind::Args,
             Self::Foreign => GrantKind::Foreign,
             Self::Exec => GrantKind::Exec,
+            Self::Hub(_) => GrantKind::Hub,
             Self::Places | Self::DelegatedPlaces(_) => GrantKind::Places,
             Self::Seed => GrantKind::Seed,
             Self::TelemetrySource => GrantKind::TelemetrySource,
@@ -119,6 +122,7 @@ impl LaunchBinding {
 
     pub const fn is_granted(&self) -> bool {
         match self {
+            Self::Hub(entry) => entry.is_some(),
             Self::Dir(slot) => slot.is_some(),
             Self::Secret(grant) => grant.is_some(),
             Self::Cred(grant) => grant.is_some(),
@@ -146,11 +150,24 @@ pub struct LaunchParameter {
 impl LaunchParameter {
     /// Preserve the source ordinal and the kind of Places binding in the image.
     pub fn requirement_index(&self) -> u64 {
-        if matches!(self.binding, LaunchBinding::DelegatedPlaces(_)) {
+        if matches!(
+            self.binding,
+            LaunchBinding::DelegatedPlaces(_) | LaunchBinding::Hub(Some(_))
+        ) {
             self.index | hirsel_core_ids::launch::CALLED_PLACES
         } else {
             self.index
         }
+    }
+
+    pub fn uses_places_stream(&self) -> bool {
+        matches!(
+            self.binding,
+            LaunchBinding::Places
+                | LaunchBinding::DelegatedPlaces(_)
+                | LaunchBinding::Seed
+                | LaunchBinding::Hub(Some(_))
+        )
     }
 
     pub const fn kind(&self) -> GrantKind {

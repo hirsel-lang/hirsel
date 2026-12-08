@@ -170,7 +170,9 @@ fn check_library(
     )
     .map_err(classify_archive_error)?;
     drop(archive);
-    let needs_std = app.needs_std();
+    let needs_std = app
+        .needs_std()
+        .map_err(|error| Failure::Unavailable(format!("read sources: {error}")))?;
     let store = worker_store_path()?;
     let mut check_request = CheckRequest::from_app(app, None, &store)
         .map_err(|error| Failure::Unavailable(format!("prepare check request: {error}")))?;

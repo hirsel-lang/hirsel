@@ -3035,6 +3035,14 @@ If the host cannot establish whether a dispatched call completed, it returns `In
 without retrying it. Only a serving assignment can confer a called grant, and `Seed`
 access requires its own installed grant.
 
+`places.hub_call(slot, take arg, timeout_ms)` returns `Result[R, places.HubError]`
+and waits. Request `09` carries the child parameter position, timeout and one
+canonical argument. The argument and successful reply each have a 65,536-byte
+maximum. The entry may declare a smaller reply limit. Zero timeout returns
+`Deadline`. Larger timeouts are capped at 10 seconds, including the wake. A
+failure in an admitted handler can return `Failed` after an effect. An explicit
+retry of an effect needs the application's own durable operation ID.
+
 `Places(parameter: "sessions", class: "session_pool")` uses that same call path to
 the Hub's registry. It gives the child `ensure` and `list` for a birth-specific key partition
 of the named class. Every handle shares the target class's existing bounds. The prefix
@@ -4283,7 +4291,9 @@ Manager operations address classes of the group that holds the grant. A class ch
 `Seed` reads its own seed at startup. A serving execution keeps the stream for an installed
 `places.Hub[A, R]` or delegated `Places` grant, including when it declares no `Seed`.
 The host resolves those calls from the accepted serving execution and its slot assignment
-("Child calls to the Hub"). A describe or preview child binds no grant and gets no stream.
+("Child calls to the Hub"). The launcher and Catalog each check the installed
+Seed grant for opcode `04`. Recording an execution with installed called slots is
+refused at startup. A describe or preview child binds no grant and gets no stream.
 `hirsel dev` and `hirsel test` supply the installation's `places_harness` helper. It keeps
 classes and their children in memory with the platform host's catalog code. Each test
 with a `Places` or `places.Seed` parameter gets its own harness,

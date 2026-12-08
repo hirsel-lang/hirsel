@@ -67,6 +67,7 @@ impl HostOp {
             HostOp::CompilerCheckLibraryInput => "compiler_check_library_input",
             HostOp::AdmitModule => "admit_module",
             HostOp::CompileModule => "compile_module",
+            HostOp::HubCall => "hub_call",
             HostOp::PlacesCall => "places_call",
             HostOp::PlacesNarrow => "places_narrow",
             HostOp::SeedRead => "seed_read",

@@ -551,7 +551,7 @@ impl OsProcess {
                     metadata.extend(
                         requirements
                             .iter()
-                            .filter(|r| matches!(r.grant(), Some(Places | Seed)))
+                            .filter(|r| r.uses_places_stream())
                             .zip(&places.handles)
                             .map(|(r, &handle)| Grant {
                                 kind: r.kind,

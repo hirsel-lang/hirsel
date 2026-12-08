@@ -182,7 +182,8 @@ pub unsafe extern "C" fn hirsel_core_entry_grants_present(
     unsafe {
         (0..len).all(|n| {
             let r = &*requirements.add(n);
-            hirsel_core_entry_grant(config, r.kind, r.ordinal()) != 0
+            (!r.is(GrantKind::Hub) || r.bound_hub())
+                && hirsel_core_entry_grant(config, r.kind, r.ordinal()) != 0
         })
     }
 }

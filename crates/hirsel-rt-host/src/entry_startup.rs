@@ -153,7 +153,7 @@ impl Services {
             Some(GrantKind::Compiler) if !self.compiler => {
                 return Some(Missing::Launcher(i, LauncherService::Compiler));
             }
-            Some(GrantKind::Places | GrantKind::Seed) if !self.places => {
+            Some(GrantKind::Places | GrantKind::Seed | GrantKind::Hub) if !self.places => {
                 return Some(Missing::Launcher(i, LauncherService::Places));
             }
             _ => false,
@@ -178,6 +178,13 @@ impl Services {
     ) -> Vec<Missing> {
         let mut unread = Vec::new();
         for (i, requirement) in requirements.iter().enumerate() {
+            if requirement.is(GrantKind::Hub) && !requirement.bound_hub() {
+                unread.push(Missing::Grant {
+                    index: i,
+                    kind: requirement.kind,
+                });
+                continue;
+            }
             let cred =
                 if requirement.is(GrantKind::Cred) && requirement.index < input.cred_grants_len {
                     // SAFETY: the linked Cred operations, and a record bounds-checked
@@ -463,10 +470,7 @@ fn receive_places(requirements: &[Requirement]) -> Result<Option<OwnedFd>, Start
         return Ok(None);
     };
     let malformed = |detail| StartupError::Malformed(LauncherService::Places, detail);
-    if !requirements
-        .iter()
-        .any(|r| matches!(r.grant(), Some(GrantKind::Places | GrantKind::Seed)))
-    {
+    if !requirements.iter().any(|r| r.uses_places_stream()) {
         return Err(unused_places());
     }
     let fd = value

@@ -167,9 +167,7 @@ pub(super) fn emit(
         "hirsel_core_os_stdin_secret_ops",
     )?;
     let places_ops = table(
-        plan.parameters
-            .iter()
-            .any(|r| matches!(r.kind(), GrantKind::Places | GrantKind::Seed)),
+        plan.parameters.iter().any(|r| r.uses_places_stream()),
         "hirsel_core_os_places_ops",
     )?;
     let place_ops = table(plan.place, "hirsel_core_os_place_ops")?;

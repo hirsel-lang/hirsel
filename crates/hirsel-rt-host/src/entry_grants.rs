@@ -183,7 +183,7 @@ impl ExecutionGrants {
         }
         // As for a dedicated child, a `places` stream comes only with a grant that uses it.
         let places = scope.places.is_some();
-        if places && !plan.has_kind(Places) && !plan.has_kind(Seed) {
+        if places && !plan.parameters.iter().any(|p| p.uses_places_stream()) {
             return Err(ExecutionRefusal::Startup(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a places stream, but no grant that uses it",

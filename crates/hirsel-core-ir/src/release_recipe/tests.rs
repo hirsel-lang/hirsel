@@ -163,6 +163,23 @@ fn release_recipe_canonical_frame() {
     let decode = |bytes: &[u8]| Recipe::decode(bytes, &DecodeBudget::fixture().debit());
     assert_eq!(recipe.encode(), bytes);
     assert_eq!(decode(&bytes), Ok(recipe.clone()));
+    // A verified publication may omit a Hub slot or bind one valid registered name.
+    let mut named = recipe.clone();
+    named.launch.grants[0].kind = GrantKind::Hub;
+    for (names, accepted) in [
+        (vec![], true),
+        (vec!["complete"], true),
+        (vec!["Complete"], false),
+        (vec!["complete", "other"], false),
+    ] {
+        named.launch.grants[0].values = names.into_iter().map(String::from).collect();
+        let parsed = decode(&named.encode());
+        if accepted {
+            assert_eq!(parsed, Ok(named.clone()));
+        } else {
+            assert_eq!(parsed, Err(invalid("a Hub grant takes one entry name")));
+        }
+    }
     let mut obsolete_body = bytes.clone();
     obsolete_body[normal_form..normal_form + 2].copy_from_slice(&5u16.to_le_bytes());
     assert_eq!(

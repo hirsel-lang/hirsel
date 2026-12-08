@@ -3,7 +3,7 @@
 SECRET_NAME = "golden_api_key"
 
 
-def render_stack_manifest(hub_recipe, hub_version, sidecar_recipe, sidecar_version, item_recipe, item_version, *, allow_fork=False):
+def render_stack_manifest(hub_recipe, hub_version, sidecar_recipe, sidecar_version, item_recipe, item_version, session_recipe, *, allow_fork=False):
     return f"""pkg_v1.Stack(
     members: [
         ("hub", StackMember(
@@ -41,6 +41,12 @@ def render_stack_manifest(hub_recipe, hub_version, sidecar_recipe, sidecar_versi
                         children: 4,
                         memory_bytes: Some(268435456),
                         retire: Keep,
+                    ), Class(
+                        param: "process_items", code: Pinned("item_worker"), children: 4,
+                        memory_bytes: Some(268435456), retire: Keep, room: Some(Process),
+                    ), Class(
+                        param: "sessions", code: Pinned("session_worker"), children: 4,
+                        memory_bytes: Some(268435456), retire: Keep,
                     )],
                     spread: Some(Regions(["local-eu"])),
                     tenant: Some("golden"),
@@ -80,6 +86,31 @@ def render_stack_manifest(hub_recipe, hub_version, sidecar_recipe, sidecar_versi
                 )),
             ),
         )),
+        ("session_worker", StackMember(
+            role: Template,
+            recipe: Some("{session_recipe}"),
+            package: Package(
+                name: "local/golden_sidecar",
+                version: "1.0.0",
+                min_hirsel: "0.5.0",
+                charge: ChargeV1,
+                sources: [("main.hirsel", "main")],
+                dependencies: [
+                    ("std", Toolchain(package: "std", major: 1, authority: [])),
+                    ("store", Toolchain(package: "store", major: 1, authority: [])),
+                    ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+                ],
+                program: Some(Program(grants: Some([
+                    Dir("."),
+                    Clock,
+                    Random,
+                    Tasks,
+                ]))),
+                deploy: Some(Deploy(
+                    places: [],
+                )),
+            ),
+        )),
         ("item_worker", StackMember(
             role: Template,
             recipe: Some("{item_recipe}"),
@@ -99,6 +130,8 @@ def render_stack_manifest(hub_recipe, hub_version, sidecar_recipe, sidecar_versi
                     Clock,
                     Random,
                     Tasks,
+                    Hub(parameter: "vendor", entry: "attest"),
+                    Places(parameter: "sessions", class: "sessions"),
                 ]))),
                 deploy: Some(Deploy(
                     places: [],
