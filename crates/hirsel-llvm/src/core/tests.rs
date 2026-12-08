@@ -1,4 +1,5 @@
 use super::*;
+mod alignment;
 mod cancel_fixture;
 mod clang_abi;
 mod float_intrinsics;
@@ -1381,28 +1382,6 @@ fn counted_frames_recover_the_block_from_the_record() {
         assert_eq!(got.outcome, eval::Outcome::Returned(case.args.clone()));
         assert_eq!(got.used, 0);
     }
-}
-
-#[test]
-fn text_fixed_span_and_pointer_views_use_packed_unaligned_bytes() {
-    let source = include_str!("../../tests/core_runtime/text_span.core");
-    let module = text::parse(source).unwrap();
-    wf::module(&module).unwrap();
-    let expected = eval::run(&module, FuncId(0), &[], 256);
-    assert_eq!(
-        expected.outcome,
-        eval::Outcome::Returned(vec![3, 2, 22, 2_189_672])
-    );
-    agree_cases(
-        &module,
-        &[Case {
-            function: FuncId(0),
-            args: vec![],
-            limit: 256,
-            injection: None,
-        }],
-        true,
-    );
 }
 
 #[test]

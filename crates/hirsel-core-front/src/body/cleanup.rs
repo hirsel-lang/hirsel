@@ -669,14 +669,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 EdgeCleanup::Temporaries => (true, None),
             };
             let done = |cx: &Self, i: usize| match cx.owners[i] {
-                // A drain resumes where it stopped, and ends at once when it finished.
-                Owner::Drain { .. } | Owner::Columns(_) => false,
                 Owner::Temp(t) if Some(t.value) == edge.keep => edge.pending.is_some(),
                 Owner::Slot(_) if skip_slots => false,
                 Owner::Temp(t) if held_temps.is_some_and(|temps| cx.temporary_held(t, temps)) => {
                     false
                 }
                 _ if edge.retained.get(&cx.retained_owners).unwrap().contains(&i) => false,
+                // A drain resumes after the element whose drop failed. One the edge
+                // finished is done: its List was cleaned after it and is gone.
+                Owner::Drain { .. } | Owner::Columns(_) => {
+                    i > edge.from && !matches!(edge.cleanup, EdgeCleanup::Temporaries)
+                }
                 _ => i >= edge.from,
             };
             let mut top = cx.owners.len();
