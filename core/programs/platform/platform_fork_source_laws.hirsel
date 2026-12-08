@@ -279,12 +279,13 @@ fn catalog_relays_only_the_current_holder_settlement_refusal(
 }
 
 // Drive the source query to a settled holder and pin `point`; returns the query.
-fn settle_and_pin_bucket(
+// Settle the source and return the point reads the Catalog then asks for.
+fn settle_bucket(
     mut r: Rig,
     rnd: Random,
     issuer: launcher.Child,
     place: u64,
-) -> (operator.ForkSourceQuery, store.RestorePoint, List[launcher.Request]) waits {
+) -> (operator.ForkSourceQuery, List[launcher.Request]) waits {
     let first = next_fork_query(mut r)
     let state: operator.ForkSourceState = ForkHolder(place, first.node, first.incarnation, 1)
     let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(first, state))
@@ -305,6 +306,26 @@ fn settle_and_pin_bucket(
     let n = list.len(r.asked)
     let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(q, state))
     link_send(mut r, 911, ForkSourceObservedAsk(clone(q), clone(state), take proof))
+    (clone(q), point_reads(r.asked, n))
+}
+
+fn point_reads(reqs: List[launcher.Request], from: u64) -> List[launcher.Request] {
+    let mut reads: List[launcher.Request] = list.new()
+    for i in from .. list.len(reqs) {
+        if let ReadForkPoint(..) = reqs[i] {
+            list.push(mut reads, clone(reqs[i]))
+        }
+    }
+    reads
+}
+
+fn settle_and_pin_bucket(
+    mut r: Rig,
+    rnd: Random,
+    issuer: launcher.Child,
+    place: u64,
+) -> (operator.ForkSourceQuery, store.RestorePoint, List[launcher.Request]) waits {
+    let (q, reads) = settle_bucket(mut r, rnd, issuer, place)
     let point = store.RestorePoint(
         token: store.RestoreToken(
             parent: q.expected,
@@ -329,8 +350,8 @@ fn settle_and_pin_bucket(
         recipe: [0; 32],
     )
     let mut pinned: List[launcher.Request] = list.new()
-    for i in n .. list.len(r.asked) {
-        if let ReadForkPoint(_, _, nonce, gen, _, _, _, raw) = clone(r.asked[i]) {
+    for read in reads {
+        if let ReadForkPoint(_, _, nonce, gen, _, _, _, raw) = clone(read) {
             let mut answer = digest_of(raw)
             let outcome: runner.BucketForkSelectionResult = BucketPoint(clone(point))
             list.append(mut answer, plan_bytes(outcome))
@@ -638,5 +659,78 @@ fn catalog_charges_founder_keys_before_the_grant(c: Clock, rnd: Random) -> Resul
     }
     assert(drained && list.len(founder_asks(again.asked, z, attempt)) == 0)
     close_rig(take again)
+    Ok(())
+}
+
+// A host without a scoped Bucket broker answers a point read or a founder with the
+// dispatch digest alone. That ends the fork with one Unsupported answer to the Hub,
+// before or after the pin, and nothing is dispatched again; an empty answer (the
+// worker was busy) is still retried.
+@test
+fn catalog_ends_a_bucket_fork_the_host_cannot_broker(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let unsupported: places.ForkRefused = Unsupported
+    // Before the pin.
+    let (take base, handoff, serial, issuer, hub, place) = admitted_bucket_fork(c, rnd)
+    let mut r = take base
+    let (_, reads) = settle_bucket(mut r, rnd, issuer, place)
+    assert(list.len(reads) == 1)
+    let ReadForkPoint(_, _, attempt, gen, _, _, _, selection) = clone(reads[0]) else {
+        fail("no point read")
+    }
+    let _ = apply(mut r, Got(ForkPointRead(attempt, gen, b"")))
+    let n = list.len(r.asked)
+    for _ in 0u64 .. 3 {
+        at_mono(mut r, r.now.mono_ns + 2u64 * SECOND_NS)
+    }
+    assert(list.len(point_reads(r.asked, n)) >= 1)
+    let _ = apply(mut r, Got(ForkPointRead(attempt, gen, digest_of(selection))))
+    let m = list.len(r.asked)
+    for _ in 0u64 .. 3 {
+        at_mono(mut r, r.now.mono_ns + 2u64 * SECOND_NS)
+    }
+    assert(list.len(point_reads(r.asked, m)) == 0)
+    open_place_ask(mut r, hub, 42, begin_fork_frame(handoff, serial))
+    let refused = option.unwrap(open_place_answer(r, hub, 42))
+    assert(refused[0] == 130u8 && list.slice(refused, 41, list.len(refused)) == b"\x12")
+    close_rig(take r)
+    // After the pin: the founder's plan on the parent.
+    let (take again, handoff2, serial2, issuer2, hub2, place2) = admitted_bucket_fork(c, rnd)
+    let mut r2 = take again
+    let (q, _, pinned) = settle_and_pin_bucket(mut r2, rnd, issuer2, place2)
+    let tag = bytebuf.view_inline(q.attempt, 0, 16)
+    let attempt2 = launcher.Attempt(hi: list.word_le(tag, 0), lo: list.word_le(tag, 8))
+    let plans = founder_asks(pinned, 0, attempt2)
+    assert(list.len(plans) == 1)
+    let gen2 = r2.h.node.incarnation
+    let _ = apply(mut r2, Got(BucketForkFounded(attempt2, gen2, 0, b"")))
+    let n2 = list.len(r2.asked)
+    for _ in 0u64 .. 3 {
+        at_mono(mut r2, r2.now.mono_ns + 2u64 * SECOND_NS)
+    }
+    assert(list.len(founder_asks(r2.asked, n2, attempt2)) >= 1)
+    let ended = apply(mut r2, Got(BucketForkFounded(attempt2, gen2, 0, digest_of(plans[0].job))))
+    assert(list.len(founder_asks(ended, 0, attempt2)) == 0)
+    let m2 = list.len(r2.asked)
+    for _ in 0u64 .. 4 {
+        at_mono(mut r2, r2.now.mono_ns + 2u64 * SECOND_NS)
+    }
+    let mut drained = false
+    for i in m2 .. list.len(r2.asked) {
+        if let DrainForkReader(child, _, a, _) = clone(r2.asked[i]) {
+            assert(child == issuer2 && a == attempt2)
+            drained = true
+        }
+    }
+    assert(drained && list.len(founder_asks(r2.asked, m2, attempt2)) == 0)
+    open_place_ask(mut r2, hub2, 43, begin_fork_frame(handoff2, serial2))
+    let refused2 = option.unwrap(open_place_answer(r2, hub2, 43))
+    assert(
+        refused2[0] == 132u8
+            && list.slice(refused2, 41, list.len(refused2)) == plan_bytes(unsupported),
+    )
+    close_rig(take r2)
     Ok(())
 }

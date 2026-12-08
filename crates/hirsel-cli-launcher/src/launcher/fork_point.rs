@@ -18,6 +18,13 @@ pub(super) struct Reading {
     pub(super) founding: Option<u64>,
 }
 
+// A host whose Bucket credential is not an enforcing per-key broker never hands a
+// fork its shared credential: the dispatch digest alone is a terminal Unsupported.
+// An empty answer (busy, not served here, a failed start) is retried.
+fn unbrokered(dispatch: &[u8]) -> Vec<u8> {
+    Sha256::digest(dispatch).to_vec()
+}
+
 // The first 24 bytes of runner.BucketFounderJob are the attempt and the job generation.
 fn names_job(job: &[u8], attempt: &Attempt, target: &Group) -> bool {
     job.starts_with(&attempt.bytes())
@@ -83,55 +90,64 @@ impl<I: super::super::Images> super::super::Launcher<I> {
             } else {
                 job.place != job.parent && !job.keys.is_empty()
             };
-        if scoped
-            && self.forks.running.is_none()
-            && let Some(Credentials::Local {
+        let answer = match &self.supervisor.bucket {
+            Some(Credentials::Local {
                 root,
                 broker: Some(broker),
                 ..
-            }) = &self.supervisor.bucket
-            && self
-                .forks
-                .start_founder(&self.poll, root, broker, &job)
-                .is_ok()
-        {
-            return;
-        }
+            }) => {
+                if scoped
+                    && self.forks.running.is_none()
+                    && self
+                        .forks
+                        .start_founder(&self.poll, root, broker, &job)
+                        .is_ok()
+                {
+                    return;
+                }
+                Vec::new()
+            }
+            _ if scoped => unbrokered(&job.job),
+            _ => Vec::new(),
+        };
         self.emit(Event::BucketForkFounded(
             job.attempt,
             job.generation,
             job.place,
-            Vec::new(),
+            answer,
         ));
     }
 
     pub(in crate::launcher) fn read_fork_point(&mut self, job: ForkPointRequest) {
-        if self.supervisor.serves_fork_source(&job.source, job.place)
+        let scoped = self.supervisor.serves_fork_source(&job.source, job.place)
             && job.source.group.name != job.target.name
             && class_tag(&job.source.group)
                 .is_ok_and(|tag| class_tag(&job.target).ok() == Some(tag))
             && job.generation != 0
             && birth_attempt(&job.target) == job.attempt.bytes()
             && job.selection.starts_with(&job.attempt.bytes())
-            && job.selection.get(16..24) == Some(job.target.incarnation.to_le_bytes().as_slice())
-            && self.forks.running.is_none()
-            && let Some(Credentials::Local {
+            && job.selection.get(16..24) == Some(job.target.incarnation.to_le_bytes().as_slice());
+        let answer = match &self.supervisor.bucket {
+            Some(Credentials::Local {
                 root,
                 broker: Some(broker),
                 ..
-            }) = &self.supervisor.bucket
-            && self
-                .forks
-                .start_reader(&self.poll, root, broker, &job)
-                .is_ok()
-        {
-            return;
-        }
-        self.emit(Event::ForkPointRead(
-            job.attempt,
-            job.generation,
-            Vec::new(),
-        ));
+            }) => {
+                if scoped
+                    && self.forks.running.is_none()
+                    && self
+                        .forks
+                        .start_reader(&self.poll, root, broker, &job)
+                        .is_ok()
+                {
+                    return;
+                }
+                Vec::new()
+            }
+            _ if scoped => unbrokered(&job.selection),
+            _ => Vec::new(),
+        };
+        self.emit(Event::ForkPointRead(job.attempt, job.generation, answer));
     }
 }
 

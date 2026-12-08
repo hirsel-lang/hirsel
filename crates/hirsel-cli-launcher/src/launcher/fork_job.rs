@@ -444,7 +444,9 @@ impl DirectoryForks {
                 .is_ok()
             && answer.len() <= MAX_ANSWER as usize
         {
-            if let Some(reader) = job.reading {
+            // A worker that answered nothing is retried; only the launcher itself
+            // sends the bare digest, for a host without a scoped broker.
+            if let Some(reader) = job.reading.take_if(|_| !answer.is_empty()) {
                 let mut reply = reader.digest.to_vec();
                 reply.extend(answer);
                 return Some(match reader.founding {
