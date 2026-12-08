@@ -119,6 +119,14 @@ impl<'a> Schema<'a> {
                 format!("({})", parts.join(", "))
             }
             NodeKind::TypeArguments => {
+                if let [head, element, length] = children
+                    && self.name(*head) == "Inline"
+                    && self.name(*element) == "u8"
+                    && self.kind(*length) == NodeKind::Literal
+                {
+                    let n: usize = self.name(*length).parse().expect("inline byte count");
+                    return format!("InlineBytes<{n}>");
+                }
                 let [head, argument] = children else {
                     panic!("expected one type argument in operator schema");
                 };
@@ -134,7 +142,7 @@ impl<'a> Schema<'a> {
                 let text = &self.file.source
                     [self.offset + span.start as usize..self.offset + span.end as usize];
                 match text {
-                    "StoreId" => "CatalogStore".into(),
+                    "StoreId" | "store.StoreId" => "CatalogStore".into(),
                     "Bytes" => "Vec<u8>".into(),
                     "launcher.Attempt" => "Attempt".into(),
                     "launcher.Group" => "Group".into(),

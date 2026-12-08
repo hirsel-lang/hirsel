@@ -1,0 +1,291 @@
+// Recover the original allocation attempt from the accepted seat after its
+// PlaceWant has left the due queue. Fleet resolves that seat to its current holder.
+type BucketForkSource: codec + send {
+    destination: String,
+    class: ClassId,
+    query: operator.ForkSourceQuery,
+    holder: Option[(u64, u64, u64, u64)],
+    issued: Option[launcher.Child],
+    settled: Option[store.ForkObservation],
+    refusal: Option[Bytes],
+}
+
+fn queue_fork_source(
+    mut tx: store.Tx,
+    t: Tables,
+    class: ClassId,
+    job: ForkJob,
+    node: u64,
+    fleet: Bytes,
+) -> Result[(), Refused] {
+    let w = view job.handoff
+    let Some(a) = st(store.fetch(tx, t.assignments, w.intent.source))? else {
+        return Error(Missing("source Store"))
+    }
+    let mut candidate = 0u32
+    while candidate < operator.PLACE_ATTEMPT_SPAN {
+        let request = operator.place_request(
+            fleet,
+            node,
+            w.intent.source,
+            job.source_incarnation,
+            candidate,
+        )
+        if operator.place_number(request) == a.place {
+            break
+        }
+        candidate += 1u32
+    }
+    let scope = operator
+        .encode_horizon_scope(HorizonClassScope(
+        string.from(class.hub),
+        w.grant.hub_incarnation,
+        string.from(class.param),
+        w.grant.class_incarnation,
+    ))
+    if candidate == operator.PLACE_ATTEMPT_SPAN
+        || a.class_removal_owed
+        || a.group_incarnation != job.source_incarnation
+        || a.scope != scope {
+        return Error(Unknown)
+    }
+    let tag = bytebuf.view_inline(w.intent.attempt, 0, 16)
+    let query = operator.ForkSourceQuery(
+        fleet: clone(fleet),
+        node,
+        incarnation: a.incarnation,
+        group: string.from(w.intent.source),
+        group_incarnation: job.source_incarnation,
+        allocation_attempt: candidate,
+        scope: take scope,
+        expected: job.source_store,
+        attempt: w.intent.attempt,
+        job_generation: job.incarnation,
+    )
+    st(store.put(
+        mut tx,
+        t.bucket_fork_sources,
+        tag,
+        BucketForkSource(
+            destination: string.from(w.destination),
+            class: clone(class),
+            query: take query,
+            holder: None,
+            issued: None,
+            settled: None,
+            refusal: None,
+        ),
+    ))
+}
+
+fn current_source_query(
+    h: Host,
+    saved: BucketForkSource,
+) -> Result[operator.ForkSourceQuery, Refused] waits {
+    let Some(seed) = pinned_seed(h) else {
+        return Error(Unknown)
+    }
+    if saved.query.fleet != seed.fleet_key
+        || enrolled(h) != Some(saved.query.node)
+        || option.is_some(saved.refusal) {
+        return Error(Unknown)
+    }
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let job = st(store.get(rd, snap, h.t.fork_jobs, saved.destination))? ?=> |_| Unknown
+    let w = view job.handoff
+    let source = st(store.get(rd, snap, h.t.groups, w.intent.source))? ?=> |_| Unknown
+    let seat = st(store.get(rd, snap, h.t.assignments, w.intent.source))? ?=> |_| Unknown
+    let allocated = operator.place_request(
+        saved.query.fleet,
+        saved.query.node,
+        w.intent.source,
+        job.source_incarnation,
+        saved.query.allocation_attempt,
+    )
+    if seat.class_removal_owed
+        || seat.scope != saved.query.scope
+        || seat.group_incarnation != job.source_incarnation
+        || operator.place_number(allocated) != seat.place {
+        return Error(Unknown)
+    }
+    let line = st(store.get(rd, snap, h.t.classes, saved.class))? ?=> |_| Retiring
+    let hub = st(store.get(rd, snap, h.t.groups, saved.class.hub))? ?=> |_| Retiring
+    if job.incarnation != saved.query.job_generation
+        || w.intent.attempt != saved.query.attempt
+        || w.grant.catalog != h.catalog_instance
+        || hub.incarnation != w.grant.hub_incarnation
+        || hub.store_id != Some((w.grant.hub_store.hi, w.grant.hub_store.lo))
+        || option.is_some(hub.retiring)
+        || line.incarnation != w.grant.class_incarnation
+        || option.is_some(line.ending)
+        || option.is_some(line.pending)
+        || line.fork != Some(true)
+        || line.retirement_revision != w.grant.revision
+        || !fork_source_eligible(source, saved.class, w)
+        || source.incarnation != saved.query.group_incarnation
+        || source.store_id != Some((saved.query.expected.hi, saved.query.expected.lo)) {
+        return Error(Retiring)
+    }
+    let mut q = clone(saved.query)
+    q.incarnation = h.node.incarnation
+    Ok(take q)
+}
+
+// Each pass examines one durable attempt. A busy or moved holder cannot starve
+// another attempt. The link starts over from the first row after a restart.
+fn fork_source_need(h: Host, after: Option[Bytes]) -> Result[operator.Answer, Refused] waits {
+    let rd = st(store.reader(h.db))?
+    let lower: store.Bound[Bytes] = match after {
+        Some(tag) => Excluded(clone(tag)),
+        None => Unbounded,
+    }
+    let mut rows = st(store.scan(
+        rd,
+        store.snapshot(h.db),
+        h.t.bucket_fork_sources,
+        take lower,
+        Unbounded,
+    ))?
+    let Some((tag, work)) = st(store.next(rd, mut rows))? else {
+        return Ok(ForkSourceNeedAnswer(None, None))
+    }
+    let q = match current_source_query(h, work) {
+        Ok(take query) => take query,
+        Error(Unknown) | Error(Retiring) => return Ok(ForkSourceNeedAnswer(None, Some(take tag))),
+        Error(take why) => return Error(take why),
+    }
+    let mut public: Bytes = list.with_capacity(32)
+    let key = catalog_signing_key(h, mut public)?
+    let sig = catalog_class_signature(h, key, operator.fork_source_message(q))?
+    Ok(ForkSourceNeedAnswer(Some((take q, take sig)), Some(take tag)))
+}
+
+fn fork_source_observed(
+    mut h: Host,
+    q: operator.ForkSourceQuery,
+    state: operator.ForkSourceState,
+    sig: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, Refused] waits {
+    let Some(seed) = pinned_seed(h) else {
+        return Error(Unknown)
+    }
+    if !ed25519.verify(seed.fleet_key, operator.fork_source_reply_message(q, state), sig) {
+        return Error(Denied("invalid Fleet fork source signature"))
+    }
+    let tag = bytebuf.view_inline(q.attempt, 0, 16)
+    let rd = st(store.reader(h.db))?
+    let prior = st(store.get(rd, store.snapshot(h.db), h.t.bucket_fork_sources, tag))?
+        ?=> |_| Unknown
+    if current_source_query(h, prior)? != q {
+        return Error(Denied("stale Fleet fork source"))
+    }
+    let mut work = clone(prior)
+    let mut issue: Option[launcher.Child] = None
+    match state {
+        ForkSourceMissing => {
+            work.refusal = Some(b"\x0d")
+        },
+        ForkNoHistory => {
+            work.refusal = Some(b"\x0e")
+        },
+        ForkSourceUnavailable | ForkSourceBusy => return Ok(ForkSourceObservedAnswer),
+        ForkHolder(place, node, incarnation, epoch) => {
+            let request = operator.place_request(
+                q.fleet,
+                q.node,
+                q.group,
+                q.group_incarnation,
+                q.allocation_attempt,
+            )
+            if place != operator.place_number(request) || epoch == 0 {
+                return Error(Unknown)
+            }
+            let holder = (place, node, incarnation, epoch)
+            if let Some(old) = prior.holder {
+                if old.3 > epoch || (old.3 == epoch && old != holder) {
+                    return Error(Unknown)
+                }
+            }
+            if prior.holder != Some(holder) || prior.query.incarnation != q.incarnation {
+                work.settled = None
+                work.issued = None
+            }
+            work.holder = Some(holder)
+            if node == q.node && incarnation == h.node.incarnation && option.is_none(work.settled) {
+                if let Some(gen) = serving_ready(h, q.group) {
+                    let child = child_of(q.group, q.group_incarnation, gen)
+                    work.issued = Some(clone(child))
+                    issue = Some(take child)
+                }
+            }
+        },
+    }
+    work.query.incarnation = q.incarnation
+    if work.holder != prior.holder
+        || work.issued != prior.issued
+        || work.refusal != prior.refusal
+        || work.query.incarnation != prior.query.incarnation {
+        let saved = store.run(
+            mut h.db,
+            None,
+            (store.copy_env(h.t), clone(tag), take work),
+            fn(mut tx: store.Tx, e: (Tables, Bytes, BucketForkSource)) -> Result[(), Refused] {
+                st(store.put(mut tx, e.0.bucket_fork_sources, e.1, clone(e.2)))
+            },
+        )
+        decided(mut h, take saved)?
+    }
+    if let Some(take child) = take issue {
+        list.push(
+            mut out,
+            Command(take child, HostSettleForFork(q.expected.hi, q.expected.lo, clone(tag))),
+        )
+    }
+    Ok(ForkSourceObservedAnswer)
+}
+
+fn accept_fork_observation(
+    mut h: Host,
+    child: launcher.Child,
+    tag: Bytes,
+    raw: Bytes,
+) -> Result[(), Refused] waits {
+    let co: std.codec.Codec[store.ForkObservation] = std.codec.of()
+    let observed = std.codec.decode(co, raw) ?=> |_| Unknown
+    let rd = st(store.reader(h.db))?
+    let prior = st(store.get(rd, store.snapshot(h.db), h.t.bucket_fork_sources, tag))?
+        ?=> |_| Unknown
+    let Some((_, node, inc, epoch)) = prior.holder else {
+        return Error(Unknown)
+    }
+    if prior.issued != Some(clone(child))
+        || prior.query.incarnation != h.node.incarnation
+        || node != prior.query.node
+        || inc != h.node.incarnation
+        || option.is_some(prior.settled)
+        || !store.fork_observed_at(observed, prior.query.expected, epoch) {
+        return Error(Unknown)
+    }
+    if current_source_query(h, prior)? != prior.query {
+        return Error(Unknown)
+    }
+    let mut work = take prior
+    work.settled = Some(take observed)
+    let made = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), clone(tag), take work),
+        fn(mut tx: store.Tx, e: (Tables, Bytes, BucketForkSource)) -> Result[(), Refused] {
+            st(store.put(mut tx, e.0.bucket_fork_sources, e.1, clone(e.2)))
+        },
+    )
+    decided(mut h, take made)
+}
+
+fn bucket_fork_settled(mut h: Host, child: launcher.Child, tag: Bytes, raw: Bytes) waits {
+    if let Error(Store(Poisoned(_))) = accept_fork_observation(mut h, child, tag, raw) {
+        fail_catalog(mut h)
+    }
+}

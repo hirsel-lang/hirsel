@@ -143,6 +143,24 @@ impl Wire for Vec<[u8; 32]> {
     }
 }
 
+/// An Inline[u8, N] carries exactly N bytes, without a collection length.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineBytes<const N: usize>(pub [u8; N]);
+
+impl<const N: usize> Wire for InlineBytes<N> {
+    fn put(&self, w: &mut Writer) {
+        w.0.extend_from_slice(&self.0);
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        let mut bytes = [0; N];
+        for byte in &mut bytes {
+            *byte = r.u8()?;
+        }
+        Ok(Self(bytes))
+    }
+}
+
 impl Wire for [u8; 32] {
     fn put(&self, w: &mut Writer) {
         w.bytes(self);

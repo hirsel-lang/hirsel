@@ -1,0 +1,122 @@
+fn next_fork_query(mut r: Rig) -> operator.ForkSourceQuery waits {
+    let n = list.len(r.got)
+    link_send(mut r, 1000 + n, ForkSourceNeedAsk(None))
+    let ForkSourceNeedAnswer(Some((query, sig)), Some(tag)) = view r.got[n].answer else {
+        fail("no signed pending Bucket source query on the link")
+    }
+    assert(tag == bytebuf.view_inline(query.attempt, 0, 16))
+    assert(ed25519.verify(
+        must(catalog_public_key(r.h), "Catalog key"),
+        operator.fork_source_message(query),
+        sig,
+    ))
+    clone(query)
+}
+
+@test
+fn catalog_settles_only_the_seat_resolved_for_its_fork(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let mut r = fleet_class_rig(c, rnd)
+    let mut line = approved_line(repos_class())
+    line.fork = Some(true)
+    must(class_approve(mut r.h, repos(), line), "approve fork")
+    fleet_r1(mut r)
+    let wanted = option.unwrap(place_need_of(mut r, 0))
+    refuse_place(mut r, refusal_signed(rnd, FLEET_PKCS8, wanted.request, Taken))
+    at_mono(mut r, r.now.mono_ns + 7200u64 * SECOND_NS)
+    let second = option.unwrap(place_need_of(mut r, 0))
+    assert(second.place != wanted.place)
+    let accepted = order_place(mut r, rnd, PLACE_R1, second.place)
+    assert(option.is_none(error_on(r, accepted)))
+    answer_opened(mut r, PLACE_R1, 1)
+    let issuer = last(r, PLACE_R1)
+    let hub_conn = order_place(mut r, rnd, "hub", 99)
+    assert(option.is_none(error_on(r, hub_conn)))
+    answer_opened(mut r, "hub", 1)
+    let hub = last(r, "hub")
+    open_place_ask(mut r, hub, 40, fork_approval_frame("hub", 0))
+    let raw = option.unwrap(open_place_answer(r, hub, 40))
+    let co: std.codec.Codec[runner.ForkApproval] = std.codec.of()
+    let approved = result.unwrap(std.codec.decode(co, list.slice(raw, 1, list.len(raw))))
+    let dest = runner.place_key_from(repos_tag(), fixed_test_secret(), 2, b"r-2")
+    let job = runner.ForkHandoff(
+        grant: clone(approved.grant),
+        destination: string.from(dest),
+        birth: 2,
+        key: b"r-2",
+        seed: b"seed",
+        intent: runner.ForkIntent(
+            parent_key: b"r-1",
+            at: Latest,
+            seed_digest: digest_of(b"seed"),
+            requested_template: None,
+            source: PLACE_R1,
+            attempt: runner.fork_attempt(dest),
+        ),
+    )
+    let limits = operator.QuotaLimits(
+        groups: 8,
+        live: 8,
+        template_bytes: None,
+        deploy_rate: None,
+        fork: Some(operator.ForkBudget(
+            capture_bytes: 4096,
+            reseal_bytes: 4096,
+            workers: 1,
+            job_capture_bytes: 4096,
+            job_reseal_bytes: 4096,
+        )),
+    )
+    let quota = pinned_quota(r, QuotaSetAsk(string.from(approved.grant.tenant), limits))
+    let QuotaAnswer(..) = observe_answer(mut r, quota) else {
+        fail("quota")
+    }
+    open_place_ask(mut r, hub, 41, begin_fork_frame(job, approved.withdrawal))
+    assert(open_place_answer(r, hub, 41) == Some(b"\x0a"))
+    let q = next_fork_query(mut r)
+    assert(q.group == PLACE_R1 && q.allocation_attempt == 1 && q.attempt == job.intent.attempt)
+    let state: operator.ForkSourceState = ForkHolder(second.place, 7, 1, 1)
+    let message = operator.fork_source_reply_message(q, state)
+    let mut public: Bytes = list.with_capacity(32)
+    let other = must(catalog_signing_key(r.h, mut public), "other signing authority")
+    let mut sig: Bytes = list.with_capacity(64)
+    let _ = result.unwrap(secret.sign(other, Ed25519, rnd, message, mut sig))
+    let version = catalog_version(r)
+    let n = list.len(r.asked)
+    link_send(mut r, 900, ForkSourceObservedAsk(clone(q), clone(state), take sig))
+    assert(catalog_version(r) == version)
+    for i in n .. list.len(r.asked) {
+        if let Command(_, HostSettleForFork(..)) = r.asked[i] {
+            fail("other signer settled a Store")
+        }
+    }
+    let signed = fleet_signed_by_key(rnd, message)
+    link_send(mut r, 901, ForkSourceObservedAsk(clone(q), clone(state), clone(signed)))
+    let mut count = 0u64
+    for i in n .. list.len(r.asked) {
+        if let Command(child, HostSettleForFork(hi, lo, attempt)) = r.asked[i] {
+            assert(
+                launcher.same_child(child, issuer)
+                    && hi == q.expected.hi
+                    && lo == q.expected.lo
+                    && attempt == bytebuf.view_inline(q.attempt, 0, 16),
+            )
+            count += 1
+        }
+    }
+    assert(count == 1 && !has_group(r, dest))
+    let mut again = restart_with(take r, bucket_settings())
+    let renewed = next_fork_query(mut again)
+    assert(
+        renewed.attempt == q.attempt
+            && renewed.allocation_attempt == 1
+            && renewed.incarnation != q.incarnation,
+    )
+    let resumed = catalog_version(again)
+    link_send(mut again, 902, ForkSourceObservedAsk(clone(q), clone(state), take signed))
+    assert(catalog_version(again) == resumed && !has_group(again, dest))
+    close_rig(take again)
+    Ok(())
+}

@@ -169,6 +169,25 @@ fn protocol_constants_agree_with_hirsel() {
 fn operator_vectors() {
     let asks = [
         (
+            Ask::ForkSourceObserved(
+                ForkSourceQuery {
+                    fleet: b"f".to_vec(),
+                    node: 1,
+                    incarnation: 2,
+                    group: "g".into(),
+                    group_incarnation: 3,
+                    allocation_attempt: 4,
+                    scope: b"s".to_vec(),
+                    expected: CatalogStore { hi: 5, lo: 6 },
+                    attempt: InlineBytes(std::array::from_fn(|i| i as u8)),
+                    job_generation: 7,
+                },
+                ForkSourceState::ForkNoHistory,
+                b"z".to_vec(),
+            ),
+            "3c0000000100000066010000000000000002000000000000000100000067030000000000000004000000010000007305000000000000000600000000000000000102030405060708090a0b0c0d0e0f070000000000000001000000010000007a",
+        ),
+        (
             Ask::Begin(
                 d(),
                 condition(),
