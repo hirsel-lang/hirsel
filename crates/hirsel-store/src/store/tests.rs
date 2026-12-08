@@ -661,7 +661,8 @@ fn gc_sheds_dead_root_names_of_a_claimed_store_and_never_a_live_one() {
     fs::create_dir_all(root.join("1b/git")).unwrap();
     fs::write(root.join("1b/git").join(gc_key(5)), [0u8; 32]).unwrap();
     fs::write(root.join(OsStr::from_bytes(b"not\xffutf-8")), b"x").unwrap();
-    std::os::unix::fs::symlink(&outside, root.join("package-images")).unwrap();
+    // Only a directory at the reserved bootstrap name is protected.
+    std::os::unix::fs::symlink(&outside, root.join("v1")).unwrap();
     let collected = collect::gc(&root, u64::MAX, u64::MAX).unwrap();
     assert_eq!(collected.dead.entries, 4);
     assert!(collected.dead.bytes > 0 && collected.freed >= collected.dead.bytes);
@@ -771,6 +772,61 @@ fn trim_on_write_counts_bytes_committed_before_the_counter_existed() {
         assert!(trigger.exists());
         let after = collect::stats(&root).unwrap().allocated_bytes;
         assert!(after <= CAP, "store stayed at {after} bytes past cap {CAP}");
+    });
+}
+
+/// A Buck2 bootstrap cache placed inside the compiler root owns its sealed
+/// tool trees. A pack commit must still trim the compiler cache without
+/// deleting any part of the bootstrap cache.
+#[test]
+fn trim_on_write_preserves_the_bootstrap_cache_and_reclaims_compiler_bytes() {
+    use super::collect;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    const CAP: u64 = 240 << 10;
+    collect::with_test_capacity(CAP, || {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let store = Store::cas(&root).unwrap();
+        let bootstrap = root.join("v1");
+        for name in ["entries", "locks", "refs", "tmp", "sync-receipts"] {
+            fs::create_dir_all(bootstrap.join(name)).unwrap();
+        }
+        let tool = bootstrap.join("entries/rust-pin/tree");
+        fs::create_dir_all(&tool).unwrap();
+        let rustc = tool.join("rustc");
+        fs::write(&rustc, b"sealed bootstrap tool").unwrap();
+        fs::set_permissions(&tool, Permissions::from_mode(0o555)).unwrap();
+        for n in 1..=6 {
+            gc_entry(
+                &root.join("products").join(gc_key(n)),
+                48 << 10,
+                u64::from(n),
+            );
+        }
+        let on_disk = || {
+            walkdir(&root)
+                .iter()
+                .map(|path| fs::symlink_metadata(path).unwrap().blocks() * 512)
+                .sum::<u64>()
+        };
+        assert!(on_disk() > CAP);
+        let key = store.put(b"published compiler record").unwrap();
+        let commit = store.commit();
+        // Restore access for the test fixture's cleanup even on the old code.
+        if tool.is_dir() {
+            fs::set_permissions(&tool, Permissions::from_mode(0o700)).unwrap();
+        }
+        commit.unwrap();
+        assert!(on_disk() <= CAP);
+        drop(store);
+        let error = collect::clean(&root).unwrap_err();
+        assert!(error.to_string().contains("Buck2 bootstrap cache"));
+        assert_eq!(fs::read(rustc).unwrap(), b"sealed bootstrap tool");
+        assert_eq!(
+            Store::cas(&root).unwrap().get(key).unwrap().unwrap(),
+            b"published compiler record"
+        );
     });
 }
 

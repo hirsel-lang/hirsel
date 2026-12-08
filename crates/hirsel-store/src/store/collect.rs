@@ -177,7 +177,8 @@ pub fn stats(root: &Path) -> io::Result<Stats> {
 ///
 /// It collects only a store root (`owned`), and holds the store open while
 /// it runs, so a `clean` refuses beside it. A claimed root (`Owned::Claimed`)
-/// first sheds its dead names (`shed`), so their bytes free no live entry.
+/// first sheds its dead names (`shed`), leaving the separately owned Buck2
+/// bootstrap cache alone if it was placed here.
 pub fn gc(root: &Path, capacity: u64, images: u64) -> io::Result<Collected> {
     if !owned(root)?.ours(root, "collect")? {
         return Ok(Collected::default());
@@ -234,10 +235,9 @@ pub struct Collected {
     pub over_capacity: u64,
 }
 
-/// Remove every name in the claimed store root at `root` outside `ENTRIES`
-/// and return how many and their allocated bytes. `FORMAT` proves the root
-/// is ours, and nothing current writes another root name, so each is dead:
-/// what our own older code left. A symlink goes, never its target.
+/// Remove dead root names and return how many and their allocated bytes.
+/// `FORMAT` proves this is a compiler store, but not that it owns the Buck2
+/// bootstrap cache. A symlink goes, never its target.
 fn shed(root: &Path) -> io::Result<Usage> {
     let names = match fs::read_dir(root) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Usage::default()),
@@ -250,6 +250,9 @@ fn shed(root: &Path) -> io::Result<Usage> {
             continue;
         }
         let path = root.join(name);
+        if trim::bootstrap_cache(&path)? {
+            continue;
+        }
         let bytes = allocated(&path)?;
         if unlink(&path)? {
             dead.entries += 1;
@@ -627,8 +630,8 @@ pub(super) fn claim(store: &Store) -> io::Result<()> {
 /// What a directory is to the store that names it.
 enum Owned {
     Absent,
-    /// A store root: `FORMAT` holds the store format. Any name it holds
-    /// outside `ENTRIES` is dead, left by our own older code (`shed`).
+    /// A store root: `FORMAT` holds the store format. `shed` removes dead
+    /// names outside `ENTRIES`.
     Claimed,
     /// Nothing but store entries, and `FORMAT` is absent or an empty
     /// regular file: an open killed before publishing `FORMAT`, or an
@@ -716,10 +719,10 @@ const FORMAT_BOUND: u64 = FORMAT.len() as u64 + 1;
 
 /// Remove the compiler store at `root`, only when `root` is a store: a
 /// directory, not a symlink, whose `FORMAT` is a regular file holding the
-/// store format (`Owned::Claimed`, any other name in it dead), or whose
-/// every entry is a store entry (`ENTRIES`) and whose `FORMAT` is absent or
-/// an empty regular file (`Owned::Claimable`). Otherwise refuse and leave
-/// the tree as it is.
+/// store format (`Owned::Claimed`), or whose every entry is a store entry
+/// (`ENTRIES`) and whose `FORMAT` is absent or an empty regular file
+/// (`Owned::Claimable`). Refuse a root containing the Buck2 bootstrap cache,
+/// which `clean` cannot retire without invalidating its paths.
 ///
 /// `clean` takes the store's identity lock exclusive and refuses while any
 /// process holds the store open, a resident compiler included. Under the
@@ -746,6 +749,7 @@ fn retire(root: &Path) -> io::Result<Option<fs::File>> {
     if !root_ours && !trash_ours {
         return Ok(None);
     }
+    trim::refuse_bootstrap_clean(root, &trash)?;
     let lock = identity(&beside(root, LOCK)?)?;
     if !super::lock(&lock, libc::LOCK_EX | libc::LOCK_NB)? {
         return Err(io::Error::other(format!(

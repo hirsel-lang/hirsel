@@ -1335,12 +1335,13 @@ not evict; the packs' generations also rotate within it.
 `image_capacity_bytes` is a tighter bound on the images alone, applied
 first, and separately bounds the guest archives (10 GiB unless set).
 `--max-bytes` overrides all of them for this invocation. `gc` collects only
-a directory `clean` would accept as a compiler store, and refuses any
-other. In a store root whose `FORMAT` holds the current store format, every
-name other than the store's own entries is dead, left by an older Hirsel:
-`gc` removes each first (a symlink itself, never its target) and prints how
-many and their bytes. Debug test reports count against the capacity but are
-not evicted; `gc` reports their protected bytes and any remaining excess.
+a compiler store and refuses any other directory. In a store root whose
+`FORMAT` holds the current store format, `gc` removes dead names first (a
+symlink itself, never its target) and prints how many and their bytes. A
+Buck2 bootstrap cache placed in the root (`v1/`) is left alone and still
+counts against the capacity. Debug test reports also count against the
+capacity but are not evicted; `gc` reports their protected bytes and any
+remaining excess.
 `hirsel cache gc --test-reports [--test-cache DIR]` releases finished or
 abandoned debug reports in the selected test cache (the default compiler
 store if no directory is given). It reports the count and bytes removed and
@@ -1353,15 +1354,16 @@ it holds test reports, in which case it removes the other store entries in
 place so the report paths remain valid. It cleans only a directory that is
 a compiler store: the root is a directory,
 not a symlink, and either `FORMAT` in it is a regular file, not a symlink,
-holding exactly `hirsel store 1` and a newline, which claims every name in
-the root as the store's, or `FORMAT` is absent or empty and every entry in
-it is one the store writes (`bytes`, `packs`, `tmp`, `links`, `slab`,
+holding exactly `hirsel store 1` and a newline, or `FORMAT` is absent or
+empty and every entry in the root is one the store writes (`bytes`,
+`packs`, `tmp`, `links`, `slab`,
 `support`, `code-store`, `products`, `images`, `locks`, `disputes`,
 `tapes`, `test-reports`). A directory that holds anything else without the current `FORMAT`,
 or any non-empty `FORMAT` other than `hirsel store 1` and a newline, is
-therefore never removed. It refuses while another Hirsel process has the
-store open. It removes every fetched package and guest archive, and keeps
-each registry's verified state: the checkpoints the package store trusts.
+therefore never removed. It refuses if a Buck2 bootstrap cache is inside
+the compiler store, or while another Hirsel process has the store open.
+It removes every fetched package and guest archive, and keeps each
+registry's verified state: the checkpoints the package store trusts.
 `cache export DIR [--max-bytes N] [--older-than D]` selects signed packs in
 most-recently-used order from the configured file depot. The byte limit
 includes catalogs. D takes a duration in seconds, minutes, hours or days

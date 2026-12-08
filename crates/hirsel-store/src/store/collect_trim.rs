@@ -15,6 +15,36 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+/// The Buck2 bootstrap cache layout (`tools/buck2/bootstrap_store.py`).
+/// If `HIRSEL_BUCK2_STORE` points at the compiler store, this directory
+/// has its own locks and may contain sealed tool trees.
+const BOOTSTRAP_CACHE: &str = "v1";
+
+pub(super) fn bootstrap_cache(path: &Path) -> io::Result<bool> {
+    if path.file_name().is_none_or(|name| name != BOOTSTRAP_CACHE) {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn refuse_bootstrap_clean(root: &Path, trash: &Path) -> io::Result<()> {
+    for directory in [root, trash] {
+        let bootstrap = directory.join(BOOTSTRAP_CACHE);
+        if bootstrap_cache(&bootstrap)? {
+            return Err(io::Error::other(format!(
+                "refusing to clean {}: {} is reserved for the Buck2 bootstrap cache; use hirsel cache gc instead",
+                root.display(),
+                bootstrap.display(),
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The bytes of the files under `path`; none when it is absent.
 pub(super) fn bytes(path: &Path) -> io::Result<u64> {
     Ok(usage(path)?.bytes)
