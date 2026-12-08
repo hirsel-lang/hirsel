@@ -60,6 +60,7 @@ pub(super) fn mode() -> Result<Mode, String> {
 pub(super) struct Route {
     pub(super) retryable: bool,
     pub(super) is_test: bool,
+    pub(super) watch: bool,
     pub(super) input: memo::Input,
 }
 
@@ -85,6 +86,7 @@ pub(super) fn route(args: &[String]) -> Option<Route> {
         return Some(Route {
             retryable: true,
             is_test: false,
+            watch: false,
             input: memo::Input::Package(package, None),
         });
     }
@@ -97,7 +99,8 @@ pub(super) fn route(args: &[String]) -> Option<Route> {
     }
     let is_test = invocation.command.name == "test";
     // A test session's launches may already have had effects.
-    let mut retryable = !is_test;
+    let watch = invocation.options.contains(&Opt::Watch);
+    let mut retryable = !is_test && !watch;
     let mut manifest = None;
     let mut recipe = None;
     let mut entry = None;
@@ -133,6 +136,7 @@ pub(super) fn route(args: &[String]) -> Option<Route> {
     Some(Route {
         retryable,
         is_test,
+        watch,
         input,
     })
 }

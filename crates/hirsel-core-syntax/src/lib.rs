@@ -10,6 +10,7 @@ mod literals;
 #[cfg(feature = "formatter")]
 mod package_format;
 mod parser;
+pub mod source_layout;
 mod symbols;
 mod token;
 pub use derive::{

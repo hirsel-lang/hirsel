@@ -155,13 +155,13 @@ commands! {
         New(NewOption), One: HELP, Lib, Place;
     #[first_day]
     "check", "check [package-dir | --workspace [DIR]] [options]", "Check a package, workspace, or explicit input manifest.";
-        [Check] Compiler(CompilerOption), One: Setting as Repeatable, ShowSettings,
+        [Check] Compiler(CompilerOption), One: Setting as Repeatable, ShowSettings, Watch as Once,
             PackageStore, Locked, Offline, Frozen, HELP, Workspace, Json, SourceCore, SourceStd, CoreProduct, Entry, Libraries,
             Store, Inputs, Metrics, ProfileFront, Image, CheckAgainst as Once;
-        exits Finite [NotAPlace] forwards;
+        exits Finite [NotAPlace, Interrupted] forwards;
     #[first_day]
     "test", "test [package-dir | --workspace [DIR]] [options]", "Run each discovered @test in an independent process. When hirsel.hcfg declares tests, set limit, dirs and grants there.";
-        [Test] Compiler(CompilerOption), One: Setting as Repeatable, ShowSettings,
+        [Test] Compiler(CompilerOption), One: Setting as Repeatable, ShowSettings, Watch as Once,
             PackageStore, Locked, Offline, Frozen, Replay, Tape, ExpectVerdict, Laws, TestDebug, DebugReportBytes as Once, HELP,
             Workspace, Json, SourceCore, SourceStd, CoreProduct, Dir as Repeatable, RebindDir as Repeatable, Grant as Repeatable, Filter, TestExact as Repeatable, Entry as Repeatable, TestJobs,
             LinkOnly, TestTimeout, Rerun, TestFailed, TestRemote as Once, TestFixture as Repeatable, FailFast, FailEach, ListTests, TestCache, NoCacheWrite, TestOutputs, ExplainTests, TestSince, PropertyCorpus, Sim, SimSeeds, SimSeed, Release, OptGoal as Once,

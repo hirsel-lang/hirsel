@@ -1493,6 +1493,14 @@ The compiler publishes complete passes under the execution lock, reports rows in
 ends. A one-shot `test` uses the same planner and runner. Closing the connection drops
 the session.
 
+Add `--watch` to a local `check` or `test` to run it once and then repeat
+it when a source or manifest it reads changes. File discovery follows the
+request's package and source inputs. A save that leaves every source token
+and its location unchanged skips the next run. A newer edit cancels the
+outstanding request. Checks and tests reuse their usual caches. With
+`--json`, each completed request writes its own envelope. Ctrl-C ends the
+watch session with status 130.
+
 If the connection ends before the compiler answers, or if the server restarts
 in place or exits because its executable was replaced on disk, a retryable
 routed request (`check`, `build`, or `run` without `--code-store`, `--cc`, or

@@ -23,10 +23,32 @@ impl CheckRequest {
     pub fn capture_sources(&mut self) -> io::Result<()> {
         for package in &mut self.inputs.packages {
             for source in &mut package.sources {
+                use hirsel_core_ids::input_watch::{self, Kind, Stamp};
+                if source.captured.is_some() && !input_watch::active() {
+                    continue;
+                }
+                let read = source.read();
+                if let Some(path) = source.disk_path() {
+                    let is_source = source.mode() == hirsel_core_syntax::ParseMode::Source;
+                    let kind = if is_source { Kind::Source } else { Kind::File };
+                    input_watch::record(path, kind, || match &read {
+                        Ok(bytes) => {
+                            let raw = hirsel_core_ids::ContentHash::of_bytes(bytes);
+                            let digest = if is_source {
+                                crate::dev_build::source_layout(source.mode(), bytes, raw)
+                            } else {
+                                raw
+                            };
+                            Stamp::Content(digest)
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => Stamp::Missing,
+                        Err(_) => Stamp::Unreadable,
+                    });
+                }
                 if source.captured.is_none() {
                     source.captured = Some(hirsel_core_resolve::CapturedSource {
                         on_disk: true,
-                        bytes: source.read()?,
+                        bytes: read?,
                         name: source.name(self.manifest.as_deref())?,
                         test: false,
                     });

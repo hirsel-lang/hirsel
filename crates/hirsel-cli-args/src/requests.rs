@@ -627,6 +627,7 @@ pub enum CompilerOption {
     SettingsFile(String),
     Setting(String),
     ShowSettings,
+    Watch,
     Backend(String),
     Cc(String),
     CheckAgainst(String),

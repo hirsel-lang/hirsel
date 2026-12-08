@@ -258,6 +258,85 @@ pub fn parse_module(
     }
 }
 
+#[cfg(unix)]
+pub fn source_directory_stamp(
+    dir: &Path,
+    exclude_tests: bool,
+) -> hirsel_core_ids::input_watch::Stamp {
+    source_entries(dir, exclude_tests, false).map_or_else(
+        |error| watch_read_error(&error),
+        |entries| source_entries_stamp(&entries),
+    )
+}
+
+#[cfg(unix)]
+fn watch_read_error(error: &std::io::Error) -> hirsel_core_ids::input_watch::Stamp {
+    use hirsel_core_ids::input_watch::Stamp;
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) {
+        Stamp::Missing
+    } else {
+        Stamp::Unreadable
+    }
+}
+
+#[cfg(unix)]
+fn source_entries_stamp(
+    entries: &[(std::fs::DirEntry, bool)],
+) -> hirsel_core_ids::input_watch::Stamp {
+    use std::os::unix::ffi::OsStrExt;
+    let names = entries.iter().map(|(entry, directory)| {
+        let mut bytes = vec![u8::from(*directory)];
+        bytes.extend(entry.file_name().as_bytes());
+        bytes
+    });
+    let names: Vec<_> = names.collect();
+    hirsel_core_ids::input_watch::Stamp::Content(hirsel_core_ids::ContentHash::of_parts(
+        "hirsel.watch-directory.v1",
+        names.iter().map(Vec::as_slice),
+    ))
+}
+
+// One directory that the directory convention actually reads. The same
+// selection defines the compiler input and the watch membership stamp.
+fn source_entries(
+    dir: &Path,
+    exclude_tests: bool,
+    _record: bool,
+) -> std::io::Result<Vec<(std::fs::DirEntry, bool)>> {
+    let list = || {
+        let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        let mut selected = Vec::new();
+        for entry in entries {
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                if !exclude_tests || entry.file_name() != "tests" {
+                    selected.push((entry, true));
+                }
+            } else if entry.path().extension().is_some_and(|x| x == "hirsel")
+                && (kind.is_file() || (kind.is_symlink() && entry.path().metadata()?.is_file()))
+            {
+                selected.push((entry, false));
+            }
+        }
+        Ok(selected)
+    };
+    let entries = list();
+    #[cfg(unix)]
+    if _record {
+        use hirsel_core_ids::input_watch::{self, Kind};
+        input_watch::record(dir, Kind::Directory { exclude_tests }, || {
+            entries
+                .as_ref()
+                .map_or_else(watch_read_error, |entries| source_entries_stamp(entries))
+        });
+    }
+    entries
+}
+
 impl PackageManifest {
     /// The compiler's location-independent name for a source file.
     pub fn source_identity(
@@ -342,21 +421,13 @@ impl PackageManifest {
             signatures: bool,
             library: bool,
         ) -> std::io::Result<()> {
-            let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
-            entries.sort_by_key(|e| e.file_name());
-            for e in entries {
-                let path = e.path();
-                let kind = e.file_type()?;
-                if kind.is_dir() {
-                    // Library contract fixtures belong to explicit test requests,
-                    // never to a user's dependency, regardless of their headers.
-                    if library && dir == root && e.file_name() == "tests" {
-                        continue;
-                    }
+            let exclude_tests = library && dir == root;
+            let entries = source_entries(dir, exclude_tests, true)?;
+            for (entry, directory) in entries {
+                let path = entry.path();
+                if directory {
                     walk(root, &path, out, signatures, library)?;
-                } else if path.extension().is_some_and(|x| x == "hirsel")
-                    && (kind.is_file() || (kind.is_symlink() && path.metadata()?.is_file()))
-                {
+                } else {
                     let relative = path
                         .strip_prefix(root)
                         .expect("walk stays under root")

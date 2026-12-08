@@ -449,6 +449,7 @@ fn start(toolchain: Toolchain) -> io::Result<UnixStream> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .process_group(0);
+    crate::request::watch_resident_scratch(&mut command);
     start_with(
         &mut command,
         10_000,
@@ -801,7 +802,7 @@ fn serve_requests(
             std::mem::take(&mut held),
             stream.try_clone().ok(),
             seconds,
-            !route.is_test,
+            !route.is_test || route.watch,
             recycle,
         )?;
         Own::take(&fds, &request.env, request.umask);

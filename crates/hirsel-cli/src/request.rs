@@ -7,7 +7,6 @@ use hirsel_core_driver::{
     remote::Remote,
 };
 use hirsel_core_layout::OutputKind;
-use hirsel_core_resolve::CorpusManifest;
 use hirsel_pkg::package_lock::Mode;
 use hirsel_pkg_registry::package_lock::Lock;
 use packages::{PackageInput, PackageStages};
@@ -19,6 +18,7 @@ mod dispatch;
 mod environment;
 mod flags;
 pub use dispatch::main;
+pub(crate) use dispatch::watch_resident_scratch;
 mod lean;
 mod module;
 mod output;
@@ -514,7 +514,7 @@ fn run_compiler_request(
     let mut package_owner = None;
     let mut request = if let Some(manifest) = manifest {
         CheckRequest {
-            inputs: serde_json::from_slice::<CorpusManifest>(&std::fs::read(&manifest)?)?,
+            inputs: serde_json::from_slice(&dispatch::watch::read_input(&manifest)?)?,
             manifest: Some(match manifest.parent() {
                 Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
                 _ => PathBuf::from("."),

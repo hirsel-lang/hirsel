@@ -243,6 +243,13 @@ fn conclude_observed(
             );
         }
     };
+    if hirsel_core_ids::input_watch::active() {
+        // The watch worker checks its input journal before ending the request.
+        if !hirsel_core_driver::working_sets::serving() {
+            finish_uploads();
+        }
+        return Ok(outcome);
+    }
     if hirsel_core_driver::working_sets::serving() {
         // A test session retains its remote until its client finishes stepping it.
         // A served request's uploads drain in the background when its remote drops.

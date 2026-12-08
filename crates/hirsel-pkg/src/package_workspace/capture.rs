@@ -1,8 +1,8 @@
 //! Capture the files named by a member manifest under the workspace's budget.
 use super::{
-    ARCHIVE_LIMIT, BTreeMap, BTreeSet, Content, Edge, File, FileId, ForeignCode, Id, Member,
-    Package, Path, PathBuf, RefusalCase, Serialize, Source, WalkError, Workspace, identity,
-    open_directory, walk,
+    ARCHIVE_LIMIT, BTreeMap, BTreeSet, Captured, Content, Edge, File, FileId, ForeignCode, Id,
+    MANIFEST, Member, Package, Path, PathBuf, RefusalCase, Serialize, Source, WalkError, Workspace,
+    identity, open_directory, walk,
 };
 use crate::package_content::{ArchiveRow, ForeignModule};
 
@@ -172,6 +172,49 @@ impl CaptureBudget {
     }
 }
 
+pub fn read_manifest(dir: &File, path: &Path) -> Result<Option<Captured>, String> {
+    read_manifest_bounded(dir, path, &mut CaptureBudget::default())
+}
+
+pub(super) fn read_manifest_bounded(
+    dir: &File,
+    path: &Path,
+    budget: &mut CaptureBudget,
+) -> Result<Option<Captured>, String> {
+    let manifest = path.join(MANIFEST);
+    let file = match walk(dir, Path::new(MANIFEST)) {
+        Ok(file) => file,
+        Err(WalkError::Missing) => {
+            hirsel_core_ids::input_watch::file(&manifest, None);
+            return Ok(None);
+        }
+        Err(error) => {
+            watch_unreadable(&manifest);
+            return Err(format!(
+                "{}: {}",
+                manifest.display(),
+                error.explain("package", "a regular file")
+            ));
+        }
+    };
+    let captured = file.read(budget.limit()).map_err(|error| {
+        watch_unreadable(&manifest);
+        format!(
+            "{}: {}",
+            manifest.display(),
+            error.explain("package", "a regular file")
+        )
+    })?;
+    hirsel_core_ids::input_watch::file(&manifest, Some(&captured.bytes));
+    budget.debit(captured.bytes.len())?;
+    Ok(Some(captured))
+}
+
+pub(super) fn watch_unreadable(path: &Path) {
+    use hirsel_core_ids::input_watch::{self, Kind, Stamp};
+    input_watch::record(path, Kind::File, || Stamp::Unreadable);
+}
+
 fn file_error(path: &Path, field: &str, file: &str, error: &WalkError) -> String {
     format!(
         "{}: {field} {file:?} {}",
@@ -191,9 +234,19 @@ pub(super) fn capture_member(
     let header = matches!(budget, CaptureBudget::ForeignHeader);
     let mut capture =
         |opened: Result<crate::package_files::Walked, WalkError>, file: &str, field: &str| {
-            let result = opened
-                .and_then(|file| file.read(budget.limit()))
-                .map_err(|error| file_error(manifest_path, field, file, &error))?;
+            let result = opened.and_then(|file| file.read(budget.limit()));
+            if hirsel_core_ids::input_watch::active() {
+                let path = manifest_path.with_file_name(file);
+                match &result {
+                    Ok(captured) if !matches!(field, "sources:" | "tests.sources:") => {
+                        hirsel_core_ids::input_watch::file(&path, Some(&captured.bytes));
+                    }
+                    Err(WalkError::Missing) => hirsel_core_ids::input_watch::file(&path, None),
+                    Err(_) => watch_unreadable(&path),
+                    Ok(_) => {}
+                }
+            }
+            let result = result.map_err(|error| file_error(manifest_path, field, file, &error))?;
             budget.debit(result.bytes.len())?;
             inputs.insert(result.identity);
             Ok::<_, String>(result.bytes)

@@ -17,6 +17,8 @@ pub mod hex;
 pub mod hirsel_version;
 pub mod host_op;
 pub mod ice;
+#[cfg(unix)]
+pub mod input_watch;
 pub mod jcs;
 pub mod launch;
 #[cfg(unix)]

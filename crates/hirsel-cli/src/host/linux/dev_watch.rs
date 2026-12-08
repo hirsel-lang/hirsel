@@ -1,4 +1,4 @@
-use crate::request::launch::dev::notifications::{Names, Wake};
+use crate::request::launch::dev::notifications::{Directory, Wake};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags as R, WatchFlags as W};
 use std::{collections::BTreeMap, io, path::PathBuf, time::Duration};
 use std::{
@@ -12,13 +12,13 @@ use std::{
 pub(crate) struct Watch {
     fd: OwnedFd,
     missing: bool,
-    names: BTreeMap<i32, (PathBuf, Names)>,
+    names: BTreeMap<i32, (PathBuf, Directory)>,
 }
 
 impl Watch {
-    pub(crate) fn open(dirs: BTreeMap<PathBuf, Names>, missing: bool) -> io::Result<Self> {
+    pub(crate) fn open(dirs: BTreeMap<PathBuf, Directory>, missing: bool) -> io::Result<Self> {
         let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
-        let mut watched = BTreeMap::<i32, (PathBuf, Names)>::new();
+        let mut watched = BTreeMap::<i32, (PathBuf, Directory)>::new();
         let flags = W::ONLYDIR
             | W::ATTRIB
             | W::MODIFY
@@ -31,9 +31,13 @@ impl Watch {
         for (dir, names) in dirs {
             match inotify::add_watch(&fd, &dir, flags) {
                 Ok(wd) => {
-                    let (_, entries) = watched.entry(wd).or_insert_with(|| (dir, Names::new()));
-                    for (name, kind) in names {
+                    let (_, entries) = watched
+                        .entry(wd)
+                        .or_insert_with(|| (dir, Directory::default()));
+                    entries.membership |= names.membership;
+                    for (name, kind) in names.names {
                         entries
+                            .names
                             .entry(name)
                             .and_modify(|k| *k = kind.max(*k))
                             .or_insert(kind);
@@ -90,18 +94,24 @@ impl Watch {
             // directory changes the file set discovery reads, even when the
             // package already resolves: rescan instead of waiting for the
             // periodic deadline. The dev state directory stays invisible.
-            if event.events().intersects(R::CREATE | R::MOVED_TO)
+            if event
+                .events()
+                .intersects(R::CREATE | R::MOVED_TO | R::DELETE | R::MOVED_FROM)
                 && let Some(name) = event.file_name()
-                && let Some((dir, _)) = self.names.get(&event.wd())
+                && let Some((dir, entry)) = self.names.get(&event.wd())
+                && entry.membership
                 && let name = std::ffi::OsStr::from_bytes(name.to_bytes())
-                && changes_sources(event.events(), dir, name)
+                && (changes_sources(event.events(), dir, name)
+                    || (event.events().intersects(R::DELETE | R::MOVED_FROM)
+                        && (name.as_bytes().ends_with(b".hirsel")
+                            || event.events().contains(R::ISDIR))))
             {
                 wake = Wake::Reconcile;
             }
             if let Some(name) = event.file_name()
                 && let Some((dir, names)) = self.names.get(&event.wd())
                 && let name = std::ffi::OsStr::from_bytes(name.to_bytes())
-                && let Some(kind) = names.get(name)
+                && let Some(kind) = names.names.get(name)
             {
                 let membership = event.events().intersects(R::DELETE | R::MOVED_FROM)
                     || (event.events().intersects(R::MOVED_TO | R::CREATE)

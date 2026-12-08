@@ -15,18 +15,44 @@ pub(crate) enum Wake {
     Reconcile,
 }
 
-pub(crate) type Names = BTreeMap<OsString, Wake>;
+type Names = BTreeMap<OsString, Wake>;
+
+#[derive(Default)]
+pub(crate) struct Directory {
+    pub(crate) names: Names,
+    pub(crate) membership: bool,
+}
 
 use crate::host::dev_watch as platform;
 
-pub(super) struct Watch(platform::Watch);
+pub(in crate::request) struct Watch(platform::Watch);
 
 impl Watch {
     pub(super) fn open<'a>(
         files: impl Iterator<Item = &'a PathBuf>,
         missing: bool,
     ) -> io::Result<Self> {
-        let mut dirs = BTreeMap::<PathBuf, Names>::new();
+        Self::register(files, None, missing)
+    }
+
+    pub(in crate::request) fn exact<'a>(
+        files: impl Iterator<Item = &'a PathBuf>,
+        directories: &BTreeSet<PathBuf>,
+    ) -> io::Result<Self> {
+        Self::register(files, Some(directories), false)
+    }
+
+    fn register<'a>(
+        files: impl Iterator<Item = &'a PathBuf>,
+        directories: Option<&BTreeSet<PathBuf>>,
+        missing: bool,
+    ) -> io::Result<Self> {
+        let mut dirs = BTreeMap::<PathBuf, Directory>::new();
+        if let Some(paths) = directories {
+            for path in paths {
+                dirs.entry(path.clone()).or_default().membership = true;
+            }
+        }
         let mut todo: Vec<_> = files.cloned().collect();
         let mut links = BTreeSet::new();
         while let Some(path) = todo.pop() {
@@ -43,7 +69,11 @@ impl Watch {
                 } else {
                     Wake::File
                 };
-                let names = dirs.entry(parent.to_owned()).or_default();
+                let directory = dirs.entry(parent.to_owned()).or_default();
+                if directories.is_none() {
+                    directory.membership = true;
+                }
+                let names = &mut directory.names;
                 names
                     .entry(name.to_owned())
                     .and_modify(|k| *k = kind.max(*k))
@@ -61,7 +91,7 @@ impl Watch {
         platform::Watch::open(dirs, missing).map(Self)
     }
 
-    pub(super) fn wait(&mut self, timeout: Duration) -> io::Result<Wake> {
+    pub(in crate::request) fn wait(&mut self, timeout: Duration) -> io::Result<Wake> {
         self.0.wait(timeout)
     }
 }

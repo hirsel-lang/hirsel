@@ -54,41 +54,11 @@ pub(crate) fn source_layout(
     // source text once rather than on every request.
     crate::working_sets::SOURCE_LAYOUTS
         .get_or(Some(digest), || {
-            Ok::<_, std::convert::Infallible>(lexed_layout(bytes, digest))
+            Ok::<_, std::convert::Infallible>(hirsel_core_syntax::source_layout::lexed_layout(
+                bytes, digest,
+            ))
         })
         .unwrap_or_else(|never| match never {})
-}
-
-fn lexed_layout(bytes: &[u8], digest: ContentHash) -> ContentHash {
-    use hirsel_core_syntax::{Symbols, TokenKind};
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return digest;
-    };
-    let lexed = hirsel_core_syntax::lex(text, &mut Symbols::default());
-    if !lexed.diagnostics.is_empty() {
-        return digest;
-    }
-    let mut out = b"hirsel.dev-source-layout.v1".to_vec();
-    let (mut line, mut line_start, mut scanned) = (1u64, 0, 0);
-    for token in &lexed.tokens {
-        if matches!(token.kind, TokenKind::LineComment | TokenKind::Eof) {
-            continue;
-        }
-        let (start, end) = (token.span.start as usize, token.span.end as usize);
-        for (at, &byte) in bytes[scanned..start].iter().enumerate() {
-            if byte == b'\n' {
-                line += 1;
-                line_start = scanned + at + 1;
-            }
-        }
-        scanned = start;
-        let column = text[line_start..start].chars().count() as u64 + 1;
-        for word in [line, column, (end - start) as u64] {
-            out.extend_from_slice(&word.to_le_bytes());
-        }
-        out.extend_from_slice(&bytes[start..end]);
-    }
-    ContentHash::of_bytes(&out)
 }
 
 /// The candidate identity belongs to one request.

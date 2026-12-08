@@ -168,15 +168,26 @@ impl Lock {
         workspace: &Workspace,
         name: &'static str,
     ) -> Result<Option<Captured>, String> {
-        match walk(&workspace.root, Path::new(name))
-            .and_then(|object| object.read(crate::package_content::ARCHIVE_LIMIT))
-        {
-            Ok(captured) => Ok(Some(captured)),
-            Err(WalkError::Missing) => Ok(None),
-            Err(error) => Err(format!(
-                "{name}: {}",
-                error.explain("workspace", "a regular file")
-            )),
+        let result = walk(&workspace.root, Path::new(name))
+            .and_then(|object| object.read(crate::package_content::ARCHIVE_LIMIT));
+        let path = workspace.directory.join(name);
+        use hirsel_core_ids::input_watch::{self, Kind, Stamp};
+        match result {
+            Ok(captured) => {
+                input_watch::file(&path, Some(&captured.bytes));
+                Ok(Some(captured))
+            }
+            Err(WalkError::Missing) => {
+                input_watch::file(&path, None);
+                Ok(None)
+            }
+            Err(error) => {
+                input_watch::record(&path, Kind::File, || Stamp::Unreadable);
+                Err(format!(
+                    "{name}: {}",
+                    error.explain("workspace", "a regular file")
+                ))
+            }
         }
     }
 
@@ -242,7 +253,14 @@ impl Lock {
     pub fn commit(self, workspace: &Workspace) -> std::io::Result<()> {
         if let Some((text, message)) = self.pending {
             let directory = hirsel_host_tools::fd_path(&workspace.root)?;
+            use hirsel_core_ids::input_watch;
+            if input_watch::active() {
+                input_watch::publishing(&workspace.directory.join(self.name), text.as_bytes());
+            }
             atomic_write(&directory.join(self.name), text.as_bytes())?;
+            if input_watch::active() {
+                input_watch::file(&workspace.directory.join(self.name), Some(text.as_bytes()));
+            }
             crate::package_sources::trace_work(|| {
                 serde_json::json!({
                     "lock_payload_bytes": text.len(),

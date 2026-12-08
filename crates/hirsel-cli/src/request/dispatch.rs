@@ -17,6 +17,9 @@ mod show_settings;
 #[cfg(test)]
 #[path = "show_settings_tests.rs"]
 mod show_settings_tests;
+#[path = "watch.rs"]
+pub(super) mod watch;
+pub(crate) use watch::resident_scratch as watch_resident_scratch;
 #[path = "workspace.rs"]
 mod workspace;
 use envelope::{error_to_envelope, structured_execution};
@@ -546,6 +549,14 @@ pub(super) fn run(
         }
         Invocation::Lsp(_) => conclude(Outcome::Exit(crate::lsp::run(compiler)?)),
         Invocation::Eval(request) => conclude(Outcome::Exit(crate::eval::run(compiler, request)?)),
+        Invocation::Compiler(mut request) if request.options.contains(&Opt::Watch) => {
+            request.options.retain(|option| *option != Opt::Watch);
+            request.typed.retain(|(option, _)| *option != Opt::Watch);
+            let capture = watch::capture()?;
+            let result = workspace::route(compiler, request, sdk_describe);
+            capture.finish()?;
+            conclude(result?)
+        }
         Invocation::Compiler(request) if request.options.contains(&Opt::ShowSettings) => {
             run_compiler(compiler, request, None, false)
         }
@@ -561,6 +572,7 @@ pub(super) fn run(
 /// request's store (`crate::resident`). Process setup (allocator guard,
 /// signal dispositions, inherited descriptors) is the caller's.
 pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) -> ! {
+    watch::entry(&mut args);
     if let [worker, spool] = args.as_slice()
         && worker == remote_test::WORKER
     {

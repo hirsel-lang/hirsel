@@ -469,3 +469,221 @@ fn opt_goal_builds_runnable_native_executables_independently_of_release() {
         assert!(stderr(&refused).contains(reason), "{refused:?}");
     }
 }
+
+fn save(path: &Path, text: impl AsRef<[u8]>) {
+    let tmp = path.with_extension("saving");
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(tmp, path).unwrap();
+}
+
+#[test]
+fn check_watch_replaces_the_discovered_source_graph_and_ignores_trivia() {
+    use std::{
+        fs,
+        io::{BufRead, BufReader},
+        process::{Child, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    struct Session(Child);
+    impl Drop for Session {
+        fn drop(&mut self) {
+            if self.0.try_wait().unwrap().is_none() {
+                // SAFETY: this live child is the watch supervisor the test started.
+                unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM) };
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn manifest(source: &str) -> String {
+        format!(
+            r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4",
+            charge: ChargeV1, sources: [("{source}", "main")], dependencies: [])"#
+        )
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path();
+    let config = package.join("hirsel.hcfg");
+    let old = package.join("old.hirsel");
+    let new = package.join("new.hirsel");
+    let refused = "pub fn example() -> u64 { true }\n";
+    let accepted = "pub fn example() -> u64 { 7u64 }\n";
+    fs::write(&config, manifest("old.hirsel")).unwrap();
+    fs::write(&old, refused).unwrap();
+    fs::write(&new, accepted).unwrap();
+
+    let mut watch = Session(
+        Command::new(hirsel_bin())
+            .current_dir(package)
+            .env("HIRSEL_NO_RESIDENT", "1")
+            .env("HIRSEL_JOBS", "2")
+            .args(["--json", "check", "--watch"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = watch.0.stdout.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if send.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let outcome = || {
+        let line = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let initial = outcome();
+    assert_eq!(initial["error"]["code"], "check_refused", "{initial}");
+    save(&old, format!("{refused}// changed comment\n"));
+    save(&new, format!("{accepted}// unselected file\n"));
+    assert_eq!(
+        receive.recv_timeout(Duration::from_millis(750)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+
+    save(&config, manifest("new.hirsel"));
+    let updated = outcome();
+    assert_eq!(updated["result"]["accepted"], true, "{updated}");
+    save(&old, "pub fn removed() -> u64 { 9u64 }\n");
+    assert_eq!(
+        receive.recv_timeout(Duration::from_millis(750)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+
+    save(&new, refused);
+    let next = outcome();
+    assert_eq!(next["error"]["code"], "check_refused", "{next}");
+    drop(watch);
+    reader.join().unwrap();
+}
+
+#[test]
+fn test_watch_runs_the_saved_revision_through_the_resident_compiler() {
+    use std::{
+        fs,
+        io::{BufRead, BufReader},
+        process::{Child, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    struct Session {
+        watch: Child,
+        socket_root: PathBuf,
+    }
+    impl Drop for Session {
+        fn drop(&mut self) {
+            if self.watch.try_wait().unwrap().is_none() {
+                // SAFETY: this live child is the watch supervisor the test started.
+                unsafe { libc::kill(self.watch.id() as libc::pid_t, libc::SIGTERM) };
+                let _ = self.watch.wait();
+            }
+            let _ = Command::new(hirsel_bin())
+                .env("XDG_RUNTIME_DIR", &self.socket_root)
+                .args(["serve", "--stop"])
+                .output();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    let socket_root = dir.path().join("rt");
+    fs::create_dir(&app).unwrap();
+    let source = app.join("main.hirsel");
+    fs::write(&source, "@test fn first() -> Result[(), ()] { Ok(()) }\n").unwrap();
+    let mut watch = Session {
+        watch: Command::new(hirsel_bin())
+            .current_dir(&app)
+            .env("HIRSEL_NO_RESIDENT", "0")
+            .env("XDG_RUNTIME_DIR", &socket_root)
+            .env("HIRSEL_JOBS", "2")
+            .args([
+                "test",
+                "--watch",
+                "--json",
+                "--backend",
+                "eval",
+                "--set",
+                "tests.root_limit=67108864",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        socket_root,
+    };
+    let stdout = watch.watch.stdout.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if send.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let outcome = || {
+        let line = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let initial = outcome();
+    assert_eq!(initial["exit"], 0, "{initial}");
+    assert_eq!(
+        initial["result"]["tests"][0]["definition"],
+        "local/app@1/main/first"
+    );
+    assert!(
+        fs::read_dir(watch.socket_root.join("hirsel"))
+            .unwrap()
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "sock")
+            }),
+        "the test used the resident compiler"
+    );
+    save(
+        &source,
+        "@test fn second() -> Result[(), ()] { Error(()) }\n",
+    );
+    let updated = outcome();
+    assert_eq!(updated["exit"], 1, "{updated}");
+    assert_eq!(
+        updated["result"]["tests"][0]["definition"],
+        "local/app@1/main/second"
+    );
+    assert!(
+        !updated["result"]["tests"][0]["repro"]
+            .as_str()
+            .unwrap()
+            .contains("--watch")
+    );
+
+    // The directory convention also discovers modules that did not exist at
+    // startup, and deleting one removes its tests from the next run.
+    let extra = app.join("extra.hirsel");
+    save(&extra, "@test fn added() -> Result[(), ()] { Ok(()) }\n");
+    let added = outcome();
+    assert!(
+        added["result"]["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|test| test["definition"] == "local/app@1/extra/added"),
+        "{added}"
+    );
+    fs::remove_file(extra).unwrap();
+    let removed = outcome();
+    assert_eq!(removed["result"]["tests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        removed["result"]["tests"][0]["definition"],
+        "local/app@1/main/second"
+    );
+    drop(watch);
+    reader.join().unwrap();
+}

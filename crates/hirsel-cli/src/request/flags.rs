@@ -355,6 +355,7 @@ impl CompilerFlags {
                 | Opt::ReplayRelease(_)
                 | Opt::ReplayCandidate(_)
                 | Opt::ShowSettings
+                | Opt::Watch
                 | Opt::Transitive
                 | Opt::Unused
                 | Opt::TestRemote(_)

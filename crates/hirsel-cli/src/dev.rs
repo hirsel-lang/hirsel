@@ -146,7 +146,19 @@ impl Serving {
     }
 }
 
-fn stopped() -> bool {
+pub(in crate::request) fn install_stop_signals() -> io::Result<()> {
+    // SAFETY: the handler only writes an atomic flag.
+    unsafe {
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+            if libc::signal(signal, stop as *const () as libc::sighandler_t) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::request) fn stopped() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 
@@ -801,14 +813,7 @@ fn supervise(
     if hirsel_core_driver::working_sets::serving() {
         return Err("dev must run in the terminal process".into());
     }
-    // SAFETY: the handler only writes an atomic flag.
-    unsafe {
-        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
-            if libc::signal(signal, stop as *const () as libc::sighandler_t) == libc::SIG_ERR {
-                return Err(io::Error::last_os_error().into());
-            }
-        }
-    }
+    install_stop_signals()?;
     workspace::run(compiler, invocation)
 }
 

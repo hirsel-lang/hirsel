@@ -1,4 +1,4 @@
-use crate::request::launch::dev::notifications::{Names, Wake};
+use crate::request::launch::dev::notifications::{Directory, Wake};
 use std::collections::BTreeSet;
 use std::{collections::BTreeMap, io, path::PathBuf, time::Duration};
 use std::{
@@ -15,7 +15,7 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
-    pub(crate) fn open(dirs: BTreeMap<PathBuf, Names>, _missing: bool) -> io::Result<Self> {
+    pub(crate) fn open(dirs: BTreeMap<PathBuf, Directory>, _missing: bool) -> io::Result<Self> {
         // SAFETY: kqueue returns a fresh descriptor on success.
         let fd = unsafe { libc::kqueue() };
         if fd < 0 {
@@ -26,7 +26,7 @@ impl Watch {
         let mut paths = BTreeSet::new();
         for (dir, names) in dirs {
             // Directory vnodes report replacement; file vnodes report writes.
-            paths.extend(names.into_keys().map(|name| dir.join(name)));
+            paths.extend(names.names.into_keys().map(|name| dir.join(name)));
             paths.insert(dir);
         }
         let mut nodes = vec![];

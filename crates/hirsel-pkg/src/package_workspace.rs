@@ -23,8 +23,8 @@ mod library;
 pub mod supply;
 pub use cache::WorkspaceCache;
 use cache::{Layout, MemberPlan, Trace};
-use capture::{CaptureBudget, capture_member};
-pub use capture::{WorkspaceRootRefusal, archive_path, cycles};
+use capture::{CaptureBudget, capture_member, read_manifest_bounded, watch_unreadable};
+pub use capture::{WorkspaceRootRefusal, archive_path, cycles, read_manifest};
 
 pub struct Member {
     pub directory: PathBuf,
@@ -123,38 +123,6 @@ fn capture_manifest(
             entry.insert(value).clone()
         }
     })
-}
-
-pub fn read_manifest(dir: &File, path: &Path) -> Result<Option<Captured>, String> {
-    read_manifest_bounded(dir, path, &mut CaptureBudget::default())
-}
-
-fn read_manifest_bounded(
-    dir: &File,
-    path: &Path,
-    budget: &mut CaptureBudget,
-) -> Result<Option<Captured>, String> {
-    let manifest = path.join(MANIFEST);
-    let file = match walk(dir, Path::new(MANIFEST)) {
-        Ok(file) => file,
-        Err(WalkError::Missing) => return Ok(None),
-        Err(error) => {
-            return Err(format!(
-                "{}: {}",
-                manifest.display(),
-                error.explain("package", "a regular file")
-            ));
-        }
-    };
-    let captured = file.read(budget.limit()).map_err(|error| {
-        format!(
-            "{}: {}",
-            manifest.display(),
-            error.explain("package", "a regular file")
-        )
-    })?;
-    budget.debit(captured.bytes.len())?;
-    Ok(Some(captured))
 }
 
 fn ancestor_spelling(path: &Path) -> PathBuf {
@@ -303,10 +271,16 @@ impl Workspace {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or("invalid vector path")?;
-        let fragment = walk(&directory, &Path::new(prefix).join("test.hcfg"))
-            .map_err(|error| error.explain("package", "a vector test fragment"))?
-            .read(ARCHIVE_LIMIT)
-            .map_err(|error| error.explain("package", "a vector test fragment"))?;
+        let fragment_path = Path::new(prefix).join("test.hcfg");
+        let fragment = walk(&directory, &fragment_path).and_then(|file| file.read(ARCHIVE_LIMIT));
+        let path = member.join(fragment_path);
+        match &fragment {
+            Ok(captured) => hirsel_core_ids::input_watch::file(&path, Some(&captured.bytes)),
+            Err(WalkError::Missing) => hirsel_core_ids::input_watch::file(&path, None),
+            Err(_) => watch_unreadable(&path),
+        }
+        let fragment =
+            fragment.map_err(|error| error.explain("package", "a vector test fragment"))?;
         let source_path = |source: &str| {
             let local = format!("{prefix}/{source}");
             if matches!(walk(&directory, Path::new(&local)), Err(WalkError::Missing)) {
