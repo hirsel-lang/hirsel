@@ -26,9 +26,9 @@ def directory_fork_law(hirsel, work):
     )
     specs = [
         ("hub", "local/golden_hub@1/main/main",
-         ["Clock", "Random", "Tasks", "Stderr", f"Secret:api_key=sealed:{SECRET_NAME} mac"]),
+         ["Clock", "Random", "Tasks", "Stdin", "Stderr", f"Secret:api_key=sealed:{SECRET_NAME} mac"]),
         ("sidecar", "local/golden_sidecar@1/main/main", ["Clock", "Random", "Tasks"]),
-        ("item", "local/golden_item@1/main/main", ["Clock", "Random", "Tasks"]),
+        ("item", "local/golden_item@1/main/main", ["Clock", "Random", "Tasks", "Hub:vendor=attest", "Places:sessions=sessions"]),
     ]
     recipes = {}
     stores = []
@@ -40,7 +40,7 @@ def directory_fork_law(hirsel, work):
     manifest = work / "stack.hcfg"
     manifest.write_text(render_stack_manifest(
         recipes["hub"], "1.0.0", recipes["sidecar"], "1.0.0", recipes["item"], "1.0.0",
-        allow_fork=True,
+        recipes["sidecar"], allow_fork=True,
     ))
     recovery, _ = run_cli(hirsel, env, "secret", "recovery-public", binary_stdin=os.urandom(32))
     run_cli(hirsel, env, "secret", "init", "--state", state, "--recovery-recipient", recovery.strip())
