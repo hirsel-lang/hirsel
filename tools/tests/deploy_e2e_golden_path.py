@@ -423,7 +423,9 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
         scaffold_dev(hirsel, env, work)
         mark("called scaffolded Place from a path with a space")
 
+    # Stdin selects a dedicated Hub so reply-loss injection fences only its executor.
     hub_grants = [
+        "Stdin",
         "Clock",
         "Random",
         "Tasks",

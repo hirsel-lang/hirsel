@@ -28,6 +28,7 @@ def render_stack_manifest(hub_recipe, hub_version, sidecar_recipe, sidecar_versi
                     Clock,
                     Random,
                     Tasks,
+                    Stdin,
                     Stderr,
                     Secret(parameter: "api_key", source: Sealed("{SECRET_NAME}"), policy: "mac"),
                 ]))),

@@ -116,7 +116,13 @@ fn delegated_ensure_checks_the_handed_birth_at_commit(
     // fifth byte must still fail before it can address that registry row.
     table.rows[0u64].source.tag[4u64] = table.rows[0u64].source.tag[4u64] ^ 1u8
     let RegistryDenied = registry_delegated_ensure(
-        mut db, table, classes, 3u64, invocation, request, fences,
+        mut db,
+        table,
+        classes,
+        3u64,
+        invocation,
+        request,
+        fences,
     )? else {
         fail("a binding with the same class number and a different tag created a session")
     }
@@ -446,7 +452,7 @@ fn hub_law_registry(
     let class = place_class(0u32, place_class_tag("hub", "tenant"), 2u32)
     let mut classes: List[PlaceClassBound] = list.new()
     list.push(mut classes, clone(class))
-    list.push(mut classes, place_class(1u32, place_class_tag("hub", "sessions"), 4u32))
+    list.push(mut classes, place_class(1u32, place_class_tag("hub", "sessions"), 1u32))
     reconcile_place_registry(mut db, r, classes)?
     let RegistryCreated(
         birth,
@@ -635,6 +641,7 @@ type HubLawBirth: send {
 type HubLawPeer: send {
     control: Socket,
     catalog: Socket,
+    manager: Socket,
     life: Receiver[LifeEvent],
     seen: Receiver[String],
     who: HubLawBirth,
@@ -679,7 +686,7 @@ fn hub_law_catalog(take work: (Socket, Clock, u64, Bytes)) -> () waits {
     let (take catalog_in, take catalog_out) = net.split(take catalog_socket)
     let mut cat_read = take catalog_in
     let mut cat_write = take catalog_out
-    for template_byte in [1u8, 2u8, 1u8] {
+    for template_byte in [1u8, 1u8, 2u8, 1u8] {
         let Some(frame) = hub_read_frame_until(mut cat_read, At(c, until), 65536u64) else {
             fail("no Catalog admission")
         }
@@ -700,6 +707,7 @@ fn hub_law_drive(take p: HubLawPeer) -> () waits {
     let HubLawPeer(
         control: take socket,
         catalog: take catalog_socket,
+        manager: take manager_socket,
         life: take life,
         seen: take observed,
         who: take who,
@@ -766,6 +774,18 @@ fn hub_law_drive(take p: HubLawPeer) -> () waits {
         mut output,
         hub_law_command(who, ([9u8; 16], 6u64), 1u32, "tenant", end, requested),
     )
+    // Enqueue the manager's ensure before receiving the delegated completion.
+    let (take from_manager, take to_manager) = net.split(take manager_socket)
+    let mut manager_in = take from_manager
+    let mut manager_out = take to_manager
+    let mut manager_request: Bytes = b"\x01"
+    hub_put_bytes(mut manager_request, key)
+    hub_put_bytes(mut manager_request, b"seed")
+    list.put_word_le(mut manager_request, 1u64)
+    list.put_word_le(mut manager_request, 0u64)
+    list.put_word_le(mut manager_request, 1u64)
+    hub_put_bytes(mut manager_request, registry_bytes(32u64, 1u8))
+    assert(hub_write_u64_frame(mut manager_out, manager_request))
     let cat = task.spawn(
         tasks,
         bytes 262144u64,
@@ -776,11 +796,24 @@ fn hub_law_drive(take p: HubLawPeer) -> () waits {
     if raw[0u64] != 0u8 {
         fail("delegated ensure terminal \(raw[0u64])")
     }
-    let Ok(
-        EnsuredResult(Ok(Created(created))),
-    ) = std.codec.decode(reply_codec, list.slice(raw, 1u64, list.len(raw))) else {
-        fail("expected delegated creation")
+    let Some(
+        manager_reply,
+    ) = hub_read_frame_until(mut manager_in, At(c, end - origin), 65536u64) else {
+        fail("manager lost its answer")
     }
+    assert(manager_reply[0u64] == 0u8)
+    let created = match std.codec.decode(reply_codec, list.slice(raw, 1u64, list.len(raw))) {
+        Ok(EnsuredResult(Ok(Created(take reach)))) if manager_reply[1u64] == 0u8 => take reach,
+        Ok(EnsuredResult(Ok(Exists(take reach)))) if manager_reply[1u64] == 1u8 => take reach,
+        _ => fail("expected one creation at the shared class limit"),
+    }
+    let mut reach_at = 2u64
+    let (manager_birth, manager_base) = exchange_reach(manager_reply, mut reach_at)
+    assert(
+        places.key_text(created.place) == manager_birth
+            && created.base == manager_base
+            && reach_at == list.len(manager_reply),
+    )
     for i in 0u64 .. 2u64 {
         let template_byte = if i == 0u64 {
             2u8
@@ -944,6 +977,7 @@ fn host_lifecycle_dispatches_only_authorized_hub_tickets(
             HubLawPeer(
                 control: take peer,
                 catalog: take catalog,
+                manager: take manager_client,
                 life: take life,
                 seen: take observer,
                 who: take who,
@@ -998,13 +1032,20 @@ fn host_lifecycle_dispatches_only_authorized_hub_tickets(
     let mut cleanup: Option[(SessionId, CloseCause)] = None
     let served = serve_head(mut hd, take inbox, orders, take drain, mut tables, mut cleanup)
     let ran = task.join(take driver)
-    let _ = take manager_client
     let _ = take attached
     if let Error(Failed(causes)) = std.task.cancel_join(take broker) {
         fail("broker: \(std.task.causes_text(causes))")
     }
     stop_grants(Some(take active))
     let Head(db: take owned, ..) = take hd
+    let (classes, _) = place_registry(owned)?
+    let row = store.get(
+        store.reader(owned)?,
+        store.snapshot(owned),
+        classes,
+        place_class_number(place_class_tag("hub", "sessions")),
+    )?
+    assert(option.unwrap(take row).live == 1u32)
     store.close(take owned)?
     if let Error(Failed(causes)) = ran {
         fail(std.task.causes_text(causes))
@@ -1012,4 +1053,90 @@ fn host_lifecycle_dispatches_only_authorized_hub_tickets(
     assert(result.is_ok(ran))
     let _ = served?
     Ok(())
+}
+
+@test
+fn writable_hub_restore_fences_the_parent_call(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), store.Error] waits {
+    let source = triggers.law_directory(d)
+    let backup = triggers.law_directory(d)
+    let target = triggers.law_directory(d)
+    let opts = store.writer_opening(Directory, 268435456u64, store.default_settings())
+    let original = store.open(tasks, source, c, r, opts)?
+    let (take owned, _, take fields, birth, _) = hub_law_registry(take original, r)?
+    let mut db = take owned
+    let mut command = HubCallSource(
+        caller: string.from(birth),
+        class_name: "tenant",
+        fence: b"",
+        store_id: store.identity(db),
+        activation: 3u64,
+        binding: 1u32,
+    )
+    let mut key = b"\x29"
+    list.append(mut key, string.as_bytes(birth))
+    list.append(mut key, b"\x02s1")
+    let mut request = places.DelegateReq(prefix: b"", template: None, op: Ensure(clone(key), b"x"))
+    let fences: Map[u32, Bytes] = map.new()
+    let Ok(
+        EnsuredResult(Ok(Created(_))),
+    ) = hub_registry_turn(mut db, fields, command, request, fences, 10u64, 65536u64) else {
+        fail("parent call did not create its first session")
+    }
+    let nonce = b"0123456789abcdef"
+    let job = result.unwrap(store.begin_backup(mut db, backup, clone(nonce)))
+    let _ = result.unwrap(store.export_copy(take job))
+    store.release_export(mut db, nonce)
+    store.close(take db)?
+    let restored = result
+        .unwrap(store.restore(tasks, backup, target, c, r, opts, Latest, store.restore_attempt(r)))
+    assert(restored.child != command.store_id)
+    let mut reopened = store.open(tasks, target, c, r, opts)?
+    reconcile_place_registry(mut reopened, r, fields.classes)?
+    let RegistryCreated(
+        reborn,
+    ) = place_registry_ensure(
+        mut reopened,
+        fields.classes[0u64],
+        b"A",
+        b"",
+        None,
+        128u64,
+        128u64,
+    )? else {
+        fail("restored tenant")
+    }
+    assert(reborn != birth)
+    let _ = place_registry_host_child(mut reopened, reborn, registry_bytes(16u64, 7u8))?
+    let before = store.version(store.snapshot(reopened))
+    let Error(
+        Gone,
+    ) = hub_registry_turn(mut reopened, fields, command, request, fences, 10u64, 65536u64) else {
+        fail("released parent call reached the restored Store")
+    }
+    command.store_id = restored.child
+    let Error(
+        Gone,
+    ) = hub_registry_turn(mut reopened, fields, command, request, fences, 10u64, 65536u64) else {
+        fail("old birth reached new Store identity")
+    }
+    assert(store.version(store.snapshot(reopened)) == before)
+    command.caller = string.from(reborn)
+    let mut new_key = b"\x29"
+    list.append(mut new_key, string.as_bytes(reborn))
+    list.append(mut new_key, b"\x02s1")
+    request.op = Ensure(clone(new_key), b"x")
+    let Ok(
+        EnsuredResult(Ok(Created(reach))),
+    ) = hub_registry_turn(mut reopened, fields, command, request, fences, 10u64, 65536u64) else {
+        fail("new birth lost its delegate")
+    }
+    let rows = place_registry_list(reopened, fields.classes[1u64], None, 10u64, [], None)?
+    assert(list.len(rows) == 1u64 && rows[0u64].key == new_key)
+    assert(places.key_text(reach.place) == rows[0u64].place)
+    store.close(take reopened)
 }

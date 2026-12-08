@@ -120,6 +120,8 @@ pre-encoded reader defaults. The `schema_root`, `schema_definition`,
 operations walk that description. [Typed JSON](json.md#json-for-codec-types)
 uses it to prepare its format and passes assembled bytes to `decode`.
 `schema_path(s, i)` is definition i's nominal path, `fixture.main.Order`.
+`schema_type_name(bytes)` returns the root type of a canonical value schema as text.
+A malformed schema returns `None`.
 
 [Walking a value by its schema](codec_walk.md) and [printing schemas as Hirsel
 source](codec_source.md) have their own modules.

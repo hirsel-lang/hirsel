@@ -193,12 +193,18 @@ fn delegated_cold_hub_relay(c: Clock, rnd: Random) -> Result[(), ()] waits {
     answer_opened(mut r, "hub", 1u64)
     let last_target = last(r, "hub")
     let last_ticket = (option.unwrap(old_nonce), 18446744073709551615u64)
-    expect(r.h.calls.session == old_nonce && map.len(r.h.calls.pending) == 1u64,
-        "rotated before the last possible worker finished")
+    expect(
+        r.h.calls.session == old_nonce && map.len(r.h.calls.pending) == 1u64,
+        "rotated before the last possible worker finished",
+    )
     feed(mut r, [Placed(clone(last_target), PlaceHubAnswer(last_ticket, b"\x00final"))])
-    expect(option.is_some(r.h.calls.session) && r.h.calls.session != old_nonce
-        && r.h.calls.sequence == 0u64 && r.h.calls.reservation == 0u64,
-        "drained counter did not rotate through Inventory")
+    expect(
+        option.is_some(r.h.calls.session)
+            && r.h.calls.session != old_nonce
+            && r.h.calls.sequence == 0u64
+            && r.h.calls.reservation == 0u64,
+        "drained counter did not rotate through Inventory",
+    )
     idle_stop(mut r, "hub", None)
     let issued = list.len(r.asked)
     feed(
@@ -217,7 +223,7 @@ fn delegated_cold_hub_relay(c: Clock, rnd: Random) -> Result[(), ()] waits {
             list.push(mut held, t)
         }
     }
-    expect(list.len(held) == 2u64, "missing calls before class retirement")
+    expect(list.len(held) == 2u64, "accepted sources lost their authority across Inventory")
     let starts = list.len(r.starts)
     crash(mut r, PLACE_R1)
     expect(list.len(r.starts) == starts, "source relaunched before its worker ended")
@@ -296,8 +302,12 @@ fn named_hub_genesis(c: Clock, rnd: Random) -> Result[(), ()] waits {
         let Some((root, Publication(root_recipe))) = last_admit(r) else {
             fail("missing root admission")
         }
-        let manager = if variant == 4u64 { "other" } else { "repos" }
-        template_grants(mut r, root, root_recipe, [bound(Places, 2u32, manager, [], None)])
+        let manager = if variant == 4u64 {
+            "other"
+        } else {
+            "repos"
+        }
+        template_grants(mut r, root, root_recipe, [bound(Places, 2u32, take manager, [], None)])
         if variant == 4u64 {
             expect(!asked_assemble(r, root), "a different manager parameter was assembled")
             let Some(FailedPhase(DeniedClass, _, _)) = status_of(mut r, request) else {
@@ -371,6 +381,19 @@ fn named_hub_genesis(c: Clock, rnd: Random) -> Result[(), ()] waits {
                 fail(take detail)
             }
             expect(starts == 1u64, "the admitted entry never started")
+            let Some(AwaitStorePhase(report)) = status_of(mut r, request) else {
+                fail("missing installation report")
+            }
+            expect(
+                list.any(
+                    report.preview.grants.added,
+                    fn(line: String) -> bool {
+                        string.contains(line, "repos.vendor Hub[u16, u32] calls hub/attest")
+                            && string.contains(line, "400 reply bytes")
+                    },
+                ),
+                "the installed report omitted the checked entry types or bounds",
+            )
         } else {
             expect(starts == 0u64, "a different name or codec was approved")
             let Some(FailedPhase(DeniedClass, _, _)) = status_of(mut r, request) else {
@@ -379,5 +402,129 @@ fn named_hub_genesis(c: Clock, rnd: Random) -> Result[(), ()] waits {
         }
         unplug(mut r)
     }
+    Ok(())
+}
+
+@test
+fn published_call_refreshes_the_installed_table(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4u64)
+    r.h.calls.origin = Some(0u64)
+    add(mut r, "hub", "t")
+    let mut line = open_class(2u32)
+    let slot = bound(Places, 2u32, "sessions", ["pool"], None)
+    line.ceiling = ceiling_of([clone(slot)])
+    let _ = must(class_approve(mut r.h, repos(), approved_line(line)), "approve publisher")
+    let _ = must(
+        class_approve(mut r.h, ClassId(hub: "hub", param: "pool"), approved_line(open_class(1u32))),
+        "approve target",
+    )
+    op_wake(mut r, "hub")
+    answer_opened(mut r, "hub", 1u64)
+    let initial = last(r, "hub")
+    open_place_ask(mut r, initial, 1u64, open_publish_request("delegated"))
+    finish_open_publish_with(mut r, 89u8, 24u64, launcher.no_grants(), [clone(slot)], [])
+    expect(are_publish_bytes(open_place_answer(r, initial, 1u64), 89u8), "publication refused")
+    let birth = must(fill_open_child(mut r, "r-1", 89u8), "fill published birth")
+    let caller = start_child(mut r, birth)
+    answer_opened(mut r, birth, 1u64)
+    let mut packet: Bytes = [9u8]
+    list.put_word_le(mut packet, 2u64)
+    list.put_word_le(mut packet, r.now.mono_ns + SECOND_NS)
+    put_place_bytes(mut packet, b"argument")
+    let before = list.len(r.asked)
+    feed(mut r, [PlacesAsked(clone(caller), 2u64, "sessions", take packet)])
+    let mut suspends = 0u64
+    for i in before .. list.len(r.asked) {
+        match view r.asked[i] {
+            SuspendServing(child) if launcher.same_child(initial, child) => {
+                suspends += 1u64
+            },
+            Command(_, HostHubCall(..)) => fail("published slot ran under the old table"),
+            PlacesAnswered(_, 2u64, _) => fail("first call did not wait for the new table"),
+            _ => (),
+        }
+    }
+    expect(suspends == 1u64, "old serving generation did not drain")
+    idle_stop(mut r, "hub", None)
+    answer_opened(mut r, "hub", 1u64)
+    let next = last(r, "hub")
+    expect(next.role == Serving(2u64), "the table did not get a fresh generation")
+    let mut commands = 0u64
+    for i in before .. list.len(r.asked) {
+        if let Command(child, HostHubCall(_, stamped, ..)) = view r.asked[i] {
+            expect(launcher.same_child(child, next) && stamped == birth, "published source changed")
+            commands += 1u64
+        }
+    }
+    expect(commands == 1u64, "published call did not dispatch once")
+    unplug(mut r)
+    Ok(())
+}
+
+@test
+fn published_hub_entry_checks_the_selected_export(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4u64)
+    add(mut r, "hub", "t")
+    op_wake(mut r, "hub")
+    let hub = last(r, "hub")
+    let mut args: Bytes = list.new()
+    let mut reply: Bytes = list.new()
+    result.unwrap(std.codec.schema(std.codec.of_u16(), mut args))
+    result.unwrap(std.codec.schema(std.codec.of_u32(), mut reply))
+    let mut description = describe_of(image())
+    let entry = runner.HubEntryBinding(
+        name: "attest",
+        key: runner.entry_key(
+            code.identity(code.describe(kind_name)),
+            std.codec.fingerprint_of(args),
+            std.codec.fingerprint_of(reply),
+            None,
+        ),
+        args: clone(args),
+        result: clone(reply),
+        bytes_max: 10000u64,
+        steps: 500u64,
+        reply_max: 400u64,
+    )
+    description.host_entries = [runner.HubExport(entry: take entry, revision: image())]
+    let PlaceOpened(take ready) = cold_law_opened(1u64) else {
+        fail("expected Ready")
+    }
+    let mut accepted = take ready
+    accepted.describe = result.unwrap(runner.encode_describe(description))
+    feed(mut r, [Placed(clone(hub), PlaceOpened(take accepted))])
+    let mut line = open_class(2u32)
+    let mut slot = bound(Hub, 3u32, "vendor", ["attest"], None)
+    slot.hub = Some((clone(args), clone(reply)))
+    line.ceiling = ceiling_of([clone(slot)])
+    let _ = must(class_approve(mut r.h, repos(), approved_line(line)), "approve publisher")
+    for n in 1u64 .. 5u64 {
+        open_place_ask(mut r, hub, n, open_publish_request("attempt-\(n:d)"))
+        let mut candidate = clone(slot)
+        if n == 1u64 {
+            candidate.values = ["other"]
+        }
+        if n == 2u64 {
+            candidate.hub = Some((clone(reply), clone(reply)))
+        }
+        if n == 3u64 {
+            candidate.hub = Some((clone(args), clone(args)))
+        }
+        if n == 4u64 {
+            finish_open_publish_with(mut r, 91u8, 24u64, launcher.no_grants(), [take candidate], [])
+            expect(are_publish_bytes(open_place_answer(r, hub, n), 91u8), "matching export refused")
+        } else {
+            let before = catalog_version(r)
+            let a = open_publish_admitted(mut r, 90u8, launcher.no_grants(), [take candidate], [])
+            expect(
+                !asked_assemble(r, a)
+                    && catalog_version(r) == before
+                    && open_place_answer(r, hub, n)
+                        == Some(place_denied("unregistered or incompatible Hub entry")),
+                "incompatible export was admitted",
+            )
+        }
+    }
+    unplug(mut r)
     Ok(())
 }

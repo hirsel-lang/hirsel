@@ -459,21 +459,7 @@ pub(super) fn serving_recipe_from_root(
         .ok_or(AdmissionError::Binding(
             "invalid serving factory descriptor",
         ))?;
-    let flags = header
-        .iter()
-        .position(|&b| b == b')')
-        .map(|end| &header[end + 1..])
-        .and_then(|tail| {
-            tail.windows(2)
-                .position(|w| w == b"->")
-                .map(|end| &tail[..end])
-        })
-        .ok_or(AdmissionError::Binding("invalid Serve callable header"))?;
-    let waits = match flags {
-        b"" | b"noalloc" => false,
-        b"waits" | b"waits noalloc" => true,
-        _ => return Err(AdmissionError::Binding("invalid Serve callable flags")),
-    };
+    let waits = serve_waits(header)?;
     let definition = main.identity.definition.definition_identity();
     budget.allocation::<u8>(1 + definition.len() + header.len())?;
     let mut name = vec![hirsel_core_ids::CODE_IDENTITY_VERSION];
@@ -518,4 +504,40 @@ pub(super) fn serving_recipe_from_root(
         .expect("pinned revision"),
         factory: pin(&descriptors[2], placement.factory.address)?,
     })
+}
+
+// PROG-9 parameter types can themselves contain tuples and callable headers.
+fn serve_waits(header: &[u8]) -> Result<bool, AdmissionError> {
+    let bad_header = AdmissionError::Binding("invalid Serve callable header");
+    let Some(params) = header.strip_prefix(b"(") else {
+        return Err(bad_header);
+    };
+    let mut depth = 1usize;
+    for (i, &byte) in params.iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let tail = &params[i + 1..];
+                    let arrow = tail.windows(2).position(|w| w == b"->").ok_or(bad_header)?;
+                    return match &tail[..arrow] {
+                        b"" | b"noalloc" => Ok(false),
+                        b"waits" | b"waits noalloc" => Ok(true),
+                        _ => Err(AdmissionError::Binding("invalid Serve callable flags")),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(bad_header)
+}
+
+#[test]
+fn serve_waits_reads_the_outer_callable_flags() {
+    assert!(serve_waits(b"(core@1/places/Hub[String,(String,String)])waits->()").unwrap());
+    assert!(!serve_waits(b"(StaticFn[fn(())waits->()])noalloc->()").unwrap());
+    assert!(serve_waits(b"((u8,u8)waits->()").is_err());
+    assert!(serve_waits(b"(())unknown->()").is_err());
 }
