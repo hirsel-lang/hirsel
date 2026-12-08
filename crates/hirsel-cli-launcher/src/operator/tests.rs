@@ -169,6 +169,30 @@ fn protocol_constants_agree_with_hirsel() {
 fn operator_vectors() {
     let asks = [
         (
+            Ask::ForkReserveReply(
+                ForkReservation {
+                    fleet: b"f".to_vec(),
+                    request: b"r".to_vec(),
+                    place: 1,
+                    group: "g".into(),
+                    group_incarnation: 2,
+                    candidate: 3,
+                    node: 4,
+                    incarnation: 5,
+                    scope: b"s".to_vec(),
+                    stream: ("t".into(), 6, 7),
+                    attempt: InlineBytes([8; 16]),
+                    generation: 9,
+                    plan: InlineBytes([10; 32]),
+                    binding: InlineBytes([11; 32]),
+                    child: CatalogStore { hi: 12, lo: 13 },
+                },
+                ForkReserveResult::ForkReserveRefused(PlaceWhy::Taken),
+                b"z".to_vec(),
+            ),
+            "3e00000001000000660100000072010000000000000001000000670200000000000000030000000400000000000000050000000000000001000000730100000074060000000000000007000000000000000808080808080808080808080808080809000000000000000a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0c000000000000000d000000000000000100000000000000010000007a",
+        ),
+        (
             Ask::ForkSourceObserved(
                 ForkSourceQuery {
                     fleet: b"f".to_vec(),
