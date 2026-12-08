@@ -72,7 +72,7 @@ class DrillTests(unittest.TestCase):
         cases = [
             ('source="executed"', 'source="cached"'),
             ('tests=[dict(definition="starter", passed=True, source="executed")]', 'tests=[]'),
-            ('emit(passed=True', 'print("{}"); emit(passed=True'),
+            ('emit(result=dict(passed=True', 'print("{}"); emit(result=dict(passed=True'),
         ]
         for change in cases:
             with self.subTest(change=change), tempfile.TemporaryDirectory() as work:
