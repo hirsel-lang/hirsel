@@ -2909,7 +2909,8 @@ The destination name identifies one intent: creation kind, parent key, tagged se
 seed digest and requested template. A matching live retry returns `Exists` without
 opening the parent, even if it was removed. Different intents, ordinary `ensure` against
 a fork, and self-forks conflict. A pending name counts against admission but cannot be
-listed, woken or routed. A removed birth ends permanently. Its application key is free for a new birth. `Busy` and
+listed, woken or routed. A removed birth ends permanently. Its application key is free for a new birth,
+but the removed fork's intent stays spent: a delayed retry of that `ensure_from` answers `Gone`. `Busy` and
 `Unavailable` do not establish that no work occurred; retry the same intent.
 
 `SourceMissing` means no eligible visible parent; `NoHistory` means it has no usable
@@ -2926,9 +2927,10 @@ forking until the trusted Hub handoff, Store foundation and seating path are ava
 
 #### Identity
 
-The Hub Store reserves four registry tables. `hirsel.runner.place_classes` holds the classes,
+The Hub Store reserves five registry tables. `hirsel.runner.place_classes` holds the classes,
 `place_names` indexes each live application key by class, `place_children` holds child
-records by PlaceKey, and `place_retirements` holds outstanding Catalog withdrawals.
+records by PlaceKey, `removed_forks` holds a receipt for each removed fork intent, and
+`place_retirements` holds outstanding Catalog withdrawals.
 At the Hub's
 first writable serving open whose launch lists a `Places` parameter with no record, the runner
 draws a 32-byte class secret `S` from its entry `Random` and stores it with the Hub Store's

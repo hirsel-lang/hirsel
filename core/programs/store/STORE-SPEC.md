@@ -6779,6 +6779,7 @@ prints nothing for it; `Get`, `Page`, `Count` and `ChangesPage` on it are refuse
 | `hirsel.runner.place_classes` | class number to its class record | never read | the class `secret` |
 | `hirsel.runner.place_children` | PlaceKey to its child record | never read | the child `seed` |
 | `hirsel.runner.place_names` | (class, application key) to current incarnation | never read | registry index |
+| `hirsel.runner.removed_forks` | (class, digest of a removed fork's `ensure_from` identity) to its tombstone | never read | registry removal receipt |
 | `hirsel.runner.place_retirements` | pending withdrawal by PlaceKey | never read | registry withdrawal |
 | `hirsel.publications` | publication holds, members, object lengths and chunks of published release objects | 12343019717176883586, 8382837259998426510 | none |
 | `hirsel.projections` | projector name to its binding, image, generations and passes | 15181607972603128505, 1616418157130856839 | none |

@@ -759,6 +759,69 @@ fn reap_directory_birth(discard: bool, same_birth: bool) {
 }
 
 #[test]
+fn exited_holder_without_a_capture_receipt_releases_its_export() {
+    let source = Group {
+        name: format!("c{}", "b".repeat(40)),
+        incarnation: 7,
+    };
+    let mut target = source.clone();
+    target.name.replace_range(40.., "d");
+    use sha2::{Digest, Sha256};
+    let nonce: [u8; 16] = Sha256::digest(target.name.as_bytes())[..16]
+        .try_into()
+        .unwrap();
+    let attempt = Attempt {
+        hi: u64::from_le_bytes(nonce[..8].try_into().unwrap()),
+        lo: u64::from_le_bytes(nonce[8..].try_into().unwrap()),
+    };
+    let name = format!("backup-fork-{}", hirsel_core_ids::hex::encode(&nonce));
+    let command = HostCommand::CaptureForkDirectory(7, 8, nonce, 4096);
+    let mut frame = vec![];
+    write_frame(&mut frame, &command).unwrap();
+    let script = format!(
+        "head -c {} <&4 >/dev/null\nmkdir -p \"$HIRSEL_SCRATCH/{name}\"\nprintf done >\"$HIRSEL_SCRATCH/{name}/EXPORT\"",
+        frame.len()
+    );
+    let mut rig = rig(&[&script, SINGLE]);
+    let holder = Child {
+        group: source.clone(),
+        role: Role::Serving(1),
+    };
+    rig.ask(Request::Bind(source.clone(), "127.0.0.1:0".into()));
+    let Request::Start(mut start) = launch(0, Mode::Serving(1, serve(1, None))) else {
+        unreachable!()
+    };
+    start.group = source.clone();
+    rig.ask(Request::Start(start.clone()));
+    let request = Request::Command(holder.clone(), command);
+    let sent = rig.ask(request.clone());
+    if !ended(&sent, &holder) {
+        rig.until(|events| ended(events, &holder));
+    }
+    rig.ask(Request::Acknowledge(holder.clone()));
+    let export = rig.launcher.scratch_of(&source).join(name);
+    assert_eq!(fs::read(export.join("EXPORT")).unwrap(), b"done");
+    start.mode = Mode::Serving(2, serve(1, None));
+    start.assembly[0] = 1;
+    rig.ask(Request::Start(start));
+    assert_eq!(
+        rig.ask(request),
+        [Event::Placed(
+            holder.clone(),
+            HostReply::ForkRefused(nonce, vec![16])
+        )]
+    );
+    let reaped = Event::ForkReaped(holder.clone(), target.clone(), attempt, 2);
+    let events = rig.ask(Request::ReapFork(
+        holder, target, attempt, 2, 7, 8, false, false,
+    ));
+    if !events.contains(&reaped) {
+        rig.until(|events| events.contains(&reaped));
+    }
+    assert!(!export.exists());
+}
+
+#[test]
 fn launcher_restart_keeps_only_the_requested_holder_capture() {
     let attempt = [11; 16];
     let command = HostCommand::CaptureForkDirectory(7, 8, attempt, 4096);

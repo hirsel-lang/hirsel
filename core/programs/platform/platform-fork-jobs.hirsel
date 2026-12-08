@@ -7,6 +7,7 @@ type ForkJob: codec + send {
     incarnation: u64,
     capture_bytes: u64,
     reseal_bytes: u64,
+    refusal: Option[DirectoryRefusal],
 }
 
 fn begin_catalog_fork(
@@ -84,15 +85,15 @@ fn begin_catalog_fork(
                     return Error(Exists)
                 }
                 let tag = bytebuf.view_inline(w.intent.attempt, 0, 16)
+                if let Some(reason) = view job.refusal {
+                    return Ok(
+                        match view reason {
+                            BeforePin(raw) => fork_disposition(w, e.3, 130u8, raw),
+                            AfterPin(why) => fork_disposition(w, e.3, 132u8, plan_bytes(why)),
+                        },
+                    )
+                }
                 if let Some(artifact) = st(store.fetch(tx, t.directory_forks, tag))? {
-                    if let Some(reason) = view artifact.refusal {
-                        return Ok(
-                            match view reason {
-                                BeforePin(raw) => fork_disposition(w, e.3, 130u8, raw),
-                                AfterPin(why) => fork_disposition(w, e.3, 132u8, plan_bytes(why)),
-                            },
-                        )
-                    }
                     if let Some((receipt, _)) = view artifact.verified {
                         let Some(p) = view artifact.pinned else {
                             return Error(Invalid("verified Directory fork has no point"))
@@ -160,6 +161,7 @@ fn begin_catalog_fork(
                 incarnation: meta.next_incarnation,
                 capture_bytes: budget.job_capture_bytes,
                 reseal_bytes: budget.job_reseal_bytes,
+                refusal: None,
             )
             if let Some((node, key)) = view e.4 {
                 queue_fork_source(mut tx, t, e.1, job, node, key)?
@@ -223,6 +225,10 @@ fn withdraw_catalog_fork(
 
 fn release_queued_fork(mut tx: store.Tx, t: Tables, place: String) -> Result[(), Refused] {
     if let Some(job) = st(store.fetch(tx, t.fork_jobs, place))? {
+        if option.is_some(job.refusal) {
+            let _ = st(store.delete(mut tx, t.fork_jobs, place))?
+            return Ok(())
+        }
         let tenant = view job.handoff.grant.tenant
         let mut u = usage_of(tx, t, tenant)?
         u.groups -= 1u64
@@ -331,7 +337,6 @@ type DirectoryFork: codec + send {
     reseal: u64,
     resident: u64,
     captured_head: Option[u64],
-    refusal: Option[DirectoryRefusal],
     pinned: Option[store.ForkRestorePlan],
     verified: Option[(runner.ForkReceipt, RestoredLaunch)],
 }
@@ -405,11 +410,11 @@ fn drive_directory_fork(
             if plan_bytes(job.handoff) != plan_bytes(w) {
                 return Error(Exists)
             }
+            if option.is_some(job.refusal) {
+                return Ok(None)
+            }
             let existing = st(store.fetch(tx, t.directory_forks, e.4))?
             if let Some(prior) = view existing {
-                if option.is_some(prior.refusal) {
-                    return Ok(None)
-                }
                 if prior.target.name != w.destination
                     || prior.target.incarnation != job.incarnation {
                     return Error(Exists)
@@ -454,7 +459,6 @@ fn drive_directory_fork(
                 reseal: job.reseal_bytes,
                 resident: place_planned_bytes(source),
                 captured_head: None,
-                refusal: None,
                 pinned: None,
                 verified: None,
             )
@@ -481,20 +485,16 @@ fn directory_capture_refused(mut h: Host, holder: launcher.Child, tag: Bytes, re
             let Some(take artifact) = st(store.fetch(tx, t.directory_forks, e.2))? else {
                 return Ok(())
             }
-            if artifact.source != e.1
-                || option.is_some(artifact.captured_head)
-                || option.is_some(artifact.refusal) {
+            if artifact.source != e.1 || option.is_some(artifact.captured_head) {
                 return Ok(())
             }
-            let Some(job) = st(store.fetch(tx, t.fork_jobs, artifact.target.name))? else {
+            let Some(take job) = st(store.fetch(tx, t.fork_jobs, artifact.target.name))? else {
                 return Ok(())
             }
             if job.incarnation != artifact.target.incarnation {
                 return Ok(())
             }
-            let mut work = take artifact
-            work.refusal = Some(BeforePin(clone(e.3)))
-            st(store.put(mut tx, t.directory_forks, e.2, take work))
+            refuse_directory_fork(mut tx, t, e.2, artifact, take job, BeforePin(clone(e.3)))
         },
     )
     let _ = decided(mut h, take made)
@@ -520,10 +520,7 @@ fn directory_captured(
             let Some(found) = st(store.fetch(tx, t.directory_forks, e.2))? else {
                 return Ok(None)
             }
-            if found.source != e.1
-                || found.expected != e.3
-                || option.is_some(found.captured_head)
-                || option.is_some(found.refusal) {
+            if found.source != e.1 || found.expected != e.3 || option.is_some(found.captured_head) {
                 return Ok(None)
             }
             let Some(job) = st(store.fetch(tx, t.fork_jobs, found.target.name))? else {
@@ -628,15 +625,12 @@ fn directory_fork_ran(
             let Some(saved) = st(store.fetch(tx, t.directory_forks, e.1))? else {
                 return Ok(None)
             }
-            if option.is_none(saved.captured_head)
-                || option.is_some(saved.verified)
-                || option.is_some(saved.refusal) {
+            if option.is_none(saved.captured_head) || option.is_some(saved.verified) {
                 return Ok(None)
             }
-            let Some(job) = st(store.fetch(tx, t.fork_jobs, saved.target.name))? else {
+            let Some(take job) = st(store.fetch(tx, t.fork_jobs, saved.target.name))? else {
                 return Ok(None)
             }
-            let grant = view job.handoff.grant
             let Some(line) = st(store.fetch(tx, t.classes, saved.class))? else {
                 return Ok(None)
             }
@@ -644,12 +638,13 @@ fn directory_fork_ran(
                 return Ok(None)
             }
             if job.incarnation != saved.target.incarnation
-                || grant.catalog != e.3
-                || hub.incarnation != grant.hub_incarnation
-                || hub.store_id != Some((grant.hub_store.hi, grant.hub_store.lo))
+                || job.handoff.grant.catalog != e.3
+                || hub.incarnation != job.handoff.grant.hub_incarnation
+                || hub.store_id
+                    != Some((job.handoff.grant.hub_store.hi, job.handoff.grant.hub_store.lo))
                 || option.is_some(hub.retiring)
-                || line.incarnation != grant.class_incarnation
-                || line.retirement_revision != grant.revision
+                || line.incarnation != job.handoff.grant.class_incarnation
+                || line.retirement_revision != job.handoff.grant.revision
                 || line.fork != Some(true)
                 || option.is_some(line.ending) {
                 return Ok(None)
@@ -662,8 +657,13 @@ fn directory_fork_ran(
                         || plan.point.token.capture_attempt != job.handoff.intent.attempt
                         || plan.attempt != job.handoff.intent.attempt
                         || plan.child == job.source_store
-                        || plan.child == store.StoreId(hi: 0, lo: 0)
-                        || !approved_fork_point(line, job, plan.point) {
+                        || plan.child == store.StoreId(hi: 0, lo: 0) {
+                        return Ok(None)
+                    }
+                    // The capture and the approved line are fixed for this incarnation,
+                    // so an unapproved point never becomes approved on a retry.
+                    if !approved_fork_point(line, job, plan.point) {
+                        refuse_directory_fork(mut tx, t, e.1, work, take job, AfterPin(Denied))?
                         return Ok(None)
                     }
                     work.pinned = Some(clone(plan))
@@ -679,11 +679,17 @@ fn directory_fork_ran(
                         return Ok(None)
                     }
                     // A legacy pinned image has no admission witness for a first open.
-                    if option.is_none(grant.template) {
+                    if option.is_none(job.handoff.grant.template) {
                         if let Some(image) = view line.image {
                             if option.is_none(image.descriptions) {
-                                work.refusal = Some(AfterPin(Unverified))
-                                st(store.put(mut tx, t.directory_forks, e.1, take work))?
+                                refuse_directory_fork(
+                                    mut tx,
+                                    t,
+                                    e.1,
+                                    work,
+                                    take job,
+                                    AfterPin(Unverified),
+                                )?
                                 return Ok(None)
                             }
                         }
@@ -718,15 +724,20 @@ fn directory_fork_ran(
                         || !runner.terminal_fork_refusal(why) {
                         return Ok(None)
                     }
-                    work.refusal = Some(AfterPin(clone(why)))
-                    st(store.put(mut tx, t.directory_forks, e.1, take work))?
+                    refuse_directory_fork(mut tx, t, e.1, work, take job, AfterPin(clone(why)))?
                     Ok(None)
                 },
                 ForkRefusal(why) => {
                     let reason = runner.fork_refused_reply(why)
                     if option.is_none(work.pinned) && runner.definitive_fork_refusal(reason) {
-                        work.refusal = Some(BeforePin(take reason))
-                        st(store.put(mut tx, t.directory_forks, e.1, take work))?
+                        refuse_directory_fork(
+                            mut tx,
+                            t,
+                            e.1,
+                            work,
+                            take job,
+                            BeforePin(take reason),
+                        )?
                     }
                     Ok(None)
                 },

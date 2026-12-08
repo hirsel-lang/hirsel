@@ -156,7 +156,11 @@ pub(super) fn begin(
     let root = if serving {
         private_child(&forks, &name)?
     } else {
-        File::from(open_beneath(forks.as_fd(), &name)?)
+        match open_beneath(forks.as_fd(), &name) {
+            Ok(dir) => File::from(dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
     };
     let scope = CaptureClaim {
         child: child.clone(),
@@ -167,7 +171,7 @@ pub(super) fn begin(
         Some(saved) if saved != scope => return Err(malformed("fork capture issuer changed")),
         Some(_) => (),
         None if serving => record(&root, "issuer", &scope.encode())?,
-        None => return Err(malformed("no fork capture issuer")),
+        None => return Ok(None),
     }
     if let Some(head) = read(&root, "captured-head")? {
         let v = u64::from_le_bytes(
@@ -296,16 +300,18 @@ impl<I: super::Images> super::Launcher<I> {
         let HostCommand::CaptureForkDirectory(hi, lo, attempt, amount) = cmd else {
             return None;
         };
+        let serving = self.supervisor.may_hold_fork_capture(child);
         match begin(
             &self.forks.state,
             child,
             (*hi, *lo),
             attempt,
             *amount,
-            self.supervisor.may_hold_fork_capture(child),
+            serving,
         ) {
             Ok(Some(head)) => Some(HostReply::ForkCaptured(*attempt, *hi, *lo, head)),
             Err(_) => Some(cmd.missing_endpoint()),
+            Ok(None) if !serving => Some(HostReply::ForkRefused(*attempt, vec![16])),
             Ok(None) => None,
         }
     }

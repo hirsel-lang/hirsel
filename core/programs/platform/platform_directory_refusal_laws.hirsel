@@ -1,0 +1,188 @@
+@test
+fn historical_template_mismatch_releases_the_single_worker(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, TemplateMismatch)
+}
+
+// The holder exported and exited before the launcher kept its capture receipt.
+// The launcher refuses the replayed command; the refusal ends the job.
+@test
+fn lost_capture_receipt_releases_the_single_worker(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, LostCaptureReceipt)
+}
+
+@test
+fn foreign_image_binding_releases_the_single_worker(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, ForeignBinding)
+}
+
+fn append_fork_test_template(mut frame: Bytes, template: Option[Bytes]) {
+    match view template {
+        Some(key) => {
+            list.put_word_le(mut frame, 1u64)
+            put_place_bytes(mut frame, key)
+        },
+        None => list.put_word_le(mut frame, 0u64),
+    }
+}
+
+fn refuse_historical_selection(
+    mut r: Rig,
+    hub: launcher.Child,
+    holder: launcher.Child,
+    valid: runner.ForkHandoff,
+    serial: u64,
+    binding: Inline[u8, 32],
+    recipe: Inline[u8, 32],
+) waits {
+    let mut wrong = clone(valid)
+    wrong.key = b"r-3"
+    wrong.birth = 3
+    wrong.destination = runner.place_key_from(repos_tag(), fixed_test_secret(), 3, wrong.key)
+    wrong.intent.attempt = runner.fork_attempt(wrong.destination)
+    let tag = clone(bytebuf.view_inline(wrong.intent.attempt, 0, 16))
+    let start = list.len(r.asked)
+    open_place_ask(mut r, hub, 70, begin_fork_frame(wrong, serial))
+    let mut received = false
+    for i in start .. list.len(r.asked) {
+        if let Command(src, HostCaptureForkDirectory(hi, lo, nonce, _)) = clone(r.asked[i]) {
+            assert(src == holder && nonce == tag)
+            let commands = apply(
+                mut r,
+                Got(Placed(clone(holder), PlaceForkCaptured(clone(tag), hi, lo, 19))),
+            )
+            for req in commands {
+                if let RunFork(_, dst, a, g, _) = req {
+                    assert(dst.name == wrong.destination && attempt_bytes(a) == tag)
+                    let token = store.RestoreToken(
+                        parent: store.StoreId(hi, lo),
+                        capture_attempt: wrong.intent.attempt,
+                        boundary: store.format.RestoreBoundary(
+                            source_kind: 0,
+                            base_ordinal: 1,
+                            base_digest: 9,
+                            unit: 1,
+                            epoch: 1,
+                            unit_digest: 7,
+                            frame_end: 0,
+                        ),
+                    )
+                    let point = store.RestorePoint(
+                        token,
+                        branch: 0,
+                        version: 17,
+                        at: 100,
+                        main_version: 17,
+                        main_at: 100,
+                        activation: 1,
+                        binding,
+                        recipe,
+                    )
+                    let plan = store.ForkRestorePlan(
+                        point: take point,
+                        child: store.StoreId(hi: 99, lo: 102),
+                        attempt: wrong.intent.attempt,
+                    )
+                    let raw = plan_bytes(runner.DirectoryForkAnswer(
+                        generation: g,
+                        outcome: ForkSelected(take plan),
+                    ))
+                    for effect in apply(mut r, Got(ForkRan(a, g, take raw))) {
+                        if let RunFork(..) = effect {
+                            fail("unapproved founder started")
+                        }
+                    }
+                    received = true
+                }
+            }
+        }
+    }
+    assert(received)
+    expect_fork_released(mut r, holder, wrong)
+    open_place_ask(mut r, hub, 71, begin_fork_frame(wrong, serial))
+    let why: places.ForkRefused = Denied
+    let mut expected = b"\x84"
+    list.append(mut expected, digest_of(plan_bytes(wrong)))
+    list.put_word_le(mut expected, serial)
+    list.append(mut expected, plan_bytes(why))
+    assert(open_place_answer(r, hub, 71) == Some(expected) && !has_group(r, wrong.destination))
+}
+
+fn refuse_lost_capture(
+    mut r: Rig,
+    hub: launcher.Child,
+    holder: launcher.Child,
+    job: runner.ForkHandoff,
+    serial: u64,
+) waits {
+    let Serving(serving) = holder.role else {
+        fail("missing Directory holder")
+    }
+    idle_stop_child(mut r, holder.group.name, serving)
+    let tag = clone(bytebuf.view_inline(job.intent.attempt, 0, 16))
+    let from = list.len(r.asked)
+    open_place_ask(mut r, hub, 66, begin_fork_frame(job, serial))
+    let mut replayed = false
+    for i in from .. list.len(r.asked) {
+        if let Command(child, HostCaptureForkDirectory(_, _, a, _)) = r.asked[i] {
+            assert(child == holder && a == tag)
+            replayed = true
+        }
+    }
+    assert(replayed)
+    for effect in apply(mut r, Got(Placed(clone(holder), PlaceForkRefused(clone(tag), b"\x10")))) {
+        if let RunFork(..) = effect {
+            fail("a refused capture started a selector")
+        }
+    }
+    expect_fork_released(mut r, holder, job)
+    open_place_ask(mut r, hub, 67, begin_fork_frame(job, serial))
+    let reply = option.unwrap(open_place_answer(r, hub, 67))
+    assert(
+        list.len(reply) == 42
+            && reply[0u64] == 130u8
+            && reply[41u64] == 16u8
+            && list.slice(reply, 1, 33) == digest_of(plan_bytes(job))
+            && !has_group(r, job.destination),
+    )
+}
+
+// The refused job's reaper runs and the tenant's fork charge returns to zero.
+fn expect_fork_released(mut r: Rig, holder: launcher.Child, job: runner.ForkHandoff) waits {
+    let tag = clone(bytebuf.view_inline(job.intent.attempt, 0, 16))
+    let mut reaped = false
+    for _ in 0u64 .. 4 {
+        let due = option.unwrap(timers(r.h).mono_ns)
+        r.now.mono_ns = order.max(r.now.mono_ns, due)
+        for cmd in tick(mut r.h, r.now) {
+            if let ReapFork(source, target, attempt, gen, _, _, _, discard) = cmd {
+                assert(
+                    source == holder
+                        && target.name == job.destination
+                        && attempt_bytes(attempt) == tag
+                        && !discard,
+                )
+                let _ = apply(mut r, Got(ForkReaped(clone(source), clone(target), attempt, gen)))
+                reaped = true
+            }
+        }
+        if reaped {
+            break
+        }
+    }
+    let QuotaAnswer(
+        _,
+        _,
+        observed,
+    ) = observe_answer(mut r, QuotaGetAsk(string.from(job.grant.tenant))) else {
+        fail("missing fork usage")
+    }
+    assert(
+        reaped
+            && observed.fork_workers == 0
+            && observed.fork_capture_bytes == 0
+            && observed.fork_reseal_bytes == 0,
+    )
+}
