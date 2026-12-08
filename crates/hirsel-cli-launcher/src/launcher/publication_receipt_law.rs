@@ -59,6 +59,7 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
         min_hirsel: hirsel_core_ids::hirsel_version::Core::minimum_base(),
         bindings: BTreeMap::new(),
         foreign: BTreeMap::new(),
+        comptime: Default::default(),
         files: BTreeMap::from([(
             "api.hirsel".into(),
             PackageSource {
