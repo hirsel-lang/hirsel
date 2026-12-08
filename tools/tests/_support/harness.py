@@ -76,13 +76,13 @@ def make_tls_ca(
     return context
 
 
-def extract_header_v2(root: Path | None = None) -> str:
-    """Extract the canonical C11 `HEADER_V2` constant from `crates/hirsel-core-ids/src/embed.rs`."""
+def extract_header_v4(root: Path | None = None) -> str:
+    """Extract the canonical C11 `HEADER_V4` constant from `crates/hirsel-core-ids/src/embed.rs`."""
     base = ROOT if root is None else Path(root)
     src = (base / "crates/hirsel-core-ids/src/embed.rs").read_text()
-    match = re.search(r'pub const HEADER_V2: &str = r#"([\s\S]*?)"#;', src)
+    match = re.search(r'pub const HEADER_V4: &str = r#"([\s\S]*?)"#;', src)
     if not match:
-        raise AssertionError("HEADER_V2 not found in crates/hirsel-core-ids/src/embed.rs")
+        raise AssertionError("HEADER_V4 not found in crates/hirsel-core-ids/src/embed.rs")
     return match.group(1)
 
 

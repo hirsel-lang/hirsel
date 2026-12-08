@@ -376,7 +376,9 @@ unsafe extern "C" fn invoke(
         }
         let replay_net_rules = (!grants.net_rules.is_empty())
             .then(|| hirsel_rt_host::net::RulesStorage::new(grants.net_rules));
-        let replay_env = grants.env.map(hirsel_rt_host::env::Env::new);
+        let Ok(replay_env) = grants.env.map(hirsel_rt_host::env::Env::new).transpose() else {
+            return stopped(run, "host memory for Env");
+        };
         let files = host_file::files(context);
         (*files).secret_mac_tape = Some(tape.secret_mac());
         let mut secret_grants = grants.secret_grants.into_iter();

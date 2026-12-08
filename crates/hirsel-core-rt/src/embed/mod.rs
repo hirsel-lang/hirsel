@@ -5,6 +5,7 @@ pub mod dial;
 #[cfg(feature = "embed-gate")]
 pub mod gate;
 pub mod grants;
+pub mod inputs;
 pub mod launch;
 pub(crate) mod measure;
 pub mod ops;
@@ -47,7 +48,7 @@ unsafe impl Sync for EmbedProgram {}
 
 static PROGRAM: RwLock<Option<&'static EmbedProgram>> = RwLock::new(None);
 
-/// Register the compiled program served by `hirsel_embed_v3_*`.
+/// Register the compiled program served by `hirsel_embed_v4_*`.
 pub fn register_program(program: &'static EmbedProgram) {
     *PROGRAM
         .write()

@@ -165,11 +165,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hirsel-xctest-") as directory:
         work = Path(directory)
         for name in ("project.yml", "Host.swift", "Tests.swift", "AbiTests.swift", "AbiTests.h",
-                     "Workers.c", "Memory.h", "TLSTests.swift"):
+                     "Workers.c", "Memory.h", "TLSTests.swift", "InputsTests.swift"):
             shutil.copyfile(HERE / name, work / name)
         kernel, = args.artifacts.resolve().glob("hirsel-client-*")
         (work / kernel.name).symlink_to(kernel, target_is_directory=True)
-        (work / "SimGate").symlink_to((args.artifacts / "SimGate").resolve(), target_is_directory=True)
+        for package in ("SimGate", "InputsGate"):
+            (work / package).symlink_to((args.artifacts / package).resolve(), target_is_directory=True)
         corpus = HERE.parents[2] / "core/programs/runner/tests"
         for name in ("client_corpus_peer.swift", "client_room_playout.swift", "client-room-playout.json"):
             shutil.copyfile(corpus / name, work / name)

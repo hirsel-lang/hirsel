@@ -29,10 +29,15 @@ pub(super) fn render(projection: &[u8], slices: &[Slice]) -> Result<String, Erro
         // Entries.swift also imports the module that supplies this slice's header.
         writeln!(
             swift,
-            "    hirsel_embed_v3_require_anchor_{}()",
+            "    hirsel_embed_v4_require_anchor_{}()",
             slice.anchor
         )?;
         let manifest: serde_json::Value = serde_json::from_slice(&slice.manifest)?;
+        if manifest["launch"]["abi"].as_u64()
+            != Some(u64::from(hirsel_core_ids::embed::ABI_VERSION))
+        {
+            return Err("unsupported Frame Pipe launch ABI".into());
+        }
         let allowance = manifest["launch"]["n_place"]
             .as_str()
             .ok_or("missing Place allowance")?

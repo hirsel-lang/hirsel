@@ -33,7 +33,7 @@ fn resolved(path: &Path) -> io::Result<PathBuf> {
     loop {
         match fs::symlink_metadata(existing) {
             Ok(_) => {
-                let mut resolved = existing.canonicalize()?;
+                let mut resolved = crate::host::path::canonicalize(existing)?;
                 resolved.extend(missing.into_iter().rev());
                 return Ok(resolved);
             }
@@ -70,7 +70,7 @@ impl LauncherPaths {
         if plan.directories().next().is_none() && plan.unix_roots.is_empty() {
             return Ok(());
         }
-        let state = self.state.canonicalize()?;
+        let state = crate::host::path::canonicalize(&self.state)?;
         let operator = resolved(&self.operator)?;
         let operator_id = identity(&operator)?;
         let work = resolved(work)?;

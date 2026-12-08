@@ -2,7 +2,8 @@
 #[cfg(target_os = "ios")]
 use hirsel_rt_kernel::provider::{Request, Step};
 #[cfg(target_os = "ios")]
-use std::{io, os::fd::OwnedFd};
+use std::os::fd::OwnedFd;
+use std::{io, os::unix::net::UnixStream};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod standalone;
@@ -10,6 +11,14 @@ mod standalone;
 pub(crate) use super::unix_native::receive_operator;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use standalone::{adopt_listener, receive_launch_image, receive_listener};
+
+/// The desktop launcher's private channel between a hosted Hub and its Runner.
+pub(crate) fn hub_places_pair() -> io::Result<(UnixStream, UnixStream)> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return UnixStream::pair();
+    #[cfg(target_os = "ios")]
+    Err(io::ErrorKind::Unsupported.into())
+}
 
 #[cfg(target_os = "ios")]
 pub(crate) unsafe fn receive_listener() -> io::Result<Option<OwnedFd>> {

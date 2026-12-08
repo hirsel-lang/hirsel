@@ -1,5 +1,5 @@
 //! Rust fixture for the native C, ASan and refusing-allocator ABI checks.
-use hirsel_core_ids::embed::{HEADER_V2, manifest_fingerprint};
+use hirsel_core_ids::embed::{HEADER_V4, manifest_fingerprint};
 use hirsel_core_ids::launch::GrantKind;
 use hirsel_core_rt::embed::EmbedProgram;
 use hirsel_core_rt::embed::abi::*;
@@ -18,7 +18,7 @@ use std::{
     },
 };
 
-const FIXTURE_MANIFEST: &[u8] = br#"{"version":2,"launch":{"digest":[],"target":"x86_64-unknown-linux-gnu","n_place":"16777216","revision":[]},"tables":[],"entries":[{"module":["app"],"name":"echo","kind":"transact","recovery":"recovered","identity":[1,2,3],"revision":[],"args_fp":"101","result_fp":"202","args":{"root":[0],"definitions":[],"key":false},"result":{"root":[0],"definitions":[],"key":false},"slots":[]}]}"#;
+const FIXTURE_MANIFEST: &[u8] = br#"{"version":2,"launch":{"abi":4,"digest":[],"target":"x86_64-unknown-linux-gnu","n_place":"16777216","revision":[]},"tables":[],"entries":[{"module":["app"],"name":"echo","kind":"transact","recovery":"recovered","identity":[1,2,3],"revision":[],"args_fp":"101","result_fp":"202","args":{"root":[0],"definitions":[],"key":false},"result":{"root":[0],"definitions":[],"key":false},"slots":[]}]}"#;
 
 static PARAMS: &[Requirement] = &[
     Requirement {
@@ -29,8 +29,12 @@ static PARAMS: &[Requirement] = &[
         kind: GrantKind::Process as u8,
         index: 0,
     },
+    Requirement {
+        kind: GrantKind::Args as u8,
+        index: 0,
+    },
 ];
-static PARAM_NAMES: &[&str] = &["store", "process"];
+static PARAM_NAMES: &[&str] = &["store", "process", "arguments"];
 
 // Modes select echo, spontaneous end, capacity refusal, stalled dial, and protocol replies.
 static PEER_RELEASED: Mutex<bool> = Mutex::new(false);
@@ -122,10 +126,19 @@ unsafe extern "C" fn foreign_call(_args: *mut u64) -> u64 {
 
 unsafe extern "C" fn fixture_entry(
     ctx: *mut Context,
-    _cfg: *const Config,
+    cfg: *const Config,
     _res: *mut MainResult,
 ) -> u8 {
     let mode = FIXTURE_MODE.load(Ordering::Acquire);
+    if mode == 19 {
+        // SAFETY: the two Env arguments follow the Store in this entry's config.
+        unsafe {
+            let grants = std::slice::from_raw_parts((*cfg).grants, (*cfg).grants_len);
+            let handle = hirsel_rt_kernel::entry::capability::hirsel_core_capability_handle;
+            assert_ne!(grants[1], grants[2]);
+            assert_eq!(handle(ctx, grants[1]), handle(ctx, grants[2]));
+        }
+    }
     if mode == 7 || mode == 8 {
         while !hirsel_rt_kernel::run_stop::is_ended() {
             if mode == 7 {
@@ -296,7 +309,29 @@ pub extern "C" fn embed_abi_fixture_set_mode(mode: i32) {
         parameter_names: &["store", "process", "foreign"],
         ..PROGRAM
     };
-    hirsel_core_rt::embed::register_program(if mode == 10 { &FOREIGN } else { &PROGRAM });
+    static REPEATED_ENV: EmbedProgram = EmbedProgram {
+        parameters: &[
+            Requirement {
+                kind: GrantKind::Dir as u8,
+                index: 0,
+            },
+            Requirement {
+                kind: GrantKind::Env as u8,
+                index: 0,
+            },
+            Requirement {
+                kind: GrantKind::Env as u8,
+                index: 1,
+            },
+        ],
+        parameter_names: &["store", "first", "second"],
+        ..PROGRAM
+    };
+    hirsel_core_rt::embed::register_program(match mode {
+        10 => &FOREIGN,
+        19 => &REPEATED_ENV,
+        _ => &PROGRAM,
+    });
     *STOP_ENTERED.lock().unwrap() = false;
     *PEER_RELEASED.lock().unwrap() = false;
     FIXTURE_MODE.store(mode, Ordering::Release);
@@ -330,7 +365,7 @@ pub unsafe extern "C" fn embed_abi_fixture_manifest_fp(out_32: *mut u8) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn embed_abi_fixture_header() -> HirselBytes {
-    HirselBytes::from_slice(HEADER_V2.as_bytes())
+    HirselBytes::from_slice(HEADER_V4.as_bytes())
 }
 
 #[unsafe(no_mangle)]

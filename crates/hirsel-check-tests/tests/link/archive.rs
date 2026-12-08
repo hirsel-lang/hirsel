@@ -243,6 +243,9 @@ impl Fixture {
             text.push('\n');
             args.extend(["--grant".into(), grant.clone()]);
         }
+        if name == "embed_place" {
+            args.extend(["--grant".into(), "Env=SELECTED".into()]);
+        }
         let grants = text;
         let run_dir = work.join("run");
         fs::DirBuilder::new().mode(0o700).create(&run_dir).unwrap();
@@ -326,7 +329,7 @@ impl Fixture {
         let sysroot = format!("--sysroot={}", floor_sysroot().display());
         let anchor = anchor(archive);
         let build = anchor
-            .strip_prefix("hirsel_embed_v3_require_anchor_")
+            .strip_prefix("hirsel_embed_v4_require_anchor_")
             .unwrap();
         let cpu_caps = format!("-DCPU_CAPS=hirsel_{build}_aws_lc_0_47_0_OPENSSL_ia32cap_P");
         self.link(
@@ -491,10 +494,10 @@ fn anchor(archive: &Path) -> String {
 fn exports_and_index(fixture: &Fixture, path: &Path) {
     let anchor = anchor(path);
     let build = anchor
-        .strip_prefix("hirsel_embed_v3_require_anchor_")
+        .strip_prefix("hirsel_embed_v4_require_anchor_")
         .unwrap();
     let prefix = format!("hirsel_{build}_");
-    let symbol = format!("hirsel_embed_v3_anchor_{build}");
+    let symbol = format!("hirsel_embed_v4_anchor_{build}");
     let spec = include_str!("../../../../docs/spec/embed.md");
     let fence = spec
         .split("## EMB-4:")
@@ -509,9 +512,9 @@ fn exports_and_index(fixture: &Fixture, path: &Path) {
     let exports: BTreeSet<_> = fence
         .lines()
         .filter_map(|line| {
-            let (_, name) = line.split_once(" hirsel_embed_v3_")?;
+            let (_, name) = line.split_once(" hirsel_embed_v4_")?;
             name.split_once('(')
-                .map(|(name, _)| format!("hirsel_embed_v3_{name}"))
+                .map(|(name, _)| format!("hirsel_embed_v4_{name}"))
         })
         .collect();
     assert_eq!(exports.len(), 8);
@@ -567,7 +570,7 @@ fn exports_and_index(fixture: &Fixture, path: &Path) {
 fn duplicate_exports(fixture: &Fixture, a: &Path, b: &Path) {
     let source = fixture.work.join("two.c");
     fs::write(&source, format!(
-        "#include \"{}\"\n#include \"{}\"\nint main(void) {{ {}(); {}(); return hirsel_embed_v3_manifest().len == 0; }}",
+        "#include \"{}\"\n#include \"{}\"\nint main(void) {{ {}(); {}(); return hirsel_embed_v4_manifest().len == 0; }}",
         a.with_file_name("hirsel_product.h").display(), b.with_file_name("hirsel_product.h").display(),
         anchor(a), anchor(b),
     )).unwrap();
@@ -585,7 +588,7 @@ fn duplicate_exports(fixture: &Fixture, a: &Path, b: &Path) {
         assert!(!status.success());
         let stderr = String::from_utf8_lossy(&stderr);
         assert!(
-            stderr.contains("duplicate symbol: hirsel_embed_v3_"),
+            stderr.contains("duplicate symbol: hirsel_embed_v4_"),
             "{stderr}"
         );
     }
@@ -610,8 +613,17 @@ fn embedded_linux_runtime_lifecycle() {
     let archive = work.path().join("libplace.a");
     fixture.build("staticlib", &archive, &fixture.store, 1 << 30, false);
     let host = fixture.link_host(&archive, &fixture.adjacent());
-    let manifest = passed(&mut Command::new(host));
-    assert!(!manifest.is_empty());
+    let manifest = passed(&mut Command::new(&host));
+    let fp = work.path().join("fingerprint");
+    write_peer_input(&fp, &manifest);
+    let response = passed(Command::new(host).args([
+        path(&fp),
+        path(&fixture.store),
+        &fixture.grants,
+        "call",
+        "",
+    ]));
+    assert_eq!(response, returned(7));
 }
 
 #[test]
@@ -625,7 +637,12 @@ fn embedded_archive_laws() {
         | hirsel_core_layout::Target::Aarch64Ios
         | hirsel_core_layout::Target::Aarch64IosSim => return,
     }
-    let work = tempfile::tempdir().unwrap();
+    // Keep the four independent compiler stores on the test executor's disk cache.
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&cache).unwrap();
+    let work = tempfile::tempdir_in(cache).unwrap();
     let fixture = Fixture::new(work.path());
     let limit = 1 << 30;
     let executable = work.path().join("executable");
@@ -663,6 +680,7 @@ fn embedded_archive_laws() {
         binding_projection(&embedded).unwrap()
     );
     let manifest: serde_json::Value = serde_json::from_slice(&embedded).unwrap();
+    assert_eq!(manifest["launch"]["abi"], 4);
     assert_eq!(manifest["launch"]["target"], super::host_target().triple());
     assert_eq!(manifest["launch"]["digest"], serde_json::json!([]));
     assert!(

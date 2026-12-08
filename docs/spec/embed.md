@@ -19,7 +19,7 @@ or output creation (EMB-8).
 
 - the program's objects;
 - the runtime archive of the target's **embed slot** (EMB-3);
-- its manifest (EMB-5) as read-only data behind `hirsel_embed_v3_manifest`;
+- its manifest (EMB-5) as read-only data behind `hirsel_embed_v4_manifest`;
 - the members of the foreign archives the program reaches.
 
 They are packed into one archive, with one member per object, in the order the link would
@@ -42,19 +42,19 @@ that defines or references it. The new name is `_hirsel_<b>_<name>` (Mach-O) or
 A symbol that no member defines keeps its name: it is an import from the C library or a
 framework. References and definitions use the same renamed symbol.
 
-**The anchor.** Each library defines one product symbol, `hirsel_embed_v3_anchor_<b>`, a
-one-byte constant. It is defined in the same archive member as every `hirsel_embed_v3_*`
+**The anchor.** Each library defines one product symbol, `hirsel_embed_v4_anchor_<b>`, a
+one-byte constant. It is defined in the same archive member as every `hirsel_embed_v4_*`
 export, and nothing else is defined in that member. `hirsel_product.h`
-<!-- doc-ref: planned --> declares `extern const uint8_t hirsel_embed_v3_anchor_<b>;` and
-an inline helper `hirsel_embed_v3_require_anchor_<b>()` that reads it through a `volatile`
-pointer (`*(const volatile uint8_t *)&hirsel_embed_v3_anchor_<b>`). Every generated
+<!-- doc-ref: planned --> declares `extern const uint8_t hirsel_embed_v4_anchor_<b>;` and
+an inline helper `hirsel_embed_v4_require_anchor_<b>()` that reads it through a `volatile`
+pointer (`*(const volatile uint8_t *)&hirsel_embed_v4_anchor_<b>`). Every generated
 consumer calls that helper on its start path: the Swift `EmbeddedPlace` in EMB-5, or a C host
 using `hirsel_product.h` <!-- doc-ref: planned -->. Because the read is `volatile`,
 compiler optimization (`-O`, whole-module optimization and LTO) cannot dead-strip the
 reference.
 
 The reference forces a lazy archive link to extract that member. Two Hirsel libraries
-linked into one host therefore both extract a member defining the same `hirsel_embed_v3_*`
+linked into one host therefore both extract a member defining the same `hirsel_embed_v4_*`
 names. The host's link then fails with a duplicate symbol, in either archive order, even
 under optimization and even when the two programs have equal binding projections. Without
 the observable anchor reference, the linker could resolve the common names from the first
@@ -374,7 +374,8 @@ target is not among them.
 | `grants` | The grant text, in the grammar `hirsel run` takes, subject to the embedded grant-source restrictions below (no environment, working directory or inherited descriptor for any grant). EMB-7 and EMB-8 define build and start refusals for unsupported grants. A grant outside the program's declared wants is refused at `start`. |
 | `dir_bases` | The bases of the launcher-resolved directory forms (below). |
 | `exec_helper` | The absolute path of `hirsel-exec-helper`, or empty. Read only when the grant text holds an `Exec` grant ("Exec in an embedded launch" below). |
-| `store_dir` | An absolute path to the Place's store directory. The host creates it, and it must persist across launches (on iOS, under Application Support, never under Caches). The runtime opens it once, as the launcher does. |
+| `inputs` | Optional pointer to a sized ABI 4 input table. A null pointer supplies no additional inputs. |
+| `store_dir` | Empty for a named writable Store handle, otherwise an absolute path to the Place's store directory. The host creates it, and it must persist across launches (on iOS, under Application Support, never under Caches). The runtime opens it once, as the launcher does. |
 | `client_bytes` | The bound on the runtime's host-client storage (EMB-4 "Pipe accounting"). Must be at least the read/control progress floor, or `start` refuses with `ClientBytesTooSmall`. |
 | `start_timeout_ms` | Positive millisecond bound on `start` reaching Ready (`0` is `HIRSEL_ABI_MISMATCH`). If registration does not reach Ready before expiry, `start` signals generation end (interrupting provider waits and pure Hirsel loops via the embed step check), joins workers, releases resources and refuses with `PlaceTimedOut` (subject only to the native foreign-code liveness boundary above). |
 
@@ -385,6 +386,38 @@ embedder value, so a binding cannot claim a target its library was not built for
 
 The runtime copies every input before `start` returns. Later changes to the host's memory
 cannot change the launch.
+
+Frame Pipe v4 copies the exact guest argument sequence, including empty arguments, in
+order. It accepts NUL-free UTF-8. Nonempty arguments require an Args want. An Env
+want requires an explicit snapshot. A null pointer and zero rows omit Env. A nonnull
+pointer and zero rows grant an empty Env. Names must be unique, exact UTF-8 names
+allowed by Env policy. Toolchain, activation and loader names are reserved, including
+test-only names. Values are NUL-free OS bytes. Repeated Env wants share the same
+snapshot, sorted by name. Neither Args nor Env protects secret material.
+
+A secret row names a declared Secret parameter and supplies nonempty bytes and a use
+policy. The generation owns and wipes its copy on failure or teardown. The host owns
+its original buffer. File grants name their Secret parameter and read a pinned regular
+file once. Startup refuses if it cannot establish separation from granted directories.
+Diagnostics contain no secret material.
+
+A directory row names a declared Dir parameter. Access 1 grants read-only access and
+2 grants read/write access subject to OS permissions. The runtime duplicates each
+borrowed descriptor with close-on-exec during start, verifies its directory kind and
+adopts the duplicate. A handle for the first Store Dir requires access 2 and empty
+`store_dir`. Remaining Dir wants take named handles first and path grants in declaration
+order. Duplicate, conflicting and surplus rows refuse startup. After start the host
+can reuse its memory and descriptor numbers. The generation holds its copies and pins
+until guest teardown.
+
+The input table starts with 32-bit size and ABI, followed by pointer/count pairs for
+argv, Env, Secrets and directories. Each count is a `size_t`. Null with a nonzero
+count is invalid. The same sized-struct rules apply to config and inputs. The host
+keeps all nonempty spans readable throughout start. Startup checks aggregate sizes
+and reserves input storage and descriptors against the launch allowance before copying.
+Unrepresentable or over-budget inputs return TOO_LARGE. Allocation refusal returns
+HOST_MEMORY. Archive exports and the archive anchor carry the ABI version, and the
+manifest records it in `launch.abi`. The binding fingerprint excludes launch metadata.
 
 **Directory grants.** An embedded launch resolves every `Dir` grant before entry. Each
 resolved root is a directory opened with `O_DIRECTORY` and pinned as a descriptor before the
@@ -399,7 +432,7 @@ any `Dir` grant. The grant sources resolve as follows:
   `state=<abs>`, each at most once, each path absolute. A form's directory is
   `<base>/<app>`, with launch.md's name, symlink and creation rules. A form whose base is
   not given refuses `start` with `DirBase(form)`.
-- **A relative path, an `env:` source or a descriptor source.** Each refuses `start` with
+- **A relative path, an `env:` source or a descriptor number in grant text.** Each refuses `start` with
   `DirSource(grant)`. An embedded runtime has no working directory, environment or
   inherited descriptor to resolve them against.
 
@@ -445,7 +478,7 @@ same protocol and capability checks as a remote client. The runtime owns grants,
 the Place and RFC 6455 framing. The wire protocol is specified in CLIENT-SPEC.
 `HIRSEL_EMBED_ABI` versions the host calling convention independently.
 
-**The eight operations.** The following names have the prefix `hirsel_embed_v3_`.
+**The eight operations.** The following names have the prefix `hirsel_embed_v4_`.
 The generated `hirsel_embed.h` declares their C types.
 
 | Operation | Result and ownership |
@@ -460,17 +493,17 @@ The generated `hirsel_embed.h` declares their C types.
 | `stop(runtime, end)` | Returns the generation's terminal record, revokes admission, wakes waiters, joins runtime-owned work and releases the Place. A short output buffer reports its required size before stop commits. |
 
 ```c
-#define HIRSEL_EMBED_ABI 3
-hirsel_status hirsel_embed_v3_start(const hirsel_embed_config *, hirsel_runtime *, hirsel_buffer *reason);
-hirsel_status hirsel_embed_v3_stop(hirsel_runtime, hirsel_buffer *end);
-hirsel_status hirsel_embed_v3_dial(hirsel_runtime, hirsel_bytes token, uint64_t *max_frame,
+#define HIRSEL_EMBED_ABI 4
+hirsel_status hirsel_embed_v4_start(const hirsel_embed_config *, hirsel_runtime *, hirsel_buffer *reason);
+hirsel_status hirsel_embed_v4_stop(hirsel_runtime, hirsel_buffer *end);
+hirsel_status hirsel_embed_v4_dial(hirsel_runtime, hirsel_bytes token, uint64_t *max_frame,
                                    hirsel_session *out);
-hirsel_status hirsel_embed_v3_hangup(hirsel_session);
-hirsel_status hirsel_embed_v3_send(hirsel_session, hirsel_bytes frame);
-hirsel_status hirsel_embed_v3_recv(hirsel_session, hirsel_buffer *frame);
-hirsel_status hirsel_embed_v3_wait(hirsel_session, uint32_t interests, uint64_t after_seq,
+hirsel_status hirsel_embed_v4_hangup(hirsel_session);
+hirsel_status hirsel_embed_v4_send(hirsel_session, hirsel_bytes frame);
+hirsel_status hirsel_embed_v4_recv(hirsel_session, hirsel_buffer *frame);
+hirsel_status hirsel_embed_v4_wait(hirsel_session, uint32_t interests, uint64_t after_seq,
                                    uint32_t timeout_ms, uint64_t *seq, uint32_t *ready);
-hirsel_bytes hirsel_embed_v3_manifest(void);
+hirsel_bytes hirsel_embed_v4_manifest(void);
 ```
 
 A handle consists of a generation number and, for a session, a session number.
@@ -556,7 +589,7 @@ static library for every Apple target in the records (EMB-2). It generates Swift
 and assembles a Swift package. It takes the build options `hirsel sdk ts` takes.
 
 **The manifest.** Every static-library build computes its program's manifest and embeds it
-(returned by `hirsel_embed_v3_manifest`); `sdk swift` reads it from the libraries it built.
+(returned by `hirsel_embed_v4_manifest`); `sdk swift` reads it from the libraries it built.
 A static library cannot run a Describe launch on the build host, and an iOS one cannot run
 there at all. So the build runs the Describe launch on the evaluator, with the library's
 target's toolchain constants (PROG-6).
@@ -595,6 +628,7 @@ DIR/
   manifests/<slice>.json             each slice's ordinary sdk.md manifest, as sdk json writes it
   Sources/<Name>/Place.swift         typed descriptors, codecs and Place configuration
   Sources/<Name>/Entries.swift       manifest fingerprint and per-slice image identity
+  Sources/<Name>/EmbedInputs.swift   typed host inputs and their synchronous C views
   Sources/<Name>/EmbeddedPlace.swift lifecycle and session creation
   Sources/<Name>/LocalTransport.swift complete-message transport over EMB-4
   <Name>Core.xcframework/
@@ -609,7 +643,7 @@ DIR/
 
 `<slice>` is the record's `xcframework_slice`. `<Name>` is the program's package name in
 UpperCamelCase. `hirsel_product.h` declares the library's anchor and its inline
-`volatile`-read helper `hirsel_embed_v3_require_anchor_<b>()` (EMB-1), which `EmbeddedPlace`
+`volatile`-read helper `hirsel_embed_v4_require_anchor_<b>()` (EMB-1), which `EmbeddedPlace`
 calls on start.
 
 The driver assembles the XCFramework, not `xcodebuild`. It is a directory of the three
@@ -629,7 +663,8 @@ Swift files. Its `platforms` use the EMB-2 deployment floors.
 **The Swift surface.** The generated package depends on the adjacent source-only
 `hirsel-client-<hash>` package. Embedded and remote Places with identical kernel
 sources resolve to the same Swift types and client implementation.
-`EmbeddedPlace.start(grants:nPlace:settings:)` selects the compiled target's
+`EmbeddedPlace.start` accepts arguments, an optional explicit environment, named secrets,
+named directory descriptors and an optional writable Store descriptor. It selects the compiled target's
 digest and allowance, resolves its container directories, and passes the generated
 fingerprint to the ABI. The Swift settings for pipe bytes and startup timeout are
 listed in the [operator reference](../operator-settings.md#host-embed-client-bytes).
@@ -707,7 +742,7 @@ embedded program sees exactly what a standalone program started without activati
 | Capability | iOS | Rule amended |
 |---|---|---|
 | `Exec` (spawn, wait, signal) | refused at build by reach and at start by grant: "iOS apps cannot create processes". An iOS app has no `posix_spawn` or `fork` that App Review admits. | [exec](exec.md) |
-| Inherited listeners (`LISTEN_FDS`, socket activation, raw TCP adoption) | none inherited: the embedded launch takes no descriptor (EMB-3), as a standalone run without activation | [launch](launch.md) |
+| Inherited listeners (`LISTEN_FDS`, socket activation, raw TCP adoption) | none inherited. The host can supply directory handles through EMB-3 | [launch](launch.md) |
 | Unix-domain sockets (NET-12 to NET-14) | refused at build by reach and at start by grant: "Unix socket naming needs `pthread_fchdir_np`, which iOS does not offer". The macOS provider's directory-relative naming has no public iOS equivalent. | [net](net.md#unix-domain-sockets) |
 | NET-18 public-only connect | provided. Before every public-only connect, the provider takes a fresh `getifaddrs` snapshot (after the connect is requested and before it is issued) and classifies the destination against it. There is no change source on iOS, so there is no cached table. | [net](net.md#net-18-public-only-connects) |
 | `Dir` grants | provided by the macOS kernel path (EMB-2), with the embedded grant sources of EMB-3 | [launch](launch.md#launcher-resolved-directories) |
@@ -812,7 +847,7 @@ waste:
 | foreign archive member for the wrong platform or a later floor | FFI-3 admission, before the link or archive | the FFI-3 member diagnostic (EMB-2's `macho_platform` and `floor`) |
 | import that no link-kit stub exports and neither runtime exception permits | the import audit (EMB-1), before the archive is written | `UnlistedImport(name, member)` |
 | bindings whose manifests differ between Apple targets | `hirsel sdk swift`, before output | `TargetDependentEntries(a, b)` |
-| arguments that break ABI v3 (EMB-4 "Validating arguments", including `start_timeout_ms == 0`) | the embed ABI, before any read past `size` or registry reservation | `HIRSEL_ABI_MISMATCH` |
+| arguments that break ABI v4 (EMB-4 "Validating arguments", including `start_timeout_ms == 0`) | the embed ABI, before any read past `size` or registry reservation | `HIRSEL_ABI_MISMATCH` |
 | `UnsupportedCpu`, grant outside the program's wants, a grant for a capability EMB-7 refuses on the target, a `Net` `Resolve` rule on Linux (whose embedded runtime has no resolver: `TargetCapabilityUnsupported(linux, Net=RULE: ...)`), `DirBase`, `DirSource`, `DirUnavailable`, `SecretSource`, `StoreOverlapsDir`, an unopenable or unrecoverable store, `ClientBytesTooSmall`, `PlaceCapacity(Room)`, `PlaceTimedOut`, `FaultHandlerReplaced`, `ExecHelper(..)` | the embedded launch's `start` | `HIRSEL_REFUSED`, with the reason in the startup diagnostic buffer |
 | refused stack-growth `mprotect` (in `fiber::room` pre-commit or the fault handler) or refused stack/payload mapping (EMB-3) | the embedded runtime | `HIRSEL_END_RUN_STOP` (`"HostMemory"`); the unit and generation abort fail-closed, the host survives, and any failed-growth stack is retired and unmapped whole (`munmap`) |
 

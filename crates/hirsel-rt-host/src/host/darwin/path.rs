@@ -6,10 +6,33 @@
 use std::{
     ffi::CStr,
     io,
-    os::fd::{FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
 };
 
 use hirsel_core_ids::darwin_abi::O_RESOLVE_BENEATH;
+
+/// Current filesystem name of this pinned file.
+pub(crate) fn file_path(file: &std::fs::File) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buffer = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: the open file is live and F_GETPATH writes at most PATH_MAX bytes.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = CStr::from_bytes_until_nul(&buffer).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(std::ffi::OsStr::from_bytes(path.to_bytes()).into())
+}
+
+/// Follow the name to an event-only descriptor, including for a non-readable
+/// leaf such as the operator socket, then ask the kernel for its resolved name.
+pub(crate) fn canonicalize(path: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_EVTONLY | libc::O_NONBLOCK)
+        .open(path)?;
+    file_path(&file)
+}
 
 /// A directory handle that grants lookups but no reads (`O_SEARCH`).
 pub(crate) const DIRECTORY_HANDLE: i32 = libc::O_SEARCH | libc::O_DIRECTORY;

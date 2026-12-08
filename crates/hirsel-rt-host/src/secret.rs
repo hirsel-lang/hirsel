@@ -177,7 +177,8 @@ pub struct Secret {
 }
 
 pub struct Granted {
-    pub record: SecretGrant,
+    /// Only source-backed grants have a replayable source record.
+    pub record: Option<SecretGrant>,
     pub secret: Secret,
     pub designation: u64,
 }
@@ -301,16 +302,42 @@ impl Granted {
             }
             source => Arc::new(SecretBytes::new(scoped_material(source, workdir)?)),
         };
+        Self::from_material(Some(record), policy, index, bytes)
+    }
+
+    /// Install host-selected material with the same length and use checks as a source grant.
+    pub fn embedded_material(
+        policy: SecretPolicy,
+        index: u64,
+        bytes: Zeroizing<Vec<u8>>,
+    ) -> Result<Self, String> {
+        Self::from_material(None, policy, index, Arc::new(SecretBytes::new(bytes)))
+    }
+
+    fn from_material(
+        record: Option<SecretGrant>,
+        policy: SecretPolicy,
+        index: u64,
+        bytes: Arc<SecretBytes>,
+    ) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("SecretSource(empty material)".into());
+        }
         if let Some(max) = policy.redact().filter(|max| bytes.len() as u64 > *max) {
-            return Err(format!(
-                "[secret] source `{}` holds more than the {max} bytes of its policy's redact({max})",
-                record.source()
+            return Err(record.as_ref().map_or_else(
+                || "SecretSource(material exceeds use policy limit)".to_owned(),
+                |r| format!("[secret] source `{}` holds more than the {max} bytes of its policy's redact({max})", r.source()),
             ));
         }
         if let Some(exact) = policy.exact_len().filter(|n| *n != bytes.len() as u64) {
-            return Err(format!(
-                "[secret] source `{}` must hold the {exact} bytes of its policy `{policy}`",
-                record.source()
+            return Err(record.as_ref().map_or_else(
+                || "SecretSource(material length does not match use policy)".to_owned(),
+                |r| {
+                    format!(
+                        "[secret] source `{}` must hold the {exact} bytes of its policy `{policy}`",
+                        r.source()
+                    )
+                },
             ));
         }
         Ok(Self {

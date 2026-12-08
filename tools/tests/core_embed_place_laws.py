@@ -25,7 +25,7 @@ import time
 import unittest
 
 from tools.lib import hcfg
-from tools.tests._support.harness import extract_header_v2, free_port as alloc_free_port
+from tools.tests._support.harness import extract_header_v4, free_port as alloc_free_port
 
 ROOT = Path(__file__).resolve().parents[2]
 PLACE_DIR = ROOT / "crates/hirsel-core-rt/testdata/embed_place"
@@ -222,7 +222,7 @@ class EmbedRealPlaceLaws(unittest.TestCase):
         cls.cc = Path(os.environ["LLVM_SYS_231_PREFIX"]) / "bin/clang"
         cls.scratch = tempfile.TemporaryDirectory(prefix="hirsel-embed-place-laws-")
         cls.dir = Path(cls.scratch.name)
-        (cls.dir / "hirsel_embed.h").write_text(extract_header_v2())
+        (cls.dir / "hirsel_embed.h").write_text(extract_header_v4())
 
         # Stage a workspace of `embed_place` and every package its path dependencies reach, and a
         # `--libraries` root whose `programs/<name>` points at each of those workspace members
@@ -253,7 +253,8 @@ class EmbedRealPlaceLaws(unittest.TestCase):
         cls.standalone_data.mkdir()
         cls.standalone_cache.mkdir()
         cls.standalone_exe = cls.dir / "embed_place_standalone"
-        cls.cas_dir = cls.dir / "cas"
+        cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+        cls.cas_dir = Path(os.environ.get("HIRSEL_CACHE_DIR", cache / "hirsel/store"))
         entry_grants = [
             "--dir",
             str(cls.standalone_store),
@@ -261,6 +262,7 @@ class EmbedRealPlaceLaws(unittest.TestCase):
             str(cls.standalone_data),
             "--dir",
             str(cls.standalone_cache),
+            "--grant", "Env=SELECTED",
             "--grant",
             f"Secret:api_key=file:{cls.secret_file} verify",
             "--grant",
@@ -401,6 +403,20 @@ class EmbedRealPlaceLaws(unittest.TestCase):
             f"{sec}\n"
             "Net\nClock\nRandom\nTelemetry\nTasks\nProcess\nStderr\n"
         )
+
+    def test_host_inputs_are_owned_by_the_generation(self):
+        base = self.dir / "v4"
+        store, data, cache = [base / name for name in ("store", "data", "cache")]
+        for path in (store, data, cache):
+            path.mkdir(parents=True)
+        (data / "state.bin").write_bytes(b"pinned-root")
+        result = self._run_host("v4-inputs", store, f"Dir={cache}\nNet\nClock\nRandom\nTelemetry\nTasks\nProcess\nStderr\n", "",
+                                {"EMBED_DATA": str(data), "EMBED_CACHE": str(cache), "AMBIENT": "hidden"})
+        self.assertIn(b"pinned-root".hex(), parse_kv(result)["snapshot"])
+        self.assertIn(b"replacement confirmed".hex(), parse_kv(result)["restart"])
+        self.assertEqual((data / "state.bin").read_bytes(), b"pinned-root")
+        self.assertEqual((cache / "tmp.bin").read_bytes(), b"write")
+        self.assertFalse((cache / "state.bin").exists())
 
     def test_m2_durability_crash_corrupt_and_m2_target(self):
         base = self.dir / "m2"

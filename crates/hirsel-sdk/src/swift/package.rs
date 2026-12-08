@@ -39,6 +39,10 @@ pub fn generate(
         ),
         (source.join("Place.swift"), place),
         (
+            source.join("EmbedInputs.swift"),
+            format!("import {core}\n{}", include_str!("EmbedInputs.swift")),
+        ),
+        (
             source.join("Entries.swift"),
             format!("import {core}\n{entries}\nlet embedPackage = {name:?}\n"),
         ),

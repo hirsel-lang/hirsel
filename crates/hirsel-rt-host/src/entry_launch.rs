@@ -124,7 +124,7 @@ impl ServingStartup {
         {
             return Ok((Some(upstream), None, None));
         }
-        let (app_end, runner_end) = std::os::unix::net::UnixStream::pair()?;
+        let (app_end, runner_end) = crate::host::inherited::hub_places_pair()?;
         runner_end.set_nonblocking(true)?;
         let upstream_stream = std::os::unix::net::UnixStream::from(upstream);
         upstream_stream.set_nonblocking(true)?;
@@ -784,8 +784,12 @@ pub(super) unsafe fn load_env(
                 return Err(StartupError::EnvSecretOverlap(name));
             }
         }
-        Ok((!describe_mode)
-            .then(|| crate::env::Binding::new(Box::new(crate::env::Env::snapshot(patterns)))))
+        if describe_mode {
+            return Ok(None);
+        }
+        let env = crate::env::Env::snapshot(patterns)
+            .map_err(|_| StartupError::Io(std::io::ErrorKind::OutOfMemory.into()))?;
+        Ok(Some(crate::env::Binding::new(Box::new(env))))
     }
 }
 

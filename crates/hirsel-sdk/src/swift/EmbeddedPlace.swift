@@ -35,6 +35,9 @@ public final class EmbeddedPlace: Sendable {
     }
 
     public static func start(grants: String, nPlace: UInt64? = nil,
+                             arguments: [String] = [], environment: [String: Data]? = nil,
+                             secrets: [String: EmbedSecret] = [:], directories: [String: EmbedDirectory] = [:],
+                             storeHandle: (parameter: String, fd: Int32)? = nil,
                              settings: EmbedSettings = EmbedSettings()) throws -> EmbeddedPlace {
         let nPlace = nPlace ?? embeddedImage().allowance
         let digest = embeddedImage().digest
@@ -57,7 +60,7 @@ public final class EmbeddedPlace: Sendable {
         for (_, dir) in dirs {
             try files.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        try files.createDirectory(at: store, withIntermediateDirectories: true)
+        if storeHandle == nil { try files.createDirectory(at: store, withIntermediateDirectories: true) }
         let bases = Data(dirs.map { "\($0.0)=\($0.1.path)\n" }.joined().utf8)
 
         var handle = hirsel_runtime()
@@ -70,13 +73,17 @@ public final class EmbeddedPlace: Sendable {
                 withBytes(digest) { digest in
                     withBytes(Data(grants.utf8)) { grants in
                         withBytes(bases) { bases in
-                            withBytes(Data(store.path.utf8)) { store in
+                            withBytes(storeHandle == nil ? Data(store.path.utf8) : Data()) { store in
                                 var config = hirsel_embed_config(size: UInt32(MemoryLayout<hirsel_embed_config>.size),
                                     abi: UInt32(HIRSEL_EMBED_ABI), manifest_fp: fingerprint, digest: digest,
                                     n_place: nPlace, client_bytes: settings.client_bytes,
                                     start_timeout_ms: settings.start_timeout_ms, grants: grants, dir_bases: bases,
-                                    store_dir: store, exec_helper: hirsel_bytes())
-                                return hirsel_embed_v3_start(&config, &handle, &reason)
+                                    store_dir: store, exec_helper: hirsel_bytes(), inputs: nil)
+                                return withEmbedInputs(arguments: arguments, environment: environment, secrets: secrets,
+                                                       directories: directories, store: storeHandle) { inputs in
+                                    config.inputs = inputs
+                                    return hirsel_embed_v4_start(&config, &handle, &reason)
+                                }
                             }
                         }
                     }
@@ -103,7 +110,7 @@ public final class EmbeddedPlace: Sendable {
             var used = 0
             let status = data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
                 var end = hirsel_buffer(ptr: bytes.bindMemory(to: UInt8.self).baseAddress, cap: bytes.count, len: 0)
-                let status = hirsel_embed_v3_stop(handle, &end)
+                let status = hirsel_embed_v4_stop(handle, &end)
                 used = end.len
                 return status
             }

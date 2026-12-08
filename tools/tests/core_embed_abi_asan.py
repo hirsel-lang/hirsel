@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import unittest
 
-from tools.tests._support.harness import extract_header_v2
+from tools.tests._support.harness import extract_header_v4
 
 
 def _lift_asan_rlimit():
@@ -32,7 +32,7 @@ class EmbedAbiAsanLaws(unittest.TestCase):
         self.assertIsNotNone(asan_cc, "gcc or clang with libasan required for ASan law")
         with tempfile.TemporaryDirectory(prefix="hirsel-embed-abi-asan-") as scratch:
             d = Path(scratch)
-            (d / "hirsel_embed.h").write_text(extract_header_v2())
+            (d / "hirsel_embed.h").write_text(extract_header_v4())
             store_dir = d / "store_asan"
             store_dir.mkdir()
             binary = d / "embed_abi_asan"

@@ -63,12 +63,16 @@ pub(super) fn describe(
     let result = hirsel_sdk::Describe::read(&report.stdout).map_err(|e| error(&e))?;
     let manifest = hirsel_sdk::manifest_json(&result).map_err(|e| error(&e))?;
     hirsel_core_ids::embed::binding_projection(manifest.as_bytes()).map_err(|e| error(&e))?;
-    Ok(manifest.into_bytes())
+    let mut manifest: serde_json::Value = serde_json::from_str(&manifest).map_err(|e| error(&e))?;
+    manifest["launch"]["abi"] = hirsel_core_ids::embed::ABI_VERSION.into();
+    let mut bytes = serde_json::to_vec(&manifest).map_err(|e| error(&e))?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 use crate::native::{Link, NativeOptions, command};
 use crate::tool_inputs::LinkRecipe;
-use hirsel_core_ids::embed::{EXPORTS_V2, HEADER_V2};
+use hirsel_core_ids::embed::{EXPORTS_V4, HEADER_V4};
 use hirsel_core_layout::{Arch, ObjectFormat, Target};
 use object::read::archive::ArchiveFile;
 use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget, SymbolIndex};
@@ -97,7 +101,7 @@ pub(super) fn toolchain_image(
         Ok(image)
     } else {
         super::key(
-            "hirsel.archive-toolchain.v3",
+            "hirsel.archive-toolchain.v4",
             &(image, tool_identity(&options.link)?),
         )
     }
@@ -359,7 +363,7 @@ impl Names<'_> {
     }
 
     fn anchor(&self) -> String {
-        format!("hirsel_embed_v3_anchor_{}", self.build)
+        format!("hirsel_embed_v4_anchor_{}", self.build)
     }
 }
 
@@ -397,10 +401,10 @@ fn export_member(names: &Names<'_>) -> Result<Vec<u8>, NativeStop> {
         flags: SymbolFlags::None,
     });
     let text = object.section_id(StandardSection::Text);
-    for &name in EXPORTS_V2 {
+    for &name in EXPORTS_V4 {
         let entry = match name {
-            "hirsel_embed_v3_start" => "hirsel_archive_start",
-            "hirsel_embed_v3_manifest" => "hirsel_archive_manifest",
+            "hirsel_embed_v4_start" => "hirsel_archive_start",
+            "hirsel_embed_v4_manifest" => "hirsel_archive_manifest",
             _ => name,
         };
         let destination = object.add_symbol(Symbol {
@@ -501,7 +505,7 @@ pub(super) fn archive(
     }
     inputs.extend(members("runtime", &runtime, true)?);
     let (defined, imports) = symbols(&inputs, target)?;
-    for &export in EXPORTS_V2 {
+    for &export in EXPORTS_V4 {
         if !defined.contains(names.source(export).as_bytes()) {
             return Err(build_error(format_args!(
                 "embed runtime is missing {export}"
@@ -531,19 +535,19 @@ pub(super) fn archive(
 pub(super) fn deliver(path: &Path, build: &str, archive: &[u8]) -> io::Result<()> {
     let parent = path.parent().unwrap_or(Path::new(""));
     fs::create_dir_all(parent)?;
-    let anchor = format!("hirsel_embed_v3_anchor_{build}");
+    let anchor = format!("hirsel_embed_v4_anchor_{build}");
     let header = format!(
         "#ifndef HIRSEL_PRODUCT_{build}_H\n#define HIRSEL_PRODUCT_{build}_H\n\n\
          #include \"hirsel_embed.h\"\n\n\
          #ifdef __cplusplus\nextern \"C\" {{\n#endif\n\
          extern const uint8_t {anchor};\n\
          #ifdef __cplusplus\n}}\n#endif\n\n\
-         static inline void hirsel_embed_v3_require_anchor_{build}(void) {{\n    \
+         static inline void hirsel_embed_v4_require_anchor_{build}(void) {{\n    \
          (void)*(const volatile uint8_t *)&{anchor};\n}}\n\n#endif\n"
     );
     crate::executable::write_from(
         &parent.join("hirsel_embed.h"),
-        HEADER_V2.as_bytes(),
+        HEADER_V4.as_bytes(),
         None,
         0o644,
     )?;
@@ -733,7 +737,7 @@ mod tests {
             }
             object.write().unwrap()
         };
-        let start = EXPORTS_V2[0];
+        let start = EXPORTS_V4[0];
         for target in [Target::X86_64Linux, Target::Aarch64Darwin] {
             let names = Names { target, build: "b" };
             let mut runs = Vec::new();

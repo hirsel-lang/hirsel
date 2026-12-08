@@ -160,7 +160,8 @@ unsafe fn record_grants(
                     grants.secret_grants.push(
                         (*(handle as *const hirsel_rt_host::secret::Granted))
                             .record
-                            .clone(),
+                            .clone()
+                            .ok_or("embedded secret material has no replay source")?,
                     );
                 } else {
                     grants.cred_grants.push(

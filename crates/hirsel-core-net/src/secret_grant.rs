@@ -272,13 +272,16 @@ impl Default for SecretPolicy {
     }
 }
 
+fn use_patterns<'a>(token: &'a str, word: &str) -> Option<&'a str> {
+    token
+        .strip_prefix(word)?
+        .strip_prefix('(')?
+        .strip_suffix(')')
+}
+
 /// A use's pattern list, `<word>(<patterns>)`: no bare `*` (TLS-5).
 fn pattern_use(token: &str, word: &str) -> Option<Option<Box<[Pattern]>>> {
-    let Some(patterns) = token
-        .strip_prefix(word)
-        .and_then(|t| t.strip_prefix('('))
-        .and_then(|t| t.strip_suffix(')'))
-    else {
+    let Some(patterns) = use_patterns(token, word) else {
         return Some(None);
     };
     let patterns = Pattern::parse_list(patterns)?;
@@ -286,6 +289,17 @@ fn pattern_use(token: &str, word: &str) -> Option<Option<Box<[Pattern]>>> {
 }
 
 impl SecretPolicy {
+    /// Number of pattern records a parsed policy can own. An embedder reserves
+    /// these and the text bytes before copying material or allocating pattern lists.
+    pub fn pattern_slots(text: &str) -> usize {
+        text.split(' ')
+            .filter_map(|token| {
+                use_patterns(token, "tls_send").or_else(|| use_patterns(token, "mtls_client_id"))
+            })
+            .map(|patterns| patterns.split(',').count())
+            .sum()
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
         if let Some(import) = ImportUse::parse(text) {
             return Some(Self::Import(import));

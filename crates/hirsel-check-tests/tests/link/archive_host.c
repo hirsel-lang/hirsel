@@ -56,12 +56,25 @@ static unsigned entries(const char *path) {
     return count;
 }
 
-static void check_retired(unsigned threads, unsigned descriptors) {
+static void check_retired(unsigned threads, unsigned descriptors, const char *phase) {
     /* Linux may still list the exiting task briefly after pthread_join. */
     for (unsigned i = 0; i < 1000 && entries("/proc/self/task") != threads; ++i)
         nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     assert(entries("/proc/self/task") == threads);
-    assert(entries("/proc/self/fd") == descriptors);
+    unsigned after = entries("/proc/self/fd");
+    if (after != descriptors) {
+        fprintf(stderr, "%s: descriptors before=%u after=%u\n", phase, descriptors, after);
+        DIR *dir = opendir("/proc/self/fd");
+        assert(dir);
+        for (struct dirent *entry; (entry = readdir(dir));) {
+            if (entry->d_name[0] == '.') continue;
+            char target[1024];
+            ssize_t n = readlinkat(dirfd(dir), entry->d_name, target, sizeof target);
+            if (n >= 0) fprintf(stderr, "fd %s %.*s\n", entry->d_name, (int)n, target);
+        }
+        assert(closedir(dir) == 0);
+    }
+    assert(after == descriptors);
 }
 
 extern uint64_t adjacent_value(void);
@@ -95,7 +108,7 @@ int main(int argc, char **argv) {
     assert(CPU_CAPS[0] != 0);
     assert(adjacent_value() == 71);
     if (argc == 1) {
-        hirsel_bytes manifest = hirsel_embed_v3_manifest();
+        hirsel_bytes manifest = hirsel_embed_v4_manifest();
         assert(manifest.len > 0);
         assert(fwrite(manifest.ptr, 1, manifest.len, stdout) == manifest.len);
         return 0;
@@ -111,7 +124,10 @@ int main(int argc, char **argv) {
     assert(fp && fread(fingerprint, 1, sizeof fingerprint, fp) == sizeof fingerprint);
     char end_reason[512] = {0};
     hirsel_buffer report = {(uint8_t *)end_reason,sizeof end_reason-1,0};
+    hirsel_env_value empty_env = {0};
+    hirsel_embed_inputs inputs = {.size = sizeof inputs, .abi = HIRSEL_EMBED_ABI, .env=&empty_env};
     hirsel_embed_config config = {
+        .inputs = &inputs,
         .size = sizeof config,
         .abi = HIRSEL_EMBED_ABI,
         .manifest_fp = {fingerprint, sizeof fingerprint},
@@ -127,11 +143,11 @@ int main(int argc, char **argv) {
     unsigned descriptors = entries("/proc/self/fd");
     if (!strcmp(argv[4], "call")) {
         atomic_store(&refuse_creation, atomic_load(&creations) + 3);
-        assert(hirsel_embed_v3_start(&config, &rt, &report) == HIRSEL_REFUSED);
+        assert(hirsel_embed_v4_start(&config, &rt, &report) == HIRSEL_REFUSED);
         assert(rt.generation == 0 && strstr(end_reason, "workers (1 requested)"));
-        check_retired(threads, descriptors);
+        check_retired(threads, descriptors, "worker creation refusal");
     }
-    hirsel_status status = hirsel_embed_v3_start(&config, &rt, &report);
+    hirsel_status status = hirsel_embed_v4_start(&config, &rt, &report);
     if (!strcmp(argv[4], "refused")) {
         assert(status == HIRSEL_REFUSED && rt.generation == 0);
         if (!strstr(end_reason, argv[5])) {
@@ -149,13 +165,13 @@ int main(int argc, char **argv) {
     const uint8_t put[] = {7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     peer_call(&peer,0,1,(hirsel_bytes){put,sizeof put},5000);
     hirsel_bytes answer=peer_outcome(&peer);
-    assert(hirsel_embed_v3_stop(rt,&report)==HIRSEL_OK);
-    check_retired(threads, descriptors);
+    assert(hirsel_embed_v4_stop(rt,&report)==HIRSEL_OK);
+    check_retired(threads, descriptors, "after call and stop");
     uint64_t first = rt.generation;
-    assert(hirsel_embed_v3_start(&config, &rt, &report) == HIRSEL_OK);
+    assert(hirsel_embed_v4_start(&config, &rt, &report) == HIRSEL_OK);
     assert(rt.generation != first);
-    assert(hirsel_embed_v3_stop(rt, &report) == HIRSEL_OK);
-    check_retired(threads, descriptors);
+    assert(hirsel_embed_v4_stop(rt, &report) == HIRSEL_OK);
+    check_retired(threads, descriptors, "after restart and stop");
     assert(fclose(fp) == 0);
     assert(report.len==8 && word32(report.ptr)==HIRSEL_END_STOPPED);
     struct sigaction action;

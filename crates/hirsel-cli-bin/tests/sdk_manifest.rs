@@ -497,6 +497,10 @@ fn swift_sdk_writes_one_projection() {
     assert!(codec.contains("HirselNestedOption<Optional<UInt32>>"));
     assert!(codec.contains("RoomBinding(query: QueryBinding("));
     let runtime = fs::read_to_string(source_dir.join("EmbeddedPlace.swift")).unwrap();
+    let inputs = fs::read_to_string(source_dir.join("EmbedInputs.swift")).unwrap();
+    assert!(inputs.contains("env: environment == nil ? nil : e.baseAddress"));
+    assert!(runtime.contains("config.inputs = inputs"));
+    assert!(runtime.contains("hirsel_embed_v4_start"));
     assert!(runtime.contains("client_bytes: UInt64 = 67_108_864"));
     assert!(runtime.contains("start_timeout_ms: UInt32 = 10_000"));
 
@@ -510,6 +514,7 @@ fn swift_sdk_writes_one_projection() {
         let manifest = fs::read(out.join(file)).unwrap();
         let decoded: Value = serde_json::from_slice(&manifest).unwrap();
         assert_eq!(decoded["version"], 2);
+        assert_eq!(decoded["launch"]["abi"], 4);
         assert_eq!(decoded["launch"]["target"], apple.triple);
         assert_eq!(decoded["launch"]["digest"], json!([]));
         assert!(decoded["entries"].as_array().unwrap().iter().all(|entry| {
@@ -535,7 +540,7 @@ fn swift_sdk_writes_one_projection() {
             .0;
         assert!(generated_entries.contains(&format!("{helper}()")));
         let prefix = helper
-            .strip_prefix("hirsel_embed_v3_require_anchor_")
+            .strip_prefix("hirsel_embed_v4_require_anchor_")
             .unwrap();
         check_archive_exports(&archive, prefix);
         let module = fs::read_to_string(slice.join("Headers/module.modulemap")).unwrap();
@@ -565,7 +570,7 @@ fn swift_sdk_refuses_target_dependent_entries() {
 }
 
 fn check_archive_exports(archive: &[u8], prefix: &str) {
-    use hirsel_core_ids::embed::EXPORTS_V2;
+    use hirsel_core_ids::embed::EXPORTS_V4;
     use object::read::archive::ArchiveFile;
     use object::{Object, ObjectSymbol};
 
@@ -581,7 +586,7 @@ fn check_archive_exports(archive: &[u8], prefix: &str) {
             member.name(),
         );
     }
-    let anchor = format!("_hirsel_embed_v3_anchor_{prefix}");
+    let anchor = format!("_hirsel_embed_v4_anchor_{prefix}");
     let member = file
         .members()
         .map(Result::unwrap)
@@ -594,7 +599,7 @@ fn check_archive_exports(archive: &[u8], prefix: &str) {
         .map(|symbol| symbol.name().unwrap())
         .collect::<std::collections::BTreeSet<_>>();
     assert!(symbols.contains(anchor.as_str()));
-    for name in EXPORTS_V2 {
+    for name in EXPORTS_V4 {
         assert!(
             symbols.contains(format!("_{name}").as_str()),
             "missing {name}"

@@ -4,8 +4,15 @@
 use std::{
     ffi::CStr,
     io,
-    os::fd::{FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
 };
+
+pub(crate) use std::fs::canonicalize;
+
+/// Current filesystem name of this pinned file.
+pub(crate) fn file_path(file: &std::fs::File) -> io::Result<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
 
 /// A directory handle that grants lookups but no reads (`O_PATH`).
 pub(crate) const DIRECTORY_HANDLE: i32 = libc::O_PATH | libc::O_DIRECTORY;

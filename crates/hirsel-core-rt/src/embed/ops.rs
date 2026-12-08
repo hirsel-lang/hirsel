@@ -32,25 +32,52 @@ pub static hirsel_embed_net_ops: EmbedNetOps = EmbedNetOps {
 /// Grant-gated `Secret` startup operations for embedded Places.
 pub struct EmbedSecretOps {
     pub(crate) valid_policy: fn(&str) -> bool,
-    pub(crate) read_all:
-        fn(&[ParsedSecret]) -> Result<Installed<Vec<hirsel_rt_host::secret::Granted>>, String>,
+    pub(crate) material: fn(usize, &str, &[u8]) -> Result<Granted, StartError>,
+    pub(crate) file:
+        fn(usize, &ParsedSecret, &mut Budget) -> Result<(Granted, Vec<(u64, u64)>), StartError>,
 }
+
+use super::inputs::{Budget, StartError, copy, vector};
+use hirsel_core_net::{SecretPolicy, secret_aead::SecretBytes};
+use hirsel_rt_host::secret::Granted;
+use zeroize::Zeroizing;
 
 #[unsafe(no_mangle)]
 pub static hirsel_embed_secret_ops: EmbedSecretOps = EmbedSecretOps {
-    valid_policy: |policy| hirsel_core_net::SecretPolicy::parse(policy).is_some(),
-    read_all: |parsed| {
-        let mut secrets = Vec::with_capacity(parsed.len());
-        for (idx, s) in parsed.iter().enumerate() {
-            let src = format!("file:{}", s.path.display());
-            let granted = hirsel_rt_host::secret::read_grant(
-                [s.param.as_bytes(), src.as_bytes(), s.policy.as_bytes()],
-                idx as u64,
-            )
-            .map_err(|detail| format!("Secret grant `{}` {detail}", s.param))?;
-            secrets.push(granted);
+    valid_policy: |policy| SecretPolicy::parse(policy).is_some(),
+    material: |index, uses, material| {
+        let policy = SecretPolicy::parse(uses).ok_or("SecretSource(invalid use policy)")?;
+        let bytes = Zeroizing::new(copy(material)?);
+        Ok(Granted::embedded_material(policy, index as u64, bytes)?)
+    },
+    file: |index, source, budget| {
+        use std::io::Read;
+        let refusal = || format!("SecretSource({})", source.param);
+        let (mut file, chain) = hirsel_rt_host::os::directory_grant::pin_secret_file(&source.path)
+            .map_err(|_| refusal())?;
+        let len = file.metadata().map_err(|_| refusal())?.len();
+        let len =
+            usize::try_from(len).map_err(|_| StartError::Status(super::abi::HIRSEL_TOO_LARGE))?;
+        budget.reserve(1, size_of::<Granted>() + size_of::<SecretBytes>())?;
+        budget.reserve(len, 1)?;
+        budget.reserve(source.policy.len(), 1)?;
+        budget.reserve(
+            SecretPolicy::pattern_slots(&source.policy),
+            size_of::<hirsel_core_net::Pattern>(),
+        )?;
+        let mut bytes = Zeroizing::new(vector(len)?);
+        bytes.resize(len, 0);
+        file.read_exact(&mut bytes).map_err(|_| refusal())?;
+        if file
+            .read(&mut *Zeroizing::new([0]))
+            .map_err(|_| refusal())?
+            != 0
+        {
+            return Err(refusal().into());
         }
-        Ok(Installed::new(secrets))
+        let policy = SecretPolicy::parse(&source.policy).ok_or_else(refusal)?;
+        let grant = Granted::embedded_material(policy, index as u64, bytes)?;
+        Ok((grant, chain))
     },
 };
 

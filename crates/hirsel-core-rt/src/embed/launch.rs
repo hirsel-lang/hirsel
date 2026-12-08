@@ -4,6 +4,7 @@ use super::{
     EmbedProgram,
     dial::OwnedClient,
     grants::{OpenedDir, ResolvedGrants, resolve_embedded_grants},
+    inputs::{Inputs, StartError},
     stop::{EmbedStopProvider, StopState, notify_process_stop},
 };
 use hirsel_core_ids::launch::{GrantKind, Metadata};
@@ -308,6 +309,7 @@ impl LifecycleBridge {
 
 struct EmbedProcessState {
     sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
+    _inputs: Inputs,
     _os: Box<OsProvider>,
     _provider: Box<Provider>,
     _compiler: Option<hirsel_rt_host::entry::CompilerBinding>,
@@ -374,6 +376,7 @@ fn build_embed_process(
     digest: Option<[u8; 32]>,
     n_place: u64,
     resolved: ResolvedGrants,
+    inputs: Inputs,
     exec: Option<Installed<Box<[hirsel_rt_host::exec::Grant]>>>,
     bridge: Arc<LifecycleBridge>,
 ) -> Result<Box<EmbedProcessState>, String> {
@@ -420,14 +423,7 @@ fn build_embed_process(
         .map(|ops| (ops.build_rules)(&resolved.net_rules))
         .transpose()?;
 
-    let secrets = (!resolved.secrets.is_empty())
-        .then(|| {
-            // SAFETY: `program.ops.secret` points to immutable static `EmbedSecretOps` when non-null.
-            let ops = unsafe { program.ops.secret.as_ref() }
-                .ok_or_else(|| "GrantMissing(Secret)".to_owned())?;
-            (ops.read_all)(&resolved.secrets)
-        })
-        .transpose()?;
+    let secrets = (!resolved.secrets.is_empty()).then(|| Installed::new(resolved.secrets));
 
     // SAFETY: `program.ops.compiler` points to immutable static `CompilerOperations` when non-null.
     let compiler_ops = (resolved.grant_mask & GrantKind::Compiler.bit() != 0)
@@ -438,7 +434,7 @@ fn build_embed_process(
     let stop_provider = EmbedStopProvider::new();
     let stop_ptr = stop_provider.provider_ptr();
 
-    let mut launch = Metadata::in_process_embed(digest, program.target, n_place);
+    let mut launch = Metadata::in_process_embed(digest, program.target, n_place, inputs.charge);
     if let Some(rev) = program.revision {
         launch = launch.with_launch_identity(Some(rev), true);
     }
@@ -453,6 +449,7 @@ fn build_embed_process(
             terminal: false,
         });
     }
+    inputs.install_env(program, provider_ptr, &mut metadata);
     for handle in dir_handles {
         metadata.push(Grant {
             kind: GrantKind::Dir as u8,
@@ -519,8 +516,8 @@ fn build_embed_process(
 
     let config = Config {
         root_limit: program.root_limit,
-        args: ptr::null(),
-        args_len: 0,
+        args: inputs.views.as_ptr(),
+        args_len: inputs.views.len(),
         grants: ptr::null(),
         grants_len: 0,
         provider: provider_ptr,
@@ -538,6 +535,7 @@ fn build_embed_process(
 
     let mut state = Box::new(EmbedProcessState {
         sources: program.sources,
+        _inputs: inputs,
         _os: os,
         _provider: provider,
         _compiler: compiler,
@@ -598,7 +596,8 @@ impl LaunchedPlace {
         dir_bases: &[u8],
         store_dir: &[u8],
         exec_helper: &[u8],
-    ) -> Result<(Self, OwnedClient, u64), String> {
+        mut inputs: Inputs,
+    ) -> Result<(Self, OwnedClient, u64), StartError> {
         // 1. Baseline-safe ISA check (EMB-3: never reads env, never calls exit).
         crate::isa::init_embedded().map_err(|s| s.to_owned())?;
 
@@ -611,6 +610,8 @@ impl LaunchedPlace {
             program.parameters,
             parameter_names,
             &program.ops,
+            &mut inputs,
+            n_place.min(program.root_limit),
         )?;
         let generation_end = Arc::new(Execution::contained());
         let exec = (!resolved.exec_grants.is_empty())
@@ -636,8 +637,15 @@ impl LaunchedPlace {
         })?;
 
         let bridge = LifecycleBridge::new();
-        let proc_state =
-            build_embed_process(program, digest, n_place, resolved, exec, bridge.clone())?;
+        let proc_state = build_embed_process(
+            program,
+            digest,
+            n_place,
+            resolved,
+            inputs,
+            exec,
+            bridge.clone(),
+        )?;
         let stop_trigger = proc_state._stop.state.clone();
         let dialing = Dialing::enter(&generation_end, &bridge);
         let gen_for_worker = generation_end.clone();
@@ -747,14 +755,14 @@ impl LaunchedPlace {
                     Ok((launched, dialer, max_frame))
                 } else {
                     launched.force_stop_and_join();
-                    Err("DialerMissing".to_owned())
+                    Err("DialerMissing".into())
                 }
             }
             Err(reason) => {
                 drop(dialing.take());
                 launched.force_stop_and_join();
                 drop(dialing.take());
-                Err(reason)
+                Err(reason.into())
             }
         }
     }
@@ -955,6 +963,7 @@ fn embedded_place_retires_parked_units_and_idle_peer_before_restart() {
             b"",
             store.path().as_os_str().as_encoded_bytes(),
             b"",
+            Inputs::default(),
         )
         .unwrap();
         assert_eq!(frame, 64);

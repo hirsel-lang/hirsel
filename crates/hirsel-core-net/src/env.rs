@@ -21,6 +21,14 @@ impl EnvPatterns {
             .map(Self)
     }
 
+    /// Consume explicit names without interpreting patterns or admitting test-only names.
+    pub fn explicit(names: Vec<String>) -> Option<Self> {
+        names
+            .iter()
+            .all(|n| explicit_env_name(n))
+            .then_some(Self(names))
+    }
+
     pub fn text(&self) -> String {
         self.0.join(",")
     }
@@ -95,6 +103,11 @@ pub fn toolchain_name(name: &str) -> bool {
 fn reserved(name: &str) -> bool {
     !matches!(name, TEST_SIM_SEED | TEST_PROPERTY_CORPUS)
         && (toolchain_name(name) || LOADER_PREFIXES.iter().any(|p| name.starts_with(p)))
+}
+
+/// Exact name admitted from an embedding host, including during tests.
+fn explicit_env_name(name: &str) -> bool {
+    valid_env_name(name) && !toolchain_name(name) && !reserved(name)
 }
 
 fn valid_env_name(name: &str) -> bool {

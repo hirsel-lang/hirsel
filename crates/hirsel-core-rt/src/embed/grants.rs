@@ -3,6 +3,7 @@
 //!
 //! Reads zero environment variables, zero current working directory, and zero
 //! inherited file descriptors.
+use super::inputs::{Budget, Inputs, StartError};
 use hirsel_core_ids::launch::{GrantKind, XDG_FORMS, valid_app};
 use hirsel_core_layout::{Os, Target};
 use hirsel_core_net::{GrantRule, exec};
@@ -90,7 +91,7 @@ pub(crate) struct ResolvedGrants {
     pub(crate) extra_dirs: Vec<OpenedDir>,
     pub(crate) net_rules: Vec<String>,
     pub(crate) exec_grants: Vec<exec::Request>,
-    pub(crate) secrets: Vec<ParsedSecret>,
+    pub(crate) secrets: Vec<hirsel_rt_host::secret::Granted>,
     pub(crate) has_foreign: bool,
 }
 
@@ -104,14 +105,22 @@ pub(crate) fn resolve_embedded_grants(
     parameters: &[Requirement],
     parameter_names: &[&str],
     ops: &super::EmbedGrantOps,
-) -> Result<ResolvedGrants, String> {
+    inputs: &mut Inputs,
+    allowance: u64,
+) -> Result<ResolvedGrants, StartError> {
     let target = Target::from_triple(target_triple)
         .ok_or_else(|| format!("TargetUnknown({target_triple})"))?;
     let store_dir_str = std::str::from_utf8(store_dir_raw)
         .map_err(|_| "DirSource(store_dir is not UTF-8)".to_owned())?;
     let store_path = Path::new(store_dir_str);
-    if store_dir_str.is_empty() || !store_path.is_absolute() || store_dir_raw.contains(&0) {
-        return Err(format!("DirSource(store_dir={store_dir_str})"));
+    let mut handles = std::mem::take(&mut inputs.dirs);
+    let store_handle = take_slot(&mut handles, 0);
+    if store_handle
+        .as_ref()
+        .is_some_and(|d| d.read_only || !store_dir_str.is_empty())
+        || (store_handle.is_none() && (!store_path.is_absolute() || store_dir_raw.contains(&0)))
+    {
+        return Err("DirSource(store_dir)".into());
     }
     let bases = DirBases::parse(dir_bases_raw)?;
     let grants_text = std::str::from_utf8(grants_raw)
@@ -141,7 +150,7 @@ pub(crate) fn resolve_embedded_grants(
         // Support either one grant per line or space-separated tokens, while
         // keeping `Secret:<param>=<src> <uses>` on its own line cleanly.
         if let Some(rest) = line.strip_prefix("Secret:") {
-            let secret = parse_secret_grant(line, rest, valid_secret_policy)?;
+            let secret = parse_secret_grant(rest, valid_secret_policy)?;
             secrets.push(secret);
             grant_mask |= GrantKind::Secret.bit();
             continue;
@@ -163,14 +172,14 @@ pub(crate) fn resolve_embedded_grants(
             };
             let request = (exec_ops.parse_request)(request)?;
             if !Path::new(&request.file).is_absolute() {
-                return Err(format!("ExecSource({})", request.file));
+                return Err(format!("ExecSource({})", request.file).into());
             }
             exec_grants.push(request);
             grant_mask |= GrantKind::Exec.bit();
             continue;
         }
         if line.starts_with("Env") {
-            return Err(format!("EnvSource({line})"));
+            return Err(format!("EnvSource({line})").into());
         }
         for token in line.split_whitespace() {
             if let Some(spec) = directory_spec(token) {
@@ -183,9 +192,9 @@ pub(crate) fn resolve_embedded_grants(
                 check_target_exec(target, token)?;
                 return Err(exec::GRANT_SYNTAX.into());
             } else if token.starts_with("Env") {
-                return Err(format!("EnvSource({token})"));
+                return Err(format!("EnvSource({token})").into());
             } else if let Some(rest) = token.strip_prefix("Secret:") {
-                let secret = parse_secret_grant(token, rest, valid_secret_policy)?;
+                let secret = parse_secret_grant(rest, valid_secret_policy)?;
                 secrets.push(secret);
                 grant_mask |= GrantKind::Secret.bit();
             } else {
@@ -204,35 +213,51 @@ pub(crate) fn resolve_embedded_grants(
                         has_foreign = true;
                     }
                     "Net" => grant_mask |= GrantKind::Net.bit(),
-                    _ => return Err(format!("GrantUnknown({token})")),
+                    _ => return Err(format!("GrantUnknown({token})").into()),
                 }
             }
         }
     }
 
     // EMB-7: embedded runs always grant Process (in-process stop hook) when
-    // the program requests Process, plus Clock/Random/Tasks if granted or required?
+    // the program requests Process.
     // EMB-3: "an ungranted want is refused". Only explicit grants in `grants`
     // (plus `store_dir` as Dir 0 and `Process` via embed stop provider if declared)
     // satisfy wants.
     let dir_params = parameters.iter().filter(|r| r.is(GrantKind::Dir)).count();
-    let total_dirs = 1 + dir_specs.len();
-    if dir_params > total_dirs {
-        return Err(format!(
-            "GrantMissing(Dir: needs {dir_params}, granted {total_dirs})"
-        ));
+    let mut paths = dir_specs.into_iter();
+    let mut extra = Vec::new();
+    let mut typed_secrets = std::mem::take(&mut inputs.secrets);
+    let mut file_secrets = BTreeMap::new();
+    for file in secrets {
+        if file_secrets.insert(file.param.clone(), file).is_some() {
+            return Err("Duplicate Secret source".into());
+        }
     }
-
-    // Check every required parameter has a matching grant before creating directories.
-    let mut secret_by_param: BTreeMap<&str, usize> = BTreeMap::new();
-    for (i, s) in secrets.iter().enumerate() {
-        secret_by_param.insert(s.param.as_str(), i);
-    }
-    let mut ordered_secrets: Vec<ParsedSecret> = Vec::new();
+    let mut ordered_secrets = Vec::new();
+    let mut secret_sources = Vec::new();
+    let mut budget = Budget(allowance - inputs.charge);
     for (idx, req) in parameters.iter().enumerate() {
         let name = parameter_names.get(idx).copied().unwrap_or("");
         match req.grant() {
-            Some(GrantKind::Dir | GrantKind::Args) => {}
+            Some(GrantKind::Dir) if req.index != 0 => {
+                if let Some(dir) = take_slot(&mut handles, req.index) {
+                    extra.push((dir.spec, dir.read_only, dir.path, Directory::Open(dir.fd)));
+                } else {
+                    let (spec, read_only) = paths
+                        .next()
+                        .ok_or_else(|| format!("GrantMissing(Dir:{name})"))?;
+                    let path = resolve_dir_spec(spec, read_only, &bases)?;
+                    let directory = if read_only {
+                        directory_grant::open(&path).map(Directory::Open)
+                    } else {
+                        Directory::prepare(&path)
+                    }
+                    .map_err(|e| unavailable(&path, e))?;
+                    extra.push((spec.into(), read_only, path, directory));
+                }
+            }
+            Some(GrantKind::Args | GrantKind::Dir) => {}
             Some(GrantKind::Process) => {
                 // Embedded stop is always delivered through the in-process Process capability.
                 grant_mask |= GrantKind::Process.bit();
@@ -240,24 +265,30 @@ pub(crate) fn resolve_embedded_grants(
             Some(GrantKind::Exec) => {
                 check_target_exec(target, "Exec")?;
                 if exec_grants.get(req.index).is_none() {
-                    return Err(format!("GrantMissing(Exec:{name})"));
+                    return Err(format!("GrantMissing(Exec:{name})").into());
                 }
             }
-            Some(GrantKind::Env) => return Err(format!("GrantMissing(Env:{name})")),
-            Some(GrantKind::Cred) => return Err(format!("GrantMissing(Cred:{name})")),
+            Some(GrantKind::Env) if inputs.env.is_some() => {}
+            Some(GrantKind::Env) => return Err(format!("GrantMissing(Env:{name})").into()),
+            Some(GrantKind::Cred) => return Err(format!("GrantMissing(Cred:{name})").into()),
             Some(GrantKind::Secret) => {
-                let matched = secret_by_param
-                    .get(name)
-                    .copied()
-                    .or_else(|| (req.index < secrets.len()).then_some(req.index));
-                let Some(sidx) = matched else {
-                    return Err(format!("GrantMissing(Secret:{name})"));
+                let file = file_secrets.remove(name);
+                let grant = match (take_slot(&mut typed_secrets, req.index), file) {
+                    (Some(grant), None) => grant,
+                    (None, Some(file)) => {
+                        let ops = secret_ops.ok_or("GrantOutsideWants(Secret)")?;
+                        let (grant, chain) = (ops.file)(req.index, &file, &mut budget)?;
+                        secret_sources.push(chain);
+                        grant
+                    }
+                    (Some(_), Some(_)) => return Err("Conflicting Secret sources".into()),
+                    (None, None) => return Err(format!("GrantMissing(Secret:{name})").into()),
                 };
-                ordered_secrets.push(secrets[sidx].clone());
+                ordered_secrets.push(grant);
             }
             Some(GrantKind::Net) => {
                 if grant_mask & GrantKind::Net.bit() == 0 {
-                    return Err(format!("GrantMissing(Net:{name})"));
+                    return Err(format!("GrantMissing(Net:{name})").into());
                 }
             }
             Some(
@@ -272,10 +303,10 @@ pub(crate) fn resolve_embedded_grants(
                 | GrantKind::Telemetry,
             ) => {
                 if grant_mask & (1 << req.kind) == 0 {
-                    return Err(format!("GrantMissing({name})"));
+                    return Err(format!("GrantMissing({name})").into());
                 }
             }
-            _ => return Err(format!("GrantUnsupported(kind={})", req.kind)),
+            _ => return Err(format!("GrantUnsupported(kind={})", req.kind).into()),
         }
     }
 
@@ -288,35 +319,20 @@ pub(crate) fn resolve_embedded_grants(
         return Err("GrantOutsideWants(Exec)".into());
     }
 
-    // Verify all Secret files are readable and nonempty.
-    for secret in &ordered_secrets {
-        let bytes = std::fs::read(&secret.path).map_err(|_| {
-            format!(
-                "SecretSource(Secret:{}=file:{})",
-                secret.param,
-                secret.path.display()
-            )
-        })?;
-        if bytes.is_empty() {
-            return Err(format!(
-                "SecretSource(Secret:{}=file:{})",
-                secret.param,
-                secret.path.display()
-            ));
-        }
+    if !file_secrets.is_empty() {
+        return Err("GrantOutsideWants(Secret)".into());
     }
-
-    let unavailable = |path: &Path, error: io::Error| {
-        format!("DirUnavailable({}, {})", path.display(), errno_of(&error))
+    if paths.next().is_some() {
+        return Err("GrantOutsideWants(Dir)".into());
+    }
+    inputs.charge = allowance - budget.0;
+    let store_fd = match store_handle {
+        Some(dir) => dir.fd,
+        None => directory_grant::open(store_path).map_err(|e| unavailable(store_path, e))?,
     };
-    let store_fd = directory_grant::open(store_path).map_err(|e| unavailable(store_path, e))?;
     let store_ancestors =
         ancestor_identities(store_fd.as_raw_fd()).map_err(|e| unavailable(store_path, e))?;
     let store_id = store_ancestors[0];
-    let secret_sources = ordered_secrets
-        .iter()
-        .filter_map(|secret| directory_grant::secret_source_chain(&secret.path))
-        .collect::<Vec<_>>();
     let exposes = |spec: &str, fd: &OwnedFd, path: &Path| match directory_grant::exposed_secret(
         fd.as_raw_fd(),
         &secret_sources,
@@ -328,15 +344,8 @@ pub(crate) fn resolve_embedded_grants(
     exposes(&store_path.display().to_string(), &store_fd, store_path)?;
 
     // Check the pinned directories before any missing grant is created.
-    let mut pending = Vec::with_capacity(dir_specs.len());
-    for (spec, read_only) in dir_specs {
-        let path = resolve_dir_spec(spec, read_only, &bases)?;
-        let directory = if read_only {
-            directory_grant::open(&path).map(Directory::Open)
-        } else {
-            Directory::prepare(&path)
-        }
-        .map_err(|e| unavailable(&path, e))?;
+    let mut pending = Vec::with_capacity(dir_params.saturating_sub(1));
+    for (spec, read_only, path, directory) in extra {
         let (parent, exists) = match &directory {
             Directory::Open(fd) => (fd, true),
             Directory::Missing { parent, .. } => (parent, false),
@@ -344,10 +353,10 @@ pub(crate) fn resolve_embedded_grants(
         let ancestors =
             ancestor_identities(parent.as_raw_fd()).map_err(|e| unavailable(&path, e))?;
         if ancestors.contains(&store_id) || (exists && store_ancestors.contains(&ancestors[0])) {
-            return Err(format!("StoreOverlapsDir({spec})"));
+            return Err(format!("StoreOverlapsDir({spec})").into());
         }
         if let Directory::Open(fd) = &directory {
-            exposes(spec, fd, &path)?;
+            exposes(&spec, fd, &path)?;
         }
         pending.push((spec, read_only, path, directory));
     }
@@ -357,10 +366,11 @@ pub(crate) fn resolve_embedded_grants(
         let fd = directory.finish().map_err(|e| unavailable(&path, e))?;
         let ancestors = ancestor_identities(fd.as_raw_fd()).map_err(|e| unavailable(&path, e))?;
         if ancestors.contains(&store_id) || store_ancestors.contains(&ancestors[0]) {
-            return Err(format!("StoreOverlapsDir({spec})"));
+            return Err(format!("StoreOverlapsDir({spec})").into());
         }
+        exposes(&spec, &fd, &path)?;
         extra_dirs.push(OpenedDir {
-            spec: spec.to_owned(),
+            spec,
             path,
             fd,
             read_only,
@@ -381,6 +391,15 @@ pub(crate) fn resolve_embedded_grants(
         secrets: ordered_secrets,
         has_foreign,
     })
+}
+
+fn take_slot<T>(slots: &mut Vec<(usize, T)>, index: usize) -> Option<T> {
+    let pos = slots.iter().position(|(i, _)| *i == index)?;
+    Some(slots.swap_remove(pos).1)
+}
+
+fn unavailable(path: &Path, error: io::Error) -> String {
+    format!("DirUnavailable({}, {})", path.display(), errno_of(&error))
 }
 
 fn check_target_exec(target: Target, grant: &str) -> Result<(), String> {
@@ -445,32 +464,31 @@ fn check_target_net_rule_minimal(target: Target, rules: &str) -> Result<(), Stri
 }
 
 fn parse_secret_grant(
-    full: &str,
     rest: &str,
     valid_policy: Option<fn(&str) -> bool>,
 ) -> Result<ParsedSecret, String> {
     let Some((param, rhs)) = rest.split_once('=') else {
-        return Err(format!("SecretSource({full})"));
+        return Err("SecretSource(invalid file grant)".to_owned());
     };
     if param.is_empty() {
-        return Err(format!("SecretSource({full})"));
+        return Err("SecretSource(invalid file grant)".to_owned());
     }
     let rhs = rhs.trim();
     let (source, policy) = match rhs.split_once(char::is_whitespace) {
         Some((s, p)) => (s, p.trim()),
-        None => return Err(format!("SecretSource({full})")),
+        None => return Err("SecretSource(invalid file grant)".to_owned()),
     };
     if policy.is_empty() || valid_policy.is_some_and(|check| !check(policy)) {
-        return Err(format!("SecretSource({full})"));
+        return Err("SecretSource(invalid file grant)".to_owned());
     }
     // EMB-3: only `file:<abs>` is admitted; `env:<VAR>` and relative paths refuse
     // `SecretSource` without touching the environment.
     let Some(path_str) = source.strip_prefix("file:") else {
-        return Err(format!("SecretSource({full})"));
+        return Err("SecretSource(invalid file grant)".to_owned());
     };
     let path = Path::new(path_str);
     if path_str.is_empty() || !path.is_absolute() || path_str.as_bytes().contains(&0) {
-        return Err(format!("SecretSource({full})"));
+        return Err("SecretSource(invalid file grant)".to_owned());
     }
     Ok(ParsedSecret {
         param: param.to_owned(),
@@ -521,6 +539,13 @@ mod tests {
     use super::*;
     use std::os::unix::{ffi::OsStrExt, fs::symlink};
 
+    fn test_reason(error: StartError) -> String {
+        match error {
+            StartError::Refused(text) => text,
+            StartError::Status(s) => format!("status {s}"),
+        }
+    }
+
     fn resolve_all(
         target_triple: &str,
         store_dir_raw: &[u8],
@@ -538,7 +563,10 @@ mod tests {
             parameters,
             parameter_names,
             &ops,
+            &mut Inputs::default(),
+            u64::MAX,
         )
+        .map_err(test_reason)
     }
 
     #[test]
@@ -582,11 +610,17 @@ mod tests {
             store.as_os_str().as_bytes(),
             b"",
             b"Dir=xdg-data:myapp\n",
-            &[Requirement {
-                kind: GrantKind::Dir as u8,
-                index: 0,
-            }],
-            &["store"],
+            &[
+                Requirement {
+                    kind: GrantKind::Dir as u8,
+                    index: 0,
+                },
+                Requirement {
+                    kind: GrantKind::Dir as u8,
+                    index: 1,
+                },
+            ],
+            &["store", "extra"],
         )
         .err()
         .unwrap();
@@ -598,11 +632,17 @@ mod tests {
             store.as_os_str().as_bytes(),
             b"",
             b"Dir=relative/dir\n",
-            &[Requirement {
-                kind: GrantKind::Dir as u8,
-                index: 0,
-            }],
-            &["store"],
+            &[
+                Requirement {
+                    kind: GrantKind::Dir as u8,
+                    index: 0,
+                },
+                Requirement {
+                    kind: GrantKind::Dir as u8,
+                    index: 1,
+                },
+            ],
+            &["store", "extra"],
         )
         .err()
         .unwrap();
@@ -833,7 +873,10 @@ mod tests {
                 &[],
                 &[],
                 &null_ops,
+                &mut Inputs::default(),
+                u64::MAX,
             )
+            .map_err(test_reason)
         };
         assert!(
             resolve("aarch64-apple-ios", "Net=UnixConnect work peer.sock")

@@ -6,7 +6,7 @@ def _ios_gate_inputs_impl(ctx):
     entries = {}
     views = {}
     bundles = []
-    for package in ("SimGate", "SimGateAlternate", "CounterGate"):
+    for package in ("SimGate", "SimGateAlternate", "InputsGate", "CounterGate"):
         output = ctx.actions.declare_output("sdks/" + package, dir = True)
         # The probe packages link the gate's Pipe controls; CounterGate measures the shipping archive.
         gate = package != "CounterGate"

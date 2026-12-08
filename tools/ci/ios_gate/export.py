@@ -14,6 +14,7 @@ IOS_TARGETS = ("aarch64-apple-ios", "aarch64-apple-ios-sim")
 PACKAGES = {
     "SimGate": ("fixture.hirsel", "sim_gate"),
     "SimGateAlternate": ("fixture.hirsel", "sim_gate"),
+    "InputsGate": (ROOT / "crates/hirsel-core-rt/testdata/embed_place/embed_place.hirsel", "inputs_gate"),
     "CounterGate": ("counter_embed.hirsel", "counter_gate"),
 }
 PACKAGE = '''pkg_v1.Package(

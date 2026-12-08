@@ -35,8 +35,8 @@ static inline void peer_send(pipe_peer *p, const uint8_t *bytes, size_t len) {
     uint64_t seq = 0;
     uint32_t ready;
     hirsel_status status;
-    while ((status = hirsel_embed_v3_send(p->session,(hirsel_bytes){bytes,len})) == HIRSEL_AGAIN)
-        assert(hirsel_embed_v3_wait(p->session,HIRSEL_READY_SEND,seq,10000,&seq,&ready) == HIRSEL_OK);
+    while ((status = hirsel_embed_v4_send(p->session,(hirsel_bytes){bytes,len})) == HIRSEL_AGAIN)
+        assert(hirsel_embed_v4_wait(p->session,HIRSEL_READY_SEND,seq,10000,&seq,&ready) == HIRSEL_OK);
     assert(status == HIRSEL_OK);
 }
 
@@ -45,8 +45,8 @@ static inline hirsel_status peer_read(pipe_peer *p) {
     uint64_t seq = 0;
     uint32_t ready;
     hirsel_status status;
-    while ((status = hirsel_embed_v3_recv(p->session,&out)) == HIRSEL_AGAIN) {
-        status = hirsel_embed_v3_wait(p->session,HIRSEL_READY_RECV,seq,10000,&seq,&ready);
+    while ((status = hirsel_embed_v4_recv(p->session,&out)) == HIRSEL_AGAIN) {
+        status = hirsel_embed_v4_wait(p->session,HIRSEL_READY_RECV,seq,10000,&seq,&ready);
         assert(status == HIRSEL_OK || status == HIRSEL_ENDED);
     }
     p->size = out.len;
@@ -62,7 +62,7 @@ static inline void peer_open(pipe_peer *p, hirsel_runtime rt, FILE *hello_file) 
     assert(wants && wants <= 16);
     const uint8_t token[] = "0102030405060708090a0b0c0d0e0f10";
     uint64_t maximum;
-    assert(hirsel_embed_v3_dial(rt, (hirsel_bytes){token, sizeof token - 1},
+    assert(hirsel_embed_v4_dial(rt, (hirsel_bytes){token, sizeof token - 1},
                                &maximum,&p->session) == HIRSEL_OK);
     assert(size <= maximum);
     peer_send(p,hello,size);

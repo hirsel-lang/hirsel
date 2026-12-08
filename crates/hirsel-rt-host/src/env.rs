@@ -25,11 +25,13 @@ pub(crate) type Binding = hirsel_rt_kernel::installed::Installed<Box<Env>>;
 
 pub struct Env {
     patterns: EnvPatterns,
-    entries: Arc<[Entry]>,
+    entries: Arc<Vec<Entry>>,
 }
 
 impl Env {
-    pub(crate) fn snapshot(patterns: EnvPatterns) -> Self {
+    pub(crate) fn snapshot(
+        patterns: EnvPatterns,
+    ) -> Result<Self, std::collections::TryReserveError> {
         let mut entries: Vec<_> = std::env::vars_os()
             .filter_map(|(name, value)| {
                 let name = name.into_string().ok()?;
@@ -41,25 +43,24 @@ impl Env {
         Self::new(EnvSnapshot { patterns, entries })
     }
 
-    pub fn new(snapshot: EnvSnapshot) -> Self {
+    pub fn new(snapshot: EnvSnapshot) -> Result<Self, std::collections::TryReserveError> {
         let view = |bytes: &[u8]| Buffer {
             data: bytes.as_ptr().cast_mut(),
             len: bytes.len(),
             capacity: 0,
         };
-        Self {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(snapshot.entries.len())?;
+        entries.extend(snapshot.entries.into_iter().map(|(name, value)| Entry {
+            name_view: view(name.as_bytes()),
+            value_view: std::str::from_utf8(&value).ok().map(|s| view(s.as_bytes())),
+            name,
+            _value: value,
+        }));
+        Ok(Self {
             patterns: snapshot.patterns,
-            entries: snapshot
-                .entries
-                .into_iter()
-                .map(|(name, value)| Entry {
-                    name_view: view(name.as_bytes()),
-                    value_view: std::str::from_utf8(&value).ok().map(|s| view(s.as_bytes())),
-                    name,
-                    _value: value,
-                })
-                .collect(),
-        }
+            entries: Arc::new(entries),
+        })
     }
 
     #[cfg(feature = "record")]

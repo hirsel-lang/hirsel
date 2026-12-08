@@ -432,8 +432,8 @@ pub struct Metadata {
     /// 3 `hirsel store repair`, 4 and 5 `hirsel store snapshot` of a store and
     /// of a release, 6 `hirsel store rehearse --snapshot`.
     store_op: u8,
-    /// Launch word 28: 1 when launched through the in-process embed ABI (EMB-3).
-    embedded: bool,
+    /// An embedded generation reserves these input bytes through teardown (EMB-3).
+    embed_input_bytes: Option<u64>,
     /// Launch word 29: 1 when the entry declares at least one `Places` parameter.
     has_places: bool,
     /// Approved classes for a Hub serving launch (9424 §11.3).
@@ -441,6 +441,8 @@ pub struct Metadata {
     hub_bindings: Vec<u8>,
     caller_birth: Option<String>,
 }
+
+mod embedded;
 
 #[path = "launch_class.rs"]
 mod launch_class;
@@ -493,7 +495,7 @@ impl Metadata {
             retention: Vec::new(),
             seated: false,
             store_op: 0,
-            embedded: false,
+            embed_input_bytes: None,
             has_places: false,
             classes: Vec::new(),
             hub_bindings: Vec::new(),
@@ -512,21 +514,6 @@ impl Metadata {
             .map(Executable::Digest)
             .unwrap_or_else(|| Executable::Unavailable("no executable image supplied".into()));
         Self::with_image(Image::Ready(executable), target, n_place, describe)
-    }
-
-    /// Embedded in-process place launch metadata (EMB-3).
-    pub fn in_process_embed(digest: Option<[u8; 32]>, target: &str, n_place: u64) -> Self {
-        let executable = digest
-            .map(Executable::Digest)
-            .unwrap_or_else(|| Executable::Unavailable("embedded, not supplied".into()));
-        let mut meta = Self::with_image(Image::Ready(executable), target, n_place, false);
-        meta.n_place_explicit = true;
-        meta.embedded = true;
-        meta
-    }
-
-    pub fn is_embedded(&self) -> bool {
-        self.embedded
     }
 
     pub fn source(target: &str, n_place: u64, describe: bool) -> Self {
@@ -821,10 +808,11 @@ impl Metadata {
                 .map_or(0, |(_, _, fates)| byte(fates)),
             25 => self.move_envelope.len() as u64,
             26 => byte(&self.move_envelope),
-            28 => u64::from(self.embedded),
+            28 => u64::from(self.is_embedded()),
             29 => u64::from(self.has_places),
             30 => self.retention.len() as u64,
             31 => byte(&self.retention),
+            32 => self.embed_input_bytes.unwrap_or(0),
             _ => 0,
         }
     }

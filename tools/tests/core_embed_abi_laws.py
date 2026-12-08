@@ -8,19 +8,19 @@ import subprocess
 import tempfile
 import unittest
 
-from tools.tests._support.harness import extract_header_v2
+from tools.tests._support.harness import extract_header_v4
 
 ROOT = Path(__file__).resolve().parents[2]
 
-EXPECTED_EXPORTS_V2 = [
-    "hirsel_embed_v3_start",
-    "hirsel_embed_v3_stop",
-    "hirsel_embed_v3_dial",
-    "hirsel_embed_v3_hangup",
-    "hirsel_embed_v3_send",
-    "hirsel_embed_v3_recv",
-    "hirsel_embed_v3_wait",
-    "hirsel_embed_v3_manifest",
+EXPECTED_EXPORTS_V4 = [
+    "hirsel_embed_v4_start",
+    "hirsel_embed_v4_stop",
+    "hirsel_embed_v4_dial",
+    "hirsel_embed_v4_hangup",
+    "hirsel_embed_v4_send",
+    "hirsel_embed_v4_recv",
+    "hirsel_embed_v4_wait",
+    "hirsel_embed_v4_manifest",
 ]
 
 
@@ -46,7 +46,7 @@ class EmbedAbiLaws(unittest.TestCase):
         cls.scratch = tempfile.TemporaryDirectory(prefix="hirsel-embed-abi-laws-")
         cls.dir = Path(cls.scratch.name)
         cls.header_path = cls.dir / "hirsel_embed.h"
-        cls.header_path.write_text(extract_header_v2())
+        cls.header_path.write_text(extract_header_v4())
 
     @classmethod
     def tearDownClass(cls):
@@ -112,10 +112,10 @@ class EmbedAbiLaws(unittest.TestCase):
         self.assertCountEqual(c_names, rust_names, "C and Rust code inventories")
         self.assertDictEqual(dict(rows["C"]), dict(rows["Rust"]), "C and Rust discriminants")
 
-    def test_header_v3_strict_c11_and_exact_eight_exports(self):
+    def test_header_v4_strict_c11_and_exact_eight_exports(self):
         header_text = self.header_path.read_text()
-        found = re.findall(r"\b(hirsel_embed_v3_[a-z_]+)\s*\(", header_text)
-        self.assertEqual(found, EXPECTED_EXPORTS_V2)
+        found = re.findall(r"\b(hirsel_embed_v4_[a-z_]+)\s*\(", header_text)
+        self.assertEqual(found, EXPECTED_EXPORTS_V4)
 
         # Strict C11 compile check exercising every struct and all eight symbols.
         check_c = self.dir / "strict_c11.c"
@@ -124,16 +124,18 @@ class EmbedAbiLaws(unittest.TestCase):
             "#include <stdio.h>\n"
             "extern hirsel_bytes embed_abi_fixture_header(void);\n"
             "int main(void) {\n"
-            "  volatile uint32_t v = HIRSEL_EMBED_ABI;\n"
-            "  (void)v;\n"
-            "  (void)&hirsel_embed_v3_start;\n"
-            "  (void)&hirsel_embed_v3_stop;\n"
-            "  (void)&hirsel_embed_v3_dial;\n"
-            "  (void)&hirsel_embed_v3_hangup;\n"
-            "  (void)&hirsel_embed_v3_send;\n"
-            "  (void)&hirsel_embed_v3_recv;\n"
-            "  (void)&hirsel_embed_v3_wait;\n"
-            "  (void)&hirsel_embed_v3_manifest;\n"
+            '  _Static_assert(HIRSEL_EMBED_ABI == 4, "Frame Pipe ABI");\n'
+            '  _Static_assert(offsetof(hirsel_embed_inputs, argv) == 8, "input prefix");\n'
+            '  _Static_assert(offsetof(hirsel_embed_inputs, dirc) + sizeof(size_t) == sizeof(hirsel_embed_inputs), "dir count");\n'
+            '  _Static_assert(offsetof(hirsel_embed_config, inputs) == offsetof(hirsel_embed_config, exec_helper) + sizeof(hirsel_bytes), "config tail");\n'
+            "  (void)&hirsel_embed_v4_start;\n"
+            "  (void)&hirsel_embed_v4_stop;\n"
+            "  (void)&hirsel_embed_v4_dial;\n"
+            "  (void)&hirsel_embed_v4_hangup;\n"
+            "  (void)&hirsel_embed_v4_send;\n"
+            "  (void)&hirsel_embed_v4_recv;\n"
+            "  (void)&hirsel_embed_v4_wait;\n"
+            "  (void)&hirsel_embed_v4_manifest;\n"
             "  hirsel_bytes header = embed_abi_fixture_header();\n"
             "  return fwrite(header.ptr, 1, header.len, stdout) != header.len;\n"
             "}\n"

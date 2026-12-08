@@ -87,9 +87,11 @@ pub fn staged_owner(assets: Option<BorrowedFd<'_>>, path: &Path) -> Option<Strin
         }
     };
     drop(open_component(tree.as_raw_fd(), &names[0]).ok()?);
-    let generation = real_path(Path::new(&format!("/dev/fd/{}", tree.as_raw_fd())))
-        .and_then(|tree| Some(tree.parent()?.file_name()?.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "?".to_owned());
+    let generation =
+        crate::host::path::canonicalize(Path::new(&format!("/dev/fd/{}", tree.as_raw_fd())))
+            .ok()
+            .and_then(|tree| Some(tree.parent()?.file_name()?.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "?".to_owned());
     Some(format!(
         "staged asset generation {generation} holds the root `{}` but not this path",
         names[0].to_string_lossy()
@@ -259,6 +261,49 @@ fn fstat_dev_ino(fd: i32) -> io::Result<(u64, u64)> {
     Ok((st.st_dev as u64, st.st_ino as u64))
 }
 
+/// Pin the source once and establish its directory ancestry from that descriptor.
+pub fn pin_secret_file(path: &Path) -> io::Result<(File, Vec<(u64, u64)>)> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    // A second hard link would have an unobserved ancestor.
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::other(
+            "Secret source must be a singly linked regular file",
+        ));
+    }
+    let path = crate::host::path::file_path(&file)?;
+    let parent = open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let name = CString::new(
+        path.file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .as_bytes(),
+    )?;
+    let mut st = std::mem::MaybeUninit::uninit();
+    // SAFETY: parent is pinned, name is terminated and st is writable.
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatat succeeded. A concurrent rename/replacement fails closed.
+    let st = unsafe { st.assume_init() };
+    if st.st_nlink != 1 || (st.st_dev as u64, st.st_ino as u64) != (meta.dev(), meta.ino()) {
+        return Err(io::Error::other("Secret source identity changed"));
+    }
+    let mut chain = ancestor_identities(parent.as_raw_fd())?;
+    chain.push((meta.dev(), meta.ino()));
+    Ok((file, chain))
+}
+
 /// The identities of a Secret's source file and of every directory above it,
 /// or `None` when the file cannot be resolved (its binding then refuses it).
 /// A Dir grant whose root is in this chain exposes the Secret's bytes (TLS-5).
@@ -272,40 +317,16 @@ pub(crate) fn secret_source_chain_in(
 ) -> Option<Vec<(u64, u64)>> {
     let file = if let Some(base) = base.filter(|_| path.is_relative()) {
         let opened = open_directory_at(Some(base), path, libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
-        real_path(Path::new(&format!("/dev/fd/{}", opened.as_raw_fd())))?
+        crate::host::path::canonicalize(Path::new(&format!("/dev/fd/{}", opened.as_raw_fd())))
+            .ok()?
     } else {
-        real_path(path)?
+        crate::host::path::canonicalize(path).ok()?
     };
     let parent = open(file.parent()?).ok()?;
     let source = std::fs::metadata(&file).ok()?;
     let mut chain = vec![(source.dev(), source.ino())];
     chain.extend(ancestor_identities(parent.as_raw_fd()).ok()?);
     Some(chain)
-}
-
-/// The path of the file `path` names, with every symlink resolved.
-#[cfg(not(target_vendor = "apple"))]
-fn real_path(path: &Path) -> Option<std::path::PathBuf> {
-    std::fs::canonicalize(path).ok()
-}
-
-/// The path of the file `path` names, with every symlink resolved. Darwin's
-/// `realpath` is off the import allowlist; `F_GETPATH` names the opened file.
-#[cfg(target_vendor = "apple")]
-fn real_path(path: &Path) -> Option<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let mut buffer = vec![0u8; libc::PATH_MAX as usize];
-    // SAFETY: `file` is open and `buffer` holds PATH_MAX bytes, as F_GETPATH requires.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } < 0 {
-        return None;
-    }
-    buffer.truncate(buffer.iter().position(|&b| b == 0)?);
-    Some(std::ffi::OsString::from_vec(buffer).into())
 }
 
 /// The first Secret in `sources` whose source file is the directory `dir` or
