@@ -77,6 +77,9 @@ pub struct Credential {
     pub key: crate::secret::Secret,
 }
 
+/// # Safety
+/// Unless `len` is 0, `data` points to `len` initialized bytes that stay live and unmodified for
+/// the returned borrow.
 pub unsafe fn bytes(buffer: &Buffer) -> &[u8] {
     if buffer.len == 0 {
         &[]
@@ -85,6 +88,8 @@ pub unsafe fn bytes(buffer: &Buffer) -> &[u8] {
     }
 }
 
+/// # Safety
+/// As for `bytes`.
 pub unsafe fn view_bytes(view: &View) -> &[u8] {
     if view.len == 0 {
         &[]
@@ -111,14 +116,20 @@ impl TlsRequest {
         self.chain.len != 0
     }
 
+    /// # Safety
+    /// `state` points to this request's live `HandshakeState`.
     pub unsafe fn pin(&self) -> TlsTrust {
         unsafe { (*self.state.cast::<HandshakeState>()).pin }
     }
 
+    /// # Safety
+    /// `binding_out` points to an initialized, live `Binding`.
     pub unsafe fn binding(&self) -> hirsel_core_net::scram::Binding {
         unsafe { *self.binding_out }
     }
 
+    /// # Safety
+    /// `alpn` is a live view, as for `view_bytes`.
     pub unsafe fn offers(&self, protocol: &[u8]) -> bool {
         let mut encoded = unsafe { view_bytes(&self.alpn) };
         while let Some((&len, tail)) = encoded.split_first() {

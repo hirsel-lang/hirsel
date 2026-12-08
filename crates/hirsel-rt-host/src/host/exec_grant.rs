@@ -39,6 +39,8 @@ fn served_exec() -> &'static Grant {
 impl Grant {
     /// A served generation names the universal root. A narrowed or native
     /// grant points to the immutable grant pinned by its run.
+    /// # Safety
+    /// Without `PORT_ROOT`, `handle` is the address of a live `Grant` that its run pins for `'a`.
     pub unsafe fn from_handle<'a>(handle: u64) -> &'a Self {
         if handle & crate::provider::PORT_ROOT != 0 {
             served_exec()

@@ -5,6 +5,9 @@ use hirsel_core_layout::abi_layout;
 /// Free the seq buffers of a value whose content has been copied out; its
 /// clients have moved and are not touched. `context` is the running task's
 /// when the caller has it.
+/// # Safety
+/// `value` holds an item laid out as `owners` describe that owns each nonempty sequence buffer,
+/// charged at its capacity. Those buffers are not used again.
 pub unsafe fn free_owners(context: Option<&Context>, value: *const u8, owners: &[[u64; 4]]) {
     // SAFETY: the value owns each nonempty buffer, charged at its capacity.
     unsafe {
@@ -23,6 +26,9 @@ pub unsafe fn free_owners(context: Option<&Context>, value: *const u8, owners: &
 
 /// Rebuild an item from `data` into `dest`: each seq gets a fresh buffer at
 /// length capacity from `payer`, whose charge was admitted by the caller.
+/// # Safety
+/// `context` is the running task's. `data` was packed for the layout `bytes` and `owners` describe,
+/// `dest` is writable for `bytes`, and the owners' charge to `payer` was admitted.
 pub unsafe fn unpack(
     context: *mut Context,
     payer: crate::funding::Payer,
@@ -48,6 +54,9 @@ pub unsafe fn unpack(
 }
 
 /// Rebuild the sequence owners after the item's flat bytes have been copied.
+/// # Safety
+/// `context` is the running task's. `dest` holds the item's flat bytes and `content` its packed
+/// sequence content, laid out as `owners` describe, and the owners' charge to `payer` was admitted.
 pub unsafe fn unpack_owners(
     context: *mut Context,
     payer: crate::funding::Payer,
@@ -87,6 +96,9 @@ pub unsafe fn unpack_owners(
 }
 
 /// Drop the moved owners of an item that no one received.
+/// # Safety
+/// `context` is the running task's in `unit`. `flat` holds the item as it was packed, laid out as
+/// `owners` describe, and the item owns `sockets`.
 pub unsafe fn drop_packed_owners(
     context: *mut Context,
     unit: &mut LangUnit,

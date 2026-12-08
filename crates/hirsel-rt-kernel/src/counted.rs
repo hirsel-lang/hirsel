@@ -278,6 +278,9 @@ pub unsafe fn drain_holder(
 }
 
 /// Clean a live value in a stack slot, using its ordinary resumable recipe.
+/// # Safety
+/// `context` is the running task's. `place` holds a live value that `recipe` cleans, and the caller
+/// owns that slot until the recipe completes.
 pub unsafe fn drain_place(context: *mut Context, place: *mut u8, recipe: Recipe) {
     // SAFETY: `context` is live and exclusively owned by this task.
     let saved = unsafe { (*context).site_owner };

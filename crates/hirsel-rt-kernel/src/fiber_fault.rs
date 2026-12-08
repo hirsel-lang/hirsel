@@ -415,6 +415,9 @@ unsafe fn chain_previous(
     }
 }
 
+/// # Safety
+/// Installed only as an `SA_SIGINFO` signal handler: the kernel supplies `signal`, `info` and
+/// `context`.
 pub unsafe extern "C" fn fault(
     signal: i32,
     info: *mut libc::siginfo_t,

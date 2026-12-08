@@ -290,6 +290,9 @@ impl Registration {
 /// current registration. Afterwards only a staged candidate can be taken, once.
 /// The root and generation retirement owners pin returned pointers. No strong
 /// reference or mutex guard may be abandoned on a stopped guest stack.
+/// # Safety
+/// `context` is the running task's. `out` is writable storage for the handoff's result type, and
+/// `witness.0` is the calling image's handoff descriptor.
 pub unsafe fn take(
     execution: &Execution,
     context: *mut Context,

@@ -44,6 +44,8 @@ unsafe fn checkpoint_inner(#[cfg(feature = "prof")] reason: Reason) {
 }
 
 /// Use a specified instant on the next scheduler turn of a single-worker test.
+/// # Safety
+/// Called at an active fiber's checkpoint in a single-worker test.
 #[cfg(feature = "unit-check")]
 pub unsafe fn checkpoint_at(now: u64) {
     // SAFETY: the test calls this at an active fiber's checkpoint.

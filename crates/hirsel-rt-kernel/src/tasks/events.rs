@@ -155,6 +155,8 @@ pub unsafe fn arc_unobserved(context: *const Context) -> bool {
         !task.running.arc_runtime && !task.running.arc_hooks && !(*context).current.pending()
     }
 }
+/// # Safety
+/// `context` is the running task's, and its `events` word is that task.
 pub unsafe fn event_in(context: *const Context, kind: u8, object: u64, value: u64) {
     // SAFETY: the emitted gate proves the word is this running task.
     unsafe { event_for((*context).events as *mut Task, kind, object, value) }

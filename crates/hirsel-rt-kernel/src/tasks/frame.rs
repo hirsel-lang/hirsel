@@ -115,6 +115,8 @@ impl FrameRecord {
         unsafe { (&raw mut (*net.pointer()).operation).cast() }
     }
 
+    /// # Safety
+    /// Called only inside a represented root's running turn.
     #[expect(clippy::expect_used, reason = "a running task has a frame")]
     pub unsafe fn current() -> *mut Self {
         let task = super::current_task();

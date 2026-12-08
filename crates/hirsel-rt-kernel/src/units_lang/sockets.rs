@@ -6,6 +6,9 @@ pub fn socket_offsets(owners: &[[u64; 4]]) -> impl Iterator<Item = u64> + Clone 
     owners.iter().filter(|o| o[1] == SOCKET).map(|o| o[0])
 }
 
+/// # Safety
+/// `context` is the running task's. `value` holds an initialized item with a socket word at each
+/// offset, and this unit owns each of those sockets exclusively.
 pub unsafe fn detach_sockets(
     context: *mut Context,
     value: *const u8,
@@ -26,6 +29,9 @@ pub unsafe fn detach_sockets(
 
 /// Install the socket keys in a received value or give a refused send its
 /// sockets back.
+/// # Safety
+/// `context` is the running task's. `value` is a writable item with a socket word at each offset,
+/// and `sockets` were detached for it.
 #[inline(always)]
 pub unsafe fn attach_sockets(
     context: *mut Context,
@@ -61,6 +67,8 @@ unsafe fn attach_crossing(
 }
 
 /// Register sockets when the receiving unit takes an arrival.
+/// # Safety
+/// `h` is an inbox of `u`, the unit taking the arrival.
 #[inline(always)]
 pub unsafe fn take_sockets(u: &mut LangUnit, h: &InboxH) {
     // Only an item type with socket fields carries sockets.

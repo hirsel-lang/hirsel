@@ -24,6 +24,8 @@ impl OwnedCell {
         ptr
     }
 
+    /// # Safety
+    /// `ptr` came from `into_raw`, and ownership of that `Cell` allocation transfers to the result.
     pub unsafe fn from_raw(ptr: *mut Cell) -> Self {
         // SAFETY: caller transfers an exclusively owned `Cell` allocation.
         Self(unsafe { NonNull::new_unchecked(ptr) })

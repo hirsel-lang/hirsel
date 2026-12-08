@@ -424,6 +424,8 @@ impl Scheduler {
         }
     }
 
+    /// # Safety
+    /// Called by the run's dispatcher while no task runs; every parked operation's frame is pinned.
     pub unsafe fn apply_ready(&mut self, ready: ReadyArm) {
         let Some(task) = self
             .parked

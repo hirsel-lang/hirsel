@@ -176,6 +176,8 @@ impl TlsAcceptRequest {
     }
 
     /// The SHA-256 of `roots`, which the issue records.
+    /// # Safety
+    /// `roots` is a live view, as for `view_bytes`.
     pub unsafe fn roots_digest(&self) -> [u8; 32] {
         let digest = crate::os_tls::sha256(unsafe { view_bytes(&self.roots) });
         #[expect(clippy::unwrap_used, reason = "a SHA-256 digest is 32 bytes")]
@@ -214,12 +216,16 @@ pub struct AcceptState {
 }
 
 impl TlsAcceptRequest {
+    /// # Safety
+    /// `chain` is a live view, as for `view_bytes`, for the returned borrow.
     #[cfg(feature = "record")]
     pub unsafe fn chain_entries(&self) -> Vec<&[u8]> {
         unsafe { chain_entries(view_bytes(&self.chain)) }.unwrap_or_default()
     }
 
     /// How many protocols the server's list names.
+    /// # Safety
+    /// `alpn` is a live view, as for `view_bytes`.
     #[cfg(feature = "record")]
     pub unsafe fn protocol_count(&self) -> u64 {
         let mut encoded = unsafe { view_bytes(&self.alpn) };

@@ -67,6 +67,8 @@ unsafe fn frame(payload: NonNull<u8>) -> *mut Frame {
     // SAFETY: a GRAPH allocation reserves a Frame immediately before the payload.
     unsafe { payload.as_ptr().sub(size_of::<Frame>()).cast() }
 }
+/// # Safety
+/// `payload` is a fresh RESOURCE allocation, whose native pointer slot precedes it.
 pub unsafe fn set_resource(payload: NonNull<u8>, resource: *mut crate::causes::Resource) {
     // SAFETY: fresh RESOURCE allocation has this native pointer slot.
     unsafe {
@@ -77,6 +79,8 @@ pub unsafe fn set_resource(payload: NonNull<u8>, resource: *mut crate::causes::R
             .write(resource);
     }
 }
+/// # Safety
+/// `payload` is a live block allocated by this runtime.
 pub unsafe fn resource(payload: NonNull<u8>) -> *mut crate::causes::Resource {
     // SAFETY: a live block pins its kind. Only resources have a state slot.
     unsafe {
@@ -88,6 +92,8 @@ pub unsafe fn resource(payload: NonNull<u8>) -> *mut crate::causes::Resource {
     }
 }
 
+/// # Safety
+/// `payload` is a live RESOURCE block whose state slot `set_resource` wrote.
 pub unsafe fn resource_state(payload: NonNull<u8>) -> *mut crate::causes::Resource {
     // SAFETY: the caller supplies a live RESOURCE block with a state slot.
     unsafe { payload.cast::<*mut crate::causes::Resource>().sub(1).read() }
@@ -115,6 +121,8 @@ pub unsafe fn dead_buffer(
         });
     }
 }
+/// # Safety
+/// `payload` is an exclusively owned GRAPH block whose frame `dead_buffer` initialized.
 pub unsafe fn dead(payload: NonNull<u8>) -> *mut Dead {
     // SAFETY: dead_buffer initialized this uniquely owned dead graph node's frame.
     unsafe { (*frame(payload)).dead.as_mut_ptr() }

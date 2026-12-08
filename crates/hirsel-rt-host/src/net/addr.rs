@@ -75,6 +75,10 @@ pub fn denials(
 
 /// Check an address before issue. A tape records the denial for its inner grant
 /// and delivers it at its ordinary provider boundary.
+/// # Safety
+/// `context` is the running task's. `request.path` points to the typed extension its operation's
+/// adapter supplies, and `request.handle` designates the live Net grant; both stay pinned through
+/// the call.
 pub unsafe fn authorize(
     context: *mut Context,
     provider: &Provider,
@@ -275,7 +279,8 @@ unsafe fn request_denial(request: &Request, handle: u64) -> Option<u8> {
     }
 }
 
-/// SAFETY: handle is the live Net grant's immutable rule slice.
+/// # Safety
+/// `handle` designates a live Net grant, whose immutable rules stay pinned through the call.
 pub unsafe fn permits_address(handle: u64, address: &Address, dir: AddressDirection) -> bool {
     unsafe {
         let rules = Rules::from_handle(handle);
@@ -388,6 +393,9 @@ pub fn address_bytes(address: Address) -> [u8; 19] {
     bytes
 }
 
+/// # Safety
+/// For `CONNECT` and `LISTEN`, `request.path` points to the live `NetworkRequest` the network
+/// adapter supplies.
 #[cfg(feature = "record")]
 pub unsafe fn denial(request: &Request) -> Option<u8> {
     if matches!(request.operation, CONNECT | LISTEN) {
@@ -492,7 +500,8 @@ pub(crate) unsafe fn narrow(
     }
 }
 
-/// The request pins the validated grant through bind.
+/// # Safety
+/// `handle` designates a live Net grant, which the request pins through bind.
 pub unsafe fn listen_ports(handle: u64, addr: Address) -> hirsel_core_net::BindPorts {
     let rules = unsafe { Rules::from_handle(handle).as_slice() };
     hirsel_core_net::listen_ports(

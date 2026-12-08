@@ -164,11 +164,16 @@ pub unsafe fn inputs(r: &Request) -> Input {
     }
 }
 
+/// # Safety
+/// `r.path` points to the live UDP `Call`.
 pub unsafe fn until(r: &Request) -> Option<(Provider, u64, u64)> {
     // SAFETY: the provider lends the pinned UDP extension.
     unsafe { (*r.path.cast::<Call>()).until }
 }
 
+/// # Safety
+/// `r.path` points to the live `Call` of an unsettled UDP send, whose buffers outlive the returned
+/// borrow.
 pub unsafe fn payload(r: &Request, field: u64) -> &[u8] {
     // SAFETY: an unsettled UDP send pins its operands.
     let call = unsafe { &*r.path.cast::<Call>() };
@@ -188,6 +193,8 @@ struct Staged {
     ecn: u8,
 }
 
+/// # Safety
+/// Unless `count` is 0, `records.data` points to at least `count` initialized `Staged` records.
 pub unsafe fn stage(records: &Buffer, count: usize, out: &mut Vec<udp::Packet>) {
     if count != 0 {
         // SAFETY: the server owns a pinned List of at least count initialized records.
@@ -201,6 +208,8 @@ pub unsafe fn stage(records: &Buffer, count: usize, out: &mut Vec<udp::Packet>) 
     }
 }
 
+/// # Safety
+/// `r.path` points to the live `Call` of an unsettled UDP receive.
 pub unsafe fn valid(r: &Request, records: &[udp::Packet], bytes: usize) -> bool {
     // SAFETY: the unsettled call's operands are pinned for validation.
     unsafe {
@@ -218,6 +227,9 @@ pub unsafe fn valid(r: &Request, records: &[udp::Packet], bytes: usize) -> bool 
     }
 }
 
+/// # Safety
+/// `r.path` points to the live `Call` of an unsettled UDP receive with no other reference to it,
+/// and `valid` accepted `records` and `staged` for it, so its buffers have room for every append.
 pub unsafe fn deliver_receive(r: &Request, records: &[udp::Packet], mut staged: &[u8]) -> u64 {
     // SAFETY: successful validation established room for all the appends.
     unsafe {
@@ -259,6 +271,8 @@ pub unsafe fn deliver_receive(r: &Request, records: &[udp::Packet], mut staged: 
     }
 }
 
+/// # Safety
+/// `r.path` points to the live UDP `Call` this result belongs to, with no other reference to it.
 pub unsafe fn deliver_address(r: &Request, endpoint: Address, keys: Vec<u64>) {
     // SAFETY: the caller pins this operation's result structure.
     let call = unsafe { &mut *r.path.cast_mut().cast::<Call>() };

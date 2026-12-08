@@ -38,6 +38,8 @@ fn release_unused(context: &mut Context, storage: causes::ReservedStorage) {
 
 /// Reserve the isolate's cause cell. Refusal is a value and leaves the context
 /// and cause chain unchanged.
+/// # Safety
+/// `context` is the running task's, which the engine owns exclusively through the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_isolate_enter(context: *mut Context) -> IsolateEnter {
     // SAFETY: the engine owns this task context exclusively at every runtime row.
@@ -73,6 +75,9 @@ pub unsafe extern "C" fn hirsel_core_isolate_enter(context: *mut Context) -> Iso
 
 /// Leave a returned isolate. Its unused reserved cell is refunded before the
 /// scope is handed back to its parent and its saved chain is restored.
+/// # Safety
+/// `context` is the running task's. Its top isolate reservation came from
+/// `hirsel_core_isolate_enter`, and that body returned normally.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_isolate_leave(context: *mut Context) {
     // SAFETY: the producer closes the top reservation only on a normal body return.
@@ -95,6 +100,9 @@ pub unsafe extern "C" fn hirsel_core_isolate_leave(context: *mut Context) {
 
 /// Catch a failed isolate body and transfer its reservation cell according to
 /// FAIL-16. Cancellation is passed through with the saved chain prepended.
+/// # Safety
+/// `context` is the running task's. Its top isolate reservation came from
+/// `hirsel_core_isolate_enter`, and the failed body's cleanup has completed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_isolate_catch(context: *mut Context) -> IsolateCatch {
     // SAFETY: the handler is entered only after the body's cleanup completed.

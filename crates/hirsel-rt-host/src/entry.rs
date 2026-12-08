@@ -24,6 +24,7 @@ mod output;
 mod scope;
 pub(crate) use scope::Scope;
 use scope::run_with_sources_and_probe;
+pub use scope::{host_sources, launch_host};
 #[path = "entry_startup.rs"]
 pub(crate) mod startup;
 pub(crate) use launch_options::{LaunchChannels, receive_resolver_launch};
@@ -232,30 +233,6 @@ pub(crate) type InstallServing =
 pub(crate) type ServingSlots = fn(launch_options::HostStreams, u64, &Metadata) -> ServingStartup;
 
 pub use crate::runner_bindings::ServingExecution;
-
-/// The callback and its state are installed together by the OS launcher.
-pub unsafe fn launch_host<'a>(
-    run: *const Config,
-) -> Option<&'a (std::sync::Arc<ServingStartup>, InstallServing)> {
-    unsafe { os_process(run)?.host.as_ref() }
-}
-
-/// The OS launcher's bound source table, or null for any other run.
-pub unsafe fn host_sources(run: *const Config) -> *const hirsel_rt_kernel::abi_sites::SourceTable {
-    unsafe { os_process(run) }.map_or(std::ptr::null(), |process| process.sources)
-}
-
-unsafe fn os_process<'a>(run: *const Config) -> Option<&'a OsProcess> {
-    let run = unsafe { run.as_ref()? };
-    let writer = run.describe_output?;
-    if !std::ptr::fn_addr_eq(
-        writer,
-        describe_output as unsafe extern "C" fn(*mut u8, *const u8, usize) -> bool,
-    ) {
-        return None;
-    }
-    unsafe { run.state.cast::<OsProcess>().as_ref() }
-}
 
 #[repr(C)]
 pub struct OpenProcess {
@@ -976,6 +953,9 @@ unsafe fn run_sourced_with_options<'a>(
     }
 }
 
+/// # Safety
+/// `names` points to one valid UTF-8 name `View` per main parameter, live through the run. Call
+/// once, during process startup, before other threads read the environment.
 pub unsafe fn run_with_probe(
     input: &OsConfig,
     names: *const View,

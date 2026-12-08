@@ -135,6 +135,8 @@ impl Region {
         region
     }
 
+    /// # Safety
+    /// `region` came from `open_guest`, is closed once, and no reference into it survives the call.
     pub unsafe fn close_guest(region: *mut Self) {
         let owned = unsafe { Box::from_raw(region) };
         if let Some(cache) = owned.cache.upgrade() {

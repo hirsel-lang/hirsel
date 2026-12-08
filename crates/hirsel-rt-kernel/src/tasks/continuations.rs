@@ -364,6 +364,7 @@ impl std::ops::Deref for MountedDirectory {
 }
 
 impl MountedDirectory {
+    /// # Safety
     /// The caller holds the only dispatcher's claim and pins this directory
     /// for all its turns and for every queue containing keys from this run.
     pub unsafe fn bind(directory: DirectoryRef) -> Self {
@@ -697,6 +698,8 @@ impl Waiters {
     }
 }
 
+/// # Safety
+/// `handle` is a live task handle the caller owns, and its task is off-CPU.
 #[cfg(feature = "unit-check")]
 pub unsafe fn task_stack(handle: *const TaskHandle) -> Option<usize> {
     // SAFETY: the test owns the live task handle and the task is off-CPU.
@@ -708,6 +711,8 @@ pub unsafe fn task_stack(handle: *const TaskHandle) -> Option<usize> {
     }
 }
 
+/// # Safety
+/// `handle` is a live task handle the caller owns.
 #[cfg(feature = "unit-check")]
 pub unsafe fn task_waits_for_provider(handle: *const TaskHandle) -> bool {
     // SAFETY: the fixture owns this live handle throughout the check.

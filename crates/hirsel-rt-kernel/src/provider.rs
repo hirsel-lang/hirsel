@@ -224,6 +224,8 @@ pub unsafe fn try_install(provider: *const Provider) -> Result<(), crate::run_st
     Ok(())
 }
 
+/// # Safety
+/// As for `try_install`.
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub unsafe fn install(provider: *const Provider) {
     if let Err(stop) = unsafe { try_install(provider) } {

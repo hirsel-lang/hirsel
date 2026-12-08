@@ -25,7 +25,8 @@ pub struct Rules {
     pub len: usize,
 }
 impl Rules {
-    /// Grants pin the view. Served roots share rules and carry their generation in the handle.
+    /// # Safety
+    /// Unless it names a served root, `handle` addresses a live `Rules` its grant pins for `'a`.
     pub unsafe fn from_handle<'a>(handle: u64) -> &'a Self {
         let ptr = if handle & crate::provider::PORT_ROOT != 0 {
             crate::port::served_rules()

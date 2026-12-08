@@ -291,6 +291,9 @@ impl StartupError {
     }
 }
 
+/// # Safety
+/// `names` points to one valid UTF-8 name `View` per main parameter, covering every index `error`
+/// reports missing.
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub unsafe fn report_startup(error: StartupError, stderr: i32, names: *const View) {
     use std::io::Write;

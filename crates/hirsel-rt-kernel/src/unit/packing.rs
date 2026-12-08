@@ -18,10 +18,14 @@ pub fn round8(n: u64) -> u64 {
     n.div_ceil(8) * 8
 }
 
+/// # Safety
+/// `at` points to 8 readable bytes.
 pub unsafe fn word(at: *const u8) -> u64 {
     // SAFETY: the caller's value holds a word here.
     unsafe { at.cast::<u64>().read_unaligned() }
 }
+/// # Safety
+/// `at` points to 8 writable bytes.
 pub unsafe fn set_word(at: *mut u8, v: u64) {
     // SAFETY: as `word`.
     unsafe { at.cast::<u64>().write_unaligned(v) }
@@ -54,6 +58,8 @@ pub fn seq_charge(len: u64, logical: u64) -> u64 {
 }
 
 /// The charge `x` carries across: its owners' content at length capacity.
+/// # Safety
+/// `value` holds an initialized value laid out as `owners` describe.
 pub unsafe fn item_charge(value: *const u8, owners: &[[u64; 4]]) -> u64 {
     let mut total = 0u64;
     for o in owners {
@@ -67,12 +73,17 @@ pub unsafe fn item_charge(value: *const u8, owners: &[[u64; 4]]) -> u64 {
 }
 
 /// `item_charge` over the rows that hold for the value (`live_rows`).
+/// # Safety
+/// `value` holds an initialized value laid out as `rows` describe.
 pub unsafe fn live_charge(value: *const u8, rows: &[[u64; 4]]) -> u64 {
     // SAFETY: as `live_rows` and `item_charge`.
     unsafe { item_charge(value, &live_rows(value, rows)) }
 }
 
 /// Copy a value's flat span, zeroing the padding in the destination.
+/// # Safety
+/// `from` holds an initialized value laid out as `rows` describe, readable through `at + bytes`.
+/// `to` is writable for `bytes` and disjoint from it.
 pub unsafe fn copy_flat(from: *const u8, to: *mut u8, at: u64, bytes: usize, rows: &[[u64; 4]]) {
     if bytes != 0 {
         // SAFETY: the caller supplies disjoint spans and the layout's rows.
@@ -84,6 +95,9 @@ pub unsafe fn copy_flat(from: *const u8, to: *mut u8, at: u64, bytes: usize, row
 }
 
 /// Copy a sequence's plain elements, zeroing each element's own padding.
+/// # Safety
+/// `from` holds `bytes` of complete `stride`-sized elements laid out as `rows` describe. `to` is
+/// writable for `bytes` and disjoint from it.
 pub unsafe fn copy_elements(
     from: *const u8,
     to: *mut u8,
@@ -195,6 +209,9 @@ pub unsafe fn unpack_in_place(
 }
 
 /// Copy `value` and its owners' content into one buffer.
+/// # Safety
+/// `value` holds an initialized item of `bytes` flat bytes laid out as `owners` describe, with live
+/// sequences.
 pub unsafe fn pack(value: *const u8, bytes: u64, owners: &[[u64; 4]]) -> Vec<u8> {
     // SAFETY: `value` holds the live fields and sequences of the item.
     unsafe {

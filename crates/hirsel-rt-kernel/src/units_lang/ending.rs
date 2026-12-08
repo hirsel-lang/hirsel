@@ -69,6 +69,8 @@ pub unsafe fn end_take(u: &mut LangUnit, h: &mut HelperH) {
 }
 
 /// `task.cancel` on a helper's handle: its `UNIT_CANCEL`, then the request.
+/// # Safety
+/// `task` is the owner's live helper handle.
 pub unsafe fn cancel(task: *mut tasks::TaskHandle) {
     #[cfg(feature = "record")]
     // SAFETY: the owner's handle pins the helper.
@@ -102,6 +104,8 @@ unsafe fn request_cancel(task: *mut tasks::TaskHandle) {
 
 /// Wait for a helper's end take. Shielded waits ignore cancellation. `REC`
 /// parks with the stack given back (None); `resumed` continues that wait.
+/// # Safety
+/// `context` is the running task's, and the owner pins helper handle `h` through the wait.
 #[inline(always)]
 pub unsafe fn wait_end<const REC: bool>(
     context: *mut Context,
@@ -146,6 +150,9 @@ pub unsafe fn wait_end<const REC: bool>(
 }
 
 /// Drop a helper's handle: cancel, wait for its end (shielded), drop the result.
+/// # Safety
+/// `context` is the running task's. `task` is a live helper handle the caller owns, which this call
+/// consumes.
 pub unsafe fn abandon(context: *mut Context, task: *mut tasks::TaskHandle) -> u8 {
     // SAFETY: the caller transfers the handle.
     unsafe {

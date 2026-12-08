@@ -149,7 +149,9 @@ impl ServingStartup {
         }
     }
 
-    /// The owner pins the configuration and its capability table through this call.
+    /// # Safety
+    /// `config` is the configuration this slot was issued against. The owner pins it and its
+    /// `capabilities_len` grants at `capabilities` through this call.
     pub unsafe fn take_scratch(&self, config: &super::Config) -> u64 {
         let slot = self.scratch.swap(0, std::sync::atomic::Ordering::AcqRel);
         let Some(index) = slot.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else {

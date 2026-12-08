@@ -673,6 +673,8 @@ pub unsafe extern "C" fn hirsel_core_step_catch(context: *mut Context) -> StepCa
 
 /// Charge work at its source call, including slice boundaries.
 /// An unbounded task pays no additional steps.
+/// # Safety
+/// `context` is the running task's.
 pub unsafe fn take_many(context: *mut Context, mut count: u64, site: u64) -> bool {
     if unsafe { (*context).step_bounds.is_empty() } {
         return true;
@@ -696,6 +698,8 @@ pub unsafe fn take_many(context: *mut Context, mut count: u64, site: u64) -> boo
 }
 
 /// Charge a work-table row before carrying out its operation.
+/// # Safety
+/// `context` is the running task's.
 #[inline]
 pub unsafe fn take_work(context: *mut Context, work: Work, units: &[u64], site: u64) -> bool {
     if unsafe { (*context).step_bounds.is_empty() } {

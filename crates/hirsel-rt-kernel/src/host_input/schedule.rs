@@ -34,6 +34,9 @@ impl Scheduler {
     /// already woken the operation, and a later request applies at the task's
     /// next cancellation point (CONC-7). Readiness before timers is the network
     /// rule that readiness wins a tie with a deadline (net-proposal-999 D3).
+    /// # Safety
+    /// Called by the run's dispatcher while no task runs; the scheduler owns its tasks and their
+    /// parked operation frames for the turn.
     pub unsafe fn take_wakes(&mut self, net_timeout_ns: Option<u64>) {
         // SAFETY: this scheduler owns its tasks and their parked operation frames for the turn.
         unsafe {

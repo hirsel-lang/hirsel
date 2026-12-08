@@ -96,6 +96,9 @@ pub(crate) fn key_capacity(requested: usize, available: usize) -> Outcome {
 }
 
 /// The key operation inside its frame: the only place key bytes are read.
+/// # Safety
+/// `request.path` points to the live `KeyRequest` the key adapter supplies, pinned with its carrier
+/// through delivery.
 pub unsafe fn key_issue(request: &mut Request) -> Outcome {
     use hirsel_core_net::key_wrap;
     // SAFETY: the key adapter pins KeyRequest and its carrier through delivery.

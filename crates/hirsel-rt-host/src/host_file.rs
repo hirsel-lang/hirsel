@@ -740,6 +740,9 @@ impl Files {
             + self.tls_hellos.len()
     }
 
+    /// # Safety
+    /// `context` is the run's live context, and the provider of every open file stays pinned
+    /// through the call.
     #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub unsafe fn close_all(&mut self, context: *mut Context) {
         self.compiler_inputs.clear();

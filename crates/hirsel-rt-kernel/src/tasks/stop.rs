@@ -70,6 +70,8 @@ pub type UnitGroup = Option<super::Group>;
 #[cfg(not(feature = "record"))]
 pub type UnitGroup = ();
 
+/// # Safety
+/// As for `run_root`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn run_root_with_unit_contained(
     context: *mut Context,
@@ -269,6 +271,9 @@ pub(super) unsafe fn resume_parked_guest(task: *mut Task) {
     }
 }
 
+/// # Safety
+/// `task` is the running task, on its own stack, and its run's dispatcher owns the idle stack it
+/// switches to.
 pub unsafe fn switch_to_idle(task: *mut Task) {
     // SAFETY: the running task is pinned here; only its run's dispatcher owns the idle stack.
     unsafe {
@@ -282,6 +287,8 @@ pub unsafe fn switch_to_idle(task: *mut Task) {
     }
 }
 
+/// # Safety
+/// As for `switch_to_idle`. The task's stack is never resumed.
 pub unsafe fn switch_to_idle_exit(task: *mut Task) {
     // SAFETY: terminal exit from this task stack; it will not be resumed.
     unsafe {
@@ -292,6 +299,9 @@ pub unsafe fn switch_to_idle_exit(task: *mut Task) {
     }
 }
 
+/// # Safety
+/// Called on the idle dispatcher's stack. `task` is mounted, with its stack pinned and its saved
+/// `sp`; `idle` receives the dispatcher's stack pointer.
 #[expect(clippy::unwrap_used, reason = "a mounted task has a stack")]
 pub unsafe fn switch_to_task(task: *mut Task, idle: *mut *mut u8) {
     // SAFETY: task stack is mounted and pinned while the dispatcher switches in.
@@ -304,6 +314,9 @@ pub unsafe fn switch_to_task(task: *mut Task, idle: *mut *mut u8) {
     }
 }
 
+/// # Safety
+/// `run` is `task`'s scheduler. `task` has exited its stack, returned to the idle dispatcher and
+/// still holds its mounted stack.
 #[expect(clippy::unwrap_used, reason = "a mounted task has a stack")]
 pub unsafe fn recycle_ended(run: *mut Scheduler, task: *mut Task) {
     // SAFETY: task has exited its stack and returned to the idle dispatcher.

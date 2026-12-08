@@ -25,7 +25,8 @@ pub fn untied() -> bool {
     UNTIED.load(Ordering::Relaxed)
 }
 
-/// The scheduler enables the pool after installing its operations.
+/// # Safety
+/// Call only after the scheduler has installed the pool's operations.
 pub unsafe fn enable_pool() {
     UNTIED.store(true, Ordering::SeqCst);
 }

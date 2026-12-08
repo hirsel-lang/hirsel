@@ -304,6 +304,9 @@ impl Cell {
         }
     }
 
+    /// # Safety
+    /// `owner` still holds the counts this cell took when its owner was installed, and the cell has
+    /// not moved since (a pair word records `pair`'s address).
     pub unsafe fn release_owner(&mut self) {
         let word = self.owner;
         if word == 0 {

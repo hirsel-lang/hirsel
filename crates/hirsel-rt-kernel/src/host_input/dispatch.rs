@@ -9,6 +9,8 @@ use crate::tasks::{Scheduler, Task};
 use std::ptr;
 
 impl Scheduler {
+    /// # Safety
+    /// Called by the run's idle dispatcher while no task runs; every runnable task is live.
     #[expect(clippy::unwrap_used, reason = "a runnable key is live")]
     pub unsafe fn pop(&mut self) -> *mut Task {
         // The FIFO identity retains the old ready order, including the

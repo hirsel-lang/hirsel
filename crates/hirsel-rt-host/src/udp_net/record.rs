@@ -67,6 +67,8 @@ fn address(input: &mut Cursor<'_>) -> Result<Address, Corrupt> {
     }
 }
 
+/// # Safety
+/// `request.path` points to the live UDP `Call` its adapter pins with its typed operands.
 pub unsafe fn arguments(request: &Request) -> Args {
     // SAFETY: a UDP request pins its typed operands.
     unsafe {
@@ -110,6 +112,9 @@ pub unsafe fn arguments(request: &Request) -> Args {
     }
 }
 
+/// # Safety
+/// `request.path` points to the live UDP `Call`. For `UDP_BIND_GROUP`, the group creation succeeded
+/// and wrote each member's handle to `packets` from `tape_start.1`.
 pub unsafe fn created(request: &Request, value: u64) -> Vec<u64> {
     if request.operation != UDP_BIND_GROUP {
         return vec![value];
@@ -126,6 +131,8 @@ pub unsafe fn created(request: &Request, value: u64) -> Vec<u64> {
     }
 }
 
+/// # Safety
+/// `request.path` points to the live UDP `Call` of a completed operation, with its operands pinned.
 pub unsafe fn record(request: &Request, output: &mut Out, handles: Vec<u64>) {
     // SAFETY: the source completed the same pinned operands.
     unsafe {
@@ -166,6 +173,8 @@ pub unsafe fn record(request: &Request, output: &mut Out, handles: Vec<u64>) {
     }
 }
 
+/// # Safety
+/// `request.path` points to the live UDP `Call`, with its operand buffers pinned and writable.
 pub unsafe fn replay(
     request: &Request,
     out: &Out,
@@ -275,6 +284,9 @@ pub unsafe fn replay(
     }
 }
 
+/// # Safety
+/// `request.path` points to the live UDP `Call` of a creation delivery, with no other reference to
+/// it.
 pub unsafe fn replay_handles(request: &Request, handles: Vec<u64>) {
     // SAFETY: the delivery pins the UDP creation extension.
     unsafe { (*request.path.cast_mut().cast::<Call>()).served.ids = handles };

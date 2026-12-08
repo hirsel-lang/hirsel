@@ -402,6 +402,9 @@ unsafe fn host_rename(
 }
 
 /// Host rename uses two path carriers; the combined request is only an issue-time view.
+/// # Safety
+/// Context is running and handle designates a checked Dir. `from` and `to` are live String carriers
+/// through the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_host_rename(
     context: *mut Context,
@@ -414,6 +417,8 @@ pub unsafe extern "C" fn hirsel_core_host_rename(
 }
 
 /// Atomic directory move-to-absent beneath one Dir.
+/// # Safety
+/// As for `hirsel_core_host_rename`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_host_rename_dir(
     context: *mut Context,
@@ -426,6 +431,8 @@ pub unsafe extern "C" fn hirsel_core_host_rename_dir(
 }
 
 /// Cancellable clock wait. The deadline is carried in a temporary issue buffer.
+/// # Safety
+/// Context is running and handle designates its task's checked Clock capability.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_host_sleep_until(
     context: *mut Context,
@@ -453,6 +460,8 @@ pub unsafe extern "C" fn hirsel_core_host_wait_until(
 
 /// Cancellable wait until the clock's wall time reaches `wall_ms`, carried as
 /// SLEEP_UNTIL's deadline is.
+/// # Safety
+/// As for `hirsel_core_host_sleep_until`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_host_sleep_until_wall(
     context: *mut Context,

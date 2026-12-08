@@ -215,6 +215,9 @@ pub(crate) unsafe fn register_socket(n: &mut NetworkRequest, owned: OwnedFd) -> 
     unsafe { adopt_socket(n.sockets, owned) }.map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
 }
 
+/// # Safety
+/// Called on the run's one worker. `sockets` points to the run's live socket registry, pinned
+/// through the call.
 pub unsafe fn adopt_socket(
     sockets: *mut hirsel_rt_reactor::Sockets,
     owned: OwnedFd,
@@ -296,6 +299,9 @@ thread_local! { pub static ATTEMPTS: std::cell::Cell<usize> = const { std::cell:
 /// blocks `SIGPIPE` on the calling worker thread around `writev`, drains a
 /// thread-pending `SIGPIPE` with zero-timeout `sigtimedwait` when `writev`
 /// fails with `EPIPE`, and restores the previous thread mask.
+/// # Safety
+/// `fd` is an open pipe write end. `prefix` and `tail` each describe `len` readable bytes at
+/// `data`, pinned through the call.
 pub unsafe fn writev_pipe_nosigpipe(fd: i32, prefix: &Buffer, tail: &Buffer) -> Result<isize, i32> {
     let parts = [
         libc::iovec {
@@ -743,6 +749,9 @@ unsafe fn finish(request: &Request, n: &mut NetworkRequest, mut outcome: Outcome
         ..Step::default()
     }
 }
+/// # Safety
+/// Called on the run's worker. `request` points to a live network request whose `path` is its
+/// `NetworkRequest`; the request's socket registry and buffers stay pinned until delivery or abort.
 pub unsafe fn step(request: *mut Request, token: u64, first: bool) -> Step {
     unsafe {
         let request = &mut *request;
@@ -795,6 +804,8 @@ pub unsafe fn step(request: *mut Request, token: u64, first: bool) -> Step {
         }
     }
 }
+/// # Safety
+/// As for `step`.
 pub unsafe fn abort(request: *mut Request, token: u64, reason: u8) -> Outcome {
     unsafe {
         if reason == ABORT_DEADLINE {

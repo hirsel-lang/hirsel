@@ -518,6 +518,9 @@ pub(crate) fn is_proc(key: u64) -> bool {
     key & PROC_BIT != 0
 }
 
+/// # Safety
+/// `context` is the running task's. `key` is a `PROC_BIT`-tagged process handle whose sole
+/// ownership this call takes; it is not used again.
 pub unsafe fn drop_proc(context: *mut Context, key: u64) {
     // SAFETY: the tagged carrier has one owner, consumed by this finalizer.
     unsafe {

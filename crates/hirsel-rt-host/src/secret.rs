@@ -729,6 +729,9 @@ pub unsafe extern "C" fn hirsel_core_secret_share(context: *mut Context, handle:
     handle
 }
 
+/// # Safety
+/// `context` is the running task's, with the run's host files installed. `handle` designates a live
+/// Secret grant of this run.
 pub unsafe fn resolve_designation(context: *const Context, handle: u64) -> (u64, Secret) {
     unsafe {
         if handle & DYNAMIC_GRANT != 0 {
@@ -752,6 +755,8 @@ pub unsafe fn resolve_designation(context: *const Context, handle: u64) -> (u64,
     }
 }
 
+/// # Safety
+/// As for `resolve_designation`.
 pub unsafe fn resolve_identity(context: *const Context, handle: u64) -> (u64, Secret) {
     unsafe {
         if handle & DYNAMIC_GRANT != 0 {
@@ -775,12 +780,16 @@ pub unsafe fn resolve_identity(context: *const Context, handle: u64) -> (u64, Se
     }
 }
 
+/// # Safety
+/// As for `resolve_designation`.
 pub unsafe fn resolve(context: *const Context, handle: u64) -> Secret {
     unsafe { resolve_designation(context, handle).1 }
 }
 
 /// A new designation of `secret`, charged as `narrow` charges, to the
 /// current limit; a refusal answers error tag 2 (`provide.secret`).
+/// # Safety
+/// `context` is the running task's, with the run's host files installed.
 pub unsafe fn designate(context: *mut Context, secret: Secret) -> Outcome {
     unsafe {
         let charge = match admit((*context).current.payer(), secret.policy.pattern_bytes(), 0) {
@@ -832,6 +841,9 @@ fn admit_size(payer: Payer, size: Option<u64>) -> Result<Charge, Outcome> {
     }
 }
 
+/// # Safety
+/// `context` is the running task's, with the run's host files installed. `charge` was admitted for
+/// these bytes; the stored secret takes it over.
 pub unsafe fn store_sealed(
     context: *mut Context,
     policy: SecretPolicy,

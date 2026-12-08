@@ -110,6 +110,9 @@ pub fn provider_pump() -> bool {
     }
 }
 
+/// # Safety
+/// `task` is a live task of the caller's scheduler, and the caller is its active committer, which
+/// owns the creation list.
 #[cfg(feature = "record")]
 pub unsafe fn live_index(task: *mut Task, group: crate::recording::group::Group) -> u64 {
     if group.task == 0 {

@@ -63,6 +63,9 @@ impl OsProcess {
     /// Collects a dedicated process's scope and builds its grants.
     /// Matching socket activation metadata is consumed during process startup,
     /// before other threads can access the environment.
+    /// # Safety
+    /// Call during process startup, before other threads can read or write the environment.
+    /// `input`'s views and operation tables stay live through the call.
     pub unsafe fn new(
         input: &OsConfig,
         probe: impl FnOnce(&OsProvider, u64) -> io::Result<()>,
@@ -383,4 +386,33 @@ pub(super) unsafe fn run_with_sources_and_probe<'a, const OUTPUT_ONLY: bool>(
             hirsel_rt_kernel::process::NOT_STARTED
         }
     }
+}
+
+/// The callback and its state are installed together by the OS launcher.
+/// # Safety
+/// `run` is null or points to a live `Config`. When its `describe_output` is this launcher's, its
+/// `state` is the launcher's `OsProcess`, live for `'a`.
+pub unsafe fn launch_host<'a>(
+    run: *const Config,
+) -> Option<&'a (std::sync::Arc<super::ServingStartup>, super::InstallServing)> {
+    unsafe { os_process(run)?.host.as_ref() }
+}
+
+/// The OS launcher's bound source table, or null for any other run.
+/// # Safety
+/// As for `launch_host`. The returned table is live while that `OsProcess` is.
+pub unsafe fn host_sources(run: *const Config) -> *const hirsel_rt_kernel::abi_sites::SourceTable {
+    unsafe { os_process(run) }.map_or(std::ptr::null(), |process| process.sources)
+}
+
+unsafe fn os_process<'a>(run: *const Config) -> Option<&'a OsProcess> {
+    let run = unsafe { run.as_ref()? };
+    let writer = run.describe_output?;
+    if !std::ptr::fn_addr_eq(
+        writer,
+        super::describe_output as unsafe extern "C" fn(*mut u8, *const u8, usize) -> bool,
+    ) {
+        return None;
+    }
+    unsafe { run.state.cast::<OsProcess>().as_ref() }
 }

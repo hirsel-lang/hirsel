@@ -655,6 +655,7 @@ impl UnitCtx {
         }
     }
 
+    /// # Safety
     /// The caller keeps the source and its owners live and immutable until
     /// it observes acceptance or takes the settlement of a waiting send.
     pub unsafe fn send_cross<'a>(
