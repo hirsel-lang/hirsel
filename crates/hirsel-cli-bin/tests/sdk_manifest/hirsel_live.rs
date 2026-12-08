@@ -169,7 +169,7 @@ pub fn main(args: Args, clock: Clock, random: Random, tasks: Tasks, net: Net, ou
     let place_manifest = r#"pkg_v1.Package(
     name: "local/server_place",
     version: "1.0.0",
-    min_hirsel: "0.4.4",
+    min_hirsel: "0.5.0",
     charge: ChargeV1,
     sources: [("place.hirsel", "main"), ("overlap.hirsel", "main.overlap")],
     program: Some(Program(
@@ -295,7 +295,7 @@ pub fn main(args: Args, clock: Clock, random: Random, tasks: Tasks, net: Net, ou
     let consumer_manifest = r#"pkg_v1.Package(
     name: "local/remote_ui",
     version: "1.0.0",
-    min_hirsel: "0.4.4",
+    min_hirsel: "0.5.0",
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     program: Some(Program(

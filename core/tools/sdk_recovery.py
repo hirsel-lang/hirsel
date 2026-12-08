@@ -30,7 +30,7 @@ def dev_reload(compiler, node, tests, browser=None):
         (place / 'hirsel.hcfg').write_text('''pkg_v1.Package(
     name: "local/board",
     version: "1.0.0",
-    min_hirsel: "0.4.4",
+    min_hirsel: "0.5.0",
     charge: ChargeV1,
     sources: [("main.hirsel", "main"), ("ingress_fixture.hirsel", "ingress_fixture")],
     dependencies: [
