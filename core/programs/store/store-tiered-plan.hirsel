@@ -105,6 +105,9 @@ fn tiered_wait_for_fold(
 
 // The original root supplies every previous value. Sequential edits take
 // siblings from the private candidate's shape, including after an earlier merge.
+// The plan is a batch (§13.3 "Batched plan misses"): after its first miss each
+// later row's path and siblings join the demand, until the batch is full, so
+// k Cold rows cost one rerun per level, not one per row. A fold stop ends it.
 pub fn prepare_tiered_writes(
     attempt: core.Cell[TieredTouchSet],
     visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
@@ -114,6 +117,21 @@ pub fn prepare_tiered_writes(
     first_stamp: u64,
 ) -> Result[TieredWritePlan, types.Failure] {
     tiered_wait_for_fold(attempt, base, operations, order)?
+    tiered_gather(attempt, true)
+    let planned = tiered_plan_rows(attempt, visible, base, operations, order, first_stamp)
+    tiered_gather(attempt, false)
+    planned
+}
+
+fn tiered_plan_rows(
+    attempt: core.Cell[TieredTouchSet],
+    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    base: pages.PageTree,
+    operations: pages.DataRows,
+    order: format.DataOrder,
+    first_stamp: u64,
+) -> Result[TieredWritePlan, types.Failure] {
+    let mut missed = false
     let mut staged = pages.share_page_tree(base)
     let mut deltas: List[Option[format.TieredDataDelta]] = list.new()
     types.capacity(list.try_reserve(mut deltas, pages.data_row_count(operations)))?
@@ -137,14 +155,27 @@ pub fn prepare_tiered_writes(
         }
         tiered_seek(attempt, SeekKey(take sought))
         let prior = match op.trim {
-            None => tiered_plan_prior(attempt, visible, base, op.key)?,
+            None => match tiered_plan_prior(attempt, visible, base, op.key) {
+                Ok(width) => width,
+                Error(Missed) => {
+                    tiered_plan_missed(attempt, mut missed)?
+                    continue
+                },
+                Error(take problem) => return Error(take problem),
+            },
             Some(_) => 0u32,
+        }
+        // A missed plan is discarded, so it stages nothing more: the rows
+        // after its miss only name their paths.
+        if missed {
+            tiered_seek(attempt, SeekOperation)
+            continue
         }
         let (
             take ready,
             take revised,
             delta,
-        ) = tiered_stage_collection_edit(
+        ) = match tiered_stage_collection_edit(
             attempt,
             visible,
             staged,
@@ -152,7 +183,14 @@ pub fn prepare_tiered_writes(
             prior,
             first_stamp,
             mut draw,
-        )?
+        ) {
+            Ok(take edit) => take edit,
+            Error(Missed) => {
+                tiered_plan_missed(attempt, mut missed)?
+                continue
+            },
+            Error(take problem) => return Error(take problem),
+        }
         pages
             .page_result(page_layout.insert(
             mut staged.root,
@@ -177,8 +215,25 @@ pub fn prepare_tiered_writes(
         note_planned_collection(mut touched, id, option.is_some(op.trim))?
         tiered_seek(attempt, SeekOperation)
     }
+    if missed {
+        return Error(Missed)
+    }
     let freed = planned_freed(base, staged, touched, first_stamp, visible)?
     Ok(TieredWritePlan(tree: take staged, deltas: take deltas, next_stamp: draw, freed: take freed))
+}
+
+// A row of the plan missed: the plan goes on to the next row while the batch
+// takes more paths, and stops at once when it cannot.
+fn tiered_plan_missed(
+    attempt: core.Cell[TieredTouchSet],
+    mut missed: bool,
+) -> Result[(), types.Failure] {
+    missed = true
+    tiered_seek(attempt, SeekOperation)
+    if tiered_blocked(attempt) {
+        return Error(Missed)
+    }
+    Ok(())
 }
 
 // A loaded Cold page the edit left unchanged goes back to its location, as

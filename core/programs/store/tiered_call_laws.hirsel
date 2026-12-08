@@ -673,6 +673,151 @@ fn test_l63_parked_rerun_takes_moved_prior(
     l63_parked_prior(d, c, r, tasks)
 }
 
+// (k) A batch of Cold writes (§13.3 "Batched plan misses"). The table holds
+// L63_BATCH_ROWS rows, key k = 3k, reopened Cold, and one body puts
+// L63_BATCH_KEYS keys a leaf apart. A put reads no row and the plan batches
+// its misses, so a root at level l costs l + 2 attempts, h + 1 for a tree of
+// h = l + 1 levels: the Cold root, one batched round per level below it (the
+// pages there and their siblings for every key), and the deciding attempt.
+// Each discarded attempt adds its whole bound to `rerun_steps`. The edited
+// root is Hot after the commit, so its level is read there. Each put carries prior 1 + |3k| as of_u64 stores it, 2
+// schema bytes and 8, so 11, and replay's account equals the live one.
+// Red when a put reads its Cold row or the plan stops at its first miss:
+// then the call reruns at least once per key.
+const L63_BATCH_ROWS: u64 = 16384
+
+const L63_BATCH_KEYS: u64 = 64
+
+const L63_BATCH_STEPS: u64 = 100000000
+
+fn l63_batch_key(i: u64) -> u64 {
+    i * (L63_BATCH_ROWS / L63_BATCH_KEYS) + 7
+}
+
+fn l63_batched_writes(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let directory = disk_test_directory(d)
+    let options = l70_open_options(300000000u64)?
+    {
+        let mut db = open_funded(tasks, directory, c, r, l70_source_plan(options, 1024))?
+        let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        for first in 0u64 .. L63_BATCH_ROWS / 1024 {
+            let Committed(
+                _,
+            ) = run(
+                mut db,
+                None,
+                (copy_env(rows), first),
+                fn(mut tx: Tx, env: (Table[u64, u64], u64)) -> Result[(), Error] {
+                    for key in env.1 * 1024 .. env.1 * 1024 + 1024 {
+                        put(mut tx, env.0, key, key * 3)?
+                    }
+                    Ok(())
+                },
+            )? else {
+                fail("L63 (k): the fixture rows commit")
+            }
+        }
+        cold_table(take db, rows.id)?
+    }
+    let mut db = open_funded(tasks, directory, c, r, options)?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let seq = file_seq(db)
+    let start = file_end(db)
+    let before = accounts(db).rerun_steps
+    let Committed(
+        receipt,
+    ) = run(
+        mut db,
+        Some(L63_BATCH_STEPS),
+        copy_env(rows),
+        fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+            for i in 0 .. L63_BATCH_KEYS {
+                let key = l63_batch_key(i)
+                put(mut tx, t, key, key * 3 + 1)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("L63 (k): the batch of Cold puts commits")
+    }
+    durable(mut db, receipt.ticket)?
+    let level: u64 = match page_layout.collection_slot(
+        pages.holder_heads(db.holders)[0].roots.collections.root,
+        failure_result_from_rep(catalog.prefix(rows.id))?,
+    ) {
+        Some((HotPage(page), _)) => int.widen(page_layout.level(page_layout.image_of(page))),
+        _ => fail("L63 (k): the edited collection root is Hot"),
+    }
+    if level == 0 || accounts(db).rerun_steps - before != (1 + level) * L63_BATCH_STEPS {
+        fail("L63 (k): k Cold puts rerun for the root and once per level below it")
+    }
+    let path = failure_result_from_rep(types.capacity(manifest.disk_path("j-", seq, "")))?
+    let wire = read_journal_prefix(directory, path, file_end(db))?
+    let frame = journal_decode_commit(
+        path,
+        failure_result_from_rep(types.copied(list.slice(wire, start + 16, file_end(db))))?,
+    )?
+    let mut priced = 0u64
+    for op in frame.data {
+        if let Row(row) = view op {
+            if row.prior != 11 {
+                fail("L63 (k): each put carries prior 1 + |3k|")
+            }
+            priced += 1
+        }
+    }
+    if priced != L63_BATCH_KEYS {
+        fail("L63 (k): one commit holds every put")
+    }
+    let live_account = db.accounting.resident
+    close(take db)?
+    let mut replayed = open_funded(tasks, directory, c, r, options)?
+    if replayed.accounting.resident != live_account {
+        fail("L63 (k): replay's account equals the live one")
+    }
+    let rows = table(mut replayed, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let Committed(
+        read,
+    ) = run(
+        mut replayed,
+        Some(L63_BATCH_STEPS),
+        copy_env(rows),
+        fn(mut tx: Tx, t: Table[u64, u64]) -> Result[bool, Error] {
+            let mut keys: List[u64] = list.new()
+            for i in 0 .. L63_BATCH_KEYS {
+                list.push(mut keys, l63_batch_key(i))
+                list.push(mut keys, l63_batch_key(i) + 1)
+            }
+            let found = fetch_many(tx, t, keys)?
+            for i in 0 .. L63_BATCH_KEYS {
+                let key = l63_batch_key(i)
+                if found[2 * i] != Some(key * 3 + 1) || found[2 * i + 1] != Some(key * 3 + 3) {
+                    return Ok(false)
+                }
+            }
+            Ok(true)
+        },
+    )? else {
+        fail("L63 (k): the reopened rows read")
+    }
+    if !read.value {
+        fail("L63 (k): the reopened table holds the batch's puts beside the rows it kept")
+    }
+    close(take replayed)
+}
+
+/// bug: a body put on a Tiered table reads its Cold row, or the commit plan stops at its first miss, so k Cold puts cost a rerun per key.
+@test
+fn test_l63_batched_cold_puts_rerun_per_level(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    l63_batched_writes(d, c, r, tasks)
+}
+
 // Every change between `a` and `b` over the whole key space, one page at a
 // time under `limits`, each page resumed where the last one stopped.
 fn l63_paged_changes(
