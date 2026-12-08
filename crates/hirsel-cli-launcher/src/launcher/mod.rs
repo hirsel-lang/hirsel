@@ -634,6 +634,7 @@ impl<I: Images> Launcher<I> {
                 self.drain_fork_reader(source, target, attempt, generation)
             }
             Request::ReadForkPoint(job) => self.read_fork_point(job),
+            Request::FoundBucketFork(job) => self.found_bucket_fork(job),
             Request::RunFork(source, target, attempt, generation, job) => {
                 self.run_fork(source, target, attempt, generation, job)
             }

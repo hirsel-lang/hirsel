@@ -384,6 +384,7 @@ pub enum Request {
     ReadHubBindings(Child),
     ReadForkPoint(ForkPointRequest),
     DrainForkReader(Child, Group, Attempt, u64),
+    FoundBucketFork(BucketFounderRequest),
 }
 
 /// What the host says of a key under which no Place is live.
@@ -491,6 +492,9 @@ pub enum Event {
     DevEdit(u64, Child, HostCommand),
     InstalledHubBindings(Child, Vec<u8>),
     ForkPointRead(Attempt, u64, Vec<u8>),
+    /// A founder's answer for (attempt, generation, Place): the job digest, then the
+    /// encoded `runner.BucketFoundation`; only the digest when the founder failed.
+    BucketForkFounded(Attempt, u64, u64, Vec<u8>),
 }
 
 /// A certificate row the ingress did not install: its name, the certificate Place snapshot
@@ -962,11 +966,13 @@ session_wire!(Request, "request tag", w, r;
     42 => DrainForkReader(s, t, a, g) { s.put(w); t.put(w); a.put(w); w.u64(*g); }
         => Self::DrainForkReader(Child::get(r)?, Group::get(r)?, Attempt::get(r)?, r.u64()?),
     41 => ReadForkPoint(job) { job.put(w); } => Self::ReadForkPoint(ForkPointRequest::get(r)?),
+    43 => FoundBucketFork(job) { job.put(w); } => Self::FoundBucketFork(BucketFounderRequest::get(r)?),
     40 => ReadHubBindings(child) { child.put(w); } => Self::ReadHubBindings(Child::get(r)?),
 );
 
 #[path = "session_event_wire.rs"]
 mod event_wire;
+pub use event_wire::BucketFounderRequest;
 
 #[path = "session_mode.rs"]
 mod mode;

@@ -278,10 +278,13 @@ fn catalog_relays_only_the_current_holder_settlement_refusal(
     Ok(())
 }
 
-@test
-fn catalog_reconciles_the_pinned_bucket_number(c: Clock, rnd: Random) -> Result[(), ()] waits {
-    let (take base, handoff, _, issuer, _, place) = admitted_bucket_fork(c, rnd)
-    let mut r = take base
+// Drive the source query to a settled holder and pin `point`; returns the query.
+fn settle_and_pin_bucket(
+    mut r: Rig,
+    rnd: Random,
+    issuer: launcher.Child,
+    place: u64,
+) -> (operator.ForkSourceQuery, store.RestorePoint, List[launcher.Request]) waits {
     let first = next_fork_query(mut r)
     let state: operator.ForkSourceState = ForkHolder(place, first.node, first.incarnation, 1)
     let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(first, state))
@@ -325,14 +328,26 @@ fn catalog_reconciles_the_pinned_bucket_number(c: Clock, rnd: Random) -> Result[
         binding: [13; 32],
         recipe: [0; 32],
     )
+    let mut pinned: List[launcher.Request] = list.new()
     for i in n .. list.len(r.asked) {
         if let ReadForkPoint(_, _, nonce, gen, _, _, _, raw) = clone(r.asked[i]) {
             let mut answer = digest_of(raw)
             let outcome: runner.BucketForkSelectionResult = BucketPoint(clone(point))
             list.append(mut answer, plan_bytes(outcome))
-            let _ = apply(mut r, Got(ForkPointRead(nonce, gen, take answer)))
+            for req in apply(mut r, Got(ForkPointRead(nonce, gen, take answer))) {
+                list.push(mut pinned, clone(req))
+            }
         }
     }
+    (clone(q), take point, take pinned)
+}
+
+@test
+fn catalog_reconciles_the_pinned_bucket_number(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let (take base, handoff, _, issuer, _, place) = admitted_bucket_fork(c, rnd)
+    let mut r = take base
+    let (q, point, _) = settle_and_pin_bucket(mut r, rnd, issuer, place)
+    let tag = bytebuf.view_inline(q.attempt, 0, 16)
     let old = pending_fork_reservation(mut r)
     assert(
         old.attempt == q.attempt
@@ -477,4 +492,151 @@ fn pending_fork_reservation(mut r: Rig) -> operator.ForkReservation waits {
         sig,
     ))
     clone(q)
+}
+
+type FounderAsk {
+    parent: u64,
+    place: u64,
+    keys: List[String],
+    job: Bytes,
+}
+
+fn founder_asks(
+    reqs: List[launcher.Request],
+    from: u64,
+    attempt: launcher.Attempt,
+) -> List[FounderAsk] {
+    let mut asks: List[FounderAsk] = list.new()
+    for i in from .. list.len(reqs) {
+        if let FoundBucketFork(_, _, a, _, parent, place, _, _, keys, job) = clone(reqs[i]) {
+            if a == attempt {
+                list.push(mut asks, FounderAsk(parent, place, keys, job))
+            }
+        }
+    }
+    asks
+}
+
+fn founder_reply(job: Bytes, outcome: runner.BucketFoundation) -> Bytes {
+    let mut raw = digest_of(job)
+    list.append(mut raw, plan_bytes(outcome))
+    raw
+}
+
+// The pin dispatches the plan on the parent at once. No grant on the child's
+// Place leaves before the Fleet holds P, and the one that does names exactly
+// the planned keys under exactly P, again after a restart that lost its reply.
+@test
+fn catalog_charges_founder_keys_before_the_grant(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let (take base, handoff, _, issuer, _, place) = admitted_bucket_fork(c, rnd)
+    let mut r = take base
+    let (q, point, pinned) = settle_and_pin_bucket(mut r, rnd, issuer, place)
+    let tag = bytebuf.view_inline(q.attempt, 0, 16)
+    let attempt = launcher.Attempt(hi: list.word_le(tag, 0), lo: list.word_le(tag, 8))
+    let plans = founder_asks(pinned, 0, attempt)
+    assert(list.len(plans) == 1)
+    let plan = clone(plans[0])
+    assert(plan.place == 0 && plan.parent == place && list.len(plan.keys) == 0)
+    let co: std.codec.Codec[runner.BucketFounderJob] = std.codec.of()
+    let job = result.unwrap(std.codec.decode(co, plan.job))
+    assert(
+        job.attempt == q.attempt
+            && job.generation == q.job_generation
+            && plan_bytes(job.plan.point) == plan_bytes(point)
+            && job.plan.attempt == q.attempt
+            && job.capture == 4096,
+    )
+    let gen = r.h.node.incarnation
+    let keys: List[String] = ["restore-reservation", "head", "p-1"]
+    // A reply for another job, generation or Place changes nothing.
+    let version = catalog_version(r)
+    let mut other = clone(plan.job)
+    list.push(mut other, 0u8)
+    let planned: runner.BucketFoundation = BucketWriteKeys(clone(keys))
+    for (
+        g,
+        p,
+        raw,
+    ) in [
+        (gen, 0u64, founder_reply(other, planned)),
+        (gen + 1, 0u64, founder_reply(plan.job, planned)),
+        (gen, 9u64, founder_reply(plan.job, planned)),
+    ] {
+        let _ = apply(mut r, Got(BucketForkFounded(attempt, g, p, clone(raw))))
+    }
+    assert(catalog_version(r) == version)
+    let n = list.len(r.asked)
+    let keyed = apply(
+        mut r,
+        Got(BucketForkFounded(attempt, gen, 0, founder_reply(plan.job, planned))),
+    )
+    assert(list.len(founder_asks(keyed, 0, attempt)) == 0)
+    at_mono(mut r, r.now.mono_ns + 2u64 * SECOND_NS)
+    for ask in founder_asks(r.asked, n, attempt) {
+        assert(ask.place == 0)
+    }
+    let held = pending_fork_reservation(mut r)
+    let proof = fleet_signed_by_key(rnd, operator.reserved_fork_message(held, ForkHeld))
+    let m = list.len(r.asked)
+    link_send(mut r, 930, ForkReserveReplyAsk(clone(held), ForkHeld, take proof))
+    let found = founder_asks(r.asked, m, attempt)
+    assert(list.len(found) == 1)
+    for ask in found {
+        assert(
+            ask.place == held.place
+                && ask.keys == keys
+                && ask.parent == place
+                && ask.job == plan.job,
+        )
+    }
+    // Crash after the grant left: the reopened Catalog re-drives the same charge.
+    let mut again = restart_with(take r, bucket_settings())
+    stream_host(mut again)
+    let k = list.len(again.asked)
+    for _ in 0u64 .. 3 {
+        at_mono(mut again, again.now.mono_ns + 2u64 * SECOND_NS)
+    }
+    let gen = again.h.node.incarnation
+    let redriven = founder_asks(again.asked, k, attempt)
+    assert(list.len(redriven) >= 1)
+    for ask in redriven {
+        assert(ask.place == held.place && ask.keys == keys)
+    }
+    // Lost scratch: plan the same point again; the new grant covers the union.
+    let lost: runner.BucketFoundation = ReadPinnedSource
+    let replanned = apply(
+        mut again,
+        Got(BucketForkFounded(attempt, gen, held.place, founder_reply(plan.job, lost))),
+    )
+    let replans = founder_asks(replanned, 0, attempt)
+    assert(list.len(replans) == 1 && replans[0].place == 0 && replans[0].job == plan.job)
+    let more: List[String] = ["restore-reservation", "head", "p-1", "p-2"]
+    let wider: runner.BucketFoundation = BucketWriteKeys(clone(more))
+    let widened = apply(
+        mut again,
+        Got(BucketForkFounded(attempt, gen, 0, founder_reply(plan.job, wider))),
+    )
+    let regrant = founder_asks(widened, 0, attempt)
+    assert(list.len(regrant) == 1 && regrant[0].place == held.place && regrant[0].keys == more)
+    // A terminal refusal ends dispatch and drains the founder's scratch.
+    let refused: runner.BucketFoundation = BucketFoundationRefused(Conflict)
+    let ended = apply(
+        mut again,
+        Got(BucketForkFounded(attempt, gen, held.place, founder_reply(plan.job, refused))),
+    )
+    assert(list.len(founder_asks(ended, 0, attempt)) == 0)
+    let z = list.len(again.asked)
+    let mut drained = false
+    for _ in 0u64 .. 4 {
+        at_mono(mut again, again.now.mono_ns + 2u64 * SECOND_NS)
+    }
+    for i in z .. list.len(again.asked) {
+        if let DrainForkReader(child, dst, a, g) = clone(again.asked[i]) {
+            assert(child == issuer && dst.name == handoff.destination && a == attempt && g == gen)
+            drained = true
+        }
+    }
+    assert(drained && list.len(founder_asks(again.asked, z, attempt)) == 0)
+    close_rig(take again)
+    Ok(())
 }

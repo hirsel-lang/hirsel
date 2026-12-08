@@ -110,4 +110,26 @@ fn bucket_point_reader_wire() {
     let expected = hex("300000000807060504030201181716151413121105000000000000000100000078");
     assert_eq!(result.encode(), expected);
     assert_eq!(Event::decode(&expected).unwrap(), result);
+    let found = Request::FoundBucketFork(BucketFounderRequest {
+        source: serving(),
+        target: group(),
+        attempt: attempt(),
+        generation: 5,
+        parent: 17,
+        place: 18,
+        tenant: "t".into(),
+        image: b"i".to_vec(),
+        keys: vec!["k".into()],
+        job: b"j".to_vec(),
+    });
+    let wire = hex(
+        "2b0000000100000067030000000000000001000000070000000000000001000000670300000000000000080706050403020118171615141312110500000000000000110000000000000012000000000000000100000074010000006901000000010000006b010000006a",
+    );
+    assert_eq!(found.encode(), wire);
+    assert_eq!(Request::decode(&wire).unwrap(), found);
+    let founded = Event::BucketForkFounded(attempt(), 5, 18, b"x".to_vec());
+    let expected =
+        hex("3100000008070605040302011817161514131211050000000000000012000000000000000100000078");
+    assert_eq!(founded.encode(), expected);
+    assert_eq!(Event::decode(&expected).unwrap(), founded);
 }

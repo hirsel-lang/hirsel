@@ -447,7 +447,12 @@ impl DirectoryForks {
             if let Some(reader) = job.reading {
                 let mut reply = reader.digest.to_vec();
                 reply.extend(answer);
-                return Some(Event::ForkPointRead(job.attempt, job.generation, reply));
+                return Some(match reader.founding {
+                    Some(place) => {
+                        Event::BucketForkFounded(job.attempt, job.generation, place, reply)
+                    }
+                    None => Event::ForkPointRead(job.attempt, job.generation, reply),
+                });
             }
             if answer.starts_with(&job.generation.to_le_bytes())
                 && job
@@ -458,12 +463,13 @@ impl DirectoryForks {
                 return Some(Event::ForkRan(job.attempt, job.generation, answer));
             }
         }
-        if job.reading.is_some() {
-            return Some(Event::ForkPointRead(
-                job.attempt,
-                job.generation,
-                Vec::new(),
-            ));
+        if let Some(reader) = job.reading {
+            return Some(match reader.founding {
+                Some(place) => {
+                    Event::BucketForkFounded(job.attempt, job.generation, place, Vec::new())
+                }
+                None => Event::ForkPointRead(job.attempt, job.generation, Vec::new()),
+            });
         }
         Some(Event::ForkRan(job.attempt, job.generation, Vec::new()))
     }

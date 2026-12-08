@@ -1,0 +1,391 @@
+// The Bucket founder ledger. The pin opens the row; the plan runs on the parent
+// with read-only keys and returns the founder's write keys. The found dispatch
+// waits for the Fleet's held number and charges P and those keys first, so no
+// founder grant names a key the ledger does not own.
+type BucketFounder: codec + send {
+    keys: Option[List[String]],
+    place: u64,
+    charged: List[String],
+    founded: Option[(store.Claim, Bytes)],
+    failed: Option[places.ForkRefused],
+}
+
+fn opened_founder() -> BucketFounder {
+    BucketFounder(keys: None, place: 0, charged: [], founded: None, failed: None)
+}
+
+fn fork_assembly(line: ClassRow, job: ForkJob) -> Option[Bytes] {
+    match view job.handoff.grant.template {
+        Some(recipe) => {
+            let at = held_template(line, recipe)?
+            Some(clone(line.published[at].assembly))
+        },
+        None => {
+            let Some(image) = view line.image else {
+                return None
+            }
+            Some(clone(image.assembly))
+        },
+    }
+}
+
+fn founder_job(plan: store.ForkRestorePlan, job: ForkJob, source: GroupRow) -> Bytes {
+    plan_bytes(runner.BucketFounderJob(
+        attempt: plan.attempt,
+        generation: job.incarnation,
+        plan: clone(plan),
+        resident: place_planned_bytes(source),
+        capture: job.capture_bytes,
+        reseal: job.reseal_bytes,
+    ))
+}
+
+fn charges_all(charged: List[String], keys: List[String]) -> bool {
+    for key in keys {
+        let mut found = false
+        for have in charged {
+            if have == key {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+// Record P and every planned key before the grant can be issued. A re-plan after
+// lost scratch only adds keys; the debt never forgets a key once charged.
+fn charge_founder(
+    mut tx: store.Tx,
+    t: Tables,
+    tag: Bytes,
+    place: u64,
+    keys: List[String],
+) -> Result[bool, Refused] {
+    let Some(take row) = st(store.fetch(tx, t.bucket_founders, tag))? else {
+        return Ok(false)
+    }
+    let Some(IssuedNumber(q, Some(_))) = st(store.fetch(tx, t.fork_numbers, tag))? else {
+        return Ok(false)
+    }
+    if q.place != place || (row.place != 0 && row.place != place) || row.keys != Some(clone(keys)) {
+        return Ok(false)
+    }
+    let mut debt = take row
+    debt.place = place
+    for key in keys {
+        if !charges_all(debt.charged, [string.from(key)]) {
+            list.push(mut debt.charged, string.from(key))
+        }
+    }
+    st(store.put(mut tx, t.bucket_founders, tag, take debt))?
+    Ok(true)
+}
+
+type FounderWork {
+    child: launcher.Child,
+    target: launcher.Group,
+    parent: u64,
+    tenant: String,
+    image: Bytes,
+    job: Bytes,
+    founder: BucketFounder,
+    held: Option[u64],
+}
+
+fn founder_work(h: Host, tag: Bytes) -> Result[Option[FounderWork], Refused] waits {
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let Some(saved) = st(store.get(rd, snap, h.t.bucket_fork_sources, tag))? else {
+        return Ok(None)
+    }
+    let Some(founder) = st(store.get(rd, snap, h.t.bucket_founders, tag))? else {
+        return Ok(None)
+    }
+    let Some(plan) = view saved.pinned else {
+        return Ok(None)
+    }
+    let Some(child) = view saved.issued else {
+        return Ok(None)
+    }
+    let Some((parent, _, _, _)) = saved.holder else {
+        return Ok(None)
+    }
+    let Serving(gen) = child.role else {
+        return Ok(None)
+    }
+    if serving_ready(h, saved.query.group) != Some(gen) || option.is_some(saved.refusal) {
+        return Ok(None)
+    }
+    let Some(job) = st(store.get(rd, snap, h.t.fork_jobs, saved.destination))? else {
+        return Ok(None)
+    }
+    if option.is_some(job.refusal) {
+        return Ok(None)
+    }
+    let source = st(store.get(rd, snap, h.t.groups, job.handoff.intent.source))? ?=> |_| Unknown
+    let line = st(store.get(rd, snap, h.t.classes, saved.class))? ?=> |_| Retiring
+    let image = fork_assembly(line, job) ?=> |_| Unknown
+    let held = match st(store.get(rd, snap, h.t.fork_numbers, tag))? {
+        Some(IssuedNumber(q, Some(_))) => Some(q.place),
+        _ => None,
+    }
+    Ok(Some(FounderWork(
+        child: clone(child),
+        target: group_of(saved.destination, job.incarnation),
+        parent,
+        tenant: string.from(job.handoff.grant.tenant),
+        image: take image,
+        job: founder_job(plan, job, source),
+        founder: take founder,
+        held,
+    )))
+}
+
+// One dispatch for the attempt's current step. A plan needs only the pin; a
+// found dispatch needs the held number and is charged in its own transaction
+// before the request leaves.
+fn dispatch_founder(
+    mut h: Host,
+    tag: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let Some(work) = founder_work(h, tag)? else {
+        return Ok(())
+    }
+    let FounderWork(
+        child: take child,
+        target: take target,
+        parent: parent,
+        tenant: take tenant,
+        image: take image,
+        job: take job,
+        founder: founder,
+        held: held,
+    ) = work
+    let f = view founder
+    if option.is_some(f.founded) || option.is_some(f.failed) {
+        return Ok(())
+    }
+    let (place, keys) = match view f.keys {
+        None => {
+            let none: List[String] = list.new()
+            (0u64, take none)
+        },
+        Some(keys) => {
+            let Some(p) = held else {
+                return Ok(())
+            }
+            if f.place != p || !charges_all(f.charged, keys) {
+                let made = store.run(
+                    mut h.db,
+                    None,
+                    (store.copy_env(h.t), clone(tag), p, clone(keys)),
+                    fn(
+                        mut tx: store.Tx,
+                        e: (Tables, Bytes, u64, List[String]),
+                    ) -> Result[bool, Refused] {
+                        charge_founder(mut tx, e.0, e.1, e.2, clone(e.3))
+                    },
+                )
+                if !decided(mut h, take made)? {
+                    return Ok(())
+                }
+            }
+            (p, clone(keys))
+        },
+    }
+    let a = launcher.Attempt(hi: list.word_le(tag, 0), lo: list.word_le(tag, 8))
+    list.push(
+        mut out,
+        FoundBucketFork(
+            take child,
+            take target,
+            a,
+            h.node.incarnation,
+            parent,
+            place,
+            take tenant,
+            take image,
+            take keys,
+            take job,
+        ),
+    )
+    Ok(())
+}
+
+// Terminal founder refusal: the job answers AfterPin, and the drain reclaims the
+// founder's scratch before the worker and byte reservations are released.
+fn refuse_bucket_founder(
+    mut tx: store.Tx,
+    t: Tables,
+    tag: Bytes,
+    destination: String,
+    why: places.ForkRefused,
+) -> Result[(), Refused] {
+    let Some(take job) = st(store.fetch(tx, t.fork_jobs, destination))? else {
+        return Ok(())
+    }
+    if option.is_some(job.refusal) {
+        return Ok(())
+    }
+    let tenant = string.from(job.handoff.grant.tenant)
+    let mut u = usage_of(tx, t, tenant)?
+    u.groups -= 1u64
+    if let Some(holder) = st(store.fetch(tx, t.bucket_readers, tag))? {
+        st(store.put(
+            mut tx,
+            t.fork_cleanup,
+            tag,
+            ForkCleanup(
+                tenant: string.from(tenant),
+                source: clone(holder),
+                target: group_of(destination, job.incarnation),
+                expected: job.source_store,
+                capture: job.capture_bytes,
+                reseal: job.reseal_bytes,
+                fenced: true,
+                discard_destination: false,
+            ),
+        ))?
+    } else {
+        u.fork_workers -= 1
+        u.fork_capture_bytes -= job.capture_bytes
+        u.fork_reseal_bytes -= job.reseal_bytes
+    }
+    st(store.put(mut tx, t.usage, tenant, take u))?
+    let mut failed = take job
+    failed.refusal = Some(AfterPin(clone(why)))
+    st(store.put(mut tx, t.fork_jobs, destination, take failed))
+}
+
+fn record_founder(
+    mut h: Host,
+    attempt: launcher.Attempt,
+    generation: u64,
+    place: u64,
+    raw: Bytes,
+) -> Result[bool, Refused] waits {
+    if generation != h.node.incarnation || list.len(raw) <= 32 {
+        return Ok(false)
+    }
+    let tag = attempt_bytes(attempt)
+    let Some(work) = founder_work(h, tag)? else {
+        return Ok(false)
+    }
+    if list.slice(raw, 0, 32) != digest_of(work.job) {
+        return Ok(false)
+    }
+    let co: std.codec.Codec[runner.BucketFoundation] = std.codec.of()
+    let outcome = std.codec.decode(co, list.slice(raw, 32, list.len(raw))) ?=> |_| Unknown
+    let mut f = clone(work.founder)
+    if option.is_some(f.founded) || option.is_some(f.failed) {
+        return Ok(false)
+    }
+    let mut refused: Option[places.ForkRefused] = None
+    match take outcome {
+        BucketWriteKeys(take keys) => {
+            if place != 0 || option.is_some(f.keys) || list.len(keys) == 0 {
+                return Ok(false)
+            }
+            f.keys = Some(take keys)
+        },
+        BucketFounded(claim, describe) => {
+            if place == 0 || place != f.place {
+                return Ok(false)
+            }
+            f.founded = Some((claim, describe))
+        },
+        // The founder's scratch is gone; plan the same point again and charge any new key.
+        ReadPinnedSource => {
+            if place == 0 || place != f.place {
+                return Ok(false)
+            }
+            f.keys = None
+        },
+        BucketFoundationRefused(why) => {
+            if place != 0 && place != f.place {
+                return Ok(false)
+            }
+            f.failed = Some(clone(why))
+            refused = Some(why)
+        },
+    }
+    let rd = st(store.reader(h.db))?
+    let saved = st(store.get(rd, store.snapshot(h.db), h.t.bucket_fork_sources, tag))?
+        ?=> |_| Unknown
+    let made = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), clone(tag), take f, take refused, string.from(saved.destination)),
+        fn(
+            mut tx: store.Tx,
+            e: (Tables, Bytes, BucketFounder, Option[places.ForkRefused], String),
+        ) -> Result[(), Refused] {
+            st(store.put(mut tx, e.0.bucket_founders, e.1, clone(e.2)))?
+            if let Some(why) = view e.3 {
+                refuse_bucket_founder(mut tx, e.0, e.1, string.from(e.4), clone(why))?
+            }
+            Ok(())
+        },
+    )
+    decided(mut h, take made)?
+    Ok(true)
+}
+
+fn bucket_fork_founded(
+    mut h: Host,
+    attempt: launcher.Attempt,
+    generation: u64,
+    place: u64,
+    raw: Bytes,
+    mut out: List[launcher.Request],
+) waits {
+    let next = match record_founder(mut h, attempt, generation, place, raw) {
+        Ok(true) => dispatch_founder(mut h, attempt_bytes(attempt), mut out),
+        Ok(false) => Ok(()),
+        Error(why) => Error(why),
+    }
+    if let Error(Store(Poisoned(_))) = next {
+        fail_catalog(mut h)
+    }
+}
+
+fn next_founder(h: Host, after: Option[Bytes]) -> Result[Option[Bytes], Refused] waits {
+    let rd = st(store.reader(h.db))?
+    let first: store.Bound[Bytes] = match after {
+        Some(tag) => Excluded(clone(tag)),
+        None => Unbounded,
+    }
+    let snap = store.snapshot(h.db)
+    let mut scan = st(store.scan(rd, snap, h.t.bucket_founders, take first, Unbounded))?
+    if let Some((tag, _)) = st(store.next(rd, mut scan))? {
+        return Ok(Some(take tag))
+    }
+    // Wrap, so a lone row is driven on every tick rather than every other one.
+    let mut again = st(store.scan(rd, snap, h.t.bucket_founders, Unbounded, Unbounded))?
+    let Some((tag, _)) = st(store.next(rd, mut again))? else {
+        return Ok(None)
+    }
+    Ok(Some(take tag))
+}
+
+// A lost founder reply, a restart or a held number after the plan re-drives
+// the same step; the launcher runs one founder at a time and refuses the rest.
+fn schedule_bucket_founder(mut h: Host, mut out: List[launcher.Request]) waits {
+    match next_founder(h, h.scheduler.founder_after) {
+        Ok(Some(take tag)) => {
+            if let Error(Store(Poisoned(_))) = dispatch_founder(mut h, tag, mut out) {
+                fail_catalog(mut h)
+            }
+            h.scheduler.founder_after = Some(take tag)
+        },
+        Ok(None) => {
+            h.scheduler.founder_after = None
+        },
+        Error(Store(Poisoned(_))) => fail_catalog(mut h),
+        Error(_) => (),
+    }
+}

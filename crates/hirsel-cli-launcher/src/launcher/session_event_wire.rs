@@ -1,5 +1,21 @@
 use super::*;
 
+/// One Bucket founder dispatch. Place 0 plans on the parent with read-only keys;
+/// Place P founds the reserved child with a grant for exactly `keys`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BucketFounderRequest {
+    pub source: Child,
+    pub target: Group,
+    pub attempt: Attempt,
+    pub generation: u64,
+    pub parent: u64,
+    pub place: u64,
+    pub tenant: String,
+    pub image: Vec<u8>,
+    pub keys: Vec<String>,
+    pub job: Vec<u8>,
+}
+
 impl Wire for ForkPointRequest {
     fn put(&self, w: &mut Writer) {
         self.source.put(w);
@@ -22,6 +38,36 @@ impl Wire for ForkPointRequest {
             tenant: r.string()?,
             image: r.bytes()?,
             selection: r.bytes()?,
+        })
+    }
+}
+
+impl Wire for BucketFounderRequest {
+    fn put(&self, w: &mut Writer) {
+        self.source.put(w);
+        self.target.put(w);
+        self.attempt.put(w);
+        w.u64(self.generation);
+        w.u64(self.parent);
+        w.u64(self.place);
+        w.bytes(self.tenant.as_bytes());
+        w.bytes(&self.image);
+        w.strings(&self.keys);
+        w.bytes(&self.job);
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            source: Child::get(r)?,
+            target: Group::get(r)?,
+            attempt: Attempt::get(r)?,
+            generation: r.u64()?,
+            parent: r.u64()?,
+            place: r.u64()?,
+            tenant: r.string()?,
+            image: r.bytes()?,
+            keys: r.strings()?,
+            job: r.bytes()?,
         })
     }
 }
@@ -311,6 +357,8 @@ session_wire!(Event, "event tag", w, r;
     } => Self::DevEdit(r.u64()?, Child::get(r)?, HostCommand::get(r)?),
     48 => ForkPointRead(a, g, raw) { a.put(w); w.u64(*g); w.bytes(raw); }
         => Self::ForkPointRead(Attempt::get(r)?, r.u64()?, r.bytes()?),
+    49 => BucketForkFounded(a, g, p, raw) { a.put(w); w.u64(*g); w.u64(*p); w.bytes(raw); }
+        => Self::BucketForkFounded(Attempt::get(r)?, r.u64()?, r.u64()?, r.bytes()?),
     47 => InstalledHubBindings(child, table) { child.put(w); w.bytes(table); }
         => Self::InstalledHubBindings(Child::get(r)?, super::mode::binding_bytes(r)?),
 );
