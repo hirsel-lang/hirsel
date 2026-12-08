@@ -481,13 +481,16 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
     hub_addr = free_address()
     sidecar_addr = free_address()
 
+    hub_args = ["--banner", "golden-stack"]
+    if hub_calls_only:
+        hub_args.extend(["--routes", "wire"])
     member_settings = [
         "--set",
         f"deploy.listen.hub={hub_addr}",
         "--set",
         f"deploy.listen.sidecar={sidecar_addr}",
         "--set",
-        'deploy.arguments.hub=["--banner","golden-stack"]',
+        f"deploy.arguments.hub={json.dumps(hub_args)}",
         "--set",
         'deploy.arguments.sidecar=["--tag","sidecar-stack"]',
     ]
@@ -514,7 +517,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
     roots_by_name = {row["group"]: row for row in offline["result"]["roots"]}
     assert set(roots_by_name) == {"hub", "sidecar"}, roots_by_name
     for group_name, addr, front_host, expected_args in (
-        ("hub", hub_addr, "hub.golden.test", ["--banner", "golden-stack"]),
+        ("hub", hub_addr, "hub.golden.test", hub_args),
         ("sidecar", sidecar_addr, "sidecar.golden.test", ["--tag", "sidecar-stack"]),
     ):
         row = roots_by_name[group_name]
@@ -626,12 +629,13 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
         child_module = state / "objects/modules" / item["assembly"]
 
         # 6. Live HTTP + WebSocket on Dedicated Hub, Packed Root (`sidecar`), and Packed Class Child.
-        info_v1 = http_json(f"http://{hub_addr}/info")
-        assert info_v1 == {
-            "version": "v1",
-            "banner": "golden-stack",
-            "hmac": expected_hmac("v1", "golden-stack"),
-        }, info_v1
+        if not hub_calls_only:
+            info_v1 = http_json(f"http://{hub_addr}/info")
+            assert info_v1 == {
+                "version": "v1",
+                "banner": "golden-stack",
+                "hmac": expected_hmac("v1", "golden-stack"),
+            }, info_v1
 
         assert ws_call(hirsel, env, hub_image, hub_url, "main/put_note", json.dumps(["k1", "hello-v1"])) == "v1:hello-v1"
         got_note = ws_query(hirsel, env, hub_image, hub_url, "main/get_note", "k1")
@@ -641,11 +645,23 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
         assert ws_query(hirsel, env, sidecar_module, sidecar_url, "main/total") == 7
         assert ws_query(hirsel, env, sidecar_module, sidecar_url, "main/version") == "sidecar-v1"
 
-        spawned = http_json(
-            f"http://{hub_addr}/spawn",
-            method="POST",
-            headers={"X-Item-Key": ITEM_KEY, "X-Item-Seed": ITEM_SEED},
-        )
+        def spawn_item(process):
+            if hub_calls_only:
+                kind, base = ws_granted(hirsel, env, hub_image, hub_url, "main/create_item",
+                                        json.dumps([process, ITEM_KEY, ITEM_SEED]))
+                return {"status": kind, "base": base}
+            headers = {"X-Item-Key": ITEM_KEY, "X-Item-Seed": ITEM_SEED}
+            if process:
+                headers["X-Item-Room"] = "process"
+            return http_json(f"http://{hub_addr}/spawn", method="POST", headers=headers)
+
+        def session_rows():
+            if hub_calls_only:
+                rows = ws_granted(hirsel, env, hub_image, hub_url, "main/list_sessions")
+                return [{"key": key, "base": base} for key, base in rows]
+            return http_json(f"http://{hub_addr}/children", headers={"X-Sessions": "1"})
+
+        spawned = spawn_item(False)
         assert spawned["status"] == "created", spawned
         match = re.search(r"(/place/[^/]+)/hirsel$", spawned["base"])
         assert match is not None, spawned
@@ -656,20 +672,20 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
         seed_v1 = ws_granted(hirsel, env, child_module, child_url, "main/get_seed")
         assert seed_v1 == ["v1", ITEM_KEY, ITEM_SEED], seed_v1
 
-        process = http_json(
-            f"http://{hub_addr}/spawn", method="POST",
-            headers={"X-Item-Key": ITEM_KEY, "X-Item-Seed": ITEM_SEED, "X-Item-Room": "process"},
-        )
+        process = spawn_item(True)
         assert process["status"] == "created", process
         process_prefix = re.search(r"(/place/[^/]+)/hirsel$", process["base"]).group(1)
-        wait_ready(hub_addr, prefix=process_prefix, on_fail=diag)
+        process_status = wait_ready(hub_addr, prefix=process_prefix, on_fail=diag)
+        process_image = state / "objects/images" / process_status["digest"]
         births = [prefix.rsplit("/", 1)[1] for prefix in (child_prefix, process_prefix)]
         assert births[0] != births[1]
         sessions = {}
         def hub_status_now():
             return run_json(hirsel, env, "status", "--group", "hub", "--json")["result"]
 
-        for prefix, birth, forged in zip((child_prefix, process_prefix), births, reversed(births)):
+        for prefix, artifact, birth, forged in zip(
+            (child_prefix, process_prefix), (child_module, process_image), births, reversed(births),
+        ):
             if hub_calls_only:
                 # The child has a cached registration. Waking it via its own Front
                 # does not warm the owning Hub. Observe placement while it serves.
@@ -680,7 +696,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
                 assert holders and (holders <= pack if prefix == child_prefix else holders.isdisjoint(pack)), (holders, pack)
                 cold = until("Hub never parked before child call", lambda: (row if (row := hub_status_now())["health"] == "Cold" else None))
             answer = ws_granted(
-                hirsel, env, child_module, f"ws://{hub_addr}{prefix}/hirsel", "main/ask_hub", forged,
+                hirsel, env, artifact, f"ws://{hub_addr}{prefix}/hirsel", "main/ask_hub", forged,
             )
             assert answer[:2] == [birth, forged], answer
             session_key = (bytes([41]) + birth.encode("ascii") + b"\x02s1").hex()
@@ -688,7 +704,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
             if hub_calls_only:
                 after = hub_status_now()
                 assert int(after["generation"]) == int(cold["generation"]) + 1, (cold, after)
-        observed = http_json(f"http://{hub_addr}/children", headers={"X-Sessions": "1"})
+        observed = session_rows()
         assert {r["key"]: r["base"].split("/")[-2] for r in observed} == sessions, observed
         assert len(set(sessions.values())) == 2
         if hub_calls_only:
@@ -696,7 +712,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
             key = (births[0] + "/debit-1").encode().hex()
 
             def reserved_birth():
-                rows = http_json(f"http://{hub_addr}/children", headers={"X-Sessions": "1"})
+                rows = session_rows()
                 return next((row["base"] for row in rows if row["key"] == key), None)
 
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -713,7 +729,7 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
             assert reserved_birth() == first
             explicit = ws_granted(hirsel, env, child_module, child_url, "main/ask_hub", "debit-1")
             assert explicit == [births[0], "debit-1", "reserved"], explicit
-            rows = http_json(f"http://{hub_addr}/children", headers={"X-Sessions": "1"})
+            rows = session_rows()
             assert len(rows) == 3 and [r["base"] for r in rows if r["key"] == key] == [first], rows
             mark("reply loss returned InDoubt and the explicit retry preserved the single reservation")
             return
