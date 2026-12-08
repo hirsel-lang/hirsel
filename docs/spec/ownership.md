@@ -1201,7 +1201,7 @@ after a failure ([FAIL-7](failure.md#fail-7-one-owner-per-survivor)).
 
 | row | operation | success | failure | owner after failure |
 |---|---|---|---|---|
-| T1.1 | `T(a: take a, b: e)` | fields evaluated left to right into temporaries; value L, stored inline; nothing admitted | `e` fails | earlier temporaries dropped in reverse by statement cleanup; prop |
+| T1.1 | `T(a: take a, b: e)` | fields evaluated left to right as written into temporaries, each stored as its field; value L, stored inline; nothing admitted | `e` fails | earlier temporaries dropped in reverse by statement cleanup; prop |
 | T1.2 | a resource literal | as T1.1, then `chg` (commit) | `e` fails; `chg` refused | `e`: as T1.1. Refused: nothing admitted, cleaned or run; the value `Error((c, F))` owns `F`: its one field, or the tuple of all its fields in declaration order; with no fields, `Error(c)` |
 | T1.2a | an owning closure | as T1.1, then `chg` (commit), then captures moved into the environment | `e` fails; `chg` refused | `e`: as T1.1. Refused: failure `Capacity` before any capture moves; the captures stay in their slots for the cleanup; prop |
 | T1.3 | `box.new(take x)`, `rc.new(take x)` | `chg` (commit), then `x` moved into the new node, count 1 for `rc`; no block `x` owns is freed | `chg` refused: failure `Capacity` | `x` a statement temporary, dropped by the cleanup; prop |

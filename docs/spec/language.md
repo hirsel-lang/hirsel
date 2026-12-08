@@ -3,7 +3,7 @@
 ### LANG-6: Evaluation order
 
 Evaluation is strictly left to right: a call's arguments, then the call; a construction's
-fields; an operator's operands; an assignment's place, then its value
+operands as written, whatever their fields' declaration order; an operator's operands; an assignment's place, then its value
 ([OWN-12](ownership.md#own-12-assignment)). `&&` and `||` skip their right operand when the
 left decides. A temporary lives to the end of its statement; in the condition of an `if` or
 `while`, it ends when the condition has been evaluated, before a branch or the loop body
@@ -286,16 +286,20 @@ continues the chain in the member whose definition identity is least, as
 needs its parentheses: `type Unit = Unit` has a type on its right, so it is an alias of
 itself and refused by that rule, and a one-variant type named like its variant is
 `type Unit = Unit()`. Payloads are all
-labelled or all positional. A record is constructed with every field labelled, in
-declaration order, `P(x: 1, y: 2)`, a field with a default
+labelled or all positional. A record is constructed with every live field labelled
+exactly once, in any order, `P(x: 1, y: 2)` or `P(y: 2, x: 1)`, a field with a default
 ([SEM-10](semantics.md#sem-10-codecs)) included; a variant with labels exactly when its payloads are
-labelled; labels appear in no other call. A labelled argument whose expression is a local of
+labelled; labels appear in no other call. A label selects a field, not a position: the
+operands are evaluated in written order ([LANG-6](#lang-6-evaluation-order)) and each is
+stored as its field, so the value, its layout, its codec bytes and its drop order are those
+of the declaration whatever order is written. A labelled argument whose expression is a local of
 the same name may be written as that name alone, **punned**: in a call of a record or of a
 labelled variant, a bare name `x` is `x: x`, so with locals `x` and `y`, `Point(x, y)` is
-`Point(x: x, y: y)` and `Point(x, y: 0)` mixes the two. The pun names a field, so the
-declaration-order rule applies to it as written; any other unlabelled argument of a
-labelled constructor, `Point(x + 1, y)`, is refused here, at that argument, and a positional
-payload is never punned. Patterns pun the same way ([LANG-17](#lang-17-match)). The representation keyword (`resource`,
+`Point(x: x, y: y)` and `Point(y, x: 0)` mixes the two. A labelled construction is refused
+here, before any operand runs, at its first label that names no live field (a removed field
+included), at the second label of a field, or at an unlabelled argument that is not a pun,
+`Point(x + 1, y)`; otherwise, at its `)`, when a field is missing. A positional payload is
+never punned and keeps its count and order. Patterns pun the same way ([LANG-17](#lang-17-match)). The representation keyword (`resource`,
 `scoped`), the `@compact` attribute, or their absence is fixed by the definition
 ([OWN-1](ownership.md#own-1-representation-is-declared-once)). A nominal type's identity is
 its definition path; two definitions with equal fields are different types.
@@ -316,6 +320,14 @@ fn up(x: i64, y: i64) -> Point { Point(x, y: y + 1) }
 ```hirsel
 type Point { x: i64, y: i64 }
 fn up(x: i64, y: i64) -> Point { Point(x, y + 1) }      // refused: LANG-9, y + 1 is not a pun
+```
+```hirsel
+type Point { x: i64, y: i64 }
+fn flip(x: i64, y: i64) -> Point { Point(y: x, x: y) }
+```
+```hirsel
+type Point { x: i64, y: i64 }
+fn twice(x: i64) -> Point { Point(x, x: 0) }             // refused: LANG-9, x is labelled twice
 ```
 
 ### LANG-10: Built-in types

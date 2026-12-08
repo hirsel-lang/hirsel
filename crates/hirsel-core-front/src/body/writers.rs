@@ -632,10 +632,14 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 );
                 return None;
             };
-            let k = fields.len();
-            if args.len() != k {
-                let at = self.span(args.get(k).copied().unwrap_or(a));
-                self.refuse_arity_at(at, args.len(), k, format!("expected {k} arguments"));
+            let plan = self.field_plan(a, fields, labelled, args)?;
+            // A streaming writer writes each field once at its final offset (MEM-4).
+            if let Some(s) = plan.iter().enumerate().find(|(i, s)| s.field != *i) {
+                let (field, at) = (&fields[s.0].name, s.1.arg);
+                let message = format!(
+                    "an emitted literal writes its fields in declaration order; `{field}` is next"
+                );
+                self.refuse("MEM-4", at, message);
                 return None;
             }
             let ftys = self.compact_fields(ty, case);
@@ -657,9 +661,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 let blob = self.state_blob(state, a)?;
                 self.store_at(blob, at, tag, a)?;
             }
-            for (i, (&e, f)) in args.iter().zip(fields).enumerate() {
-                let e = self.constructor_argument(e, f, labelled)?;
-                self.write_operand(state, writer, ftys[i], e, sinks)?;
+            for s in plan {
+                self.write_operand(state, writer, ftys[s.field], s.operand, sinks)?;
             }
             return Some(());
         }
@@ -1582,31 +1585,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             && g.path.0.modules == ["dest"]
             && g.path.0.name == "put"
     }
-    /// The literal arguments of `fields`, their labels checked (LANG-9, LANG-11).
-    fn literal_args(
-        &mut self,
-        a: NodeId,
-        fields: &[crate::decls::FieldDecl],
-        labelled: bool,
-        args: &[NodeId],
-    ) -> Option<Vec<NodeId>> {
-        let k = fields.len();
-        if args.len() != k {
-            let at = self.span(args.get(k).copied().unwrap_or(a));
-            self.refuse_arity_at(at, args.len(), k, format!("expected {k} arguments"));
-            return None;
-        }
-        let mut out = Vec::with_capacity(k);
-        for (&e, f) in args.iter().zip(fields) {
-            out.push(self.constructor_argument(e, f, labelled)?);
-        }
-        Some(out)
-    }
     fn child_of(&mut self, ty: TyId) -> Option<TyId> {
         let child = self.p.core_decl("Child")?;
         Some(self.t.mk(TyKind::Adt(child, vec![ty])))
     }
-    /// Evaluate the operand `a` of a put's `ty` into `pieces`, left to right (MEM-4).
+    /// Evaluate the operand `a` of a put's `ty` into `pieces` (MEM-4): a literal's
+    /// operands left to right as written, their pieces in declaration order.
     fn put_pieces(&mut self, ty: TyId, a: NodeId, pieces: &mut Vec<Piece>) -> Option<()> {
         let ty = self.bare(ty);
         if let Some((d, _)) = self.compact_adt(ty) {
@@ -1619,14 +1603,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 );
                 return None;
             };
-            let args = self.literal_args(a, fields, labelled, args)?;
+            let plan = self.field_plan(a, fields, labelled, args)?;
             let ftys = self.compact_fields(ty, case)?;
             if let Some(c) = case {
                 pieces.push(Piece::Tag(Self::tag_scalar(self.variant_cases(ty)?), c));
             }
-            for (fty, e) in ftys.into_iter().zip(args) {
-                self.put_pieces(fty, e, pieces)?;
+            let mut by_field: Vec<Vec<Piece>> = ftys.iter().map(|_| Vec::new()).collect();
+            for s in plan {
+                self.put_pieces(ftys[s.field], s.operand, &mut by_field[s.field])?;
             }
+            pieces.extend(by_field.into_iter().flatten());
             return Some(());
         }
         let typed = |cx: &mut Self, want: TyId| -> Option<ValueId> {

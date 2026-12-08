@@ -66,7 +66,8 @@ fn put(mut q: List[HostFile], take f: HostFile) {
 
 ### FAIL-4: Constructor temporaries
 
-A record or variant construction evaluates its field expressions left to right into
+A record or variant construction evaluates its field expressions left to right as written,
+whatever their fields' declaration order ([LANG-9](language.md#lang-9-nominal-types)), into
 statement temporaries; a resource literal then admits its charge. If a field expression fails, the completed temporaries are dropped by the
 statement's cleanup in reverse evaluation order, their finalizers included
 ([T1.1](ownership.md#own-26-the-transition-table)). If the admission fails, nothing is

@@ -14,6 +14,7 @@ mod body;
 mod callable;
 pub mod codec_decls;
 mod columns_check;
+mod constructor_fields;
 pub use columns_check::{ColumnsArgument, ColumnsCall, ColumnsChecks, columns_message};
 mod constants;
 mod recursion_decls;

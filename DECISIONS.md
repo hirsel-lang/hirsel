@@ -1,5 +1,9 @@
 # Hirsel decisions
 
+- **2026-12-08 · 01-F7.** A field label selects a field, not an argument position; every live field is still supplied exactly once.
+  Value constructors evaluate left to right and roll back completed operands in reverse evaluation order; finished layout, codec and drop order stay canonical.
+  Wire-evolution defaults are decode-only, and a streaming writer still writes each field once at its final offset.
+
 - **2026-12-08 · 01-F2.** `f::[T](args)` fixes a named function's type slots; `f[i](args)` indexes and calls.
   Explicit and inferred calls to the same instance share a key. PROG-9 `0x03` encodes header-occurring slots first,
   then phantom slots in declaration order, and only dictionaries for written bounds. Readers refuse `0x02`.

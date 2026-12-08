@@ -1,4 +1,5 @@
 use super::*;
+mod fields;
 mod tuple;
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
@@ -594,52 +595,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.out.constructor_types.insert(decl.path.clone());
         self.construct(n, d, case, fields, labelled, args, want)
     }
-    /// Resolve the label against the field and return the ordinary operand.
-    pub(super) fn constructor_argument(
-        &mut self,
-        arg: NodeId,
-        field: &crate::decls::FieldDecl,
-        labelled: bool,
-    ) -> Option<NodeId> {
-        let kind = self.kind(arg);
-        if !labelled {
-            if kind == NodeKind::LabelledArgument {
-                self.refuse_label(arg, None, "this payload is not labelled".to_owned());
-                return None;
-            }
-            return Some(arg);
-        }
-        let name = &field.name;
-        if kind == NodeKind::LabelledArgument {
-            if self.token_text(arg) == name {
-                return Some(self.kids(arg)[0]);
-            }
-            self.refuse_label(arg, Some(name), format!("expected the field `{name}` here"));
-        } else if kind == NodeKind::Path
-            && self.item.tree.node(arg).origin.tokens.len() == 1
-            && matches!(self.p.target(self.at, arg), Some(Target::Binder(_)))
-        {
-            let written = self.token_text(arg);
-            if written == name {
-                return Some(arg);
-            }
-            self.refuse_compared(
-                "LANG-9",
-                arg,
-                format!("{written}:"),
-                format!("{name}:"),
-                format!("expected the field `{name}` here"),
-            );
-        } else {
-            self.refuse_label(arg, Some(name), format!("the field `{name}` is labelled"));
-        }
-        None
-    }
     /// Check and build a value of declaration `d` (case `case` of a variant) from
-    /// `args`, one per field in declaration order, labelled exactly when `labelled`
-    /// (LANG-9). Type parameters are found as a call's are (LANG-11): the expected
-    /// type, then each field left to right, then the unsuffixed literals. Fields are
-    /// evaluated left to right (LANG-6) and the value is built in a new place.
+    /// `args`, labelled exactly when `labelled`, each label selecting its field in any
+    /// order (LANG-9). Type parameters are found as a call's are (LANG-11): the
+    /// expected type, then each operand left to right, then the unsuffixed literals.
+    /// Operands are evaluated left to right as written (LANG-6); each is installed by
+    /// its field's declared ordinal and the value is built in a new place.
     #[allow(clippy::too_many_arguments)]
     fn construct(
         &mut self,
@@ -668,16 +629,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return (ERROR, None);
         }
         let k = fields.len();
-        if args.len() < k {
-            let message = format!("expected {k} arguments");
-            self.refuse_arity_at(self.close_brace(n), args.len(), k, message);
+        let Some(plan) = self.field_plan(n, fields, labelled, args) else {
             return (ERROR, None);
-        }
-        if args.len() > k {
-            let message = format!("expected {k} arguments");
-            self.refuse_arity_at(self.span(args[k]), args.len(), k, message);
-            return (ERROR, None);
-        }
+        };
         let mut found: Vec<Option<TyId>> = vec![None; decl.generics.len()];
         let params: Vec<TyId> = (0..decl.generics.len() as u32)
             .map(|i| self.t.mk(TyKind::Param(i)))
@@ -710,12 +664,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let mut vals: Vec<Option<ValueId>> = vec![None; k];
         let mut later = vec![];
         let mut destination = None;
-        let mut field_places = Vec::new();
+        let mut field_places: Vec<Option<AddressId>> = vec![None; k];
         let can_place_fields = self.expression_destination(n).is_none() || !self.may_return(n);
-        for (i, (&a, f)) in args.iter().zip(fields).enumerate() {
-            let Some(e) = self.constructor_argument(a, f, labelled) else {
-                return (ERROR, None);
-            };
+        for supplied in &plan {
+            let (i, e) = (supplied.field, supplied.operand);
+            let f = &fields[i];
             let e = match self.kind(e) {
                 NodeKind::StepsArgument if !labelled => {
                     self.refuse_compared(
@@ -758,7 +711,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                             self.inst(Inst::SetCase { address: to, case }, n);
                         }
                         let address = self.field_destination(to, &[field_step(case, i)], field, e);
-                        field_places.push((i, address));
+                        field_places[i] = Some(address);
                         Some(address)
                     } else {
                         None
@@ -816,7 +769,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             return (ERROR, None);
         }
-        for (i, &arg) in args.iter().enumerate() {
+        for supplied in &plan {
+            let (i, arg) = (supplied.field, supplied.arg);
             let child = if matches!(
                 self.kind(arg),
                 NodeKind::LabelledArgument | NodeKind::BytesArgument | NodeKind::StepsArgument
@@ -850,7 +804,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return (ty, None);
         }
         let to = destination.unwrap_or_else(|| self.result_place(ty, id, n));
-        let mut field_places = field_places.into_iter().peekable();
         if let Some(case) = case {
             self.inst(Inst::SetCase { address: to, case }, n);
         }
@@ -866,10 +819,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             if vals[i].is_none() {
                 return self.gap_ty(n, "this field value is not built");
             }
-            let at = if field_places.peek().is_some_and(|(field, _)| *field == i) {
-                field_places.next().unwrap().1
-            } else {
-                self.address(AddressBase::Address(to), &[field_step(case, i)], place, n)
+            let at = match field_places[i] {
+                Some(at) => at,
+                None => self.address(AddressBase::Address(to), &[field_step(case, i)], place, n),
             };
             self.install(at, r, vals[i], n);
         }

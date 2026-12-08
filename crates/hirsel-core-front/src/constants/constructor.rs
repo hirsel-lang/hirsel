@@ -1,4 +1,6 @@
 use super::*;
+use crate::constructor_fields::{Operand, PlanError, plan};
+use hirsel_core_resolve::{CausalRole, Cause};
 
 impl ConstCx<'_, '_> {
     pub(super) fn construct(
@@ -97,9 +99,51 @@ impl ConstCx<'_, '_> {
             _ => return self.fail(n, "a constant constructor needs a record or variant"),
         };
         let event_limits = self.p.event_limits_module(self.at, d);
-        if fields.len() != args.len() {
+        if !labelled && fields.len() != args.len() {
             return self.fail(n, "constant constructor argument count differs");
         }
+        // LANG-9: a manifest constant labels each field (it has no local to pun), in any
+        // order; its operands are evaluated as written and set by declared ordinal.
+        let operands: Vec<Operand<'_>> = args
+            .iter()
+            .map(|&arg| {
+                let node = item.tree.node(arg);
+                match node.token {
+                    Some(t) if node.kind == NodeKind::LabelledArgument => Operand::Labelled(
+                        item.tree.token_text(item.text, t),
+                        item.tree.children(arg)[0],
+                    ),
+                    _ => Operand::Other,
+                }
+            })
+            .collect();
+        let plan = match plan(&fields, labelled, args, &operands) {
+            Ok(plan) => plan,
+            Err(e) => {
+                let site = match e.at() {
+                    Some(arg) => self.p.site(self.at, arg),
+                    None => {
+                        let end = item.tree.node(n).origin.span.end;
+                        let close = hirsel_core_syntax::Span {
+                            start: end.saturating_sub(1),
+                            end,
+                        };
+                        self.p.site_span(self.at, close)
+                    }
+                };
+                let mut r = refusal("LANG-9", site, e.message());
+                if let PlanError::Duplicate { first, .. } = e {
+                    r.causal.push(Cause {
+                        site: self.p.site(self.at, first),
+                        role: CausalRole::ConflictsHere,
+                    });
+                } else if let Some((written, required)) = e.comparison() {
+                    r = r.with_comparison(written, required);
+                }
+                self.p.refusals.push(r);
+                return None;
+            }
+        };
         // LANG-12: without an expected type, the payloads fix the type arguments in
         // order; each payload whose field type is already closed is checked against it.
         let mut type_args: Vec<Option<TyId>> = match ty.map(|ty| self.p.types.kind(ty)) {
@@ -107,43 +151,9 @@ impl ConstCx<'_, '_> {
             _ => vec![None; decl.generics.len()],
         };
         let value = self.fields(UNIT, fields.len(), case);
-        for (i, (&arg, field)) in args.iter().zip(&fields).enumerate() {
-            let node = item.tree.node(arg);
-            let child = if labelled {
-                if node.kind != NodeKind::LabelledArgument
-                    || item.tree.token_text(item.text, node.token?) != field.name
-                {
-                    let written = if node.kind == NodeKind::LabelledArgument {
-                        format!("{}:", item.tree.token_text(item.text, node.token?))
-                    } else {
-                        "positional".to_owned()
-                    };
-                    self.p.refusals.push(
-                        refusal(
-                            "LANG-9",
-                            self.p.site(self.at, arg),
-                            "constant fields are labelled in declaration order",
-                        )
-                        .with_comparison(written, format!("{}:", field.name)),
-                    );
-                    return None;
-                }
-                item.tree.children(arg)[0]
-            } else {
-                if node.kind == NodeKind::LabelledArgument {
-                    let written = format!("{}:", item.tree.token_text(item.text, node.token?));
-                    self.p.refusals.push(
-                        refusal(
-                            "LANG-9",
-                            self.p.site(self.at, arg),
-                            "constant payload is positional",
-                        )
-                        .with_comparison(written, "positional"),
-                    );
-                    return None;
-                }
-                arg
-            };
+        for supplied in plan {
+            let (i, arg, child) = (supplied.field, supplied.arg, supplied.operand);
+            let field = &fields[i];
             let hint = closed(&self.p.types, field.ty, &type_args).then(|| {
                 let args: Vec<TyId> = type_args.iter().map(|x| x.unwrap_or(ERROR)).collect();
                 subst(&mut self.p.types, field.ty, &args)

@@ -129,7 +129,7 @@ offset of a complete `U`. In `L`, a `Link[V]` field takes a `Child[V]`; an inlin
 span field takes a view of a `String` or `List`, whose contents are copied; an inline compact
 field takes a nested literal. Every put, a separately put child of another compact type included, is encoded with the
 destination's `W`, whatever the literal's own declaration says. A put evaluates `L`'s
-fields left to right without writing, then checks each `Link` child's identity in
+fields left to right as written, in any label order (LANG-9), without writing, then checks each `Link` child's identity in
 depth-first field order, then the size and width, and only then writes. A child with
 another destination's identity, and a writer that returns such a root, fail with `Bounds`;
 the identity check comes before the size check. A put that does not
@@ -178,7 +178,10 @@ writer may be of any packed `U`, plain ones included. It is completed in one of 
 each giving the `Child[U]` of the complete value:
 
 - `emit(take w, x)` writes all of `U` in one operation: for a compact `U`, `x` is a
-  construction literal of `U`, written in declaration order; for a scalar, `bool` or
+  construction literal of `U`, written in declaration order, since each field is written
+  once at its final offset and an `emit(f)` operand may expose the fields before it; a
+  literal written in another order is refused here, at its first field out of order, which
+  is unlike `dest.put` and every other construction (LANG-9); for a scalar, `bool` or
   `char`, a value; for a plain tuple or record, its literal; for `Text`, a view of a
   `String`, whose bytes are copied after a fit check (`text.as_string` reads a `Text` as
   one); for `FixedSpan[T]`, a view of a `List[T]`. A field's operand in a literal may be
