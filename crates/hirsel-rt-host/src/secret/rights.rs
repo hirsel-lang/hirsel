@@ -789,7 +789,10 @@ pub unsafe fn inspect_streamed_bootstrap_for_test(wake: bool) -> io::Result<()> 
     let installed = unsafe { bootstrap(wake) }?.ok_or_else(refusal)?;
     let rights = &**installed;
     assert!(rights.seat.is_none());
-    assert!(RIGHTS.lock().unwrap().is_empty());
+    assert!(
+        RIGHTS.lock().is_ok_and(|rights| rights.is_empty()),
+        "public rights must be empty after streamed seat bootstrap"
+    );
     assert!(rights.has_endpoint());
     assert!(
         rights
