@@ -4,6 +4,7 @@ use super::{
 };
 use hirsel_core_layout::{Body as ShapeBody, FieldTy, Handle, Repr, TypeRef};
 mod binding;
+mod carriers;
 mod fails;
 mod wait;
 pub use wait::Wait;
@@ -52,6 +53,11 @@ pub enum RtPtr {
     CarrierOfByteCarriers,
     /// `Pointee::Place(PlaceTy::Declared(t))` where `t` is a `Seq` of `Handle::Secret` or records of `Handle::Secret` + plain scalars.
     CarrierOfSecrets,
+    /// `Pointee::Place(PlaceTy::Declared(t))` where `t` is a `Seq` of `Handle::Socket`.
+    CarrierOfSockets,
+    /// `Pointee::Place(PlaceTy::Declared(t))` where `t` is a byte carrier, or a `Seq` of
+    /// variant rows whose cases hold nothing or one byte carrier (`exec.narrow`'s `Form`).
+    ExecRuleArgument,
     /// `Pointee::Place(PlaceTy::Declared(t))` where `t` is a flat `Repr::Scoped` record of scalars, `Handle::Flow`, and `FieldTy::Ptr`.
     FlowRecord,
     /// `Pointee::Place(PlaceTy::Declared(t))` for a `Cause` row.
@@ -1320,50 +1326,6 @@ fn is_byte_carrier_row(module: &Module, mut id: TypeId) -> bool {
     false
 }
 
-fn is_secret_elem(module: &Module, field: &FieldTy) -> bool {
-    match field {
-        FieldTy::Handle(Handle::Secret) => true,
-        FieldTy::Inline(id) => {
-            let Some(shape) = module.types.get(id.index()) else {
-                return false;
-            };
-            let ShapeBody::Record(fields) = &shape.body else {
-                return false;
-            };
-            !fields.is_empty()
-                && fields.iter().all(|f| {
-                    matches!(f.ty, FieldTy::Handle(Handle::Secret))
-                        || is_plain_field(module, &f.ty, 0)
-                })
-        }
-        _ => false,
-    }
-}
-
-fn is_byte_carrier_elem(module: &Module, field: &FieldTy) -> bool {
-    match field {
-        FieldTy::Seq(inner) if **inner == FieldTy::Scalar(Scalar::U8) => true,
-        FieldTy::Inline(id) => {
-            if is_byte_carrier_row(module, TypeId(id.0)) {
-                return true;
-            }
-            let Some(shape) = module.types.get(id.index()) else {
-                return false;
-            };
-            let ShapeBody::Record(fields) = &shape.body else {
-                return false;
-            };
-            !fields.is_empty()
-                && fields.iter().all(|f| match &f.ty {
-                    FieldTy::Inline(inner) => is_byte_carrier_row(module, TypeId(inner.0)),
-                    FieldTy::Seq(inner) => **inner == FieldTy::Scalar(Scalar::U8),
-                    _ => false,
-                })
-        }
-        _ => false,
-    }
-}
-
 fn is_flow_record(module: &Module, id: TypeId) -> bool {
     let Some(shape) = module.types.get(id.index()) else {
         return false;
@@ -1566,39 +1528,11 @@ fn check_rt_ty(
                     Pointee::Place(PlaceTy::Declared(id)) => is_byte_carrier_row(module, id),
                     _ => false,
                 },
-                RtPtr::CarrierOfPlain => match *pt {
-                    Pointee::Place(PlaceTy::Declared(id)) => {
-                        let Some(FieldTy::Seq(elem)) =
-                            super::sequence_edge(&module.types, PlaceTy::Declared(id))
-                        else {
-                            return false;
-                        };
-                        is_plain_field(module, elem, 0)
-                    }
-                    _ => false,
-                },
-                RtPtr::CarrierOfByteCarriers => match *pt {
-                    Pointee::Place(PlaceTy::Declared(id)) => {
-                        let Some(FieldTy::Seq(elem)) =
-                            super::sequence_edge(&module.types, PlaceTy::Declared(id))
-                        else {
-                            return false;
-                        };
-                        is_byte_carrier_elem(module, elem)
-                    }
-                    _ => false,
-                },
-                RtPtr::CarrierOfSecrets => match *pt {
-                    Pointee::Place(PlaceTy::Declared(id)) => {
-                        let Some(FieldTy::Seq(elem)) =
-                            super::sequence_edge(&module.types, PlaceTy::Declared(id))
-                        else {
-                            return false;
-                        };
-                        is_secret_elem(module, elem)
-                    }
-                    _ => false,
-                },
+                RtPtr::CarrierOfPlain
+                | RtPtr::CarrierOfByteCarriers
+                | RtPtr::CarrierOfSecrets
+                | RtPtr::CarrierOfSockets
+                | RtPtr::ExecRuleArgument => carriers::admits(module, pred, pt),
                 RtPtr::FlowRecord => match *pt {
                     Pointee::Place(PlaceTy::Declared(id)) => is_flow_record(module, id),
                     _ => false,

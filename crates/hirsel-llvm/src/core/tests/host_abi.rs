@@ -10,10 +10,13 @@ pub(super) fn provider_source(op: HostOp) -> String {
             RtTy::Vector(v) => format!("v{}x{}", v.lanes(), v.lane().name()),
             RtTy::Ptr(RtPtr::Token(k)) => format!("ptr(token {})", text::token_kind(k)),
             RtTy::Ptr(RtPtr::ConnHandle) => "ptr(token client)".to_owned(),
-            RtTy::Ptr(RtPtr::ByteCarrier | RtPtr::CarrierOfPlain) => "ptr(place t0)".to_owned(),
+            RtTy::Ptr(RtPtr::ByteCarrier | RtPtr::CarrierOfPlain | RtPtr::ExecRuleArgument) => {
+                "ptr(place t0)".to_owned()
+            }
             RtTy::Ptr(RtPtr::PlainMut(_)) => "ptr(place t1)".to_owned(),
             RtTy::Ptr(RtPtr::CarrierOfByteCarriers) => "ptr(place t2)".to_owned(),
             RtTy::Ptr(RtPtr::CarrierOfSecrets) => "ptr(place t3)".to_owned(),
+            RtTy::Ptr(RtPtr::CarrierOfSockets) => "ptr(place t5)".to_owned(),
             RtTy::Ptr(RtPtr::ByteStorage | RtPtr::PlainReadBytes) => {
                 "ptr(storage seq u8)".to_owned()
             }
@@ -69,7 +72,7 @@ pub(super) fn provider_source(op: HostOp) -> String {
         format!("return {returned}")
     };
     format!(
-        "core v1\ntype t0 = own \"Bytes\" {{ data: seq u8 }}\ntype t1 = own \"Buf\" {{ data: array 64 u8 }}\ntype t2 = own \"BytesList\" {{ items: seq t0 }}\ntype t3 = own \"Secrets\" {{ items: seq secret }}\ntype t4 = scoped \"Flow\" {{ x: u64 }}\nstatic d0 = align 1 hex 00\nsig g0 = ({}) -> ({})\ninst n0 = tests@0/provider/{} [] []\nfn f0 = n0 g0 {{\nb0({}):\n {}\n {}\n}}\n",
+        "core v1\ntype t0 = own \"Bytes\" {{ data: seq u8 }}\ntype t1 = own \"Buf\" {{ data: array 64 u8 }}\ntype t2 = own \"BytesList\" {{ items: seq t0 }}\ntype t3 = own \"Secrets\" {{ items: seq secret }}\ntype t4 = scoped \"Flow\" {{ x: u64 }}\ntype t5 = own \"Sockets\" {{ items: seq socket }}\nstatic d0 = align 1 hex 00\nsig g0 = ({}) -> ({})\ninst n0 = tests@0/provider/{} [] []\nfn f0 = n0 g0 {{\nb0({}):\n {}\n {}\n}}\n",
         params.join(", "),
         results.join(", "),
         op.name(),

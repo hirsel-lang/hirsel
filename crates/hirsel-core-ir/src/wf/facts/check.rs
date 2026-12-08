@@ -631,7 +631,23 @@ impl<'a> Analysis<'a> {
             let Some(cur_at) = at.take() else { break };
             match *s {
                 Step::CaseField { case, field: f } => {
-                    let ok = st.mem.cases.get(&pl).is_some_and(|&(_, k)| k == case);
+                    // A one-case row has no other case whose layout `case_field 0`
+                    // could misread, so `Case(P, 0)` holds wherever it is typed. Behind
+                    // a storage pointer the walk is untyped and the row is the base's
+                    // stated one, the row `set_case` records its fact against.
+                    let row = match (&at, info.base) {
+                        (At::Declared(t), _) => Some(*t),
+                        (At::Untyped, AddressBase::Address(x)) if si == 0 => {
+                            match self.ats[x.index()].at {
+                                At::Declared(t) => Some(t),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let only_case =
+                        case == 0 && row.is_some_and(|t| self.variant_cases[t.index()] == Some(1));
+                    let ok = only_case || st.mem.cases.get(&pl).is_some_and(|&(_, k)| k == case);
                     need(ok, || {
                         format!(
                             "b{bi}: a{}: case_field {case} where the case is not known",

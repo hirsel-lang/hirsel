@@ -371,6 +371,48 @@ fn host_rows_preserve_handles_result_tags_and_mutated_carriers() {
     );
 }
 
+/// `host.udp_bind_group` fills a `List[UdpSocket]`, a carrier of socket handles, so its
+/// descriptor must admit one (it named a carrier of plain elements and refused every call).
+/// The constant `UdpOptions` lowers to a static one-case row read field by field.
+#[test]
+fn udp_bind_group_lowers_its_socket_list_and_constant_options_well_formed() {
+    let source = r#"const opts: UdpOptions = UdpOptions(slots: 32, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0)
+fn f(n: Net) -> u64 waits {
+        let mut members: List[UdpSocket] = list.new();
+        let at = Addr(ip: V4(127u8, 0u8, 0u8, 1u8), port: 4433u16);
+        let _ = host.udp_bind_group(n, at, opts, 2u16, Quic, mut members);
+        list.len(members)
+    }"#;
+    let (index, modules) = canonical(source);
+    let p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+    let (module, _) =
+        crate::SourceProgram::from_inputs(&index, &modules, |d| d.package_is("app", "1"));
+    hirsel_core_ir::wf::module(&module).unwrap();
+}
+
+/// `exec.narrow`'s rule argument is a byte carrier for every case but `Form`, whose
+/// argument is a `List[ArgToken]`; its descriptor named a byte carrier alone and
+/// refused every `Form` call as through another signature.
+#[test]
+fn exec_narrow_lowers_a_form_token_list_well_formed() {
+    let source = r#"fn f(e: Exec) -> bool {
+        let mut word: Bytes = list.new();
+        list.push(mut word, 115u8);
+        let mut form: List[ArgToken] = list.new();
+        list.push(mut form, Lit(take word));
+        list.push(mut form, Any);
+        list.push(mut form, Rest);
+        result.is_ok(exec.narrow(e, Form(program: "git", form: take form)))
+    }"#;
+    let (index, modules) = canonical(source);
+    let p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+    let (module, _) =
+        crate::SourceProgram::from_inputs(&index, &modules, |d| d.package_is("app", "1"));
+    hirsel_core_ir::wf::module(&module).unwrap();
+}
+
 #[test]
 fn string_views_empty_carriers_and_unique_ids_admit_nothing() {
     let source = r#"fn f() -> u64 {

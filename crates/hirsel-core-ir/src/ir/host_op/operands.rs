@@ -98,7 +98,15 @@ impl HostOp {
                 outcome,
             ),
             HostOp::NetNarrowResolve => (vec![v(u64_), v(bytes)], outcome),
-            HostOp::ExecNarrow => (vec![v(u64_), v(u32_), v(bytes), v(bytes)], outcome),
+            HostOp::ExecNarrow => (
+                vec![
+                    v(u64_),
+                    v(u32_),
+                    v(bytes),
+                    v(RtTy::Ptr(RtPtr::ExecRuleArgument)),
+                ],
+                outcome,
+            ),
             HostOp::UnixListen => (vec![v(u64_), v(bytes), v(bytes), v(u16_)], outcome),
             HostOp::UnixAccept | HostOp::RecvReady | HostOp::ExecWait => {
                 (vec![v(u64_), v(u8_), v(u64_), v(u64_)], outcome)
@@ -588,7 +596,7 @@ impl HostOp {
                 } else {
                     args.extend([v(word), v(word), v(word), v(word)]);
                     if self == Self::UdpBindGroup {
-                        args.extend([v(short), v(word), v(RtTy::Ptr(RtPtr::CarrierOfPlain))]);
+                        args.extend([v(short), v(word), v(RtTy::Ptr(RtPtr::CarrierOfSockets))]);
                     }
                 }
             }
