@@ -50,20 +50,19 @@ fn fork_cleanup_request(work: ForkCleanup, tag: Bytes, generation: u64) -> launc
 fn next_fork_cleanup(
     h: Host,
     after: Option[Bytes],
-) -> Result[Option[(Bytes, ForkCleanup)], Refused] waits {
+) -> Result[Option[(Bytes, ForkCleanup, bool)], Refused] waits {
     let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
     let first: store.Bound[Bytes] = match after {
         Some(tag) => Excluded(clone(tag)),
         None => Unbounded,
     }
-    let mut scan = st(store.scan(
-        reader,
-        store.snapshot(h.db),
-        h.t.fork_cleanup,
-        take first,
-        Unbounded,
-    ))?
-    st(store.next(reader, mut scan))
+    let mut scan = st(store.scan(reader, snap, h.t.fork_cleanup, take first, Unbounded))?
+    let Some((tag, work)) = st(store.next(reader, mut scan))? else {
+        return Ok(None)
+    }
+    let bucket = option.is_some(st(store.get(reader, snap, h.t.bucket_readers, tag))?)
+    Ok(Some((take tag, take work, bucket)))
 }
 
 // One outstanding attempt is enough to fill the launcher's Directory worker.
@@ -73,8 +72,16 @@ fn schedule_fork_cleanup(mut h: Host, mut out: List[launcher.Request]) waits {
         return
     }
     match next_fork_cleanup(h, h.scheduler.fork_after) {
-        Ok(Some((take tag, work))) => {
-            list.push(mut out, fork_cleanup_request(work, tag, h.node.incarnation))
+        Ok(Some((take tag, work, bucket))) => {
+            if bucket {
+                let a = launcher.Attempt(hi: list.word_le(tag, 0), lo: list.word_le(tag, 8))
+                list.push(
+                    mut out,
+                    DrainForkReader(clone(work.source), clone(work.target), a, h.node.incarnation),
+                )
+            } else {
+                list.push(mut out, fork_cleanup_request(work, tag, h.node.incarnation))
+            }
             h.scheduler.fork_after = Some(take tag)
         },
         Ok(None) => {
@@ -103,7 +110,9 @@ fn capture_fenced(
             let Some(take found) = st(store.fetch(tx, e.0.fork_cleanup, e.2))? else {
                 return Ok(None)
             }
-            if found.source != e.1 || found.expected != e.3 {
+            if found.source != e.1
+                || found.expected != e.3
+                || option.is_some(st(store.fetch(tx, e.0.bucket_readers, e.2))?) {
                 return Ok(None)
             }
             let mut work = take found
@@ -151,6 +160,7 @@ fn fork_reaped(
             u.fork_reseal_bytes -= work.reseal
             u.fork_workers -= 1
             st(store.put(mut tx, t.usage, work.tenant, take u))?
+            let _ = st(store.delete(mut tx, t.bucket_readers, e.3))?
             let _ = st(store.delete(mut tx, t.fork_cleanup, e.3))?
             Ok(())
         },

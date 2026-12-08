@@ -82,3 +82,35 @@ with open(sys.argv[1], 'w') as obs:
     );
     assert!(fs::read(report.path()).unwrap().is_empty());
 }
+
+#[test]
+fn bucket_reader_charge_waits_for_the_worker_lease() {
+    use sha2::{Digest, Sha256};
+    let mut rig = rig(&[]);
+    let target = Group {
+        name: format!("caaaaaaaa{}", "b".repeat(32)),
+        incarnation: 3,
+    };
+    let hash = Sha256::digest(target.name.as_bytes());
+    let nonce = Attempt {
+        hi: u64::from_le_bytes(hash[..8].try_into().unwrap()),
+        lo: u64::from_le_bytes(hash[8..16].try_into().unwrap()),
+    };
+    let reader = Child {
+        group: Group {
+            name: format!("caaaaaaaa{}", "a".repeat(32)),
+            incarnation: 2,
+        },
+        role: Role::Serving(1),
+    };
+    let drain = Request::DrainForkReader(reader.clone(), target.clone(), nonce, 4);
+    let response = Event::ForkReaped(reader, target, nonce, 4);
+    let state = rig.dir.path().join("state");
+    let (_, lease) = super::fork_job::worker_lease(&state).unwrap();
+    // A previous launcher's helper retains the same open-file description.
+    let survivor = lease.try_clone().unwrap();
+    drop(lease);
+    assert!(!rig.ask(drain.clone()).contains(&response));
+    drop(survivor);
+    assert!(rig.ask(drain).contains(&response));
+}

@@ -17,6 +17,12 @@ fn holder_replies_bind_the_attempt() {
     );
     assert_eq!(reap.encode(), bytes);
     assert_eq!(Request::decode(&bytes).unwrap(), reap);
+    let drain = Request::DrainForkReader(serving(), group(), attempt(), 5);
+    let bytes = hex(
+        "2a0000000100000067030000000000000001000000070000000000000001000000670300000000000000080706050403020118171615141312110500000000000000",
+    );
+    assert_eq!(drain.encode(), bytes);
+    assert_eq!(Request::decode(&bytes).unwrap(), drain);
     let reaped = Event::ForkReaped(serving(), group(), attempt(), 5);
     let bytes = hex(
         "2e0000000100000067030000000000000001000000070000000000000001000000670300000000000000080706050403020118171615141312110500000000000000",

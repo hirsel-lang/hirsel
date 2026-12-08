@@ -383,6 +383,7 @@ pub enum Request {
     DevResult(u64, Option<Child>, String),
     ReadHubBindings(Child),
     ReadForkPoint(ForkPointRequest),
+    DrainForkReader(Child, Group, Attempt, u64),
 }
 
 /// What the host says of a key under which no Place is live.
@@ -958,6 +959,8 @@ session_wire!(Request, "request tag", w, r;
         w.option(child, |w, child| child.put(w));
         w.bytes(error.as_bytes());
     } => Self::DevResult(r.u64()?, r.option(Child::get)?, r.string()?),
+    42 => DrainForkReader(s, t, a, g) { s.put(w); t.put(w); a.put(w); w.u64(*g); }
+        => Self::DrainForkReader(Child::get(r)?, Group::get(r)?, Attempt::get(r)?, r.u64()?),
     41 => ReadForkPoint(job) { job.put(w); } => Self::ReadForkPoint(ForkPointRequest::get(r)?),
     40 => ReadHubBindings(child) { child.put(w); } => Self::ReadHubBindings(Child::get(r)?),
 );

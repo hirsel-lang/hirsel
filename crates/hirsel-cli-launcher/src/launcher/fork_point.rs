@@ -2,8 +2,8 @@ use super::super::{
     local_opener::{Broker, Lease},
     seat::Credentials,
     secret_rights::SecretDelivery,
-    session::{ForkPointRequest, Seat, Writer},
-    spawn::layout::Eraser,
+    session::{Child, ForkPointRequest, Seat, Writer},
+    spawn::layout::ForkReader,
 };
 use super::*;
 use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
@@ -41,6 +41,25 @@ fn closure(state: &Path, image: &[u8]) -> io::Result<Vec<String>> {
 }
 
 impl<I: super::super::Images> super::super::Launcher<I> {
+    pub(in crate::launcher) fn drain_fork_reader(
+        &mut self,
+        source: Child,
+        target: Group,
+        attempt: Attempt,
+        generation: u64,
+    ) {
+        if generation != 0
+            && matches!(source.role, super::super::session::Role::Serving(_))
+            && source.group.name != target.name
+            && class_tag(&source.group).is_ok_and(|tag| class_tag(&target).ok() == Some(tag))
+            && birth_attempt(&target) == attempt.bytes()
+            && self.forks.running.is_none()
+            && let Ok((_forks, _lease)) = worker_lease(&self.forks.state)
+        {
+            self.emit(Event::ForkReaped(source, target, attempt, generation));
+        }
+    }
+
     pub(in crate::launcher) fn read_fork_point(&mut self, job: ForkPointRequest) {
         if self.supervisor.serves_fork_source(&job.source, job.place)
             && job.source.group.name != job.target.name
@@ -115,16 +134,20 @@ impl DirectoryForks {
         let out = tempfile::tempfile()?;
         let null = File::options().write(true).open("/dev/null")?;
         let mut slots = vec![
-            (above_launch_slots(input.as_raw_fd())?, Eraser::Stdin),
-            (above_launch_slots(out.as_raw_fd())?, Eraser::Stdout),
-            (above_launch_slots(null.as_raw_fd())?, Eraser::Stderr),
+            (above_launch_slots(input.as_raw_fd())?, ForkReader::Stdin),
+            (above_launch_slots(out.as_raw_fd())?, ForkReader::Stdout),
+            (above_launch_slots(null.as_raw_fd())?, ForkReader::Stderr),
+            (above_launch_slots(lease.as_raw_fd())?, ForkReader::Lease),
         ];
         if services.resolver.needed() {
             let channel = services.resolver.start(&mut command, None)?;
-            slots.push((above_launch_slots(channel.as_raw_fd())?, Eraser::Resolver));
+            slots.push((
+                above_launch_slots(channel.as_raw_fd())?,
+                ForkReader::Resolver,
+            ));
         }
         let mut delivery =
-            SecretDelivery::prepare(poll, &mut command, &mut slots, Eraser::Secrets, &rights)?;
+            SecretDelivery::prepare(poll, &mut command, &mut slots, ForkReader::Secrets, &rights)?;
         delivery.watch.set(super::super::ready::WRITE)?;
         let child = spawn::start(&command, &self.state, slots, None, false)?;
         let exit = match poll.watch_exit(&child) {
