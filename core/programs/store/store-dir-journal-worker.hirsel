@@ -26,7 +26,8 @@ pub type LogUnitStart: cross {
     ready: core.Client[Result[core.Client[DirJournalMsg], types.Failure]],
     written: core.Client[WriteNotice],
     synced: core.Client[()],
-    returned: core.Client[()]
+    returned: core.Client[()],
+    trace: Option[WaitWriter],
 }
 
 pub type JournalBuffers {
@@ -120,11 +121,25 @@ fn journal_write_aligned(
     mut segment: HostFile,
     at: u64,
     mut buffer: Bytes,
+    clock: Clock,
+    mut timing: Option[WaitBatch],
 ) -> Result[(), types.Failure] waits {
     let len = list.len(buffer)
     list.fill(mut buffer, journal_align_up(len) - len, 0u8)
+    let started = if option.is_some(timing) {
+        host.mono_ns(clock)
+    } else {
+        0u64
+    }
     match host.write_at(mut segment, at, buffer) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let Some(mut batch) = timing {
+                batch.completed = host.mono_ns(clock)
+                batch.sync_ns += batch.completed - started
+                batch.sync_count += 1
+            }
+            Ok(())
+        },
         Error(e) => Error(Io(e.error)),
     }
 }
@@ -164,6 +179,8 @@ fn flush_oversized_chunk(
     chunk: Bytes,
     mut active: Bytes,
     mut spare: Bytes,
+    clock: Clock,
+    mut timing: Option[WaitBatch],
 ) -> Result[(), types.Failure] waits {
     let room = list.capacity(active)
     let mut consumed = 0u64
@@ -173,7 +190,7 @@ fn flush_oversized_chunk(
         list.append(mut active, list.slice(chunk, consumed, consumed + width))
         consumed += width
         if list.len(active) == room {
-            journal_write_aligned(mut segment, block_at, mut active)?
+            journal_write_aligned(mut segment, block_at, mut active, clock, mut timing)?
             block_at += room
             list.clear(mut active)
         }
@@ -188,14 +205,24 @@ fn finish_oversized(
     chunk: Bytes,
     mut active: Bytes,
     mut spare: Bytes,
+    clock: Clock,
+    mut timing: Option[WaitBatch],
 ) -> Result[(), types.Failure] waits {
-    flush_oversized_chunk(mut segment, mut block_at, chunk, mut active, mut spare)?
+    flush_oversized_chunk(
+        mut segment,
+        mut block_at,
+        chunk,
+        mut active,
+        mut spare,
+        clock,
+        mut timing,
+    )?
     let used = list.len(active)
     if used != 0 {
         list.clear(mut spare)
         let tail_start = used - used % 4096
         list.append(mut spare, list.slice(active, tail_start, used))
-        journal_write_aligned(mut segment, block_at, mut active)?
+        journal_write_aligned(mut segment, block_at, mut active, clock, mut timing)?
         list.clear(mut active)
         list.append(mut active, spare)
         list.clear(mut spare)
@@ -274,8 +301,10 @@ pub fn log_unit_worker(take input: LogUnitStart) -> Result[(), types.Failure] wa
         written: take notices,
         synced: take synced,
         returned: take returned,
+        trace: take trace,
         ..,
     ) = take input
+    let mut trace_writer = take trace
     let result = log_unit_run(
         d,
         clock,
@@ -296,7 +325,11 @@ pub fn log_unit_worker(take input: LogUnitStart) -> Result[(), types.Failure] wa
         cadence_spec,
         zero_extension,
         take scratch,
+        mut trace_writer,
     )
+    if let Some(writer) = view trace_writer {
+        finish_wait_capture(writer.output, writer.totals)
+    }
     // Every post-ready failure reaches the written, ack and synced waiters
     // before the command inbox and the buffer return sender are released.
     // Clients see the exact I/O cause; any other terminal failure ends the
@@ -341,6 +374,7 @@ fn log_unit_run(
     cadence_spec: JournalCadence,
     zero_extension: bool,
     take scratch: JournalBuffers,
+    mut trace_writer: Option[WaitWriter],
 ) -> Result[(), types.Failure] waits {
     let mut segment_file = take segment
     let mut end_handle = take end_file
@@ -371,6 +405,7 @@ fn log_unit_run(
     let mut group_start = list.len(active)
     let mut oversized_at = 0u64
     let mut in_oversized = false
+    let mut timing: Option[WaitBatch] = None
     // Unbounded: the Log Unit's service loop.
     loop forever {
         let mut next_message: Option[DirJournalMsg] = None
@@ -464,6 +499,30 @@ fn log_unit_run(
         let mut group_bytes = 0u64
         let mut last_frame = 0u64
         let block_at = end - end % 4096
+        let frames: u64 = match next_message {
+            Some(Group(_, _, _, count)) => int.widen(count),
+            Some(OversizedEnd(..)) => 1u64,
+            _ => 0u64,
+        }
+        if option.is_some(trace_writer) && option.is_none(timing) {
+            match next_message {
+                Some(Group(..))
+                    | Some(GroupPart(..))
+                    | Some(OversizedPart(..))
+                    | Some(OversizedEnd(..)) => {
+                    timing = Some(WaitBatch(
+                        first: 0,
+                        last: 0,
+                        bytes: 0,
+                        started: host.mono_ns(clock),
+                        completed: 0,
+                        sync_ns: 0,
+                        sync_count: 0,
+                    ))
+                },
+                _ => (),
+            }
+        }
         match take next_message {
             Some(GroupPart(take chunk)) => {
                 list.append(mut active, chunk)
@@ -476,7 +535,7 @@ fn log_unit_run(
                 list.clear(mut spare)
                 let tail_start = new_used - new_used % 4096
                 list.append(mut spare, list.slice(active, tail_start, new_used))
-                journal_write_aligned(mut segment_file, block_at, mut active)?
+                journal_write_aligned(mut segment_file, block_at, mut active, clock, mut timing)?
                 let finished = replace(mut active, replace(mut spare, list.new()))
                 spare = take finished
                 group_start = list.len(active)
@@ -496,6 +555,8 @@ fn log_unit_run(
                     chunk,
                     mut active,
                     mut spare,
+                    clock,
+                    mut timing,
                 )?
                 continue
             },
@@ -503,7 +564,15 @@ fn log_unit_run(
                 if !in_oversized {
                     oversized_at = block_at
                 }
-                finish_oversized(mut segment_file, mut oversized_at, chunk, mut active, mut spare)?
+                finish_oversized(
+                    mut segment_file,
+                    mut oversized_at,
+                    chunk,
+                    mut active,
+                    mut spare,
+                    clock,
+                    mut timing,
+                )?
                 in_oversized = false
                 group_start = list.len(active)
                 // try_send-drop-ok: cap 1 is the one group buffer; the head sends no group until acquire_ready takes it back
@@ -536,6 +605,13 @@ fn log_unit_run(
             },
         }
         if group_bytes != 0 {
+            if let Some(mut writer) = trace_writer {
+                let mut batch = option.unwrap(replace(mut timing, None))
+                batch.first = last_frame - frames + 1
+                batch.last = last_frame
+                batch.bytes = group_bytes
+                record_wait_event(writer.output, mut writer.totals, Synced(batch))
+            }
             end += group_bytes
             window = order.max(window, journal_align_up(end))
             written += group_bytes

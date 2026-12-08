@@ -979,6 +979,18 @@ The Runner writes its telemetry to the Place's `Telemetry` sink (CAP-11). Every 
 - **Scopes.** `runner.scope(tx)` is the `std.telemetry.Scope` of the attempt a transaction body runs in: the call's sink and the attempt's context, or `None` for a body the Runner did not run. `runner.trigger_scope(ctx)` is a granted trigger attempt's scope: the head's sink and the attempt's `trigger.fire` context. A body's `std.telemetry.event`, `count` and `annotate` calls go through it. `annotate` writes one keyed record under the attempt's `store.txn` span at once; it is not buffered and charges nothing to the attempt's `n`.
 - **What records hold.** Records are closed `plain` types declared in the Runner's and Store's telemetry modules. None has a byte array: no argument, reply, header, URL, row or Caller byte. `hirsel-core-syntax`'s `telemetry_records` test parses every `.hirsel` file under both packages and refuses an `Inline[u8, _]` field in one and a record sent from any other module.
 
+### Local durable-write wait capture
+
+From the repository root, run the private Directory fixture and print its receipt.
+
+```sh
+hirsel test core/programs/runner --libraries core --release -j2 --rerun --exact runner@1/runner/runner_durable_wait_trace --test-outputs /tmp/hirsel-durable-wait && cat /tmp/hirsel-durable-wait/runner@1/runner/runner_durable_wait_trace.stdout
+```
+
+The fixture runs a solo recovered write and two recovered calls submitted in the same turn. It runs each workload with and without capture and reports both elapsed times without a timing threshold. For each call the receipt joins its commit version to its ticket's frame, the physical batch covering that frame, the Store's acknowledgement and the Head's reply release. All stamps use one monotonic Clock. `queue_ns` covers enqueue to the Log Unit taking the batch. `batch_ns` covers processing the batch outside its durable writes. `sync_ns` sums the durable writes' wait, with `sync_count` counting successful durable host writes. The acknowledgement and reply stamps show any remaining wait after the batch becomes durable. `bytes` counts journal frame bytes before alignment. The reply stamp is at the Head's durable release ledger, before transport delivery.
+
+A local application can pass the output of `store.journal.capture_wait` to `runner.disk_backing_wait_trace`. The capture carries only scalar IDs, sizes and timestamps. Its connection is bounded and offers never wait for the reader. Each producer reports how many events it offered and lost when the writer closes. An absent ticket, batch, acknowledgement or reply means that part of the call is unknown. The capture lasts for one open and its IDs have that scope.
+
 ## 8. Laws
 
 The stream laws compare outcomes, effects and release order on both sides of Store crash cuts.

@@ -1,0 +1,241 @@
+fn durable_wait_trial(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    writes: u64,
+    enabled: bool,
+    out: Stdout,
+) -> (List[Bytes], u64) waits {
+    let mut name = string.with_capacity(64)
+    let dir = result.unwrap(std.dir.create_temp(d, mut name))
+    let options = store.writer_opening(Directory, 67108864u64, store.default_settings())
+    let (take trace, take events, take counts) = result.unwrap(store.journal.capture_wait(64))
+    let backing = if enabled {
+        disk_backing_wait_trace(dir, take trace)
+    } else {
+        drop(take trace)
+        disk_backing(dir)
+    }
+    let (
+        take opened,
+        _,
+    ) = result.unwrap(open_selected_for(take backing, options, tasks, clock, random, false))
+    let mut db = take opened
+    let handles = result.unwrap(install_subs_data(mut db))
+    let operation = code.describe(sim_release_tx)
+    let codec: std.codec.Codec[Result[u64, u64]] = std.codec.of()
+    let (
+        take key,
+        _,
+    ) = result
+        .unwrap(describe_transact(
+        code.identity(operation),
+        code.revision(operation),
+        Recovered,
+        std.codec.of_u64(),
+        codec,
+    ))
+    let mut entries: Registry[(), Qh] = registry()
+    result.unwrap(transact_recovered(mut entries, operation, 65536, DEFAULT_STEPS))
+    let (to, from): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(2)
+    let (publish, released): (PublisherPost, PublisherInbox) = publisher_channel(8, RowsOnly)
+    let mut head = Head(
+        publisher_funded: store.reader_pins_active(db),
+        db: take db,
+        publish_images: false,
+        anonymous: anonymous_streams(),
+        r: take entries,
+        h: arc.new(take handles),
+        out: take publish,
+        busy: map.new(),
+        waiting: list.new(),
+        group: list.new(),
+        last: None,
+        held: list.new(),
+        wakes: false,
+        minted: 0,
+        ports: head_ports(),
+        cut: false,
+        trigger_drive: None,
+        parked: list.new(),
+        recovery: None,
+        session: None,
+        desk: no_desk(),
+        upkeep: upkeep(operator.upkeep_defaults()),
+        tel: place_telemetry(None, random, 0),
+    )
+    let (reply, _replies): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(1)
+    let start = host.mono_ns(clock)
+    let birth = store.keyed_time(head.db)
+    let mut requests = head_request(
+        law_caller(1),
+        store.StreamId(t: birth, n: 1),
+        0,
+        clone(key),
+        word(1),
+        wire_port(channel.sender(reply)),
+    )
+    if let Requested(mut q) = requests.items[0] {
+        q.flight = flight_dispatched(Some(start))
+    }
+    if writes == 2 {
+        let mut second = head_request(
+            law_caller(1),
+            store.StreamId(t: birth, n: 2),
+            0,
+            take key,
+            word(2),
+            wire_port(take reply),
+        )
+        if let Requested(mut q) = second.items[0] {
+            q.flight = flight_dispatched(Some(start))
+        }
+        merge_requests(mut requests, take second)
+    }
+    result.unwrap(channel.send(to, RunRequests(take requests)))
+    drop(take to)
+    let mut triggers: Option[triggers.Tables] = None
+    let mut cleanup: Option[(SessionId, CloseCause)] = None
+    result.unwrap(serve_head(mut head, take from, place_order(), None, mut triggers, mut cleanup))
+    let elapsed = host.mono_ns(clock) - start
+    let Ok(
+        Command(Released(Release(owed: take owed, ..))),
+    ) = channel.try_receive(plain_messages(released)) else {
+        fail("the Head did not publish the durable replies")
+    }
+    assert(list.len(owed.outcomes) == writes)
+    let mut replies: List[Bytes] = list.with_capacity(writes)
+    for i in 0 .. writes {
+        let DeliveryRow(outcome: EncodedOutcome(raw), ..) = owed.outcomes[i] else {
+            fail("the Head did not publish an encoded transaction outcome")
+        }
+        let outcome_codec: std.codec.Codec[Outcome] = std.codec.of()
+        let Returned(body) = result.unwrap(std.codec.decode(outcome_codec, raw)) else {
+            fail("the transaction did not return")
+        }
+        assert(result.unwrap(std.codec.decode(codec, body)) == Ok(i + 1))
+        list.push(mut replies, clone(raw))
+    }
+    let Head(db: take finished, ..) = take head
+    result.unwrap(store.close(take finished))
+    if enabled {
+        show_durable_wait(events, counts, writes, out)
+    } else {
+        if let Error(Closed) = conn.try_receive(events) {} else {
+            fail("the disabled run emitted a wait event")
+        }
+    }
+    result.unwrap(std.dir.remove_all(d, name))
+    (take replies, elapsed)
+}
+
+fn show_durable_wait(
+    events: Inbox[store.journal.WaitEvent],
+    totals: Inbox[store.journal.WaitCounts],
+    writes: u64,
+    out: Stdout,
+) waits {
+    let head = result.unwrap(conn.try_receive(totals))
+    let log = result.unwrap(conn.try_receive(totals))
+    let mut frames: Map[u64, u64] = map.new()
+    let mut acks: Map[u64, u64] = map.new()
+    let mut batches: List[store.journal.WaitBatch] = list.new()
+    let mut tickets: List[(u64, u64, u64)] = list.new()
+    let mut replies: Map[u64, u64] = map.new()
+    let mut observed = 0u64
+    while let Ok(event) = conn.try_receive(events) forever {
+        observed += 1
+        match event {
+            Enqueued(frame, at) => {
+                map.insert(mut frames, frame, at)
+            },
+            Synced(batch) => {
+                list.push(mut batches, batch)
+            },
+            Acknowledged(last, at) => {
+                map.insert(mut acks, last, at)
+            },
+            CallTicket(call, frame, at) => {
+                list.push(mut tickets, (call, frame, option.unwrap(at)))
+            },
+            Reply(call, at) => {
+                map.insert(mut replies, call, at)
+            },
+        }
+    }
+    let lost = head.lost + log.lost
+    assert(observed + lost == head.offered + log.offered)
+    let mut covered: Option[u64] = None
+    let mut joined = 0u64
+    let mut prior = 0u64
+    for (call, frame, dispatched) in tickets {
+        assert(prior < frame)
+        prior = frame
+        for batch in batches {
+            if batch.first <= frame && frame <= batch.last {
+                let Some(queued) = map.get(frames, frame) else {
+                    continue
+                }
+                let Some(reply) = map.get(replies, call) else {
+                    continue
+                }
+                let Some(ack) = map.get(acks, batch.last) else {
+                    continue
+                }
+                joined += 1
+                assert(
+                    dispatched <= queued
+                        && queued <= batch.started
+                        && batch.started <= batch.completed,
+                )
+                assert(
+                    batch.completed <= ack
+                        && ack <= reply
+                        && batch.sync_ns <= batch.completed - batch.started,
+                )
+                assert(
+                    batch.last - batch.first + 1 == writes
+                        && batch.sync_count == 1
+                        && batch.bytes > 0,
+                )
+                if let Some(last) = covered {
+                    assert(last == batch.last)
+                }
+                covered = Some(batch.last)
+                let queue_ns = batch.started - queued
+                let batch_ns = batch.completed - batch.started - batch.sync_ns
+                result
+                    .unwrap(stdout.write(
+                    out, "call=\(call) ticket=\(frame) batch=\(batch.last) size=\(writes) bytes=\(batch.bytes) sync_count=\(batch.sync_count) dispatch_ns=\(dispatched) enqueue_ns=\(queued) sync_complete_ns=\(batch.completed) ack_ns=\(ack) reply_ns=\(reply) queue_ns=\(queue_ns) batch_ns=\(batch_ns) sync_ns=\(batch.sync_ns)\n",
+                ))
+            }
+        }
+    }
+    let unknown = writes - joined
+    result.unwrap(stdout.write(out, "events=\(observed) lost=\(lost) unknown=\(unknown)\n"))
+    assert(unknown == 0 && lost == 0 && list.len(tickets) == writes && map.len(replies) == writes)
+}
+
+@test
+fn runner_durable_wait_trace(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), ()] waits {
+    for writes in 1u64 .. 3u64 {
+        let (
+            take off,
+            uninstrumented,
+        ) = durable_wait_trial(d, clock, random, tasks, writes, false, out)
+        let (take on, instrumented) = durable_wait_trial(d, clock, random, tasks, writes, true, out)
+        assert(off == on)
+        result
+            .unwrap(stdout.write(
+            out, "writers=\(writes) uninstrumented_ns=\(uninstrumented) instrumented_ns=\(instrumented)\n",
+        ))
+    }
+    Ok(())
+}

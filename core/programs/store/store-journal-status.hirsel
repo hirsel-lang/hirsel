@@ -187,6 +187,59 @@ pub fn manage_journal_groups(mut db: Db) -> bool {
     false
 }
 
+fn handoff(mut db: Db, take frame: Option[format.DraftFrame]) -> Result[(), Error] waits {
+    let Some(take raw) = take frame else {
+        return Ok(())
+    }
+    seal_detached_prefix(mut db, raw)?
+    let sent = format.frame_length(raw)
+    let closed = match disk_state(db).backend {
+        DirBackend(directory) => {
+            if journal.trace_active(directory) {
+                journal.trace_event(directory, Enqueued(db.frame_seq, host.mono_ns(db.clock)))
+            }
+            match journal.queue_frame(directory, take raw, db.frame_seq) {
+                Ok(()) => false,
+                Error(_) => true,
+            }
+        },
+        ObjectBackend(writer) => {
+            let Detached(take bytes_out) = take raw else {
+                fail("store: object journal needs an owned frame")
+            }
+            match channel.send(object_writer.sender(writer), Frame(take bytes_out, db.frame_seq)) {
+                Ok(()) => false,
+                Error(_) => true,
+            }
+        },
+    }
+    if closed {
+        return failed_handoff(mut db)
+    }
+    let sealed = match disk_state(db).backend {
+        DirBackend(directory) => journal.group_sealed(directory),
+        ObjectBackend(_) => false,
+    }
+    if sealed {
+        let sequence = db.frame_seq
+        stage_dir_followers(mut db, sequence)
+    }
+    edit_disk(
+        mut db.disk,
+        scoped fn(mut state: DiskState) {
+            edit_accounting(
+                mut state,
+                scoped fn(mut queue: journal.QueueAccounting) {
+                    queue.inflight += sent
+                    queue.uncovered += sent
+                    queue.since_cut += sent
+                },
+            )
+        },
+    )
+    Ok(())
+}
+
 fn failed_handoff(mut db: Db) -> Result[(), Error] {
     // A Directory worker publishes its first I/O failure before dropping
     // either the command receiver or the buffer return sender.
@@ -330,6 +383,7 @@ fn journal_ack(mut db: Db, take ack: JournalAck) -> Result[(), Error] {
         _ => None,
     }
     if let Some(n) = acknowledged {
+        record_wait_ack(db, n)
         publish_acknowledged_followers(mut db.followers, n)
     }
     write_disk(
@@ -424,7 +478,7 @@ fn open_directory_with_repair(
         optional_limits_to_rep(options.limits),
     ))?
     let session = disk_session(d, c, r, options, repair_sources)?
-    open_started(tasks, d, c, r, options, cadence_spec, take session, take repair_sources)
+    open_started(tasks, d, c, r, options, cadence_spec, take session, take repair_sources, None)
 }
 
 fn check_open_journal_floor(options: OpenPlan, frame: u64) -> Result[(), Error] {

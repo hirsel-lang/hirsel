@@ -1,0 +1,103 @@
+@test
+fn durable_wait_trace_joins_directory_write(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut path = string.with_capacity(64)
+    let dir = result.unwrap(std.dir.create_temp(d, mut path))
+    let (take trace, take events, take counts) = result.unwrap(journal.capture_wait(16))
+    let options = writer_opening(Directory, 67108864u64, default_settings())
+    let mut db = result.unwrap(open_wait_trace(tasks, dir, c, r, options, take trace))
+    let frame = wait_law_write(mut db)
+    result.unwrap(close(take db))
+    let mut enqueued: Option[u64] = None
+    let mut batch: Option[journal.WaitBatch] = None
+    let mut ack: Option[u64] = None
+    while let Ok(event) = conn.try_receive(events) forever {
+        match event {
+            Enqueued(n, at) if n == frame => {
+                enqueued = Some(at)
+            },
+            Synced(group) if group.first <= frame && frame <= group.last => {
+                batch = Some(group)
+            },
+            Acknowledged(n, at) if n == frame => {
+                ack = Some(at)
+            },
+            _ => (),
+        }
+    }
+    let synced = option.unwrap(batch)
+    assert(synced.last == synced.first && synced.sync_count == 1 && synced.bytes > 0)
+    assert(option.unwrap(enqueued) <= synced.started && synced.started <= synced.completed)
+    assert(synced.completed <= option.unwrap(ack))
+    assert(result.unwrap(conn.try_receive(counts)).lost == 0)
+    assert(result.unwrap(conn.try_receive(counts)).lost == 0)
+    result.unwrap(std.dir.remove_all(d, path))
+    wait_law_pressure(d, c, r, tasks)
+    wait_law_disabled(d, c, r, tasks)
+    Ok(())
+}
+
+fn wait_law_write(mut db: Db) -> u64 waits {
+    let Committed(done) = result.unwrap(run(
+        mut db,
+        None,
+        (),
+        fn(mut tx, _) -> Result[(), ()] {
+            let _ = info(mut tx)
+            Ok(())
+        },
+    )) else {
+        fail("missing durable commit")
+    }
+    let Journal(frame, _, _) = done.ticket.mark else {
+        fail("missing journal ticket")
+    }
+    result.unwrap(durable(mut db, done.ticket))
+    frame
+}
+
+fn wait_law_pressure(d: Dir, c: Clock, r: Random, tasks: Tasks) waits {
+    let mut path = string.with_capacity(64)
+    let dir = result.unwrap(std.dir.create_temp(d, mut path))
+    let (take trace, take events, take counts) = result.unwrap(journal.capture_wait(1))
+    let options = writer_opening(Directory, 67108864u64, default_settings())
+    let mut db = result.unwrap(open_wait_trace(tasks, dir, c, r, options, take trace))
+    let frame = wait_law_write(mut db)
+    result.unwrap(close(take db))
+    let Enqueued(n, _) = result.unwrap(conn.try_receive(events)) else {
+        fail("the first event did not reach the bounded inbox")
+    }
+    let one = result.unwrap(conn.try_receive(counts))
+    let two = result.unwrap(conn.try_receive(counts))
+    assert(n == frame && one.offered + two.offered == 3 && one.lost + two.lost == 2)
+    result.unwrap(std.dir.remove_all(d, path))
+}
+
+fn wait_law_disabled(d: Dir, c: Clock, r: Random, tasks: Tasks) waits {
+    // The Object branch already determines the writer union's reservation.
+    assert(bytes[journal.DirJournalState] <= bytes[object_writer.ObjectWriterState])
+    let mut path = string.with_capacity(64)
+    let dir = result.unwrap(std.dir.create_temp(d, mut path))
+    let options = writer_opening(Directory, 67108864u64, default_settings())
+    let mut db = result.unwrap(open(tasks, dir, c, r, options))
+    let frame = wait_law_write(mut db)
+    let version = main_commit_version(db)
+    let ticket = Ticket(
+        store: identity(db),
+        open: open_number(db),
+        mark: Journal(frame, 0, version),
+    )
+    result.unwrap(
+        bound bytes 0u64 {
+            record_wait_call(db, version, ticket, None)
+            record_wait_reply(db, version)
+            record_wait_ack(db, frame)
+        },
+    )
+    result.unwrap(close(take db))
+    result.unwrap(std.dir.remove_all(d, path))
+}
