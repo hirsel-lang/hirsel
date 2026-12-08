@@ -57,4 +57,5 @@ pub const CLOSED: &[&str] = &[
     "provide.stderr_port",
     "provide.size_word",
     "provide.ip_half",
+    "provide.tls_profile",
 ];

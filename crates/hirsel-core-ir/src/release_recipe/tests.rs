@@ -156,7 +156,7 @@ fn release_recipe_canonical_frame() {
     bytes.extend_from_slice(b"\0\x06target");
     bytes.extend_from_slice(&9u64.to_le_bytes());
     bytes.extend_from_slice(&10u64.to_le_bytes());
-    bytes.extend_from_slice(b"\x01\x02\x02\0\x02\x01a\x01b\x03\x0c\x01\x13lib@1/wrapper/Audit");
+    bytes.extend_from_slice(b"\x01\x02\x02\0\x02\x01a\x01b\x03\x0c\x01\x13lib@1/wrapper/Audit\x01");
     bytes.extend_from_slice(&[8; 32]);
     bytes.push(12);
     bytes.extend_from_slice(b"\x01\x02\x21\x22");

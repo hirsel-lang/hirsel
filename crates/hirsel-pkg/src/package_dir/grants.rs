@@ -493,7 +493,7 @@ mod tests {
             serde_json::to_string(&Grants::clock_only()).unwrap(),
             concat!(
                 r#"{"directories":[],"mask":4,"net_rules":[],"unix_roots":{},"secrets":[],"creds":[],"#,
-                r#""foreign":[],"loader_pools":[],"exec":[],"env":null,"sim_providers":{"clock":null,"random":null,"telemetry":null}}"#,
+                r#""foreign":[],"loader_pools":[],"exec":[],"env":null,"sim_providers":{"clock":null,"random":null,"telemetry":null},"hub_entries":{},"delegated_places":{}}"#,
             ),
         );
 

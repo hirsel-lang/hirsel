@@ -510,11 +510,11 @@ sig g1 = () -> () dest t1
 inst n0 = app@1/main/outcome [] []
 inst n1 = app@1/main/record [] []
 fn f0 = n0 g0 {
-b0(v0: ptr):
+b0(v0: ptr(place t0)):
     return
 }
 fn f1 = n1 g1 {
-b0(v0: ptr):
+b0(v0: ptr(place t1)):
     return
 }
 "#,

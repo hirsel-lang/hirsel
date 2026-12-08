@@ -1112,10 +1112,10 @@ pub fn written()->u64 waits
             .iter()
             .map(|r| r.rule.as_str())
             .collect::<Vec<_>>();
-        let want = if fd.path.0.name == "waiting" {
-            vec![]
-        } else {
+        let want = if fd.path.0.name == "hidden" {
             vec!["LANG-8"]
+        } else {
+            vec![]
         };
         assert_eq!(rules, want, "{}", fd.path);
     }

@@ -3,69 +3,10 @@ use crate::tests::inputs_with_std;
 use hirsel_core_ids::PackageId;
 use std::collections::BTreeMap;
 
-const GRANTS: &str = include_str!("../../hirsel-config-schema/schemas/grants.hirsel");
 const ORDERS: &str = include_str!("../../hirsel-config-schema/fixtures/orders_v1.hirsel");
 
 #[test]
 fn compiler_and_bootstrap_descriptors_agree() {
-    let sources: &[(&str, &[&str])] = &[
-        (
-            "pkg_v1",
-            &[
-                include_str!("../../hirsel-config-schema/schemas/pkg_v1.hirsel"),
-                include_str!("../../../core/programs/runner/edge-policy-schema.hirsel"),
-                GRANTS,
-            ],
-        ),
-        (
-            "user_v1",
-            &[
-                include_str!("../../hirsel-config-schema/schemas/user_v1.hirsel"),
-                GRANTS,
-            ],
-        ),
-        (
-            "host_v1",
-            &[
-                include_str!("../../hirsel-config-schema/schemas/host_v1.hirsel"),
-                include_str!("../../../core/programs/platform/host-settings.hirsel"),
-                GRANTS,
-            ],
-        ),
-        (
-            "exec_v1",
-            &[include_str!(
-                "../../hirsel-config-schema/schemas/exec_v1.hirsel"
-            )],
-        ),
-        (
-            "toolchain_v1",
-            &[include_str!(
-                "../../hirsel-config-schema/schemas/toolchain_v1.hirsel"
-            )],
-        ),
-        (
-            "workloads_v1",
-            &[
-                include_str!("../../hirsel-config-schema/schemas/workloads_v1.hirsel"),
-                GRANTS,
-            ],
-        ),
-        (
-            "product_v1",
-            &[
-                include_str!("../../hirsel-config-schema/schemas/product_v1.hirsel"),
-                GRANTS,
-            ],
-        ),
-        (
-            "registry",
-            &[include_str!(
-                "../../../core/programs/registry_policy/policy-schema.hirsel"
-            )],
-        ),
-        ("orders_v1", &[ORDERS]),
-    ];
     let orders = Descriptor::lower("orders_v1", ORDERS, "Site").unwrap();
     let mut roots = BTreeMap::<_, Vec<_>>::new();
     for descriptor in hirsel_config_schema::catalog().into_iter().chain([&orders]) {
@@ -74,8 +15,17 @@ fn compiler_and_bootstrap_descriptors_agree() {
             .or_default()
             .push(descriptor);
     }
-    for &(module, fragments) in sources {
-        let source = fragments.join("\n");
+    // Every built-in module, from the files its descriptor is built from.
+    for (module, embedded) in roots {
+        let source = match hirsel_config_schema::schema_sources(module) {
+            Some(files) => files
+                .iter()
+                .map(|&(_, text)| text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None if module == "orders_v1" => ORDERS.to_owned(),
+            None => panic!("no schema sources for {module}"),
+        };
         let (index, modules) = inputs_with_std(&source, module);
         assert!(
             index.diagnostics.is_empty(),
@@ -90,7 +40,7 @@ fn compiler_and_bootstrap_descriptors_agree() {
             .filter(|r| r.primary.module == app)
             .collect();
         assert!(issues.is_empty(), "{module}: {issues:?}");
-        for embedded in roots.remove(module).unwrap() {
+        for embedded in embedded {
             let root = embedded.root();
             let path = DefPath::from(hirsel_core_ids::ItemPath {
                 package: PackageId {
@@ -101,6 +51,13 @@ fn compiler_and_bootstrap_descriptors_agree() {
                 name: root.into(),
             });
             let compiler = program.data_descriptor(&path, module).unwrap();
+            // Hirsel gap: a source field cannot default a List, so the host's
+            // build.rs gives `user_v1.Config.git_auth` its `[]` default.
+            let compiler = if (module, root) == ("user_v1", "Config") {
+                compiler.with_empty_list_default("git_auth").unwrap()
+            } else {
+                compiler
+            };
             assert_eq!(compiler.bytes(), embedded.bytes(), "{module}.{root}");
             assert_eq!(compiler.digest(), embedded.digest());
             if module == "orders_v1" {
@@ -114,5 +71,4 @@ fn compiler_and_bootstrap_descriptors_agree() {
             }
         }
     }
-    assert!(roots.is_empty(), "missing sources for {:?}", roots.keys());
 }
