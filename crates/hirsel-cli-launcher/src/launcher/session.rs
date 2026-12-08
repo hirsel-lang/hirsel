@@ -848,7 +848,7 @@ session_wire!(Request, "request tag", w, r;
             old: r.option(Reader::bytes)?,
             packages: get_roots(r)?,
             publish: r.option(PublishLimits::get)?,
-            room: r.option(crate::operator::Room::get)?,
+            room: r.option(crate::operator::ClassRoom::get)?,
         },
         r.u64()?,
     ),

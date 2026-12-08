@@ -109,7 +109,7 @@ impl Request {
 }
 /// Every native option, by name: those that change the executable enter the
 /// key, and those that do not say why.
-fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
+pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
     let NativeOptions {
         compiler,
         recording,
@@ -151,6 +151,7 @@ fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         unix_roots,
         delegated_places,
         hub_entries,
+        child_calls,
         secret_grants,
         cred_grants,
         foreign_grants,
@@ -193,6 +194,9 @@ fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         toolchain.image,
         toolchain.environment,
     ))?;
+    if !child_calls.is_empty() {
+        tuple.extend(encode(&("hirsel.child-calls.v1", child_calls))?);
+    }
     if !hub_entries.is_empty() {
         tuple.extend(encode(&("hirsel.hub-entries.v1", hub_entries))?);
     }

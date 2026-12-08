@@ -94,7 +94,11 @@ impl PlacesStream {
                 return self.reply(&[22]);
             };
             let position = u64::from_le_bytes(slot.try_into().expect("eight bytes"));
-            let Some((_, name)) = self.grants.called.iter().find(|(at, _)| *at == position) else {
+            let Some(slot) = self.grants.called.iter().find(|s| {
+                s.position == position
+                    && s.source.direction()
+                        == hirsel_core_ids::launch::exchange::HostDirection::ToHub
+            }) else {
                 return self.reply(&[DENIED]);
             };
             if !matches!(child.role, super::super::session::Role::Serving(_)) {
@@ -111,7 +115,7 @@ impl PlacesStream {
             if hirsel_rt_kernel::tasks::clock::monotonic_ns() >= end {
                 return self.reply(&[20]);
             }
-            let name = name.clone();
+            let name = slot.name.clone();
             body.splice(9..13, end.to_le_bytes());
             self.call_cutoff = Some(end);
             name

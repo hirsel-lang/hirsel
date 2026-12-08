@@ -21,6 +21,9 @@ fn binding(kind: GrantKind, granted: bool) -> LaunchBinding {
         GrantKind::Exec => LaunchBinding::Exec,
         GrantKind::Places => LaunchBinding::Places,
         GrantKind::Hub => LaunchBinding::Hub(granted.then(|| "complete".into())),
+        GrantKind::ChildCall => {
+            LaunchBinding::ChildCall(granted.then(|| ("runs".into(), "cancel".into())))
+        }
         GrantKind::Seed => LaunchBinding::Seed,
         GrantKind::TelemetrySource => LaunchBinding::TelemetrySource,
         other => LaunchBinding::Masked {
@@ -56,7 +59,7 @@ fn plan(kinds: &[GrantKind], granted: &[GrantKind]) -> LaunchPlan {
 fn process_only_grants_select_a_dedicated_process() {
     use GrantKind::*;
     let shared = [
-        Args, Clock, Random, Tasks, Process, Stderr, Secret, Cred, Hub,
+        Args, Clock, Random, Tasks, Process, Stderr, Secret, Cred, Places, Hub, ChildCall,
     ];
     assert_eq!(
         serving_executor(true, &plan(&shared, &shared)),

@@ -40,6 +40,17 @@ pub(super) fn entry_bindings(
                 parameter.name
             ));
         }
+        if grant.kind == GrantKind::ChildCall
+            && (!matches!(grant.values.as_slice(), [class,entry] if !class.is_empty() && hirsel_core_ids::launch::valid_hub_entry(entry))
+                || parameter.hub.is_none()
+                || grant.policy.is_some()
+                || grant.archive.is_some())
+        {
+            return Err(format!(
+                "invalid ChildCall binding for parameter {}",
+                parameter.name
+            ));
+        }
         if grant.kind == GrantKind::Hub
             && (!matches!(grant.values.as_slice(), [] | [_])
                 || grant
@@ -117,6 +128,11 @@ pub fn grant_units(recipe: &Recipe) -> BTreeSet<String> {
             GrantKind::Net | GrantKind::Env | GrantKind::Foreign | GrantKind::Loader => {
                 units.extend(grant.values.iter().map(|v| format!("{name}={v}")));
             }
+            GrantKind::ChildCall => {
+                if let [class, entry] = grant.values.as_slice() {
+                    units.insert(format!("ChildCall[{}]={class}/{entry}", grant.ordinal));
+                }
+            }
             GrantKind::Hub => units.extend(
                 grant
                     .values
@@ -137,6 +153,46 @@ pub(crate) fn refuse_unmatched_grants(
     parameters: &[EntryParameter],
     options: &NativeOptions,
 ) -> Result<(), NativeStop> {
+    if !options.child_calls.is_empty()
+        || parameters.iter().any(|p| p.ty == "core@1/places/ChildCall")
+    {
+        let mut by_name = std::collections::BTreeMap::new();
+        for param in parameters {
+            if param.name.is_empty() || by_name.insert(&param.name, param).is_some() {
+                return Err(NativeStop::Entry(format!(
+                    "empty or duplicate parameter on {entry}"
+                )));
+            }
+            if param.ty == "core@1/places/ChildCall"
+                && !options.child_calls.contains_key(&param.name)
+            {
+                return Err(NativeStop::Entry(format!(
+                    "ChildCall:{} requires a valued grant",
+                    param.name
+                )));
+            }
+        }
+        for (slot, (class, entry_name)) in &options.child_calls {
+            if !hirsel_core_ids::launch::valid_hub_entry(entry_name)
+                || !by_name
+                    .get(slot)
+                    .is_some_and(|p| p.ty == "core@1/places/ChildCall" && p.hub.is_some())
+                || !by_name
+                    .get(class)
+                    .is_some_and(|p| p.ty == "core@1/places/Places")
+                || options.delegated_places.contains_key(class)
+            {
+                return Err(NativeStop::Entry(format!(
+                    "ChildCall:{slot} requires a typed slot and manager Places parameter {class} on {entry}"
+                )));
+            }
+        }
+    }
+    if options.grant_mask & (GrantKind::ChildCall.bit() | GrantKind::Hub.bit()) != 0 {
+        return Err(NativeStop::Entry(
+            "call slots cannot be granted by mask".into(),
+        ));
+    }
     let mut counts = [0usize; GRANT_NAMES.len()];
     for tag in parameters
         .iter()

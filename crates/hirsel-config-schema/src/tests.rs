@@ -302,6 +302,34 @@ fn deployment_roots_keep_grants_in_the_program() {
 }
 
 #[test]
+fn child_call_requires_a_manager_and_scoped_pool_counts_births() {
+    hirsel_core_eval::validate::install();
+    let source = r#"pkg_v1.Package(name:"local/hub",version:"1.0.0",min_hirsel:"0.4.4",charge:ChargeV1,sources:[],dependencies:[],program:Some(Program(grants:Some([ChildCall(parameter:"cancel",class:"runs",entry:"cancel")]))),deploy:Some(Deploy(places:[Class(param:"runs",code:Pinned("worker"),children:2,room:Some(ScopedPool(max_pools:2)),retire:Delete)])))"#;
+    let read = |text: &str| pkg_v1::Package::read(text.as_bytes(), Limits::default());
+    read(source).unwrap();
+    for (bad, why) in [
+        (
+            source.replace("max_pools:2", "max_pools:0"),
+            "ScopedPool max_pools",
+        ),
+        (
+            source.replace("max_pools:2", "max_pools:3"),
+            "ScopedPool max_pools",
+        ),
+        (
+            source.replace("class:\"runs\"", "class:\"other\""),
+            "unknown ChildCall manager class",
+        ),
+    ] {
+        let error = read(&bad).unwrap_err();
+        assert!(
+            error.issues.iter().any(|issue| issue.message.contains(why)),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
 fn same_owner_signaling_turn_and_private_shell_paths() {
     hirsel_core_eval::validate::install();
     let fixture = include_str!("../fixtures/front-stack.hcfg");

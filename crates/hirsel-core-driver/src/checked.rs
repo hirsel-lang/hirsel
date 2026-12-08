@@ -153,6 +153,7 @@ impl CheckProduct {
 
 pub(super) enum CheckReuse<'a, 'cache> {
     Ordinary,
+    Publication(&'a mut BTreeSet<hirsel_core_ids::PackageId>),
     Sdk(&'a mut crate::sdk_place::Selection),
     Editor(
         &'a mut crate::editor_cache::Cache,

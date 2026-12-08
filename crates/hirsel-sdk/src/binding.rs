@@ -408,17 +408,32 @@ impl<'a> BindingEntry<'a> {
 
     /// Runner entry_key, used by HTTP route descriptions.
     pub fn placement_key(&self) -> Vec<u8> {
-        let mut key = self.identity.to_vec();
-        key.extend(self.args_fp.to_le_bytes());
-        key.extend(self.result_fp.to_le_bytes());
-        key.push(match self.recovery() {
-            None => 0,
-            Some(Recovery::Recovered) => 1,
-            Some(Recovery::Unrecovered) => 2,
-            Some(Recovery::Participating) => 3,
-        });
-        key
+        placement_key(self.identity, self.args_fp, self.result_fp, self.recovery())
     }
+}
+
+impl Exported {
+    pub(super) fn placement_key(&self) -> Vec<u8> {
+        placement_key(
+            &self.identity,
+            self.args_fp,
+            self.result_fp,
+            self.recovery(),
+        )
+    }
+}
+
+fn placement_key(identity: &[u8], args: u64, result: u64, recovery: Option<Recovery>) -> Vec<u8> {
+    let mut key = identity.to_vec();
+    key.extend(args.to_le_bytes());
+    key.extend(result.to_le_bytes());
+    key.push(match recovery {
+        None => 0,
+        Some(Recovery::Recovered) => 1,
+        Some(Recovery::Unrecovered) => 2,
+        Some(Recovery::Participating) => 3,
+    });
+    key
 }
 
 pub struct BindingIr<'a> {

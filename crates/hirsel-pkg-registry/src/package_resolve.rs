@@ -975,6 +975,12 @@ impl Resolution {
             .collect()
     }
 
+    /// The root actually recomputed from a coalesced member during frozen selection.
+    /// A locator or a cache hit for published C cannot supply this witness.
+    pub fn checked_member_root(&self, id: &Id) -> Option<Root> {
+        self.encoded.get(id).map(|(root, _)| *root)
+    }
+
     #[cfg(test)]
     fn member_root(&mut self, id: &Id) -> Result<Root, String> {
         member_root(&self.workspace.members, &mut self.encoded, id)

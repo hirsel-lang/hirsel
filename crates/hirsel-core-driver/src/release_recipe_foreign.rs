@@ -464,6 +464,12 @@ fn bindings(
                 .iter()
                 .map(hirsel_core_net::EnvPatterns::text)
                 .collect(),
+            GrantKind::ChildCall => options
+                .child_calls
+                .get(&param.name)
+                .map_or_else(Vec::new, |(class, entry)| {
+                    vec![class.clone(), entry.clone()]
+                }),
             GrantKind::Hub => options
                 .hub_entries
                 .get(&param.name)

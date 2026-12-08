@@ -45,7 +45,7 @@ pub(crate) fn bind_entry(p: &mut Program<'_>, entry: &DefPath) -> EntryBinding {
                     ty.push_str(&p.decls[interface.index()].path.to_string());
                     ty.push(']');
                 }
-                let hub = (ty == "core@1/places/Hub")
+                let hub = matches!(ty.as_str(), "core@1/places/Hub" | "core@1/places/ChildCall")
                     .then(|| crate::compute::hub_schemas(p, args))
                     .transpose()?;
                 Ok(EntryParameter {

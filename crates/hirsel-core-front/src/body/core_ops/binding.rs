@@ -629,6 +629,7 @@ operations! {
     ("compiler", "open_library_input", Lane::Runtime(Kernel::Service(HostOp::CompilerLibraryPipe)), "B", "registry-2", true),
     ("compiler", "check_input", Lane::Runtime(Kernel::Service(HostOp::CompilerCheckLibraryInput)), "B", "registry-2", true),
     ("compiler", "read_archive", Lane::Runtime(Kernel::Service(HostOp::CompilerReadSource)), "B", "registry-2", true),
+    ("places", "child_exchange", Lane::Runtime(Kernel::Service(HostOp::ChildCall)), "B", "owned-child-call", true),
     ("places", "hub_exchange", Lane::Runtime(Kernel::Service(HostOp::HubCall)), "B", "hub-call-9471", true),
     ("places", "encode_argument", Lane::PendingCode, "A", "hub-call-9471", true),
     ("places", "decode_answer", Lane::PendingCode, "A", "hub-call-9471", true),

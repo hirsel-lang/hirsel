@@ -121,6 +121,7 @@ mod body;
 mod body_pool;
 pub mod compute;
 mod grant_check;
+pub mod publication_proof;
 pub use grant_check::grant_insertion;
 use hirsel_code_admission::placement;
 mod program_exports;
@@ -197,7 +198,12 @@ impl Driver {
         reuse: checked::CheckReuse<'_, '_>,
     ) -> io::Result<Checked> {
         use checked::CheckReuse;
+        let mut pin_proof = None;
         let (mut editor, mut dev, sdk) = match reuse {
+            CheckReuse::Publication(output) => {
+                pin_proof = Some(output);
+                (None, None, None)
+            }
             CheckReuse::Ordinary => (None, None, None),
             CheckReuse::Editor(cache, check) => (Some((cache, check)), None, None),
             CheckReuse::Dev(build, key) => (None, Some((build, key)), None),
@@ -822,6 +828,11 @@ impl Driver {
             }
             result.program_exports = program_exports;
             self.check_manifest_grants(&mut result, &p, &manifest_grants);
+            if let Some(output) = pin_proof
+                && let Some(entry) = request.entry.as_ref()
+            {
+                *output = publication_proof::boundaries(&p, &result, &resolution_inputs, entry)?;
+            }
             if let Some(selection) = compute.as_deref_mut() {
                 result = selection.admit(&p, result, &resolution_inputs, test_sources)?;
             }

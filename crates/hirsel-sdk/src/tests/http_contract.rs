@@ -26,6 +26,8 @@ pub(super) fn assert_form_with_host_entry(prefix: &[u8], entry: &[u8]) {
     key.extend(crate::codec_fingerprint(&result).to_le_bytes());
     key.push(0); // recovery: None
     wire.extend(1u32.to_le_bytes());
+    let direction = wire.len();
+    wire.extend(1u32.to_le_bytes()); // FromHub
     for bytes in [b"ping".as_slice(), &key, &args, &result] {
         blob(&mut wire, bytes);
     }
@@ -40,6 +42,30 @@ pub(super) fn assert_form_with_host_entry(prefix: &[u8], entry: &[u8]) {
     assert_eq!(found.host_entries.len(), 1);
     assert_eq!(found.host_entries[0].entry.key, key);
     assert_eq!(found.host_entries[0].revision, [42; 32]);
+    assert_eq!(
+        found.host_entries[0].direction,
+        crate::HostDirection::FromHub
+    );
+    wire[direction] = 2;
+    assert_eq!(
+        Describe::read(&wire).err().unwrap().to_string(),
+        "Malformed: host export direction"
+    );
+    wire[direction] = 0;
+    assert_eq!(
+        Describe::read(&wire).unwrap().host_entries[0].direction,
+        crate::HostDirection::ToHub
+    );
+    let mut duplicate = wire.clone();
+    duplicate[direction - 4] = 2; // two host exports
+    let mut second = wire[direction..wire.len() - 4].to_vec();
+    second[0] = 1; // other principal; distinct name still cannot reuse the key
+    second[8..12].copy_from_slice(b"pong");
+    duplicate.splice(duplicate.len() - 4..duplicate.len() - 4, second);
+    assert_eq!(
+        Describe::read(&duplicate).err().unwrap().to_string(),
+        "Malformed: duplicate Hub entry"
+    );
     wire[tag] = 4;
     assert_eq!(
         Describe::read(&wire).err().unwrap().to_string(),

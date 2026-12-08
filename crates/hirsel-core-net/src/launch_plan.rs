@@ -47,6 +47,7 @@ impl MaskedGrant {
             | GrantKind::Cred
             | GrantKind::Loader
             | GrantKind::Hub
+            | GrantKind::ChildCall
             | GrantKind::Places
             | GrantKind::Seed
             | GrantKind::TelemetrySource => None,
@@ -96,6 +97,7 @@ pub enum LaunchBinding {
     Places,
     DelegatedPlaces(String),
     Hub(Option<String>),
+    ChildCall(Option<(String, String)>),
     /// A `places.Seed` parameter served by the launcher's `places` stream.
     Seed,
     /// `TelemetrySource`, supplied by the host to the Telemetry Unit.
@@ -114,6 +116,7 @@ impl LaunchBinding {
             Self::Foreign => GrantKind::Foreign,
             Self::Exec => GrantKind::Exec,
             Self::Hub(_) => GrantKind::Hub,
+            Self::ChildCall(_) => GrantKind::ChildCall,
             Self::Places | Self::DelegatedPlaces(_) => GrantKind::Places,
             Self::Seed => GrantKind::Seed,
             Self::TelemetrySource => GrantKind::TelemetrySource,
@@ -123,6 +126,7 @@ impl LaunchBinding {
     pub const fn is_granted(&self) -> bool {
         match self {
             Self::Hub(entry) => entry.is_some(),
+            Self::ChildCall(target) => target.is_some(),
             Self::Dir(slot) => slot.is_some(),
             Self::Secret(grant) => grant.is_some(),
             Self::Cred(grant) => grant.is_some(),
@@ -152,7 +156,9 @@ impl LaunchParameter {
     pub fn requirement_index(&self) -> u64 {
         if matches!(
             self.binding,
-            LaunchBinding::DelegatedPlaces(_) | LaunchBinding::Hub(Some(_))
+            LaunchBinding::DelegatedPlaces(_)
+                | LaunchBinding::Hub(Some(_))
+                | LaunchBinding::ChildCall(Some(_))
         ) {
             self.index | hirsel_core_ids::launch::CALLED_PLACES
         } else {
@@ -167,6 +173,7 @@ impl LaunchParameter {
                 | LaunchBinding::DelegatedPlaces(_)
                 | LaunchBinding::Seed
                 | LaunchBinding::Hub(Some(_))
+                | LaunchBinding::ChildCall(Some(_))
         )
     }
 

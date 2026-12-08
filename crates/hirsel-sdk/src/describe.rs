@@ -263,6 +263,11 @@ impl Describe {
         }
         let mut host_entries = Vec::new();
         for _ in 0..r.count()? {
+            let direction = match r.count()? {
+                0 => super::HostDirection::ToHub,
+                1 => super::HostDirection::FromHub,
+                _ => return Err("Malformed: host export direction".into()),
+            };
             let entry = hirsel_core_ids::launch::HubEntryBinding {
                 name: r.name()?,
                 key: r.bytes()?,
@@ -292,15 +297,17 @@ impl Describe {
             {
                 return Err("Malformed: Hub entry schema fingerprint".into());
             }
-            host_entries.push(super::HubExport {
+            host_entries.push(super::HostExport {
+                direction,
                 entry,
                 revision: r.bytes()?,
             });
         }
         let mut names = std::collections::HashSet::new();
-        let mut keys = std::collections::HashSet::new();
+        let mut keys: std::collections::HashSet<_> =
+            exported.iter().map(Exported::placement_key).collect();
         for host in &host_entries {
-            if !names.insert(&host.entry.name) || !keys.insert(&host.entry.key) {
+            if !names.insert(&host.entry.name) || !keys.insert(host.entry.key.clone()) {
                 return Err("Malformed: duplicate Hub entry".into());
             }
         }

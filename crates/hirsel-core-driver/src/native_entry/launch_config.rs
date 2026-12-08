@@ -91,14 +91,24 @@ fn places(parameters: &[hirsel_core_net::LaunchParameter]) -> Option<hirsel_laun
                 .any(|p| p.kind() == GrantKind::Seed && p.is_granted()),
             called: (0u64..)
                 .zip(parameters)
-                .filter(|(_, param)| {
-                    matches!(
-                        param.binding,
-                        hirsel_core_net::LaunchBinding::DelegatedPlaces(_)
-                            | hirsel_core_net::LaunchBinding::Hub(Some(_))
-                    )
+                .filter_map(|(position, param)| {
+                    use hirsel_core_net::LaunchBinding;
+                    use hirsel_launch::CallSource;
+                    let source = match &param.binding {
+                        LaunchBinding::DelegatedPlaces(_) | LaunchBinding::Hub(Some(_)) => {
+                            CallSource::ClassChild
+                        }
+                        LaunchBinding::ChildCall(Some((manager, _))) => CallSource::OwningHub {
+                            manager: manager.clone(),
+                        },
+                        _ => return None,
+                    };
+                    Some(hirsel_launch::CalledSlot {
+                        position,
+                        name: param.name.clone(),
+                        source,
+                    })
                 })
-                .map(|(position, param)| (position, param.name.clone()))
                 .collect(),
             params: (0u64..)
                 .zip(parameters)

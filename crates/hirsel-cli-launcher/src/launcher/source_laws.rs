@@ -633,7 +633,7 @@ fn law_gate_denies_authority_and_reads_the_verdict() {
         }
         .encode()
     };
-    let toolchain = ContentHash([0x7c; 32]);
+    let toolchain = hirsel_compiler_id::IDENTITY.0;
     let stores = Stores::open(
         hirsel_compiler_id::IDENTITY,
         &state,
@@ -649,8 +649,7 @@ fn law_gate_denies_authority_and_reads_the_verdict() {
         Default::default(),
     )
     .unwrap()
-    .compile_with(compiler.clone())
-    .toolchain(toolchain);
+    .compile_with(compiler.clone());
     let launcher = Launcher::new(&state, super::Lifecycle::Leader, || Ok(stores)).unwrap();
     let mut rig = Rig { dir, launcher };
     rig.launcher.admit_with(admission).unwrap();
@@ -688,7 +687,7 @@ fn law_gate_denies_authority_and_reads_the_verdict() {
         Input::HubSource(test_exec, 64 << 20),
         Approvals {
             exec: vec!["exec.hcfg worker".into()],
-            room: Some(crate::operator::Room::Process),
+            room: Some(crate::operator::ClassRoom::Process),
             ..Approvals::default()
         },
     );

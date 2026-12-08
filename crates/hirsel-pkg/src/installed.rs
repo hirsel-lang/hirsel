@@ -221,6 +221,13 @@ fn registered_dev_stamp_requires_a_build_record() {
 #[derive(Default)]
 pub struct PackageCache(BTreeMap<Id, ([u8; 32], Content)>);
 
+impl PackageCache {
+    /// Exact installed archive whose verified content supplied this build.
+    pub fn stamp(&self, id: &Id) -> Option<[u8; 32]> {
+        self.0.get(id).map(|(digest, _)| *digest)
+    }
+}
+
 struct HashReader<'a> {
     file: std::fs::File,
     digest: &'a mut Sha256Writer,

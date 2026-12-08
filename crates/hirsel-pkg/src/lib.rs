@@ -29,6 +29,7 @@ pub mod package_store;
 pub mod package_workspace;
 pub mod publication_closure;
 pub mod read_source;
+pub mod root_evidence;
 mod system_libraries;
 
 #[cfg(test)]

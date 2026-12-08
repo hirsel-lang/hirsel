@@ -7,7 +7,7 @@ use rustc_hash::FxHashSet as HashSet;
 
 /// The capability types the host grants (CAP-4). A test takes any of them; an entry
 /// takes these and `Args`.
-pub(crate) const GRANTS: [&str; 21] = [
+pub(crate) const GRANTS: [&str; 22] = [
     "Dir",
     "Net",
     "Clock",
@@ -27,6 +27,7 @@ pub(crate) const GRANTS: [&str; 21] = [
     "Places",
     "Seed",
     "Telemetry",
+    "ChildCall",
     "Hub",
     "TelemetrySource",
 ];
@@ -35,7 +36,7 @@ pub(crate) const GRANTS: [&str; 21] = [
 /// Telemetry Unit's alone (CAP-11), and no test takes it.
 const ORDINARY: &[&str] = GRANTS.split_last().unwrap().1;
 // Tests have no owning Hub or serving assignment.
-const TEST_GRANTS: &[&str] = ORDINARY.split_last().unwrap().1;
+const TEST_GRANTS: &[&str] = ORDINARY.split_last().unwrap().1.split_last().unwrap().1;
 
 /// The grant types `fd`, an entry, may take besides `Args`.
 pub(crate) fn entry_grants(p: &Program<'_>, fd: &crate::FnDecl) -> &'static [&'static str] {

@@ -414,7 +414,10 @@ pub(super) fn write_adt_path(decl: &TypeDecl, layout: bool, s: &mut String) {
 
 /// CAP-4: the Place class grants, declared in core's `places` module.
 fn is_place_grant(path: &DefPath) -> bool {
-    path.is_core("places.Places") || path.is_core("places.Seed") || path.is_core("places.Hub")
+    path.is_core("places.Places")
+        || path.is_core("places.Seed")
+        || path.is_core("places.Hub")
+        || path.is_core("places.ChildCall")
 }
 
 /// Whether `path` is a grant type named one of `names`: a core prelude one, or a

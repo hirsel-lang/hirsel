@@ -288,7 +288,7 @@ fn sdk_open_place_exposes_every_bound_namespace() {
 fn sdk_describe_and_nominal_schemas() {
     // Describe {digest: [], target: "t", n_place: 17, revision: [], exported: [], tables: [], bindings: [], hooks: [], host_entries: []}.
     let bytes = [
-        255, 255, 255, 255, 12, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b't', 17, 0, 0, 0, 0, 0, 0, 0, 0,
+        255, 255, 255, 255, 13, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b't', 17, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
     let describe = Describe::read(&bytes).unwrap();
@@ -303,14 +303,14 @@ fn sdk_describe_and_nominal_schemas() {
     assert!(Describe::read(&extra).is_err());
     assert_eq!(
         Describe::read(&bytes[8..]).err().unwrap().to_string(),
-        "UnsupportedDescribeVersion(0, 12)"
+        "UnsupportedDescribeVersion(0, 13)"
     );
     let mut unsupported = bytes;
-    for old in [3, 4, 5, 6, 7, 8, 9, 10, 11, 13] {
+    for old in [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14] {
         unsupported[4] = old;
         assert_eq!(
             Describe::read(&unsupported).err().unwrap().to_string(),
-            format!("UnsupportedDescribeVersion({old}, 12)")
+            format!("UnsupportedDescribeVersion({old}, 13)")
         );
     }
     // One nominal record R{x:u32}, root reference 0.
@@ -418,7 +418,7 @@ fn sdk_place_errors_retain_tiny_allowance_capacity_and_duplicate_identity() {
 #[test]
 fn sdk_describe_result_is_the_complete_returned_codec() {
     let e = entry("m", "commit");
-    let mut bytes = vec![255, 255, 255, 255, 12, 0, 0, 0];
+    let mut bytes = vec![255, 255, 255, 255, 13, 0, 0, 0];
     blob(&mut bytes, &[]);
     blob(&mut bytes, b"t");
     bytes.extend_from_slice(&17u64.to_le_bytes());
@@ -476,7 +476,7 @@ fn sdk_event_entry_contract() {
     blob(&mut result, &scalar(0));
     result.extend_from_slice(&0u32.to_le_bytes());
     blob(&mut result, &scalar(3));
-    let mut wire = vec![255, 255, 255, 255, 12, 0, 0, 0];
+    let mut wire = vec![255, 255, 255, 255, 13, 0, 0, 0];
     blob(&mut wire, &[]);
     blob(&mut wire, b"test");
     wire.extend_from_slice(&1048576u64.to_le_bytes());

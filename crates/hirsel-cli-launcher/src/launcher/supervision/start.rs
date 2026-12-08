@@ -253,15 +253,27 @@ impl ChildSupervisor {
         image: &super::Image,
     ) -> Result<(), String> {
         if let Mode::Serving(_, serve) = &launch.mode
-            && image
-                .services
-                .places
-                .as_ref()
-                .is_some_and(|p| !p.called.is_empty())
-            && (!matches!(serve.room, super::super::session::ServingRoom::Required(_))
-                || launch.recording.is_some())
+            && let Some(places) = &image.services.places
         {
-            return Err("a called slot requires an unrecorded serving class assignment".into());
+            let class_child = matches!(serve.room, super::super::session::ServingRoom::Required(_));
+            for slot in &places.called {
+                let assigned = match &slot.source {
+                    hirsel_launch::CallSource::ClassChild => class_child,
+                    hirsel_launch::CallSource::OwningHub { manager } => {
+                        !class_child
+                            && serve.classes.iter().any(|class| {
+                                image.services.places_param(u64::from(class.param))
+                                    == Some(manager.as_str())
+                            })
+                    }
+                };
+                if !assigned || launch.recording.is_some() {
+                    return Err(format!(
+                        "called slot `{}` has no matching unrecorded serving assignment",
+                        slot.name
+                    ));
+                }
+            }
         }
         let supplied = match &launch.mode {
             Mode::Serving(_, serve) if assembly_bytes != crate::launcher::CERTS_ASSEMBLY => {

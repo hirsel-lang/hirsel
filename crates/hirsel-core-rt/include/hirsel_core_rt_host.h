@@ -138,6 +138,9 @@ HirselCoreHostOutcome hirsel_core_compiler_read_source(HirselCoreContext *, uint
     HirselCoreBuffer *output, uint64_t site);
 /* Places (CAP-5, CAP-7): the request is borrowed, the answer's payload goes to the
    empty output carrier and the value is the answer's tag. */
+HirselCoreHostOutcome hirsel_core_child_call(HirselCoreContext *, uint64_t child_call,
+    const HirselCoreView *birth, uint32_t start, const HirselCoreView *input, uint32_t timeout_ms,
+    HirselCoreBuffer *output, uint64_t site);
 HirselCoreHostOutcome hirsel_core_hub_call(HirselCoreContext *, uint64_t hub,
     const HirselCoreView *input, uint32_t timeout_ms, HirselCoreBuffer *output, uint64_t site);
 HirselCoreHostOutcome hirsel_core_places_call(HirselCoreContext *, uint64_t places,

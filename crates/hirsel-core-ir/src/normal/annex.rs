@@ -102,7 +102,7 @@ impl Wire for EntryParameter {
         let ty = String::read(input)?;
         let name = String::read(input)?;
         let hub = Option::<HubSchemas>::read(input)?;
-        if (ty == "core@1/places/Hub") != hub.is_some() {
+        if matches!(ty.as_str(), "core@1/places/Hub" | "core@1/places/ChildCall") != hub.is_some() {
             return Err(DecodeError::Malformed("Hub parameter schema pair"));
         }
         Ok(Self { ty, name, hub })

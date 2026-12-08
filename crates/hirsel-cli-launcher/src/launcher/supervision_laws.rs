@@ -822,6 +822,9 @@ fn pending_kill_cannot_confirm_an_image_that_never_executed() {
     );
 }
 
+#[path = "called_assignment_law.rs"]
+mod called_assignment;
+
 #[test]
 fn launch_resolves_launched_recipe_and_refuses_missing_recipe() {
     use super::session::{InstallKind, Launch, Mode, Refusal, Request};

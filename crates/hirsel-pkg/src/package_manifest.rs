@@ -882,6 +882,7 @@ fn ceiling(kinds: &[cfg::Capability], field: &str) -> Result<u32, String> {
             C::Loader => G::Loader,
             C::Compiler => G::Compiler,
             C::Hub => G::Hub,
+            C::ChildCall => G::ChildCall,
             C::Places => G::Places,
             C::Seed => G::Seed,
             C::Telemetry => G::Telemetry,

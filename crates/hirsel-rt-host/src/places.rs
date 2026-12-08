@@ -45,6 +45,7 @@ const NARROW_WITHOUT_FORK: u64 = 3;
 
 mod bound;
 mod delegate;
+pub use bound::hirsel_core_child_call;
 
 type Answer = (u8, Vec<u8>);
 
@@ -196,6 +197,7 @@ enum Slot {
     Manager,
     Called(Option<Arc<[u8]>>),
     Hub { serving: bool },
+    ChildCall,
 }
 
 impl Designation {
@@ -293,6 +295,13 @@ pub(crate) fn start(
     launch: &hirsel_core_ids::launch::Metadata,
 ) -> Result<Started, &'static str> {
     let seed = requirements.iter().any(|r| r.is(GrantKind::Seed));
+    if requirements.iter().any(|r| r.bound_child_call())
+        && (launch.serving_generation() == 0
+            || launch.caller_birth().is_some()
+            || launch.classes().is_empty())
+    {
+        return Err("ChildCall requires a serving root with an installed manager class");
+    }
     let needs_birth = requirements
         .iter()
         .any(|r| r.called_places() || r.bound_hub());
@@ -323,6 +332,8 @@ pub(crate) fn start(
                 Slot::Called(partition.clone())
             } else if r.manager_places() {
                 Slot::Manager
+            } else if r.bound_child_call() {
+                Slot::ChildCall
             } else if r.bound_hub() {
                 Slot::Hub {
                     serving: partition.is_some(),
@@ -343,7 +354,9 @@ pub(crate) fn start(
         .iter()
         .filter(|r| r.uses_places_stream())
         .map(|r| match r.grant() {
-            Some(GrantKind::Places | GrantKind::Hub) => roots.next().unwrap().handle(),
+            Some(GrantKind::Places | GrantKind::Hub | GrantKind::ChildCall) => {
+                roots.next().unwrap().handle()
+            }
             _ => binding.seed.as_ref().unwrap().handle(),
         })
         .collect();
@@ -520,7 +533,7 @@ pub unsafe extern "C" fn hirsel_core_places_call(
         } else {
             std::slice::from_raw_parts(input.data, input.len)
         };
-        if matches!(designation.slot, Slot::Hub { .. }) {
+        if matches!(designation.slot, Slot::Hub { .. } | Slot::ChildCall) {
             return Outcome {
                 value: DENIED,
                 ..Outcome::default()

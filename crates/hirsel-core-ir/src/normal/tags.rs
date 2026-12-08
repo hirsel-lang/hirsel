@@ -808,6 +808,7 @@ tags!(HostOp {
     251 => MlKemDraw,
     252 => MlKemShared,
     253 => HubCall,
+    254 => ChildCall,
 });
 
 tags!(RaiseCause {

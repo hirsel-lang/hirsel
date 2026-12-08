@@ -284,6 +284,7 @@ fn assemble_release(
     n: u64,
     root: ContentHash,
     records: &Records,
+    root_hub: bool,
 ) -> (AssemblyRecord, u64) {
     let attempt = super::laws::attempt(n);
     let admitted = exchange(
@@ -296,9 +297,27 @@ fn assemble_release(
             super::admit::fixture_deadline_ms(),
         ),
     );
-    let Event::Admitted(owner, admitted_root, ..) = admitted else {
+    let Event::Admitted(owner, admitted_root, summary, _) = admitted else {
         panic!("publication admission failed: {admitted:?}");
     };
+    if root_hub {
+        use hirsel_core_ids::launch::GrantKind;
+        let slot = summary
+            .bindings
+            .iter()
+            .find(|b| b.kind == GrantKind::ChildCall)
+            .unwrap();
+        assert_eq!((slot.slot, slot.param.as_str()), (6, "stop"));
+        assert_eq!(slot.values, ["runs", "cancel"]);
+        assert_eq!(slot.policy, None);
+        let schemas = slot.hub.as_ref().unwrap();
+        assert_eq!(schemas.argument, [3, 0, 0, 0, 0, 4]); // value schema, u16
+        assert_eq!(schemas.result, [3, 0, 0, 0, 0, 5]); // value schema, u32
+        assert!(summary.bindings.iter().any(|b| b.slot == 5
+            && b.param == "runs"
+            && b.kind == GrantKind::Places
+            && b.values.is_empty()));
+    }
     assert_eq!(owner, attempt);
     assert_eq!(admitted_root, root.0);
     let assembled = exchange(session, Request::Assemble(attempt, None));
@@ -346,8 +365,18 @@ fn s1_launcher_single_executor_and_assembly_cache_law() {
         let app = dir.path().join(name);
         fs::create_dir(&app).unwrap();
         let state = super::private_dir(app.join("state")).unwrap();
-        fs::write(app.join("hirsel.hcfg"), manifest).unwrap();
-        fs::write(app.join("main.hirsel"), main).unwrap();
+        // Give the serving Hub one typed outgoing slot. The exact same recipe is
+        // legal as a root and forbidden as *either* kind of class child below.
+        let (manifest, main) = if packed {
+            (manifest.replace("[Dir(\".\"), Clock, Random, Tasks]", r#"[Dir("."), Clock, Random, Tasks, ChildCall(parameter:"stop",class:"runs",entry:"cancel")]"#)
+                .replace("    program:", r#"    deploy: Some(Deploy(places:[Class(param:"runs",code:Pinned("worker"),children:2,retire:Delete)])),
+    program:"#),
+            main.replace("    args: Args,\n) -> Result[(), Exit]", "    args: Args,\n    runs: places.Places,\n    stop: places.ChildCall[u16, u32],\n) -> Result[(), Exit]"))
+        } else {
+            (manifest.to_owned(), main.to_owned())
+        };
+        fs::write(app.join("hirsel.hcfg"), &manifest).unwrap();
+        fs::write(app.join("main.hirsel"), &main).unwrap();
         let command = || {
             let mut command = Command::new(install.join("hirsel"));
             command
@@ -421,10 +450,81 @@ fn s1_launcher_single_executor_and_assembly_cache_law() {
         );
         assert!(matches!(bound, Event::Bound(owner, _) if owner == group));
 
+        // The same recipe may assemble under its ordinary policy below, but a
+        // scoped class cannot silently move a recording or process-only release.
+        let scoped_attempt = super::laws::attempt(3);
+        let refused = exchange(
+            &mut session,
+            Request::Admit(
+                group.clone(),
+                scoped_attempt,
+                Input::Publication(root.0.to_vec()),
+                Approvals {
+                    room: Some(crate::operator::ClassRoom::ScopedPool(2)),
+                    recording: packed,
+                    ..Default::default()
+                },
+                super::admit::fixture_deadline_ms(),
+            ),
+        );
+        let reason = if packed { "recording" } else { "Program" };
+        assert!(
+            matches!(&refused, Event::AdmissionFailed(a, super::session::Failure::Denied(s))
+            if *a == scoped_attempt && s == &format!("{reason} requires room: Process")),
+            "{refused:?}"
+        );
+        write_frame(&mut session, &Request::Release(scoped_attempt)).unwrap();
+
+        if packed {
+            let lock = fs::read(app.join("hirsel.lock")).unwrap();
+            let packages: Vec<_> = hirsel_pkg::package_lock::pinned_roots(&lock)
+                .unwrap()
+                .into_iter()
+                .map(|(_, root, _)| root.0)
+                .collect();
+            let tree = super::admit::Tree {
+                package: ".".into(),
+                files: vec![
+                    ("hirsel.hcfg".into(), manifest.into_bytes()),
+                    ("hirsel.lock".into(), lock),
+                    ("main.hirsel".into(), main.into_bytes()),
+                ],
+                ..Default::default()
+            };
+            for (n, input, room) in [
+                (
+                    4,
+                    Input::Publication(root.0.to_vec()),
+                    Some(crate::operator::ClassRoom::Process),
+                ),
+                (5, Input::HubSource(tree.encode(), 64 << 20), None),
+            ] {
+                let attempt = super::laws::attempt(n);
+                let response = exchange(
+                    &mut session,
+                    Request::Admit(
+                        group.clone(),
+                        attempt,
+                        input,
+                        Approvals {
+                            room,
+                            packages: packages.clone(),
+                            ..Default::default()
+                        },
+                        super::admit::fixture_deadline_ms(),
+                    ),
+                );
+                assert!(
+                    matches!(&response, Event::AdmissionFailed(a, super::session::Failure::Denied(s)) if *a == attempt && s == "a child template cannot request ChildCall"),
+                    "{response:?}"
+                );
+                write_frame(&mut session, &Request::Release(attempt)).unwrap();
+            }
+        }
         let objects = state.join("objects");
         let records = Records::read_only(&objects).unwrap();
         assert_eq!(count_entries(&objects.join("assemblies")), 0);
-        let (cold, cold_ns) = assemble_release(&mut session, 1, root, &records);
+        let (cold, cold_ns) = assemble_release(&mut session, 1, root, &records, packed);
         assert_eq!(cold.packed, packed);
         assert_eq!(count_entries(&objects.join("assemblies")), 1);
         assert_eq!(count_entries(&objects.join("modules")), usize::from(packed));
@@ -436,7 +536,7 @@ fn s1_launcher_single_executor_and_assembly_cache_law() {
             let module = hirsel_mod::Module::parse(&module).unwrap();
             assert_eq!(module.header.coreir, cold.recipe);
             assert_eq!(module.header.backend, hirsel_mod::Backend::Cranelift);
-            let (warm, warm_ns) = assemble_release(&mut session, 2, root, &records);
+            let (warm, warm_ns) = assemble_release(&mut session, 2, root, &records, packed);
             assert_eq!(warm.identity, cold.identity);
             assert_eq!(warm.digest, cold.digest);
             assert!(

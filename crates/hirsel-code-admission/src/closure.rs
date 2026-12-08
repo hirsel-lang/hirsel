@@ -833,6 +833,49 @@ fn check_launch(
         ));
     }
     let parameters = entry_annex.1.as_deref().expect("checked entry annex");
+    let grants = &recipe.launch.grants;
+    if grants
+        .iter()
+        .any(|grant| grant.kind == GrantKind::ChildCall)
+    {
+        if !matches!(
+            recipe.serve().map(|e| &e.role),
+            Some(Role::Serve(hirsel_core_ir::release_recipe::Serve::Place(_)))
+        ) {
+            return Err(AdmissionError::Binding(
+                "ChildCall requires a serving Place",
+            ));
+        }
+        let scratch = budget.scratch();
+        charge_map::<&str, bool>(&scratch, parameters.len())?;
+        let mut managers = BTreeMap::new();
+        for (param, grant) in parameters.iter().zip(grants) {
+            budget.check()?;
+            if param.name.is_empty()
+                || managers
+                    .insert(
+                        param.name.as_str(),
+                        grant.kind == GrantKind::Places && grant.values.is_empty(),
+                    )
+                    .is_some()
+            {
+                return Err(AdmissionError::Binding(
+                    "empty or duplicate serving parameter",
+                ));
+            }
+        }
+        for grant in grants
+            .iter()
+            .filter(|grant| grant.kind == GrantKind::ChildCall)
+        {
+            if !matches!(grant.values.as_slice(), [class, _] if managers.get(class.as_str()) == Some(&true))
+            {
+                return Err(AdmissionError::Binding(
+                    "ChildCall requires a manager Places binding",
+                ));
+            }
+        }
+    }
     for ((parameter, abi), grant) in parameters
         .iter()
         .zip(&signature.params)

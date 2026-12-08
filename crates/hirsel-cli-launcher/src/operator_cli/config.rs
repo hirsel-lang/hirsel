@@ -1,8 +1,8 @@
 //! Host configuration projected from the toolchain-owned data schemas.
 use super::{Error, finite::Failure};
 use crate::operator::{
-    CeilingBinding, ClassLine, Code, Disposal, Forward, Front, FrontChallenge, FrontName, Record,
-    Registration, Room,
+    CeilingBinding, ClassLine, ClassRoom, Code, Disposal, Forward, Front, FrontChallenge,
+    FrontName, Record, Registration,
 };
 use hirsel_config_schema::{
     Config,
@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 fn grant(g: G) -> String {
     match g {
         G::Hub { parameter, entry } => format!("Hub:{parameter}={entry}"),
+        G::ChildCall {
+            parameter,
+            class,
+            entry,
+        } => format!("ChildCall:{parameter}={class}/{entry}"),
         G::Places { parameter, class } => format!("Places:{parameter}={class}"),
         G::Dir(p) => format!("Dir={p}"),
         G::ReadOnlyDir(p) => format!("ReadOnlyDir={p}"),
@@ -160,6 +165,9 @@ fn ceiling(grants: Vec<G>) -> Result<Vec<CeilingBinding>, Error> {
             None,
             [request.file].into_iter().chain(request.names).collect(),
         );
+    }
+    for (parameter, (class, entry)) in grants.child_calls {
+        push(Kind::ChildCall, Some(parameter), vec![class, entry]);
     }
     for (parameter, entry) in grants.hub_entries {
         push(Kind::Hub, Some(parameter), vec![entry]);
@@ -613,10 +621,11 @@ impl Declaration {
             let program = package.program.expect("checked Program");
             let ceiling = ceiling(program.grants.unwrap_or_default())?;
             let room = room.map(|room| match room {
-                h::Room::Pool(name) => Room::Pool(name),
-                h::Room::Process => Room::Process,
+                h::Room::Pool(name) => ClassRoom::Pool(name),
+                h::Room::Process => ClassRoom::Process,
+                h::Room::ScopedPool { max_pools } => ClassRoom::ScopedPool(max_pools),
             });
-            if matches!(room, Some(Room::Pool(_)))
+            if matches!(room, Some(ClassRoom::Pool(_) | ClassRoom::ScopedPool(_)))
                 && let Some(grant) = ceiling.iter().find(|grant| grant.owns_process())
             {
                 return Err(

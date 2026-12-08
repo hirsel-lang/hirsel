@@ -21,12 +21,37 @@ pub const ELF_SECTION: &str = ".hirsel_launch";
 pub const MACHO_SEGMENT_SECTION: &str = "__TEXT,__hirsel_launch";
 const MACHO_SECTION: &str = "__hirsel_launch";
 
+/// Which serving assignment can exercise an image's called slot. For a root
+/// Hub the named manager must also be in its installed class table.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub enum CallSource {
+    ClassChild,
+    OwningHub { manager: String },
+}
+
+impl CallSource {
+    pub fn direction(&self) -> hirsel_core_ids::launch::exchange::HostDirection {
+        use hirsel_core_ids::launch::exchange::HostDirection;
+        match self {
+            Self::ClassChild => HostDirection::ToHub,
+            Self::OwningHub { .. } => HostDirection::FromHub,
+        }
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct CalledSlot {
+    pub position: u64,
+    pub name: String,
+    pub source: CallSource,
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PlacesService {
     /// Manager roots and installed called slots occupy disjoint parameter positions.
     pub params: Vec<(u64, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub called: Vec<(u64, String)>,
+    pub called: Vec<CalledSlot>,
     pub seed: bool,
 }
 

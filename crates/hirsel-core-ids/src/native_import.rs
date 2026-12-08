@@ -42,6 +42,7 @@ macro_rules! native_imports {
             hirsel_core_channel_sender Task,
             hirsel_core_check_cancel Task,
             hirsel_core_check_library Provider,
+            hirsel_core_child_call Provider,
             hirsel_core_class_install_fields Provider Runner,
             hirsel_core_class_install_reply Provider Runner,
             hirsel_core_client_drop Task,

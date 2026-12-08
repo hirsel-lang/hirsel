@@ -663,14 +663,16 @@ impl PackageDir {
         {
             return Ok(true);
         }
-        // A core-only caller of places.hub_call also links the standard value
-        // codec. Loading the toolchain modules adds no source namespace edge.
-        for source in packages.flat_map(|p| &p.sources) {
-            if source.foreign.is_none()
-                && source
-                    .read()?
-                    .windows(b"hub_call".len())
-                    .any(|name| name == b"hub_call")
+        // Both typed places calls link the standard value codec, even for a
+        // core-only caller. Loading those modules adds no source namespace edge.
+        for source in packages
+            .flat_map(|p| &p.sources)
+            .filter(|s| s.foreign.is_none())
+        {
+            let bytes = source.read()?;
+            if [b"hub_call".as_slice(), b"child_call"]
+                .into_iter()
+                .any(|call| bytes.windows(call.len()).any(|name| name == call))
             {
                 return Ok(true);
             }

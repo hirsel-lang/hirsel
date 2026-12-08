@@ -17,7 +17,7 @@ pub const PLACES_ENABLED_RIGHT: u64 = 11;
 pub const LIFECYCLE_CLOCK_EPOCH: u64 = 12;
 pub const CHECKPOINT_SIGNER_RIGHT: u64 = 13;
 /// The one Runner description layout. Its session hook list may be empty.
-pub const DESCRIBE_VERSION: u32 = 12;
+pub const DESCRIBE_VERSION: u32 = 13;
 /// Maximum encoded Runner sizing declaration carried by Describe.
 pub const MAX_SIZING_DECLARATION: usize = 1 << 20;
 /// Maximum encoded Runner sizing evidence in a release recipe.
@@ -54,6 +54,7 @@ pub const COMPILER_WORKER_ENV: &str = "HIRSEL_LAUNCH_COMPILER";
 /// The platform host's `places` stream: the decimal number of an inherited
 /// descriptor, a connected Unix stream socket (launch.md "Launcher services").
 pub const PLACES_ENV: &str = "HIRSEL_PLACES";
+pub mod exchange;
 /// The staged asset generation a start serves (`deploy.assets`): the decimal number of an
 /// inherited descriptor, the generation's read-only `tree` directory. A read-only Dir grant
 /// whose path names a directory in that tree opens it there (docs/spec/hcfg.md, VC-04).
@@ -72,7 +73,7 @@ pub const HUB_BINDINGS_FD: i32 = 16;
 pub const MAX_HUB_BINDINGS: u64 = 1 << 20;
 pub const MAX_RETENTION_DELIVERY: u64 = 16 << 20;
 /// CAP-4 grant names in runtime ABI order.
-pub const GRANT_NAMES: [&str; 22] = [
+pub const GRANT_NAMES: [&str; 23] = [
     "Dir",
     "Net",
     "Clock",
@@ -95,6 +96,7 @@ pub const GRANT_NAMES: [&str; 22] = [
     "Telemetry",
     "TelemetrySource",
     "Hub",
+    "ChildCall",
 ];
 
 /// The CAP-4 grant kinds; the discriminant is the runtime ABI byte.
@@ -127,6 +129,7 @@ pub enum GrantKind {
     /// the Telemetry Unit, the only entry that may declare it (CAP-11).
     TelemetrySource = 20,
     Hub = 21,
+    ChildCall = 22,
 }
 
 impl GrantKind {
@@ -145,7 +148,7 @@ impl GrantKind {
         Self::Telemetry,
     ];
 
-    const KINDS: [Self; 22] = [
+    const KINDS: [Self; 23] = [
         Self::Dir,
         Self::Net,
         Self::Clock,
@@ -168,6 +171,7 @@ impl GrantKind {
         Self::Telemetry,
         Self::TelemetrySource,
         Self::Hub,
+        Self::ChildCall,
     ];
 
     pub fn from_tag(tag: u8) -> Option<Self> {
@@ -438,6 +442,7 @@ pub struct Metadata {
     has_places: bool,
     /// Approved classes for a Hub serving launch (9424 §11.3).
     classes: Vec<LaunchClass>,
+    pub source_window: exchange::SourceWindow,
     hub_bindings: Vec<u8>,
     caller_birth: Option<String>,
 }
@@ -498,6 +503,7 @@ impl Metadata {
             embed_input_bytes: None,
             has_places: false,
             classes: Vec::new(),
+            source_window: exchange::SourceWindow::DEFAULT,
             hub_bindings: Vec::new(),
             caller_birth: None,
         }
@@ -658,24 +664,6 @@ impl Metadata {
         self.has_places
     }
 
-    pub fn with_classes(mut self, classes: Vec<LaunchClass>) -> Self {
-        self.classes = classes;
-        self
-    }
-
-    pub fn classes(&self) -> &[LaunchClass] {
-        &self.classes
-    }
-
-    pub fn with_caller_birth(mut self, birth: Option<String>) -> Self {
-        self.caller_birth = birth;
-        self
-    }
-
-    pub fn caller_birth(&self) -> Option<&str> {
-        self.caller_birth.as_deref()
-    }
-
     /// Encode the fixed ServingFields value Runner reads when its factory starts.
     /// No environment or descriptor names enter the value.
     pub fn serving_fields(&self) -> Vec<u8> {
@@ -717,6 +705,7 @@ impl Metadata {
             class.encode_into(&mut out);
         }
         bytes(&mut out, &self.retention);
+        out.extend_from_slice(&self.source_window.get().to_le_bytes());
         out.extend_from_slice(&u32::from(!self.hub_bindings.is_empty()).to_le_bytes());
         out.extend_from_slice(&self.hub_bindings);
         out

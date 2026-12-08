@@ -25,6 +25,7 @@ pub(super) fn launch_options(
     options.unix_roots.clear();
     options.delegated_places.clear();
     options.hub_entries.clear();
+    options.child_calls.clear();
     options.secret_grants.clear();
     options.cred_grants.clear();
     options.foreign_grants.clear();
@@ -107,6 +108,18 @@ pub(super) fn launch_options(
                     options.env_patterns =
                         Some(hirsel_core_net::EnvPatterns::parse(patterns).ok_or_else(invalid)?);
                     options.grant_mask |= 1 << kind as u8;
+                }
+                _ => return Err(invalid()),
+            },
+            GrantKind::ChildCall => match values.as_slice() {
+                [class, entry]
+                    if !class.is_empty()
+                        && hirsel_core_ids::launch::valid_hub_entry(entry)
+                        && !options.child_calls.contains_key(name) =>
+                {
+                    options
+                        .child_calls
+                        .insert(name.clone(), (class.clone(), entry.clone()));
                 }
                 _ => return Err(invalid()),
             },

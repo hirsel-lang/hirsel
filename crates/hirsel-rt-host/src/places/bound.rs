@@ -63,6 +63,74 @@ pub(super) fn exchange(stream: &mut UnixStream, frame: &[u8], end: Instant) -> i
     Ok((tag[0], answer))
 }
 
+/// One execution-bound outgoing call. The source cannot supply its own slot or class.
+///
+/// # Safety
+/// The execution owns `grant`, borrows the two input views and lends an empty reply carrier.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_child_call(
+    context: *mut hirsel_rt_kernel::Context,
+    grant: u64,
+    birth: *const hirsel_rt_kernel::process::View,
+    start: u32,
+    input: *const hirsel_rt_kernel::process::View,
+    timeout_ms: u32,
+    output: *mut hirsel_rt_kernel::provider::Buffer,
+    site: u64,
+) -> hirsel_rt_kernel::provider::Outcome {
+    use hirsel_rt_kernel::provider::Outcome;
+    let issued = Instant::now();
+    let refuse = |value| Outcome {
+        value,
+        ..Outcome::default()
+    };
+    // SAFETY: the caller lends live carriers for the duration of the operation.
+    unsafe {
+        let d = super::designation(context, grant);
+        if !matches!(d.slot, super::Slot::ChildCall) {
+            return refuse(super::DENIED);
+        }
+        if timeout_ms == 0 {
+            return refuse(20);
+        }
+        if (*input).len > 65_536 {
+            return refuse(21);
+        }
+        if (*birth).len != 41 || start > 1 {
+            return refuse(22);
+        }
+        let birth = std::slice::from_raw_parts((*birth).data, 41);
+        if birth[0] != b'c'
+            || !birth[1..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(b))
+        {
+            return refuse(22);
+        }
+        let timeout = timeout_ms.min(10_000);
+        let mut frame = Vec::with_capacity(63 + (*input).len);
+        frame.push(10);
+        frame.extend(d.param.to_le_bytes());
+        frame.extend(timeout.to_le_bytes());
+        frame.push(start as u8);
+        frame.extend_from_slice(birth);
+        frame.extend(((*input).len as u64).to_le_bytes());
+        if (*input).len != 0 {
+            frame.extend_from_slice(std::slice::from_raw_parts((*input).data, (*input).len));
+        }
+        super::send_frame(
+            context,
+            d,
+            grant,
+            frame,
+            Some(issued + Duration::from_millis(u64::from(timeout))),
+            None,
+            output,
+            site,
+        )
+    }
+}
+
 pub(super) fn frame(slot: u64, timeout: u32, arg: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(arg.len() + 21);
     frame.push(9);

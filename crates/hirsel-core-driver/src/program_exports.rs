@@ -417,11 +417,17 @@ impl CheckProduct {
         mut visit: impl FnMut(&str, &ProgramExport, &Reachable<'_>) -> Result<(), NativeStop>,
     ) -> Result<(), NativeStop> {
         let instances = reached.require()?;
-        if self
+        let selected_entry = self
             .native_entry
             .as_ref()
-            .is_none_or(|(path, _)| path != entry)
+            .is_some_and(|(path, _)| path == entry);
+        if !options.child_calls.is_empty() && !(selected_entry && self.serving_selection.is_some())
         {
+            return Err(NativeStop::Entry(
+                "ChildCall requires a serving Place".into(),
+            ));
+        }
+        if !selected_entry {
             return Ok(());
         }
         let registers_place = instances.iter().any(|identity| {

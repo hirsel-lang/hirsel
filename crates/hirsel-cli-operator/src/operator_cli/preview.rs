@@ -1,8 +1,8 @@
 //! Semantic facts projected from the operator protocol.
 use crate::launcher::session::Grants;
 use crate::operator::{
-    ClassLine, Code, Decision, DecisionStage, Disposal, EntryChange, HeldBy, HeldFate, Migration,
-    Preview, Room,
+    ClassLine, ClassRoom, Code, Decision, DecisionStage, Disposal, EntryChange, HeldBy, HeldFate,
+    Migration, Preview,
 };
 use hirsel_core_ids::hex;
 
@@ -31,12 +31,14 @@ pub(super) fn class_json(
     };
     let process_owned = class.ceiling.iter().any(|grant| grant.owns_process());
     let owner = if tenant.is_empty() { app } else { tenant };
-    let process = process_owned || matches!(class.room, Some(Room::Process));
+    let process = process_owned || matches!(class.room, Some(ClassRoom::Process));
     let room = if process {
         json!("Process")
+    } else if let Some(ClassRoom::ScopedPool(max_pools)) = class.room {
+        json!({"scoped_pool": {"max_pools": max_pools}})
     } else {
         let name = match &class.room {
-            Some(Room::Pool(name)) => name.clone(),
+            Some(ClassRoom::Pool(name)) => name.clone(),
             _ if matches!(class.code, Code::Published(..)) => format!("{owner}/{}", class.param),
             _ => owner.to_owned(),
         };

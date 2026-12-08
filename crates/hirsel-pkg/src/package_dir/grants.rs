@@ -14,6 +14,7 @@ use std::error::Error;
 pub struct Grants {
     pub directories: Vec<String>,
     pub hub_entries: BTreeMap<String, String>,
+    pub child_calls: BTreeMap<String, (String, String)>,
     pub delegated_places: BTreeMap<String, String>,
     plain: BTreeSet<Kind>,
     pub net_rules: Vec<GrantRule>,
@@ -36,15 +37,41 @@ impl Grants {
         }
     }
 
+    fn unique_called(&self, parameter: &str) -> Result<(), String> {
+        if self.hub_entries.contains_key(parameter)
+            || self.delegated_places.contains_key(parameter)
+            || self.child_calls.contains_key(parameter)
+        {
+            return Err(format!("duplicate called parameter {parameter}"));
+        }
+        Ok(())
+    }
+
+    pub fn child_call(
+        &mut self,
+        parameter: String,
+        class: String,
+        entry: String,
+    ) -> Result<(), String> {
+        if parameter.is_empty()
+            || class.is_empty()
+            || !hirsel_core_ids::launch::valid_hub_entry(&entry)
+        {
+            return Err(
+                "a ChildCall grant requires a parameter, manager class and registered entry name"
+                    .into(),
+            );
+        }
+        self.unique_called(&parameter)?;
+        self.child_calls.insert(parameter, (class, entry));
+        Ok(())
+    }
+
     pub fn hub(&mut self, parameter: String, entry: String) -> Result<(), String> {
         if parameter.is_empty() || !hirsel_core_ids::launch::valid_hub_entry(&entry) {
             return Err("a Hub grant requires a parameter and registered entry name".into());
         }
-        if self.delegated_places.contains_key(&parameter)
-            || self.hub_entries.contains_key(&parameter)
-        {
-            return Err(format!("duplicate called parameter {parameter}"));
-        }
+        self.unique_called(&parameter)?;
         self.hub_entries.insert(parameter, entry);
         Ok(())
     }
@@ -53,18 +80,9 @@ impl Grants {
         if parameter.is_empty() || class.is_empty() {
             return Err("a delegated Places grant requires a parameter and target class".into());
         }
-        if self.hub_entries.contains_key(&parameter) {
-            return Err(format!("duplicate called parameter {parameter}"));
-        }
-        match self.delegated_places.entry(parameter) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(class);
-                Ok(())
-            }
-            std::collections::btree_map::Entry::Occupied(_) => {
-                Err("a Places parameter can be granted only once".into())
-            }
-        }
+        self.unique_called(&parameter)?;
+        self.delegated_places.insert(parameter, class);
+        Ok(())
     }
 
     fn loader(&mut self, pool: &str) -> Result<(), String> {
@@ -83,6 +101,14 @@ impl Grants {
         if let Some(binding) = value.strip_prefix("Hub:") {
             let (parameter, entry) = binding.split_once('=').ok_or("expected Hub:PARAM=ENTRY")?;
             self.hub(parameter.into(), entry.into())?;
+        } else if let Some(binding) = value.strip_prefix("ChildCall:") {
+            let (parameter, target) = binding
+                .split_once('=')
+                .ok_or("expected ChildCall:PARAM=CLASS/ENTRY")?;
+            let (class, entry) = target
+                .split_once('/')
+                .ok_or("expected ChildCall:PARAM=CLASS/ENTRY")?;
+            self.child_call(parameter.into(), class.into(), entry.into())?;
         } else if let Some(binding) = value.strip_prefix("Places:") {
             let (parameter, class) = binding
                 .split_once('=')
@@ -210,6 +236,7 @@ impl Grants {
 
     pub fn is_empty(&self) -> bool {
         self.hub_entries.is_empty()
+            && self.child_calls.is_empty()
             && self.delegated_places.is_empty()
             && self.directories.is_empty()
             && self.mask() == 0
@@ -226,7 +253,7 @@ impl serde::Serialize for Grants {
         use serde::ser::SerializeStruct as _;
 
         // Test run identities hash these fields, in this order.
-        let mut row = serializer.serialize_struct("Grants", 13)?;
+        let mut row = serializer.serialize_struct("Grants", 14)?;
         row.serialize_field("directories", &self.directories)?;
         row.serialize_field("mask", &self.mask())?;
         row.serialize_field("net_rules", &self.net_rules)?;
@@ -239,6 +266,7 @@ impl serde::Serialize for Grants {
         row.serialize_field("env", &self.env)?;
         row.serialize_field("sim_providers", &self.sim_providers)?;
         row.serialize_field("hub_entries", &self.hub_entries)?;
+        row.serialize_field("child_calls", &self.child_calls)?;
         row.serialize_field("delegated_places", &self.delegated_places)?;
         row.end()
     }
@@ -269,6 +297,15 @@ pub(super) fn directory(dir: D) -> Result<String, String> {
 pub fn non_dir(g: O) -> G {
     match g {
         O::Hub { parameter, entry } => G::Hub { parameter, entry },
+        O::ChildCall {
+            parameter,
+            class,
+            entry,
+        } => G::ChildCall {
+            parameter,
+            class,
+            entry,
+        },
         O::Places { parameter, class } => G::Places { parameter, class },
         O::Loader(pool) => G::Loader(pool),
         O::Clock => G::Clock,
@@ -382,6 +419,11 @@ pub fn decode(values: impl IntoIterator<Item = G>) -> Result<Grants, String> {
     for value in values {
         match value {
             G::Hub { parameter, entry } => out.hub(parameter, entry)?,
+            G::ChildCall {
+                parameter,
+                class,
+                entry,
+            } => out.child_call(parameter, class, entry)?,
             G::Places { parameter, class } => out.delegate(parameter, class)?,
             G::Loader(pool) => out.loader(&pool)?,
             G::Clock => {
@@ -493,7 +535,8 @@ mod tests {
             serde_json::to_string(&Grants::clock_only()).unwrap(),
             concat!(
                 r#"{"directories":[],"mask":4,"net_rules":[],"unix_roots":{},"secrets":[],"creds":[],"#,
-                r#""foreign":[],"loader_pools":[],"exec":[],"env":null,"sim_providers":{"clock":null,"random":null,"telemetry":null},"hub_entries":{},"delegated_places":{}}"#,
+                r#""foreign":[],"loader_pools":[],"exec":[],"env":null,"sim_providers":{"clock":null,"random":null,"telemetry":null},"#,
+                r#""hub_entries":{},"child_calls":{},"delegated_places":{}}"#,
             ),
         );
 

@@ -45,7 +45,7 @@ fn registration() -> Box<Registration> {
                 parameter: None,
                 values: vec!["Clock".into()],
             }],
-            room: Some(Room::Pool("tenant".into())),
+            room: Some(ClassRoom::Pool("tenant".into())),
             fork: Some(true),
             children: 5,
             memory: None,

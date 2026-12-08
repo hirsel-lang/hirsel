@@ -193,6 +193,7 @@ pub fn test_options(options: &NativeOptions) -> impl Serialize + '_ {
         cred_grants: _,
         delegated_places: _,
         hub_entries: _,
+        child_calls: _,
         env_patterns: _,
         directories: _,
         foreign_grants: _,

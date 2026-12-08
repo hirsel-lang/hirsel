@@ -507,10 +507,11 @@ pub(super) fn spawn_child(
         && launch.assembly == super::CERTS_ASSEMBLY
         && launch.recording.is_none();
     image.services.designate(&mut command)?;
-    if let Some(service) = &image.services.places {
-        if !service.called.is_empty() && matches!(launch.mode, Mode::Serving(..)) {
-            command.arg(format!("--hirsel-caller={}", launch.group.name));
-        }
+    if let Some(service) = &image.services.places
+        && !service.called.is_empty()
+        && matches!(&launch.mode, Mode::Serving(_, serve) if matches!(serve.room, super::session::ServingRoom::Required(_)))
+    {
+        command.arg(format!("--hirsel-caller={}", launch.group.name));
     }
     move_envelope(&mut command, launch.mode.move_envelope());
     layout::launch_files(&mut command, &mut slots, &launch.mode)?;

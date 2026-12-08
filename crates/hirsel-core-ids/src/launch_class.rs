@@ -14,6 +14,26 @@ pub struct LaunchClass {
     pub front_origin: String,
 }
 
+impl super::Metadata {
+    pub fn with_classes(mut self, classes: Vec<LaunchClass>) -> Self {
+        self.classes = classes;
+        self
+    }
+
+    pub fn classes(&self) -> &[LaunchClass] {
+        &self.classes
+    }
+
+    pub fn with_caller_birth(mut self, birth: Option<String>) -> Self {
+        self.caller_birth = birth;
+        self
+    }
+
+    pub fn caller_birth(&self) -> Option<&str> {
+        self.caller_birth.as_deref()
+    }
+}
+
 impl LaunchClass {
     /// Appends the class's ServingFields entry in Runner value-codec field order.
     pub(super) fn encode_into(&self, out: &mut Vec<u8>) {

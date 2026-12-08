@@ -89,9 +89,25 @@ fn serving_assignment_encodes_both_hub_binding_kinds() {
             fence: b"t".into(),
         }),
     };
+    let mut launch = Metadata::source("test", 16, false);
+    // The installed policy occupies its own word. There is no per-request window,
+    // and neither no capacity nor a value above the protocol cap can be installed.
+    for w in [0, 33, u32::MAX] {
+        assert!(exchange::SourceWindow::from_installed(w).is_none());
+    }
+    for w in 1..=32 {
+        launch.source_window = exchange::SourceWindow::from_installed(w).unwrap();
+        assert!(
+            launch
+                .serving_fields()
+                .ends_with(&[w as u8, 0, 0, 0, 0, 0, 0, 0])
+        );
+    }
     let launch = Metadata::source("test", 16, false);
     let absent = launch.serving_fields();
-    let prefix = absent.strip_suffix(&[0; 4]).expect("None tag");
+    let prefix = absent
+        .strip_suffix(&[8, 0, 0, 0, 0, 0, 0, 0])
+        .expect("source window and None tag");
     let installed = launch
         .with_hub_bindings(HubBindings {
             hub: "h".into(),
@@ -103,7 +119,7 @@ fn serving_assignment_encodes_both_hub_binding_kinds() {
     let bytes = installed
         .strip_prefix(prefix)
         .expect("unchanged serving fields");
-    let fixture = "0100000001000000680700000000000000000102030405060708090a0b0c0d0e0f02000000030000007372630102030405010000007301000000090909090909090909090909090909090909090909090909090909090909090901000000780200000000000000000000000100000065010000004b010000004101000000520d000000000000001100000000000000130000000000000003000000737263010203040501000000730000000001000000790300000000000000010000000300000064737401020304060100000074";
+    let fixture = "080000000100000001000000680700000000000000000102030405060708090a0b0c0d0e0f02000000030000007372630102030405010000007301000000090909090909090909090909090909090909090909090909090909090909090901000000780200000000000000000000000100000065010000004b010000004101000000520d000000000000001100000000000000130000000000000003000000737263010203040501000000730000000001000000790300000000000000010000000300000064737401020304060100000074";
     assert_eq!(
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
         fixture

@@ -841,6 +841,9 @@ impl Recipe {
             {
                 return Err(invalid("a Loader grant takes one pool name"));
             }
+            if kind == GrantKind::ChildCall && !matches!(values.as_slice(), [class,entry] if !class.is_empty() && hirsel_core_ids::launch::valid_hub_entry(entry)) {
+                return Err(invalid("a ChildCall grant takes a class and entry name"));
+            }
             if kind == GrantKind::Hub && !values.is_empty()
                 && !matches!(values.as_slice(), [name] if hirsel_core_ids::launch::valid_hub_entry(name))
             {

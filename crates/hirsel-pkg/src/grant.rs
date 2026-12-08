@@ -56,6 +56,7 @@ pub fn kind(name: &str) -> Option<u8> {
 pub fn kind_of_type(ty: &str) -> Option<u8> {
     match ty {
         "core@1/places/Hub" => kind("Hub"),
+        "core@1/places/ChildCall" => kind("ChildCall"),
         "core@1/places/Places" => kind("Places"),
         "core@1/places/Seed" => kind("Seed"),
         _ => ty.strip_prefix("core@1/core/").and_then(kind),

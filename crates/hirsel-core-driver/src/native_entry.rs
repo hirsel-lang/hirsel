@@ -21,9 +21,11 @@ mod embed;
 pub use embed::APPLE_MANIFEST_SECTION;
 mod foreign;
 pub mod launch_config;
+mod policy;
 pub(crate) mod release_points;
 mod report;
 pub mod resolver;
+pub use policy::{Policy, policy};
 mod sites;
 #[cfg(feature = "native-test-fixtures")]
 pub(crate) mod testing {
@@ -230,114 +232,6 @@ fn all_host_providers(providers: &&[crate::native::EntryProvider]) -> bool {
         .iter()
         .all(|provider| matches!(provider, crate::native::EntryProvider::Host))
 }
-/// Every link-plan input the environment does not cover, canonically: the
-/// root limit, grant mask, explicit Net rules, ordered directories, charge-report
-/// path, recording flag, optional replay plan and the entry's provider
-/// bindings, one slot per parameter. The plan's other fields are the entry's:
-/// `symbol` is the entry's
-/// identity, `layout`, `exit_offset`, `error_text` and `parameters` are read from the entry
-/// body (its record's address and the declaration part), `cleanup` is the
-/// cleanup instance's identity. The request's source map is the link's, and
-/// the executable key takes its digest.
-pub fn policy(options: &NativeOptions) -> Policy<'_> {
-    let NativeOptions {
-        root_limit,
-        grant_mask,
-        net_rules,
-        unix_roots,
-        secret_grants,
-        cred_grants,
-        delegated_places,
-        hub_entries,
-        env_patterns,
-        directories,
-        foreign_grants,
-        exec_grants,
-        loader_pools,
-        logical_charge_report,
-        recording,
-        replay,
-        place_allowance,
-        default_place_root,
-        entry_providers,
-        // `native::environment` covers these.
-        compiler: _,
-        backend: _,
-        codegen: _,
-        target: _,
-        coverage: _,
-        test_sweep: _,
-        store_teardown: _,
-        capture: _,
-        output_kind: _,
-        // The toolchain image and link recipe name these.
-        runtime: _,
-        link: _,
-        observed: _,
-        // The start plan carries these, and the executable key hashes the
-        // plan (`native::link_objects`).
-        stack_reserve: _,
-        workers: _,
-        law_timing: _,
-        sim_providers: _,
-        // Not link-plan inputs of the entry. A caller that reads one keys it
-        // beside the policy (the test pass key, `request_record::native_tuple`).
-        instance_limit: _,
-        debug_lines: _,
-        module_exports: _,
-        standalone: _,
-        require_entry_grants: _,
-        sizing: _,
-        platform: _,
-        manifest_test_grants: _,
-        keep_image: _,
-        cas: _,
-        output: _,
-        remote: _,
-        verdict_epochs: _,
-    } = options;
-    (
-        *root_limit,
-        *grant_mask,
-        (net_rules, unix_roots),
-        (secret_grants, cred_grants, delegated_places, hub_entries),
-        env_patterns.as_ref(),
-        directories,
-        foreign_grants,
-        (exec_grants, loader_pools),
-        logical_charge_report
-            .as_ref()
-            .map(|p| p.as_os_str().as_bytes()),
-        *recording,
-        replay.as_ref(),
-        (*place_allowance, *default_place_root),
-        entry_providers,
-    )
-}
-/// [`policy`]'s value.
-pub type Policy<'a> = (
-    u64,
-    u64,
-    (
-        &'a [hirsel_core_net::GrantRule],
-        &'a std::collections::BTreeMap<String, String>,
-    ),
-    (
-        &'a [hirsel_core_net::SecretGrant],
-        &'a [hirsel_core_net::CredGrant],
-        &'a std::collections::BTreeMap<String, String>,
-        &'a std::collections::BTreeMap<String, String>,
-    ),
-    Option<&'a hirsel_core_net::EnvPatterns>,
-    &'a [String],
-    &'a std::collections::BTreeSet<String>,
-    (&'a [hirsel_pkg::exec_binding::ExecBinding], &'a [String]),
-    Option<&'a [u8]>,
-    bool,
-    Option<&'a crate::native::ReplayPlan>,
-    (Option<u64>, Option<u64>),
-    &'a [crate::native::EntryProvider],
-);
 /// The launch plan of an entry: its parameters as grant requirements and the
 /// grant bindings `options` carries for them. The link step and a host that
 /// serves the recipe in its own process both take their grants from this value.
@@ -350,6 +244,11 @@ pub fn launch_plan(
     use hirsel_core_net::{LaunchBinding, LaunchParameter, MaskedGrant};
     crate::native::recipe_grants::refuse_unmatched_grants(identity, parameters, options)?;
     crate::native::recipe_grants::refuse_ungranted_foreign(parameters, options)?;
+    if !options.child_calls.is_empty() && (options.recording || options.replay.is_some()) {
+        return Err(NativeStop::Entry(
+            "recording a ChildCall slot is unsupported".into(),
+        ));
+    }
     if !options.hub_entries.is_empty() && (options.recording || options.replay.is_some()) {
         return Err(NativeStop::Entry(
             "recording a Hub slot is unsupported".into(),
@@ -428,6 +327,9 @@ pub fn launch_plan(
                     None => LaunchBinding::Places,
                 },
                 GrantKind::Hub => LaunchBinding::Hub(options.hub_entries.get(&p.name).cloned()),
+                GrantKind::ChildCall => {
+                    LaunchBinding::ChildCall(options.child_calls.get(&p.name).cloned())
+                }
                 GrantKind::Seed => LaunchBinding::Seed,
                 GrantKind::TelemetrySource => LaunchBinding::TelemetrySource,
                 other => LaunchBinding::Masked {

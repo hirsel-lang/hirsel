@@ -94,6 +94,7 @@ pub(super) fn authority(tree: &Tree) -> Result<(), Failure> {
             Grant::Secret { .. } => "Secret".into(),
             Grant::Cred { .. } => "Cred".into(),
             Grant::Hub { .. } => "Hub".into(),
+            Grant::ChildCall { .. } => "ChildCall".into(),
             Grant::Places { .. } => "Places".into(),
             Grant::Loader(_) => "Loader".into(),
             Grant::Compiler => "Compiler".into(),

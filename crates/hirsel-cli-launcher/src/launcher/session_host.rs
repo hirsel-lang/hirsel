@@ -30,15 +30,8 @@ fn get_counts(r: &mut Reader<'_>) -> io::Result<Vec<u32>> {
     (0..r.count(4)?).map(|_| r.u32()).collect()
 }
 
-const HUB_PAYLOAD_MAX: usize = 65_536;
-
-pub(in crate::launcher) fn valid_hub_reply(reply: &[u8]) -> bool {
-    match reply {
-        [0, payload @ ..] => payload.len() <= HUB_PAYLOAD_MAX,
-        [3 | 4 | 5 | 10 | 20..=24] => true,
-        _ => false,
-    }
-}
+use hirsel_core_ids::launch::exchange::MAX_ARGUMENT as HUB_PAYLOAD_MAX;
+pub(in crate::launcher) use hirsel_core_ids::launch::exchange::valid_reply as valid_hub_reply;
 
 impl Wire for HubCall {
     fn put(&self, w: &mut Writer) {

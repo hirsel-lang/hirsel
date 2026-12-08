@@ -7,6 +7,19 @@ pub(crate) struct TestBindings {
     pub ceilings: BTreeMap<String, u32>,
 }
 
+impl Workspace {
+    /// The allowance declared for this alias, including test-only bindings in a gate build.
+    pub fn alias_allowance(&self, member: &Member, alias: &str, tests: bool) -> u32 {
+        if let Some(mask) = member.ceilings.get(alias) {
+            return *mask;
+        }
+        if tests && let Some(bindings) = self.test_bindings.get(&member.package.id) {
+            return bindings.ceilings.get(alias).copied().unwrap_or(0);
+        }
+        0
+    }
+}
+
 pub(super) struct EdgeInputs<'a> {
     pub(super) root: &'a File,
     pub(super) root_id: FileId,

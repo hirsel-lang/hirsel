@@ -82,8 +82,6 @@ pub struct Admission {
     state: PathBuf,
     limits: AdmissionLimits,
     compiler: Compiler,
-    /// The compiler identity a green gate names; `None` reads this executable's.
-    toolchain: Option<ContentHash>,
     /// Held from cache lookup or record publication until the worker tells the loop.
     /// Collection takes the same lock and drains the worker notes before removing records.
     pub(super) publish: Mutex<()>,
@@ -138,7 +136,6 @@ impl Admission {
             state: state.to_owned(),
             limits,
             compiler: own_compiler()?,
-            toolchain: None,
             publish: Mutex::new(()),
         })
     }
@@ -147,13 +144,6 @@ impl Admission {
     #[cfg(test)]
     pub(crate) fn compile_with(mut self, compiler: Compiler) -> Self {
         self.compiler = compiler;
-        self
-    }
-
-    /// This admission, naming `toolchain` as the compiler identity of a green gate.
-    #[cfg(test)]
-    pub fn toolchain(mut self, toolchain: ContentHash) -> Self {
-        self.toolchain = Some(toolchain);
         self
     }
 
@@ -681,7 +671,7 @@ fn publish(
                     )));
                 }
                 Ok(gate::Verdict::Green) => {
-                    let toolchain = ad.toolchain.unwrap_or(ad.identity.0);
+                    let toolchain = ad.identity.0;
                     Some(Green {
                         tree: digest.to_vec(),
                         root: Vec::new(),
@@ -752,6 +742,9 @@ fn work(
         return fail(Failure::Invalid(
             "the admission deadline passed before verification".into(),
         ));
+    }
+    if let Err(why) = assemble::recording_room(approvals) {
+        return fail(why);
     }
     let foreign: BTreeSet<String> = approvals.foreign.iter().cloned().collect();
     let exec: BTreeSet<String> = approvals.exec.iter().cloned().collect();
@@ -836,18 +829,9 @@ fn work(
     if let Err(why) = ad.protected.check_plan(&plan, policy_dir.display) {
         return fail(Failure::Denied(why.to_string()));
     }
-    let executor = match (&approvals.room, approvals.recording, executor) {
-        (Some(crate::operator::Room::Pool(_)), true, _) => {
-            return fail(Failure::Denied("recording requires room: Process".into()));
-        }
-        (Some(crate::operator::Room::Pool(_)), false, ServingExecutor::Dedicated(reason)) => {
-            return fail(Failure::Denied(format!("{reason} requires room: Process")));
-        }
-        (_, true, _) => ServingExecutor::Dedicated("recording"),
-        (Some(crate::operator::Room::Process), false, ServingExecutor::Packed) => {
-            ServingExecutor::Dedicated("approved Room")
-        }
-        (_, false, executor) => executor,
+    let executor = match assemble::approved_executor(approvals, executor) {
+        Ok(executor) => executor,
+        Err(why) => return fail(why),
     };
     let summary = match summary(ad, admitted.release(), approvals.old.as_deref()) {
         Ok(summary) => Summary {
@@ -860,6 +844,17 @@ fn work(
         },
         Err(why) => return fail(why),
     };
+    // Both pinned and open child admissions carry the class's executor approval.
+    if (hub.is_some() || approvals.room.is_some())
+        && summary
+            .bindings
+            .iter()
+            .any(|binding| binding.kind == hirsel_core_ids::launch::GrantKind::ChildCall)
+    {
+        return fail(Failure::Denied(
+            "a child template cannot request ChildCall".into(),
+        ));
+    }
     if hub.is_some()
         && let Err(why) = open_publish::Hub::check(admitted.release(), &summary.bindings)
     {
@@ -978,6 +973,10 @@ impl Admission {
         Ok(ordinary.recipe)
     }
 }
+
+#[cfg(test)]
+#[path = "publication_receipt_law.rs"]
+mod receipt_law;
 
 #[path = "admission_summary.rs"]
 mod admission_summary;

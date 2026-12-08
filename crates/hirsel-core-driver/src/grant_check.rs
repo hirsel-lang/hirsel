@@ -192,6 +192,7 @@ fn check_entry(
                 }
             }
             GrantKind::Hub => grants.hub_entries.contains_key(&param.name),
+            GrantKind::ChildCall => grants.child_calls.contains_key(&param.name),
             GrantKind::Secret => grants.secrets.iter().any(|g| g.parameter() == param.name),
             GrantKind::Cred => grants.creds.iter().any(|g| g.parameter() == param.name),
             GrantKind::Loader => {
@@ -217,6 +218,10 @@ fn check_entry(
         let capability = GRANT_NAMES[kind as usize];
         let site = fd.params.get(i).map_or(fd.site, |p| p.site);
         let remedy = match (kind, fixtures.is_some()) {
+            (GrantKind::ChildCall, _) => format!(
+                "add a ChildCall grant naming parameter `{}`, its manager class and its registered entry to `{manifest_key}`",
+                param.name
+            ),
             (GrantKind::Hub, _) => format!(
                 "add a Hub grant naming parameter `{}` and its registered entry to `{manifest_key}`",
                 param.name

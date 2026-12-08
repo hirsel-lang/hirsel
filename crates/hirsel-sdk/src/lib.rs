@@ -438,11 +438,14 @@ pub struct Describe {
     pub tables: Vec<DeclaredCollection>,
     pub bindings: Vec<HttpBinding>,
     pub hooks: Vec<Hook>,
-    pub host_entries: Vec<HubExport>,
+    pub host_entries: Vec<HostExport>,
     pub sizing: Option<Vec<u8>>,
 }
 
-pub struct HubExport {
+pub use hirsel_core_ids::launch::exchange::HostDirection;
+
+pub struct HostExport {
+    pub direction: HostDirection,
     pub entry: hirsel_core_ids::launch::HubEntryBinding,
     pub revision: Vec<u8>,
 }

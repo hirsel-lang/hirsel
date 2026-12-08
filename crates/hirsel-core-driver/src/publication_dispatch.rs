@@ -209,6 +209,7 @@ fn module_options(
         unix_roots: BTreeMap::new(),
         delegated_places: BTreeMap::new(),
         hub_entries: BTreeMap::new(),
+        child_calls: BTreeMap::new(),
         secret_grants: Vec::new(),
         cred_grants: Vec::new(),
         foreign_grants: BTreeSet::new(),

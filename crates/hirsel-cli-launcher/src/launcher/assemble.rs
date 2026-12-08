@@ -1,5 +1,42 @@
 //! Single-executor launcher assembly with `STATE/objects/assemblies` cache lookup.
 use super::*;
+use hirsel_core_driver::native::recipe_build::ServingExecutor;
+
+/// A recording always runs in its own process, so a shared class Room refuses it
+/// before any verification.
+pub(super) fn recording_room(approvals: &Approvals) -> Result<(), Failure> {
+    use crate::operator::ClassRoom;
+    match (&approvals.room, approvals.recording) {
+        (Some(ClassRoom::Pool(_) | ClassRoom::ScopedPool(_)), true) => {
+            Err(Failure::Denied("recording requires room: Process".into()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Intersect the verified launch plan with recording and the operator's class Room.
+/// Explicit shared rooms do not fall back to separate processes.
+pub(super) fn approved_executor(
+    approvals: &Approvals,
+    plan: ServingExecutor,
+) -> Result<ServingExecutor, Failure> {
+    use crate::operator::ClassRoom;
+    let executor = if approvals.recording {
+        ServingExecutor::Dedicated("recording")
+    } else {
+        plan
+    };
+    match (&approvals.room, executor) {
+        (
+            Some(ClassRoom::Pool(_) | ClassRoom::ScopedPool(_)),
+            ServingExecutor::Dedicated(reason),
+        ) => Err(Failure::Denied(format!("{reason} requires room: Process"))),
+        (Some(ClassRoom::Process), ServingExecutor::Packed) => {
+            Ok(ServingExecutor::Dedicated("approved Room"))
+        }
+        (_, allowed) => Ok(allowed),
+    }
+}
 
 fn cached_assembly(
     publish: &Mutex<()>,

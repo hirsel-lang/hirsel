@@ -380,6 +380,7 @@ impl Machine<'_> {
             }
             HostOp::CredFetch => unreachable!("a model world has no Cred"),
             HostOp::HubCall
+            | HostOp::ChildCall
             | HostOp::PlacesCall
             | HostOp::PlacesNarrow
             | HostOp::SeedRead

@@ -106,7 +106,20 @@ fn only_a_serving_called_slot_relays_one_deadline_and_one_answer() {
         Conn::new(&poll, server).unwrap(),
         hirsel_launch::PlacesService {
             params: Vec::new(),
-            called: vec![(2, "sessions".into())],
+            called: vec![
+                hirsel_launch::CalledSlot {
+                    position: 2,
+                    name: "sessions".into(),
+                    source: hirsel_launch::CallSource::ClassChild,
+                },
+                hirsel_launch::CalledSlot {
+                    position: 3,
+                    name: "owned".into(),
+                    source: hirsel_launch::CallSource::OwningHub {
+                        manager: "runs".into(),
+                    },
+                },
+            ],
             seed: false,
         },
     );
@@ -133,7 +146,10 @@ fn only_a_serving_called_slot_relays_one_deadline_and_one_answer() {
         &1u64.to_le_bytes(),
         b"B",
     ]);
+    let mut reverse_slot = call.clone();
+    reverse_slot[1..9].copy_from_slice(&3u64.to_le_bytes());
     for (role, body, tag) in [
+        (child.role, reverse_slot, 4),
         (Role::Install(23), call.clone(), 4),
         (child.role, vec![4], 4),
         (

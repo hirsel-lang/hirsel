@@ -3043,8 +3043,29 @@ without retrying it. Only a serving assignment can confer a called grant, and `S
 access requires its own installed grant.
 
 `places.hub_call(slot, take arg, timeout_ms)` returns `Result[R, places.HubError]`
-and waits. Request `09` carries the child parameter position, timeout and one
-canonical argument. The argument and successful reply each have a 65,536-byte
+and waits. `places.child_call(slot, expected, start, take arg, timeout_ms)` uses a
+separate, class-bound outgoing slot of the serving Hub. Its target is the expected
+birth, never a name resolved to the newest child. Both operations share one source
+window on the execution-bound attachment (`ServingFields.source_window: u32le`,
+installed by the host; default 8, range 1–32). Management traffic does not consume
+a call slot. A full window refuses a new issue with `Busy` before dispatch.
+
+All four call frames start with `u64le(body length)`. Within the body, `id` and
+`slot` are `u64le`, `ms` is `u32le`, and `field(A)` is `u64le(len) ‖ A`:
+
+| Body | Meaning |
+|---|---|
+| `09 ‖ id ‖ slot ‖ ms ‖ field(A)` | Child → Hub, including delegated Places |
+| `0a ‖ id ‖ slot ‖ ms ‖ start:u8 ‖ birth:41 ‖ field(A)` | Hub → child; `0` running only, `1` allow wake; canonical ASCII birth |
+| `0b ‖ id` | Cancel one exchange; not proof its worker stopped |
+| `80 ‖ id ‖ status:u8 ‖ payload` | Complete only this exchange; only success (`00`) carries bytes |
+
+IDs start at 1 on each attachment, advance in issue order, and never repeat or
+wrap. Replies may arrive out of order; a cancellation or timeout on one ID cannot
+complete another. Source, target and byte credits survive possible dispatch until
+positive completion or fence. The caller does not supply a window or a principal.
+
+The request carries one canonical argument. The argument and successful reply each have a 65,536-byte
 maximum. The entry may declare a smaller reply limit. Zero timeout returns
 `Deadline`. Larger timeouts are capped at 10 seconds, including the wake. A
 failure in an admitted handler can return `Failed` after an effect. An explicit

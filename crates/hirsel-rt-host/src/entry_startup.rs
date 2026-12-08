@@ -153,7 +153,9 @@ impl Services {
             Some(GrantKind::Compiler) if !self.compiler => {
                 return Some(Missing::Launcher(i, LauncherService::Compiler));
             }
-            Some(GrantKind::Places | GrantKind::Seed | GrantKind::Hub) if !self.places => {
+            Some(GrantKind::Places | GrantKind::Seed | GrantKind::Hub | GrantKind::ChildCall)
+                if !self.places =>
+            {
                 return Some(Missing::Launcher(i, LauncherService::Places));
             }
             _ => false,
@@ -178,7 +180,9 @@ impl Services {
     ) -> Vec<Missing> {
         let mut unread = Vec::new();
         for (i, requirement) in requirements.iter().enumerate() {
-            if requirement.is(GrantKind::Hub) && !requirement.bound_hub() {
+            if requirement.is(GrantKind::Hub) && !requirement.bound_hub()
+                || requirement.is(GrantKind::ChildCall) && !requirement.bound_child_call()
+            {
                 unread.push(Missing::Grant {
                     index: i,
                     kind: requirement.kind,
