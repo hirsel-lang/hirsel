@@ -1,0 +1,179 @@
+// The broker calls this with the source reader and its attempt-private scratch.
+// It can persist the returned names and issue the founder grant before any
+// destination write. The next worker consumes the same synced foundation.
+pub fn prepare_bucket_fork(
+    tasks: Tasks,
+    take input: Option[RestoreSource],
+    scratch: Dir,
+    c: Clock,
+    r: Random,
+    request: Opening,
+    plan: ForkRestorePlan,
+    budget: ForkRestoreBytes,
+    verify: fn(Db) -> Result[RestoreRelease, Error] waits,
+) -> Result[List[String], DeployError] waits {
+    let receipt = fork_restore_receipt(plan)?
+    let foundation = stage_bucket_fork(
+        tasks,
+        take input,
+        scratch,
+        c,
+        r,
+        request,
+        plan,
+        budget,
+        verify,
+    )?
+    let room = Some(cell.new(budget.reseal))
+    restore_debit(room, restore_scratch_size(foundation, room)?)?
+    fork_work(tasks, cell.get(option.unwrap(take room)), (foundation, receipt), bucket_founder_keys)
+}
+
+fn stage_bucket_fork(
+    tasks: Tasks,
+    take input: Option[RestoreSource],
+    scratch: Dir,
+    c: Clock,
+    r: Random,
+    request: Opening,
+    plan: ForkRestorePlan,
+    budget: ForkRestoreBytes,
+    verify: fn(Db) -> Result[RestoreRelease, Error] waits,
+) -> Result[Dir, DeployError] waits {
+    let receipt = fork_restore_receipt(plan)?
+    let options = SelectedOpening(clone(request))
+    let origin = restore_origin_for(plan.point, plan.attempt)
+    let ready = restore_work_name(origin)?
+    let staged = bucket_restore_work_name(ready)
+    let room = Some(cell.new(budget.reseal))
+    restore_debit(room, restore_request_workspace())?
+    restore_debit(room, restore_cleanup_room())?
+    remove_restore_stage(scratch, staged, true, true)?
+    let d = match host.open_dir(scratch, ready) {
+        Ok(foundation) => foundation,
+        Error(NotFound) => {
+            let Some(take selected) = take input else {
+                return Error(Store(NotFound))
+            }
+            let mut source = take selected
+            match source {
+                StampedBackup(_) => (),
+                Place(mut ps) => {
+                    restore_require_client_prefix(mut ps.place)?
+                    restore_require_client_prefix(mut ps.code)?
+                },
+                _ => return Error(UnsupportedResidency),
+            }
+            scratch_result(failure_result_from_rep(manifest.disk_io(host.mkdir(scratch, staged))))?
+            let work = scratch_result(failure_result_from_rep(manifest
+                .disk_io(host.open_dir(scratch, staged))))?
+            let admission = Some(ForkAdmission(child: plan.child, budget, verify))
+            let staging_bytes = restore_admit_source(source, admission, room)?
+            let stamp = restore_stage_bounded(mut source, work, plan.point, staging_bytes)?
+            let (opening, bytes_staged) = staged_restore_plan_bounded(options, work, room)?
+            restore_fold_checked(
+                tasks,
+                work,
+                c,
+                r,
+                opening,
+                plan.point,
+                stamp,
+                bytes_staged,
+                admission,
+                room,
+            )?
+            scratch_result(failure_result_from_rep(manifest
+                .disk_io(host.mkdir(work, "foundation"))))?
+            let foundation = scratch_result(failure_result_from_rep(manifest
+                .disk_io(host.open_dir(work, "foundation"))))?
+            restore_write_foundation_bounded(
+                tasks,
+                work,
+                foundation,
+                plan.child,
+                plan.point,
+                origin,
+                room,
+            )?
+            let path = "\(staged)/foundation"
+            scratch_result(failure_result_from_rep(manifest
+                .disk_io(host.rename_dir(scratch, path, ready))))?
+            scratch_result(failure_result_from_rep(manifest.disk_io(host.sync_dir(scratch))))?
+            remove_restore_stage(scratch, staged, true, true)?
+            foundation
+        },
+        Error(problem) => return Error(Scratch(Io(problem))),
+    }
+    scratch_result(failure_result_from_rep(manifest.disk_io(host.sync_dir(scratch))))?
+    // Capture and fold have drained. Charge the surviving files alongside
+    // the inventory worker, whose allocation grant bounds variable-length keys.
+    let inventory_room = Some(cell.new(budget.reseal))
+    verify_directory_foundation(tasks, d, c, options, receipt, verify, inventory_room)?
+    Ok(d)
+}
+
+fn bucket_founder_keys(take job: (Dir, Restored)) -> Result[List[String], DeployError] waits {
+    let (d, receipt) = job
+    let (owner, take record) = deploy_result(read_page_manifest_file(d))?
+    if owner != receipt.child
+        || !restore_same_origin(record, restore_origin_for(receipt.point, receipt.attempt)) {
+        return Error(Store(Foreign))
+    }
+    let id = store_key_to_rep(owner)
+    let packs = deploy_result(failure_result_from_rep(manifest.validate_manifest_packs(
+        d,
+        id,
+        "MANIFEST",
+        record,
+    )))?
+    let mut keys: List[String] = [string.from(RESTORE_RESERVATION), string.from("head")]
+    let mut refs: List[pages.HistoryRef] = list.with_capacity(list.len(packs))
+    for seq in packs {
+        let path = deploy_result(failure_result_from_rep(manifest.paged_pack_path(seq)))?
+        let mut file = deploy_result(failure_result_from_rep(manifest
+            .disk_io(host.open(d, path, Read))))?
+        let pack = deploy_result(restore_pack_reference(mut file, path, id, seq))?
+        deploy_result(failure_result_from_rep(manifest.disk_io(host.close(take file))))?
+        list.push(mut keys, history.history_key("p-", pack.reference))
+        list.push(mut refs, pack.reference)
+    }
+    let mut buffers = deploy_result(failure_result_from_rep(history.history_buffers(65536)))?
+    let empty = history.empty_history_locator()
+    let mut located = history.empty_history_locator()
+    let root = deploy_result(failure_result_from_rep(history.history_build_locator(
+        id,
+        1,
+        1,
+        1,
+        take refs,
+        empty,
+        mut located,
+        mut buffers,
+        scoped fn(
+            name: String,
+            mut _packet: Bytes,
+            mut _compare: Bytes,
+        ) -> Result[(), types.Failure] waits {
+            list.push(mut keys, string.from(name))
+            Ok(())
+        },
+    )))?
+    let mut m = take record
+    restore_genesis_manifest(mut m)
+    let raw = deploy_result(failure_result_from_rep(history.history_object_manifest_bytes(
+        id,
+        1,
+        1,
+        m,
+    )))?
+    let mref = history.history_new_ref(1, 1, raw)
+    list.push(mut keys, history.history_key("m-", mref))
+    let release = RestoreRelease(
+        activation: receipt.point.activation,
+        binding: receipt.point.binding,
+    )
+    let base = deploy_result(restore_genesis_mark(id, mref, release, root, mut buffers))?
+    list.push(mut keys, history.history_key("e-", base))
+    Ok(take keys)
+}
