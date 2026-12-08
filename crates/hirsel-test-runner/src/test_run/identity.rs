@@ -5,6 +5,7 @@ use hirsel_core_driver::native::{EntryDecl, EntryProvider};
 use hirsel_core_driver::remote::verdict::Domain;
 use hirsel_core_driver::test_inputs::{
     TestLeaf, retained_test_closure, test_launch_inputs, test_launch_inputs_without_reach,
+    test_options,
 };
 use hirsel_core_driver::{CheckProduct, NativeOptions, NativeStop, Reachable};
 use hirsel_core_ids::{ContentHash, DefPath};
@@ -161,11 +162,10 @@ pub(super) fn test_key(
     options: &NativeOptions,
     laws: bool,
 ) -> Result<ContentHash, NativeStop> {
-    // The guest observes each task's stack reservation and the instance
-    // limit its closure was specialized under. It cannot observe the runner's
-    // watchdog, and a timed-out run records no pass, so no timeout enters.
+    // The guest cannot observe the runner's watchdog, and a timed-out run
+    // records no pass, so no timeout enters.
     Ok(hirsel_core_driver::native::key(
-        "hirsel.test-fixed-inputs.v2",
+        "hirsel.test-fixed-inputs.v3",
         &(
             test,
             decl,
@@ -173,11 +173,9 @@ pub(super) fn test_key(
             leaves,
             foreign,
             launch,
-            hirsel_core_driver::native_entry::policy(options),
+            test_options(options),
             hirsel_core_ids::launch::TEST_SCHEDULE_ENV,
             laws,
-            options.stack_reserve,
-            options.instance_limit as u64,
         ),
     )?)
 }
@@ -237,17 +235,15 @@ pub(super) fn proxy_key(
     }
     let dispatch = hirsel_core_driver::native::key("hirsel.test-dispatch.v1", &(launch, isa))?;
     Ok(Some(hirsel_core_driver::native::key(
-        "hirsel.test-pass-proxy.v1",
+        "hirsel.test-pass-proxy.v2",
         &(
             product.snapshot,
             test,
             decl,
             dispatch,
-            hirsel_core_driver::native_entry::policy(options),
+            test_options(options),
             hirsel_core_ids::launch::TEST_SCHEDULE_ENV,
             laws,
-            options.stack_reserve,
-            options.instance_limit as u64,
             options.store_teardown,
             recorded,
             options.coverage.is_some(),
@@ -437,6 +433,126 @@ mod tests {
             .unwrap();
         assert!(product.accepted(), "{:?}", product.diagnostics);
         product
+    }
+
+    /// PROG-4: the pass key covers the effective grant bindings and limits.
+    /// Each grant family and limit moves the options both pass keys take, and
+    /// the limits move a cacheable test's planned inputs.
+    #[test]
+    fn every_grant_family_and_limit_moves_the_pass_key() {
+        if std::env::var_os("LD_LIBRARY_PATH").is_some() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_remove("LD_LIBRARY_PATH");
+            hirsel_test_platform::process::run_exactly(
+                child,
+                "test_run::identity::tests::every_grant_family_and_limit_moves_the_pass_key",
+            );
+            return;
+        }
+        use hirsel_pkg::package_dir::Grants;
+        let dir = tempfile::tempdir().unwrap();
+        let product = check(
+            "@test\nfn plain() -> Result[(), ()] {\n    Ok(())\n}\n",
+            dir.path(),
+        );
+        let mut base = hirsel_core_driver::test_fixtures::native_options(
+            hirsel_compiler_id::IDENTITY,
+            Backend::Cranelift,
+            dir.path(),
+        );
+        base.apply_grants(&Grants::default());
+        let keyed = |options: &NativeOptions| {
+            hirsel_core_driver::native::key("law", &test_options(options)).unwrap()
+        };
+        let families: [(&str, fn(&mut Grants)); 13] = [
+            ("directories", |g| g.directories = vec!["work".into()]),
+            ("hub_entries", |g| {
+                g.hub_entries = [("hub".into(), "entry".into())].into()
+            }),
+            ("delegated_places", |g| {
+                g.delegated_places = [("child".into(), "place".into())].into()
+            }),
+            ("net_rules", |g| {
+                g.net_rules =
+                    vec![hirsel_core_net::GrantRule::parse("Connect 127.0.0.0/8 1-65535").unwrap()]
+            }),
+            ("unix_roots", |g| {
+                g.unix_roots = [("sock".into(), "run".into())].into()
+            }),
+            ("secrets", |g| {
+                g.secrets = vec![
+                    hirsel_core_net::SecretGrant::new(
+                        "secret",
+                        "env:PRIVATE_VALUE",
+                        "tls_send(test.example)",
+                    )
+                    .unwrap(),
+                ]
+            }),
+            ("creds", |g| {
+                g.creds = vec![hirsel_core_net::CredGrant::parse("Cred:aws=imds wrap mac").unwrap()]
+            }),
+            ("foreign", |g| g.foreign = ["ffi@1/lib".into()].into()),
+            ("loader_pools", |g| g.loader_pools = vec!["pool".into()]),
+            ("exec", |g| {
+                g.exec = vec![hirsel_pkg::exec_binding::ExecBinding {
+                    request: hirsel_core_net::exec::Request {
+                        file: "profile".into(),
+                        names: vec!["git".into()],
+                    },
+                    policy: Some([1; 32]),
+                    workdir: None,
+                }]
+            }),
+            ("env", |g| {
+                g.env = hirsel_core_net::EnvPatterns::parse("INPUT")
+            }),
+            ("sim_providers", |g| {
+                g.sim_providers.random = Some(SimRandom)
+            }),
+            ("mask", |g| *g = Grants::clock_only()),
+        ];
+        let mut changed = Vec::new();
+        for (name, family) in families {
+            let mut grants = Grants::default();
+            family(&mut grants);
+            let mut options = base.clone();
+            options.apply_grants(&grants);
+            changed.push((name, options));
+        }
+        let mut providers = base.clone();
+        providers.entry_providers = vec![EntryProvider::sim_random()];
+        changed.push(("entry_providers", providers));
+        let limits: [(&str, fn(&mut NativeOptions)); 5] = [
+            ("root_limit", |o| o.root_limit += 1),
+            ("instance_limit", |o| o.instance_limit += 1),
+            ("place_allowance", |o| o.place_allowance = Some(1 << 30)),
+            ("default_place_root", |o| {
+                o.default_place_root = Some(1 << 30)
+            }),
+            ("workers", |o| o.workers = Some(2)),
+        ];
+        let plan_inputs = |options: &NativeOptions| {
+            let def = DefPath::from_full("app@1/main/plain").unwrap();
+            let checked = super::super::TestProduct(&product)
+                .checked_test_launch(&def, options, None, true)
+                .unwrap();
+            let plan = checked
+                .plan(&product, &def, &Runner::Native, false, false, None)
+                .unwrap();
+            assert_eq!(plan.live, None);
+            plan.inputs.unwrap()
+        };
+        let base_inputs = plan_inputs(&base);
+        for (name, limit) in limits {
+            let mut options = base.clone();
+            limit(&mut options);
+            assert_ne!(plan_inputs(&options), base_inputs, "{name}");
+            changed.push((name, options));
+        }
+        for (name, options) in &changed {
+            assert_ne!(keyed(options), keyed(&base), "{name}");
+        }
     }
 
     #[test]

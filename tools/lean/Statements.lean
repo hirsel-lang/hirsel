@@ -1,3 +1,4 @@
+import Lean.Elab.Command
 import TriggersProofs
 import OMapProofs
 import RegisterProofs
@@ -5,7 +6,7 @@ import RegisterProofs
 /-!
 The statements of the headline theorems `README.md` presents. Each `example` restates a
 theorem's full type and proves it by that theorem, so weakening a statement or removing the
-theorem fails `lake build`; the axiom audit in `check.py` does not catch a weaker statement
+theorem fails `lake build`; the axiom audit at the end does not catch a weaker statement
 that rests on the same axioms. Change a statement here only together with the theorem.
 -/
 
@@ -79,3 +80,25 @@ example (candidate observed : Bytes) (saved : Vector UInt8 48) (before after : B
     changed
 
 end Register
+
+/-! Axiom audit: every theorem this project declares, in any of its modules, may rest only on
+propext, Classical.choice and Quot.sound. `check.py` records the audited set. -/
+open Lean in
+run_cmd do
+  let allowed := #[`propext, `Classical.choice, `Quot.sound]
+  let env ← getEnv
+  let mut seen : Array Name := #[]
+  let mut theorems : Nat := 0
+  for (name, info) in env.constants.toList do
+    let some module := env.getModuleIdxFor? name | continue
+    if [`Init, `Std, `Lean, `Lake].contains (env.header.moduleNames[module]!).getRoot then continue
+    if let .thmInfo _ := info then
+      theorems := theorems + 1
+      for axiomName in ← collectAxioms name do
+        unless allowed.contains axiomName do
+          throwError "{name} depends on unexpected axiom {axiomName}"
+        unless seen.contains axiomName do
+          seen := seen.push axiomName
+  if theorems == 0 then
+    throwError "the axiom audit found no theorem"
+  logInfo m!"axiom audit: {theorems} theorems depend on axioms: {seen.qsort Name.lt}"

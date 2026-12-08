@@ -80,23 +80,15 @@ def check_axioms(output):
         code = re.sub(r'--[^\n]*', '', code)
         if forbidden.search(code):
             raise RuntimeError(f'{source.name} uses a forbidden proof or execution primitive')
-    axioms = set()
     for line in output.splitlines():
         if "declaration uses 'sorry'" in line:
             raise RuntimeError(line)
-        match = re.search(r"\bdepends on axioms: \[([^\]]*)\]", line)
-        if match and match[1]:
-            axioms.update(match[1].split(', '))
-            if axioms - {'propext', 'Classical.choice', 'Quot.sound'}:
-                raise RuntimeError(line)
-        if 'depends on axioms' in line or 'does not depend on any axioms' in line:
-            print(line)
-    for theorem in ('terminal_never_changes', 'start_issues_next', 'snapshot_history',
-                    'claim_rejects_different_length', 'claim_rejects_different_origin_length'):
-        if not re.search(rf"'[\w.]*\b{theorem}' (depends on axioms|does not depend on any axioms)",
-                         output):
-            raise RuntimeError(f'no axiom audit for {theorem}')
-    return sorted(axioms)
+    # Statements.lean throws on any axiom outside the three standard ones.
+    audits = re.findall(r'axiom audit: \d+ theorems depend on axioms: \[([^\]]*)\]', output)
+    if len(audits) != 1:
+        raise RuntimeError('no axiom audit in the Lean build output')
+    print(f'axiom audit: [{audits[0]}]')
+    return audits[0].split(', ') if audits[0] else []
 
 
 def write_if_changed(dst, data):

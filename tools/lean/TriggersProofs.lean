@@ -394,10 +394,3 @@ theorem terminal_never_changes {d v d' v'} (h0 : History Tables.Data.empty 0 d v
     exact (steps_preserve hs hinv).2.2 id t ih
 
 end runner.triggers
-
-/-! ## Axiom audit: only propext, Quot.sound and Classical.choice may appear. -/
-#print axioms runner.triggers.fence_stale
-#print axioms runner.triggers.finish_stale
-#print axioms runner.triggers.hold_stale
-#print axioms runner.triggers.start_issues_next
-#print axioms runner.triggers.terminal_never_changes

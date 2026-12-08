@@ -166,6 +166,88 @@ pub struct TestLeaf {
     pub edges: Vec<Identity>,
 }
 
+/// What a test's pass key reads of `options` beside its closure and its
+/// launch digest ([`test_launch_inputs`]). Every option is keyed here or names
+/// the path by which it reaches the key, or why it does not change a pass.
+pub fn test_options(options: &NativeOptions) -> impl Serialize + '_ {
+    let NativeOptions {
+        // The guest observes each task's stack reservation and the instance
+        // limit its closure was specialized under.
+        stack_reserve,
+        instance_limit,
+        // The start plan and the link take these, so they change the
+        // executable that runs.
+        workers,
+        debug_lines,
+        standalone,
+        module_exports,
+        sizing,
+        platform,
+        manifest_test_grants,
+        // `native_entry::policy` keys these.
+        root_limit: _,
+        grant_mask: _,
+        net_rules: _,
+        unix_roots: _,
+        secret_grants: _,
+        cred_grants: _,
+        delegated_places: _,
+        hub_entries: _,
+        env_patterns: _,
+        directories: _,
+        foreign_grants: _,
+        exec_grants: _,
+        loader_pools: _,
+        logical_charge_report: _,
+        recording: _,
+        replay: _,
+        place_allowance: _,
+        default_place_root: _,
+        entry_providers: _,
+        // The test runner binds a test's Sim providers into its grant mask and
+        // its entry providers, which the policy keys.
+        sim_providers: _,
+        // The launch digest covers these: `native::environment` and the
+        // toolchain image and link recipe.
+        compiler: _,
+        backend: _,
+        codegen: _,
+        target: _,
+        coverage: _,
+        test_sweep: _,
+        store_teardown: _,
+        capture: _,
+        output_kind: _,
+        runtime: _,
+        link: _,
+        observed: _,
+        // The test runner builds every test with it set.
+        law_timing: _,
+        // Only a release assembly reads it.
+        require_entry_grants: _,
+        // A test's image is never kept, and a kept image is the same image.
+        keep_image: _,
+        // An object is a function of its key alone, and the image is linked
+        // into the session's scratch directory, so neither place changes it.
+        cas: _,
+        output: _,
+        // The pass key takes the host domain's verdict epoch from these.
+        remote: _,
+        verdict_epochs: _,
+    } = options;
+    (
+        crate::native_entry::policy(options),
+        *stack_reserve,
+        *instance_limit as u64,
+        (*workers, *debug_lines, *standalone, *manifest_test_grants),
+        (
+            module_exports,
+            sizing,
+            platform.as_ref().map(|pack| pack.root),
+        ),
+    )
+}
+
 pub fn test_launch_inputs_without_reach(
     options: &NativeOptions,
 ) -> Result<(ContentHash, bool), NativeStop> {

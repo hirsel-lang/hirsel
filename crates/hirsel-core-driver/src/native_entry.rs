@@ -239,55 +239,105 @@ fn all_host_providers(providers: &&[crate::native::EntryProvider]) -> bool {
 /// body (its record's address and the declaration part), `cleanup` is the
 /// cleanup instance's identity. The request's source map is the link's, and
 /// the executable key takes its digest.
-pub fn policy(
-    options: &NativeOptions,
-) -> (
-    u64,
-    u64,
+pub fn policy(options: &NativeOptions) -> Policy<'_> {
+    let NativeOptions {
+        root_limit,
+        grant_mask,
+        net_rules,
+        unix_roots,
+        secret_grants,
+        cred_grants,
+        delegated_places,
+        hub_entries,
+        env_patterns,
+        directories,
+        foreign_grants,
+        exec_grants,
+        loader_pools,
+        logical_charge_report,
+        recording,
+        replay,
+        place_allowance,
+        default_place_root,
+        entry_providers,
+        // `native::environment` covers these.
+        compiler: _,
+        backend: _,
+        codegen: _,
+        target: _,
+        coverage: _,
+        test_sweep: _,
+        store_teardown: _,
+        capture: _,
+        output_kind: _,
+        // The toolchain image and link recipe name these.
+        runtime: _,
+        link: _,
+        observed: _,
+        // The start plan carries these, and the executable key hashes the
+        // plan (`native::link_objects`).
+        stack_reserve: _,
+        workers: _,
+        law_timing: _,
+        sim_providers: _,
+        // Not link-plan inputs of the entry. A caller that reads one keys it
+        // beside the policy (the test pass key, `request_record::native_tuple`).
+        instance_limit: _,
+        debug_lines: _,
+        module_exports: _,
+        standalone: _,
+        require_entry_grants: _,
+        sizing: _,
+        platform: _,
+        manifest_test_grants: _,
+        keep_image: _,
+        cas: _,
+        output: _,
+        remote: _,
+        verdict_epochs: _,
+    } = options;
     (
-        &[hirsel_core_net::GrantRule],
-        &std::collections::BTreeMap<String, String>,
-    ),
-    (
-        &[hirsel_core_net::SecretGrant],
-        &[hirsel_core_net::CredGrant],
-        &std::collections::BTreeMap<String, String>,
-        &std::collections::BTreeMap<String, String>,
-    ),
-    Option<&hirsel_core_net::EnvPatterns>,
-    &[String],
-    &std::collections::BTreeSet<String>,
-    (&[hirsel_pkg::exec_binding::ExecBinding], &[String]),
-    Option<&[u8]>,
-    bool,
-    Option<&crate::native::ReplayPlan>,
-    (Option<u64>, Option<u64>),
-    &[crate::native::EntryProvider],
-) {
-    (
-        options.root_limit,
-        options.grant_mask,
-        (&options.net_rules, &options.unix_roots),
-        (
-            &options.secret_grants,
-            &options.cred_grants,
-            &options.delegated_places,
-            &options.hub_entries,
-        ),
-        options.env_patterns.as_ref(),
-        &options.directories,
-        &options.foreign_grants,
-        (&options.exec_grants, &options.loader_pools),
-        options
-            .logical_charge_report
+        *root_limit,
+        *grant_mask,
+        (net_rules, unix_roots),
+        (secret_grants, cred_grants, delegated_places, hub_entries),
+        env_patterns.as_ref(),
+        directories,
+        foreign_grants,
+        (exec_grants, loader_pools),
+        logical_charge_report
             .as_ref()
             .map(|p| p.as_os_str().as_bytes()),
-        options.recording,
-        options.replay.as_ref(),
-        (options.place_allowance, options.default_place_root),
-        &options.entry_providers,
+        *recording,
+        replay.as_ref(),
+        (*place_allowance, *default_place_root),
+        entry_providers,
     )
 }
+/// [`policy`]'s value.
+pub type Policy<'a> = (
+    u64,
+    u64,
+    (
+        &'a [hirsel_core_net::GrantRule],
+        &'a std::collections::BTreeMap<String, String>,
+    ),
+    (
+        &'a [hirsel_core_net::SecretGrant],
+        &'a [hirsel_core_net::CredGrant],
+        &'a std::collections::BTreeMap<String, String>,
+        &'a std::collections::BTreeMap<String, String>,
+    ),
+    Option<&'a hirsel_core_net::EnvPatterns>,
+    &'a [String],
+    &'a std::collections::BTreeSet<String>,
+    (&'a [hirsel_pkg::exec_binding::ExecBinding], &'a [String]),
+    Option<&'a [u8]>,
+    bool,
+    Option<&'a crate::native::ReplayPlan>,
+    (Option<u64>, Option<u64>),
+    &'a [crate::native::EntryProvider],
+);
 /// The launch plan of an entry: its parameters as grant requirements and the
 /// grant bindings `options` carries for them. The link step and a host that
 /// serves the recipe in its own process both take their grants from this value.

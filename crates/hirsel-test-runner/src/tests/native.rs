@@ -423,7 +423,7 @@ fn prog4_pass_cache(backend: Backend) {
         assert_eq!(source, expected, "{label}");
         assert!(outcome.passed(), "{label}: {outcome:?}");
     }
-    // test-fixed-inputs.v2: the guest observes the stack each task maps, so a
+    // test-fixed-inputs.v3: the guest observes the stack each task maps, so a
     // pass under one reservation is no pass under another. It cannot observe
     // the runner's watchdog, so a pass recorded without a timeout serves a run
     // under one.

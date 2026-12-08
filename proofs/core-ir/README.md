@@ -22,8 +22,9 @@ python3 proofs/lean_check.py core-ir
 Set `HIRSEL_VERDICT_CLI` to a verdict-capable `hirsel` for `tool:lean-v1`
 reuse. A miss runs the axiom audit in a fresh Lake build before publishing.
 
-The `proofs` job of `.github/workflows/linux-ci.yml` runs this build on every pull request
-to `main`, every six hours and on manual dispatch; a push to `main` does not run it.
+The `proofs` job of `.github/workflows/linux-ci.yml` runs this build in every tier M run: on
+pull requests to `main`, on `main` when the `tools/ci/cadence.py` host timer dispatches it,
+and on manual dispatch. A push to `main` does not start a run.
 
 Lean `v4.35.0` (`lean-toolchain`), core library only. The build fails on any error or
 warning (`warningAsError` in `lakefile.toml`), `sorry`, or change in the axioms a theorem

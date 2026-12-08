@@ -32,8 +32,4 @@ theorem claim_rejects_changed_prefix (candidate observed : Bytes) (saved : Vecto
     history_claim_same candidate saved none observed = .ok false := by
   simp [history_claim_same, Hirsel.orElse, length, ho, hc, changed, bind, Except.bind, pure, Except.pure]
 
-#print axioms claim_rejects_different_length
-#print axioms claim_rejects_different_origin_length
-#print axioms claim_rejects_changed_prefix
-
 end RegisterProofs

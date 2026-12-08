@@ -25,9 +25,4 @@ theorem snapshot_history (m : OMap K V) (history : List Unit) :
   | nil => rfl
   | cons _ rest ih => rw [List.foldl_cons, ih, snapshot_preserves_root]
 
-#print axioms new_empty
-#print axioms root_round_trip
-#print axioms node_count_shape
-#print axioms snapshot_history
-
 end OMapProofs

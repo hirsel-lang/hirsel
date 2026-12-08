@@ -92,7 +92,7 @@ struct Failures {
 }
 
 /// Fast-path mapping from a checked snapshot + launch options proxy key to
-/// its content-addressed `test-fixed-inputs.v2` digest and portability flag.
+/// its content-addressed `test-fixed-inputs.v3` digest and portability flag.
 #[derive(Deserialize, Serialize)]
 struct Proxy {
     schema: u32,

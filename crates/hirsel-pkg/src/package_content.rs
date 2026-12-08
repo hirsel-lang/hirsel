@@ -833,7 +833,7 @@ impl Writer {
 
 use crate::publication_closure::read_number;
 
-/// Items 1 and 2 of `C`: an encoding version at least 4 and the minimum Hirsel.
+/// Items 1 and 2 of `C`: an encoding version at least `CONTENT_VERSION` and the minimum Hirsel.
 fn leading_items(input: &mut Reader<'_>) -> Result<(u64, Core), String> {
     let version = input.number(u64::MAX)?;
     if version < CONTENT_VERSION {

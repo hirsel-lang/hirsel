@@ -82,7 +82,7 @@ fn seeded(e: Env) -> Result[(), ()] {
         ],
         0,
     );
-    // `test-fixed-inputs.v2` excludes `--test-timeout`: timed-out runs never
+    // `test-fixed-inputs.v3` excludes `--test-timeout`: timed-out runs never
     // cache and the guest cannot observe the runner's watchdog.
     let row = &deadline["tests"][0];
     assert_eq!(row["source"], "cached");
