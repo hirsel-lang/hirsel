@@ -713,6 +713,26 @@ pub(super) fn replay_plan(
     Ok(hirsel_core_driver::ReplayPlan { path, diagnose })
 }
 
+/// Whether a replay's packages hold foreign sources. Any other replay's root is bounded by
+/// its tape's limit unless the request gave one.
+pub(super) fn foreign_replay(
+    plan: Option<&hirsel_core_driver::ReplayPlan>,
+    request: &hirsel_core_driver::CheckRequest,
+    root_limit: &mut Option<u64>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let Some(plan) = plan else { return Ok(false) };
+    let foreign = request
+        .inputs
+        .packages
+        .iter()
+        .any(|package| package.sources.iter().any(|s| s.foreign.is_some()));
+    if !foreign {
+        let header = crate::tape_cli::header(std::path::Path::new(&plan.path))?;
+        root_limit.get_or_insert(header.limit);
+    }
+    Ok(foreign)
+}
+
 pub(super) fn accepted_native(
     prepared: Option<Result<hirsel_core_driver::NativeOptions, Box<dyn std::error::Error>>>,
     accepted: bool,

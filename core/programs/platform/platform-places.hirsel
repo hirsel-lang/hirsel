@@ -619,6 +619,27 @@ pub fn harness_check_template(
     }
 }
 
+fn hash_of(b: Bytes) -> Inline[u8, 32] {
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32u64 {
+        out[i] = b[i]
+    }
+    out
+}
+
+// The harness builds no source, so its template links no lock pin.
+fn harness_evidence(hash: Bytes, toolchain: Bytes) -> launcher.RootEvidence {
+    launcher.RootEvidence(
+        rules: 1u32,
+        tree: hash_of(hash),
+        lock: [0u8; 32],
+        graph: [0u8; 32],
+        recipe: hash_of(hash),
+        toolchain: hash_of(digest_of(toolchain)),
+        rows: list.new(),
+    )
+}
+
 pub fn harness_publish(
     mut h: Host,
     class: ClassId,
@@ -688,7 +709,7 @@ pub fn harness_publish(
         source: clone(hash),
         grants: clone(tree.grants),
         bindings: take bindings,
-        roots: list.new(),
+        evidence: harness_evidence(hash, h.toolchain),
         gate: launcher.Green(tree: clone(hash), root: clone(hash), toolchain: clone(h.toolchain)),
         image_bytes: 0u64,
         recipe_bytes: 0u64,
@@ -811,14 +832,15 @@ fn harness_describe(digest: Bytes) -> Bytes {
 // A held template is catalog authority for a child. The launcher reserves the
 // assembly until the transaction that charges and records this row is durable. `bindings`
 // are the template's verified bindings, which authorize it against its class line; `grants`
-// is its launcher grant diff, the text an upgrade approves.
+// is its launcher grant diff, the text an upgrade approves. `evidence` is the compiler's
+// receipt for this source's every lock pin.
 type HeldTemplate: codec + send {
     recipe: Bytes,
     assembly: Bytes,
     source: Bytes,
     grants: List[String],
     bindings: List[launcher.Binding],
-    roots: List[Bytes],
+    evidence: launcher.RootEvidence,
     gate: launcher.Green,
     image_bytes: u64,
     recipe_bytes: u64,
@@ -1023,17 +1045,50 @@ fn template_touch(mut row: ClassRow, at: u64) {
     row.published[at].used = row.template_clock
 }
 
-// A held release stays eligible only while its verified grants and roots fit the class.
+fn hash_is(h: Inline[u8, 32], b: Bytes) -> bool {
+    if list.len(b) != 32u64 {
+        return false
+    }
+    for i in 0u64 .. 32u64 {
+        if h[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// The receipt is this template's: its rules, source body, recipe and toolchain.
+fn evidence_bound(t: HeldTemplate) -> bool {
+    let e = view t.evidence
+    e.rules == 1u32
+        && hash_is(e.tree, t.source)
+        && hash_is(e.recipe, t.recipe)
+        && t.gate.root == t.recipe
+        && hash_is(e.toolchain, digest_of(t.gate.toolchain))
+}
+
+// A held release stays eligible only while its own receipt binds it, every pin it did not
+// supply as a checked zero-authority library is an approved root, and its verified grants
+// fit the class.
 fn template_allowed(
     template: HeldTemplate,
     ceiling: List[operator.CeilingBinding],
     roots: List[Bytes],
 ) -> bool {
-    option.is_none(unapproved_binding(ceiling, template.bindings))
+    evidence_bound(template)
+        && option.is_none(unapproved_binding(ceiling, template.bindings))
         && list.all(
-            template.roots,
-            fn(root: Bytes) -> bool {
-                list.contains(roots, root)
+            template.evidence.rows,
+            fn(row: launcher.PinRow) -> bool {
+                match row.usage {
+                    SuppliedPure => true,
+                    NeedsApproval => list.any(
+                        roots,
+                        fn(root: Bytes) -> bool {
+                            hash_is(row.root, root)
+                        },
+                    ),
+                }
             },
         )
 }
@@ -1086,9 +1141,15 @@ fn cached_publication(
     row: ClassRow,
     tree: Bytes,
 ) -> Result[Option[Bytes], Refused] waits {
+    let Published(roots, _) = view row.code else {
+        return Ok(None)
+    }
     for i in 0 .. list.len(row.published) {
         let template = row.published[i]
-        if template.source != tree || template.gate.toolchain != h.toolchain {
+        // A cache hit is a reuse: the class's current roots and ceiling still decide it.
+        if template.source != tree
+            || template.gate.toolchain != h.toolchain
+            || !template_allowed(template, row.ceiling, roots) {
             continue
         }
         let reply = publish_reply(template)
@@ -1236,7 +1297,7 @@ fn publish_admitted(
     a: launcher.Attempt,
     recipe: Bytes,
     summary: launcher.Summary,
-    roots: List[Bytes],
+    take evidence: launcher.RootEvidence,
     mut out: List[launcher.Request],
 ) waits {
     let Some(i) = publish_attempt(h, a) else {
@@ -1282,7 +1343,7 @@ fn publish_admitted(
         source: clone(p.tree),
         grants: clone(summary.grants.added),
         bindings: clone(summary.bindings),
-        roots: clone(roots),
+        evidence: take evidence,
         gate: clone(gate),
         image_bytes: 0u64,
         recipe_bytes: 0u64,
@@ -1290,6 +1351,12 @@ fn publish_admitted(
         describe: list.new(),
         used: 0u64,
     )
+    // The launcher checked this receipt against what it staged; one for another build is a
+    // fault, not a refusal of the tree.
+    if !evidence_bound(held) {
+        publish_finish(mut h, i, place_unavailable(), mut out)
+        return
+    }
     if !template_allowed(held, row.ceiling, approved_roots) {
         publish_finish(mut h, i, place_denied("the template exceeds the class line"), mut out)
         return

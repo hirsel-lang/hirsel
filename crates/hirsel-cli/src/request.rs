@@ -24,6 +24,7 @@ mod module;
 mod output;
 use output::{Output, ReachableOutput, output_kind};
 mod packages;
+mod publication;
 mod rebind;
 mod release;
 pub(crate) mod remote_test;
@@ -169,6 +170,7 @@ fn run_compiler_request(
     );
     let mut remote_workspace = None;
     let mut remote_test = None;
+    let publication = publication::requested(command, emit_recipe, &package_input)?;
     let (package_mode, package_store, mut workspace_app) = match package_input {
         PackageInput::Discover(mode, store) => (mode, Some(store), None),
         PackageInput::Captured(app) => (Default::default(), None, Some(app)),
@@ -609,18 +611,7 @@ fn run_compiler_request(
             &mut meter,
         )?;
     }
-    let foreign_replay = replay_command
-        && request
-            .inputs
-            .packages
-            .iter()
-            .any(|package| package.sources.iter().any(|s| s.foreign.is_some()));
-    if let Some(replay) = &replay_plan
-        && !foreign_replay
-    {
-        let header = crate::tape_cli::header(Path::new(&replay.path))?;
-        root_limit.get_or_insert(header.limit);
-    }
+    let foreign_replay = flags::foreign_replay(replay_plan.as_ref(), &request, &mut root_limit)?;
     meter.finish("startup/discovery");
     drop(discovery);
     let check_time = hirsel_meter::law_report::span("compile_check");
@@ -707,6 +698,14 @@ fn run_compiler_request(
     let record = request_key
         .as_ref()
         .filter(|_| recordable && !launch::repairing_damaged_body());
+    if let Some(publication) = publication {
+        let options = prepared.ok_or("a recipe build prepares native options")??;
+        let code = (&code_store, n_place);
+        let root =
+            publication.publish(compiler, &dir, options, code, &request.store, &mut meter)?;
+        release::published(root, json, &meter, metrics)?;
+        return conclude(Outcome::Exit(0));
+    }
     driver.schema_limits = schema_limits.unwrap_or_default();
     let mut case_base = None;
     let (checked, image) = if command == "image" {

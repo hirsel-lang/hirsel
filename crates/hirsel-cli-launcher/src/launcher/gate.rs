@@ -137,14 +137,15 @@ pub(super) fn authority(tree: &Tree) -> Result<(), Failure> {
 
 /// The gate's steps 2 and 4 on `tree`, after its authority check: `hirsel check PACKAGE
 /// --frozen` over the tests' sources, then `hirsel test PACKAGE --frozen --json`, both in
-/// `source`, the publish scratch's tree, under the launcher's compiler and package stores
-/// and the pass cache `STATE/test-results`, read as a verdict. The test run's report is
+/// `source`, the publish scratch's tree, under the launcher's compiler store, the build's
+/// own `packages` view and the pass cache `STATE/test-results`, read as a verdict. The test run's report is
 /// spooled to `report.json` beside `source`, never cut. Both children are bounded by
 /// `limits` inside `deadline`. `None` is a cancelled run.
 #[expect(clippy::too_many_arguments, reason = "bounded law gate inputs")]
 pub fn gate(
     compiler: &Compiler,
     state: &Path,
+    packages: &Path,
     tree: &Tree,
     source: &Path,
     limits: PublishLimits,
@@ -166,7 +167,7 @@ pub fn gate(
         "--store".into(),
         path("compiler"),
         "--package-store".into(),
-        path("packages"),
+        packages.to_string_lossy().into_owned(),
     ];
     let run = |verb: &str, more: &[String], report: Option<fs::File>| {
         let args: Vec<String> = [verb.to_owned()]

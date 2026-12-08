@@ -391,6 +391,7 @@ fn open_publish_gate_reports_test_child_limits_as_typed() {
         gate(
             &compiler,
             dir.path(),
+            &dir.path().join("packages"),
             &tree,
             &source,
             limits,

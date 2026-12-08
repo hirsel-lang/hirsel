@@ -250,12 +250,12 @@ impl Admissions {
                     root,
                     summary,
                     display,
-                    hub_roots,
+                    hub_evidence,
                     ..
                 } => {
                     self.workers.get_mut(&attempt).unwrap().admitted = true;
-                    events.push(match hub_roots {
-                        Some(roots) => Event::PublishAdmitted(attempt, root, summary, roots),
+                    events.push(match hub_evidence {
+                        Some(evidence) => Event::PublishAdmitted(attempt, root, summary, evidence),
                         None => Event::Admitted(attempt, root, summary, display),
                     });
                 }

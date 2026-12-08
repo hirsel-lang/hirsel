@@ -179,6 +179,25 @@ impl PackageStore {
         crate::fs::atomic_write(&path, &root.0)
     }
 
+    /// Copy one authorized pin from `host` into this sealed store: its entry and, for a git
+    /// source, the commit record that answers it there. `false` when `host` has no intact
+    /// entry for `root`; a missing or different commit record is left for resolution to refuse.
+    pub fn admit_pin(&self, host: &PackageStore, root: Root, source: &str) -> io::Result<bool> {
+        let Entry::Present(library) = host.read(root)? else {
+            return Ok(false);
+        };
+        if source.starts_with("git:") {
+            match fs::read(host.path.join(commit_path(source))) {
+                Ok(record) if record == root.0 => self.record(source, root)?,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.install_entry(root, &library.encoded)?;
+        Ok(true)
+    }
+
     pub fn output_alias(
         &self,
         parent: FileId,

@@ -24,7 +24,7 @@ pub(super) fn check_tree(tree: &Tree) -> Result<(), Failure> {
 }
 
 pub(super) struct Hub<'a> {
-    pub(super) roots: Vec<[u8; 32]>,
+    pub(super) evidence: hirsel_pkg::root_evidence::RootEvidence,
     pub(super) image_bytes: u64,
     pub(super) limits: PublishLimits,
     pub(super) cancel: &'a AtomicBool,

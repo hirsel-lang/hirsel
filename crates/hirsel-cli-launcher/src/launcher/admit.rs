@@ -177,7 +177,8 @@ pub(super) enum Note {
         root: Vec<u8>,
         summary: Summary,
         display: String,
-        hub_roots: Option<Vec<[u8; 32]>>,
+        /// A Hub template's receipt for every pin of its lock.
+        hub_evidence: Option<hirsel_pkg::root_evidence::RootEvidence>,
     },
     Assembled {
         id: u64,
@@ -320,31 +321,25 @@ impl Worker {
                     }
                     Some((Local::Publication(root), ours)) => Some((root, ours)),
                     Some((Local::Tree(tree, gate, image_bytes), ours)) => {
-                        let roots = match lock_roots_allowed(&tree, &approvals.packages) {
-                            Ok(roots) => roots,
-                            Err(why) => return tell(Note::Failed(id, attempt, why)),
-                        };
-                        if let Some(image_bytes) = image_bytes {
-                            hub = Some(open_publish::Hub {
-                                roots,
-                                image_bytes,
-                                limits: approvals.publish.unwrap_or(admission.publish_limits),
-                                cancel: &cancelled,
-                                deadline,
-                            });
+                        // A Hub's pins are checked by its sealed `View` instead.
+                        if image_bytes.is_none()
+                            && let Err(why) = lock_roots_allowed(&tree, &approvals.packages)
+                        {
+                            return tell(Note::Failed(id, attempt, why));
                         }
                         match publish(
                             &admission,
                             &tree,
-                            hub.as_ref(),
+                            image_bytes,
                             gate,
                             &approvals,
                             &cancelled,
                             deadline,
                         ) {
                             None => return,
-                            Some(Ok((root, gated))) => {
+                            Some(Ok((root, gated, held))) => {
                                 green = gated;
+                                hub = held;
                                 Some((root, ours))
                             }
                             Some(Err(why)) => return tell(Note::Failed(id, attempt, why)),
@@ -500,6 +495,9 @@ pub(super) mod bounded;
 pub mod gate;
 #[path = "open_publish.rs"]
 mod open_publish;
+#[path = "published_source.rs"]
+mod published_source;
+use published_source::View;
 #[path = "protocol.rs"]
 pub mod protocol;
 pub(super) use open_publish::source;
@@ -510,34 +508,26 @@ pub(crate) use envelope::launcher_envelope;
 pub use envelope::read_envelope;
 pub use envelope::write_envelope;
 
-fn source_package(tree: &Tree) -> Option<hirsel_pkg::package_manifest::Package> {
-    let package = Path::new(&tree.package);
-    let manifest = package
-        .strip_prefix(".")
-        .unwrap_or(package)
-        .join(hirsel_pkg::package_dir::MANIFEST);
-    tree.files
-        .iter()
-        .find(|(name, _)| Path::new(name) == manifest)
-        .and_then(|(_, bytes)| hirsel_pkg::package_manifest::Manifest::parse(bytes, &manifest).ok())
-        .and_then(|manifest| manifest.package)
-}
-
 /// Publish `tree` into the launcher's code store with `hirsel build --emit recipe`, run on
-/// a fresh copy of the tree under the host's compiler and package stores, and return its
-/// recipe root. The recipe stays private until the compiler exits successfully and, when
-/// `gate` holds the tree's digest, the law gate is green on the same scratch; the green
-/// verdict is returned beside the root. Both children run under `approvals.publish` (or the
-/// host policy's `host.places.publish.*` limits). `None` is a cancelled compile.
-fn publish(
+/// a fresh copy of the tree under the host's compiler store and its package `View`, and
+/// return its recipe root and, for a Hub (`image_bytes`), its checked receipt. The recipe
+/// stays private until the compiler exits successfully and, when `gate` holds the tree's
+/// digest, the law gate is green on the same scratch and view; the green verdict is
+/// returned beside the root. Both children run under `approvals.publish` (or the host
+/// policy's `host.places.publish.*` limits). `None` is a cancelled compile.
+#[expect(
+    clippy::type_complexity,
+    reason = "the recipe, its gate verdict and a Hub"
+)]
+fn publish<'a>(
     ad: &Admission,
     tree: &Tree,
-    hub: Option<&open_publish::Hub<'_>>,
+    image_bytes: Option<u64>,
     gate: Option<[u8; 32]>,
     approvals: &Approvals,
-    cancel: &AtomicBool,
+    cancel: &'a AtomicBool,
     deadline: Instant,
-) -> Option<Result<(ContentHash, Option<Green>), Failure>> {
+) -> Option<Result<(ContentHash, Option<Green>, Option<open_publish::Hub<'a>>), Failure>> {
     let unrun =
         |e: &dyn std::fmt::Display| Some(Err(Failure::Invalid(format!("publish source: {e}"))));
     let limits = match bounded::validate(approvals.publish.unwrap_or(ad.publish_limits)) {
@@ -559,6 +549,11 @@ fn publish(
         Err(e) => return unrun(&e),
     };
     let source = dir.path().join("tree");
+    let view = match View::open(image_bytes, tree, ad, approvals, dir.path()) {
+        Ok(view) => view,
+        Err(why) => return Some(Err(why)),
+    };
+    let packages = view.packages();
     let path = |name: &str| ad.state.join(name).to_string_lossy().into_owned();
     let mut args: Vec<String> = vec![
         "build".into(),
@@ -569,7 +564,7 @@ fn publish(
         "--store".into(),
         path("compiler"),
         "--package-store".into(),
-        path("packages"),
+        packages.to_string_lossy().into_owned(),
         "--code-store".into(),
         path("code"),
     ];
@@ -588,10 +583,10 @@ fn publish(
             return unrun(&e);
         }
     }
-    let package = source_package(tree);
+    let package = tree.source_package();
     // A Hub checks the built recipe against the request even when its grants come
     // from the manifest.
-    if hub.is_none() || !package.as_ref().is_some_and(|p| p.program.is_some()) {
+    if image_bytes.is_none() || !package.as_ref().is_some_and(|p| p.program.is_some()) {
         for grant in &tree.grants {
             args.extend(["--grant".into(), grant.clone()]);
         }
@@ -607,6 +602,7 @@ fn publish(
     command
         .env(PUBLISH_RECIPE_STAGE, &stage)
         .current_dir(&source);
+    view.receipt(&mut command);
     let unit = package.map_or_else(
         || format!("package at {:?}", tree.package),
         |package| package.entry.to_string(),
@@ -650,12 +646,17 @@ fn publish(
             "publish source printed no recipe".into(),
         )));
     };
+    let held = match view.hub(root, ad, approvals, cancel, deadline) {
+        Ok(held) => held,
+        Err(why) => return Some(Err(why)),
+    };
     let green = match gate {
         None => None,
         Some(digest) => {
             match gate::gate(
                 &ad.compiler,
                 &ad.state,
+                packages,
                 tree,
                 &source,
                 limits,
@@ -670,14 +671,11 @@ fn publish(
                         "the compiler's session was lost while the law gate ran".into(),
                     )));
                 }
-                Ok(gate::Verdict::Green) => {
-                    let toolchain = ad.identity.0;
-                    Some(Green {
-                        tree: digest.to_vec(),
-                        root: Vec::new(),
-                        toolchain: toolchain.0.to_vec(),
-                    })
-                }
+                Ok(gate::Verdict::Green) => Some(Green {
+                    tree: digest.to_vec(),
+                    root: Vec::new(),
+                    toolchain: ad.identity.0.0.to_vec(),
+                }),
             }
         }
     };
@@ -689,7 +687,7 @@ fn publish(
                     root: root.0.to_vec(),
                     ..green
                 });
-                (root, green)
+                (root, green, held)
             }),
     )
 }
@@ -884,7 +882,7 @@ fn work(
         root: root.0.to_vec(),
         summary,
         display,
-        hub_roots: hub.as_ref().map(|hub| hub.roots.clone()),
+        hub_evidence: hub.as_ref().map(|hub| hub.evidence.clone()),
     });
     let prefix = match go.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(prefix) if Instant::now() < deadline => prefix,

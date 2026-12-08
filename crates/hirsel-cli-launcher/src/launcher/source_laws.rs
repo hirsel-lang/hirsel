@@ -855,13 +855,10 @@ fn source_links_only_its_groups_package_roots() {
             if text.contains("fixture.test/json@1") && text.contains(&root(0xab))),
         "a root outside the group's list was linked"
     );
-    assert_eq!(
-        allowed(&pinned, &[[0xcd; 32], [0xab; 32]]),
-        Ok(vec![[0xab; 32]])
-    );
+    assert_eq!(allowed(&pinned, &[[0xcd; 32], [0xab; 32]]), Ok(()));
     let unpinned =
         tree("// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(packages: [])\n");
-    assert_eq!(allowed(&unpinned, &[]), Ok(Vec::new()));
+    assert_eq!(allowed(&unpinned, &[]), Ok(()));
     assert!(
         matches!(
             allowed(&tree("version = 2\n"), &[]),
@@ -907,6 +904,7 @@ fn law_gate_reads_a_report_of_any_size() {
         gate(
             &compiler,
             dir.path(),
+            &dir.path().join("packages"),
             &tree,
             &source,
             limits,

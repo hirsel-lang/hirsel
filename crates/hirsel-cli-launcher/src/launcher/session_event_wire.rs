@@ -271,9 +271,16 @@ session_wire!(Event, "event tag", w, r;
         w.u64(*incarnation);
         end.put(w);
     } => Self::JournalEnded(r.u64()?, End::get(r)?),
-    26 => PublishAdmitted(a, root, summary, roots) {
-        a.put(w); w.bytes(root); summary.put(w); put_roots(w, roots);
-    } => Self::PublishAdmitted(Attempt::get(r)?, r.bytes()?, Summary::get(r)?, get_roots(r)?),
+    26 => PublishAdmitted(a, root, summary, evidence) {
+        a.put(w); w.bytes(root); summary.put(w);
+        w.0.extend(evidence.encode().expect("an admitted receipt encodes"));
+    } => Self::PublishAdmitted(
+        Attempt::get(r)?,
+        r.bytes()?,
+        Summary::get(r)?,
+        hirsel_pkg::root_evidence::RootEvidence::decode(r.take(r.bytes.len() - r.at)?)
+            .map_err(malformed)?,
+    ),
     27 => PublishAssembled(a, key, image_bytes, recipe_bytes, describe) {
         a.put(w); w.bytes(key); w.u64(*image_bytes); w.u64(*recipe_bytes); w.bytes(describe);
     } => Self::PublishAssembled(Attempt::get(r)?, r.bytes()?, r.u64()?, r.u64()?, r.bytes()?),

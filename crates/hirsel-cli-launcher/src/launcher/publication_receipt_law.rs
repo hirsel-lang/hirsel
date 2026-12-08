@@ -128,7 +128,7 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
     .unwrap()
     .compile_with(compiler_at(install.join("hirsel")));
     let staged = Sha256::digest(tree.manifest()).into();
-    let (_, green) = publish(
+    let (_, green, _) = publish(
         &admission,
         &tree,
         None,

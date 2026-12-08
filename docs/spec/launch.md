@@ -2745,11 +2745,13 @@ What the host does where the rules above leave a choice, and why:
 - **Error texts.** A blob that does not hash to its digest fails `Invalid` with "the bytes
   sent for P do not match its digest", an extra byte with "a byte follows the last needed
   blob, P", and an EndInput inside a blob with "the input ended within P".
-- **The lock check comes first.** Publish reads the tree's `hirsel.lock` before it
-  compiles. A pinned root outside the group's `packages` fails `Invalid` with "ID ROOT is
-  not one of the group's package roots, and --frozen does not fetch (source S)", whether or
-  not the shared package store holds that root, so the answer tells no group what another
-  linked. A lock that is not a version 1 lock is `Invalid`. Register sets `packages`.
+- **The lock check comes first.** An operator group's publish reads the tree's
+  `hirsel.lock` before it compiles. A pinned root outside the group's `packages` fails
+  `Invalid` with "ID ROOT is not one of the group's package roots, and --frozen does not
+  fetch (source S)", whether or not the shared package store holds that root, so the answer
+  tells no group what another linked. A lock that is not a version 1 lock is `Invalid`.
+  Register sets `packages`. This all-pins check covers operator group source only; a Hub's
+  `publish` verifies its pins through its own sealed view instead ("Published classes").
 - **Green names the manifest.** `Admitted.gate`'s `tree` is SHA-256 of the manifest's codec
   bytes, the bytes the operator signed off on sending, not of the assembled tree.
 - **The CLI.** `hirsel deploy PACKAGE --source DIR` walks DIR: every regular
@@ -3227,7 +3229,15 @@ computed, a refusal at any step records nothing, and nothing holds for a person:
 
 1. **The tree.** `Tree` follows the rules of `launcher.Tree` and has no `--dir` binding.
    A tree over `host.operator.source_bytes` answers `Error(Full(SourceBytes(n)))`.
-   Every package root in its `hirsel.lock` must be within the approved roots.
+   Every selected lock pin is verified. Shared-store roots require exact operator
+   approval. Source-supplied zero-authority library pins proven by this frozen build do
+   not. All serving bindings still fit the approved valued ceiling. The build and the gate
+   read one private package store per admission: the tree's bytes under
+   `vendor/packages/<2 hex>/<62 hex>` for the roots it supplies, and copies of approved
+   roots from the host's store. Any other pin answers `Error(Invalid(text))` naming only
+   its row, whether or not the host's store holds that root. The build's receipt records
+   each pin as `NeedsApproval` or `SuppliedPure`. A template is allowed only while every
+   `NeedsApproval` root is one of the class's roots.
 2. **The build.** The launcher builds the source. When the package declares Program
    grants, it builds the recipe with those declarations. Otherwise it uses the tree's
    grant arguments. A refused check answers `Error(Uncompiled(report))`.
@@ -3328,8 +3338,9 @@ another with that package's rollout steps
 ([TEN-2](tenants.md#ten-2-directories), [TEN-8](tenants.md#ten-8-rollout)).
 
 **A line that narrows.** When an approved deploy narrows a published class's ceiling
-or package roots, the host drops every template that binds a grant or links a root the
-new line does not state. A child on a dropped template does not start, and a request on
+or package roots, the host drops every template that binds a grant the new line does not
+state, or whose receipt needs approval of a root the new line does not state. A template
+whose pins are all self-supplied keeps them through the narrowing. A child on a dropped template does not start, and a request on
 its Place route answers 503, until the Hub moves it. The decision states how many
 templates and children the new line refuses. If those counts change before approval,
 the operator sees the updated decision. If a cleared cutover still needs a
@@ -3410,7 +3421,8 @@ build. The Hub's publish step turns one proposal into one template and one move:
 
 1. **The tree.** The step builds a `places.Tree` from the proposal's rows: `package`, the
    `grants` the tree asks for, and every file. The workspace includes its `hirsel.lock`,
-   and each root the lock pins must be one of the line's `package_roots`.
+   and each root the lock pins must be one of the line's `package_roots` or be supplied
+   by the tree's own `vendor/packages` bytes and proven pure by the build.
 2. **Publish.** It calls `places.publish(p, tree)`. One tree gives one `Template`, and a
    tree the class holds answers from the class row, so a step that runs again after a
    crash or a lost answer compiles nothing twice.

@@ -39,6 +39,13 @@ pub(crate) fn release_resident_packs() {
 /// A launcher publish writes its recipe here until the compiling process exits.
 pub const PUBLISH_RECIPE_STAGE: &str = "HIRSEL_PUBLISH_RECIPE_STAGE";
 
+/// A Hub template's receipt directory: the launcher writes the public publish body to
+/// `PUBLISH_BODY` there, and the compiler writes the build's `RootEvidence` to
+/// `PUBLISH_RECEIPT` (launch.md "Published source").
+pub const PUBLISH_EVIDENCE: &str = "HIRSEL_PUBLISH_EVIDENCE";
+pub const PUBLISH_BODY: &str = "body";
+pub const PUBLISH_RECEIPT: &str = "evidence";
+
 pub use hirsel_code_admission::ObjectKind;
 
 fn directory(kind: ObjectKind) -> &'static str {

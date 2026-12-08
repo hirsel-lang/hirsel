@@ -449,7 +449,13 @@ pub enum Event {
     JournalConnected(u64),
     JournalOffered(u64, Child),
     JournalEnded(u64, End),
-    PublishAdmitted(Attempt, Vec<u8>, Summary, Vec<[u8; 32]>),
+    /// A Hub template's recipe and summary, with the compiler's receipt for every lock pin.
+    PublishAdmitted(
+        Attempt,
+        Vec<u8>,
+        Summary,
+        hirsel_pkg::root_evidence::RootEvidence,
+    ),
     PublishAssembled(Attempt, Vec<u8>, u64, u64, Vec<u8>),
     /// The Telemetry Unit exited 64 and will not be restarted.
     TelemetryRefusedSettings,

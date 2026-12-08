@@ -3,6 +3,7 @@
 use super::super::session::{Failure, Reader, Wire, Writer};
 use std::collections::BTreeSet;
 use std::io;
+use std::path::Path;
 
 #[derive(Clone, Copy)]
 pub(in crate::launcher) struct TreeLimits {
@@ -44,6 +45,22 @@ pub struct Tree {
 }
 
 impl Tree {
+    /// The manifest of the package the tree publishes, when it parses.
+    pub(super) fn source_package(&self) -> Option<hirsel_pkg::package_manifest::Package> {
+        let package = Path::new(&self.package);
+        let manifest = package
+            .strip_prefix(".")
+            .unwrap_or(package)
+            .join(hirsel_pkg::package_dir::MANIFEST);
+        self.files
+            .iter()
+            .find(|(name, _)| Path::new(name) == manifest)
+            .and_then(|(_, bytes)| {
+                hirsel_pkg::package_manifest::Manifest::parse(bytes, &manifest).ok()
+            })
+            .and_then(|manifest| manifest.package)
+    }
+
     /// Check all lengths on borrowed input before allocating paths, entries or file bodies.
     pub(super) fn check_lengths(bytes: &[u8], source_bytes: u64) -> io::Result<()> {
         let mut r = Reader::new(bytes);
@@ -107,22 +124,23 @@ impl Tree {
 /// The lock file at the root of a submitted tree.
 const LOCK_FILE: &str = "hirsel.lock";
 
-/// Whether every package root `tree`'s lock pins is one of the group's `packages`: the
-/// launcher's package store is shared, so a group links only the roots its registration
-/// names (launch.md "Package roots per group").
+/// Whether every package root an operator group's `tree` pins in its lock is one of the
+/// group's `packages`: the launcher's package store is shared, so a group links only the
+/// roots its registration names (launch.md "Package roots per group"). A Hub's source is
+/// sealed instead (`published_source`).
 pub(in crate::launcher) fn lock_roots_allowed(
     tree: &Tree,
     packages: &[[u8; 32]],
-) -> Result<Vec<[u8; 32]>, Failure> {
+) -> Result<(), Failure> {
     let Some((_, lock)) = tree.files.iter().find(|(path, _)| path == LOCK_FILE) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let pinned = hirsel_pkg::package_lock::pinned_roots(lock).map_err(Failure::Invalid)?;
     match pinned
         .iter()
         .find(|(_, root, _)| !packages.contains(&root.0))
     {
-        None => Ok(pinned.into_iter().map(|(_, root, _)| root.0).collect()),
+        None => Ok(()),
         Some((id, root, source)) => Err(Failure::Invalid(format!(
             "{id} {root} is not one of the group's package roots, and {} does not fetch (source {source})",
             hirsel_pkg::package_lock::FROZEN_FLAG
