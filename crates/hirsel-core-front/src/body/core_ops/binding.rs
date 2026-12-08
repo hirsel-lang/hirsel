@@ -689,6 +689,9 @@ pub(crate) fn binding(f: &FnDecl, toolchain: bool) -> Option<u16> {
             "secret_right_label" => SECRET_RIGHT - 1,
             "seat_net" => SEAT_RIGHT,
             "seat_cred" => SEAT_RIGHT - 1,
+            "seat_checkpoint_key" => {
+                SEAT_RIGHT - hirsel_core_ids::launch::CHECKPOINT_SIGNER_RIGHT as u16
+            }
             "seat_journal_frames" => SEAT_RIGHT - 2,
             "seat_text_len" => SEAT_RIGHT - 3,
             "seat_text_byte" => SEAT_RIGHT - 4,

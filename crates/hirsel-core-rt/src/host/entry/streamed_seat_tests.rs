@@ -19,7 +19,7 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
         let wake = case != "non-wake";
         // SAFETY: isolated child process startup thread.
         let result = unsafe { inspect_streamed_bootstrap_for_test(wake) };
-        if case == "valid" {
+        if case == "valid" || case == "signed" {
             result.unwrap();
         } else {
             assert!(result.is_err(), "case {case} unexpectedly succeeded");
@@ -65,6 +65,37 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
             .unwrap();
         reader
     };
+    let make_key = |seed| {
+        hirsel_core_net::sign_key::from_seed(
+            hirsel_core_net::key_wrap::SignAlg::Ed25519,
+            &[seed; 32],
+        )
+        .unwrap()
+    };
+    let key = make_key(1);
+    let other = make_key(2);
+    let signed = |public: &[u8]| {
+        let mut records = base_coords();
+        records.push(SecretRight {
+            label: label(FLEET_SEAT, SEAT_CHECKPOINT_KEY),
+            policy: "sign(ed25519)".into(),
+            material: key.document.clone(),
+        });
+        for (field, text) in [
+            (SEAT_CHECKPOINT_DEPLOYMENT, "deploy".into()),
+            (SEAT_CHECKPOINT_TENANT, "acme".into()),
+            (SEAT_CHECKPOINT_SIGNER, hirsel_core_ids::hex::encode(public)),
+        ] {
+            records.push(SecretRight {
+                label: label(FLEET_SEAT, field),
+                policy: "text".into(),
+                material: text.into_bytes().into(),
+            });
+        }
+        records
+    };
+    SeatRights::receive(send_pipe(&signed(&key.public)), true).unwrap();
+    assert!(SeatRights::receive(send_pipe(&signed(&other.public)), true).is_err());
     let mut valid_packed = SeatRights::receive(send_pipe(&base_coords()), true).unwrap();
     let (d1, _d2) = UnixStream::pair().unwrap();
     let (c1, _c2) = UnixStream::pair().unwrap();
@@ -104,6 +135,8 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
     // Dedicated bootstrap cases.
     for case in [
         "valid",
+        "signed",
+        "wrong-signer",
         "legacy-net-and-cred",
         "legacy-net-only",
         "legacy-two-descriptors",
@@ -112,7 +145,11 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
         "no-ceiling",
         "ceiling-not-a-number",
     ] {
-        let mut records = base_coords();
+        let mut records = match case {
+            "signed" => signed(&key.public),
+            "wrong-signer" => signed(&other.public),
+            _ => base_coords(),
+        };
         let fd_right = |field, fd: i32| SecretRight {
             label: label(FLEET_SEAT, field),
             policy: "fd".into(),
@@ -131,7 +168,12 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
             _ => records.push(ceiling("67108864")),
         }
         match case {
-            "valid" | "non-wake" | "no-ceiling" | "ceiling-not-a-number" => {
+            "valid"
+            | "signed"
+            | "wrong-signer"
+            | "non-wake"
+            | "no-ceiling"
+            | "ceiling-not-a-number" => {
                 records.push(fd_right(SEAT_JOURNAL_DATA, DATA_FD));
                 records.push(fd_right(SEAT_JOURNAL_CONTROL, CONTROL_FD));
                 records.push(fd_right(SEAT_JOURNAL_OBJECT, OBJECT_FD));

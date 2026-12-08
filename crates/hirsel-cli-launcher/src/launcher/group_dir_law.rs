@@ -434,7 +434,7 @@ fn place_directories_refuse_links_reap_older_and_drop_safely() {
             recording: None,
             assets: None,
             place: Some((place, inc)),
-            seat: Some(seat()),
+            seat: Some((seat(), "acme".into())),
             memory: None,
         })
     };

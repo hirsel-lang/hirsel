@@ -106,7 +106,7 @@ print("connected prepare endpoint")
         let Request::Start(mut start) = launch(image, mode) else {
             unreachable!()
         };
-        start.seat = Some(seat.clone());
+        start.seat = Some((seat.clone(), "acme".into()));
         Request::Start(start)
     };
     let describing = role(Role::Describe(attempt(1)));
@@ -421,7 +421,7 @@ fn launch_place_and_seat_carrier_invariants() {
             },
         )
     };
-    let make = |mode, place, seat, recording| {
+    let make = |mode, place, seat: Option<Seat>, recording| {
         Request::Start(Launch {
             group: group(),
             assembly: vec![0; 32],
@@ -430,7 +430,7 @@ fn launch_place_and_seat_carrier_invariants() {
             recording,
             assets: None,
             place,
-            seat,
+            seat: seat.map(|home| (home, "acme".into())),
             memory: None,
         })
     };
@@ -612,6 +612,16 @@ def read_secret_rights(expected_fd):
     assert off == len(raw)
     return raw, out
 
+def checkpoint_receipt(rights):
+    import hashlib
+    policy, key = rights.pop((3, 16))
+    assert policy == "sign(ed25519)"
+    assert rights.pop((3, 17)) == ("text", b"deploy-a")
+    assert rights.pop((3, 18)) == ("text", b"acme")
+    policy, public = rights.pop((3, 19))
+    assert policy == "text"
+    return hashlib.sha256(key).hexdigest() + " " + public.decode("ascii")
+
 def check_unnamed_stream(fd):
     s = socket.socket(fileno=fd)
     assert s.family == socket.AF_UNIX and s.type == socket.SOCK_STREAM
@@ -625,7 +635,22 @@ def check_unnamed_stream(fd):
     let streamed_work = root.join("streamed");
     fs::create_dir_all(&streamed_work).unwrap();
     let streamed_state = super::private_dir(streamed_work.join("state")).unwrap();
+    let init_checkpoint = |state: &Path| {
+        use sha2::{Digest, Sha256};
+        let published =
+            crate::operator_cli::store_custody::custody_init(state, "deploy-a", "acme", &[], false)
+                .unwrap();
+        assert_eq!(published, 0);
+        let vault = crate::sealed_store::Vault::at(state);
+        let key = vault
+            .resolve(crate::sealed_store::STORE_BACKUP_CHECKPOINT)
+            .unwrap();
+        let fingerprint = hirsel_core_ids::hex::encode(&Sha256::digest(&key));
+        let signer = hirsel_core_net::key_wrap::ed25519_public(&key).unwrap();
+        format!("{} {}", fingerprint, hirsel_core_ids::hex::encode(&signer))
+    };
     let streamed_bucket = init_vault(&streamed_state);
+    let streamed_checkpoint = init_checkpoint(&streamed_state);
     let _catalog_sock = UnixListener::bind(streamed_state.join("fleet-journal.sock")).unwrap();
 
     let janitor_path = streamed_work.join("fleet_janitor");
@@ -677,6 +702,7 @@ while True:
             "#!/usr/bin/env python3\n{parse_rights_py}\n{}",
             r#"
 raw, rights = read_secret_rights(3)
+receipt = checkpoint_receipt(rights)
 assert b"SYNTHETIC_BUCKET_SECRET" not in raw, "streamed seat leaked bucket credential"
 assert (3, 5) not in rights, "streamed seat must not carry Net"
 assert (3, 7) not in rights, "streamed seat must not carry Cred source"
@@ -697,7 +723,7 @@ for fd, expected in [(10, b"slot-data-ok"), (11, b"slot-control-ok"), (14, b"slo
     got = s.recv(len(expected), socket.MSG_WAITALL)
     assert got == expected, (fd, got, expected)
 with open("streamed-ok", "w") as f:
-    f.write("streamed-ok")
+    f.write(receipt)
 "#
         ),
     )
@@ -749,7 +775,7 @@ with open("streamed-ok", "w") as f:
         recording: None,
         assets: None,
         place: Some((1, 1)),
-        seat: Some(seat.clone()),
+        seat: Some((seat.clone(), "acme".into())),
         memory: None,
     }));
     let offered = rig.until(|events| {
@@ -781,7 +807,7 @@ with open("streamed-ok", "w") as f:
     );
     assert_eq!(
         fs::read_to_string(streamed_state.join("places/1/1/streamed-ok")).unwrap(),
-        "streamed-ok"
+        streamed_checkpoint
     );
     assert_eq!(
         fs::read_to_string(streamed_state.join("janitor-ok")).unwrap(),
@@ -799,7 +825,8 @@ with open("streamed-ok", "w") as f:
             r#"
 raw, rights = read_secret_rights(3)
 assert b"SYNTHETIC_BUCKET_SECRET" not in raw, "streamed Store control leaked bucket credential"
-assert set(rights.keys()) == {(3, 0), (3, 1), (3, 2), (3, 3), (3, 10), (3, 11), (3, 13)}, rights.keys()
+assert set(rights.keys()) == {(3, 0), (3, 1), (3, 2), (3, 3), (3, 10), (3, 11), (3, 13), (3, 14)}, rights.keys()
+assert rights[(3, 14)] == ("text", b"18446744073709551615")
 assert rights[(3, 3)] == ("text", b"fleet/place/2/")
 assert rights[(3, 10)] == ("fd", b"10")
 assert rights[(3, 11)] == ("fd", b"11")
@@ -840,10 +867,13 @@ with open("control-ok", "w") as f:
         recording: None,
         assets: None,
         place: Some((2, 1)),
-        seat: Some(Seat {
-            prefix: "fleet/place/2/".into(),
-            ..seat.clone()
-        }),
+        seat: Some((
+            Seat {
+                prefix: "fleet/place/2/".into(),
+                ..seat.clone()
+            },
+            "other-tenant".into(),
+        )),
         memory: None,
     }));
     if !offered
@@ -891,6 +921,7 @@ with open("control-ok", "w") as f:
     fs::create_dir_all(&standalone_work).unwrap();
     let standalone_state = super::private_dir(standalone_work.join("state")).unwrap();
     let standalone_bucket = init_vault(&standalone_state);
+    let standalone_checkpoint = init_checkpoint(&standalone_state);
     let standalone_child = standalone_work.join("standalone-child");
     fs::write(
         &standalone_child,
@@ -899,6 +930,7 @@ with open("control-ok", "w") as f:
             r#"
 import errno
 raw, rights = read_secret_rights(3)
+receipt = checkpoint_receipt(rights)
 assert set(rights.keys()) == {(3, 0), (3, 1), (3, 2), (3, 3), (3, 5), (3, 7), (3, 9)}, rights.keys()
 assert b"SYNTHETIC_BUCKET_SECRET" in raw
 for fd in (10, 11, 14):
@@ -908,7 +940,7 @@ for fd in (10, 11, 14):
     except OSError as e:
         assert e.errno == errno.EBADF, e
 with open("standalone-ok", "w") as f:
-    f.write("standalone-ok")
+    f.write(receipt)
 "#
         ),
     )
@@ -938,7 +970,7 @@ with open("standalone-ok", "w") as f:
         recording: None,
         assets: None,
         place: None,
-        seat: Some(seat),
+        seat: Some((seat, "acme".into())),
         memory: None,
     }));
     let events = rig.until(|e| ended(e, &serving(1)));
@@ -957,6 +989,6 @@ with open("standalone-ok", "w") as f:
     );
     assert_eq!(
         fs::read_to_string(standalone_state.join("groups/g/standalone-ok")).unwrap(),
-        "standalone-ok"
+        standalone_checkpoint
     );
 }

@@ -394,8 +394,12 @@ impl PackHost {
             &std::path::absolute(shown)?,
             self.config.dev_workdir.is_some(),
         )?;
-        if let Some(seat) = &launch.seat {
+        if let Some((seat, tenant)) = &launch.seat {
             rights.extend(super::super::seat::streamed_rights(seat));
+            rights.extend(super::super::seat::checkpoint_rights(
+                &self.config.protected.state,
+                tenant,
+            )?);
         }
         let (entry_pipe, mut secret_delivery) = (!rights.is_empty())
             .then(|| SecretDelivery::channel(poll, &rights))

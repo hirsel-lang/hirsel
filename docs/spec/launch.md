@@ -4720,7 +4720,7 @@ operator's settings decide. A secret right can.
   a DNS provider token (Cloudflare): each public grant carries the label of the right it
   names ([CERT-9](certs.md#cert-9-the-host-starts-certs1)).
   Set 3 belongs to a Fleet seat (and the host's bucket helpers: the journal helper, the
-  Fleet controller and the seat eraser). For a **streamed Fleet seat**, set 3 carries only
+  Fleet controller and the seat eraser). For a **streamed Fleet seat**, set 3 carries
   the bucket coordinates — endpoint (0), region (1), bucket (2) and optional non-empty
   prefix (3), plus for a dedicated child the three journal slot descriptor numbers (10, 11,
   13) — and carries **no bucket credential and no `Net`** (5, 7, 9 are absent, and the
@@ -4728,6 +4728,12 @@ operator's settings decide. A secret right can.
   still carries a bucket credential or `Net` is refused. A standalone Fleet seat, the
   journal helper, the Fleet controller and the seat eraser hold no journal slot and carry
   the Net ceiling (5) and sealed Cred source (7) and material (9) in set 3.
+  A Store-opening seat carries the tenant from its Catalog group row. When that tenant
+  matches the host backup custody record, the launcher delivers the checkpoint key (16)
+  under `sign(ed25519)`, deployment (17), tenant (18) and public signer hex (19) in
+  the seat. The runtime verifies the public signer against the key. Runner supplies
+  Store with the signing callback when it opens the Bucket so subsequent cuts can sign
+  their base manifests. Other tenants receive no checkpoint key.
   Runner's private getters read those records from the current Execution. The public
   `runner.secret_rights()` getter cannot see set 3. A packed Start passes the read end
   on its order stream. The launcher streams the descriptor while the pack host reads it,

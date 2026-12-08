@@ -224,7 +224,7 @@ fn seated_store_control_and_install_receive_seat_rights_and_place_dir() {
             recording: None,
             assets: None,
             place: Some((77, 2)),
-            seat: Some(seat.clone()),
+            seat: Some((seat.clone(), "acme".into())),
             memory: None,
         })),
         [Event::Launched(control.clone(), Phase::Started)]
@@ -286,7 +286,7 @@ fn seated_store_control_and_install_receive_seat_rights_and_place_dir() {
             recording: None,
             assets: None,
             place: Some((77, 2)),
-            seat: Some(seat.clone()),
+            seat: Some((seat.clone(), "acme".into())),
             memory: None,
         })),
         [Event::Launched(install.clone(), Phase::Started)]

@@ -203,7 +203,7 @@ impl Cx<'_, '_, '_> {
                 Some(Some(self.runtime_nonzero(integer, word, n)?))
             };
         }
-        if let Some(kind @ 0..=9) = binding::SEAT_RIGHT.checked_sub(binding) {
+        if let Some(kind @ (0..=9 | 13)) = binding::SEAT_RIGHT.checked_sub(binding) {
             let integer = Ty::Scalar(Scalar::U64);
             // 9 is a launch credential right by its label.
             let index = if matches!(kind, 3 | 4 | 7 | 8 | 9) {

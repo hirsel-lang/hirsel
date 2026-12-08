@@ -73,17 +73,18 @@ pub(super) fn rights(
     streamed: bool,
     opener: &mut Option<super::local_opener::Lease>,
 ) -> io::Result<Vec<SecretRight>> {
-    let Some(seat) = &launch.seat else {
+    let Some((seat, tenant)) = &launch.seat else {
         return Ok(Vec::new());
     };
     if launch.recording.is_some() {
         return Err(io::Error::other("a Fleet seat cannot be recorded"));
     }
-    if streamed {
+    let mut checkpoint = checkpoint_rights(state, tenant)?;
+    let mut rights = if streamed {
         // A streamed seat's set-3 right carries only its bucket coordinates; object
         // traffic travels over its journal slot's third descriptor (the object link),
         // so the child receives no bucket credential, Net or resolver.
-        Ok(streamed_rights(seat))
+        streamed_rights(seat)
     } else if let Some(Credentials::Local { root, broker, .. }) = credentials {
         let broker = broker
             .as_ref()
@@ -100,10 +101,43 @@ pub(super) fn rights(
         )?;
         rights.push(text(FLEET_SEAT, SEAT_PROTECTED_OPENER, "text", "1"));
         *opener = Some(lease);
-        Ok(rights)
+        rights
     } else {
-        bucket_rights(seat, credentials, resolver, state)
+        bucket_rights(seat, credentials, resolver, state)?
+    };
+    rights.append(&mut checkpoint);
+    Ok(rights)
+}
+
+pub(super) fn checkpoint_rights(state: &Path, tenant: &str) -> io::Result<Vec<SecretRight>> {
+    use crate::operator_cli::{
+        store_custody::read_custody_record,
+        store_process::{BackupRight, is_recording_or_replaying, resolve_backup_right},
+    };
+    if is_recording_or_replaying() {
+        return Ok(Vec::new());
     }
+    let custody = match read_custody_record(state) {
+        Ok(record) => record,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    if custody.tenant != tenant {
+        return Ok(Vec::new());
+    }
+    let mut key = resolve_backup_right(&Vault::at(state), BackupRight::Seal)?;
+    key.label = label(FLEET_SEAT, SEAT_CHECKPOINT_KEY);
+    Ok(vec![
+        key,
+        text(
+            FLEET_SEAT,
+            SEAT_CHECKPOINT_DEPLOYMENT,
+            "text",
+            &custody.deployment,
+        ),
+        text(FLEET_SEAT, SEAT_CHECKPOINT_TENANT, "text", &custody.tenant),
+        text(FLEET_SEAT, SEAT_CHECKPOINT_SIGNER, "text", &custody.signer),
+    ])
 }
 
 pub(super) fn streamed_rights(seat: &Seat) -> Vec<SecretRight> {

@@ -57,7 +57,7 @@ with open(sys.argv[1], 'w') as obs:
         unreachable!()
     };
     let own_object = format!("{}/{}/place/7/item", seat.endpoint, seat.bucket);
-    start.seat = Some(seat);
+    start.seat = Some((seat, "acme".into()));
     start.place = Some((7, 1));
     rig.ask(Request::Start(start.clone()));
     rig.until(|events| ended(events, &serving(1)));

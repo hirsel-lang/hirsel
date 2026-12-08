@@ -40,7 +40,8 @@ pub enum JournalStream {
 /// Runner-private launch rights pinned by one Execution's OS provider.
 pub struct SeatRights {
     seat: Option<BucketRights>,
-    text: [String; 6],
+    text: [String; 9],
+    checkpoint_key: Option<Secret>,
     journal_data: Mutex<Option<OwnedFd>>,
     journal_control: Mutex<Option<OwnedFd>>,
     journal_object: Mutex<Option<OwnedFd>>,
@@ -199,6 +200,9 @@ impl SeatRights {
                 },
                 String::new(),
                 String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
             ]
         } else {
             Default::default()
@@ -278,6 +282,37 @@ impl SeatRights {
         let seat = (has_seat && !streamed)
             .then(|| load(FLEET_SEAT))
             .transpose()?;
+        let checkpoint_key = match get(FLEET_SEAT, SEAT_CHECKPOINT_KEY) {
+            Some(right) if has_seat && right.policy == "sign(ed25519)" => {
+                for (field, slot) in [
+                    (SEAT_CHECKPOINT_DEPLOYMENT, 6),
+                    (SEAT_CHECKPOINT_TENANT, 7),
+                    (SEAT_CHECKPOINT_SIGNER, 8),
+                ] {
+                    let part = get(FLEET_SEAT, field)
+                        .filter(|r| r.policy == "text")
+                        .ok_or_else(refusal)?;
+                    text[slot] =
+                        String::from_utf8(part.material.to_vec()).map_err(|_| refusal())?;
+                }
+                let public = hirsel_core_net::key_wrap::ed25519_public(&right.material)
+                    .map_err(|_| refusal())?;
+                if text[6].is_empty()
+                    || text[6].len() > 255
+                    || text[7].is_empty()
+                    || text[7].len() > 255
+                    || hirsel_core_ids::hex::encode(&public) != text[8]
+                {
+                    return Err(refusal());
+                }
+                Some(secret(
+                    right,
+                    secret_rights::label(FLEET_SEAT, SEAT_CHECKPOINT_KEY),
+                )?)
+            }
+            Some(_) => return Err(refusal()),
+            None => None,
+        };
         if let Some(protected) = get(FLEET_SEAT, SEAT_PROTECTED_OPENER) {
             if seat.is_none() || protected.policy != "text" || protected.material.as_slice() != b"1"
             {
@@ -307,6 +342,7 @@ impl SeatRights {
             journal_object: Mutex::new(journal_object),
             workspace,
             cred_rights: cred_rights.into_boxed_slice(),
+            checkpoint_key,
         })
     }
 
@@ -550,6 +586,18 @@ pub unsafe fn seat(context: *mut Context, index: u64, role: u64) -> u64 {
                 GrantKind::Cred as u8,
             )
         },
+        hirsel_core_ids::launch::CHECKPOINT_SIGNER_RIGHT => {
+            let Some(key) = &seat.checkpoint_key else {
+                return 0;
+            };
+            // SAFETY: this worker owns the registry for the execution that holds the seat.
+            let grants = unsafe { (*crate::host_file::files(context)).registry.run_grants() };
+            grants
+                .secrets()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(key.clone(), None)
+        }
         // `cred_right`: the credential right labelled `index`. The pinned seat outlives the
         // Execution's grants, as the bucket's credential does.
         9 => {
@@ -741,6 +789,7 @@ pub unsafe fn inspect_streamed_bootstrap_for_test(wake: bool) -> io::Result<()> 
     let installed = unsafe { bootstrap(wake) }?.ok_or_else(refusal)?;
     let rights = &**installed;
     assert!(rights.seat.is_none());
+    assert!(RIGHTS.lock().unwrap().is_empty());
     assert!(rights.has_endpoint());
     assert!(
         rights

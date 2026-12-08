@@ -59,7 +59,7 @@ pub struct Launch {
     /// The Fleet Place and its seat incarnation; `None` for a group with no Fleet seat.
     pub place: Option<(u64, u64)>,
     /// The Bucket the launch's Store opens on.
-    pub seat: Option<Seat>,
+    pub seat: Option<(Seat, String)>,
     /// The group's release memory allowance (a class child's line `memory_bytes`): no
     /// workspace widen takes the child's root limit past it. `None` states none.
     pub memory: Option<u64>,
@@ -702,7 +702,10 @@ impl Wire for Launch {
             w.u64(place);
             w.u64(incarnation);
         });
-        w.option(&self.seat, |w, seat| seat.put(w));
+        w.option(&self.seat, |w, (seat, tenant)| {
+            seat.put(w);
+            w.bytes(tenant.as_bytes());
+        });
         w.option(&self.memory, |w, &memory| w.u64(memory));
     }
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
@@ -722,7 +725,7 @@ impl Wire for Launch {
             })?,
             assets: r.option(|r| r.bytes())?,
             place: r.option(|r| Ok((r.u64()?, r.u64()?)))?,
-            seat: r.option(Seat::get)?,
+            seat: r.option(|r| Ok((Seat::get(r)?, r.string()?)))?,
             memory: r.option(|r| r.u64())?,
         })
     }

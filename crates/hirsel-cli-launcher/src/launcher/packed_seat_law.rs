@@ -26,7 +26,7 @@ fn standalone_fleet_seat_is_refused_before_pack_dispatch() {
     let Request::Start(mut start) = launch(0, Mode::Serving(1, serve(0, None))) else {
         unreachable!()
     };
-    start.seat = Some(seat);
+    start.seat = Some((seat, "acme".into()));
     let events = rig.ask(Request::Start(start));
     assert_eq!(
         events,
@@ -84,7 +84,7 @@ open("coordinates-only", "xb").close()
     let Request::Start(mut start) = launch(0, Mode::Serving(1, serve(0, None))) else {
         unreachable!()
     };
-    start.seat = Some(seat);
+    start.seat = Some((seat, "acme".into()));
     let launcher = &mut rig.launcher;
     let super::supervision::StartCheck::Ready(program) = launcher
         .supervisor

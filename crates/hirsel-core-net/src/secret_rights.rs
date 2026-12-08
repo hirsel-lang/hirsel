@@ -121,6 +121,10 @@ pub const SEAT_JOURNAL_OBJECT: u32 = 13;
 pub const SEAT_WORKSPACE_CEILING: u32 = 14;
 /// The local provider checked version protection and issued a Place-only opener.
 pub const SEAT_PROTECTED_OPENER: u32 = 15;
+pub const SEAT_CHECKPOINT_KEY: u32 = 16;
+pub const SEAT_CHECKPOINT_DEPLOYMENT: u32 = 17;
+pub const SEAT_CHECKPOINT_TENANT: u32 = 18;
+pub const SEAT_CHECKPOINT_SIGNER: u32 = 19;
 pub const MAX_ERASE_JOB_BYTES: usize = 1024;
 /// Entry grant indices, counted separately for each grant kind.
 pub const ENTRY_SECRET: u32 = 4;
