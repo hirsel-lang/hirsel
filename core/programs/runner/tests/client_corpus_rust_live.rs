@@ -263,24 +263,46 @@ pub fn room_feature<V: hirsel_client::codec::Wire>(live: &Live, room: &RoomBindi
 }
 
 /// The frame workload: one write and one image update per frame at `hz`, for `seconds`.
-/// Prints the time each frame's driver work took, for the Verification lane's frame gate.
-pub fn frames(live: &Live, event: &EventBinding<u8, (), u8>, write: &Emit, hz: u64, seconds: u64) -> Law {
+/// Prints each frame's arrival and driver timings, for the nightly frame gate.
+pub fn frames(
+    live: &Live,
+    event: &EventBinding<u8, (), u8>,
+    write: &Emit,
+    hz: u64,
+    seconds: u64,
+) -> Law {
     let mut session = live.session(b"allow");
     // The reserve holds every call in flight. A loaded Runner may answer a second late, so it
     // has room for more than the default.
-    let reserve = Budget { bytes: 65_536, work: 2048 };
-    submit(&mut session, HostCommand::Open(Open { reserve, ..config() }))?;
-    submit(&mut session, codec(event.query.command(&live.place, 90, &7))?)?;
+    let reserve = Budget {
+        bytes: 65_536,
+        work: 2048,
+    };
+    submit(
+        &mut session,
+        HostCommand::Open(Open {
+            reserve,
+            ..config()
+        }),
+    )?;
+    submit(
+        &mut session,
+        codec(event.query.command(&live.place, 90, &7))?,
+    )?;
     unit(&mut session)?;
     let period = Duration::from_nanos(1_000_000_000 / hz);
-    let (mut spent, mut settled, mut pages) = (Vec::new(), 0u64, 0u64);
+    let mut timings = Vec::with_capacity((hz * seconds) as usize);
+    let (mut settled, mut pages) = (0u64, 0u64);
     let start = Instant::now();
     for frame in 0..hz * seconds {
-        let due = start + period * frame as u32;
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        let began = Instant::now();
+        let scheduled_start = period * frame as u32;
+        std::thread::sleep((start + scheduled_start).saturating_duration_since(Instant::now()));
+        let actual_start = start.elapsed();
         let id = codec(encode(&frame))?;
-        submit(&mut session, codec(write.command(&live.place, id, &frame, 10_000))?)?;
+        submit(
+            &mut session,
+            codec(write.command(&live.place, id, &frame, 10_000))?,
+        )?;
         loop {
             match session.frame(&budget()) {
                 PullResult::Page(page) => {
@@ -291,11 +313,16 @@ pub fn frames(live: &Live, event: &EventBinding<u8, (), u8>, write: &Emit, hz: u
                     session.release(page.id);
                 }
                 PullResult::Empty => break,
-                PullResult::NeedBudget(need) => return Err(format!("frame budget too small: {need:?}")),
+                PullResult::NeedBudget(need) => {
+                    return Err(format!("frame budget too small: {need:?}"));
+                }
             }
         }
-        spent.push(began.elapsed());
-        require(!session.state().is_ended(), "the session ended under the frame workload")?;
+        timings.push((scheduled_start, actual_start, start.elapsed()));
+        require(
+            !session.state().is_ended(),
+            "the session ended under the frame workload",
+        )?;
     }
     while settled < hz * seconds {
         match unit(&mut session)? {
@@ -303,17 +330,22 @@ pub fn frames(live: &Live, event: &EventBinding<u8, (), u8>, write: &Emit, hz: u
             other => return Err(format!("the frame workload lost a call: {other:?}")),
         }
     }
-    spent.sort();
-    let at = |q: f64| spent[((spent.len() - 1) as f64 * q) as usize].as_nanos();
-    let over = spent.iter().filter(|took| **took > period).count();
+    let missed_arrivals = timings
+        .iter()
+        .filter(|(scheduled, actual, _)| actual.saturating_sub(*scheduled) >= period)
+        .count();
     println!(
-        "frames hz={hz} frames={} calls_settled={settled} pages={pages} frame_work_ns p50={} p99={} max={} budget_ns={} over_budget={over}",
-        spent.len(),
-        at(0.5),
-        at(0.99),
-        at(1.0),
-        period.as_nanos(),
+        "frames hz={hz} frames={} calls_settled={settled} pages={pages} missed_arrivals={missed_arrivals}",
+        timings.len(),
     );
+    for (scheduled, actual, completion) in timings {
+        println!(
+            "frame scheduled_start={} actual_start={} completion={}",
+            scheduled.as_nanos(),
+            actual.as_nanos(),
+            completion.as_nanos(),
+        );
+    }
     submit(&mut session, HostCommand::Close)
 }
 

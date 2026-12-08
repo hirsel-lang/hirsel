@@ -29,7 +29,6 @@ from timing_shield import file_locks, hold, measurement_affinity
 
 VERSION = 6
 REFUSED = 2
-INSTRUCTION_LIMIT = Decimal(2)  # nightly board; a paired same-VM A/B uses Guard B's +0.5%
 RSS_LIMIT = 5
 GUARD_B_INSTRUCTION_LIMIT = Decimal("0.5")
 GUARD_B_CYCLE_RATIO = Decimal("1.03")

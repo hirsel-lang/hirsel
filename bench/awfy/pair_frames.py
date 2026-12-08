@@ -4,22 +4,20 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
-import re
 import select
 import shutil
 import subprocess
 
 import build
 from bench_cpus import smt_activity
+from frame_timing import PERCENTILES, SCHEMA, report
 
 
 RATES = (60, 120, 240)
 SECONDS = 20
-STATS = ("p50", "p99", "max", "over_budget")
+STATS = (*PERCENTILES, "over_budget")
 ROWS = tuple(f"frames/{hz}hz/{stat}" for hz in RATES for stat in STATS)
 PLACEMENT = "place-on-second-reserved-core"
-REPORT = re.compile(r"frames hz=(\d+) frames=(\d+) calls_settled=(\d+) pages=\d+ frame_work_ns "
-                    r"p50=(\d+) p99=(\d+) max=(\d+) budget_ns=(\d+) over_budget=(\d+)")
 PORT_SECONDS = 10
 STOP_SECONDS = 10
 CLIENT_GRACE_SECONDS = 30
@@ -27,20 +25,6 @@ CLIENT_GRACE_SECONDS = 30
 
 class PlaceFailure(ValueError):
     """The Place did not start, or did not exit 0: every row of the arm is invalid."""
-
-
-def report(stdout, hz, seconds):
-    """The one valid report of rate `hz` in the client's output, as {stat: value}, or ValueError."""
-    found = [match for line in stdout.splitlines() if (match := REPORT.fullmatch(line))]
-    found = [match for match in found if int(match[1]) == hz]
-    if len(found) != 1:
-        raise ValueError(f"{hz} Hz: expected one frame report, found {len(found)}")
-    _, frames, settled, p50, p99, maximum, budget, over = map(int, found[0].groups())
-    # The driver's period is 1e9 // hz ns and it counts frames that took longer, so both checks are exact.
-    if (frames != hz * seconds or settled != frames or budget != 1_000_000_000 // hz
-            or not 0 < p50 <= p99 <= maximum or over > frames or (over == 0) != (maximum <= budget)):
-        raise ValueError(f"{hz} Hz: invalid frame workload report: {found[0][0]}")
-    return {"p50": p50, "p99": p99, "max": maximum, "over_budget": over}
 
 
 def _port(place):
@@ -112,7 +96,8 @@ def inputs(kit, locked):
 
     wire.require(locked["peers"] == {} and set(locked["identities"]) == {"frames"}, "foreign Frames kit")
     identity = locked["identities"]["frames"]
-    wire.object_fields(identity, {"mode", "place", "client"})
+    wire.object_fields(identity, {"mode", "place", "client", "timing"})
+    wire.require(identity["timing"] == SCHEMA, "frames: incompatible timing method")
     wire.object_fields(identity["place"], {"image_sha256", "flags", "grants"})
     wire.object_fields(identity["client"], {"image_sha256", "rustc_sha256", "flags"})
     wire.require(identity["mode"] == "release" and "--release" in identity["place"]["flags"],
@@ -122,7 +107,7 @@ def inputs(kit, locked):
         wire.require(os.access(path, os.X_OK) and build.sha256(path) == identity[role]["image_sha256"]
                      == locked["files"].get(image), f"frames: {role} image differs from the release kit")
     method = (identity["place"]["flags"], identity["place"]["grants"], identity["client"]["flags"], PLACEMENT)
-    return {f"frames/{hz}hz/{stat}": (digest((1, ("frames", hz, SECONDS, stat, *method))), identity)
+    return {f"frames/{hz}hz/{stat}": (digest((SCHEMA, hz, SECONDS, stat, *method)), identity)
             for hz in RATES for stat in STATS}
 
 
@@ -145,8 +130,7 @@ def observe(kit, output, env, cpu, place_cpu, siblings):
             if outcome != "ok":
                 samples[row] = {"outcome": outcome, "reason": " ".join(value.split())}
             else:
-                samples[row] = {"outcome": "ok",
-                                "metrics": {"over" if stat == "over_budget" else "work_ns": value[stat]}}
+                samples[row] = {"outcome": "ok", "metrics": value[stat]}
     return samples
 
 
@@ -170,7 +154,7 @@ def prepare(source, artifacts, rustc, kit):
                                      kit / "frames")
     files = {path.relative_to(kit).as_posix(): build.sha256(path)
              for path in sorted((kit / "frames").rglob("*")) if path.is_file()}
-    identity = {"mode": "release",
+    identity = {"mode": "release", "timing": SCHEMA,
                 "place": facts["place"] | {"image_sha256": files["frames/place"]},
                 "client": facts["client"] | {"image_sha256": files["frames/corpus"],
                                              "rustc_sha256": build.sha256(rustc)}}

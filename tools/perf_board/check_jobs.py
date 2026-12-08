@@ -429,9 +429,9 @@ def s4_counts(w):
         from perf_board.store import Store
 
         statuses = {row["subject"]: row for row in Store(w.request["state"]).check_status(job="s4-counts")
-                    if row["commit"] == w.ticket["commit"] and row["subject"] in law_board.S4_COUNTS}
+                    if row["commit"] == w.ticket["commit"] and row["subject"] in law_board.S4_SUBJECTS}
         (w.out / "s4.json").write_bytes(wire.canonical(statuses))
-        expected = len(law_board.S4_COUNTS)
+        expected = len(law_board.S4_SUBJECTS)
         if len(statuses) != expected or any(row["finished_at"] is None for row in statuses.values()):
             return Result("partial", sum(row["finished_at"] is not None for row in statuses.values()),
                           expected, "fixed-work subject receipts are pending")
@@ -615,7 +615,7 @@ def manifest():
         else:
             rows = None
         shards = {}
-        scheduled = (*law_board.S4_COUNTS, "main") if name == "s4-counts" else laws.get(name, ("main",))
+        scheduled = (*law_board.S4_SUBJECTS, "main") if name == "s4-counts" else laws.get(name, ("main",))
         for subject in scheduled:
             subjects = [subject, *pin_members.get(subject, ())]
             shards[subject] = ({"kind": "perf", "rows": rows} if rows is not None else

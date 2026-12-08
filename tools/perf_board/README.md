@@ -245,7 +245,14 @@ on another boot or environment stops the night as `infrastructure`. The
 planner fetches the sealed pairs and records the night, including the outcome
 and reason for a night that cannot be recorded as measured.
 
-Frames is 12 rows here and nowhere else. A row joins the nightly set only
+Frames is 12 rows here and nowhere else. Its latency percentiles report
+both driver work and scheduled arrival through driver completion. The
+deadline count uses the latter, and a missed arrival means the client
+started at least a full frame period after its scheduled arrival.
+Compute rows flag retired-instruction growth above 2% in all five pairs.
+Their A/A instruction spread must be at most 1%.
+
+A row joins the nightly set only
 through three A/A windows: `tools/perf-nightly qualify STATE --rows PREFIX`
 takes them from `origin/main` and admits each row under its noise bound.
 `--windows 1` takes one proof window and admits nothing. `tools/perf-nightly

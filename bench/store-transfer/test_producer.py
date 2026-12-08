@@ -18,6 +18,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import law_board
 import producer
+import sdk_package
+
+
+class SdkCountsTest(unittest.TestCase):
+    def test_exact_packed_sdk_write_boundary(self):
+        contract = json.loads((ROOT / sdk_package.COUNT_CONTRACT).read_text())
+        for writes, status in ((3, "failed"), (4, "ok"), (5, "failed")):
+            with self.subTest(writes=writes):
+                counts = contract["counts"] | {"logicalWrites": writes}
+                receipt = contract | {"counts": counts}
+                row = law_board.sdk_count_row(json.dumps(receipt))
+                self.assertEqual(row["status"], status)
+                self.assertEqual(row["contract"], "hirsel.sdk.packed-counts/1")
+
+    def test_wrong_contract_is_incomplete(self):
+        contract = json.loads((ROOT / sdk_package.COUNT_CONTRACT).read_text())
+        row = law_board.sdk_count_row(json.dumps(contract | {"contract": "hirsel.sdk.packed-counts/0"}))
+        self.assertEqual(row["status"], "incomplete")
+        self.assertIn("wrong workload or contract", row["reason"])
 
 
 class EvidenceTest(unittest.TestCase):

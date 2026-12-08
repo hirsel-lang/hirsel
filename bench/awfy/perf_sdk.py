@@ -50,7 +50,7 @@ def stage(out, node_dist, archives):
     (consumer / "package.json").write_text('{"private":true,"type":"module"}\n')
     sdk_package.stage_typescript(consumer, archives)
     shutil.copy2(node, sdk / "node")
-    for name in ("packed_consumer.ts", "subscription-cache.ts"):
+    for name in ("packed_consumer.ts", "subscription-cache.ts", sdk_package.COUNT_CONTRACT.name):
         shutil.copyfile(FIXTURE.with_name(name), consumer / name)
     replace_once(consumer / "packed_consumer.ts", f"assert.deepEqual({CALL}, expected);",
                  f"""const reply = {CALL};
@@ -124,6 +124,7 @@ def measure_phase(mode, sdk, kit, clang, raw):
     for name in ("generated", "client"):
         shutil.copytree(consumer / name, output / name)
     (output / "payload.bin").write_bytes(subprocess.check_output([cap, image], cwd=consumer, env=env))
+    shutil.copyfile(consumer / sdk_package.COUNT_CONTRACT.name, output / sdk_package.COUNT_CONTRACT.name)
     client = sdk_package.node_storage_command(sdk / "node", output)
     result = verify_output([*client, output / "packed_consumer.js"], output, env)
     sdk_sha = sha256(emitted).hexdigest()

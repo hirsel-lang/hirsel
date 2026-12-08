@@ -46,12 +46,9 @@ except ModuleNotFoundError:
     from tools.lib import hcfg
 
 WORKSPACE = ROOT / "core" / "programs"
-S4_COUNTS = {
-    "transfer/body": {"fetches": 8192, "puts": 8192, "admissions": 4096},
-    "sdk/steady/one": {"argumentEncodes": 1, "resultDecodes": 1, "callEncodes": 1,
-                       "batchDecodes": 1, "sends": 1, "clones": 0, "logicalWrites": 4},
-    "durable/retry": {"executed_cases": 3, "failed_cases": 0},
-}
+S4_SUBJECTS = ("transfer/body", "sdk/steady/one", "durable/retry")
+TRANSFER_COUNTS = {"fetches": 8192, "puts": 8192, "admissions": 4096}
+DURABLE_COUNTS = {"executed_cases": 3, "failed_cases": 0}
 S4_DURABLE = {
     "runner": ("runner@1/runner/test_release_after_durable",),
     "store": ("store@1/store/journal_test_streams", "store@1/store/stream_quota_reopen_lost_response"),
@@ -245,16 +242,19 @@ def run_pins(args, compiler_scratch, cohorts=external_pins.COHORTS, pinset=None)
 
 def sdk_count_row(stdout, error=None):
     row = {"status": "incomplete", "workload": sdk_package.SELECTOR}
-    expected = S4_COUNTS["sdk/steady/one"]
     try:
+        contract = json.loads((ROOT / sdk_package.COUNT_CONTRACT).read_text())
+        expected = contract["counts"]
         [evidence] = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
         counts = evidence["counts"]
-        if (evidence["workload"] != sdk_package.SELECTOR or counts.keys() != expected.keys()
+        if (evidence["workload"] != contract["workload"] or evidence["contract"] != contract["contract"]
+                or counts.keys() != expected.keys()
                 or any(type(value) is not int or value < 0 for value in counts.values())):
-            raise ValueError("wrong workload or missing or invalid counter")
-    except (AttributeError, KeyError, TypeError, ValueError) as problem:
+            raise ValueError("wrong workload or contract, or missing or invalid counter")
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as problem:
         return row | {"reason": f"{error or 'invalid packed SDK count receipt'} ({problem})"}
     row["counts"] = counts
+    row["contract"] = evidence["contract"]
     failures = [f"{metric}={counts[metric]}, expected {target}" for metric, target in expected.items()
                 if counts[metric] != target]
     if failures:
@@ -320,14 +320,14 @@ def run_durable_counts(compiler, logs, compiler_scratch):
         problems.append(f"missing executed verdicts for {', '.join(incomplete)}")
     if failed:
         problems.append(f"failed cases: {', '.join(failed)}")
-    status = "incomplete" if incomplete else "failed" if counts != S4_COUNTS["durable/retry"] else "ok"
+    status = "incomplete" if incomplete else "failed" if counts != DURABLE_COUNTS else "ok"
     return row | {"status": status, "reason": ". ".join(problems)}
 
 
 def transfer_count_row(stdout, error=None):
     row = {"status": "incomplete", "workload": "keynote2-distinct-account-pairs-v1",
            "observations": dict.fromkeys(("instructions_per_transfer", "steps", "copy_bytes", "backing_allocations"))}
-    expected = S4_COUNTS["transfer/body"]
+    expected = TRANSFER_COUNTS
     try:
         evidence = json.loads(stdout)
         counts = evidence["counts"]
@@ -386,7 +386,7 @@ def run_transfer_counts(compiler, logs, env, scratch, fixture=None):
 def collect_s4(compiler, logs, compiler_scratch, *, sdk=None, transfer=None, subjects=None):
     logs.mkdir(parents=True, exist_ok=True)
     if subjects is None:
-        subjects = S4_COUNTS
+        subjects = S4_SUBJECTS
     rows = {}
     if "transfer/body" in subjects:
         with package_environment("transfer", compiler_scratch) as env:

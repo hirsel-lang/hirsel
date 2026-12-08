@@ -42,6 +42,7 @@ const codec = await loadCodecs();
 const {bind, identity, kind, stub, tables, want} = await import('./generated/entries.js');
 
 const produced = await readFile(new URL('./payload.bin', import.meta.url));
+const countContract = JSON.parse(await readFile(new URL('./packed-counts.json', import.meta.url), 'utf8'));
 const replyEnd = 4 + produced.readUInt32LE();
 const payload = produced.subarray(4, replyEnd);
 const recoveredEnd = replyEnd + 4 + produced.readUInt32LE(replyEnd);
@@ -186,6 +187,8 @@ try {
       codecCounts.get(codec.Result3)?.decodes ?? 0,
       wireCounts.callEncodes, wireCounts.batchDecodes, wireCounts.sends, clones, logicalWrites,
     ];
+    const expectedCounts = ['argumentEncodes', 'resultDecodes', 'callEncodes', 'batchDecodes',
+                           'sends', 'clones', 'logicalWrites'].map(name => countContract.counts[name]);
     const observed = [];
     const counters = [counterSnapshot()];
     try {
@@ -206,7 +209,7 @@ try {
       for (let i = 0; i < measuredCalls; i++) {
         assert.deepEqual(observed[i], recovered);
         assert.deepEqual(counters[i + 1].map((value, field) => value - counters[i][field]),
-                         [1, 1, 1, 1, 1, 0, 4]);
+                         expectedCounts);
       }
       console.log(JSON.stringify({acks: observed.length, warmupCalls, wallNs: wallNs.toString(),
         countsPerCall: counters[1].map((value, field) => value - counters[0][field])}));
@@ -231,15 +234,10 @@ try {
       resultDecodes: codecCounts.get(codec.Result3)?.decodes,
       ...wireCounts,
     };
-    console.log(JSON.stringify({workload: 'sdk.client:packed_consumer', counts: {
-      ...codecOperations, clones, logicalWrites,
-    }}));
-    assert.deepEqual(codecOperations, {argumentEncodes: 1, resultDecodes: 1, callEncodes: 1, batchDecodes: 1, sends: 1},
-    'one steady-state packed exchange must perform each client codec operation and wire send once');
-    assert.equal(clones, 0, 'steady-state dispatch/settle must not deep-clone lane state');
+    const counts = {...codecOperations, clones, logicalWrites};
+    console.log(JSON.stringify({...countContract, counts}));
     // The stored intent's own write at submission (CLIENT-SPEC §6 "Stored intents"), then the bind, the send mark and the settlement.
-    assert.ok(logicalWrites > 0 && logicalWrites <= 4,
-      `one steady-state packed exchange must make 1–4 logical writes, got ${logicalWrites}`);
+    assert.deepEqual(counts, countContract.counts, 'steady-state packed exchange counts');
 
     // Raw wire calls own their input bytes on submission.
     const captured: SentCall[] = [];

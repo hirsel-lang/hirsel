@@ -13,8 +13,9 @@ from lib.atomic import atomic_write_bytes, atomic_write_json, sync_dir
 from perf_board import output, wire
 
 
-PAIR_SCHEMA = "hirsel.perf-i9-pair/1"
-RATIO, COUNT = "ratio", "count"
+PAIR_SCHEMA = "hirsel.perf-i9-pair/2"
+RATIO, COUNT, INSTRUCTIONS = "ratio", "count", "instructions"
+INSTRUCTION_PERCENT = 2
 OUTCOMES = ("complete", "rebased", "unchanged", "producer-failed", "invalid-input", "stale-admission",
             "deferred-capacity", "timeout", "infrastructure")
 # The nights whose head becomes the next night's base.
@@ -45,9 +46,39 @@ def row_metrics(row):
             names += ["caller_started_p50_ns", "callee_wire_p50_ns", "caller_fold_p50_ns",
                       "transport_p50_ns", "durable_path_p50_ns"]
         return {f"{backing}_{name}": RATIO for backing in CROSS_PLACE_BACKINGS for name in names}
-    if not row.startswith("frames/"):
-        return {"wall": RATIO, "cycles": RATIO, "peak_rss": RATIO}
-    return {"over": COUNT} if row.endswith("/over_budget") else {"work_ns": RATIO}
+    if row.startswith("frames/"):
+        if row.endswith("/over_budget"):
+            return {"over": COUNT, "missed_arrivals": COUNT}
+        return {"work_ns": RATIO, "arrival_ns": RATIO}
+    return {"wall": RATIO, "cycles": RATIO, "peak_rss": RATIO, "instructions": INSTRUCTIONS}
+
+
+def compare_ratio(trials, name, rules):
+    values = [math.log(b[name]) - math.log(a[name]) for a, b in trials]
+    bound = math.log1p(max(rules["bound"], 2 * rules["spreads"][name]))
+    return values, all(value > bound for value in values)
+
+
+def compare_count(trials, name, rules):
+    values = [b[name] - a[name] for a, b in trials]
+    return values, all(value > 0 for value in values)
+
+
+def compare_instructions(trials, name, rules):
+    values = [math.log(b[name]) - math.log(a[name]) for a, b in trials]
+    return values, all(100 * b[name] > (100 + INSTRUCTION_PERCENT) * a[name] for a, b in trials)
+
+
+COMPARATORS = {RATIO: compare_ratio, COUNT: compare_count, INSTRUCTIONS: compare_instructions}
+
+
+def verify_metric_contract(row, metrics):
+    kinds = row_metrics(row)
+    unhooked = metrics.keys() - kinds.keys() | {name for name, kind in kinds.items() if kind not in COMPARATORS}
+    missing = kinds.keys() - metrics.keys()
+    wire.require(not (unhooked or missing),
+                 f"{row}: metrics without comparators {sorted(unhooked)}; metrics without producer output {sorted(missing)}")
+    return kinds
 
 
 def relative_error(before, after):
@@ -93,8 +124,8 @@ def pair_document(raw):
                 wire.require("metrics" not in sample, "unqualified workload supplied measurements")
                 wire.text(sample["reason"], "workload failure")
                 continue
-            kinds = row_metrics(row)
-            wire.object_fields(sample["metrics"], kinds)
+            wire.require(isinstance(sample["metrics"], dict), "invalid physical measurements")
+            kinds = verify_metric_contract(row, sample["metrics"])
             for metric, value in sample["metrics"].items():
                 if kinds[metric] == COUNT:
                     wire.require(type(value) is int and value >= 0, "invalid counted measurement")
@@ -219,6 +250,9 @@ def admit(state, row, bounds, files):
                                           for bound in bounds), "invalid admission noise bound")
     pairs = windows(files, QUALIFY_COUNT, "aa")
     contract, spreads = control_spreads(pairs, row)
+    if "instructions" in spreads:
+        wire.require(2 * spreads["instructions"] <= INSTRUCTION_PERCENT / 100,
+                     f"retired instructions exceed the admission noise bound: {spreads['instructions']}")
     if counted:
         wire.require(not any(spreads.values()), f"count row has a nonzero control: {spreads}")
         bound = 0
@@ -286,13 +320,7 @@ def _measure(pairs, eligible, failed, policy):
         failed.pop(row, None)
         readings[row] = {}
         for name, kind in row_metrics(row).items():
-            if kind == COUNT:
-                values = [b[name] - a[name] for a, b in trials]
-                suspect = all(value > 0 for value in values)
-            else:
-                values = [math.log(b[name]) - math.log(a[name]) for a, b in trials]
-                bound = math.log1p(max(rules["bound"], 2 * rules["spreads"][name]))
-                suspect = all(value > bound for value in values)
+            values, suspect = COMPARATORS[kind](trials, name, rules)
             readings[row][name] = median(values)
             if suspect:
                 suspects[f"{row}/{name}"] = (kind, readings[row][name])

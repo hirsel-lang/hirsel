@@ -273,6 +273,7 @@ pub fn role() -> EntryRole {{ EntryRole::{role} }}
 def rust_check(root, compiler, runtime, rustc, corpus, frames=None, seconds=10):
     """Compiles what `hirsel sdk rust-remote` published with plain rustc and runs the corpus driver."""
     import client_erasure
+    import frame_timing
     with tempfile.TemporaryDirectory(prefix='hirsel-rust-corpus-') as directory:
         work = Path(directory).resolve()
         # The plain build runs the corpus unobserved. The Tap build reruns it with the Tap laws, so both
@@ -289,7 +290,9 @@ def rust_check(root, compiler, runtime, rustc, corpus, frames=None, seconds=10):
                     url = f'ws://127.0.0.1:{int(place.stdout.readline())}/hirsel'
                     subprocess.run([out / 'corpus', corpus, expected, url], check=True, cwd=work)
                     for hz in (frames or ()) if name == 'plain' else ():
-                        subprocess.run([out / 'corpus', '--frames', str(hz), str(seconds), url], check=True, cwd=work)
+                        trace = subprocess.check_output(
+                            [out / 'corpus', '--frames', str(hz), str(seconds), url], text=True, cwd=work)
+                        print(f'Frames {hz} Hz: {frame_timing.report(trace, hz, seconds)}', flush=True)
                 finally:
                     place.stdin.close()
             if place.returncode != 0:

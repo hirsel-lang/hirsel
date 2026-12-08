@@ -88,7 +88,8 @@ def python_gates(out, reads, root):
                                 globs=[
                                     "bench/awfy/**", "bench/cross-place/**", "bench/structures/**", "bench/wire/**", "core/langarena/**",
                                     "core/tools/*.py", "core/programs/checkbox/**", "core/programs/checkbox_rules/*",
-                                    "core/programs/wasm_numbers/*", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel",
+                                    "core/programs/wasm_numbers/*", "core/programs/store/*.hirsel",
+                                    "core/programs/store/refusals/*.hirsel", "core/programs/claim_rule/*.hirsel",
                                     "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/**/*.hirsel",
                                     "core/programs/runner/hirsel.hcfg", "core/programs/runner/fixtures/**",
                                     "core/programs/runner/tests/**", "core/vendor/**", "crates/hirsel-client/src/**",
@@ -184,6 +185,19 @@ def python_gates(out, reads, root):
                                  "//tools/buck2:client.py", "//tools/buck2:generated.py", "//tools/buck2:merging.py",
                                  "//tools/buck2:llvm-cxx-headers-lock.json", "tools/native-toolchain/native.lock.json",
                                  "//tools/buck2:pins.json", "tools/native-toolchain/llvm-23.lock", "tools/native-toolchain/llvm_lock.py", *product]))
+    nightly_inputs = (
+        [f"bench/awfy/{name}.py" for name in (
+            "arena", "awfy_measure", "build", "elf_census", "pair_frames", "perf_language", "perf_pair",
+            "profile_diff", "profile_peer", "receipt", "receipt_identity")]
+        + [f"core/tools/{name}.py" for name in (
+            "bench_cpus", "case_progress", "contract_exec", "frame_timing", "langarena", "measure",
+            "measurement_artifacts", "scratch_xdg", "std_contracts", "std_native", "timing_shield")]
+        + ["bench/cross-place/cross_place_bench.py", "bench/structures/structures_bench.py",
+           "tools/perf_board/controller.py", "tools/perf_board/nightly.py", "tools/perf_board/output.py",
+           "tools/perf_board/render.py", "tools/perf_board/planner.py", "tools/perf_board/wire.py",
+           tools_lib_map["tools/lib/__init__.py"], tools_lib_map["tools/lib/atomic.py"],
+           "tools/loopback_peer.py", "tools/perf_producer.py", "tools/perf_board_guest.py",
+           "tools/perf_core_lease.py", "tools/perf-i9-lease"])
     python_units = [
         ("test-config-exporter-cache", "tools/tests/config_exporter_cache.py",
          ["//tools/buck2:bootstrap_config_exporter.py", "//tools/buck2:bootstrap_store.py", "//tools/buck2:rust_environment.py",
@@ -222,20 +236,9 @@ def python_gates(out, reads, root):
         ("test-boat-dispatch", "tools/test_boat_dispatch.py", ["tools/boat-dispatch", "tools/perf_board_guest.py",
                                                              "tools/perf_core_lease.py", "core/tools/bench_cpus.py"]),
         ("test-sim-campaign", "tools/test_sim_campaign.py", ["tools/sim-campaign"]),
-        ("test-perf-nightly", "tools/tests/perf_nightly.py",
-         ["bench/awfy/" + name + ".py" for name in ("arena", "awfy_measure", "build", "elf_census", "pair_frames",
-                                                   "perf_language", "perf_pair", "profile_diff", "profile_peer",
-                                                   "receipt", "receipt_identity")]
-         + ["core/tools/" + name + ".py" for name in ("bench_cpus", "case_progress", "contract_exec", "langarena",
-                                                     "measure", "measurement_artifacts", "scratch_xdg",
-                                                     "std_contracts", "std_native", "timing_shield")]
-         + ["bench/cross-place/cross_place_bench.py", "bench/structures/structures_bench.py",
-            "tools/perf_board/controller.py", "tools/perf_board/nightly.py", "tools/perf_board/output.py",
-            "tools/perf_board/render.py",
-            "tools/perf_board/planner.py", "tools/perf_board/wire.py", tools_lib_map["tools/lib/__init__.py"],
-            tools_lib_map["tools/lib/atomic.py"],
-            "tools/loopback_peer.py", "tools/perf_producer.py", "tools/perf_board_guest.py",
-            "tools/perf_core_lease.py", "tools/perf-i9-lease"]),
+        ("test-perf-nightly", "tools/tests/perf_nightly.py", nightly_inputs),
+        ("test-perf-metric-contract", "tools/tests/perf_metric_contract.py",
+         nightly_inputs + ["tools/tests/perf_nightly.py"]),
         ("test-decoder-core-projections", "tools/tests/decoder_core_projections.py",
          ["//tools/decoder-fuzz:fixtures.py", "core/std/tests/json.hirsel", "core/std/tests/jwt.hirsel",
           "core/programs/store/store_format14_laws.hirsel",
@@ -367,7 +370,8 @@ def python_gates(out, reads, root):
     store_transfer = Raw('glob(["bench/store-transfer/*.py", "bench/store-transfer/*.hirsel", "bench/store-transfer/*.c", '
                          '"bench/store-transfer/*.hcfg", "bench/store-transfer/*.ts", "core/core/**", "core/std/**", '
                          '"core/tools/*.py", "core/programs/**/*.hirsel", "core/programs/**/*.hcfg"]) '
-                         '+ ["core/tools/law_board.py", "tools/loopback_peer.py"]')
+                         '+ ["core/tools/law_board.py", "tools/loopback_peer.py", '
+                         '"crates/hirsel-sdk/client/tests/packed-counts.json"]')
     for target, script, data in [
         ("test-capped", "tools/tests/capped.py",
          ["tools/capped", "core/tools/timing_shield.py", "core/tools/bench_cpus.py", "bench/wire/Cargo.toml"]),

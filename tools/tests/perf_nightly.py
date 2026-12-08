@@ -105,7 +105,7 @@ def frames_kit(kit, commit):
         executable(image, commit)
     # One file kit.json does not name, so a removed unlisted file is a case of its own.
     (kit / "frames/notes").write_text("unlisted\n")
-    identity = {"mode": "release",
+    identity = {"mode": "release", "timing": "hirsel.frame-timing/2",
                 "place": {"image_sha256": digest_file(images[0]), "grants": ["Clock", "Stdin", "Stdout"],
                           "flags": ["--release", "--dir", "."]},
                 "client": {"image_sha256": digest_file(images[1]), "rustc_sha256": "4" * 64,
@@ -203,7 +203,7 @@ def sample(contract, metrics=None, outcome="ok"):
     return {"contract": contract, "outcome": "ok", "metrics": metrics}
 
 
-RATIO = {"wall": 1.0, "cycles": 1000, "peak_rss": 4096}
+RATIO = {"wall": 1.0, "cycles": 1000, "peak_rss": 4096, "instructions": 1000}
 
 
 def receipt(index, base_samples, head_samples, environment=E1, boot=BOOT):
@@ -275,10 +275,12 @@ class CrossPlaceTest(unittest.TestCase):
             "callee_wire_p50_ns": 3000, "caller_fold_p50_ns": 3000,
             "transport_p50_ns": 2000, "durable_path_p50_ns": 6000,
         })
-        metrics = {row: {f"{backing}_{name}": val * factor
-                         for backing, factor in (("disk", 1), ("bucket", 2))
-                         for name, val in parts.items()} for row, parts in lines.items()}
-        metrics.update({ROW: RATIO, COUNTED: {"over": 0}})
+        bucket_lines = {row: {name: val * 2 for name, val in parts.items()} for row, parts in lines.items()}
+        with (tempfile.TemporaryDirectory() as output,
+              mock.patch.object(cross_place_bench, "session", side_effect=[lines, bucket_lines])):
+            observed = cross_place_bench.observe(None, Path(output) / "raw", {})
+        metrics = {row: value["metrics"] for row, value in observed.items()}
+        metrics.update({ROW: RATIO, COUNTED: {"over": 0, "missed_arrivals": 0}})
         night = Night(self, {row: (C1, E1, dict.fromkeys(fields, 0), 0.03)
                              for row, fields in metrics.items()})
         samples = {row: sample(C1, fields) for row, fields in metrics.items()}
@@ -317,10 +319,22 @@ class CrossPlaceTest(unittest.TestCase):
 
 
 class LedgerRulesTest(unittest.TestCase):
+    def test_instructions_use_a_strict_signed_two_percent_bound(self):
+        for instructions in (970, 1020, 1021):
+            with self.subTest(instructions=instructions):
+                night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0), 0.05)})
+                for index in range(nightly.PAIR_COUNT):
+                    night.window(index, {ROW: sample(C1, RATIO)},
+                                 {ROW: sample(C1, RATIO | {"instructions": instructions})})
+                record = night.record()
+                reading = record["readings"][ROW]["instructions"]
+                self.assertEqual(reading > 0, instructions > RATIO["instructions"])
+                self.assertEqual(record["suspects"], {f"{ROW}/instructions": reading} if instructions == 1021 else {})
+
     def test_r4_a_new_environment_makes_every_row_stale_without_a_strike(self):
         # Bug: a kernel or microcode update strikes every row and evicts the roster after three nights.
-        night = Night(self, {ROW: (C1, E1, {"wall": 0.01, "cycles": 0.01, "peak_rss": 0.01}, 0.03),
-                             OTHER: (C1, E1, {"wall": 0.01, "cycles": 0.01, "peak_rss": 0.01}, 0.03)})
+        night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03),
+                             OTHER: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03)})
         for index in range(5):
             samples = {ROW: sample(C1, RATIO), OTHER: sample(C1, RATIO)}
             night.window(index, samples, samples, environment=E2)
@@ -330,32 +344,32 @@ class LedgerRulesTest(unittest.TestCase):
 
     def test_r5_a_changed_contract_makes_one_row_stale_and_the_rest_measured(self):
         # Bug: a workload change (for example SECONDS) is booked as three failures and an eviction.
-        night = Night(self, {ROW: (C1, E1, {"wall": 0.01, "cycles": 0.01, "peak_rss": 0.01}, 0.03),
-                             OTHER: (C1, E1, {"wall": 0.01, "cycles": 0.01, "peak_rss": 0.01}, 0.03)})
+        night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03),
+                             OTHER: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03)})
         for index in range(5):
             samples = {ROW: sample(C2, RATIO), OTHER: sample(C1, RATIO)}
             night.window(index, samples, samples)
         record = night.record()
         self.assertEqual((record["stale"], record["failures"], list(record["readings"])), ([ROW], {}, [OTHER]))
-        self.assertEqual(record["readings"][OTHER], {"wall": 0.0, "cycles": 0.0, "peak_rss": 0.0})
+        self.assertEqual(record["readings"][OTHER], dict.fromkeys(RATIO, 0.0))
 
     def test_r8_count_rows_read_differences_and_need_five_of_five_to_be_suspect(self):
         # Bug: log(0) or a division by zero turns every healthy Frames night into infrastructure; or one
         # noisy window raises a suspect.
         for heads, reading, suspect in (([0] * 5, 0, False), ([2] * 5, 2, True), ([2, 2, 0, 2, 2], 2, False)):
             with self.subTest(heads=heads):
-                night = Night(self, {COUNTED: (C1, E1, {"over": 0}, 0)})
+                night = Night(self, {COUNTED: (C1, E1, {"over": 0, "missed_arrivals": 0}, 0)})
                 for index, over in enumerate(heads):
-                    night.window(index, {COUNTED: sample(C1, {"over": 0})}, {COUNTED: sample(C1, {"over": over})})
+                    night.window(index, {COUNTED: sample(C1, {"over": 0, "missed_arrivals": 0})}, {COUNTED: sample(C1, {"over": over, "missed_arrivals": 0})})
                 record = night.record()
-                self.assertEqual(record["readings"], {COUNTED: {"over": reading}})
+                self.assertEqual(record["readings"], {COUNTED: {"over": reading, "missed_arrivals": 0}})
                 self.assertEqual(record["suspects"], {f"{COUNTED}/over": reading} if suspect else {})
                 self.assertEqual(record["frames_over"], {"base": 0, "head": sum(heads)})
 
     def test_r11_a_row_absent_from_every_receipt_is_retired_without_a_strike(self):
         # Bug: a removed workload sits in admitted forever and the status line never reads N/N again.
-        night = Night(self, {ROW: (C1, E1, {"wall": 0.01, "cycles": 0.01, "peak_rss": 0.01}, 0.03),
-                             OTHER: (C1, E1, {"wall": 0.01, "cycles": 0.01, "peak_rss": 0.01}, 0.03)})
+        night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03),
+                             OTHER: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03)})
         for index in range(5):
             samples = {OTHER: sample(C1, RATIO)}
             night.window(index, samples, samples)
@@ -737,7 +751,7 @@ def without_release(name, kit):
 
 class PlannerTest(unittest.TestCase):
     def night(self):
-        night = Night(self, {ROW: (C1, E1, {"wall": 0.01, "cycles": 0.01, "peak_rss": 0.01}, 0.03)})
+        night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03)})
         night.test = self
         return night
 

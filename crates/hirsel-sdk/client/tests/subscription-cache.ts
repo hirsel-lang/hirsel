@@ -2,7 +2,7 @@ import type {bind} from './generated/entries.js';
 import {signals, type Projection} from './client/signals.js';
 
 type Api = ReturnType<typeof bind>;
-type Items = ReturnType<Api['subscribeDecoded']['packed_consumer']['packed_rows']>;
+type Items = ReturnType<Api['subscribeDecoded']['modules']['packed_consumer']['entries']['packed_rows']>;
 type Adapter = ReturnType<typeof signals>;
 type Types = NonNullable<Items['__subscriptionTypes']>;
 type Change = import('./client/live.js').Change<Types['value'], Types['slots']>;

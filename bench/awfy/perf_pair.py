@@ -18,7 +18,7 @@ sys.path.insert(0, str(build.ROOT / "tools"))
 sys.path.insert(0, str(build.ROOT / "bench/cross-place"))
 import cross_place_bench
 from perf_board import wire
-from perf_board.nightly import PAIR_SCHEMA, i9_host, row_metrics
+from perf_board.nightly import PAIR_SCHEMA, i9_host, verify_metric_contract
 from perf_board_guest import calibrate
 from perf_producer import digest
 import pair_frames
@@ -99,7 +99,7 @@ def inputs(root, arm):
                               build.sha256(command[0])) and os.access(command[0], os.X_OK),
                              f"{suite}/{case}: executable or oracle differs from the release kit")
                 method = tuple(identity[key] for key in ("argv", "marker", "fixture_sha256", "mode", "flags"))
-                plans[runtime_id(suite, case)] = (digest((1, method)), identity | {
+                plans[runtime_id(suite, case)] = (digest((2, method)), identity | {
                     "cwd": str(directory), "line_marker": True})
     inventory = ("awfy/", "pool/", "arena/", "frames/")
     wire.require(all(any(name.startswith(prefix) for name in plans) for prefix in inventory)
@@ -111,6 +111,19 @@ def inputs(root, arm):
 
 def request_kit(plan, arm, name):
     return (plan.resolve().parent / arm["kits"][name]["path"]).resolve()
+
+
+def observe_compute(case, identity, location, env, siblings):
+    run = receipt.observe(identity, location, env, siblings, cycles=True, label=case)
+    evidence(location / "qualification.json", {"row": case, "identity": identity, "sample": run})
+    try:
+        values = runtime_metrics(run)
+    except ValueError as error:
+        outcome = ("counter-unavailable" if run["status"] in ("inactive-counter", "missing-counter")
+                   else "timeout" if run["status"] == "timeout" else "invalid-oracle")
+        return {"outcome": outcome, "reason": " ".join(str(error).split())}
+    verify_metric_contract(case, values)
+    return {"outcome": "ok", "metrics": values}
 
 
 def acquire(plan, destination, *, preflight=False, started_at=None, expected_plan=None):
@@ -170,18 +183,7 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
             if case in cross_place_bench.ROWS:
                 cross_place[case] = contract
                 continue
-            fields = {"contract": contract}
-            location = output / f"{index:03d}"
-            run = receipt.observe(identity, location, env, siblings, cycles=True, label=case)
-            evidence(location / "qualification.json", {"row": case, "identity": identity, "sample": run})
-            try:
-                values = runtime_metrics(run)
-                fields.update(outcome="ok", metrics={metric: values[metric] for metric in row_metrics(case)})
-            except ValueError as error:
-                outcome = ("counter-unavailable" if run["status"] in ("inactive-counter", "missing-counter")
-                           else "timeout" if run["status"] == "timeout" else "invalid-oracle")
-                fields.update(outcome=outcome, reason=" ".join(str(error).split()))
-            samples[case] = fields
+            samples[case] = {"contract": contract} | observe_compute(case, identity, output / f"{index:03d}", env, siblings)
         frames_kit = request_kit(plan, request["arms"][name], "frames")
         observed = pair_frames.observe(frames_kit, output / "frames", env, cpu, min(place_cpus), siblings)
         samples |= {row: {"contract": contract} | observed[row] for row, contract in frames.items()}

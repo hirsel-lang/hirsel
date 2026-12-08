@@ -12,6 +12,7 @@ import tempfile
 
 SELECTOR = 'sdk.client:packed_consumer'
 CLIENT = Path('crates/hirsel-sdk/client')
+COUNT_CONTRACT = CLIENT / 'tests/packed-counts.json'
 
 
 def node_environment(env=None):
@@ -161,6 +162,7 @@ def check(root, compiler, runtime, node_dist, tool_tarballs, *, packed_stdout=No
         shutil.copyfile(consumer / 'compiled/subscription-cache.js', standalone / 'subscription-cache.js')
         shutil.copyfile(tests / 'open-place.js', standalone / 'open-place.js')
         shutil.copyfile(consumer / 'payload.bin', standalone / 'payload.bin')
+        shutil.copyfile(root / COUNT_CONTRACT, standalone / COUNT_CONTRACT.name)
         # CAP-9 compares the plain graph against the opt-in Tap entry.
         import client_erasure
         tap = standalone / 'client/tap.js'
