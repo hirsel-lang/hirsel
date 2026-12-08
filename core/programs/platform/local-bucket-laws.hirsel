@@ -169,7 +169,21 @@ fn run_local_bucket_law(
             _ => fail("host sizing must name the omitted stream pin lifetime"),
         }
     }
-    let lb = local.local_bucket(spot, take creds, lanes, "bucket", 15000u64)
+    let mut signer: Bytes = list.with_capacity(32)
+    let signing_key = result.unwrap(secret.sign_key(Ed25519, random, "sign(ed25519)", mut signer))
+    let mut lb = local.local_bucket(spot, take creds, lanes, "bucket", 15000u64)
+    lb
+        .checkpoint = Some(store.checkpoint_sign(
+        clone(signer),
+        b"local-deployment",
+        b"local-tenant",
+        take signing_key,
+        fn(k: Secret, r: Random, message: Bytes) -> Result[Bytes, KeyError] {
+            let mut sig: Bytes = list.with_capacity(64)
+            let _ = secret.sign(k, Ed25519, r, message, mut sig)?
+            Ok(take sig)
+        },
+    ))
     let mut dir_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let dir = result.unwrap(host.mkdtemp(parent, mut dir_name))
     let settings = local.Settings(
@@ -217,10 +231,12 @@ fn run_local_bucket_law(
         },
     }
     let door = local.door(made)
-    let unseeded: local.Seed = fn(mut _db: store.Db) -> Result[(), String] {
+    let seed: local.Seed = fn(mut db: store.Db) -> Result[(), String] waits {
+        let ticket = store.checkpoint(mut db) ?=> |_| string.from("seed checkpoint")
+        store.durable(mut db, ticket) ?=> |_| string.from("seed checkpoint durability")
         Ok(())
     }
-    let id = match local.create(door, string.into_bytes(string.from("bucket-a")), take unseeded) {
+    let id = match local.create(door, string.into_bytes(string.from("bucket-a")), take seed) {
         Ok(id) => id,
         Error(_) => {
             let _ = local.stop(take made)
@@ -229,6 +245,38 @@ fn run_local_bucket_law(
             return Error("S1: create on Bucket host failed")
         },
     }
+    let mut observed = clone(spot)
+    observed.prefix = "s0/"
+    let reader = local.local_bucket(
+        observed,
+        std.cred.from_secret("AKIALOCALS1", secret.share(key), ""),
+        lanes,
+        "bucket",
+        15000,
+    )
+    let mut client = result
+        .unwrap(local.bucket_root_client(tasks, net, clock, random, reader, lanes))
+    let due = s3.deadline_after_ms(client, 15000)
+    let mut raw: Bytes = list.with_capacity(store.history.HISTORY_HEAD_ROOM)
+    let _ = result.unwrap(store.history.history_fetch_head(mut client, mut raw, due))
+    let head = result.unwrap(store.history.history_decode_head(raw)).head
+    let (mark, _) = result.unwrap(store.history.history_checkpoint(mut client, head, due))
+    let base = result
+        .unwrap(store.history.history_read_manifest(
+        mut client,
+        head.store,
+        mark,
+        head.checkpoint.seq,
+        due,
+    ))
+    let Some(sig) = view base.checkpoint_sig else {
+        fail("local.create produced an unsigned checkpoint")
+    }
+    assert(sig.record.manifest_digest == base.manifest_body_digest)
+    assert(sig.record.store_hi == head.store.hi && sig.record.store_lo == head.store.lo)
+    assert(store.format.place_manifest_verified(sig, signer, b"local-deployment", b"local-tenant"))
+    assert(!store.format.place_manifest_verified(sig, signer, b"local-deployment", b"other-tenant"))
+    drop(take client)
     let wanted = kept_keys()
     let first = match local.route(door, id) {
         Ok(take lease) => take lease,
@@ -1577,6 +1625,7 @@ fn owner_law_backing(net: Net, endpoint: String, key: Secret) -> runner.Backing 
         level: "bucket",
         op_ms: 15000u64,
         cache: None,
+        checkpoint: None,
         claim_auth: None,
     ))
 }
