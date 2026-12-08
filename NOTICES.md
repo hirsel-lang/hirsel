@@ -31,6 +31,7 @@ Code Hirsel adapts into its own sources is listed in [third-party/NOTICES.md](th
 | `libexec/hirsel/places_harness` | the Hirsel places stream harness for hirsel test and hirsel dev, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/bucket_tool` | the Hirsel Bucket restore tool, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/bucket_open` | the Hirsel sealed-backup Bucket restore helper, linked with the shipped runtime archive | Hirsel |
+| `libexec/hirsel/found_fork_bucket` | the private Bucket fork founder, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/read_fork_point` | the private Bucket fork point reader, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/directory_fork` | the private Directory fork worker, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/code_publish` | the Fleet code prefix publisher, linked with the shipped runtime archive | Hirsel |
@@ -2960,6 +2961,10 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
   {
    "contents": "the Hirsel sealed-backup Bucket restore helper, linked with the shipped runtime archive",
    "path": "libexec/hirsel/bucket_open"
+  },
+  {
+   "contents": "the private Bucket fork founder, linked with the shipped runtime archive",
+   "path": "libexec/hirsel/found_fork_bucket"
   },
   {
    "contents": "the private Bucket fork point reader, linked with the shipped runtime archive",
