@@ -8,6 +8,7 @@ type BucketForkSource: codec + send {
     issued: Option[launcher.Child],
     settled: Option[store.ForkObservation],
     refusal: Option[Bytes],
+    pinned: Option[store.ForkRestorePlan],
 }
 
 fn queue_fork_source(
@@ -75,6 +76,7 @@ fn queue_fork_source(
             issued: None,
             settled: None,
             refusal: None,
+            pinned: None,
         ),
     ))
 }
@@ -88,7 +90,8 @@ fn current_source_query(
     }
     if saved.query.fleet != seed.fleet_key
         || enrolled(h) != Some(saved.query.node)
-        || option.is_some(saved.refusal) {
+        || option.is_some(saved.refusal)
+        || option.is_some(saved.pinned) {
         return Error(Unknown)
     }
     let rd = st(store.reader(h.db))?
@@ -214,14 +217,24 @@ fn fork_source_observed(
                 work.issued = None
             }
             work.holder = Some(holder)
-            if node == q.node && incarnation == h.node.incarnation && option.is_none(work.settled) {
+            if node == q.node && incarnation == h.node.incarnation {
                 if let Some(gen) = serving_ready(h, q.group) {
                     let child = child_of(q.group, q.group_incarnation, gen)
-                    work.issued = Some(clone(child))
-                    issue = Some(take child)
+                    if work.issued != Some(clone(child)) {
+                        work.settled = None
+                    }
+                    if option.is_none(work.settled) {
+                        work.issued = Some(clone(child))
+                        issue = Some(take child)
+                    }
                 }
             }
         },
+    }
+    if let ForkHolder(..) = state {
+        if let Some((_, take cmd)) = bucket_selection(h, work)? {
+            list.push(mut out, take cmd)
+        }
     }
     work.query.incarnation = q.incarnation
     if option.is_some(issue)
@@ -291,4 +304,146 @@ fn bucket_fork_settled(mut h: Host, child: launcher.Child, tag: Bytes, raw: Byte
     if let Error(Store(Poisoned(_))) = accept_fork_observation(mut h, child, tag, raw) {
         fail_catalog(mut h)
     }
+}
+
+fn bucket_selection(
+    h: Host,
+    work: BucketForkSource,
+) -> Result[Option[(runner.BucketForkSelection, launcher.Request)], Refused] waits {
+    let Some(observed) = view work.settled else {
+        return Ok(None)
+    }
+    let Some(child) = view work.issued else {
+        return Ok(None)
+    }
+    let Some((place, _, _, epoch)) = work.holder else {
+        return Ok(None)
+    }
+    let Serving(serving) = child.role else {
+        return Ok(None)
+    }
+    if serving_ready(h, work.query.group) != Some(serving) {
+        return Ok(None)
+    }
+    if option.is_some(work.pinned) || option.is_some(work.refusal) {
+        return Ok(None)
+    }
+    let q = current_source_query(h, work)?
+    if q != work.query {
+        return Ok(None)
+    }
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let job = st(store.get(rd, snap, h.t.fork_jobs, work.destination))? ?=> |_| Unknown
+    let line = st(store.get(rd, snap, h.t.classes, work.class))? ?=> |_| Retiring
+    let assembly = match view job.handoff.grant.template {
+        Some(recipe) => {
+            let at = held_template(line, recipe) ?=> |_| Unknown
+            clone(line.published[at].assembly)
+        },
+        None => {
+            let Some(image) = view line.image else {
+                return Error(Unknown)
+            }
+            clone(image.assembly)
+        },
+    }
+    let select = runner.BucketForkSelection(
+        attempt: q.attempt,
+        generation: q.job_generation,
+        round: q.round,
+        source: q.expected,
+        epoch,
+        observed: clone(observed),
+        scope: clone(q.scope),
+        fleet: clone(q.fleet),
+        at: clone(job.handoff.intent.at),
+        capture: job.capture_bytes,
+    )
+    let raw = bytebuf.view_inline(q.attempt, 0, 16)
+    let a = launcher.Attempt(hi: list.word_le(raw, 0), lo: list.word_le(raw, 8))
+    let cmd = launcher.ReadForkPoint(
+        clone(child),
+        group_of(work.destination, job.incarnation),
+        a,
+        h.node.incarnation,
+        place,
+        clone(job.handoff.grant.tenant),
+        take assembly,
+        plan_bytes(select),
+    )
+    Ok(Some((take select, take cmd)))
+}
+
+// A retry reads the saved point and child identity. It cannot reselect Latest.
+fn bucket_fork_point_read(
+    mut h: Host,
+    attempt: launcher.Attempt,
+    generation: u64,
+    raw: Bytes,
+) -> Result[(), Refused] waits {
+    if generation != h.node.incarnation || list.len(raw) <= 32 {
+        return Ok(())
+    }
+    let tag = attempt_bytes(attempt)
+    let rd = st(store.reader(h.db))?
+    let saved = st(store.get(rd, store.snapshot(h.db), h.t.bucket_fork_sources, tag))?
+        ?=> |_| Unknown
+    let Some((select, _)) = bucket_selection(h, saved)? else {
+        return Ok(())
+    }
+    if list.slice(raw, 0, 32) != digest_of(plan_bytes(select)) {
+        return Ok(())
+    }
+    let co: std.codec.Codec[runner.BucketForkSelectionResult] = std.codec.of()
+    let outcome = std.codec.decode(co, list.slice(raw, 32, list.len(raw))) ?=> |_| Unknown
+    let mut work = take saved
+    match take outcome {
+        SettleAgain => {
+            work.settled = None
+            work.issued = None
+            work.query.round = int.checked_add(work.query.round, 1u64) ?=> |_| Busy(0u64)
+        },
+        SelectionRefused(why) => {
+            let reason = runner.fork_refused_reply(why)
+            if !runner.definitive_fork_refusal(reason) {
+                return Ok(())
+            }
+            work.refusal = Some(take reason)
+        },
+        BucketPoint(take point) => {
+            if point.token.parent != select.source
+                || point.token.capture_attempt != ([0u8; 16])
+                || point.branch != 0
+                || point.token.boundary.source_kind != store.format.RESTORE_SOURCE_PLACE {
+                return Ok(())
+            }
+            let job = st(store.get(rd, store.snapshot(h.db), h.t.fork_jobs, work.destination))?
+                ?=> |_| Unknown
+            let line = st(store.get(rd, store.snapshot(h.db), h.t.classes, work.class))?
+                ?=> |_| Retiring
+            if point.activation == 0 {
+                work.refusal = Some(b"\x0e")
+            } else if !approved_fork_point(line, job, point) {
+                work.refusal = Some(b"\x0d")
+            } else {
+                let child = st(store.fork_restore_identity(h.random, select.source))?
+                work
+                    .pinned = Some(store.ForkRestorePlan(
+                    point: take point,
+                    child,
+                    attempt: select.attempt,
+                ))
+            }
+        },
+    }
+    let saved = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), clone(tag), take work),
+        fn(mut tx: store.Tx, e: (Tables, Bytes, BucketForkSource)) -> Result[(), Refused] {
+            st(store.put(mut tx, e.0.bucket_fork_sources, e.1, clone(e.2)))
+        },
+    )
+    decided(mut h, take saved)
 }

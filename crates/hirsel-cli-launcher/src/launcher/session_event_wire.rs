@@ -1,5 +1,31 @@
 use super::*;
 
+impl Wire for ForkPointRequest {
+    fn put(&self, w: &mut Writer) {
+        self.source.put(w);
+        self.target.put(w);
+        self.attempt.put(w);
+        w.u64(self.generation);
+        w.u64(self.place);
+        w.bytes(self.tenant.as_bytes());
+        w.bytes(&self.image);
+        w.bytes(&self.selection);
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            source: Child::get(r)?,
+            target: Group::get(r)?,
+            attempt: Attempt::get(r)?,
+            generation: r.u64()?,
+            place: r.u64()?,
+            tenant: r.string()?,
+            image: r.bytes()?,
+            selection: r.bytes()?,
+        })
+    }
+}
+
 impl Wire for Selection {
     fn put(&self, w: &mut Writer) {
         w.u64(self.activation);
@@ -283,6 +309,8 @@ session_wire!(Event, "event tag", w, r;
     45 => DevEdit(sequence, child, command) {
         w.u64(*sequence); child.put(w); command.put(w);
     } => Self::DevEdit(r.u64()?, Child::get(r)?, HostCommand::get(r)?),
+    48 => ForkPointRead(a, g, raw) { a.put(w); w.u64(*g); w.bytes(raw); }
+        => Self::ForkPointRead(Attempt::get(r)?, r.u64()?, r.bytes()?),
     47 => InstalledHubBindings(child, table) { child.put(w); w.bytes(table); }
         => Self::InstalledHubBindings(Child::get(r)?, super::mode::binding_bytes(r)?),
 );

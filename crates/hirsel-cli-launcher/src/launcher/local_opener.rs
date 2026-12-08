@@ -52,23 +52,63 @@ impl Broker {
                 "standalone seat does not match the assigned Place",
             ));
         }
+        let mut attempt = [0; 16];
+        SystemRandom::new()
+            .fill(&mut attempt)
+            .map_err(|_| io::Error::other("Store opener entropy"))?;
+        self.issue(
+            root,
+            &attempt,
+            |grant| {
+                grant.u32(3); // local_bucket.StoreOpener
+                grant.u64(place);
+            },
+            "OK PROTECTED",
+        )
+    }
+
+    pub(super) fn source(
+        &self,
+        root: &Seat,
+        place: u64,
+        attempt: &[u8; 16],
+        members: &[String],
+    ) -> io::Result<(PrivateBytes, Lease)> {
+        if place == 0 {
+            return Err(io::Error::other("unassigned fork source"));
+        }
+        self.issue(
+            root,
+            attempt,
+            |grant| {
+                grant.u32(0); // local_bucket.SourceRead
+                grant.u64(place);
+                grant.strings(members);
+            },
+            "OK",
+        )
+    }
+
+    fn issue(
+        &self,
+        root: &Seat,
+        attempt: &[u8; 16],
+        role: impl FnOnce(&mut Writer),
+        reply: &str,
+    ) -> io::Result<(PrivateBytes, Lease)> {
         let mut process = self.0.borrow_mut();
-        let mut entropy = Zeroizing::new([0u8; 64]);
+        let mut entropy = Zeroizing::new([0u8; 48]);
         SystemRandom::new()
             .fill(&mut entropy[..])
-            .map_err(|_| io::Error::other("Store opener entropy"))?;
-        let attempt = &entropy[..16];
-        let id = hex::encode(&entropy[16..32]);
-        let secret = Zeroizing::new(hex::encode(&entropy[32..]));
+            .map_err(|_| io::Error::other("local Bucket grant entropy"))?;
+        let id = hex::encode(&entropy[..16]);
+        let secret = Zeroizing::new(hex::encode(&entropy[16..]));
         let mut grant = Writer::default();
         grant.bytes(root.bucket.as_bytes());
         grant.bytes(root.prefix.as_bytes());
         grant.0.extend_from_slice(attempt);
-        // The lifetime of a serving grant is the process. The in-memory bucket
-        // also drops all grants when the launcher goes away.
         grant.u64(u64::MAX);
-        grant.u32(3); // local_bucket.StoreOpener
-        grant.u64(place);
+        role(&mut grant);
         let data = Zeroizing::new(format!(
             r#"{{"Version":1,"AccessKeyId":"{id}","SecretAccessKey":"{}","Token":"","Expiration":"never"}}"#,
             secret.as_str()
@@ -79,7 +119,7 @@ impl Broker {
             hex::encode(&grant.0)
         ));
         let revoke_command = format!("REVOKE_GRANT {id} {}", hex::encode(attempt));
-        if let Err(error) = command(&mut process, &issue, "OK PROTECTED") {
+        if let Err(error) = command(&mut process, &issue, reply) {
             revoke(&mut process, &revoke_command);
             return Err(error);
         }

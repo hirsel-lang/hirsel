@@ -312,6 +312,18 @@ impl ChildSupervisor {
         }
     }
 
+    pub(super) fn serves_fork_source(&self, source: &Child, place: u64) -> bool {
+        matches!(source.role, Role::Serving(_))
+            && self
+                .children
+                .get(source)
+                .is_some_and(|kept| kept.process.is_some())
+            && self
+                .child_place
+                .get(source)
+                .is_some_and(|(p, _)| *p == place)
+    }
+
     pub(super) fn may_hold_fork_capture(&self, child: &Child) -> bool {
         self.children.contains_key(child)
             || self.draining.contains_key(child)

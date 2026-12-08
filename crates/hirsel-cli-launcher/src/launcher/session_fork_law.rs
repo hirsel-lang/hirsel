@@ -70,3 +70,27 @@ fn holder_replies_bind_the_attempt() {
     trailing.push(0);
     assert!(Event::decode(&trailing).is_err());
 }
+
+#[test]
+fn bucket_point_reader_wire() {
+    let request = Request::ReadForkPoint(ForkPointRequest {
+        source: serving(),
+        target: group(),
+        attempt: attempt(),
+        generation: 5,
+        place: 17,
+        tenant: "t".into(),
+        image: b"i".to_vec(),
+        selection: b"p".to_vec(),
+    });
+    let wire = hex(
+        "2900000001000000670300000000000000010000000700000000000000010000006703000000000000000807060504030201181716151413121105000000000000001100000000000000010000007401000000690100000070",
+    );
+    assert_eq!(request.encode(), wire);
+    assert_eq!(Request::decode(&wire).unwrap(), request);
+    assert!(Request::decode(&wire[..wire.len() - 1]).is_err());
+    let result = Event::ForkPointRead(attempt(), 5, b"x".to_vec());
+    let expected = hex("300000000807060504030201181716151413121105000000000000000100000078");
+    assert_eq!(result.encode(), expected);
+    assert_eq!(Event::decode(&expected).unwrap(), result);
+}

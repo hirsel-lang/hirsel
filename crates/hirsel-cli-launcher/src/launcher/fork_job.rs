@@ -13,6 +13,9 @@ use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 
+#[path = "fork_point.rs"]
+mod point;
+
 const MAX_JOB: usize = 1024;
 const MAX_ANSWER: u64 = super::session::MAX_FRAME as u64 - 32;
 
@@ -296,6 +299,7 @@ struct Running {
     // helper descriptor also fences a worker which outlives its launcher.
     _lease: File,
     target: Option<ForkTarget>,
+    reading: Option<point::Reading>,
     child: spawn::Spawned,
     exit: Watch,
     out: File,
@@ -400,6 +404,7 @@ impl DirectoryForks {
         self.running = Some(Running {
             target,
             _lease: lease,
+            reading: None,
             child,
             exit,
             out,
@@ -410,7 +415,21 @@ impl DirectoryForks {
     }
 
     pub(super) fn turn(&mut self, events: &[ReadyEvent]) -> Option<Event> {
-        if !self.running.as_ref()?.exit.fired(events) {
+        let running = self.running.as_mut()?;
+        if let Some(reading) = &mut running.reading
+            && let Some(delivery) = &mut reading.delivery
+            && delivery.watch.fired(events)
+        {
+            match delivery.send() {
+                Ok(false) => (),
+                Ok(true) => reading.delivery = None,
+                Err(_) => {
+                    reading.delivery = None;
+                    let _ = running.child.signal(libc::SIGKILL);
+                }
+            }
+        }
+        if !running.exit.fired(events) {
             return None;
         }
         let mut job = self.running.take()?;
@@ -424,13 +443,27 @@ impl DirectoryForks {
                 .read_to_end(&mut answer)
                 .is_ok()
             && answer.len() <= MAX_ANSWER as usize
-            && answer.starts_with(&job.generation.to_le_bytes())
-            && job
-                .target
-                .as_ref()
-                .is_none_or(|t| t.finish(&self.groups, &answer).is_ok())
         {
-            return Some(Event::ForkRan(job.attempt, job.generation, answer));
+            if let Some(reader) = job.reading {
+                let mut reply = reader.digest.to_vec();
+                reply.extend(answer);
+                return Some(Event::ForkPointRead(job.attempt, job.generation, reply));
+            }
+            if answer.starts_with(&job.generation.to_le_bytes())
+                && job
+                    .target
+                    .as_ref()
+                    .is_none_or(|t| t.finish(&self.groups, &answer).is_ok())
+            {
+                return Some(Event::ForkRan(job.attempt, job.generation, answer));
+            }
+        }
+        if job.reading.is_some() {
+            return Some(Event::ForkPointRead(
+                job.attempt,
+                job.generation,
+                Vec::new(),
+            ));
         }
         Some(Event::ForkRan(job.attempt, job.generation, Vec::new()))
     }

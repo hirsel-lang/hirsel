@@ -630,6 +630,7 @@ impl<I: Images> Launcher<I> {
                     fenced,
                     discard,
                 ),
+            Request::ReadForkPoint(job) => self.read_fork_point(job),
             Request::RunFork(source, target, attempt, generation, job) => {
                 self.run_fork(source, target, attempt, generation, job)
             }

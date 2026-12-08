@@ -319,6 +319,18 @@ impl Wire for ManifestFile {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkPointRequest {
+    pub source: Child,
+    pub target: Group,
+    pub attempt: Attempt,
+    pub generation: u64,
+    pub place: u64,
+    pub tenant: String,
+    pub image: Vec<u8>,
+    pub selection: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Hello,
     Bind(Group, String),
@@ -370,6 +382,7 @@ pub enum Request {
     ReapFork(Child, Group, Attempt, u64, u64, u64, bool, bool),
     DevResult(u64, Option<Child>, String),
     ReadHubBindings(Child),
+    ReadForkPoint(ForkPointRequest),
 }
 
 /// What the host says of a key under which no Place is live.
@@ -476,6 +489,7 @@ pub enum Event {
     DevAccept(u64, Child, PlaceReady),
     DevEdit(u64, Child, HostCommand),
     InstalledHubBindings(Child, Vec<u8>),
+    ForkPointRead(Attempt, u64, Vec<u8>),
 }
 
 /// A certificate row the ingress did not install: its name, the certificate Place snapshot
@@ -944,6 +958,7 @@ session_wire!(Request, "request tag", w, r;
         w.option(child, |w, child| child.put(w));
         w.bytes(error.as_bytes());
     } => Self::DevResult(r.u64()?, r.option(Child::get)?, r.string()?),
+    41 => ReadForkPoint(job) { job.put(w); } => Self::ReadForkPoint(ForkPointRequest::get(r)?),
     40 => ReadHubBindings(child) { child.put(w); } => Self::ReadHubBindings(Child::get(r)?),
 );
 
