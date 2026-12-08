@@ -182,6 +182,7 @@ impl Analyses {
             pending: Default::default(),
             release_sites: None,
             direct: BTreeSet::new(),
+            inline_steps: Default::default(),
         }
     }
 

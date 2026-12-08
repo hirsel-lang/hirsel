@@ -70,3 +70,28 @@ fn unwritten_holder_words_read_null_after_dirty_memory() {
     wf::module(&module).unwrap();
     agree_cases(&module, &sample_cases(&module, source), true);
 }
+
+#[test]
+fn shared_inline_variants_do_not_duplicate_counted_cleanup_code() {
+    // Each level adds two paths to the same owned child. The cursor and frame
+    // record distinguish those paths, but both perform the same leaf release.
+    let mut source = String::from("core v1\ntype t0 = own \"Leaf\" { task: task }\n");
+    let depth = 9;
+    for i in 1..=depth {
+        let child = i - 1;
+        source.push_str(&format!(
+            "type t{i} = own \"Choice{i}\" | L {{ x: t{child} }} | R {{ pad: u64, x: t{child} }}\n"
+        ));
+    }
+    source.push_str(&format!(
+        "sig g0 = (ptr p0) -> ()\npointee p0 = node rc t{depth}\ninst n0 = test@1/drop/last [] []\nfn f0 = n0 g0 {{\nb0(v0: ptr p0):\n  release v0 rc t{depth}\n  return\n}}\n"
+    ));
+    let module = text::parse(&source).unwrap();
+    wf::module(&module).unwrap();
+    let ir = emit_ir(&module).unwrap();
+    let releases = ir
+        .lines()
+        .filter(|l| l.contains("call") && l.contains("@hirsel_core_task_release("))
+        .count();
+    assert_eq!(releases, 1, "one body releases the shared task field");
+}

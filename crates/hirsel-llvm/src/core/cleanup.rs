@@ -6,12 +6,14 @@ use hirsel_core_layout::{FieldTy, Repr, TypeRef, field_size};
 mod deps;
 mod field;
 mod signatures;
+mod steps;
 use deps::{
     cleanup_dependencies, flat_field, holder_drop_symbol, holder_release_symbol,
     runtime_call_cleanup,
 };
 use signatures::{DEPTH, DIRECT_DEPTH, direct_signature};
 pub(super) use signatures::{STEP_PARAMS, drop_signature, step_signature};
+pub(super) use steps::{InlineSteps, Points};
 
 /// A box of a fixed (non-terminal, non-resource) type.
 fn fixed_box(
@@ -418,6 +420,16 @@ pub(super) fn drop_glue(
             }
         }
     }
+    steps::emit(
+        module,
+        target,
+        recipes,
+        failures,
+        facts,
+        counted.union(&values).copied(),
+        sink,
+        items,
+    )?;
     counted_glue(
         module,
         target,
@@ -613,70 +625,7 @@ pub(super) fn release_lasts(
     Ok(())
 }
 
-pub(super) fn mechanical_count(
-    module: &Module,
-    recipes: &[hirsel_core_layout::RecipeRow],
-    field: &FieldTy,
-) -> Result<u64> {
-    Ok(match field {
-        FieldTy::Seq(_) if hirsel_core_layout::storage_free(&module.types, field) => 0,
-        FieldTy::Box(_)
-        | FieldTy::Rc(_)
-        | FieldTy::Arc(_)
-        | FieldTy::Seq(_)
-        | FieldTy::Columns(_)
-        | FieldTy::Map(_, _)
-        | FieldTy::FrozenBytes
-        | FieldTy::Shared(_) => 1,
-        FieldTy::Inline(t) => {
-            let Some(drop) = &recipes[t.index()].drop else {
-                return Ok(0);
-            };
-            // A resource is one step, cleaned whole.
-            if module.types[t.index()].repr == Repr::Resource {
-                return Ok(1);
-            }
-            // A finalizer is step 0 of its row.
-            let mut max = 0;
-            for row in &drop.fields {
-                let mut n = 0;
-                for f in row {
-                    n += mechanical_count(module, recipes, &f.ty)?;
-                }
-                max = max.max(n);
-            }
-            u64::from(drop.finalizer.is_some()) + max
-        }
-        FieldTy::Array(e, n) => mechanical_count(module, recipes, e)? * n,
-        FieldTy::Handle(hirsel_core_layout::Handle::Capability) => 0,
-        FieldTy::Handle(_) | FieldTy::Code(_) | FieldTy::CodeSlot(_) | FieldTy::OwnFn(_) => 1,
-        FieldTy::Scalar(_)
-        | FieldTy::Vector(_)
-        | FieldTy::Fn(_)
-        | FieldTy::Ptr(_)
-        | FieldTy::Descriptor(_)
-        | FieldTy::RegionRef(_)
-        | FieldTy::ScopedFn(_)
-        | FieldTy::Dest
-        | FieldTy::Writer
-        | FieldTy::View(_)
-        | FieldTy::Locator(_)
-        | FieldTy::Text
-        | FieldTy::FixedSpan(_)
-        | FieldTy::SeqSpan(_)
-        | FieldTy::IndexedSpan(_)
-        | FieldTy::Link(_) => 0,
-    })
-}
 impl FunctionEmitter<'_> {
-    /// The next suspension point of fixed glue, or 0 in buffer glue.
-    pub(super) fn next_point(&mut self) -> u64 {
-        let cursor = self.fixed_rank.map(|r| r + 1);
-        self.fixed_point.as_mut().map_or(0, |points| {
-            points.push(cursor);
-            points.len() as u64
-        })
-    }
     pub(super) fn mechanical_field(
         &mut self,
         field: &FieldTy,
@@ -685,7 +634,7 @@ impl FunctionEmitter<'_> {
         base: u64,
     ) -> Result<()> {
         let i64 = Type::I64;
-        let count = mechanical_count(self.module, self.recipes, field)?;
+        let count = self.mechanical_count(field);
         if count == 0 {
             return Ok(());
         }
@@ -710,7 +659,7 @@ impl FunctionEmitter<'_> {
                         ptr(Value::global(format!("core_resource_{}", t.0))),
                         word(int(storage)),
                         ptr(Value::Local(Local::WORKLIST)),
-                        word(int(point)),
+                        word(point),
                     ],
                 );
                 self.ret(&Type::I1, &FALSE);
@@ -734,14 +683,14 @@ impl FunctionEmitter<'_> {
                     self.native_call(
                         hirsel_core_latest_release,
                         &[bool_],
-                        &[ptr(handle), ptr(list), word(int(point))],
+                        &[ptr(handle), ptr(list), word(point)],
                     )
                 } else {
                     let name = holder_release_symbol(*h);
                     self.native_call(
                         name,
                         &[bool_],
-                        &[ptr(CONTEXT), ptr(handle), ptr(list), word(int(point))],
+                        &[ptr(CONTEXT), ptr(handle), ptr(list), word(point)],
                     )
                 }
                 .remove(0);
@@ -751,7 +700,9 @@ impl FunctionEmitter<'_> {
                 self.block(handed);
                 self.ret(&Type::I1, &FALSE);
             }
-            FieldTy::Handle(_) | FieldTy::Code(_) => self.clean_whole(field, p)?,
+            FieldTy::Handle(_) | FieldTy::Code(_) | FieldTy::CodeSlot(_) => {
+                self.clean_whole(field, p)?
+            }
             // An environment is a fixed block whose word 0 names its
             // descriptor; a captureless closure has none.
             FieldTy::OwnFn(_) => {
@@ -769,62 +720,12 @@ impl FunctionEmitter<'_> {
                 let at = self.offset(&list, memory_layout::WORKLIST_DESCRIPTOR as u64);
                 self.store(&Type::Ptr, &descriptor, &at, 0);
                 let at = self.offset(&list, memory_layout::WORKLIST_POINT as u64);
-                self.store(&Type::I64, &int(point), &at, 0);
+                self.store(&Type::I64, &point, &at, 0);
                 self.ret(&Type::I1, &FALSE);
             }
-            FieldTy::Inline(t) => {
-                let drop = self.recipes[t.index()].drop.as_ref().unwrap();
-                // Step 0 of a row with a finalizer runs it and yields nothing;
-                // it may fail, which goes into the worklist's byte (FAIL-10).
-                let first = u64::from(drop.finalizer.is_some());
-                if first == 1 {
-                    let now = self.cmp(Predicate::Eq, &i64, &local, &int(0));
-                    let finalize = Label::new("finalize", n);
-                    let fields = Label::new("fields", n);
-                    self.cond(&now, finalize, fields);
-                    self.block(finalize);
-                    let list = Value::Local(Local::WORKLIST);
-                    let failed = self.offset(&list, memory_layout::WORKLIST_FAILED as u64);
-                    self.finalize(t.index(), p, &failed);
-                    self.br(Label::plain("resume"));
-                    self.block(fields);
-                }
-                let tag = self.fixed(TypeId(t.0)).tag;
-                let row_label = |row: usize| Label {
-                    name: "row",
-                    n: n as u32,
-                    edge: row as u32,
-                };
-                if let Some(tag) = tag {
-                    let tagvalue = self.case_value(&tag, p);
-                    let arms: Vec<_> = (1..drop.fields.len())
-                        .map(|row| (row as i128, row_label(row)))
-                        .collect();
-                    self.effect(Operation::Switch(
-                        &Type::I32,
-                        &tagvalue,
-                        row_label(0),
-                        &arms,
-                    ));
-                } else {
-                    self.br(row_label(0));
-                }
-                let rank = self.fixed_rank;
-                for (row, fields) in drop.fields.iter().enumerate() {
-                    self.block(row_label(row));
-                    let mut offset = first;
-                    for f in fields {
-                        let at = self.offset(p, f.offset);
-                        self.fixed_rank = rank.map(|r| r + offset);
-                        self.mechanical_field(&f.ty, &at, &local, offset)?;
-                        offset += mechanical_count(self.module, self.recipes, &f.ty)?;
-                    }
-                    self.br(Label::plain("resume"));
-                }
-                self.fixed_rank = rank;
-            }
+            FieldTy::Inline(t) => self.call_inline_step(*t, p, &local),
             FieldTy::Array(e, _) => {
-                let per = mechanical_count(self.module, self.recipes, e)?;
+                let per = self.mechanical_count(e);
                 let index = self.bin(Binary::UDiv, &i64, &local, &int(per));
                 let inner = self.bin(Binary::URem, &i64, &local, &int(per));
                 let stride = field_size(&self.module.types, self.recipes, e).0;
@@ -893,7 +794,7 @@ impl FunctionEmitter<'_> {
                     0,
                 );
                 let at = self.offset(&list, memory_layout::WORKLIST_POINT as u64);
-                self.store(&Type::I64, &int(point), &at, 0);
+                self.store(&Type::I64, &point, &at, 0);
                 self.ret(&Type::I1, &FALSE);
             }
             _ => unreachable!("the resumable cleanup planner queued a buffer shape"),
@@ -1146,10 +1047,10 @@ fn counted_glue(
         let cursor = e.load(&Type::I64, &cursor_at, 0);
         let next = e.bin(Binary::Add, &Type::I64, &cursor, &int(1));
         e.store(&Type::I64, &next, &cursor_at, 0);
-        e.fixed_point = Some(Vec::new());
+        e.fixed_point = Some(Points::block());
         e.fixed_rank = Some(0);
         e.mechanical_field(&field, &Local::PAYLOAD.into(), &cursor, 0)?;
-        let staged = e.fixed_point.take().unwrap_or_default();
+        let staged = e.fixed_point.take().unwrap().cursors;
         debug_assert_eq!(
             staged.len(),
             frames.points.len(),
@@ -1285,7 +1186,7 @@ fn resource_glue(
             for f in fs {
                 let at = e.offset(&base, f.offset);
                 e.mechanical_field(&f.ty, &at, &cursor, offset)?;
-                offset += mechanical_count(module, recipes, &f.ty)?;
+                offset += e.mechanical_count(&f.ty);
             }
             e.ret(&Type::I1, &true.into());
         }

@@ -236,6 +236,7 @@ struct Items {
     release_sites: Option<ReleaseSites>,
     /// The types ordinary glue cleans with `core_direct_T` (cleanup::direct_types).
     direct: BTreeSet<usize>,
+    inline_steps: cleanup::InlineSteps,
 }
 #[derive(Default)]
 struct ReleaseSites {
@@ -264,6 +265,7 @@ impl Items {
             pending: Default::default(),
             release_sites: None,
             direct: BTreeSet::new(),
+            inline_steps: Default::default(),
         }
     }
     fn is_versioned(&self, function: FuncId) -> bool {
@@ -1288,12 +1290,9 @@ struct FunctionEmitter<'a> {
     sink: &'a mut dyn Sink,
     items: &'a mut Items,
     next: usize,
-    /// In fixed counted glue, the cursor after each suspension point numbered
-    /// so far (None inside an array), in the order hirsel_core_layout::frames
-    /// lists them; None elsewhere.
-    fixed_point: Option<Vec<Option<u64>>>,
-    /// In fixed counted glue, the step of the field being walked counted from
-    /// the block's first; None inside an array.
+    /// Suspension cursors in frame order, relative to the enclosing inline value or block.
+    fixed_point: Option<cleanup::Points>,
+    /// Current field's cursor offset from that origin, or None inside an array.
     fixed_rank: Option<u64>,
     /// The record a coverage body's flags live in.
     coverage: Option<&'a coverage::Flags>,

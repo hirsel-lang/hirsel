@@ -257,6 +257,7 @@ impl Projection {
                 pending: Default::default(),
                 release_sites: None,
                 direct: BTreeSet::new(),
+                inline_steps: Default::default(),
             },
             failures: failure::Failures {
                 may_fail: by(&analyses.failures.may_fail),

@@ -252,7 +252,7 @@ impl FunctionEmitter<'_> {
                     word(charge),
                     ptr(carrier.clone()),
                     ptr(Value::global(symbol(field))),
-                    word(int(point)),
+                    word(point),
                 ],
             );
             self.ret(&Type::I1, &FALSE);
@@ -305,8 +305,8 @@ pub(super) fn glue(
         let per = entries
             .fields
             .iter()
-            .map(|(_, f)| cleanup::mechanical_count(module, recipes, f))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|(_, f)| e.mechanical_count(f))
+            .collect::<Vec<_>>();
         let count: u64 = per.iter().sum();
         if count != 0 {
             let cursor_at = Value::Local(Local::CURSOR);
