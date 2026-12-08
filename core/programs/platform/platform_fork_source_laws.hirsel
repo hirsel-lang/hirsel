@@ -277,3 +277,147 @@ fn catalog_relays_only_the_current_holder_settlement_refusal(
     close_rig(take r)
     Ok(())
 }
+
+@test
+fn catalog_reconciles_the_pinned_bucket_number(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let (take base, handoff, _, issuer, _, place) = admitted_bucket_fork(c, rnd)
+    let mut r = take base
+    let first = next_fork_query(mut r)
+    let state: operator.ForkSourceState = ForkHolder(place, first.node, first.incarnation, 1)
+    let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(first, state))
+    link_send(mut r, 910, ForkSourceObservedAsk(clone(first), clone(state), take proof))
+    let q = next_fork_query(mut r)
+    let tag = bytebuf.view_inline(q.attempt, 0, 16)
+    let mut head: Bytes = list.with_capacity(152)
+    list.put_word_le(mut head, q.expected.hi)
+    list.put_word_le(mut head, q.expected.lo)
+    list.put_word_le(mut head, 1u64)
+    while list.len(head) < 152 {
+        list.push(mut head, 1u8)
+    }
+    let _ = apply(mut r, Got(Placed(issuer, PlaceForkSettled(clone(tag), q.round, Ok(take head)))))
+    let n = list.len(r.asked)
+    let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(q, state))
+    link_send(mut r, 911, ForkSourceObservedAsk(clone(q), clone(state), take proof))
+    let point = store.RestorePoint(
+        token: store.RestoreToken(
+            parent: q.expected,
+            capture_attempt: [0; 16],
+            boundary: store.format.RestoreBoundary(
+                source_kind: store.format.RESTORE_SOURCE_PLACE,
+                base_ordinal: 1,
+                base_digest: 5,
+                unit: 2,
+                epoch: 1,
+                unit_digest: 8,
+                frame_end: 3,
+            ),
+        ),
+        branch: 0,
+        version: 3,
+        at: 7,
+        main_version: 3,
+        main_at: 7,
+        activation: 1,
+        binding: [13; 32],
+        recipe: [0; 32],
+    )
+    for i in n .. list.len(r.asked) {
+        if let ReadForkPoint(_, _, nonce, gen, _, _, _, raw) = clone(r.asked[i]) {
+            let mut answer = digest_of(raw)
+            let outcome: runner.BucketForkSelectionResult = BucketPoint(clone(point))
+            list.append(mut answer, plan_bytes(outcome))
+            let _ = apply(mut r, Got(ForkPointRead(nonce, gen, take answer)))
+        }
+    }
+    let old = pending_fork_reservation(mut r)
+    assert(
+        old.attempt == q.attempt
+            && old.group == handoff.destination
+            && old.binding == point.binding,
+    )
+    let mut again = restart_with(take r, bucket_settings())
+    stream_host(mut again)
+    let renewed = pending_fork_reservation(mut again)
+    assert(
+        renewed.place == old.place
+            && renewed.child == old.child
+            && renewed.plan == old.plan
+            && renewed.incarnation > old.incarnation,
+    )
+    let reasons: List[
+        operator.ForkReserveResult,
+    ] = [ForkReserveRefused(Full), ForkReserveRefused(Taken)]
+    for reason in reasons {
+        let wrong = fleet_signed_by_key(rnd, operator.reserved_fork_message(old, reason))
+        link_send(mut again, 918, ForkReserveReplyAsk(clone(old), clone(reason), take wrong))
+        assert(pending_fork_reservation(mut again) == renewed)
+        let valid = fleet_signed_by_key(rnd, operator.reserved_fork_message(renewed, reason))
+        link_send(mut again, 919, ForkReserveReplyAsk(clone(renewed), clone(reason), take valid))
+    }
+    let next = pending_fork_reservation(mut again)
+    assert(
+        next.candidate > old.candidate
+            && next.place != old.place
+            && next.plan == old.plan
+            && next.child == old.child
+            && !has_group(again, next.group)
+            && launches(again, next.group) == 0,
+    )
+    // Fleet may already have charged this number when the Hub withdraws. The
+    // reopened Catalog must recover the proof even if the original reply was lost.
+    assert(retire_child_on(mut again, next.group, Some(clone(handoff.grant.catalog))) == Done)
+    assert(pending_fork_reservation(mut again) == next)
+    let proof = fleet_signed_by_key(rnd, operator.reserved_fork_message(next, ForkHeld))
+    link_send(mut again, 920, ForkReserveReplyAsk(clone(next), ForkHeld, clone(proof)))
+    for i in 0u64 .. 2 {
+        let n = list.len(again.got)
+        link_send(mut again, 921, ForkSeatNeedAsk(None))
+        let ForkSeatNeedAnswer(
+            Some(WithdrawNumber(saved, held, sig)),
+            Some(_),
+        ) = clone(again.got[n].answer) else {
+            fail("lost reservation proof did not drive a signed withdrawal")
+        }
+        assert(
+            saved == next
+                && held == proof
+                && ed25519.verify(
+                    must(catalog_public_key(again.h), "Catalog key"),
+                    operator.abort_fork_message(next, next.incarnation),
+                    sig,
+                ),
+        )
+        let body = if i == 0 {
+            clone(renewed)
+        } else {
+            clone(next)
+        }
+        let removed = fleet_signed_by_key(rnd, operator.aborted_fork_message(body, 2))
+        link_send(mut again, 922, ForkAbortReplyAsk(take body, 2, take removed))
+    }
+    let at = list.len(again.got)
+    link_send(mut again, 923, ForkSeatNeedAsk(None))
+    let ForkSeatNeedAnswer(None, None) = view again.got[at].answer else {
+        fail("aborted number is still due")
+    }
+    close_rig(take again)
+    Ok(())
+}
+
+fn pending_fork_reservation(mut r: Rig) -> operator.ForkReservation waits {
+    let at = list.len(r.got)
+    link_send(mut r, 915, ForkSeatNeedAsk(None))
+    if let ErrorAnswer(_, why) = view r.got[at].answer {
+        fail(string.from(why))
+    }
+    let ForkSeatNeedAnswer(Some(ReserveNumber(q, sig)), Some(_)) = view r.got[at].answer else {
+        fail("no signed fork reservation after pin")
+    }
+    assert(ed25519.verify(
+        must(catalog_public_key(r.h), "Catalog key"),
+        operator.reserve_fork_message(q),
+        sig,
+    ))
+    clone(q)
+}

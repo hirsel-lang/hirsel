@@ -2,12 +2,12 @@ fn reserve_fork(
     mut c: Control,
     d: Deliveries,
     mut db: store.Db,
-    mut hub: host_links.HostLinks,
+    hub: host_links.HostLinks,
     from: u64,
     incarnation: u64,
     q: platform.operator.ForkReservation,
     signature: Bytes,
-) -> Result[(), MoveError] waits {
+) -> Result[Option[Wire], MoveError] waits {
     if !host_links.can_configure(hub)
         || q.node != from
         || q.incarnation != incarnation
@@ -22,12 +22,12 @@ fn reserve_fork(
         || string.byte_len(q.group) == 0
         || string.byte_len(q.group) > GROUP_BYTES
         || q.stream.0 != store.host_stream.stream_root_dir(q.stream.0) {
-        return Ok(())
+        return Ok(None)
     }
     let Some(
         HorizonClassScope(name, hub_inc, param, class_inc),
     ) = platform.operator.decode_horizon_scope(q.scope) else {
-        return Ok(())
+        return Ok(None)
     }
     if hub_inc == 0
         || class_inc == 0
@@ -43,18 +43,18 @@ fn reserve_fork(
                 q.candidate,
             )
         || q.place != platform.operator.place_number(q.request) {
-        return Ok(())
+        return Ok(None)
     }
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
     let Some(key) = store.get(reader, snap, d.tables.catalog_keys, from) ?=> |_| Storage else {
-        return Ok(())
+        return Ok(None)
     }
     if !ed25519.verify(key, platform.operator.reserve_fork_message(q), signature) {
-        return Ok(())
+        return Ok(None)
     }
     let Some(member) = host_links.member(hub, from) else {
-        return Ok(())
+        return Ok(None)
     }
     let decision: platform.operator.ForkReserveResult = if member.status != Serving
         || placement_incarnation(c, member) != incarnation
@@ -108,8 +108,7 @@ fn reserve_fork(
     }
     let proof = sign_bytes(d.signer, platform.operator.reserved_fork_message(q, decision))
         ?=> |_| Storage
-    send_stream(mut hub, from, Reserved(clone(q), decision, take proof))
-    Ok(())
+    Ok(Some(Reserved(clone(q), decision, take proof)))
 }
 
 // A Catalog reopen advances the authenticated link incarnation. The new
@@ -198,26 +197,26 @@ fn abort_fork(
     mut c: Control,
     mut d: Deliveries,
     mut db: store.Db,
-    mut hub: host_links.HostLinks,
+    hub: host_links.HostLinks,
     from: u64,
     incarnation: u64,
     q: platform.operator.ForkReservation,
     reservation_proof: Bytes,
     signature: Bytes,
-) -> Result[(), MoveError] waits {
+) -> Result[Option[Wire], MoveError] waits {
     if !host_links.can_configure(hub)
         || q.node != from
         || q.incarnation == 0
         || q.incarnation > incarnation
         || q.fleet != d.signer.public
         || list.len(signature) != 64 {
-        return Ok(())
+        return Ok(None)
     }
     let Some(m) = host_links.member(hub, from) else {
-        return Ok(())
+        return Ok(None)
     }
     if (m.status != Serving && m.status != Draining) || placement_incarnation(c, m) != incarnation {
-        return Ok(())
+        return Ok(None)
     }
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
@@ -227,35 +226,34 @@ fn abort_fork(
         reservation_proof,
     )
         || option.is_some(store.get(reader, snap, c.tables.revoked_buckets, from) ?=> |_| Storage) {
-        return Ok(())
+        return Ok(None)
     }
     let Some(key) = store.get(reader, snap, d.tables.catalog_keys, from) ?=> |_| Storage else {
-        return Ok(())
+        return Ok(None)
     }
     if !ed25519.verify(key, platform.operator.abort_fork_message(q, incarnation), signature) {
-        return Ok(())
+        return Ok(None)
     }
     match store.get(reader, snap, c.tables.fork_holds, q.place) ?=> |_| Storage {
-        Some(prior) if prior != q && !renewed_fork(q, prior) => return Ok(()),
+        Some(prior) if prior != q && !renewed_fork(q, prior) => return Ok(None),
         Some(_) => (),
         None => {
             let Some(
                 removal,
             ) = store.get(reader, snap, c.tables.removals, q.place) ?=> |_| Storage else {
-                return Ok(())
+                return Ok(None)
             }
             if option.is_none(removal.retained) {
-                return Ok(())
+                return Ok(None)
             }
         },
     }
     let RemovalRecorded(generation, _, _) = begin_removal(mut c, mut d, mut db, q.place)? else {
-        return Ok(())
+        return Ok(None)
     }
     let proof = sign_bytes(d.signer, platform.operator.aborted_fork_message(q, generation))
         ?=> |_| Storage
-    send_stream(mut hub, from, Aborted(clone(q), generation, take proof))
-    Ok(())
+    Ok(Some(Aborted(clone(q), generation, take proof)))
 }
 
 // A finished private order occupies its reservation as an incumbent. The
@@ -291,4 +289,61 @@ fn fork_charge(
         return Ok(None)
     }
     Ok(Some((q.node, option.is_some(store.fetch(tx, t.1, place)?))))
+}
+
+pub fn fork_number_reply(reply: Wire) -> Option[platform.operator.Ask] {
+    match view reply {
+        Reserved(q, answer, sig) => Some(ForkReserveReplyAsk(clone(q), clone(answer), clone(sig))),
+        Aborted(q, generation, sig) => Some(ForkAbortReplyAsk(clone(q), generation, clone(sig))),
+        _ => None,
+    }
+}
+
+fn founder_fork_number(
+    mut c: Control,
+    mut d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    net: Net,
+    incarnation: u64,
+    clock: Clock,
+) -> Result[(), MoveError] waits {
+    let Some(
+        ForkSeatNeedAnswer(work, cursor),
+    ) = platform.operator.exchange(
+        net,
+        "fleet",
+        "operator.sock",
+        ForkSeatNeedAsk(clone(d.fork_number_cursor)),
+        REGISTRATION_FRAME,
+        At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HEAD_OP_MS)),
+    ) else {
+        return Ok(())
+    }
+    d.fork_number_cursor = take cursor
+    let Some(take next) = take work else {
+        return Ok(())
+    }
+    let node = host_links.local_node(hub)
+    let reply = match take next {
+        ReserveNumber(q, sig) => reserve_fork(mut c, d, mut db, hub, node, incarnation, q, sig)?,
+        WithdrawNumber(
+            q,
+            proof,
+            sig,
+        ) => abort_fork(mut c, mut d, mut db, hub, node, incarnation, q, proof, sig)?,
+    }
+    if let Some(frame) = view reply {
+        if let Some(take ask) = fork_number_reply(frame) {
+            let _ = platform.operator.exchange(
+                net,
+                "fleet",
+                "operator.sock",
+                take ask,
+                REGISTRATION_FRAME,
+                At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HEAD_OP_MS)),
+            )
+        }
+    }
+    Ok(())
 }
