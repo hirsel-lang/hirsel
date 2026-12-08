@@ -359,6 +359,8 @@ session_wire!(Event, "event tag", w, r;
         => Self::ForkPointRead(Attempt::get(r)?, r.u64()?, r.bytes()?),
     49 => BucketForkFounded(a, g, p, raw) { a.put(w); w.u64(*g); w.u64(*p); w.bytes(raw); }
         => Self::BucketForkFounded(Attempt::get(r)?, r.u64()?, r.u64()?, r.bytes()?),
+    50 => PlacesCancelled(child, n) { child.put(w); w.u64(*n); }
+        => Self::PlacesCancelled(Child::get(r)?, r.u64()?),
     47 => InstalledHubBindings(child, table) { child.put(w); w.bytes(table); }
         => Self::InstalledHubBindings(Child::get(r)?, super::mode::binding_bytes(r)?),
 );

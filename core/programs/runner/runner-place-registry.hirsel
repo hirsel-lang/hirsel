@@ -1502,7 +1502,20 @@ fn hub_local_frames(take work: (Socket, Sender[HubPlacesTurn])) -> () waits {
     let (take input, take output) = net.split(take local)
     let mut in_r = take input
     let mut in_w = take output
+    let mut last_id = 0u64
     while let Some(take frame) = hub_read_u64_frame(mut in_r) {
+        if hub_numbered_op(frame) {
+            match hub_numbered(frame, mut last_id) {
+                HubAnswer(take reply) => {
+                    if !hub_write_u64_frame(mut in_w, reply) {
+                        return
+                    }
+                },
+                HubSilent => (),
+                HubClose => return,
+            }
+            continue
+        }
         let (answer, replies): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
         if let Error(_) = channel.send(to, ManagerFrame(take frame, take answer)) {
             return
@@ -1516,24 +1529,73 @@ fn hub_local_frames(take work: (Socket, Sender[HubPlacesTurn])) -> () waits {
     }
 }
 
-// Request 09 has its own fixed-width header. Read the field as a view only
-// after its length and the complete frame boundary have been checked.
-fn hub_slot_request(
-    frame: Bytes,
-) -> Result[(u64, u32, View[Bytes]), places.HubError] in frame noalloc {
-    if list.len(frame) < 21u64 || frame[0u64] != 9u8 {
-        return Error(Malformed)
+// What a numbered frame on a manager stream comes to. An id that is missing, zero or
+// not larger than every earlier issue's closes the stream, as does a cancel of an id never
+// issued. A cancel has no answer.
+type HubNumbered = HubAnswer(Bytes) | HubSilent | HubClose
+
+fn hub_numbered_op(frame: Bytes) -> bool noalloc {
+    list.len(frame) > 0u64 && (frame[0u64] == 9u8 || frame[0u64] == 10u8 || frame[0u64] == 11u8)
+}
+
+// A manager stream has no called slot, so a `09` is denied. A well-formed `0a` from the
+// owning Hub is Unavailable until its target route is installed.
+fn hub_numbered(frame: Bytes, mut last_id: u64) -> HubNumbered {
+    if list.len(frame) < 9u64 {
+        return HubClose
     }
-    let size: u64 = list.word_le(frame, 13u64)
-    if size > 65536u64 {
-        return Error(TooLarge)
+    let id: u64 = list.word_le(frame, 1u64)
+    if id == 0u64 {
+        return HubClose
     }
-    if list.len(frame) - 21u64 != size {
-        return Error(Malformed)
+    if frame[0u64] == 11u8 {
+        if list.len(frame) != 9u64 || id > last_id {
+            return HubClose
+        }
+        return HubSilent
     }
-    let position: u64 = list.word_le(frame, 1u64)
-    let timeout: u32 = list.word_le(frame, 9u64)
-    Ok((position, timeout, list.slice(frame, 21u64, list.len(frame))))
+    if id <= last_id {
+        return HubClose
+    }
+    last_id = id
+    let child = frame[0u64] == 10u8
+    let header = if child {
+        71u64
+    } else {
+        29u64
+    }
+    let status = if list.len(frame) < header {
+        22u8
+    } else if list.word_le(frame, header - 8u64) > 65536u64 {
+        21u8
+    } else if list.len(frame) - header != list.word_le(frame, header - 8u64) {
+        22u8
+    } else if !child {
+        4u8
+    } else if !hub_call_target(frame) {
+        22u8
+    } else {
+        5u8
+    }
+    let mut answer: Bytes = list.with_capacity(10u64)
+    list.push(mut answer, 128u8)
+    list.put_word_le(mut answer, id)
+    list.push(mut answer, status)
+    HubAnswer(take answer)
+}
+
+// A `0a` names its start (0 RunningOnly, 1 Wake) and a 41-byte birth key: `c` and base32.
+fn hub_call_target(frame: Bytes) -> bool noalloc {
+    if frame[21u64] > 1u8 || frame[22u64] != 99u8 {
+        return false
+    }
+    for i in 23u64 .. 63u64 {
+        let b = frame[i]
+        if !((b >= 97u8 && b <= 122u8) || (b >= 50u8 && b <= 55u8)) {
+            return false
+        }
+    }
+    true
 }
 
 fn hub_handle_frame(
@@ -1549,14 +1611,6 @@ fn hub_handle_frame(
     let tag = frame[0u64]
     if tag == 8u8 {
         return hub_fork_frame(head, frame, classes, mut up_w, mut up_r)
-    }
-    if tag == 9u8 {
-        // This stream binds manager classes. None of its positions is a called slot.
-        return match hub_slot_request(frame) {
-            Error(TooLarge) => b"\x15",
-            Error(_) => b"\x16",
-            Ok(_) => b"\x04",
-        }
     }
     let mut at = 1u64
     if tag == 1u8 {

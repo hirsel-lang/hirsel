@@ -406,12 +406,14 @@ pub fn main(sessions: places.Places) -> Result[(), Exit] waits {
         arg.extend_from_slice(&[0; 8]); // no template, Ensure
         field(&mut arg, &key);
         field(&mut arg, b"seed");
-        let mut expected = vec![9];
-        expected.extend_from_slice(&0u64.to_le_bytes());
-        expected.extend_from_slice(&10_000u32.to_le_bytes());
-        expected.extend_from_slice(&(arg.len() as u64).to_le_bytes());
-        expected.extend_from_slice(&arg);
-        for attempt in 0..2 {
+        for attempt in 0..2u64 {
+            // A numbered issue: id, slot 0, the 10 s timeout, the argument.
+            let mut expected = vec![9];
+            expected.extend_from_slice(&(attempt + 1).to_le_bytes());
+            expected.extend_from_slice(&0u64.to_le_bytes());
+            expected.extend_from_slice(&10_000u32.to_le_bytes());
+            expected.extend_from_slice(&(arg.len() as u64).to_le_bytes());
+            expected.extend_from_slice(&arg);
             let mut size = [0; 8];
             host.read_exact(&mut size).unwrap();
             assert_eq!(u64::from_le_bytes(size), expected.len() as u64);
@@ -419,7 +421,9 @@ pub fn main(sessions: places.Places) -> Result[(), Exit] waits {
             host.read_exact(&mut body).unwrap();
             assert_eq!(body, expected);
             if attempt == 0 {
-                let mut reply = vec![0; 13]; // success, EnsuredResult, Ok, Created
+                let mut reply = vec![0x80];
+                reply.extend_from_slice(&1u64.to_le_bytes());
+                reply.extend_from_slice(&[0; 13]); // success, EnsuredResult, Ok, Created
                 field(&mut reply, b"cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
                 field(&mut reply, b"/place/session/hirsel");
                 host.write_all(&(reply.len() as u64).to_le_bytes()).unwrap();
@@ -507,23 +511,27 @@ pub fn main(args: Args, vendor: places.Hub[u16, u32], mirror: places.Hub[u16, u3
     let built = product.build(&entry, &options).unwrap();
     let (mut host, child) = UnixStream::pair().unwrap();
     let observer = std::thread::spawn(move || {
-        for (arg, timeout, answer) in [
+        // The Deadline call never reaches the wire, so ids start at 1 with the next.
+        for (id, (arg, timeout, answer)) in (1u64..).zip([
             (123u16, 10000u32, &[0, 4, 3, 2, 1][..]),
             (124, 3000, &[0, 4, 3, 2, 1, 0][..]),
             (125, 3000, &[][..]),
-        ] {
-            let mut observed = [0; 31];
+        ]) {
+            let mut observed = [0; 39];
             host.read_exact(&mut observed).unwrap();
-            let mut expected = 23u64.to_le_bytes().to_vec();
+            let mut expected = 31u64.to_le_bytes().to_vec();
             expected.push(9);
+            expected.extend_from_slice(&id.to_le_bytes());
             expected.extend_from_slice(&1u64.to_le_bytes());
             expected.extend_from_slice(&timeout.to_le_bytes());
             expected.extend_from_slice(&2u64.to_le_bytes());
             expected.extend_from_slice(&arg.to_le_bytes());
             assert_eq!(observed.as_slice(), expected);
             if !answer.is_empty() {
-                host.write_all(&(answer.len() as u64).to_le_bytes())
+                host.write_all(&(9 + answer.len() as u64).to_le_bytes())
                     .unwrap();
+                host.write_all(&[0x80]).unwrap();
+                host.write_all(&id.to_le_bytes()).unwrap();
                 host.write_all(answer).unwrap();
             }
         }

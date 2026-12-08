@@ -333,6 +333,9 @@ fn group_has_hub_workers(h: Host, name: String) -> bool noalloc {
     false
 }
 
+// Every serving launch installs the default source window; no setting changes it.
+const HUB_SOURCE_WINDOW: u64 = 8u64
+
 fn issue_hub_call(
     mut h: Host,
     child: launcher.Child,
@@ -379,18 +382,24 @@ fn issue_hub_call(
     v.last_hub_request = Some((gen, n))
     vol_put(mut h, child.group.name, take v)
     let mut count = 0u64
+    let mut from_source = 0u64
     for (_, call) in h.calls.pending {
         if launcher.same_group(call.child.group, child.group) {
-            return Error(10u8)
+            from_source += 1u64
         }
         if launcher.same_group(call.grant.hub, grant.hub) {
             count += 1u64
         }
     }
-    // Reserve the largest encoded reply, codec and socket copies, query response, indices
-    // and both endpoint envelopes before any wake. A cancellation retains this credit.
-    let charge = 4u64 * (list.len(packet) + 65537u64 + list.len(plan_bytes(grant)) + 512u64)
-        + 2u64 * 1048576u64
+    // A cancelled or abandoned call keeps its place until released.
+    if from_source >= HUB_SOURCE_WINDOW {
+        return Error(10u8)
+    }
+    // Reserve what this flight holds until release, before any wake: the argument here and
+    // in the target's command, the largest reply at the target and on the relay, the plan
+    // copy, and the ticket, index and envelope words. Encoding copies end within one serial
+    // Catalog turn, so they are not per flight. A cancellation retains this credit.
+    let charge = 2u64 * list.len(packet) + 2u64 * 65537u64 + list.len(plan_bytes(grant)) + 1024u64
     if count >= 32u64
         || map.len(h.calls.pending) >= 1024u64
         || charge > 268435456u64 - h.calls.bytes {
@@ -427,6 +436,43 @@ fn issue_hub_call(
         )
     }
     Ok(())
+}
+
+// The source stopped waiting on request `n`. A call not yet forwarded ends here, never
+// dispatched; a forwarded one asks its target to stop and still owes its answer.
+fn cancel_hub_call(mut h: Host, child: launcher.Child, n: u64, mut out: List[launcher.Request]) {
+    let mut found: Option[(u64, bool)] = None
+    for (id, call) in h.calls.pending {
+        if call.n == n && launcher.same_child(call.child, child) {
+            found = Some((
+                id,
+                match view call.stage {
+                    Waiting => true,
+                    _ => false
+                },
+            ))
+        }
+    }
+    let Some((id, waiting)) = found else {
+        return
+    }
+    if waiting {
+        release_hub_call(mut h, id, place_tag(5u8), mut out)
+        return
+    }
+    let Some(take held) = map.remove(mut h.calls.pending, id) else {
+        return
+    }
+    let mut slot = take held
+    let mut cancel: Option[(launcher.Child, runner.HubTicket)] = None
+    if let Forwarded(target, ticket, Awaiting) = view slot.stage {
+        cancel = Some((clone(target), ticket))
+    }
+    if let Some((take to, ticket)) = cancel {
+        slot.stage = Forwarded(clone(to), ticket, Cancelling)
+        list.push(mut out, Command(take to, HostHubCancel(ticket)))
+    }
+    map.insert(mut h.calls.pending, id, take slot)
 }
 
 fn release_hub_call(mut h: Host, id: u64, take reply: Bytes, mut out: List[launcher.Request]) {

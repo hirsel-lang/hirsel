@@ -846,6 +846,10 @@ fn session_vectors() {
         ),
         (Event::PlaceSought("g".into()), "150000000100000067"),
         (
+            Event::PlacesCancelled(serving(), 2),
+            "32000000010000006703000000000000000100000007000000000000000200000000000000",
+        ),
+        (
             Event::EdgeRowsRefused(vec![EdgeRefused {
                 name: "a".into(),
                 version: 9,
@@ -930,26 +934,6 @@ pub(in crate::launcher) fn serve_fixture(activation: u64, candidate: Option<u64>
     }
 }
 
-// A source's manifest (launch.md "Source by content"): the CLI derives it from the tree
-// it sends, and the platform decodes the same bytes (launcher_wire.hirsel's manifest
-// vector), so a digest or a field order that differs between the two fails here.
-#[test]
-fn manifest_vector() {
-    let tree = super::super::admit::Tree {
-        package: ".".into(),
-        grants: vec!["G".into()],
-        dirs: vec!["d".into()],
-        files: vec![("a".into(), vec![1, 2])],
-        required_entries: vec![(2, vec![0xaa, 0xbb])],
-    };
-    assert_eq!(
-        tree.manifest(),
-        hex(
-            "010000002e010000000100000047010000000100000064010000000200000002000000aabb01000000010000006120000000a12871fee210fb8619291eaea194581cbd2531e4b23759d225f6806923f632220200000000000000"
-        )
-    );
-}
-
 #[test]
 fn fleet_journal_start_wire() {
     // platform.launcher.Request case 24, incarnation 17, then the enrolled coordinates.
@@ -997,3 +981,6 @@ mod hub;
 
 #[path = "session_fork_law.rs"]
 mod fork;
+
+#[path = "session_manifest_law.rs"]
+mod manifest;

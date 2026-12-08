@@ -1,12 +1,16 @@
 //! Read a single Places request without collecting the following frame or allocating the
 //! advertised payload before the opcode and its length limit are known.
 use super::{Conn, REQUEST_BYTES};
+use hirsel_core_ids::launch::exchange;
 use std::io::{self, Read};
 
-pub(super) const CALL: u8 = 9;
-pub(super) const MAX_ARG: usize = 65_536;
-const CALL_HEADER: usize = 1 + 8 + 4 + 8;
-const MAX_MS: u32 = 10_000;
+/// The outer length, opcode, id and slot before an issue's timeout.
+const TIMEOUT_AT: usize = 8 + 1 + 8 + 8;
+
+/// Whether a frame with this opcode carries a timeout that bounds its own arrival.
+fn timed(op: u8) -> bool {
+    matches!(op, exchange::HUB | exchange::CHILD)
+}
 
 #[derive(Default)]
 pub(super) struct Input {
@@ -16,12 +20,15 @@ pub(super) struct Input {
 impl Input {
     pub(super) fn deadline(&self, bytes: &[u8]) -> Option<u64> {
         let start = self.first_ns?;
-        if bytes.get(8).is_some_and(|op| *op != CALL) {
+        if bytes.get(8).is_some_and(|op| !timed(*op)) {
             return None;
         }
-        let ms = bytes.get(17..21).map_or(MAX_MS, |raw| {
-            u32::from_le_bytes(raw.try_into().expect("four bytes")).min(MAX_MS)
-        });
+        let ms = bytes
+            .get(TIMEOUT_AT..TIMEOUT_AT + 4)
+            .map_or(exchange::MAX_TIMEOUT_MS, |raw| {
+                u32::from_le_bytes(raw.try_into().expect("four bytes"))
+                    .min(exchange::MAX_TIMEOUT_MS)
+            });
         Some(start.saturating_add(u64::from(ms) * 1_000_000))
     }
 
@@ -39,13 +46,15 @@ impl Input {
                 if bytes.len() == 8 {
                     9
                 } else {
-                    if bytes[8] == CALL && size > (CALL_HEADER + MAX_ARG) as u64 {
+                    let numbered = timed(bytes[8]) || bytes[8] == exchange::CANCEL;
+                    if numbered && exchange::max_body(bytes[8]).is_some_and(|max| size > max as u64)
+                    {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                     // Read the timeout before taking any argument payload.
                     let end = 8 + size as usize;
-                    if bytes[8] == CALL && bytes.len() < 21 {
-                        end.min(21)
+                    if timed(bytes[8]) && bytes.len() < TIMEOUT_AT + 4 {
+                        end.min(TIMEOUT_AT + 4)
                     } else {
                         end
                     }
@@ -122,18 +131,20 @@ mod tests {
         };
         let mut notices = Vec::new();
         let (mut client, mut relay) = open();
-        client.write_all(&65_558u64.to_le_bytes()).unwrap();
-        client.write_all(&[CALL]).unwrap();
+        let oversize = (exchange::HUB_HEADER + exchange::MAX_ARGUMENT + 1) as u64;
+        client.write_all(&oversize.to_le_bytes()).unwrap();
+        client.write_all(&[exchange::HUB]).unwrap();
         relay.read(&child, &mut notices);
         assert!(relay.conn.closed && relay.conn.input.capacity() == 0);
         assert_eq!(client.read(&mut [0]).unwrap(), 0);
         let (mut client, mut relay) = open();
-        client.write_all(&21u64.to_le_bytes()[..1]).unwrap();
+        client.write_all(&29u64.to_le_bytes()[..1]).unwrap();
         relay.read(&child, &mut notices);
         let first = relay.input.first_ns.unwrap();
         assert_eq!(relay.deadline(), Some(first + 10_000_000_000));
-        client.write_all(&21u64.to_le_bytes()[1..]).unwrap();
-        client.write_all(&[CALL]).unwrap();
+        client.write_all(&29u64.to_le_bytes()[1..]).unwrap();
+        client.write_all(&[exchange::HUB]).unwrap();
+        client.write_all(&1u64.to_le_bytes()).unwrap();
         client.write_all(&2u64.to_le_bytes()).unwrap();
         client.write_all(&9000u32.to_le_bytes()).unwrap();
         relay.read(&child, &mut notices);

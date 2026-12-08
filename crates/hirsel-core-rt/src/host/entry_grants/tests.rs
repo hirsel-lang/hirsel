@@ -227,6 +227,11 @@ fn ensure_receives_the_registry_durability_refusal() -> std::io::Result<()> {
 }
 
 #[test]
+fn numbered_places_answers_route_by_id_within_the_window() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_numbered_exchanges()
+}
+
+#[test]
 fn packed_starts_bind_only_their_own_typed_entry_rights() {
     use hirsel_core_net::{CredGrant, SecretGrant, secret_rights::*};
     use hirsel_rt_host::secret::rights::EntryRights;

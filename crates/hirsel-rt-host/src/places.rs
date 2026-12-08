@@ -11,7 +11,7 @@
 //! `ensure_from` when fork was dropped, `upgrade` with no template, or incompatible templates
 //! for `ensure`, `ensure_from`, `list` and `upgrade`.
 use crate::{entry, host_file};
-use hirsel_core_ids::launch::GrantKind;
+use hirsel_core_ids::launch::{GrantKind, exchange};
 use hirsel_rt_kernel::{
     Context,
     provider::{Buffer, IoError, Outcome, Request, STEP_PENDING, Step},
@@ -19,8 +19,10 @@ use hirsel_rt_kernel::{
 };
 use std::{
     io::{Read, Write},
+    num::NonZeroU64,
     os::unix::net::UnixStream,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 
 /// The answer tags the core `places` module reads.
@@ -45,74 +47,29 @@ const NARROW_WITHOUT_FORK: u64 = 3;
 
 mod bound;
 mod delegate;
+mod link;
+#[cfg(feature = "unit-check")]
+mod link_check;
 pub use bound::hirsel_core_child_call;
+#[cfg(feature = "unit-check")]
+pub use link_check::check_numbered_exchanges;
 
 type Answer = (u8, Vec<u8>);
 
-/// The stream and its one helper. Frames are answered in order, so a cancelled
-/// call's reply is still read and dropped.
+/// The run's one attachment. Dropping the last designation closes it.
 pub(crate) struct Service {
-    jobs: Jobs,
+    link: Arc<link::Link>,
 }
 
-enum Jobs {
-    Manager(mpsc::Sender<Job>),
-    Bound(mpsc::SyncSender<Job>, Arc<std::sync::atomic::AtomicBool>),
-}
-
-struct Job {
-    frame: Vec<u8>,
-    token: u64,
-    completion: Arc<Completion>,
-    end: Option<std::time::Instant>,
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.link.close();
+    }
 }
 
 pub struct Completion(Mutex<(Option<Outside>, Option<Answer>)>);
 
-impl Service {
-    fn start(stream: UnixStream, called: bool) -> std::io::Result<Arc<Self>> {
-        let (jobs, queue, held) = if called {
-            let (send, receive) = mpsc::sync_channel::<Job>(1);
-            let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            (Jobs::Bound(send, held.clone()), receive, Some(held))
-        } else {
-            let (send, receive) = mpsc::channel();
-            (Jobs::Manager(send), receive, None)
-        };
-        std::thread::Builder::new()
-            .name("hirsel-places".into())
-            .spawn(move || {
-                let mut stream = Some(stream);
-                for job in queue {
-                    let answer = match stream.as_mut().map(|s| match job.end {
-                        Some(end) => bound::exchange(s, &job.frame, end),
-                        None => exchange(s, &job.frame),
-                    }) {
-                        Some(Ok(answer)) => answer,
-                        Some(Err(_)) => {
-                            stream = None;
-                            (if job.end.is_some() { 24 } else { UNAVAILABLE }, Vec::new())
-                        }
-                        None => (UNAVAILABLE, Vec::new()),
-                    };
-                    if let Some(held) = &held {
-                        held.store(false, std::sync::atomic::Ordering::Release);
-                    }
-                    let mut state = job
-                        .completion
-                        .0
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(waiter) = state.0.take() {
-                        state.1 = Some(answer);
-                        waiter.complete(job.token);
-                    }
-                }
-            })?;
-        Ok(Arc::new(Self { jobs }))
-    }
-}
-
+/// A seed read before the attachment's helpers start.
 fn exchange(stream: &mut UnixStream, frame: &[u8]) -> std::io::Result<Answer> {
     stream.write_all(&(frame.len() as u64).to_le_bytes())?;
     stream.write_all(frame)?;
@@ -125,15 +82,18 @@ fn exchange(stream: &mut UnixStream, frame: &[u8]) -> std::io::Result<Answer> {
     let mut reply = vec![0; len as usize];
     stream.read_exact(&mut reply)?;
     let tag = reply.remove(0);
-    let valid = match frame.first() {
-        Some(&ENSURE_FROM) => valid_fork_reply(tag, &reply),
-        Some(&ENSURE) if tag == 0x18 => reply.is_empty(),
-        _ => tag <= LAST_TAG,
-    };
-    if !valid {
+    if !valid_management_reply(frame.first().copied(), tag, &reply) {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     Ok((tag, reply))
+}
+
+fn valid_management_reply(request: Option<u8>, tag: u8, reply: &[u8]) -> bool {
+    match request {
+        Some(ENSURE_FROM) => valid_fork_reply(tag, reply),
+        Some(ENSURE) if tag == 0x18 => reply.is_empty(),
+        _ => tag <= LAST_TAG,
+    }
 }
 
 fn valid_fork_reply(tag: u8, mut body: &[u8]) -> bool {
@@ -344,7 +304,7 @@ pub(crate) fn start(
             Some((n as u64, slot))
         })
         .collect();
-    let binding = Binding::start(stream.into(), params, seed)?;
+    let binding = Binding::start(stream.into(), params, seed, launch.source_window)?;
     let mut roots = binding.places.iter();
     #[expect(
         clippy::unwrap_used,
@@ -380,6 +340,7 @@ impl Binding {
         stream: UnixStream,
         params: Vec<(u64, Slot)>,
         seed: bool,
+        window: hirsel_core_ids::launch::exchange::SourceWindow,
     ) -> Result<Self, &'static str> {
         let mut stream = stream;
         let seed = if seed {
@@ -417,11 +378,10 @@ impl Binding {
         let places = if params.is_empty() {
             Vec::new()
         } else {
-            let called = params
-                .iter()
-                .any(|(_, slot)| !matches!(slot, Slot::Manager));
-            let service =
-                Service::start(stream, called).map_err(|_| "the places helper did not start")?;
+            let service = Arc::new(Service {
+                link: link::Link::start(stream, window)
+                    .map_err(|_| "the places helpers did not start")?,
+            });
             params
                 .into_iter()
                 .map(|(param, slot)| {
@@ -502,13 +462,25 @@ pub(crate) unsafe fn abort(row: &mut Request) -> Outcome {
     unsafe { (operations(row).abort)(row) }
 }
 
+/// What a call writes: a management request, or a numbered issue whose id is minted when
+/// it is queued.
+enum Outgoing {
+    Management(Vec<u8>),
+    Numbered {
+        slot: u64,
+        timeout_ms: u32,
+        child: Option<(bool, [u8; 41])>,
+        argument: Vec<u8>,
+        end: Instant,
+    },
+}
+
 /// The provider row's call state, pinned by the caller until delivery or abort.
 struct Call {
     operations: &'static Operations,
-    frame: Vec<u8>,
-    end: Option<std::time::Instant>,
+    outgoing: Option<Outgoing>,
     pub reply: Vec<u8>,
-    pub pending: Option<Arc<Completion>>,
+    pub pending: Option<(Arc<Completion>, Option<NonZeroU64>)>,
 }
 
 /// Send one request and install the answer's payload in `output`; the value is
@@ -546,10 +518,15 @@ pub unsafe extern "C" fn hirsel_core_places_call(
                 ..Outcome::default()
             };
         }
-        let end = called.then(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
-        let frame = if called {
+        let outgoing = if called {
             match delegate::frame(designation, request) {
-                Ok(frame) => frame,
+                Ok(argument) => Outgoing::Numbered {
+                    slot: designation.param,
+                    timeout_ms: 10_000,
+                    child: None,
+                    argument,
+                    end: Instant::now() + std::time::Duration::from_secs(10),
+                },
                 Err(tag) => {
                     return Outcome {
                         value: u64::from(tag),
@@ -558,14 +535,13 @@ pub unsafe extern "C" fn hirsel_core_places_call(
                 }
             }
         } else {
-            designation.frame(request)
+            Outgoing::Management(designation.frame(request))
         };
         send_frame(
             context,
             designation,
             grant,
-            frame,
-            end,
+            outgoing,
             called.then(|| request[0]),
             output,
             site,
@@ -584,7 +560,7 @@ pub unsafe extern "C" fn hirsel_core_hub_call(
     output: *mut Buffer,
     site: u64,
 ) -> Outcome {
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     unsafe {
         let d = designation(context, grant);
         if !matches!(d.slot, Slot::Hub { serving: true }) {
@@ -607,27 +583,31 @@ pub unsafe extern "C" fn hirsel_core_hub_call(
         } else {
             std::slice::from_raw_parts(input.data, input.len)
         };
-        let frame = bound::frame(d.param, timeout, arg);
-        send_frame(context, d, grant, frame, Some(end), None, output, site)
+        let outgoing = Outgoing::Numbered {
+            slot: d.param,
+            timeout_ms: timeout,
+            child: None,
+            argument: arg.to_vec(),
+            end,
+        };
+        send_frame(context, d, grant, outgoing, None, output, site)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 unsafe fn send_frame(
     context: *mut Context,
     designation: &Designation,
     grant: u64,
-    frame: Vec<u8>,
-    end: Option<std::time::Instant>,
+    outgoing: Outgoing,
     delegate_op: Option<u8>,
     output: *mut Buffer,
     site: u64,
 ) -> Outcome {
     unsafe {
+        let numbered = matches!(outgoing, Outgoing::Numbered { .. });
         let mut call = Call {
             operations: &OPERATIONS,
-            frame,
-            end,
+            outgoing: Some(outgoing),
             reply: Vec::new(),
             pending: None,
         };
@@ -651,11 +631,7 @@ unsafe fn send_frame(
         }
         if outcome.error != IoError::OK {
             return Outcome {
-                value: if end.is_some() {
-                    24
-                } else {
-                    u64::from(UNAVAILABLE)
-                },
+                value: if numbered { 24 } else { u64::from(UNAVAILABLE) },
                 ..Outcome::default()
             };
         }
@@ -826,46 +802,56 @@ unsafe fn step_call(row: &mut Request, token: u64, first: bool) -> Step {
     let answer = if first {
         let designation = unsafe { &*(row.handle as *const Designation) };
         let completion = Arc::new(Completion(Mutex::new((Some(Outside::begin()), None))));
-        let job = Job {
-            frame: std::mem::take(&mut call.frame),
-            token,
+        let waiter = link::Waiter {
             completion: completion.clone(),
-            end: call.end,
+            token,
         };
-        let refusal = match &designation.service.jobs {
-            Jobs::Manager(queue) => queue.send(job).err().map(|_| UNAVAILABLE),
-            Jobs::Bound(queue, held) => {
-                if held.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                    Some(10)
-                } else if let Err(e) = queue.try_send(job) {
-                    held.store(false, std::sync::atomic::Ordering::Release);
-                    Some(match e {
-                        mpsc::TrySendError::Disconnected(_) => UNAVAILABLE,
-                        mpsc::TrySendError::Full(_) => 10,
-                    })
-                } else {
-                    None
-                }
+        let link = &designation.service.link;
+        let queued = match call.outgoing.take() {
+            Some(Outgoing::Management(frame)) => link.manage(frame, waiter).map(|()| None),
+            Some(Outgoing::Numbered {
+                slot,
+                timeout_ms,
+                child,
+                argument,
+                end,
+            }) => {
+                let target = match &child {
+                    None => exchange::Target::Hub,
+                    Some((wake, birth)) => exchange::Target::Child { wake: *wake, birth },
+                };
+                let issue = link::Issue {
+                    slot,
+                    timeout_ms,
+                    target,
+                    argument: &argument,
+                    end,
+                };
+                link.issue(issue, waiter).map(Some)
             }
+            None => Err(UNAVAILABLE),
         };
-        if refusal.is_none() {
-            call.pending = Some(completion);
-            None
-        } else {
-            completion
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0
-                .take();
-            refusal.map(|tag| (tag, Vec::new()))
+        match queued {
+            Ok(id) => {
+                call.pending = Some((completion, id));
+                None
+            }
+            Err(tag) => {
+                completion
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+                    .take();
+                Some((tag, Vec::new()))
+            }
         }
     } else {
         #[expect(
             clippy::unwrap_used,
             reason = "a later step follows the first, which set pending"
         )]
-        let pending = call.pending.as_ref().unwrap();
+        let (pending, _) = call.pending.as_ref().unwrap();
         pending
             .0
             .lock()
@@ -892,17 +878,23 @@ unsafe fn step_call(row: &mut Request, token: u64, first: bool) -> Step {
     }
 }
 
+/// Stop waiting. A numbered call that left is cancelled on the wire.
+///
 /// # Safety
 /// As for [`step`].
 unsafe fn abort_call(row: &mut Request) -> Outcome {
     let call = unsafe { &mut *row.path.cast_mut().cast::<Call>() };
-    if let Some(pending) = call.pending.take() {
+    if let Some((pending, id)) = call.pending.take() {
         pending
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0
             .take();
+        if let Some(id) = id {
+            let designation = unsafe { &*(row.handle as *const Designation) };
+            designation.service.link.cancel(id);
+        }
     }
     Outcome::CANCELLED
 }

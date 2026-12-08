@@ -1,5 +1,6 @@
 //! Convert the core Places method arguments to the fixed DelegateReq/DelegateReply
-//! value codec used on the Hub lifecycle stream.
+//! value codec used on the Hub lifecycle stream. The request is the argument of a
+//! numbered `09` issue on the called slot.
 use super::{Answer, Designation, ENSURE, LIST, Slot, take_field};
 
 const DENIED: u8 = 4;
@@ -111,7 +112,7 @@ pub(super) fn frame(d: &Designation, request: &[u8]) -> Result<Vec<u8>, u8> {
     if body.len() > MAX {
         return Err(TOO_LARGE);
     }
-    Ok(super::bound::frame(d.param, 10_000, &body))
+    Ok(body)
 }
 
 fn word(input: &mut &[u8]) -> Option<u32> {

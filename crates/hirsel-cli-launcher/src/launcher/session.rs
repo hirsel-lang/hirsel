@@ -495,6 +495,9 @@ pub enum Event {
     /// A founder's answer for (attempt, generation, Place): the job digest, then the
     /// encoded `runner.BucketFoundation`; only the digest when the founder failed.
     BucketForkFounded(Attempt, u64, u64, Vec<u8>),
+    /// The child cancelled the numbered call it sent as `PlacesAsked` request `n`. The
+    /// request is still answered.
+    PlacesCancelled(Child, u64),
 }
 
 /// A certificate row the ingress did not install: its name, the certificate Place snapshot

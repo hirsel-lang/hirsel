@@ -1,11 +1,14 @@
 //! The `places` relay (RUNNER-SPEC §14.5 "The places relay"): a serving child's own
 //! `places` stream, whose requests go to the host as `PlacesAsked` and whose replies come
-//! back as `PlacesAnswered`, one request at a time. A Hub's requests name its `Places`
-//! parameters; a class child's one request is for its own seed.
+//! back as `PlacesAnswered`. Management requests go one at a time. Numbered calls go up to
+//! the installed window at once, each answered by its id; a cancel goes to the host as
+//! `PlacesCancelled`. A Hub's requests name its `Places` parameters; a class child's one
+//! management request is for its own seed.
 use super::super::Conn;
 use super::super::session::{Child, Event};
 use super::{ChildNotice, ChildSupervisor, WatchTarget};
-use std::io;
+use hirsel_core_ids::launch::exchange::{self, Exchange, HostDirection, Message, SourceWindow};
+use std::{collections::BTreeMap, io, num::NonZeroU64};
 
 #[path = "places_input.rs"]
 mod input;
@@ -20,6 +23,14 @@ const DENIED: u8 = 4;
 
 const UNAVAILABLE: u8 = 5;
 
+const BUSY: u8 = 10;
+
+const DEADLINE: u8 = 20;
+
+const MALFORMED: u8 = 22;
+
+const IN_DOUBT: u8 = 24;
+
 pub(in crate::launcher) struct PlacesStream {
     conn: Conn,
     input: input::Input,
@@ -27,10 +38,12 @@ pub(in crate::launcher) struct PlacesStream {
     grants: hirsel_launch::PlacesService,
     /// The number of the stream's next request.
     next: u64,
-    /// The request the host has not answered yet.
+    /// The management request the host has not answered yet.
     asked: Option<u64>,
-    call_cutoff: Option<u64>,
-    writing_call: bool,
+    /// Numbered calls the host has not answered, by request number: id and cutoff.
+    flights: BTreeMap<u64, (NonZeroU64, u64)>,
+    /// The last call id the child issued; each issue must name a larger one.
+    last_id: u64,
 }
 
 impl PlacesStream {
@@ -41,8 +54,8 @@ impl PlacesStream {
             grants,
             next: 0,
             asked: None,
-            call_cutoff: None,
-            writing_call: false,
+            flights: BTreeMap::new(),
+            last_id: 0,
         }
     }
 
@@ -54,33 +67,34 @@ impl PlacesStream {
         self.conn.watch.token()
     }
 
-    /// Read the child's requests while none is with the host. A request that names no
-    /// parameter of the image, or names none and is not a seed request, is answered here.
+    /// Read the child's requests while no reply waits to be written. A request that names
+    /// no parameter of the image, or names none and is not a seed request, is answered
+    /// here.
     fn read(&mut self, child: &Child, notices: &mut Vec<ChildNotice>) {
         self.conn.flush();
-        if self.conn.output.is_empty() {
-            self.writing_call = false;
-        }
-        if self.asked.is_none() && self.conn.output.is_empty() && !self.conn.closed {
+        while self.conn.output.is_empty() && !self.conn.closed {
             match self.input.next(&mut self.conn) {
-                Ok(Some((body, cutoff))) => self.ask(child, body, cutoff, notices),
-                Ok(None) => (),
+                Ok(Some((body, cutoff))) => self.take(child, body, cutoff, notices),
+                Ok(None) => break,
                 Err(_) => self.input.close(&mut self.conn),
             }
             self.conn.flush();
         }
-        self.conn.paused = self.asked.is_some() || !self.conn.output.is_empty();
+        self.conn.paused = !self.conn.output.is_empty();
     }
 
     fn deadline(&self) -> Option<u64> {
-        self.call_cutoff
-            .or_else(|| self.input.deadline(&self.conn.input))
+        let calls = self.flights.values().map(|(_, end)| *end).min();
+        match (calls, self.input.deadline(&self.conn.input)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
-    fn ask(
+    fn take(
         &mut self,
         child: &Child,
-        mut body: Vec<u8>,
+        body: Vec<u8>,
         cutoff: Option<u64>,
         notices: &mut Vec<ChildNotice>,
     ) {
@@ -89,48 +103,117 @@ impl PlacesStream {
             return self.input.close(&mut self.conn);
         };
         self.next = next;
-        let param = if body.first() == Some(&input::CALL) {
-            let Some(slot) = body.get(1..9) else {
-                return self.reply(&[22]);
-            };
-            let position = u64::from_le_bytes(slot.try_into().expect("eight bytes"));
-            let Some(slot) = self.grants.called.iter().find(|s| {
-                s.position == position
-                    && s.source.direction()
-                        == hirsel_core_ids::launch::exchange::HostDirection::ToHub
-            }) else {
-                return self.reply(&[DENIED]);
-            };
-            if !matches!(child.role, super::super::session::Role::Serving(_)) {
-                return self.reply(&[DENIED]);
+        // A child sends no answers here, so its 0x80 is the management fork grant check.
+        match body.first() {
+            Some(&(exchange::HUB | exchange::CHILD | exchange::CANCEL)) => {
+                self.call(child, n, &body, cutoff, notices)
             }
-            let Some(raw) = body.get(13..21) else {
-                return self.reply(&[22]);
+            _ => self.ask(child, n, body, notices),
+        }
+    }
+
+    /// One numbered frame. A frame whose id is missing, zero or out of order, or a cancel
+    /// of an id never issued, closes the stream.
+    fn call(
+        &mut self,
+        child: &Child,
+        n: u64,
+        body: &[u8],
+        cutoff: Option<u64>,
+        notices: &mut Vec<ChildNotice>,
+    ) {
+        let Some(id) = body.get(1..9).and_then(|raw| {
+            NonZeroU64::new(u64::from_le_bytes(raw.try_into().expect("eight bytes")))
+        }) else {
+            return self.input.close(&mut self.conn);
+        };
+        if body[0] == exchange::CANCEL {
+            if id.get() > self.last_id || body.len() != 9 {
+                return self.input.close(&mut self.conn);
+            }
+            if let Some((&asked, _)) = self.flights.iter().find(|(_, (i, _))| *i == id) {
+                notices.push(ChildNotice::Event(Event::PlacesCancelled(
+                    child.clone(),
+                    asked,
+                )));
+            }
+            return;
+        }
+        if id.get() <= self.last_id {
+            return self.input.close(&mut self.conn);
+        }
+        self.last_id = id.get();
+        let Some(Exchange {
+            message:
+                Message::Issue {
+                    slot,
+                    target,
+                    argument,
+                    ..
+                },
+            ..
+        }) = Exchange::decode(body)
+        else {
+            return self.answer(id, &[MALFORMED]);
+        };
+        if self.flights.len() >= SourceWindow::DEFAULT.get() as usize {
+            return self.answer(id, &[BUSY]);
+        }
+        let direction = |want| {
+            self.grants
+                .called
+                .iter()
+                .find(|s| s.position == slot && s.source.direction() == want)
+        };
+        if let exchange::Target::Child { .. } = target {
+            // An owning Hub's call to its child is routed by the host's Hub broker, never
+            // by this relay.
+            let refusal = if direction(HostDirection::FromHub).is_some() {
+                UNAVAILABLE
+            } else {
+                DENIED
             };
-            if u64::from_le_bytes(raw.try_into().expect("eight bytes")) != (body.len() - 21) as u64
+            return self.answer(id, &[refusal]);
+        }
+        let Some(name) = direction(HostDirection::ToHub).map(|s| s.name.clone()) else {
+            return self.answer(id, &[DENIED]);
+        };
+        if !matches!(child.role, super::super::session::Role::Serving(_)) {
+            return self.answer(id, &[DENIED]);
+        }
+        let end = cutoff.expect("call frames carry the first-byte deadline");
+        if hirsel_rt_kernel::tasks::clock::monotonic_ns() >= end {
+            return self.answer(id, &[DEADLINE]);
+        }
+        let mut packet = Vec::with_capacity(25 + argument.len());
+        packet.push(exchange::HUB);
+        packet.extend(slot.to_le_bytes());
+        packet.extend(end.to_le_bytes());
+        packet.extend((argument.len() as u64).to_le_bytes());
+        packet.extend_from_slice(argument);
+        self.flights.insert(n, (id, end));
+        notices.push(ChildNotice::Event(Event::PlacesAsked(
+            child.clone(),
+            n,
+            name,
+            packet,
+        )));
+    }
+
+    /// One management request; a second before the first is answered closes the stream.
+    fn ask(&mut self, child: &Child, n: u64, body: Vec<u8>, notices: &mut Vec<ChildNotice>) {
+        if self.asked.is_some() {
+            return self.input.close(&mut self.conn);
+        }
+        let param = match request_param(&body) {
+            None => return self.reply(&[UNAVAILABLE]),
+            Some(Some(position)) => match self.grants.params.iter().find(|(at, _)| *at == position)
             {
-                return self.reply(&[22]);
-            }
-            let end = cutoff.expect("call frames carry the first-byte deadline");
-            if hirsel_rt_kernel::tasks::clock::monotonic_ns() >= end {
-                return self.reply(&[20]);
-            }
-            let name = slot.name.clone();
-            body.splice(9..13, end.to_le_bytes());
-            self.call_cutoff = Some(end);
-            name
-        } else {
-            match request_param(&body) {
-                None => return self.reply(&[UNAVAILABLE]),
-                Some(Some(position)) => {
-                    match self.grants.params.iter().find(|(at, _)| *at == position) {
-                        Some((_, name)) => name.clone(),
-                        None => return self.reply(&[DENIED]),
-                    }
-                }
-                Some(None) if body[0] == SEED && self.grants.seed => String::new(),
-                Some(None) => return self.reply(&[DENIED]),
-            }
+                Some((_, name)) => name.clone(),
+                None => return self.reply(&[DENIED]),
+            },
+            Some(None) if body[0] == SEED && self.grants.seed => String::new(),
+            Some(None) => return self.reply(&[DENIED]),
         };
         self.asked = Some(n);
         notices.push(ChildNotice::Event(Event::PlacesAsked(
@@ -143,43 +226,70 @@ impl PlacesStream {
 
     /// The host's reply to request `n`. A reply to any other request is stale and dropped.
     fn answered(&mut self, child: &Child, n: u64, reply: &[u8], notices: &mut Vec<ChildNotice>) {
-        if self.asked != Some(n) {
-            return;
-        }
-        self.asked = None;
-        if let Some(end) = self.call_cutoff.take() {
-            self.writing_call = true;
+        if self.asked == Some(n) {
+            self.asked = None;
+            self.reply(reply);
+        } else if let Some((id, end)) = self.flights.remove(&n) {
             if hirsel_rt_kernel::tasks::clock::monotonic_ns() >= end
                 || !super::super::session::valid_hub_reply(reply)
             {
-                self.reply(&[24]);
+                self.answer(id, &[IN_DOUBT]);
             } else {
-                self.reply(reply);
+                self.answer(id, reply);
             }
         } else {
-            self.reply(reply);
+            return;
         }
         self.read(child, notices);
     }
 
-    /// A new session: the host will not answer the request it had, so the child hears
-    /// `Unavailable` and may call again.
-    fn abandon(&mut self) {
-        if self.input.deadline(&self.conn.input).is_some()
-            || self.writing_call && !self.conn.output.is_empty()
+    /// Answer every call whose cutoff passed `InDoubt`, and close a partial frame whose
+    /// cutoff passed.
+    fn expire(&mut self, now: u64) {
+        let late: Vec<u64> = self
+            .flights
+            .iter()
+            .filter(|(_, (_, end))| *end <= now)
+            .map(|(n, _)| *n)
+            .collect();
+        for n in late {
+            if let Some((id, _)) = self.flights.remove(&n) {
+                self.answer(id, &[IN_DOUBT]);
+            }
+        }
+        if self
+            .input
+            .deadline(&self.conn.input)
+            .is_some_and(|end| end <= now)
         {
             self.input.close(&mut self.conn);
         }
+        self.conn.flush();
+        self.conn.paused = !self.conn.output.is_empty();
+    }
+
+    /// A new session: the host will not answer what it had. The management request hears
+    /// `Unavailable` and may be asked again; each call hears `InDoubt`. A frame still
+    /// arriving is relayed to the new host.
+    fn abandon(&mut self) {
         if self.asked.take().is_some() {
-            let tag = if self.call_cutoff.take().is_some() {
-                24
-            } else {
-                UNAVAILABLE
-            };
-            self.reply(&[tag]);
-            self.conn.flush();
-            self.conn.paused = false;
+            self.reply(&[UNAVAILABLE]);
         }
+        for (_, (id, _)) in std::mem::take(&mut self.flights) {
+            self.answer(id, &[IN_DOUBT]);
+        }
+        self.conn.flush();
+        self.conn.paused = !self.conn.output.is_empty();
+    }
+
+    fn answer(&mut self, id: NonZeroU64, reply: &[u8]) {
+        let frame = Exchange {
+            id,
+            message: Message::Answer(reply),
+        }
+        .encode()
+        .expect("answers are checked replies");
+        self.conn.output.extend_from_slice(&frame);
     }
 
     fn reply(&mut self, body: &[u8]) {
@@ -299,15 +409,11 @@ impl ChildSupervisor {
             if let Some(stream) = self.places_of(&child)
                 && stream.deadline() == Some(end)
             {
-                if stream.call_cutoff.take().is_some() {
-                    stream.asked = None;
-                    stream.reply(&[24]);
-                    stream.conn.flush();
-                    stream.conn.paused = !stream.conn.output.is_empty();
-                } else {
-                    stream.input.close(&mut stream.conn);
-                }
+                stream.expire(now);
                 stream.conn.watch()?;
+                if let Some(next) = stream.deadline() {
+                    self.places_deadlines.insert((next, child));
+                }
             }
         }
         Ok(())
@@ -330,23 +436,31 @@ impl ChildSupervisor {
         }
     }
 
-    /// Hello: every request a host had is answered `Unavailable`.
+    /// Hello: every request a host had is answered. A frame still arriving keeps its
+    /// own cutoff.
     pub(in crate::launcher) fn abandon_places(&mut self) {
         self.places_deadlines.clear();
+        let mut kept = Vec::new();
+        let mut abandon = |child: &Child, stream: &mut PlacesStream| {
+            stream.abandon();
+            let _ = stream.conn.watch();
+            if let Some(end) = stream.deadline() {
+                kept.push((end, child.clone()));
+            }
+        };
         for pack in self.named_packs.values_mut() {
-            for prepared in pack.starting.values_mut() {
+            for (child, prepared) in pack.starting.iter_mut() {
                 if let Some(stream) = prepared.places.as_mut() {
-                    stream.abandon();
-                    let _ = stream.conn.watch();
+                    abandon(child, stream);
                 }
             }
         }
-        for kept in self.children.values_mut() {
-            if let Some(stream) = kept.process.as_mut().and_then(|p| p.places.as_mut()) {
-                stream.abandon();
-                let _ = stream.conn.watch();
+        for (child, held) in self.children.iter_mut() {
+            if let Some(stream) = held.process.as_mut().and_then(|p| p.places.as_mut()) {
+                abandon(child, stream);
             }
         }
+        self.places_deadlines.extend(kept);
     }
 
     pub(super) fn watch_places(
