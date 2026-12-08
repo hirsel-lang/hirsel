@@ -316,8 +316,8 @@ fn session_vectors() {
             "070000000100000067030000000000000001000000070000000000000011000000090000000000000002000000".into(),
         ),
         (
-            Request::Command(serving(), HostCommand::SettleForFork(1, 2, [0xab; 16])),
-            "0700000001000000670300000000000000010000000700000000000000120000000100000000000000020000000000000010000000abababababababababababababababab".into(),
+            Request::Command(serving(), HostCommand::SettleForFork(1, 2, [0xab; 16], 12)),
+            "0700000001000000670300000000000000010000000700000000000000120000000100000000000000020000000000000010000000abababababababababababababababab0c00000000000000".into(),
         ),
         (
             Request::Command(serving(), HostCommand::CaptureForkDirectory(1, 2, [0xab; 16], 4096)),

@@ -146,19 +146,19 @@ fn missing_hub_endpoint_refuses_only_the_unforwarded_ticket() {
 fn unavailable_fork_holder_preserves_each_attempt() {
     let mut rig = rig(&[]);
     let target = serving(1);
-    for (command, attempt) in [
-        (HostCommand::SettleForFork(1, 2, [7; 16]), [7; 16]),
+    for (command, reply) in [
+        (
+            HostCommand::SettleForFork(1, 2, [7; 16], 11),
+            HostReply::ForkSettled([7; 16], 11, Err(vec![5])),
+        ),
         (
             HostCommand::CaptureForkDirectory(1, 2, [8; 16], 4096),
-            [8; 16],
+            HostReply::ForkRefused([8; 16], vec![5]),
         ),
     ] {
         assert_eq!(
             rig.ask(Request::Command(target.clone(), command)),
-            [Event::Placed(
-                target.clone(),
-                HostReply::ForkRefused(attempt, vec![5])
-            )]
+            [Event::Placed(target.clone(), reply)]
         );
     }
 }

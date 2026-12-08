@@ -231,11 +231,21 @@ fn fork_attempt(reader: &mut Reader<'_>) -> io::Result<[u8; 16]> {
         .map_err(|_| malformed("fork attempt"))
 }
 
+fn fork_holder_reason(r: &mut Reader<'_>) -> io::Result<Vec<u8>> {
+    let reason = r.slice()?;
+    if !matches!(reason, [2..=6 | 10 | 13..=14 | 16..=19] | [15, 0..=5]) {
+        return Err(malformed("fork holder refusal"));
+    }
+    Ok(reason.to_vec())
+}
+
 impl HostCommand {
     pub(in crate::launcher) fn missing_endpoint(&self) -> HostReply {
         match self {
-            Self::SettleForFork(_, _, attempt)
-            | Self::CaptureForkDirectory(_, _, attempt, _)
+            Self::SettleForFork(_, _, attempt, round) => {
+                HostReply::ForkSettled(*attempt, *round, Err(vec![5]))
+            }
+            Self::CaptureForkDirectory(_, _, attempt, _)
             | Self::FenceForkCapture(_, _, attempt) => HostReply::ForkRefused(*attempt, vec![5]),
             _ => HostReply::Refused("the child has no live endpoint".into()),
         }
@@ -370,11 +380,12 @@ impl Wire for HostCommand {
                 w.u64(*ask);
                 answer.put(w);
             }
-            Self::SettleForFork(hi, lo, attempt) => {
+            Self::SettleForFork(hi, lo, attempt, round) => {
                 w.u32(18);
                 w.u64(*hi);
                 w.u64(*lo);
                 w.bytes(attempt);
+                w.u64(*round);
             }
             Self::RegistryCounts(ask, keys, expected) => {
                 w.u32(20);
@@ -482,7 +493,7 @@ impl Wire for HostCommand {
             15 => Self::Hold(r.bytes()?),
             16 => Self::Child(r.string()?, r.u64()?, r.bytes()?),
             17 => Self::HorizonTime(r.u64()?, HorizonTimeAnswer::get(r)?),
-            18 => Self::SettleForFork(r.u64()?, r.u64()?, fork_attempt(r)?),
+            18 => Self::SettleForFork(r.u64()?, r.u64()?, fork_attempt(r)?, r.u64()?),
             19 => Self::CaptureForkDirectory(r.u64()?, r.u64()?, fork_attempt(r)?, r.u64()?),
             20 => {
                 let ask = r.bytes()?;
@@ -795,10 +806,20 @@ impl Wire for HostReply {
                 w.bytes(attempt);
                 w.bytes(reason);
             }
-            Self::ForkSettled(attempt, witness) => {
+            Self::ForkSettled(attempt, round, reply) => {
                 w.u32(28);
                 w.bytes(attempt);
-                w.bytes(witness);
+                w.u64(*round);
+                match reply {
+                    Ok(witness) => {
+                        w.u32(0);
+                        w.bytes(witness);
+                    }
+                    Err(reason) => {
+                        w.u32(1);
+                        w.bytes(reason);
+                    }
+                }
             }
             Self::Flight(sample) => {
                 w.u32(19);
@@ -874,11 +895,19 @@ impl Wire for HostReply {
             27 => Self::HorizonTimeAsk(r.u64()?),
             28 => {
                 let attempt = fork_attempt(r)?;
-                let witness = r.slice()?;
-                if witness.len() != 152 {
-                    return Err(malformed("fork observation"));
-                }
-                Self::ForkSettled(attempt, witness.to_vec())
+                let round = r.u64()?;
+                let outcome = match r.u32()? {
+                    0 => {
+                        let witness = r.slice()?;
+                        if witness.len() != 152 {
+                            return Err(malformed("fork observation"));
+                        }
+                        Ok(witness.to_vec())
+                    }
+                    1 => Err(fork_holder_reason(r)?),
+                    _ => return Err(malformed("fork settlement outcome")),
+                };
+                Self::ForkSettled(attempt, round, outcome)
             }
             29 => Self::RegistryCounts(r.bytes()?, r.option(|r| Ok((get_counts(r)?, r.bool()?)))?),
             30 => {
@@ -892,14 +921,7 @@ impl Wire for HostReply {
             31 => Self::MailboxDepth(r.u64()?, r.u64()?),
             34 => Self::ForkFenced(fork_attempt(r)?, r.u64()?, r.u64()?),
             32 => Self::ForkCaptured(fork_attempt(r)?, r.u64()?, r.u64()?, r.u64()?),
-            33 => {
-                let attempt = fork_attempt(r)?;
-                let reason = r.slice()?;
-                if !matches!(reason, [2..=6 | 10 | 13..=14 | 16..=19] | [15, 0..=5]) {
-                    return Err(malformed("fork holder refusal"));
-                }
-                Self::ForkRefused(attempt, reason.to_vec())
-            }
+            33 => Self::ForkRefused(fork_attempt(r)?, fork_holder_reason(r)?),
             _ => return Err(malformed("host reply tag")),
         })
     }

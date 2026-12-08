@@ -46,18 +46,29 @@ fn holder_replies_bind_the_attempt() {
         assert_eq!(event.encode(), hex(raw));
         assert_eq!(Event::decode(&hex(raw)).unwrap(), event);
     }
+    let refused = Event::Placed(
+        serving(),
+        HostReply::ForkSettled([0xab; 16], 12, Err(vec![14])),
+    );
+    let encoded = hex(
+        "09000000010000006703000000000000000100000007000000000000001c00000010000000abababababababababababababababab0c0000000000000001000000010000000e",
+    );
+    assert_eq!(refused.encode(), encoded);
+    assert_eq!(Event::decode(&encoded).unwrap(), refused);
     let reply_prefix = hex("09000000010000006703000000000000000100000007000000000000001c000000");
     let fork_reply = |attempt_len: usize, witness_len: usize| {
         let mut bytes = reply_prefix.clone();
         bytes.extend_from_slice(&(attempt_len as u32).to_le_bytes());
         bytes.resize(bytes.len() + attempt_len, 0xab);
+        bytes.extend_from_slice(&12_u64.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
         bytes.extend_from_slice(&(witness_len as u32).to_le_bytes());
         bytes.resize(bytes.len() + witness_len, 0x5a);
         bytes
     };
     let settled = Event::Placed(
         serving(),
-        HostReply::ForkSettled([0xab; 16], vec![0x5a; 152]),
+        HostReply::ForkSettled([0xab; 16], 12, Ok(vec![0x5a; 152])),
     );
     let expected = fork_reply(16, 152);
     assert_eq!(settled.encode(), expected);

@@ -1622,14 +1622,13 @@ forking on a host.
 
 **Trusted fork lifecycle.** `HostSettleForFork` checks the holder's StoreId, settles
 its durable stream prefix while keeping ATTACH, and answers `PlaceForkSettled`
-with the attempt and covered head observation. `HostCaptureForkDirectory` checks the
+with the attempt, settlement round and either the covered head observation or refusal bytes. Retransmission to the same holder reuses its round. A new settlement or holder advances the round before dispatch. `HostCaptureForkDirectory` checks the
 expected Directory StoreId and copies the immutable stamped export within the
 supplied byte allowance while the head keeps serving. These are private Runner
 lifecycle commands, not caller operations or broker authentication. The host owns
 class approval, authenticated job relay, the durable point and expected child ID,
 and publication after verified seating (STORE-SPEC §§12.11.11, 15.3). The holder answers a successful Directory capture with
-`PlaceForkCaptured(attempt, store_hi, store_lo, head)`. A redelivered capture validates the original EXPORT stamp against the serving StoreId and attempt, syncs its directory entry, and returns the original head. An incomplete capture stays charged for cleanup. Both holder operations
-return `PlaceForkRefused(attempt, refusal)` for a refused job, using the
+`PlaceForkCaptured(attempt, store_hi, store_lo, head)`. A redelivered capture validates the original EXPORT stamp against the serving StoreId and attempt, syncs its directory entry, and returns the original head. An incomplete capture stays charged for cleanup. A refused Directory capture returns `PlaceForkRefused(attempt, refusal)` for a refused job, using the
 `places.ensure_from` refusal bytes. An operator backup retains its own reply.
 
 Before dispatch, the launcher records the holder, expected StoreId and byte allowance under the attempt. It syncs the authenticated holder reply and exchanges the stamped export for a marker before returning the head to the Catalog. The marker keeps a queued duplicate from creating a second export. Restart preserves only the outstanding issuer's export name in holder scratch, completes an interrupted exchange and can replay the saved head after the original holder exits.

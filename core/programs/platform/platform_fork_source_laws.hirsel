@@ -13,11 +13,10 @@ fn next_fork_query(mut r: Rig) -> operator.ForkSourceQuery waits {
     clone(query)
 }
 
-@test
-fn catalog_settles_only_the_seat_resolved_for_its_fork(
+fn admitted_bucket_fork(
     c: Clock,
     rnd: Random,
-) -> Result[(), ()] waits {
+) -> (Rig, runner.ForkHandoff, u64, launcher.Child, launcher.Child, u64) waits {
     let mut r = fleet_class_rig(c, rnd)
     let mut line = approved_line(repos_class())
     line.fork = Some(true)
@@ -75,9 +74,20 @@ fn catalog_settles_only_the_seat_resolved_for_its_fork(
     }
     open_place_ask(mut r, hub, 41, begin_fork_frame(job, approved.withdrawal))
     assert(open_place_answer(r, hub, 41) == Some(b"\x0a"))
+    (take r, take job, approved.withdrawal, take issuer, take hub, second.place)
+}
+
+@test
+fn catalog_settles_only_the_seat_resolved_for_its_fork(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let (take base, job, _, issuer, hub, place) = admitted_bucket_fork(c, rnd)
+    let mut r = take base
+    let dest = view job.destination
     let q = next_fork_query(mut r)
     assert(q.group == PLACE_R1 && q.allocation_attempt == 1 && q.attempt == job.intent.attempt)
-    let state: operator.ForkSourceState = ForkHolder(second.place, 7, 1, 1)
+    let state: operator.ForkSourceState = ForkHolder(place, 7, 1, 1)
     let message = operator.fork_source_reply_message(q, state)
     let mut public: Bytes = list.with_capacity(32)
     let other = must(catalog_signing_key(r.h, mut public), "other signing authority")
@@ -111,9 +121,10 @@ fn catalog_settles_only_the_seat_resolved_for_its_fork(
     send(mut r, 901, ForkSourceObservedAsk(clone(q), clone(state), clone(signed)))
     let mut count = 0u64
     for i in n .. list.len(r.asked) {
-        if let Command(child, HostSettleForFork(hi, lo, attempt)) = r.asked[i] {
+        if let Command(child, HostSettleForFork(hi, lo, attempt, round)) = r.asked[i] {
             assert(
                 launcher.same_child(child, issuer)
+                    && round == q.round + 1
                     && hi == q.expected.hi
                     && lo == q.expected.lo
                     && attempt == bytebuf.view_inline(q.attempt, 0, 16),
@@ -142,9 +153,15 @@ fn catalog_settles_only_the_seat_resolved_for_its_fork(
     }
     let tag = bytebuf.view_inline(current.attempt, 0, 16)
     let before = catalog_version(r)
-    let _ = apply(mut r, Got(Placed(clone(hub), PlaceForkSettled(clone(tag), clone(head)))))
+    let _ = apply(
+        mut r,
+        Got(Placed(clone(hub), PlaceForkSettled(clone(tag), current.round, Ok(clone(head))))),
+    )
     assert(catalog_version(r) == before)
-    let _ = apply(mut r, Got(Placed(clone(issuer), PlaceForkSettled(clone(tag), take head))))
+    let _ = apply(
+        mut r,
+        Got(Placed(clone(issuer), PlaceForkSettled(clone(tag), current.round, Ok(take head)))),
+    )
     let after = list.len(r.asked)
     let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(current, state))
     send(mut r, 904, ForkSourceObservedAsk(clone(current), clone(state), take proof))
@@ -154,7 +171,7 @@ fn catalog_settles_only_the_seat_resolved_for_its_fork(
             assert(
                 launcher.same_child(src, issuer)
                     && dst.name == dest
-                    && number == second.place
+                    && number == place
                     && tenant == job.grant.tenant
                     && gen == current.incarnation,
             )
@@ -185,6 +202,25 @@ fn catalog_settles_only_the_seat_resolved_for_its_fork(
     assert(reads == 1 && !has_group(r, dest))
     let retried = next_fork_query(mut r)
     assert(retried.round > current.round && retried.job_generation == current.job_generation)
+    let signed_retry = fleet_signed_by_key(rnd, operator.fork_source_reply_message(retried, state))
+    send(mut r, 905, ForkSourceObservedAsk(clone(retried), clone(state), take signed_retry))
+    let pending = next_fork_query(mut r)
+    let version = catalog_version(r)
+    for (
+        child,
+        round,
+        reason,
+    ) in [
+        (clone(issuer), current.round, b"\x0e"),
+        (clone(hub), pending.round, b"\x0e"),
+        (clone(issuer), pending.round, b"\x05"),
+    ] {
+        let _ = apply(
+            mut r,
+            Got(Placed(clone(child), PlaceForkSettled(clone(tag), round, Error(clone(reason))))),
+        )
+        assert(catalog_version(r) == version)
+    }
     let mut again = restart_with(take r, bucket_settings())
     let renewed = next_fork_query(mut again)
     assert(
@@ -196,5 +232,48 @@ fn catalog_settles_only_the_seat_resolved_for_its_fork(
     link_send(mut again, 902, ForkSourceObservedAsk(clone(q), clone(state), take signed))
     assert(catalog_version(again) == resumed && !has_group(again, dest))
     close_rig(take again)
+    Ok(())
+}
+
+@test
+fn catalog_relays_only_the_current_holder_settlement_refusal(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let (take base, job, withdrawal, issuer, hub, place) = admitted_bucket_fork(c, rnd)
+    let mut r = take base
+    let q = next_fork_query(mut r)
+    let state: operator.ForkSourceState = ForkHolder(place, q.node, q.incarnation, 1)
+    let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(q, state))
+    send(mut r, 910, ForkSourceObservedAsk(clone(q), clone(state), take proof))
+    let pending = next_fork_query(mut r)
+    let tag = bytebuf.view_inline(q.attempt, 0, 16)
+    let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(pending, state))
+    let version = catalog_version(r)
+    let first = list.len(r.asked)
+    send(mut r, 911, ForkSourceObservedAsk(clone(pending), clone(state), take proof))
+    assert(catalog_version(r) == version)
+    let mut repeats = 0u64
+    for i in first .. list.len(r.asked) {
+        if let Command(child, HostSettleForFork(_, _, nonce, round)) = r.asked[i] {
+            assert(child == issuer && nonce == tag && round == pending.round)
+            repeats += 1
+        }
+    }
+    assert(repeats == 1)
+    let _ = apply(
+        mut r,
+        Got(Placed(clone(issuer), PlaceForkSettled(clone(tag), pending.round, Error(b"\x0e")))),
+    )
+    let mut expected = b"\x82"
+    list.append(mut expected, digest_of(plan_bytes(job)))
+    list.put_word_le(mut expected, withdrawal)
+    list.push(mut expected, 14u8)
+    for ask in [912u64, 913u64] {
+        open_place_ask(mut r, hub, ask, begin_fork_frame(job, withdrawal))
+        assert(open_place_answer(r, hub, ask) == Some(clone(expected)))
+    }
+    assert(!has_group(r, job.destination) && launches(r, job.destination) == 0)
+    close_rig(take r)
     Ok(())
 }

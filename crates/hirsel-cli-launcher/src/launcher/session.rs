@@ -150,7 +150,7 @@ pub enum HostCommand {
     Child(String, u64, Vec<u8>),
     /// Answer to `HostReply::HorizonTimeAsk` with the same ask number (9431 §4.2).
     HorizonTime(u64, HorizonTimeAnswer),
-    SettleForFork(u64, u64, [u8; 16]),
+    SettleForFork(u64, u64, [u8; 16], u64),
     CaptureForkDirectory(u64, u64, [u8; 16], u64),
     RegistryCounts(Vec<u8>, Vec<ClassCountKey>, Option<Vec<u32>>),
     RegistryCountsRelease(Vec<u8>),
@@ -263,7 +263,7 @@ pub enum HostReply {
     /// Ask the host for a fresh Fleet HorizonTime proof for this Place's scope (9431 §4.2).
     HorizonTimeAsk(u64),
     /// Exact Store witness from the holder's completed settle barrier.
-    ForkSettled([u8; 16], Vec<u8>),
+    ForkSettled([u8; 16], u64, Result<Vec<u8>, Vec<u8>>),
     RegistryCounts(Vec<u8>, Option<(Vec<u32>, bool)>),
     HubAnswer(HubTicket, Vec<u8>),
     MailboxDepth(u64, u64),
