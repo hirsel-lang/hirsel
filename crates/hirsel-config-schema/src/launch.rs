@@ -651,8 +651,8 @@ pub const MODULE_RETIRED: Number = Number {
     key: "host.compiler.retired_code_bytes",
     unit: "bytes",
     min: 0,
-    max: isize::MAX as u64,
-    default: Some(67108864),
+    max: u64::MAX,
+    default: Some(256 << 20),
     omitted: "",
     effect: "Activation refuses before retiring more code than this budget. Live references keep their image callable.",
 };

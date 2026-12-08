@@ -14,6 +14,120 @@ const LAW: &str =
 const CHILD: &str = "HIRSEL_PACK_HOST_RETIREMENT_LAW";
 const N_PLACE: u64 = 16 << 20;
 
+/// Exercise the binding switch used by PackHost Stage and Publish with the text
+/// and data charge observed on 3904, without linking a whole Place for each budget.
+#[test]
+fn warm_binding_publication_fits_the_default_retirement_budget() {
+    const OUTGOING_BYTES: usize = 225_954_368;
+    let outgoing = binding_module(Some(OUTGOING_BYTES));
+    let replacement = binding_module(None);
+    let outgoing_digest = hirsel_mod::digest(&outgoing);
+    let replacement_digest = hirsel_mod::digest(&replacement);
+
+    for override_bytes in [None, Some(64 << 20), Some(0)] {
+        use crate::launch_settings::{Assignments, HostPolicy, MODULE_RETIRED};
+        let mut settings = Assignments::default();
+        if let Some(bytes) = override_bytes {
+            settings
+                .insert(&format!("{}={bytes}", MODULE_RETIRED.key))
+                .unwrap();
+        }
+        let policy = HostPolicy::resolve(&mut settings, None).unwrap();
+        settings.finish().unwrap();
+        let installer = hirsel_code::ServingInstaller::new(hirsel_pack::config(
+            0,
+            hirsel_mod::Mask::PROVIDER,
+            BAND_BYTES,
+            INSTALLED_BYTES,
+            policy.retired_code_bytes,
+        ))
+        .unwrap();
+        let loader = installer.loader();
+        let first = installer.install(&outgoing, outgoing_digest).unwrap();
+        assert_eq!(loader.installed(), OUTGOING_BYTES as u64);
+        let first = first.bindings(&outgoing).unwrap().unwrap();
+        let slot = hirsel_code::BindingSlot::new(loader);
+        let serving = slot.stage(0, &first).unwrap().publish().unwrap();
+        let next = installer.install(&replacement, replacement_digest).unwrap();
+        let next = next.bindings(&replacement).unwrap().unwrap();
+        let staged = slot.stage(serving.version(), &next);
+        if override_bytes.is_none() {
+            let published = staged.unwrap().publish().unwrap();
+            assert_eq!(published.version(), serving.version() + 1);
+            assert_eq!(loader.retired(), OUTGOING_BYTES as u64);
+        } else {
+            assert!(matches!(staged, Err(hirsel_code::Stop::Capacity)));
+            assert_eq!(loader.retired(), 0);
+            // Staging the same image costs zero only while it is still the serving head.
+            slot.stage(serving.version(), &first).unwrap();
+        }
+    }
+}
+
+fn binding_module(image_bytes: Option<usize>) -> Vec<u8> {
+    use hirsel_mod::{BindingTable, Entry, EntryRole, Header, Image, Span};
+
+    let mut identity = vec![hirsel_core_ids::CODE_IDENTITY_VERSION];
+    identity.extend_from_slice(b"retirement@1/main/register()");
+    let revision_offset = (hirsel_mod::DESCRIPTOR + identity.len()).next_multiple_of(8);
+    let mut data = vec![0; revision_offset + 8];
+    data[8..16].copy_from_slice(&(identity.len() as u64).to_le_bytes());
+    data[16..24].copy_from_slice(&(revision_offset as u64).to_le_bytes());
+    data[hirsel_mod::DESCRIPTOR..hirsel_mod::DESCRIPTOR + identity.len()]
+        .copy_from_slice(&identity);
+    let mut image = Image {
+        header: Header {
+            target: hirsel_code::TARGET,
+            backend: hirsel_mod::Backend::Cranelift,
+            density: hirsel_mod::Density::Edit,
+            abi: hirsel_mod::abi(),
+            compiler: ContentHash::default(),
+            coreir: ContentHash::default(),
+            policy: 0,
+            text_align: 64,
+            data_align: 64,
+        },
+        text: Vec::new(),
+        data,
+        imports: vec![],
+        text_fixups: vec![],
+        data_fixups: vec![],
+        entries: vec![Entry {
+            role: EntryRole::Activation,
+            identity: ContentHash::default(),
+            signature: ContentHash::default(),
+            text: 0,
+            descriptor: hirsel_mod::SLOTS as u32,
+            waits: false,
+        }],
+        spans: vec![Span {
+            start: 0,
+            length: 4,
+        }],
+        names: vec![hirsel_mod::ACTIVATOR.into()],
+        cfi: vec![],
+        sites: vec![],
+    };
+    image
+        .append_bindings(
+            &mut [],
+            BindingTable {
+                fact: 0,
+                key: 0,
+                release: 0,
+                handoff: None,
+                schema: None,
+                size: 8,
+                align: 8,
+            },
+        )
+        .unwrap();
+    // The test switches the binding slot without ever calling the zero-filled entry.
+    let text_bytes = image_bytes.map_or(4, |bytes| bytes - hirsel_mod::SLOTS - image.data.len());
+    image.text.resize(text_bytes, 0);
+    image.encode()
+}
+
 /// A separate process owns the native pool and discovers the same prepared
 /// libraries as the compiler that built the starter and its replacement.
 #[test]

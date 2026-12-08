@@ -550,7 +550,7 @@ Bounds the byte limit one guest evaluation may ask for. It may not exceed the wo
 
 ## `host.compiler.retired_code_bytes`
 
-Accepts a `u64` in bytes from 0 through 9223372036854775807. Defaults to 67108864 bytes.
+Accepts a `u64` in bytes from 0 through 18446744073709551615. Defaults to 268435456 bytes.
 
 Activation refuses before retiring more code than this budget. Live references keep their image callable.
 

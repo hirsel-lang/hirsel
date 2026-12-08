@@ -720,8 +720,9 @@ entry whose `signature` digest equals the digest of `F`.
 5. **Retired code.** An image that no slot names is **retired**. The pool limits retired code with
    [`host.compiler.retired_code_bytes`](../launch-settings.md#host-compiler-retired-code-bytes).
    Set it at launcher startup with `--set host.compiler.retired_code_bytes=BYTES`.
-   Bytes count against it from the moment
-   an image is retired until its cohort is recycled. An `activate` that would retire an
+   The charge is the length of the image's text and data sections, including edit-density
+   padding within those sections. Bytes count against the budget from the moment an image
+   is retired until its cohort is recycled. An `activate` that would retire an
    image past the budget fails with `Capacity` and changes nothing. The bytes of a
    dead cohort return at the loader's next reclaim (PACK-4 step 5), so a host that
    activates without loading calls `reclaim` before it treats `Capacity` as final.

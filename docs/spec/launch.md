@@ -3528,6 +3528,10 @@ execution opens. The pool refuses any other replacement at Stage, and the launch
 replaces that Place cold: it stops the head and, after the head's end, starts the new
 release under the same child. A candidate the head refuses is given up at once, which
 releases its lease.
+Before Runner can commit a packed replacement, the pack host reserves the outgoing image's
+retirement bytes at Stage under
+[`host.compiler.retired_code_bytes`](../launch-settings.md#host-compiler-retired-code-bytes).
+If the reservation fails, the serving head stays active.
 
 **Cold-wake budget.** The packed Cranelift recovery fixture has a 1,000 ms budget for the first
 `GET /hirsel/status` after the group reports `Cold`. The timer starts before the client

@@ -403,13 +403,16 @@ fn host_policy_binds_retired_code_budget() {
         Ok(policy.retired_code_bytes)
     }
 
-    assert_eq!(resolve(None).unwrap(), 64 << 20);
+    assert_eq!(resolve(None).unwrap(), 256 << 20);
     assert_eq!(resolve(Some("0")).unwrap(), 0);
-    assert!(
-        resolve(Some("-1"))
-            .unwrap_err()
-            .contains(MODULE_RETIRED.key)
-    );
+    assert_eq!(resolve(Some("18446744073709551615")).unwrap(), u64::MAX);
+    for invalid in ["-1", "18446744073709551616"] {
+        assert!(
+            resolve(Some(invalid))
+                .unwrap_err()
+                .contains(MODULE_RETIRED.key)
+        );
+    }
 }
 
 #[test]
