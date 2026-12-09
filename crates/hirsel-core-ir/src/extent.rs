@@ -10,7 +10,7 @@
 //! A use of a slot is an instruction or terminator naming an address based on it,
 //! or a pointer value made from such an address in this body (through `pointer`,
 //! value-based addresses and block parameters). A slot a pointer into may leave
-//! the body through is never shared.
+//! the body through, or a `lend` copy reads from, is never shared.
 use crate::*;
 use std::collections::{HashMap, HashSet};
 
@@ -207,15 +207,24 @@ pub fn share_slots(b: &mut Body, signatures: &[Signature]) {
         }
     }
     for inst in &b.insts {
-        if let Inst::Carrier {
-            to,
-            kind: CarrierKind::Slice { .. },
-        } = *inst
-        {
-            for &slot in &from[b.values.len() + to.index()] {
-                if (slot as usize) < k {
-                    escapes[slot as usize] = true;
-                }
+        // A `lend` copy's destination, and what is read out of it, is valid only
+        // while its source is (`Transfer::Lend`); neither is a use of the source
+        // slot, so that slot keeps its own home.
+        let kept = match *inst {
+            Inst::Carrier {
+                to,
+                kind: CarrierKind::Slice { .. },
+            } => to,
+            Inst::Copy {
+                from: source,
+                transfer: Transfer::Lend,
+                ..
+            } => source,
+            _ => continue,
+        };
+        for &slot in &from[b.values.len() + kept.index()] {
+            if (slot as usize) < k {
+                escapes[slot as usize] = true;
             }
         }
     }

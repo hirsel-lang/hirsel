@@ -1,0 +1,117 @@
+//! `share_slots` laws: a body well formed before slot sharing is well formed after
+//! it.
+
+use super::*;
+
+/// Bug: two slots share a home and the `dead` of one still ends it, so the other,
+/// reached without its own `live` on that path, is used after the home's end.
+/// Law: a body well formed before `share_slots` is well formed after it. s1 is
+/// begun on b1 and s0 ends on b2. Their shared home stays live for s1's use in b3.
+#[test]
+pub(super) fn shared_slots_keep_every_use_inside_its_storage() {
+    let text = "core v1\nsig g0 = (i32, i32) -> (i32)\ninst n0 = p@0/m/f [] []\nfn f0 = n0 g0 {\n  slot s0 = i32\n  slot s1 = i32\n  addr a0 = s0 : i32\n  addr a1 = s1 : i32\nb0(v0: i32, v1: i32):\n  v2: bool = lt v0, v1\n  branch v2, b1, b2\nb1:\n  live s1\n  jump b3\nb2:\n  live s0\n  address a0\n  store a0, v0\n  v3: i32 = read a0\n  dead s0\n  jump b3\nb3:\n  address a1\n  store a1, v1\n  v4: i32 = read a1\n  dead s1\n  return v4\n}\n";
+    let mut m = parse(text).unwrap();
+    wf::module(&m).expect("the unshared body is well formed");
+    let signatures = m.signatures.clone();
+    crate::extent::share_slots(m.functions[0].body.as_mut().unwrap(), &signatures);
+    wf::module(&m).expect("sharing keeps it well formed");
+}
+
+/// Bug (4618): s2 is a `lend` copy of s0, valid while s0 is (`Transfer::Lend`),
+/// but s0's last access is that copy, so sharing gave s1 s0's home. s1's write
+/// then left s2's box word stale while it was still walked (`store@1/store`'s
+/// `same_collection`: two `let Some((left, ..)) = collection_slot(..)`).
+/// Law: a body well formed before `share_slots` is well formed after it.
+#[test]
+fn shared_slots_keep_what_a_lend_copy_views() {
+    let mut m = load(
+        "lent_home",
+        r#"core v1
+type t0 = own "app@1/main/Leaf" { x: u64 }
+type t1 = own "app@1/main/Holder" { b: box t0 }
+pointee p0 = node box t0
+sig g0 = (&view t1, &view t1) -> (u64)
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  slot s0 = t1
+  slot s1 = t1
+  slot s2 = t1
+  addr a0 = v0 : t1
+  addr a1 = v1 : t1
+  addr a2 = s0 : t1
+  addr a3 = s1 : t1
+  addr a4 = s2 : t1
+  addr a5 = s2 field 0 : ptr p0
+  addr a6 = v2 field 0 : u64
+b0(v0: ptr(place t1), v1: ptr(place t1)):
+  live s0
+  address a0
+  address a2
+  copy a2, a0, whole lend
+  live s2
+  address a4
+  copy a4, a2, whole lend
+  live s1
+  address a1
+  address a3
+  copy a3, a1, whole lend
+  address a5
+  v2: ptr p0 = read a5
+  address a6
+  v3: u64 = read a6
+  return v3
+}
+"#,
+    );
+    wf::module(&m).expect("the unshared body is well formed");
+    crate::extent::share_slots(m.functions[0].body.as_mut().unwrap(), &m.signatures);
+    wf::module(&m).expect("sharing keeps it well formed");
+}
+
+#[test]
+pub(super) fn sharing_preserves_conditional_initialization() {
+    let mut m = load(
+        "flags",
+        r#"core v1
+sig g0 = (bool) -> (u64)
+inst n0 = p@0/m/f [] []
+fn f0 = n0 g0 {
+  slot s0 = bool
+  slot s1 = bool
+  slot s2 = u64
+  addr a0 = s0 : bool
+  addr a1 = s1 : bool
+  addr a2 = s2 : u64
+b0(v0: bool):
+  live s0
+  address a0
+  store a0, v0
+  dead s0
+  live s1
+  live s2
+  address a1
+  address a2
+  v1: bool = const false
+  store a1, v1
+  v2: u64 = const 5
+  branch v0, b1, b2
+b1:
+  store a2, v2
+  v3: bool = const true
+  store a1, v3
+  jump b2
+b2:
+  v4: bool = read a1
+  branch v4, b3, b4
+b3:
+  v5: u64 = read a2
+  return v5
+b4:
+  return v2
+}
+"#,
+    );
+    wf::module(&m).unwrap();
+    crate::extent::share_slots(m.functions[0].body.as_mut().unwrap(), &m.signatures);
+    wf::module(&m).unwrap();
+}

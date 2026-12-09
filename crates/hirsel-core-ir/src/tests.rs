@@ -15,6 +15,7 @@ mod own_stale;
 mod own_view;
 mod own_windows;
 mod provenance;
+mod shared_slots;
 
 use crate::text::{parse, print};
 use crate::*;
@@ -279,68 +280,6 @@ fn every_sample_is_well_formed() {
         })
         .collect();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
-/// Bug: two slots share a home and the `dead` of one still ends it, so the other,
-/// reached without its own `live` on that path, is used after the home's end.
-/// Law: a body well formed before `share_slots` is well formed after it. s1 is
-/// begun on b1 and s0 ends on b2. Their shared home stays live for s1's use in b3.
-#[test]
-fn shared_slots_keep_every_use_inside_its_storage() {
-    let text = "core v1\nsig g0 = (i32, i32) -> (i32)\ninst n0 = p@0/m/f [] []\nfn f0 = n0 g0 {\n  slot s0 = i32\n  slot s1 = i32\n  addr a0 = s0 : i32\n  addr a1 = s1 : i32\nb0(v0: i32, v1: i32):\n  v2: bool = lt v0, v1\n  branch v2, b1, b2\nb1:\n  live s1\n  jump b3\nb2:\n  live s0\n  address a0\n  store a0, v0\n  v3: i32 = read a0\n  dead s0\n  jump b3\nb3:\n  address a1\n  store a1, v1\n  v4: i32 = read a1\n  dead s1\n  return v4\n}\n";
-    let mut m = parse(text).unwrap();
-    wf::module(&m).expect("the unshared body is well formed");
-    let signatures = m.signatures.clone();
-    crate::extent::share_slots(m.functions[0].body.as_mut().unwrap(), &signatures);
-    wf::module(&m).expect("sharing keeps it well formed");
-}
-
-#[test]
-fn sharing_preserves_conditional_initialization() {
-    let mut m = load(
-        "flags",
-        r#"core v1
-sig g0 = (bool) -> (u64)
-inst n0 = p@0/m/f [] []
-fn f0 = n0 g0 {
-  slot s0 = bool
-  slot s1 = bool
-  slot s2 = u64
-  addr a0 = s0 : bool
-  addr a1 = s1 : bool
-  addr a2 = s2 : u64
-b0(v0: bool):
-  live s0
-  address a0
-  store a0, v0
-  dead s0
-  live s1
-  live s2
-  address a1
-  address a2
-  v1: bool = const false
-  store a1, v1
-  v2: u64 = const 5
-  branch v0, b1, b2
-b1:
-  store a2, v2
-  v3: bool = const true
-  store a1, v3
-  jump b2
-b2:
-  v4: bool = read a1
-  branch v4, b3, b4
-b3:
-  v5: u64 = read a2
-  return v5
-b4:
-  return v2
-}
-"#,
-    );
-    wf::module(&m).unwrap();
-    crate::extent::share_slots(m.functions[0].body.as_mut().unwrap(), &m.signatures);
-    wf::module(&m).unwrap();
 }
 
 #[test]
