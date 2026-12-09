@@ -94,7 +94,7 @@ def restore_handoff(state, offered, ctl, pin):
     plan = (u32(37) + request_id + field(b"/backup")
             + field(b"version:main,4") + field(b"/child"))
     requests = (plan, u32(38) + request_id, u32(39) + request_id + field(bytes(32)) + b"\x01")
-    answer = u32(28) + field(b'{"boundary":"held","version":"4"}')
+    answer = u32(27) + field(b'{"boundary":"held","version":"4"}')
     for open_peer in (lambda: local(state), offered):
         for request in requests:
             with open_peer() as peer:
@@ -111,7 +111,8 @@ def restore_handoff(state, offered, ctl, pin):
                             or forwarded.startswith(u32(3) + field(b"certs@1"))), forwarded.hex()
                 assert forwarded[12:] == field(pin(request))
                 write(ctl, u32(30) + forwarded[4:12] + field(answer))
-                assert read(peer) == answer
+                got = read(peer)
+                assert got == answer, (request[:4].hex(), got.hex())
     with offered() as remote:
         assert ask(remote, plan).startswith(u32(4) + u32(0))
 

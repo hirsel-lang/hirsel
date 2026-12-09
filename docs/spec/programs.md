@@ -742,7 +742,7 @@ as tags, and a change in the meaning of one gets a new tag, under the same rule.
   `FrozenBytes`, as its byte length, a 64-bit little-endian number, followed by its bytes.
   The type's closure hash tells a `String` from a `FrozenBytes` of the same bytes. Its **value hash** is `H("hirsel.code-value.v1", c ‖ v)`, where `c` is the
   constant type's closure hash and `v` the value bytes. A scalar type and `()` reach no row,
-  so for them `c` is `H("hirsel.core-closure.v1", n)`, with `n` the type's name in ASCII
+  so for them `c` is `H("hirsel.core-closure.v3", n)`, with `n` the type's name in ASCII
   (`u8`, `bool`, `()`).
 - **A reader's address holds the value hash.** Retained code that reads a computed constant
   never holds its value. It names the constant in a **constant slot**, bound in its group as
