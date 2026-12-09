@@ -69,7 +69,9 @@ impl Request {
         let workers = native.as_ref().and_then(|options| options.workers);
         let native = match native {
             Some(options) => {
-                let observed = if options.output_kind == OutputKind::Module {
+                let no_link = matches!(&options.link, Link::Driver(cc) if cc.as_os_str().is_empty())
+                    && options.runtime.as_os_str().is_empty();
+                let observed = if options.output_kind == OutputKind::Module || no_link {
                     crate::tool_inputs::module_toolchain(&options.target)
                 } else {
                     crate::tool_inputs::toolchain(&options.link, &options.target, &options.runtime)?

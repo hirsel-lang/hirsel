@@ -244,3 +244,30 @@ fn receipt_body_is_the_public_publish_body() {
     .unwrap();
     assert_eq!(body(&tree), wire);
 }
+
+/// An approved toolchain-vendored pin (`hirsel_bundled::PINNED`) is admitted even when
+/// absent from the launcher's shared package store, while an unapproved vendored pin is
+/// still refused without consulting the shared store.
+#[test]
+fn sealed_view_admits_approved_toolchain_vendored_pins_without_host_store() {
+    let Some((raw_root, _)) = hirsel_bundled::PINNED.first() else {
+        return;
+    };
+    let root = Root(*raw_root);
+    assert!(hirsel_pkg::package_content::is_vendored(root));
+    let dir = tempfile::tempdir().unwrap();
+    let empty_host = dir.path().join("host");
+    let scratch = |name: &str| {
+        let path = dir.path().join(name);
+        fs::create_dir(&path).unwrap();
+        path
+    };
+    let pinned = tree(root, None);
+    let refused = seal(&pinned, &[], &empty_host, &scratch("unapproved")).err();
+    assert!(
+        matches!(&refused, Some(Failure::Invalid(text)) if text.contains(ID)),
+        "{refused:?}"
+    );
+    let approved = seal(&pinned, &[root.0], &empty_host, &scratch("approved")).unwrap();
+    assert!(!holds(&approved.packages, root));
+}

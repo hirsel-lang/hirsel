@@ -40,10 +40,11 @@ impl View {
         let shared = ad.state.join("packages");
         Ok(match image_bytes {
             None => Self::Shared(shared),
-            Some(image_bytes) => Self::Sealed(
-                image_bytes,
-                seal(tree, &approvals.packages, &shared, scratch)?,
-            ),
+            Some(image_bytes) => {
+                let sealed = seal(tree, &approvals.packages, &shared, scratch)?;
+                reject_child_call(tree)?;
+                Self::Sealed(image_bytes, sealed)
+            }
         })
     }
 
@@ -174,6 +175,7 @@ fn seal(
         if !sealed
             .admit_pin(&host, root, &source)
             .map_err(|e| invalid(&e))?
+            && !hirsel_pkg::package_content::is_vendored(root)
         {
             return Err(Failure::Invalid(format!(
                 "{id} {root} ({source}) is approved but not in the launcher's package store"
@@ -188,6 +190,28 @@ fn seal(
         approved: approved.to_vec(),
         supplied,
     })
+}
+
+fn reject_child_call(tree: &Tree) -> Result<(), Failure> {
+    let manifest = tree
+        .source_package()
+        .and_then(|p| p.program)
+        .and_then(|p| p.grants)
+        .is_some_and(|grants| {
+            grants
+                .iter()
+                .any(|g| matches!(g, hirsel_config_schema::pkg_v1::Grant::ChildCall { .. }))
+        });
+    let cli = tree
+        .grants
+        .iter()
+        .any(|g| g == "ChildCall" || g.starts_with("ChildCall:"));
+    if manifest || cli {
+        return Err(Failure::Denied(
+            "a child template cannot request ChildCall".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn vendored_bytes<'a>(submission: &Submission<'a>, root: Root) -> &'a [u8] {
