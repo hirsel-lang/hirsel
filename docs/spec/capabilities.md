@@ -333,13 +333,20 @@ Published class ([Published classes](launch.md#published-classes)): narrowing to
 leaves none, so `ensure`, `ensure_from`, `list` and `upgrade` then answer `Error(Denied)`
 without a host effect, as `upgrade` does through a grant with no template. A Published class
 requires `.on` for `ensure_from`; the host checks current and historical template scope.
-A `Seed` has no narrowing.
+`in_pool` keeps one manager partition: a label of 1–64 bytes of `[a-z0-9][a-z0-9_-]*`,
+compared without trimming or case folding. Every request through the narrowed grant
+names it, and every later narrowing keeps it. Narrowing again to the same label changes
+nothing. An invalid label, a second different label or an `in_pool` of a delegated grant
+leaves a grant that answers `Error(Denied)` to every call before any frame is sent, and so
+does `publish` through a partition. The host seats a partition only for a `ScopedPool` class birth; any other
+class answers `Denied` to a partitioned request. A `Seed` has no narrowing.
 
 ```hirsel signatures core/places
 pub fn ensure_only(p: Places) -> Places
 pub fn without_fork(p: Places) -> Places
 pub fn within(p: Places, prefix: Bytes) -> Places
 pub fn on(p: Places, template: Template) -> Places
+pub fn in_pool(p: Places, partition: String) -> Places
 ```
 
 ### CAP-8: The replay point

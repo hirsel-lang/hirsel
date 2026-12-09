@@ -1,15 +1,17 @@
 //! The `places` service client (CAP-4, CAP-5, CAP-7): one `HIRSEL_PLACES` stream
 //! per run, its root and narrowed `Places` designations, and the run's `Seed`.
 //!
-//! A request frame is `u64 len ‖ request ‖ param ‖ scope ‖ template`: `param` is the
-//! position of the Hub's `Places` entry parameter, which names the class, the scope is
-//! `u64 n` then `n` length-prefixed key prefixes, which the server applies to `list`, and
+//! A request frame is `u64 len ‖ request ‖ param ‖ scope ‖ template ‖ partition`: `param`
+//! is the position of the Hub's `Places` entry parameter, which names the class, the scope
+//! is `u64 n` then `n` length-prefixed key prefixes, which the server applies to `list`,
 //! the template is `u64 n` (0 or 1) then that many length-prefixed template hashes, the
-//! template `places.on` narrowed to. A reply frame is `u64 len ‖ tag u8 ‖ payload`. All
-//! words are little-endian. A designation refuses with `Denied` before any frame is
-//! written: either key outside its prefixes, `remove` or `ensure_from` when ensure-only,
-//! `ensure_from` when fork was dropped, `upgrade` with no template, or incompatible templates
-//! for `ensure`, `ensure_from`, `list` and `upgrade`.
+//! template `places.on` narrowed to, and the partition is `u8 0`, or `u8 1` then the
+//! length-prefixed label `places.in_pool` chose. A reply frame is `u64 len ‖ tag u8 ‖
+//! payload`. All words are little-endian. A designation refuses with `Denied` before any
+//! frame is written: either key outside its prefixes, `remove` or `ensure_from` when
+//! ensure-only, `ensure_from` when fork was dropped, `upgrade` with no template,
+//! incompatible templates for `ensure`, `ensure_from`, `list` and `upgrade`, `publish`
+//! through a partition, or any call once the partition was contradicted.
 use crate::{entry, host_file};
 use hirsel_core_ids::launch::{GrantKind, exchange};
 use hirsel_rt_kernel::{
@@ -38,13 +40,16 @@ const ENSURE: u8 = 1;
 const REMOVE: u8 = 2;
 const LIST: u8 = 3;
 const SEED: u8 = 4;
+const PUBLISH: u8 = 5;
 const UPGRADE: u8 = 6;
 const ENSURE_FROM: u8 = 8;
-/// `narrow`'s `how`: keep a prefix, drop remove and fork, keep a template, or drop fork.
+/// `narrow`'s `how`: keep a prefix, drop remove and fork, keep a template, drop fork, or
+/// keep a manager partition.
 const NARROW_PREFIX: u64 = 0;
 const NARROW_ENSURE_ONLY: u64 = 1;
 const NARROW_TEMPLATE: u64 = 2;
 const NARROW_WITHOUT_FORK: u64 = 3;
+const NARROW_PARTITION: u64 = 4;
 
 mod bound;
 mod delegate;
@@ -147,7 +152,7 @@ fn fork_keys(mut body: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// A `Places` grant: the service, whether removal and fork are kept, every prefix a key
-/// must start with, and every template it was narrowed to.
+/// must start with, every template it was narrowed to, and its manager partition.
 pub(crate) struct Designation {
     service: Arc<Service>,
     param: u64,
@@ -156,6 +161,27 @@ pub(crate) struct Designation {
     forks: bool,
     prefixes: Vec<Vec<u8>>,
     templates: Vec<Vec<u8>>,
+    partition: Partition,
+}
+
+/// The partition `places.in_pool` kept: none, one label, or `Contradicted` once a label was
+/// invalid, a second one differed, or the grant was delegated, so that nothing is left.
+#[derive(Clone, PartialEq)]
+enum Partition {
+    Any,
+    Label(Vec<u8>),
+    Contradicted,
+}
+
+/// A partition label: 1–64 bytes of `[a-z0-9][a-z0-9_-]*`, with no folding.
+fn partition_label(label: &[u8]) -> bool {
+    let plain = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    match label {
+        [first, rest @ ..] => {
+            plain(first) && rest.len() < 64 && rest.iter().all(|b| plain(b) || b"_-".contains(b))
+        }
+        [] => false,
+    }
 }
 
 #[derive(Clone)]
@@ -185,6 +211,11 @@ impl Designation {
 
     fn admits(&self, request: &[u8]) -> bool {
         let keyed = |key: &[u8]| self.prefixes.iter().all(|p| key.starts_with(p));
+        match self.partition {
+            Partition::Contradicted => return false,
+            Partition::Label(_) if request.first() == Some(&PUBLISH) => return false,
+            _ => {}
+        }
         match request {
             [ENSURE_FROM, body @ ..] => {
                 self.forks
@@ -216,6 +247,14 @@ impl Designation {
             frame.extend_from_slice(&(t.len() as u64).to_le_bytes());
             frame.extend_from_slice(t);
         }
+        match &self.partition {
+            Partition::Label(label) => {
+                frame.push(1);
+                frame.extend_from_slice(&(label.len() as u64).to_le_bytes());
+                frame.extend_from_slice(label);
+            }
+            _ => frame.push(0),
+        }
         frame
     }
 
@@ -224,6 +263,10 @@ impl Designation {
             .prefixes
             .iter()
             .chain(&self.templates)
+            .chain(match &self.partition {
+                Partition::Label(label) => Some(label),
+                _ => None,
+            })
             .map(|p| 24 + p.len() as u64)
             .sum();
         (std::mem::size_of::<Designation>() as u64 + 24 + bytes + 7) & !7
@@ -399,6 +442,7 @@ impl Binding {
                         forks: true,
                         prefixes: Vec::new(),
                         templates: Vec::new(),
+                        partition: Partition::Any,
                     })
                 })
                 .collect()
@@ -517,8 +561,11 @@ pub unsafe extern "C" fn hirsel_core_places_call(
                 ..Outcome::default()
             };
         }
+        // A delegated call keeps its own wire, so only a contradicted partition stops it.
         let called = matches!(designation.slot, Slot::Called(_));
-        if !called && !designation.admits(request) {
+        if designation.partition == Partition::Contradicted
+            || (!called && !designation.admits(request))
+        {
             return Outcome {
                 value: DENIED,
                 ..Outcome::default()
@@ -704,7 +751,7 @@ pub unsafe extern "C" fn hirsel_core_places_scope(
 
 /// A narrower designation of `grant`; no host effect. `how` keeps the key prefix `with`
 /// (0), drops `remove` and `ensure_from` (1), keeps the template whose hash is `with` (2),
-/// or drops only `ensure_from` (3).
+/// drops only `ensure_from` (3), or keeps the manager partition `with` (4).
 ///
 /// # Safety
 /// `grant` is a live Places. `with` borrows a live Bytes carrier for the call.
@@ -726,9 +773,19 @@ pub unsafe extern "C" fn hirsel_core_places_narrow(
         };
         let mut prefixes = parent.prefixes.clone();
         let mut templates = parent.templates.clone();
+        let mut partition = parent.partition.clone();
         match how {
             NARROW_PREFIX if !with.is_empty() => prefixes.push(with),
             NARROW_TEMPLATE => templates.push(with),
+            NARROW_PARTITION => {
+                // A delegated grant's Room comes from its caller, never from a label.
+                let admitted = matches!(parent.slot, Slot::Manager) && partition_label(&with);
+                partition = match partition {
+                    Partition::Any if admitted => Partition::Label(with),
+                    Partition::Label(held) if admitted && held == with => Partition::Label(held),
+                    _ => Partition::Contradicted,
+                };
+            }
             _ => {}
         }
         let narrowed = Box::new(Designation {
@@ -739,6 +796,7 @@ pub unsafe extern "C" fn hirsel_core_places_narrow(
             forks: parent.forks && !matches!(how, NARROW_ENSURE_ONLY | NARROW_WITHOUT_FORK),
             prefixes,
             templates,
+            partition,
         });
         let charge = narrowed.charge();
         let payer = (*context).current.payer();

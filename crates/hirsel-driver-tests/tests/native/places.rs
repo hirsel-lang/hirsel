@@ -87,6 +87,32 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         Ok(()) => {},
         _ => return Error(Exit(status: 21)),
     }
+    let pool = places.in_pool(hub, "project-42")
+    let Ok(Created(..)) = places.ensure(places.within(pool, b"a/"), b"a/z", b"seed") else {
+        return Error(Exit(status: 32))
+    }
+    let empties = [
+        places.in_pool(pool, "project-43"),
+        places.within(places.in_pool(pool, "project-43"), b"a/"),
+        places.in_pool(hub, "Project-42"),
+        places.in_pool(hub, ""),
+        places.in_pool(hub, "-p"),
+        places.in_pool(hub, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    ]
+    for p in empties {
+        let Error(Denied) = places.ensure(p, b"a/z", b"seed") else {
+            return Error(Exit(status: 33))
+        }
+    }
+    let Error(Denied(..)) = places.publish(pool, tree) else {
+        return Error(Exit(status: 34))
+    }
+    let Ok(Created(..)) = places.ensure(places.in_pool(pool, "project-42"), b"a/z", b"seed") else {
+        return Error(Exit(status: 35))
+    }
+    let Ok(Created(..)) = places.ensure(places.in_pool(hub, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), b"a/z", b"seed") else {
+        return Error(Exit(status: 35))
+    }
     let narrowed = places.on(places.within(places.within(hub, b"a/"), b"a/y"), a.template)
     for pair in [(b"b/y", b"a/y1"), (b"a/x", b"a/y1"), (b"a/y1", b"b/y"), (b"a/y1", b"a/x")] {
         let Error(Denied) = places.ensure_from(narrowed, pair.0, b"", pair.1, Latest) else {
@@ -258,12 +284,12 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     assert_eq!(
         output.status.code(),
         Some(0),
-        "11 means an ensure-only grant removed, 12 means `within` admitted another key, 13 means a second narrowing dropped the first prefix, 14 and 15 mean an admitted call failed, 16 a publish answer was misread, 17 an upgrade with no template was not Denied, 18 `upgrade` escaped `within`, 19 two templates admitted a call, 20 a typed upgrade refusal was misread, 21 an admitted remove failed: {}",
+        "11 means an ensure-only grant removed, 12 means `within` admitted another key, 13 means a second narrowing dropped the first prefix, 14 and 15 mean an admitted call failed, 16 a publish answer was misread, 17 an upgrade with no template was not Denied, 18 `upgrade` escaped `within`, 19 two templates admitted a call, 20 a typed upgrade refusal was misread, 21 an admitted remove failed, 32 a partitioned ensure failed, 33 a contradicted or invalid partition was admitted, 34 a publish through a partition was admitted, 35 an equal or 64-byte partition was refused: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     // Only the admitted calls reached the service, each naming parameter 0 with its
     // grant's scope and template.
-    let suffix = |prefix: Option<&[u8]>, template: Option<&[u8]>| {
+    let partitioned = |prefix: Option<&[u8]>, template: Option<&[u8]>, label: Option<&[u8]>| {
         let mut out = 0u64.to_le_bytes().to_vec();
         out.extend_from_slice(&u64::from(prefix.is_some()).to_le_bytes());
         if let Some(prefix) = prefix {
@@ -273,7 +299,20 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         if let Some(template) = template {
             field(&mut out, template);
         }
+        out.push(u8::from(label.is_some()));
+        if let Some(label) = label {
+            field(&mut out, label);
+        }
         out
+    };
+    let suffix =
+        |prefix: Option<&[u8]>, template: Option<&[u8]>| partitioned(prefix, template, None);
+    let pool_ensure = |prefix: Option<&[u8]>, label: &[u8]| {
+        let mut frame = vec![1];
+        field(&mut frame, b"a/z");
+        field(&mut frame, b"seed");
+        frame.extend_from_slice(&partitioned(prefix, None, Some(label)));
+        frame
     };
     let mut ensure = vec![1];
     field(&mut ensure, b"a/x");
@@ -312,6 +351,7 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         field(&mut frame, b"a/y");
         frame.extend_from_slice(&1u64.to_le_bytes());
         field(&mut frame, &[1; 32]);
+        frame.push(0);
         frame
     };
     let mut expected = vec![
@@ -322,6 +362,9 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         publish,
         upgrade,
         remove,
+        pool_ensure(Some(b"a/"), b"project-42"),
+        pool_ensure(None, b"project-42"),
+        pool_ensure(None, &[b'a'; 64]),
         fork(b"", &[0]),
         fork(b"seed", &[1, 5, 3, 0, 0, 0, 0, 0, 0]),
     ];
@@ -353,6 +396,8 @@ pub fn main(sessions: places.Places) -> Result[(), Exit] waits {
     let Error(Denied) = places.ensure(sessions, partition, b"") else { return Error(Exit(status: 3)) }
     let Error(Denied) = places.list(places.within(selected, b"outside"), None, 1u32)
         else { return Error(Exit(status: 4)) }
+    let Error(Denied) = places.ensure(places.in_pool(selected, "project-42"), key, b"seed")
+        else { return Error(Exit(status: 8)) }
     let Ok(Created(reach)) = places.ensure(selected, key, b"seed") else { return Error(Exit(status: 5)) }
     let Error(Denied) = places.remove(selected, key, reach.place) else { return Error(Exit(status: 6)) }
     let Error(InDoubt) = places.ensure(selected, key, b"seed") else { return Error(Exit(status: 7)) }
