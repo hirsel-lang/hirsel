@@ -1,0 +1,1117 @@
+// G-124 Slice S4 (§5.4) red-first laws for `runner-cut-group.hirsel`:
+// 1. Token-conservation oracle: two members exchange messages during a cut; sum of
+//    member cut states plus `inflight` equals the conserved total (plus K=1, bounds,
+//    concurrent Busy, Hub-of-Hubs, Wire 8-byte LE Epoched, and G-134 recording).
+// 2. Uninstrumented member -> `Uninstrumented` and no member's epoch row stays open;
+//    phase-1 & phase-2 deadlines -> `Abandoned` and the next epoch succeeds; member
+//    `resolve_cut` refusal -> `Member(key, refusal)`.
+// 3. Receive rule: an `Epoched{e}` message reaching a member before its local cut is
+//    NOT in that member's cut state, and is applied after the cut without entering inflight.
+
+const CUT_LAW_BALANCE_TABLE: String = "balances"
+
+fn cut_law_owner_db(c: Clock, r: Random) -> Result[store.Db, store.Error] waits {
+    let options = store.writer_opening(Memory, 67108864u64, store.default_settings())
+    let mut db = store.memory(c, r, options)?
+    let _ = store.bind_declaration(mut db, Migrate, declare_cut_owner_tables)?
+    Ok(take db)
+}
+
+fn cut_law_member_schema(mut d: store.Declare) -> Result[CutMemberTables, store.Error] {
+    let bal_decl = store.declare_table(
+        mut d,
+        CUT_LAW_BALANCE_TABLE,
+        std.codec.key_u8(),
+        std.codec.of_u64(),
+    )?
+    let _ = store.finish(mut d, take bal_decl)?
+    declare_cut_member_tables(mut d)
+}
+
+fn cut_law_member(
+    c: Clock,
+    r: Random,
+    take key: Bytes,
+    initial_balance: u64,
+    take inbound: List[Bytes],
+    take outbound: List[Bytes],
+) -> Result[CutMember, store.Error] waits {
+    let options = store.writer_opening(Memory, 67108864u64, store.default_settings())
+    let mut db = store.memory(c, r, options)?
+    let tables = store.bind_declaration(mut db, Migrate, cut_law_member_schema)?
+    cut_law_set_balance(mut db, initial_balance)?
+    Ok(cut_member_open(take key, take db, take tables, take inbound, take outbound, false))
+}
+
+fn cut_law_balances(mut db: store.Db) -> Result[store.Table[u8, u64], store.Error] waits {
+    store.table(mut db, CUT_LAW_BALANCE_TABLE, std.codec.key_u8(), std.codec.of_u64())
+}
+
+fn cut_law_set_balance(mut db: store.Db, amount: u64) -> Result[(), store.Error] waits {
+    let balances = cut_law_balances(mut db)?
+    let done = store.run(
+        mut db,
+        None,
+        (store.copy_env(balances), amount),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            store.put(mut tx, env.0, 0u8, env.1)
+        },
+    )?
+    let Committed(committed) = done else {
+        fail("cut law: set balance did not commit")
+    }
+    store.durable(mut db, committed.ticket)
+}
+
+fn cut_law_adjust_balance(
+    mut db: store.Db,
+    delta: u64,
+    credit: bool,
+) -> Result[u64, store.Error] waits {
+    let balances = cut_law_balances(mut db)?
+    let done = store.run(
+        mut db,
+        None,
+        (store.copy_env(balances), delta, credit),
+        fn(mut tx, env) -> Result[u64, store.Error] {
+            let cur = option.unwrap_or(store.fetch(tx, env.0, 0u8)?, 0u64)
+            let next = if env.2 {
+                cur + env.1
+            } else {
+                assert(cur >= env.1)
+                cur - env.1
+            }
+            store.put(mut tx, env.0, 0u8, next)?
+            Ok(next)
+        },
+    )?
+    let Committed(committed) = done else {
+        fail("cut law: adjust balance did not commit")
+    }
+    store.durable(mut db, committed.ticket)?
+    Ok(committed.value)
+}
+
+fn cut_law_balance_at(mut db: store.Db, snap: store.Snapshot) -> Result[u64, store.Error] waits {
+    let balances = cut_law_balances(mut db)?
+    let reader = store.reader(db)?
+    Ok(option.unwrap_or(store.get(reader, snap, balances, 0u8)?, 0u64))
+}
+
+fn cut_law_balance_live(mut db: store.Db) -> Result[u64, store.Error] waits {
+    let snap = store.snapshot(db)
+    cut_law_balance_at(mut db, take snap)
+}
+
+fn cut_law_encode_amount(amount: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(8u64)
+    list.put_word_le(mut out, amount)
+    take out
+}
+
+fn cut_law_decode_amount(raw: Bytes) -> u64 {
+    assert(list.len(raw) == 8u64)
+    list.word_le(raw, 0u64)
+}
+
+fn cut_law_stub_cut_id(key: Bytes, version: u64) -> CutId {
+    let digest = std.sha256.hash(key)
+    let mut root: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32u64 {
+        root[i] = digest[i] ^ int.truncate(version)
+    }
+    CutId(
+        store_hi: list.len(key),
+        store_lo: version,
+        branch: 0u32,
+        boundary: CutBoundary(
+            source_kind: 2u8,
+            base_ordinal: 1u64,
+            base_digest: version,
+            unit: version,
+            epoch: 1u64,
+            unit_digest: version,
+            frame_end: version,
+        ),
+        root,
+    )
+}
+
+fn cut_law_inflight_sum(members: List[MemberCut]) -> u64 {
+    let mut total = 0u64
+    for member in members {
+        for ch in member.inflight.channels {
+            for raw in ch.messages {
+                total += cut_law_decode_amount(raw)
+            }
+        }
+    }
+    total
+}
+
+type CutLawWireItem: send = WireApp(Epoched[Bytes]) | WireMark(CutMarker)
+
+fn cut_law_deliver_credit(
+    mut db: store.Db,
+    _from: Bytes,
+    body: Bytes,
+) -> Result[(), store.Error] waits {
+    let amount = cut_law_decode_amount(body)
+    let _ = cut_law_adjust_balance(mut db, amount, true)?
+    Ok(())
+}
+
+// Law 1 (§5.4 S4): Two members exchange messages during a cut; sum of member cut
+// states plus `inflight` equals the conserved total (token-conservation oracle).
+// Also verifies phase-2 `Target` retry, K=1 zero-marker path, bounds (`TooMany`),
+// Wire 8-byte LE envelope, and G-134 recording fail-closed.
+@test
+fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.Error] waits {
+    let (c, take hand) = provide.clock(1000000u64, 1000000u64)
+    let mut owner_db = cut_law_owner_db(c, r)?
+
+    let mut in_a: List[Bytes] = list.new()
+    list.push(mut in_a, b"B")
+    let mut out_a: List[Bytes] = list.new()
+    list.push(mut out_a, b"B")
+    let mut member_a = cut_law_member(c, r, b"A", 100u64, take in_a, take out_a)?
+
+    let mut in_b: List[Bytes] = list.new()
+    list.push(mut in_b, b"A")
+    let mut out_b: List[Bytes] = list.new()
+    list.push(mut out_b, b"A")
+    let mut member_b = cut_law_member(c, r, b"B", 100u64, take in_b, take out_b)?
+
+    // FIFO queues A -> B and B -> A.
+    let mut q_ab: List[CutLawWireItem] = list.new()
+    let mut q_ba: List[CutLawWireItem] = list.new()
+
+    // Pre-cut sends in both directions: A sends 30 to B, B sends 15 to A.
+    let _ = cut_law_adjust_balance(mut member_a.db, 30u64, false)?
+    let msg_a1 = result.unwrap(cut_member_send(member_a, cut_law_encode_amount(30u64)))
+    assert(msg_a1.cut_epoch == CUT_GROUP_EPOCH_NONE)
+    list.push(mut q_ab, WireApp(take msg_a1))
+
+    let _ = cut_law_adjust_balance(mut member_b.db, 15u64, false)?
+    let msg_b1 = result.unwrap(cut_member_send(member_b, cut_law_encode_amount(15u64)))
+    assert(msg_b1.cut_epoch == CUT_GROUP_EPOCH_NONE)
+    list.push(mut q_ba, WireApp(take msg_b1))
+
+    let mut roster: List[Bytes] = list.new()
+    list.push(mut roster, b"A")
+    list.push(mut roster, b"B")
+
+    let mut shard_a: Option[ShardCut] = None
+    let mut shard_b: Option[ShardCut] = None
+    let mut resolve_misses = 0u64
+
+    let mut config = cut_group_config(b"owner")
+    config.resolve_retry_ms = 0u64
+
+    let cut = match cut_group_with(
+        mut owner_db,
+        c,
+        config,
+        roster,
+        5000u64,
+        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            match view op {
+                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberCall(key, req, _budget_ms) => if key == b"A" {
+                    // Step 1: A takes local cut at balance=70, emits Marker(1) on A->B.
+                    let prog_a = cut_member_handle_request(
+                        mut member_a,
+                        req,
+                        scoped fn(to: Bytes, take marker: CutMarker) -> () waits {
+                            assert(to == b"B")
+                            list.push(mut q_ab, WireMark(take marker))
+                        },
+                    )?
+                    assert(
+                        match prog_a {
+                            CutMemberWaiting => true,
+                            CutMemberDone(_) => false,
+                        },
+                    )
+                    // A sends a post-cut transfer of 10 (stamped cut_epoch=1) on A->B.
+                    let _ = result.unwrap(cut_law_adjust_balance(mut member_a.db, 10u64, false))
+                    let post = cut_member_send(member_a, cut_law_encode_amount(10u64))?
+                    assert(post.cut_epoch == req.epoch)
+                    list.push(mut q_ab, WireApp(take post))
+
+                    // Step 2: B takes local cut at balance=85, emits Marker(1) on B->A.
+                    let prog_b = cut_member_handle_request(
+                        mut member_b,
+                        req,
+                        scoped fn(to: Bytes, take marker: CutMarker) -> () waits {
+                            assert(to == b"A")
+                            list.push(mut q_ba, WireMark(take marker))
+                        },
+                    )?
+                    assert(
+                        match prog_b {
+                            CutMemberWaiting => true,
+                            CutMemberDone(_) => false,
+                        },
+                    )
+
+                    // Step 3: Drain A->B into B (pre-cut 30 recorded, Marker(1) closes A->B, post-cut 10 not recorded).
+                    let ab_items = replace(mut q_ab, list.new())
+                    for take item in take ab_items {
+                        match take item {
+                            WireApp(take env) => {
+                                let done = cut_member_on_epoched(
+                                    mut member_b,
+                                    b"A",
+                                    take env,
+                                    scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                                    cut_law_deliver_credit,
+                                )?
+                                if let Some(take s) = take done {
+                                    shard_b = Some(take s)
+                                }
+                            },
+                            WireMark(take m) => {
+                                let done = cut_member_on_marker(
+                                    mut member_b,
+                                    take m,
+                                    scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                                )?
+                                if let Some(take s) = take done {
+                                    shard_b = Some(take s)
+                                }
+                            },
+                        }
+                    }
+
+                    // Step 4: Drain B->A into A (pre-cut 15 recorded, Marker(1) closes B->A).
+                    let ba_items = replace(mut q_ba, list.new())
+                    for take item in take ba_items {
+                        match take item {
+                            WireApp(take env) => {
+                                let done = cut_member_on_epoched(
+                                    mut member_a,
+                                    b"B",
+                                    take env,
+                                    scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                                    cut_law_deliver_credit,
+                                )?
+                                if let Some(take s) = take done {
+                                    shard_a = Some(take s)
+                                }
+                            },
+                            WireMark(take m) => {
+                                let done = cut_member_on_marker(
+                                    mut member_a,
+                                    take m,
+                                    scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                                )?
+                                if let Some(take s) = take done {
+                                    shard_a = Some(take s)
+                                }
+                            },
+                        }
+                    }
+                    Ok(CutCallReply(LeafCut(option.unwrap(replace(mut shard_a, None)))))
+                } else {
+                    // B already completed during the exchange; requesting CutRequest(1) again is idempotent.
+                    let ready = cut_member_handle_request(
+                        mut member_b,
+                        req,
+                        scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                    )?
+                    let CutMemberDone(take s) = take ready else {
+                        return Error(Failed)
+                    }
+                    Ok(CutCallReply(LeafCut(take s)))
+                },
+            }
+        },
+        scoped fn(
+            parent_key: Bytes,
+            at: places.ForkAt,
+            mode: CutMode,
+        ) -> Result[CutId, places.ForkRefused] waits {
+            assert(
+                match mode {
+                    EvaluateOnly => true,
+                    Promotable(_, _) => false,
+                },
+            )
+            let Version(v) = at else {
+                return Error(Unsupported)
+            }
+            if parent_key == b"B" && resolve_misses == 0u64 {
+                resolve_misses += 1u64
+                return Error(Target(VersionAbsent))
+            }
+            Ok(cut_law_stub_cut_id(parent_key, v))
+        },
+    ) {
+        Ok(take cut) => take cut,
+        Error(_) => fail("cut law 1: cut_group_with failed"),
+    }
+
+    assert(resolve_misses == 1u64)
+    assert(cut.epoch == 1u64)
+    assert(cut.roster_digest == cut_roster_digest(roster))
+    assert(list.len(cut.members) == 2u64)
+
+    // Token-conservation oracle: cut_state(A) + cut_state(B) + inflight == 200.
+    let snap_a = clone(option.unwrap(map.get(member_a.cut_snapshots, 1u64)))
+    let snap_b = clone(option.unwrap(map.get(member_b.cut_snapshots, 1u64)))
+    let bal_a = cut_law_balance_at(mut member_a.db, take snap_a)?
+    let bal_b = cut_law_balance_at(mut member_b.db, take snap_b)?
+    let inflight = cut_law_inflight_sum(cut.members)
+    assert(bal_a == 70u64)
+    assert(bal_b == 85u64)
+    assert(inflight == 45u64)
+    assert(bal_a + bal_b + inflight == 200u64)
+
+    // Live post-cut balances also conserve 200 (A=75, B=125).
+    let live_a = cut_law_balance_live(mut member_a.db)?
+    let live_b = cut_law_balance_live(mut member_b.db)?
+    assert(live_a == 75u64)
+    assert(live_b == 125u64)
+    assert(live_a + live_b == 200u64)
+
+    // Installed row persisted in owner reserved table; no open rows anywhere.
+    let Some(installed) = cut_owner_installed(mut owner_db, 1u64)? else {
+        fail("cut law 1: installed MultiCut row missing")
+    }
+    assert(installed.epoch == 1u64)
+    let Some(owner_st) = cut_owner_row(mut owner_db)? else {
+        fail("cut law 1: owner state missing")
+    }
+    assert(option.is_none(owner_st.open))
+    assert(owner_st.next_epoch == 2u64)
+    assert(option.is_none(option.unwrap(cut_member_row(member_a)?).open))
+    assert(option.is_none(option.unwrap(cut_member_row(member_b)?).open))
+
+    // Verify Wire 8-byte LE Epoched round-trip, payload budget, and G-134 fail-closed.
+    let encoded = result.unwrap(epoched_encode_wire(7u64, b"hello", false))
+    assert(list.len(encoded) == 13u64)
+    let decoded = result.unwrap(epoched_decode_wire(encoded))
+    assert(decoded.cut_epoch == 7u64)
+    assert(decoded.body == b"hello")
+    assert(
+        match epoched_encode_wire(7u64, b"hello", true) {
+            Error(Unavailable) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match epoched_decode_wire(b"short") {
+            Error(Malformed) => true,
+            _ => false,
+        },
+    )
+    let mut over_budget: Bytes = list.with_capacity(CUT_GROUP_MAX_PAYLOAD_BYTES + 1u64)
+    for _ in 0u64 .. CUT_GROUP_MAX_PAYLOAD_BYTES + 1u64 {
+        list.push(mut over_budget, 1u8)
+    }
+    assert(
+        match epoched_encode_wire(1u64, over_budget, false) {
+            Error(TooLarge) => true,
+            _ => false,
+        },
+    )
+
+    // Verify K=0 and K=65 return TooMany, and G-134 recording on cut_group_with returns Unavailable.
+    let empty_roster: List[Bytes] = list.new()
+    assert(
+        match cut_group_with(
+            mut owner_db,
+            c,
+            cut_group_config(b"owner"),
+            empty_roster,
+            5000u64,
+            scoped fn(_op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+                Error(Denied)
+            },
+            scoped fn(
+                _k: Bytes,
+                _a: places.ForkAt,
+                _m: CutMode,
+            ) -> Result[CutId, places.ForkRefused] waits {
+                Error(Unavailable)
+            },
+        ) {
+            Error(TooMany) => true,
+            _ => false,
+        },
+    )
+    let mut too_many_roster: List[Bytes] = list.with_capacity(65u64)
+    for i in 0u64 .. 65u64 {
+        let mut key: Bytes = list.with_capacity(8u64)
+        list.put_word_le(mut key, i)
+        list.push(mut too_many_roster, take key)
+    }
+    assert(
+        match cut_group_with(
+            mut owner_db,
+            c,
+            cut_group_config(b"owner"),
+            too_many_roster,
+            5000u64,
+            scoped fn(_op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+                Error(Denied)
+            },
+            scoped fn(
+                _k: Bytes,
+                _a: places.ForkAt,
+                _m: CutMode,
+            ) -> Result[CutId, places.ForkRefused] waits {
+                Error(Unavailable)
+            },
+        ) {
+            Error(TooMany) => true,
+            _ => false,
+        },
+    )
+    let mut rec_cfg = cut_group_config(b"owner")
+    rec_cfg.recording = true
+    assert(
+        match cut_group_with(
+            mut owner_db,
+            c,
+            rec_cfg,
+            roster,
+            5000u64,
+            scoped fn(_op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+                Error(Denied)
+            },
+            scoped fn(
+                _k: Bytes,
+                _a: places.ForkAt,
+                _m: CutMode,
+            ) -> Result[CutId, places.ForkRefused] waits {
+                Error(Unavailable)
+            },
+        ) {
+            Error(Unavailable) => true,
+            _ => false,
+        },
+    )
+
+    // K=1 single-member cut needs zero markers.
+    let mut solo = cut_law_member(c, r, b"S", 42u64, list.new(), list.new())?
+    let mut solo_roster: List[Bytes] = list.new()
+    list.push(mut solo_roster, b"S")
+    let mut markers_sent = 0u64
+    let solo_cut = match cut_group_with(
+        mut owner_db,
+        c,
+        cut_group_config(b"owner"),
+        solo_roster,
+        5000u64,
+        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            match view op {
+                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberCall(_key, req, _budget_ms) => {
+                    let prog = cut_member_handle_request(
+                        mut solo,
+                        req,
+                        scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {
+                            markers_sent += 1u64
+                        },
+                    )?
+                    let CutMemberDone(take s) = take prog else {
+                        return Error(Failed)
+                    }
+                    Ok(CutCallReply(LeafCut(take s)))
+                },
+            }
+        },
+        scoped fn(
+            parent_key: Bytes,
+            at: places.ForkAt,
+            _mode: CutMode,
+        ) -> Result[CutId, places.ForkRefused] waits {
+            let Version(v) = at else {
+                return Error(Unsupported)
+            }
+            Ok(cut_law_stub_cut_id(parent_key, v))
+        },
+    ) {
+        Ok(take mc) => take mc,
+        Error(_) => fail("cut law 1: K=1 cut failed"),
+    }
+    assert(markers_sent == 0u64)
+    assert(solo_cut.epoch == 2u64)
+    assert(list.len(solo_cut.members) == 1u64)
+
+    // Hub-of-Hubs: nested SubHubCut within depth <= 4 and leaves <= 64 succeeds;
+    // exceeding depth > 4 returns TooMany.
+    let mut sub_hub_roster: List[Bytes] = list.new()
+    list.push(mut sub_hub_roster, b"sub-hub")
+    let sub_at = store.Position(store: store.identity(solo.db), branch: 0u32, version: 1u64)
+    let nested_ok = cut_group_with(
+        mut owner_db,
+        c,
+        cut_group_config(b"owner"),
+        sub_hub_roster,
+        5000u64,
+        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            match view op {
+                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberCall(
+                    key,
+                    _req,
+                    _d,
+                ) => Ok(CutCallReply(SubHubCut(
+                    ShardCut(
+                        key: clone(key),
+                        at: sub_at,
+                        inflight: InflightLog(channels: list.new()),
+                    ),
+                    clone(solo_cut),
+                ))),
+            }
+        },
+        scoped fn(
+            parent_key: Bytes,
+            at: places.ForkAt,
+            _m: CutMode,
+        ) -> Result[CutId, places.ForkRefused] waits {
+            let Version(v) = at else {
+                return Error(Unsupported)
+            }
+            Ok(cut_law_stub_cut_id(parent_key, v))
+        },
+    )
+    let Ok(parent_mc) = take nested_ok else {
+        fail("cut law 1: nested Hub-of-Hubs cut failed")
+    }
+    assert(list.len(parent_mc.nested) == 1u64)
+    assert(parent_mc.epoch == 3u64)
+
+    let mut deep_cfg = cut_group_config(b"owner")
+    deep_cfg.depth = CUT_GROUP_MAX_DEPTH
+    let too_deep = cut_group_with(
+        mut owner_db,
+        c,
+        deep_cfg,
+        sub_hub_roster,
+        5000u64,
+        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            match view op {
+                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberCall(
+                    key,
+                    _req,
+                    _d,
+                ) => Ok(CutCallReply(SubHubCut(
+                    ShardCut(
+                        key: clone(key),
+                        at: sub_at,
+                        inflight: InflightLog(channels: list.new()),
+                    ),
+                    clone(solo_cut),
+                ))),
+            }
+        },
+        scoped fn(
+            parent_key: Bytes,
+            at: places.ForkAt,
+            _m: CutMode,
+        ) -> Result[CutId, places.ForkRefused] waits {
+            let Version(v) = at else {
+                return Error(Unsupported)
+            }
+            Ok(cut_law_stub_cut_id(parent_key, v))
+        },
+    )
+    assert(
+        match take too_deep {
+            Error(TooMany) => true,
+            _ => false,
+        },
+    )
+
+    // Concurrent cut while an epoch is open -> Busy.
+    let owner_state_tbl = store.table(
+        mut owner_db,
+        CUT_GROUP_OWNER_STATE_TABLE,
+        std.codec.key_u8(),
+        (std.codec.of() : std.codec.Codec[CutOwnerRow]),
+    )?
+    let open_busy = store.run(
+        mut owner_db,
+        None,
+        (store.copy_env(owner_state_tbl), sub_at),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            let open = CutOwnerOpen(
+                epoch: 99u64,
+                roster_digest: [1u8; 32],
+                owner_at: env.1,
+                phase: Phase1Collecting,
+                shards: list.new(),
+                nested: list.new(),
+            )
+            store.put(mut tx, env.0, 0u8, CutOwnerRow(next_epoch: 100u64, open: Some(take open)))
+        },
+    )?
+    let Committed(busy_done) = open_busy else {
+        fail("cut law 1: open_busy did not commit")
+    }
+    store.durable(mut owner_db, busy_done.ticket)?
+    assert(
+        match cut_group_with(
+            mut owner_db,
+            c,
+            cut_group_config(b"owner"),
+            solo_roster,
+            5000u64,
+            scoped fn(_op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+                Error(Denied)
+            },
+            scoped fn(
+                _k: Bytes,
+                _a: places.ForkAt,
+                _m: CutMode,
+            ) -> Result[CutId, places.ForkRefused] waits {
+                Error(Unavailable)
+            },
+        ) {
+            Error(Busy) => true,
+            _ => false,
+        },
+    )
+    let _ = take hand
+    Ok(())
+}
+
+// Law 2 (§5.4 S4): An uninstrumented member -> `Uninstrumented` and no member's epoch
+// row stays open; a deadline yields `Abandoned` and the next epoch succeeds; a member
+// `resolve_cut` refusal yields `Member(key, refusal)` and abandons cleanly.
+@test
+fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), store.Error] waits {
+    let (c, take hand) = provide.clock(1000000u64, 1000000u64)
+    let mut clock_hand = take hand
+    let mut owner_db = cut_law_owner_db(c, r)?
+
+    let mut in_a: List[Bytes] = list.new()
+    list.push(mut in_a, b"U")
+    let mut member_a = cut_law_member(c, r, b"A", 10u64, take in_a, list.new())?
+
+    // Part A: Uninstrumented member U answers Denied -> Uninstrumented(b"U"),
+    // and A's open epoch row MUST be cleared by abandonment.
+    let mut roster_u: List[Bytes] = list.new()
+    list.push(mut roster_u, b"A")
+    list.push(mut roster_u, b"U")
+    let uninst = cut_group_with(
+        mut owner_db,
+        c,
+        cut_group_config(b"owner"),
+        roster_u,
+        5000u64,
+        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            match view op {
+                CutMemberAbandon(key, epoch) => {
+                    if key == b"A" {
+                        result.unwrap(cut_member_abandon(mut member_a, epoch))
+                    }
+                    Ok(CutAbandonAck)
+                },
+                CutMemberCall(key, req, _budget) => if key == b"A" {
+                    let _ = cut_member_handle_request(
+                        mut member_a,
+                        req,
+                        scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                    )?
+                    let s = ShardCut(
+                        key: b"A",
+                        at: store.Position(
+                            store: store.identity(member_a.db),
+                            branch: 0u32,
+                            version: store.version(store.snapshot(member_a.db)),
+                        ),
+                        inflight: InflightLog(channels: list.new()),
+                    )
+                    Ok(CutCallReply(LeafCut(take s)))
+                } else {
+                    Error(Denied)
+                },
+            }
+        },
+        scoped fn(
+            parent_key: Bytes,
+            at: places.ForkAt,
+            _m: CutMode,
+        ) -> Result[CutId, places.ForkRefused] waits {
+            let Version(v) = at else {
+                return Error(Unsupported)
+            }
+            Ok(cut_law_stub_cut_id(parent_key, v))
+        },
+    )
+    assert(
+        match take uninst {
+            Error(Uninstrumented(who)) => who == b"U",
+            _ => false,
+        },
+    )
+    // Neither A nor owner may have an open epoch row.
+    assert(option.is_none(option.unwrap(cut_member_row(member_a)?).open))
+    assert(option.is_none(option.unwrap(cut_owner_row(mut owner_db)?).open))
+    assert(option.is_none(cut_owner_installed(mut owner_db, 1u64)?))
+    // Abandonment is idempotent.
+    cut_member_abandon(mut member_a, 1u64)?
+    assert(option.is_none(option.unwrap(cut_member_row(member_a)?).open))
+
+    // Part B: Marker deadline expires -> Abandoned(2), all open rows cleared, next epoch (3) succeeds.
+    let mut member_b = cut_law_member(c, r, b"B", 20u64, list.new(), list.new())?
+    let mut member_a2 = cut_law_member(c, r, b"A2", 10u64, list.new(), list.new())?
+    let mut roster_ab: List[Bytes] = list.new()
+    list.push(mut roster_ab, b"A2")
+    list.push(mut roster_ab, b"B")
+
+    let timed_out = cut_group_with(
+        mut owner_db,
+        c,
+        cut_group_config(b"owner"),
+        roster_ab,
+        2000u64,
+        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            match view op {
+                CutMemberAbandon(key, epoch) => {
+                    if key == b"A2" {
+                        result.unwrap(cut_member_abandon(mut member_a2, epoch))
+                    } else if key == b"B" {
+                        result.unwrap(cut_member_abandon(mut member_b, epoch))
+                    }
+                    Ok(CutAbandonAck)
+                },
+                CutMemberCall(key, req, _budget) => if key == b"A2" {
+                    let CutMemberDone(
+                        take s,
+                    ) = cut_member_handle_request(
+                        mut member_a2,
+                        req,
+                        scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                    )? else {
+                        return Error(Failed)
+                    }
+                    Ok(CutCallReply(LeafCut(take s)))
+                } else {
+                    clock.advance_to(mut clock_hand, host.mono_ns(c) + 3000000000u64)
+                    Error(Deadline)
+                },
+            }
+        },
+        scoped fn(
+            parent_key: Bytes,
+            at: places.ForkAt,
+            _m: CutMode,
+        ) -> Result[CutId, places.ForkRefused] waits {
+            let Version(v) = at else {
+                return Error(Unsupported)
+            }
+            Ok(cut_law_stub_cut_id(parent_key, v))
+        },
+    )
+    assert(
+        match take timed_out {
+            Error(Abandoned(2u64)) => true,
+            _ => false,
+        },
+    )
+    assert(option.is_none(option.unwrap(cut_owner_row(mut owner_db)?).open))
+    assert(option.is_none(option.unwrap(cut_member_row(member_a2)?).open))
+
+    // Next epoch (epoch 3) succeeds cleanly.
+    let next_ok = cut_group_with(
+        mut owner_db,
+        c,
+        cut_group_config(b"owner"),
+        roster_ab,
+        5000u64,
+        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            match view op {
+                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberCall(key, req, _budget) => if key == b"A2" {
+                    let CutMemberDone(
+                        take s,
+                    ) = cut_member_handle_request(
+                        mut member_a2,
+                        req,
+                        scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                    )? else {
+                        return Error(Failed)
+                    }
+                    Ok(CutCallReply(LeafCut(take s)))
+                } else {
+                    let CutMemberDone(
+                        take s,
+                    ) = cut_member_handle_request(
+                        mut member_b,
+                        req,
+                        scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                    )? else {
+                        return Error(Failed)
+                    }
+                    Ok(CutCallReply(LeafCut(take s)))
+                },
+            }
+        },
+        scoped fn(
+            parent_key: Bytes,
+            at: places.ForkAt,
+            _m: CutMode,
+        ) -> Result[CutId, places.ForkRefused] waits {
+            let Version(v) = at else {
+                return Error(Unsupported)
+            }
+            Ok(cut_law_stub_cut_id(parent_key, v))
+        },
+    )
+    let Ok(sealed) = take next_ok else {
+        fail("cut law 2: next epoch after Abandoned did not succeed")
+    }
+    assert(sealed.epoch == 3u64)
+    assert(list.len(sealed.members) == 2u64)
+
+    // Part C: Phase-2 resolve_cut refusal -> Member(b"B", SourceMissing), and
+    // phase-2 Target miss past resolution deadline -> Abandoned(5).
+    let member_fail = cut_group_with(
+        mut owner_db,
+        c,
+        cut_group_config(b"owner"),
+        roster_ab,
+        5000u64,
+        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            match view op {
+                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberCall(key, req, _budget) => if key == b"A2" {
+                    let CutMemberDone(
+                        take s,
+                    ) = cut_member_handle_request(
+                        mut member_a2,
+                        req,
+                        scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                    )? else {
+                        return Error(Failed)
+                    }
+                    Ok(CutCallReply(LeafCut(take s)))
+                } else {
+                    let CutMemberDone(
+                        take s,
+                    ) = cut_member_handle_request(
+                        mut member_b,
+                        req,
+                        scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                    )? else {
+                        return Error(Failed)
+                    }
+                    Ok(CutCallReply(LeafCut(take s)))
+                },
+            }
+        },
+        scoped fn(
+            parent_key: Bytes,
+            at: places.ForkAt,
+            _m: CutMode,
+        ) -> Result[CutId, places.ForkRefused] waits {
+            if parent_key == b"B" {
+                return Error(SourceMissing)
+            }
+            let Version(v) = at else {
+                return Error(Unsupported)
+            }
+            Ok(cut_law_stub_cut_id(parent_key, v))
+        },
+    )
+    assert(
+        match take member_fail {
+            Error(Member(who, SourceMissing)) => who == b"B",
+            _ => false,
+        },
+    )
+    assert(option.is_none(option.unwrap(cut_owner_row(mut owner_db)?).open))
+
+    let mut short_resolve = cut_group_config(b"owner")
+    short_resolve.resolution_deadline_ms = 100u64
+    short_resolve.resolve_retry_ms = 0u64
+    let resolve_timeout = cut_group_with(
+        mut owner_db,
+        c,
+        short_resolve,
+        roster_ab,
+        5000u64,
+        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            match view op {
+                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberCall(key, req, _budget) => if key == b"A2" {
+                    let CutMemberDone(
+                        take s,
+                    ) = cut_member_handle_request(
+                        mut member_a2,
+                        req,
+                        scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                    )? else {
+                        return Error(Failed)
+                    }
+                    Ok(CutCallReply(LeafCut(take s)))
+                } else {
+                    let CutMemberDone(
+                        take s,
+                    ) = cut_member_handle_request(
+                        mut member_b,
+                        req,
+                        scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                    )? else {
+                        return Error(Failed)
+                    }
+                    Ok(CutCallReply(LeafCut(take s)))
+                },
+            }
+        },
+        scoped fn(
+            _parent_key: Bytes,
+            _at: places.ForkAt,
+            _m: CutMode,
+        ) -> Result[CutId, places.ForkRefused] waits {
+            clock.advance_to(mut clock_hand, host.mono_ns(c) + 200000000u64)
+            Error(Target(VersionAbsent))
+        },
+    )
+    assert(
+        match take resolve_timeout {
+            Error(Abandoned(5u64)) => true,
+            _ => false,
+        },
+    )
+    assert(option.is_none(option.unwrap(cut_owner_row(mut owner_db)?).open))
+    Ok(())
+}
+
+// Law 3 (§5.4 S4): Receive rule — an `Epoched{e}` message reaching a member before
+// its local cut forces the local cut BEFORE delivery so the post-cut message is NOT
+// in that member's cut state and NOT in `inflight`, while still conserving total tokens.
+@test
+fn cut_group_receive_rule_excludes_post_cut_message(r: Random) -> Result[(), store.Error] waits {
+    let (c, take _hand) = provide.clock(1000000u64, 1000000u64)
+    let mut owner_db = cut_law_owner_db(c, r)?
+
+    let mut in_a: List[Bytes] = list.new()
+    list.push(mut in_a, b"B")
+    let mut out_a: List[Bytes] = list.new()
+    list.push(mut out_a, b"B")
+    let mut member_a = cut_law_member(c, r, b"A", 100u64, take in_a, take out_a)?
+
+    let mut in_b: List[Bytes] = list.new()
+    list.push(mut in_b, b"A")
+    let mut out_b: List[Bytes] = list.new()
+    list.push(mut out_b, b"A")
+    let mut member_b = cut_law_member(c, r, b"B", 50u64, take in_b, take out_b)?
+
+    let mut roster: List[Bytes] = list.new()
+    list.push(mut roster, b"A")
+    list.push(mut roster, b"B")
+
+    let mut b_markers_to_a: List[CutMarker] = list.new()
+    let mut shard_a: Option[ShardCut] = None
+
+    let cut = match cut_group_with(
+        mut owner_db,
+        c,
+        cut_group_config(b"owner"),
+        roster,
+        5000u64,
+        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            match view op {
+                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberCall(key, req, _budget) => if key == b"A" {
+                    // 1. A receives CutRequest(1) and takes its local cut at balance=100.
+                    let prog_a = cut_member_handle_request(
+                        mut member_a,
+                        req,
+                        scoped fn(_to: Bytes, take _marker: CutMarker) -> () waits {},
+                    )?
+                    assert(
+                        match prog_a {
+                            CutMemberWaiting => true,
+                            CutMemberDone(_) => false,
+                        },
+                    )
+                    // 2. After its local cut, A deducts 40 and sends Epoched{cut_epoch: 1, body: 40}.
+                    let _ = result.unwrap(cut_law_adjust_balance(mut member_a.db, 40u64, false))
+                    let post_msg = cut_member_send(member_a, cut_law_encode_amount(40u64))?
+                    assert(post_msg.cut_epoch == 1u64)
+
+                    // 3. CRITICAL: Epoched{1, 40} arrives at B BEFORE B has received CutRequest(1) or any marker!
+                    // Receive rule MUST force B's local cut at balance=50 BEFORE applying +40,
+                    // AND count channel A->B as marked (not recorded in inflight).
+                    let early_done = cut_member_on_epoched(
+                        mut member_b,
+                        b"A",
+                        take post_msg,
+                        scoped fn(to: Bytes, take marker: CutMarker) -> () waits {
+                            assert(to == b"A")
+                            list.push(mut b_markers_to_a, take marker)
+                        },
+                        cut_law_deliver_credit,
+                    )?
+                    assert(option.is_some(early_done))
+                    // Deliver B's marker to A so A completes phase 1.
+                    let marks = replace(mut b_markers_to_a, list.new())
+                    for take m in take marks {
+                        let done_a = cut_member_on_marker(
+                            mut member_a,
+                            take m,
+                            scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                        )?
+                        if let Some(take s) = take done_a {
+                            shard_a = Some(take s)
+                        }
+                    }
+                    Ok(CutCallReply(LeafCut(option.unwrap(replace(mut shard_a, None)))))
+                } else {
+                    // 4. CutRequest(1) arrives at B AFTER B already cut via receive rule.
+                    let CutMemberDone(
+                        take s,
+                    ) = cut_member_handle_request(
+                        mut member_b,
+                        req,
+                        scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
+                    )? else {
+                        return Error(Failed)
+                    }
+                    Ok(CutCallReply(LeafCut(take s)))
+                },
+            }
+        },
+        scoped fn(
+            parent_key: Bytes,
+            at: places.ForkAt,
+            _m: CutMode,
+        ) -> Result[CutId, places.ForkRefused] waits {
+            let Version(v) = at else {
+                return Error(Unsupported)
+            }
+            Ok(cut_law_stub_cut_id(parent_key, v))
+        },
+    ) {
+        Ok(take mc) => take mc,
+        Error(_) => fail("cut law 3: receive-rule cut failed"),
+    }
+
+    // B's cut snapshot at p_B MUST still be 50 (the post-cut Epoched{1} message of 40 is NOT in B's cut state).
+    let snap_a = clone(option.unwrap(map.get(member_a.cut_snapshots, 1u64)))
+    let snap_b = clone(option.unwrap(map.get(member_b.cut_snapshots, 1u64)))
+    let cut_a = cut_law_balance_at(mut member_a.db, take snap_a)?
+    let cut_b = cut_law_balance_at(mut member_b.db, take snap_b)?
+    assert(cut_a == 100u64)
+    assert(cut_b == 50u64)
+    // Post-cut message is NOT recorded in inflight.
+    assert(cut_law_inflight_sum(cut.members) == 0u64)
+    assert(cut_a + cut_b + cut_law_inflight_sum(cut.members) == 150u64)
+
+    // Live state AFTER the cut MUST reflect the delivered 40-token transfer (A=60, B=90).
+    let live_a = cut_law_balance_live(mut member_a.db)?
+    let live_b = cut_law_balance_live(mut member_b.db)?
+    assert(live_a == 60u64)
+    assert(live_b == 90u64)
+    Ok(())
+}
