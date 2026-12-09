@@ -25,9 +25,17 @@ impl Cx<'_, '_, '_> {
                 b
             }
         };
+        let mut storage = None;
         if let Some(id) = self.drop_id(ty)
-            && v.is_some()
+            && let Some(from) = v
         {
+            // A taken local bound to its value hands over its own storage. Joined
+            // as is, the parameter would alias the local on this edge only, and
+            // the local's flag-guarded cleanup could not tell the paths apart: the
+            // edge moves the value into storage of its own.
+            if self.joins[j].destination.is_none() && self.local_storage(from) {
+                storage = Some(id);
+            }
             debug_assert!(
                 {
                     let held = self.owners.iter().any(|owner| {
@@ -52,10 +60,23 @@ impl Cx<'_, '_, '_> {
                 self.copy_to(to, from, id, n);
                 Some(self.pointer(to, n))
             }
+            (None, Some(from)) => match storage {
+                Some(id) => Some(self.snapshot(from, id, n)),
+                None => v,
+            },
             _ => v,
         };
         let args: Vec<ValueId> = value.into_iter().collect();
         self.jump(blk, &args, n);
+    }
+    /// `v` is the storage of an owning local bound to its value (a `let` of a joined
+    /// or returned value, or a `take` parameter), which `take` yields as is.
+    fn local_storage(&self, v: ValueId) -> bool {
+        self.owners.iter().any(|owner| {
+            matches!(owner, cleanup::Owner::Slot(slot)
+                if self.var(*slot).own.is_some()
+                && matches!(self.var(*slot).binding, Binding::Value(Some(p)) if p == v))
+        })
     }
     /// Continue at join `j`, if any edge reached it; its parameter is the joined value.
     pub(super) fn land(&mut self, j: usize) -> Option<ValueId> {

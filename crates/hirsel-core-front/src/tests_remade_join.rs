@@ -71,6 +71,12 @@ fn map_repro(flag_a: bool, flag_b: bool, take target: String, take body: String)
     Ok(map.len(m))
 }
 "#;
+    lower_and_check(source);
+}
+
+/// Lower every `app@1` function of `source`, then check the module with `wf::module`
+/// and through `specialize_view_unit`, `share_slots` and `residue::specialize_unit`.
+fn lower_and_check(source: &str) {
     let (index, modules) = program_inputs(source);
     let program = Program::declare(&index, &modules);
     assert!(
@@ -192,28 +198,7 @@ fn run(take source: String, take arg: String) -> u64 {
     n + again + prepared.allowance
 }
 "#;
-    let (index, modules) = program_inputs(source);
-    let program = Program::declare(&index, &modules);
-    assert!(
-        program.refusals.is_empty() && program.gaps.is_empty(),
-        "{:?} {:?}",
-        program.refusals,
-        program.gaps
-    );
-    let mut emitter = Emitter::new();
-    for (f, fd) in program.fns.iter().enumerate() {
-        if !fd.path.package_is("app", "1") {
-            continue;
-        }
-        let check = program.check_lower(f, &mut emitter);
-        assert!(
-            check.refusals.is_empty() && check.gaps.is_empty(),
-            "{}: {check:?}",
-            fd.path
-        );
-    }
-    emitter.seal();
-    passes_unit_pipeline(emitter.module);
+    lower_and_check(source);
 }
 
 /// Runs the emission pipeline a native unit takes, checking the module after each
@@ -237,4 +222,52 @@ fn passes_unit_pipeline(module: hirsel_core_ir::Module) {
     }
     wf::specialized_unit(&shared, &imported).unwrap();
     hirsel_core_ir::residue::specialize_unit(&mut shared, &imported);
+}
+
+/// Bug (Runtime 9496, `platform@1/launcher/handle`): a guarded arm's `take recipe_refusal`
+/// joined the local's own storage, so `refusal` aliased `recipe_refusal` on that edge only.
+/// `match take refusal` moved the payload out of that storage, and the failure edge of the
+/// arm's `list.push` dropped `recipe_refusal` under its flag, which cannot tell the edges
+/// apart: `drops *v.case1.0 where it may be dropped already`. A taken local joins in storage
+/// of its own; `relay` is the same through an `if` join of a `take` parameter.
+#[test]
+fn guarded_take_of_local_into_join_then_match_take_then_failure_edge_passes_wf() {
+    let source = r#"
+type Refusal =
+    Held
+    | Image(String)
+
+type Event =
+    Refused(String, Refusal)
+    | Launched(String)
+
+fn push_event(mut out: List[Event], take e: Event) {
+    list.push(mut out, take e)
+}
+
+fn handle(a: bool, b: bool, n: u64, take child: String) -> List[Event] {
+    let mut out: List[Event] = list.new()
+    let recipe_refusal: Option[Refusal] = if a { Some(Image(string.from("bad recipe"))) } else { None }
+    let refusal = match n {
+        0 => Some(Held),
+        _ if option.is_some(recipe_refusal) => take recipe_refusal,
+        _ => if b { None } else { Some(Held) },
+    }
+    match take refusal {
+        Some(take why) => push_event(mut out, Refused(take child, take why)),
+        None => push_event(mut out, Launched(take child)),
+    }
+    take out
+}
+
+fn relay(c: bool, take spare: Refusal, mut out: List[Event]) {
+    let held: Option[Refusal] = if c { Some(take spare) } else { None }
+    let picked = if c { take held } else { Some(Held) }
+    match take picked {
+        Some(take why) => push_event(mut out, Refused(string.from("relay"), take why)),
+        None => {},
+    }
+}
+"#;
+    lower_and_check(source);
 }
