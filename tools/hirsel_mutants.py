@@ -58,6 +58,16 @@ ALLOWLIST: tuple[HirselMutantTarget, ...] = (
         package="core/programs/store",
         exact=("store@1/store/test_l70_cache_overlap",),
     ),
+    HirselMutantTarget(
+        name="store-s3fifo",
+        file="core/programs/store/store-s3fifo.hirsel",
+        package="core/programs/store",
+        exact=(
+            "store@1/store/test_s3fifo_nvme_pins",
+            "store@1/store/test_s3fifo_nvme_unlink_failure",
+        ),
+        functions=("s3fifo_step",),
+    ),
 )
 
 TARGETS_BY_NAME = {target.name: target for target in ALLOWLIST}
@@ -226,10 +236,14 @@ def generate_mutants(source: str, *, functions: tuple[str, ...] = ()) -> list[Mu
                                 )
                             )
 
+        # A multi-line signature stays at depth 0 until its body opens, so the
+        # function ends only when a line closes the body.
+        opened = brace_depth > 0 or "{" in code
         brace_depth += code.count("{") - code.count("}")
         if brace_depth <= 0:
             brace_depth = 0
-            in_fn = None
+            if opened:
+                in_fn = None
 
     return mutants
 

@@ -1,0 +1,456 @@
+// STORE-SPEC §13.2: the S3-FIFO policy the RAM cache and the NVMe tier share
+// (SOSP '23 Algorithm 1). It holds each entry's charge, frequency and queue
+// place, and the owner holds the payload. A key in small moves to main once
+// hit at least twice after insertion (`frequency > 1`), with its frequency
+// reset to 0. Main's front loses one frequency per pass. A key evicted from
+// small leaves a ghost, so its next admission goes to main.
+//
+// Pins are batch-scoped: a pin stamps the entry with the current batch, so a
+// second pin in one batch is the same pin, and ending the batch releases every
+// pin at once. A pinned entry keeps its queue place and is never a victim.
+type TieredFifo[T: plain]: send {
+    queue: List[T],
+    head: u64
+}
+
+fn tiered_fifo[T: plain]() -> TieredFifo[T] {
+    TieredFifo(queue: list.new(), head: 0)
+}
+
+pub fn tiered_fifo_len[T: plain](fifo: TieredFifo[T]) -> u64 {
+    list.len(fifo.queue) - fifo.head
+}
+
+fn tiered_fifo_space[T: plain](mut fifo: TieredFifo[T]) -> Result[(), Capacity] {
+    let n = list.len(fifo.queue)
+    if n == list.capacity(fifo.queue) && fifo.head >= n - fifo.head {
+        let left = n - fifo.head
+        list.copy_within(mut fifo.queue, fifo.head, 0, left)
+        list.truncate(mut fifo.queue, left)
+        fifo.head = 0
+    }
+    list.try_reserve(mut fifo.queue, 1)
+}
+
+fn tiered_fifo_front[T: plain](fifo: TieredFifo[T]) -> T {
+    fifo.queue[fifo.head]
+}
+
+fn tiered_fifo_remove[T: plain](mut fifo: TieredFifo[T]) {
+    fifo.head += 1
+}
+
+// One entry's policy state. `mark` is the owner's own word (the NVMe index
+// keeps the directory listing that last saw the file there).
+type S3Slot: send {
+    size: u64,
+    serial: u64,
+    mark: u64,
+    frequency: u8,
+    small: bool,
+    pin: u64
+}
+
+pub type S3Fifo[K: key + plain]: send {
+    slots: Map[K, S3Slot],
+    // Queue rows are (key, serial): a row whose serial no longer matches the
+    // key's slot was left by a forgotten entry and is skipped.
+    small: TieredFifo[(K, u64)],
+    main: TieredFifo[(K, u64)],
+    ghosts: TieredFifo[(K, u64)],
+    ghost_numbers: Map[K, u64],
+    ghost_limit: u64,
+    slot_limit: u64,
+    small_limit: u64,
+    serial: u64,
+    used: u64,
+    small_bytes: u64,
+    small_slots: u64,
+    // The current pin batch, and how many live entries it pins (in all, and
+    // in small), so eviction knows without a scan whether a victim exists.
+    batch: u64,
+    pinned: u64,
+    small_pinned: u64
+}
+
+// What one eviction found: a victim (its key and charge, already unlinked by
+// the owner and uncharged here), only pinned entries, or no entries.
+pub type S3Evict[K] = Evicted(K, u64) | AllPinned | Vacant
+
+// One step of the policy: it moved a queue row, or ended as `S3Evict` does.
+pub type S3Step[K] = Moved | Ended(S3Evict[K])
+
+// `slot_limit` entries and `ghost_limit` ghost keys at most, so the owner's
+// caps bound every table here.
+pub fn s3fifo_new[K: key + plain](
+    small_limit: u64,
+    slot_limit: u64,
+    ghost_limit: u64,
+) -> S3Fifo[K] {
+    S3Fifo(
+        slots: map.new(),
+        small: tiered_fifo(),
+        main: tiered_fifo(),
+        ghosts: tiered_fifo(),
+        ghost_numbers: map.new(),
+        ghost_limit: ghost_limit,
+        slot_limit: slot_limit,
+        small_limit: small_limit,
+        serial: 1,
+        used: 0,
+        small_bytes: 0,
+        small_slots: 0,
+        batch: 1,
+        pinned: 0,
+        small_pinned: 0,
+    )
+}
+
+pub fn s3fifo_len[K: key + plain](policy: S3Fifo[K]) -> u64 {
+    map.len(policy.slots)
+}
+
+pub fn s3fifo_size[K: key + plain](policy: S3Fifo[K], key: K) -> Option[u64] {
+    match map.get(policy.slots, key) {
+        Some(slot) => Some(slot.size),
+        None => None,
+    }
+}
+
+pub fn s3fifo_ghost_held[K: key + plain](policy: S3Fifo[K], key: K) -> bool {
+    map.contains(policy.ghost_numbers, key)
+}
+
+pub fn s3fifo_pinned[K: key + plain](policy: S3Fifo[K], key: K) -> bool {
+    let batch = policy.batch
+    match map.get(policy.slots, key) {
+        Some(slot) => slot.pin == batch,
+        None => false,
+    }
+}
+
+// A served hit counts toward the key's frequency, capped at 3.
+pub fn s3fifo_touch[K: key + plain](mut policy: S3Fifo[K], key: K) {
+    let _ = map.update(
+        mut policy.slots,
+        key,
+        scoped fn(mut slot: S3Slot) {
+            if slot.frequency < 3 {
+                slot.frequency += 1
+            }
+        },
+    )
+}
+
+// Pins a held key for the current batch. A second pin in the batch is the same
+// pin. False when the key is not held.
+pub fn s3fifo_pin[K: key + plain](mut policy: S3Fifo[K], key: K) -> bool {
+    let batch = policy.batch
+    let fresh = map.update(
+        mut policy.slots,
+        key,
+        scoped fn(mut slot: S3Slot) -> Option[bool] {
+            if slot.pin == batch {
+                None
+            } else {
+                slot.pin = batch
+                Some(slot.small)
+            }
+        },
+    )
+    match fresh {
+        Some(Some(small)) => {
+            policy.pinned += 1
+            if small {
+                policy.small_pinned += 1
+            }
+            true
+        },
+        Some(None) => true,
+        None => false,
+    }
+}
+
+// Ends the current pin batch: every pin it made is released at once.
+pub fn s3fifo_unpin_all[K: key + plain](mut policy: S3Fifo[K]) {
+    policy.batch += 1
+    policy.pinned = 0
+    policy.small_pinned = 0
+}
+
+// Sets the owner's mark on a held key.
+pub fn s3fifo_mark[K: key + plain](mut policy: S3Fifo[K], key: K, mark: u64) {
+    let _ = map.update(
+        mut policy.slots,
+        key,
+        scoped fn(mut slot: S3Slot) {
+            slot.mark = mark
+        },
+    )
+}
+
+// The keys whose mark is not `mark`.
+pub fn s3fifo_unmarked[K: key + plain](
+    policy: S3Fifo[K],
+    mark: u64,
+) -> Result[List[K], types.Failure] {
+    let mut keys: List[K] = list.new()
+    types.capacity(list.try_reserve(mut keys, map.len(policy.slots)))?
+    for (key, slot) in policy.slots {
+        if slot.mark != mark {
+            list.push(mut keys, clone(key))
+        }
+    }
+    Ok(take keys)
+}
+
+// Drops a key and its charge without a victim choice (the owner discarded it,
+// or found it gone). Its queue row stays until a pass skips it.
+pub fn s3fifo_forget[K: key + plain](mut policy: S3Fifo[K], key: K) -> Option[u64] {
+    let Some(slot) = map.remove(mut policy.slots, key) else {
+        return None
+    }
+    s3fifo_uncharge(mut policy, slot)
+    Some(slot.size)
+}
+
+fn s3fifo_uncharge[K: key + plain](mut policy: S3Fifo[K], slot: S3Slot) {
+    policy.used -= slot.size
+    let pinned = slot.pin == policy.batch
+    if pinned {
+        policy.pinned -= 1
+    }
+    if slot.small {
+        policy.small_bytes -= slot.size
+        policy.small_slots -= 1
+        if pinned {
+            policy.small_pinned -= 1
+        }
+    }
+}
+
+fn s3fifo_ghost[K: key + plain](mut policy: S3Fifo[K], key: K) {
+    if policy.ghost_limit == 0 {
+        return
+    }
+    let serial = policy.serial
+    if tiered_fifo_len(policy.ghosts) >= policy.ghost_limit {
+        let (old_key, earlier) = tiered_fifo_front(policy.ghosts)
+        tiered_fifo_remove(mut policy.ghosts)
+        let current = match map.get(policy.ghost_numbers, old_key) {
+            Some(number) => number == earlier,
+            None => false,
+        }
+        if current {
+            let _ = map.remove(mut policy.ghost_numbers, old_key)
+        }
+    }
+    if let Error(_) = tiered_fifo_space(mut policy.ghosts) {
+        return
+    }
+    if let Error(_) = map.try_reserve(mut policy.ghost_numbers, 1) {
+        return
+    }
+    policy.serial += 1
+    map.insert(mut policy.ghost_numbers, key, serial)
+    list.push(mut policy.ghosts.queue, (key, serial))
+}
+
+// Drops the queue rows forgotten keys left, once they outnumber the live rows,
+// so the queues stay within twice the slot limit.
+fn s3fifo_compact[K: key + plain](mut policy: S3Fifo[K]) {
+    let rows = tiered_fifo_len(policy.small) + tiered_fifo_len(policy.main)
+    if rows <= 2 * map.len(policy.slots) + 64 {
+        return
+    }
+    s3fifo_compact_queue(mut policy.small, policy.slots)
+    s3fifo_compact_queue(mut policy.main, policy.slots)
+}
+
+fn s3fifo_compact_queue[K: key + plain](mut fifo: TieredFifo[(K, u64)], slots: Map[K, S3Slot]) {
+    let mut kept = 0u64
+    let n = list.len(fifo.queue)
+    for at in fifo.head .. n {
+        let (key, serial) = fifo.queue[at]
+        let live = match map.get(slots, key) {
+            Some(slot) => slot.serial == serial,
+            None => false,
+        }
+        if live {
+            fifo.queue[kept] = (key, serial)
+            kept += 1
+        }
+    }
+    list.truncate(mut fifo.queue, kept)
+    fifo.head = 0
+}
+
+// Admits `key` with charge `size`: a ghost key enters main and any other key
+// small. A key already held keeps its place and takes the new charge.
+pub fn s3fifo_admit[K: key + plain](
+    mut policy: S3Fifo[K],
+    key: K,
+    size: u64,
+    mark: u64,
+) -> Result[(), types.Failure] {
+    let previous = map.update(
+        mut policy.slots,
+        key,
+        scoped fn(mut slot: S3Slot) -> (u64, bool) {
+            let earlier = slot.size
+            slot.size = size
+            slot.mark = mark
+            (earlier, slot.small)
+        },
+    )
+    if let Some((earlier, small)) = previous {
+        policy.used = policy.used - earlier + size
+        if small {
+            policy.small_bytes = policy.small_bytes - earlier + size
+        }
+        return Ok(())
+    }
+    if map.len(policy.slots) >= policy.slot_limit {
+        return Error(Full(Allocation(Capacity(requested: 1, available: 0))))
+    }
+    s3fifo_compact(mut policy)
+    types.capacity(map.try_reserve(mut policy.slots, 1))?
+    let ghost = map.contains(policy.ghost_numbers, key)
+    if ghost {
+        types.capacity(tiered_fifo_space(mut policy.main))?
+    } else {
+        types.capacity(tiered_fifo_space(mut policy.small))?
+    }
+    let serial = policy.serial
+    policy.serial += 1
+    if ghost {
+        let _ = map.remove(mut policy.ghost_numbers, key)
+        list.push(mut policy.main.queue, (key, serial))
+    } else {
+        policy.small_bytes += size
+        policy.small_slots += 1
+        list.push(mut policy.small.queue, (key, serial))
+    }
+    policy.used += size
+    map.insert(
+        mut policy.slots,
+        key,
+        S3Slot(size, serial, mark, frequency: 0, small: !ghost, pin: 0),
+    )
+    Ok(())
+}
+
+// One policy step over the queue S3-FIFO picks (the RAM cache counts a
+// promotion as progress, so it evicts one step at a time). Only a queue holding an
+// unpinned entry is picked, so pinned entries in small never hide main's
+// victims. A victim stays queued and charged until `unlink` returns Ok; an
+// unlink error leaves the policy as it was.
+pub fn s3fifo_step[K: key + plain](
+    mut policy: S3Fifo[K],
+    unlink: scoped fn(K) -> Result[(), types.Failure] waits,
+) -> Result[S3Step[K], types.Failure] waits {
+    let live = map.len(policy.slots)
+    if live == 0 {
+        return Ok(Ended(Vacant))
+    }
+    let small_free = policy.small_slots > policy.small_pinned
+    let main_free = live - policy.small_slots > policy.pinned - policy.small_pinned
+    if !small_free && !main_free {
+        return Ok(Ended(AllPinned))
+    }
+    let from_small = small_free && (policy.small_bytes > policy.small_limit || !main_free)
+    let (key, serial) = if from_small {
+        tiered_fifo_front(policy.small)
+    } else {
+        tiered_fifo_front(policy.main)
+    }
+    let found = match map.get(policy.slots, key) {
+        Some(slot) => Some(clone(slot)),
+        None => None,
+    }
+    let current = match found {
+        Some(slot) => slot.serial == serial && slot.small == from_small,
+        None => false,
+    }
+    if !current {
+        if from_small {
+            tiered_fifo_remove(mut policy.small)
+        } else {
+            tiered_fifo_remove(mut policy.main)
+        }
+        return Ok(Moved)
+    }
+    let slot = option.unwrap(found)
+    let batch = policy.batch
+    if slot.pin == batch {
+        if from_small {
+            types.capacity(tiered_fifo_space(mut policy.small))?
+            tiered_fifo_remove(mut policy.small)
+            list.push(mut policy.small.queue, (key, serial))
+        } else {
+            types.capacity(tiered_fifo_space(mut policy.main))?
+            tiered_fifo_remove(mut policy.main)
+            list.push(mut policy.main.queue, (key, serial))
+        }
+        return Ok(Moved)
+    }
+    if from_small && slot.frequency > 1 {
+        types.capacity(tiered_fifo_space(mut policy.main))?
+        tiered_fifo_remove(mut policy.small)
+        policy.small_bytes -= slot.size
+        policy.small_slots -= 1
+        let _ = map.update(
+            mut policy.slots,
+            key,
+            scoped fn(mut held: S3Slot) {
+                held.small = false
+                held.frequency = 0
+            },
+        )
+        list.push(mut policy.main.queue, (key, serial))
+        return Ok(Moved)
+    }
+    if !from_small && slot.frequency != 0 {
+        types.capacity(tiered_fifo_space(mut policy.main))?
+        tiered_fifo_remove(mut policy.main)
+        let _ = map.update(
+            mut policy.slots,
+            key,
+            scoped fn(mut held: S3Slot) {
+                held.frequency -= 1
+            },
+        )
+        list.push(mut policy.main.queue, (key, serial))
+        return Ok(Moved)
+    }
+    unlink(key)?
+    if from_small {
+        tiered_fifo_remove(mut policy.small)
+    } else {
+        tiered_fifo_remove(mut policy.main)
+    }
+    let _ = map.remove(mut policy.slots, key)
+    s3fifo_uncharge(mut policy, slot)
+    if from_small {
+        s3fifo_ghost(mut policy, key)
+    }
+    Ok(Ended(Evicted(key, slot.size)))
+}
+
+// Steps until one victim is evicted, or no unpinned entry is left.
+pub fn s3fifo_evict_one[K: key + plain](
+    mut policy: S3Fifo[K],
+    unlink: scoped fn(K) -> Result[(), types.Failure] waits,
+) -> Result[S3Evict[K], types.Failure] waits {
+    // Each live entry passes main at most four times (frequency 3 down to 0)
+    // and small once, and each stale row is skipped once.
+    let rounds = 5 * (tiered_fifo_len(policy.small) + tiered_fifo_len(policy.main)) + 1
+    let mut left = rounds
+    while left != 0 limit rounds {
+        left -= 1
+        if let Ended(ended) = s3fifo_step(mut policy, unlink)? {
+            return Ok(ended)
+        }
+    }
+    Ok(AllPinned)
+}

@@ -12,56 +12,39 @@ const PACK_CACHE_GENERATION: String = "generation"
 // The span end that names a whole pack object, whatever its length.
 pub const PACK_CACHE_WHOLE: u64 = 18446744073709551615u64
 
-// The index holds at most this much RAM: 128 bytes for each tracked file and
-// each ghost key, at most PACK_CACHE_FILES files and PACK_CACHE_GHOSTS ghosts.
+// The index's RAM (§13.2): at most PACK_CACHE_FILES files and
+// PACK_CACHE_GHOSTS ghost keys, so that every table of it (the S3-FIFO slots,
+// queues and ghosts, and the span lists) fits PACK_CACHE_INDEX_BYTES in all.
 pub const PACK_CACHE_INDEX_BYTES: u64 = 2097152
 
-const PACK_CACHE_FILES: u64 = 12288
+pub const PACK_CACHE_FILES: u64 = 3072
 
-const PACK_CACHE_GHOSTS: u64 = 4096
+pub const PACK_CACHE_GHOSTS: u64 = 1024
 
 // A cached file: the pack's (seq, epoch, digest) and its span [lo, hi), or
 // (0, PACK_CACHE_WHOLE) for the whole object.
 pub type PackCacheKey = (u64, u64, u64, u64, u64)
 
-type PackCacheFile: send {
-    size: u64,
-    serial: u64,
-    frequency: u8,
-    small: bool,
-    walk: u64
-}
-
+// The index's S3-FIFO policy holds each file's size, and its mark is the
+// directory listing that last saw the file.
 pub type PackCacheIndex: send {
     cache: ObjectsCache,
-    files: Map[PackCacheKey, PackCacheFile],
+    policy: S3Fifo[PackCacheKey],
     spans: Map[(u64, u64, u64), List[(u64, u64)]],
-    small: TieredFifo[(PackCacheKey, u64)],
-    main: TieredFifo[(PackCacheKey, u64)],
-    ghosts: TieredFifo[(PackCacheKey, u64)],
-    ghost_numbers: Map[PackCacheKey, u64],
-    pinned: List[PackCacheKey],
-    serial: u64,
-    used: u64,
-    small_bytes: u64,
     generation: u64,
     synced: bool,
     walks: u64
 }
 
+// What making room found: the bytes fit, only pinned files are left to evict,
+// or the request is larger than the capacity beside the staged bytes.
+pub type PackCacheRoom = Room | Pinned | Exhausted
+
 pub fn pack_cache_index(cache: ObjectsCache) -> PackCacheIndex {
     PackCacheIndex(
         cache,
-        files: map.new(),
+        policy: s3fifo_new(cache.capacity_bytes / 10, PACK_CACHE_FILES, PACK_CACHE_GHOSTS),
         spans: map.new(),
-        small: tiered_fifo(),
-        main: tiered_fifo(),
-        ghosts: tiered_fifo(),
-        ghost_numbers: map.new(),
-        pinned: list.new(),
-        serial: 1,
-        used: 0,
-        small_bytes: 0,
         generation: 0,
         synced: false,
         walks: 0,
@@ -74,7 +57,7 @@ pub fn pack_cache_walks(index: PackCacheIndex) -> u64 {
 }
 
 pub fn pack_cache_used(index: PackCacheIndex) -> u64 {
-    index.used
+    index.policy.used
 }
 
 pub fn pack_cache_key(item: pages.HistoryRef, lo: u64, hi: u64) -> PackCacheKey {
@@ -182,50 +165,35 @@ pub fn pack_cache_covering(
 
 // The size the index recorded for a file.
 pub fn pack_cache_bytes(index: PackCacheIndex, key: PackCacheKey) -> Option[u64] {
-    match map.get(index.files, key) {
-        Some(entry) => Some(entry.size),
-        None => None,
-    }
+    s3fifo_size(index.policy, key)
 }
 
 // A served read counts toward the file's S3-FIFO frequency, capped at 3.
 pub fn pack_cache_touch(mut index: PackCacheIndex, key: PackCacheKey) {
-    let _ = map.update(
-        mut index.files,
-        key,
-        scoped fn(mut entry: PackCacheFile) {
-            if entry.frequency < 3 {
-                entry.frequency += 1
-            }
-        },
-    )
+    s3fifo_touch(mut index.policy, key)
 }
 
 // The pager pins every file its current batch reads or writes, so making room
-// for a later window of the batch never evicts an earlier one.
+// for a later window of the batch never evicts an earlier one. A file pinned
+// twice in one batch holds one pin.
 pub fn pack_cache_pin(mut index: PackCacheIndex, key: PackCacheKey) {
-    if list.contains(index.pinned, key) {
-        return
-    }
-    if let Ok(()) = list.try_reserve(mut index.pinned, 1) {
-        list.push(mut index.pinned, key)
-    }
+    let _ = s3fifo_pin(mut index.policy, key)
 }
 
+// Ends the pager batch: every pin it made is released at once.
 pub fn pack_cache_unpin_all(mut index: PackCacheIndex) {
-    list.clear(mut index.pinned)
+    s3fifo_unpin_all(mut index.policy)
 }
 
 // Drops a file from the index without touching the directory: it was
 // discarded, or another owner removed it.
 pub fn pack_cache_forget(mut index: PackCacheIndex, key: PackCacheKey) {
-    let Some(entry) = map.remove(mut index.files, key) else {
-        return
+    if let Some(_) = s3fifo_forget(mut index.policy, key) {
+        pack_cache_unspan(mut index, key)
     }
-    index.used -= entry.size
-    if entry.small {
-        index.small_bytes -= entry.size
-    }
+}
+
+fn pack_cache_unspan(mut index: PackCacheIndex, key: PackCacheKey) {
     let (seq, epoch, digest, lo, hi) = key
     let object = (seq, epoch, digest)
     let emptied = map.update(
@@ -248,30 +216,6 @@ pub fn pack_cache_forget(mut index: PackCacheIndex, key: PackCacheKey) {
     }
 }
 
-fn pack_cache_ghost(mut index: PackCacheIndex, key: PackCacheKey) {
-    let serial = index.serial
-    if tiered_fifo_len(index.ghosts) == PACK_CACHE_GHOSTS {
-        let (old_key, earlier) = tiered_fifo_front(index.ghosts)
-        tiered_fifo_remove(mut index.ghosts)
-        let current = match map.get(index.ghost_numbers, old_key) {
-            Some(number) => number == earlier,
-            None => false,
-        }
-        if current {
-            let _ = map.remove(mut index.ghost_numbers, old_key)
-        }
-    }
-    if let Error(_) = tiered_fifo_space(mut index.ghosts) {
-        return
-    }
-    if let Error(_) = map.try_reserve(mut index.ghost_numbers, 1) {
-        return
-    }
-    index.serial += 1
-    map.insert(mut index.ghost_numbers, key, serial)
-    list.push(mut index.ghosts.queue, (key, serial))
-}
-
 // Records a published file of `size`. S3-FIFO admits a ghost key to main and
 // any other key to small. A key already indexed keeps its place.
 fn pack_cache_record(
@@ -280,47 +224,15 @@ fn pack_cache_record(
     size: u64,
 ) -> Result[(), types.Failure] {
     let walk = index.walks
-    let previous = map.update(
-        mut index.files,
-        key,
-        scoped fn(mut entry: PackCacheFile) -> (u64, bool) {
-            let earlier = entry.size
-            entry.size = size
-            entry.walk = walk
-            (earlier, entry.small)
-        },
-    )
-    if let Some((earlier, small)) = previous {
-        index.used = index.used - earlier + size
-        if small {
-            index.small_bytes = index.small_bytes - earlier + size
-        }
-        return Ok(())
+    if s3fifo_size(index.policy, key) != None {
+        return s3fifo_admit(mut index.policy, key, size, walk)
     }
     let (seq, epoch, digest, lo, hi) = key
     let object = (seq, epoch, digest)
-    if map.len(index.files) >= PACK_CACHE_FILES {
+    if s3fifo_len(index.policy) >= PACK_CACHE_FILES {
         return Error(Full(Allocation(Capacity(requested: 1, available: 0))))
     }
-    // Each table grows inside the index's byte bound.
-    let files = types.capacity(
-        bound bytes PACK_CACHE_INDEX_BYTES {
-            map.try_reserve(mut index.files, 1)
-        },
-    )?
-    types.capacity(files)?
-    let spans = types.capacity(
-        bound bytes PACK_CACHE_INDEX_BYTES {
-            map.try_reserve(mut index.spans, 1)
-        },
-    )?
-    types.capacity(spans)?
-    let ghost = map.contains(index.ghost_numbers, key)
-    if ghost {
-        types.capacity(tiered_fifo_space(mut index.main))?
-    } else {
-        types.capacity(tiered_fifo_space(mut index.small))?
-    }
+    types.capacity(map.try_reserve(mut index.spans, 1))?
     if !map.contains(index.spans, object) {
         map.insert(mut index.spans, object, list.new())
     }
@@ -334,121 +246,73 @@ fn pack_cache_record(
         },
     )
     if let Some(Error(problem)) = added {
+        pack_cache_unspan(mut index, key)
         return Error(Full(Allocation(problem)))
     }
-    let serial = index.serial
-    index.serial += 1
-    if ghost {
-        let _ = map.remove(mut index.ghost_numbers, key)
-        list.push(mut index.main.queue, (key, serial))
-    } else {
-        index.small_bytes += size
-        list.push(mut index.small.queue, (key, serial))
+    if let Error(problem) = s3fifo_admit(mut index.policy, key, size, walk) {
+        pack_cache_unspan(mut index, key)
+        return Error(problem)
     }
-    index.used += size
-    map.insert(mut index.files, key, PackCacheFile(size, serial, frequency: 0, small: !ghost, walk))
     Ok(())
 }
 
-// One S3-FIFO eviction over the files (as the RAM cache's, §13.2): small's
-// front moves to main (resetting frequency to 0) once hit at least twice after
-// insertion, main's front loses one frequency per pass, and a pinned file keeps
-// its place. Removes one file and returns true, or returns false when every
-// file left is pinned.
+// One S3-FIFO eviction over the files (as the RAM cache's, §13.2). The victim
+// stays indexed and charged until its file is unlinked (or already gone), so a
+// failed unlink leaves the index as it was. True when a file was evicted,
+// false when every file left is pinned or none is left.
 pub fn pack_cache_evict(mut index: PackCacheIndex) -> Result[bool, types.Failure] waits {
-    let small_limit = index.cache.capacity_bytes / 10
-    let rounds = 4 * (tiered_fifo_len(index.small) + tiered_fifo_len(index.main)) + 1
-    let mut left = rounds
-    while left != 0 limit rounds {
-        left -= 1
-        let has_small = tiered_fifo_len(index.small) != 0
-        let has_main = tiered_fifo_len(index.main) != 0
-        if !has_small && !has_main {
-            return Ok(false)
-        }
-        let from_small = has_small && (index.small_bytes > small_limit || !has_main)
-        let (key, serial) = if from_small {
-            tiered_fifo_front(index.small)
-        } else {
-            tiered_fifo_front(index.main)
-        }
-        if from_small {
-            tiered_fifo_remove(mut index.small)
-        } else {
-            tiered_fifo_remove(mut index.main)
-        }
-        let found = match map.get(index.files, key) {
-            Some(entry) => Some((entry.size, entry.frequency, entry.small, entry.serial)),
-            None => None,
-        }
-        let Some((size, frequency, small, held)) = found else {
-            continue
-        }
-        if held != serial || small != from_small {
-            continue
-        }
-        let pinned = list.contains(index.pinned, key)
-        if pinned || (from_small && frequency > 1) || (!from_small && frequency != 0) {
-            let promote = from_small && !pinned
-            if from_small && !promote {
-                types.capacity(tiered_fifo_space(mut index.small))?
-                list.push(mut index.small.queue, (key, serial))
-                continue
-            }
-            types.capacity(tiered_fifo_space(mut index.main))?
-            if promote {
-                index.small_bytes -= size
-            }
-            let _ = map.update(
-                mut index.files,
-                key,
-                scoped fn(mut file: PackCacheFile) {
-                    file.small = false
-                    if promote {
-                        file.frequency = 0
-                    } else if !pinned {
-                        file.frequency -= 1
-                    }
-                },
-            )
-            list.push(mut index.main.queue, (key, serial))
-            continue
-        }
-        let name = pack_cache_name(key)?
-        match host.remove(index.cache.dir, name) {
-            Ok(()) => (),
-            Error(NotFound) => (),
-            Error(problem) => return Error(Io(problem)),
-        }
-        pack_cache_forget(mut index, key)
-        if from_small {
-            pack_cache_ghost(mut index, key)
-        }
-        return Ok(true)
+    match pack_cache_evict_one(mut index)? {
+        Evicted(_, _) => Ok(true),
+        _ => Ok(false),
     }
-    Ok(false)
+}
+
+fn pack_cache_evict_one(
+    mut index: PackCacheIndex,
+) -> Result[S3Evict[PackCacheKey], types.Failure] waits {
+    let d = index.cache.dir
+    let ended = s3fifo_evict_one(
+        mut index.policy,
+        scoped fn(key: PackCacheKey) -> Result[(), types.Failure] waits {
+            let name = pack_cache_name(key)?
+            match host.remove(d, name) {
+                Ok(()) => Ok(()),
+                Error(NotFound) => Ok(()),
+                Error(problem) => Error(Io(problem)),
+            }
+        },
+    )?
+    if let Evicted(key, _) = ended {
+        pack_cache_unspan(mut index, key)
+    }
+    Ok(ended)
 }
 
 // Evicts until `width` more bytes fit beside the files and `reserved` staged
-// bytes. False when the pinned files leave no room.
+// bytes, and one more file fits the count. `Pinned` when only the batch's
+// pinned files are left to evict; `Exhausted` when the capacity beside the
+// staged bytes is smaller than `width`.
 pub fn pack_cache_make_room(
     mut index: PackCacheIndex,
     width: u64,
     reserved: u64,
-) -> Result[bool, types.Failure] waits {
+) -> Result[PackCacheRoom, types.Failure] waits {
     let Some(limit) = int.checked_sub(index.cache.capacity_bytes, reserved) else {
-        return Ok(false)
+        return Ok(Exhausted)
     }
     let Some(available) = int.checked_sub(limit, width) else {
-        return Ok(false)
+        return Ok(Exhausted)
     }
-    let files = map.len(index.files) + 1
-    while index.used > available || map.len(index.files) >= PACK_CACHE_FILES limit files {
-        if !pack_cache_evict(mut index)? {
-            return Ok(false)
+    let files = s3fifo_len(index.policy) + 1
+    while index.policy.used > available
+        || s3fifo_len(index.policy) >= PACK_CACHE_FILES limit files {
+        match pack_cache_evict_one(mut index)? {
+            Evicted(_, _) => (),
+            AllPinned => return Ok(Pinned),
+            Vacant => return Ok(Exhausted),
         }
     }
-    Ok(true)
+    Ok(Room)
 }
 
 // The one directory listing: the index learns each published file and its
@@ -485,8 +349,8 @@ fn pack_cache_walk(mut index: PackCacheIndex) -> Result[(), types.Failure] waits
             let File = status.kind else {
                 continue
             }
-            if !map.contains(index.files, key)
-                && map.len(index.files) >= PACK_CACHE_FILES
+            if s3fifo_size(index.policy, key) == None
+                && s3fifo_len(index.policy) >= PACK_CACHE_FILES
                 && !pack_cache_evict(mut index)? {
                 manifest.disk_io(host.remove(d, name))?
                 continue
@@ -494,13 +358,7 @@ fn pack_cache_walk(mut index: PackCacheIndex) -> Result[(), types.Failure] waits
             pack_cache_record(mut index, key, status.size)?
         }
     }
-    let mut gone: List[PackCacheKey] = list.new()
-    types.capacity(list.try_reserve(mut gone, map.len(index.files)))?
-    for (key, entry) in index.files {
-        if entry.walk != index.walks {
-            list.push(mut gone, key)
-        }
-    }
+    let gone = s3fifo_unmarked(index.policy, index.walks)?
     for key in gone {
         pack_cache_forget(mut index, key)
     }

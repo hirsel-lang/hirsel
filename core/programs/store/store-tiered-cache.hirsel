@@ -1,42 +1,5 @@
 pub type TieredCacheKey = (u64, u64)
 
-type TieredFifo[T: plain]: send {
-    queue: List[T],
-    head: u64
-}
-
-fn tiered_fifo[T: plain]() -> TieredFifo[T] {
-    TieredFifo(queue: list.new(), head: 0)
-}
-
-pub fn tiered_fifo_len[T: plain](fifo: TieredFifo[T]) -> u64 {
-    list.len(fifo.queue) - fifo.head
-}
-
-fn tiered_fifo_space[T: plain](mut fifo: TieredFifo[T]) -> Result[(), Capacity] {
-    let n = list.len(fifo.queue)
-    if n == list.capacity(fifo.queue) && fifo.head >= n - fifo.head {
-        let left = n - fifo.head
-        list.copy_within(mut fifo.queue, fifo.head, 0, left)
-        list.truncate(mut fifo.queue, left)
-        fifo.head = 0
-    }
-    list.try_reserve(mut fifo.queue, 1)
-}
-
-fn tiered_fifo_front[T: plain](fifo: TieredFifo[T]) -> T {
-    fifo.queue[fifo.head]
-}
-
-fn tiered_fifo_remove[T: plain](mut fifo: TieredFifo[T]) {
-    fifo.head += 1
-}
-
-type TieredCacheEntry: send {
-    frame: Arc[format.TieredFrame],
-    frequency: u8
-}
-
 pub type TieredReaderGrant: shareable + send {
     store: types.StoreKey,
     opened: u64,
@@ -44,21 +7,15 @@ pub type TieredReaderGrant: shareable + send {
 }
 
 pub type TieredCache: send {
-    entries: Map[TieredCacheKey, TieredCacheEntry],
-    small: TieredFifo[TieredCacheKey],
-    main: TieredFifo[TieredCacheKey],
-    ghosts: TieredFifo[(TieredCacheKey, u64)],
-    ghost_numbers: Map[TieredCacheKey, u64],
-    ghost_next: u64,
-    ghost_limit: u64,
+    // The cached frames; their charges and S3-FIFO state are in `policy`,
+    // whose `used` is the cached bytes.
+    entries: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    policy: S3Fifo[TieredCacheKey],
     overlap: List[Option[Arc[format.TieredFrame]]],
     reader_grants: List[Option[Arc[TieredReaderGrant]]],
-    cached_bytes: u64,
-    small_bytes: u64,
     overlap_bytes: u64,
     reader_reserved: u64,
     shared_bytes: u64,
-    small_limit: u64,
     // Warm hints (§13.2): the heat of at most `warm_packs` packs. Empty and
     // never touched unless `warm_on`.
     warm: Map[u64, WarmPack],
@@ -311,6 +268,10 @@ pub fn tiered_warm_decode(body: Bytes) -> Option[List[WarmPack]] {
 
 pub const TIERED_CACHE_GHOSTS_MAX: u64 = 4096
 
+// The RAM cache's count cap (§13.2): at most this many cached frames, whatever
+// their sizes, so the cache's tables on the pager task stay bounded.
+pub const TIERED_CACHE_FRAMES_MAX: u64 = 32768
+
 pub fn new_tiered_cache(shared: u64) -> TieredCache {
     let ghost_scaled = shared / 4096
     let ghost_limit = if ghost_scaled > TIERED_CACHE_GHOSTS_MAX {
@@ -320,20 +281,12 @@ pub fn new_tiered_cache(shared: u64) -> TieredCache {
     }
     TieredCache(
         entries: map.new(),
-        small: tiered_fifo(),
-        main: tiered_fifo(),
-        ghosts: tiered_fifo(),
-        ghost_numbers: map.new(),
-        ghost_next: 1,
-        ghost_limit: ghost_limit,
+        policy: s3fifo_new(shared / 10, TIERED_CACHE_FRAMES_MAX, ghost_limit),
         overlap: list.new(),
         reader_grants: list.new(),
-        cached_bytes: 0,
-        small_bytes: 0,
         overlap_bytes: 0,
         reader_reserved: 0,
         shared_bytes: shared,
-        small_limit: shared / 10,
         warm: map.new(),
         warm_on: false,
         warm_packs: WARM_PACKS,
@@ -363,17 +316,15 @@ pub fn tiered_cache_lookup(
         mut pager_cache.entries,
         key,
         scoped fn(
-            mut cached_entry: TieredCacheEntry,
+            mut cached: Arc[format.TieredFrame],
         ) -> Result[Arc[format.TieredFrame], types.Failure] {
-            format.verify_tiered_edge(path, target, cached_entry.frame.identity)?
-            if cached_entry.frequency < 3 {
-                cached_entry.frequency += 1
-            }
-            Ok(arc.share(cached_entry.frame))
+            format.verify_tiered_edge(path, target, cached.identity)?
+            Ok(arc.share(cached))
         },
     )
     match take found {
         Some(Ok(take retained)) => {
+            s3fifo_touch(mut pager_cache.policy, key)
             if pager_cache.warm_on {
                 tiered_warm_hit(mut pager_cache, key.0)
             }
@@ -422,101 +373,41 @@ pub fn tiered_cache_refresh_grants(mut pager_cache: TieredCache) {
     list.truncate(mut pager_cache.reader_grants, kept)
 }
 
-fn tiered_cache_ghost(mut pager_cache: TieredCache, key: TieredCacheKey) {
-    if pager_cache.ghost_limit == 0 {
-        return
-    }
-    let serial = pager_cache.ghost_next
-    let Some(following) = int.checked_add(serial, 1) else {
-        return
-    }
-    if tiered_fifo_len(pager_cache.ghosts) == pager_cache.ghost_limit {
-        let (old_key, earlier) = tiered_fifo_front(pager_cache.ghosts)
-        tiered_fifo_remove(mut pager_cache.ghosts)
-        let current = match map.get(pager_cache.ghost_numbers, old_key) {
-            Some(mark) => mark == earlier,
-            None => false,
-        }
-        if current {
-            let _ = map.remove(mut pager_cache.ghost_numbers, old_key)
-        }
-    }
-    if let Error(_) = tiered_fifo_space(mut pager_cache.ghosts) {
-        return
-    }
-    if let Error(_) = map.try_reserve(mut pager_cache.ghost_numbers, 1) {
-        return
-    }
-    pager_cache.ghost_next = following
-    map.insert(mut pager_cache.ghost_numbers, key, serial)
-    list.push(mut pager_cache.ghosts.queue, (key, serial))
-}
-
-pub fn tiered_cache_evict(mut pager_cache: TieredCache) -> Result[bool, Capacity] {
-    let has_small = tiered_fifo_len(pager_cache.small) != 0
-    let has_main = tiered_fifo_len(pager_cache.main) != 0
-    if !has_small && !has_main {
-        return Ok(false)
-    }
-    let from_small = has_small && (pager_cache.small_bytes > pager_cache.small_limit || !has_main)
-    let key = if from_small {
-        tiered_fifo_front(pager_cache.small)
-    } else {
-        tiered_fifo_front(pager_cache.main)
-    }
-    let (charge, frequency) = {
-        let held = option.unwrap(map.get(pager_cache.entries, key))
-        (tiered_frame_charge(held.frame), held.frequency)
-    }
-    if (from_small && frequency > 1) || (!from_small && frequency != 0) {
-        tiered_fifo_space(mut pager_cache.main)?
-        if from_small {
-            tiered_fifo_remove(mut pager_cache.small)
-            pager_cache.small_bytes -= charge
-            let _ = map.update(
-                mut pager_cache.entries,
-                key,
-                fn(mut cached_entry: TieredCacheEntry) {
-                    cached_entry.frequency = 0
-                },
-            )
-        } else {
-            tiered_fifo_remove(mut pager_cache.main)
-            let _ = map.update(
-                mut pager_cache.entries,
-                key,
-                fn(mut cached_entry: TieredCacheEntry) {
-                    cached_entry.frequency -= 1
-                },
-            )
-        }
-        list.push(mut pager_cache.main.queue, key)
-        return Ok(true)
-    }
-    list.try_reserve(mut pager_cache.overlap, 1)?
-    let TieredCacheEntry(
-        frame: take retired,
-        ..,
-    ) = option.unwrap(map.remove(mut pager_cache.entries, key))
-    pager_cache.cached_bytes -= charge
-    if from_small {
-        tiered_fifo_remove(mut pager_cache.small)
-        pager_cache.small_bytes -= charge
-        tiered_cache_ghost(mut pager_cache, key)
-    } else {
-        tiered_fifo_remove(mut pager_cache.main)
-    }
-    match arc.try_unwrap(take retired) {
-        Ok(_) => (),
-        Error(take shared_frame) => {
-            pager_cache.overlap_bytes += charge
-            list.push(mut pager_cache.overlap, Some(take shared_frame))
+// One S3-FIFO step (§13.2): true when it promoted, demoted or evicted a
+// frame, false when the cache is empty. An evicted frame another holder still
+// shares moves to overlap.
+pub fn tiered_cache_evict(mut pager_cache: TieredCache) -> Result[bool, types.Failure] waits {
+    types.capacity(list.try_reserve(mut pager_cache.overlap, 1))?
+    let step = s3fifo_step(
+        mut pager_cache.policy,
+        scoped fn(_key: TieredCacheKey) -> Result[(), types.Failure] waits {
+            Ok(())
         },
+    )?
+    match step {
+        Moved => Ok(true),
+        Ended(Evicted(key, charge)) => {
+            let retired = option.unwrap(map.remove(mut pager_cache.entries, key))
+            match arc.try_unwrap(take retired) {
+                Ok(_) => (),
+                Error(take shared_frame) => {
+                    pager_cache.overlap_bytes += charge
+                    list.push(mut pager_cache.overlap, Some(take shared_frame))
+                },
+            }
+            Ok(true)
+        },
+        Ended(_) => Ok(false),
     }
-    Ok(true)
 }
 
-fn tiered_cache_room(mut pager_cache: TieredCache, extra: u64) -> Result[u64, Capacity] {
+// The shared room left once enough frames are evicted for `extra` more bytes
+// (and, for `slot`, one more frame under the count cap).
+fn tiered_cache_room(
+    mut pager_cache: TieredCache,
+    extra: u64,
+    slot: bool,
+) -> Result[u64, types.Failure] waits {
     tiered_cache_refresh_grants(mut pager_cache)
     tiered_cache_refresh_overlap(mut pager_cache)
     // Unbounded: evicts or demotes one cache entry per round until room or empty.
@@ -524,45 +415,31 @@ fn tiered_cache_room(mut pager_cache: TieredCache, extra: u64) -> Result[u64, Ca
         let available = pager_cache.shared_bytes -
             pager_cache.reader_reserved -
             pager_cache.overlap_bytes -
-            pager_cache.cached_bytes
-        if available >= extra || !tiered_cache_evict(mut pager_cache)? {
+            pager_cache.policy.used
+        let counted = !slot || s3fifo_len(pager_cache.policy) < TIERED_CACHE_FRAMES_MAX
+        if (available >= extra && counted) || !tiered_cache_evict(mut pager_cache)? {
             return Ok(available)
         }
     }
 }
 
-pub fn tiered_cache_admit(mut pager_cache: TieredCache, frame: Arc[format.TieredFrame]) {
+pub fn tiered_cache_admit(mut pager_cache: TieredCache, frame: Arc[format.TieredFrame]) waits {
     let key = tiered_cache_key(frame.identity)
     if map.contains(pager_cache.entries, key) {
         return
     }
     let charge = tiered_frame_charge(frame)
-    match tiered_cache_room(mut pager_cache, charge) {
+    match tiered_cache_room(mut pager_cache, charge, true) {
         Ok(available) if available >= charge => (),
         _ => return,
     }
     if let Error(_) = map.try_reserve(mut pager_cache.entries, 1) {
         return
     }
-    if map.contains(pager_cache.ghost_numbers, key) {
-        if let Error(_) = tiered_fifo_space(mut pager_cache.main) {
-            return
-        }
-        let _ = map.remove(mut pager_cache.ghost_numbers, key)
-        list.push(mut pager_cache.main.queue, key)
-    } else {
-        if let Error(_) = tiered_fifo_space(mut pager_cache.small) {
-            return
-        }
-        pager_cache.small_bytes += charge
-        list.push(mut pager_cache.small.queue, key)
+    if let Error(_) = s3fifo_admit(mut pager_cache.policy, key, charge, 0) {
+        return
     }
-    pager_cache.cached_bytes += charge
-    map.insert(
-        mut pager_cache.entries,
-        key,
-        TieredCacheEntry(frame: arc.share(frame), frequency: 0),
-    )
+    map.insert(mut pager_cache.entries, key, arc.share(frame))
 }
 
 // STORE-SPEC §13.4: the least pin_bytes a Reader may ask for on a Tiered open.
@@ -578,10 +455,10 @@ pub fn check_reader_pin_bytes(requested: u64) -> Result[(), types.Failure] {
 pub fn tiered_cache_reserve_reader(
     mut pager_cache: TieredCache,
     grant: TieredReaderGrant,
-) -> Result[Arc[TieredReaderGrant], types.Failure] {
+) -> Result[Arc[TieredReaderGrant], types.Failure] waits {
     let requested = grant.pin_bytes
     check_reader_pin_bytes(requested)?
-    let available = types.capacity(tiered_cache_room(mut pager_cache, requested))?
+    let available = tiered_cache_room(mut pager_cache, requested, false)?
     if available < requested {
         return Error(Full(Cache(Capacity(requested: requested, available: available))))
     }
