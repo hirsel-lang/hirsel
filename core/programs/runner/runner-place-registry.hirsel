@@ -55,16 +55,18 @@ pub type ForkReceipt: codec + send {
     seat: Bytes
 }
 
-pub type ChildFound: codec + send = Empty | Fork(ForkIntent, ForkReceipt)
+pub type ChildFound: codec + send = Empty(Option[Bytes]) | Fork(ForkIntent, ForkReceipt, Bytes)
 
 pub type ChildFate: codec + send =
     Live(ChildFound)
     | Pending(ForkIntent, ForkGrant)
-    | Failed(ForkIntent, places.ForkRefused)
+    | Failed(ForkIntent, places.ForkRefused, Bytes)
 
-// One per class child, keyed by its PlaceKey. `class` is its class record's key. `handed` is
-// the 16-byte instance of the Catalog the child was handed to. `room` is resolved once, in
-// the transaction that founds the birth, and never rewritten.
+// One per class child, keyed by its PlaceKey. `class` is its class record's key. Each
+// birth state in `fate` owns its Catalog identity once: an empty birth starts unhanded and
+// binds on its first `HostChild`, a pending fork derives its owner from its checked grant,
+// and a seated or failed fork carries that owner forward. `room` is resolved once, in the
+// transaction that founds the birth, and never rewritten.
 pub type ChildRecord: codec + send {
     class: u32,
     key: Bytes,
@@ -72,7 +74,6 @@ pub type ChildRecord: codec + send {
     digest: Bytes,
     template: Option[Bytes],
     fate: ChildFate,
-    handed: Option[Bytes],
     room: ResolvedRoom
 }
 
@@ -153,8 +154,14 @@ const PLACE_REPLY_UNAVAILABLE: u8 = 5u8
 // `places.Limit` index of `Pools(n)`: a new partition past the class's `max_pools`.
 const PLACE_LIMIT_POOLS: u8 = 13u8
 
-// Creates the registry tables in an activation that does not hold them yet.
+// Creates or atomically evolves the registry tables in an activation.
 pub fn stage_place_registry(mut stage: store.StagedMigration) -> Result[(), store.Error] {
+    store.evolve_place_children(
+        mut stage,
+        (std.codec.of() : std.codec.Codec[LegacyChildRecord]),
+        (std.codec.of() : std.codec.Codec[ChildRecord]),
+        code.describe(child_record_v2),
+    )?
     store.stage_place_registry(
         mut stage,
         (std.codec.of() : std.codec.Codec[ClassRecord]),
@@ -653,14 +660,14 @@ fn place_registry_ensure_for(
                     return Error(EnsureDone(RegistryDenied))
                 }
                 return match view child.fate {
-                    Live(Empty) => if child.digest == env.7 {
+                    Live(Empty(_)) => if child.digest == env.7 {
                         Error(EnsureDone(RegistryExists(take place)))
                     } else {
                         Error(EnsureDone(RegistryConflict))
                     },
-                    Live(Fork(_, _))
+                    Live(Fork(_, _, _))
                         | Pending(_, _)
-                        | Failed(_, _) => Error(EnsureDone(RegistryConflict)),
+                        | Failed(_, _, _) => Error(EnsureDone(RegistryConflict)),
                 }
             }
             if rec.live >= env.4 {
@@ -688,8 +695,7 @@ fn place_registry_ensure_for(
                     seed: clone(env.6),
                     digest: clone(env.7),
                     template: clone(env.8),
-                    fate: Live(Empty),
-                    handed: None,
+                    fate: Live(Empty(None)),
                     room: clone(env.13),
                 ),
             )
@@ -781,7 +787,6 @@ fn remove_registry_birth(
                     || grant.hub_store != rec.store
                     || rec.fence != grant.fence
                     || grant != work.grant
-                    || child.handed != Some(clone(grant.catalog))
                     || child.seed != work.seed
                     || intent.attempt != work.intent.attempt
                     || place_key_from(grant.class_tag, rec.secret, work.birth, work.key) != place {
@@ -790,7 +795,7 @@ fn remove_registry_birth(
             }
             let name = (env.2, clone(env.4))
             match view child.fate {
-                Failed(_, _) => {
+                Failed(_, _, _) => {
                     rec.unfinished_forks -= 1u32
                 },
                 Pending(_, _) => {
@@ -803,8 +808,8 @@ fn remove_registry_birth(
             }
             if option.is_none(env.7) {
                 match view child.fate {
-                    Live(Empty) => (),
-                    Pending(i, _) | Failed(i, _) | Live(Fork(i, _)) => {
+                    Live(Empty(_)) => (),
+                    Pending(i, _) | Failed(i, _, _) | Live(Fork(i, _, _)) => {
                         let receipt = removed_fork_key(
                             env.2,
                             child.key,
@@ -817,7 +822,7 @@ fn remove_registry_birth(
                     },
                 }
             }
-            let handed = clone(child.handed)
+            let handed = child_owner(child.fate)
             owe_room(mut rec, place, child.room)
             store.put(mut tx, env.0, env.2, rec) ?=> RemoveStore
             let _ = store.delete(mut tx, env.1, place) ?=> RemoveStore
@@ -860,25 +865,8 @@ pub fn place_registry_host_child(
             }
             let mut child = found
             match view child.fate {
-                Live(Empty) => (),
-                // Only the durable fork job can supply the verified seat and historical
-                // release. An ordinary cache miss must never start a fresh installation.
-                Live(Fork(_, receipt)) => match view child.handed {
-                    Some(owner) if owner == env.2 => {
-                        let co: std.codec.Codec[ForkReceipt] = std.codec.of()
-                        let mut raw: Bytes = b""
-                        std.codec.encode(co, mut raw, receipt)
-                            ?=> |_| HostChildStore(Conflict("unencodable fork receipt"))
-                        return Error(HostChildDone(ChildSeated(sha256_bytes(raw))))
-                    },
-                    Some(owner) if owner != env.2 => (),
-                    _ => return Error(HostChildDone(ChildUnavailable)),
-                },
-                Pending(_, _) | Failed(_, _) => return Error(HostChildDone(ChildNone)),
-            }
-            match view child.handed {
-                None => {
-                    child.handed = Some(clone(env.2))
+                Live(Empty(None)) => {
+                    child.fate = Live(Empty(Some(clone(env.2))))
                     let fill = ChildFill(
                         key: clone(child.key),
                         seed: clone(child.seed),
@@ -890,7 +878,7 @@ pub fn place_registry_host_child(
                     store.put(mut tx, env.0, env.1, child) ?=> HostChildStore
                     Ok(ChildLive(take fill))
                 },
-                Some(existing) => {
+                Live(Empty(Some(existing))) => {
                     let handed: Handed = if existing == env.2 {
                         Same
                     } else {
@@ -905,6 +893,25 @@ pub fn place_registry_host_child(
                         room: clone(child.room),
                     ))))
                 },
+                // Only the durable fork job can supply the verified seat and historical
+                // release. An ordinary cache miss must never start a fresh installation.
+                Live(Fork(_, receipt, owner)) => if owner == env.2 {
+                    let co: std.codec.Codec[ForkReceipt] = std.codec.of()
+                    let mut raw: Bytes = b""
+                    std.codec.encode(co, mut raw, receipt)
+                        ?=> |_| HostChildStore(Conflict("unencodable fork receipt"))
+                    Error(HostChildDone(ChildSeated(sha256_bytes(raw))))
+                } else {
+                    Error(HostChildDone(ChildLive(ChildFill(
+                        key: clone(child.key),
+                        seed: clone(child.seed),
+                        digest: clone(child.digest),
+                        template: clone(child.template),
+                        handed: Other,
+                        room: clone(child.room),
+                    ))))
+                },
+                Pending(_, _) | Failed(_, _, _) => Error(HostChildDone(ChildNone)),
             }
         },
     )?

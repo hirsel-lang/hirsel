@@ -248,18 +248,19 @@ fn existing_fork(
     birth: u64,
     origin: String,
 ) -> ForkDecision {
-    let intent = match view row.fate {
-        Live(Empty) => return ForkAnswered(hub_place_tag_reply(PLACE_REPLY_CONFLICT)),
-        Pending(i, _) | Live(Fork(i, _)) | Failed(i, _) => clone(i),
+    let (intent, owner) = match view row.fate {
+        Live(Empty(_)) => return ForkAnswered(hub_place_tag_reply(PLACE_REPLY_CONFLICT)),
+        Pending(i, scope) => (clone(i), clone(scope.catalog)),
+        Live(Fork(i, _, owner)) | Failed(i, _, owner) => (clone(i), clone(owner)),
     }
-    if row.handed != Some(clone(grant.catalog)) {
+    if owner != grant.catalog {
         return ForkAnswered(hub_place_tag_reply(PLACE_REPLY_DENIED))
     }
     if !same_fork_request(intent, request) {
         return ForkAnswered(hub_place_tag_reply(PLACE_REPLY_CONFLICT))
     }
     match view row.fate {
-        Live(Fork(_, _)) => {
+        Live(Fork(_, _, _)) => {
             if row.template != request.template {
                 return ForkAnswered(hub_place_tag_reply(PLACE_REPLY_DENIED))
             }
@@ -267,7 +268,7 @@ fn existing_fork(
             hub_put_reach(mut answer, dest, origin)
             ForkAnswered(take answer)
         },
-        Failed(_, why) => ForkAnswered(fork_refused_reply(why)),
+        Failed(_, why, _) => ForkAnswered(fork_refused_reply(why)),
         Pending(
             _,
             scope,
@@ -349,7 +350,8 @@ fn reserve_hub_fork(
     let mut record = take found
     if record.store != local_store
         || record.store != grant.hub_store
-        || record.fence != class.fence {
+        || record.fence != class.fence
+        || list.len(grant.catalog) != 16u64 {
         return Error(ForkDecided(ForkAnswered(hub_place_tag_reply(PLACE_REPLY_DENIED))))
     }
     let digest = sha256_bytes(req.seed)
@@ -394,18 +396,18 @@ fn reserve_hub_fork(
     if source.template != req.template {
         return Error(ForkDecided(ForkAnswered(fork_refused_reply(SourceMissing))))
     }
-    match view source.handed {
-        Some(
-            owner,
-        ) if owner
+    match found {
+        Empty(None) => return Error(ForkDecided(ForkAnswered(fork_refused_reply(NoHistory)))),
+        Empty(Some(owner))
+            | Fork(
+                _,
+                _,
+                owner,
+            ) if owner
             != grant
                 .catalog => return Error(ForkDecided(ForkAnswered(fork_refused_reply(
             SourceMissing,
         )))),
-        None => match found {
-            Empty => return Error(ForkDecided(ForkAnswered(fork_refused_reply(NoHistory)))),
-            Fork(_, _) => return Error(ReadFork(Conflict("seated fork has no Catalog"))),
-        },
         _ => (),
     }
     if record.live >= class.bound || record.unfinished_forks >= class.bound {
@@ -447,7 +449,6 @@ fn reserve_hub_fork(
             digest: clone(intent.seed_digest),
             template: clone(req.template),
             fate: Pending(clone(intent), clone(grant)),
-            handed: Some(clone(grant.catalog)),
             room: clone(source.room),
         ),
     )
@@ -532,7 +533,7 @@ fn next_hub_fork(
         if grant.hub_store != store.identity(db)
             || record.store != grant.hub_store
             || grant.fence != record.fence
-            || row.handed != Some(clone(grant.catalog))
+            || list.len(grant.catalog) != 16u64
             || place_key_from(grant.class_tag, record.secret, birth, row.key) != place {
             return Error(Foreign)
         }
@@ -879,8 +880,7 @@ fn complete_hub_fork(
             if found.class != id
                 || found.key != w.key
                 || found.seed != w.seed
-                || found.template != w.grant.template
-                || found.handed != Some(clone(w.grant.catalog)) {
+                || found.template != w.grant.template {
                 return Error(Foreign)
             }
             {
@@ -900,13 +900,13 @@ fn complete_hub_fork(
                     let Some(source) = store.fetch(tx, e.0.1, intent.source)? else {
                         return Error(Foreign)
                     }
-                    let Live(_) = view source.fate else {
+                    let Live(src_found) = view source.fate else {
                         return Error(Foreign)
                     }
                     if source.class != id
                         || source.key != intent.parent_key
                         || source.template != grant.template
-                        || source.handed != Some(clone(grant.catalog)) {
+                        || child_found_owner(src_found) != Some(clone(grant.catalog)) {
                         return Error(Foreign)
                     }
                 }
@@ -916,12 +916,17 @@ fn complete_hub_fork(
             match view e.3 {
                 Seated(receipt) => {
                     rec.unfinished_forks -= 1u32
-                    child.fate = Live(Fork(clone(w.intent), clone(receipt)))
+                    child.fate = Live(Fork(clone(w.intent), clone(receipt), clone(w.grant.catalog)))
                 },
                 Unseated(why) => {
                     rec.live -= 1u32
-                    child.fate = Failed(clone(w.intent), clone(why))
-                    store.put(mut tx, e.4, w.destination, (id, clone(w.key), clone(child.handed)))?
+                    child.fate = Failed(clone(w.intent), clone(why), clone(w.grant.catalog))
+                    store.put(
+                        mut tx,
+                        e.4,
+                        w.destination,
+                        (id, clone(w.key), Some(clone(w.grant.catalog))),
+                    )?
                 },
             }
             store.put(mut tx, e.0.0, id, take rec)?
@@ -961,7 +966,7 @@ fn fork_child_status(
     let Some(row) = store.get(rd, snap, kids, place)? else {
         return Ok(ChildNone)
     }
-    let Live(Fork(intent, receipt)) = view row.fate else {
+    let Live(Fork(intent, receipt, owner)) = view row.fate else {
         return Ok(ChildNone)
     }
     let Some(class) = store.get(rd, snap, classes, id)? else {
@@ -972,7 +977,7 @@ fn fork_child_status(
     }
     if row.class != id
         || class.store != expected
-        || row.handed != Some(clone(instance))
+        || owner != instance
         || intent.attempt != fork_attempt(place)
         || place_key_from(tag, class.secret, birth, row.key) != place {
         return Ok(ChildUnavailable)
@@ -981,4 +986,91 @@ fn fork_child_status(
     let mut raw: Bytes = b""
     std.codec.encode(co, mut raw, receipt) ?=> |_| Conflict("unencodable fork receipt")
     Ok(ChildSeated(sha256_bytes(raw)))
+}
+
+fn child_found_owner(found: ChildFound) -> Option[Bytes] {
+    match view found {
+        Empty(owner) => clone(owner),
+        Fork(_, _, owner) => Some(clone(owner)),
+    }
+}
+
+fn child_owner(fate: ChildFate) -> Option[Bytes] {
+    match view fate {
+        Live(found) => child_found_owner(found),
+        Pending(_, grant) => Some(clone(grant.catalog)),
+        Failed(_, _, owner) => Some(clone(owner)),
+    }
+}
+
+// Legacy `hirsel.runner.place_children` row codecs for the atomic R4.1 cutover.
+type LegacyChildFound: codec + send was runner.ChildFound =
+    LegacyEmpty was Empty
+    | LegacyFork(ForkIntent, ForkReceipt) was Fork
+
+type LegacyChildFate: codec + send was runner.ChildFate =
+    LegacyLive(LegacyChildFound) was Live
+    | LegacyPending(ForkIntent, ForkGrant) was Pending
+    | LegacyFailed(ForkIntent, places.ForkRefused) was Failed
+
+type LegacyChildRecord: codec + send was runner.ChildRecord {
+    class: u32,
+    key: Bytes,
+    seed: Bytes,
+    digest: Bytes,
+    template: Option[Bytes],
+    fate: LegacyChildFate,
+    handed: Option[Bytes],
+    room: ResolvedRoom
+}
+
+fn child_record_v2(take old: LegacyChildRecord) -> Result[ChildRecord, ()] {
+    let LegacyChildRecord(
+        class,
+        key: take key,
+        seed: take seed,
+        digest: take digest,
+        template: take template,
+        fate: take legacy_fate,
+        handed: take handed,
+        room: take room,
+    ) = take old
+    let fate: ChildFate = match take legacy_fate {
+        LegacyLive(LegacyEmpty) => Live(Empty(take handed)),
+        LegacyLive(LegacyFork(take intent, take receipt)) => match take handed {
+            Some(take owner) => Live(Fork(take intent, take receipt, take owner)),
+            None => return Error(()),
+        },
+        LegacyPending(take intent, take grant) => {
+            if list.len(grant.catalog) != 16u64 {
+                return Error(())
+            }
+            match take handed {
+                Some(owner) if owner == grant.catalog => Pending(take intent, take grant),
+                _ => return Error(()),
+            }
+        },
+        LegacyFailed(take intent, take why) => match take handed {
+            Some(take owner) => Failed(take intent, take why, take owner),
+            None => return Error(()),
+        },
+    }
+    Ok(ChildRecord(
+        class,
+        key: take key,
+        seed: take seed,
+        digest: take digest,
+        template: take template,
+        fate: take fate,
+        room: take room,
+    ))
+}
+
+fn evolve_place_registry_declaration(mut d: store.Declare) -> Result[(), store.Error] {
+    store.evolve_place_children_declaration(
+        mut d,
+        (std.codec.of() : std.codec.Codec[LegacyChildRecord]),
+        (std.codec.of() : std.codec.Codec[ChildRecord]),
+        code.describe(child_record_v2),
+    )
 }
