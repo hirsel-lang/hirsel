@@ -51,7 +51,7 @@ fn child_call_requires_its_own_installed_manager_at_launch() {
     assert!(!accepted(2, root.clone(), None));
     assert!(!accepted(
         5,
-        ServingRoom::Required(crate::operator::Room::Process),
+        ServingRoom::Required(crate::launcher::session::ResolvedRoom::Process),
         None
     ));
     assert!(!accepted(

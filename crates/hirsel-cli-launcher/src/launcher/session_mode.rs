@@ -185,14 +185,16 @@ impl Wire for ClassBound {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServingRoom {
     OwnerPool(String),
-    Required(crate::operator::Room),
+    Required(super::ResolvedRoom),
 }
 
 impl ServingRoom {
-    pub(in crate::launcher) fn pool(&self) -> Option<&str> {
+    /// The pool whose pack host serves these Places; an owner pool is its static name.
+    pub(in crate::launcher) fn pool(&self) -> Option<super::PoolId> {
         match self {
-            Self::OwnerPool(name) | Self::Required(crate::operator::Room::Pool(name)) => Some(name),
-            Self::Required(crate::operator::Room::Process) => None,
+            Self::OwnerPool(name) => Some(super::PoolId::Static(name.clone())),
+            Self::Required(super::ResolvedRoom::Pool(pool)) => Some(pool.clone()),
+            Self::Required(super::ResolvedRoom::Process) => None,
         }
     }
 }
@@ -214,7 +216,7 @@ impl Wire for ServingRoom {
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         match r.u32()? {
             0 => Ok(Self::OwnerPool(r.string()?)),
-            1 => Ok(Self::Required(crate::operator::Room::get(r)?)),
+            1 => Ok(Self::Required(super::ResolvedRoom::get(r)?)),
             _ => Err(malformed("serving room")),
         }
     }

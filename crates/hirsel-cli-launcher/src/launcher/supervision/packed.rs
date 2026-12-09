@@ -119,7 +119,7 @@ use super::pack_slots::PackSlots;
 
 pub(in crate::launcher) struct PackHost {
     config: std::sync::Arc<PackConfig>,
-    room: String,
+    room: crate::launcher::session::PoolId,
     running: Option<Running>,
     /// Whether this host holds a [`PackSlots`] slot: from before its first spawn until its
     /// process is reaped.
@@ -141,7 +141,7 @@ pub(in crate::launcher) struct PackHost {
 }
 
 pub(super) fn starting_in<'a>(
-    named: &'a mut std::collections::BTreeMap<String, PackHost>,
+    named: &'a mut std::collections::BTreeMap<crate::launcher::session::PoolId, PackHost>,
     child: &Child,
 ) -> Option<&'a mut PreparedChild> {
     named
@@ -250,7 +250,7 @@ impl PackConfig {
 }
 
 impl PackHost {
-    fn new(config: std::sync::Arc<PackConfig>, room: String) -> Self {
+    fn new(config: std::sync::Arc<PackConfig>, room: crate::launcher::session::PoolId) -> Self {
         Self {
             config,
             room,
@@ -317,7 +317,7 @@ impl PackHost {
         );
         command
             .arg(self.config.retired_code_bytes.to_string())
-            .arg(&self.room);
+            .arg(self.room.argument());
         self.config.protected.designate(&mut command);
         let null = File::options().read(true).open("/dev/null")?;
         let mut slots = vec![
@@ -643,7 +643,7 @@ impl ChildSupervisor {
             return Some((launch, image, journal, assets));
         }
         // A pool with a host keeps its slot; a new one takes a slot before its map entry.
-        let held = self.named_packs.get(pool).is_some_and(|pack| pack.slot);
+        let held = self.named_packs.get(&pool).is_some_and(|pack| pack.slot);
         if !held && !self.pack_slots.try_take() {
             let limit = self.pack_slots.limit;
             self.fail_active_start(&launch.child(), Refusal::PackCapacity(limit), notices);
@@ -653,7 +653,7 @@ impl ChildSupervisor {
         let config = self.pack_config.as_ref().expect("checked above");
         let pack = self
             .named_packs
-            .entry(pool.to_owned())
+            .entry(pool)
             .or_insert_with_key(|name| PackHost::new(config.clone(), name.clone()));
         if !held {
             pack.slot = true;
@@ -820,7 +820,7 @@ impl ChildSupervisor {
 
     fn turn_room(
         &mut self,
-        room: &str,
+        room: &crate::launcher::session::PoolId,
         events: &[ReadyEvent],
         notices: &mut Vec<ChildNotice>,
     ) -> io::Result<()> {

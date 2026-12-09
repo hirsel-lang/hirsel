@@ -158,6 +158,7 @@ impl<'a> Schema<'a> {
                     "runner.EdgePolicy" => "hirsel_config_schema::pkg_v1::EdgePolicy".into(),
                     "runner.TriggerReport" => "TriggerReport".into(),
                     "runner.AwakeWhy" => "crate::launcher::session::AwakeWhy".into(),
+                    "runner.ResolvedRoom" => "crate::launcher::session::ResolvedRoom".into(),
                     other => other.into(),
                 }
             }

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn serving_pool_process_is_locked_to_its_room() {
-    use crate::operator::Room;
+    use crate::launcher::session::{PoolId, ResolvedRoom as Room};
 
     let dir = tempfile::tempdir().unwrap();
     let state = crate::launcher::private_dir(dir.path().join("state")).unwrap();
@@ -18,6 +18,10 @@ fn serving_pool_process_is_locked_to_its_room() {
         r#"#!/usr/bin/env python3
 import os, socket, struct, sys
 from pathlib import Path
+# The pool argument is the hex of a static PoolId: tag 0, then the u32-length name.
+raw = bytes.fromhex(sys.argv[-1])
+assert raw[:4] == bytes(4) and len(raw) == 8 + struct.unpack("<I", raw[4:8])[0]
+pool = raw[8:].decode()
 orders = socket.socket(fileno=3)
 held = []
 while True:
@@ -33,7 +37,7 @@ while True:
     assert len(matches) == 1
     n = matches[0]
     assert sys.argv[-2] == "0"
-    assert sys.argv[-1] == ("second" if n == 102 else "first")
+    assert pool == ("second" if n == 102 else "first")
     Path(f"pid-{n}").write_text(str(os.getpid()))
     child = Path(f"child-{n}").read_bytes()
     answer = struct.pack("<I", 1) + child
@@ -58,7 +62,7 @@ while True:
         fs::write(work.join(format!("child-{generation}")), child.encode()).unwrap();
         let mut serving = serve(0, None);
         serving.room = if generation == 103 {
-            crate::launcher::session::ServingRoom::Required(Room::Pool(room.into()))
+            crate::launcher::session::ServingRoom::Required(Room::Pool(PoolId::Static(room.into())))
         } else {
             crate::launcher::session::ServingRoom::OwnerPool(room.into())
         };
@@ -97,6 +101,10 @@ fn pack_processes_bound_hosts_across_pools_until_reaped() {
         r#"#!/usr/bin/env python3
 import socket, struct, sys
 from pathlib import Path
+# The pool argument is the hex of a static PoolId: tag 0, then the u32-length name.
+raw = bytes.fromhex(sys.argv[-1])
+assert raw[:4] == bytes(4) and len(raw) == 8 + struct.unpack("<I", raw[4:8])[0]
+pool = raw[8:].decode()
 orders = socket.socket(fileno=3)
 held = []
 started = 0
@@ -106,13 +114,13 @@ while True:
         break
     body = orders.recv(struct.unpack("<I", header)[0], socket.MSG_WAITALL)
     n = next(n for n in (101, 102, 103, 104) if struct.pack("<IQ", 1, n) in body)
-    Path(f"room-{n}").write_text(sys.argv[-1])
+    Path(f"room-{n}").write_text(pool)
     child = Path(f"child-{n}").read_bytes()
     answer = struct.pack("<I", 1) + child
     orders.sendall(struct.pack("<I", len(answer)) + answer)
     held.extend(rights)
     started += 1
-    if sys.argv[-1] == "first" and started == 2:
+    if pool == "first" and started == 2:
         sys.exit(0)
 "#,
     )
@@ -167,7 +175,7 @@ while True:
 /// A reply carrying the other Room's ticket cannot release that Room's credit.
 #[test]
 fn hello_waits_for_every_hub_worker_across_rooms() {
-    use crate::operator::Room;
+    use crate::launcher::session::{PoolId, ResolvedRoom as Room};
     let dir = tempfile::tempdir().unwrap();
     let state = crate::launcher::private_dir(dir.path().join("state")).unwrap();
     let dedicated = "cat <&4 > received";
@@ -186,7 +194,11 @@ fn hello_waits_for_every_hub_worker_across_rooms() {
         r#"#!/usr/bin/env python3
 import socket, struct, sys
 from pathlib import Path
-room = sys.argv[-1]
+# The pool argument is the hex of a static PoolId: tag 0, then the u32-length name.
+raw = bytes.fromhex(sys.argv[-1])
+assert raw[:4] == bytes(4) and len(raw) == 8 + struct.unpack("<I", raw[4:8])[0]
+pool = raw[8:].decode()
+room = pool
 orders = socket.socket(fileno=3)
 header, rights, _, _ = socket.recv_fds(orders, 4, 8)
 orders.recv(struct.unpack("<I", header)[0], socket.MSG_WAITALL)
@@ -252,7 +264,7 @@ orders.recv(4)
         let mut fields = serve(0, None);
         let image = if let Some(room) = pool {
             fs::write(work.join(format!("{room}.child")), target.encode()).unwrap();
-            fields.room = ServingRoom::Required(Room::Pool(room.into()));
+            fields.room = ServingRoom::Required(Room::Pool(PoolId::Static(room.into())));
             0
         } else {
             fields.room = ServingRoom::Required(Room::Process);

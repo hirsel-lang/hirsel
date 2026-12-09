@@ -260,7 +260,12 @@ pub(super) fn order(
     let (mut launcher, orders) = UnixStream::pair().unwrap();
     write_message(&mut launcher, &order.encode(), rights).unwrap();
     launcher.shutdown(Shutdown::Write).unwrap();
-    host.orders(runtime, orders, "apps").unwrap();
+    host.orders(
+        runtime,
+        orders,
+        &super::super::session::PoolId::Static("apps".into()),
+    )
+    .unwrap();
 }
 
 pub(super) fn notice(stream: &mut UnixStream) -> Notice {

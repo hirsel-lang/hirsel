@@ -716,9 +716,9 @@ impl Packed {
                 witness: None,
                 move_envelope: Vec::new(),
                 room: session::ServingRoom::Required(if packed {
-                    crate::operator::Room::Pool("dev".into())
+                    session::ResolvedRoom::Pool(session::PoolId::Static("dev".into()))
                 } else {
-                    crate::operator::Room::Process
+                    session::ResolvedRoom::Process
                 }),
                 horizon: Vec::new(),
                 recipe: None,

@@ -47,7 +47,12 @@ fn unread_notices_close_the_host_instead_of_hanging() {
                 let (mut ours, theirs) = UnixStream::pair().unwrap();
                 write_message(&mut ours, &Order::Publish(child.clone()).encode(), &[]).unwrap();
                 ours.shutdown(std::net::Shutdown::Write).unwrap();
-                host.orders(runtime, theirs, "g").err()
+                host.orders(
+                    runtime,
+                    theirs,
+                    &super::super::session::PoolId::Static("g".into()),
+                )
+                .err()
             })
         })
         .unwrap()
@@ -312,8 +317,11 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
         )
         .unwrap();
     let mut serve = serve_fixture(0, None);
-    serve.room =
-        crate::launcher::session::ServingRoom::Required(crate::operator::Room::Pool("apps".into()));
+    serve.room = crate::launcher::session::ServingRoom::Required(
+        crate::launcher::session::ResolvedRoom::Pool(crate::launcher::session::PoolId::Static(
+            "apps".into(),
+        )),
+    );
     serve.idle = 60_000;
     let start = Start {
         launch: Launch {

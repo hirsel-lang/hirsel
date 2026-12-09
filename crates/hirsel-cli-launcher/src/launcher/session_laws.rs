@@ -142,7 +142,22 @@ fn session_vectors() {
                     store_id: Some((1, 2)),
                     witness: None,
                     move_envelope: vec![0xff, 0, 0x80],
-                    room: ServingRoom::OwnerPool("g".into()),
+                    room: ServingRoom::Required(ResolvedRoom::Pool(PoolId::Scoped(
+                        OwnerSpace {
+                            tenant: "t".into(),
+                            owner: OwnerBirth {
+                                hub: ("h".into(), 3),
+                                store: (1, 2),
+                            },
+                        },
+                        CallScope {
+                            class_name: "c".into(),
+                            tag: [1, 2, 3, 4, 5],
+                            fence: vec![0x0a],
+                            incarnation: 4,
+                        },
+                        Partition::DelegateBirth("k".into()),
+                    ))),
                     horizon: vec![SignedHorizonPolicy {
                         policy: HorizonPolicy {
                             request: 7,
@@ -172,7 +187,7 @@ fn session_vectors() {
                     }],
                 },
             )),
-            "030000000100000067030000000000000020000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0100000001000000610100000007000000000000000500000000000000fa0000000000000001000000060000000000000001000000010000000000000002000000000000000000000003000000ff0080000000000100000067010000000700000000000000200000000a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a07000000706c6163652f610200000000000000030000000068e5cf8b010000400000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b01000000200000000c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c010000000200000005000000010203040564000000020000000a0b2b000000000000006b000000000000001000000068747470733a2f2f7765622e746573740400000072756e73010000000000000002000000080000000400000061636d650100000068030000000000000000000000000000000000000001000000ad0000000000000002000000000000000100000013000000687474703a2f2f3132372e302e302e313a34320900000075732d656173742d31050000006472696c6c10000000666c6565742f706c6163652f3137332f0400000061636d65010000000000001000000000".into(),
+            "030000000100000067030000000000000020000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0100000001000000610100000007000000000000000500000000000000fa0000000000000001000000060000000000000001000000010000000000000002000000000000000000000003000000ff00800100000000000000010000000100000074010000006803000000000000000100000000000000020000000000000001000000630102030405010000000a040000000000000001000000010000006b010000000700000000000000200000000a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a07000000706c6163652f610200000000000000030000000068e5cf8b010000400000000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b01000000200000000c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c010000000200000005000000010203040564000000020000000a0b2b000000000000006b000000000000001000000068747470733a2f2f7765622e746573740400000072756e73010000000000000002000000080000000400000061636d650100000068030000000000000000000000000000000000000001000000ad0000000000000002000000000000000100000013000000687474703a2f2f3132372e302e302e313a34320900000075732d656173742d31050000006472696c6c10000000666c6565742f706c6163652f3137332f0400000061636d65010000000000001000000000".into(),
         ),
         (
             launch(Mode::Describe(attempt())),
@@ -939,47 +954,8 @@ pub(in crate::launcher) fn serve_fixture(activation: u64, candidate: Option<u64>
     }
 }
 
-#[test]
-fn fleet_journal_start_wire() {
-    // platform.launcher.Request case 24, incarnation 17, then the enrolled coordinates.
-    let bytes = hex(concat!(
-        "180000001100000000000000",
-        "0900000068747470733a2f2f62",
-        "040000006175746f",
-        "05000000666c656574",
-        "060000006e6f6465732f",
-    ));
-    let request = Request::decode(&bytes).expect("catalog journal startup must decode");
-    assert_eq!(
-        format!("{request:?}"),
-        r#"StartJournal(17, "https://b", "auto", "fleet", "nodes/")"#
-    );
-    assert_eq!(request.encode(), bytes);
-    let child = Child {
-        group: Group {
-            name: "web".into(),
-            incarnation: 2,
-        },
-        role: Role::Serving(5),
-    };
-    let decision = Request::JournalDecision(9, child.clone(), Some("Full(Pins)".into()));
-    assert_eq!(Request::decode(&decision.encode()).unwrap(), decision);
-    for event in [
-        Event::JournalConnected(4),
-        Event::JournalOffered(9, child),
-        Event::JournalEnded(
-            17,
-            End {
-                status: Status::Code(75),
-                report: None,
-                readable: false,
-                oom_kills: None,
-            },
-        ),
-    ] {
-        assert_eq!(Event::decode(&event.encode()).unwrap(), event);
-    }
-}
+#[path = "session_journal_law.rs"]
+mod journal;
 
 #[path = "session_hub_laws.rs"]
 mod hub;

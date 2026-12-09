@@ -974,6 +974,10 @@ session_wire!(Request, "request tag", w, r;
 mod event_wire;
 pub use event_wire::BucketFounderRequest;
 
+#[path = "session_room.rs"]
+mod room;
+pub use room::{OwnerBirth, OwnerSpace, Partition, PoolId, ResolvedRoom};
+
 #[path = "session_mode.rs"]
 mod mode;
 #[cfg(test)]

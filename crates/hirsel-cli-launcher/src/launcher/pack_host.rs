@@ -716,7 +716,7 @@ impl Host<'_> {
         &mut self,
         runtime: &mut ContainedWorker,
         mut orders: UnixStream,
-        room: &str,
+        room: &super::session::PoolId,
     ) -> io::Result<()> {
         loop {
             self.board.lock().unwrap().check()?;
@@ -741,7 +741,7 @@ impl Host<'_> {
             match Order::decode(&bytes)? {
                 Order::Start(start) => {
                     let child = start.launch.child();
-                    if !matches!(&start.launch.mode, Mode::Serving(_, serve) if serve.room.pool() == Some(room))
+                    if !matches!(&start.launch.mode, Mode::Serving(_, serve) if serve.room.pool().as_ref() == Some(room))
                     {
                         self.board.lock().unwrap().tell(Notice::Refused(
                             child,
@@ -888,6 +888,10 @@ pub unsafe fn run_worker(
     room: &str,
     retired_code_bytes: u64,
 ) -> i32 {
+    let Some(room) = super::session::PoolId::from_argument(room) else {
+        eprintln!("hirsel pack host: invalid pool");
+        return 1;
+    };
     // SAFETY: fcntl duplicates an open descriptor without taking ownership.
     let order_fd = unsafe { libc::fcntl(ORDER_FD, libc::F_DUPFD_CLOEXEC, 0) };
     if order_fd < 0 {
@@ -926,7 +930,7 @@ pub unsafe fn run_worker(
             places: BTreeMap::new(),
             admitted: None,
         };
-        ContainedWorker::scope(|runtime| host.orders(runtime, orders, room))
+        ContainedWorker::scope(|runtime| host.orders(runtime, orders, &room))
             .map_err(|stop| format!("{stop:?}"))?
             .map_err(|error| error.to_string())
     });

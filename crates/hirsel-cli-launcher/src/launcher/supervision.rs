@@ -159,7 +159,7 @@ pub(super) struct ChildSupervisor {
     fronts: front::Fronts,
     pack_config: Option<std::sync::Arc<packed::PackConfig>>,
     pub(super) retired_code_bytes: u64,
-    named_packs: std::collections::BTreeMap<String, packed::PackHost>,
+    named_packs: std::collections::BTreeMap<crate::launcher::session::PoolId, packed::PackHost>,
     /// `host.places.pack_processes`: the pack host processes held across every pool.
     pub(super) pack_slots: PackSlots,
     dev_workdir: Option<PathBuf>,

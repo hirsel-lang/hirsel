@@ -78,7 +78,7 @@ impl Wire for HubCall {
 }
 
 /// `runner.CallScope`: one class authority (G-122 §1).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CallScope {
     pub class_name: String,
     pub tag: [u8; 5],
