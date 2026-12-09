@@ -2,11 +2,11 @@
   <a href="https://hirsel.ai"><img src="docs/assets/banner.png" alt="Hirsel" width="720"></a>
 </p>
 
-Hirsel compiles programs with explicit capabilities. A Place keeps its tables and live queries beside the code, and Fleet deploys Places across hosts.
+Hirsel is a vertically integrated programming system: one compiled, GC-free language, capability runtime, and embedded ACID store that scales from a single binary to a distributed Fleet, with no cloud lock-in. A Place keeps its tables and live queries beside the code, and Fleet deploys Places across hosts.
 
 **Good fences make fast systems.**
 
-[Install](#install) · [Primer](docs/PRIMER.md) · [Cookbook](docs/COOKBOOK.md) · [Docs](docs/index.md) · [Spec](docs/spec/index.md)
+[Install](#install) · [Why Hirsel](docs/WHY.md) · [Status](docs/STATUS.md) · [Primer](docs/PRIMER.md) · [Cookbook](docs/COOKBOOK.md) · [Docs](docs/index.md) · [Spec](docs/spec/index.md)
 
 - Rust-class runtime speed, fast compiles and low memory use. Development builds compile with Cranelift, and `hirsel check` reuses every body check whose inputs did not change. Release builds use LLVM, and compute entries also target Wasm32. Values are freed at a known point with no garbage collector or lifetime annotations. Checked Hirsel has no undefined behavior and no data races, provided native foreign code honors its contract. [Benchmarks](#benchmarks) · [Foreign code](docs/spec/foreign.md)
 - Capabilities enter through parameters and grants. Byte and step budgets bound execution. Run `hirsel audit` to see which authority your dependencies can reach. [Capabilities](docs/spec/capabilities.md) · [Budgets](docs/spec/budgets.md) · [Audit](docs/spec/cli.md#auditing-dependencies)
@@ -217,10 +217,10 @@ The test saves a note and waits until it is on disk, cuts power to a simulated d
 
 ### The Verification Loop
 
-1. `hirsel check` — 0.14 s for the CLI example, 0.60 s for the Place. Types, ownership and capabilities, checked before anything runs.
-2. `hirsel audit` — 0.25 s for the Decimal example. The authority each locked non-toolchain dependency can reach.
-3. `hirsel test` — 0.26 s for the CLI example, 4.7 s for the Place. Deterministic simulation: a seeded power cut, and a clock that moves only when the test moves it. The Place test itself runs in 0.06 s; the rest builds its test binary.
-4. `hirsel build` — 0.34 s for the CLI example. `hirsel build --release` produces a binary for the selected target. To host a Place, install a compatible host with `sudo hirsel up` and follow [Deploy a Place for `v0.4.4-pre`](https://github.com/hirsel-lang/hirsel/blob/v0.4.4-pre/docs/DEPLOY.md) for its operator context and plan.
+1. `hirsel check`: 0.14 s for the CLI example, 0.60 s for the Place. Types, ownership and capabilities, checked before anything runs.
+2. `hirsel audit`: 0.25 s for the Decimal example. The authority each locked non-toolchain dependency can reach.
+3. `hirsel test`: 0.26 s for the CLI example, 4.7 s for the Place. Deterministic simulation: a seeded power cut, and a clock that moves only when the test moves it. The Place test itself runs in 0.06 s; the rest builds its test binary.
+4. `hirsel build`: 0.34 s for the CLI example. `hirsel build --release` produces a binary for the selected target. To host a Place, install a compatible host with `sudo hirsel up` and follow [Deploy a Place for `v0.4.4-pre`](https://github.com/hirsel-lang/hirsel/blob/v0.4.4-pre/docs/DEPLOY.md) for its operator context and plan.
 
 > Wall time, median of 7 runs with a source edit before each, hirsel 0.4.4-pre on an AMD Ryzen 9 5950X (16 cores, Linux 7.0, load average about 7, warm shared Hirsel cache), 2026-12-04.
 

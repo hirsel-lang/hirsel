@@ -1,6 +1,7 @@
 # Hirsel documentation
 
-- [Why Hirsel?](WHY.md) explains the design and when to choose another tool.
+- [Why Hirsel](WHY.md) explains the design and when to choose another tool.
+- [Pre-1.0 status](STATUS.md) states the compatibility contract, readiness by area, and path toward 1.0.
 - [Places](PLACES.md) starts a durable service and subscribes to its rows.
 - [Deploy a Place](DEPLOY.md) takes a local project to a running host.
 - [Installation and troubleshooting](FAQ.md) covers Linux, macOS and Ubuntu on WSL2.
