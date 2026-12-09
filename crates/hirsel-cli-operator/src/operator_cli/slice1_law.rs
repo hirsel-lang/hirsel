@@ -526,9 +526,10 @@ pub(super) fn builtin_certs_group_parity_across_ps_status_and_logs() {
 
     let peer = std::thread::spawn(move || {
         let (hi, lo) = ((A >> 64) as u64, A as u64);
-        // 6 CLI invocations -> 7 requests total (ps, ps --group, status --group,
-        // status --group@2, status --group@99, logs --group [Workload + Events]).
-        for _ in 0..7 {
+        // 7 CLI invocations -> 8 requests total (ps, ps --group, status --group,
+        // status --group@2, status --group@99, logs --group [Workload + Events],
+        // tail --group).
+        for _ in 0..8 {
             let (mut socket, _) = listener.accept().unwrap();
             assert_eq!(frame(&mut socket), Some(Ask::Identify));
             send(&mut socket, Answer::Catalog(hi, lo));
@@ -581,6 +582,28 @@ pub(super) fn builtin_certs_group_parity_across_ps_status_and_logs() {
                                     kind: Lifecycle::Ready,
                                 },
                             ],
+                        }),
+                    );
+                }
+                Ask::TelemetryTail(name, inc, cursor, max_bytes) => {
+                    assert_eq!(name, "certs@1");
+                    assert_eq!(inc, None);
+                    assert!(cursor.is_empty());
+                    assert_eq!(
+                        max_bytes,
+                        hirsel_rt_kernel::telemetry::MAX_TAIL_BYTES as u64
+                    );
+                    send(
+                        &mut socket,
+                        Answer::TelemetryTail(operator::TelemetryTail {
+                            group: Group {
+                                name: "certs@1".into(),
+                                incarnation: 2,
+                            },
+                            generation: Some(3),
+                            cursor: vec![0x0a, 0x0b],
+                            gap: false,
+                            records: Vec::new(),
                         }),
                     );
                 }
@@ -663,6 +686,21 @@ pub(super) fn builtin_certs_group_parity_across_ps_status_and_logs() {
     assert!(lines[3]["cursor"].is_string());
     assert_eq!(lines[3]["cursor"], lines[2]["cursor"]);
     assert_eq!(lines[3]["cursor"], lines[3]["payload"]["result"]["cursor"]);
+
+    let tail_bytes = run(&["tail", "--group", "certs@1", "--json"], 0);
+    let tail_lines: Vec<Value> = String::from_utf8(tail_bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(tail_lines.len(), 1, "{tail_lines:?}");
+    hirsel_envelope::schema::validate_stream_record(&tail_lines[0]).unwrap();
+    assert_eq!(tail_lines[0]["kind"], "end");
+    assert_eq!(tail_lines[0]["subject"]["group"], "certs@1");
+    assert_eq!(tail_lines[0]["subject"]["incarnation"], "2");
+    assert_eq!(tail_lines[0]["cursor"], "0a0b");
+    assert_eq!(tail_lines[0]["payload"]["result"]["serving"], true);
+    assert_eq!(tail_lines[0]["payload"]["result"]["generation"], "3");
 
     peer.join().unwrap();
 }

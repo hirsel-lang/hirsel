@@ -40,9 +40,9 @@ pub fn emit_stream_end<R: Serialize>(
     envelope.exit
 }
 
-/// Whether `command` is one of the NDJSON streaming commands (`dev`, `logs`, `dev trace`).
+/// Whether `command` is one of the NDJSON streaming commands (`dev`, `logs`, `dev trace`, `tail`).
 pub fn is_stream_command(command: &str) -> bool {
-    matches!(command, "dev" | "logs" | "dev trace")
+    matches!(command, "dev" | "logs" | "dev trace" | "tail")
 }
 
 /// Detect whether raw CLI arguments request JSON output (either `--json` before `--`, or an

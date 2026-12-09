@@ -441,6 +441,8 @@ commands! {
         [Workload] Observe(ObserveOption), One: HELP, Context as Once, GroupName as Once, Ready as Once, Json as Once;
     "logs", "logs [--context NAME|/FILE] [--group NAME[@INCARNATION]] [--follow] [--after CURSOR] [--json]", "Read the selected workload's redacted lifecycle events.";
         [Lifecycle] Observe(ObserveOption), None: HELP, Context as Once, GroupName as Once, Follow as Once, After as Once, Json as Once;
+    "tail", "tail [--context NAME|/FILE] [--group NAME[@INCARNATION]] [--follow] [--after CURSOR] [--json]", "Read live telemetry records from a serving workload's ring.";
+        [TelemetryTail] Observe(ObserveOption), None: HELP, Context as Once, GroupName as Once, Follow as Once, After as Once, Json as Once;
     "op decide", "op decide OP|@RECEIPT.json [--decision FILE | --approve FILE] [--wait[=DURATION]] [--context NAME|/FILE] [--json]", "Approve or refuse an exact operator plan.";
         [Decision] Decide(DecideOption), Operation: HELP, DecisionFile as Once, Approve as Once, Wait as Once, Context as Once, Json;
     "dev link", "dev link <hold|open|cut>", "Control this package's dev byte relay.";

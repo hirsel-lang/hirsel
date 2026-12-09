@@ -149,6 +149,9 @@ fn row_json(row: &Workload, authority: u128) -> Value {
 }
 
 pub fn run(req: Request<O>) -> i32 {
+    if req.command.name == "tail" {
+        return super::tail::run(req);
+    }
     let json = req.options.contains(&O::Json);
     let mut env = Envelope::read(req.command.name);
     if req.command.name == "logs" {

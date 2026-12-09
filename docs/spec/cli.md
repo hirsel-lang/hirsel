@@ -21,7 +21,7 @@ exported data too. `fleet sim --placement` selects the same JSON output as
 from the envelope's top-level `diagnostics`, not from `result`, `error`, or
 stderr. Unknown commands and argument refusals use the same machine format.
 
-`dev --json`, `logs --json`, and `dev trace --json` write newline-delimited
+`dev --json`, `logs --json`, `dev trace --json`, and `tail --json` write newline-delimited
 `StreamRecord` objects instead. Each record has `v: 2`, `kind`, `subject`,
 and `payload`, with optional `operation`, `cursor`, and `observed_at`. The
 kinds are `snapshot`, `event`, `gap`, `refusal`, and `end`. A `refusal` carries
@@ -1768,6 +1768,17 @@ bounded NDJSON pages of lifecycle metadata with a cursor scoped to the host and
 incarnation. Use the cursor to resume. A `gap` record requires a fresh snapshot.
 The final `end` record carries the finite envelope in `payload`. Diagnostic
 text, guest bytes and tape frames are excluded.
+
+`hirsel tail --group NAME[@INCARNATION] [--context NAME|/FILE] [--follow] [--after CURSOR] [--json]`
+reads bounded, non-consuming pages of live telemetry ring records (at most 64 KiB of
+records per poll, with an opaque hexadecimal cursor of at most 4 KiB) from a serving
+workload through the pinned operator socket. It reads only what is in the live ring,
+stores nothing, and does not wake a parked group. Without `--json`, it prints each
+trace's span tree with child spans and events indented beneath their parent; with
+`--json`, it emits v2 NDJSON `StreamRecord` lines (`event`, `gap`, `refusal`, `end`).
+When records were overwritten before the cursor caught up, `tail` reports a gap and
+continues from the host's resynced cursor. A serving group whose host does not have
+telemetry enabled is refused with `invalid_input`.
 
 `hirsel rollback ACTIVATION --group NAME[@INCARNATION] [--wait] [--json]` resolves a
 retained release in this incarnation and submits it through the deploy path against

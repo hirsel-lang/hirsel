@@ -76,31 +76,39 @@ fn admission_counts(
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-struct Row {
-    source: u64,
-    kind: String,
-    name: String,
-    failed: bool,
-    stamp_ns: u64,
-    start_ns: Option<u64>,
-    span: Option<u64>,
-    trace: Option<String>,
-    parent: Option<u64>,
-    fields: Value,
+pub struct Row {
+    pub source: u64,
+    pub kind: String,
+    pub name: String,
+    pub failed: bool,
+    pub stamp_ns: u64,
+    pub start_ns: Option<u64>,
+    pub span: Option<u64>,
+    pub trace: Option<String>,
+    pub parent: Option<u64>,
+    pub fields: Value,
 }
 
 impl Row {
-    fn duration(&self) -> Option<u64> {
+    pub fn duration(&self) -> Option<u64> {
         self.start_ns
             .and_then(|start| self.stamp_ns.checked_sub(start))
     }
 
-    fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         let mut line = self.name.clone();
+        if let Some(method) = self.fields["method"].as_str() {
+            line += &format!(" {method}");
+        }
         if let Some(status) = self.fields["status"].as_str() {
+            line += &format!(" {status}");
+        } else if let Some(status) = self.fields["status"].as_u64() {
             line += &format!(" {status}");
         } else if self.failed {
             line += " failed";
+        }
+        if let Some(route) = self.fields["route_ordinal"].as_u64() {
+            line += &format!(" route=#{route}");
         }
         if let Some(entry) = self.fields["entry_ordinal"].as_u64() {
             line += &format!(" entry=#{entry}");
@@ -126,7 +134,7 @@ impl Row {
         line
     }
 
-    fn json(&self) -> Value {
+    pub fn json(&self) -> Value {
         json!({
             "source":self.source.to_string(), "kind":self.kind, "name":self.name,
             "failed":self.failed, "stamp_ns":self.stamp_ns.to_string(),
@@ -314,73 +322,120 @@ impl Reader {
     }
 
     fn loss(&self, stamp_ns: u64, fields: Value) -> Row {
-        Row {
-            source: self.source,
-            kind: "loss".into(),
-            name: "telemetry.loss".into(),
-            failed: false,
-            stamp_ns,
-            start_ns: None,
-            span: None,
-            trace: None,
-            parent: None,
-            fields,
-        }
+        loss_row(self.source, stamp_ns, fields)
     }
 
     fn row(&self, record: Record<'_>) -> Row {
-        let (kind, name, stamp_ns, start_ns, span, body) = match record {
-            Record::Span { name, id, start, end, body } => ("span", name, end, start, Some(id), body),
-            Record::Event { name, stamp, body } => ("event", name, stamp, None, None, body),
-            Record::Loss(loss) => return self.loss(loss.first, json!({
-                "ordinary":loss.dropped[0], "failed":loss.dropped[1], "last_ns":loss.last.to_string(),
-            })),
-        };
-        let id = (name & !telemetry::FAILED) as usize;
-        let name_text = NAMES
-            .get(id)
-            .map_or_else(|| format!("name.{id}"), |n| (*n).into());
-        let mut row = Row {
-            source: self.source,
-            kind: kind.into(),
-            name: name_text,
-            failed: name & telemetry::FAILED != 0,
-            stamp_ns,
-            start_ns,
-            span,
-            trace: None,
-            parent: None,
-            fields: Value::Null,
-        };
-        if kind == "event" && matches!(body.len(), 64 | 240) && body[0] <= 4 {
-            if body[3..19].iter().any(|&b| b != 0) {
-                row.trace = Some(hex::encode(&body[3..19]));
-                row.parent = Some(u64::from_be_bytes(body[19..27].try_into().unwrap()));
-            }
-            row.fields = json!({"level":body[0], "fields_dropped":body[2],
-                "values": event_fields(body[1], &body[28..])});
-            if body[0] == 4 && body[1] == 1 && body[28] == 2 {
-                row.kind = "mark".into();
-                row.fields["value"] = word::<8>(body, 29).map(u64::from_le_bytes).into();
-                if id == 6 {
-                    row.fields["phase"] = match row.fields["value"].as_u64() {
-                        Some(1) => "store opened".into(),
-                        Some(2) => "registration prepared".into(),
-                        _ => Value::Null,
-                    };
-                }
-            }
-        } else {
-            row.fields = runner_fields(kind, id, body);
-            if kind == "span" && id == 10 && body.len() == 96 {
-                row.trace = Some(hex::encode(&body[..16]));
-            }
-            if kind == "event" && matches!(id, 3 | 4) {
-                row.parent = word::<8>(body, 0).map(u64::from_le_bytes);
+        decode_row(self.source, record)
+    }
+}
+
+fn loss_row(source: u64, stamp_ns: u64, fields: Value) -> Row {
+    Row {
+        source,
+        kind: "loss".into(),
+        name: "telemetry.loss".into(),
+        failed: false,
+        stamp_ns,
+        start_ns: None,
+        span: None,
+        trace: None,
+        parent: None,
+        fields,
+    }
+}
+
+/// Decode a raw slice of little-endian telemetry ring records into timestamp-ordered [`Row`]s.
+pub fn decode_records(source: u64, mut raw: &[u8]) -> Result<Vec<Row>, &'static str> {
+    let mut rows = Vec::new();
+    while let Some((record, size)) = telemetry::decode(raw) {
+        raw = &raw[size..];
+        rows.push(decode_row(source, record));
+    }
+    if !raw.is_empty() {
+        return Err("invalid telemetry ring record");
+    }
+    rows.sort_by_key(|row| row.stamp_ns);
+    Ok(rows)
+}
+
+/// Correlate closing spans with prior mark records using a bounded rolling history.
+pub fn correlate_rows(recent: &mut VecDeque<Row>, rows: &mut [Row]) {
+    for row in rows {
+        if row.kind == "span" {
+            correlate(row, recent.iter().rev());
+        }
+        if recent.len() == RETAINED {
+            recent.pop_front();
+        }
+        recent.push_back(row.clone());
+    }
+}
+
+fn decode_row(source: u64, record: Record<'_>) -> Row {
+    let (kind, name, stamp_ns, start_ns, span, body) = match record {
+        Record::Span {
+            name,
+            id,
+            start,
+            end,
+            body,
+        } => ("span", name, end, start, Some(id), body),
+        Record::Event { name, stamp, body } => ("event", name, stamp, None, None, body),
+        Record::Loss(loss) => {
+            return loss_row(
+                source,
+                loss.first,
+                json!({
+                    "ordinary":loss.dropped[0], "failed":loss.dropped[1], "last_ns":loss.last.to_string(),
+                }),
+            );
+        }
+    };
+    let id = (name & !telemetry::FAILED) as usize;
+    let name_text = NAMES
+        .get(id)
+        .map_or_else(|| format!("name.{id}"), |n| (*n).into());
+    let mut row = Row {
+        source,
+        kind: kind.into(),
+        name: name_text,
+        failed: name & telemetry::FAILED != 0,
+        stamp_ns,
+        start_ns,
+        span,
+        trace: None,
+        parent: None,
+        fields: Value::Null,
+    };
+    if kind == "event" && matches!(body.len(), 64 | 240) && body[0] <= 4 {
+        if body[3..19].iter().any(|&b| b != 0) {
+            row.trace = Some(hex::encode(&body[3..19]));
+            row.parent = Some(u64::from_be_bytes(body[19..27].try_into().unwrap()));
+        }
+        row.fields = json!({"level":body[0], "fields_dropped":body[2],
+            "values": event_fields(body[1], &body[28..])});
+        if body[0] == 4 && body[1] == 1 && body[28] == 2 {
+            row.kind = "mark".into();
+            row.fields["value"] = word::<8>(body, 29).map(u64::from_le_bytes).into();
+            if id == 6 {
+                row.fields["phase"] = match row.fields["value"].as_u64() {
+                    Some(1) => "store opened".into(),
+                    Some(2) => "registration prepared".into(),
+                    _ => Value::Null,
+                };
             }
         }
-        row
+    } else {
+        row.fields = runner_fields(kind, id, body);
+        if kind == "span" && id == 10 && body.len() == 96 {
+            row.trace = Some(hex::encode(&body[..16]));
+        }
+        if kind == "event" && matches!(id, 3 | 4) {
+            row.parent = word::<8>(body, 0).map(u64::from_le_bytes);
+        }
     }
+    row
 }
 
 fn word<const N: usize>(body: &[u8], at: usize) -> Option<[u8; N]> {
@@ -539,7 +594,7 @@ fn read(project: &Path) -> Result<Option<Snapshot>, Failure> {
     Ok(Some(snapshot))
 }
 
-fn write_tree(output: &mut impl Write, rows: &[&Row]) -> io::Result<()> {
+pub fn write_tree(output: &mut (impl Write + ?Sized), rows: &[&Row]) -> io::Result<()> {
     let spans: BTreeMap<_, _> = rows
         .iter()
         .enumerate()

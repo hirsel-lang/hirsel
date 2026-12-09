@@ -689,6 +689,7 @@ fn s5_stream_and_helper_envelope_schema_law() {
         ("dev", &["dev", "--not-an-option", "--json"][..]),
         ("logs", &["logs", "--not-an-option", "--json"]),
         ("dev trace", &["dev", "trace", "missing", "--json"]),
+        ("tail", &["tail", "--not-an-option", "--json"]),
     ] {
         let output = run_isolated(root, args);
         assert_stream_law(&output, 2, name);

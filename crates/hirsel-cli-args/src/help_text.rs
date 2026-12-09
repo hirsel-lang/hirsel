@@ -202,6 +202,12 @@ pub fn describe(command: &CommandSpec) -> serde_json::Value {
                 "page read, interruption or cursor gap",
                 false,
             ),
+            ReadContract::TelemetryTail => (
+                "host",
+                "operator_uid",
+                "live telemetry ring records observed until page end or interrupt",
+                false,
+            ),
             ReadContract::DevStream => (
                 "dev",
                 "operator_uid",
@@ -382,7 +388,10 @@ pub fn describe(command: &CommandSpec) -> serde_json::Value {
         }
         if matches!(
             contract,
-            ReadContract::Lifecycle | ReadContract::DevStream | ReadContract::DevTraceStream
+            ReadContract::Lifecycle
+                | ReadContract::TelemetryTail
+                | ReadContract::DevStream
+                | ReadContract::DevTraceStream
         ) {
             spec["result"]["type"] = json!("ndjson");
             spec["result"]["records"] = json!(["snapshot", "event", "gap", "refusal", "end"]);

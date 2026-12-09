@@ -42,6 +42,7 @@ mod stack;
 #[cfg(test)]
 mod stack_rollback_law;
 mod submit;
+pub mod tail;
 pub mod tape_capture;
 #[cfg(test)]
 mod template_stream_law;

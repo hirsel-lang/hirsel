@@ -21,6 +21,7 @@ pub(crate) enum ReadContract {
     Node,
     Workload,
     Lifecycle,
+    TelemetryTail,
     DevStream,
     DevControl,
     DevWait,
