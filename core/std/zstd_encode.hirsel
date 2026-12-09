@@ -61,9 +61,6 @@ pkg type EncTables: send {
     prev_ll: FseCTable,
     prev_of: FseCTable,
     prev_ml: FseCTable,
-    predef_ll: FseCTable,
-    predef_of: FseCTable,
-    predef_ml: FseCTable,
     cand_ll: FseCTable,
     cand_of: FseCTable,
     cand_ml: FseCTable,
@@ -193,6 +190,19 @@ fn build_fse_ctable(values: zstd.Weights, accuracy: u64, mut ct: FseCTable) noal
     }
 }
 
+fn predefined_ctable(which: u64, accuracy: u64) -> FseCTable noalloc {
+    let mut ct = empty_fse_ctable()
+    build_fse_ctable(zstd.predef_weights(which), accuracy, mut ct)
+    ct
+}
+
+// The RFC 8878 default encoding tables, built once at compile time.
+const PREDEF_LL: FseCTable = predefined_ctable(0, 6)
+
+const PREDEF_OF: FseCTable = predefined_ctable(1, 5)
+
+const PREDEF_ML: FseCTable = predefined_ctable(2, 6)
+
 fn build_rle_ctable(sym: u64, mut ct: FseCTable) noalloc {
     ct.log = 0
     ct.valid = true
@@ -316,7 +326,7 @@ fn fse_encode_small(ct: FseCTable, mut state: u64, sym: u64, mut b: SmallBits) n
 // Normalize counts[0..alphabet] into count-plus-one zstd.Weights (0 = -1, 1 = 0, p+1 = p).
 // Caller ensures at least 2 distinct symbols are present and (1 << accuracy) >= distinct.
 fn fse_normalize(
-    counts: Inline[u64, 256],
+    counts: Inline[u64, 64],
     alphabet: u64,
     total_count: u64,
     accuracy: u64,
@@ -453,7 +463,7 @@ fn fse_write_header(norm: zstd.Weights, accuracy: u64, mut b: SmallBits) noalloc
 // or 0xffffffffffffffff if ct cannot represent all present symbols.
 fn fse_cost_bits(
     ct: FseCTable,
-    counts: Inline[u64, 256],
+    counts: Inline[u64, 64],
     alphabet: u64,
     header_bytes: u64,
 ) -> u64 noalloc {
@@ -510,7 +520,7 @@ fn fse_choose_log(total: u64, distinct: u64, max_log: u64) -> u64 noalloc {
 // Select optimal mode (0=predef, 1=RLE, 2=compressed, 3=repeat) for one sequence stream.
 // Returns (mode, header_len, rle_sym).
 fn select_fse_mode(
-    counts: Inline[u64, 256],
+    counts: Inline[u64, 64],
     alphabet: u64,
     total: u64,
     max_log: u64,
@@ -562,466 +572,6 @@ fn select_fse_mode(
     (best_mode, best_hdr_len, only_sym)
 }
 
-// --- Huffman literal coding ---
-fn sort_inline_asc(mut xs: Inline[u64, 256], n: u64) noalloc {
-    let mut gap: u64 = 1
-    while gap < n / 3 {
-        gap = gap * 3 + 1
-    }
-    while gap > 0 {
-        let mut i = gap
-        while i < n {
-            let x = xs[i]
-            let mut j = i
-            while j >= gap && xs[j - gap] > x {
-                xs[j] = xs[j - gap]
-                j -= gap
-            }
-            xs[j] = x
-            i += 1
-        }
-        gap = gap / 3
-    }
-}
-
-// Moffat-Katajainen in-place Huffman tree depths on ascending weights a[0..n], n >= 2.
-fn huff_depths(mut a: Inline[u64, 256], n: u64) noalloc {
-    a[0] = a[0] + a[1]
-    let mut root: u64 = 0
-    let mut leaf: u64 = 2
-    let mut next: u64 = 1
-    while next + 1 < n {
-        if leaf >= n || a[root] < a[leaf] {
-            a[next] = a[root]
-            a[root] = next
-            root += 1
-        } else {
-            a[next] = a[leaf]
-            leaf += 1
-        }
-        if leaf >= n || (root < next && a[root] < a[leaf]) {
-            a[next] = a[next] + a[root]
-            a[root] = next
-            root += 1
-        } else {
-            a[next] = a[next] + a[leaf]
-            leaf += 1
-        }
-        next += 1
-    }
-    a[n - 2] = 0
-    let mut below = n - 2
-    while below > 0 {
-        below -= 1
-        let parent = a[below]
-        a[below] = a[parent] + 1
-    }
-    let mut available: u64 = 1
-    let mut used: u64 = 0
-    let mut depth: u64 = 0
-    let mut inner = n - 1
-    let mut slot = n
-    while available > 0 {
-        while inner > 0 && a[inner - 1] == depth {
-            used += 1
-            inner -= 1
-        }
-        while available > used {
-            slot -= 1
-            a[slot] = depth
-            available -= 1
-        }
-        available = 2 * used
-        depth += 1
-        used = 0
-    }
-}
-
-// Build a canonical Zstandard Huffman encoding table (max 11 bits) from counts[0..256].
-// Returns (distinct_count, last_sym).
-fn build_huff_enc(mut t: EncTables) -> (u64, u64) noalloc {
-    let mut used: u64 = 0
-    let mut last_sym: u64 = 0
-    for s in 0u64 .. 256 {
-        t.cand_huff.bits[s] = 0
-        t.cand_huff.codes[s] = 0
-        let c = t.counts[s]
-        if c > 0 {
-            t.sorted[used] = (c << 8) | s
-            used += 1
-            last_sym = s
-        }
-    }
-    if used < 2 {
-        t.cand_huff.valid = false
-        return (used, last_sym)
-    }
-    sort_inline_asc(mut t.sorted, used)
-    for i in 0 .. used {
-        t.work[i] = t.sorted[i] >> 8
-    }
-    huff_depths(mut t.work, used)
-    let mut tally: Inline[u64, 12] = [0; 12]
-    for i in 0 .. used {
-        let d = zstd.smaller(t.work[i], 11)
-        tally[d] += 1
-    }
-    let mut total: u64 = 0
-    for w in 1u64 .. 12 {
-        total += tally[w] << (11 - w)
-    }
-    while total > 2048 {
-        tally[11] -= 1
-        let mut shorter: u64 = 10
-        while shorter > 0 {
-            if tally[shorter] != 0 {
-                tally[shorter] -= 1
-                tally[shorter + 1] += 2
-                break
-            }
-            shorter -= 1
-        }
-        total -= 1
-    }
-    let mut max_bits: u64 = 1
-    let mut rank = used
-    for w in 1u64 .. 12 {
-        let cnt = tally[w]
-        if cnt > 0 {
-            max_bits = w
-            for _ in 0 .. cnt {
-                rank -= 1
-                let sym = t.sorted[rank] & 255
-                t.cand_huff.bits[sym] = int.narrow(w)
-            }
-        }
-    }
-    t.cand_huff.max_bits = max_bits
-    t.cand_huff.valid = true
-    // Assign canonical MSB-first Zstd codes (longest codes first, matching build_huffman).
-    let mut at: u64 = 0
-    let mut weight: u64 = 1
-    while weight <= max_bits {
-        let nb = max_bits + 1 - weight
-        let step = 1u64 << (weight - 1)
-        for s in 0u64 .. 256 {
-            let sym_bits: u64 = int.widen(t.cand_huff.bits[s])
-            if sym_bits == nb {
-                t.cand_huff.codes[s] = int.narrow(at >> (weight - 1))
-                at += step
-            }
-        }
-        weight += 1
-    }
-    (used, last_sym)
-}
-
-// Serialize cand_huff weights[0..last_sym] into t.huff_hdr (including the leading 1-byte header).
-// Returns total header length, or 0 if unencodable (cannot beat raw).
-fn write_huff_header(mut t: EncTables, last_sym: u64) -> u64 noalloc {
-    let m = last_sym
-    let max_bits = t.cand_huff.max_bits
-    let mut weights: Inline[u64, 256] = [0; 256]
-    let mut w_counts: Inline[u64, 256] = [0; 256]
-    let mut distinct_w: u64 = 0
-    for s in 0 .. m {
-        let nb: u64 = int.widen(t.cand_huff.bits[s])
-        let w = if nb == 0 {
-            0u64
-        } else {
-            max_bits + 1 - nb
-        }
-        weights[s] = w
-        if w_counts[w] == 0 {
-            distinct_w += 1
-        }
-        w_counts[w] += 1
-    }
-    let direct_len: u64 = if m <= 128 {
-        1 + (m + 1) / 2
-    } else {
-        9999
-    }
-    // Try FSE-compressed weights if m >= 16 and at least 2 distinct weight values exist.
-    let mut fse_len: u64 = 9999
-    let mut sb = sb_start()
-    if m >= 16 && distinct_w >= 2 {
-        let acc: u64 = if m <= 128 {
-            5
-        } else {
-            6
-        }
-        let norm = fse_normalize(w_counts, 12, m, acc)
-        fse_write_header(norm, acc, mut sb)
-        build_fse_ctable(norm, acc, mut t.weight_fse)
-        // Encode weights[0..m] using two interleaved FSE states in reverse order.
-        let mut s_even: u64 = 0
-        let mut s_odd: u64 = 0
-        if (m - 1) % 2 == 0 {
-            s_even = fse_init_state(t.weight_fse, weights[m - 1])
-            s_odd = fse_init_state(t.weight_fse, weights[m - 2])
-        } else {
-            s_odd = fse_init_state(t.weight_fse, weights[m - 1])
-            s_even = fse_init_state(t.weight_fse, weights[m - 2])
-        }
-        let mut i = m - 2
-        while i > 0 {
-            i -= 1
-            if i % 2 == 0 {
-                fse_encode_small(t.weight_fse, mut s_even, weights[i], mut sb)
-            } else {
-                fse_encode_small(t.weight_fse, mut s_odd, weights[i], mut sb)
-            }
-        }
-        sb_write(mut sb, s_odd, acc)
-        sb_write(mut sb, s_even, acc)
-        sb_flush_sentinel(mut sb)
-        if sb.len < 128 {
-            fse_len = 1 + sb.len
-        }
-    }
-    if fse_len < direct_len && fse_len <= 128 {
-        t.huff_hdr[0] = int.narrow(sb.len)
-        for i in 0 .. sb.len {
-            t.huff_hdr[1 + i] = sb.buf[i]
-        }
-        return fse_len
-    }
-    if m <= 128 {
-        t.huff_hdr[0] = int.narrow(127 + m)
-        let mut out_i: u64 = 1
-        let mut s: u64 = 0
-        while s < m {
-            let hi = weights[s]
-            let lo = if s + 1 < m {
-                weights[s + 1]
-            } else {
-                0u64
-            }
-            t.huff_hdr[out_i] = int.narrow((hi << 4) | lo)
-            out_i += 1
-            s += 2
-        }
-        return out_i
-    }
-    0
-}
-
-fn huff_cost_bits(h: HuffEnc, counts: Inline[u64, 256]) -> u64 noalloc {
-    if !h.valid {
-        return 0xffffffffffffffff
-    }
-    let mut total: u64 = 0
-    for s in 0u64 .. 256 {
-        let c = counts[s]
-        if c > 0 {
-            let nb: u64 = int.widen(h.bits[s])
-            if nb == 0 {
-                return 0xffffffffffffffff
-            }
-            total += c * nb
-        }
-    }
-    total
-}
-
-fn encode_huff_stream(lits: Bytes, lo: u64, hi: u64, h: HuffEnc, mut out: Bytes) {
-    let mut acc: u64 = 0
-    let mut bits: u64 = 0
-    let mut i = hi
-    while i >= lo + 2 {
-        i -= 2
-        let s1: u64 = int.widen(lits[i + 1])
-        let b1: u64 = int.widen(h.bits[s1])
-        acc |= (int.widen(h.codes[s1]) : u64) << bits
-        bits += b1
-        let s0: u64 = int.widen(lits[i])
-        let b0: u64 = int.widen(h.bits[s0])
-        acc |= (int.widen(h.codes[s0]) : u64) << bits
-        bits += b0
-        if bits >= 32 {
-            let low: u32 = int.truncate(acc)
-            let _ = list.put_word_le(mut out, low)
-            acc >>= 32
-            bits -= 32
-        }
-    }
-    if i > lo {
-        let s0: u64 = int.widen(lits[lo])
-        let b0: u64 = int.widen(h.bits[s0])
-        acc |= (int.widen(h.codes[s0]) : u64) << bits
-        bits += b0
-    }
-    let mut bw = StreamBits(word: acc, bits: bits)
-    bw_finish(mut bw, mut out)
-}
-
-fn raw_lit_header_len(n: u64) -> u64 noalloc {
-    if n < 32 {
-        1
-    } else if n < 4096 {
-        2
-    } else {
-        3
-    }
-}
-
-fn write_raw_or_rle_lit_header(mut out: Bytes, kind: u64, n: u64) {
-    if n < 32 {
-        let _ = list.push(mut out, int.narrow(kind | (n << 3)))
-    } else if n < 4096 {
-        let v: u16 = int.narrow(kind | 4 | (n << 4))
-        let _ = list.put_word_le(mut out, v)
-    } else {
-        let v = kind | 12 | (n << 4)
-        let lo: u16 = int.truncate(v)
-        let hi: u8 = int.narrow(v >> 16)
-        let _ = list.put_word_le(mut out, lo)
-        let _ = list.push(mut out, hi)
-    }
-}
-
-// Encode literals into e.block_tmp. Returns (lit_start_offset, used_new_huff).
-fn encode_literals_section(lits: Bytes, mut t: EncTables, mut out: Bytes) -> (u64, bool) {
-    let n = list.len(lits)
-    list.clear(mut out)
-    if n == 0 {
-        let _ = list.push(mut out, 0u8)
-        return (0u64, false)
-    }
-    if n >= 2 && zstd.same_byte(lits, 0, n) {
-        write_raw_or_rle_lit_header(mut out, 1, n)
-        let _ = list.push(mut out, lits[0])
-        return (0u64, false)
-    }
-    if n >= 32 {
-        for s in 0u64 .. 256 {
-            t.counts[s] = 0
-        }
-        for i in 0 .. n {
-            let b: u64 = int.widen(lits[i])
-            t.counts[b] += 1
-        }
-        let four_streams = n >= 256
-        let stream_overhead: u64 = if four_streams {
-            10
-        } else {
-            1
-        }
-        let raw_total = raw_lit_header_len(n) + n
-        // Check treeless (kind 3) with previous Huffman table.
-        let prev_bits = huff_cost_bits(t.prev_huff, t.counts)
-        let prev_est: u64 = if prev_bits < 0xffffffffffff0000 {
-            5 + stream_overhead + (prev_bits + 7) / 8
-        } else {
-            0xffffffffffffffff
-        }
-        // Build new Huffman table (kind 2).
-        let (distinct, last_sym) = build_huff_enc(mut t)
-        let mut new_hdr_len: u64 = 0
-        let mut new_est: u64 = 0xffffffffffffffff
-        if distinct >= 2 {
-            let new_bits = huff_cost_bits(t.cand_huff, t.counts)
-            if 5 + stream_overhead + (new_bits + 7) / 8 < raw_total {
-                new_hdr_len = write_huff_header(mut t, last_sym)
-                if new_hdr_len > 0 {
-                    new_est = 5 + new_hdr_len + stream_overhead + (new_bits + 7) / 8
-                }
-            }
-        }
-        let use_treeless = prev_est < raw_total && prev_est <= new_est
-        let use_new = !use_treeless && new_est < raw_total
-        if use_treeless || use_new {
-            // Reserve 5 leading bytes so we can write the 3, 4, or 5-byte header in place.
-            for _ in 0u64 .. 5 {
-                let _ = list.push(mut out, 0u8)
-            }
-            if use_new {
-                for i in 0 .. new_hdr_len {
-                    let _ = list.push(mut out, t.huff_hdr[i])
-                }
-            }
-            let h = if use_treeless {
-                t.prev_huff
-            } else {
-                t.cand_huff
-            }
-            if !four_streams {
-                encode_huff_stream(lits, 0, n, h, mut out)
-            } else {
-                let jump_at = list.len(out)
-                for _ in 0u64 .. 6 {
-                    let _ = list.push(mut out, 0u8)
-                }
-                let q = (n + 3) / 4
-                let s1_start = list.len(out)
-                encode_huff_stream(lits, 0, q, h, mut out)
-                let n1 = list.len(out) - s1_start
-                let s2_start = list.len(out)
-                encode_huff_stream(lits, q, 2 * q, h, mut out)
-                let n2 = list.len(out) - s2_start
-                let s3_start = list.len(out)
-                encode_huff_stream(lits, 2 * q, 3 * q, h, mut out)
-                let n3 = list.len(out) - s3_start
-                encode_huff_stream(lits, 3 * q, n, h, mut out)
-                let j1: u16 = int.narrow(n1)
-                let j2: u16 = int.narrow(n2)
-                let j3: u16 = int.narrow(n3)
-                list.set_word_le(mut out, jump_at, j1)
-                list.set_word_le(mut out, jump_at + 2, j2)
-                list.set_word_le(mut out, jump_at + 4, j3)
-            }
-            let comp_size = list.len(out) - 5
-            let kind: u64 = if use_treeless {
-                3
-            } else {
-                2
-            }
-            let format: u64 = if !four_streams && n < 1024 && comp_size < 1024 {
-                0
-            } else if n < 1024 && comp_size < 1024 {
-                1
-            } else if n < 16384 && comp_size < 16384 {
-                2
-            } else {
-                3
-            }
-            let hdr_len: u64 = if format < 2 {
-                3
-            } else if format == 2 {
-                4
-            } else {
-                5
-            }
-            if hdr_len + comp_size < raw_total {
-                let start = 5 - hdr_len
-                if format < 2 {
-                    let v = kind | (format << 2) | (n << 4) | (comp_size << 14)
-                    let lo: u16 = int.truncate(v)
-                    let hi: u8 = int.narrow(v >> 16)
-                    list.set_word_le(mut out, start, lo)
-                    out[start + 2] = hi
-                } else if format == 2 {
-                    let v: u32 = int.narrow(kind | (format << 2) | (n << 4) | (comp_size << 18))
-                    list.set_word_le(mut out, start, v)
-                } else {
-                    let v = kind | (format << 2) | (n << 4) | (comp_size << 22)
-                    let lo: u32 = int.truncate(v)
-                    let hi: u8 = int.narrow(v >> 32)
-                    list.set_word_le(mut out, start, lo)
-                    out[start + 4] = hi
-                }
-                return (start, use_new)
-            }
-            list.clear(mut out)
-        }
-    }
-    write_raw_or_rle_lit_header(mut out, 0, n)
-    let _ = list.append(mut out, lits)
-    (0u64, false)
-}
-
-// --- Sequence coding ---
 fn ll_code(ll: u64) -> u64 noalloc {
     if ll < 16 {
         ll
@@ -1537,17 +1087,17 @@ fn pick_ctable(
 }
 
 fn select_fse_for(
-    counts: Inline[u64, 256],
+    counts: Inline[u64, 64],
     total: u64,
     which: u64,
     mut t: EncTables,
 ) -> (u64, u64, u64) noalloc {
     if which == 0 {
-        select_fse_mode(counts, 36, total, 9, t.predef_ll, t.prev_ll, mut t.cand_ll, mut t.hdr_ll)
+        select_fse_mode(counts, 36, total, 9, PREDEF_LL, t.prev_ll, mut t.cand_ll, mut t.hdr_ll)
     } else if which == 1 {
-        select_fse_mode(counts, 32, total, 8, t.predef_of, t.prev_of, mut t.cand_of, mut t.hdr_of)
+        select_fse_mode(counts, 32, total, 8, PREDEF_OF, t.prev_of, mut t.cand_of, mut t.hdr_of)
     } else {
-        select_fse_mode(counts, 53, total, 9, t.predef_ml, t.prev_ml, mut t.cand_ml, mut t.hdr_ml)
+        select_fse_mode(counts, 53, total, 9, PREDEF_ML, t.prev_ml, mut t.cand_ml, mut t.hdr_ml)
     }
 }
 
@@ -1574,9 +1124,9 @@ fn build_compressed_block(mut e: State, block_start: u64, end: u64) -> Option[u6
         return None()
     }
     // Count LL, OF, ML codes across all sequences.
-    let mut ll_counts: Inline[u64, 256] = [0; 256]
-    let mut of_counts: Inline[u64, 256] = [0; 256]
-    let mut ml_counts: Inline[u64, 256] = [0; 256]
+    let mut ll_counts: Inline[u64, 64] = [0; 64]
+    let mut of_counts: Inline[u64, 64] = [0; 64]
+    let mut ml_counts: Inline[u64, 64] = [0; 64]
     for i in 0 .. seq_count {
         let packed = e.seqs[i]
         let ll = packed & 0x3ffff
@@ -1599,24 +1149,9 @@ fn build_compressed_block(mut e: State, block_start: u64, end: u64) -> Option[u6
     write_seq_table_header(mut e.block_tmp, ll_mode, e.tables[0].hdr_ll, ll_hlen, ll_rle)
     write_seq_table_header(mut e.block_tmp, of_mode, e.tables[0].hdr_of, of_hlen, of_rle)
     write_seq_table_header(mut e.block_tmp, ml_mode, e.tables[0].hdr_ml, ml_hlen, ml_rle)
-    let ct_ll = pick_ctable(
-        ll_mode,
-        e.tables[0].predef_ll,
-        e.tables[0].prev_ll,
-        e.tables[0].cand_ll,
-    )
-    let ct_of = pick_ctable(
-        of_mode,
-        e.tables[0].predef_of,
-        e.tables[0].prev_of,
-        e.tables[0].cand_of,
-    )
-    let ct_ml = pick_ctable(
-        ml_mode,
-        e.tables[0].predef_ml,
-        e.tables[0].prev_ml,
-        e.tables[0].cand_ml,
-    )
+    let ct_ll = pick_ctable(ll_mode, PREDEF_LL, e.tables[0].prev_ll, e.tables[0].cand_ll)
+    let ct_of = pick_ctable(of_mode, PREDEF_OF, e.tables[0].prev_of, e.tables[0].cand_of)
+    let ct_ml = pick_ctable(ml_mode, PREDEF_ML, e.tables[0].prev_ml, e.tables[0].cand_ml)
     // Encode sequences bitstream in reverse order (RFC 8878 §3.1.1.3.2.2).
     let mut bw = StreamBits(word: 0, bits: 0)
     let last_p = e.seqs[seq_count - 1]
@@ -1864,12 +1399,6 @@ pkg fn new_encoder(level: zstd.Level, known_size: Option[u64]) -> State {
     let block_lits: Bytes = list.with_capacity(lits_cap)
     let block_tmp: Bytes = list.with_capacity(tmp_cap)
     let seqs: List[u64] = list.with_capacity(seqs_cap)
-    let mut predef_ll = empty_fse_ctable()
-    let mut predef_of = empty_fse_ctable()
-    let mut predef_ml = empty_fse_ctable()
-    build_fse_ctable(zstd.predef_weights(0), 6, mut predef_ll)
-    build_fse_ctable(zstd.predef_weights(1), 5, mut predef_of)
-    build_fse_ctable(zstd.predef_weights(2), 6, mut predef_ml)
     let mut tables: List[EncTables] = list.with_capacity(1)
     let _ = list.push(
         mut tables,
@@ -1880,9 +1409,6 @@ pkg fn new_encoder(level: zstd.Level, known_size: Option[u64]) -> State {
             prev_ll: empty_fse_ctable(),
             prev_of: empty_fse_ctable(),
             prev_ml: empty_fse_ctable(),
-            predef_ll: predef_ll,
-            predef_of: predef_of,
-            predef_ml: predef_ml,
             cand_ll: empty_fse_ctable(),
             cand_of: empty_fse_ctable(),
             cand_ml: empty_fse_ctable(),
