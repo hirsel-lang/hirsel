@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from fleet_deploy_delivery import (
-    address, assignment_key, controlling_host, descendants, enroll_host, link_identity, process,
+    SeatHandler, address, assignment_key, controlling_host, descendants, enroll_host, link_identity, process,
     redeem_host, until,
 )
 from fleet_deploy_delivery import external_bucket_env, seal_writer
@@ -62,7 +62,12 @@ def check(hirsel, work):
     fixture = work / "objects.json"
     fixture.write_text("{}")
     seal_writer(hirsel, control, env)
-    with ObjectServer(fixture) as objects, controlling_host(hirsel, control, env), \
+    # The founder uploads its packs by multipart, which the seat bucket serves.
+    bucket = ObjectServer(fixture)
+    bucket.RequestHandlerClass = SeatHandler
+    bucket.conditions, bucket.controller_reads, bucket.writer_responses = [], [], []
+    bucket.uploads = {}
+    with bucket as objects, controlling_host(hirsel, control, env), \
             process([hirsel, "fleet", "control", "--state", control, "--listen", address(), "--founder"],
                     external_bucket_env(env, objects), control / "fleet.sock"):
         receipt = redeem_host(hirsel, state, control, listen, env)
