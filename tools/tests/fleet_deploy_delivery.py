@@ -193,10 +193,10 @@ def enroll_host(worker, receipt):
     assert answer[:4] == struct.pack("<I", 16), "Fleet enrollment failed"
 
 
-def register_catalog_group(hirsel, control, manifest, name, recipe, code, env):
+def register_catalog_group(hirsel, control, manifest, name, recipe, code, env, *, tenant=None):
     """Create the controlling catalog's group row and leave release admission held."""
     context = control / "context.hcfg"
-    binding = deploy_fixture(manifest, name, address())
+    binding = deploy_fixture(manifest, name, address(), tenant=tenant)
     held = subprocess.run(
         [hirsel, "deploy", "--recipe", recipe, "--code-store", code, *binding,
          "--context", context, "--approve", "held", "--wait", "--json"],
@@ -218,9 +218,10 @@ def place_host(control, catalog, group, place, expected="taken", *, target=2):
     operator = control / "operator.sock"
     def request():
         request_id = uuid4().bytes
-        # The Catalog replaces this placeholder room (Process = 1) and empty horizon scope with the group's own.
+        # The Catalog replaces this placeholder room (Process = 1), affinity (None = 0),
+        # and empty horizon scope with the group's own.
         body = (struct.pack("<I", 32) + field(request_id) + field(group.encode())
-                + struct.pack("<QIIQ?I", place, 1, 1, target, False, 1) + field(b""))
+                + struct.pack("<QIIQ?II", place, 1, 1, target, False, 1, 0) + field(b""))
         pinned = struct.pack("<I", 11) + catalog + field(body)
         for unauthorized in (body, pinned):
             denied = exchange(control / "fleet-link.sock", unauthorized)

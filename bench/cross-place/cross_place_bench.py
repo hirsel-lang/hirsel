@@ -22,6 +22,7 @@ from scratch_xdg import scratch_xdg
 
 ROWS = nightly.CROSS_PLACE_ROWS
 BACKINGS = nightly.CROSS_PLACE_BACKINGS
+POOL = "cross-place"
 WARMUP = 16
 SAMPLES = 128
 N_PLACE = 1048576
@@ -114,12 +115,12 @@ def publish_places(hirsel, state, work, env, recipe, code, fleet):
     for number, name in enumerate(("caller", "callee"), 1):
         addr = address()
         ports[name] = int(addr.rsplit(":", 1)[1])
-        bindings = deploy_fixture(work / name, name, addr)
+        bindings = deploy_fixture(work / name, name, addr, tenant=POOL)
         submit_fixture([str(hirsel), "deploy", "--recipe", recipe, "--code-store", str(code),
                         "--context", str(pin), *bindings, "--wait", "--json"], env=env, placed=fleet is None,
                        timeout=300)
         if fleet is not None:
-            register_catalog_group(hirsel, fleet[0], work / f"catalog-{name}", name, recipe, code, env)
+            register_catalog_group(hirsel, fleet[0], work / f"catalog-{name}", name, recipe, code, env, tenant=POOL)
             place_host(*fleet, name, number)
 
     def serving(name):
