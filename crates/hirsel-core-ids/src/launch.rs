@@ -449,6 +449,8 @@ pub struct Metadata {
 
 mod embedded;
 mod serving;
+mod slot_binding;
+pub use slot_binding::SlotBinding;
 
 #[path = "launch_class.rs"]
 mod launch_class;

@@ -1,0 +1,317 @@
+//! Format 34 (G-131 §1.1–1.5): the call-slot GRANT, the managed launch snapshot
+//! and the call-slot DONE payloads, byte for byte from the contract.
+use super::launch::{read_launch, write_launch};
+use super::*;
+use hirsel_core_ids::launch::Metadata;
+
+fn hex(text: &str) -> Vec<u8> {
+    let text: String = text.split_whitespace().collect();
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// The platform's own `Binding(kind: Hub, slot: 3, param: "vendor", values:
+/// ["complete"], policy: None, hub: Some((b"A", b"RR")))`, cut from the frozen
+/// `Admitted` vector in `core/programs/platform/launcher_wire.hirsel`.
+fn hub_binding() -> Vec<u8> {
+    hex(
+        "15000000 03000000 06000000 76656e646f72 01000000 08000000 636f6d706c657465
+         00000000 01000000 01000000 41 02000000 5252",
+    )
+}
+
+fn decode(bytes: &[u8]) -> Result<Vec<Frame>, Corrupt> {
+    Decoder::default().block(bytes, false)
+}
+
+fn encode(frames: &[Frame]) -> Vec<u8> {
+    let mut encoder = Encoder::default();
+    let mut out = Vec::new();
+    for frame in frames {
+        let (bytes, data) = encoder.frame(frame).unwrap();
+        out.extend_from_slice(&bytes);
+        data.iter().for_each(|chunk| out.extend_from_slice(chunk));
+    }
+    out
+}
+
+/// A Slot GRANT is the slot's kind byte, then its binding as a carrier: total,
+/// a first chunk and DATA. Its binding must be one whole canonical Binding of
+/// the GRANT's own kind, checked once the carrier completes.
+#[test]
+fn slot_grant_keeps_the_exact_binding_of_its_own_kind() {
+    let binding = hub_binding();
+    let n = binding.len() as u8;
+    assert_eq!(n, 53);
+    let frame = Frame::Grant {
+        gap: 0,
+        body: GrantBody::Slot {
+            kind: SlotGrant::Hub,
+            binding: binding.clone(),
+        },
+    };
+    let fixture = [&[F_GRANT, 0, GrantKind::Hub as u8, n, n][..], &binding].concat();
+    assert_eq!(encode(std::slice::from_ref(&frame)), fixture);
+    assert_eq!(decode(&fixture), Ok(vec![frame.clone()]));
+    // Split after one byte, it completes through a DATA frame.
+    let split = [
+        &[F_GRANT, 0, GrantKind::Hub as u8, n, 1, binding[0]][..],
+        &[F_DATA, n - 1],
+        &binding[1..],
+    ]
+    .concat();
+    assert_eq!(decode(&split), Ok(vec![frame]));
+    let forged = |kind: GrantKind, body: &[u8]| {
+        let n = body.len() as u8;
+        [&[F_GRANT, 0, kind as u8, n, n][..], body].concat()
+    };
+    let mut trailing = binding.clone();
+    trailing.push(0);
+    let clock = hex(
+        "02000000 03000000 05000000 636c6f636b 01000000 05000000 436c6f636b
+                     00000000 00000000",
+    );
+    for refused in [
+        // A Hub binding under a Places or ChildCall GRANT.
+        forged(GrantKind::Places, &binding),
+        forged(GrantKind::ChildCall, &binding),
+        // A Binding of a kind that is no call slot, a trailing byte, a cut.
+        forged(GrantKind::Hub, &clock),
+        forged(GrantKind::Hub, &trailing),
+        forged(GrantKind::Hub, &binding[..52]),
+    ] {
+        assert_eq!(decode(&refused), Err(Corrupt), "{refused:?}");
+    }
+    // The same forgery split across DATA is refused when it completes.
+    let split = [
+        &[F_GRANT, 0, GrantKind::Places as u8, n, 1, binding[0]][..],
+        &[F_DATA, n - 1],
+        &binding[1..],
+    ]
+    .concat();
+    assert_eq!(decode(&split), Err(Corrupt));
+}
+
+/// Seed is a bare GRANT: its kind byte alone.
+#[test]
+fn seed_grant_keeps_nothing() {
+    let seed = Frame::Grant {
+        gap: 0,
+        body: GrantBody::Bare(BareGrant::Seed),
+    };
+    let fixture = [F_GRANT, 0, GrantKind::Seed as u8];
+    assert_eq!(encode(std::slice::from_ref(&seed)), fixture);
+    assert_eq!(decode(&fixture), Ok(vec![seed]));
+    assert_eq!(
+        decode(&[F_GRANT, 0, GrantKind::Seed as u8, 0]),
+        Err(Corrupt)
+    );
+}
+
+/// A unit's capability snapshot (units tag 5) never carries a call slot or a
+/// Seed: no unit value holds one. Value: no schema bytes, one item, a
+/// capability of tag 5, the grant kind and its one stored byte.
+#[test]
+fn unit_snapshot_carrying_a_slot_or_seed_is_corrupt() {
+    let snapshot = |kind: GrantKind| [0, 1, 1, 5, kind as u8, 1, 0];
+    assert!(CanonicalValue::decode(&snapshot(GrantKind::Dir)).is_ok());
+    for kind in [
+        GrantKind::Places,
+        GrantKind::Seed,
+        GrantKind::Hub,
+        GrantKind::ChildCall,
+    ] {
+        assert_eq!(
+            CanonicalValue::decode(&snapshot(kind)),
+            Err(Corrupt),
+            "{kind:?}"
+        );
+    }
+}
+
+const BIRTH: &str = "cabcdefghijklmnopqrstuvwxyz234567abcdefgh";
+
+fn managed() -> Metadata {
+    Metadata::embedded(Some([7; 32]), "app@1/main/serve", 3, false)
+        .with_launch_identity(Some([4; 32]), true)
+        .with_wake(250)
+        .with_witness(Some(9))
+        .with_serving_generation(5)
+        .with_caller_birth(Some(BIRTH.into()))
+}
+
+/// A managed launch keeps its serving fields once, behind flags 2|4|8|16|32,
+/// then the caller birth, the Wasm stack and the build. An unmanaged launch
+/// keeps digest, target, `n_place`, idle and witness itself.
+#[test]
+fn launch_snapshot_bytes_and_the_managed_round_trip() {
+    let build = [1; 32];
+    let launch = managed();
+    let mut arg = vec![0];
+    write_launch(&mut arg, &launch, true, &build).unwrap();
+    let fields = launch.serving_fields();
+    let stack = launch.foreign.wasm_stack.to_le_bytes();
+    let mut fixture = vec![0, 2 | 4 | 8 | 16 | 32];
+    put_varint(&mut fixture, fields.len() as u64);
+    fixture.extend_from_slice(&fields);
+    fixture.extend_from_slice(BIRTH.as_bytes());
+    fixture.extend_from_slice(&stack);
+    fixture.extend_from_slice(&build);
+    assert_eq!(arg, fixture);
+    let (read, was_managed, read_build) = read_launch(&arg, [0; 32]).unwrap();
+    assert!(was_managed);
+    assert_eq!(read_build, build);
+    assert_eq!(read.serving_fields(), fields);
+    assert_eq!(read.caller_birth(), Some(BIRTH));
+
+    let plain = Metadata::embedded(Some([7; 32]), "t", 3, false).with_wake(250);
+    let mut arg = vec![0];
+    write_launch(&mut arg, &plain, false, &build).unwrap();
+    let fixture = [
+        &[0, 4, 32][..],
+        &[7; 32],
+        &[1, b't'],
+        &3u64.to_le_bytes(),
+        &250u64.to_le_bytes(),
+        &stack,
+        &build,
+    ]
+    .concat();
+    assert_eq!(arg, fixture);
+    let (read, was_managed, _) = read_launch(&arg, [4; 32]).unwrap();
+    assert!(!was_managed && read.is_wake() && read.idle_ms() == 250);
+
+    // A caller birth outside a managed launch, or one that is no PlaceKey, has
+    // no snapshot.
+    let birth = |b: &str| plain.clone().with_caller_birth(Some(b.into()));
+    assert!(write_launch(&mut Vec::new(), &birth(BIRTH), false, &build).is_err());
+    let upper = BIRTH.replace('a', "A");
+    assert!(write_launch(&mut Vec::new(), &birth(&upper), true, &build).is_err());
+}
+
+/// Every flag set outside the contract, a flag the serving fields contradict,
+/// and an invalid birth are Corrupt.
+#[test]
+fn launch_snapshot_refuses_unknown_and_inconsistent_flags() {
+    let mut arg = vec![0];
+    write_launch(&mut arg, &managed(), true, &[1; 32]).unwrap();
+    let read = |arg: &[u8]| read_launch(arg, [0; 32]).map(|_| ());
+    assert_eq!(read(&arg), Ok(()));
+    let with_flags = |flags: u8| {
+        let mut a = arg.clone();
+        a[1] = flags;
+        a
+    };
+    for flags in [
+        // Unknown bits 64 and 128.
+        2 | 4 | 8 | 16 | 32 | 64,
+        2 | 4 | 8 | 16 | 32 | 128,
+        // Describe with managed.
+        3 | 4 | 8 | 16 | 32,
+        // The serving fields' wake, explicit `n_place` and witness disagree.
+        2 | 8 | 32,
+        2 | 4 | 16 | 32,
+        2 | 4 | 8 | 32,
+    ] {
+        assert_eq!(read(&with_flags(flags)), Err(Corrupt), "{flags}");
+    }
+    // A birth without managed: the same bytes after the flags are no unmanaged
+    // launch either, and a minimal one with bit 32 is refused at the flags.
+    let unmanaged = [0, 32, 0, 0]
+        .iter()
+        .chain(&[0; 8])
+        .copied()
+        .collect::<Vec<_>>();
+    assert_eq!(read(&unmanaged), Err(Corrupt));
+    // An invalid birth: an uppercase letter, a leading byte other than `c`.
+    let at = arg.len() - 32 - 8 - 41;
+    for (offset, byte) in [(5, b'A'), (0, b'd'), (7, b'1')] {
+        let mut a = arg.clone();
+        a[at + offset] = byte;
+        assert_eq!(read(&a), Err(Corrupt), "{offset}");
+    }
+    // A cut and a trailing byte.
+    assert_eq!(read(&arg[..arg.len() - 1]), Err(Corrupt));
+    assert_eq!(read(&[&arg[..], &[0]].concat()), Err(Corrupt));
+}
+
+fn issue_done(opcode: u8, out: Out) -> Vec<Frame> {
+    vec![
+        Frame::Issue {
+            task: 3,
+            op: opcode,
+            object: 1,
+            args: Args::of(b"slot"),
+        },
+        Frame::Done {
+            gap: 0,
+            task: 3,
+            out,
+        },
+    ]
+}
+
+fn answer(status: Status, payload: Vec<u8>) -> Out {
+    Out {
+        status,
+        payload,
+        ..Out::default()
+    }
+}
+
+/// A call-slot DONE keeps its whole answer as a carrier payload: `00` and the
+/// answer's bytes, or one status byte. Hub and ChildCall answers are what
+/// `exchange::valid_reply` admits; a link opens with its ordinal and peer and
+/// a send answers with its status; a failed delivery keeps nothing.
+#[test]
+fn slot_done_payloads_keep_exactly_the_answer() {
+    use Status::{Aborted, Ok};
+    let max = hirsel_core_ids::launch::exchange::MAX_ARGUMENT;
+    let reply = |n: usize| [&[0][..], &vec![7; n]].concat();
+    let admitted = [
+        (op::HUB_CALL, answer(Ok, reply(0))),
+        (op::HUB_CALL, answer(Ok, reply(max))),
+        (op::HUB_CALL, answer(Ok, vec![3])),
+        (op::CHILD_CALL, answer(Ok, vec![24])),
+        (op::CHILD_CALL, answer(Aborted, vec![])),
+        (op::PLACES_CALL, answer(Ok, vec![1])),
+        (op::PLACES_CALL, answer(Ok, reply(max + 9))),
+        (op::SEED_READ, answer(Ok, vec![])),
+        (op::SEED_READ, answer(Ok, vec![5; PAYLOAD_CHUNK + 3])),
+        (op::PLACE_LINK_OPEN, answer(Ok, reply(42))),
+        (op::PLACE_LINK_OPEN, answer(Ok, vec![5])),
+        (op::PLACE_LINK_SEND, answer(Ok, vec![0])),
+        (op::PLACE_LINK_RECV, answer(Ok, reply(262_144))),
+    ];
+    for (opcode, out) in admitted {
+        let frames = issue_done(opcode, out);
+        assert_eq!(decode(&encode(&frames)), core::result::Result::Ok(frames));
+    }
+    let refused = [
+        // One past the largest answer, a status valid_reply has no row for,
+        // a status with bytes, and an empty answer.
+        (op::HUB_CALL, answer(Ok, reply(max + 1))),
+        (op::HUB_CALL, answer(Ok, vec![1])),
+        (op::CHILD_CALL, answer(Ok, vec![3, 0])),
+        (op::PLACES_CALL, answer(Ok, vec![])),
+        (op::SEED_READ, answer(Aborted, vec![1])),
+        (op::CHILD_CALL, answer(Aborted, vec![3])),
+        (op::PLACE_LINK_OPEN, answer(Ok, vec![0])),
+        (op::PLACE_LINK_SEND, answer(Ok, vec![0, 1])),
+        (op::PLACE_LINK_RECV, answer(Ok, vec![])),
+        // The answer is in the payload; the value is zero.
+        (
+            op::HUB_CALL,
+            Out {
+                value: 3,
+                ..answer(Ok, vec![3])
+            },
+        ),
+    ];
+    for (opcode, out) in refused {
+        let frames = issue_done(opcode, out.clone());
+        assert_eq!(decode(&encode(&frames)), Err(Corrupt), "{opcode} {out:?}");
+    }
+}

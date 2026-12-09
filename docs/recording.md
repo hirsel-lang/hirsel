@@ -1386,7 +1386,7 @@ or a byte string with bytes left after its last field is `Corrupt`.
 The head is 20 bytes. The check covers the stream number, so a
 block moved between streams fails its check. Each stream's block 0 is its **header block**,
 with flags 0; its later blocks hold frames. The
-root's header block payload starts with the format word 33 (`u16`, `0x0021`) and holds the
+root's header block payload starts with the format word 34 (`u16`, `0x0022`) and holds the
 tape id every check uses. Replay checks the word at open and refuses any other value with
 `UnsupportedFormat`.
 
@@ -1766,7 +1766,7 @@ Block 0 (stream 0, seq 0, flags 0, 75-byte payload), 103 bytes:
 00 00 00 00                stream 0
 00 00 00 00 00 00 00 00    seq 0
 4b 00 00 00                len 75
-21 00                      format version
+22 00                      format version
 01                         kind Run
 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f   tape id
 00                         identity: empty bytes
@@ -1777,7 +1777,7 @@ Block 0 (stream 0, seq 0, flags 0, 75-byte payload), 103 bytes:
 00                         chooser FIFO
 00                         arg: empty bytes
 00                         grants: empty bytes
-f1 60 ff fe 0e 0d c8 f8    check
+24 ce 81 c7 20 ca 68 74    check
 ```
 
 Block 1 (stream 0, seq 1, flags `END`, 29-byte payload), 57 bytes:

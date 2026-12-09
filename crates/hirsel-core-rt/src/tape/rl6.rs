@@ -11,12 +11,12 @@ const ID: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 fn root_header() -> Vec<u8> {
     // The published example, including the published check.
     [
-        b"\x00HTB\0\0\0\0\0\0\0\0\0\0\0\0\x4b\0\0\0\x21\0\x01".as_slice(),
+        b"\x00HTB\0\0\0\0\0\0\0\0\0\0\0\0\x4b\0\0\0\x22\0\x01".as_slice(),
         &ID,
         &[0; 37],
         b"\0\0\x01\0\0\0\0\0",
         &[0; 11],
-        b"\xf1\x60\xff\xfe\x0e\x0d\xc8\xf8",
+        b"\x24\xce\x81\xc7\x20\xca\x68\x74",
     ]
     .concat()
 }
@@ -765,7 +765,7 @@ fn header_kinds_and_choosers(published: &[u8]) {
 }
 
 #[test]
-fn format_33_bytes_rl6() {
+fn format_34_bytes_rl6() {
     let root = root_header();
     let source = [root.clone(), EXAMPLE_END.to_vec()].concat();
     let (mut index, header) = Index::open(read(&source)).unwrap();
@@ -809,7 +809,7 @@ fn format_33_bytes_rl6() {
     root_end_kinds();
     header_kinds_and_choosers(&root[BLOCK_HEAD..root.len() - 8]);
 
-    for version in [20, 21, 24, 25, 26, 27, 28, 29, 30, 31, 32] {
+    for version in [20, 21, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33] {
         let mut old = root[..root.len() - 8].to_vec();
         old[20] = version;
         assert!(matches!(

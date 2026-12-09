@@ -199,6 +199,16 @@ fn out_for(opcode: u8, size: usize, entropy: &[u8]) -> Out {
             if size % 2 == 1 {
                 payload.extend([8].iter().chain(b"a.test.x").chain(&[7; 32]));
             }
+        } else if crate::payload::slot_op(opcode) {
+            // An answer is `00` and its bytes or one status byte; a seed part
+            // is its bytes. Both may pass one chunk.
+            payload = match opcode {
+                op::SEED_READ => entropy[..size].to_vec(),
+                op::PLACE_LINK_SEND => vec![if size % 2 == 0 { 0 } else { 5 }],
+                op::PLACE_LINK_OPEN if size <= 1 => vec![5],
+                _ if size == 0 => vec![5],
+                _ => [&[0][..], &entropy[..size - 1]].concat(),
+            };
         } else {
             payload = entropy[..size.min(PAYLOAD_CHUNK)].to_vec();
         }
@@ -491,19 +501,19 @@ fn grant_bodies(size: usize, entropy: &[u8]) -> Vec<GrantBody> {
             BareGrant::Tasks,
             BareGrant::Secret,
             BareGrant::Cred,
+            BareGrant::Seed,
         ]
         .map(GrantBody::Bare),
     );
     bodies
 }
 
-/// Format 33 spells a read-only Dir as Dir's kind byte and a read-only bit.
-/// Before it, kind byte 17 meant read-only Dir, the byte `Places` is in the
-/// runtime ABI: a GRANT of 17 now names Places, which no tape grants. An
-/// Exec snapshot is a carrier: total T, then a first chunk of 1 to
-/// min(T, 64 KiB) bytes that DATA frames continue.
+/// A read-only Dir is Dir's kind byte and a read-only bit; kind byte 17 is
+/// Places, a call slot whose GRANT is a carrier (slot_tests.rs). An Exec
+/// snapshot is a carrier: total T, then a first chunk of 1 to min(T, 64 KiB)
+/// bytes that DATA frames continue.
 #[test]
-fn read_only_dir_grant_keeps_its_kind_and_places_is_no_tape_grant() {
+fn read_only_dir_grant_keeps_its_kind_and_a_bare_places_is_refused() {
     let dir = |read_only| Frame::Grant {
         gap: 0,
         body: GrantBody::Dir { read_only },
@@ -539,7 +549,6 @@ fn read_only_dir_grant_keeps_its_kind_and_places_is_no_tape_grant() {
         GrantKind::Foreign,
         GrantKind::Compiler,
         GrantKind::Loader,
-        GrantKind::Seed,
         GrantKind::Telemetry,
         GrantKind::TelemetrySource,
     ] {

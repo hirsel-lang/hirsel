@@ -37,7 +37,56 @@ pub fn carries_payload(op: u8) -> bool {
             | UDP_TRY_RECV
             | UDP_LOCAL_ADDR
             | PORT_NEXT
+            | PLACES_CALL
+            | SEED_READ
+            | HUB_CALL
+            | CHILD_CALL
+            | PLACE_LINK_OPEN
+            | PLACE_LINK_SEND
+            | PLACE_LINK_RECV
     )
+}
+
+/// The call-slot ops (G-131 §1.2, §1.4, §1.5), whose DONE keeps its payload as
+/// a carrier: its total, then chunks, since an answer or a link frame can pass
+/// one chunk.
+pub(super) fn slot_op(op: u8) -> bool {
+    use crate::op::*;
+    matches!(
+        op,
+        PLACES_CALL
+            | SEED_READ
+            | HUB_CALL
+            | CHILD_CALL
+            | PLACE_LINK_OPEN
+            | PLACE_LINK_SEND
+            | PLACE_LINK_RECV
+    )
+}
+
+/// A call-slot op's whole payload. A delivered `SEED_READ` keeps its part's
+/// bytes. Every other op keeps its answer: `00` and the answer's bytes, or one
+/// nonzero status byte. A Hub or ChildCall answer is exactly what
+/// `exchange::valid_reply` admits, a link opens with its ordinal and peer, and
+/// a send answers with its status alone. A failed delivery keeps nothing.
+pub(super) fn slot_payload(op: u8, ok: bool, payload: &[u8]) -> Result<(), Corrupt> {
+    use crate::op::*;
+    use hirsel_core_ids::launch::exchange::valid_reply;
+    let valid = match (ok, payload) {
+        (false, rest) => rest.is_empty(),
+        (true, _) if op == SEED_READ => true,
+        (true, []) => false,
+        (true, [status, rest @ ..]) => {
+            (*status == 0 || rest.is_empty())
+                && match op {
+                    HUB_CALL | CHILD_CALL => valid_reply(payload),
+                    PLACE_LINK_OPEN => *status != 0 || !rest.is_empty(),
+                    PLACE_LINK_SEND => rest.is_empty(),
+                    _ => true,
+                }
+        }
+    };
+    valid.then_some(()).ok_or(Corrupt)
 }
 
 /// A successful TLS_CONNECT carries a length-prefixed ALPN, the fixed peer

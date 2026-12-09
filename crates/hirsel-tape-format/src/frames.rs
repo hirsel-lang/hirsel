@@ -8,7 +8,11 @@ impl Frame {
         match self {
             Self::Done { out, .. } | Self::Op { out, .. } => &mut out.payload,
             Self::Grant {
-                body: GrantBody::Exec(payload),
+                body:
+                    GrantBody::Exec(payload)
+                    | GrantBody::Slot {
+                        binding: payload, ..
+                    },
                 ..
             } => payload,
             _ => unreachable!(),
@@ -240,7 +244,8 @@ pub struct Decoder {
     entry: Option<Entry>,
     carrier: Option<OpenCarrier>,
     /// A frame whose payload still waits for DATA frames: (frame, bytes needed).
-    open: Option<(Frame, usize)>,
+    /// A frame waiting for DATA, its payload's total, and a DONE's op.
+    open: Option<(Frame, usize, u8)>,
     /// Return REPEAT frames as stored. By default they expand to CHOOSE.
     pub physical: bool,
 }
@@ -493,7 +498,7 @@ impl Decoder {
                     }
                     let (out, needs) = Out::decode(op, &mut c)?;
                     let f = Frame::Done { gap, task, out };
-                    let Some(frame) = self.complete(f, needs)? else {
+                    let Some(frame) = self.complete(f, needs, op)? else {
                         continue;
                     };
                     frame
@@ -525,7 +530,7 @@ impl Decoder {
                         args,
                         out,
                     };
-                    let Some(frame) = self.complete(f, needs)? else {
+                    let Some(frame) = self.complete(f, needs, op)? else {
                         continue;
                     };
                     frame
@@ -587,7 +592,7 @@ impl Decoder {
                     if needs == 0 {
                         frame
                     } else {
-                        let Some(frame) = self.complete(frame, needs)? else {
+                        let Some(frame) = self.complete(frame, needs, 0)? else {
                             continue;
                         };
                         frame
@@ -605,9 +610,9 @@ impl Decoder {
                         };
                         frame
                     } else {
-                        let (mut f, needs) = self.open.take().ok_or(Corrupt)?;
+                        let (mut f, needs, op) = self.open.take().ok_or(Corrupt)?;
                         f.continued_payload().extend_from_slice(chunk);
-                        let Some(frame) = self.complete(f, needs)? else {
+                        let Some(frame) = self.complete(f, needs, op)? else {
                             continue;
                         };
                         frame
@@ -671,13 +676,28 @@ impl Decoder {
         Ok(())
     }
     /// Keep a frame whose payload is short of `needs` until its DATA frames arrive.
-    fn complete(&mut self, mut f: Frame, needs: usize) -> Result<Option<Frame>, Corrupt> {
+    /// `op` is a DONE's or OP's op, whose whole payload is checked here.
+    fn complete(&mut self, mut f: Frame, needs: usize, op: u8) -> Result<Option<Frame>, Corrupt> {
         match f.continued_payload().len().cmp(&needs) {
             std::cmp::Ordering::Less => {
-                self.open = Some((f, needs));
+                self.open = Some((f, needs, op));
                 Ok(None)
             }
-            std::cmp::Ordering::Equal => Ok(Some(f)),
+            std::cmp::Ordering::Equal => {
+                if let Frame::Done { out, .. } | Frame::Op { out, .. } = &f
+                    && super::payload::slot_op(op)
+                {
+                    super::payload::slot_payload(op, out.status == Status::Ok, &out.payload)?;
+                }
+                if let Frame::Grant {
+                    body: GrantBody::Slot { kind, binding },
+                    ..
+                } = &f
+                {
+                    super::grant::slot_binding(*kind, binding)?;
+                }
+                Ok(Some(f))
+            }
             std::cmp::Ordering::Greater => Err(Corrupt),
         }
     }

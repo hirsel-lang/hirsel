@@ -22,6 +22,17 @@ pub enum BareGrant {
     Tasks,
     Secret,
     Cred,
+    /// Its seed, application key and PlaceKey reach the guest only through
+    /// `SEED_READ` deliveries.
+    Seed,
+}
+
+/// The verified call slots: a GRANT keeps the slot's exact `launcher.Binding`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlotGrant {
+    Places,
+    Hub,
+    ChildCall,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,6 +50,12 @@ pub enum GrantBody {
         terminal: bool,
     },
     Bare(BareGrant),
+    /// A call slot and the canonical `launcher.Binding` its provider verified at
+    /// start; replay rebuilds the designation from it and the entry's requirement.
+    Slot {
+        kind: SlotGrant,
+        binding: Vec<u8>,
+    },
 }
 
 /// Whether a capability snapshot (units tag 5) may carry `kind`: one a
@@ -73,8 +90,38 @@ impl BareGrant {
             GrantKind::Tasks => Some(Self::Tasks),
             GrantKind::Secret => Some(Self::Secret),
             GrantKind::Cred => Some(Self::Cred),
+            GrantKind::Seed => Some(Self::Seed),
             _ => None,
         }
+    }
+}
+
+impl SlotGrant {
+    pub fn of(kind: GrantKind) -> Option<Self> {
+        match kind {
+            GrantKind::Places => Some(Self::Places),
+            GrantKind::Hub => Some(Self::Hub),
+            GrantKind::ChildCall => Some(Self::ChildCall),
+            _ => None,
+        }
+    }
+}
+
+impl From<SlotGrant> for GrantKind {
+    fn from(kind: SlotGrant) -> Self {
+        match kind {
+            SlotGrant::Places => Self::Places,
+            SlotGrant::Hub => Self::Hub,
+            SlotGrant::ChildCall => Self::ChildCall,
+        }
+    }
+}
+
+/// A Slot's binding: one whole canonical `launcher.Binding` of its own kind.
+pub(super) fn slot_binding(kind: SlotGrant, binding: &[u8]) -> Result<(), Corrupt> {
+    match hirsel_core_ids::launch::SlotBinding::decode(binding) {
+        Some(b) if b.kind == kind.into() => Ok(()),
+        _ => Err(Corrupt),
     }
 }
 
@@ -115,6 +162,7 @@ impl From<BareGrant> for GrantKind {
             BareGrant::Tasks => Self::Tasks,
             BareGrant::Secret => Self::Secret,
             BareGrant::Cred => Self::Cred,
+            BareGrant::Seed => Self::Seed,
         }
     }
 }
@@ -127,6 +175,7 @@ impl GrantBody {
             Self::Exec(_) => GrantKind::Exec,
             Self::Stream { kind, .. } => (*kind).into(),
             Self::Bare(kind) => (*kind).into(),
+            Self::Slot { kind, .. } => (*kind).into(),
         }
     }
 
@@ -135,7 +184,9 @@ impl GrantBody {
     /// none.
     pub fn stored(&self) -> Vec<u8> {
         match self {
-            Self::Args(bytes) | Self::Exec(bytes) => bytes.clone(),
+            Self::Args(bytes) | Self::Exec(bytes) | Self::Slot { binding: bytes, .. } => {
+                bytes.clone()
+            }
             Self::Dir { read_only: bit } | Self::Stream { terminal: bit, .. } => {
                 vec![u8::from(*bit)]
             }
@@ -143,13 +194,13 @@ impl GrantBody {
         }
     }
 
-    /// The kind byte and body after the frame's gap; an Exec snapshot past
-    /// the first chunk goes to `rest`.
+    /// The kind byte and body after the frame's gap; an Exec snapshot or a
+    /// Slot binding past the first chunk goes to `rest`.
     pub(super) fn encode<'a>(&'a self, out: &mut Vec<u8>, rest: &mut Vec<&'a [u8]>) {
         out.push(self.kind() as u8);
         match self {
             Self::Args(vector) => put_bytes(out, vector),
-            Self::Exec(snapshot) => put_carrier(out, snapshot, rest),
+            Self::Exec(bytes) | Self::Slot { binding: bytes, .. } => put_carrier(out, bytes, rest),
             Self::Dir { read_only: bit } | Self::Stream { terminal: bit, .. } => {
                 out.push(u8::from(*bit));
             }
@@ -157,8 +208,8 @@ impl GrantBody {
         }
     }
 
-    /// The body after the frame's gap, and the Exec snapshot's total length
-    /// its DATA frames complete.
+    /// The body after the frame's gap, and the Exec snapshot's or Slot
+    /// binding's total length its DATA frames complete.
     pub(super) fn decode(c: &mut Cursor) -> Result<(Self, usize), Corrupt> {
         let kind = GrantKind::from_tag(c.u8()?).ok_or(Corrupt)?;
         let bit = |c: &mut Cursor| match c.u8()? {
@@ -172,6 +223,15 @@ impl GrantBody {
             GrantKind::Exec => {
                 let (total, first) = carrier(c)?;
                 return Ok((Self::Exec(first.to_vec()), total));
+            }
+            GrantKind::Places | GrantKind::Hub | GrantKind::ChildCall => {
+                let kind = SlotGrant::of(kind).ok_or(Corrupt)?;
+                let (total, first) = carrier(c)?;
+                let body = Self::Slot {
+                    kind,
+                    binding: first.to_vec(),
+                };
+                return Ok((body, total));
             }
             _ => match StreamGrant::of(kind) {
                 Some(kind) => Self::Stream {

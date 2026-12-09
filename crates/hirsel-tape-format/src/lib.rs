@@ -16,7 +16,7 @@ mod observations;
 pub use observations::{Deadline, Observation, Phase, WakeReason};
 mod frames;
 mod grant;
-pub use grant::{BareGrant, GrantBody, StreamGrant};
+pub use grant::{BareGrant, GrantBody, SlotGrant, StreamGrant};
 pub use hirsel_core_ids::launch::GrantKind;
 #[cfg(test)]
 mod generator_tests;
@@ -32,6 +32,8 @@ pub use served_call::{CallAction, CallObservation, CallResult};
 pub use served_dir::{DirMount, DirName, SERVED_DIR_CAPABILITY, ServedDir, ServedDirGrant};
 #[cfg(test)]
 mod port_tests;
+#[cfg(test)]
+mod slot_tests;
 mod units;
 pub use arguments::Args;
 pub use blocks::{
@@ -51,7 +53,7 @@ pub use units::{
 use std::hash::Hasher;
 use twox_hash::XxHash3_64;
 
-pub const FORMAT: u16 = 33;
+pub const FORMAT: u16 = 34;
 pub const MAGIC: [u8; 3] = *b"HTB";
 /// The tape's last block.
 pub const END: u8 = 2;
@@ -459,7 +461,7 @@ impl Out {
         if let Some(written) = self.written {
             put_varint(out, written);
         }
-        if op == op::PORT_NEXT {
+        if op == op::PORT_NEXT || payload::slot_op(op) {
             units::put_carrier(out, &self.payload, rest);
         } else if carries_payload(op) {
             put_payload(out, &self.payload, rest);
@@ -496,6 +498,8 @@ impl Out {
         let refused = (lit_max != u64::MAX && (status != Done || value > lit_max))
             || match op {
                 op::MEDIA_SIGN_KEY | op::MEDIA_KEY_SHARE => status != Done || value == 0,
+                // A call-slot op's answer is all in its payload.
+                _ if payload::slot_op(op) => value != 0,
                 op::MEDIA_CAPTURE => !matches!(status, Done | Error { .. }),
                 op::MEDIA_AGREEMENT => status != Done || value > 2,
                 op::SCRAM_VERIFY => status != Done || value > 1,
@@ -551,9 +555,10 @@ impl Out {
             payload: vec![],
         };
         out.check(op)?;
-        let port_total = (op == op::PORT_NEXT)
+        let carried = (op == op::PORT_NEXT || payload::slot_op(op))
             .then(|| usize::try_from(c.varint()?).map_err(|_| Corrupt))
             .transpose()?;
+        let port_total = carried.filter(|_| op == op::PORT_NEXT);
         // A cancelled next has no call, even if a caller readied its waiter
         // before cancellation won. A normal delivery can carry one call.
         if let Some(total) = port_total
@@ -569,10 +574,10 @@ impl Out {
             return Err(Corrupt);
         }
         let ok = status == Status::Ok;
-        if port_total.is_some() || carries_payload(op) {
+        if carried.is_some() || carries_payload(op) {
             let b = c.bytes()?;
             if b.len() > PAYLOAD_CHUNK
-                || port_total.is_some_and(|total| b.len() > total || b.is_empty() != (total == 0))
+                || carried.is_some_and(|total| b.len() > total || b.is_empty() != (total == 0))
             {
                 return Err(Corrupt);
             }
@@ -629,7 +634,7 @@ impl Out {
             }
             out.payload = b.to_vec();
         }
-        let total = match port_total {
+        let total = match carried {
             Some(total) => total,
             None => out.needs(op)?,
         };

@@ -111,7 +111,7 @@ unsafe fn record_header(
             &*(*config).launch,
             !run.host.is_null(),
             &run.build,
-        );
+        )?;
         let grants = if (*(*config).launch).is_describe() {
             Grants::default()
         } else {
