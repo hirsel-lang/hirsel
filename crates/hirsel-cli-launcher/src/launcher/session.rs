@@ -177,6 +177,7 @@ pub(crate) struct ChildFill {
     pub digest: Vec<u8>,
     pub template: Option<Vec<u8>>,
     pub handed: Handed,
+    pub room: ResolvedRoom,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

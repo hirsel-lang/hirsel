@@ -147,7 +147,7 @@ fn refused(input: &mut &[u8]) -> Option<Answer> {
         0 => {
             let kind = u8::try_from(word(input)?).ok()?;
             let n = match kind {
-                0 | 2..=4 => u64::from(word(input)?),
+                0 | 2..=4 | 13 => u64::from(word(input)?),
                 1 | 5..=9 => {
                     let (n, rest) = input.split_first_chunk::<8>()?;
                     *input = rest;

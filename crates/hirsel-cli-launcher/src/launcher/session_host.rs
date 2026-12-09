@@ -1,7 +1,7 @@
 use super::mode::{get_horizon, get_recipe, put_horizon, put_recipe};
 use super::{
     AwakeWhy, ChildAnswer, ChildFill, ClaimClass, CutoverAnswer, Handed, HostCommand, HostReply,
-    InstallRefusal, Origin, PlaceReady, Reader, Wire, Writer, malformed,
+    InstallRefusal, Origin, PlaceReady, Reader, ResolvedRoom, Wire, Writer, malformed,
 };
 use super::{ChildCall, ClassCountKey, HubCall, HubTicket, OwnerStamp, PinResult};
 use std::io;
@@ -555,6 +555,7 @@ impl Wire for ChildFill {
         w.bytes(&self.digest);
         w.option(&self.template, |w, template| w.bytes(template));
         self.handed.put(w);
+        self.room.put(w);
     }
 
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
@@ -564,6 +565,7 @@ impl Wire for ChildFill {
             digest: r.bytes()?,
             template: r.option(Reader::bytes)?,
             handed: Handed::get(r)?,
+            room: ResolvedRoom::get(r)?,
         })
     }
 }
