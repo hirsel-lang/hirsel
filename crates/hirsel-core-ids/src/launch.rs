@@ -16,6 +16,12 @@ pub const HUB_PLACES_RIGHT: u64 = 10;
 pub const PLACES_ENABLED_RIGHT: u64 = 11;
 pub const LIFECYCLE_CLOCK_EPOCH: u64 = 12;
 pub const CHECKPOINT_SIGNER_RIGHT: u64 = 13;
+/// A fork worker's place and code links, each taken once.
+pub const FORK_PLACE_RIGHT: u64 = 14;
+pub const FORK_CODE_RIGHT: u64 = 15;
+/// The journal helper's place and code links of fork transfer `index`, each taken once.
+pub const FORK_TRANSFER_PLACE_RIGHT: u64 = 16;
+pub const FORK_TRANSFER_CODE_RIGHT: u64 = 17;
 /// The one Runner description layout. Its session hook list may be empty.
 pub const DESCRIBE_VERSION: u32 = 13;
 /// Maximum encoded Runner sizing declaration carried by Describe.

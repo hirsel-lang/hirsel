@@ -125,6 +125,12 @@ pub const SEAT_CHECKPOINT_KEY: u32 = 16;
 pub const SEAT_CHECKPOINT_DEPLOYMENT: u32 = 17;
 pub const SEAT_CHECKPOINT_TENANT: u32 = 18;
 pub const SEAT_CHECKPOINT_SIGNER: u32 = 19;
+/// A Bucket fork worker's fork link to the host journal helper's lane pool: the source
+/// Place root for a reader or a founder plan, the reserved child root for a found
+/// dispatch. Its set-3 right carries coordinates and these links, never a credential.
+pub const FORK_PLACE_LINK: u32 = 20;
+/// A reader's or founder plan's second fork link, on `code/objects/` for its closure.
+pub const FORK_CODE_LINK: u32 = 21;
 pub const MAX_ERASE_JOB_BYTES: usize = 1024;
 /// Entry grant indices, counted separately for each grant kind.
 pub const ENTRY_SECRET: u32 = 4;

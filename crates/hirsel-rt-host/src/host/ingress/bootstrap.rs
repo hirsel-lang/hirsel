@@ -20,6 +20,8 @@ pub struct Receiver {
     latest: Option<u64>,
     place: Option<(u64, UnixStream)>,
     object: Option<(u64, UnixStream)>,
+    /// The code link of the latest fork transfer, taken after its place link.
+    fork_code: Option<(u64, UnixStream)>,
     /// The shared 443 (TCP), 80 (TCP) and 443 (UDP) edge descriptors, each taken once.
     edge: [Option<OwnedFd>; 3],
 }
@@ -38,6 +40,7 @@ impl Receiver {
             latest: None,
             place: None,
             object: None,
+            fork_code: None,
             edge: [None, None, None],
         }
     }
@@ -48,8 +51,10 @@ impl Receiver {
     /// control stream) that arrived with that transfer, role 3 the shared TCP
     /// listener for 443 (`transfer` 0) or 80 (`transfer` 1) or the journal object-link
     /// stream that arrived with that transfer, and role 4 the shared UDP
-    /// socket for 443 (`transfer` 0). Each is taken once. A datagram for any other
-    /// receiver or transfer is consumed and closed.
+    /// socket for 443 (`transfer` 0). On a journal receiver role 5 is the place link of a
+    /// fork transfer newer than every earlier transfer, and role 6 the code link that
+    /// arrived with it. Each is taken once. A datagram for any other receiver or
+    /// transfer is consumed and closed.
     pub fn take(&mut self, transfer: u64, role: u64) -> Option<OwnedFd> {
         if self.journal {
             return match role {
@@ -72,6 +77,21 @@ impl Receiver {
                     _ => None,
                 },
                 3 => match self.object.take() {
+                    Some((held, stream)) if held == transfer => Some(stream.into()),
+                    _ => None,
+                },
+                5 => {
+                    if self.latest.is_some_and(|last| transfer <= last) {
+                        return None;
+                    }
+                    self.fork_code = None;
+                    let (place, code) =
+                        receive_fork_links(&self.socket, self.nonce, transfer).ok()?;
+                    self.latest = Some(transfer);
+                    self.fork_code = code.map(|code| (transfer, code));
+                    Some(place.into())
+                }
+                6 => match self.fork_code.take() {
                     Some((held, stream)) if held == transfer => Some(stream.into()),
                     _ => None,
                 },
@@ -315,33 +335,56 @@ pub fn take_right(transfer: u64, role: u64) -> Option<OwnedFd> {
         .take(transfer, role)
 }
 
+// A fork transfer: the place link, and for a reader or founder plan the code link.
+fn receive_fork_links(
+    socket: &UnixDatagram,
+    receiver: [u8; 16],
+    transfer: u64,
+) -> io::Result<(UnixStream, Option<UnixStream>)> {
+    let delivered = rights::expect(
+        socket,
+        &hirsel_core_net::ingress::attach_record(receiver, transfer),
+    )?;
+    let mut links = delivered.into_iter().map(checked_stream);
+    match (links.next(), links.next(), links.next()) {
+        (Some(place), code, None) => Ok((place?, code.transpose()?)),
+        _ => Err(refusal()),
+    }
+}
+
 fn receive_journal_slot(
     socket: &UnixDatagram,
     receiver: [u8; 16],
     transfer: u64,
 ) -> io::Result<(UnixStream, UnixStream, UnixStream)> {
-    let mut delivered = rights::expect(
+    let delivered = rights::expect(
         socket,
         &hirsel_core_net::ingress::attach_record(receiver, transfer),
     )?;
     let Ok([data, control, object]) = <[OwnedFd; 3]>::try_from(delivered) else {
         return Err(refusal());
     };
-    let check = |fd: OwnedFd| -> io::Result<UnixStream> {
-        if hirsel_rt_kernel::host::sys::socket_domain(fd.as_raw_fd())? != libc::AF_UNIX
-            || rights::option(&fd, libc::SOL_SOCKET, libc::SO_TYPE)? != libc::SOCK_STREAM
-            || hirsel_rt_kernel::host::sys::listening(fd.as_raw_fd())?
-        {
-            return Err(refusal());
-        }
-        let stream = UnixStream::from(fd);
-        if !stream.local_addr()?.is_unnamed() || !stream.peer_addr()?.is_unnamed() {
-            return Err(refusal());
-        }
-        stream.set_nonblocking(true)?;
-        Ok(stream)
-    };
-    Ok((check(data)?, check(control)?, check(object)?))
+    Ok((
+        checked_stream(data)?,
+        checked_stream(control)?,
+        checked_stream(object)?,
+    ))
+}
+
+// A transferred stream is a connected, unnamed, non-listening Unix stream.
+fn checked_stream(fd: OwnedFd) -> io::Result<UnixStream> {
+    if hirsel_rt_kernel::host::sys::socket_domain(fd.as_raw_fd())? != libc::AF_UNIX
+        || rights::option(&fd, libc::SOL_SOCKET, libc::SO_TYPE)? != libc::SOCK_STREAM
+        || hirsel_rt_kernel::host::sys::listening(fd.as_raw_fd())?
+    {
+        return Err(refusal());
+    }
+    let stream = UnixStream::from(fd);
+    if !stream.local_addr()?.is_unnamed() || !stream.peer_addr()?.is_unnamed() {
+        return Err(refusal());
+    }
+    stream.set_nonblocking(true)?;
+    Ok(stream)
 }
 
 #[cfg(target_os = "linux")]

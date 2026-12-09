@@ -705,6 +705,14 @@ pub(crate) fn binding(f: &FnDecl, toolchain: bool) -> Option<u16> {
             "workspace_widen" => SEAT_RIGHT - 7,
             "workspace_release" => SEAT_RIGHT - 8,
             "cred_right" => SEAT_RIGHT - 9,
+            "seat_fork_place" => SEAT_RIGHT - hirsel_core_ids::launch::FORK_PLACE_RIGHT as u16,
+            "seat_fork_code" => SEAT_RIGHT - hirsel_core_ids::launch::FORK_CODE_RIGHT as u16,
+            "fork_transfer_place" => {
+                SEAT_RIGHT - hirsel_core_ids::launch::FORK_TRANSFER_PLACE_RIGHT as u16
+            }
+            "fork_transfer_code" => {
+                SEAT_RIGHT - hirsel_core_ids::launch::FORK_TRANSFER_CODE_RIGHT as u16
+            }
             "hub_places_session" => HUB_PLACES_SESSION,
             "launch_has_places" => LAUNCH_HAS_PLACES,
             "lifecycle_epoch_word" => LIFECYCLE_CLOCK_EPOCH,

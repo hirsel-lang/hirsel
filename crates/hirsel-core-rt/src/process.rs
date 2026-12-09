@@ -1,6 +1,9 @@
 //! Process entry. The generated entry thunk runs main and all its cleanup before
 //! returning a MainResult. Only this boundary turns an outcome into an exit code.
-use hirsel_core_ids::launch::{HUB_PLACES_RIGHT, Metadata, PLACES_ENABLED_RIGHT};
+use hirsel_core_ids::launch::{
+    FORK_CODE_RIGHT, FORK_PLACE_RIGHT, FORK_TRANSFER_CODE_RIGHT, FORK_TRANSFER_PLACE_RIGHT,
+    HUB_PLACES_RIGHT, Metadata, PLACES_ENABLED_RIGHT,
+};
 use hirsel_rt_host::entry::ServingExecution as _;
 use hirsel_rt_host::host_file;
 use hirsel_rt_kernel::context;
@@ -120,6 +123,8 @@ pub unsafe extern "C" fn hirsel_core_ingress_right(
 /// Roles 3 and 4 read a text length and a text byte. Role 9 selects the Cred right labelled
 /// `index`. Role 10 takes the local (0) or upstream (1) Hub relay socket from serving startup.
 /// Role 11 reads the launch's Places flag. Role 12 reads the designated Clock's host epoch plus one.
+/// Roles 14 and 15 take a fork worker's place and code links once; roles 16 and 17 take the
+/// journal helper's place and code links of fork transfer `index` once.
 ///
 /// # Safety
 /// The guest entry pins the context and its host files on this worker.
@@ -141,6 +146,25 @@ pub unsafe extern "C" fn hirsel_core_seat_right(
                 hirsel_rt_host::secret::rights::take_seat_journal(context, which),
             )
         },
+        FORK_PLACE_RIGHT | FORK_CODE_RIGHT => unsafe {
+            let which = match role {
+                FORK_PLACE_RIGHT => hirsel_rt_host::secret::rights::ForkLink::Place,
+                _ => hirsel_rt_host::secret::rights::ForkLink::Code,
+            };
+            adopt_startup_stream(
+                context,
+                hirsel_rt_host::secret::rights::take_fork_link(context, which),
+            )
+        },
+        FORK_TRANSFER_PLACE_RIGHT | FORK_TRANSFER_CODE_RIGHT => {
+            // The journal receiver's roles 5 and 6 (`Receiver::take`).
+            let fd = hirsel_rt_host::host::ingress::take_right(
+                index,
+                role - FORK_TRANSFER_PLACE_RIGHT + 5,
+            );
+            // SAFETY: the caller pins this worker's host socket registry.
+            unsafe { adopt_startup_stream(context, fd) }
+        }
         HUB_PLACES_RIGHT => {
             let fd = hirsel_rt_kernel::run_stop::current_execution()
                 .and_then(|execution| execution.serving_startup())

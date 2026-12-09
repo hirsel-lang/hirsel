@@ -1,5 +1,7 @@
 use hirsel_core_net::secret_rights::*;
-use hirsel_rt_host::secret::rights::{SeatRights, inspect_streamed_bootstrap_for_test};
+use hirsel_rt_host::secret::rights::{
+    SeatRights, inspect_fork_bootstrap_for_test, inspect_streamed_bootstrap_for_test,
+};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -237,6 +239,179 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
             });
         }
         let output = child.output().unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+            "{case}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// A fork worker's set-3 right holds its coordinates and fork links only (G-103 C1): a code
+/// link needs a place link, and a credential, Net, journal slot or checkpoint key beside a
+/// fork link refuses the start.
+#[test]
+fn fork_worker_takes_only_its_fork_links() {
+    const TEST: &str = "host::entry::streamed_seat_tests::fork_worker_takes_only_its_fork_links";
+    const CHILD: &str = "HIRSEL_TEST_FORK_SEAT";
+    const PIPE_FD: i32 = 91;
+    const DATA_FD: i32 = 10;
+    const CONTROL_FD: i32 = 11;
+    const OBJECT_FD: i32 = 14;
+    const PLACE_FD: i32 = 20;
+    const CODE_FD: i32 = 21;
+    const CASES: [&str; 10] = [
+        "place-and-code",
+        "place-only",
+        "code-only",
+        "same-fd",
+        "non-wake",
+        "net-and-cred",
+        "bucket-reader",
+        "journal",
+        "checkpoint-key",
+        "ceiling",
+    ];
+
+    if let Some(case) = std::env::var_os(CHILD) {
+        let case = case.to_string_lossy();
+        // SAFETY: isolated child process startup thread.
+        let result = unsafe {
+            inspect_fork_bootstrap_for_test(case != "non-wake", case == "place-and-code")
+        };
+        if matches!(&*case, "place-and-code" | "place-only") {
+            result.unwrap();
+        } else {
+            assert!(result.is_err(), "case {case} unexpectedly succeeded");
+        }
+        return;
+    }
+
+    let right = |set, field, policy: &str, material: &[u8]| SecretRight {
+        label: label(set, field),
+        policy: policy.into(),
+        material: material.to_vec().into(),
+    };
+    let fd_right = |field, fd: i32| right(FLEET_SEAT, field, "fd", fd.to_string().as_bytes());
+    let lift = |fd: i32| -> OwnedFd {
+        // SAFETY: duplicates an open test descriptor above target slots.
+        let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 92) };
+        assert!(raw >= 92);
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    };
+    for case in CASES {
+        let mut records: Vec<SecretRight> = [
+            (SEAT_ENDPOINT, "https://127.0.0.1"),
+            (SEAT_REGION, "us-east-1"),
+            (SEAT_BUCKET, "drill"),
+            (SEAT_PREFIX, "fleet/place/1/"),
+        ]
+        .into_iter()
+        .map(|(field, value)| right(FLEET_SEAT, field, "text", value.as_bytes()))
+        .collect();
+        match case {
+            "code-only" => {}
+            _ => records.push(fd_right(FORK_PLACE_LINK, PLACE_FD)),
+        }
+        match case {
+            "place-only" => {}
+            "same-fd" => records.push(fd_right(FORK_CODE_LINK, PLACE_FD)),
+            _ => records.push(fd_right(FORK_CODE_LINK, CODE_FD)),
+        }
+        match case {
+            "net-and-cred" => {
+                records.push(right(
+                    FLEET_SEAT,
+                    SEAT_NET,
+                    "net",
+                    b"Connect 127.0.0.1/32 443-443",
+                ));
+                records.push(right(FLEET_SEAT, SEAT_CRED, "kdf", b"sealed:fleet_bucket"));
+                records.push(right(FLEET_SEAT, SEAT_CRED_MATERIAL, "kdf", b"synthetic"));
+            }
+            "bucket-reader" => records.push(SecretRight {
+                label: label(BUCKET_TOOL_CRED, BUCKET_READER),
+                policy: "kdf".into(),
+                material: credential_document(
+                    b"AKIAFORK",
+                    b"fork-secret",
+                    b"session-token",
+                    b"2099-01-01T00:00:00Z",
+                )
+                .unwrap()
+                .into(),
+            }),
+            "journal" => {
+                records.push(right(
+                    FLEET_SEAT,
+                    SEAT_WORKSPACE_CEILING,
+                    "text",
+                    b"67108864",
+                ));
+                records.push(fd_right(SEAT_JOURNAL_DATA, DATA_FD));
+                records.push(fd_right(SEAT_JOURNAL_CONTROL, CONTROL_FD));
+                records.push(fd_right(SEAT_JOURNAL_OBJECT, OBJECT_FD));
+            }
+            "checkpoint-key" => {
+                let key = hirsel_core_net::sign_key::from_seed(
+                    hirsel_core_net::key_wrap::SignAlg::Ed25519,
+                    &[1; 32],
+                )
+                .unwrap();
+                records.push(right(
+                    FLEET_SEAT,
+                    SEAT_CHECKPOINT_KEY,
+                    "sign(ed25519)",
+                    &key.document,
+                ));
+                let signer = hirsel_core_ids::hex::encode(&key.public);
+                for (field, text) in [
+                    (SEAT_CHECKPOINT_DEPLOYMENT, "deploy"),
+                    (SEAT_CHECKPOINT_TENANT, "acme"),
+                    (SEAT_CHECKPOINT_SIGNER, &*signer),
+                ] {
+                    records.push(right(FLEET_SEAT, field, "text", text.as_bytes()));
+                }
+            }
+            "ceiling" => records.push(right(
+                FLEET_SEAT,
+                SEAT_WORKSPACE_CEILING,
+                "text",
+                b"67108864",
+            )),
+            _ => {}
+        }
+        let (reader, writer) = pipe().unwrap();
+        std::fs::File::from(writer)
+            .write_all(&encode(&records).unwrap())
+            .unwrap();
+        let mut held = vec![(lift(reader.as_raw_fd()), PIPE_FD)];
+        let mut peers = Vec::new();
+        for target in [DATA_FD, CONTROL_FD, OBJECT_FD, PLACE_FD, CODE_FD] {
+            let (child_end, peer) = UnixStream::pair().unwrap();
+            held.push((lift(child_end.as_raw_fd()), target));
+            peers.push(peer);
+        }
+        let mut child = hirsel_test_platform::process::command();
+        child.args(["--exact", TEST]).env(CHILD, case).env(
+            SECRET_RIGHTS_ENV,
+            designation(std::process::id() as i32, PIPE_FD),
+        );
+        // SAFETY: installs only this child's test descriptors before exec.
+        unsafe {
+            child.pre_exec(move || {
+                for (src, dst) in &held {
+                    if libc::dup2(src.as_raw_fd(), *dst) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let output = child.output().unwrap();
+        drop(peers);
         assert!(
             output.status.success()
                 && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),

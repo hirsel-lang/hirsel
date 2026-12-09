@@ -37,6 +37,13 @@ pub enum JournalStream {
     Object,
 }
 
+/// One of a Bucket fork worker's fork links (`FORK_PLACE_LINK`, `FORK_CODE_LINK`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForkLink {
+    Place,
+    Code,
+}
+
 /// Runner-private launch rights pinned by one Execution's OS provider.
 pub struct SeatRights {
     seat: Option<BucketRights>,
@@ -45,6 +52,8 @@ pub struct SeatRights {
     journal_data: Mutex<Option<OwnedFd>>,
     journal_control: Mutex<Option<OwnedFd>>,
     journal_object: Mutex<Option<OwnedFd>>,
+    fork_place: Mutex<Option<OwnedFd>>,
+    fork_code: Mutex<Option<OwnedFd>>,
     workspace: Option<Box<dyn Workspace>>,
     /// The launch's credential rights by label (sets `EDGE_DNS_CRED` and `BUCKET_TOOL_CRED`),
     /// each a sealed `Cred`.
@@ -231,6 +240,34 @@ impl SeatRights {
             }
             _ => return Err(refusal()),
         };
+        // A fork worker's set-3 right carries its coordinates and fork links only: no
+        // journal slot, credential, Net or checkpoint key (G-103 C1). A code link needs a
+        // place link beside it.
+        let (fork_place, fork_code) = match (
+            get(FLEET_SEAT, FORK_PLACE_LINK),
+            get(FLEET_SEAT, FORK_CODE_LINK),
+        ) {
+            (None, None) => (None, None),
+            (Some(place), code) => {
+                let secret_fd = allow_fd.ok_or_else(refusal)?;
+                if packed_journal || journal_data.is_some() || !cred_rights.is_empty() {
+                    return Err(refusal());
+                }
+                let place_fd = parse_journal_fd(place, secret_fd)?;
+                let code_fd = code
+                    .map(|code| parse_journal_fd(code, secret_fd))
+                    .transpose()?;
+                if code_fd == Some(place_fd) {
+                    return Err(refusal());
+                }
+                let place = verify_journal_stream(crate::entry::take_inherited(place_fd)?)?;
+                let code = code_fd
+                    .map(|fd| verify_journal_stream(crate::entry::take_inherited(fd)?))
+                    .transpose()?;
+                (Some(place), code)
+            }
+            (None, Some(_)) => return Err(refusal()),
+        };
         // A dedicated streamed seat states its workspace ceiling; no other seat may.
         let workspace = match get(FLEET_SEAT, SEAT_WORKSPACE_CEILING) {
             None if journal_data.is_none() => None,
@@ -243,7 +280,7 @@ impl SeatRights {
             }
             _ => return Err(refusal()),
         };
-        let streamed = journal_data.is_some() || packed_journal;
+        let streamed = journal_data.is_some() || packed_journal || fork_place.is_some();
         if streamed && !has_seat {
             return Err(refusal());
         }
@@ -342,6 +379,8 @@ impl SeatRights {
             journal_data: Mutex::new(journal_data),
             journal_control: Mutex::new(journal_control),
             journal_object: Mutex::new(journal_object),
+            fork_place: Mutex::new(fork_place),
+            fork_code: Mutex::new(fork_code),
             workspace,
             cred_rights: cred_rights.into_boxed_slice(),
             checkpoint_key,
@@ -393,6 +432,19 @@ impl SeatRights {
         }
         self.workspace = Some(workspace);
         Ok(())
+    }
+
+    /// Whether this seat still holds a fork link.
+    fn has_fork_link(&self) -> bool {
+        self.fork_place
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+            || self
+                .fork_code
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
     }
 
     /// Whether this seat carries a streamed Fleet journal slot right.
@@ -517,7 +569,7 @@ pub(crate) unsafe fn bootstrap(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = rights;
     if seat
         .as_ref()
-        .is_some_and(|seat| !wake && seat.has_journal())
+        .is_some_and(|seat| !wake && (seat.has_journal() || seat.has_fork_link()))
     {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
@@ -691,6 +743,28 @@ pub unsafe fn take_seat_journal(context: *mut Context, which: JournalStream) -> 
         .take()
 }
 
+/// Take one of this Execution's fork links once.
+///
+/// # Safety
+/// The guest entry pins the context and its host files on this worker.
+pub unsafe fn take_fork_link(context: *mut Context, which: ForkLink) -> Option<OwnedFd> {
+    // SAFETY: the live context pins its configuration. Only the OS provider owns seats.
+    let provider = unsafe { &*(*(*context).run).provider };
+    if !crate::os::owns(provider) {
+        return None;
+    }
+    // SAFETY: the checked provider callbacks identify this as an OS provider.
+    let os = unsafe { &*provider.state.cast::<crate::os::OsProvider>() };
+    let seat = os.seat.as_ref().map(|seat| &***seat)?;
+    let slot = match which {
+        ForkLink::Place => &seat.fork_place,
+        ForkLink::Code => &seat.fork_code,
+    };
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
 /// Typed entry material owned by a single packed start. The launcher can supply
 /// a streamed seat alongside it; seat credentials never enter either table.
 #[derive(Default)]
@@ -817,5 +891,27 @@ pub unsafe fn inspect_streamed_bootstrap_for_test(wake: bool) -> io::Result<()> 
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
     );
+    Ok(())
+}
+
+/// Bootstrap a fork worker's set-3 right in a test child: coordinates and its fork links,
+/// with no bucket credential, Net, journal slot or checkpoint key.
+///
+/// # Safety
+/// Only the fixture's startup thread may read the parent-designated descriptors.
+#[cfg(feature = "unit-check")]
+pub unsafe fn inspect_fork_bootstrap_for_test(wake: bool, code: bool) -> io::Result<()> {
+    // SAFETY: the fixture supplies the startup pipe and fork link sockets in its child process.
+    let installed = unsafe { bootstrap(wake) }?.ok_or_else(refusal)?;
+    let rights = &**installed;
+    let held = |slot: &Mutex<Option<OwnedFd>>| {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    };
+    assert!(rights.seat.is_none() && rights.checkpoint_key.is_none());
+    assert!(rights.cred_rights.is_empty() && !rights.has_journal());
+    assert!(rights.has_endpoint() && held(&rights.fork_place));
+    assert_eq!(held(&rights.fork_code), code);
     Ok(())
 }
