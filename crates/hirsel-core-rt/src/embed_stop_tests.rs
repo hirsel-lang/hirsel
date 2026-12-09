@@ -90,19 +90,17 @@ fn front_stream_is_taken_once_by_its_place() {
             let mut fields = std::mem::MaybeUninit::uninit();
             crate::process::hirsel_core_serving_fields(ctx, fields.as_mut_ptr());
             let first = fields.assume_init();
-            // The generation is followed by two flags, the empty class list's count,
-            // the empty retention's length and the absent Hub bindings' flag.
-            let generation_tail = size_of::<u64>() + 2 * size_of::<u8>() + 3 * size_of::<u32>();
-            if (first.len as usize) < size_of::<u64>() + generation_tail {
+            if first.data.is_null() || first.len == 0 {
                 return 1;
             }
-            let place_budget = first.data.cast::<[u8; 8]>().read();
-            let generation = first
-                .data
-                .add(first.len as usize - generation_tail)
-                .cast::<[u8; 8]>()
-                .read();
-            if u64::from_le_bytes(generation) != u64::from_le_bytes(place_budget) + 7 {
+            let Some(decoded) = Metadata::from_serving_fields(std::slice::from_raw_parts(
+                first.data,
+                first.len as usize,
+            )) else {
+                return 1;
+            };
+            let place_budget = decoded.n_place();
+            if decoded.serving_generation() != place_budget + 7 {
                 return 1;
             }
             crate::process::hirsel_core_serving_fields(ctx, fields.as_mut_ptr());
@@ -110,7 +108,7 @@ fn front_stream_is_taken_once_by_its_place() {
                 return 1;
             }
             let mut byte = 0u8;
-            let expected = u64::from_le_bytes(place_budget) as u8;
+            let expected = place_budget as u8;
             if crate::process::hirsel_core_seat_right(ctx, 0, PLACES_ENABLED_RIGHT)
                 != u64::from(expected == b'x')
             {
