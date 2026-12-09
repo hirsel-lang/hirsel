@@ -395,7 +395,7 @@ fn event_law_front(take job: EventLawFront) waits {
 }
 
 // Encode the expected Batch from its domain values.
-fn event_law_packet() -> Bytes {
+fn event_law_batch() -> Bytes {
     let mut groups: List[Group] = list.new()
     let mut payload: Bytes = list.with_capacity(128u64)
     list.fill(mut payload, 128u64, 65u8)
@@ -404,6 +404,11 @@ fn event_law_packet() -> Bytes {
     let codec: std.codec.Codec[Frame] = std.codec.of()
     let mut raw: Bytes = list.new()
     result.unwrap(std.codec.encode(codec, mut raw, frame))
+    take raw
+}
+
+fn event_law_packet() -> Bytes {
+    let raw = event_law_batch()
     let mut encoder = std.websocket.server_encoder(EVENT_PIPE)
     let mut packet: Bytes = list.new()
     result.unwrap(std.websocket.encode_server(mut encoder, mut packet, true, 2u8, raw))
@@ -892,4 +897,94 @@ fn latest_flood_closes_1008(tasks: Tasks) -> Result[(), String] waits {
         return Error("expected the blocked LatestPosition followed by Close 1008")
     }
     Ok(())
+}
+
+// G-131 D-4 split Event frames on a link: the row hands a zero-byte LinkGate at the
+// Event's real version, and only after the writer reports it written does it hand the whole
+// Batch as bare codec bytes behind the same version. Bug: a linked Event that skips the
+// release fence (dep 0, as a Front row of an unmanaged serve sends) or carries a WebSocket
+// header.
+@test
+fn linked_event_gates_then_sends_its_bare_frame(tasks: Tasks) -> Result[(), String] waits {
+    let (time, _control) = provide.clock(0u64, 0u64)
+    let mut config = wire_defaults(65536u64, std.http_origin.native_origin())
+    config.socket.max_frame = 65536u64
+    let (take up, take _local_peer, _) = event_law_dial(time, config, 1u64, false)
+    let (head, _requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (pub_to, _rounds) = publisher_channel(4u64, WithEvents)
+    let mut service: Service[
+        WireSession[()],
+    ] = wire_service_seed(provide.random(1u64), no_wire(), head, time, tasks, config, string.new())
+    enable_event_wire(mut service)
+    let register = latest.new(arc.new(std.http.ReleaseRound(at: 7u64)))
+    let fence = latest.new(arc.new(std.http.ReleaseFence(prior: 0u64, latest: 0u64)))
+    let (link_out, link_units): (Sender[LinkOut], Receiver[LinkOut]) = channel.new(16u64)
+    let (
+        seat_grant,
+        seat_messages,
+    ): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(serve_inbox_capacity(1u64))
+    let std.wsock.Upgraded(
+        source,
+        credential: take offered,
+        timers,
+        pending: take pending,
+        ..,
+    ) = take up
+    let owner = WireOwner(
+        source,
+        credential: take offered,
+        timers,
+        pending: take pending,
+        service: box.new(take service),
+        publisher: take pub_to,
+        config,
+        reclaim_ns: 0u64,
+        clock: time,
+        tasks,
+        managed: None,
+        port: Linked(LinkPort(out: take link_out)),
+        to: row_port(1u64, seat_grant),
+        read_window: SESSION_OUTPUT_C,
+    )
+    let written = channel.sender(seat_grant)
+    let running = task.spawn(
+        tasks,
+        bytes 16777216u64,
+        EventLawBacklog(
+            owner: take owner,
+            round: take register,
+            fence: take fence,
+            to: take seat_grant,
+            inbox: take seat_messages,
+        ),
+        event_law_backlog_owner,
+    )
+    let mut gate: Option[u64] = None
+    let mut verdict: Result[(), String] = Error("the row ended before its Event unit")
+    while let Ok(take out) = channel.receive(link_units) {
+        match take out {
+            LinkGate(dep, _) => {
+                if option.is_some(gate) || dep == 0u64 {
+                    verdict = Error("a second gate, or a gate below the Event's version")
+                    break
+                }
+                gate = Some(dep)
+                result.unwrap(channel.send(written, RowNudge(1u64, Written)))
+            },
+            LinkUnit(dep, _, take frame) => {
+                verdict = if gate != Some(dep) {
+                    Error("the Event unit did not follow its gate at the same version")
+                } else if frame != event_law_batch() {
+                    Error("the Event unit is not the bare Batch")
+                } else {
+                    Ok(())
+                }
+                break
+            },
+            LinkClose => break,
+            _ => {},
+        }
+    }
+    let _ = std.task.cancel_join(take running)
+    verdict
 }

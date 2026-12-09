@@ -143,3 +143,222 @@ type RowControl {
 fn front_row_port(session: u64, output: Sender[Bytes], generation: u64) -> RowPort {
     Fronted(FrontPort(session, output: channel.sender(output), generation))
 }
+
+// What a link's tasks tell the session task about their row: a unit written (or a gate
+// passed), a guarded unit's probe, a message read, or the link's end with the violation
+// that ended it (None for loss or a lapsed binding).
+type LinkEvent: send = LinkWritten | LinkProbe | LinkMessage(Bytes) | LinkEnded(Option[u16])
+
+// The writer's hand-off to its reader: read grants and the cumulative call grant.
+type LinkGrant: send = GrantRead(u64) | GrantBound(u64, u64)
+
+// Hirsel gap: a task cannot wait on a Latest and a channel together, so a writer holding
+// a unit behind the release watermark rereads the watermark at this period.
+const LINK_RELEASE_POLL_MS: u64 = 1u64
+
+fn released_at(version: u64) -> u64 noalloc {
+    version
+}
+
+// A unit or gate that has reached its release version passes its binding check here:
+// unguarded, its expiry alone; guarded, the row's verdict too. False closes the link.
+fn link_release_holds(clock: Clock, release: FrontRelease, verdict: Option[Option[bool]]) -> bool {
+    match verdict {
+        Some(Some(true)) | None => !std.stream.auth_lapsed(clock, release.auth_end),
+        _ => false,
+    }
+}
+
+// The writer task of one link (G-131 D-3.6). It takes the row's LinkOut in order and holds
+// each unit until the head's release watermark reaches its version and its binding check
+// passes; a gate is the same hold with nothing sent. Read grants pass to the reader at
+// once, and a guard answer is taken while a unit is held. LinkClose ends the writer after
+// every earlier unit, and so drops the link's out half.
+fn link_writer(
+    rx: Receiver[LinkOut],
+    grants: Sender[LinkGrant],
+    released: Latest[u64],
+    clock: Clock,
+    send: scoped fn(Bytes) -> bool waits,
+    report: scoped fn(take LinkEvent) -> bool waits,
+) waits {
+    let mut owed: Deque[LinkOut] = deque.new()
+    let mut probing = false
+    let mut verdict: Option[Option[bool]] = None
+    loop {
+        loop {
+            let (dep, release) = match deque.front(owed) {
+                Some(LinkUnit(dep, release, _)) => (dep, release),
+                Some(LinkGate(dep, release)) => (dep, release),
+                Some(_) => return,
+                None => break,
+            }
+            if released_at(latest.read(released)) < dep || probing {
+                break
+            }
+            if release.guarded && option.is_none(verdict) {
+                probing = true
+                if !report(LinkProbe) {
+                    return
+                }
+                break
+            }
+            let checked = replace(mut verdict, None)
+            let holds = if release.guarded {
+                link_release_holds(clock, release, checked)
+            } else {
+                link_release_holds(clock, release, None)
+            }
+            if !holds {
+                let _ = report(LinkEnded(None))
+                return
+            }
+            if let Some(LinkUnit(_, _, take frame)) = deque.pop_front(mut owed) {
+                if !send(frame) {
+                    let _ = report(LinkEnded(None))
+                    return
+                }
+            }
+            if !report(LinkWritten) {
+                return
+            }
+        }
+        let held = deque.len(owed) != 0u64 && !probing
+        let got = if held {
+            let wake = std.clock.deadline_after_ms(host.mono_ns(clock), LINK_RELEASE_POLL_MS)
+            channel.receive_until(rx, At(clock, wake))
+        } else {
+            match channel.receive(rx) {
+                Ok(take out) => Ok(take out),
+                Error(_) => Error(Closed),
+            }
+        }
+        match take got {
+            Ok(LinkRead(n)) => {
+                let _ = channel.send(grants, GrantRead(n))
+            },
+            Ok(LinkBound(calls, count)) => {
+                let _ = channel.send(grants, GrantBound(calls, count))
+            },
+            Ok(LinkGuard(answer)) => if probing {
+                probing = false
+                verdict = Some(answer)
+            },
+            Ok(take unit) => deque.push_back(mut owed, take unit),
+            Error(Empty) => {},
+            Error(_) => return,
+        }
+    }
+}
+
+// The call grant a link's reader prices calls against, as the Front prices a session's.
+type LinkCredit {
+    granted: CreditAmount,
+    spent: CreditAmount,
+    stated: bool,
+    hello: bool,
+}
+
+fn link_credit_take(mut credit: LinkCredit, mut reads: u64, take grant: LinkGrant) {
+    match grant {
+        GrantRead(n) => {
+            reads += n
+        },
+        GrantBound(calls, count) => {
+            credit
+                .granted = CreditAmount(
+                calls: order.max(credit.granted.calls, calls),
+                byte_count: order.max(credit.granted.byte_count, count),
+            )
+            credit.stated = true
+        },
+    }
+}
+
+// The Front's pre-check for one message (G-131 D-4): 0 delivers it, any other code ends
+// the link as that violation. A call needs the Place's first grant; until then the
+// reader waits for it rather than buffering.
+fn link_precheck(mut credit: LinkCredit, payload: Bytes) -> u16 {
+    if list.len(payload) < 4u64 {
+        return 1007u16
+    }
+    let tag: u32 = list.word_le(payload, 0u64)
+    if tag == 0u32 {
+        credit.hello = true
+    }
+    if tag == 1u32 {
+        if !credit.hello {
+            return 1008u16
+        }
+        let remaining = CreditAmount(
+            calls: int.saturating_sub(credit.granted.calls, credit.spent.calls),
+            byte_count: int.saturating_sub(credit.granted.byte_count, credit.spent.byte_count),
+        )
+        match wire_call_cost(payload, remaining) {
+            Ok(cost) => {
+                credit.spent = credit_add(credit.spent, cost)
+            },
+            Error(code) => return code,
+        }
+    } else if tag == 12u32 {
+        if list.len(payload) != 44u64 {
+            return 1008u16
+        }
+        let spent = CreditAmount(
+            calls: list.word_le(payload, 28u64),
+            byte_count: list.word_le(payload, 36u64),
+        )
+        if !credit_within(credit.spent, spent) || !credit_within(spent, credit.granted) {
+            return 1008u16
+        }
+        credit.spent = spent
+    }
+    0u16
+}
+
+// The reader task of one link (G-131 D-3.5): one read grant per message, then the
+// pre-check, then the message to the session task. Any receive error is the link's loss.
+fn link_reader(
+    grants: Receiver[LinkGrant],
+    recv: scoped fn() -> Option[Bytes] waits,
+    report: scoped fn(take LinkEvent) -> bool waits,
+) waits {
+    let mut credit = LinkCredit(
+        granted: CreditAmount(calls: 0u64, byte_count: 0u64),
+        spent: CreditAmount(calls: 0u64, byte_count: 0u64),
+        stated: false,
+        hello: false,
+    )
+    let mut reads = 0u64
+    loop {
+        while let Ok(take grant) = channel.try_receive(grants) {
+            link_credit_take(mut credit, mut reads, take grant)
+        }
+        while reads == 0u64 {
+            let Ok(take grant) = channel.receive(grants) else {
+                return
+            }
+            link_credit_take(mut credit, mut reads, take grant)
+        }
+        let Some(take payload) = recv() else {
+            let _ = report(LinkEnded(None))
+            return
+        }
+        reads -= 1u64
+        let call = list.len(payload) >= 4u64 && list.word_le(payload, 0u64) == 1u32
+        while call && !credit.stated {
+            let Ok(take grant) = channel.receive(grants) else {
+                return
+            }
+            link_credit_take(mut credit, mut reads, take grant)
+        }
+        let code = link_precheck(mut credit, payload)
+        if code != 0u16 {
+            let _ = report(LinkEnded(Some(code)))
+            return
+        }
+        if !report(LinkMessage(take payload)) {
+            return
+        }
+    }
+}
