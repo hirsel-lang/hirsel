@@ -9,6 +9,90 @@ pub(super) enum Term {
     Const(u64),
 }
 
+/// The least and greatest terms: every `Val` orders before every `Const`.
+impl Term {
+    const FIRST: Term = Term::Val(0);
+    const LAST: Term = Term::Const(u64::MAX);
+}
+
+/// A relation over terms, held in both directions so the pairs with a given
+/// left or right term are one range of a set.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Rel {
+    pairs: BTreeSet<(Term, Term)>,
+    /// Each pair, right term first.
+    flipped: BTreeSet<(Term, Term)>,
+}
+
+impl PartialEq for Rel {
+    fn eq(&self, other: &Self) -> bool {
+        self.pairs == other.pairs
+    }
+}
+
+impl Eq for Rel {}
+
+impl Rel {
+    pub(super) fn insert(&mut self, (a, b): (Term, Term)) -> bool {
+        let new = self.pairs.insert((a, b));
+        if new {
+            self.flipped.insert((b, a));
+        }
+        new
+    }
+
+    pub(super) fn contains(&self, pair: &(Term, Term)) -> bool {
+        self.pairs.contains(pair)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    pub(super) fn iter(&self) -> std::collections::btree_set::Iter<'_, (Term, Term)> {
+        self.pairs.iter()
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&(Term, Term)) -> bool) {
+        let flipped = &mut self.flipped;
+        self.pairs.retain(|&(a, b)| {
+            let kept = keep(&(a, b));
+            if !kept {
+                flipped.remove(&(b, a));
+            }
+            kept
+        });
+    }
+
+    /// Each `b` with `(a, b)` held, in order.
+    pub(super) fn right_of(&self, a: Term) -> impl Iterator<Item = Term> + '_ {
+        self.pairs
+            .range((a, Term::FIRST)..=(a, Term::LAST))
+            .map(|&(_, b)| b)
+    }
+
+    /// Each `a` with `(a, b)` held, in order.
+    pub(super) fn left_of(&self, b: Term) -> impl Iterator<Item = Term> + '_ {
+        self.flipped
+            .range((b, Term::FIRST)..=(b, Term::LAST))
+            .map(|&(_, a)| a)
+    }
+}
+
+impl<'a> IntoIterator for &'a Rel {
+    type Item = &'a (Term, Term);
+    type IntoIter = std::collections::btree_set::Iter<'a, (Term, Term)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.pairs.iter()
+    }
+}
+
+/// `a` and, when it differs, `ca`: the two spellings of a term a fact may hold.
+fn spellings(a: Term, ca: Term) -> impl Iterator<Item = Term> {
+    std::iter::once(a).chain((ca != a).then_some(ca))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BoolExpr {
     Cmp {
@@ -47,8 +131,8 @@ pub(super) struct SubDef {
 pub(super) struct ValueFacts {
     pub(super) contradiction: bool,
     pub(super) consts: BTreeMap<u32, u64>,
-    pub(super) lt: BTreeSet<(Term, Term)>,
-    pub(super) le: BTreeSet<(Term, Term)>,
+    pub(super) lt: Rel,
+    pub(super) le: Rel,
     pub(super) eq: BTreeSet<(Term, Term)>,
     pub(super) ne: BTreeSet<(Term, Term)>,
     pub(super) non_null: BTreeSet<u32>,
@@ -227,28 +311,29 @@ impl ValueFacts {
             }
         }
         if let Term::Const(c) = cb {
-            for &(x, y) in &self.le {
-                if (x == a || x == ca) && matches!(self.canon(y), Term::Const(k) if k <= c) {
-                    return true;
-                }
-            }
-            for &(x, y) in &self.lt {
-                if (x == a || x == ca)
-                    && matches!(self.canon(y), Term::Const(k) if k > 0 && k - 1 <= c)
+            for x in spellings(a, ca) {
+                if self
+                    .le
+                    .right_of(x)
+                    .any(|y| matches!(self.canon(y), Term::Const(k) if k <= c))
+                    || self
+                        .lt
+                        .right_of(x)
+                        .any(|y| matches!(self.canon(y), Term::Const(k) if k > 0 && k - 1 <= c))
                 {
                     return true;
                 }
             }
         }
         if let Term::Const(c) = ca {
-            for &(x, y) in &self.le {
-                if (y == b || y == cb) && matches!(self.canon(x), Term::Const(k) if c <= k) {
-                    return true;
-                }
-            }
-            for &(x, y) in &self.lt {
-                if (y == b || y == cb)
-                    && matches!(self.canon(x), Term::Const(k) if k < u64::MAX && c <= k + 1)
+            for y in spellings(b, cb) {
+                if self
+                    .le
+                    .left_of(y)
+                    .any(|x| matches!(self.canon(x), Term::Const(k) if c <= k))
+                    || self.lt.left_of(y).any(
+                        |x| matches!(self.canon(x), Term::Const(k) if k < u64::MAX && c <= k + 1),
+                    )
                 {
                     return true;
                 }
@@ -343,39 +428,23 @@ impl ValueFacts {
                 }
             } else {
                 let tv = Term::Val(v);
-                for &(a, b) in &other.le {
-                    if a == tv && self.proves_le(Term::Const(k1), b) {
-                        extra_le.push((a, b));
-                    } else if b == tv && self.proves_le(a, Term::Const(k1)) {
-                        extra_le.push((a, b));
-                    }
-                }
-                for &(a, b) in &other.lt {
-                    if a == tv && self.proves_lt(Term::Const(k1), b) {
-                        extra_lt.push((a, b));
-                    } else if b == tv && self.proves_lt(a, Term::Const(k1)) {
-                        extra_lt.push((a, b));
-                    }
-                }
+                extra_le.extend(keep_bounds(&other.le, tv, |a, b| {
+                    self.proves_le(a.unwrap_or(Term::Const(k1)), b.unwrap_or(Term::Const(k1)))
+                }));
+                extra_lt.extend(keep_bounds(&other.lt, tv, |a, b| {
+                    self.proves_lt(a.unwrap_or(Term::Const(k1)), b.unwrap_or(Term::Const(k1)))
+                }));
             }
         }
         for (&v, &k2) in &other.consts {
             if !self.consts.contains_key(&v) {
                 let tv = Term::Val(v);
-                for &(a, b) in &self.le {
-                    if a == tv && other.proves_le(Term::Const(k2), b) {
-                        extra_le.push((a, b));
-                    } else if b == tv && other.proves_le(a, Term::Const(k2)) {
-                        extra_le.push((a, b));
-                    }
-                }
-                for &(a, b) in &self.lt {
-                    if a == tv && other.proves_lt(Term::Const(k2), b) {
-                        extra_lt.push((a, b));
-                    } else if b == tv && other.proves_lt(a, Term::Const(k2)) {
-                        extra_lt.push((a, b));
-                    }
-                }
+                extra_le.extend(keep_bounds(&self.le, tv, |a, b| {
+                    other.proves_le(a.unwrap_or(Term::Const(k2)), b.unwrap_or(Term::Const(k2)))
+                }));
+                extra_lt.extend(keep_bounds(&self.lt, tv, |a, b| {
+                    other.proves_lt(a.unwrap_or(Term::Const(k2)), b.unwrap_or(Term::Const(k2)))
+                }));
             }
         }
         self.consts.retain(|k, v| {
@@ -632,13 +701,17 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
             // Successor: b = a + 1 && Lt(a, c) => Le(b, c) && Lt(a, b)
             for (base, one) in [(add.left, k), (add.right, l)] {
                 if one == Term::Const(1) {
-                    let lt_from_base: Vec<Term> = facts
-                        .lt
-                        .iter()
-                        .filter_map(|&(x, c)| {
-                            (x == base || facts.canon(x) == facts.canon(base)).then_some(c)
-                        })
-                        .collect();
+                    // A term without a constant is canonical only as itself.
+                    let lt_from_base: Vec<Term> = match facts.canon(base) {
+                        Term::Val(_) => facts.lt.right_of(base).collect(),
+                        canon => facts
+                            .lt
+                            .iter()
+                            .filter_map(|&(x, c)| {
+                                (x == base || facts.canon(x) == canon).then_some(c)
+                            })
+                            .collect(),
+                    };
                     for c in lt_from_base {
                         changed |= facts.le.insert((r, c));
                         changed |= facts.lt.insert((base, r));
@@ -664,11 +737,7 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
                 changed |= facts.range_in.insert((add.left, add.right, r));
                 changed |= facts.le.insert((add.left, r));
                 changed |= facts.le.insert((add.right, r));
-                let bounds: Vec<Term> = facts
-                    .le
-                    .iter()
-                    .filter_map(|&(x, n)| (x == r).then_some(n))
-                    .collect();
+                let bounds: Vec<Term> = facts.le.right_of(r).collect();
                 for n in bounds {
                     changed |= facts.range_in.insert((add.left, add.right, n));
                 }
@@ -726,22 +795,14 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
                 changed |= facts.le.insert((a, n));
             }
             // Monotonicity in bound: RangeIn(a, k, n) && Le(n, m) => RangeIn(a, k, m)
-            let uppers: Vec<Term> = facts
-                .le
-                .iter()
-                .filter_map(|&(x, m)| (x == n && m != n).then_some(m))
-                .collect();
+            let uppers: Vec<Term> = facts.le.right_of(n).filter(|&m| m != n).collect();
             for m in uppers {
                 if facts.range_in.len() <= 256 {
                     changed |= facts.range_in.insert((a, k, m));
                 }
             }
             // Monotonicity in length: RangeIn(a, k, n) && Le(k2, k) => RangeIn(a, k2, n)
-            let lowers: Vec<Term> = facts
-                .le
-                .iter()
-                .filter_map(|&(k2, x)| (x == k && k2 != k).then_some(k2))
-                .collect();
+            let lowers: Vec<Term> = facts.le.left_of(k).filter(|&k2| k2 != k).collect();
             for k2 in lowers {
                 if facts.range_in.len() <= 256 {
                     changed |= facts.range_in.insert((a, k2, n));
@@ -770,11 +831,31 @@ pub(super) fn upper_const(facts: &ValueFacts, t: Term) -> Option<u64> {
     }
     facts
         .le
-        .iter()
-        .filter_map(|&(a, b)| (a == t).then_some(b))
+        .right_of(t)
         .filter_map(|b| match facts.canon(b) {
             Term::Const(k) => Some(k),
             _ => None,
         })
         .min()
+}
+
+/// The pairs of `rel` that bound `tv` and that `proves` keeps once `tv` is
+/// replaced by `None` (its constant): `(tv, b)` checked as `proves(None,
+/// Some(b))`, and otherwise `(a, tv)` as `proves(Some(a), None)`.
+fn keep_bounds(
+    rel: &Rel,
+    tv: Term,
+    proves: impl Fn(Option<Term>, Option<Term>) -> bool,
+) -> Vec<(Term, Term)> {
+    let mut kept: Vec<(Term, Term)> = rel
+        .right_of(tv)
+        .filter(|&b| proves(None, Some(b)))
+        .map(|b| (tv, b))
+        .collect();
+    kept.extend(
+        rel.left_of(tv)
+            .filter(|&a| a != tv && proves(Some(a), None))
+            .map(|a| (a, tv)),
+    );
+    kept
 }
