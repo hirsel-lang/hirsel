@@ -1507,10 +1507,11 @@ fn wire_auth_lapsed[C: send](mut st: WireRow[C]) -> bool waits {
 // here drops the unit unhanded and ends the session as the owner's other checks do:
 // the same Close (4402 or 4401) and the same cause. A unit that continues a frame
 // already begun (`starts_frame` false) cannot be followed by a Close, so the session
-// ends there with that cause alone.
+// ends there with that cause alone. A link's writer holds the unit the same way: to its
+// release version, then the binding check; no data is a link's Event gate.
 fn wire_hand_unit[C: send](
     mut st: WireRow[C],
-    take data: Bytes,
+    take data: Option[Bytes],
     starts_frame: bool,
     dep: u64,
 ) waits {
@@ -1539,24 +1540,38 @@ fn wire_hand_unit[C: send](
         st.turn.binding.auth_watch = None
     }
     let release = FrontRelease(auth_end: st.transport.auth_end, guarded, starts_frame)
-    let out_msg = if st.transport.front.generation != 0u64 && dep != 0u64 {
-        GatedUnit(
-            st.transport.front.generation,
-            st.transport.front.session,
-            dep,
-            release,
-            take data,
-        )
-    } else {
-        Unit(st.transport.front.session, release, take data)
+    let handed = match st.transport.port {
+        Fronted(front) => {
+            let Some(take unit_bytes) = take data else {
+                fail("runner: a Front unit without bytes")
+            }
+            // Only a managed serve's Front holds units to the head's watermark.
+            let out_msg = if front.generation != 0u64 && dep != 0u64 {
+                GatedUnit(front.generation, front.session, dep, release, take unit_bytes)
+            } else {
+                Unit(front.session, release, take unit_bytes)
+            }
+            queue_front_output(front.output, take out_msg)
+        },
+        // A link's writer always holds a unit to its real version.
+        Linked(link) => {
+            let message = match take data {
+                Some(take unit_bytes) => LinkUnit(dep, release, take unit_bytes),
+                None => LinkGate(dep, release),
+            }
+            match channel.send(link.out, take message) {
+                Ok(()) => true,
+                Error(_) => false,
+            }
+        },
     }
-    if !queue_front_output(st.transport.front.output, take out_msg) {
+    if !handed {
         st.turn.output.done = Some(box.new(wire_event(Ended(1001u16))))
     }
 }
 
 type WireFrontProbe: send {
-    port: FrontPort,
+    port: RowPort,
     clock: Clock,
     auth_end: Option[u64],
     auth_close: Option[CloseCause],
@@ -1577,7 +1592,7 @@ fn answer_wire_front_probe(take check: WireFrontProbe) waits {
             },
         },
     }
-    let _ = queue_front_output(check.port.output, GuardReply(check.port.session, verdict))
+    let _ = row_emit(check.port, RowGuard(verdict))
 }
 
 // This uses the row's bind-child room after Hello. The listener can keep serving
@@ -1588,11 +1603,7 @@ fn wire_front_probe[C: send](mut row: ParkedWireRow[C], clock: Clock, tasks: Tas
             return
         }
         let job = WireFrontProbe(
-            port: FrontPort(
-                session: row.transport.front.session,
-                output: channel.sender(row.transport.front.output),
-                generation: row.transport.front.generation,
-            ),
+            port: copy_row_port(row.transport.port),
             clock,
             auth_end: row.transport.auth_end,
             auth_close: binding.auth_close,

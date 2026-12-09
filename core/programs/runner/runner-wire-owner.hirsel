@@ -11,7 +11,7 @@ type WireOwner[C: send]: send {
     clock: Clock,
     tasks: Tasks,
     managed: Option[OwnerControl],
-    front: FrontPort,
+    port: RowPort,
     to: WirePort,
     // Messages the Front may send before the row has handled one.
     read_window: u64,
@@ -79,12 +79,12 @@ fn wire_row_open[C: send](
         clock: clock,
         tasks: tasks,
         managed: take managed,
-        front: take port,
+        port: take port,
         to: take to,
         read_window,
     ) = take x
     let lease = Some(take pending)
-    let encoder = std.wsock.outbound(Server, c.socket, None)?
+    let framing = row_framing(port, c.socket)?
     let window = new_credit_update()
     let first_write = match managed {
         Some(life) => copy_write_notice(life.first_write),
@@ -130,7 +130,7 @@ fn wire_row_open[C: send](
         write_closed: false,
         close_at: None,
         expired: false,
-        front: take port,
+        port: take port,
     )
     let turn_route = WireDispatch(
         reclaim_ns,
@@ -141,7 +141,7 @@ fn wire_row_open[C: send](
         to: take to,
     )
     let turn = WireTurn(
-        encoder: take encoder,
+        framing: take framing,
         turn_route: take turn_route,
         steps: replace(mut shared.steps, None),
         opening: wire_opening_turn(take lease, hello_at),
@@ -253,10 +253,7 @@ fn wire_row_credit[C: send](mut st: WireRow[C]) waits {
     if st.transport.read_over || st.transport.read_lent >= st.transport.read_have {
         return
     }
-    if queue_front_output(
-        st.transport.front.output,
-        Credit(st.transport.front.session, st.transport.read_have - st.transport.read_lent),
-    ) {
+    if row_emit(st.transport.port, RowCredit(st.transport.read_have - st.transport.read_lent)) {
         st.transport.read_lent = st.transport.read_have
     }
 }
@@ -743,10 +740,7 @@ fn wire_row_turn[C: send](
 // ends the connection now and never waits out the close deadline for a gone session.
 fn wire_row_end[C: send](take row: WireRow[C]) -> u64 waits {
     if !row.transport.write_closed {
-        let _ = queue_front_output(
-            row.transport.front.output,
-            Close(row.transport.front.session, 0u16),
-        )
+        let _ = row_emit(row.transport.port, RowClose(0u16))
     }
     let abandoned = if row.transport.expired {
         row.work.state.retained.abandoned
@@ -1578,16 +1572,7 @@ fn wire_owner_refuse[C: send](mut st: WireRow[C], code: u16) {
             st.turn.binding.auth_close = Some(AuthExpired)
         }
     }
-    let mut close_frame: Bytes = list.new()
-    result
-        .unwrap(std.wsock.encode(
-        mut st.turn.encoder,
-        mut close_frame,
-        true,
-        8u8,
-        wire_close_payload(code),
-    ))
-    st.turn.output.control = Some(take close_frame)
+    st.turn.output.control = Some(RowControl(op: 8u8, payload: wire_close_payload(code)))
     st.transport.closing = true
 }
 
@@ -1727,14 +1712,7 @@ fn wire_owner_handled[C: send](
     let outcome = match take handled {
         Ok(take next) => Go(take next),
         Error(code) => {
-            let payload = wire_close_payload(code)
-            let mut refused: Bytes = list.new()
-            match std.wsock.encode(mut st.turn.encoder, mut refused, true, 8u8, payload) {
-                Ok(()) => {
-                    st.turn.output.control = Some(take refused)
-                },
-                Error(e) => return Stop(Error(e)),
-            }
+            st.turn.output.control = Some(RowControl(op: 8u8, payload: wire_close_payload(code)))
             st.transport.closing = true
             Go(None)
         },
@@ -1961,13 +1939,7 @@ fn wire_owner_control[C: send](
     for i in 0 .. payload.len {
         let _ = list.push(mut b, payload.data[i])
     }
-    let mut encoded_control: Bytes = list.new()
-    match std.wsock.encode(mut st.turn.encoder, mut encoded_control, true, op, b) {
-        Ok(()) => {
-            st.turn.output.control = Some(take encoded_control)
-        },
-        Error(e) => return Stop(Error(e)),
-    }
+    st.turn.output.control = Some(RowControl(op, payload: take b))
     if op == 8u8 {
         st.transport.closing = true
     }
@@ -1987,13 +1959,7 @@ fn wire_owner_read_closed[C: send](
         for i in 0 .. payload.len {
             list.push(mut b, payload.data[i])
         }
-        let mut close_bytes: Bytes = list.new()
-        match std.wsock.encode(mut st.turn.encoder, mut close_bytes, true, 8u8, b) {
-            Ok(()) => {
-                st.turn.output.control = Some(take close_bytes)
-            },
-            Error(e) => return Stop(Error(e)),
-        }
+        st.turn.output.control = Some(RowControl(op: 8u8, payload: take b))
     }
     st.transport.closing = true
     Go(None)
@@ -2144,10 +2110,7 @@ fn wire_owner_send[C: send](
                     _ => None,
                 }
                 if let Some(grant) = relayed {
-                    if !queue_front_output(
-                        st.transport.front.output,
-                        Bound(st.transport.front.session, grant.calls, grant.byte_count),
-                    ) {
+                    if !row_emit(st.transport.port, RowBound(grant.calls, grant.byte_count)) {
                         return Stop(Ok(()))
                     }
                 }
@@ -2172,24 +2135,15 @@ fn wire_owner_send[C: send](
             let check = replace(mut st.work.state.writes.check, None)
             let groups = replace(mut st.work.state.writes.packing, list.new())
             let rows = replace(mut st.work.state.writes.encoded, list.new())
-            match shared_pack(shared, take f, take groups, take rows) {
+            match shared_pack(st.turn.framing, take f, take groups, take rows) {
                 Ok(take b) => {
                     data_frame = Some((take b, welcome, check, take issued))
                 },
                 Error(Protocol(1013u16)) => {
-                    let mut refused: Bytes = list.new()
-                    match std.wsock.encode(
-                        mut st.turn.encoder,
-                        mut refused,
-                        true,
-                        8u8,
-                        wire_close_payload(1013u16),
-                    ) {
-                        Ok(()) => {
-                            st.turn.output.control = Some(take refused)
-                        },
-                        Error(e) => return Stop(Error(e)),
-                    }
+                    st
+                        .turn
+                        .output
+                        .control = Some(RowControl(op: 8u8, payload: wire_close_payload(1013u16)))
                     st.transport.closing = true
                 },
                 Error(e) => return Stop(Error(e)),
@@ -2220,55 +2174,54 @@ fn wire_owner_send[C: send](
     }
     if wire_ready(st.transport.busy) && !st.transport.write_closed {
         if let Some(why) = replace(mut st.turn.opening.hello_refusal, None) {
-            let frame = wire_open_refusal(why)
-            let codec: std.codec.Codec[Frame] = std.codec.of()
-            let mut packet: Bytes = list.new()
-            if let Error(
-                e,
-            ) = std.wsock.encode_with(
-                st.turn.encoder,
-                mut packet,
-                codec,
-                frame,
-                wire_output_size(frame),
-            ) {
-                return Stop(Error(e))
+            let packet = match row_frame(st.turn.framing, wire_open_refusal(why)) {
+                Ok(take b) => take b,
+                Error(e) => return Stop(Error(e)),
             }
             wire_owner_refuse(mut st, 1008u16)
             wire_owner_write(mut st, WireUnit(frame: take packet, check: None, write_ack: false))
             return Again
         }
-        if let Some(take b) = replace(mut st.turn.output.control, None) {
+        if let Some(take owed) = replace(mut st.turn.output.control, None) {
             st.turn.output.room_pass = None
-            // A framed session's Close goes to the Front, which writes the frame and
-            // holds the transport for the peer's answer.
-            if list.len(b) != 0u64 && b[0u64] & 15u8 == 8u8 {
+            let RowControl(op, payload: take b) = take owed
+            // A Close goes to the transport: the Front writes the frame and holds the
+            // connection for the peer's answer; a link closes its half after the units
+            // owed before it.
+            if op == 8u8 {
                 // An empty Close (the echo of one) stays empty: 1005 tells the Front so.
                 let mut code = 1005u16
-                if list.len(b) >= 4u64 {
-                    let high: u16 = int.widen(b[2u64])
-                    let low: u16 = int.widen(b[3u64])
+                if list.len(b) >= 2u64 {
+                    let high: u16 = int.widen(b[0u64])
+                    let low: u16 = int.widen(b[1u64])
                     code = (high << 8u16) | low
                 }
-                let told = queue_front_output(
-                    st.transport.front.output,
-                    Close(st.transport.front.session, code),
-                )
+                let told = row_emit(st.transport.port, RowClose(code))
                 st.transport.write_closed = true
-                if !told || st.transport.read_closed {
+                if !told || st.transport.read_closed || row_linked(st.transport.port) {
                     return Stop(Ok(()))
                 }
                 return Again
             }
-            wire_owner_write(mut st, WireUnit(frame: take b, check: None, write_ack: false))
+            // A link has no Ping or Pong.
+            let mut encoded: Bytes = list.new()
+            match st.turn.framing {
+                WsFraming(
+                    mut ws,
+                ) => if let Error(e) = std.wsock.encode(mut ws, mut encoded, true, op, b) {
+                    return Stop(Error(e))
+                },
+                BareFraming(_) => return Again,
+            }
+            wire_owner_write(mut st, WireUnit(frame: take encoded, check: None, write_ack: false))
             return Again
         }
         if let Some((take packed, welcome, check, take credit)) = take data_frame {
             // The Front learns a grant before the frame that tells the peer of it.
             if let Some(issued) = credit {
-                if !queue_front_output(
-                    st.transport.front.output,
-                    Bound(st.transport.front.session, issued.grant.calls, issued.grant.byte_count),
+                if !row_emit(
+                    st.transport.port,
+                    RowBound(issued.grant.calls, issued.grant.byte_count),
                 ) {
                     return Stop(Ok(()))
                 }
@@ -2299,9 +2252,9 @@ fn wire_owner_send[C: send](
     Go(None)
 }
 
-// Hands one unit to the Front after its release check (§3); the handoff is its
+// Hands one unit to the transport after its release check (§3); the handoff is its
 // acceptance, and its Sent, Dropped or end is the owner's next event. An Event frame
-// hands over only its public first octet.
+// hands the Front only its public first octet, and a link only its gate.
 fn wire_owner_write[C: send](mut st: WireRow[C], take u: WireUnit) waits {
     let WireUnit(frame: take frame, check: take check, write_ack: write_ack) = take u
     st.transport.busy = true
@@ -2322,7 +2275,8 @@ fn wire_owner_write[C: send](mut st: WireRow[C], take u: WireUnit) waits {
     }
     match event_write_instances(mut st.work.state.writes.sending) {
         Some(take stamps) => {
-            if list.len(frame) < 2u64 || frame[0u64] != 130u8 {
+            let linked = row_linked(st.transport.port)
+            if !linked && (list.len(frame) < 2u64 || frame[0u64] != 130u8) {
                 fail("runner: event is not a binary message")
             }
             st
@@ -2337,11 +2291,16 @@ fn wire_owner_write[C: send](mut st: WireRow[C], take u: WireUnit) waits {
                 )),
                 take report,
             ))
-            wire_hand_unit(mut st, b"\x82", true, dep)
+            let octet = if linked {
+                None
+            } else {
+                Some(b"\x82")
+            }
+            wire_hand_unit(mut st, take octet, true, dep)
         },
         None => {
             st.turn.output.unit = Some(Whole(take report))
-            wire_hand_unit(mut st, take frame, true, dep)
+            wire_hand_unit(mut st, Some(take frame), true, dep)
         },
     }
 }
