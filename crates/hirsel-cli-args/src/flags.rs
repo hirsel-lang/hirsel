@@ -156,7 +156,8 @@ flags! {
     DocsSection ["--section"] "SECTION" => "Restrict search to one section (guides, specs, rules, symbols, or dep).";
     Install ["--install"] "ROOT" => "Register new products and an optional runtime in an installation root.";
     LinkKit ["--link-kit"] "DIRECTORY" => "Install the pinned link kit alongside the host runtime.";
-    ConsumerLlvm ["--consumer-llvm"] "FILE" => "Key a distribution release-std prebuild for the pinned LLVM engine the installation uses.";
+    ConsumerCompiler ["--consumer-compiler"] "FILE" => "Install this compiler executable into the installation root instead of the running binary.";
+    ConsumerLlvm ["--consumer-llvm"] "FILE" => "Use this pinned LLVM engine when keying a release-std prebuild or installing a cross-target prefix.";
     Workspace ["--workspace"] => "Run the request across the members of package-dir. With test, --json reports member verdicts and --list reports selected instances.";
     Stop ["--stop"] => "Stop this toolchain's resident compiler.";
     ProfTasks ["--tasks"] => "Capture runtime task, wake, host-stack and I/O observations.";

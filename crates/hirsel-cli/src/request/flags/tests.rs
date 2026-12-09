@@ -84,3 +84,58 @@ fn test_timeout_is_accepted_with_eval_and_mixed_backends() {
         .expect("eval must still refuse --sim");
     assert!(err.to_string().contains("--sim"), "{err}");
 }
+
+#[test]
+fn consumer_cross_install_flags_require_valid_product_modes() {
+    let flags = CompilerFlags::read(
+        vec![
+            Opt::Install("/tmp/prefix".into()),
+            Opt::ConsumerCompiler("/tmp/hirsel-arm64".into()),
+            Opt::ConsumerLlvm("/tmp/libLLVM.so.23.1".into()),
+        ],
+        "std-product",
+    )
+    .expect("cross-install flags must be accepted with --install");
+    assert_eq!(
+        flags.consumer_compiler,
+        Some(PathBuf::from("/tmp/hirsel-arm64"))
+    );
+    assert_eq!(
+        flags.consumer_llvm,
+        Some(PathBuf::from("/tmp/libLLVM.so.23.1"))
+    );
+
+    let prebuild = CompilerFlags::read(
+        vec![
+            Opt::Store("/tmp/store".into()),
+            Opt::Target("aarch64-unknown-linux-gnu".into()),
+            Opt::ConsumerLlvm("/tmp/libLLVM.so.23.1".into()),
+        ],
+        "std-product",
+    )
+    .expect("--consumer-llvm must remain accepted for --store --target prebuild");
+    assert_eq!(
+        prebuild.consumer_llvm,
+        Some(PathBuf::from("/tmp/libLLVM.so.23.1"))
+    );
+
+    let err = CompilerFlags::read(
+        vec![Opt::ConsumerCompiler("/tmp/hirsel-arm64".into())],
+        "core-product",
+    )
+    .err()
+    .expect("--consumer-compiler without --install must be refused");
+    assert!(err.to_string().contains("--consumer-compiler"), "{err}");
+
+    let err = CompilerFlags::read(
+        vec![
+            Opt::Install("/tmp/prefix".into()),
+            Opt::Store("/tmp/store".into()),
+            Opt::ConsumerLlvm("/tmp/libLLVM.so.23.1".into()),
+        ],
+        "std-product",
+    )
+    .err()
+    .expect("--consumer-llvm with both --install and --store must be refused");
+    assert!(err.to_string().contains("--consumer-llvm"), "{err}");
+}

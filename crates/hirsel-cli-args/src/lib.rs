@@ -626,11 +626,11 @@ commands! {
     "core-product", "core-product [options]", "Produce or inspect the published core package.";
         [ProductBuild] Compiler(CompilerOption), None:
             EmbedRuntime, RecordingRuntime, ProfRuntime, ProfRecordingRuntime, ObservedRuntime, ObservedRecordingRuntime,
-            Install, LinkKit, HELP, Json, Name, Runtime, Target, Store, Metrics, Image;
+            Install, LinkKit, ConsumerCompiler, ConsumerLlvm, HELP, Json, Name, Runtime, Target, Store, Metrics, Image;
     "std-product", "std-product [options]", "Produce or inspect the published core and std packages.";
         [ProductBuild] Compiler(CompilerOption), None:
             EmbedRuntime, ExecHelper, RecordingRuntime, ProfRuntime, ProfRecordingRuntime, ObservedRuntime, ObservedRecordingRuntime,
-            Install, LinkKit, ConsumerLlvm, HELP, Json, Name, Runtime, Target, Store, Metrics, Image;
+            Install, LinkKit, ConsumerCompiler, ConsumerLlvm, HELP, Json, Name, Runtime, Target, Store, Metrics, Image;
     "env", "env [--json] [options]", "Report the compiler and selected installation, products and runtime.";
         [EnvRead] Compiler(CompilerOption), None: HELP, Json, CoreProduct, Runtime, Target;
     "fmt", "fmt [--check] [--signatures|--data] <FILE|DIR>... | --stdin", "Format source files, source directories, or standard input.";

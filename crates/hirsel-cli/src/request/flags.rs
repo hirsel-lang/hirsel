@@ -22,6 +22,7 @@ pub(super) struct CompilerFlags {
     pub(super) install_root: Option<PathBuf>,
     pub(super) exec_helper: Option<PathBuf>,
     pub(super) link_kit: Option<PathBuf>,
+    pub(super) consumer_compiler: Option<PathBuf>,
     pub(super) consumer_llvm: Option<PathBuf>,
     pub(super) core_product: Option<PathBuf>,
     pub(super) source_core: bool,
@@ -226,6 +227,9 @@ impl CompilerFlags {
                 Opt::Diagnose => flags.diagnose = true,
                 Opt::Install(value) => flags.install_root = Some(PathBuf::from(value)),
                 Opt::LinkKit(value) => flags.link_kit = Some(PathBuf::from(value)),
+                Opt::ConsumerCompiler(value) => {
+                    flags.consumer_compiler = Some(PathBuf::from(value))
+                }
                 Opt::ConsumerLlvm(value) => flags.consumer_llvm = Some(PathBuf::from(value)),
                 Opt::SourceCore => flags.source_core = true,
                 Opt::SourceStd => flags.source_std = true,
@@ -363,15 +367,22 @@ impl CompilerFlags {
             }
         }
         if flags.consumer_llvm.is_some()
-            && (!flags.explicit_target
-                || flags.store.is_none()
-                || flags.image_path.is_some()
-                || flags.install_root.is_some())
+            && (flags.image_path.is_some()
+                || match (flags.install_root.is_some(), flags.store.is_some()) {
+                    (true, false) => false,
+                    (false, true) => !flags.explicit_target,
+                    _ => true,
+                })
         {
             return Err(
-                "--consumer-llvm requires --target and --store, without --image or --install"
+                "--consumer-llvm requires either --target and --store, or --install, without --image"
                     .into(),
             );
+        }
+        if flags.consumer_compiler.is_some()
+            && (flags.install_root.is_none() || flags.image_path.is_some())
+        {
+            return Err("--consumer-compiler requires --install without --image".into());
         }
         if command == "test" {
             use hirsel_core_ids::launch::{read_only_dir_path, read_only_dir_slot, xdg_slot};
@@ -941,3 +952,40 @@ fn root_budget_edit(
 
 #[cfg(test)]
 mod tests;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn publish_product(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    root: &std::path::Path,
+    std: bool,
+    target: &str,
+    runtime: Option<PathBuf>,
+    mut additional_runtimes: BTreeMap<Flavour, PathBuf>,
+    link_kit: Option<&std::path::Path>,
+    exec_helper: Option<&std::path::Path>,
+    consumer_compiler: Option<&std::path::Path>,
+    consumer_llvm: Option<&std::path::Path>,
+    meter: &mut hirsel_core_driver::Meter,
+) -> std::io::Result<hirsel_core_driver::PackageProduct> {
+    if let Some(path) = runtime {
+        additional_runtimes.insert(Flavour::PLAIN, path);
+    }
+    let runtimes = additional_runtimes
+        .iter()
+        .map(|(flavour, path)| (*flavour, (path.as_path(), target)))
+        .collect();
+    let consumer = hirsel_core_driver::installation::InstallConsumer {
+        compiler: consumer_compiler,
+        llvm: consumer_llvm,
+    };
+    hirsel_core_driver::installation::publish_product(
+        compiler,
+        root,
+        std,
+        runtimes,
+        link_kit,
+        exec_helper,
+        consumer,
+        meter,
+    )
+}

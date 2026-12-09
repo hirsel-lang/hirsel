@@ -91,6 +91,7 @@ fn run_compiler_request(
         install_root,
         exec_helper,
         link_kit,
+        consumer_compiler,
         consumer_llvm: llvm,
         mut core_product,
         source_core,
@@ -150,7 +151,6 @@ fn run_compiler_request(
         json,
     } = flags;
     let diagnostic_paths = DiagnosticPaths::from_env(json)?;
-    use hirsel_core_driver::installation::Flavour;
     let test_coverage = coverage.on();
     let (test_sim, seed_base) = test_command::rounds(test_sim, test_seed, test_seeds, seed_base)?;
     let (archive, dependency) =
@@ -449,26 +449,22 @@ fn run_compiler_request(
     if command == "core-product" || command == "std-product" {
         meter.finish("startup/discovery");
         let (image, rebuilt) = if let Some(path) = image_path {
-            (
-                CoreImage::open(compiler, &path)?
-                    .ok_or("core image cache miss; rebuild the image")?,
-                false,
-            )
+            let image = CoreImage::open(compiler, &path)?
+                .ok_or("core image cache miss; rebuild the image")?;
+            (image, false)
         } else {
             let package = if let Some(root) = &install_root {
-                if let Some(path) = runtime {
-                    additional_runtimes.insert(Flavour::PLAIN, path);
-                }
-                hirsel_core_driver::installation::publish_product(
+                flags::publish_product(
                     compiler,
                     root,
                     command == "std-product",
-                    additional_runtimes
-                        .iter()
-                        .map(|(flavour, path)| (*flavour, (path.as_path(), target.as_str())))
-                        .collect(),
+                    &target,
+                    runtime,
+                    additional_runtimes,
                     link_kit.as_deref(),
                     exec_helper.as_deref(),
+                    consumer_compiler.as_deref(),
+                    llvm.as_deref(),
                     &mut meter,
                 )?
             } else if command == "std-product" {
@@ -481,17 +477,15 @@ fn run_compiler_request(
         if command == "std-product" && explicit_target && install_root.is_none() {
             installation::prebuild_release(compiler, &image, &target, llvm.as_deref(), &mut meter)?;
         }
-        let name = if let Some(written) = product_name {
-            let name = definition_path::resolve_product(&written, &image)?;
-            meter.finish("package name resolution");
-            let declaration = image.demand_declaration(&name)?;
-            meter.finish("package signature demand");
-            Some(
-                serde_json::json!({"path":name.to_string(),"found":true,"declaration":declaration}),
-            )
-        } else {
-            None
-        };
+        let name = product_name
+            .map(|written| -> Result<_, Box<dyn std::error::Error>> {
+                let name = definition_path::resolve_product(&written, &image)?;
+                meter.finish("package name resolution");
+                let declaration = image.demand_declaration(&name)?;
+                meter.finish("package signature demand");
+                Ok(serde_json::json!({"path":name.to_string(),"found":true,"declaration":declaration}))
+            })
+            .transpose()?;
         let product_doc = serde_json::json!({"image":image.identity.to_string(),"rebuilt":rebuilt,"name":name,"index_pages":image.checked_index_pages(),"index_rows":image.decoded_index_rows()});
         output::emit_product(command, product_doc, rebuilt, json);
         drop(image);

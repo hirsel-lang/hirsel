@@ -680,6 +680,7 @@ pub enum CompilerOption {
     Laws,
     Libraries(String),
     LinkKit(String),
+    ConsumerCompiler(String),
     ConsumerLlvm(String),
     LinkOnly,
     Locked,
