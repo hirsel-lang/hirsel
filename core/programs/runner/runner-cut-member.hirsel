@@ -1,0 +1,1046 @@
+// G-124 S4 member side (§4.4 steps 2-4 as amended by §9): one open wave per member across
+// every root, owner-scoped watermarks in a fixed four-slot array, the stale-message
+// fence, the ordered-channel invariant, `C1` recovery and member deadline, and the `C3`
+// recorder bound. Every row change is one Store transaction that fetches, decides and
+// writes, so the `cut` slot and Wire receipt never race on a stale read.
+
+pub const CUT_GROUP_MEMBER_STATE_TABLE: String = "runner.cut_group.member_state"
+
+pub const CUT_GROUP_MEMBER_POSITIONS_TABLE: String = "runner.cut_group.member_positions"
+
+// §9.2: one watermark per ancestor owner. Nesting depth is at most 4 (`D-16`), so four
+// slots hold every owner whose waves can reach a member; a fifth owner is refused
+// (`RefuseWatermarksFull`) and no slot is ever evicted, so the fence never forgets.
+pub const CUT_GROUP_MAX_WATERMARKS: u64 = 4u64
+
+// §9.4: how a channel between cut members delivers. `Lanes(n)` is a multi-lane Wire with
+// no order across lanes; `Linked(stamped)` is a `G-131` `HC-6` linked wire, which counts
+// only when the Place stamps it with the 24-byte prefix on one ordered stream.
+pub type CutTransport: codec + send = Ordered | Lanes(u32) | Linked(bool)
+
+pub type CutChannel: codec + send {
+    peer: Bytes,
+    transport: CutTransport,
+}
+
+pub fn cut_ordered(take peer: Bytes) -> CutChannel {
+    CutChannel(peer: take peer, transport: Ordered)
+}
+
+pub fn cut_transport_ordered(t: CutTransport) -> bool noalloc {
+    match t {
+        Ordered => true,
+        Lanes(n) => n == 1u32,
+        Linked(stamped) => stamped,
+    }
+}
+
+pub type CutMemberOpen: codec + send {
+    epoch: CutEpoch,
+    roster_digest: Inline[u8, 32],
+    has_digest: bool,
+    deadline_ms: u64,
+    at: store.Position,
+    unmarked: List[Bytes],
+    recorded: List[ChannelLog],
+    full: bool,
+}
+
+pub type CutMemberCompleted: codec + send {
+    epoch: CutEpoch,
+    roster_digest: Inline[u8, 32],
+    has_digest: bool,
+    shard: ShardCut,
+    full: bool,
+}
+
+// `stamp` is the last wave this member locally cut for (§9.3); `watermarks` hold, per
+// owner, the highest counter it ever cut for. Abandonment keeps both.
+pub type CutMemberRow: codec + send {
+    stamp: CutEpoch,
+    watermarks: Inline[CutEpoch, 4],
+    open: Option[CutMemberOpen],
+    last_cut: Option[CutMemberCompleted],
+}
+
+pub type CutMemberTables: shareable + send {
+    state: store.Table[u8, CutMemberRow],
+    positions: store.Table[CutEpoch, store.Position],
+}
+
+pub type CutMemberProgress: send =
+    CutMemberWaiting
+    | CutMemberDone(ShardCut)
+    | CutMemberAbandoned
+    | CutMemberRefused(CutSlotRefusal)
+
+// `open_end` is the in-memory monotonic deadline of the open wave. It is never
+// persisted: a restart abandons the open wave instead (§9.5 `C1`).
+pub type CutMember {
+    key: Bytes,
+    db: store.Db,
+    clock: Clock,
+    state_table: store.Table[u8, CutMemberRow],
+    positions_table: store.Table[CutEpoch, store.Position],
+    inbound: List[CutChannel],
+    outbound: List[CutChannel],
+    recording: bool,
+    open_end: Option[(CutEpoch, u64)],
+    cut_snapshots: Map[CutEpoch, store.Snapshot],
+}
+
+pub fn declare_cut_member_tables(mut d: store.Declare) -> Result[CutMemberTables, store.Error] {
+    let state_decl = store.declare_table(
+        mut d,
+        CUT_GROUP_MEMBER_STATE_TABLE,
+        std.codec.key_u8(),
+        (std.codec.of() : std.codec.Codec[CutMemberRow]),
+    )?
+    let positions_decl = store.declare_table(
+        mut d,
+        CUT_GROUP_MEMBER_POSITIONS_TABLE,
+        cut_epoch_key(),
+        (std.codec.of() : std.codec.Codec[store.Position]),
+    )?
+    Ok(CutMemberTables(
+        state: store.finish(mut d, take state_decl)?,
+        positions: store.finish(mut d, take positions_decl)?,
+    ))
+}
+
+fn cut_member_empty_row() -> CutMemberRow {
+    CutMemberRow(
+        stamp: cut_epoch_none(),
+        watermarks: [cut_epoch_none(); 4],
+        open: None,
+        last_cut: None,
+    )
+}
+
+// Opens a member over its Store and recovers it: an open wave left by a crash was never
+// answered under this execution, so it is abandoned with its watermark kept (§9.5 `C1`).
+pub fn cut_member_open(
+    take key: Bytes,
+    take db: store.Db,
+    c: Clock,
+    take tables: CutMemberTables,
+    take inbound: List[CutChannel],
+    take outbound: List[CutChannel],
+    recording: bool,
+) -> Result[CutMember, store.Error] waits {
+    let CutMemberTables(state: take state_table, positions: take positions_table) = take tables
+    let mut member = CutMember(
+        key: take key,
+        db: take db,
+        clock: c,
+        state_table: take state_table,
+        positions_table: take positions_table,
+        inbound: take inbound,
+        outbound: take outbound,
+        recording,
+        open_end: None,
+        cut_snapshots: map.new(),
+    )
+    let _ = cut_member_step(mut member, EvRecover)?
+    Ok(take member)
+}
+
+pub fn cut_member_row(member: CutMember) -> Result[Option[CutMemberRow], store.Error] waits {
+    let reader = store.reader(member.db)?
+    let snap = store.snapshot(member.db)
+    store.get(reader, snap, member.state_table, 0u8)
+}
+
+fn cut_member_checkpoint_durable(mut member: CutMember) -> Result[(), places.HubError] waits {
+    let ticket = store.checkpoint(mut member.db) ?=> |_| Unavailable
+    store.durable(mut member.db, ticket) ?=> |_| Unavailable
+    Ok(())
+}
+
+fn cut_list_contains(items: List[Bytes], target: Bytes) -> bool noalloc {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+fn cut_channels_contain(items: List[CutChannel], target: Bytes) -> bool noalloc {
+    for item in items {
+        if item.peer == target {
+            return true
+        }
+    }
+    false
+}
+
+fn cut_channels_ordered(items: List[CutChannel]) -> bool noalloc {
+    for item in items {
+        if !cut_transport_ordered(item.transport) {
+            return false
+        }
+    }
+    true
+}
+
+fn cut_remove_channel(items: List[Bytes], target: Bytes) -> List[Bytes] {
+    let mut kept: List[Bytes] = list.with_capacity(list.len(items))
+    for item in items {
+        if item != target {
+            list.push(mut kept, clone(item))
+        }
+    }
+    take kept
+}
+
+fn cut_append_inflight(mut channels: List[ChannelLog], from: Bytes, take body: Bytes) {
+    for i in 0u64 .. list.len(channels) {
+        if channels[i].from == from {
+            list.push(mut channels[i].messages, take body)
+            return
+        }
+    }
+    let mut messages: List[Bytes] = list.new()
+    list.push(mut messages, take body)
+    list.push(mut channels, ChannelLog(from: clone(from), messages: take messages))
+}
+
+fn cut_watermark(marks: Inline[CutEpoch, 4], owner: Inline[u8, 16]) -> Option[u64] noalloc {
+    for i in 0u64 .. CUT_GROUP_MAX_WATERMARKS {
+        if marks[i].counter != 0u64 && marks[i].owner_id == owner {
+            return Some(marks[i].counter)
+        }
+    }
+    None
+}
+
+fn cut_watermark_room(marks: Inline[CutEpoch, 4], owner: Inline[u8, 16]) -> bool noalloc {
+    for i in 0u64 .. CUT_GROUP_MAX_WATERMARKS {
+        if marks[i].counter == 0u64 || marks[i].owner_id == owner {
+            return true
+        }
+    }
+    false
+}
+
+// Raises the owner's watermark to `e`; the caller checked `cut_watermark_room`.
+fn cut_watermark_raise(mut marks: Inline[CutEpoch, 4], e: CutEpoch) noalloc {
+    for i in 0u64 .. CUT_GROUP_MAX_WATERMARKS {
+        if marks[i].counter != 0u64 && marks[i].owner_id == e.owner_id {
+            if e.counter > marks[i].counter {
+                marks[i] = e
+            }
+            return
+        }
+    }
+    for i in 0u64 .. CUT_GROUP_MAX_WATERMARKS {
+        if marks[i].counter == 0u64 {
+            marks[i] = e
+            return
+        }
+    }
+}
+
+// Whether `e` is at or under its owner's watermark: a wave this member already cut for,
+// completed or abandoned, which no request, marker or message may reopen (§9.2).
+fn cut_fenced(marks: Inline[CutEpoch, 4], e: CutEpoch) -> bool noalloc {
+    match cut_watermark(marks, e.owner_id) {
+        Some(n) => e.counter <= n,
+        None => false,
+    }
+}
+
+type CutMemberEvent: send =
+    EvRequest(CutRequest)
+    | EvMarker(Bytes, CutEpoch, Inline[u8, 32])
+    | EvMessage(Bytes, CutEpoch, Bytes)
+    | EvAbandon(CutEpoch)
+    | EvRoute(Bytes)
+    | EvRecover
+
+// What the transaction decided. `OutBegun` took a local cut (markers follow); its shard
+// is present when no inbound channel was left unmarked.
+type CutMemberOutcome: send =
+    OutNone
+    | OutBegun(CutEpoch, Inline[u8, 32], u64, Option[ShardCut], bool)
+    | OutDone(ShardCut, bool)
+    | OutReplay(ShardCut, bool)
+    | OutPending
+    | OutDropped(CutEpoch)
+    | OutAbandoned
+    | OutRefused(CutSlotRefusal)
+
+type CutMemberEnv {
+    state_table: store.Table[u8, CutMemberRow],
+    positions_table: store.Table[CutEpoch, store.Position],
+    key: Bytes,
+    inbound: List[Bytes],
+    outbound: List[Bytes],
+    ordered: bool,
+    event: CutMemberEvent,
+}
+
+// The start of a local cut for `epoch`: its position, the unmarked inbound channels and
+// the row written, complete at once when every inbound channel is already marked.
+type CutBegin {
+    epoch: CutEpoch,
+    roster_digest: Inline[u8, 32],
+    has_digest: bool,
+    deadline_ms: u64,
+    marked: Option[Bytes],
+}
+
+fn cut_member_begin(
+    mut tx: store.Tx,
+    env: CutMemberEnv,
+    take row: CutMemberRow,
+    b: CutBegin,
+) -> Result[CutMemberOutcome, store.Error] {
+    store.mark_version(mut tx, env.positions_table, b.epoch)?
+    let Some(at) = store.fetch(tx, env.positions_table, b.epoch)? else {
+        return Error(Missing("cut position"))
+    }
+    let mut unmarked: List[Bytes] = list.with_capacity(list.len(env.inbound))
+    let mut recorded: List[ChannelLog] = list.with_capacity(list.len(env.inbound))
+    for peer in env.inbound {
+        let already = match view b.marked {
+            Some(who) => who == peer,
+            None => false,
+        }
+        if !already {
+            list.push(mut unmarked, clone(peer))
+        }
+        list.push(mut recorded, ChannelLog(from: clone(peer), messages: list.new()))
+    }
+    let CutMemberRow(watermarks: marks, last_cut: take prev_last, ..) = take row
+    let mut next_marks = marks
+    cut_watermark_raise(mut next_marks, b.epoch)
+    if list.len(unmarked) == 0u64 {
+        let shard = ShardCut(
+            key: clone(env.key),
+            at,
+            inflight: InflightLog(channels: take recorded),
+        )
+        let completed = CutMemberCompleted(
+            epoch: b.epoch,
+            roster_digest: b.roster_digest,
+            has_digest: b.has_digest,
+            shard: clone(shard),
+            full: false,
+        )
+        store.put(
+            mut tx,
+            env.state_table,
+            0u8,
+            CutMemberRow(
+                stamp: b.epoch,
+                watermarks: next_marks,
+                open: None,
+                last_cut: Some(take completed),
+            ),
+        )?
+        return Ok(OutBegun(b.epoch, b.roster_digest, b.deadline_ms, Some(take shard), false))
+    }
+    let open = CutMemberOpen(
+        epoch: b.epoch,
+        roster_digest: b.roster_digest,
+        has_digest: b.has_digest,
+        deadline_ms: b.deadline_ms,
+        at,
+        unmarked: take unmarked,
+        recorded: take recorded,
+        full: false,
+    )
+    store.put(
+        mut tx,
+        env.state_table,
+        0u8,
+        CutMemberRow(
+            stamp: b.epoch,
+            watermarks: next_marks,
+            open: Some(take open),
+            last_cut: take prev_last,
+        ),
+    )?
+    Ok(OutBegun(b.epoch, b.roster_digest, b.deadline_ms, None, false))
+}
+
+// Closes `from` on the open wave; completes it when no inbound channel is left.
+fn cut_member_mark(
+    mut tx: store.Tx,
+    env: CutMemberEnv,
+    take row: CutMemberRow,
+    from: Bytes,
+) -> Result[CutMemberOutcome, store.Error] {
+    let CutMemberRow(
+        stamp: stamp,
+        watermarks: marks,
+        open: take maybe_open,
+        last_cut: take prev_last,
+    ) = take row
+    let Some(take st) = take maybe_open else {
+        return Ok(OutNone)
+    }
+    let CutMemberOpen(
+        epoch: ep,
+        roster_digest: digest,
+        has_digest: known,
+        deadline_ms: deadline,
+        at: at,
+        unmarked: take old_unmarked,
+        recorded: take recorded,
+        full: full,
+    ) = take st
+    let unmarked = cut_remove_channel(old_unmarked, from)
+    if list.len(unmarked) == 0u64 {
+        let shard = ShardCut(
+            key: clone(env.key),
+            at,
+            inflight: InflightLog(channels: take recorded),
+        )
+        let completed = CutMemberCompleted(
+            epoch: ep,
+            roster_digest: digest,
+            has_digest: known,
+            shard: clone(shard),
+            full,
+        )
+        store.put(
+            mut tx,
+            env.state_table,
+            0u8,
+            CutMemberRow(stamp, watermarks: marks, open: None, last_cut: Some(take completed)),
+        )?
+        return Ok(OutDone(take shard, full))
+    }
+    let open = CutMemberOpen(
+        epoch: ep,
+        roster_digest: digest,
+        has_digest: known,
+        deadline_ms: deadline,
+        at,
+        unmarked: take unmarked,
+        recorded: take recorded,
+        full,
+    )
+    store.put(
+        mut tx,
+        env.state_table,
+        0u8,
+        CutMemberRow(stamp, watermarks: marks, open: Some(take open), last_cut: take prev_last),
+    )?
+    Ok(OutNone)
+}
+
+// Drops the open wave, keeping `stamp` and every watermark.
+fn cut_member_drop(
+    mut tx: store.Tx,
+    env: CutMemberEnv,
+    take row: CutMemberRow,
+) -> Result[CutMemberRow, store.Error] {
+    let CutMemberRow(stamp: stamp, watermarks: marks, last_cut: take prev_last, ..) = take row
+    let next = CutMemberRow(stamp, watermarks: marks, open: None, last_cut: take prev_last)
+    store.put(mut tx, env.state_table, 0u8, clone(next))?
+    Ok(take next)
+}
+
+// §4.4 step 4 with the §9.5 `C3` bound: a pre-cut message joins its channel's log only
+// while the member's whole encoded answer still fits; otherwise the wave is marked full
+// and refuses at its answer. The message itself is always delivered by the caller.
+fn cut_member_record(
+    mut tx: store.Tx,
+    env: CutMemberEnv,
+    take row: CutMemberRow,
+    from: Bytes,
+    body: Bytes,
+) -> Result[CutMemberOutcome, store.Error] {
+    let CutMemberRow(
+        stamp: stamp,
+        watermarks: marks,
+        open: take maybe_open,
+        last_cut: take prev_last,
+    ) = take row
+    let Some(take st) = take maybe_open else {
+        return Ok(OutNone)
+    }
+    let CutMemberOpen(
+        epoch: ep,
+        roster_digest: digest,
+        has_digest: known,
+        deadline_ms: deadline,
+        at: at,
+        unmarked: take unmarked,
+        recorded: take old_recorded,
+        full: was_full,
+    ) = take st
+    let mut recorded = take old_recorded
+    let mut full = was_full
+    if !full {
+        let mut candidate = clone(recorded)
+        cut_append_inflight(mut candidate, from, clone(body))
+        let probe = SlotLeaf(ShardCut(
+            key: clone(env.key),
+            at,
+            inflight: InflightLog(channels: clone(candidate)),
+        ))
+        if cut_answer_fits(probe, cut_answer_bound()) {
+            recorded = take candidate
+        } else {
+            full = true
+        }
+    }
+    let open = CutMemberOpen(
+        epoch: ep,
+        roster_digest: digest,
+        has_digest: known,
+        deadline_ms: deadline,
+        at,
+        unmarked: take unmarked,
+        recorded: take recorded,
+        full,
+    )
+    store.put(
+        mut tx,
+        env.state_table,
+        0u8,
+        CutMemberRow(stamp, watermarks: marks, open: Some(take open), last_cut: take prev_last),
+    )?
+    Ok(OutNone)
+}
+
+// A copy of what the decisions read from the open wave, so no view outlives a move.
+type CutOpenView: send {
+    epoch: CutEpoch,
+    has_digest: bool,
+    roster_digest: Inline[u8, 32],
+    unmarked: bool,
+}
+
+fn cut_open_view(row: CutMemberRow, from: Bytes) -> Option[CutOpenView] {
+    match view row.open {
+        Some(
+            st,
+        ) => Some(CutOpenView(
+            epoch: st.epoch,
+            has_digest: st.has_digest,
+            roster_digest: st.roster_digest,
+            unmarked: cut_list_contains(st.unmarked, from),
+        )),
+        None => None,
+    }
+}
+
+fn cut_member_on_request(
+    mut tx: store.Tx,
+    env: CutMemberEnv,
+    take row: CutMemberRow,
+    req: CutRequest,
+) -> Result[CutMemberOutcome, store.Error] {
+    if let Some(done) = view row.last_cut {
+        if cut_epoch_same(done.epoch, req.epoch) {
+            if done.has_digest && done.roster_digest != req.roster_digest {
+                return Ok(OutRefused(RefuseMalformed))
+            }
+            let shard = clone(done.shard)
+            let full = done.full
+            if !done.has_digest {
+                let updated = CutMemberCompleted(
+                    epoch: done.epoch,
+                    roster_digest: req.roster_digest,
+                    has_digest: true,
+                    shard: clone(shard),
+                    full,
+                )
+                store.put(
+                    mut tx,
+                    env.state_table,
+                    0u8,
+                    CutMemberRow(
+                        stamp: row.stamp,
+                        watermarks: row.watermarks,
+                        open: clone(row.open),
+                        last_cut: Some(take updated),
+                    ),
+                )?
+            }
+            return Ok(OutReplay(take shard, full))
+        }
+    }
+    let mut current = take row
+    if let Some(st) = cut_open_view(current, b"") {
+        if cut_epoch_same(st.epoch, req.epoch) {
+            if st.has_digest && st.roster_digest != req.roster_digest {
+                return Ok(OutRefused(RefuseMalformed))
+            }
+            if !st.has_digest {
+                let CutMemberRow(
+                    stamp: stamp,
+                    watermarks: marks,
+                    open: take maybe_open,
+                    last_cut: take prev_last,
+                ) = take current
+                let Some(take open) = take maybe_open else {
+                    return Ok(OutPending)
+                }
+                let mut named = take open
+                named.roster_digest = req.roster_digest
+                named.has_digest = true
+                store.put(
+                    mut tx,
+                    env.state_table,
+                    0u8,
+                    CutMemberRow(
+                        stamp,
+                        watermarks: marks,
+                        open: Some(take named),
+                        last_cut: take prev_last,
+                    ),
+                )?
+            }
+            return Ok(OutPending)
+        }
+        // One open wave per member across all roots (§9.3). The same owner asking for a
+        // later wave has abandoned this one, since an owner holds one open wave.
+        if st.epoch.owner_id != req.epoch.owner_id || req.epoch.counter < st.epoch.counter {
+            return Ok(OutRefused(RefuseBusy))
+        }
+        // Hirsel gap: a variable reserved by its own `take` cannot be assigned directly.
+        let dropped = cut_member_drop(mut tx, env, take current)?
+        current = take dropped
+    }
+    if cut_fenced(current.watermarks, req.epoch) {
+        return Ok(OutAbandoned)
+    }
+    if !env.ordered {
+        return Ok(OutRefused(RefuseUninstrumented))
+    }
+    if !cut_watermark_room(current.watermarks, req.epoch.owner_id) {
+        return Ok(OutRefused(RefuseWatermarksFull))
+    }
+    cut_member_begin(
+        mut tx,
+        env,
+        take current,
+        CutBegin(
+            epoch: req.epoch,
+            roster_digest: req.roster_digest,
+            has_digest: true,
+            deadline_ms: req.deadline_ms,
+            marked: None,
+        ),
+    )
+}
+
+// A marker or a stamp of a wave this member has not cut for forces its local cut, with
+// `from` marked, when it may join (§4.4 step 3); otherwise nothing changes.
+fn cut_member_force(
+    mut tx: store.Tx,
+    env: CutMemberEnv,
+    take row: CutMemberRow,
+    epoch: CutEpoch,
+    roster_digest: Inline[u8, 32],
+    has_digest: bool,
+    from: Bytes,
+) -> Result[CutMemberOutcome, store.Error] {
+    if cut_fenced(row.watermarks, epoch)
+        || !env.ordered
+        || !cut_watermark_room(row.watermarks, epoch.owner_id) {
+        return Ok(OutNone)
+    }
+    cut_member_begin(
+        mut tx,
+        env,
+        take row,
+        CutBegin(
+            epoch,
+            roster_digest,
+            has_digest,
+            deadline_ms: CUT_GROUP_DEFAULT_MARKER_DEADLINE_MS,
+            marked: Some(clone(from)),
+        ),
+    )
+}
+
+// A marker or stamp of another wave reaching a member that holds a different wave open
+// is post-cut at its sender for that wave. Were the member to join that wave later, its
+// cut would count the send a second time, so the member fences the wave instead (§9.2).
+// With no watermark slot left the wave stays unfenced and a later request for it is
+// refused `RefuseWatermarksFull`.
+fn cut_member_fence_other(mut row: CutMemberRow, e: CutEpoch) noalloc {
+    if cut_epoch_is_none(e) {
+        return
+    }
+    let mut marks = row.watermarks
+    cut_watermark_raise(mut marks, e)
+    row.watermarks = marks
+}
+
+fn cut_member_on_marker_tx(
+    mut tx: store.Tx,
+    env: CutMemberEnv,
+    take row: CutMemberRow,
+    from: Bytes,
+    epoch: CutEpoch,
+    roster_digest: Inline[u8, 32],
+) -> Result[CutMemberOutcome, store.Error] {
+    let mut current = take row
+    if let Some(st) = cut_open_view(current, from) {
+        if cut_epoch_same(st.epoch, epoch) {
+            if !st.unmarked {
+                return Ok(OutNone)
+            }
+            return cut_member_mark(mut tx, env, take current, from)
+        }
+        if st.epoch.owner_id != epoch.owner_id || epoch.counter < st.epoch.counter {
+            cut_member_fence_other(mut current, epoch)
+            store.put(mut tx, env.state_table, 0u8, take current)?
+            return Ok(OutNone)
+        }
+        // Hirsel gap: a variable reserved by its own `take` cannot be assigned directly.
+        let dropped = cut_member_drop(mut tx, env, take current)?
+        current = take dropped
+    }
+    cut_member_force(mut tx, env, take current, epoch, roster_digest, true, from)
+}
+
+fn cut_member_on_message_tx(
+    mut tx: store.Tx,
+    env: CutMemberEnv,
+    take row: CutMemberRow,
+    from: Bytes,
+    stamp: CutEpoch,
+    body: Bytes,
+) -> Result[CutMemberOutcome, store.Error] {
+    let mut current = take row
+    if let Some(st) = cut_open_view(current, from) {
+        let unmarked = st.unmarked
+        if cut_epoch_same(st.epoch, stamp) {
+            // A stamp of the open wave on an unmarked channel is that channel's marker.
+            if unmarked {
+                return cut_member_mark(mut tx, env, take current, from)
+            }
+            return Ok(OutNone)
+        }
+        if st.epoch.owner_id == stamp.owner_id && stamp.counter > st.epoch.counter {
+            // The owner moved on to a later wave, so this one was abandoned.
+            // Hirsel gap: a variable reserved by its own `take` cannot be assigned directly.
+            let dropped = cut_member_drop(mut tx, env, take current)?
+            current = take dropped
+        } else {
+            // On an ordered channel the marker precedes every post-cut send, so anything
+            // else arriving before it is pre-cut: an older counter, no wave, or a stamp of
+            // a wave of another owner the sender joined before cutting for this one.
+            cut_member_fence_other(mut current, stamp)
+            if unmarked {
+                return cut_member_record(mut tx, env, take current, from, body)
+            }
+            store.put(mut tx, env.state_table, 0u8, take current)?
+            return Ok(OutNone)
+        }
+    }
+    if cut_epoch_is_none(stamp) {
+        return Ok(OutNone)
+    }
+    cut_member_force(mut tx, env, take current, stamp, [0u8; 32], false, from)
+}
+
+fn cut_member_tx(mut tx: store.Tx, env: CutMemberEnv) -> Result[CutMemberOutcome, store.Error] {
+    let row = match store.fetch(tx, env.state_table, 0u8)? {
+        Some(take r) => take r,
+        None => cut_member_empty_row(),
+    }
+    match view env.event {
+        EvRequest(req) => cut_member_on_request(mut tx, env, take row, req),
+        EvMarker(
+            from,
+            epoch,
+            digest,
+        ) => cut_member_on_marker_tx(mut tx, env, take row, from, epoch, digest),
+        EvMessage(
+            from,
+            stamp,
+            body,
+        ) => cut_member_on_message_tx(mut tx, env, take row, from, stamp, body),
+        EvAbandon(epoch) => {
+            let Some(st) = cut_open_view(row, b"") else {
+                return Ok(OutNone)
+            }
+            if !cut_epoch_same(st.epoch, epoch) {
+                return Ok(OutNone)
+            }
+            let _ = cut_member_drop(mut tx, env, take row)?
+            Ok(OutDropped(epoch))
+        },
+        EvRoute(peer) => {
+            // §9.4: a route change loses the delivered-prefix guarantee of a channel whose
+            // marker has not crossed it yet, so the open wave abandons cleanly.
+            let Some(st) = cut_open_view(row, peer) else {
+                return Ok(OutNone)
+            }
+            let epoch = st.epoch
+            if !st.unmarked && !cut_list_contains(env.outbound, peer) {
+                return Ok(OutNone)
+            }
+            let _ = cut_member_drop(mut tx, env, take row)?
+            Ok(OutDropped(epoch))
+        },
+        EvRecover => {
+            let Some(st) = cut_open_view(row, b"") else {
+                return Ok(OutNone)
+            }
+            let epoch = st.epoch
+            let _ = cut_member_drop(mut tx, env, take row)?
+            Ok(OutDropped(epoch))
+        },
+    }
+}
+
+fn cut_member_peers(channels: List[CutChannel]) -> List[Bytes] {
+    let mut peers: List[Bytes] = list.with_capacity(list.len(channels))
+    for ch in channels {
+        list.push(mut peers, clone(ch.peer))
+    }
+    take peers
+}
+
+// Runs one event in one transaction and makes it durable.
+fn cut_member_step(
+    mut member: CutMember,
+    take event: CutMemberEvent,
+) -> Result[CutMemberOutcome, store.Error] waits {
+    let env = CutMemberEnv(
+        state_table: store.copy_env(member.state_table),
+        positions_table: store.copy_env(member.positions_table),
+        key: clone(member.key),
+        inbound: cut_member_peers(member.inbound),
+        outbound: cut_member_peers(member.outbound),
+        ordered: cut_channels_ordered(member.inbound) && cut_channels_ordered(member.outbound),
+        event: take event,
+    )
+    let done = store.run(
+        mut member.db,
+        None,
+        take env,
+        fn(mut tx: store.Tx, env: CutMemberEnv) -> Result[CutMemberOutcome, store.Error] {
+            cut_member_tx(mut tx, env)
+        },
+    )?
+    let Committed(store.Done(value: take outcome, ticket: ticket, ..)) = take done else {
+        return Error(Io(Closed))
+    }
+    store.durable(mut member.db, ticket)?
+    match view outcome {
+        OutDropped(_) | OutDone(_, _) => {
+            member.open_end = None
+        },
+        _ => {},
+    }
+    Ok(take outcome)
+}
+
+// After a local cut commits: capture its exact snapshot before any later commit, arm the
+// in-memory deadline, emit markers on every outbound channel, then checkpoint a complete
+// cut so its position resolves. Phase 1 never waits on capture.
+fn cut_member_after_begin(
+    mut member: CutMember,
+    epoch: CutEpoch,
+    roster_digest: Inline[u8, 32],
+    deadline_ms: u64,
+    take completed: Option[ShardCut],
+    send_marker: scoped fn(Bytes, take CutMarker) -> () waits,
+) -> Result[Option[ShardCut], places.HubError] waits {
+    let snap = store.snapshot(member.db)
+    map.insert(mut member.cut_snapshots, epoch, take snap)
+    member.open_end = match view completed {
+        Some(_) => None,
+        None => Some((epoch, std.clock.deadline_after_ms(host.mono_ns(member.clock), deadline_ms))),
+    }
+    for ch in member.outbound {
+        send_marker(ch.peer, CutMarker(from: clone(member.key), epoch, roster_digest))
+    }
+    if let Some(take shard) = take completed {
+        cut_member_checkpoint_durable(mut member)?
+        return Ok(Some(take shard))
+    }
+    Ok(None)
+}
+
+// The member deadline (§9.5 `C1`): an open wave past its in-memory monotonic deadline is
+// abandoned before any other event is applied.
+fn cut_member_expire(mut member: CutMember) -> Result[(), places.HubError] waits {
+    let Some((epoch, end_ns)) = member.open_end else {
+        return Ok(())
+    }
+    if host.mono_ns(member.clock) < end_ns {
+        return Ok(())
+    }
+    let _ = cut_member_step(mut member, EvAbandon(epoch)) ?=> |_| Unavailable
+    member.open_end = None
+    Ok(())
+}
+
+// A shard answers the wave when its encoded answer fits (`C3`), else `InflightFull`.
+fn cut_member_answer(take shard: ShardCut, full: bool) -> CutMemberProgress {
+    if full {
+        return CutMemberRefused(RefuseInflightFull)
+    }
+    let answer = SlotLeaf(clone(shard))
+    if !cut_answer_fits(answer, cut_answer_bound()) {
+        return CutMemberRefused(RefuseInflightFull)
+    }
+    CutMemberDone(take shard)
+}
+
+// Stamps an outbound application message with the last wave this member cut for.
+pub fn cut_member_send(
+    member: CutMember,
+    take body: Bytes,
+) -> Result[Epoched[Bytes], places.HubError] waits {
+    if member.recording {
+        return Error(Unavailable)
+    }
+    if list.len(body) > CUT_GROUP_MAX_PAYLOAD_BYTES {
+        return Error(TooLarge)
+    }
+    let stamp = match cut_member_row(member) {
+        Ok(Some(row)) => row.stamp,
+        Ok(None) => cut_epoch_none(),
+        Error(_) => return Error(Unavailable),
+    }
+    Ok(Epoched(cut_epoch: stamp, body: take body))
+}
+
+pub fn cut_member_handle_request(
+    mut member: CutMember,
+    req: CutRequest,
+    send_marker: scoped fn(Bytes, take CutMarker) -> () waits,
+) -> Result[CutMemberProgress, places.HubError] waits {
+    if member.recording {
+        return Error(Unavailable)
+    }
+    if cut_epoch_is_none(req.epoch)
+        || !cut_epoch_bound(req.epoch)
+        || req.deadline_ms == 0u64
+        || req.deadline_ms > CUT_GROUP_MAX_MARKER_DEADLINE_MS {
+        return Ok(CutMemberRefused(RefuseMalformed))
+    }
+    cut_member_expire(mut member)?
+    match cut_member_step(mut member, EvRequest(req)) ?=> |_| Unavailable {
+        OutBegun(
+            epoch,
+            digest,
+            deadline,
+            take completed,
+            _,
+        ) => match cut_member_after_begin(
+            mut member,
+            epoch,
+            digest,
+            deadline,
+            take completed,
+            send_marker,
+        )? {
+            Some(take shard) => Ok(cut_member_answer(take shard, false)),
+            None => Ok(CutMemberWaiting),
+        },
+        OutReplay(take shard, full) => Ok(cut_member_answer(take shard, full)),
+        OutDone(take shard, full) => {
+            cut_member_checkpoint_durable(mut member)?
+            Ok(cut_member_answer(take shard, full))
+        },
+        OutPending => Ok(CutMemberWaiting),
+        OutAbandoned => Ok(CutMemberAbandoned),
+        OutRefused(r) => Ok(CutMemberRefused(r)),
+        _ => Ok(CutMemberAbandoned),
+    }
+}
+
+fn cut_member_settle(
+    mut member: CutMember,
+    take outcome: CutMemberOutcome,
+    send_marker: scoped fn(Bytes, take CutMarker) -> () waits,
+) -> Result[Option[ShardCut], places.HubError] waits {
+    match take outcome {
+        OutBegun(
+            epoch,
+            digest,
+            deadline,
+            take completed,
+            _,
+        ) => cut_member_after_begin(
+            mut member,
+            epoch,
+            digest,
+            deadline,
+            take completed,
+            send_marker,
+        ),
+        OutDone(take shard, _) => {
+            cut_member_checkpoint_durable(mut member)?
+            Ok(Some(take shard))
+        },
+        _ => Ok(None),
+    }
+}
+
+pub fn cut_member_on_marker(
+    mut member: CutMember,
+    take marker: CutMarker,
+    send_marker: scoped fn(Bytes, take CutMarker) -> () waits,
+) -> Result[Option[ShardCut], places.HubError] waits {
+    if member.recording {
+        return Error(Unavailable)
+    }
+    if cut_epoch_is_none(marker.epoch) || !cut_epoch_bound(marker.epoch) {
+        return Error(Malformed)
+    }
+    cut_member_expire(mut member)?
+    let CutMarker(from: take from, epoch: epoch, roster_digest: digest) = take marker
+    let outcome = cut_member_step(mut member, EvMarker(take from, epoch, digest))
+        ?=> |_| Unavailable
+    cut_member_settle(mut member, take outcome, send_marker)
+}
+
+// Receive rule and recording rule (§4.4 steps 3-4, §9.2-§9.4). The cut decision commits
+// before `deliver` runs, so a post-cut message never lands in pre-cut state; the message
+// is delivered whatever the cut decided, a full recorder included.
+pub fn cut_member_on_epoched(
+    mut member: CutMember,
+    from: Bytes,
+    take msg: Epoched[Bytes],
+    send_marker: scoped fn(Bytes, take CutMarker) -> () waits,
+    deliver: scoped fn(mut store.Db, Bytes, Bytes) -> Result[(), store.Error] waits,
+) -> Result[Option[ShardCut], places.HubError] waits {
+    if member.recording {
+        return Error(Unavailable)
+    }
+    let Epoched(cut_epoch: stamp, body: take body) = take msg
+    if !cut_epoch_bound(stamp) {
+        return Error(Malformed)
+    }
+    cut_member_expire(mut member)?
+    let outcome = cut_member_step(mut member, EvMessage(clone(from), stamp, clone(body)))
+        ?=> |_| Unavailable
+    let completed = cut_member_settle(mut member, take outcome, send_marker)?
+    deliver(mut member.db, from, body) ?=> |_| Failed
+    Ok(take completed)
+}
+
+// Idempotently drops the open wave `epoch` and its in-flight logs; watermarks stay.
+pub fn cut_member_abandon(mut member: CutMember, epoch: CutEpoch) -> Result[(), store.Error] waits {
+    let _ = cut_member_step(mut member, EvAbandon(epoch))?
+    Ok(())
+}
+
+// §9.4: the route to `peer` changed (a new route generation or lane). An open wave whose
+// marker on that channel has not crossed yet abandons; answers whether it did.
+pub fn cut_member_route_changed(
+    mut member: CutMember,
+    peer: Bytes,
+) -> Result[bool, store.Error] waits {
+    match cut_member_step(mut member, EvRoute(clone(peer)))? {
+        OutDropped(_) => Ok(true),
+        _ => Ok(false),
+    }
+}

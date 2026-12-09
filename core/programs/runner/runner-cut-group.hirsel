@@ -1,9 +1,10 @@
 // G-124 Slice S4 (`HC-4`): cooperative Chandy-Lamport epoch cuts over K = 1..64
-// instrumented Places (G124-ZERO-COPY-FORK-CUTS-CONTRACT.md §4).
+// instrumented Places (G124-ZERO-COPY-FORK-CUTS-CONTRACT.md §4 as amended by §9, v1.2).
 //
-// Cuts are named by core `places.CutId` and resolved under `places.CutMode`;
-// `cut_group_with` takes a `resolve_cut` callback with the signature of
-// `places.resolve_cut(p, ...)` and `member_op`, the Hub `cut` slot dispatch.
+// Cuts are named by core `places.CutId` and resolved under `places.CutMode`. Waves are
+// named by an owner-scoped `CutEpoch` (§9.1). This file holds the shared protocol types,
+// the 24-byte Wire prefix and the owner coordinator `cut_group_with`; the member state
+// machine is `runner-cut-member.hirsel` and the `cut` slot is `runner-cut-slot.hirsel`.
 
 pub const CUT_GROUP_MAX_LEAVES: u64 = 64u64
 
@@ -15,10 +16,18 @@ pub const CUT_GROUP_MAX_MARKER_DEADLINE_MS: u64 = 10000u64
 
 pub const CUT_GROUP_RESOLUTION_DEADLINE_MS: u64 = 60000u64
 
-// MAX_ARGUMENT (65,536) minus the 8-byte LE `cut_epoch` prefix (`D-15`).
-pub const CUT_GROUP_MAX_PAYLOAD_BYTES: u64 = 65528u64
+// `MAX_ARGUMENT` of a Hub or child call and of one raw Wire frame body.
+pub const CUT_GROUP_MAX_ARGUMENT_BYTES: u64 = 65536u64
 
-pub const CUT_GROUP_EPOCH_NONE: u64 = 0u64
+// The Wire prefix: `owner_id[16] || counter u64 LE` (§9.1).
+pub const CUT_GROUP_EPOCH_PREFIX_BYTES: u64 = 24u64
+
+// MAX_ARGUMENT (65,536) minus the 24-byte `CutEpoch` prefix.
+pub const CUT_GROUP_MAX_PAYLOAD_BYTES: u64 = 65512u64
+
+// §9.5 `C3`: the bound on one entire encoded cut answer, every variant tag, key,
+// channel list, `Position` and nested `MultiCut` included.
+pub const CUT_GROUP_MAX_ANSWER_BYTES: u64 = 65536u64
 
 pub const CUT_GROUP_OWNER_STATE_TABLE: String = "runner.cut_group.owner_state"
 
@@ -26,24 +35,66 @@ pub const CUT_GROUP_OWNER_INSTALLED_TABLE: String = "runner.cut_group.installed"
 
 pub const CUT_GROUP_OWNER_POSITIONS_TABLE: String = "runner.cut_group.owner_positions"
 
-pub const CUT_GROUP_MEMBER_STATE_TABLE: String = "runner.cut_group.member_state"
-
-pub const CUT_GROUP_MEMBER_POSITIONS_TABLE: String = "runner.cut_group.member_positions"
-
 const CUT_GROUP_ROSTER_DOMAIN: String = "hirsel.cut-group.roster.v1"
 
 const CUT_GROUP_ZERO_RETRY_CAP: u64 = 1024u64
 
-// §4.2 (`D-15`): payload envelope carrying the sender's cut epoch.
-// `cut_epoch = 0` means outside any cut. Zero frame header, tape, or host-op changes.
+// §9.1: a wave is named by its owner's canonical identity and the owner's counter.
+// `owner_id` is the owner Store's 16-byte identity, so it survives restart and differs
+// between independent births. The all-zero epoch means outside any cut; an epoch with
+// exactly one zero half is unbound and refused wherever it appears.
+pub type CutEpoch: codec + key + shareable + send {
+    owner_id: Inline[u8, 16],
+    counter: u64,
+}
+
+pub fn cut_epoch_none() -> CutEpoch noalloc {
+    CutEpoch(owner_id: [0u8; 16], counter: 0u64)
+}
+
+fn cut_owner_is_zero(id: Inline[u8, 16]) -> bool noalloc {
+    for i in 0u64 .. 16u64 {
+        if id[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn cut_epoch_is_none(e: CutEpoch) -> bool noalloc {
+    e.counter == 0u64 && cut_owner_is_zero(e.owner_id)
+}
+
+// The tag binding: a zero counter carries a zero owner and a nonzero counter a nonzero one.
+pub fn cut_epoch_bound(e: CutEpoch) -> bool noalloc {
+    (e.counter == 0u64) == cut_owner_is_zero(e.owner_id)
+}
+
+pub fn cut_epoch_same(a: CutEpoch, b: CutEpoch) -> bool noalloc {
+    a.counter == b.counter && a.owner_id == b.owner_id
+}
+
+// The owner identity of the Store `db`: its StoreId words, little-endian `hi || lo`.
+pub fn cut_owner_id(db: store.Db) -> Inline[u8, 16] {
+    let id = store.identity(db)
+    let mut out: Inline[u8, 16] = [0u8; 16]
+    for i in 0u64 .. 8u64 {
+        out[i] = int.truncate(id.hi >> (8u64 * i))
+        out[8u64 + i] = int.truncate(id.lo >> (8u64 * i))
+    }
+    out
+}
+
+// §4.2 (`D-15`) as amended: payload envelope carrying the sender's stamp, the last wave it
+// locally cut for (§9.3). Zero frame header, tape, or host-op changes.
 pub type Epoched[A]: codec + send {
-    cut_epoch: u64,
+    cut_epoch: CutEpoch,
     body: A,
 }
 
 // §4.3 protocol types.
 pub type CutRequest: codec + send {
-    epoch: u64,
+    epoch: CutEpoch,
     roster_digest: Inline[u8, 32],
     deadline_ms: u64,
 }
@@ -69,8 +120,9 @@ pub type MemberCut: codec + send {
     inflight: InflightLog,
 }
 
+// The same `epoch` travels through every nested `MultiCut` (§9.1).
 pub type MultiCut: codec + send {
-    epoch: u64,
+    epoch: CutEpoch,
     roster_digest: Inline[u8, 32],
     owner: places.CutId,
     members: List[MemberCut],
@@ -81,31 +133,53 @@ pub type CutGroupRefused: send =
     Uninstrumented(Bytes)
     | TooMany
     | Busy
-    | Abandoned(u64)
+    | Abandoned(CutEpoch)
     | Member(Bytes, places.ForkRefused)
+    | InflightFull
     | Unavailable
-
-// A member's `cut` slot answer: either a leaf Place (`ShardCut`) or a nested Hub-of-Hubs.
-pub type CutMemberReply: codec + send = LeafCut(ShardCut) | SubHubCut(ShardCut, MultiCut)
-
-pub type CutMemberProgress: send = CutMemberWaiting | CutMemberDone(ShardCut)
 
 pub type CutMarker: codec + send {
     from: Bytes,
-    epoch: u64,
+    epoch: CutEpoch,
     roster_digest: Inline[u8, 32],
 }
 
-pub type CutMemberOp: send = CutMemberCall(Bytes, CutRequest, u64) | CutMemberAbandon(Bytes, u64)
+// The `cut` slot's argument and answer (`runner-cut-slot.hirsel`). `SlotPending` means the
+// member took its local cut and still waits for markers; the owner asks again.
+pub type CutSlotOp: codec + send = SlotCut(CutRequest) | SlotAbandon(CutEpoch)
 
-pub type CutMemberOpReply: send = CutCallReply(CutMemberReply) | CutAbandonAck
+pub type CutSlotRefusal: codec + send =
+    RefuseBusy
+    | RefuseWatermarksFull
+    | RefuseInflightFull
+    | RefuseUninstrumented
+    | RefuseMalformed
+    | RefuseUnavailable
+
+pub type CutSlotAnswer: codec + send =
+    SlotLeaf(ShardCut)
+    | SlotSubHub(ShardCut, MultiCut)
+    | SlotPending
+    | SlotAbandoned
+    | SlotAbandonAck
+    | SlotRefused(CutSlotRefusal)
+
+pub type CutMemberOp: send =
+    CutMemberCall(Bytes, CutRequest, u64)
+    | CutMemberAbandon(Bytes, CutEpoch)
 
 pub type CutGroupConfig: send {
     owner_key: Bytes,
     resolution_deadline_ms: u64,
     resolve_retry_ms: u64,
+    poll_retry_ms: u64,
     depth: u64,
     recording: bool,
+    // A sub-hub serving its parent's wave runs under the parent's epoch (§9.1).
+    parent: Option[CutEpoch],
+    // §9.5 `C3`: the bytes the installed Hub reserve priced against `Launch.memory` for
+    // one cut answer; the bound is the smaller of this and `CUT_GROUP_MAX_ANSWER_BYTES`.
+    answer_reserve_bytes: u64,
 }
 
 pub fn cut_group_config(take owner_key: Bytes) -> CutGroupConfig {
@@ -113,16 +187,21 @@ pub fn cut_group_config(take owner_key: Bytes) -> CutGroupConfig {
         owner_key: take owner_key,
         resolution_deadline_ms: CUT_GROUP_RESOLUTION_DEADLINE_MS,
         resolve_retry_ms: 50u64,
+        poll_retry_ms: 5u64,
         depth: 0u64,
         recording: false,
+        parent: None,
+        answer_reserve_bytes: CUT_GROUP_MAX_ANSWER_BYTES,
     )
 }
 
-// Persisted row shapes for owner and member epoch-cut state.
+// Persisted owner rows. `owner_id` is the tenure that wrote the row; a row of another
+// tenure (a fork's copy) is never recovered and is replaced by a fresh tenure.
 pub type CutOwnerPhase: codec + send = Phase1Collecting | Phase2Sealing
 
 pub type CutOwnerOpen: codec + send {
-    epoch: u64,
+    epoch: CutEpoch,
+    roster: List[Bytes],
     roster_digest: Inline[u8, 32],
     owner_at: store.Position,
     phase: CutOwnerPhase,
@@ -131,63 +210,21 @@ pub type CutOwnerOpen: codec + send {
 }
 
 pub type CutOwnerRow: codec + send {
-    next_epoch: u64,
+    owner_id: Inline[u8, 16],
+    next_counter: u64,
     open: Option[CutOwnerOpen],
-}
-
-pub type CutMemberOpen: codec + send {
-    epoch: u64,
-    roster_digest: Inline[u8, 32],
-    has_digest: bool,
-    at: store.Position,
-    unmarked: List[Bytes],
-    recorded: List[ChannelLog],
-}
-
-pub type CutMemberCompleted: codec + send {
-    epoch: u64,
-    roster_digest: Inline[u8, 32],
-    has_digest: bool,
-    shard: ShardCut,
-}
-
-pub type CutMemberRow: codec + send {
-    epoch: u64,
-    open: Option[CutMemberOpen],
-    last_cut: Option[CutMemberCompleted],
 }
 
 pub type CutOwnerTables: shareable + send {
     state: store.Table[u8, CutOwnerRow],
-    installed: store.Table[u64, MultiCut],
-    positions: store.Table[u64, store.Position],
-}
-
-pub type CutMemberTables: shareable + send {
-    state: store.Table[u8, CutMemberRow],
-    positions: store.Table[u64, store.Position],
-}
-
-pub type CutMember {
-    key: Bytes,
-    db: store.Db,
-    state_table: store.Table[u8, CutMemberRow],
-    positions_table: store.Table[u64, store.Position],
-    inbound: List[Bytes],
-    outbound: List[Bytes],
-    recording: bool,
-    cut_snapshots: Map[u64, store.Snapshot],
+    installed: store.Table[CutEpoch, MultiCut],
+    positions: store.Table[CutEpoch, store.Position],
 }
 
 fn cut_add_le_u64(mut h: std.sha256.Sha256, v: u64) noalloc {
-    std.sha256.add_byte(mut h, int.truncate(v))
-    std.sha256.add_byte(mut h, int.truncate(v >> 8u64))
-    std.sha256.add_byte(mut h, int.truncate(v >> 16u64))
-    std.sha256.add_byte(mut h, int.truncate(v >> 24u64))
-    std.sha256.add_byte(mut h, int.truncate(v >> 32u64))
-    std.sha256.add_byte(mut h, int.truncate(v >> 40u64))
-    std.sha256.add_byte(mut h, int.truncate(v >> 48u64))
-    std.sha256.add_byte(mut h, int.truncate(v >> 56u64))
+    for i in 0u64 .. 8u64 {
+        std.sha256.add_byte(mut h, int.truncate(v >> (8u64 * i)))
+    }
 }
 
 pub fn cut_roster_digest(roster: List[Bytes]) -> Inline[u8, 32] noalloc {
@@ -203,39 +240,53 @@ pub fn cut_roster_digest(roster: List[Bytes]) -> Inline[u8, 32] noalloc {
     std.sha256.finish(h)
 }
 
-pub fn epoched_wrap[A: codec + send](cut_epoch: u64, take body: A) -> Epoched[A] {
+pub fn epoched_wrap[A: codec + send](cut_epoch: CutEpoch, take body: A) -> Epoched[A] {
     Epoched(cut_epoch, body: take body)
 }
 
-// Raw Wire 8-byte LE `cut_epoch` prefix (`D-15`). G-134: fails closed under recording.
+// Raw Wire 24-byte prefix `owner_id[16] || counter u64 LE` (§9.1). G-134: fails closed
+// under recording.
 pub fn epoched_encode_wire(
-    cut_epoch: u64,
+    cut_epoch: CutEpoch,
     body: Bytes,
     recording: bool,
 ) -> Result[Bytes, places.HubError] {
     if recording {
         return Error(Unavailable)
     }
+    if !cut_epoch_bound(cut_epoch) {
+        return Error(Malformed)
+    }
     if list.len(body) > CUT_GROUP_MAX_PAYLOAD_BYTES {
         return Error(TooLarge)
     }
-    let mut out: Bytes = list.with_capacity(8u64 + list.len(body))
-    list.put_word_le(mut out, cut_epoch)
+    let mut out: Bytes = list.with_capacity(CUT_GROUP_EPOCH_PREFIX_BYTES + list.len(body))
+    for i in 0u64 .. 16u64 {
+        list.push(mut out, cut_epoch.owner_id[i])
+    }
+    list.put_word_le(mut out, cut_epoch.counter)
     list.append(mut out, body)
     Ok(take out)
 }
 
 pub fn epoched_decode_wire(frame: Bytes) -> Result[Epoched[Bytes], places.HubError] {
     let n = list.len(frame)
-    if n < 8u64 {
+    if n < CUT_GROUP_EPOCH_PREFIX_BYTES {
         return Error(Malformed)
     }
-    if n - 8u64 > CUT_GROUP_MAX_PAYLOAD_BYTES {
+    if n - CUT_GROUP_EPOCH_PREFIX_BYTES > CUT_GROUP_MAX_PAYLOAD_BYTES {
         return Error(TooLarge)
     }
-    let cut_epoch = list.word_le(frame, 0u64)
-    let mut body: Bytes = list.with_capacity(n - 8u64)
-    list.append(mut body, list.slice(frame, 8u64, n))
+    let mut owner_id: Inline[u8, 16] = [0u8; 16]
+    for i in 0u64 .. 16u64 {
+        owner_id[i] = frame[i]
+    }
+    let cut_epoch = CutEpoch(owner_id, counter: list.word_le(frame, 16u64))
+    if !cut_epoch_bound(cut_epoch) {
+        return Error(Malformed)
+    }
+    let mut body: Bytes = list.with_capacity(n - CUT_GROUP_EPOCH_PREFIX_BYTES)
+    list.append(mut body, list.slice(frame, CUT_GROUP_EPOCH_PREFIX_BYTES, n))
     Ok(Epoched(cut_epoch, body: take body))
 }
 
@@ -251,16 +302,24 @@ fn cut_bounded_call_timeout(timeout_ms: u32) -> Result[u32, places.HubError] noa
 }
 
 // Prepares an `Epoched[A]` call payload and bounded per-call timeout (<= MAX_TIMEOUT_MS 10,000)
-// for `places.hub_call` / `places.child_call`. G-134: fails closed under recording.
-// Taking the transport as a callback keeps `runner@1` free of `Hub`/`ChildCall` authority.
+// for `places.hub_call` / `places.child_call`. The encoded body keeps the 65,512-byte
+// budget of the Wire prefix. G-134: fails closed under recording.
 pub fn epoched_prepare_call[A: codec + send](
-    cut_epoch: u64,
+    cut_epoch: CutEpoch,
     take body: A,
     timeout_ms: u32,
     recording: bool,
 ) -> Result[(Epoched[A], u32), places.HubError] {
     if recording {
         return Error(Unavailable)
+    }
+    if !cut_epoch_bound(cut_epoch) {
+        return Error(Malformed)
+    }
+    let codec: std.codec.Codec[A] = std.codec.of()
+    let width = std.codec.encoded_len(codec, body) ?=> |_| Malformed
+    if width > CUT_GROUP_MAX_PAYLOAD_BYTES {
+        return Error(TooLarge)
     }
     let bounded = cut_bounded_call_timeout(timeout_ms)?
     Ok((Epoched(cut_epoch, body: take body), bounded))
@@ -269,7 +328,7 @@ pub fn epoched_prepare_call[A: codec + send](
 // Wraps an outbound `hub_call` / `child_call` send in `Epoched[A]` with bounded timeout
 // and G-134 recording fail-closed.
 pub fn epoched_call_via[A: codec + send, R: codec + send](
-    cut_epoch: u64,
+    cut_epoch: CutEpoch,
     take body: A,
     timeout_ms: u32,
     recording: bool,
@@ -277,6 +336,10 @@ pub fn epoched_call_via[A: codec + send, R: codec + send](
 ) -> Result[R, places.HubError] waits {
     let (take env, bounded) = epoched_prepare_call(cut_epoch, take body, timeout_ms, recording)?
     invoke(take env, bounded)
+}
+
+fn cut_epoch_key() -> std.codec.Key[CutEpoch] noalloc {
+    std.codec.key_of()
 }
 
 pub fn declare_cut_owner_tables(mut d: store.Declare) -> Result[CutOwnerTables, store.Error] {
@@ -289,13 +352,13 @@ pub fn declare_cut_owner_tables(mut d: store.Declare) -> Result[CutOwnerTables, 
     let installed_decl = store.declare_table(
         mut d,
         CUT_GROUP_OWNER_INSTALLED_TABLE,
-        std.codec.key_u64(),
+        cut_epoch_key(),
         (std.codec.of() : std.codec.Codec[MultiCut]),
     )?
     let positions_decl = store.declare_table(
         mut d,
         CUT_GROUP_OWNER_POSITIONS_TABLE,
-        std.codec.key_u64(),
+        cut_epoch_key(),
         (std.codec.of() : std.codec.Codec[store.Position]),
     )?
     Ok(CutOwnerTables(
@@ -305,513 +368,7 @@ pub fn declare_cut_owner_tables(mut d: store.Declare) -> Result[CutOwnerTables, 
     ))
 }
 
-pub fn declare_cut_member_tables(mut d: store.Declare) -> Result[CutMemberTables, store.Error] {
-    let state_decl = store.declare_table(
-        mut d,
-        CUT_GROUP_MEMBER_STATE_TABLE,
-        std.codec.key_u8(),
-        (std.codec.of() : std.codec.Codec[CutMemberRow]),
-    )?
-    let positions_decl = store.declare_table(
-        mut d,
-        CUT_GROUP_MEMBER_POSITIONS_TABLE,
-        std.codec.key_u64(),
-        (std.codec.of() : std.codec.Codec[store.Position]),
-    )?
-    Ok(CutMemberTables(
-        state: store.finish(mut d, take state_decl)?,
-        positions: store.finish(mut d, take positions_decl)?,
-    ))
-}
-
-pub fn cut_member_open(
-    take key: Bytes,
-    take db: store.Db,
-    take tables: CutMemberTables,
-    take inbound: List[Bytes],
-    take outbound: List[Bytes],
-    recording: bool,
-) -> CutMember {
-    let CutMemberTables(state: take state_table, positions: take positions_table) = take tables
-    CutMember(
-        key: take key,
-        db: take db,
-        state_table: take state_table,
-        positions_table: take positions_table,
-        inbound: take inbound,
-        outbound: take outbound,
-        recording,
-        cut_snapshots: map.new(),
-    )
-}
-
-pub fn cut_member_row(member: CutMember) -> Result[Option[CutMemberRow], store.Error] waits {
-    let reader = store.reader(member.db)?
-    let snap = store.snapshot(member.db)
-    store.get(reader, snap, member.state_table, 0u8)
-}
-
-fn cut_member_read_or_default(member: CutMember) -> Result[CutMemberRow, places.HubError] waits {
-    match cut_member_row(member) {
-        Ok(Some(take row)) => Ok(take row),
-        Ok(None) => Ok(CutMemberRow(epoch: CUT_GROUP_EPOCH_NONE, open: None, last_cut: None)),
-        Error(_) => Error(Unavailable),
-    }
-}
-
-fn cut_member_write_row(
-    mut member: CutMember,
-    take row: CutMemberRow,
-) -> Result[(), store.Error] waits {
-    let done = store.run(
-        mut member.db,
-        None,
-        (store.copy_env(member.state_table), take row),
-        fn(mut tx, env) -> Result[(), store.Error] {
-            store.put(mut tx, env.0, 0u8, clone(env.1))
-        },
-    )?
-    match take done {
-        Committed(committed) => store.durable(mut member.db, committed.ticket),
-        _ => Error(Io(Closed)),
-    }
-}
-
-fn cut_member_checkpoint_durable(mut member: CutMember) -> Result[(), places.HubError] waits {
-    let ticket = store.checkpoint(mut member.db) ?=> |_| Unavailable
-    store.durable(mut member.db, ticket) ?=> |_| Unavailable
-    Ok(())
-}
-
-fn cut_list_contains(items: List[Bytes], target: Bytes) -> bool noalloc {
-    for item in items {
-        if item == target {
-            return true
-        }
-    }
-    false
-}
-
-fn cut_remove_channel(items: List[Bytes], target: Bytes) -> List[Bytes] {
-    let mut kept: List[Bytes] = list.with_capacity(list.len(items))
-    for item in items {
-        if item != target {
-            list.push(mut kept, clone(item))
-        }
-    }
-    take kept
-}
-
-fn cut_append_inflight(mut channels: List[ChannelLog], from: Bytes, take body: Bytes) {
-    for i in 0u64 .. list.len(channels) {
-        if channels[i].from == from {
-            list.push(mut channels[i].messages, take body)
-            return
-        }
-    }
-    let mut messages: List[Bytes] = list.new()
-    list.push(mut messages, take body)
-    list.push(mut channels, ChannelLog(from: clone(from), messages: take messages))
-}
-
-type CutLocalEnv {
-    state_table: store.Table[u8, CutMemberRow],
-    positions_table: store.Table[u64, store.Position],
-    key: Bytes,
-    epoch: u64,
-    roster_digest: Inline[u8, 32],
-    has_digest: bool,
-    unmarked: List[Bytes],
-    recorded: List[ChannelLog],
-}
-
-fn cut_member_begin_local_cut(
-    mut member: CutMember,
-    epoch: u64,
-    roster_digest: Inline[u8, 32],
-    has_digest: bool,
-    initial_marked: Option[Bytes],
-    send_marker: scoped fn(Bytes, take CutMarker) -> () waits,
-) -> Result[Option[ShardCut], places.HubError] waits {
-    let mut unmarked: List[Bytes] = list.with_capacity(list.len(member.inbound))
-    let mut recorded: List[ChannelLog] = list.with_capacity(list.len(member.inbound))
-    for peer in member.inbound {
-        let already = match view initial_marked {
-            Some(who) => who == peer,
-            None => false,
-        }
-        if !already {
-            list.push(mut unmarked, clone(peer))
-        }
-        list.push(mut recorded, ChannelLog(from: clone(peer), messages: list.new()))
-    }
-    let local_env = CutLocalEnv(
-        state_table: store.copy_env(member.state_table),
-        positions_table: store.copy_env(member.positions_table),
-        key: clone(member.key),
-        epoch,
-        roster_digest,
-        has_digest,
-        unmarked: take unmarked,
-        recorded: take recorded,
-    )
-    let done = store.run(
-        mut member.db,
-        None,
-        take local_env,
-        fn(mut tx: store.Tx, env: CutLocalEnv) -> Result[Option[ShardCut], store.Error] {
-            let st_tbl = view env.state_table
-            let pos_tbl = view env.positions_table
-            let ep = env.epoch
-            let digest = env.roster_digest
-            let digest_known = env.has_digest
-            store.mark_version(mut tx, pos_tbl, ep)?
-            let Some(at) = store.fetch(tx, pos_tbl, ep)? else {
-                return Error(Missing("cut position"))
-            }
-            let prev = store.fetch(tx, st_tbl, 0u8)?
-            let prev_last: Option[CutMemberCompleted] = match take prev {
-                Some(CutMemberRow(last_cut: take last, ..)) => take last,
-                None => None,
-            }
-            if list.len(env.unmarked) == 0u64 {
-                let shard = ShardCut(
-                    key: clone(env.key),
-                    at,
-                    inflight: InflightLog(channels: clone(env.recorded)),
-                )
-                let completed = CutMemberCompleted(
-                    epoch: ep,
-                    roster_digest: digest,
-                    has_digest: digest_known,
-                    shard: clone(shard),
-                )
-                store.put(
-                    mut tx,
-                    st_tbl,
-                    0u8,
-                    CutMemberRow(epoch: ep, open: None, last_cut: Some(take completed)),
-                )?
-                Ok(Some(take shard))
-            } else {
-                let open = CutMemberOpen(
-                    epoch: ep,
-                    roster_digest: digest,
-                    has_digest: digest_known,
-                    at,
-                    unmarked: clone(env.unmarked),
-                    recorded: clone(env.recorded),
-                )
-                store.put(
-                    mut tx,
-                    st_tbl,
-                    0u8,
-                    CutMemberRow(epoch: ep, open: Some(take open), last_cut: take prev_last),
-                )?
-                Ok(None)
-            }
-        },
-    )
-        ?=> |_| Unavailable
-    let Committed(
-        store.Done(value: take completed_shard, ticket: commit_ticket, ..),
-    ) = take done else {
-        return Error(Unavailable)
-    }
-    store.durable(mut member.db, commit_ticket) ?=> |_| Unavailable
-    // Capture the exact committed snapshot at `at.version` before any post-cut commit.
-    let snap = store.snapshot(member.db)
-    map.insert(mut member.cut_snapshots, epoch, take snap)
-    // Phase 1 fast: emit markers on all outbound channels before checkpointing.
-    for peer in member.outbound {
-        send_marker(peer, CutMarker(from: clone(member.key), epoch, roster_digest))
-    }
-    if let Some(take shard) = take completed_shard {
-        cut_member_checkpoint_durable(mut member)?
-        return Ok(Some(take shard))
-    }
-    Ok(None)
-}
-
-fn cut_member_mark_channel(
-    mut member: CutMember,
-    from: Bytes,
-    epoch: u64,
-) -> Result[Option[ShardCut], places.HubError] waits {
-    let row = cut_member_read_or_default(member)?
-    let CutMemberRow(epoch: cur_epoch, open: take maybe_open, last_cut: take prev_last) = take row
-    let Some(take st) = take maybe_open else {
-        return Ok(None)
-    }
-    if st.epoch != epoch {
-        return Ok(None)
-    }
-    let CutMemberOpen(
-        epoch: open_epoch,
-        roster_digest: digest,
-        has_digest: digest_known,
-        at: at,
-        unmarked: take old_unmarked,
-        recorded: take recorded,
-    ) = take st
-    let next_unmarked = cut_remove_channel(old_unmarked, from)
-    if list.len(next_unmarked) == 0u64 {
-        let shard = ShardCut(
-            key: clone(member.key),
-            at,
-            inflight: InflightLog(channels: take recorded),
-        )
-        let completed = CutMemberCompleted(
-            epoch: open_epoch,
-            roster_digest: digest,
-            has_digest: digest_known,
-            shard: clone(shard),
-        )
-        cut_member_write_row(
-            mut member,
-            CutMemberRow(epoch: cur_epoch, open: None, last_cut: Some(take completed)),
-        )
-            ?=> |_| Unavailable
-        cut_member_checkpoint_durable(mut member)?
-        return Ok(Some(take shard))
-    }
-    let next_open = CutMemberOpen(
-        epoch: open_epoch,
-        roster_digest: digest,
-        has_digest: digest_known,
-        at,
-        unmarked: take next_unmarked,
-        recorded: take recorded,
-    )
-    cut_member_write_row(
-        mut member,
-        CutMemberRow(epoch: cur_epoch, open: Some(take next_open), last_cut: take prev_last),
-    )
-        ?=> |_| Unavailable
-    Ok(None)
-}
-
-pub fn cut_member_send(
-    member: CutMember,
-    take body: Bytes,
-) -> Result[Epoched[Bytes], places.HubError] waits {
-    if member.recording {
-        return Error(Unavailable)
-    }
-    if list.len(body) > CUT_GROUP_MAX_PAYLOAD_BYTES {
-        return Error(TooLarge)
-    }
-    let row = cut_member_read_or_default(member)?
-    Ok(Epoched(cut_epoch: row.epoch, body: take body))
-}
-
-pub fn cut_member_handle_request(
-    mut member: CutMember,
-    req: CutRequest,
-    send_marker: scoped fn(Bytes, take CutMarker) -> () waits,
-) -> Result[CutMemberProgress, places.HubError] waits {
-    if member.recording {
-        return Error(Unavailable)
-    }
-    if req.epoch == CUT_GROUP_EPOCH_NONE
-        || req.deadline_ms == 0u64
-        || req.deadline_ms > CUT_GROUP_MAX_MARKER_DEADLINE_MS {
-        return Error(Malformed)
-    }
-    let row = cut_member_read_or_default(member)?
-    if let Some(done) = view row.last_cut {
-        if done.epoch == req.epoch {
-            if done.has_digest && done.roster_digest != req.roster_digest {
-                return Error(Malformed)
-            }
-            let shard = clone(done.shard)
-            if !done.has_digest {
-                let updated = CutMemberCompleted(
-                    epoch: done.epoch,
-                    roster_digest: req.roster_digest,
-                    has_digest: true,
-                    shard: clone(shard),
-                )
-                cut_member_write_row(
-                    mut member,
-                    CutMemberRow(
-                        epoch: row.epoch,
-                        open: clone(row.open),
-                        last_cut: Some(take updated),
-                    ),
-                )
-                    ?=> |_| Unavailable
-            }
-            return Ok(CutMemberDone(take shard))
-        }
-    }
-    if req.epoch < row.epoch {
-        return Error(Malformed)
-    }
-    if req.epoch > row.epoch {
-        return match cut_member_begin_local_cut(
-            mut member,
-            req.epoch,
-            req.roster_digest,
-            true,
-            None,
-            send_marker,
-        )? {
-            Some(take shard) => Ok(CutMemberDone(take shard)),
-            None => Ok(CutMemberWaiting),
-        }
-    }
-    // `req.epoch == row.epoch`: either still open (possibly triggered early by receive rule) or abandoned.
-    let CutMemberRow(epoch: cur_epoch, open: take maybe_open, last_cut: take prev_last) = take row
-    let Some(take st) = take maybe_open else {
-        return Error(Gone)
-    }
-    if st.epoch != req.epoch {
-        return Error(Gone)
-    }
-    if st.has_digest && st.roster_digest != req.roster_digest {
-        return Error(Malformed)
-    }
-    if !st.has_digest {
-        let CutMemberOpen(
-            epoch: ep,
-            at: at,
-            unmarked: take unmarked,
-            recorded: take recorded,
-            ..,
-        ) = take st
-        let updated = CutMemberOpen(
-            epoch: ep,
-            roster_digest: req.roster_digest,
-            has_digest: true,
-            at,
-            unmarked: take unmarked,
-            recorded: take recorded,
-        )
-        cut_member_write_row(
-            mut member,
-            CutMemberRow(epoch: cur_epoch, open: Some(take updated), last_cut: take prev_last),
-        )
-            ?=> |_| Unavailable
-    }
-    Ok(CutMemberWaiting)
-}
-
-pub fn cut_member_on_marker(
-    mut member: CutMember,
-    take marker: CutMarker,
-    send_marker: scoped fn(Bytes, take CutMarker) -> () waits,
-) -> Result[Option[ShardCut], places.HubError] waits {
-    if member.recording {
-        return Error(Unavailable)
-    }
-    if marker.epoch == CUT_GROUP_EPOCH_NONE {
-        return Error(Malformed)
-    }
-    let row = cut_member_read_or_default(member)?
-    if marker.epoch > row.epoch {
-        return cut_member_begin_local_cut(
-            mut member,
-            marker.epoch,
-            marker.roster_digest,
-            true,
-            Some(clone(marker.from)),
-            send_marker,
-        )
-    }
-    cut_member_mark_channel(mut member, marker.from, marker.epoch)
-}
-
-pub fn cut_member_on_epoched(
-    mut member: CutMember,
-    from: Bytes,
-    take msg: Epoched[Bytes],
-    send_marker: scoped fn(Bytes, take CutMarker) -> () waits,
-    deliver: scoped fn(mut store.Db, Bytes, Bytes) -> Result[(), store.Error] waits,
-) -> Result[Option[ShardCut], places.HubError] waits {
-    if member.recording {
-        return Error(Unavailable)
-    }
-    let Epoched(cut_epoch: msg_epoch, body: take body) = take msg
-    let row = cut_member_read_or_default(member)?
-    // Receive rule (§4.4 step 3): Epoched{cut_epoch >= e} arriving before local cut for e
-    // forces local cut BEFORE delivering the message, and counts as `from`'s marker.
-    if msg_epoch > row.epoch {
-        let completed = cut_member_begin_local_cut(
-            mut member,
-            msg_epoch,
-            [0u8; 32],
-            false,
-            Some(clone(from)),
-            send_marker,
-        )?
-        deliver(mut member.db, from, body) ?=> |_| Failed
-        return Ok(take completed)
-    }
-    // Recording rule (§4.4 step 4): while open and `from` is unmarked, record messages
-    // with `cut_epoch < e` into `ChannelLog(from)`; `cut_epoch >= e` counts as marker.
-    let CutMemberRow(epoch: cur_epoch, open: take maybe_open, last_cut: take prev_last) = take row
-    if let Some(take st) = take maybe_open {
-        if cut_list_contains(st.unmarked, from) {
-            if msg_epoch < st.epoch {
-                let CutMemberOpen(
-                    epoch: open_epoch,
-                    roster_digest: digest,
-                    has_digest: digest_known,
-                    at: at,
-                    unmarked: take unmarked,
-                    recorded: take old_recorded,
-                ) = take st
-                let mut recorded = take old_recorded
-                cut_append_inflight(mut recorded, from, clone(body))
-                let next_open = CutMemberOpen(
-                    epoch: open_epoch,
-                    roster_digest: digest,
-                    has_digest: digest_known,
-                    at,
-                    unmarked: take unmarked,
-                    recorded: take recorded,
-                )
-                cut_member_write_row(
-                    mut member,
-                    CutMemberRow(
-                        epoch: cur_epoch,
-                        open: Some(take next_open),
-                        last_cut: take prev_last,
-                    ),
-                )
-                    ?=> |_| Unavailable
-                deliver(mut member.db, from, body) ?=> |_| Failed
-                return Ok(None)
-            }
-            let completed = cut_member_mark_channel(mut member, from, st.epoch)?
-            deliver(mut member.db, from, body) ?=> |_| Failed
-            return Ok(take completed)
-        }
-    }
-    deliver(mut member.db, from, body) ?=> |_| Failed
-    Ok(None)
-}
-
-// Idempotently drops any open epoch row and in-flight logs for `epoch`.
-pub fn cut_member_abandon(mut member: CutMember, epoch: u64) -> Result[(), store.Error] waits {
-    let Some(take row) = cut_member_row(member)? else {
-        return Ok(())
-    }
-    let CutMemberRow(epoch: cur_epoch, open: take maybe_open, last_cut: take prev_last) = take row
-    let Some(st) = view maybe_open else {
-        return Ok(())
-    }
-    if st.epoch != epoch {
-        return Ok(())
-    }
-    cut_member_write_row(
-        mut member,
-        CutMemberRow(epoch: cur_epoch, open: None, last_cut: take prev_last),
-    )
-}
-
-fn cut_owner_tables(mut owner_db: store.Db) -> Result[CutOwnerTables, store.Error] waits {
+pub fn cut_owner_tables(mut owner_db: store.Db) -> Result[CutOwnerTables, store.Error] waits {
     let state = store.table(
         mut owner_db,
         CUT_GROUP_OWNER_STATE_TABLE,
@@ -821,13 +378,13 @@ fn cut_owner_tables(mut owner_db: store.Db) -> Result[CutOwnerTables, store.Erro
     let installed = store.table(
         mut owner_db,
         CUT_GROUP_OWNER_INSTALLED_TABLE,
-        std.codec.key_u64(),
+        cut_epoch_key(),
         (std.codec.of() : std.codec.Codec[MultiCut]),
     )?
     let positions = store.table(
         mut owner_db,
         CUT_GROUP_OWNER_POSITIONS_TABLE,
-        std.codec.key_u64(),
+        cut_epoch_key(),
         (std.codec.of() : std.codec.Codec[store.Position]),
     )?
     Ok(CutOwnerTables(state: take state, installed: take installed, positions: take positions))
@@ -842,7 +399,7 @@ pub fn cut_owner_row(mut owner_db: store.Db) -> Result[Option[CutOwnerRow], stor
 
 pub fn cut_owner_installed(
     mut owner_db: store.Db,
-    epoch: u64,
+    epoch: CutEpoch,
 ) -> Result[Option[MultiCut], store.Error] waits {
     let tables = cut_owner_tables(mut owner_db)?
     let reader = store.reader(owner_db)?
@@ -869,6 +426,19 @@ fn cut_multicut_leaves(cut: MultiCut) -> u64 {
     leaves
 }
 
+// Every nested `MultiCut` names the same wave as its parent (§9.1).
+fn cut_multicut_one_epoch(cut: MultiCut, epoch: CutEpoch) -> bool {
+    if !cut_epoch_same(cut.epoch, epoch) {
+        return false
+    }
+    for sub in cut.nested {
+        if !cut_multicut_one_epoch(sub, epoch) {
+            return false
+        }
+    }
+    true
+}
+
 fn cut_has_duplicate_keys(roster: List[Bytes]) -> bool noalloc {
     let n = list.len(roster)
     for i in 0u64 .. n {
@@ -881,91 +451,180 @@ fn cut_has_duplicate_keys(roster: List[Bytes]) -> bool noalloc {
     false
 }
 
-type CutOpenResult: send = CutOpened(u64, store.Position) | CutOpenBusy
+// §9.5 `C3`: the effective whole-answer cap. A cut answer rides the `cut` slot's Hub
+// reply, whose Done row cannot exceed `REPLY_CEILING`, so the 64 KiB cap binds below it.
+pub fn cut_answer_bound() -> u64 noalloc {
+    std.order.min(REPLY_CEILING, CUT_GROUP_MAX_ANSWER_BYTES)
+}
+
+// §9.5 `C3`: the encoded width of a cut answer against its bound.
+pub fn cut_answer_fits(answer: CutSlotAnswer, bound: u64) -> bool {
+    let codec: std.codec.Codec[CutSlotAnswer] = std.codec.of()
+    match std.codec.encoded_len(codec, answer) {
+        Ok(width) => width <= bound && width <= cut_answer_bound(),
+        Error(_) => false,
+    }
+}
+
+fn cut_multicut_fits(cut: MultiCut, bound: u64) -> bool {
+    let codec: std.codec.Codec[MultiCut] = std.codec.of()
+    match std.codec.encoded_len(codec, cut) {
+        Ok(width) => width <= bound && width <= cut_answer_bound(),
+        Error(_) => false,
+    }
+}
+
+type CutOpenResult: send = CutOpened(CutEpoch, store.Position) | CutOpenBusy | CutOpenMalformed
 
 type CutResolveStep: send =
     CutResolved(places.CutId)
     | CutResolveTimedOut
     | CutResolveRefused(places.ForkRefused)
 
-fn cut_owner_clear_open(
+// §9.5 `C1`: every sealing, install and clear transaction compares the open wave it
+// expects under the current tenure and writes nothing on a mismatch.
+pub type CutOwnerCas: send =
+    CasSeal(List[ShardCut], List[MultiCut])
+    | CasInstall(MultiCut)
+    | CasClear
+
+pub type CutCasOutcome: send = CasApplied | CasMismatch
+
+type CutCasEnv {
+    state_table: store.Table[u8, CutOwnerRow],
+    installed_table: store.Table[CutEpoch, MultiCut],
+    own: Inline[u8, 16],
+    expected: CutEpoch,
+    op: CutOwnerCas,
+}
+
+pub fn cut_owner_cas(
     mut owner_db: store.Db,
     tables: CutOwnerTables,
-    epoch: u64,
-) -> Result[(), store.Error] waits {
+    expected: CutEpoch,
+    take op: CutOwnerCas,
+) -> Result[CutCasOutcome, store.Error] waits {
+    let env = CutCasEnv(
+        state_table: store.copy_env(tables.state),
+        installed_table: store.copy_env(tables.installed),
+        own: cut_owner_id(owner_db),
+        expected,
+        op: take op,
+    )
     let done = store.run(
         mut owner_db,
         None,
-        (store.copy_env(tables.state), epoch),
-        fn(mut tx, env) -> Result[(), store.Error] {
-            let Some(take row) = store.fetch(tx, env.0, 0u8)? else {
-                return Ok(())
+        take env,
+        fn(mut tx: store.Tx, env: CutCasEnv) -> Result[CutCasOutcome, store.Error] {
+            let Some(take row) = store.fetch(tx, env.state_table, 0u8)? else {
+                return Ok(CasMismatch)
             }
-            let CutOwnerRow(next_epoch: next_ep, open: take maybe_open) = take row
-            if let Some(st) = view maybe_open {
-                if st.epoch == env.1 {
-                    store.put(mut tx, env.0, 0u8, CutOwnerRow(next_epoch: next_ep, open: None))?
-                }
+            let CutOwnerRow(owner_id: tenure, next_counter: next, open: take maybe_open) = take row
+            if tenure != env.own {
+                return Ok(CasMismatch)
             }
-            Ok(())
+            let Some(take st) = take maybe_open else {
+                return Ok(CasMismatch)
+            }
+            if !cut_epoch_same(st.epoch, env.expected) {
+                return Ok(CasMismatch)
+            }
+            match view env.op {
+                CasSeal(shards, nested) => {
+                    let Phase1Collecting = st.phase else {
+                        return Ok(CasMismatch)
+                    }
+                    let CutOwnerOpen(
+                        epoch: ep,
+                        roster: take roster,
+                        roster_digest: digest,
+                        owner_at: at,
+                        ..,
+                    ) = take st
+                    let sealed = CutOwnerOpen(
+                        epoch: ep,
+                        roster: take roster,
+                        roster_digest: digest,
+                        owner_at: at,
+                        phase: Phase2Sealing,
+                        shards: clone(shards),
+                        nested: clone(nested),
+                    )
+                    store.put(
+                        mut tx,
+                        env.state_table,
+                        0u8,
+                        CutOwnerRow(owner_id: tenure, next_counter: next, open: Some(take sealed)),
+                    )?
+                },
+                CasInstall(multi) => {
+                    let Phase2Sealing = st.phase else {
+                        return Ok(CasMismatch)
+                    }
+                    store.put(mut tx, env.installed_table, env.expected, clone(multi))?
+                    store.put(
+                        mut tx,
+                        env.state_table,
+                        0u8,
+                        CutOwnerRow(owner_id: tenure, next_counter: next, open: None),
+                    )?
+                },
+                CasClear => store.put(
+                    mut tx,
+                    env.state_table,
+                    0u8,
+                    CutOwnerRow(owner_id: tenure, next_counter: next, open: None),
+                )?,
+            }
+            Ok(CasApplied)
         },
     )?
-    match take done {
-        Committed(committed) => store.durable(mut owner_db, committed.ticket),
-        _ => Error(Io(Closed)),
+    let Committed(store.Done(value: outcome, ticket: ticket, ..)) = take done else {
+        return Error(Io(Closed))
     }
-}
-
-type CutInstallEnv {
-    state_table: store.Table[u8, CutOwnerRow],
-    installed_table: store.Table[u64, MultiCut],
-    epoch: u64,
-    multi: MultiCut,
-}
-
-fn cut_owner_install_multicut(
-    mut owner_db: store.Db,
-    tables: CutOwnerTables,
-    epoch: u64,
-    take multi: MultiCut,
-) -> Result[(), store.Error] waits {
-    let install_env = CutInstallEnv(
-        state_table: store.copy_env(tables.state),
-        installed_table: store.copy_env(tables.installed),
-        epoch,
-        multi: take multi,
-    )
-    let install_tx = store.run(
-        mut owner_db,
-        None,
-        take install_env,
-        fn(mut tx: store.Tx, env: CutInstallEnv) -> Result[(), store.Error] {
-            store.put(mut tx, env.installed_table, env.epoch, clone(env.multi))?
-            store.put(
-                mut tx,
-                env.state_table,
-                0u8,
-                CutOwnerRow(next_epoch: env.epoch + 1u64, open: None),
-            )
-        },
-    )?
-    match take install_tx {
-        Committed(committed) => store.durable(mut owner_db, committed.ticket),
-        _ => Error(Io(Closed)),
-    }
+    store.durable(mut owner_db, ticket)?
+    Ok(outcome)
 }
 
 fn cut_abandon_all(
     mut owner_db: store.Db,
     tables: CutOwnerTables,
     roster: List[Bytes],
-    epoch: u64,
-    member_op: scoped fn(CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits,
+    epoch: CutEpoch,
+    member_op: scoped fn(CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits,
 ) waits {
     for member in roster {
         let _ = member_op(CutMemberAbandon(clone(member), epoch))
     }
-    let _ = cut_owner_clear_open(mut owner_db, tables, epoch)
+    let _ = cut_owner_cas(mut owner_db, tables, epoch, CasClear)
+}
+
+// §9.5 `C1`: on restart, the current tenure abandons its open wave, which was never
+// installed (install clears the open row in its own transaction), keeps `next_counter`
+// so the wave's counter is never reused, and tells the wave's roster to drop it. A row
+// written by another tenure is left alone. Answers the abandoned wave.
+pub fn cut_owner_recover(
+    mut owner_db: store.Db,
+    member_op: scoped fn(CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits,
+) -> Result[Option[CutEpoch], store.Error] waits {
+    let tables = cut_owner_tables(mut owner_db)?
+    let Some(row) = cut_owner_row(mut owner_db)? else {
+        return Ok(None)
+    }
+    if row.owner_id != cut_owner_id(owner_db) {
+        return Ok(None)
+    }
+    let Some(st) = view row.open else {
+        return Ok(None)
+    }
+    let epoch = st.epoch
+    let CasApplied = cut_owner_cas(mut owner_db, tables, epoch, CasClear)? else {
+        return Ok(None)
+    }
+    for member in st.roster {
+        let _ = member_op(CutMemberAbandon(clone(member), epoch))
+    }
+    Ok(Some(epoch))
 }
 
 fn cut_resolve_position(
@@ -1007,15 +666,118 @@ fn cut_resolve_position(
     }
 }
 
-// Two-phase Chandy-Lamport epoch cut coordinator (§4.4–§4.5) against an injected
-// `member_op` (cut/abandon) and `resolve_cut` callback.
+type CutOpenEnv {
+    state_table: store.Table[u8, CutOwnerRow],
+    positions_table: store.Table[CutEpoch, store.Position],
+    own: Inline[u8, 16],
+    parent: Option[CutEpoch],
+    roster: List[Bytes],
+    roster_digest: Inline[u8, 32],
+}
+
+// Step 1 (Owner): one open wave per owner Store, whether its own or a parent's (§9.3).
+// An own wave takes the next counter of the current tenure, persisted before any marker.
+fn cut_owner_open(
+    mut owner_db: store.Db,
+    tables: CutOwnerTables,
+    parent: Option[CutEpoch],
+    roster: List[Bytes],
+    roster_digest: Inline[u8, 32],
+) -> Result[CutOpenResult, store.Error] waits {
+    let env = CutOpenEnv(
+        state_table: store.copy_env(tables.state),
+        positions_table: store.copy_env(tables.positions),
+        own: cut_owner_id(owner_db),
+        parent,
+        roster: clone(roster),
+        roster_digest,
+    )
+    let done = store.run(
+        mut owner_db,
+        None,
+        take env,
+        fn(mut tx: store.Tx, env: CutOpenEnv) -> Result[CutOpenResult, store.Error] {
+            let fresh = CutOwnerRow(owner_id: env.own, next_counter: 1u64, open: None)
+            let cur = match store.fetch(tx, env.state_table, 0u8)? {
+                Some(take row) => if row.owner_id == env.own {
+                    take row
+                } else {
+                    take fresh
+                },
+                None => take fresh,
+            }
+            if option.is_some(cur.open) {
+                return Ok(CutOpenBusy)
+            }
+            let (epoch, next_counter) = match env.parent {
+                Some(p) => {
+                    if cut_epoch_is_none(p) || !cut_epoch_bound(p) || p.owner_id == env.own {
+                        return Ok(CutOpenMalformed)
+                    }
+                    (p, cur.next_counter)
+                },
+                None => (
+                    CutEpoch(owner_id: env.own, counter: cur.next_counter),
+                    cur.next_counter + 1u64,
+                ),
+            }
+            store.mark_version(mut tx, env.positions_table, epoch)?
+            let Some(owner_at) = store.fetch(tx, env.positions_table, epoch)? else {
+                return Error(Missing("owner cut position"))
+            }
+            let open = CutOwnerOpen(
+                epoch,
+                roster: clone(env.roster),
+                roster_digest: env.roster_digest,
+                owner_at,
+                phase: Phase1Collecting,
+                shards: list.new(),
+                nested: list.new(),
+            )
+            store.put(
+                mut tx,
+                env.state_table,
+                0u8,
+                CutOwnerRow(owner_id: env.own, next_counter, open: Some(take open)),
+            )?
+            Ok(CutOpened(epoch, owner_at))
+        },
+    )?
+    let Committed(store.Done(value: take opened, ticket: ticket, ..)) = take done else {
+        return Error(Io(Closed))
+    }
+    store.durable(mut owner_db, ticket)?
+    Ok(take opened)
+}
+
+// Maps a member's refused or failed answer to the group refusal and abandons the wave.
+fn cut_member_refused(
+    member: Bytes,
+    epoch: CutEpoch,
+    answer: Result[CutSlotAnswer, places.HubError],
+) -> CutGroupRefused {
+    match answer {
+        Ok(SlotRefused(RefuseBusy)) => Busy,
+        Ok(SlotRefused(RefuseInflightFull)) => InflightFull,
+        Ok(SlotRefused(RefuseUninstrumented)) => Uninstrumented(clone(member)),
+        Ok(SlotRefused(RefuseWatermarksFull)) => TooMany,
+        Ok(SlotRefused(RefuseUnavailable)) => Member(clone(member), Unavailable),
+        Error(Denied) => Uninstrumented(clone(member)),
+        Error(Unavailable) => Member(clone(member), Unavailable),
+        Error(Busy) => Busy,
+        _ => Abandoned(epoch),
+    }
+}
+
+// Two-phase Chandy-Lamport epoch cut coordinator (§4.4–§4.5, §9) against an injected
+// `member_op` (the `cut` slot) and `resolve_cut` callback.
 pub fn cut_group_with(
     mut owner_db: store.Db,
     c: Clock,
     config: CutGroupConfig,
     roster: List[Bytes],
     deadline_ms: u64,
-    member_op: scoped fn(CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits,
+    member_op: scoped fn(CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits,
     resolve_cut: scoped fn(
         Bytes,
         places.ForkAt,
@@ -1040,147 +802,131 @@ pub fn cut_group_with(
     } else {
         deadline_ms
     }
+    let answer_bound = std.order.min(config.answer_reserve_bytes, cut_answer_bound())
     let roster_digest = cut_roster_digest(roster)
     let tables = cut_owner_tables(mut owner_db) ?=> |_| Unavailable
-
-    // Step 1 (Owner): allocate a strictly monotone epoch and persist the open row
-    // in the owner Hub before sending the first marker. Concurrent cut -> Busy.
-    let open_tx = store.run(
-        mut owner_db,
-        None,
-        (store.copy_env(tables.state), store.copy_env(tables.positions), roster_digest),
-        fn(mut tx, env) -> Result[CutOpenResult, store.Error] {
-            let cur = match store.fetch(tx, env.0, 0u8)? {
-                Some(take row) => take row,
-                None => CutOwnerRow(next_epoch: 1u64, open: None),
-            }
-            if option.is_some(cur.open) {
-                return Ok(CutOpenBusy)
-            }
-            let epoch = cur.next_epoch
-            store.mark_version(mut tx, env.1, epoch)?
-            let Some(owner_at) = store.fetch(tx, env.1, epoch)? else {
-                return Error(Missing("owner cut position"))
-            }
-            let open = CutOwnerOpen(
-                epoch,
-                roster_digest: env.2,
-                owner_at,
-                phase: Phase1Collecting,
-                shards: list.new(),
-                nested: list.new(),
-            )
-            store.put(
-                mut tx,
-                env.0,
-                0u8,
-                CutOwnerRow(next_epoch: epoch + 1u64, open: Some(take open)),
-            )?
-            Ok(CutOpened(epoch, owner_at))
-        },
-    )
+    let opened = cut_owner_open(mut owner_db, tables, config.parent, roster, roster_digest)
         ?=> |_| Unavailable
-    let Committed(take open_committed) = take open_tx else {
-        return Error(Unavailable)
+    let (epoch, owner_at) = match opened {
+        CutOpened(e, at) => (e, at),
+        CutOpenBusy => return Error(Busy),
+        CutOpenMalformed => return Error(Unavailable),
     }
-    let CutOpened(epoch, owner_at) = open_committed.value else {
-        return Error(Busy)
-    }
-    store.durable(mut owner_db, open_committed.ticket) ?=> |_| Unavailable
 
     // Phase 1: collect K ShardCuts within the marker deadline (default 5 s, max 10 s).
+    // A member that answers `SlotPending` is asked again until the deadline.
     let marker_end_ns = std.clock.deadline_after_ms(host.mono_ns(c), effective_marker_ms)
-    let mut shards: List[ShardCut] = list.with_capacity(k)
-    let mut nested: List[MultiCut] = list.new()
-    let mut total_leaves = 0u64
-
-    for member in roster {
+    let mut got: List[Option[ShardCut]] = list.with_capacity(k)
+    let mut subs: List[Option[MultiCut]] = list.with_capacity(k)
+    for _ in 0u64 .. k {
+        list.push(mut got, None)
+        list.push(mut subs, None)
+    }
+    let mut remaining = k
+    let mut polls = 0u64
+    loop {
+        for i in 0u64 .. k {
+            if option.is_some(got[i]) {
+                continue
+            }
+            let member = view roster[i]
+            let now = host.mono_ns(c)
+            if now >= marker_end_ns {
+                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                return Error(Abandoned(epoch))
+            }
+            let rem_ns = marker_end_ns - now
+            let rem_ms = std.order.min(
+                effective_marker_ms,
+                std.order.max(1u64, (rem_ns + 999999u64) / 1000000u64),
+            )
+            let req = CutRequest(epoch, roster_digest, deadline_ms: rem_ms)
+            match member_op(CutMemberCall(clone(member), req, rem_ms)) {
+                Ok(SlotLeaf(take shard)) => {
+                    if shard.key != member {
+                        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                        return Error(Abandoned(epoch))
+                    }
+                    got[i] = Some(take shard)
+                    remaining -= 1u64
+                },
+                Ok(SlotSubHub(take shard, take sub)) => {
+                    if shard.key != member || !cut_multicut_one_epoch(sub, epoch) {
+                        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                        return Error(Abandoned(epoch))
+                    }
+                    if config.depth + 1u64 + cut_multicut_depth(sub) > CUT_GROUP_MAX_DEPTH {
+                        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                        return Error(TooMany)
+                    }
+                    got[i] = Some(take shard)
+                    subs[i] = Some(take sub)
+                    remaining -= 1u64
+                },
+                Ok(SlotPending) => {},
+                other => {
+                    let refused = cut_member_refused(member, epoch, other)
+                    cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                    return Error(take refused)
+                },
+            }
+        }
+        if remaining == 0u64 {
+            break
+        }
         let now = host.mono_ns(c)
         if now >= marker_end_ns {
             cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
             return Error(Abandoned(epoch))
         }
-        let rem_ns = marker_end_ns - now
-        let rem_ms = std.order.min(
-            effective_marker_ms,
-            std.order.max(1u64, (rem_ns + 999999u64) / 1000000u64),
-        )
-        let req = CutRequest(epoch, roster_digest, deadline_ms: rem_ms)
-        match member_op(CutMemberCall(clone(member), req, rem_ms)) {
-            Ok(CutCallReply(LeafCut(take shard))) => {
-                if shard.key != member {
-                    cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                    return Error(Abandoned(epoch))
-                }
-                total_leaves += 1u64
-                if total_leaves > CUT_GROUP_MAX_LEAVES {
-                    cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                    return Error(TooMany)
-                }
-                list.push(mut shards, take shard)
-            },
-            Ok(CutCallReply(SubHubCut(take shard, take sub))) => {
-                if shard.key != member {
-                    cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                    return Error(Abandoned(epoch))
-                }
-                let sub_depth = cut_multicut_depth(sub)
-                let sub_leaves = cut_multicut_leaves(sub)
-                if config.depth + 1u64 + sub_depth > CUT_GROUP_MAX_DEPTH
-                    || total_leaves + sub_leaves > CUT_GROUP_MAX_LEAVES {
-                    cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                    return Error(TooMany)
-                }
-                total_leaves += sub_leaves
-                list.push(mut shards, take shard)
-                list.push(mut nested, take sub)
-            },
-            Ok(CutAbandonAck) => {
+        if config.poll_retry_ms > 0u64 {
+            let wake = std.order.min(
+                marker_end_ns,
+                std.clock.deadline_after_ms(now, config.poll_retry_ms),
+            )
+            let _ = host.wait_until(c, wake)
+        } else {
+            polls += 1u64
+            if polls >= CUT_GROUP_ZERO_RETRY_CAP {
                 cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
                 return Error(Abandoned(epoch))
-            },
-            Error(Denied) => {
-                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                return Error(Uninstrumented(clone(member)))
-            },
-            Error(Unavailable) => {
-                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                return Error(Member(clone(member), Unavailable))
-            },
-            Error(_) => {
-                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                return Error(Abandoned(epoch))
-            },
+            }
         }
     }
 
-    // Re-verify roster digest and persist positions + in-flight logs before Phase 2.
-    if cut_roster_digest(roster) != roster_digest || list.len(shards) != k {
-        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-        return Error(Abandoned(epoch))
+    let mut shards: List[ShardCut] = list.with_capacity(k)
+    let mut nested: List[MultiCut] = list.new()
+    let mut total_leaves = 0u64
+    for i in 0u64 .. k {
+        let Some(take shard) = replace(mut got[i], None) else {
+            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+            return Error(Abandoned(epoch))
+        }
+        match replace(mut subs[i], None) {
+            Some(take sub) => {
+                total_leaves += cut_multicut_leaves(sub)
+                list.push(mut nested, take sub)
+            },
+            None => {
+                total_leaves += 1u64
+            },
+        }
+        list.push(mut shards, take shard)
     }
-    let phase2_open = CutOwnerOpen(
-        epoch,
-        roster_digest,
-        owner_at,
-        phase: Phase2Sealing,
-        shards: clone(shards),
-        nested: clone(nested),
-    )
-    let persist_tx = store.run(
-        mut owner_db,
-        None,
-        (store.copy_env(tables.state), epoch + 1u64, take phase2_open),
-        fn(mut tx, env) -> Result[(), store.Error] {
-            store.put(mut tx, env.0, 0u8, CutOwnerRow(next_epoch: env.1, open: Some(clone(env.2))))
+    if total_leaves > CUT_GROUP_MAX_LEAVES {
+        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+        return Error(TooMany)
+    }
+
+    // Seal: persist positions + in-flight logs before Phase 2, under the open-wave CAS.
+    match cut_owner_cas(mut owner_db, tables, epoch, CasSeal(clone(shards), clone(nested))) {
+        Ok(CasApplied) => {},
+        Ok(CasMismatch) => return Error(Abandoned(epoch)),
+        Error(_) => {
+            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+            return Error(Unavailable)
         },
-    )
-        ?=> |_| Unavailable
-    let Committed(persist_done) = persist_tx else {
-        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-        return Error(Unavailable)
     }
-    store.durable(mut owner_db, persist_done.ticket) ?=> |_| Unavailable
     let owner_ckpt = store.checkpoint(mut owner_db) ?=> |_| Unavailable
     store.durable(mut owner_db, owner_ckpt) ?=> |_| Unavailable
 
@@ -1240,17 +986,27 @@ pub fn cut_group_with(
         members: take members,
         nested: take nested,
     )
-
-    // Install MultiCut into the owner Hub's reserved row and close the open epoch.
-    if let Error(_) = cut_owner_install_multicut(mut owner_db, tables, epoch, clone(multi)) {
+    // §9.5 `C3`: the whole encoded receipt fits the reserved answer bytes, or the cut
+    // refuses; no application message is refused for it.
+    if !cut_multicut_fits(multi, answer_bound) {
         cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-        return Error(Unavailable)
+        return Error(InflightFull)
     }
-    Ok(take multi)
+
+    // Install MultiCut into the owner Hub's reserved row and close the open wave.
+    match cut_owner_cas(mut owner_db, tables, epoch, CasInstall(clone(multi))) {
+        Ok(CasApplied) => Ok(take multi),
+        Ok(CasMismatch) => Error(Abandoned(epoch)),
+        Error(_) => {
+            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+            Error(Unavailable)
+        },
+    }
 }
 
-// §4.3 contract entry point. Validates bounds; routes through S1d's `places.resolve_cut`
-// and Hub `cut` slot dispatch once S1b/S1d land on main.
+// §4.3 contract entry point. It stays fail-closed (`D-29`): Hub tag 7 `RESOLVE_CUT`
+// answers `Unsupported` until Platform's childless cut-select leg lands, so no wave can
+// seal; the live `cut` slot is `register_cut_slot` / `cut_slot_answer`.
 pub fn cut_group(
     p: places.Places,
     roster: List[Bytes],

@@ -1,7 +1,7 @@
 // G-124 Slice S4 (§5.4) red-first laws for `runner-cut-group.hirsel`:
 // 1. Token-conservation oracle: two members exchange messages during a cut; sum of
 //    member cut states plus `inflight` equals the conserved total (plus K=1, bounds,
-//    concurrent Busy, Hub-of-Hubs, Wire 8-byte LE Epoched, and G-134 recording).
+//    concurrent Busy, Hub-of-Hubs, and G-134 recording).
 // 2. Uninstrumented member -> `Uninstrumented` and no member's epoch row stays open;
 //    phase-1 & phase-2 deadlines -> `Abandoned` and the next epoch succeeds; member
 //    `resolve_cut` refusal -> `Member(key, refusal)`.
@@ -40,7 +40,27 @@ fn cut_law_member(
     let mut db = store.memory(c, r, options)?
     let tables = store.bind_declaration(mut db, Migrate, cut_law_member_schema)?
     cut_law_set_balance(mut db, initial_balance)?
-    Ok(cut_member_open(take key, take db, take tables, take inbound, take outbound, false))
+    cut_member_open(
+        take key,
+        take db,
+        c,
+        take tables,
+        cut_law_ordered(inbound),
+        cut_law_ordered(outbound),
+        false,
+    )
+}
+
+fn cut_law_ordered(peers: List[Bytes]) -> List[CutChannel] {
+    let mut out: List[CutChannel] = list.with_capacity(list.len(peers))
+    for peer in peers {
+        list.push(mut out, cut_ordered(clone(peer)))
+    }
+    take out
+}
+
+fn cut_law_epoch(owner_db: store.Db, counter: u64) -> CutEpoch {
+    CutEpoch(owner_id: cut_owner_id(owner_db), counter)
 }
 
 fn cut_law_balances(mut db: store.Db) -> Result[store.Table[u8, u64], store.Error] waits {
@@ -137,6 +157,14 @@ fn cut_law_stub_cut_id(key: Bytes, version: u64) -> places.CutId {
     )
 }
 
+// A stand-in sub-hub answer: a recorded nested cut relabelled with the parent's wave,
+// since every nested `MultiCut` names its parent's epoch (§9.1).
+fn cut_law_rewave(cut: MultiCut, epoch: CutEpoch) -> MultiCut {
+    let mut out = clone(cut)
+    out.epoch = epoch
+    take out
+}
+
 fn cut_law_inflight_sum(members: List[MemberCut]) -> u64 {
     let mut total = 0u64
     for member in members {
@@ -189,12 +217,12 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
     // Pre-cut sends in both directions: A sends 30 to B, B sends 15 to A.
     let _ = cut_law_adjust_balance(mut member_a.db, 30u64, false)?
     let msg_a1 = result.unwrap(cut_member_send(member_a, cut_law_encode_amount(30u64)))
-    assert(msg_a1.cut_epoch == CUT_GROUP_EPOCH_NONE)
+    assert(cut_epoch_is_none(msg_a1.cut_epoch))
     list.push(mut q_ab, WireApp(take msg_a1))
 
     let _ = cut_law_adjust_balance(mut member_b.db, 15u64, false)?
     let msg_b1 = result.unwrap(cut_member_send(member_b, cut_law_encode_amount(15u64)))
-    assert(msg_b1.cut_epoch == CUT_GROUP_EPOCH_NONE)
+    assert(cut_epoch_is_none(msg_b1.cut_epoch))
     list.push(mut q_ba, WireApp(take msg_b1))
 
     let mut roster: List[Bytes] = list.new()
@@ -214,9 +242,9 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
         config,
         roster,
         5000u64,
-        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
             match view op {
-                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberAbandon(_, _) => Ok(SlotAbandonAck),
                 CutMemberCall(key, req, _budget_ms) => if key == b"A" {
                     // Step 1: A takes local cut at balance=70, emits Marker(1) on A->B.
                     let prog_a = cut_member_handle_request(
@@ -230,13 +258,13 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
                     assert(
                         match prog_a {
                             CutMemberWaiting => true,
-                            CutMemberDone(_) => false,
+                            _ => false,
                         },
                     )
                     // A sends a post-cut transfer of 10 (stamped cut_epoch=1) on A->B.
                     let _ = result.unwrap(cut_law_adjust_balance(mut member_a.db, 10u64, false))
                     let post = cut_member_send(member_a, cut_law_encode_amount(10u64))?
-                    assert(post.cut_epoch == req.epoch)
+                    assert(cut_epoch_same(post.cut_epoch, req.epoch))
                     list.push(mut q_ab, WireApp(take post))
 
                     // Step 2: B takes local cut at balance=85, emits Marker(1) on B->A.
@@ -251,7 +279,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
                     assert(
                         match prog_b {
                             CutMemberWaiting => true,
-                            CutMemberDone(_) => false,
+                            _ => false,
                         },
                     )
 
@@ -312,7 +340,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
                             },
                         }
                     }
-                    Ok(CutCallReply(LeafCut(option.unwrap(replace(mut shard_a, None)))))
+                    Ok(SlotLeaf(option.unwrap(replace(mut shard_a, None))))
                 } else {
                     // B already completed during the exchange; requesting CutRequest(1) again is idempotent.
                     let ready = cut_member_handle_request(
@@ -323,7 +351,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
                     let CutMemberDone(take s) = take ready else {
                         return Error(Failed)
                     }
-                    Ok(CutCallReply(LeafCut(take s)))
+                    Ok(SlotLeaf(take s))
                 },
             }
         },
@@ -353,13 +381,13 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
     }
 
     assert(resolve_misses == 1u64)
-    assert(cut.epoch == 1u64)
+    assert(cut_epoch_same(cut.epoch, cut_law_epoch(owner_db, 1u64)))
     assert(cut.roster_digest == cut_roster_digest(roster))
     assert(list.len(cut.members) == 2u64)
 
     // Token-conservation oracle: cut_state(A) + cut_state(B) + inflight == 200.
-    let snap_a = clone(option.unwrap(map.get(member_a.cut_snapshots, 1u64)))
-    let snap_b = clone(option.unwrap(map.get(member_b.cut_snapshots, 1u64)))
+    let snap_a = clone(option.unwrap(map.get(member_a.cut_snapshots, cut.epoch)))
+    let snap_b = clone(option.unwrap(map.get(member_b.cut_snapshots, cut.epoch)))
     let bal_a = cut_law_balance_at(mut member_a.db, take snap_a)?
     let bal_b = cut_law_balance_at(mut member_b.db, take snap_b)?
     let inflight = cut_law_inflight_sum(cut.members)
@@ -376,46 +404,18 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
     assert(live_a + live_b == 200u64)
 
     // Installed row persisted in owner reserved table; no open rows anywhere.
-    let Some(installed) = cut_owner_installed(mut owner_db, 1u64)? else {
+    let Some(installed) = cut_owner_installed(mut owner_db, cut.epoch)? else {
         fail("cut law 1: installed MultiCut row missing")
     }
-    assert(installed.epoch == 1u64)
+    assert(cut_epoch_same(installed.epoch, cut.epoch))
     let Some(owner_st) = cut_owner_row(mut owner_db)? else {
         fail("cut law 1: owner state missing")
     }
     assert(option.is_none(owner_st.open))
-    assert(owner_st.next_epoch == 2u64)
+    assert(owner_st.next_counter == 2u64)
+    assert(owner_st.owner_id == cut_owner_id(owner_db))
     assert(option.is_none(option.unwrap(cut_member_row(member_a)?).open))
     assert(option.is_none(option.unwrap(cut_member_row(member_b)?).open))
-
-    // Verify Wire 8-byte LE Epoched round-trip, payload budget, and G-134 fail-closed.
-    let encoded = result.unwrap(epoched_encode_wire(7u64, b"hello", false))
-    assert(list.len(encoded) == 13u64)
-    let decoded = result.unwrap(epoched_decode_wire(encoded))
-    assert(decoded.cut_epoch == 7u64)
-    assert(decoded.body == b"hello")
-    assert(
-        match epoched_encode_wire(7u64, b"hello", true) {
-            Error(Unavailable) => true,
-            _ => false,
-        },
-    )
-    assert(
-        match epoched_decode_wire(b"short") {
-            Error(Malformed) => true,
-            _ => false,
-        },
-    )
-    let mut over_budget: Bytes = list.with_capacity(CUT_GROUP_MAX_PAYLOAD_BYTES + 1u64)
-    for _ in 0u64 .. CUT_GROUP_MAX_PAYLOAD_BYTES + 1u64 {
-        list.push(mut over_budget, 1u8)
-    }
-    assert(
-        match epoched_encode_wire(1u64, over_budget, false) {
-            Error(TooLarge) => true,
-            _ => false,
-        },
-    )
 
     // Verify K=0 and K=65 return TooMany, and G-134 recording on cut_group_with returns Unavailable.
     let empty_roster: List[Bytes] = list.new()
@@ -426,7 +426,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
             cut_group_config(b"owner"),
             empty_roster,
             5000u64,
-            scoped fn(_op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            scoped fn(_op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
                 Error(Denied)
             },
             scoped fn(
@@ -454,7 +454,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
             cut_group_config(b"owner"),
             too_many_roster,
             5000u64,
-            scoped fn(_op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            scoped fn(_op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
                 Error(Denied)
             },
             scoped fn(
@@ -478,7 +478,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
             rec_cfg,
             roster,
             5000u64,
-            scoped fn(_op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            scoped fn(_op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
                 Error(Denied)
             },
             scoped fn(
@@ -505,9 +505,9 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
         cut_group_config(b"owner"),
         solo_roster,
         5000u64,
-        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
             match view op {
-                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberAbandon(_, _) => Ok(SlotAbandonAck),
                 CutMemberCall(_key, req, _budget_ms) => {
                     let prog = cut_member_handle_request(
                         mut solo,
@@ -519,7 +519,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
                     let CutMemberDone(take s) = take prog else {
                         return Error(Failed)
                     }
-                    Ok(CutCallReply(LeafCut(take s)))
+                    Ok(SlotLeaf(take s))
                 },
             }
         },
@@ -538,7 +538,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
         Error(_) => fail("cut law 1: K=1 cut failed"),
     }
     assert(markers_sent == 0u64)
-    assert(solo_cut.epoch == 2u64)
+    assert(solo_cut.epoch.counter == 2u64)
     assert(list.len(solo_cut.members) == 1u64)
 
     // Hub-of-Hubs: nested SubHubCut within depth <= 4 and leaves <= 64 succeeds;
@@ -552,21 +552,21 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
         cut_group_config(b"owner"),
         sub_hub_roster,
         5000u64,
-        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
             match view op {
-                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberAbandon(_, _) => Ok(SlotAbandonAck),
                 CutMemberCall(
                     key,
-                    _req,
+                    req,
                     _d,
-                ) => Ok(CutCallReply(SubHubCut(
+                ) => Ok(SlotSubHub(
                     ShardCut(
                         key: clone(key),
                         at: sub_at,
                         inflight: InflightLog(channels: list.new()),
                     ),
-                    clone(solo_cut),
-                ))),
+                    cut_law_rewave(solo_cut, req.epoch),
+                )),
             }
         },
         scoped fn(
@@ -584,7 +584,8 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
         fail("cut law 1: nested Hub-of-Hubs cut failed")
     }
     assert(list.len(parent_mc.nested) == 1u64)
-    assert(parent_mc.epoch == 3u64)
+    assert(parent_mc.epoch.counter == 3u64)
+    assert(cut_epoch_same(parent_mc.nested[0].epoch, parent_mc.epoch))
 
     let mut deep_cfg = cut_group_config(b"owner")
     deep_cfg.depth = CUT_GROUP_MAX_DEPTH
@@ -594,21 +595,21 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
         deep_cfg,
         sub_hub_roster,
         5000u64,
-        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
             match view op {
-                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberAbandon(_, _) => Ok(SlotAbandonAck),
                 CutMemberCall(
                     key,
-                    _req,
+                    req,
                     _d,
-                ) => Ok(CutCallReply(SubHubCut(
+                ) => Ok(SlotSubHub(
                     ShardCut(
                         key: clone(key),
                         at: sub_at,
                         inflight: InflightLog(channels: list.new()),
                     ),
-                    clone(solo_cut),
-                ))),
+                    cut_law_rewave(solo_cut, req.epoch),
+                )),
             }
         },
         scoped fn(
@@ -636,20 +637,27 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
         std.codec.key_u8(),
         (std.codec.of() : std.codec.Codec[CutOwnerRow]),
     )?
+    let own_id = cut_owner_id(owner_db)
     let open_busy = store.run(
         mut owner_db,
         None,
-        (store.copy_env(owner_state_tbl), sub_at),
+        (store.copy_env(owner_state_tbl), sub_at, own_id),
         fn(mut tx, env) -> Result[(), store.Error] {
             let open = CutOwnerOpen(
-                epoch: 99u64,
+                epoch: CutEpoch(owner_id: env.2, counter: 99u64),
+                roster: list.new(),
                 roster_digest: [1u8; 32],
                 owner_at: env.1,
                 phase: Phase1Collecting,
                 shards: list.new(),
                 nested: list.new(),
             )
-            store.put(mut tx, env.0, 0u8, CutOwnerRow(next_epoch: 100u64, open: Some(take open)))
+            store.put(
+                mut tx,
+                env.0,
+                0u8,
+                CutOwnerRow(owner_id: env.2, next_counter: 100u64, open: Some(take open)),
+            )
         },
     )?
     let Committed(busy_done) = open_busy else {
@@ -663,7 +671,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
             cut_group_config(b"owner"),
             solo_roster,
             5000u64,
-            scoped fn(_op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+            scoped fn(_op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
                 Error(Denied)
             },
             scoped fn(
@@ -706,30 +714,20 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
         cut_group_config(b"owner"),
         roster_u,
         5000u64,
-        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
             match view op {
                 CutMemberAbandon(key, epoch) => {
                     if key == b"A" {
                         result.unwrap(cut_member_abandon(mut member_a, epoch))
                     }
-                    Ok(CutAbandonAck)
+                    Ok(SlotAbandonAck)
                 },
                 CutMemberCall(key, req, _budget) => if key == b"A" {
-                    let _ = cut_member_handle_request(
+                    Ok(cut_slot_answer(
                         mut member_a,
-                        req,
+                        SlotCut(clone(req)),
                         scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
-                    )?
-                    let s = ShardCut(
-                        key: b"A",
-                        at: store.Position(
-                            store: store.identity(member_a.db),
-                            branch: 0u32,
-                            version: store.version(store.snapshot(member_a.db)),
-                        ),
-                        inflight: InflightLog(channels: list.new()),
-                    )
-                    Ok(CutCallReply(LeafCut(take s)))
+                    ))
                 } else {
                     Error(Denied)
                 },
@@ -755,9 +753,10 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
     // Neither A nor owner may have an open epoch row.
     assert(option.is_none(option.unwrap(cut_member_row(member_a)?).open))
     assert(option.is_none(option.unwrap(cut_owner_row(mut owner_db)?).open))
-    assert(option.is_none(cut_owner_installed(mut owner_db, 1u64)?))
+    let first = cut_law_epoch(owner_db, 1u64)
+    assert(option.is_none(cut_owner_installed(mut owner_db, first)?))
     // Abandonment is idempotent.
-    cut_member_abandon(mut member_a, 1u64)?
+    cut_member_abandon(mut member_a, first)?
     assert(option.is_none(option.unwrap(cut_member_row(member_a)?).open))
 
     // Part B: Marker deadline expires -> Abandoned(2), all open rows cleared, next epoch (3) succeeds.
@@ -773,7 +772,7 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
         cut_group_config(b"owner"),
         roster_ab,
         2000u64,
-        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
             match view op {
                 CutMemberAbandon(key, epoch) => {
                     if key == b"A2" {
@@ -781,19 +780,14 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
                     } else if key == b"B" {
                         result.unwrap(cut_member_abandon(mut member_b, epoch))
                     }
-                    Ok(CutAbandonAck)
+                    Ok(SlotAbandonAck)
                 },
                 CutMemberCall(key, req, _budget) => if key == b"A2" {
-                    let CutMemberDone(
-                        take s,
-                    ) = cut_member_handle_request(
+                    Ok(cut_slot_answer(
                         mut member_a2,
-                        req,
+                        SlotCut(clone(req)),
                         scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
-                    )? else {
-                        return Error(Failed)
-                    }
-                    Ok(CutCallReply(LeafCut(take s)))
+                    ))
                 } else {
                     clock.advance_to(mut clock_hand, host.mono_ns(c) + 3000000000u64)
                     Error(Deadline)
@@ -813,7 +807,7 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
     )
     assert(
         match take timed_out {
-            Error(Abandoned(2u64)) => true,
+            Error(Abandoned(e)) => cut_epoch_same(e, cut_law_epoch(owner_db, 2u64)),
             _ => false,
         },
     )
@@ -827,31 +821,21 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
         cut_group_config(b"owner"),
         roster_ab,
         5000u64,
-        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
             match view op {
-                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberAbandon(_, _) => Ok(SlotAbandonAck),
                 CutMemberCall(key, req, _budget) => if key == b"A2" {
-                    let CutMemberDone(
-                        take s,
-                    ) = cut_member_handle_request(
+                    Ok(cut_slot_answer(
                         mut member_a2,
-                        req,
+                        SlotCut(clone(req)),
                         scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
-                    )? else {
-                        return Error(Failed)
-                    }
-                    Ok(CutCallReply(LeafCut(take s)))
+                    ))
                 } else {
-                    let CutMemberDone(
-                        take s,
-                    ) = cut_member_handle_request(
+                    Ok(cut_slot_answer(
                         mut member_b,
-                        req,
+                        SlotCut(clone(req)),
                         scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
-                    )? else {
-                        return Error(Failed)
-                    }
-                    Ok(CutCallReply(LeafCut(take s)))
+                    ))
                 },
             }
         },
@@ -869,7 +853,7 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
     let Ok(sealed) = take next_ok else {
         fail("cut law 2: next epoch after Abandoned did not succeed")
     }
-    assert(sealed.epoch == 3u64)
+    assert(sealed.epoch.counter == 3u64)
     assert(list.len(sealed.members) == 2u64)
 
     // Part C: Phase-2 resolve_cut refusal -> Member(b"B", SourceMissing), and
@@ -880,31 +864,21 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
         cut_group_config(b"owner"),
         roster_ab,
         5000u64,
-        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
             match view op {
-                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberAbandon(_, _) => Ok(SlotAbandonAck),
                 CutMemberCall(key, req, _budget) => if key == b"A2" {
-                    let CutMemberDone(
-                        take s,
-                    ) = cut_member_handle_request(
+                    Ok(cut_slot_answer(
                         mut member_a2,
-                        req,
+                        SlotCut(clone(req)),
                         scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
-                    )? else {
-                        return Error(Failed)
-                    }
-                    Ok(CutCallReply(LeafCut(take s)))
+                    ))
                 } else {
-                    let CutMemberDone(
-                        take s,
-                    ) = cut_member_handle_request(
+                    Ok(cut_slot_answer(
                         mut member_b,
-                        req,
+                        SlotCut(clone(req)),
                         scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
-                    )? else {
-                        return Error(Failed)
-                    }
-                    Ok(CutCallReply(LeafCut(take s)))
+                    ))
                 },
             }
         },
@@ -939,31 +913,21 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
         short_resolve,
         roster_ab,
         5000u64,
-        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
             match view op {
-                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberAbandon(_, _) => Ok(SlotAbandonAck),
                 CutMemberCall(key, req, _budget) => if key == b"A2" {
-                    let CutMemberDone(
-                        take s,
-                    ) = cut_member_handle_request(
+                    Ok(cut_slot_answer(
                         mut member_a2,
-                        req,
+                        SlotCut(clone(req)),
                         scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
-                    )? else {
-                        return Error(Failed)
-                    }
-                    Ok(CutCallReply(LeafCut(take s)))
+                    ))
                 } else {
-                    let CutMemberDone(
-                        take s,
-                    ) = cut_member_handle_request(
+                    Ok(cut_slot_answer(
                         mut member_b,
-                        req,
+                        SlotCut(clone(req)),
                         scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
-                    )? else {
-                        return Error(Failed)
-                    }
-                    Ok(CutCallReply(LeafCut(take s)))
+                    ))
                 },
             }
         },
@@ -978,7 +942,7 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
     )
     assert(
         match take resolve_timeout {
-            Error(Abandoned(5u64)) => true,
+            Error(Abandoned(e)) => cut_epoch_same(e, cut_law_epoch(owner_db, 5u64)),
             _ => false,
         },
     )
@@ -1019,9 +983,9 @@ fn cut_group_receive_rule_excludes_post_cut_message(r: Random) -> Result[(), sto
         cut_group_config(b"owner"),
         roster,
         5000u64,
-        scoped fn(op: CutMemberOp) -> Result[CutMemberOpReply, places.HubError] waits {
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
             match view op {
-                CutMemberAbandon(_, _) => Ok(CutAbandonAck),
+                CutMemberAbandon(_, _) => Ok(SlotAbandonAck),
                 CutMemberCall(key, req, _budget) => if key == b"A" {
                     // 1. A receives CutRequest(1) and takes its local cut at balance=100.
                     let prog_a = cut_member_handle_request(
@@ -1032,13 +996,13 @@ fn cut_group_receive_rule_excludes_post_cut_message(r: Random) -> Result[(), sto
                     assert(
                         match prog_a {
                             CutMemberWaiting => true,
-                            CutMemberDone(_) => false,
+                            _ => false,
                         },
                     )
                     // 2. After its local cut, A deducts 40 and sends Epoched{cut_epoch: 1, body: 40}.
                     let _ = result.unwrap(cut_law_adjust_balance(mut member_a.db, 40u64, false))
                     let post_msg = cut_member_send(member_a, cut_law_encode_amount(40u64))?
-                    assert(post_msg.cut_epoch == 1u64)
+                    assert(cut_epoch_same(post_msg.cut_epoch, req.epoch))
 
                     // 3. CRITICAL: Epoched{1, 40} arrives at B BEFORE B has received CutRequest(1) or any marker!
                     // Receive rule MUST force B's local cut at balance=50 BEFORE applying +40,
@@ -1066,19 +1030,14 @@ fn cut_group_receive_rule_excludes_post_cut_message(r: Random) -> Result[(), sto
                             shard_a = Some(take s)
                         }
                     }
-                    Ok(CutCallReply(LeafCut(option.unwrap(replace(mut shard_a, None)))))
+                    Ok(SlotLeaf(option.unwrap(replace(mut shard_a, None))))
                 } else {
                     // 4. CutRequest(1) arrives at B AFTER B already cut via receive rule.
-                    let CutMemberDone(
-                        take s,
-                    ) = cut_member_handle_request(
+                    Ok(cut_slot_answer(
                         mut member_b,
-                        req,
+                        SlotCut(clone(req)),
                         scoped fn(_to: Bytes, take _m: CutMarker) -> () waits {},
-                    )? else {
-                        return Error(Failed)
-                    }
-                    Ok(CutCallReply(LeafCut(take s)))
+                    ))
                 },
             }
         },
@@ -1098,8 +1057,8 @@ fn cut_group_receive_rule_excludes_post_cut_message(r: Random) -> Result[(), sto
     }
 
     // B's cut snapshot at p_B MUST still be 50 (the post-cut Epoched{1} message of 40 is NOT in B's cut state).
-    let snap_a = clone(option.unwrap(map.get(member_a.cut_snapshots, 1u64)))
-    let snap_b = clone(option.unwrap(map.get(member_b.cut_snapshots, 1u64)))
+    let snap_a = clone(option.unwrap(map.get(member_a.cut_snapshots, cut.epoch)))
+    let snap_b = clone(option.unwrap(map.get(member_b.cut_snapshots, cut.epoch)))
     let cut_a = cut_law_balance_at(mut member_a.db, take snap_a)?
     let cut_b = cut_law_balance_at(mut member_b.db, take snap_b)?
     assert(cut_a == 100u64)
