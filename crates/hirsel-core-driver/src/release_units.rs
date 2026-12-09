@@ -17,9 +17,13 @@ impl CheckProduct {
         coverage: Option<&hirsel_core_ir::coverage::Scope>,
     ) -> Result<Released, NativeStop> {
         use super::recipe_groups::{Made, ReleaseTable, UnitRow};
+        use rustc_hash::FxHashMap;
         let _phase = crate::meter::trace::span("release units");
         let entry = &roots[0];
-        let local = index.filter(|_| store.is_cache() && crate::working_sets::retaining());
+        let local = index.filter(|_| {
+            crate::working_sets::retaining()
+                && (store.is_cache() || preparation == UnitPreparation::Place)
+        });
         let table = local
             .map(|index| {
                 crate::working_sets::RELEASE_TABLES
@@ -32,14 +36,18 @@ impl CheckProduct {
         let image = self.image.as_ref().map(|image| image.identity);
         let reusable =
             table.is_some() && preparation != UnitPreparation::Eager && coverage.is_none();
-        let mut previous = match table.as_deref_mut() {
-            Some(table) if reusable && table.image == image => std::mem::take(&mut table.rows),
+        let (mut previous, previous_files) = match table.as_deref_mut() {
+            Some(table) if reusable && table.image == image => (
+                std::mem::take(&mut table.rows),
+                std::mem::take(&mut table.files),
+            ),
             Some(table) if reusable => {
                 table.image = image;
                 table.rows.clear();
-                std::collections::HashMap::new()
+                table.files.clear();
+                (FxHashMap::default(), Vec::new())
             }
-            _ => std::collections::HashMap::new(),
+            _ => (FxHashMap::default(), Vec::new()),
         };
         let factory_of = |identity: &Identity| {
             self.serving_selection
@@ -58,29 +66,54 @@ impl CheckProduct {
             }
             Ok(None)
         };
-        let request: BTreeMap<&str, ContentHash> = self
+        let request: FxHashMap<&str, ContentHash> = self
             .files
             .iter()
             .map(|file| (file.logical.as_str(), file.source))
+            .collect();
+        let valid_files: Vec<bool> = previous_files
+            .iter()
+            .map(|(path, digest, requested)| match request.get(&**path) {
+                Some(now) => now == digest,
+                None => !requested,
+            })
             .collect();
         let phase = crate::meter::trace::span("release unit rows");
         // The units whose inputs are the previous build's, with their memo
         // when the unit index holds it. Only the rest are prepared.
         let mut kept = Vec::with_capacity(instances.len());
+        let mut used_prev_files = vec![false; previous_files.len()];
         for identity in instances {
             let keep_unit = preparation != UnitPreparation::Place || identity == entry;
+            let can_defer = !keep_unit
+                && materialized.recipe_prior.is_some()
+                && materialized.get_opt(identity).is_none();
             let row = match (reusable, index) {
                 (true, Some(index)) if identity != entry && factory_of(identity).is_none() => {
+                    let meta = materialized.meta(identity);
                     previous
                         .remove(identity)
-                        .filter(|row| row.holds(materialized.get(identity), &request))
-                        .map(|row| Ok::<_, io::Error>((memo_hit(index, &row.memo)?, row)))
+                        .filter(|row| row.holds(meta, &valid_files))
+                        .map(|row| {
+                            let memo = if store.is_cache() {
+                                memo_hit(index, &row.memo)?
+                            } else {
+                                None
+                            };
+                            Ok::<_, io::Error>((memo, row))
+                        })
                         .transpose()?
-                        // A build that keeps the unit itself needs its memo.
-                        .filter(|(memo, row)| memo.is_some() || (!keep_unit && row.made.is_some()))
+                        // A build that keeps the unit itself needs its memo; a
+                        // Place build defers skipped recipe-walk instances.
+                        .filter(|(memo, row)| memo.is_some() || (can_defer && row.made.is_some()))
                 }
                 _ => None,
             };
+            if let Some((_, row)) = &row {
+                for &file in &row.files {
+                    used_prev_files[file as usize] = true;
+                }
+            }
             kept.push(row);
         }
         drop(previous);
@@ -90,53 +123,90 @@ impl CheckProduct {
         );
         drop(phase);
         let phase = crate::meter::trace::span("release unit sources");
-        let anchored = instances
-            .iter()
-            .zip(&kept)
-            .map(|(identity, kept)| match kept {
-                Some(_) => Ok(Vec::new()),
-                None => materialized.get(identity).anchored_items(),
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        let mut deferred: FxHashMap<usize, crate::instances::InstanceBody> = FxHashMap::default();
+        let mut anchored = Vec::with_capacity(instances.len());
+        for (idx, (identity, kept)) in instances.iter().zip(&kept).enumerate() {
+            if kept.is_some() {
+                anchored.push(Vec::new());
+                continue;
+            }
+            let body = match materialized.get_opt(identity) {
+                Some(body) => body,
+                None => {
+                    let built = self
+                        .materialize_recipe_instance(identity, materialized)
+                        .map_err(NativeStop::Instances)?;
+                    deferred.entry(idx).or_insert(built)
+                }
+            };
+            anchored.push(body.anchored_items()?);
+        }
         let items = anchored.iter().flatten().cloned().collect::<Vec<_>>();
         let map = self.native_sources(&items)?;
         drop(items);
         let sources = map.positions();
-        let mut rows: BTreeMap<Arc<str>, ContentHash> = source_rows(&map)?
-            .into_iter()
-            .map(|row| (row.path, row.digest))
-            .collect();
-        for (path, digest, _) in kept.iter().flatten().flat_map(|(_, row)| &row.files) {
-            if *rows.entry(Arc::clone(path)).or_insert(*digest) != *digest {
-                return Err(NativeStop::Entry(
-                    "conflicting contents for a source file".into(),
-                ));
-            }
+        let mut seen_rows: FxHashMap<Arc<str>, ContentHash> = FxHashMap::default();
+        for row in source_rows(&map)? {
+            seen_rows.insert(row.path, row.digest);
         }
+        // Interned file table for the next `ReleaseTable` generation, with
+        // remapping from `previous_files` and from `map.files`.
+        let mut next_files: Vec<(Arc<str>, ContentHash, bool)> = Vec::new();
+        let mut next_file_index: FxHashMap<(Arc<str>, ContentHash, bool), u32> =
+            FxHashMap::default();
+        let mut intern_file = |entry: (Arc<str>, ContentHash, bool)| -> u32 {
+            if let Some(&idx) = next_file_index.get(&entry) {
+                return idx;
+            }
+            let idx = next_files.len() as u32;
+            next_file_index.insert(entry.clone(), idx);
+            next_files.push(entry);
+            idx
+        };
+        let mut prev_to_next = vec![u32::MAX; previous_files.len()];
+        for (old_idx, ((path, digest, requested), used)) in
+            previous_files.into_iter().zip(used_prev_files).enumerate()
+        {
+            if !used {
+                continue;
+            }
+            match seen_rows.get(&path) {
+                Some(existing) if *existing != digest => {
+                    return Err(NativeStop::Entry(
+                        "conflicting contents for a source file".into(),
+                    ));
+                }
+                Some(_) => (),
+                None => {
+                    seen_rows.insert(Arc::clone(&path), digest);
+                }
+            }
+            prev_to_next[old_idx] = intern_file((path, digest, requested));
+        }
+        let rows: BTreeMap<Arc<str>, ContentHash> = seen_rows.into_iter().collect();
         let files = index.map(|_| file_digests(&map)).transpose()?;
-        let paths: Vec<Arc<str>> = map
+        let map_to_next: Vec<u32> = map
             .files
             .iter()
-            .map(|file| Arc::from(file.path.as_str()))
+            .map(|file| {
+                let path: Arc<str> = Arc::from(file.path.as_str());
+                let requested = request.contains_key(&*path);
+                intern_file((path, file.digest, requested))
+            })
             .collect();
         // The files a prepared unit's anchored items are in.
-        let unit_files = |anchored: &[DefPath]| {
+        let unit_files = |anchored: &[DefPath]| -> Box<[u32]> {
             let mut at = anchored
                 .iter()
-                .filter_map(|item| map.items.get(item).map(|binding| binding.file))
+                .filter_map(|item| {
+                    map.items
+                        .get(item)
+                        .map(|binding| map_to_next[binding.file as usize])
+                })
                 .collect::<Vec<_>>();
             at.sort_unstable();
             at.dedup();
-            at.into_iter()
-                .map(|file| {
-                    let path = &paths[file as usize];
-                    (
-                        Arc::clone(path),
-                        map.files[file as usize].digest,
-                        request.contains_key(&**path),
-                    )
-                })
-                .collect::<Vec<_>>()
+            at.into_boxed_slice()
         };
         let unit_row = |instance: &crate::instances::InstanceBody,
                         anchored: &[DefPath],
@@ -158,36 +228,54 @@ impl CheckProduct {
         let mut codes = BTreeMap::new();
         let mut memos = BTreeMap::new();
         let mut raw_bodies = BTreeMap::new();
-        let mut next = std::collections::HashMap::new();
-        for ((identity, anchored), kept) in instances.iter().zip(&anchored).zip(kept) {
-            let instance = materialized.get(identity);
+        let mut deferred_bodies: FxHashMap<
+            ContentHash,
+            (Identity, Arc<crate::instances::RecipeWalk>),
+        > = FxHashMap::default();
+        let mut next = FxHashMap::with_capacity_and_hasher(instances.len(), Default::default());
+        for (idx, ((identity, anchored), kept)) in
+            instances.iter().zip(&anchored).zip(kept).enumerate()
+        {
             match kept {
-                Some((Some(memo), row)) => {
+                Some((Some(memo), mut row)) => {
+                    for file in &mut row.files {
+                        *file = prev_to_next[*file as usize];
+                    }
                     memos.insert(identity.clone(), (row.memo, memo));
                     next.insert(identity.clone(), row);
                     continue;
                 }
-                Some((None, row)) => {
+                Some((None, mut row)) => {
+                    for file in &mut row.files {
+                        *file = prev_to_next[*file as usize];
+                    }
                     let made = row
                         .made
                         .as_ref()
                         .expect("a kept row without a memo was made");
-                    raw_bodies.insert(
-                        made.code.body.hash,
-                        (instance.code.clone(), Arc::clone(&made.bytes)),
-                    );
+                    let prior = materialized
+                        .recipe_prior
+                        .as_ref()
+                        .expect("deferred kept row has a recipe walk");
+                    deferred_bodies
+                        .insert(made.code.body.hash, (identity.clone(), Arc::clone(prior)));
                     codes.insert(identity.clone(), made.code);
                     next.insert(identity.clone(), row);
                     continue;
                 }
                 None => (),
             }
+            let instance = materialized
+                .get_opt(identity)
+                .unwrap_or_else(|| &deferred[&idx]);
             let keep_unit = preparation != UnitPreparation::Place || identity == entry;
             let factory = factory_of(identity);
             let memo = match (index, &files) {
                 (Some(index), Some(files)) if identity != entry && factory.is_none() => {
                     let key = memo_key(identity, instance, anchored, &map, files)?;
-                    if let Some(memo) = memo_hit(index, &key)? {
+                    if store.is_cache()
+                        && let Some(memo) = memo_hit(index, &key)?
+                    {
                         memos.insert(identity.clone(), (key, memo));
                         if reusable {
                             next.insert(identity.clone(), unit_row(instance, anchored, key, None));
@@ -258,16 +346,12 @@ impl CheckProduct {
                 )
             };
             let annex = Arc::new(annex);
-            // A Place keeps only its entry's unit, but every unit's encoded
-            // annex stays in the table so the next edit's publication reuses it.
+            // A Place keeps only its entry's unit; each other unit's body/annex
+            // refs stay in the table so the next edit reuses them without bytes.
             if let Some(key) = memo.filter(|_| reusable) {
-                let made = Made {
-                    code,
-                    bytes: Arc::clone(&annex_bytes),
-                };
                 next.insert(
                     identity.clone(),
-                    unit_row(instance, anchored, key, Some(made)),
+                    unit_row(instance, anchored, key, Some(Made { code })),
                 );
             }
             raw_bodies.insert(code.body.hash, (instance.code.clone(), annex_bytes));
@@ -295,13 +379,7 @@ impl CheckProduct {
         let addresses = if let Some(table) = table.as_deref_mut() {
             if reusable {
                 crate::meter::trace::count("release table rows", next.len() as u64);
-                crate::meter::trace::count(
-                    "release table annex bytes",
-                    next.values()
-                        .filter_map(|row| row.made.as_ref())
-                        .map(|made| made.bytes.len() as u64)
-                        .sum(),
-                );
+                table.files = next_files;
                 table.rows = next;
             }
             if !table
@@ -310,7 +388,7 @@ impl CheckProduct {
                 .is_some_and(|groups| groups.update(instances, materialized))
             {
                 table.groups = Some(
-                    super::recipe_groups::Groups::new(entry, instances, materialized)
+                    super::recipe_groups::Groups::new(roots, instances, materialized)
                         .ok_or_else(invalid)?,
                 );
             }
@@ -321,7 +399,7 @@ impl CheckProduct {
                 ..
             } = table;
             let plan = &plan.as_ref().unwrap().plan;
-            let mut seen = std::collections::HashMap::new();
+            let mut seen = FxHashMap::with_capacity_and_hasher(classes.len(), Default::default());
             for (hash, bytes) in plan.frames() {
                 let class = match classes.remove(&hash) {
                     Some(class) => class,
@@ -366,6 +444,7 @@ impl CheckProduct {
             groups,
             inline_groups,
             raw_bodies,
+            deferred_bodies,
             addresses,
             files: rows
                 .into_iter()

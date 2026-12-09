@@ -8,6 +8,7 @@ use super::*;
 pub(crate) struct Walk<'s> {
     pub resolver: Resolver,
     pub instances: &'s mut InstanceSet,
+    pub recipe_prior: Option<&'s RecipeWalk>,
 }
 /// What one instance's walk found, merged into the set by [`InstanceSet::merge`].
 pub(crate) enum Stepped {
@@ -17,6 +18,12 @@ pub(crate) enum Stepped {
     Table {
         entry: u32,
         closures: Vec<Arc<hirsel_core_ir::Closure>>,
+        children: Vec<Identity>,
+    },
+    /// An unchanged recipe instance: its summary entry in `recipe_prior`.
+    RecipeTable {
+        entry: u32,
+        target_inputs: bool,
         children: Vec<Identity>,
     },
     /// An instance walked over instance records: its key and store, its
@@ -61,6 +68,15 @@ impl InstanceSet {
             } => {
                 resolver.add_closures(&closures);
                 self.table.insert(key.clone(), entry);
+                children
+            }
+            Stepped::RecipeTable {
+                entry,
+                target_inputs,
+                children,
+            } => {
+                self.target_inputs |= target_inputs;
+                self.recipe_table.insert(key.clone(), entry);
                 children
             }
             Stepped::Record { key: at, hit, made } => {
@@ -129,18 +145,20 @@ impl CheckProduct {
         resolver: &mut Resolver,
     ) -> Result<Vec<Identity>, InstanceStop> {
         let stepped =
-            self.instance_prepare(key, limit, instances, records, resolver, &|_, _| {})?;
+            self.instance_prepare(key, limit, instances, records, None, resolver, &|_, _| {})?;
         Ok(instances.merge(resolver, key, stepped))
     }
     /// Walk one instance: its record on a hit, else its materialised body
     /// (both when the set materialises hits). It reads `instances`' settings
     /// and `resolver`, and changes neither; [`InstanceSet::merge`] adds it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn instance_prepare(
         &self,
         key: &Identity,
         limit: usize,
         instances: &InstanceSet,
         records: Option<(&Records, Expand<'_>)>,
+        recipe_prior: Option<&RecipeWalk>,
         resolver: &Resolver,
         observe: &(dyn Fn(&Identity, &'static str) + Sync),
     ) -> Result<Stepped, InstanceStop> {
@@ -155,6 +173,23 @@ impl CheckProduct {
                     definition: key.definition.clone(),
                     message: "foreign code requires a native build".into(),
                 });
+            }
+            if records.is_none()
+                && let Some(prior) = recipe_prior
+                && let Some(idx) = prior.lookup(key)
+            {
+                let target = instances
+                    .target
+                    .unwrap_or_else(|| crate::reachability::default_target().into());
+                let entry = prior.entry(idx as usize);
+                if self.recipe_entry_valid(key, entry, prior, instances, target)? {
+                    observe(key, "recipe-table");
+                    return Ok(Stepped::RecipeTable {
+                        entry: idx,
+                        target_inputs: entry.target_inputs,
+                        children: prior.children_of(idx),
+                    });
+                }
             }
             if let Some((_, expand)) = records
                 && let Some(i) = expand.entry(key)
@@ -290,12 +325,24 @@ impl CheckProduct {
                 (own != Some(ContentHash::default())).then(|| (key.clone(), own, target));
             let share = memo_key.as_ref();
             let make = || -> Result<Materialised, InstanceStop> {
-                let arguments = resolver.arguments(key).map_err(|hash| {
-                    input(format!(
-                        "no closure {} reached this instance",
-                        hirsel_core_ir::symbol(hash)
-                    ))
-                })?;
+                let owned_args: Vec<Arc<hirsel_core_ir::Closure>> = key
+                    .closures
+                    .iter()
+                    .map(|&hash| {
+                        resolver
+                            .get(hash)
+                            .cloned()
+                            .or_else(|| recipe_prior.and_then(|prior| prior.closures.decode(hash)))
+                            .ok_or_else(|| {
+                                input(format!(
+                                    "no closure {} reached this instance",
+                                    hirsel_core_ir::symbol(hash)
+                                ))
+                            })
+                    })
+                    .collect::<Result<_, _>>()?;
+                let arguments: Vec<&hirsel_core_ir::Closure> =
+                    owned_args.iter().map(|c| &**c).collect();
                 // A resident compiler retains both code and its representation.
                 crate::working_sets::MATERIALISED.get_or(memo_key.clone(), || {
                     materialise(
@@ -408,6 +455,11 @@ impl CheckProduct {
                         .iter()
                         .map(|(_, identity)| identity.clone())
                         .collect::<BTreeSet<_>>();
+                    let from_image =
+                        product.is_some() && !self.definitions.contains_key(&key.definition);
+                    let has_computed = product
+                        .as_ref()
+                        .is_some_and(|p| !p.check.computed.is_empty());
                     let body = InstanceBody {
                         product: product.clone(),
                         pass,
@@ -421,6 +473,11 @@ impl CheckProduct {
                         described,
                         externals,
                         values,
+                        own,
+                        from_image,
+                        has_computed,
+                        is_placement: placement.is_some(),
+                        target_inputs,
                     };
                     observe(key, "dependencies");
                     Ok(Made {

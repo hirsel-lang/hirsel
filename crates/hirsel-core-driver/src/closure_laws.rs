@@ -705,3 +705,175 @@ fn coded(a: Bytes, b: Bytes) -> Order {
     });
     assert_eq!(plain, coded);
 }
+
+fn check_two_file_app(
+    main_src: &str,
+    helper_src: &str,
+    dir: &Path,
+    driver: &mut Driver,
+) -> (Arc<CheckProduct>, DefPath) {
+    let app = dir.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("main.hirsel"), main_src).unwrap();
+    std::fs::write(app.join("helper.hirsel"), helper_src).unwrap();
+    let libraries = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let request = CheckRequest::program(&app, &libraries, &dir.join("store")).unwrap();
+    let entry = request.entry.clone().unwrap();
+    let product = driver.check(request, &mut Meter::new(false)).unwrap();
+    (product, entry)
+}
+
+/// Incremental recipe walk + durable-store release-table reuse across dev edits.
+/// Law: with `finish_dev_materialisation()` clearing decoded bodies and closures
+/// between requests, warm edits reuse unchanged instances and release units while
+/// producing the exact same reached closure and published Place recipe root as a
+/// completely cold driver and cold store — including across body edits, generic
+/// specialization changes, computed-constant edits, line shifts, pack-chunk
+/// misses (deferred body materialization), and refusal/recovery.
+#[test]
+fn incremental_recipe_walk_and_place_publication_match_fresh_across_edits() {
+    let warm_dir = tempfile::tempdir().unwrap();
+    let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+    let durable_store = crate::code_store::CodeStore::new(warm_dir.path().join("code"));
+    let warm_options = crate::test_fixtures::native_options(
+        hirsel_compiler_id::IDENTITY,
+        Backend::Cranelift,
+        warm_dir.path(),
+    );
+
+    let cold_publish = |main_src: &str, helper_src: &str| {
+        let cold_dir = tempfile::tempdir().unwrap();
+        let mut cold_driver = Driver::new(hirsel_compiler_id::IDENTITY);
+        let (product, entry) =
+            check_two_file_app(main_src, helper_src, cold_dir.path(), &mut cold_driver);
+        assert!(product.accepted(), "{:?}", product.diagnostics);
+        let options = crate::test_fixtures::native_options(
+            hirsel_compiler_id::IDENTITY,
+            Backend::Cranelift,
+            cold_dir.path(),
+        );
+        let reached = product.reachable_recipe(&entry, &options).unwrap();
+        let instances = reached.require().unwrap().to_vec();
+        let store = crate::code_store::CodeStore::new(cold_dir.path().join("code"));
+        let place = product
+            .publish_place_release(&entry, &reached, &options, &store, 0)
+            .unwrap();
+        (instances, place.root())
+    };
+
+    let helper_base = r#"
+pub fn tag[T]() -> u64 { 7u64 }
+pub fn bump(x: u64) -> u64 { x + 1u64 }
+pub fn scale(x: u64) -> u64 { x + main.LIMIT }
+"#;
+    let main_base = r#"
+pub const LIMIT: u64 = 10u64
+fn main() -> Result[(), ()] {
+    let v = helper.bump(helper.scale(helper.tag::[u8]()))
+    assert(v > 0u64)
+    Ok(())
+}
+"#;
+    let main_body_edit = main_base.replace("assert(v > 0u64)", "assert(v > 1u64)");
+    let main_generic_edit = main_body_edit.replace("helper.tag::[u8]()", "helper.tag::[u16]()");
+    let main_const_edit = main_generic_edit.replace("LIMIT: u64 = 10u64", "LIMIT: u64 = 42u64");
+    let main_line_shift = format!("\n\n\n{main_const_edit}");
+    let main_refused = "fn main() -> Result[(), ()] { let x: u64 = true; Ok(()) }\n";
+
+    let steps: [(&str, &str, &str, bool); 5] = [
+        ("initial", main_base, helper_base, false),
+        ("body edit", &main_body_edit, helper_base, true),
+        ("generic edit", &main_generic_edit, helper_base, true),
+        ("const edit", &main_const_edit, helper_base, true),
+        ("line shift", &main_line_shift, helper_base, true),
+    ];
+
+    for (label, main_src, helper_src, expect_reuse) in steps {
+        let (cold_instances, cold_root) = cold_publish(main_src, helper_src);
+        let dev = crate::working_sets::DevRequest::begin();
+        crate::meter::trace::begin();
+        let (product, entry) =
+            check_two_file_app(main_src, helper_src, warm_dir.path(), &mut driver);
+        assert!(product.accepted(), "{label}: {:?}", product.diagnostics);
+        let reached = product.reachable_recipe(&entry, &warm_options).unwrap();
+        let warm_instances = reached.require().unwrap().to_vec();
+        let recipe_hits = reached.materialized.recipe_table.len();
+        let place = product
+            .publish_place_release(&entry, &reached, &warm_options, &durable_store, 0)
+            .unwrap();
+        let kept_units = crate::meter::trace::work("release units kept");
+        let warm_root = place.root();
+        drop(place);
+        drop(reached);
+        crate::working_sets::finish_dev_materialisation();
+        drop(dev);
+
+        assert_eq!(warm_instances, cold_instances, "{label}: instances");
+        assert_eq!(warm_root, cold_root, "{label}: place root");
+        if expect_reuse {
+            assert!(recipe_hits > 0, "{label}: expected recipe walk hits");
+            assert!(
+                kept_units > 0,
+                "{label}: expected durable-store release units kept"
+            );
+        }
+    }
+
+    // Durable pack-chunk miss with warm RecipeWalk + ReleaseTable: forces
+    // deferred body materialization (`materialize_from_walk`) for every skipped
+    // instance, and the resulting recipe must still admit cleanly.
+    let (cold_instances, cold_root) = cold_publish(&main_line_shift, helper_base);
+    let fresh_store = crate::code_store::CodeStore::new(warm_dir.path().join("fresh-code"));
+    {
+        let dev = crate::working_sets::DevRequest::begin();
+        let (product, entry) =
+            check_two_file_app(&main_line_shift, helper_base, warm_dir.path(), &mut driver);
+        let reached = product.reachable_recipe(&entry, &warm_options).unwrap();
+        assert!(
+            !reached.materialized.recipe_table.is_empty(),
+            "pack-miss check must exercise deferred recipe_table entries"
+        );
+        let place = product
+            .publish_place_release(&entry, &reached, &warm_options, &fresh_store, 0)
+            .unwrap();
+        assert_eq!(reached.require().unwrap(), cold_instances.as_slice());
+        assert_eq!(place.root(), cold_root, "pack-miss root");
+        let admitted = crate::code_admission::admit_local(
+            warm_options.compiler,
+            &fresh_store,
+            place.root(),
+            &crate::code_admission::limits::local_admission_limits(),
+            &crate::code_admission::NativeSemantics,
+        )
+        .unwrap();
+        assert_eq!(admitted.root(), cold_root);
+        crate::working_sets::finish_dev_materialisation();
+        drop(dev);
+    }
+
+    // Refusal followed by recovery must keep warm == cold exact.
+    {
+        let dev = crate::working_sets::DevRequest::begin();
+        let (bad, entry) =
+            check_two_file_app(main_refused, helper_base, warm_dir.path(), &mut driver);
+        let reached = bad.reachable_recipe(&entry, &warm_options).unwrap();
+        assert!(!reached.accepted(), "broken edit must be refused");
+        crate::working_sets::finish_dev_materialisation();
+        drop(dev);
+    }
+    {
+        let (cold_instances, cold_root) = cold_publish(main_base, helper_base);
+        let dev = crate::working_sets::DevRequest::begin();
+        let (product, entry) =
+            check_two_file_app(main_base, helper_base, warm_dir.path(), &mut driver);
+        assert!(product.accepted(), "recovery: {:?}", product.diagnostics);
+        let reached = product.reachable_recipe(&entry, &warm_options).unwrap();
+        let place = product
+            .publish_place_release(&entry, &reached, &warm_options, &durable_store, 0)
+            .unwrap();
+        assert_eq!(reached.require().unwrap(), cold_instances.as_slice());
+        assert_eq!(place.root(), cold_root, "recovery root");
+        crate::working_sets::finish_dev_materialisation();
+        drop(dev);
+    }
+}

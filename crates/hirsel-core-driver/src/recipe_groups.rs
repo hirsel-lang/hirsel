@@ -1,10 +1,11 @@
 //! The previous resident build's release units and canonical recipe groups.
 
-use crate::instances::{Adapter, CodeSignatures, InstanceBody, InstanceSet};
+use crate::instances::{Adapter, CodeSignatures, InstanceMeta, InstanceSet};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::{BodyRef, InlineGroup};
 use hirsel_core_ir::{Identity, address::GroupPlan};
-use std::collections::{BTreeMap, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// What one entry's last local publication prepared, so the next one
@@ -15,9 +16,11 @@ use std::sync::Arc;
 pub(crate) struct ReleaseTable {
     /// The package image the rows were prepared over.
     pub(super) image: Option<ContentHash>,
-    pub(super) rows: HashMap<Identity, UnitRow>,
+    /// Interned source files referenced by `rows`: `(path, digest, requested)`.
+    pub(super) files: Vec<(Arc<str>, ContentHash, bool)>,
+    pub(super) rows: FxHashMap<Identity, UnitRow>,
     /// Each group frame's class: its inline row, or none for a group object.
-    pub(super) classes: HashMap<ContentHash, Option<InlineGroup>>,
+    pub(super) classes: FxHashMap<ContentHash, Option<InlineGroup>>,
     pub(super) groups: Option<Groups>,
 }
 
@@ -32,44 +35,32 @@ pub(super) struct UnitRow {
     pub(super) function: hirsel_core_ir::FuncId,
     pub(super) values: crate::instances::Bindings,
     pub(super) value_hashes: Vec<ContentHash>,
-    /// Each file its anchored items are in: path, digest, and whether the
-    /// request supplied it (else the package image did).
-    pub(super) files: Vec<(Arc<str>, ContentHash, bool)>,
+    /// Indices into `ReleaseTable::files` for the files its anchored items are in.
+    pub(super) files: Box<[u32]>,
     pub(super) memo: ContentHash,
-    /// Its body and encoded annex, unless its unit came from the unit index.
+    /// Its body and annex refs, unless its unit came from the unit index.
     pub(super) made: Option<Made>,
 }
 
-/// A prepared unit's code and encoded annex. No decoded annex is kept: a
-/// build that keeps units takes a kept unit from the unit index instead.
+/// A prepared unit's code reference. Neither the body nor the encoded annex
+/// bytes are kept in RAM: unchanged pack chunks are republished by hash, and
+/// any dirty chunk re-materializes deferred siblings on demand.
 pub(super) struct Made {
     pub(super) code: BodyRef,
-    pub(super) bytes: Arc<[u8]>,
 }
 
 impl UnitRow {
-    /// Whether `instance` has this row's inputs, with `request` the digest of
-    /// each file the request supplies. An image file's digest is the image's,
-    /// which the table names.
-    pub(super) fn holds(
-        &self,
-        instance: &InstanceBody,
-        request: &BTreeMap<&str, ContentHash>,
-    ) -> bool {
+    /// Whether `instance` has this row's inputs, with `valid_files[i]`
+    /// precomputed against the current request's file digests.
+    pub(super) fn holds(&self, instance: InstanceMeta<'_>, valid_files: &[bool]) -> bool {
         // An unframed definition has no record yet to compare.
         self.record != Some(ContentHash::default())
-            && record(instance) == self.record
+            && instance.record == self.record
             && instance.body == self.body
             && instance.function == self.function
-            && instance.values == self.values
+            && *instance.values == self.values
             && instance.signatures.values == self.value_hashes
-            && self
-                .files
-                .iter()
-                .all(|(path, digest, requested)| match request.get(&**path) {
-                    Some(now) => now == digest,
-                    None => !requested,
-                })
+            && self.files.iter().all(|&file| valid_files[file as usize])
     }
 }
 
@@ -82,31 +73,29 @@ pub(crate) struct Groups {
 
 struct Row {
     record: Option<ContentHash>,
+    body: ContentHash,
     slots: Arc<[Identity]>,
     signatures: Arc<CodeSignatures>,
     adapters: Arc<[Adapter]>,
 }
 
-fn record(body: &InstanceBody) -> Option<ContentHash> {
-    body.product.as_ref().map(|product| product.record)
-}
-
 impl Groups {
     pub(super) fn new(
-        entry: &Identity,
+        roots: &[Identity],
         instances: &[Identity],
         materialized: &InstanceSet,
     ) -> Option<Self> {
-        let plan = materialized.group_plan(entry, instances)?;
+        let plan = materialized.group_plan(roots, instances)?;
         let rows = instances
             .iter()
             .map(|identity| {
-                let body = materialized.get(identity);
+                let meta = materialized.meta(identity);
                 Row {
-                    record: record(body),
-                    slots: body.slots.clone(),
-                    signatures: body.signatures.clone(),
-                    adapters: body.adapters.clone(),
+                    record: meta.record,
+                    body: meta.body,
+                    slots: Arc::clone(meta.slots),
+                    signatures: Arc::clone(meta.signatures),
+                    adapters: Arc::clone(meta.adapters),
                 }
             })
             .collect();
@@ -128,31 +117,34 @@ impl Groups {
         }
         let mut changed = Vec::new();
         for (i, (identity, row)) in instances.iter().zip(&self.rows).enumerate() {
-            let body = materialized.get(identity);
-            let live = record(body);
+            let meta = materialized.meta(identity);
+            let live = meta.record;
             // A constant's value can change under an unchanged record; the
-            // signatures carry the value hashes the group binds.
+            // signatures carry the value hashes the group binds. Placement
+            // adapters have `record == None`, so compare `body` too.
             if live == row.record
                 && live != Some(ContentHash::default())
-                && body.signatures.values == row.signatures.values
+                && meta.body == row.body
+                && meta.signatures.values == row.signatures.values
             {
                 continue;
             }
-            if body.slots != row.slots
-                || body.signatures != row.signatures
-                || body.adapters != row.adapters
+            if *meta.slots != row.slots
+                || *meta.signatures != row.signatures
+                || *meta.adapters != row.adapters
             {
                 return false;
             }
-            changed.push((i, identity, body.body, &body.signatures.values, live));
+            changed.push((i, identity, meta.body, &meta.signatures.values, live));
         }
         self.plan.update(
             changed
                 .iter()
                 .map(|(_, identity, body, values, _)| (*identity, *body, &values[..])),
         );
-        for (i, _, _, _, live) in changed {
+        for (i, _, body, _, live) in changed {
             self.rows[i].record = live;
+            self.rows[i].body = body;
         }
         true
     }

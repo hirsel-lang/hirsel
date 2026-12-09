@@ -3,6 +3,7 @@
 use super::*;
 use crate::code_admission::{AdmittedModule, AssemblyUnit, BodySource, ExportClosure};
 use hirsel_core_ir::{Callee, Inst, Terminator};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Copy, Clone, PartialEq)]
 enum Helper {
@@ -102,6 +103,22 @@ pub(super) fn project(
     let mut retained = retained;
     let prior = retained.as_deref_mut().map(std::mem::take);
     let mut next = Helpers::default();
+    let mut by_address =
+        FxHashMap::with_capacity_and_hasher(serving.addresses.len(), Default::default());
+    let out_addresses = Arc::make_mut(&mut out.addresses);
+    for (id, &at) in serving.addresses.iter() {
+        by_address.insert(at, id);
+        if !serving.units.contains_key(id) {
+            out_addresses.insert(id.clone(), at);
+        }
+    }
+    let mut callers: FxHashMap<ContentHash, Vec<&Identity>> =
+        FxHashMap::with_capacity_and_hasher(serving.units.len(), Default::default());
+    for (id, unit) in &serving.units {
+        for &dep in &unit.dependencies {
+            callers.entry(dep).or_default().push(id);
+        }
+    }
     let mut project = |helper| {
         project_helper(
             helper,
@@ -109,6 +126,8 @@ pub(super) fn project(
             placement,
             toolchain,
             serving,
+            &by_address,
+            &callers,
             source,
             out,
             (prior.as_ref(), &mut next),
@@ -125,12 +144,15 @@ pub(super) fn project(
     Ok(helpers)
 }
 
-fn project_helper(
+#[expect(clippy::too_many_arguments, reason = "shared reverse-callgraph index")]
+fn project_helper<'a>(
     helper: Helper,
-    [main, preflight]: [&Identity; 2],
+    [main, preflight]: [&'a Identity; 2],
     placement: &wire::Placement,
     toolchain: &[hirsel_core_ids::PackageId],
-    serving: &ExportClosure<()>,
+    serving: &'a ExportClosure<()>,
+    by_address: &FxHashMap<ContentHash, &'a Identity>,
+    callers: &FxHashMap<ContentHash, Vec<&'a Identity>>,
     source: &Arc<BodySource>,
     out: &mut ExportClosure<AdmittedModule>,
     (prior, next): (Option<&Helpers>, &mut Helpers),
@@ -146,13 +168,6 @@ fn project_helper(
         .find(|(_, name)| crate::placement::runner_member(&id.definition, name, checked))
         .map(|(role, _)| role == helper)
     };
-    let by_address: BTreeMap<_, _> = serving.addresses.iter().map(|(id, at)| (*at, id)).collect();
-    let mut callers = BTreeMap::<_, Vec<_>>::new();
-    for (id, unit) in &serving.units {
-        for dep in &unit.dependencies {
-            callers.entry(*dep).or_default().push(id);
-        }
-    }
     let mut changed = BTreeSet::new();
     let mut pending = vec![main, factory];
     pending.extend(serving.units.keys().filter(|id| predicate(id).is_some()));
@@ -160,7 +175,7 @@ fn project_helper(
         if changed.insert(id)
             && let Some(parents) = callers.get(&serving.addresses[id])
         {
-            pending.extend(parents);
+            pending.extend(parents.iter().copied());
         }
     }
     let scope = key(
@@ -176,15 +191,8 @@ fn project_helper(
     if matches!(helper, Helper::Prepare) {
         pending.push(preflight);
     }
-    let mut seen = BTreeSet::new();
+    let mut seen = FxHashSet::default();
     let addresses = Arc::make_mut(&mut out.addresses);
-    addresses.extend(
-        serving
-            .addresses
-            .iter()
-            .filter(|(id, _)| !serving.units.contains_key(*id))
-            .map(|(id, at)| (id.clone(), *at)),
-    );
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
             continue;

@@ -49,6 +49,7 @@ pub(crate) struct RecipeGraph {
     rows: rustc_hash::FxHashMap<DefPath, crate::reach::Row>,
     graph: Arc<Graph>,
     counts: (usize, usize),
+    walk: Option<Arc<crate::instances::RecipeWalk>>,
 }
 
 impl RecipeGraph {
@@ -161,7 +162,10 @@ impl Reachable<'_> {
         let reason = recording_refusal(entry, function);
         // Reach records decide the refusal. Read the checked bodies for its
         // site only, so cached call sites never outlive the current source.
-        let fresh = if self.reach.is_some() || !self.materialized.hits.is_empty() {
+        let fresh = if self.reach.is_some()
+            || !self.materialized.hits.is_empty()
+            || !self.materialized.recipe_table.is_empty()
+        {
             let limit = self.require()?.len() + self.materialized.foreign.len();
             Some(product.reachable(entry, limit)?)
         } else {
@@ -623,8 +627,19 @@ impl CheckProduct {
         target: Option<hirsel_core_layout::Target>,
         store_teardown: bool,
     ) -> io::Result<Reachable<'_>> {
-        let (mut materialized, instances) =
-            self.walk_instances_with_teardown(entry, limit, records, target, store_teardown);
+        let prior_walk = recipe_record
+            .as_deref()
+            .and_then(|r| r.as_ref())
+            .and_then(|r| r.walk.clone());
+        let (mut materialized, instances, next_walk) = self.walk_instances_with_teardown(
+            entry,
+            limit,
+            records,
+            prior_walk.as_ref(),
+            recipe_record.is_some(),
+            target,
+            store_teardown,
+        );
         let image_directory = self.image.as_ref().map(|i| i.directory()).transpose()?;
         let constants = match records.and_then(|(_, p, _)| p) {
             Some((_, _, constants)) => constants.to_vec(),
@@ -905,22 +920,26 @@ impl CheckProduct {
                 })
             })
             .transpose()?;
-        if let (Some(record), Some(rows), Some(graph), Ok(instances)) =
-            (recipe_record, recipe_rows, &graph, &instances)
+        if let (Some(record), Some(graph), Ok(instances)) = (recipe_record, &graph, &instances)
             && clean
             && diagnostics.is_empty()
             && incomplete.is_empty()
             && resources.is_empty()
             && first_stops.is_empty()
         {
-            *record = Some(RecipeGraph {
-                target,
-                instances: instances.clone(),
-                constants,
-                rows,
-                graph: Arc::clone(graph),
-                counts: (bodies_len, declarations_len),
-            });
+            if let Some(rows) = recipe_rows {
+                *record = Some(RecipeGraph {
+                    target,
+                    instances: instances.clone(),
+                    constants,
+                    rows,
+                    graph: Arc::clone(graph),
+                    counts: (bodies_len, declarations_len),
+                    walk: next_walk,
+                });
+            } else if let Some(existing) = record.as_mut() {
+                existing.walk = next_walk;
+            }
         }
         Ok(Reachable {
             bodies: bodies_len,

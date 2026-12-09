@@ -397,6 +397,7 @@ impl CheckProduct {
             groups,
             inline_groups,
             mut raw_bodies,
+            mut deferred_bodies,
             addresses,
             files,
         } = self.release_units(
@@ -460,7 +461,7 @@ impl CheckProduct {
         let mut exports = vec![Export::serve(
             entry.clone(),
             addresses[&entry],
-            reached.materialized.get(&entry).signatures.own,
+            reached.materialized.meta(&entry).signatures.own,
             serve,
         )];
         self.walk_program_exports(
@@ -480,22 +481,49 @@ impl CheckProduct {
                     let adapter =
                         hirsel_code_admission::placement::replay_adapter_identity(&identity);
                     let target = hirsel_core_layout::Target::from_triple(&options.target);
+                    let retain = crate::working_sets::retaining();
+                    let replay_slot = if retain {
+                        let key = crate::native::key(
+                            "hirsel.replay-walk.v1",
+                            &(
+                                self.environment,
+                                self.image.as_ref().map(|i| i.identity),
+                                &adapter,
+                                options.instance_limit,
+                                &options.target,
+                            ),
+                        )?;
+                        Some(
+                            crate::working_sets::REPLAY_WALKS
+                                .get_or(Some(key), || Ok::<_, io::Error>(Arc::default()))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let prior_walk = replay_slot
+                        .as_ref()
+                        .and_then(|slot| slot.lock().unwrap().clone());
                     replay_instances =
                         crate::instances::InstanceSet::for_reach().for_target(target);
-                    let instances = self
-                        .instances_observed(
-                            [adapter.clone()],
-                            options.instance_limit,
-                            &mut replay_instances,
-                            None,
-                            false,
-                            hirsel_guard::jobs(),
-                            &|_, _| {},
-                        )
-                        .map_err(|e| NativeStop::Entry(e.to_string()))?;
+                    let (instances, next_walk) = self.instances_observed_recipe(
+                        [adapter.clone()],
+                        options.instance_limit,
+                        &mut replay_instances,
+                        None,
+                        prior_walk.as_ref(),
+                        retain,
+                        false,
+                        hirsel_guard::jobs(),
+                        &|_, _| {},
+                    );
+                    let instances = instances.map_err(|e| NativeStop::Entry(e.to_string()))?;
                     if !replay_instances.foreign.is_empty() || !instances.contains(&identity) {
                         return Err(NativeStop::Entry("invalid offline Replay closure".into()));
                     }
+                    if let (Some(slot), Some(next_walk)) = (replay_slot, next_walk) {
+                        *slot.lock().unwrap() = Some(next_walk);
+                    }
+                    let replay_index = Memos::open(options, &adapter, store)?;
                     materialized = &replay_instances;
                     self.release_instance_units(
                         &[identity.clone(), adapter],
@@ -503,7 +531,7 @@ impl CheckProduct {
                         materialized,
                         store,
                         Some(RootAnnex::Export(meta)),
-                        None,
+                        replay_index.as_ref(),
                         preparation,
                         options.coverage.as_ref(),
                     )?
@@ -524,7 +552,7 @@ impl CheckProduct {
                     role: role.clone(),
                     address: released.addresses[&identity],
                     signature: Export::signature(
-                        reached.materialized.get(&identity).signatures.own,
+                        reached.materialized.meta(&identity).signatures.own,
                         Some(meta),
                     ),
                     identity: identity.clone(),
@@ -567,6 +595,9 @@ impl CheckProduct {
                 }
                 for (hash, payload) in released.raw_bodies {
                     raw_bodies.entry(hash).or_insert(payload);
+                }
+                for (hash, entry) in released.deferred_bodies {
+                    deferred_bodies.entry(hash).or_insert(entry);
                 }
                 let export = released.units.remove(&identity).expect("export has a body");
                 let export_annex: Arc<[u8]> = export.annex.encode().into();
@@ -641,32 +672,60 @@ impl CheckProduct {
         drop(prepared_phase);
         let pack_phase = crate::meter::trace::span("recipe pack inputs");
         use crate::code_admission::packed;
+        let build_target = hirsel_core_layout::Target::from_triple(&options.target)
+            .unwrap_or_else(crate::reachability::default_target)
+            .into();
+        let load_missing = |body: ObjectRef, annex: ObjectRef| -> io::Result<packed::Payload> {
+            if let Some((identity, prior)) = deferred_bodies.get(&body.hash) {
+                let made = self
+                    .materialize_from_walk(identity, prior, build_target, prior.store_teardown)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                debug_assert_eq!(made.body, body.hash);
+                let anchored = made
+                    .anchored_items()
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                let map = self
+                    .native_sources(&anchored)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                let annex_bytes: Arc<[u8]> = made
+                    .annex(&map.positions())
+                    .map_err(|e| io::Error::other(e.to_string()))?
+                    .encode()
+                    .into();
+                if ObjectKind::Annex.hash(&annex_bytes) == annex.hash {
+                    return Ok((made.code, annex_bytes));
+                }
+            }
+            Ok((
+                Arc::<[u8]>::from(packed::read(store, ObjectKind::Body, body)?).into(),
+                packed::read(store, ObjectKind::Annex, annex)?.into(),
+            ))
+        };
         let mut to_pack = Vec::new();
         for (&hash, pair) in &bodies {
             let covered = covered_by_prepared.contains(&hash);
-            let mut payload = raw_bodies.remove(&hash);
-            if payload.is_none() && (covered || !store.is_cache()) {
-                // Durable stores must still read loose files. A cache memo has
-                // already checked both pack entries; read them only on a miss.
-                payload = Some((
-                    Arc::<[u8]>::from(packed::read(store, ObjectKind::Body, pair.body)?).into(),
-                    packed::read(store, ObjectKind::Annex, pair.annex)?.into(),
-                ));
-            }
+            let payload = raw_bodies.remove(&hash);
             if covered {
-                let (body, annex) = payload.expect("prepared coverage has loose bytes");
-                if !store.contains(ObjectKind::Body, pair.body)? {
-                    store.put_shared(ObjectKind::Body, hash, &body.shared())?;
-                }
-                if !store.contains(ObjectKind::Annex, pair.annex)? {
-                    store.put(ObjectKind::Annex, &annex)?;
+                let body_present = store.republish(ObjectKind::Body, pair.body)?;
+                let annex_present = store.republish(ObjectKind::Annex, pair.annex)?;
+                if !body_present || !annex_present {
+                    let (body, annex) = match payload {
+                        Some(payload) => payload,
+                        None => load_missing(pair.body, pair.annex)?,
+                    };
+                    if !body_present {
+                        store.put_shared(ObjectKind::Body, hash, &body.shared())?;
+                    }
+                    if !annex_present {
+                        store.put(ObjectKind::Annex, &annex)?;
+                    }
                 }
             } else {
                 to_pack.push((pair.body, pair.annex, payload));
             }
         }
         drop(pack_phase);
-        let (packs, body_to_pack) = crate::code_admission::packed::pack_bodies(store, to_pack)?;
+        let (packs, body_to_pack) = packed::pack_bodies_with(store, to_pack, load_missing)?;
         for (hash, pair) in &mut bodies {
             if let Some(&pack_idx) = body_to_pack.get(hash) {
                 pair.pack = Some(pack_idx);
@@ -810,7 +869,7 @@ fn store_values<'a>(
     identities: impl Iterator<Item = &'a Identity>,
 ) -> io::Result<()> {
     for identity in identities {
-        let instance = materialized.get(identity);
+        let instance = materialized.meta(identity);
         let bound = instance.values.as_deref().unwrap_or_default();
         for ((_, value), &hash) in bound.iter().zip(&instance.signatures.values) {
             if let std::collections::btree_map::Entry::Vacant(row) = values.entry(hash) {
@@ -834,6 +893,8 @@ pub(super) struct Released {
     groups: Vec<ObjectRef>,
     inline_groups: Vec<wire::InlineGroup>,
     raw_bodies: BTreeMap<ContentHash, crate::code_admission::packed::Payload>,
+    deferred_bodies:
+        rustc_hash::FxHashMap<ContentHash, (Identity, Arc<crate::instances::RecipeWalk>)>,
     addresses: Arc<BTreeMap<Identity, ContentHash>>,
     /// The source rows of the files the units' sites are in.
     pub(super) files: Vec<wire::SourceRow>,

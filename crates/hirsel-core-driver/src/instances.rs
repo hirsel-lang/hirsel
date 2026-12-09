@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 mod body_stops;
 mod code;
 mod materialise;
+mod recipe_walk;
 mod shared;
 mod step;
 mod teardown;
@@ -18,6 +19,7 @@ pub(crate) mod view_results;
 pub use code::BodyCode;
 pub(crate) use materialise::{Bindings, Materialised, bind_values};
 use materialise::{MaterializedModule, materialise};
+pub(crate) use recipe_walk::{InstanceMeta, RecipeWalk};
 pub(crate) use shared::Shared;
 use step::Walk;
 use view_results::Views;
@@ -211,6 +213,10 @@ pub struct InstanceSet {
     pub hits: std::collections::BTreeMap<Identity, Arc<crate::native_object::Instance>>,
     /// Each instance expanded from the reach record's table, by its index there.
     pub table: std::collections::BTreeMap<Identity, u32>,
+    /// Each instance expanded from a resident recipe walk summary, by its index there.
+    pub(crate) recipe_table: rustc_hash::FxHashMap<Identity, u32>,
+    /// The prior recipe walk summary that `recipe_table` indexes into.
+    pub(crate) recipe_prior: Option<Arc<RecipeWalk>>,
     /// The record fields of each materialised instance, for its record.
     pub fields: std::collections::BTreeMap<Identity, Fields>,
     teardown_constructor: Option<DefPath>,
@@ -342,6 +348,11 @@ pub struct InstanceBody {
     externals: Arc<[(hirsel_core_ir::FuncId, Identity)]>,
     /// The values its constant slots bind, for each decoding of `code`.
     pub values: Bindings,
+    pub(crate) own: Option<ContentHash>,
+    pub(crate) from_image: bool,
+    pub(crate) has_computed: bool,
+    pub(crate) is_placement: bool,
+    pub(crate) target_inputs: bool,
 }
 impl InstanceSet {
     /// The row of `key`, if it is materialised here.
@@ -509,6 +520,24 @@ impl InstanceSet {
     pub fn get(&self, key: &Identity) -> &InstanceBody {
         &self.bodies[self.rows[key]]
     }
+    pub(crate) fn get_opt(&self, key: &Identity) -> Option<&InstanceBody> {
+        self.rows.get(key).map(|&row| &self.bodies[row])
+    }
+    pub(crate) fn rows_len(&self) -> usize {
+        self.rows.len()
+    }
+    pub(crate) fn meta(&self, key: &Identity) -> InstanceMeta<'_> {
+        if let Some(&row) = self.rows.get(key) {
+            return InstanceMeta::from_body(&self.bodies[row]);
+        }
+        let idx = self.recipe_table[key] as usize;
+        InstanceMeta::from_entry(
+            self.recipe_prior
+                .as_ref()
+                .expect("a recipe table hit has its prior walk")
+                .entry(idx),
+        )
+    }
     pub(crate) fn pass_row<'a>(
         &'a self,
         key: &Identity,
@@ -622,12 +651,12 @@ impl InstanceSet {
     }
     pub(crate) fn group_plan(
         &self,
-        entry: &Identity,
+        roots: &[Identity],
         instances: &[Identity],
     ) -> Option<hirsel_core_ir::address::GroupPlan> {
         let rows = self.group_rows(instances, None, &self.foreign_addresses)?;
         hirsel_core_ir::address::GroupPlan::new(
-            [entry.clone()],
+            roots.iter().cloned(),
             |identity| {
                 let (body, slots, signatures) = rows.get(identity)?;
                 Some(CodeRow {
@@ -656,6 +685,9 @@ impl InstanceSet {
             ) = if let Some(&row) = self.rows.get(identity) {
                 let body = &self.bodies[row];
                 (body.body, &body.slots, &body.signatures, &body.adapters)
+            } else if let Some(&idx) = self.recipe_table.get(identity) {
+                let entry = self.recipe_prior.as_ref()?.entry(idx as usize);
+                (entry.body, &entry.slots, &entry.signatures, &entry.adapters)
             } else if let Some(record) = self.hits.get(identity) {
                 (
                     record.body,
@@ -702,6 +734,9 @@ impl InstanceSet {
         for identity in instances {
             if let Some(&row) = self.rows.get(identity) {
                 described.extend(self.bodies[row].described.iter().cloned());
+            } else if let Some(&idx) = self.recipe_table.get(identity) {
+                let entry = self.recipe_prior.as_ref()?.entry(idx as usize);
+                described.extend(entry.described.iter().cloned());
             } else if let Some(record) = self.hits.get(identity) {
                 described.extend(record.described.iter().cloned());
             } else {
@@ -786,25 +821,79 @@ impl CheckProduct {
         jobs: usize,
         observe: &(dyn Fn(&Identity, &'static str) + Sync),
     ) -> Result<Vec<Identity>, InstanceStop> {
+        self.instances_observed_recipe(
+            roots,
+            limit,
+            instances,
+            records,
+            None,
+            false,
+            store_teardown,
+            jobs,
+            observe,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn instances_observed_recipe(
+        &self,
+        roots: impl IntoIterator<Item = Identity>,
+        limit: usize,
+        instances: &mut InstanceSet,
+        records: Option<(&Records, Expand<'_>)>,
+        recipe_prior: Option<&Arc<RecipeWalk>>,
+        capture_recipe_walk: bool,
+        store_teardown: bool,
+        jobs: usize,
+        observe: &(dyn Fn(&Identity, &'static str) + Sync),
+    ) -> (Result<Vec<Identity>, InstanceStop>, Option<Arc<RecipeWalk>>) {
         instances.teardown_constructor = store_teardown
             .then(|| DefPath::from_full(hirsel_core_ir::law::STORE_EMPTY_DB).unwrap());
+        instances.recipe_prior = recipe_prior.cloned();
         let mut walk = Walk {
             resolver: Resolver::default(),
             instances,
+            recipe_prior: recipe_prior.map(Arc::as_ref),
         };
         let prepare = |walk: &Walk<'_>, key: &Identity| {
-            self.instance_prepare(key, limit, walk.instances, records, &walk.resolver, observe)
+            self.instance_prepare(
+                key,
+                limit,
+                walk.instances,
+                records,
+                walk.recipe_prior,
+                &walk.resolver,
+                observe,
+            )
         };
         let merge = |walk: &mut Walk<'_>, key: &Identity, stepped| {
             Ok(walk.instances.merge(&mut walk.resolver, key, stepped))
         };
-        let mut reached =
-            crate::instance_walk::walk(roots, limit, jobs, &mut walk, prepare, merge)?;
+        let result = crate::instance_walk::walk(roots, limit, jobs, &mut walk, prepare, merge);
+        let (result, next_walk) = match result {
+            Ok(mut reached) => {
+                if !walk.instances.foreign.is_empty() {
+                    reached.retain(|identity| !walk.instances.foreign.contains(identity));
+                }
+                let next_walk = capture_recipe_walk.then(|| {
+                    let verifier = store_teardown.then(|| self.store_teardown_def()).flatten();
+                    RecipeWalk::build(
+                        self.image.as_ref().map(|i| i.identity),
+                        store_teardown,
+                        verifier,
+                        &reached,
+                        walk.instances,
+                        recipe_prior,
+                        &walk.resolver,
+                    )
+                });
+                (Ok(reached), next_walk)
+            }
+            Err(stop) => (Err(stop), None),
+        };
         drop(walk);
         self.shared.prune();
-        if !instances.foreign.is_empty() {
-            reached.retain(|identity| !instances.foreign.contains(identity));
-        }
-        Ok(reached)
+        (result, next_walk)
     }
 }

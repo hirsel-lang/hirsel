@@ -1,6 +1,7 @@
 use super::*;
 
 impl CheckProduct {
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn walk_instances_with_teardown(
         &self,
         entry: &DefPath,
@@ -10,11 +11,14 @@ impl CheckProduct {
             Option<(Option<&crate::reach::Reach>, &[bool], &[DefPath])>,
             &std::collections::BTreeSet<hirsel_core_ir::Identity>,
         )>,
+        recipe_prior: Option<&Arc<crate::instances::RecipeWalk>>,
+        capture_recipe_walk: bool,
         target: Option<hirsel_core_layout::Target>,
         store_teardown: bool,
     ) -> (
         crate::instances::InstanceSet,
         Result<Vec<Identity>, crate::instances::InstanceStop>,
+        Option<Arc<crate::instances::RecipeWalk>>,
     ) {
         let mut materialized = crate::instances::InstanceSet::for_reach().for_target(target);
         let records = records.map(|(records, prior, damaged)| {
@@ -28,16 +32,22 @@ impl CheckProduct {
             )
         });
         let _phase = crate::meter::trace::span("instance walk");
-        let instances = self.instances_observed(
+        let (instances, next_walk) = self.instances_observed_recipe(
             [Identity::plain(entry.clone())],
             limit,
             &mut materialized,
             records,
+            recipe_prior,
+            capture_recipe_walk,
             store_teardown,
             hirsel_guard::jobs(),
             &|_, _| {},
         );
-        (materialized, instances)
+        if capture_recipe_walk {
+            crate::meter::trace::count("recipe walk hits", materialized.recipe_table.len() as u64);
+            crate::meter::trace::count("recipe walk misses", materialized.rows_len() as u64);
+        }
+        (materialized, instances, next_walk)
     }
 
     pub fn store_teardown_def(&self) -> Option<DefPath> {

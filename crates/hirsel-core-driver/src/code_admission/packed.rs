@@ -74,7 +74,22 @@ pub(crate) fn pack_body_bytes(
 /// encoded for the same members instead of encoding them again.
 pub(crate) fn pack_bodies(
     store: &CodeStore,
+    items: Vec<PackInput>,
+) -> io::Result<(Vec<ObjectRef>, BTreeMap<ContentHash, u32>)> {
+    pack_bodies_with(store, items, |body, annex| {
+        Ok((
+            Arc::<[u8]>::from(read(store, ObjectKind::Body, body)?).into(),
+            read(store, ObjectKind::Annex, annex)?.into(),
+        ))
+    })
+}
+
+/// Like [`pack_bodies`], resolving absent payloads only for chunks that miss
+/// `PUBLISHED_PACKS` (or whose published pack is absent from `store`).
+pub(crate) fn pack_bodies_with(
+    store: &CodeStore,
     mut items: Vec<PackInput>,
+    mut load_missing: impl FnMut(ObjectRef, ObjectRef) -> io::Result<Payload>,
 ) -> io::Result<(Vec<ObjectRef>, BTreeMap<ContentHash, u32>)> {
     let _phase = crate::meter::trace::span("recipe pack encode and store");
     if items.is_empty() {
@@ -87,18 +102,28 @@ pub(crate) fn pack_bodies(
     for (idx, (body, annex, ..)) in items.iter().enumerate() {
         let raw = (body.len as usize).saturating_add(annex.len as usize);
         if !members.is_empty() && chunk_raw.saturating_add(raw) > PACK_CHUNK_RAW_CAP {
-            chunks.push(pack_chunk(store, &items, std::mem::take(&mut members))?);
+            chunks.push(pack_chunk(
+                store,
+                &items,
+                std::mem::take(&mut members),
+                &mut load_missing,
+            )?);
             chunk_raw = 0;
         }
         members.push(idx);
         chunk_raw = chunk_raw.saturating_add(raw);
         if ends_chunk(body.hash, raw) {
-            chunks.push(pack_chunk(store, &items, std::mem::take(&mut members))?);
+            chunks.push(pack_chunk(
+                store,
+                &items,
+                std::mem::take(&mut members),
+                &mut load_missing,
+            )?);
             chunk_raw = 0;
         }
     }
     if !members.is_empty() {
-        chunks.push(pack_chunk(store, &items, members)?);
+        chunks.push(pack_chunk(store, &items, members, &mut load_missing)?);
     }
 
     // Order pack chunks canonically by ascending ObjectRef hash.
@@ -121,6 +146,7 @@ fn pack_chunk(
     store: &CodeStore,
     items: &[PackInput],
     members: Vec<usize>,
+    load_missing: &mut impl FnMut(ObjectRef, ObjectRef) -> io::Result<Payload>,
 ) -> io::Result<(ObjectRef, Vec<ContentHash>)> {
     let mut refs = Vec::with_capacity(members.len() * 80);
     for &idx in &members {
@@ -142,12 +168,13 @@ fn pack_chunk(
     let mut raw = 0u64;
     for &idx in &members {
         let (body, annex, payload) = &items[idx];
+        let loaded;
         let (body_bytes, annex_bytes) = match payload {
             Some((code, sites)) => (code.bytes(), Cow::Borrowed(sites.as_ref())),
-            None => (
-                Cow::Owned(read(store, ObjectKind::Body, *body)?),
-                Cow::Owned(read(store, ObjectKind::Annex, *annex)?),
-            ),
+            None => {
+                loaded = load_missing(*body, *annex)?;
+                (loaded.0.bytes(), Cow::Borrowed(loaded.1.as_ref()))
+            }
         };
         builder
             .add_body(body.hash, &body_bytes, &annex_bytes)

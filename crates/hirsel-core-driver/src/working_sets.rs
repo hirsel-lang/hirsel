@@ -723,6 +723,13 @@ pub(crate) static RECIPE_REACH: WorkingMemo<
     Arc<Mutex<Option<crate::reachability::RecipeGraph>>>,
 > = WorkingMemo::for_dev();
 
+/// The last accepted offline Replay adapter instance walk, keyed by check
+/// inputs, adapter identity, instance limit and target.
+pub(crate) static REPLAY_WALKS: WorkingMemo<
+    ContentHash,
+    Arc<Mutex<Option<Arc<crate::instances::RecipeWalk>>>>,
+> = WorkingMemo::for_dev_capped(RELEASE_TABLES_CAP);
+
 /// Package images composed over a toolchain image, keyed by the identities
 /// and store roots of both, so a resident compiler decodes each image body
 /// once rather than once per request.
@@ -877,6 +884,7 @@ fn release(drop: &dyn Fn(SetId, u64) -> bool) {
     MATERIALISED.release(drop);
     TYPE_CLOSURES.release(drop);
     RECIPE_REACH.0.release(drop);
+    REPLAY_WALKS.0.release(drop);
     RELEASE_TABLES.0.release(drop);
     PUBLISHED_PACKS.release(drop);
     PREPARED_COVERAGE.release(drop);
