@@ -698,6 +698,7 @@ fn dev_host_options_precede_the_store_boundary() {
 /// A dev start strips recording variables and inherited launch rights. The runtime's
 /// network settings still pass.
 include!("child_mode_law.rs");
+include!("fork_link_law.rs");
 include!("local_opener_law.rs");
 include!("class_binding_law.rs");
 include!("code_job_law.rs");
