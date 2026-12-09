@@ -1,10 +1,12 @@
-// G-136 Store Wave 1a: boundary-pair and reference-model differential laws for
-// `store-tiered-ranges.hirsel` (STORE-SPEC §13.2 L84 bucket GET expansion and
-// coalescing).
+// Laws for `store-tiered-ranges.hirsel` (STORE-SPEC §13.2 L84 tile partition
+// and bucket GET shapes G1-G3). Expected values are derived by hand from
+// `T = 131072` and `tile(k) = [kT, min((k+1)T, total))`.
 
 const L84_MIN: u64 = 131072
 
 const L84_MAX: u64 = 262144
+
+const L84_T: u64 = 131072
 
 fn range_law_page(pack: u64, offset: u64, len: u32, stamp: u64) -> format.TieredTarget {
     TieredPage(page_layout.PagePtr(pack: pack, offset: offset, len: len, checksum: 1, stamp: stamp))
@@ -54,349 +56,249 @@ fn range_law_windows_is_dangling(
     }
 }
 
-// Reference oracle for a single demand's expanded half-open byte range
-// (STORE-SPEC §13.2 "Bucket GETs are coalesced, never page-sized").
-fn ref_expand_range(
-    target: format.TieredTarget,
-    bytes_total: u64,
-    direction: pager.TieredDirection,
-) -> pager.TieredRange {
-    let (lo, payload_len): (u64, u64) = match target {
-        TieredPage(ptr) => (ptr.offset, int.widen(ptr.len)),
-        TieredBlob(reference) => (reference.offset, 8 + reference.len),
-    }
-    let width = payload_len + 16
-    let hi = lo + width
-    if width >= L84_MIN {
-        return pager.TieredRange(lo: lo, hi: hi)
-    }
-    if bytes_total <= L84_MIN {
-        return pager.TieredRange(lo: 0, hi: bytes_total)
-    }
-    match direction {
-        TieredBackward => {
-            let end = if hi > L84_MIN {
-                hi
-            } else {
-                L84_MIN
-            }
-            pager.TieredRange(lo: end - L84_MIN, hi: end)
-        },
-        _ => {
-            let limit = bytes_total - L84_MIN
-            let begin = if lo < limit {
-                lo
-            } else {
-                limit
-            }
-            pager.TieredRange(lo: begin, hi: begin + L84_MIN)
-        },
-    }
+fn range_law_get(target: format.TieredTarget, total: u64) -> Result[pager.TieredRange, Error] {
+    failure_result_from_rep(pager.tiered_bucket_range("p-7", target, total))
 }
 
-// Naive O(N^2) reference coalescer: expands each demand, insertion-sorts by
-// `(lo, hi, slot)`, and merges consecutive entries while equal or
-// `max(prev.hi, cur.hi) - prev.lo <= 262144`.
-fn ref_coalesce_windows(
-    bytes_total: u64,
-    demands: List[pager.TieredDemand],
-) -> List[pager.TieredBucketWindow] {
-    let count = list.len(demands)
-    let mut items: List[(pager.TieredRange, u64)] = list.new()
-    for slot in 0u64 .. count {
-        let d = demands[slot]
-        let r = ref_expand_range(d.target, bytes_total, d.direction)
-        list.push(mut items, (r, slot))
-    }
-    // Insertion sort by (lo, hi, slot).
-    for i in 1u64 .. list.len(items) {
-        let cur = items[i]
-        let mut j = i
-        while j > 0 limit i {
-            let prev = items[j - 1]
-            let before = cur.0.lo < prev.0.lo
-                || (cur.0.lo == prev.0.lo && cur.0.hi < prev.0.hi)
-                || (cur.0.lo == prev.0.lo && cur.0.hi == prev.0.hi && cur.1 < prev.1)
-            if !before {
-                break
-            }
-            let _ = list.set(mut items, j, prev)
-            j -= 1
-        }
-        let _ = list.set(mut items, j, cur)
-    }
-    let mut out: List[pager.TieredBucketWindow] = list.new()
-    for (r, slot) in items {
-        let n = list.len(out)
-        if n > 0 {
-            let prev = out[n - 1].range
-            let end = if prev.hi > r.hi {
-                prev.hi
-            } else {
-                r.hi
-            }
-            if r == prev || end - prev.lo <= L84_MAX {
-                out[n - 1].range.hi = end
-                list.push(mut out[n - 1].demands, slot)
-                continue
-            }
-        }
-        let mut members: List[u64] = list.new()
-        list.push(mut members, slot)
-        list.push(mut out, pager.TieredBucketWindow(range: r, demands: take members))
-    }
-    take out
+fn range_law_pack(total: u64) -> pages.HistoryRef {
+    pages.HistoryRef(seq: 7, epoch: 1, len: total, digest: 99)
 }
 
-fn windows_equal(a: List[pager.TieredBucketWindow], b: List[pager.TieredBucketWindow]) -> bool {
-    if list.len(a) != list.len(b) {
-        return false
-    }
-    for i in 0u64 .. list.len(a) {
-        if a[i].range != b[i].range || a[i].demands != b[i].demands {
-            return false
+// B-L1: the tile partition of every boundary length, by hand: (total, tile
+// count, last tile width).
+@test
+fn test_tiered_tile_partition_table() -> Result[(), Error] {
+    let table: List[
+        (u64, u64, u64),
+    ] = [
+        (1u64, 1u64, 1u64),
+        (L84_T - 1, 1u64, L84_T - 1),
+        (L84_T, 1u64, L84_T),
+        (L84_T + 1, 2u64, 1u64),
+        (2 * L84_T - 1, 2u64, L84_T - 1),
+        (2 * L84_T, 2u64, L84_T),
+        (2 * L84_T + 1, 3u64, 1u64),
+        (3 * L84_T + 5, 4u64, 5u64),
+        (4194304u64, 32u64, L84_T),
+    ]
+    for (total, count, last) in table {
+        if pager.tiered_tile_count(total) != count {
+            fail("tiles: wrong tile count for \(total)")
+        }
+        let mut at = 0u64
+        for k in 0u64 .. count {
+            let tile = pager.tiered_tile(total, k)
+            let width = if k + 1 == count {
+                last
+            } else {
+                L84_T
+            }
+            if tile != pager.TieredRange(lo: at, hi: at + width) {
+                fail("tiles: tile \(k) of \(total) is not [kT, min((k+1)T, total))")
+            }
+            at += width
+        }
+        if at != total {
+            fail("tiles: tiles of \(total) do not cover it")
         }
     }
-    true
+    Ok(())
 }
 
 @test
-fn test_tiered_ranges_boundary_pairs() -> Result[(), Error] {
-    // 1. Header offset floor: lo = 71 (Dangling) vs lo = 72 (Ok).
+fn test_tiered_ranges_refusals() -> Result[(), Error] {
+    // The header floor: lo = 71 is Dangling.
     if !range_law_is_dangling(
-        pager.tiered_bucket_range("p-7", range_law_page(7, 71, 64, 11), 500000, TieredForward),
+        pager.tiered_bucket_range("p-7", range_law_page(7, 71, 64, 11), 500000),
         11,
     ) {
         fail("ranges: lo=71 must fail Dangling")
     }
-    let at_72 = failure_result_from_rep(pager.tiered_bucket_range(
-        "p-7",
-        range_law_page(7, 72, 64, 11),
-        500000,
-        TieredForward,
-    ))?
-    if at_72 != pager.TieredRange(lo: 72, hi: 72 + L84_MIN) {
-        fail("ranges: lo=72 forward mismatch")
-    }
-
-    // 2. Pack upper bound: lo + width == bytes_total (Ok) vs +1 (Dangling).
-    // Page width = 1000 + 16 = 1016; bytes_total = 200000 -> max lo = 198984.
-    let fit_page = failure_result_from_rep(pager.tiered_bucket_range(
-        "p-7",
-        range_law_page(7, 198984, 1000, 12),
-        200000,
-        TieredForward,
-    ))?
-    if fit_page != pager.TieredRange(lo: 200000 - L84_MIN, hi: 200000) {
-        fail("ranges: exact end page mismatch")
-    }
+    // Page width 1000 + 16 ends exactly at 200000 at lo 198984; one past is Dangling.
     if !range_law_is_dangling(
-        pager.tiered_bucket_range(
-            "p-7",
-            range_law_page(7, 198985, 1000, 12),
-            200000,
-            TieredForward,
-        ),
+        pager.tiered_bucket_range("p-7", range_law_page(7, 198985, 1000, 12), 200000),
         12,
     ) {
         fail("ranges: page exceeding bytes_total by 1 must fail Dangling")
     }
-    // Blob width = 8 + 1000 + 16 = 1024; bytes_total = 200000 -> max lo = 198976.
-    let fit_blob = failure_result_from_rep(pager.tiered_bucket_range(
-        "p-7",
-        range_law_blob(7, 198976, 1000, 13),
-        200000,
-        TieredPoint,
-    ))?
-    if fit_blob != pager.TieredRange(lo: 200000 - L84_MIN, hi: 200000) {
-        fail("ranges: exact end blob mismatch")
-    }
+    // Blob width 8 + 1000 + 16 ends exactly at 200000 at lo 198976.
     if !range_law_is_dangling(
-        pager.tiered_bucket_range("p-7", range_law_blob(7, 198977, 1000, 13), 200000, TieredPoint),
+        pager.tiered_bucket_range("p-7", range_law_blob(7, 198977, 1000, 13), 200000),
         13,
     ) {
         fail("ranges: blob exceeding bytes_total by 1 must fail Dangling")
     }
-    // Overflow in checked_add(expected.len, 16) -> Malformed.
     if !range_law_is_malformed(pager.tiered_bucket_range(
         "p-7",
         range_law_blob(7, 72, 18446744073709551592u64, 14),
         500000,
-        TieredPoint,
     )) {
         fail("ranges: width overflow must fail Malformed")
     }
-
-    // 3. Pack size boundary: bytes_total = 131072 vs 131073.
-    let pack_eq = failure_result_from_rep(pager.tiered_bucket_range(
+    let empty_in: List[format.TieredTarget] = list.new()
+    let empty_out = failure_result_from_rep(pager.tiered_bucket_windows(
         "p-7",
-        range_law_page(7, 1000, 100, 15),
-        L84_MIN,
-        TieredForward,
+        range_law_pack(500000),
+        empty_in,
     ))?
-    let pack_gt_fwd = failure_result_from_rep(pager.tiered_bucket_range(
-        "p-7",
-        range_law_page(7, 1000, 100, 15),
-        L84_MIN + 1,
-        TieredForward,
-    ))?
-    let pack_gt_bwd = failure_result_from_rep(pager.tiered_bucket_range(
-        "p-7",
-        range_law_page(7, 1000, 100, 15),
-        L84_MIN + 1,
-        TieredBackward,
-    ))?
-    if pack_eq != pager.TieredRange(lo: 0, hi: L84_MIN)
-        || pack_gt_fwd != pager.TieredRange(lo: 1, hi: L84_MIN + 1)
-        || pack_gt_bwd != pager.TieredRange(lo: 0, hi: L84_MIN) {
-        fail("ranges: bytes_total 131072 vs 131073 boundary mismatch")
-    }
-
-    // 4. Width floor: width = 131071 (expands) vs width = 131072 (exact).
-    let w_below = failure_result_from_rep(pager.tiered_bucket_range(
-        "p-7",
-        range_law_page(7, 100000, 131055, 16),
-        500000,
-        TieredBackward,
-    ))?
-    let w_exact = failure_result_from_rep(pager.tiered_bucket_range(
-        "p-7",
-        range_law_page(7, 100000, 131056, 16),
-        500000,
-        TieredBackward,
-    ))?
-    if w_below != pager.TieredRange(lo: 99999, hi: 231071)
-        || w_exact != pager.TieredRange(lo: 100000, hi: 231072) {
-        fail("ranges: width 131071 vs 131072 boundary mismatch")
-    }
-
-    // 5. Backward clamp: hi = 131072 vs hi = 131073.
-    let bwd_eq = failure_result_from_rep(pager.tiered_bucket_range(
-        "p-7",
-        range_law_page(7, 130000, 1056, 17),
-        500000,
-        TieredBackward,
-    ))?
-    let bwd_gt = failure_result_from_rep(pager.tiered_bucket_range(
-        "p-7",
-        range_law_page(7, 130001, 1056, 17),
-        500000,
-        TieredBackward,
-    ))?
-    if bwd_eq != pager.TieredRange(lo: 0, hi: L84_MIN)
-        || bwd_gt != pager.TieredRange(lo: 1, hi: L84_MIN + 1) {
-        fail("ranges: backward hi 131072 vs 131073 boundary mismatch")
-    }
-
-    // 6. Coalescing boundary: span 262144 (merge, zero-gap adjacent) vs 262145 (split).
-    let pack = pages.HistoryRef(seq: 7, epoch: 1, len: 1000000, digest: 99)
-    let mut adj_merge: List[pager.TieredDemand] = list.new()
-    list.push(
-        mut adj_merge,
-        pager.TieredDemand(target: range_law_page(7, 72, 100, 20), direction: TieredForward),
-    )
-    list.push(
-        mut adj_merge,
-        pager.TieredDemand(
-            target: range_law_page(7, 72 + L84_MIN, 100, 21),
-            direction: TieredForward,
-        ),
-    )
-    let merged = failure_result_from_rep(pager.tiered_bucket_windows("p-7", pack, adj_merge))?
-    if list.len(merged) != 1
-        || merged[0u64].range != pager.TieredRange(lo: 72, hi: 72 + L84_MAX)
-        || merged[0u64].demands != [0u64, 1u64] {
-        fail("ranges: span 262144 adjacent demands must merge into one window")
-    }
-
-    let mut adj_split: List[pager.TieredDemand] = list.new()
-    list.push(
-        mut adj_split,
-        pager.TieredDemand(target: range_law_page(7, 72, 100, 22), direction: TieredForward),
-    )
-    list.push(
-        mut adj_split,
-        pager.TieredDemand(
-            target: range_law_page(7, 72 + L84_MIN + 1, 100, 23),
-            direction: TieredForward,
-        ),
-    )
-    let split = failure_result_from_rep(pager.tiered_bucket_windows("p-7", pack, adj_split))?
-    if list.len(split) != 2
-        || split[0u64].range != pager.TieredRange(lo: 72, hi: 72 + L84_MIN)
-        || split[1u64].range != pager.TieredRange(lo: 72 + L84_MIN + 1, hi: 72 + L84_MAX + 1)
-        || split[0u64].demands != [0u64]
-        || split[1u64].demands != [1u64] {
-        fail("ranges: span 262145 demands must split into two windows")
-    }
-
-    // 7. Overlapping unsorted demands preserve caller indices.
-    let mut overlap: List[pager.TieredDemand] = list.new()
-    list.push(
-        mut overlap,
-        pager.TieredDemand(target: range_law_page(7, 50000, 100, 24), direction: TieredForward),
-    )
-    list.push(
-        mut overlap,
-        pager.TieredDemand(target: range_law_page(7, 1000, 100, 25), direction: TieredForward),
-    )
-    let overlapped = failure_result_from_rep(pager.tiered_bucket_windows("p-7", pack, overlap))?
-    if list.len(overlapped) != 1
-        || overlapped[0u64].range != pager.TieredRange(lo: 1000, hi: 50000 + L84_MIN)
-        || overlapped[0u64].demands != [1u64, 0u64] {
-        fail("ranges: overlapping unsorted demands mismatch")
-    }
-
-    // 8. Oversized (> 262144) duplicate merges; oversized + small splits.
-    let mut big_dup: List[pager.TieredDemand] = list.new()
-    list.push(
-        mut big_dup,
-        pager.TieredDemand(target: range_law_blob(7, 1000, 300000, 26), direction: TieredForward),
-    )
-    list.push(
-        mut big_dup,
-        pager.TieredDemand(target: range_law_blob(7, 1000, 300000, 26), direction: TieredBackward),
-    )
-    let dup_out = failure_result_from_rep(pager.tiered_bucket_windows("p-7", pack, big_dup))?
-    if list.len(dup_out) != 1
-        || dup_out[0u64].range != pager.TieredRange(lo: 1000, hi: 301024)
-        || dup_out[0u64].demands != [0u64, 1u64] {
-        fail("ranges: duplicate oversized demands must coalesce")
-    }
-    let mut big_and_small: List[pager.TieredDemand] = list.new()
-    list.push(
-        mut big_and_small,
-        pager.TieredDemand(target: range_law_blob(7, 1000, 300000, 27), direction: TieredForward),
-    )
-    list.push(
-        mut big_and_small,
-        pager.TieredDemand(target: range_law_page(7, 2000, 100, 28), direction: TieredForward),
-    )
-    let mixed = failure_result_from_rep(pager.tiered_bucket_windows("p-7", pack, big_and_small))?
-    if list.len(mixed) != 2 {
-        fail("ranges: oversized + distinct small demand must not merge past 262144")
-    }
-
-    // 9. Empty demands and wrong pack seq.
-    let empty_in: List[pager.TieredDemand] = list.new()
-    let empty_out = failure_result_from_rep(pager.tiered_bucket_windows("p-7", pack, empty_in))?
     if list.len(empty_out) != 0 {
         fail("ranges: empty demands must return empty windows")
     }
-    let mut wrong_pack: List[pager.TieredDemand] = list.new()
-    list.push(
-        mut wrong_pack,
-        pager.TieredDemand(target: range_law_page(8, 72, 100, 29), direction: TieredPoint),
-    )
-    if !range_law_windows_is_dangling(pager.tiered_bucket_windows("p-7", pack, wrong_pack), 29) {
+    let wrong_pack: List[format.TieredTarget] = [range_law_page(8, 72, 100, 29)]
+    if !range_law_windows_is_dangling(
+        pager.tiered_bucket_windows("p-7", range_law_pack(500000), wrong_pack),
+        29,
+    ) {
         fail("ranges: mismatched pack seq must fail Dangling")
+    }
+    Ok(())
+}
+
+// B-L2: one demand's GET shape (G1 tile, G1 short tail, G2 straddle, G3
+// exact) on hand-derived packs.
+@test
+fn test_tiered_ranges_single_demand_shapes() -> Result[(), Error] {
+    // total 500000: tiles 0..2 are full, tile 3 = [393216, 500000) is short.
+    let cases: List[(format.TieredTarget, u64, pager.TieredRange)] = [
+        // G1: a frame inside tile 0 or tile 1 fetches that tile.
+        (range_law_page(7, 72, 64, 1), 500000u64, pager.TieredRange(lo: 0, hi: L84_T)),
+        (range_law_page(7, 200000, 100, 2), 500000u64, pager.TieredRange(lo: L84_T, hi: 2 * L84_T)),
+        // G1: a frame ending exactly at a tile edge stays in that tile.
+        (range_law_page(7, L84_T - 116, 100, 3), 500000u64, pager.TieredRange(lo: 0, hi: L84_T)),
+        // G1: a short tail tile of a pack over 2T fetches the tail pair.
+        (
+            range_law_page(7, 450000, 100, 4),
+            500000u64,
+            pager.TieredRange(lo: 2 * L84_T, hi: 500000),
+        ),
+        // G2: a straddler of the tile 0/1 edge fetches the aligned pair.
+        (range_law_page(7, 131000, 100, 5), 500000u64, pager.TieredRange(lo: 0, hi: 2 * L84_T)),
+        (range_law_page(7, 100000, 131056, 6), 500000u64, pager.TieredRange(lo: 0, hi: 2 * L84_T)),
+        // G2: a straddler into the short tail fetches the tail pair.
+        (
+            range_law_page(7, 393200, 100, 7),
+            500000u64,
+            pager.TieredRange(lo: 2 * L84_T, hi: 500000),
+        ),
+        // G3: a frame over three tiles fetches exactly its own range.
+        (range_law_blob(7, 1000, 300000, 8), 500000u64, pager.TieredRange(lo: 1000, hi: 301024)),
+        // A pack within one tile is fetched whole.
+        (range_law_page(7, 72, 100, 9), 50000u64, pager.TieredRange(lo: 0, hi: 50000)),
+        (range_law_page(7, 1000, 100, 10), L84_T, pager.TieredRange(lo: 0, hi: L84_T)),
+        // total <= 2T: the short tail tile fetches the whole pack; tile 0 alone.
+        (range_law_page(7, 198984, 1000, 11), 200000u64, pager.TieredRange(lo: 0, hi: 200000)),
+        (range_law_blob(7, 198976, 1000, 12), 200000u64, pager.TieredRange(lo: 0, hi: 200000)),
+        (range_law_page(7, 72, 100, 13), 200000u64, pager.TieredRange(lo: 0, hi: L84_T)),
+        (range_law_page(7, 1000, 100, 14), L84_T + 1, pager.TieredRange(lo: 0, hi: L84_T)),
+        (range_law_page(7, 130957, 100, 15), L84_T + 1, pager.TieredRange(lo: 0, hi: L84_T + 1)),
+        // total = 3T + 5: a straddler into the 5-byte tail is pair {2, 3}.
+        (
+            range_law_page(7, 3 * L84_T - 50, 39, 16),
+            3 * L84_T + 5,
+            pager.TieredRange(lo: 2 * L84_T, hi: 3 * L84_T + 5),
+        ),
+    ]
+    for (target, total, expected) in cases {
+        if range_law_get(target, total)? != expected {
+            let stamp = format.tiered_frame_id(target).stamp
+            fail("ranges: case \(stamp) has the wrong GET shape")
+        }
+    }
+    Ok(())
+}
+
+// B-L2: demands of one pack coalesce into GETs of at most two adjacent tiles.
+@test
+fn test_tiered_ranges_coalesced_windows() -> Result[(), Error] {
+    let pack = range_law_pack(1000000)
+    // Tile 0 and tile 1 merge; caller order is kept per window.
+    let pair = failure_result_from_rep(pager.tiered_bucket_windows(
+        "p-7",
+        pack,
+        [range_law_page(7, 200000, 100, 1), range_law_page(7, 72, 100, 2)],
+    ))?
+    if list.len(pair) != 1
+        || pair[0u64].range != pager.TieredRange(lo: 0, hi: 2 * L84_T)
+        || pair[0u64].demands != [1u64, 0u64] {
+        fail("ranges: adjacent tiles 0 and 1 must share one GET")
+    }
+    // Tiles 0, 1 and 2: the first pair merges, tile 2 is its own GET.
+    let three = failure_result_from_rep(pager.tiered_bucket_windows(
+        "p-7",
+        pack,
+        [
+            range_law_page(7, 72, 100, 3),
+            range_law_page(7, 300000, 100, 4),
+            range_law_page(7, 200000, 100, 5),
+        ],
+    ))?
+    if list.len(three) != 2
+        || three[0u64].range != pager.TieredRange(lo: 0, hi: 2 * L84_T)
+        || three[0u64].demands != [0u64, 2u64]
+        || three[1u64].range != pager.TieredRange(lo: 2 * L84_T, hi: 3 * L84_T)
+        || three[1u64].demands != [1u64] {
+        fail("ranges: three tiles must split into a pair and a tile")
+    }
+    // Tiles 0 and 2 are not adjacent and never share a GET.
+    let gap = failure_result_from_rep(pager.tiered_bucket_windows(
+        "p-7",
+        pack,
+        [range_law_page(7, 72, 100, 6), range_law_page(7, 300000, 100, 7)],
+    ))?
+    if list.len(gap) != 2
+        || gap[0u64].range != pager.TieredRange(lo: 0, hi: L84_T)
+        || gap[1u64].range != pager.TieredRange(lo: 2 * L84_T, hi: 3 * L84_T) {
+        fail("ranges: tiles 0 and 2 must be separate GETs")
+    }
+    // A frame inside a straddler's pair rides its GET.
+    let inner = failure_result_from_rep(pager.tiered_bucket_windows(
+        "p-7",
+        pack,
+        [range_law_page(7, 131000, 100, 8), range_law_page(7, 1000, 100, 9)],
+    ))?
+    if list.len(inner) != 1
+        || inner[0u64].range != pager.TieredRange(lo: 0, hi: 2 * L84_T)
+        || inner[0u64].demands != [1u64, 0u64] {
+        fail("ranges: a tile inside a straddler pair must share its GET")
+    }
+    // Straddlers of edges 0/1 and 1/2 would need three tiles: two GETs.
+    let chain = failure_result_from_rep(pager.tiered_bucket_windows(
+        "p-7",
+        pack,
+        [range_law_page(7, 131000, 100, 10), range_law_page(7, 262100, 100, 11)],
+    ))?
+    if list.len(chain) != 2
+        || chain[0u64].range != pager.TieredRange(lo: 0, hi: 2 * L84_T)
+        || chain[1u64].range != pager.TieredRange(lo: L84_T, hi: 3 * L84_T) {
+        fail("ranges: chained straddlers must not exceed two tiles per GET")
+    }
+    // Duplicate G3 frames share one exact GET; a G3 frame and a small one do not.
+    let dup = failure_result_from_rep(pager.tiered_bucket_windows(
+        "p-7",
+        pack,
+        [range_law_blob(7, 1000, 300000, 12), range_law_blob(7, 1000, 300000, 12)],
+    ))?
+    if list.len(dup) != 1
+        || dup[0u64].range != pager.TieredRange(lo: 1000, hi: 301024)
+        || dup[0u64].demands != [0u64, 1u64] {
+        fail("ranges: duplicate oversized demands must coalesce")
+    }
+    let mixed = failure_result_from_rep(pager.tiered_bucket_windows(
+        "p-7",
+        pack,
+        [range_law_blob(7, 1000, 300000, 13), range_law_page(7, 2000, 100, 14)],
+    ))?
+    if list.len(mixed) != 2
+        || mixed[0u64].range != pager.TieredRange(lo: 0, hi: L84_T)
+        || mixed[1u64].range != pager.TieredRange(lo: 1000, hi: 301024) {
+        fail("ranges: an oversized frame and a small one must not merge")
     }
     Ok(())
 }
 
 type RangeCase: send {
     bytes_total: u64,
-    demands: List[pager.TieredDemand]
+    demands: List[format.TieredTarget]
 }
 
 fn show_range_case(c: RangeCase, mut out: String) {
@@ -415,7 +317,7 @@ fn draw_range_case(mut s: std.prop.Source) -> RangeCase {
         L84_MAX + 1 + std.prop.below(mut s, 900000)
     }
     let count = std.prop.below(mut s, 15)
-    let mut demands: List[pager.TieredDemand] = list.new()
+    let mut demands: List[format.TieredTarget] = list.new()
     for i in 0u64 .. count {
         let is_blob = std.prop.below(mut s, 2) == 1
         let overhead = if is_blob {
@@ -430,7 +332,7 @@ fn draw_range_case(mut s: std.prop.Source) -> RangeCase {
         } else if len_mode == 0 {
             std.prop.below(mut s, order.min(max_payload + 1, 4096))
         } else if len_mode == 1 && max_payload >= L84_MIN - overhead {
-            // Near 131072 width boundary.
+            // Near the 131072 width boundary.
             let base = L84_MIN - overhead
             let delta = std.prop.below(mut s, 4)
             let candidate = int.saturating_sub(base + delta, 1)
@@ -448,72 +350,80 @@ fn draw_range_case(mut s: std.prop.Source) -> RangeCase {
         } else {
             72 + std.prop.below(mut s, max_lo - 72 + 1)
         }
-        let dir_pick = std.prop.below(mut s, 3)
-        let direction: pager.TieredDirection = if dir_pick == 0 {
-            TieredPoint
-        } else if dir_pick == 1 {
-            TieredForward
-        } else {
-            TieredBackward
-        }
         let target = if is_blob {
             range_law_blob(7, lo, payload, i + 1)
         } else {
             range_law_page(7, lo, int.truncate(payload), i + 1)
         }
-        list.push(mut demands, pager.TieredDemand(target, direction))
+        list.push(mut demands, target)
     }
     RangeCase(bytes_total, demands: take demands)
 }
 
+// Every window is either the exact range of frames spanning three or more
+// tiles, or one or two adjacent tiles each holding a member frame (the tail
+// pair excepted), covers its members, and could not merge with its neighbour.
 fn check_range_case(c: RangeCase) -> Result[(), String] {
-    let pack = pages.HistoryRef(seq: 7, epoch: 1, len: c.bytes_total, digest: 77)
-    let Ok(got) = pager.tiered_bucket_windows("p-7", pack, c.demands) else {
+    let total = c.bytes_total
+    let Ok(got) = pager.tiered_bucket_windows("p-7", range_law_pack(total), c.demands) else {
         return Error(string.from("tiered_bucket_windows failed on valid generated demands"))
     }
-    let expected = ref_coalesce_windows(c.bytes_total, c.demands)
-    if !windows_equal(got, expected) {
-        return Error(string.from("tiered_bucket_windows diverged from reference oracle"))
-    }
-    // Spec invariants checked independently on `got`.
     let n_demands = list.len(c.demands)
     let mut seen: List[u64] = list.with_capacity(n_demands)
     list.fill(mut seen, n_demands, 0u64)
-    let min_width = order.min(c.bytes_total, L84_MIN)
+    let count = (total + L84_T - 1) / L84_T
     for wi in 0u64 .. list.len(got) {
         let w = got[wi]
-        if w.range.lo >= w.range.hi || w.range.hi > c.bytes_total {
-            return Error(string.from("window out of [0, bytes_total] bounds"))
+        if w.range.lo >= w.range.hi || w.range.hi > total || list.len(w.demands) == 0 {
+            return Error(string.from("window empty, out of bounds or without demands"))
         }
-        let span = w.range.hi - w.range.lo
-        if span < min_width {
-            return Error(string.from("window narrower than min(bytes_total, 131072)"))
-        }
-        if list.len(w.demands) == 0 {
-            return Error(string.from("window has empty demand list"))
-        }
-        let mut has_oversized = false
+        let first_tile = w.range.lo / L84_T
+        let last_tile = (w.range.hi - 1) / L84_T
+        let mut exact = false
+        let mut touched: List[bool] = list.with_capacity(count)
+        list.fill(mut touched, count, false)
         for slot in w.demands {
             if slot >= n_demands {
                 return Error(string.from("demand index out of bounds"))
             }
             let _ = list.set(mut seen, slot, seen[slot] + 1)
-            let frame = format.tiered_frame_id(c.demands[slot].target)
+            let frame = format.tiered_frame_id(c.demands[slot])
             let frame_hi = frame.offset + frame.len + 16
             if frame.offset < w.range.lo || frame_hi > w.range.hi {
                 return Error(string.from("window failed to cover assigned demand frame"))
             }
-            if frame.len + 16 > L84_MAX {
-                has_oversized = true
+            let a = frame.offset / L84_T
+            let b = (frame_hi - 1) / L84_T
+            if b - a >= 2 {
+                if w.range != pager.TieredRange(lo: frame.offset, hi: frame_hi) {
+                    return Error(string.from("a three-tile frame is not fetched exactly"))
+                }
+                exact = true
+            }
+            for k in a .. b + 1 {
+                let _ = list.set(mut touched, k, true)
             }
         }
-        if !has_oversized && span > L84_MAX {
-            return Error(string.from("non-oversized window exceeded 262144"))
+        if !exact {
+            let aligned_hi = order.min((last_tile + 1) * L84_T, total)
+            if w.range.lo != first_tile * L84_T || w.range.hi != aligned_hi {
+                return Error(string.from("a tile window is not tile aligned"))
+            }
+            if last_tile - first_tile > 1 {
+                return Error(string.from("a tile window exceeds two tiles"))
+            }
+            let tail_pair = last_tile + 1 == count
+                && first_tile + 1 == last_tile
+                && total - last_tile * L84_T < L84_T
+            for k in first_tile .. last_tile + 1 {
+                if !touched[k] && !(tail_pair && k == first_tile) {
+                    return Error(string.from("a tile window fetches an unused tile"))
+                }
+            }
         }
         if wi > 0 {
             let prev = got[wi - 1].range
-            let merged_end = order.max(prev.hi, w.range.hi)
-            if w.range == prev || merged_end - prev.lo <= L84_MAX {
+            if w.range == prev || order.max(prev.hi, w.range.hi) - prev.lo <= L84_MAX {
                 return Error(string.from("adjacent output windows could have been merged"))
             }
         }
@@ -527,13 +437,13 @@ fn check_range_case(c: RangeCase) -> Result[(), String] {
 }
 
 @test
-fn test_tiered_ranges_prop_differential() -> Result[(), Error] {
+fn test_tiered_ranges_prop_shapes() -> Result[(), Error] {
     let gen = std.prop.make(draw_range_case, show_range_case)
     let mut config = std.prop.config()
-    config.seed = 30589
+    config.seed = 30599
     config.cases = 200
     if let Error(_) = std.prop.check(config, take gen, check_range_case) {
-        fail("ranges: differential property law failed")
+        fail("ranges: tile shape property law failed")
     }
     Ok(())
 }

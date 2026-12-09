@@ -9,21 +9,35 @@ pub type TieredRange: key {
     hi: u64
 }
 
-pub type TieredDemand: send {
-    target: format.TieredTarget,
-    direction: TieredDirection
-}
-
 pub type TieredBucketWindow: send {
     range: TieredRange,
     demands: List[u64]
 }
 
+// Tiles partition a pack of `total` bytes into `tile(k) = [kT, min((k+1)T,
+// total))` for `T = TIERED_GET_MIN` (§13.2).
+pub fn tiered_tile_count(total: u64) -> u64 {
+    let whole = total / TIERED_GET_MIN
+    if total % TIERED_GET_MIN == 0 {
+        whole
+    } else {
+        whole + 1
+    }
+}
+
+pub fn tiered_tile(total: u64, k: u64) -> TieredRange {
+    let lo = k * TIERED_GET_MIN
+    TieredRange(lo: lo, hi: order.min(lo + TIERED_GET_MIN, total))
+}
+
+// One demand's bucket GET (§13.2 G1-G3): the tile it lies in, the aligned
+// pair it straddles, the tail pair for a short tail tile (the whole pack when
+// that is at most two tiles), or its exact range when it spans three or more
+// tiles.
 pub fn tiered_bucket_range(
     path: String,
     target: format.TieredTarget,
     bytes_total: u64,
-    direction: TieredDirection,
 ) -> Result[TieredRange, types.Failure] {
     let expected = format.tiered_frame_id(target)
     let lo = expected.offset
@@ -34,41 +48,37 @@ pub fn tiered_bucket_range(
         return Error(format.disk_fault(path, lo, Dangling(expected.stamp)))
     }
     let hi = lo + width
-    if width >= TIERED_GET_MIN {
+    let first = lo / TIERED_GET_MIN
+    let last = (hi - 1) / TIERED_GET_MIN
+    if last - first >= 2 {
         return Ok(TieredRange(lo: lo, hi: hi))
     }
-    if bytes_total <= TIERED_GET_MIN {
-        return Ok(TieredRange(lo: 0, hi: bytes_total))
+    let count = tiered_tile_count(bytes_total)
+    let tail = tiered_tile(bytes_total, last)
+    if first == last && last + 1 == count && last != 0 && tail.hi - tail.lo < TIERED_GET_MIN {
+        return Ok(TieredRange(lo: tiered_tile(bytes_total, last - 1).lo, hi: tail.hi))
     }
-    match direction {
-        TieredBackward => {
-            let end = order.max(hi, TIERED_GET_MIN)
-            Ok(TieredRange(lo: end - TIERED_GET_MIN, hi: end))
-        },
-        _ => {
-            let begin = order.min(lo, bytes_total - TIERED_GET_MIN)
-            Ok(TieredRange(lo: begin, hi: begin + TIERED_GET_MIN))
-        },
-    }
+    Ok(TieredRange(lo: tiered_tile(bytes_total, first).lo, hi: tail.hi))
 }
 
-// One pass over one immutable pack's ranges. Output windows retain the
-// caller's demand indices even when delivery order differs from byte order.
+// One pass over one immutable pack's ranges. Tile windows of one or two
+// adjacent tiles merge while they stay within two tiles; output windows retain
+// the caller's demand indices even when delivery order differs from byte order.
 pub fn tiered_bucket_windows(
     path: String,
     pack_ref: pages.HistoryRef,
-    demands: List[TieredDemand],
+    demands: List[format.TieredTarget],
 ) -> Result[List[TieredBucketWindow], types.Failure] {
     let demand_count = list.len(demands)
     let mut expanded: List[(TieredRange, u64)] = list.new()
     types.capacity(list.try_reserve(mut expanded, demand_count))?
     for slot in 0 .. demand_count {
         let demand = demands[slot]
-        let expected = format.tiered_frame_id(demand.target)
+        let expected = format.tiered_frame_id(demand)
         if expected.pack != pack_ref.seq {
             return Error(format.disk_fault(path, expected.offset, Dangling(expected.stamp)))
         }
-        let window = tiered_bucket_range(path, demand.target, pack_ref.len, demand.direction)?
+        let window = tiered_bucket_range(path, demand, pack_ref.len)?
         list.push(mut expanded, (window, slot))
     }
     list.sort(
