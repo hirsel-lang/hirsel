@@ -959,7 +959,11 @@ type Scratch: send {
 type DecodeState: send {
     reserve_on_header: bool,
     max_window: u64,
+    // The output bound a reset may lower, and the one the buffers were sized for.
     max_output: u64,
+    output_cap: u64,
+    // The longest frame decode_frame takes; the payload buffer holds no longer block.
+    max_input: u64,
     total: u64,
     phase: Phase,
     fault: Option[ZstdError],
@@ -1006,9 +1010,14 @@ fn reserve_buffers(mut d: DecodeState, window: u64, output: u64) {
     )
 }
 
-fn decode_state(max_window: u64, max_output: u64, reserve_on_header: bool) -> DecodeState {
-    let mut tables: List[Tables] = list.with_capacity(1)
-    list.push(mut tables, empty_tables())
+fn new_state(
+    max_window: u64,
+    max_output: u64,
+    max_input: u64,
+    reserve_on_header: bool,
+    take scratch: Scratch,
+    take payload: Bytes,
+) -> DecodeState {
     let frame = Frame(
         window: 0,
         size: 0,
@@ -1017,6 +1026,31 @@ fn decode_state(max_window: u64, max_output: u64, reserve_on_header: bool) -> De
         hash: xxh_start(),
         last: false,
     )
+    DecodeState(
+        reserve_on_header: reserve_on_header,
+        max_window: max_window,
+        max_output: max_output,
+        output_cap: max_output,
+        max_input: max_input,
+        total: 0,
+        phase: Magic(),
+        fault: None(),
+        header: list.with_capacity(HEADER_CAP),
+        payload: take payload,
+        flushed: 0,
+        frame: frame,
+        scratch: take scratch,
+    )
+}
+
+// Frame_Header_Descriptor, Window_Descriptor, a 4-byte Dictionary_ID and an
+// 8-byte Frame_Content_Size (RFC 8878 §3.1.1.1).
+const HEADER_CAP: u64 = 14
+
+// A one-shot decode, which sizes its buffers from each frame header.
+fn decode_state(max_window: u64, max_output: u64) -> DecodeState {
+    let mut tables: List[Tables] = list.with_capacity(1)
+    list.push(mut tables, empty_tables())
     let scratch = Scratch(
         history: list.new(),
         pending: list.new(),
@@ -1024,23 +1058,57 @@ fn decode_state(max_window: u64, max_output: u64, reserve_on_header: bool) -> De
         literals: list.new(),
         tables: take tables,
     )
-    let mut d = DecodeState(
-        reserve_on_header: reserve_on_header,
-        max_window: max_window,
-        max_output: max_output,
-        total: 0,
-        phase: Magic(),
-        fault: None(),
-        header: list.with_capacity(14),
-        payload: list.new(),
-        flushed: 0,
-        frame: frame,
-        scratch: take scratch,
+    new_state(max_window, max_output, 0xffffffffffffffff, true, take scratch, list.new())
+}
+
+// Buffer lengths of a streaming decoder: the history ring, the decoded block
+// (pending and literals each) and the compressed block.
+type Shape {
+    history: u64,
+    block: u64,
+    payload: u64
+}
+
+fn shape(max_window: u64, max_output: u64, max_input: u64) -> Shape noalloc {
+    let block_size = smaller(BLOCK_LIMIT, max_window)
+    let payload = smaller(block_size, max_input)
+    Shape(
+        history: smaller(max_window, max_output),
+        block: smaller(block_size, max_output),
+        payload: if payload == 0 {
+            1
+        } else {
+            payload
+        },
     )
-    if !reserve_on_header {
-        reserve_buffers(mut d, max_window, max_output)
-    }
-    take d
+}
+
+fn shape_bytes(s: Shape) -> Option[u64] noalloc {
+    let blocks = int.checked_add(
+        int.checked_add(charge.seq(bytes[u8], s.history)?, charge.seq(bytes[u8], s.block)?)?,
+        int.checked_add(charge.seq(bytes[u8], s.block)?, charge.seq(bytes[u8], s.payload)?)?,
+    )?
+    int.checked_add(
+        blocks,
+        int.checked_add(charge.seq(bytes[u8], HEADER_CAP)?, charge.seq(bytes[Tables], 1)?)?,
+    )
+}
+
+// A streaming decoder, charging exactly shape_bytes of its shape.
+fn stream_state(max_window: u64, max_output: u64, max_input: u64) -> DecodeState {
+    let s = shape(max_window, max_output, max_input)
+    let mut tables: List[Tables] = list.with_capacity(1)
+    list.push(mut tables, empty_tables())
+    let mut pending: Bytes = list.with_capacity(s.block)
+    let _ = list.fill_within(mut pending, s.block, 0)
+    let scratch = Scratch(
+        history: list.with_capacity(s.history),
+        pending: take pending,
+        filled: 0,
+        literals: list.with_capacity(s.block),
+        tables: take tables,
+    )
+    new_state(max_window, max_output, max_input, false, take scratch, list.with_capacity(s.payload))
 }
 
 /// Start a frame decoder. The history and fixed block buffers are admitted
@@ -1050,7 +1118,51 @@ pub fn decoder(max_window: u64, max_output: u64, take dict: Option[Dictionary]) 
         Some(Dictionary(state: take state)) => Some(take state),
         None() => None(),
     }
-    Decoder(state: decode_state(max_window, max_output, false), dict: take saved)
+    Decoder(state: stream_state(max_window, max_output, 0xffffffffffffffff), dict: take saved)
+}
+
+fn window_of(window_log: u8) -> u64 noalloc {
+    1u64 << zstd_encode.clamp_window_log(int.widen(window_log))
+}
+
+/// Bytes try_decoder(window_log, max_output, max_input) charges: the history ring and
+/// block buffers for frames whose window is at most 2^window_log (clamped to 10 through
+/// 30), whose content is at most max_output bytes and whose wire is at most max_input.
+pub fn decoder_bytes(window_log: u8, max_output: u64, max_input: u64) -> u64 noalloc {
+    let Some(n) = shape_bytes(shape(window_of(window_log), max_output, max_input)) else {
+        fail("zstd: decoder recipe overflows u64")
+    }
+    n
+}
+
+/// A reusable decoder charging exactly decoder_bytes(window_log, max_output, max_input).
+/// Fails: a refused allocation returns Capacity.
+pub fn try_decoder(window_log: u8, max_output: u64, max_input: u64) -> Result[Decoder, Capacity] {
+    let state = (
+        bound bytes decoder_bytes(window_log, max_output, max_input) {
+            stream_state(window_of(window_log), max_output, max_input)
+        }
+    )?
+    Ok(Decoder(state: take state, dict: None()))
+}
+
+fn restart(mut d: DecodeState) noalloc {
+    d.fault = None()
+    d.phase = Magic()
+    d.total = 0
+    d.flushed = 0
+    d.scratch.filled = 0
+    list.clear(mut d.header)
+    list.clear(mut d.payload)
+    list.clear(mut d.scratch.history)
+}
+
+/// Clear any fault and partial frame and bound the output of the frames that follow
+/// by max_output, at most the max_output the decoder was built for. Keeps the buffers
+/// and any dictionary. Alloc: none.
+pub fn reset_decoder(mut d: Decoder, max_output: u64) noalloc {
+    restart(mut d.state)
+    d.state.max_output = smaller(max_output, d.state.output_cap)
 }
 
 // Keep the previous block's history while expanding the new block. This
@@ -1326,54 +1438,25 @@ fn fill_buffer(mut into: Bytes, input: Bytes, mut at: u64, n: u64) -> bool noall
     list.len(into) == n
 }
 
-fn id_width(descriptor: u64) -> u64 noalloc {
-    let flag = descriptor & 3
-    if flag == 3 {
-        4
-    } else {
-        flag
-    }
-}
-
-fn content_width(descriptor: u64) -> u64 noalloc {
-    let flag = descriptor >> 6
-    if flag == 0 && descriptor & 32 == 0 {
-        0
-    } else {
-        1u64 << flag
-    }
-}
-
 fn frame_header(
     mut d: DecodeState,
     dict: Option[View[DictionaryState]],
 ) -> Result[Option[Halt], ZstdError] noalloc {
     let mut c = Cursor(pos: 0)
-    let descriptor = word(d.header, mut c, 1)?
-    if descriptor & 8 != 0 {
-        return Error(ReservedBit())
-    }
-    let single = descriptor & 32 != 0
-    let mut size: u64 = 0
-    if !single {
-        let wd = word(d.header, mut c, 1)?
-        let base = 1u64 << (10 + (wd >> 3))
-        size = base + (base / 8) * (wd & 7)
-    }
-    let id = word(d.header, mut c, id_width(descriptor))?
-    let width = content_width(descriptor)
-    let mut content = word(d.header, mut c, width)?
-    if width == 2 {
-        content += 256
-    }
-    if single {
-        size = content
-    }
+    let info = parse_header(d.header, mut c)?
+    let size = info.window
     if size > d.max_window {
         return Error(WindowTooLarge(size))
     }
-    if width > 0 && content > d.max_output - d.total {
-        return Error(TooLarge())
+    if let Some(content) = info.content_size {
+        if content > d.max_output - d.total {
+            return Error(TooLarge())
+        }
+    }
+    // RFC 8878 §3.1.1.1.3: an ID of 0 names no dictionary.
+    let id = match info.dictionary_id {
+        Some(n) => n,
+        None() => 0,
     }
     match dict {
         Some(saved) => {
@@ -1398,22 +1481,17 @@ fn frame_header(
     list.clear(mut d.scratch.history)
     d.frame.window = size
     d.frame.size = 0
-    d.frame.declared = if width == 0 {
-        None()
-    } else {
-        Some(content)
-    }
-    d.frame.checksum = descriptor & 4 != 0
+    d.frame.declared = info.content_size
+    d.frame.checksum = info.checksum
     d.frame.hash = xxh_start()
     list.clear(mut d.header)
     d.phase = BlockHeader()
     if !d.reserve_on_header {
         return Ok(None())
     }
-    let output = if width == 0 {
-        d.max_output - d.total
-    } else {
-        content
+    let output = match info.content_size {
+        Some(content) => content,
+        None() => d.max_output - d.total,
     }
     Ok(Some(Reserve(size, output)))
 }
@@ -1613,6 +1691,58 @@ pub fn decode_step(
     Ok(flate.Step(consumed: at, produced: list.len(out) - start, stop: stop))
 }
 
+fn frame_into(mut d: Decoder, mut out: Bytes, data: Bytes) -> Result[(), ZstdError] noalloc {
+    let n = list.len(data)
+    if n > d.state.max_input {
+        return Error(TooLarge())
+    }
+    let mut c = Cursor(pos: 0)
+    if word(data, mut c, 4)? != 0xfd2fb528 {
+        return Error(BadMagic())
+    }
+    // Output also stops at out's spare capacity, refused at the header when the
+    // frame declares more.
+    let bound = d.state.max_output
+    d.state.max_output = smaller(bound, list.capacity(out) - list.len(out))
+    let mut at: u64 = 0
+    let ran = {
+        let dict: Option[View[DictionaryState]] = match d.dict {
+            Some(saved) => Some(view saved),
+            None() => None(),
+        }
+        run(mut d.state, data, mut at, list.capacity(out), mut out, dict)
+    }
+    d.state.max_output = bound
+    match ran? {
+        Stopped(Done()) => if at == n {
+            Ok(())
+        } else {
+            Error(TrailingData(at))
+        },
+        Stopped(NeedInput()) => Error(Truncated()),
+        Stopped(NeedOutput()) => Error(TooLarge()),
+        Reserve(_, _) => fail("zstd: a streaming decoder never reserves on a header"),
+    }
+}
+
+/// Decode data as exactly one Zstandard frame, appending its content to out's spare
+/// capacity. A skippable frame is BadMagic and bytes after the frame are
+/// TrailingData(offset). Data longer than the decoder's max_input, or content past
+/// max_output or out's spare capacity, is TooLarge. Starts from a clean state, so an
+/// earlier fault does not carry over, and any Error leaves out at its entry length.
+/// Alloc: none.
+pub fn decode_frame(mut d: Decoder, mut out: Bytes, data: Bytes) -> Result[(), Error] noalloc {
+    restart(mut d.state)
+    let entry = list.len(out)
+    match frame_into(mut d, mut out, data) {
+        Ok(()) => Ok(()),
+        Error(error) => {
+            list.truncate(mut out, entry)
+            Error(data_error(error))
+        },
+    }
+}
+
 fn frame_prefix(data: Bytes, at: u64) -> bool noalloc {
     let n = smaller(4, list.len(data) - at)
     let mut standard = true
@@ -1644,7 +1774,7 @@ fn decode_frames(
         return Error(Data(Truncated()))
     }
     let entry = list.len(out)
-    let mut d = decode_state(max_window, max_output, true)
+    let mut d = decode_state(max_window, max_output)
     let mut at: u64 = 0
     while true {
         let limit = list.capacity(out)

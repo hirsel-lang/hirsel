@@ -16,7 +16,13 @@ pub fn zstd.dictionary(data: Bytes) -> Result[Dictionary, Error]
 pub fn zstd.decode(mut out: Bytes, data: Bytes, max_output: u64, max_window: u64) -> Result[(), Error]
 pub fn zstd.decode_with(d: Dictionary, mut out: Bytes, data: Bytes, max_output: u64, max_window: u64) -> Result[(), Error]
 pub fn zstd.decoder(max_window: u64, max_output: u64, take dict: Option[Dictionary]) -> Decoder
-pub fn zstd.decode_step(mut d: Decoder, mut out: Bytes, input: Bytes, lo: u64, hi: u64) -> Result[flate.Step, ZstdError]
+pub fn zstd.decode_step(mut d: Decoder, mut out: Bytes, input: Bytes, lo: u64, hi: u64) -> Result[flate.Step, ZstdError] noalloc
+pub fn zstd.decoder_bytes(window_log: u8, max_output: u64, max_input: u64) -> u64 noalloc
+pub fn zstd.try_decoder(window_log: u8, max_output: u64, max_input: u64) -> Result[Decoder, Capacity]
+pub fn zstd.reset_decoder(mut d: Decoder, max_output: u64) noalloc
+pub fn zstd.decode_frame(mut d: Decoder, mut out: Bytes, data: Bytes) -> Result[(), Error] noalloc
+pub type FrameInfo { window: u64, content_size: Option[u64], single_segment: bool, checksum: bool, dictionary_id: Option[u64], frame_len: u64 }
+pub fn zstd.frame_info(data: Bytes) -> Result[FrameInfo, Error] noalloc
 pub fn zstd.checked_level(value: u8) -> Option[Level] noalloc
 pub type Profile { level: Level, window_log: u8, checksum: bool }
 pub type Bounded = Fit | Over
@@ -42,7 +48,23 @@ reused across frames. A frame that names a dictionary ID must match it, while a 
 omits the ID may still use the supplied dictionary. `decoder` constructs a streaming decoder
 bounded by `max_window` and `max_output`, with an optional owned `Dictionary`. `decode_step`
 is `flate.decode_step`'s push protocol, with the same [`Step` and stop reasons](flate.md#streaming),
-and it reports `Done` after each frame.
+and it reports `Done` after each frame. A block larger than the decoder's block buffer is
+`TooLarge`, whatever the chunking of the input.
+
+**Reusable decoders.** `try_decoder` builds a decoder for frames whose window is at most
+`2^window_log` (clamped to 10 through 30), whose content is at most `max_output` bytes and
+whose wire is at most `max_input` bytes. `decoder_bytes` is the exact byte charge it admits:
+the history ring, the block buffers and the compressed-block buffer, each sized to the
+smallest of those bounds. Store's cold pages decode within `decoder_bytes(17, 131072,
+117964)` (509 KiB). `decode_frame` decodes `data` as exactly one frame into `out`'s spare
+capacity without allocating. A skippable frame is `BadMagic`, bytes after the frame are
+`TrailingData(offset)`, and content past `max_output` or the spare capacity is `TooLarge`.
+`reset_decoder` clears a fault and any partial frame and bounds the next frames by
+`max_output`, at most the bound the decoder was built for. A reset decoder decodes as a
+fresh one does. `frame_info` reads the frame at the start of `data` without decoding it:
+its window, content size, Single_Segment and checksum flags, Dictionary_ID field (`Some`
+when present, even as 0), and `frame_len`, its length on the wire, found by walking the
+block headers. A caller admits a frame from these fields before decoding it.
 
 **Encoding.** `checked_level` accepts 1 through 19 and returns `None` for every
 other value. Both `encoder` and `encode` take the opaque `Level`, so a refused
@@ -72,13 +94,15 @@ is cleared. An input longer than `max_input` is `Over` for `encode_bounded`, and
 - **Authority.** None.
 - **Charging.** A streaming `decoder` admits its window (at most `min(max_window, max_output)`)
   and its tables up front; one-shot `decode` and `decode_with` size their history and block
-  buffers from each parsed frame header within those caps. `encoder` admits its level's
+  buffers from each parsed frame header within those caps. `try_decoder` admits exactly
+  `decoder_bytes`. `encoder` admits its level's
   sliding window, hash/chain tables and per-block scratch up front
   (about 1.0 MiB at level 1, 1.7 MiB at level 3, 3.7 MiB at level 9, and 8.2 MiB at level 19).
   `try_encoder` admits exactly `encoder_bytes`, sized to `max_input` (109 KiB for Store's
   profile at 4 KiB). Both are under the current limit. Whole-buffer outputs grow by GROWTH
-  and are refunded on failure. The step operations and `encode_bounded` admit nothing; the
-  caller sizes `out`.
+  and are refunded on failure. The step operations, `decode_frame`, `frame_info` and
+  `encode_bounded` admit nothing; the caller sizes `out`.
 - **Failures.** A refused allocation raises `Capacity`. A decoder that reports a
-  data error returns that error on every later call, and keeps its admitted buffers.
+  data error returns that error on every later `decode_step` until `reset_decoder`, and
+  keeps its admitted buffers. `decode_frame` starts every call from a clean state.
 - **Replay.** These operations pass no replay point and are recomputed on replay.

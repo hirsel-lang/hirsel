@@ -153,11 +153,26 @@ fn split_decode() -> bool {
 }
 
 // A failed decode leaves the sink at its entry length, though it decoded bytes first.
+// A refused frame refuses with the same error from one-shot decode, which sizes its
+// buffers from each header, and from decode_frame on a streaming decoder, whose buffers
+// are sized up front; both leave out at its entry length.
 fn is_error(wire: Bytes, max_output: u64, max_window: u64, expected: zstd.ZstdError) -> bool {
     let mut out: Bytes = list.new()
     list.append(mut out, b"pre")
-    match zstd.decode(mut out, wire, max_output, max_window) {
+    let one_shot = match zstd.decode(mut out, wire, max_output, max_window) {
         Error(Data(error)) => error == expected && out == b"pre",
+        _ => false,
+    }
+    // decode_frame takes one standard frame, so it refuses any other start as BadMagic.
+    let standard = list.len(wire) < 4 || list.slice(wire, 0, 4) == b"\x28\xb5\x2f\xfd"
+    if !one_shot || !standard {
+        return one_shot
+    }
+    let mut d = zstd.decoder(max_window, max_output, None())
+    let mut framed: Bytes = list.with_capacity(max_output + 3)
+    list.append(mut framed, b"pre")
+    match zstd.decode_frame(mut d, mut framed, wire) {
+        Error(Data(error)) => error == expected && framed == b"pre",
         _ => false,
     }
 }
@@ -820,4 +835,205 @@ fn profile_header_bytes() -> bool {
     let mut decoded: Bytes = list.new()
     result.unwrap(zstd.decode(mut decoded, packed, 5000, 1024))
     decoded == data
+}
+
+fn refused(r: Result[flate.Step, zstd.ZstdError], expected: zstd.ZstdError) -> bool {
+    match r {
+        Error(error) => error == expected,
+        Ok(_) => false,
+    }
+}
+
+fn step_all(
+    mut d: zstd.Decoder,
+    mut out: Bytes,
+    wire: Bytes,
+) -> Result[flate.Step, zstd.ZstdError] {
+    zstd.decode_step(mut d, mut out, wire, 0, list.len(wire))
+}
+
+// reset_decoder, then one allocation-free decode_step of the whole frame.
+fn decodes_after_reset(mut d: zstd.Decoder, mut out: Bytes, wire: Bytes, expected: Bytes) -> bool {
+    zstd.reset_decoder(mut d, list.len(expected))
+    list.clear(mut out)
+    let stepped = bound bytes 0 {
+        step_all(mut d, mut out, wire)
+    }
+    match stepped {
+        Ok(Ok(step)) => step.stop == Done && step.consumed == list.len(wire) && out == expected,
+        _ => false,
+    }
+}
+
+// A-L2: a decoder refused in a frame header, in a block after a flushed block, or past
+// max_output repeats the refusal on every later step until reset_decoder. It then
+// decodes zstd 1.5.7's level-1 and level-3 fixtures without allocating. Catches a reset
+// that leaves the header or block payload half filled, or keeps the refused frame's
+// history or output total, and a reset max_output above the one the buffers were
+// sized for. Oracles: RFC 8878 hand-assembled refusals, and the corpus files the
+// fixtures were made from.
+// expect: run reset_after_refusal() = true
+fn reset_after_refusal() -> bool {
+    let files = corpus()
+    // Single_Segment with a 4-byte Frame_Content_Size of 2^31: the window is the content.
+    let header_bomb = b"\x28\xb5\x2f\xfd\xa0\x00\x00\x00\x80"
+    // A 128 KiB window, a 4-byte raw block, then a last 8-byte raw block.
+    let block_bomb = b"\x28\xb5\x2f\xfd\x00\x38\x20\x00\x00abcd\x41\x00\x00efghijkl"
+    // A 128 KiB window, a 131072-byte RLE block, then a last 1-byte RLE block.
+    let rle_bomb = b"\x28\xb5\x2f\xfd\x00\x38\x02\x00\x10x\x0b\x00\x00y"
+    let mut d = result.unwrap(zstd.try_decoder(17, 131072, 131072))
+    let mut out: Bytes = list.with_capacity(131072)
+    for row in encoded_fixtures() {
+        let (corpus_idx, level, wire) = row
+        if level > 3 {
+            continue
+        }
+        let expected = files[corpus_idx]
+        zstd.reset_decoder(mut d, 131072)
+        let header = refused(step_all(mut d, mut out, header_bomb), WindowTooLarge(2147483648))
+            && refused(step_all(mut d, mut out, wire), WindowTooLarge(2147483648))
+        if !header || !decodes_after_reset(mut d, mut out, wire, expected) {
+            return false
+        }
+        zstd.reset_decoder(mut d, 10)
+        list.clear(mut out)
+        let block = refused(step_all(mut d, mut out, block_bomb), TooLarge())
+            && out == b"abcd"
+            && refused(step_all(mut d, mut out, wire), TooLarge())
+        if !block || !decodes_after_reset(mut d, mut out, wire, expected) {
+            return false
+        }
+        zstd.reset_decoder(mut d, 0xffffffffffffffff)
+        list.clear(mut out)
+        if !refused(step_all(mut d, mut out, rle_bomb), TooLarge())
+            || !decodes_after_reset(mut d, mut out, wire, expected) {
+            return false
+        }
+    }
+    true
+}
+
+fn frame_refused(
+    mut d: zstd.Decoder,
+    wire: Bytes,
+    capacity: u64,
+    expected: zstd.ZstdError,
+) -> bool {
+    let mut out: Bytes = list.with_capacity(capacity + 1)
+    list.push(mut out, b'p')
+    match zstd.decode_frame(mut d, mut out, wire) {
+        Error(Data(error)) => error == expected && out == b"p",
+        Ok(()) => false,
+    }
+}
+
+fn info_refused(wire: Bytes, expected: zstd.ZstdError) -> bool {
+    match zstd.frame_info(wire) {
+        Error(Data(error)) => error == expected,
+        Ok(_) => false,
+    }
+}
+
+// decode_frame takes exactly one Zstandard frame, and frame_info reports that frame's
+// header fields and wire length without decoding it: Store admits a cold frame on both.
+// Catches taking a second frame, a skippable frame or trailing bytes as part of one
+// frame, as a multi-frame decode may; a misread content size; a wire length that misses
+// the RLE byte or the checksum trailer; and content past out's spare capacity. Oracles:
+// RFC 8878 §3.1.1 fields of a hand-derived Store frame, and zstd 1.5.7's fixtures, each
+// one checksummed frame of a corpus file.
+// expect: run single_frame_entry() = true
+fn single_frame_entry() -> bool {
+    let files = corpus()
+    // Store's profile on 256 zero bytes: a 2-byte content size and one RLE block.
+    let store = b"\x28\xb5\x2f\xfd\x60\x00\x00\x03\x08\x00\x00"
+    let skippable = b"\x50\x2a\x4d\x18\x00\x00\x00\x00"
+    // The same frame with a 1-byte Dictionary_ID field of 0, which names no dictionary
+    // yet is not Store's "Dictionary_ID absent".
+    let zero_id = b"\x28\xb5\x2f\xfd\x61\x00\x00\x00\x03\x08\x00\x00"
+    let named = match zstd.frame_info(zero_id) {
+        Ok(info) => info.frame_len == 12
+            && match info.dictionary_id {
+                Some(id) => id == 0,
+                None() => false,
+            },
+        Error(_) => false,
+    }
+    let header = match zstd.frame_info(store) {
+        Ok(info) => info.window == 256
+            && match info.content_size {
+                Some(n) => n == 256,
+                None() => false,
+            }
+            && info.single_segment
+            && !info.checksum
+            && !option.is_some(info.dictionary_id)
+            && info.frame_len == 11,
+        Error(_) => false,
+    }
+    let mut d = result.unwrap(zstd.try_decoder(17, 131072, 131072))
+    let mut zeros: Bytes = list.with_capacity(256)
+    list.fill(mut zeros, 256, 0)
+    let mut exact: Bytes = list.with_capacity(256)
+    let fits = match zstd.decode_frame(mut d, mut exact, store) {
+        Ok(()) => exact == zeros,
+        Error(_) => false,
+    }
+    if !header || !named || !fits || !frame_refused(mut d, store, 255, TooLarge()) {
+        return false
+    }
+    let mut prefixed: Bytes = list.new()
+    list.append(mut prefixed, skippable)
+    list.append(mut prefixed, store)
+    if !info_refused(prefixed, BadMagic()) || !frame_refused(mut d, prefixed, 256, BadMagic()) {
+        return false
+    }
+    for row in encoded_fixtures() {
+        let (corpus_idx, level, wire) = row
+        if level > 3 {
+            continue
+        }
+        let expected = files[corpus_idx]
+        let n = list.len(wire)
+        let described = match zstd.frame_info(wire) {
+            Ok(
+                info,
+            ) => info.frame_len == n
+                && info.checksum
+                && !option.is_some(info.dictionary_id)
+                && match info.content_size {
+                    Some(size) => size == list.len(expected),
+                    None() => false,
+                },
+            Error(_) => false,
+        }
+        let mut out: Bytes = list.with_capacity(list.len(expected) + 1)
+        list.push(mut out, b'p')
+        let decoded = bound bytes 0 {
+            zstd.decode_frame(mut d, mut out, wire)
+        }
+        let whole = match decoded {
+            Ok(
+                Ok(()),
+            ) => list.len(out) == list.len(expected) + 1
+                && list.slice(out, 1, list.len(out)) == expected,
+            _ => false,
+        }
+        let mut twice: Bytes = list.new()
+        list.append(mut twice, wire)
+        list.append(mut twice, store)
+        let second = match zstd.frame_info(twice) {
+            Ok(info) => info.frame_len == n,
+            Error(_) => false,
+        }
+        let cut = list.slice(wire, 0, n - 1)
+        if !described
+            || !whole
+            || !second
+            || !frame_refused(mut d, twice, list.len(expected), TrailingData(n))
+            || !info_refused(cut, Truncated())
+            || !frame_refused(mut d, cut, list.len(expected), Truncated()) {
+            return false
+        }
+    }
+    true
 }
