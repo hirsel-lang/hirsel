@@ -12,7 +12,6 @@ import time
 from urllib.request import Request, urlopen
 
 import linux_cut
-from pre_evidence import release_notes
 from release_queue import read_json, sync_directory, sync_files, version_core, write_bytes
 from release_record import check, checksums, encode, sha
 
@@ -162,8 +161,7 @@ def github_stage(queue, directory, request, ready):
         notes = queue.git("show", f"{commit}:docs/releases/{tag}.md")
         check(notes.strip(), f"missing release notes for {tag}")
         notes_path = directory / "github-notes.md"
-        body = release_notes(notes, ready["gates"]["known_reds"])
-        write_bytes(notes_path, (body + "\n\n" + marker + "\n").encode())
+        write_bytes(notes_path, (notes.rstrip() + "\n\n" + marker + "\n").encode())
         invoke("gh", "release", "create", tag, "--repo", REPOSITORY, "--verify-tag", "--target", commit,
                "--draft", "--prerelease", "--latest=false", "--notes-file", notes_path)
         metadata = github_metadata(tag)

@@ -254,11 +254,11 @@ the compiler and uses the same ring Ed25519 verifier as `hirsel-core-net`.
 
 ## Qualification
 
-A prerelease allows zero waivers. On the exact tagged checkout, the signing host runs
-the release gates, requires the main sentinel's finished test cycle at that commit to hold a
-passing execution for every Linux test leaf of the whole universe (it does not run them again),
-and runs the workspace law board to completion. A missing, skipped or failed result
-blocks signing. The host then installs and smokes the sealed candidate on both Linux hosts.
+A prerelease allows zero waivers. On the exact checkout to be tagged, the signing host runs
+the release gates, builds both Linux hosts, and installs and smokes the sealed candidate on
+each through a clean install-and-run. A missing, skipped or failed result blocks the tag and
+signing. A prerelease does not wait on the main sentinel's test cycle, the nightly suite or the
+workspace law board: those judge main continuously, and stable tags run the full Linux suite.
 
 Stable also allows zero waivers. It requires full PGO, reproducibility of the published
 bytes, hosted provenance and independent validation. Run `tools/toolchain-dist/sign-release`
@@ -352,12 +352,10 @@ string `Hirsel v2 public fixture ` followed by the label `root`, `record`, `next
 2. A stable tag starts the hosted Release workflow, which runs the full Linux
    qualification and uses `_dist-pipeline.yml` to build and smoke both Linux
    bundles. A prerelease uses `tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`
-   on the signing host. Before any tag exists it runs the release gates and the full Linux
-   tests and laws at SHA, builds both compilers on Kiln with the pinned glibc 2.28 sysroots
-   and smokes both bundles. Only then does it push the annotated tag, before uploading,
-   signing and promoting the qualified inventory. A prerelease
-   red passes only with a ticketed `tools/ci/known-reds.toml` entry, and the release notes
-   list each one; a stable release fails on any red. For a stable tag, wait for `validate / repro` to pass. `sign-release` requires the stable rebuild to match the
+   on the signing host. Before any tag exists it runs the release gates at SHA, builds both
+   compilers on Kiln with the pinned glibc 2.28 sysroots and smokes both bundles. Only then
+   does it push the annotated tag, before uploading, signing and promoting the qualified
+   inventory. A stable release fails on any red. For a stable tag, wait for `validate / repro` to pass. `sign-release` requires the stable rebuild to match the
    published archive. Stable promotion rechecks the completed green Release workflow
    and its attested qualification receipt against the served Linux inventory.
 3. For a stable tag, build `//:hirsel-distribution-bin-hirsel-release` and run

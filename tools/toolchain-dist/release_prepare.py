@@ -1,8 +1,6 @@
 """Build and qualify exact release candidates in retained Linux worktrees."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from functools import partial
-import json
 import os
 from pathlib import Path
 import shutil
@@ -13,17 +11,12 @@ import time
 
 import linux_cut
 from release_failure import build_failure, remember
-import pre_evidence
 from release_queue import read_json, sync_directory, sync_files, write_bytes, write_json
 from release_record import check, decode, sha
 
 DIST = Path("tools/toolchain-dist")
-BUCK = Path(".buck2/bin/buck2")
 X86, ARM = linux_cut.TARGETS
 MEMORY_FLOOR = 25 * 10**9
-# tools/main-sentinel's state: a prerelease judges its finished test cycle at the candidate's commit.
-SENTINEL = Path.home() / ".local/share/hirsel-main-sentinel/state.json"
-TOOLCHAIN = "root//:hirsel-toolchain"
 
 
 def available_memory():
@@ -54,94 +47,21 @@ def checkout_at(queue, name, commit):
     return path
 
 
-@contextmanager
-def disk_tests(run):
-    """Give the nightly delta and the workspace law board a Buck2 daemon whose TMPDIR is on disk, and stop it after.
-
-    Test scratch reached 12 GiB in /dev/shm in the 0.4.5-pre prepare, and a daemon keeps
-    the TMPDIR it started with. Keep the path no longer than the sentinel's /var/tmp/hirsel-sentinel:
-    tests bind AF_UNIX sockets under it, and sun_path holds 107 bytes.
-    """
-    with TemporaryDirectory(prefix="hrt-", dir="/var/tmp") as scratch:
-        run(BUCK, "kill")
-        try:
-            yield dict(os.environ, TMPDIR=scratch)
-        finally:
-            run(BUCK, "kill")
-
-
-def listed(run, *flags):
-    """The canonical labels `full-tests --list` selects in the checkout."""
-    out = run(sys.executable, DIST / "full-tests", "--list", *flags, stdout=subprocess.PIPE, text=True).stdout
-    return [label.removeprefix("root") for label in out.split()]
-
-
-def workspace_tests(run, checkout, delta, report, labels, jobs):
-    """Run the nightly delta's leaves, writing their verdicts to `report`, and the workspace law board,
-    writing its red labels to `labels`, whatever either's exit status."""
-    with disk_tests(run) as env:
-        if delta:
-            run(sys.executable, DIST / "full-tests", "--gate", "release", "-j", jobs, "--keep-going", "--verdict-report", report,
-                *(word for label in delta for word in ("--target", label)), env=env, check=False)
-        built = run(BUCK, "build", "-j", jobs, "--show-full-json-output", TOOLCHAIN,
-                    env=env, stdout=subprocess.PIPE, text=True)
-        compiler = checkout / json.loads(built.stdout)[TOOLCHAIN] / "hirsel"
-        with TemporaryDirectory(prefix="release-laws-", dir=checkout / "buck-out") as raw:
-            work = Path(raw)
-            run(sys.executable, "core/tools/law_board.py", "workspace", "--compiler", compiler,
-                "--logs", work / "logs", "--compiler-scratch", work, "--test-cache", work / "cache",
-                "--labels", labels, env=dict(env, HIRSEL_JOBS=jobs, HIRSEL_LAWS_SCRATCH_DIR=env["TMPDIR"]),
-                check=False)
-
-
 def gates(directory, request, checkout, lock):
+    """Run the release gates at the candidate's commit; canary and prerelease share this fast gate."""
     gate_path = directory / "gates.json"
     if result := read_json(gate_path):
-        try:
-            if request["kind"] == "pre":
-                pre_evidence.check_release_witnesses(result, request["commit"])
-            return result
-        except ValueError:
-            gate_path.unlink()
+        return result
     started = time.monotonic()
-    run = partial(run_in, checkout, lock)
     failure = directory / "gate-failure.json"
-    if request["kind"] == "pre":
-        # The primary Buck test verdicts are the sentinel's finished cycle at this commit, and the cut runs
-        # the rest of the universe; refuse before any gate runs.
-        sentinel = read_json(SENTINEL) or {}
-        commit = request["commit"]
-        cycle = pre_evidence.finished_cycle(sentinel, commit)
-        run(sys.executable, "tools/buck2/prepare.py")
-        primary_claims = pre_evidence.requirements(checkout, cycle["leaf_receipts"],
-                                                   pre_evidence.sentinel_depot.SENTINEL_JOBS, commit)
-        primary_reds = pre_evidence.sentinel_reds(sentinel, commit, primary_claims)
-        universe, primary = listed(run), listed(run, "--primary")
-        delta = pre_evidence.nightly_delta(sentinel, request["commit"], universe, primary)
     try:
-        run(DIST / "release-gates", "--tag", request["tag"], "--work", directory, "--failure", failure)
+        run_in(checkout, lock, DIST / "release-gates", "--tag", request["tag"], "--work", directory, "--failure", failure)
     except subprocess.CalledProcessError as error:
         if request["kind"] == "canary" and (reported := read_json(failure)):
             remember(directory / "failure-gates.json", checkout, request["commit"],
                      reported["check"], f"release-gates exit {error.returncode}", reported["inputs"])
         raise
-    result = {"release_gates": "passed"}
-    if request["kind"] == "pre":
-        # Every delta leaf and law runs; their verdicts and labels decide, not the exit statuses.
-        laws, report = directory / "law-labels.json", directory / "nightly-delta.json"
-        laws.unlink(missing_ok=True)
-        report.unlink(missing_ok=True)
-        jobs = "2" if os.getloadavg()[0] > 24 else "4"
-        workspace_tests(run, checkout, delta, report, laws, jobs)
-        delta_report = read_json(report) or {}
-        delta_claims = pre_evidence.requirements(checkout, [delta_report], jobs, commit)
-        reds = pre_evidence.delta_reds(delta_report, commit, universe, primary, delta_claims)
-        known = pre_evidence.judge(primary_reds, reds, laws, request["tag"], checkout)
-        result.update(selected_tests="passed", workspace_laws="passed", known_reds=known,
-                      sentinel={key: cycle[key] for key in ("sha", "selection", "chunks", "finished_at")},
-                      nightly_delta=delta, leaf_manifest=dict(commit=commit, universe=universe, primary=primary,
-                          cycle=cycle, delta_report=delta_report, delta_jobs=jobs, primary_claims=primary_claims, delta_claims=delta_claims))
-    result["seconds"] = round(time.monotonic() - started, 3)
+    result = {"release_gates": "passed", "seconds": round(time.monotonic() - started, 3)}
     write_json(gate_path, result)
     return result
 
@@ -218,12 +138,7 @@ def seal(directory, request, checkout, lock, timed):
 
 def prepare(queue, directory, request, lock, *, docs_signing_key=None):
     if ready := read_json(directory / "ready.json"):
-        try:
-            if request["kind"] == "pre":
-                pre_evidence.check_release_witnesses(ready["gates"], request["commit"])
-            return ready
-        except ValueError:
-            (directory / "ready.json").unlink()
+        return ready
     status = directory / "preparation.json"
     started = time.time()
     write_json(status, {"started_at": started, "result": "running"})
@@ -281,9 +196,4 @@ def evidence(directory, request):
           and ready["candidate"]["class"] == request["kind"], "ready evidence names another candidate")
     proof = ready["gates"]
     check(proof["release_gates"] == "passed", "release gates did not pass")
-    if request["kind"] == "pre":
-        pre_evidence.check_release_witnesses(proof, request["commit"])
-        check(all(proof.get(key) == "passed" for key in ("selected_tests", "workspace_laws"))
-              and isinstance(proof.get("known_reds"), list),
-              "prerelease requires complete selected tests and workspace laws")
     return ready

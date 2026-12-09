@@ -188,20 +188,15 @@ build with the published profiles.
 The signing host cuts a prerelease with
 `tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`. SHA must be the head
 of origin's `release/X.Y.Z` branch, and origin must not have TAG yet. Before any
-tag exists the cut judges the main sentinel's finished test cycle at SHA
-(`state.json` `tests_finished`) instead of running the Buck tests again, then
-runs the release gates and the workspace law board at SHA and builds and smokes
-both hosts. It refuses when no finished cycle is at SHA (naming the latest
-finished one), when the cycle there is still running or was superseded, and
-when that cycle did not run the whole universe (`nightly` leaves included) in
-every one of its chunks with a verdict for each leaf. Only that
-green verdict pushes the annotated tag, through `tools/ci-dispatch release.yml
-TAG --push-tag` from the builder checkout at SHA, so the tag records a passed
-gate and a red never burns a version. Without `--key` the cut stops after
-pushing the tag. A red leaf or law passes only when it has a ticketed
-entry in `tools/ci/known-reds.toml`, matched as `ci/sentinel` matches it; the
-pre-release notes list each allowed red with its ticket and owner. Any other red
-fails the cut. Stable releases stay strict: every red fails.
+tag exists the cut takes the same fast path as a canary: it runs the release
+gates at SHA, builds both Linux hosts and smokes each through a clean
+install-and-run, in about 15 to 20 minutes. It does not wait on a main
+sentinel test cycle, a nightly delta or the workspace law board; those keep
+judging main continuously, and the hosted Release workflow runs the full Linux
+suite for stable tags, where every red fails. Only a green verdict pushes the
+annotated tag, through `tools/ci-dispatch release.yml TAG --push-tag` from the
+builder checkout at SHA, so the tag records a passed gate and a red never burns
+a version. Without `--key` the cut stops after pushing the tag.
 A canary checks notices and both exact clean install-and-run results.
 Prerelease and canary builds cross-link
 both Linux compilers on Kiln with `dist-floor-x86_64` and `dist-floor-aarch64`.
@@ -217,9 +212,7 @@ prepared controller checkout and state owned by the signing user. The
 persist the exact request before building. Run the same command after an
 interruption. It keeps two builder worktrees, retains completed host stages,
 and marks the candidate ready only after both exact installer smokes pass.
-Use `cut status TAG` for the stored result. The prerelease path requires the
-sentinel's complete test cycle at SHA and the workspace law board's labels, with
-every red in the known-reds baseline.
+Use `cut status TAG` for the stored result.
 
 `cut warm` refreshes canary candidates from origin/main. It resumes the
 active generation and coalesces main updates that arrived while it ran. The builder cools down
