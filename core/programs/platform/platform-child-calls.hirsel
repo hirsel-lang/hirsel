@@ -4,11 +4,13 @@
 // it opened (28 → 37) before it answers the Hub. Owned calls share the 09 ledger's
 // windows, byte credit and session, so `Hello` closes both directions.
 
-// The call's progress. Pinning: 26 sent. Reading: the pin is live (with its template) and
+// The call's progress. Pinning: 26 sent. Waking: the pin is live and a `Wake` call waits
+// for its cold birth to reach Ready. Reading: the pin is live (with its template) and
 // the target's installed ChildIn is read. Calling: 27 sent with its own ticket. Finishing: 28 sent; the answer goes out on 37, InDoubt if a requested release
 // was refused, or already went out (None).
 type OwnedStage: send =
     Pinning
+    | Waking(Option[Inline[u8, 32]])
     | Reading(Option[Inline[u8, 32]], launcher.Child)
     | Calling(Dispatched)
     | Finishing(Option[Bytes], bool)
@@ -466,6 +468,7 @@ fn owned_pin_answered(
             PinNo(code) => PinHeldNothing(code),
             PinLive(template) => match owned_current(h, call, template) {
                 Ok(target) => PinGoes(target, template),
+                Error(code) if code == 5u8 && call.start == 1u8 => PinWakes(template),
                 Error(code) => PinFinish(code),
             },
         }
@@ -478,12 +481,28 @@ fn owned_pin_answered(
                 list.push(mut out, ReadHubBindings(take target))
             }
         },
+        PinWakes(template) => {
+            let birth = {
+                let Some(call) = map.get(h.calls.owned, id) else {
+                    return
+                }
+                clone(call.stamp.birth)
+            }
+            match owned_wake(mut h, birth, mut out) {
+                Ok(()) => set_owned_stage(mut h, id, Waking(template)),
+                Error(code) => finish_owned_call(mut h, id, Some(place_tag(code)), false, mut out),
+            }
+        },
         PinHeldNothing(code) => release_owned_call(mut h, id, Some(place_tag(code)), mut out),
         PinFinish(code) => finish_owned_call(mut h, id, Some(place_tag(code)), false, mut out),
     }
 }
 
-type PinStep = PinGoes(launcher.Child, Option[Inline[u8, 32]]) | PinHeldNothing(u8) | PinFinish(u8)
+type PinStep =
+    PinGoes(launcher.Child, Option[Inline[u8, 32]])
+    | PinWakes(Option[Inline[u8, 32]])
+    | PinHeldNothing(u8)
+    | PinFinish(u8)
 
 // The pinned call is still the one the Catalog verified: the same stamp through the same
 // slot of the Hub's current execution, to a Ready birth with the pinned template.
@@ -507,6 +526,32 @@ fn owned_current(
     }
     let (target, _) = owned_target(h, call.stamp, template)?
     Ok(take target)
+}
+
+// `Wake` (G-122 §1): a pinned birth that is not Ready joins the normal child start. A
+// cached birth is a wake cause like any other; a birth with no Catalog row is looked up
+// through its Hub (`HostChild` → `PlaceChild`), which fills and wakes it. The call waits
+// for Ready within its deadline. A birth the wake leaves without a child is Unavailable.
+fn owned_wake(mut h: Host, birth: String, mut out: List[launcher.Request]) -> Result[(), u8] waits {
+    let now = Now(wall_ms: h.observed_ms, mono_ns: h.observed_mono_ns)
+    match group_row(h, birth) {
+        Ok(Some(_)) => match wake_cause(mut h, birth, Operator, now, mut out) {
+            Ok(
+                (),
+            ) if option.is_some(run_gen(h, birth))
+                || option.is_some(vol_read(h, birth).class_install)
+                || option.is_some(vol_read(h, birth).control)
+                || option.is_some(queued_at(h, birth))
+                || place_asking(h, birth) => Ok(()),
+            Error(Busy(_)) | Error(Full(_)) => Error(10u8),
+            _ => Error(5u8),
+        },
+        Ok(None) => match sought_class_key(mut h, birth, now, mut out) {
+            Waking => Ok(()),
+            _ => Error(5u8),
+        },
+        Error(_) => Error(5u8),
+    }
 }
 
 // The installed ChildIn row the slot calls, by entry name and exact codec schemas, once the
@@ -701,7 +746,7 @@ fn owned_closing(
             return
         }
         match view call.stage {
-            Reading(..) => None,
+            Waking(_) | Reading(..) => None,
             Calling(d) if d.wait == Awaiting => Some(clone(d)),
             _ => return,
         }
@@ -779,7 +824,7 @@ fn cancel_owned_call(mut h: Host, child: launcher.Child, n: u64, mut out: List[l
     for (id, call) in h.calls.owned {
         if call.n == n && launcher.same_child(call.source, child) {
             match view call.stage {
-                Pinning | Reading(..) => {
+                Pinning | Waking(_) | Reading(..) => {
                     found = Some((id, None))
                 },
                 Calling(d) if d.wait == Awaiting => {
@@ -799,7 +844,13 @@ fn cancel_owned_call(mut h: Host, child: launcher.Child, n: u64, mut out: List[l
     }
 }
 
-type OwnedProgress = OwnedKeep | OwnedDrop | OwnedRefuse(u8) | OwnedStop(CallerWait) | OwnedFenced
+type OwnedProgress =
+    OwnedKeep
+    | OwnedDrop
+    | OwnedRefuse(u8)
+    | OwnedRead(launcher.Child, Option[Inline[u8, 32]])
+    | OwnedStop(CallerWait)
+    | OwnedFenced
 
 fn owned_progress(h: Host, call: OwnedCall) -> OwnedProgress waits {
     let Serving(gen) = call.source.role else {
@@ -834,6 +885,12 @@ fn owned_progress(h: Host, call: OwnedCall) -> OwnedProgress waits {
             Ok(_) => OwnedRefuse(5u8),
             Error(code) => OwnedRefuse(code),
         },
+        // A waking birth is read once Ready; one that stays cold meets the deadline.
+        Waking(template) => match owned_current(h, call, template) {
+            Ok(target) => OwnedRead(target, template),
+            Error(code) if code == 5u8 => OwnedKeep,
+            Error(code) => OwnedRefuse(code),
+        },
         Pinning => OwnedKeep,
     }
 }
@@ -863,6 +920,13 @@ fn schedule_owned_calls(mut h: Host, mut out: List[launcher.Request]) waits {
         match take progress {
             OwnedKeep => (),
             OwnedDrop => release_owned_call(mut h, id, None, mut out),
+            OwnedRead(take target, template) => {
+                set_owned_stage(mut h, id, Reading(template, clone(target)))
+                if !map.contains(h.calls.reading, target) {
+                    map.insert(mut h.calls.reading, clone(target), ())
+                    list.push(mut out, ReadHubBindings(take target))
+                }
+            },
             OwnedRefuse(code) => {
                 finish_owned_call(mut h, id, None, false, mut out)
                 list.push(mut out, PlacesAnswered(take source, n, place_tag(code)))
@@ -901,7 +965,7 @@ fn owned_timer(h: Host, prior: Option[u64]) -> Option[u64] {
     let mut next = prior
     for (_, call) in h.calls.owned {
         let timed = match view call.stage {
-            Pinning | Reading(..) => true,
+            Pinning | Waking(_) | Reading(..) => true,
             Calling(d) => d.wait != Abandoned,
             Finishing(..) => false,
         }
