@@ -61,7 +61,8 @@ pub use bound::hirsel_core_child_call;
 #[cfg(feature = "unit-check")]
 pub use link_check::check_numbered_exchanges;
 pub use wire::{
-    hirsel_core_place_link_open, hirsel_core_place_link_recv, hirsel_core_place_link_send,
+    hirsel_core_place_link_accept, hirsel_core_place_link_open, hirsel_core_place_link_recv,
+    hirsel_core_place_link_send,
 };
 
 type Answer = (u8, Vec<u8>);

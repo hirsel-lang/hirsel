@@ -261,6 +261,8 @@ pub enum HostOp {
     PlaceLinkOpen = hirsel_core_ids::host_op::PLACE_LINK_OPEN as isize,
     PlaceLinkSend = hirsel_core_ids::host_op::PLACE_LINK_SEND as isize,
     PlaceLinkRecv = hirsel_core_ids::host_op::PLACE_LINK_RECV as isize,
+    /// HC-6: the next inbound same-host link offered to this run.
+    PlaceLinkAccept = hirsel_core_ids::host_op::PLACE_LINK_ACCEPT as isize,
     PlacesScope = hirsel_core_ids::host_op::PLACES_SCOPE as isize,
     RenameDir = hirsel_core_ids::host_op::RENAME_DIR as isize,
     DirWindowsBacked = hirsel_core_ids::host_op::DIR_WINDOWS_BACKED as isize,
@@ -474,6 +476,7 @@ impl HostOp {
         HostOp::PlaceLinkOpen,
         HostOp::PlaceLinkSend,
         HostOp::PlaceLinkRecv,
+        HostOp::PlaceLinkAccept,
         HostOp::NetNarrowResolve,
         HostOp::UnixConnect,
         HostOp::UnixListen,

@@ -72,6 +72,7 @@ impl HostOp {
             HostOp::PlaceLinkOpen => "place_link_open",
             HostOp::PlaceLinkSend => "place_link_send",
             HostOp::PlaceLinkRecv => "place_link_recv",
+            HostOp::PlaceLinkAccept => "place_link_accept",
             HostOp::PlacesCall => "places_call",
             HostOp::PlacesNarrow => "places_narrow",
             HostOp::SeedRead => "seed_read",

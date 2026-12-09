@@ -52,6 +52,8 @@ impl HostOp {
                 outcome,
             ),
             HostOp::PlaceLinkSend | HostOp::PlaceLinkRecv => (vec![v(u64_), v(bytes)], outcome),
+            // The accepted link and its stamped peer.
+            HostOp::PlaceLinkAccept => (vec![v(bytes)], outcome),
             HostOp::SeedRead => (vec![v(u64_), v(u64_), v(bytes)], outcome),
             HostOp::PlacesScope => (vec![v(u64_), v(u64_), v(bytes)], outcome),
             HostOp::CompilerReadSource => (

@@ -672,6 +672,7 @@ tags!(HostOp {
     81 => PlaceLinkOpen,
     82 => PlaceLinkSend,
     83 => PlaceLinkRecv,
+    84 => PlaceLinkAccept,
     106 => UnixConnect,
     107 => UnixListen,
     108 => UnixAccept,

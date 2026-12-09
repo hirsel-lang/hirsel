@@ -359,6 +359,7 @@ impl Machine<'_> {
             | HostOp::PlaceLinkOpen
             | HostOp::PlaceLinkSend
             | HostOp::PlaceLinkRecv
+            | HostOp::PlaceLinkAccept
             | HostOp::PlacesCall
             | HostOp::PlacesNarrow
             | HostOp::SeedRead

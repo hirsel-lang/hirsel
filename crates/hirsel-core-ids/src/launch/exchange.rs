@@ -8,11 +8,19 @@ mod tests;
 pub const HUB: u8 = 0x09;
 pub const CHILD: u8 = 0x0a;
 pub const CANCEL: u8 = 0x0b;
+/// HC-6: ask for a same-host link to a Place; shares the `09`/`0a` ids, window and cancel.
+pub const LINK: u8 = 0x0c;
 pub const ANSWER: u8 = 0x80;
+/// HC-6: launcher → holder, an inbound link's carrier. Never answered.
+pub const OFFER: u8 = 0x81;
 pub const MAX_ARGUMENT: usize = 65_536;
 pub const HUB_HEADER: usize = 29;
 pub const CHILD_HEADER: usize = HUB_HEADER + 42;
 pub const ANSWER_HEADER: usize = 10;
+/// `0c ‖ id ‖ timeout_ms ‖ birth[41] ‖ base_len`, before `base ‖ tail`.
+pub const LINK_HEADER: usize = 62;
+/// `81 ‖ offer_id ‖ kind ‖ carrier ‖ registration ‖ 01 ‖ birth[41] ‖ token[16]`.
+pub const OFFER_MAX: usize = 77;
 pub const MAX_TIMEOUT_MS: u32 = 10_000;
 
 /// Direction of a verified serving slot and its host-only Describe export.
@@ -57,6 +65,76 @@ pub fn valid_reply(reply: &[u8]) -> bool {
     }
 }
 
+/// The `80` answer to a `0c`: `00 00` Public, `00 01 ‖ registration ‖ token[16]` Tier 0,
+/// `00 02 ‖ registration` Tier 1 (one fd rides on the frame), or one status byte.
+pub fn valid_link_reply(reply: &[u8]) -> bool {
+    match reply {
+        [0, 0] | [3 | 4 | 5 | 10 | 20] => true,
+        [0, 1, rest @ ..] => rest.len() == 8 + 16,
+        [0, 2, rest @ ..] => rest.len() == 8,
+        _ => false,
+    }
+}
+
+/// A `0c` tail: exactly `Designation::frame`'s suffix, running to the frame's end:
+/// `param ‖ n ‖ n×(len ‖ prefix) ‖ t∈{0,1} ‖ [len ‖ hash] ‖ (00 | 01 ‖ len ‖ label)`.
+pub fn valid_link_tail(tail: &[u8]) -> bool {
+    fn word(rest: &mut &[u8]) -> Option<u64> {
+        let (w, tail) = rest.split_first_chunk()?;
+        *rest = tail;
+        Some(u64::from_le_bytes(*w))
+    }
+    fn field(rest: &mut &[u8]) -> Option<()> {
+        let len = usize::try_from(word(rest)?).ok()?;
+        *rest = rest.get(len..)?;
+        Some(())
+    }
+    let mut rest = tail;
+    let parsed = (|| {
+        word(&mut rest)?;
+        for _ in 0..word(&mut rest)? {
+            field(&mut rest)?;
+        }
+        match word(&mut rest)? {
+            0 => (),
+            1 => field(&mut rest)?,
+            _ => return None,
+        }
+        let (&label, tail) = rest.split_first()?;
+        rest = tail;
+        match label {
+            0 => (),
+            1 => field(&mut rest)?,
+            _ => return None,
+        }
+        Some(())
+    })();
+    parsed.is_some() && rest.is_empty()
+}
+
+/// Which session an inbound link serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    Wire = 0,
+    Lifecycle = 1,
+}
+
+/// How an offered link reaches the holder: a Tier 0 in-process mailbox token, or a
+/// Tier 1 socket whose one fd rides on the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carrier {
+    Tier0([u8; 16]),
+    Tier1,
+}
+
+/// Who opened an inbound link, as the launcher stamps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkSource<'a> {
+    Hub,
+    Child(&'a [u8; 41]),
+    Host,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Target<'a> {
     Hub,
@@ -70,6 +148,21 @@ pub enum Message<'a> {
         timeout_ms: u32,
         target: Target<'a>,
         argument: &'a [u8],
+    },
+    /// `0c`: a same-host link to `birth` whose issued base must equal `base`; `tail` is
+    /// the designation the Hub checks scope against.
+    Link {
+        timeout_ms: u32,
+        birth: &'a [u8; 41],
+        base: &'a [u8],
+        tail: &'a [u8],
+    },
+    /// `81`: an inbound link offered to its holder; the id is the offer's.
+    Offer {
+        kind: LinkKind,
+        carrier: Carrier,
+        registration: u64,
+        source: LinkSource<'a>,
     },
     Cancel,
     /// Status followed by canonical result bytes on success; status alone otherwise.
@@ -87,8 +180,10 @@ pub fn max_body(opcode: u8) -> Option<usize> {
     Some(match opcode {
         HUB => HUB_HEADER + MAX_ARGUMENT,
         CHILD => CHILD_HEADER + MAX_ARGUMENT,
+        LINK => LINK_HEADER + MAX_ARGUMENT,
         CANCEL => 9,
         ANSWER => ANSWER_HEADER + MAX_ARGUMENT,
+        OFFER => OFFER_MAX,
         _ => return None,
     })
 }
@@ -105,6 +200,56 @@ impl<'a> Exchange<'a> {
         let message = match op {
             CANCEL if rest.is_empty() => Message::Cancel,
             ANSWER if valid_reply(rest) => Message::Answer(rest),
+            LINK => {
+                let (ms, rest) = rest.split_first_chunk()?;
+                let (birth, rest) = rest.split_first_chunk()?;
+                let (len, rest) = rest.split_first_chunk()?;
+                let base_len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+                let (base, tail) = rest.split_at_checked(base_len)?;
+                if !valid_birth(birth) || !valid_link_tail(tail) {
+                    return None;
+                }
+                Message::Link {
+                    timeout_ms: u32::from_le_bytes(*ms),
+                    birth,
+                    base,
+                    tail,
+                }
+            }
+            OFFER => {
+                let [kind, carrier, rest @ ..] = rest else {
+                    return None;
+                };
+                let kind = match kind {
+                    0 => LinkKind::Wire,
+                    1 => LinkKind::Lifecycle,
+                    _ => return None,
+                };
+                let (registration, rest) = rest.split_first_chunk()?;
+                let (source, rest) = match rest.split_first()? {
+                    (0, rest) => (LinkSource::Hub, rest),
+                    (1, rest) => {
+                        let (birth, rest) = rest.split_first_chunk()?;
+                        if !valid_birth(birth) {
+                            return None;
+                        }
+                        (LinkSource::Child(birth), rest)
+                    }
+                    (2, rest) => (LinkSource::Host, rest),
+                    _ => return None,
+                };
+                let carrier = match (carrier, rest) {
+                    (1, token) => Carrier::Tier0(token.try_into().ok()?),
+                    (2, []) => Carrier::Tier1,
+                    _ => return None,
+                };
+                Message::Offer {
+                    kind,
+                    carrier,
+                    registration: u64::from_le_bytes(*registration),
+                    source,
+                }
+            }
             HUB | CHILD => {
                 let (slot, rest) = rest.split_first_chunk()?;
                 let (ms, rest) = rest.split_first_chunk()?;
@@ -145,43 +290,87 @@ impl<'a> Exchange<'a> {
     /// Emit only canonical, bounded frames; callers cannot select a class or mint an id
     /// by putting bytes in the application argument.
     pub fn encode(&self) -> Option<Vec<u8>> {
-        let (op, size) = match &self.message {
-            Message::Issue {
-                target, argument, ..
-            } if argument.len() <= MAX_ARGUMENT => match target {
-                Target::Hub => (HUB, HUB_HEADER + argument.len()),
-                Target::Child { birth, .. } if valid_birth(birth) => {
-                    (CHILD, CHILD_HEADER + argument.len())
-                }
-                _ => return None,
-            },
-            Message::Answer(reply) if valid_reply(reply) => (ANSWER, 9 + reply.len()),
-            Message::Cancel => (CANCEL, 9),
-            _ => return None,
-        };
-        let mut out = Vec::with_capacity(8 + size);
-        out.extend((size as u64).to_le_bytes());
-        out.push(op);
-        out.extend(self.id.get().to_le_bytes());
+        let mut body = Vec::new();
         match &self.message {
             Message::Issue {
                 slot,
                 timeout_ms,
                 target,
                 argument,
-            } => {
-                out.extend(slot.to_le_bytes());
-                out.extend(timeout_ms.to_le_bytes());
+            } if argument.len() <= MAX_ARGUMENT => {
+                body.push(match target {
+                    Target::Hub => HUB,
+                    Target::Child { birth, .. } if valid_birth(birth) => CHILD,
+                    Target::Child { .. } => return None,
+                });
+                body.extend(self.id.get().to_le_bytes());
+                body.extend(slot.to_le_bytes());
+                body.extend(timeout_ms.to_le_bytes());
                 if let Target::Child { wake, birth } = target {
-                    out.push(u8::from(*wake));
-                    out.extend_from_slice(birth.as_slice());
+                    body.push(u8::from(*wake));
+                    body.extend_from_slice(birth.as_slice());
                 }
-                out.extend((argument.len() as u64).to_le_bytes());
-                out.extend_from_slice(argument);
+                body.extend((argument.len() as u64).to_le_bytes());
+                body.extend_from_slice(argument);
             }
-            Message::Cancel => (),
-            Message::Answer(reply) => out.extend_from_slice(reply),
+            Message::Link {
+                timeout_ms,
+                birth,
+                base,
+                tail,
+            } if valid_birth(birth)
+                && valid_link_tail(tail)
+                && base.len() + tail.len() <= MAX_ARGUMENT =>
+            {
+                body.push(LINK);
+                body.extend(self.id.get().to_le_bytes());
+                body.extend(timeout_ms.to_le_bytes());
+                body.extend_from_slice(birth.as_slice());
+                body.extend((base.len() as u64).to_le_bytes());
+                body.extend_from_slice(base);
+                body.extend_from_slice(tail);
+            }
+            Message::Offer {
+                kind,
+                carrier,
+                registration,
+                source,
+            } => {
+                body.push(OFFER);
+                body.extend(self.id.get().to_le_bytes());
+                body.push(*kind as u8);
+                body.push(match carrier {
+                    Carrier::Tier0(_) => 1,
+                    Carrier::Tier1 => 2,
+                });
+                body.extend(registration.to_le_bytes());
+                match source {
+                    LinkSource::Hub => body.push(0),
+                    LinkSource::Child(birth) if valid_birth(birth) => {
+                        body.push(1);
+                        body.extend_from_slice(birth.as_slice());
+                    }
+                    LinkSource::Child(_) => return None,
+                    LinkSource::Host => body.push(2),
+                }
+                if let Carrier::Tier0(token) = carrier {
+                    body.extend_from_slice(token);
+                }
+            }
+            Message::Answer(reply) if valid_reply(reply) => {
+                body.push(ANSWER);
+                body.extend(self.id.get().to_le_bytes());
+                body.extend_from_slice(reply);
+            }
+            Message::Cancel => {
+                body.push(CANCEL);
+                body.extend(self.id.get().to_le_bytes());
+            }
+            _ => return None,
         }
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend((body.len() as u64).to_le_bytes());
+        out.extend(body);
         Some(out)
     }
 }

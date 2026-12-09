@@ -10,9 +10,27 @@ fn numbered_exchange_literals_bind_direction_birth_and_reply() {
             .collect();
     assert_eq!(
         rows.keys().copied().collect::<Vec<_>>(),
-        ["Answer", "Cancel", "ChildWake", "Hub"]
+        [
+            "Answer",
+            "Cancel",
+            "ChildWake",
+            "Hub",
+            "Link",
+            "LinkPublic",
+            "LinkTier0",
+            "LinkTier1",
+            "Offer"
+        ]
     );
     let birth = b"cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let base = format!(
+        "ws://h/place/{}/hirsel",
+        std::str::from_utf8(birth).unwrap()
+    );
+    // param 3, no prefixes, no template, no partition label.
+    let tail = [&3u64.to_le_bytes()[..], &[0; 16], &[0]].concat();
+    let token: [u8; 16] = std::array::from_fn(|i| i as u8);
+    let tier0 = [&[0, 1, 7, 0, 0, 0, 0, 0, 0, 0][..], &token].concat();
     let id = NonZeroU64::new(0x0102030405060708).unwrap();
     for (name, bytes) in rows {
         let mut wire = crate::hex::decode(bytes).unwrap();
@@ -29,8 +47,27 @@ fn numbered_exchange_literals_bind_direction_birth_and_reply() {
             },
             "Cancel" => Message::Cancel,
             "Answer" => Message::Answer(&[0, 0x34, 0x12]),
+            "Link" => Message::Link {
+                timeout_ms: 2500,
+                birth,
+                base: base.as_bytes(),
+                tail: &tail,
+            },
+            "LinkPublic" => Message::Answer(&[0, 0]),
+            "LinkTier0" => Message::Answer(&tier0),
+            "LinkTier1" => Message::Answer(&[0, 2, 7, 0, 0, 0, 0, 0, 0, 0]),
+            "Offer" => Message::Offer {
+                kind: LinkKind::Wire,
+                carrier: Carrier::Tier0(token),
+                registration: 7,
+                source: LinkSource::Child(birth),
+            },
             _ => panic!("unrecognized exchange fixture {name}"),
         };
+        // A `0c` answer is a link reply and nothing else; a `09`/`0a` success never is.
+        if let Message::Answer(reply) = &message {
+            assert_eq!(valid_link_reply(reply), name.starts_with("Link"));
+        }
         let expected = Exchange { id, message };
         assert_eq!(expected.encode().unwrap(), wire);
         assert_eq!(Exchange::decode(&wire[8..]), Some(expected));
@@ -39,7 +76,10 @@ fn numbered_exchange_literals_bind_direction_birth_and_reply() {
         // or birth must not be mistaken for another request or another reply.
         let mut old = wire[8..].to_vec();
         old.drain(1..9);
-        assert_eq!(Exchange::decode(&old), None);
+        // `0c` answers never had an ID-less form; their id word is bound by the flight.
+        if !name.starts_with("Link") || op != ANSWER {
+            assert_eq!(Exchange::decode(&old), None);
+        }
         match op {
             CHILD => {
                 wire[30] = b'A';
@@ -48,6 +88,20 @@ fn numbered_exchange_literals_bind_direction_birth_and_reply() {
                 wire[29] = 2;
             }
             ANSWER => wire[17] = 24,
+            // A trailing byte must not join the designation tail, an offer's token or a
+            // Tier 1 offer; a birth that is not canonical is no link target.
+            LINK => {
+                wire[21] = b'A';
+                assert_eq!(Exchange::decode(&wire[8..]), None);
+                wire[21] = b'c';
+                wire.push(0);
+            }
+            OFFER => {
+                wire[18] = 2;
+                assert_eq!(Exchange::decode(&wire[8..]), None);
+                wire[18] = 1;
+                wire.push(0);
+            }
             _ => wire.push(0),
         }
         assert_eq!(Exchange::decode(&wire[8..]), None);

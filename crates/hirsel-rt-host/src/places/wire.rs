@@ -1,6 +1,6 @@
-//! HC-6 same-host Place links (`places.wire`). The launcher directory has no link
-//! carrier yet, so every open answers `Unavailable` and no link exists to send or
-//! receive on. Nothing here resolves, dials or wakes.
+//! HC-6 same-host Place links (`places.wire`, `places.accept`). The launcher directory
+//! has no link carrier yet, so every open and accept answers `Unavailable` and no link
+//! exists to send or receive on. Nothing here resolves, dials or wakes.
 use hirsel_rt_kernel::{
     Context,
     process::View,
@@ -47,6 +47,17 @@ pub unsafe extern "C" fn hirsel_core_place_link_send(
 pub unsafe extern "C" fn hirsel_core_place_link_recv(
     _context: *mut Context,
     _link: u64,
+    _output: *mut Buffer,
+    _site: u64,
+) -> Outcome {
+    unavailable()
+}
+
+/// # Safety
+/// The execution lends an empty accept carrier.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_place_link_accept(
+    _context: *mut Context,
     _output: *mut Buffer,
     _site: u64,
 ) -> Outcome {

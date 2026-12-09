@@ -3056,15 +3056,18 @@ window on the execution-bound attachment (`ServingFields.source_window: u32le`,
 installed by the host; default 8, range 1–32). Management traffic does not consume
 a call slot. A full window refuses a new issue with `Busy` before dispatch.
 
-All four call frames start with `u64le(body length)`. Within the body, `id` and
-`slot` are `u64le`, `ms` is `u32le`, and `field(A)` is `u64le(len) ‖ A`:
+Every call frame starts with `u64le(body length)`. Within the body, `id` and
+`slot` are `u64le`, `ms` is `u32le`, `registration` is `u64le`, and `field(A)` is `u64le(len) ‖ A`:
 
 | Body | Meaning |
 |---|---|
 | `09 ‖ id ‖ slot ‖ ms ‖ field(A)` | Child → Hub, including delegated Places |
 | `0a ‖ id ‖ slot ‖ ms ‖ start:u8 ‖ birth:41 ‖ field(A)` | Hub → child; `0` running only, `1` allow wake; canonical ASCII birth |
 | `0b ‖ id` | Cancel one exchange; not proof its worker stopped |
+| `0c ‖ id ‖ ms:u32 ‖ birth:41 ‖ field(base) ‖ designation` | Child → launcher: a same-host link to `birth`; shares the `09`/`0a` ids, window and `0b` |
 | `80 ‖ id ‖ status:u8 ‖ payload` | Complete only this exchange; only success (`00`) carries bytes |
+| `80 ‖ id ‖ 00 ‖ 00`, `‖ 00 ‖ 01 ‖ registration ‖ token:16`, `‖ 00 ‖ 02 ‖ registration` | Answer to `0c` only: Public, Tier 0, or Tier 1 with exactly one descriptor; else one of `3 4 5 10 20` |
+| `81 ‖ offer ‖ kind ‖ carrier ‖ registration ‖ source ‖ [token:16]` | Launcher → holder: an inbound link (kind `00` Wire, `01` Lifecycle; carrier `01` Tier 0 with token, `02` Tier 1 with one descriptor; source `00` Hub, `01 ‖ birth:41`, `02` host); never answered |
 
 IDs start at 1 on each attachment, advance in issue order, and never repeat or
 wrap. Replies may arrive out of order; a cancellation or timeout on one ID cannot
@@ -3078,16 +3081,18 @@ failure in an admitted handler can return `Failed` after an effect. An explicit
 retry of an effect needs the application's own durable operation ID.
 
 `places.wire(p, n, reach)` returns `Result[places.WireOpen, places.HubError]` and
-waits. `WireOpen` is `Linked(PlaceWire)` or `Public`. Before the host consults the
-launcher's directory, `reach.place` must lie inside `p`'s scope and `n` must permit the
-public route of `reach.base`. After the directory resolves the holder, its issued base
-must equal `reach.base` byte for byte. A failed check answers `Denied`. The directory picks the carrier, never an
-address. A remote, unresolved or moving holder answers `Public`, and the caller dials
-`reach.base` as before. `PlaceWire` has no constructor or codec and ends with the run.
-A re-registration, stop, move or revocation closes the link, and the next `wire` resolves
-again. Host operations 225–227 (`PLACE_LINK_OPEN`, `PLACE_LINK_SEND`, `PLACE_LINK_RECV`)
-open the link and carry one protocol frame each. Until the launcher serves links, every
-open answers `Unavailable`.
+waits. `WireOpen` is `Linked(PlaceWire)` or `Public`. The host first checks, before it
+writes a byte, that `n` permits the public route of `reach.base`. The Hub's registry then
+checks that `reach.place` lies inside `p`'s scope and that `reach.base` equals the base it
+issued for that birth byte for byte, all before the Hub's Front directory is consulted. A
+failed check answers `Denied`, so a forged `Reach` naming a live sibling never reaches the
+directory. The directory picks the carrier, never an address. A remote, unresolved or
+moving holder answers `Public`, and the caller dials `reach.base` as before. `PlaceWire`
+has no constructor or codec and ends with the run. A re-registration, stop, move or
+revocation closes the link, and the next `wire` resolves again. Host operations 225–228
+(`PLACE_LINK_OPEN`, `PLACE_LINK_SEND`, `PLACE_LINK_RECV`, `PLACE_LINK_ACCEPT`) open a
+link, carry one protocol frame each and accept one. Until the launcher serves links, every
+open and accept answers `Unavailable`.
 
 `Places(parameter: "sessions", class: "session_pool")` uses that same call path to
 the Hub's registry. It gives the child `ensure` and `list` for a birth-specific key partition
