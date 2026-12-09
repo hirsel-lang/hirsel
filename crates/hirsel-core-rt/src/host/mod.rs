@@ -64,6 +64,7 @@ mod os {
 }
 #[cfg(test)]
 mod os_tls {
+    mod cache_tests;
     #[cfg(target_arch = "x86_64")]
     mod gcm {
         use hirsel_rt_host::os_tls::gcm::*;

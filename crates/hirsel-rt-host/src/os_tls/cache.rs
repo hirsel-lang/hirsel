@@ -13,7 +13,7 @@ use rustls::{
     sign::CertifiedKey,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, hash_map::Entry},
     io::Write,
     sync::{
         Arc, Mutex, OnceLock,
@@ -41,7 +41,7 @@ struct Budget {
 
 impl Budget {
     fn insert(&mut self, bytes: usize) -> bool {
-        if bytes > self.limit - self.used {
+        if bytes > self.limit.saturating_sub(self.used) {
             self.refused = self.refused.saturating_add(1);
             return false;
         }
@@ -87,7 +87,7 @@ struct UnwrapLru {
     nodes: Vec<Option<UnwrapNode>>,
     free: Vec<usize>,
     by_key: HashMap<UnwrapKey, usize>,
-    identities: HashSet<u64>,
+    identity_counts: HashMap<u64, usize>,
     head: Option<usize>,
     tail: Option<usize>,
 }
@@ -105,7 +105,7 @@ impl UnwrapLru {
             nodes: Vec::new(),
             free: Vec::new(),
             by_key: HashMap::new(),
-            identities: HashSet::new(),
+            identity_counts: HashMap::new(),
             head: None,
             tail: None,
         }
@@ -116,7 +116,7 @@ impl UnwrapLru {
     }
 
     fn has_identity(&self, identity_id: u64) -> bool {
-        self.identities.contains(&identity_id)
+        self.identity_counts.contains_key(&identity_id)
     }
 
     #[expect(clippy::unwrap_used, reason = "linked indices name occupied nodes")]
@@ -167,7 +167,13 @@ impl UnwrapLru {
         self.unlink(idx);
         let node = self.nodes[idx].take().unwrap();
         self.by_key.remove(&node.key);
-        self.identities.remove(&node.identity_id);
+        if let Entry::Occupied(mut count) = self.identity_counts.entry(node.identity_id) {
+            if *count.get() <= 1 {
+                count.remove();
+            } else {
+                *count.get_mut() -= 1;
+            }
+        }
         self.free.push(idx);
         node
     }
@@ -199,6 +205,9 @@ impl UnwrapLru {
         bytes: Arc<SecretBytes>,
         identity_id: u64,
     ) -> ((Arc<SecretBytes>, u64), Vec<UnwrapNode>) {
+        if self.cap == 0 {
+            return ((bytes, identity_id), Vec::new());
+        }
         let key = UnwrapKey {
             kek_designation,
             blob_sha256,
@@ -233,7 +242,7 @@ impl UnwrapLru {
             }
         };
         self.by_key.insert(key, idx);
-        self.identities.insert(identity_id);
+        *self.identity_counts.entry(identity_id).or_insert(0) += 1;
         self.link_front(idx);
         ((bytes, identity_id), evicted)
     }
@@ -558,7 +567,9 @@ impl Cache {
                     .insert(kek_designation, blob_sha256, uses, bytes, identity_id);
             let mut evicted_servers = Vec::new();
             for node in &evicted_nodes {
-                if let Some(removed) = entries.servers.remove(&node.identity_id) {
+                if !entries.unwraps.has_identity(node.identity_id)
+                    && let Some(removed) = entries.servers.remove(&node.identity_id)
+                {
                     evicted_servers.push(removed);
                 }
             }
@@ -592,7 +603,9 @@ impl Cache {
             let evicted_nodes = entries.unwraps.evict_kek(designation);
             let mut evicted_servers = Vec::new();
             for node in &evicted_nodes {
-                if let Some(removed) = entries.servers.remove(&node.identity_id) {
+                if !entries.unwraps.has_identity(node.identity_id)
+                    && let Some(removed) = entries.servers.remove(&node.identity_id)
+                {
                     evicted_servers.push(removed);
                 }
             }
@@ -778,3 +791,7 @@ impl ClientSessionStore for Tickets {
         Some(ticket)
     }
 }
+
+#[cfg(feature = "unit-check")]
+#[path = "cache_tests.rs"]
+pub mod checks;

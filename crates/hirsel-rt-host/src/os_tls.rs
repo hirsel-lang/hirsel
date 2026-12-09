@@ -40,6 +40,8 @@ const MAX_PAYLOAD: usize = MAX_WIRE - HEADER;
 const BULK: usize = Settings::DEFAULT.committed_ciphertext;
 const FREE_BULK: usize = 2;
 
+#[cfg(feature = "unit-check")]
+pub use cache::checks as cache_checks;
 pub use cache::{Cache, ServerStats, UNWRAP_CACHE_CAP};
 pub(crate) use client_auth::Presenting;
 
