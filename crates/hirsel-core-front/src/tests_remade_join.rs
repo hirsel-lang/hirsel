@@ -92,9 +92,76 @@ fn map_repro(flag_a: bool, flag_b: bool, take target: String, take body: String)
         );
     }
     emitter.seal();
-    wf::module(&emitter.module).unwrap();
+    passes_unit_pipeline(emitter.module);
+}
 
-    let mut shared = emitter.module.clone();
+/// Bug (registry 8032b0d, `specialize_unit input: f0: b6: store type`): a generic
+/// body's scoped closure borrows a `mut` parameter of its type parameter, so its
+/// environment field points at the parameter's row. An instance at a scalar
+/// promotes that parameter to a pointer at the scalar value; the pointer the
+/// instance stores into the environment must still have the field's type.
+#[test]
+fn scalar_instance_stores_its_scoped_capture_at_the_field_type() {
+    let (index, modules) = program_inputs(
+        r#"
+fn bump[C: send](mut c: C) -> u64 {
+    1u64
+}
+
+fn run(f: scoped fn() -> u64) -> u64 {
+    f()
+}
+
+fn apply[C: send](mut context: C) -> u64 {
+    let check = scoped fn() -> u64 {
+        bump(mut context)
+    }
+    run(check)
+}
+
+fn caller() -> u64 {
+    let mut x: u64 = 3
+    apply(mut x)
+}
+"#,
+    );
+    let program = Program::declare(&index, &modules);
+    let lower = |name: &str| {
+        let path = hirsel_core_ids::DefPath::from_full(&format!("app@1/main/{name}")).unwrap();
+        let f = program.fns.iter().position(|f| f.path == path).unwrap();
+        let mut emitter = Emitter::new();
+        let check = program.check_lower(f, &mut emitter);
+        assert!(
+            check.refusals.is_empty() && check.gaps.is_empty(),
+            "{check:?}"
+        );
+        (emitter.module, check, path)
+    };
+    let (caller, _, _) = lower("caller");
+    let (source, check, apply) = lower("apply");
+    let instance = caller
+        .functions
+        .iter()
+        .find(|f| caller.instances[f.instance.index()].definition == apply)
+        .unwrap();
+    let identity = caller.identity(instance.instance);
+    let argument = caller.instances[instance.instance.index()].arguments[0];
+    let (unit, _) = crate::materialize(
+        &source,
+        check.function.unwrap(),
+        &check.template.unwrap(),
+        &identity,
+        &[&caller.closure(argument)],
+    )
+    .unwrap();
+    passes_unit_pipeline(unit);
+}
+
+/// Runs the emission pipeline a native unit takes, checking the module after each
+/// pass that may break it.
+fn passes_unit_pipeline(module: hirsel_core_ir::Module) {
+    wf::module(&module).unwrap();
+    let mut shared = module;
     let recipes = hirsel_core_layout::compute(&shared.types).unwrap();
     let imported = hirsel_core_ir::extent::ViewImports::new();
     hirsel_core_ir::extent::specialize_view_unit(&mut shared, &recipes, &imported, None);

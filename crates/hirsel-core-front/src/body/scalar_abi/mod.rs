@@ -648,6 +648,24 @@ fn convert(
                 if let Some((address, value)) = output {
                     c.store(address, value);
                 }
+            } else if let Inst::Store { address, value } = old[i]
+                && let PlaceTy::Value(Ty::Ptr(field)) = c.body.addresses[address.index()].ty
+                && c.body.values[value.index()] != Ty::Ptr(field)
+                && let Some(&Pointee::Place(place)) = module.pointees.get(field.index())
+            {
+                // A pointer into a lent value place, stored where the body stated a
+                // pointer to the parameter's row (a scoped closure's borrowed
+                // capture), is re-viewed at that row: the same bytes (§3.4).
+                let at = c.address(AddressBase::Value(value), &[], place);
+                let pointer = c.value(Ty::Ptr(field));
+                c.emit(Inst::Pointer {
+                    result: pointer,
+                    address: at,
+                });
+                c.emit(Inst::Store {
+                    address,
+                    value: pointer,
+                });
             } else {
                 c.emit(old[i].clone());
             }
