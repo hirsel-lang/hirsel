@@ -488,6 +488,27 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
             let origin_hex = parts
                 .next()
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            let name_hex = parts
+                .next()
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            let incarnation = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            let room = parts
+                .next()
+                .and_then(hirsel_core_ids::launch::LaunchRoom::parse_argument)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            let tenant_hex = parts
+                .next()
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            let hub_hex = parts
+                .next()
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            let hub_incarnation = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
             if parts.next().is_some() {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
             }
@@ -496,6 +517,13 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
             let origin = hex_pairs(origin_hex.as_bytes())?.collect::<io::Result<Vec<u8>>>()?;
             let front_origin = String::from_utf8(origin)
                 .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+            let text = |hex: &str| -> io::Result<String> {
+                let raw = hex_pairs(hex.as_bytes())?.collect::<io::Result<Vec<u8>>>()?;
+                String::from_utf8(raw).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+            };
+            let name = text(name_hex)?;
+            let tenant = text(tenant_hex)?;
+            let hub = (text(hub_hex)?, hub_incarnation);
             classes.push(hirsel_core_ids::launch::LaunchClass {
                 param,
                 tag,
@@ -504,6 +532,11 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
                 key_bytes: u64::from(key_bytes),
                 seed_bytes: u64::from(seed_bytes),
                 front_origin,
+                name,
+                incarnation,
+                room,
+                tenant,
+                hub,
             });
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-n-place=") {
             let bytes = std::str::from_utf8(value)

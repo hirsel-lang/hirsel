@@ -540,6 +540,11 @@ impl Host<'_> {
                                 key_bytes: c.key_bytes,
                                 seed_bytes: c.seed_bytes,
                                 front_origin: c.front_origin.clone(),
+                                name: c.name.clone(),
+                                incarnation: c.incarnation,
+                                room: c.room.launch_room(),
+                                tenant: c.tenant.clone(),
+                                hub: c.hub.clone(),
                             }
                         })
                     })

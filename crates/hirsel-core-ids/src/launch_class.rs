@@ -2,7 +2,8 @@
 
 /// One approved Place class of a Hub serving launch (9424 §11.3): the `Places` parameter
 /// position a frame names, the class's 5-byte tag, its child bound, and the Catalog's drop
-/// fence for the tag (empty when the class was never dropped).
+/// fence for the tag (empty when the class was never dropped). Then the class line's
+/// incarnation and name, its Room policy, and the owning Hub's tenant and group (G-122 §2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchClass {
     pub param: u32,
@@ -12,6 +13,19 @@ pub struct LaunchClass {
     pub key_bytes: u64,
     pub seed_bytes: u64,
     pub front_origin: String,
+    pub name: String,
+    pub incarnation: u64,
+    pub room: LaunchRoom,
+    pub tenant: String,
+    pub hub: (String, u64),
+}
+
+/// `runner.PlaceRoomPolicy`: a class line's Room policy, its default pool already named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchRoom {
+    Pool(String),
+    Process,
+    ScopedPool(u32),
 }
 
 impl super::Metadata {
@@ -34,6 +48,45 @@ impl super::Metadata {
     }
 }
 
+impl LaunchRoom {
+    /// The launch argument form: `process`, `pool.<hex name>` or `scoped.<max_pools>`.
+    pub fn argument(&self) -> String {
+        match self {
+            Self::Pool(name) => format!("pool.{}", hex(name.as_bytes())),
+            Self::Process => "process".into(),
+            Self::ScopedPool(max_pools) => format!("scoped.{max_pools}"),
+        }
+    }
+
+    /// Strictly decodes [`Self::argument`]: no other spelling of the same policy is accepted.
+    pub fn parse_argument(text: &str) -> Option<Self> {
+        if text == "process" {
+            return Some(Self::Process);
+        }
+        if let Some(digits) = text.strip_prefix("scoped.") {
+            let n: u32 = digits.parse().ok()?;
+            return (n != 0 && n.to_string() == digits).then_some(Self::ScopedPool(n));
+        }
+        let name = text.strip_prefix("pool.")?;
+        if name.len() % 2 != 0
+            || name
+                .bytes()
+                .any(|b| !matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        let bytes = (0..name.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&name[i..i + 2], 16).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        String::from_utf8(bytes).ok().map(Self::Pool)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 impl LaunchClass {
     /// Appends the class's ServingFields entry in Runner value-codec field order.
     pub(super) fn encode_into(&self, out: &mut Vec<u8>) {
@@ -44,6 +97,22 @@ impl LaunchClass {
         out.extend_from_slice(&self.key_bytes.to_le_bytes());
         out.extend_from_slice(&self.seed_bytes.to_le_bytes());
         field(out, self.front_origin.as_bytes());
+        field(out, self.name.as_bytes());
+        out.extend_from_slice(&self.incarnation.to_le_bytes());
+        match &self.room {
+            LaunchRoom::Pool(name) => {
+                out.extend_from_slice(&0u32.to_le_bytes());
+                field(out, name.as_bytes());
+            }
+            LaunchRoom::Process => out.extend_from_slice(&1u32.to_le_bytes()),
+            LaunchRoom::ScopedPool(max_pools) => {
+                out.extend_from_slice(&2u32.to_le_bytes());
+                out.extend_from_slice(&max_pools.to_le_bytes());
+            }
+        }
+        field(out, self.tenant.as_bytes());
+        field(out, self.hub.0.as_bytes());
+        out.extend_from_slice(&self.hub.1.to_le_bytes());
     }
 }
 

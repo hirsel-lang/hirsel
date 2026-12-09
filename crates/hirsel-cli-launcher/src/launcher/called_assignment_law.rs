@@ -33,6 +33,11 @@ fn child_call_requires_its_own_installed_manager_at_launch() {
             key_bytes: 128,
             seed_bytes: 4096,
             front_origin: String::new(),
+            name: "runs".into(),
+            incarnation: 1,
+            room: crate::operator::ClassRoom::Process,
+            tenant: String::new(),
+            hub: ("owner".into(), 1),
         });
         let Request::Start(mut launch) = start_req(grp("owner"), 0, Mode::Serving(1, assignment))
         else {

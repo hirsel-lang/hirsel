@@ -1,0 +1,215 @@
+// G-122 §3: a class child's birth Room and the scoped partitions it charges. The Room is
+// resolved once, in the transaction that founds the birth; a scoped class counts each
+// partition holding a live birth or an unpaid retirement debt against its `max_pools`.
+
+// One registered scoped partition of a class and its nonzero birth count.
+pub type PoolRef: codec + send {
+    pool: PoolId,
+    refs: u32
+}
+
+// A removed birth whose retirement is owed, and the partition its debt still holds.
+pub type OwedRoom: codec + send {
+    place: String,
+    pool: PoolId
+}
+
+// The Room a birth of `class` takes in the Hub whose Store is `hub_store`. A scoped class
+// needs a partition and only a scoped class takes one; `None` is Denied. The owner and the
+// class scope come from the launch and this Store, never from the request.
+pub fn birth_room(
+    class: PlaceClassBound,
+    hub_store: store.StoreId,
+    partition: Option[Partition],
+) -> Option[ResolvedRoom] {
+    match view class.room {
+        Pool(name) => if option.is_none(partition) {
+            Some(Pool(Static(string.from(name))))
+        } else {
+            None
+        },
+        Process => if option.is_none(partition) {
+            Some(Process)
+        } else {
+            None
+        },
+        ScopedPool(..) => {
+            let Some(chosen) = partition else {
+                return None
+            }
+            if list.len(class.tag) != 5u64 {
+                return None
+            }
+            let mut tag: Inline[u8, 5] = [0u8; 5]
+            for i in 0u64 .. 5u64 {
+                tag[i] = class.tag[i]
+            }
+            let owner = OwnerSpace(
+                tenant: string.from(class.tenant),
+                owner: OwnerBirth(hub: clone(class.hub), store: (hub_store.hi, hub_store.lo)),
+            )
+            let scope = CallScope(
+                class_name: string.from(class.name),
+                tag,
+                fence: clone(class.fence),
+                incarnation: class.incarnation,
+            )
+            Some(Pool(Scoped(owner, scope, clone(chosen))))
+        },
+    }
+}
+
+// The scoped partition a Room holds, if any.
+fn scoped_pool(room: ResolvedRoom) -> Option[PoolId] {
+    match view room {
+        Pool(
+            Scoped(owner, scope, partition),
+        ) => Some(Scoped(clone(owner), clone(scope), clone(partition))),
+        _ => None,
+    }
+}
+
+// Charges one birth to `pool` under `rec`: the first birth of a partition reserves one of
+// `max_pools`. Answers the bound when no partition is left.
+fn reserve_pool(mut rec: ClassRecord, take pool: PoolId, max_pools: u32) -> Option[u32] {
+    for i in 0u64 .. list.len(rec.pools) {
+        if rec.pools[i].pool == pool {
+            rec.pools[i].refs += 1u32
+            return None
+        }
+    }
+    if list.len(rec.pools) >= int.widen(max_pools) {
+        return Some(max_pools)
+    }
+    list.push(mut rec.pools, PoolRef(pool, refs: 1u32))
+    None
+}
+
+// Drops one birth's charge on `pool`; the last one releases the partition.
+fn release_pool(mut rec: ClassRecord, pool: PoolId) {
+    for i in 0u64 .. list.len(rec.pools) {
+        if rec.pools[i].pool == pool {
+            if rec.pools[i].refs == 1u32 {
+                let last = list.len(rec.pools) - 1u64
+                list.swap(mut rec.pools, i, last)
+                let _ = list.pop(mut rec.pools)
+            } else {
+                rec.pools[i].refs -= 1u32
+            }
+            return
+        }
+    }
+}
+
+// A removed birth's owed retirement keeps its partition charge until the debt is paid.
+fn owe_room(mut rec: ClassRecord, place: String, room: ResolvedRoom) {
+    if let Some(pool) = scoped_pool(room) {
+        list.push(mut rec.owed, OwedRoom(place: string.from(place), pool))
+    }
+}
+
+// Pays a retirement debt's partition charge, once: a debt with no owed Room releases nothing.
+fn pay_owed_room(mut rec: ClassRecord, place: String) -> bool {
+    for i in 0u64 .. list.len(rec.owed) {
+        if rec.owed[i].place == place {
+            let last = list.len(rec.owed) - 1u64
+            list.swap(mut rec.owed, i, last)
+            let Some(take paid) = list.pop(mut rec.owed) else {
+                return false
+            }
+            release_pool(mut rec, paid.pool)
+            return true
+        }
+    }
+    false
+}
+
+fn class_max_pools(class: PlaceClassBound) -> u32 {
+    match view class.room {
+        ScopedPool(max_pools: n) => n,
+        _ => 0u32,
+    }
+}
+
+// An unnarrowed ensure: a scoped class refuses it.
+pub fn place_registry_ensure(
+    mut db: store.Db,
+    class: PlaceClassBound,
+    key: Bytes,
+    seed: Bytes,
+    template: Option[Bytes],
+    key_max: u64,
+    seed_max: u64,
+) -> Result[RegistryEnsure, store.Error] waits {
+    place_registry_ensure_for(mut db, class, key, seed, template, key_max, seed_max, None, None)
+}
+
+// A manager's ensure through a handle narrowed to one partition (`places.in_pool`).
+pub fn place_registry_ensure_in(
+    mut db: store.Db,
+    class: PlaceClassBound,
+    key: Bytes,
+    seed: Bytes,
+    template: Option[Bytes],
+    partition: Option[Partition],
+) -> Result[RegistryEnsure, store.Error] waits {
+    let key_max = class.key_bytes
+    let seed_max = class.seed_bytes
+    place_registry_ensure_for(
+        mut db,
+        class,
+        key,
+        seed,
+        template,
+        key_max,
+        seed_max,
+        None,
+        partition,
+    )
+}
+
+pub fn place_registry_mark_retired(
+    mut db: store.Db,
+    place: String,
+) -> Result[(), store.Error] waits {
+    let owed = store.place_retirements(db)?
+    let (class_table, _) = place_registry(db)?
+    let outcome = store.run(
+        mut db,
+        None,
+        (store.copy_env(owed), string.from(place), store.copy_env(class_table)),
+        fn(mut tx, env) -> Result[bool, store.Error] {
+            let Some(debt) = store.fetch(tx, env.0, env.1)? else {
+                return Ok(false)
+            }
+            // The retired birth's partition is released with its debt, in one commit.
+            if let Some(found) = store.fetch(tx, env.2, debt.0)? {
+                let mut rec = found
+                if pay_owed_room(mut rec, env.1) {
+                    store.put(mut tx, env.2, debt.0, rec)?
+                }
+            }
+            store.delete(mut tx, env.0, env.1)
+        },
+    )?
+    match take outcome {
+        Committed(store.Done(value: true, ticket: ticket, ..)) => store.durable(mut db, ticket),
+        Committed(_) => Ok(()),
+        Aborted(store.Undone(value: take why, ..)) => Error(take why),
+        Refused(cap) => Error(Full(cap)),
+        _ => Error(Conflict("Place retirement acknowledgement")),
+    }
+}
+
+pub fn place_registry_retirements(
+    db: store.Db,
+) -> Result[List[(u32, String, Option[Bytes])], store.Error] waits {
+    let owed = store.place_retirements(db)?
+    let reader = store.reader(db)?
+    let mut rows = store.scan(reader, store.snapshot(db), owed, Unbounded, Unbounded)?
+    let mut out: List[(u32, String, Option[Bytes])] = list.new()
+    while let Some((place, debt)) = store.next(reader, mut rows)? {
+        list.push(mut out, (debt.0, take place, clone(debt.2)))
+    }
+    Ok(take out)
+}

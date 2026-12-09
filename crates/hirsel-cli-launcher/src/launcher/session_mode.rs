@@ -128,6 +128,23 @@ pub struct ClassBound {
     pub key_bytes: u64,
     pub seed_bytes: u64,
     pub front_origin: String,
+    pub name: String,
+    pub incarnation: u64,
+    pub room: crate::operator::ClassRoom,
+    pub tenant: String,
+    pub hub: (String, u64),
+}
+
+impl crate::operator::ClassRoom {
+    /// The Runner launch form of a class line's Room policy.
+    pub(crate) fn launch_room(&self) -> hirsel_core_ids::launch::LaunchRoom {
+        use hirsel_core_ids::launch::LaunchRoom;
+        match self {
+            Self::Pool(name) => LaunchRoom::Pool(name.clone()),
+            Self::Process => LaunchRoom::Process,
+            Self::ScopedPool(max_pools) => LaunchRoom::ScopedPool(*max_pools),
+        }
+    }
 }
 
 impl Wire for ClassBound {
@@ -139,6 +156,12 @@ impl Wire for ClassBound {
         w.u64(self.key_bytes);
         w.u64(self.seed_bytes);
         w.bytes(self.front_origin.as_bytes());
+        w.bytes(self.name.as_bytes());
+        w.u64(self.incarnation);
+        self.room.put(w);
+        w.bytes(self.tenant.as_bytes());
+        w.bytes(self.hub.0.as_bytes());
+        w.u64(self.hub.1);
     }
 
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
@@ -150,6 +173,11 @@ impl Wire for ClassBound {
             key_bytes: r.u64()?,
             seed_bytes: r.u64()?,
             front_origin: r.string()?,
+            name: r.string()?,
+            incarnation: r.u64()?,
+            room: crate::operator::ClassRoom::get(r)?,
+            tenant: r.string()?,
+            hub: (r.string()?, r.u64()?),
         })
     }
 }

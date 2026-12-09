@@ -12,13 +12,20 @@
 // `fence` is the Catalog's drop fence the class was minted under (empty for a class with no
 // drop history). A launch bound carrying another non-empty fence names a replacement for a
 // dropped class: its children and secret end before the replacement serves.
+//
+// `pools` is the class's registered scoped partitions, each with the number of births still
+// holding it: live, cold, pending or failed children, and removed ones whose retirement is
+// owed (`owed`). A partition is reserved by its first birth and released by its last
+// retirement, so `pools` never exceeds the class's `max_pools` (G-122 §2).
 pub type ClassRecord: codec + send {
     store: store.StoreId,
     secret: Bytes,
     live: u32,
     unfinished_forks: u32,
     incarnation: u64,
-    fence: Bytes
+    fence: Bytes,
+    pools: List[PoolRef],
+    owed: List[OwedRoom]
 }
 
 // The caller's canonical request is compared without reading the parent. The rest is
@@ -56,7 +63,8 @@ pub type ChildFate: codec + send =
     | Failed(ForkIntent, places.ForkRefused)
 
 // One per class child, keyed by its PlaceKey. `class` is its class record's key. `handed` is
-// the 16-byte instance of the Catalog the child was handed to.
+// the 16-byte instance of the Catalog the child was handed to. `room` is resolved once, in
+// the transaction that founds the birth, and never rewritten.
 pub type ChildRecord: codec + send {
     class: u32,
     key: Bytes,
@@ -64,7 +72,8 @@ pub type ChildRecord: codec + send {
     digest: Bytes,
     template: Option[Bytes],
     fate: ChildFate,
-    handed: Option[Bytes]
+    handed: Option[Bytes],
+    room: ResolvedRoom
 }
 
 pub type PlaceRegistry = (store.Table[u32, ClassRecord], store.Table[String, ChildRecord])
@@ -73,6 +82,9 @@ pub type PlaceRegistry = (store.Table[u32, ClassRecord], store.Table[String, Chi
 // launch slot a frame names), 5-byte class tag (the class's identity), child bound, and the
 // Catalog's drop fence for the tag (empty when the class was never dropped) (9424 §11.3).
 // The key and seed byte limits are the host's resolved policy.
+// `name` is the class's parameter name. `incarnation` is the Catalog's class line, not `ClassRecord.incarnation`; `room` is the
+// line's Room policy; `tenant` and `hub` name the owning Hub, whose Store completes the
+// `OwnerSpace` of a scoped pool (G-122 §2).
 pub type PlaceClassBound: codec + shareable + send {
     param: u32,
     tag: Bytes,
@@ -80,7 +92,12 @@ pub type PlaceClassBound: codec + shareable + send {
     fence: Bytes,
     key_bytes: u64,
     seed_bytes: u64,
-    front_origin: String
+    front_origin: String,
+    name: String,
+    incarnation: u64,
+    room: PlaceRoomPolicy,
+    tenant: String,
+    hub: (String, u64)
 }
 
 pub fn place_class(param: u32, tag: Bytes, bound: u32) -> PlaceClassBound {
@@ -92,6 +109,11 @@ pub fn place_class(param: u32, tag: Bytes, bound: u32) -> PlaceClassBound {
         key_bytes: PLACE_KEY_BYTES_MAX,
         seed_bytes: PLACE_SEED_BYTES_MAX,
         front_origin: "",
+        name: "",
+        incarnation: 1u64,
+        room: Process,
+        tenant: "",
+        hub: ("hub", 1u64),
     )
 }
 
@@ -126,6 +148,9 @@ const PLACE_REPLY_CONFLICT: u8 = 2u8
 const PLACE_REPLY_DENIED: u8 = 4u8
 
 const PLACE_REPLY_UNAVAILABLE: u8 = 5u8
+
+// `places.Limit` index of `Pools(n)`: a new partition past the class's `max_pools`.
+const PLACE_LIMIT_POOLS: u8 = 13u8
 
 // Creates the registry tables in an activation that does not hold them yet.
 pub fn stage_place_registry(mut stage: store.StagedMigration) -> Result[(), store.Error] {
@@ -487,6 +512,8 @@ pub fn reconcile_place_registry(
                                 unfinished_forks: 0u32,
                                 incarnation: 0u64,
                                 fence: clone(fence),
+                                pools: list.new(),
+                                owed: list.new(),
                             ),
                         )?
                     }
@@ -512,6 +539,7 @@ pub type RegistryEnsure: send =
     | RegistryGone
     | RegistryConflict
     | RegistryFull(u32)
+    | RegistryPoolsFull(u32)
     | RegistryDenied
     | RegistryKeyTooLong(u32)
     | RegistrySeedTooLong(u32)
@@ -526,18 +554,6 @@ pub type RegistryListItem: send {
 
 type EnsureAbort: send = EnsureDone(RegistryEnsure) | EnsureStore(store.Error)
 
-pub fn place_registry_ensure(
-    mut db: store.Db,
-    class: PlaceClassBound,
-    key: Bytes,
-    seed: Bytes,
-    template: Option[Bytes],
-    key_max: u64,
-    seed_max: u64,
-) -> Result[RegistryEnsure, store.Error] waits {
-    place_registry_ensure_for(mut db, class, key, seed, template, key_max, seed_max, None)
-}
-
 fn place_registry_ensure_for(
     mut db: store.Db,
     class: PlaceClassBound,
@@ -547,6 +563,7 @@ fn place_registry_ensure_for(
     key_max: u64,
     seed_max: u64,
     caller: Option[HubCaller],
+    partition: Option[Partition],
 ) -> Result[RegistryEnsure, store.Error] waits {
     if list.len(key) > key_max {
         return Ok(RegistryKeyTooLong(int.narrow(key_max)))
@@ -558,6 +575,23 @@ fn place_registry_ensure_for(
     let names = store.place_names(db)?
     let digest = sha256_bytes(seed)
     let destination = store.identity(db)
+    // A delegated birth in a scoped class takes the partition of its authenticated caller,
+    // never one the request names.
+    let asked = match view caller {
+        Some(source) => match view class.room {
+            ScopedPool(..) => if option.is_some(partition) {
+                return Ok(RegistryDenied)
+            } else {
+                Some(DelegateBirth(string.from(source.place)))
+            },
+            _ => clone(partition),
+        },
+        None => clone(partition),
+    }
+    let Some(room) = birth_room(class, destination, take asked) else {
+        return Ok(RegistryDenied)
+    }
+    let max_pools = class_max_pools(class)
     let outcome = store.run(
         mut db,
         None,
@@ -575,6 +609,8 @@ fn place_registry_ensure_for(
             store.copy_env(caller),
             store.copy_env(class.fence),
             destination,
+            store.copy_env(room),
+            max_pools,
         ),
         fn(mut tx, env) -> Result[String, EnsureAbort] {
             let Some(found) = store.fetch(tx, env.0, env.2) ?=> EnsureStore else {
@@ -600,6 +636,18 @@ fn place_registry_ensure_for(
                 let Some(child) = saved else {
                     return Error(EnsureStore(Conflict("Place name has no child")))
                 }
+                // A birth keeps the Room it was founded in. A request through another
+                // partition learns nothing about it; any other change is a Conflict.
+                if child.room != env.13 {
+                    return Error(EnsureDone(
+                        if option.is_some(scoped_pool(env.13))
+                            || option.is_some(scoped_pool(child.room)) {
+                            RegistryDenied
+                        } else {
+                            RegistryConflict
+                        },
+                    ))
+                }
                 if option.is_some(env.8) && child.template != env.8 {
                     return Error(EnsureDone(RegistryDenied))
                 }
@@ -616,6 +664,11 @@ fn place_registry_ensure_for(
             }
             if rec.live >= env.4 {
                 return Error(EnsureDone(RegistryFull(env.4)))
+            }
+            if let Some(take pool) = scoped_pool(env.13) {
+                if let Some(n) = reserve_pool(mut rec, take pool, env.14) {
+                    return Error(EnsureDone(RegistryPoolsFull(n)))
+                }
             }
             rec
                 .incarnation = int.checked_add(rec.incarnation, 1u64)
@@ -636,6 +689,7 @@ fn place_registry_ensure_for(
                     template: clone(env.8),
                     fate: Live(Empty),
                     handed: None,
+                    room: clone(env.13),
                 ),
             )
                 ?=> EnsureStore
@@ -759,6 +813,7 @@ fn remove_registry_birth(
                 }
             }
             let handed = clone(child.handed)
+            owe_room(mut rec, place, child.room)
             store.put(mut tx, env.0, env.2, rec) ?=> RemoveStore
             let _ = store.delete(mut tx, env.1, place) ?=> RemoveStore
             let _ = store.delete(mut tx, env.5, name) ?=> RemoveStore
@@ -778,41 +833,6 @@ fn remove_registry_birth(
         Failed(Drift(take name)) => Error(Drift(take name)),
         _ => Error(Conflict("place registry remove")),
     }
-}
-
-pub fn place_registry_mark_retired(
-    mut db: store.Db,
-    place: String,
-) -> Result[(), store.Error] waits {
-    let owed = store.place_retirements(db)?
-    let outcome = store.run(
-        mut db,
-        None,
-        (store.copy_env(owed), string.from(place)),
-        fn(mut tx, env) -> Result[bool, store.Error] {
-            store.delete(mut tx, env.0, env.1)
-        },
-    )?
-    match take outcome {
-        Committed(store.Done(value: true, ticket: ticket, ..)) => store.durable(mut db, ticket),
-        Committed(_) => Ok(()),
-        Aborted(store.Undone(value: take why, ..)) => Error(take why),
-        Refused(cap) => Error(Full(cap)),
-        _ => Error(Conflict("Place retirement acknowledgement")),
-    }
-}
-
-pub fn place_registry_retirements(
-    db: store.Db,
-) -> Result[List[(u32, String, Option[Bytes])], store.Error] waits {
-    let owed = store.place_retirements(db)?
-    let reader = store.reader(db)?
-    let mut rows = store.scan(reader, store.snapshot(db), owed, Unbounded, Unbounded)?
-    let mut out: List[(u32, String, Option[Bytes])] = list.new()
-    while let Some((place, debt)) = store.next(reader, mut rows)? {
-        list.push(mut out, (debt.0, take place, clone(debt.2)))
-    }
-    Ok(take out)
 }
 
 fn key_matches_prefixes(key: Bytes, prefixes: List[Bytes]) -> bool noalloc {
@@ -1124,6 +1144,7 @@ pub type PlaceRegistryOp: send =
         Bytes,
         Bytes,
         Option[Bytes],
+        Option[Partition],
         Sender[Result[RegistryEnsure, store.Error]],
     )
     | RegistryForkRequestOp(
@@ -1217,18 +1238,24 @@ fn handle_place_registry(
             // try_send-drop-ok: requester-owned reply; failure means it gave up
             let _ = channel.try_send(reply, take answer)
         },
-        RegistryEnsureOp(take class, take key, take seed, take template, take reply) => {
+        RegistryEnsureOp(
+            take class,
+            take key,
+            take seed,
+            take template,
+            take partition,
+            take reply,
+        ) => {
             let res = if map.contains(fences, place_class_number(class.tag)) {
                 Error(Conflict("class retirement decision"))
             } else {
-                place_registry_ensure(
+                place_registry_ensure_in(
                     mut db,
                     class,
                     take key,
                     take seed,
                     take template,
-                    class.key_bytes,
-                    class.seed_bytes,
+                    take partition,
                 )
             }
             // try_send-drop-ok: requester-owned reply; failure means it gave up
@@ -1620,18 +1647,32 @@ fn hub_handle_frame(
         let Some(take seed) = hub_places_field(frame, mut at) else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
         }
-        let Some((param, prefixes, take template, partition)) = hub_parse_tail(frame, mut at) else {
+        let Some(
+            (param, prefixes, take template, take partition),
+        ) = hub_parse_tail(frame, mut at) else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
-        }
-        // No Hub class seats a scoped partition yet, so a partitioned grant is Denied.
-        if option.is_some(partition) {
-            return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
         if !key_matches_prefixes(key, prefixes) {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
         let Some(bound) = hub_find_class(classes, param) else {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
+        }
+        // A scoped class's birth needs the handle's partition, and only a scoped class takes
+        // one; the registry checks the same before it founds anything.
+        let in_scope = match view bound.room {
+            ScopedPool(..) => true,
+            _ => false,
+        }
+        if in_scope != option.is_some(partition) {
+            return hub_place_tag_reply(PLACE_REPLY_DENIED)
+        }
+        let mut part_arg: Option[Partition] = match take partition {
+            Some(label) => match string.from_utf8(take label) {
+                Ok(text) => Some(Chosen(text)),
+                Error(_) => return hub_place_tag_reply(PLACE_REPLY_DENIED),
+            },
+            None => None,
         }
         if list.len(key) > bound.key_bytes {
             return hub_place_full(2u8, bound.key_bytes)
@@ -1661,6 +1702,7 @@ fn hub_handle_frame(
                     option.unwrap(replace(mut key_arg, None)),
                     option.unwrap(replace(mut seed_arg, None)),
                     option.unwrap(replace(mut tpl_arg, None)),
+                    replace(mut part_arg, None),
                     take done,
                 ))))
             },
@@ -1682,6 +1724,7 @@ fn hub_handle_frame(
             Some(Ok(RegistryInDoubt)) => hub_place_tag_reply(24u8),
             Some(Ok(RegistryConflict)) => hub_place_tag_reply(PLACE_REPLY_CONFLICT),
             Some(Ok(RegistryFull(n))) => hub_place_full(0u8, int.widen(n)),
+            Some(Ok(RegistryPoolsFull(n))) => hub_place_full(PLACE_LIMIT_POOLS, int.widen(n)),
             Some(Ok(RegistryKeyTooLong(n))) => hub_place_full(2u8, int.widen(n)),
             Some(Ok(RegistrySeedTooLong(n))) => hub_place_full(3u8, int.widen(n)),
             Some(Ok(RegistryDenied)) => hub_place_tag_reply(PLACE_REPLY_DENIED),
