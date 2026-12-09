@@ -538,7 +538,7 @@ fn read_literals(
     block_limit: u64,
     output_room: u64,
     mut out: Bytes,
-) -> Result[(), ZstdError] {
+) -> Result[(), ZstdError] noalloc {
     let first = word(data, mut c, 1)?
     let kind = first & 3
     let format = first >> 2 & 3
@@ -573,16 +573,18 @@ fn read_literals(
     if size > output_room {
         return Error(TooLarge())
     }
+    // A one-shot decode sizes the literals buffer to the declared content, so
+    // more literals than that overrun the frame.
+    if size > list.capacity(out) {
+        return Error(ContentSize())
+    }
     list.clear(mut out)
     if kind == 0 {
         let start_bytes = section(data, mut c, size)?
-        let chunk = list.slice(data, start_bytes, c.pos)
-        let _ = list.append(mut out, chunk)
+        put_all(mut out, list.slice(data, start_bytes, c.pos))
     } else if kind == 1 {
         let byte: u8 = int.narrow(word(data, mut c, 1)?)
-        if size > 0 {
-            let _ = list.fill(mut out, size, byte)
-        }
+        assert(list.fill_within(mut out, size, byte))
     } else {
         let start_bytes = section(data, mut c, compressed)?
         let chunk = list.slice(data, start_bytes, c.pos)
@@ -592,7 +594,7 @@ fn read_literals(
         } else if tables.huffman.log == 0 {
             return Error(Corrupt())
         }
-        list.fill(mut out, size, 0)
+        assert(list.fill_within(mut out, size, 0))
         if format == 0 {
             let stream = list.slice(chunk, at.pos, list.len(chunk))
             huffman_stream(stream, tables.huffman, 0, size, mut out)?
@@ -931,6 +933,10 @@ type Phase: send =
     | Flush
     | Check
 
+// What a run stops for: a flate stop, or a one-shot decode's request to size
+// its buffers for the frame whose header it has just validated.
+type Halt = Stopped(flate.Stop) | Reserve(u64, u64)
+
 type Frame: send {
     window: u64,
     size: u64,
@@ -1051,7 +1057,7 @@ pub fn decoder(max_window: u64, max_output: u64, take dict: Option[Dictionary]) 
 // lets a match cross from a dictionary into the initial frame prefix even
 // if its distance exceeds the rolling window. Position q lives at slot
 // q % window; the ring is written in at most two runs.
-fn remember(f: Frame, mut s: Scratch) {
+fn remember(f: Frame, mut s: Scratch) noalloc {
     let n = s.filled
     if n == 0 {
         return
@@ -1070,11 +1076,11 @@ fn remember(f: Frame, mut s: Scratch) {
         if slot + run <= have {
             list.copy_from_slice(mut s.history, slot, source)
         } else if slot == have {
-            list.append(mut s.history, source)
+            put_all(mut s.history, source)
         } else {
             let head = have - slot
             list.copy_from_slice(mut s.history, slot, list.slice(s.pending, from, from + head))
-            list.append(mut s.history, list.slice(s.pending, from + head, from + run))
+            put_all(mut s.history, list.slice(s.pending, from + head, from + run))
         }
         from += run
         slot = 0
@@ -1187,7 +1193,7 @@ fn compressed_block(
     mut s: Scratch,
     dict: Bytes,
     room: u64,
-) -> Result[(), ZstdError] {
+) -> Result[(), ZstdError] noalloc {
     let mut c = Cursor(pos: 0)
     read_literals(
         data,
@@ -1274,7 +1280,7 @@ fn block(
     kind: u64,
     size: u64,
     dict: Option[View[DictionaryState]],
-) -> Result[(), ZstdError] {
+) -> Result[(), ZstdError] noalloc {
     let room = d.max_output - d.total
     if kind == 2 {
         match dict {
@@ -1313,9 +1319,9 @@ fn block(
     Ok(())
 }
 
-fn fill_buffer(mut into: Bytes, input: Bytes, mut at: u64, n: u64) -> bool {
+fn fill_buffer(mut into: Bytes, input: Bytes, mut at: u64, n: u64) -> bool noalloc {
     let amount = smaller(n - list.len(into), list.len(input) - at)
-    let _ = list.append(mut into, list.slice(input, at, at + amount))
+    put_all(mut into, list.slice(input, at, at + amount))
     at += amount
     list.len(into) == n
 }
@@ -1338,7 +1344,10 @@ fn content_width(descriptor: u64) -> u64 noalloc {
     }
 }
 
-fn frame_header(mut d: DecodeState, dict: Option[View[DictionaryState]]) -> Result[(), ZstdError] {
+fn frame_header(
+    mut d: DecodeState,
+    dict: Option[View[DictionaryState]],
+) -> Result[Option[Halt], ZstdError] noalloc {
     let mut c = Cursor(pos: 0)
     let descriptor = word(d.header, mut c, 1)?
     if descriptor & 8 != 0 {
@@ -1386,17 +1395,7 @@ fn frame_header(mut d: DecodeState, dict: Option[View[DictionaryState]]) -> Resu
             d.scratch.tables[0].repeats = [1, 4, 8]
         },
     }
-    if d.reserve_on_header {
-        let room = d.max_output - d.total
-        let output = if width == 0 {
-            room
-        } else {
-            content
-        }
-        reserve_buffers(mut d, size, output)
-    } else {
-        list.clear(mut d.scratch.history)
-    }
+    list.clear(mut d.scratch.history)
     d.frame.window = size
     d.frame.size = 0
     d.frame.declared = if width == 0 {
@@ -1408,7 +1407,15 @@ fn frame_header(mut d: DecodeState, dict: Option[View[DictionaryState]]) -> Resu
     d.frame.hash = xxh_start()
     list.clear(mut d.header)
     d.phase = BlockHeader()
-    Ok(())
+    if !d.reserve_on_header {
+        return Ok(None())
+    }
+    let output = if width == 0 {
+        d.max_output - d.total
+    } else {
+        content
+    }
+    Ok(Some(Reserve(size, output)))
 }
 
 fn advance(
@@ -1418,12 +1425,12 @@ fn advance(
     limit: u64,
     mut out: Bytes,
     dict: Option[View[DictionaryState]],
-) -> Result[Option[flate.Stop], ZstdError] {
+) -> Result[Option[Halt], ZstdError] noalloc {
     let phase = d.phase
     match phase {
         Magic() => {
             if !fill_buffer(mut d.header, input, mut at, 4) {
-                return Ok(Some(NeedInput()))
+                return Ok(Some(Stopped(NeedInput())))
             }
             let magic: u32 = list.word_le(d.header, 0)
             d.phase = if magic == 0xfd2fb528 {
@@ -1437,7 +1444,7 @@ fn advance(
         },
         SkipSize() => {
             if !fill_buffer(mut d.header, input, mut at, 4) {
-                return Ok(Some(NeedInput()))
+                return Ok(Some(Stopped(NeedInput())))
             }
             let size: u32 = list.word_le(d.header, 0)
             d.phase = Skip(int.widen(size))
@@ -1448,14 +1455,14 @@ fn advance(
             at += n
             if n != left {
                 d.phase = Skip(left - n)
-                return Ok(Some(NeedInput()))
+                return Ok(Some(Stopped(NeedInput())))
             }
             d.phase = Magic()
-            return Ok(Some(Done()))
+            return Ok(Some(Stopped(Done())))
         },
         Header() => {
             if list.len(d.header) == 0 && !fill_buffer(mut d.header, input, mut at, 1) {
-                return Ok(Some(NeedInput()))
+                return Ok(Some(Stopped(NeedInput())))
             }
             let descriptor: u64 = int.widen(d.header[0])
             if descriptor & 8 != 0 {
@@ -1472,13 +1479,15 @@ fn advance(
                 mut at,
                 fixed + id_width(descriptor) + content_width(descriptor),
             ) {
-                return Ok(Some(NeedInput()))
+                return Ok(Some(Stopped(NeedInput())))
             }
-            frame_header(mut d, dict)?
+            if let Some(halt) = frame_header(mut d, dict)? {
+                return Ok(Some(halt))
+            }
         },
         BlockHeader() => {
             if !fill_buffer(mut d.header, input, mut at, 3) {
-                return Ok(Some(NeedInput()))
+                return Ok(Some(Stopped(NeedInput())))
             }
             let mut c = Cursor(pos: 0)
             let header = word(d.header, mut c, 3)?
@@ -1490,31 +1499,33 @@ fn advance(
             if size > smaller(d.frame.window, BLOCK_LIMIT) {
                 return Error(BlockOversize())
             }
+            let chunk: u64 = if kind == 1 {
+                1
+            } else {
+                size
+            }
+            // A decoder built for frames of at most max_input bytes holds no
+            // longer block.
+            if chunk > list.capacity(d.payload) {
+                return Error(TooLarge())
+            }
             d.frame.last = header & 1 != 0
             list.clear(mut d.header)
-            d.phase = Payload(
-                kind,
-                size,
-                if kind == 1 {
-                    1
-                } else {
-                    size
-                },
-            )
+            d.phase = Payload(kind, size, chunk)
         },
         Payload(kind, size, chunk) => {
             if !fill_buffer(mut d.payload, input, mut at, chunk) {
-                return Ok(Some(NeedInput()))
+                return Ok(Some(Stopped(NeedInput())))
             }
             block(mut d, kind, size, dict)?
         },
         Flush() => {
             let end = d.scratch.filled
             let n = smaller(end - d.flushed, limit - list.len(out))
-            let _ = list.append(mut out, list.slice(d.scratch.pending, d.flushed, d.flushed + n))
+            put_all(mut out, list.slice(d.scratch.pending, d.flushed, d.flushed + n))
             d.flushed += n
             if d.flushed != end {
-                return Ok(Some(NeedOutput()))
+                return Ok(Some(Stopped(NeedOutput())))
             }
             d.scratch.filled = 0
             d.flushed = 0
@@ -1530,13 +1541,13 @@ fn advance(
                     d.phase = Check()
                 } else {
                     d.phase = Magic()
-                    return Ok(Some(Done()))
+                    return Ok(Some(Stopped(Done())))
                 }
             }
         },
         Check() => {
             if !fill_buffer(mut d.header, input, mut at, 4) {
-                return Ok(Some(NeedInput()))
+                return Ok(Some(Stopped(NeedInput())))
             }
             let expected: u32 = list.word_le(d.header, 0)
             if expected != xxh_finish(d.frame.hash) {
@@ -1544,7 +1555,7 @@ fn advance(
             }
             list.clear(mut d.header)
             d.phase = Magic()
-            return Ok(Some(Done()))
+            return Ok(Some(Stopped(Done())))
         },
     }
     Ok(None())
@@ -1557,24 +1568,19 @@ fn run(
     limit: u64,
     mut out: Bytes,
     dict: Option[View[DictionaryState]],
-) -> Result[flate.Stop, ZstdError] {
+) -> Result[Halt, ZstdError] noalloc {
     while true {
         match advance(mut d, input, mut at, limit, mut out, dict) {
             Ok(None()) => (),
-            Ok(Some(stop)) => return Ok(stop),
+            Ok(Some(halt)) => return Ok(halt),
             Error(error) => {
+                // The buffers stay admitted, so a restart reuses them.
                 d.fault = Some(error)
-                d.scratch.history = list.new()
-                d.scratch.tables = list.new()
-                d.scratch.pending = list.new()
-                d.scratch.literals = list.new()
-                d.header = list.new()
-                d.payload = list.new()
                 return Error(error)
             },
         }
     }
-    Ok(NeedInput())
+    Ok(Stopped(NeedInput()))
 }
 
 /// Append decoded chunk to out and stop after one frame. Supply the next
@@ -1585,7 +1591,7 @@ pub fn decode_step(
     input: Bytes,
     lo: u64,
     hi: u64,
-) -> Result[flate.Step, ZstdError] {
+) -> Result[flate.Step, ZstdError] noalloc {
     if let Some(error) = d.state.fault {
         return Error(error)
     }
@@ -1600,12 +1606,9 @@ pub fn decode_step(
         }
         run(mut d.state, chunk, mut at, limit, mut out, dict)
     }
-    let stop = match stepped {
-        Ok(stop) => stop,
-        Error(error) => {
-            d.dict = None()
-            return Error(error)
-        },
+    let stop = match stepped? {
+        Stopped(stop) => stop,
+        Reserve(_, _) => fail("zstd: a streaming decoder never reserves on a header"),
     }
     Ok(flate.Step(consumed: at, produced: list.len(out) - start, stop: stop))
 }
@@ -1646,7 +1649,11 @@ fn decode_frames(
     while true {
         let limit = list.capacity(out)
         let failure = match run(mut d, data, mut at, limit, mut out, dict) {
-            Ok(Done()) => {
+            Ok(Reserve(window, output)) => {
+                reserve_buffers(mut d, window, output)
+                continue
+            },
+            Ok(Stopped(Done())) => {
                 if at == list.len(data) {
                     return Ok(())
                 }
@@ -1655,8 +1662,8 @@ fn decode_frames(
                 }
                 Data(TrailingData(at))
             },
-            Ok(NeedInput()) => Data(Truncated()),
-            Ok(NeedOutput()) => {
+            Ok(Stopped(NeedInput())) => Data(Truncated()),
+            Ok(Stopped(NeedOutput())) => {
                 list.reserve(mut out, 1)
                 continue
             },
@@ -1726,6 +1733,8 @@ pkg fn put64(mut out: Bytes, x: u64) noalloc {
     list.set_word_le(mut out, at, x)
 }
 
+// Hirsel gap: core has no noalloc append within capacity, so put_all zero-fills
+// the tail before copying (about 4% of page decode).
 pkg fn put_all(mut out: Bytes, src: Bytes) noalloc {
     let at = list.len(out)
     assert(list.fill_within(mut out, list.len(src), 0))

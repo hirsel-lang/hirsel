@@ -80,5 +80,5 @@ is cleared. An input longer than `max_input` is `Over` for `encode_bounded`, and
   and are refunded on failure. The step operations and `encode_bounded` admit nothing; the
   caller sizes `out`.
 - **Failures.** A refused allocation raises `Capacity`. A decoder that reports a
-  data error returns that error on every later call.
+  data error returns that error on every later call, and keeps its admitted buffers.
 - **Replay.** These operations pass no replay point and are recomputed on replay.
