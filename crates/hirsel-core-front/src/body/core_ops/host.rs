@@ -35,9 +35,11 @@ impl Cx<'_, '_, '_> {
             args[1] = Arg::Value(self.runtime_key(receiver, n));
             self.consume(Some(receiver), n);
         }
-        // HC-6: the borrowed `PlaceWire` is the frame's authority; the host takes the
-        // link ordinal it holds.
-        if matches!(op, HostOp::PlaceLinkSend | HostOp::PlaceLinkRecv) {
+        // HC-6: the borrowed `Link` is the authority; the host takes the ordinal it holds.
+        if matches!(
+            op,
+            HostOp::PlaceLinkSend | HostOp::PlaceLinkRecv | HostOp::PlaceLinkClose
+        ) {
             // A resource's place holds a pointer to its node, whose field 0 is `link`.
             let word = Ty::Scalar(Scalar::U64);
             let link = self.address(

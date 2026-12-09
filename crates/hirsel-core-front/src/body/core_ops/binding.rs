@@ -643,6 +643,7 @@ operations! {
     ("places", "link_send", Lane::Runtime(Kernel::Service(HostOp::PlaceLinkSend)), "B", "place-wire-hc6", true),
     ("places", "link_recv", Lane::Runtime(Kernel::Service(HostOp::PlaceLinkRecv)), "B", "place-wire-hc6", true),
     ("places", "link_accept", Lane::Runtime(Kernel::Service(HostOp::PlaceLinkAccept)), "B", "place-wire-hc6", true),
+    ("places", "link_close", Lane::Runtime(Kernel::Service(HostOp::PlaceLinkClose)), "B", "place-wire-hc6", true),
 }
 
 const FIRST_RUNNER_CALL: u16 = u16::MAX - 10;

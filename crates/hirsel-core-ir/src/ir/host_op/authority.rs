@@ -226,6 +226,7 @@ impl HostOp {
             | Self::MlKemShared
             | Self::PlaceLinkSend
             | Self::PlaceLinkRecv
+            | Self::PlaceLinkClose
             | Self::Hse1SealChunk => &[],
         }
     }

@@ -47,6 +47,7 @@ impl HostOp {
             Self::PlaceLinkSend => native_import::hirsel_core_place_link_send,
             Self::PlaceLinkRecv => native_import::hirsel_core_place_link_recv,
             Self::PlaceLinkAccept => native_import::hirsel_core_place_link_accept,
+            Self::PlaceLinkClose => native_import::hirsel_core_place_link_close,
             Self::PlacesCall => native_import::hirsel_core_places_call,
             Self::PlacesNarrow => native_import::hirsel_core_places_narrow,
             Self::SeedRead => native_import::hirsel_core_seed_read,

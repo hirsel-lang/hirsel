@@ -3122,8 +3122,13 @@ issued for that birth byte for byte, all before the Hub's Front directory is con
 failed check answers `Denied`, so a forged `Reach` naming a live sibling never reaches the
 directory. The directory picks the carrier, never an address. A remote, unresolved or
 moving holder answers `Public`, and the caller dials `reach.base` as before. `PlaceWire`
-is a resource with no constructor or codec. It ends with the run, and it is the authority
-for its link's frames: `places.send(w, frame)` and `places.recv(w)` take only the link.
+is a resource with no constructor or codec. It is the authority for its link's frames:
+`places.send(w, frame)` and `places.recv(w)` take only the link. Dropping it closes the
+link, and the peer's next receive answers `Gone`. `places.split(take w)` returns
+`(WireIn, WireOut)`, so one task can receive with `places.recv_in(r)` while another sends
+with `places.send_out(s, frame)`. Dropping `WireIn` closes the inbound side, dropping
+`WireOut` closes the outbound side, and dropping both frees the link. A half that cannot be
+allocated fails the split, and the cleanup closes the link.
 A re-registration, stop, move or revocation closes the link, and the next `wire` resolves
 again. On the holder's side, `places.accept(a: Args)` returns
 `Result[places.Inbound, places.HubError]` and waits for the next link the launcher offered
@@ -3134,8 +3139,10 @@ the launcher-stamped `LinkSource` (`SourceHub`, `SourceChild(PlaceKey)` or `Sour
 An image that reaches `PLACE_LINK_ACCEPT` records `accepts_place_links` in its release
 recipe's launch facts, and admission refuses a recipe whose fact differs from its
 closure. The launcher then passes it the `places` stream even without a `Places`, `Seed`,
-`Hub` or `ChildCall` grant, and a run without the fact refuses the stream. Host operations 225–228 (`PLACE_LINK_OPEN`, `PLACE_LINK_SEND`, `PLACE_LINK_RECV`,
-`PLACE_LINK_ACCEPT`) open a link, carry one protocol frame each and accept one.
+`Hub` or `ChildCall` grant, and a run without the fact refuses the stream. Host operations 225–229 (`PLACE_LINK_OPEN`, `PLACE_LINK_SEND`, `PLACE_LINK_RECV`,
+`PLACE_LINK_ACCEPT`, `PLACE_LINK_CLOSE`) open a link, carry one protocol frame each,
+accept one and close one or both sides (mask `1` inbound, `2` outbound, `3` both).
+Closing never waits or allocates, and closing a closed side does nothing.
 
 `Places(parameter: "sessions", class: "session_pool")` uses that same call path to
 the Hub's registry. It gives the child `ensure` and `list` for a birth-specific key partition

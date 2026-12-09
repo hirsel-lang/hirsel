@@ -108,6 +108,7 @@ impl HostOp {
                     | HostOp::PlacesNarrow
                     | HostOp::SeedRead
                     | HostOp::PlacesScope
+                    | HostOp::PlaceLinkClose
             )
     }
 }

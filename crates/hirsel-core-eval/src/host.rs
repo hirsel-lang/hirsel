@@ -360,6 +360,7 @@ impl Machine<'_> {
             | HostOp::PlaceLinkSend
             | HostOp::PlaceLinkRecv
             | HostOp::PlaceLinkAccept
+            | HostOp::PlaceLinkClose
             | HostOp::PlacesCall
             | HostOp::PlacesNarrow
             | HostOp::SeedRead

@@ -202,6 +202,13 @@ fn linked(a: Args) waits {
         _ => {},
     }
 }
+fn halved(take w: places.PlaceWire) waits {
+    let (r, s) = places.split(take w)
+    match places.recv_in(r) {
+        Ok(frame) => { let _ = places.send_out(s, frame) },
+        _ => {},
+    }
+}
 "#,
     );
     let p = Program::declare(&index, &modules);

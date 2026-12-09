@@ -235,6 +235,8 @@ host_ops! {
     PLACE_LINK_RECV = 227,
     /// HC-6: take the next inbound same-host link the launcher offered this run.
     PLACE_LINK_ACCEPT = 228,
+    /// HC-6: close one or both sides of a link (1 inbound, 2 outbound, 3 both).
+    PLACE_LINK_CLOSE = 229,
 }
 
 // OpenMode's appended case numbers. Existing cases and tape records keep

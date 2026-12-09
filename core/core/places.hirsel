@@ -13,12 +13,90 @@ pub opaque type ChildCall[A: codec, R: codec]
 
 pub type CallStart: codec + send = RunningOnly | Wake
 
+// HC-6: one link ordinal, the authority every link operation takes. Only this module makes
+// one, inside the wire or half that owns it.
+// Hirsel gap: a finalizer's resource cannot be lent whole (body/places.rs), so the wire's
+// finalizer lends this field instead.
+resource type LinkEnd: send {
+    link: u64
+} drop(l) noalloc {}
+
 // HC-6: a same-host link the launcher's directory picked: one opened to a Place in a
 // `Places` scope, or one it offered this serving run. It has no constructor and no
-// codec, it is the authority for the link's frames, and it ends with the run.
+// codec, it is the authority for the link's frames, and dropping it closes the link.
 pub opaque resource type PlaceWire: send {
-    link: u64
-} drop(w) noalloc {}
+    end: LinkEnd
+} drop(w) noalloc {
+    let _ = link_close(w.end, 3)
+}
+
+// The receiving half of a split link; dropping it closes the link's inbound side.
+pub opaque resource type WireIn: send {
+    end: LinkEnd
+} drop(r) noalloc {
+    let _ = link_close(r.end, 1)
+}
+
+// The sending half of a split link; dropping it closes the link's outbound side, and the
+// peer's receive then answers `Gone`.
+pub opaque resource type WireOut: send {
+    end: LinkEnd
+} drop(s) noalloc {
+    let _ = link_close(s.end, 2)
+}
+
+// Close the link's inbound (1), outbound (2) or both (3) sides. Closing a closed side
+// does nothing.
+fn link_close(l: LinkEnd, mask: u64) -> u64 noalloc
+
+// A wire over a fresh link ordinal. A refused literal closes the link.
+fn place_wire(link: u64) -> Result[PlaceWire, HubError] {
+    let Ok(take end) = LinkEnd(link: link) else {
+        return Error(Busy)
+    }
+    match PlaceWire(end: take end) {
+        Ok(take w) => Ok(take w),
+        Error((_, take end)) => {
+            let _ = link_close(end, 3)
+            Error(Busy)
+        },
+    }
+}
+
+// The link as a receiving and a sending half, so one task can wait on frames while
+// another sends. A refused half fails, and the cleanup closes the link.
+pub fn split(take w: PlaceWire) -> (WireIn, WireOut) {
+    let link = w.end.link
+    let Ok(take r) = half_in(link) else {
+        fail("places.split: no room for the receiving half")
+    }
+    let Ok(take s) = half_out(link) else {
+        fail("places.split: no room for the sending half")
+    }
+    // `w` ends without its finalizer; the halves now close the link.
+    let PlaceWire(end: LinkEnd(link: _)) = take w
+    (take r, take s)
+}
+
+fn half_in(link: u64) -> Result[WireIn, ()] {
+    let Ok(take end) = LinkEnd(link: link) else {
+        return Error(())
+    }
+    match WireIn(end: take end) {
+        Ok(take r) => Ok(take r),
+        Error(_) => Error(()),
+    }
+}
+
+fn half_out(link: u64) -> Result[WireOut, ()] {
+    let Ok(take end) = LinkEnd(link: link) else {
+        return Error(())
+    }
+    match WireOut(end: take end) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(()),
+    }
+}
 
 // `Public`: no same-host link serves the target; dial `reach.base` as usual.
 pub type WireOpen: send = Linked(PlaceWire) | Public
@@ -40,10 +118,9 @@ pub fn wire(p: Places, n: Net, reach: Reach) -> Result[WireOpen, HubError] waits
     match status {
         0u64 => {
             let mut at: u64 = 0
-            // A full resource table leaves the link to end with the run.
-            match PlaceWire(link: word(reply, mut at)) {
+            match place_wire(word(reply, mut at)) {
                 Ok(take wire) => Ok(Linked(take wire)),
-                Error(_) => Error(Busy),
+                Error(e) => Error(e),
             }
         },
         1u64 => Ok(Public),
@@ -72,9 +149,9 @@ pub type Inbound: send {
 // its stamped source.
 fn link_accept(a: Args, mut peer: Bytes) -> u64 waits
 
-fn link_send(w: PlaceWire, frame: Bytes) -> u64 waits
+fn link_send(l: LinkEnd, frame: Bytes) -> u64 waits
 
-fn link_recv(w: PlaceWire, mut frame: Bytes) -> u64 waits
+fn link_recv(l: LinkEnd, mut frame: Bytes) -> u64 waits
 
 // The next same-host link the launcher offered this serving run. `a` is the run's own
 // launch: an inbound link reaches only the run that holds it.
@@ -102,7 +179,7 @@ pub fn accept(a: Args) -> Result[Inbound, HubError] waits {
                 },
                 _ => SourceHost,
             }
-            match PlaceWire(link: link) {
+            match place_wire(link) {
                 Ok(
                     take wire,
                 ) => Ok(Inbound(
@@ -111,7 +188,7 @@ pub fn accept(a: Args) -> Result[Inbound, HubError] waits {
                     registration: registration,
                     source: source,
                 )),
-                Error(_) => Error(Busy),
+                Error(e) => Error(e),
             }
         },
         3u64 => Error(Gone),
@@ -123,26 +200,45 @@ pub fn accept(a: Args) -> Result[Inbound, HubError] waits {
 
 // One protocol frame on an open link.
 pub fn send(w: PlaceWire, frame: Bytes) -> Result[(), HubError] waits {
-    match link_send(w, frame) {
+    match link_send(w.end, frame) {
         0u64 => Ok(()),
-        3u64 => Error(Gone),
-        4u64 => Error(Denied),
-        10u64 => Error(Busy),
-        20u64 => Error(Deadline),
-        _ => Error(Unavailable),
+        status => Error(link_error(status)),
     }
 }
 
 // The next protocol frame on an open link.
 pub fn recv(w: PlaceWire) -> Result[Bytes, HubError] waits {
     let mut frame: Bytes = list.new()
-    match link_recv(w, mut frame) {
+    match link_recv(w.end, mut frame) {
         0u64 => Ok(take frame),
-        3u64 => Error(Gone),
-        4u64 => Error(Denied),
-        10u64 => Error(Busy),
-        20u64 => Error(Deadline),
-        _ => Error(Unavailable),
+        status => Error(link_error(status)),
+    }
+}
+
+// One protocol frame on a split link's sending half.
+pub fn send_out(s: WireOut, frame: Bytes) -> Result[(), HubError] waits {
+    match link_send(s.end, frame) {
+        0u64 => Ok(()),
+        status => Error(link_error(status)),
+    }
+}
+
+// The next protocol frame on a split link's receiving half.
+pub fn recv_in(r: WireIn) -> Result[Bytes, HubError] waits {
+    let mut frame: Bytes = list.new()
+    match link_recv(r.end, mut frame) {
+        0u64 => Ok(take frame),
+        status => Error(link_error(status)),
+    }
+}
+
+fn link_error(status: u64) -> HubError noalloc {
+    match status {
+        3u64 => Gone,
+        4u64 => Denied,
+        10u64 => Busy,
+        20u64 => Deadline,
+        _ => Unavailable,
     }
 }
 
