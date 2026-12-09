@@ -159,23 +159,19 @@ impl PlacesStream {
         if self.flights.len() >= SourceWindow::DEFAULT.get() as usize {
             return self.answer(id, &[BUSY]);
         }
-        let direction = |want| {
-            self.grants
-                .called
-                .iter()
-                .find(|s| s.position == slot && s.source.direction() == want)
+        // An owning Hub's call names a child birth on a FromHub slot; a class child's names
+        // its Hub on a ToHub slot. Either direction on the other's slot is denied.
+        let want = match target {
+            exchange::Target::Hub => HostDirection::ToHub,
+            exchange::Target::Child { .. } => HostDirection::FromHub,
         };
-        if let exchange::Target::Child { .. } = target {
-            // An owning Hub's call to its child is routed by the host's Hub broker, never
-            // by this relay.
-            let refusal = if direction(HostDirection::FromHub).is_some() {
-                UNAVAILABLE
-            } else {
-                DENIED
-            };
-            return self.answer(id, &[refusal]);
-        }
-        let Some(name) = direction(HostDirection::ToHub).map(|s| s.name.clone()) else {
+        let Some(name) = self
+            .grants
+            .called
+            .iter()
+            .find(|s| s.position == slot && s.source.direction() == want)
+            .map(|s| s.name.clone())
+        else {
             return self.answer(id, &[DENIED]);
         };
         if !matches!(child.role, super::super::session::Role::Serving(_)) {
@@ -185,10 +181,17 @@ impl PlacesStream {
         if hirsel_rt_kernel::tasks::clock::monotonic_ns() >= end {
             return self.answer(id, &[DEADLINE]);
         }
-        let mut packet = Vec::with_capacity(25 + argument.len());
-        packet.push(exchange::HUB);
+        let mut packet = Vec::with_capacity(exchange::CHILD_HEADER + argument.len());
+        match target {
+            exchange::Target::Hub => packet.push(exchange::HUB),
+            exchange::Target::Child { .. } => packet.push(exchange::CHILD),
+        }
         packet.extend(slot.to_le_bytes());
         packet.extend(end.to_le_bytes());
+        if let exchange::Target::Child { wake, birth } = target {
+            packet.push(u8::from(wake));
+            packet.extend_from_slice(birth);
+        }
         packet.extend((argument.len() as u64).to_le_bytes());
         packet.extend_from_slice(argument);
         self.flights.insert(n, (id, end));

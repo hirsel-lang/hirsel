@@ -183,19 +183,6 @@ fn numbered_calls_reach_the_host_within_the_window_and_answer_by_id() {
         (
             child.role,
             issue(
-                3,
-                4,
-                Target::Child {
-                    wake: true,
-                    birth: &birth,
-                },
-                b"",
-            ),
-            5,
-        ),
-        (
-            child.role,
-            issue(
                 4,
                 3,
                 Target::Child {
@@ -225,6 +212,46 @@ fn numbered_calls_reach_the_host_within_the_window_and_answer_by_id() {
         );
         assert!(notices.is_empty());
     }
+    // An owning Hub's call on its FromHub slot reaches the host with its start mode and
+    // birth after the cutoff, and is answered under its own id.
+    let start = hirsel_rt_kernel::tasks::clock::monotonic_ns();
+    client
+        .write_all(&issue(
+            6,
+            4,
+            Target::Child {
+                wake: true,
+                birth: &birth,
+            },
+            b"\x34\x12",
+        ))
+        .unwrap();
+    relay.read(&child, &mut notices);
+    let [ChildNotice::Event(Event::PlacesAsked(c, n, name, packet))] = &notices[..] else {
+        panic!("the owning Hub's call reaches the host")
+    };
+    assert_eq!((c, name.as_str()), (&child, "owned"));
+    let end = u64::from_le_bytes(packet[9..17].try_into().unwrap());
+    assert!(
+        (start..=hirsel_rt_kernel::tasks::clock::monotonic_ns()).contains(&(end - 2_500_000_000))
+    );
+    assert_eq!(
+        packet,
+        &[
+            &[0x0a][..],
+            &4u64.to_le_bytes(),
+            &end.to_le_bytes(),
+            &[1],
+            &birth,
+            &2u64.to_le_bytes(),
+            b"\x34\x12",
+        ]
+        .concat()
+    );
+    let n = *n;
+    notices.clear();
+    relay.answered(&child, n, &[5], &mut notices);
+    assert_eq!(heard(&mut client), answer(6, &[5]));
     // The fixture's call: id 0x0102030405060708 on slot 3 with a 2500 ms timeout.
     let first = 0x0102_0304_0506_0708;
     let start = hirsel_rt_kernel::tasks::clock::monotonic_ns();
