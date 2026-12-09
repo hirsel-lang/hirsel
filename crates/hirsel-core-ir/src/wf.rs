@@ -25,6 +25,7 @@ pub(crate) mod facts;
 mod frame;
 #[cfg(test)]
 pub(crate) mod guard_kill;
+mod ledger;
 pub mod metering;
 mod own;
 pub(crate) mod own_flow;
@@ -234,6 +235,7 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
                 m,
                 &m.signatures[f.signature.index()],
                 b,
+                core_fn(m, i as u32),
                 &mut layouts,
                 &scratch,
             )
@@ -268,7 +270,7 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
 }
 
 /// Whether function `f` is an instance of a core@1 definition.
-fn core_fn(m: &Module, f: u32) -> bool {
+pub(crate) fn core_fn(m: &Module, f: u32) -> bool {
     m.functions
         .get(f as usize)
         .and_then(|f| m.instances.get(f.instance.index()))
@@ -446,13 +448,15 @@ pub fn body_with_budget(
 ) -> Result<(), Error> {
     let layout_scratch = budget.scratch();
     let mut layouts = own_names::Layouts::new(m, &layout_scratch);
-    body_with_layouts(m, sig, b, &mut layouts, budget)
+    body_with_layouts(m, sig, b, false, &mut layouts, budget)
 }
 
+/// `kernel`: `b` is a core@1 instance's body (`core_fn`).
 fn body_with_layouts(
     m: &Module,
     sig: &Signature,
     b: &Body,
+    kernel: bool,
     layouts: &mut own_names::Layouts<'_, '_>,
     budget: &Debit<'_>,
 ) -> Result<(), Error> {
@@ -724,9 +728,24 @@ fn body_with_layouts(
     available::check(b, budget)?;
     frame::obligations(m, b, budget)?;
     written::check(m, b, budget)?;
-    facts::check(m, sig, b, &ats, &roots, layouts.recipes()?, budget)?;
+    let ledger = facts::check(m, sig, b, &ats, &roots, layouts.recipes()?, kernel, budget)?;
     own_flow::check(m, sig, b, &ats, layouts, budget)?;
+    ledger::check(b, &ledger, budget)?;
     own_flow::ended(b, &m.signatures, budget)
+}
+
+/// For `own_proof.rs`: what `facts` tells the element ledger of body `b`.
+#[cfg(test)]
+pub(crate) fn ledger_of(
+    m: &Module,
+    sig: &Signature,
+    b: &Body,
+    ats: &[places::Walked],
+    layouts: &mut own_names::Layouts<'_, '_>,
+    budget: &Debit<'_>,
+) -> Result<facts::Ledger, Error> {
+    let roots = roots::Roots::new(b, ats, &budget.scratch())?;
+    facts::check(m, sig, b, ats, &roots, layouts.recipes()?, false, budget)
 }
 
 /// Whether block `bi` opens with `rt.isolate_catch`: a handler (crate docs,

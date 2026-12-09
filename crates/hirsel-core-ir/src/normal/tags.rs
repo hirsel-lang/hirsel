@@ -390,7 +390,7 @@ tags!(Inst {
     55 => Carrier { to, kind },
     56 => SeqPush { carrier, from },
     57 => SeqPop { carrier, to },
-    58 => SeqTruncate { carrier, to, fail },
+    58 => SeqTruncate { carrier, to, ty, fail },
     59 => Exchange { a, b },
 });
 

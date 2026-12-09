@@ -699,8 +699,15 @@ impl Printer {
                     Inst::SeqTruncate {
                         carrier,
                         to,
+                        ty,
                         fail: f,
-                    } => format!("seq_truncate a{}, {}{}", carrier.0, v(to), fail(*f)),
+                    } => format!(
+                        "seq_truncate a{}, {} t{}{}",
+                        carrier.0,
+                        v(to),
+                        ty.0,
+                        fail(*f)
+                    ),
                     Inst::Exchange { a, b } => format!("exchange a{}, a{}", a.0, b.0),
                 };
                 self.line(&format!("  {text}{}", anchor(b.inst_anchors[start + k])));
@@ -1479,6 +1486,7 @@ impl BodyParser {
                 return Ok(Inst::SeqTruncate {
                     carrier,
                     to,
+                    ty: TypeId(l.id('t')?),
                     fail: l.fail()?,
                 });
             }

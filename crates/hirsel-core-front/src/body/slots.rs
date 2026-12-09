@@ -41,6 +41,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         n: NodeId,
     ) -> Option<PreparedPush> {
         let ty = self.nonempty_aggregate(item)?;
+        // A slot past `len` of an owning carrier is dead (§3.5): an element with
+        // cleanup is built in its own place and the helper call moves it in.
+        if self.drop_id(item).is_some() {
+            return None;
+        }
         let word = Ty::Scalar(Scalar::U64);
         let len = self.read_sequence_word(header, 8, word, n);
         let cap = self.read_sequence_word(header, 16, word, n);

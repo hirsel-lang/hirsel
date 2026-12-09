@@ -60,13 +60,15 @@ impl Dfn<'_, '_> {
                 let to = self.addr(to);
                 self.move_bytes(&to, &slot, stride);
             }
-            Inst::SeqTruncate { carrier, to, fail } => {
+            Inst::SeqTruncate {
+                carrier, to, fail, ..
+            } => {
                 let at = self.addr(carrier);
                 let to = self.word(to);
                 let len_at = self.offset_word(&at, 8);
                 let old = self.load_at(&i64, &len_at, 8);
                 self.store_at(&i64, &to, &len_at, 8);
-                if let Some(t) = hirsel_core_ir::cut_row(&self.module().types, self.body, inst)
+                if let Some(t) = hirsel_core_ir::cut_row(inst)
                     && needs_drop(self.module(), self.input.recipes, t)
                 {
                     if self.plan.classes.hook_drops.contains(&(self.f, self.at)) {

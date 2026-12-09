@@ -27,23 +27,20 @@ impl Function<'_, '_, '_> {
                 let slot = self.element_at(at, len, stride);
                 self.copy_bytes(to, slot, stride)?;
             }
-            Inst::SeqTruncate { carrier, to, fail } => {
-                let (elem, stride) = self.element(carrier);
+            Inst::SeqTruncate {
+                carrier,
+                to,
+                ty,
+                fail,
+            } => {
+                let stride = self.element(carrier).1;
                 let at = self.addr(carrier);
                 let to = self.get(to);
                 let old = self.load_word(at, 8);
                 self.store_word(at, 8, to);
-                let glue = match elem {
-                    FieldTy::Inline(t) if self.layouts[t.index()].drop.is_some() => {
-                        let glue = self.glues.drops[t.index()].expect("a cut row's drop glue");
-                        Some((glue, c::TypeId(t.0)))
-                    }
-                    FieldTy::Inline(_) => None,
-                    FieldTy::Scalar(_) | FieldTy::Vector(_) => None,
-                    _ => unreachable!("wf: seq.truncate cuts rows or words"),
-                };
-                if let Some((glue, t)) = glue {
-                    self.cut(at, to, old, stride, glue, t, fail)?;
+                if self.layouts[ty.index()].drop.is_some() {
+                    let glue = self.glues.drops[ty.index()].expect("a cut row's drop glue");
+                    self.cut(at, to, old, stride, glue, ty, fail)?;
                 }
             }
             Inst::Exchange { a, b } => {

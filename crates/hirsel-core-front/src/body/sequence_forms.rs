@@ -317,28 +317,42 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
         });
         self.destination = destination;
+        // An owning element is dead at `len` until `seq_push` moves it in (§3.5): it
+        // is built in its own place, never in the carrier's next slot.
+        let closed = header.is_some()
+            && self
+                .list_carrier(item, n)
+                .is_some_and(|carrier| self.closed_row(item, carrier).is_some());
         for (i, &child) in elements.iter().enumerate().skip(usize::from(checked_first)) {
-            let slot = if repeat {
+            let element_slot = |cx: &mut Self| {
+                let header = header?;
+                let rep = cx.rep_at(item, child)?;
+                let place = rep.stored()?;
+                let carrier = cx.list_carrier(item, child)?;
+                let index = cx.konst(Ty::Scalar(Scalar::U64), i as u64, child)?;
+                let cap = cx.carrier_word(header, carrier, SeqWord::Cap, child);
+                let in_cap = cx.list_compare(CompareOp::Lt, index, cap, child);
+                cx.require_invariant(in_cap, child);
+                let ptr = cx.list_element(item, header, index, child)?;
+                let at = cx.address(AddressBase::Value(ptr), &[], place, child);
+                Some((at, rep))
+            };
+            let slot = if repeat || closed {
                 None
             } else {
-                header.and_then(|header| {
-                    let rep = self.rep_at(item, child)?;
-                    let place = rep.stored()?;
-                    let carrier = self.list_carrier(item, child)?;
-                    let index = self.konst(Ty::Scalar(Scalar::U64), i as u64, child)?;
-                    let cap = self.carrier_word(header, carrier, SeqWord::Cap, child);
-                    let in_cap = self.list_compare(CompareOp::Lt, index, cap, child);
-                    self.require_invariant(in_cap, child);
-                    let ptr = self.list_element(item, header, index, child)?;
-                    let at = self.address(AddressBase::Value(ptr), &[], place, child);
-                    Some((at, rep))
-                })
+                element_slot(self)
             };
             let (_, value) = self.expr_into_field(child, expect(item), slot.map(|s| s.0), true);
             if let (Some(header), Some(length), true) = (header, length, self.live()) {
+                let pushed = !repeat
+                    && closed
+                    && self
+                        .list_carrier(item, child)
+                        .is_some_and(|c| self.seq_push_value(item, header, c, value, child));
                 if repeat {
                     self.list_fill(item, header, length, value, false, child);
-                } else {
+                } else if !pushed {
+                    let slot = if closed { element_slot(self) } else { slot };
                     if let Some((at, rep)) = slot {
                         self.install(at, rep, value, child);
                     }

@@ -917,9 +917,10 @@ fn fill(
             }
             Inst::FunctionRef { function, .. } => *function = s.function(*function),
             Inst::DescriptorRef { .. } => s.descriptor_ref(inst, template)?,
-            Inst::Drop { ty, .. } | Inst::Release { ty, .. } | Inst::CompactWidth { ty, .. } => {
-                *ty = s.ty(*ty)
-            }
+            Inst::Drop { ty, .. }
+            | Inst::Release { ty, .. }
+            | Inst::CompactWidth { ty, .. }
+            | Inst::SeqTruncate { ty, .. } => *ty = s.ty(*ty),
             _ => {}
         }
     }

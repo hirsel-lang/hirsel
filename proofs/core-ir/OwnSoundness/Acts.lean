@@ -130,11 +130,11 @@ theorem Heap.le {P : Prog} {σ : Store} {s t : AState} (h : Heap P σ s)
   simp only [AState.le, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true,
     Bool.not_eq_true'] at hle
   refine h.congr rfl rfl rfl (fun v ho hc => ?_) fun r hr hg => ?_
-  · rcases hle.1.2 v ho with h1 | h1
+  · rcases hle.1.1.2 v ho with h1 | h1
     · exact h1
     · rw [h1] at hc
       cases hc
-  · rcases hle.2 r (List.mem_range.mpr hr) with h1 | h1
+  · rcases hle.1.2 r (List.mem_range.mpr hr) with h1 | h1
     · exact h1
     · rw [h1] at hg
       cases hg
@@ -223,6 +223,45 @@ theorem applyAct_gone (P : Prog) (s : AState) (act : Act)
   | point r t => exact absurd rfl (hpt r t)
   | _ => rfl
 
+theorem foldl_hole {α : Type} {f : AState → α → AState}
+    (hf : ∀ s a, (f s a).hole = s.hole) :
+    ∀ (l : List α) (s : AState), (l.foldl f s).hole = s.hole
+  | [], _ => rfl
+  | a :: l, s => (foldl_hole hf l (f s a)).trans (hf s a)
+
+theorem dropName_hole (P : Prog) (own : List Pl) (routed strong : Bool) (s : AState)
+    (r : Pl) : (dropName P own routed strong s r).hole = s.hole := by
+  unfold dropName
+  split
+  · dsimp only
+    rw [foldl_hole (fun s t => by split <;> first | rfl | exact rfl)]
+    split
+    · unfold dropBound
+      split <;> rfl
+    · rfl
+  · rfl
+
+/-- An act other than the ledger's own leaves the dead element as it was. -/
+theorem applyAct_hole (P : Prog) (s : AState) (act : Act)
+    (hh : ∀ p, act ≠ .hole p) (hf : ∀ p, act ≠ .fill p) :
+    (applyAct P s act).hole = s.hole := by
+  cases act with
+  | drop a =>
+    simp only [applyAct, applyDrop]
+    rw [foldl_hole (dropName_hole P _ _ _),
+      foldl_hole (f := fun s t => dropPlace P s t true) (fun _ _ => rfl)]
+  | write a =>
+    simp only [applyAct, applyWrite]
+    split
+    · split <;> rfl
+    · rfl
+  | derive dest source =>
+    simp only [applyAct, applyDerive]
+    split <;> rfl
+  | hole p => exact absurd rfl (hh p)
+  | fill p => exact absurd rfl (hf p)
+  | _ => rfl
+
 theorem Heap.keep {P : Prog} {σ σ' : Store} {s : AState} {act : Act} (h : Heap P σ s)
     (hh : σ'.heap = σ.heap) (hv : σ'.val = σ.val) (hp : σ'.ptr = σ.ptr)
     (hown : ∀ v, act ≠ .consume v) (hdef : ∀ v, act ≠ .define v)
@@ -260,6 +299,40 @@ owners. -/
 def Res.Good (P : Prog) (s' : AState) : Res → Prop
   | .ok σ' => Abs P σ' s' ∧ Heap P σ' s'
   | .fault _ => False
+
+/-- A change of the dead element leaves the places as they were. -/
+theorem Abs.hole {P : Prog} {σ : Store} {s : AState} (h : Abs P σ s) (x y : Option Pl) :
+    Abs P { σ with hole := x } { s with hole := y } :=
+  ⟨h.half, h.dead, h.loan, h.bound, h.join, h.fresh, h.binds, h.plain⟩
+
+/-- A change of the dead element leaves the owners as they were. -/
+theorem Heap.hole {P : Prog} {σ : Store} {s : AState} (h : Heap P σ s) (x y : Option Pl) :
+    Heap P { σ with hole := x } { s with hole := y } :=
+  ⟨h.live, h.uniq, h.null, h.gone, h.block, h.held, h.slot, h.out⟩
+
+/-- One act keeps the dead element the analysis tracks the one the store holds. -/
+theorem act_hole {P : Prog} {σ σ' : Store} {s : AState} {act : Act}
+    (hho : σ.hole = s.hole) (hstep : ActStep P σ act (.ok σ')) :
+    σ'.hole = (applyAct P s act).hole := by
+  have keep : (∀ p, act ≠ .hole p) → (∀ p, act ≠ .fill p) → σ'.hole = σ.hole →
+      σ'.hole = (applyAct P s act).hole := fun h1 h2 he => by
+    rw [applyAct_hole P s act h1 h2, he, hho]
+  cases hstep with
+  | hole_ok _ => rfl
+  | @fill_ok p hf =>
+    show none = (if s.hole.all (fills p) then none else s.hole)
+    rw [← hho, ifPos hf]
+  | drop_ok _ _ hh => exact keep (fun _ => nofun) (fun _ => nofun) hh.hole
+  | write _ hh _ =>
+    refine keep (fun _ => nofun) (fun _ => nofun) ?_
+    unfold Store.revive
+    split
+    · exact hh.hole
+    · exact hh.hole
+  | invalidate _ hh => exact keep (fun _ => nofun) (fun _ => nofun) hh.hole
+  | «begin» hh => exact keep (fun _ => nofun) (fun _ => nofun) hh.hole
+  | dead hh => exact keep (fun _ => nofun) (fun _ => nofun) hh.hole
+  | _ => exact keep (fun _ => nofun) (fun _ => nofun) rfl
 
 /-- An act on owners or pointers leaves the places as they were. -/
 theorem Abs.own {P : Prog} {σ : Store} {s : AState} (h : Abs P σ s)
@@ -487,7 +560,7 @@ theorem heap_point {P : Prog} {σ : Store} {s : AState} {r : Nat} {t : Tgt} (hH 
 
 theorem act_sound {P : Prog} {σ : Store} {s : AState} {act : Act} {res : Res}
     (hwf : P.wf = true) (hact : act ∈ P.allActs) (h : Abs P σ s) (hH : Heap P σ s)
-    (hc : checkAct P s act = true) (hstep : ActStep P σ act res) :
+    (hho : σ.hole = s.hole) (hc : checkAct P s act = true) (hstep : ActStep P σ act res) :
     res.Good P (applyAct P s act) := by
   have hwa := ((wf_iff P).mp hwf).2.2.1 act hact
   have hw : ∀ a, (act = .use a ∨ act = .drop a ∨ act = .write a ∨ act = .invalidate a) →
@@ -686,20 +759,42 @@ theorem act_sound {P : Prog} {σ : Store} {s : AState} {act : Act} {res : Res}
     split
     · exact h.grow (Sub.of_bits (fun _ _ => ⟨id, id⟩) (fun _ => id) (fun _ => id))
     · exact h
+  | hole_ok _ => exact ⟨h.hole _ _, hH.hole _ _⟩
+  | fill_ok _ => exact ⟨h.hole _ _, hH.hole _ _⟩
+  | reach_ok _ | sealed_ok _ | guard_ok => exact ⟨h, hH⟩
+  | hole_dead hs | sealed_dead hs =>
+    simp only [checkAct] at hc
+    rw [← hho, hs] at hc
+    cases hc
+  | fill_dead hs | reach_dead hs =>
+    simp only [checkAct] at hc
+    rw [← hho, hs] at hc
+    cases hc
+  | guard_dead => cases hc
 
 /-- The acts of an instruction, in order. -/
 theorem acts_sound {P : Prog} (hwf : P.wf = true) {acts : List Act} {σ : Store} {s : AState}
     {res : Res} (hall : ∀ a, a ∈ acts → a ∈ P.allActs) (h : Abs P σ s) (hH : Heap P σ s)
-    (hc : checkActs P s acts = true) (hstep : ActsStep P σ acts res) :
+    (hho : σ.hole = s.hole) (hc : checkActs P s acts = true) (hstep : ActsStep P σ acts res) :
     res.Good P (applyActs P s acts) := by
   induction hstep generalizing s with
   | nil => exact ⟨h, hH⟩
   | cons h1 _ ih =>
     simp only [checkActs, Bool.and_eq_true] at hc
-    have ⟨h', hH'⟩ := act_sound hwf (hall _ (List.mem_cons_self ..)) h hH hc.1 h1
-    exact ih (fun a ha => hall a (List.mem_cons_of_mem _ ha)) h' hH' hc.2
+    have ⟨h', hH'⟩ := act_sound hwf (hall _ (List.mem_cons_self ..)) h hH hho hc.1 h1
+    exact ih (fun a ha => hall a (List.mem_cons_of_mem _ ha)) h' hH' (act_hole hho h1) hc.2
   | fault h1 =>
     simp only [checkActs, Bool.and_eq_true] at hc
-    exact act_sound hwf (hall _ (List.mem_cons_self ..)) h hH hc.1 h1
+    exact act_sound hwf (hall _ (List.mem_cons_self ..)) h hH hho hc.1 h1
+
+/-- The acts of an instruction keep the dead element the analysis tracks the store's. -/
+theorem acts_hole {P : Prog} {acts : List Act} {σ σ' : Store} {s : AState}
+    (hho : σ.hole = s.hole) (hstep : ActsStep P σ acts (.ok σ')) :
+    σ'.hole = (applyActs P s acts).hole := by
+  generalize hr : (Res.ok σ' : Res) = r at hstep
+  induction hstep generalizing s with
+  | nil => cases hr; exact hho
+  | cons h1 _ ih => exact ih (act_hole hho h1) hr
+  | fault _ => cases hr
 
 end Hirsel.CoreIR.Own

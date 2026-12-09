@@ -910,7 +910,7 @@ fn insert_all(m: &mut Module) -> bool {
         let recipes = recipes
             .get_or_insert_with(|| hirsel_core_layout::compute(&m.types).unwrap_or_default());
         let sig = &m.signatures[sig_id.index()];
-        if wf::facts::check_body_facts(m, sig, &body, recipes).is_err() {
+        if wf::facts::check_body_facts(m, i as u32, sig, &body, recipes).is_err() {
             m.functions[i].body = Some(orig);
         } else {
             m.functions[i].body = Some(body);

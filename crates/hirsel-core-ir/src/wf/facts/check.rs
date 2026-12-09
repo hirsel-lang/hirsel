@@ -3,6 +3,57 @@
 use super::*;
 
 impl<'a> Analysis<'a> {
+    /// Whether `inst` carries a length precondition the element ledger needs (§2.7).
+    pub(super) fn length_bound(&self, inst: &Inst) -> bool {
+        match *inst {
+            Inst::SeqPush { .. } | Inst::SeqPop { .. } | Inst::SeqTruncate { .. } => true,
+            Inst::Carrier { to, kind } => self.addr_storage[to.index()].owner && checked_install(kind),
+            Inst::Copy {
+                from,
+                len: CopyLen::Elements(_),
+                transfer: Transfer::Move,
+                ..
+            } => self.addr_storage[from.index()].elem,
+            _ => false,
+        }
+    }
+
+    /// Whether the facts at `inst` prove its length precondition (`length_bound`).
+    pub(super) fn proves_length(&self, st: &State, inst: &Inst) -> bool {
+        let words = |carrier: AddressId, w| {
+            st.mem
+                .carrier_words
+                .get(&(self.exact_pl[carrier.index()].clone(), w))
+                .into_iter()
+                .flatten()
+                .copied()
+        };
+        match *inst {
+            Inst::SeqPush { carrier, .. } => words(carrier, CarrierWord::Len)
+                .any(|l| words(carrier, CarrierWord::Cap).any(|c| st.val.proves_lt(l, c))),
+            Inst::SeqPop { carrier, .. } => {
+                words(carrier, CarrierWord::Len).any(|l| st.val.proves_lt(Term::Const(0), l))
+            }
+            Inst::SeqTruncate { carrier, to, .. } => {
+                let to = self.term_of(to);
+                st.val.proves_le(to, Term::Const(0))
+                    || words(carrier, CarrierWord::Len).any(|l| st.val.proves_le(to, l))
+            }
+            Inst::Carrier { kind, .. } => match kind {
+                CarrierKind::Block { len, .. } | CarrierKind::Frame { len, .. } => {
+                    st.val.proves_le(self.term_of(len), Term::Const(0))
+                }
+                CarrierKind::Static { len, .. } => len == 0,
+                _ => false,
+            },
+            Inst::Copy {
+                len: CopyLen::Elements(n),
+                ..
+            } => st.val.proves_le(self.term_of(n), Term::Const(0)),
+            _ => true,
+        }
+    }
+
     pub(super) fn verify_inst(&self, bi: usize, st: &State, inst: &Inst) -> Result<(), String> {
         self.verify_static_writes(bi, st, inst)?;
         match *inst {
@@ -97,6 +148,30 @@ impl<'a> Analysis<'a> {
         )
     }
 
+    /// The words an access into `carrier`'s storage may be proven below: its length,
+    /// and its capacity unless its elements own (`[len, cap)` holds no live one, §3.5).
+    fn element_bounds<'s>(
+        &self,
+        st: &'s State,
+        carrier: &Pl,
+        owning: bool,
+    ) -> impl Iterator<Item = Term> + 's {
+        let lens = st
+            .mem
+            .carrier_words
+            .get(&(carrier.clone(), CarrierWord::Len))
+            .into_iter()
+            .flatten()
+            .copied();
+        let caps = (!owning)
+            .then(|| st.mem.carrier_words.get(&(carrier.clone(), CarrierWord::Cap)))
+            .flatten()
+            .into_iter()
+            .flatten()
+            .copied();
+        lens.chain(caps)
+    }
+
     fn carrier_bounds<'s>(&self, st: &'s State, carrier: &Pl) -> impl Iterator<Item = Term> + 's {
         let lens = st
             .mem
@@ -123,10 +198,14 @@ impl<'a> Analysis<'a> {
         acc: &StorageAccess,
     ) -> Result<(), String> {
         match acc {
-            StorageAccess::Index { carrier, idx } => {
+            StorageAccess::Index {
+                carrier,
+                idx,
+                owning,
+            } => {
                 let t = self.term_of(*idx);
                 let ok = self
-                    .carrier_bounds(st, carrier)
+                    .element_bounds(st, carrier, *owning)
                     .any(|bound| st.val.proves_lt(t, bound));
                 need(ok, || {
                     format!(
@@ -197,15 +276,19 @@ impl<'a> Analysis<'a> {
         len: Term,
     ) -> Result<(), String> {
         match acc {
-            StorageAccess::Index { carrier, idx } => {
+            StorageAccess::Index {
+                carrier,
+                idx,
+                owning,
+            } => {
                 let t = self.term_of(*idx);
                 let ok = (st.val.canon(len) == Term::Const(0)
                     && (st.val.canon(t) == Term::Const(0)
                         || self
-                            .carrier_bounds(st, carrier)
+                            .element_bounds(st, carrier, *owning)
                             .any(|bound| st.val.proves_le(t, bound))))
                     || self
-                        .carrier_bounds(st, carrier)
+                        .element_bounds(st, carrier, *owning)
                         .any(|bound| st.val.proves_range_in(t, len, bound));
                 need(ok, || {
                     format!(

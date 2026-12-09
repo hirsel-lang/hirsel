@@ -260,7 +260,7 @@ theorem branch_out {P : Prog} {σ : Store} {s : AState} {ri : Nat} {yes no : Edg
     ∃ s', ((if σ.read ri then yes else no).target, s') ∈
         termOuts P s (.flagBranch ri yes no) ∧
       Abs P (σ.pass (if σ.read ri then yes else no)) s' ∧
-      Heap P (σ.pass (if σ.read ri then yes else no)) s' := by
+      Heap P (σ.pass (if σ.read ri then yes else no)) s' ∧ s'.hole = s.hole := by
   have hR : ∀ f v, Heap P σ (refine P s f v) := fun _ _ =>
     hH.congr rfl rfl rfl (fun _ _ hc => hc) fun _ _ hg => hg
   cases hm : (if s.stale ri then none else P.reads[ri]?) with
@@ -272,10 +272,12 @@ theorem branch_out {P : Prog} {σ : Store} {s : AState} {ri : Nat} {yes no : Edg
     cases hr : σ.read ri with
     | true =>
       rw [ifPos rfl]
-      exact ⟨_, List.mem_cons_self .., pass_sound hwf hy gy h hH hoy⟩
+      have ha := pass_sound hwf hy gy h hH hoy
+      exact ⟨_, List.mem_cons_self .., ha.1, ha.2, rfl⟩
     | false =>
       rw [ifNeg Bool.false_ne_true]
-      exact ⟨_, List.mem_cons_of_mem _ (List.mem_cons_self ..), pass_sound hwf hn gn h hH hon⟩
+      have ha := pass_sound hwf hn gn h hH hon
+      exact ⟨_, List.mem_cons_of_mem _ (List.mem_cons_self ..), ha.1, ha.2, rfl⟩
   | some f =>
     have ho : termOuts P s (.flagBranch ri yes no) =
         [(yes.target, pass P (refine P s f true) yes),
@@ -297,12 +299,12 @@ theorem branch_out {P : Prog} {σ : Store} {s : AState} {ri : Nat} {yes no : Edg
         rw [ifPos rfl]
         have ha := pass_sound hwf hy gy (refine_sound f h) (hR _ _) hoy
         rw [← hfr, hr] at ha
-        exact ⟨_, List.mem_cons_self .., ha⟩
+        exact ⟨_, List.mem_cons_self .., ha.1, ha.2, rfl⟩
       | false =>
         rw [ifNeg Bool.false_ne_true]
         have ha := pass_sound hwf hn gn (refine_sound f h) (hR _ _) hon
         rw [← hfr, hr] at ha
-        exact ⟨_, List.mem_cons_of_mem _ (List.mem_cons_self ..), ha⟩
+        exact ⟨_, List.mem_cons_of_mem _ (List.mem_cons_self ..), ha.1, ha.2, rfl⟩
 
 /-! ## The invariant -/
 
@@ -311,23 +313,26 @@ carried through its first `pc` instructions describes the store. A fault never h
 def Inv (P : Prog) (start : Nat → Option AState) : Cfg → Prop
   | .run b pc σ => ∃ s, start b = some s ∧
       ∀ blk, P.blocks[b]? = some blk → Abs P σ (applyInsts P s (blk.insts.take pc)) ∧
-        Heap P σ (applyInsts P s (blk.insts.take pc))
+        Heap P σ (applyInsts P s (blk.insts.take pc)) ∧
+        σ.hole = (applyInsts P s (blk.insts.take pc)).hole
   | .fault _ => False
   | .done _ => True
 
 theorem inv_initial {P : Prog} {start : Nat → Option AState} {σ : Store}
     (hv : validate P start = true) (hi : Initial P σ) : Inv P start (.run 0 0 σ) := by
   obtain ⟨s, hs, hle⟩ := validate_entry hv
-  exact ⟨s, hs, fun _ _ => ⟨(Abs.init hi).grow (AState.le.sub hle), hi.heap.le hle⟩⟩
+  exact ⟨s, hs, fun _ _ => ⟨(Abs.init hi).grow (AState.le.sub hle), hi.heap.le hle,
+    hi.hole.trans (AState.le.hole hle)⟩⟩
 
 /-- An edge the block sends out lands on a start state that describes the store. -/
 theorem inv_arrive {P : Prog} {start : Nat → Option AState} {b t : Nat} {blk : Block}
     {s s' : AState} {σ : Store} (hv : validate P start = true)
     (hb : P.blocks[b]? = some blk) (hs : start b = some s)
-    (hout : (t, s') ∈ blockOuts P s blk) (hA : Abs P σ s' ∧ Heap P σ s') :
+    (hout : (t, s') ∈ blockOuts P s blk) (hA : Abs P σ s' ∧ Heap P σ s' ∧ σ.hole = s'.hole) :
     Inv P start (.run t 0 σ) := by
   obtain ⟨s'', hs'', hle⟩ := (validate_block hv hb hs).2 t s' hout
-  exact ⟨s'', hs'', fun _ _ => ⟨hA.1.grow (AState.le.sub hle), hA.2.le hle⟩⟩
+  exact ⟨s'', hs'', fun _ _ => ⟨hA.1.grow (AState.le.sub hle), hA.2.1.le hle,
+    hA.2.2.trans (AState.le.hole hle)⟩⟩
 
 /-- **Preservation.** A step from a configuration the accepted analysis describes reaches
 one it describes; in particular it does not fault. -/
@@ -349,14 +354,15 @@ theorem preservation {P : Prog} {start : Nat → Option AState} (hv : validate P
     have : blk' = _ := Option.some.inj (hb'.symm.trans hb)
     subst this
     rw [applyInsts_take_succ hi]
-    exact acts_sound hwf (fun a ha => mem_allActs_inst hb hi ha) (hA _ hb).1
-      (hA _ hb).2 (instsOk_at _ _ _ _ hok.1 hi) hacts
+    have ⟨h1, h2⟩ := acts_sound hwf (fun a ha => mem_allActs_inst hb hi ha) (hA _ hb).1
+      (hA _ hb).2.1 (hA _ hb).2.2 (instsOk_at _ _ _ _ hok.1 hi) hacts
+    exact ⟨h1, h2, acts_hole (hA _ hb).2.2 hacts⟩
   | instFault hb hi hacts =>
     obtain ⟨s, hs, hA⟩ := hinv
     have hok := (validate_block hv hb hs).1
     simp only [blockOk, Bool.and_eq_true] at hok
     exact acts_sound hwf (fun a ha => mem_allActs_inst hb hi ha) (hA _ hb).1
-      (hA _ hb).2 (instsOk_at _ _ _ _ hok.1 hi) hacts
+      (hA _ hb).2.1 (hA _ hb).2.2 (instsOk_at _ _ _ _ hok.1 hi) hacts
   | fail hb hi hf hd =>
     obtain ⟨s, hs, hA⟩ := hinv
     have hout := failOuts_at (P := P) _ s _ _ _ hi hf
@@ -368,9 +374,10 @@ theorem preservation {P : Prog} {start : Nat → Option AState} (hv : validate P
     simp only [blockOk, Bool.and_eq_true] at hok
     have hout := failOuts_at (P := P) _ s _ _ _ hi hf
     simp only [hd, ite_true] at hout
+    have ⟨h1, h2⟩ := acts_sound hwf (fun a ha => mem_allActs_inst hb hi ha) (hA _ hb).1
+      (hA _ hb).2.1 (hA _ hb).2.2 (instsOk_at _ _ _ _ hok.1 hi) hacts
     exact inv_arrive hv hb hs (List.mem_append_left _ hout)
-      (acts_sound hwf (fun a ha => mem_allActs_inst hb hi ha) (hA _ hb).1
-        (hA _ hb).2 (instsOk_at _ _ _ _ hok.1 hi) hacts)
+      ⟨h1, h2, acts_hole (hA _ hb).2.2 hacts⟩
   | @branch b pc σ blk ri yes no e hb hpc ht he =>
     obtain ⟨s, hs, hA⟩ := hinv
     have hA := hA _ hb
@@ -383,8 +390,9 @@ theorem preservation {P : Prog} {start : Nat → Option AState} (hv : validate P
       (hargs hb (e := no) (by rw [ht]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..)))
       (hgv hb (e := yes) (by rw [ht]; exact List.mem_cons_self ..))
       (hgv hb (e := no) (by rw [ht]; exact List.mem_cons_of_mem _ (List.mem_cons_self ..)))
-      hA.1 hA.2 hok.2.1 hok.2.2
-    exact inv_arrive hv hb hs (List.mem_append_right _ (by rw [ht]; exact hout)) hA'
+      hA.1 hA.2.1 hok.2.1 hok.2.2
+    exact inv_arrive hv hb hs (List.mem_append_right _ (by rw [ht]; exact hout))
+      ⟨hA'.1, hA'.2.1, hA.2.2.trans hA'.2.2.symm⟩
   | @goto b pc σ σ' blk pre edges e hb hpc ht hacts hmem =>
     obtain ⟨s, hs, hA⟩ := hinv
     have hA := hA _ hb
@@ -396,11 +404,12 @@ theorem preservation {P : Prog} {start : Nat → Option AState} (hv : validate P
       apply List.mem_append_right
       rw [ht]
       exact List.mem_map.mpr ⟨e, hmem, rfl⟩
-    have ⟨hA', hH'⟩ := acts_sound hwf (fun a ha => mem_allActs_term hb ht ha) hA.1 hA.2
-      hok.2.1 hacts
-    exact inv_arrive hv hb hs hout
-      (pass_sound hwf (hargs hb (by rw [ht]; exact hmem)) (hgv hb (by rw [ht]; exact hmem)) hA'
-        hH' (hok.2.2 e hmem))
+    have ⟨hA', hH'⟩ := acts_sound hwf (fun a ha => mem_allActs_term hb ht ha) hA.1 hA.2.1
+      hA.2.2 hok.2.1 hacts
+    have hp := pass_sound hwf (hargs hb (by rw [ht]; exact hmem)) (hgv hb (by rw [ht]; exact hmem))
+      hA' hH' (hok.2.2 e hmem)
+    have hh := acts_hole hA.2.2 hacts
+    exact inv_arrive hv hb hs hout ⟨hp.1, hp.2, hh⟩
   | exit => trivial
   | @termFault b pc σ blk pre edges k hb hpc ht hacts =>
     obtain ⟨s, hs, hA⟩ := hinv
@@ -408,7 +417,7 @@ theorem preservation {P : Prog} {start : Nat → Option AState} (hv : validate P
     rw [hpc, List.take_length] at hA
     have hok := (validate_block hv hb hs).1
     simp only [blockOk, Bool.and_eq_true, ht, termOk] at hok
-    exact acts_sound hwf (fun a ha => mem_allActs_term hb ht ha) hA.1 hA.2 hok.2.1 hacts
+    exact acts_sound hwf (fun a ha => mem_allActs_term hb ht ha) hA.1 hA.2.1 hA.2.2 hok.2.1 hacts
 
 theorem inv_steps {P : Prog} {start : Nat → Option AState} (hv : validate P start = true)
     {c c' : Cfg} (hinv : Inv P start c) (hsteps : Steps P c c') : Inv P start c' := by
@@ -453,5 +462,10 @@ theorem no_stale_borrow {P : Prog} (hacc : Accepted P) :
 dropped or rewritten while the borrow was in force. -/
 theorem no_dangling_view {P : Prog} (hacc : Accepted P) :
     ¬ Reachable P (.fault .danglingView) := sound hacc _
+
+/-- No element of an owning carrier is read, reached, or left past its block while it holds
+no value, and no length change outside a proven closed instruction exposes one (§3.5). -/
+theorem no_dead_element {P : Prog} (hacc : Accepted P) :
+    ¬ Reachable P (.fault .deadElement) := sound hacc _
 
 end Hirsel.CoreIR.Own

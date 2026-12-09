@@ -575,6 +575,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
     }
 
+    /// A replaced List, or a value that may hold one, leaves with its frame storage
+    /// promoted.
+    pub(super) fn promote_replaced(&mut self, ty: TyId, address: AddressId, n: NodeId) {
+        let bare = self.bare(ty);
+        if has_param(&self.t, bare)
+            || matches!(self.t.kind(bare), TyKind::Adt(d, _) if self.p.decls[d.index()].role == Some(Role::List))
+        {
+            self.inst(Inst::PromoteFrame { carrier: address }, n);
+        }
+    }
+
     pub(super) fn replace_value(
         &mut self,
         ty: TyId,
@@ -594,12 +605,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return None;
         };
         let address = self.address(AddressBase::Value(pointer?), &[], place, n);
-        let bare = self.bare(ty);
-        if matches!(rep, Rep::Place(_))
-            && (has_param(&self.t, bare)
-                || matches!(self.t.kind(bare), TyKind::Adt(d, _) if self.p.decls[d.index()].role == Some(Role::List)))
-        {
-            self.inst(Inst::PromoteFrame { carrier: address }, n);
+        if matches!(rep, Rep::Place(_)) {
+            self.promote_replaced(ty, address, n);
         }
         let old = match rep {
             Rep::Scalar(t) => Some(self.read_bits(address, t, n)),

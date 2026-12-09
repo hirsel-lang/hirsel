@@ -91,6 +91,7 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("../wf/facts/readonly.rs"),
     ),
     ("wf/frame.rs", include_str!("../wf/frame.rs")),
+    ("wf/ledger.rs", include_str!("../wf/ledger.rs")),
     ("wf/metering.rs", include_str!("../wf/metering.rs")),
     (
         "wf/metering/bulk.rs",

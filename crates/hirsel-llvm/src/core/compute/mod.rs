@@ -242,7 +242,7 @@ fn dropped(module: &Module, body: &Body, inst: &Inst) -> Option<TypeRef> {
             kind: AllocKind::Environment { ty },
             ..
         } => Some(ty),
-        _ => hirsel_core_ir::cut_row(&module.types, body, inst).map(|t| TypeRef(t.0)),
+        _ => hirsel_core_ir::cut_row(inst).map(|t| TypeRef(t.0)),
     }
 }
 

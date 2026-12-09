@@ -4,7 +4,6 @@ use super::*;
 
 const ADMISSION: &str = include_str!("../../../samples/admission.core");
 const CLEANUP: &str = include_str!("../../../samples/cleanup.core");
-const SEQ_CHAIN: &str = include_str!("../../../samples/seq-chain.core");
 
 /// The first step of a body's pool that `pick` accepts, and the body that holds it.
 fn step(m: &mut Module, pick: impl Fn(&Body, &Step) -> bool) -> (&mut Body, usize) {
@@ -109,7 +108,7 @@ const PACKETS: &str = include_str!("../../../samples/packet-pointers.core");
 const CUSTODY: &str = include_str!("../../../samples/custody.core");
 
 pub(super) const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
-    ("index is not an integer", SEQ_CHAIN, |m| {
+    ("index is not an integer", CLEANUP, |m| {
         let (b, i) = step(m, |_, s| matches!(s, Step::Index(_)));
         b.pools.steps[i] = Step::Index(fresh(b, BOOL));
     }),

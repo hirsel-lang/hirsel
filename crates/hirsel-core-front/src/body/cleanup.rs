@@ -20,6 +20,14 @@ pub(super) enum Owner {
         end: ValueId,
         elem: TypeId,
     },
+    /// Remaining elements of a consuming List of owning elements, reversed in
+    /// place: each is popped, then dropped, until the List is empty (§3.5). Its
+    /// ordinary owner frees the emptied List after this.
+    Pop {
+        header: ValueId,
+        carrier: TypeId,
+        elem: TypeId,
+    },
     /// Remaining rows of a cut `Columns` (MEM-24): its row `column_drains` entry.
     Columns(u32),
     /// A destructured resource's block, or a borrowed literal's MEM-34 receipt
@@ -421,6 +429,14 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 self.clean_drain(header, carrier, next, end, elem, n);
                 return;
             }
+            Owner::Pop {
+                header,
+                carrier,
+                elem,
+            } => {
+                self.clean_pop(header, carrier, elem, n);
+                return;
+            }
             Owner::Free {
                 block,
                 charge,
@@ -510,6 +526,37 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             });
             self.changed();
         }
+    }
+    /// A consuming loop over owning elements: its List keeps the elements not yet
+    /// popped, last-first (`reverse_owned`).
+    pub(super) fn pop_owner(&mut self, header: ValueId, carrier: TypeId, elem: TypeId) {
+        self.owners.push(Owner::Pop {
+            header,
+            carrier,
+            elem,
+        });
+        self.changed();
+    }
+    fn clean_pop(&mut self, header: ValueId, carrier: TypeId, elem: TypeId, n: NodeId) {
+        let head = self.new_block(&[]);
+        let body = self.new_block(&[]);
+        let out = self.new_block(&[]);
+        self.jump(head, &[], n);
+        self.start(head);
+        let len = self.carrier_word(header, carrier, SeqWord::Len, n);
+        let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n).unwrap();
+        let condition = self.list_compare(CompareOp::Ne, len, zero, n);
+        let yes = self.edge(body, &[]);
+        let no = self.edge(out, &[]);
+        self.end(Terminator::Branch { condition, yes, no }, Some(n));
+        self.start(body);
+        let to = self.new_slot(PlaceTy::Declared(elem), n);
+        let root = self.seq_carrier_root(header, carrier, n);
+        // Popped first: a failed element's drop resumes after it (FAIL-12).
+        self.inst(Inst::SeqPop { carrier: root, to }, n);
+        self.emit_drop(AddressBase::Address(to), elem, n);
+        self.jump(head, &[], n);
+        self.start(out);
     }
     fn clean_drain(
         &mut self,
@@ -671,6 +718,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 Inst::SeqTruncate {
                     carrier,
                     to,
+                    ty: elem,
                     fail: None,
                 },
                 n,
@@ -690,6 +738,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Inst::SeqTruncate {
                 carrier,
                 to,
+                ty: elem,
                 fail: Some(fail),
             },
             n,
@@ -733,7 +782,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 _ if edge.retained.get(&cx.retained_owners).unwrap().contains(&i) => false,
                 // A drain resumes after the element whose drop failed. One the edge
                 // finished is done: its List was cleaned after it and is gone.
-                Owner::Drain { .. } | Owner::Columns(_) => {
+                Owner::Drain { .. } | Owner::Pop { .. } | Owner::Columns(_) => {
                     i > edge.from && !matches!(edge.cleanup, EdgeCleanup::Temporaries)
                 }
                 _ => i >= edge.from,
@@ -941,7 +990,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let any = self.owners.iter().any(|&o| match o {
             Owner::Slot(s) => matches!(self.var(s).avail, Avail::Live | Avail::Maybe),
             Owner::Temp(t) => matches!(t.avail, Avail::Live | Avail::Maybe),
-            Owner::Drain { .. } | Owner::Columns(_) | Owner::Free { .. } => true,
+            Owner::Drain { .. } | Owner::Pop { .. } | Owner::Columns(_) | Owner::Free { .. } => {
+                true
+            }
         });
         if !any && !self.open_scopes() {
             return None;

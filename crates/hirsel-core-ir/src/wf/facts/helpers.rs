@@ -10,8 +10,14 @@ pub(super) enum WriteKind {
 
 #[derive(Clone, Debug)]
 pub(super) enum StorageAccess {
-    /// `Step::Index(idx)` on `Seq`, `Columns`, or `Map` region 0 (bound: `carrier.len` or `carrier.cap`).
-    Index { carrier: Pl, idx: ValueId },
+    /// `Step::Index(idx)` on `Seq`, `Columns`, or `Map` region 0 (bound: `carrier.len` or
+    /// `carrier.cap`). An `owning` carrier's elements (§2.7) are live only below its
+    /// length (§3.5), so its bound is `carrier.len` alone.
+    Index {
+        carrier: Pl,
+        idx: ValueId,
+        owning: bool,
+    },
     /// `Step::Index(idx)` on `Map` region 1 (4 `u64` words; requires `idx < 4` and `cap > 0`).
     MapHeader { carrier: Pl, idx: ValueId },
     /// `Step::Byte(off)` on `u8` storage of `Seq(u8)` (bound: `carrier.len` or
@@ -31,6 +37,25 @@ pub(super) struct AddrStorage {
     pub(super) prefix: Vec<StorageAccess>,
     pub(super) trailing: Option<StorageAccess>,
     pub(super) last_carrier: Option<Pl>,
+    /// The address is a `seq` word of an owning carrier (§2.7).
+    pub(super) word: bool,
+    /// The address lies in an element of an owning carrier's storage, not under a
+    /// `deref` past it (§3.5).
+    pub(super) elem: bool,
+    /// The address lies under a `deref` past an element of an owning carrier: reaching
+    /// it reads that element's pointer (§3.5).
+    pub(super) under: bool,
+    /// The address is an owning carrier that a carrier install, `grow` or closed
+    /// instruction writes.
+    pub(super) owner: bool,
+}
+
+/// Whether the carrier `form` (`seq E` or `columns R`) owns its elements: cleaning its
+/// storage drops them (§2.7). Map storage keeps the core kernels' own discipline (G1).
+pub(super) fn owning_carrier(m: &Module, recipes: &[RecipeRow], form: &FieldTy) -> bool {
+    matches!(form, FieldTy::Seq(_) | FieldTy::Columns(_))
+        && hirsel_core_layout::cleanup_class(&m.types, recipes, form)
+            == Some(hirsel_core_layout::Cleanup::Dynamic)
 }
 
 pub(super) fn compute_addr_storage(
@@ -40,10 +65,37 @@ pub(super) fn compute_addr_storage(
     exact_pl: &[Pl],
     init_consts: &[Option<u64>],
     recipes: &[RecipeRow],
+    kernel: bool,
     scratch: &Debit<'_>,
 ) -> Result<Vec<AddrStorage>, Error> {
     let mut addr_storage: Vec<AddrStorage> = Vec::new();
     scratch.reserve(&mut addr_storage, b.addresses.len())?;
+    let mut pointed: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut installed: BTreeSet<usize> = BTreeSet::new();
+    for inst in b.insts.iter() {
+        match *inst {
+            Inst::Pointer { result, address } => {
+                pointed.insert(result.0, address.index());
+            }
+            Inst::Carrier { to: c, .. }
+            | Inst::Grow { carrier: c, .. }
+            | Inst::SeqPush { carrier: c, .. }
+            | Inst::SeqPop { carrier: c, .. }
+            | Inst::SeqTruncate { carrier: c, .. } => {
+                installed.insert(c.index());
+            }
+            _ => {}
+        }
+    }
+    let mut owning_rows: std::collections::HashMap<FieldTy, bool> = Default::default();
+    // A core@1 slot kernel keeps live elements outside `0..len` (`Slots`, G1): it is
+    // held to the plain-carrier rules until slice 7 deletes the `core_fn` privileges.
+    let mut owning = |form: &FieldTy| {
+        !kernel
+            && *owning_rows
+            .entry(form.clone())
+            .or_insert_with(|| owning_carrier(m, recipes, form))
+    };
     for i in 0..b.addresses.len() {
         scratch.check()?;
         let info = &b.addresses[i];
@@ -56,9 +108,20 @@ pub(super) fn compute_addr_storage(
                 {
                     inherited.prefix.push(t);
                 }
+                inherited.word &= steps.is_empty();
                 inherited
             }
-            _ => AddrStorage::default(),
+            // A `pointer` to a place carries what the place is, not its proofs.
+            AddressBase::Value(v) => match pointed.get(&v.0) {
+                Some(&x) if x < i => AddrStorage {
+                    word: addr_storage[x].word && steps.is_empty(),
+                    elem: addr_storage[x].elem,
+                    under: addr_storage[x].under,
+                    ..AddrStorage::default()
+                },
+                _ => AddrStorage::default(),
+            },
+            AddressBase::Slot(_) => AddrStorage::default(),
         };
         let mut at = match info.base {
             AddressBase::Slot(s) => Some(places::stated(m, b.slots[s.index()])),
@@ -88,6 +151,8 @@ pub(super) fn compute_addr_storage(
             let Some(cur_at) = at.take() else { break };
             match *s {
                 Step::Deref => {
+                    st_acc.under |= st_acc.elem;
+                    st_acc.elem = false;
                     let uw = places::unwrap(m, cur_at.clone());
                     if matches!(
                         uw,
@@ -141,6 +206,11 @@ pub(super) fn compute_addr_storage(
                     exact_step(&mut pl, s, Some(init_consts));
                 }
                 Step::Seq(_) => {
+                    if is_last
+                        && let At::Field(form) = places::unwrap(m, cur_at)
+                    {
+                        st_acc.word = owning(&form);
+                    }
                     at = Some(places::stated(m, info.ty));
                     cur_carrier = None;
                     exact_step(&mut pl, s, Some(init_consts));
@@ -154,18 +224,36 @@ pub(super) fn compute_addr_storage(
                         }
                     };
                     match cur_at {
-                        At::Storage(FieldTy::Seq(e)) => {
+                        At::Storage(ref form @ FieldTy::Seq(ref e)) => {
+                            let owning = owning(form);
+                            st_acc.elem |= owning;
                             if let Some(c) = cur_carrier.clone() {
-                                push_acc(StorageAccess::Index { carrier: c, idx }, &mut st_acc);
+                                push_acc(
+                                    StorageAccess::Index {
+                                        carrier: c,
+                                        idx,
+                                        owning,
+                                    },
+                                    &mut st_acc,
+                                );
                             }
-                            at = Some(places::field_at(m, &e));
+                            at = Some(places::field_at(m, e));
                         }
                         At::StorageRegion {
-                            form: FieldTy::Columns(ref row),
+                            form: ref form @ FieldTy::Columns(ref row),
                             region,
                         } => {
+                            let owning = owning(form);
+                            st_acc.elem |= owning;
                             if let Some(c) = cur_carrier.clone() {
-                                push_acc(StorageAccess::Index { carrier: c, idx }, &mut st_acc);
+                                push_acc(
+                                    StorageAccess::Index {
+                                        carrier: c,
+                                        idx,
+                                        owning,
+                                    },
+                                    &mut st_acc,
+                                );
                             }
                             let cols = hirsel_core_layout::columns(&m.types, row);
                             at = cols
@@ -177,7 +265,12 @@ pub(super) fn compute_addr_storage(
                             region: 0,
                         } => {
                             if let Some(c) = cur_carrier.clone() {
-                                push_acc(StorageAccess::Index { carrier: c, idx }, &mut st_acc);
+                                let acc = StorageAccess::Index {
+                                    carrier: c,
+                                    idx,
+                                    owning: false,
+                                };
+                                push_acc(acc, &mut st_acc);
                             }
                             at = Some(At::MapEntry(*k, *v));
                         }
@@ -241,6 +334,11 @@ pub(super) fn compute_addr_storage(
             }
         }
         st_acc.last_carrier = cur_carrier;
+        if installed.contains(&i)
+            && let At::Field(form) = places::unwrap(m, places::stated(m, info.ty))
+        {
+            st_acc.owner = owning(&form);
+        }
         addr_storage.push(st_acc);
     }
     Ok(addr_storage)

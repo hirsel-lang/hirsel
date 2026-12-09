@@ -123,6 +123,56 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         own_affine::releasing_a_borrowed_counted_holder_is_a_forged_owner,
     ),
     (
+        "own_ledger",
+        "a_length_store_does_not_cover_a_dropped_element",
+        own_ledger::a_length_store_does_not_cover_a_dropped_element,
+    ),
+    (
+        "own_ledger",
+        "a_raw_length_store_over_dropped_elements_is_refused",
+        own_ledger::a_raw_length_store_over_dropped_elements_is_refused,
+    ),
+    (
+        "own_ledger",
+        "a_push_needs_a_proof_of_room",
+        own_ledger::a_push_needs_a_proof_of_room,
+    ),
+    (
+        "own_ledger",
+        "an_element_hole_does_not_live_across_a_call",
+        own_ledger::an_element_hole_does_not_live_across_a_call,
+    ),
+    (
+        "own_ledger",
+        "a_pointer_to_a_popped_element_is_stale",
+        own_ledger::a_pointer_to_a_popped_element_is_stale,
+    ),
+    (
+        "own_ledger",
+        "a_raw_data_store_is_refused",
+        own_ledger::a_raw_data_store_is_refused,
+    ),
+    (
+        "own_ledger",
+        "a_sub_field_hole_hides_every_element",
+        own_ledger::a_sub_field_hole_hides_every_element,
+    ),
+    (
+        "own_ledger",
+        "a_ranged_move_out_of_owning_elements_is_refused",
+        own_ledger::a_ranged_move_out_of_owning_elements_is_refused,
+    ),
+    (
+        "own_ledger",
+        "an_install_with_live_elements_is_refused",
+        own_ledger::an_install_with_live_elements_is_refused,
+    ),
+    (
+        "own_ledger",
+        "a_hole_is_one_element_refilled_whole_in_its_block",
+        own_ledger::a_hole_is_one_element_refilled_whole_in_its_block,
+    ),
+    (
         "own_remade_join",
         "a_pointer_remade_from_a_join_keeps_the_joins_state",
         own_remade_join::a_pointer_remade_from_a_join_keeps_the_joins_state,
@@ -238,6 +288,7 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
 const SOURCES: &[(&str, &str)] = &[
     ("own", include_str!("own.rs")),
     ("own_affine", include_str!("own_affine.rs")),
+    ("own_ledger", include_str!("own_ledger.rs")),
     ("own_remade_join", include_str!("own_remade_join.rs")),
     ("own_stale", include_str!("own_stale.rs")),
     ("own_view", include_str!("own_view.rs")),

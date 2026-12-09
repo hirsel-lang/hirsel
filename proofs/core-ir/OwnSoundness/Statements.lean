@@ -37,15 +37,18 @@ example {P : Prog} (hacc : Accepted P) : ¬ Reachable P (.fault .forgedOwner) :=
 example {P : Prog} (hacc : Accepted P) : ¬ Reachable P (.fault .staleBorrow) :=
   no_stale_borrow hacc
 
+example {P : Prog} (hacc : Accepted P) : ¬ Reachable P (.fault .deadElement) :=
+  no_dead_element hacc
+
 example {P : Prog} {start : Nat → Option AState} (hv : validate P start = true)
     {c c' : Cfg} (hinv : Inv P start c) (hstep : Step P c c') : Inv P start c' :=
   preservation hv hinv hstep
 
 example {P : Prog} {σ : Store} {s : AState} {act : Act} {res : Res}
     (hwf : P.wf = true) (hact : act ∈ P.allActs) (h : Abs P σ s) (hH : Heap P σ s)
-    (hc : checkAct P s act = true) (hstep : ActStep P σ act res) :
+    (hho : σ.hole = s.hole) (hc : checkAct P s act = true) (hstep : ActStep P σ act res) :
     res.Good P (applyAct P s act) :=
-  act_sound hwf hact h hH hc hstep
+  act_sound hwf hact h hH hho hc hstep
 
 example {P : Prog} {σ : Store} {s : AState} {args : List (Nat × Src)}
     (hwf : P.wf = true) (hargs : ∀ ws, ws ∈ args → P.wfArg ws.1 ws.2 = true)

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// A closed instruction's carrier capacity and length terms, kept across its write kill.
+type Kept = (Option<BTreeSet<Term>>, Option<BTreeSet<Term>>);
+
 /// Precomputed body metadata for the facts pass.
 pub(super) struct Analysis<'a> {
     pub(super) m: &'a Module,
@@ -45,6 +48,7 @@ impl<'a> Analysis<'a> {
         ats: &'a [Walked],
         roots: &Roots,
         recipes: &'a [RecipeRow],
+        kernel: bool,
         scratch: &Debit<'_>,
     ) -> Result<Self, Error> {
         let mut init_consts = Vec::new();
@@ -301,7 +305,7 @@ impl<'a> Analysis<'a> {
             exact_pl.push(build_pl(m, b, ats, roots, a, Some(&init_consts)));
         }
         let addr_storage =
-            compute_addr_storage(m, b, ats, &exact_pl, &init_consts, recipes, scratch)?;
+            compute_addr_storage(m, b, ats, &exact_pl, &init_consts, recipes, kernel, scratch)?;
 
         // Compute entry address-parameter roots (including `dest`).
         let mut addr_param_roots = BTreeSet::new();
@@ -483,6 +487,51 @@ impl<'a> Analysis<'a> {
         self.init_consts[v.index()].map_or(Term::Val(v.0), Term::Const)
     }
 
+    /// The capacity and length terms a closed instruction's carrier holds before it runs.
+    fn carrier_kept(&self, st: &State, carrier: AddressId) -> Kept {
+        let c_pl = &self.exact_pl[carrier.index()];
+        let word = |w| st.mem.carrier_words.get(&(c_pl.clone(), w)).cloned();
+        (word(CarrierWord::Cap), word(CarrierWord::Len))
+    }
+
+    /// Reinstates a closed instruction's carrier words after its write kill.
+    fn carrier_set(
+        &self,
+        st: &mut State,
+        carrier: AddressId,
+        cap: Option<BTreeSet<Term>>,
+        len: Option<BTreeSet<Term>>,
+    ) {
+        let c_pl = &self.exact_pl[carrier.index()];
+        if c_pl.cut {
+            return;
+        }
+        for (w, set) in [(CarrierWord::Cap, cap), (CarrierWord::Len, len)] {
+            if let Some(set) = set.filter(|s| !s.is_empty()) {
+                st.mem.carrier_words.insert((c_pl.clone(), w), set);
+            }
+        }
+    }
+
+    /// Keeps the capacity and steps a constant length by one (`SeqPush`, `SeqPop`).
+    fn carrier_moved(
+        &self,
+        st: &mut State,
+        carrier: AddressId,
+        (cap, len): Kept,
+        step: impl Fn(u64) -> Option<u64>,
+    ) {
+        let len = len.map(|set| {
+            set.iter()
+                .filter_map(|&t| match st.val.canon(t) {
+                    Term::Const(k) => step(k).map(Term::Const),
+                    Term::Val(_) => None,
+                })
+                .collect()
+        });
+        self.carrier_set(st, carrier, cap, len);
+    }
+
     pub(super) fn deduce_cases(&self, st: &mut State) {
         let cvs: Vec<(u32, Pl, TypeId)> = st
             .mem
@@ -613,11 +662,31 @@ impl<'a> Analysis<'a> {
                             SeqWord::Cap => CarrierWord::Cap,
                             SeqWord::Data => unreachable!("matched Len or Cap above"),
                         };
-                        let set = st.mem.carrier_words.entry((c_pl, cw)).or_default();
+                        let read = Term::Val(result.0);
+                        let set = st.mem.carrier_words.entry((c_pl.clone(), cw)).or_default();
                         for &existing in set.iter() {
-                            st.val.add_eq(Term::Val(result.0), existing);
+                            st.val.add_eq(read, existing);
                         }
-                        set.insert(Term::Val(result.0));
+                        set.insert(read);
+                        // An owning carrier's words move only through the closed length
+                        // instructions, which keep `len ≤ cap` (§3.5).
+                        if self.addr_storage[address.index()].word {
+                            let other = match cw {
+                                CarrierWord::Len => CarrierWord::Cap,
+                                CarrierWord::Cap => CarrierWord::Len,
+                            };
+                            if let Some(&o) = st
+                                .mem
+                                .carrier_words
+                                .get(&(c_pl, other))
+                                .and_then(|s| s.iter().next())
+                            {
+                                match cw {
+                                    CarrierWord::Len => st.val.add_le(read, o),
+                                    CarrierWord::Cap => st.val.add_le(o, read),
+                                }
+                            }
+                        }
                     }
                 } else if self.b.values[result.index()] == Ty::Scalar(Scalar::U64) {
                     let pl = &self.exact_pl[address.index()];
@@ -725,25 +794,40 @@ impl<'a> Analysis<'a> {
                         .retain(|(c_pl, _), _| self.is_private(c_pl));
                 }
             }
-            Inst::Closure { to: address, .. }
-            | Inst::PromoteFrame { carrier: address }
-            | Inst::SeqPush {
-                carrier: address, ..
-            } => {
+            Inst::Closure { to: address, .. } | Inst::PromoteFrame { carrier: address } => {
                 self.kill_write(st, address, WriteKind::General);
             }
-            Inst::SeqPop { carrier: a, to: b } | Inst::Exchange { a, b } => {
+            // A push or pop moves the length by one and keeps the capacity (§2.7).
+            Inst::SeqPush { carrier, from } => {
+                let kept = self.carrier_kept(st, carrier);
+                self.kill_write(st, carrier, WriteKind::General);
+                self.kill_write(st, from, WriteKind::General);
+                self.carrier_moved(st, carrier, kept, |k| k.checked_add(1));
+            }
+            Inst::SeqPop { carrier, to } => {
+                let kept = self.carrier_kept(st, carrier);
+                self.kill_write(st, carrier, WriteKind::General);
+                self.kill_write(st, to, WriteKind::General);
+                self.carrier_moved(st, carrier, kept, |k| k.checked_sub(1));
+            }
+            Inst::Exchange { a, b } => {
                 self.kill_write(st, a, WriteKind::General);
                 self.kill_write(st, b, WriteKind::General);
             }
             // The cut elements' finalizers may write any place but a private one.
-            Inst::SeqTruncate { carrier, .. } => {
+            Inst::SeqTruncate { carrier, to, .. } => {
+                let kept = self.carrier_kept(st, carrier);
                 self.kill_write(st, carrier, WriteKind::General);
                 st.mem.cases.retain(|p, _| self.is_private(p));
                 st.mem.case_vals.retain(|_, (p, _)| self.is_private(p));
                 st.mem
                     .carrier_words
                     .retain(|(c_pl, _), _| self.is_private(c_pl));
+                let c_pl = &self.exact_pl[carrier.index()];
+                if !c_pl.cut && self.is_private(c_pl) {
+                    let len = Some(BTreeSet::from([self.term_of(to)]));
+                    self.carrier_set(st, carrier, kept.0, len);
+                }
             }
             Inst::Alloc { result, size, .. } => {
                 st.val
@@ -886,7 +970,7 @@ impl<'a> Analysis<'a> {
                             st.val.alloc_bound.insert(ptr.0, self.term_of(req_len));
                         }
                     }
-                    Callee::Runtime(RtOp::ByteCapacity { .. }) => {
+                    Callee::Runtime(RtOp::ByteCapacity { carrier }) => {
                         let args = site.args.get(&self.b.pools.args).unwrap_or_default();
                         let results = site.results.get(&self.b.pools.values).unwrap_or_default();
                         if let (Some(&Arg::Value(raw)), Some(&res)) =
@@ -894,7 +978,13 @@ impl<'a> Analysis<'a> {
                         {
                             let raw_t = self.term_of(raw);
                             let res_t = Term::Val(res.0);
-                            st.val.add_le(res_t, raw_t);
+                            // Only a byte carrier's word can carry a literal's tag;
+                            // any other carrier's capacity is the word itself.
+                            if crate::byte_carrier(&self.m.types, carrier) {
+                                st.val.add_le(res_t, raw_t);
+                            } else {
+                                st.val.add_eq(res_t, raw_t);
+                            }
                             for ((_, word), terms) in &mut st.mem.carrier_words {
                                 if *word == CarrierWord::Cap && terms.contains(&raw_t) {
                                     terms.insert(res_t);

@@ -49,7 +49,7 @@ def Row.state (P : Prog) (r : Row) : AState :=
     fun q => match P.tracked.findIdx? (· == q) with
       | some i => r.derived.getD i false
       | none => false,
-    fun v => r.consumed.contains v, fun x => r.gone.contains x⟩
+    fun v => r.consumed.contains v, fun x => r.gone.contains x, none⟩
 
 /-- `solve`'s start states; `none` for a block it does not reach. -/
 def table (P : Prog) (rows : List (Option Row)) : Nat → Option AState := fun b =>

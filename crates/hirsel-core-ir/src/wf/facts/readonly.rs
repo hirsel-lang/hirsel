@@ -131,7 +131,9 @@ impl<'a> Analysis<'a> {
     /// the length, cannot be one into static storage.
     fn within_capacity(&self, st: &State, acc: &StorageAccess, range: Option<Term>) -> bool {
         let (carrier, start, len) = match *acc {
-            StorageAccess::Index { ref carrier, idx } => {
+            StorageAccess::Index {
+                ref carrier, idx, ..
+            } => {
                 (carrier, idx, range.unwrap_or(Term::Const(1)))
             }
             StorageAccess::Byte {

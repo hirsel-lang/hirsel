@@ -126,17 +126,11 @@ pub fn sequence_edge(shapes: &[Row], place: PlaceTy) -> Option<&FieldTy> {
     }
 }
 
-/// The row a `seq.truncate` drops in place for each element it cuts: its
-/// carrier's element row, or `None` for any other instruction or a word element.
-pub fn cut_row(shapes: &[Row], body: &Body, inst: &Inst) -> Option<TypeId> {
-    let Inst::SeqTruncate { carrier, .. } = *inst else {
-        return None;
-    };
-    match sequence_edge(shapes, body.addresses[carrier.index()].ty)? {
-        FieldTy::Seq(item) => match **item {
-            FieldTy::Inline(t) => Some(TypeId(t.0)),
-            _ => None,
-        },
+/// The row a `seq.truncate` drops in place for each element it cuts, or `None`
+/// for any other instruction.
+pub fn cut_row(inst: &Inst) -> Option<TypeId> {
+    match *inst {
+        Inst::SeqTruncate { ty, .. } => Some(ty),
         _ => None,
     }
 }

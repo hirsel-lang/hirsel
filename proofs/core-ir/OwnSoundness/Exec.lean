@@ -92,6 +92,7 @@ theorem hung_exec {P : Prog} {σ : Store} {seed : Borrow → Bool} {kill : Pl �
   val := rfl
   next := rfl
   ptr := rfl
+  hole := rfl
 
 theorem never (p : Pl) : False ↔ (fun (_ : Pl) => false) p = true :=
   ⟨False.elim, fun h => Bool.false_ne_true h⟩
@@ -375,6 +376,17 @@ def execAct (P : Prog) (wr : Bool) (σ : Store) : Act → Option Res
       next := σ.next + 1 })
   | .point r t => some (.ok { σ with ptr := fun x => if x == r then σ.aim t else σ.ptr x })
   | .live r => some (if σ.ptr r == .gone then .fault .staleBorrow else .ok σ)
+  | .hole p =>
+    some (match σ.hole with
+      | none => .ok { σ with hole := some p }
+      | some _ => .fault .deadElement)
+  | .fill p => some (if σ.hole.all (fills p) then .ok { σ with hole := none } else .fault .deadElement)
+  | .reach p => some (if σ.hole.all (fills p) then .ok σ else .fault .deadElement)
+  | .sealed =>
+    some (match σ.hole with
+      | none => .ok σ
+      | some _ => .fault .deadElement)
+  | .guard ok => some (if ok then .ok σ else .fault .deadElement)
 
 theorem execAct_sound {P : Prog} {wr : Bool} {σ : Store} {act : Act} {res : Res}
     (h : execAct P wr σ act = some res) : ActStep P σ act res := by
@@ -440,6 +452,52 @@ theorem execAct_sound {P : Prog} {wr : Bool} {σ : Store} {act : Act} {res : Res
     · rw [ifNeg (by simpa using hg)] at h
       obtain rfl : Res.ok _ = res := Option.some.inj h
       exact .live_ok hg
+  | hole p =>
+    simp only [execAct] at h
+    cases hh : σ.hole with
+    | none =>
+      rw [hh] at h
+      obtain rfl : Res.ok _ = res := Option.some.inj h
+      exact .hole_ok hh
+    | some q =>
+      rw [hh] at h
+      obtain rfl : Res.fault _ = res := Option.some.inj h
+      exact .hole_dead hh
+  | fill p =>
+    simp only [execAct] at h
+    cases hf : σ.hole.all (fills p)
+    · rw [hf] at h
+      obtain rfl : Res.fault _ = res := Option.some.inj h
+      exact .fill_dead hf
+    · rw [hf] at h
+      obtain rfl : Res.ok _ = res := Option.some.inj h
+      exact .fill_ok hf
+  | reach p =>
+    simp only [execAct] at h
+    cases hf : σ.hole.all (fills p)
+    · rw [hf] at h
+      obtain rfl : Res.fault _ = res := Option.some.inj h
+      exact .reach_dead hf
+    · rw [hf] at h
+      obtain rfl : Res.ok _ = res := Option.some.inj h
+      exact .reach_ok hf
+  | sealed =>
+    simp only [execAct] at h
+    cases hh : σ.hole with
+    | none =>
+      rw [hh] at h
+      obtain rfl : Res.ok _ = res := Option.some.inj h
+      exact .sealed_ok hh
+    | some q =>
+      rw [hh] at h
+      obtain rfl : Res.fault _ = res := Option.some.inj h
+      exact .sealed_dead hh
+  | guard ok =>
+    cases ok
+    · obtain rfl : Res.fault _ = res := Option.some.inj h
+      exact .guard_dead
+    · obtain rfl : Res.ok _ = res := Option.some.inj h
+      exact .guard_ok
 
 def execActs (P : Prog) (wr : Bool) : Store → List Act → Option Res
   | σ, [] => some (.ok σ)
@@ -659,7 +717,7 @@ def Store.entry (P : Prog) (fl : Bool) : Store :=
     fun v => if (P.joinOf v).isSome then none else one (P.under v),
     fun b => P.owned.contains b && !P.nulls.contains b,
     fun v => if P.nulls.contains v then .null else if P.owned.contains v then .cap v else .none,
-    P.owned.sum + 1, fun _ => .none⟩
+    P.owned.sum + 1, fun _ => .none, none⟩
 
 theorem entry_val {P : Prog} {fl : Bool} {v b : Nat}
     (h : (Store.entry P fl).val v = .cap b) : v = b ∧ (Store.entry P fl).heap b = true := by
@@ -715,6 +773,7 @@ theorem entry_initial (P : Prog) (fl : Bool) : Initial P (Store.entry P fl) wher
       obtain ⟨hne, hc, hall⟩ := one_some.mp h'
       obtain ⟨z, hz⟩ := List.exists_mem_of_ne_nil _ hne
       exact ⟨hall z hz ▸ hz, hc⟩
+  hole := rfl
   plain := fun v x hj ho => by
     show (if (P.joinOf v).isSome = true then none else one (P.under v)) = some x
     rw [ifNeg (by rw [hj]; exact Bool.false_ne_true), ho]

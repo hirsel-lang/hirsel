@@ -606,10 +606,16 @@ impl FastVec<'_> {
                 self.var_u32_u(carrier.0);
                 self.var_u32_u(to.0);
             }
-            Inst::SeqTruncate { carrier, to, fail } => {
+            Inst::SeqTruncate {
+                carrier,
+                to,
+                ty,
+                fail,
+            } => {
                 self.u8_u(55);
                 self.var_u32_u(carrier.0);
                 self.var_u32_u(to.0);
+                self.var_u32_u(ty.0);
                 self.opt_u32_u(fail.map(|b| b.0));
             }
             Inst::Exchange { a, b } => {

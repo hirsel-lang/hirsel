@@ -30,6 +30,10 @@ def overlap (a b : Pl) : Bool :=
 def inside (r p : Pl) : Bool :=
   r.root == p.root && r.steps.isPrefixOf p.steps
 
+/-- `ledger.rs` `covers`: a write of element place `w` gives the dead place `h` a value:
+`h` lies at or under `w`, both at static steps. -/
+def fills (w h : Pl) : Bool := !w.cut && !h.cut && inside w h
+
 /-- The static steps of an address from the pointer it is based on, or of a join place
 from its root; `cut` when a run-time offset follows them. -/
 structure Path where
@@ -137,6 +141,20 @@ inductive Act where
   | point (r : Nat) (t : Tgt)
   /-- `own.rs` `Live`: pointer `r` is walked. -/
   | live (r : Nat)
+  /-- `ledger.rs` `Open`: a drop, take or move out of element place `p` of an owning
+  carrier leaves it dead until a write covers it. -/
+  | hole (p : Pl)
+  /-- `ledger.rs` `Close`: a whole write of element place `p`; it covers a hole at or
+  under `p`. -/
+  | fill (p : Pl)
+  /-- `ledger.rs` `Walk`: a walk to element place `p`, which must not pass through a dead
+  one. -/
+  | reach (p : Pl)
+  /-- `ledger.rs` `Elem` and `Seal`: an element read, a call, a closed length
+  instruction, a failure edge or a block's end, where no element may be dead. -/
+  | sealed
+  /-- `ledger.rs` `Guard`: a length change, `ok` when `facts` proves its precondition. -/
+  | guard (ok : Bool)
 deriving DecidableEq, Repr
 
 /-- An instruction: its acts (`own.rs` `acts`), the failure block it names, and whether it
@@ -470,7 +488,8 @@ end Prog
 
 /-- The analysis state: `bits x` is `now[x]` for cell `x`, `lend k` is `now[base + k] != 0`,
 `stale ri` is `now[stale_base + ri] != 0`, and `derived` is the may-view-derived bit
-for a tracked place. `gone r` says pointer `r` may be stale (`own/stale.rs`). -/
+for a tracked place. `gone r` says pointer `r` may be stale (`own/stale.rs`). `hole` is
+the element place `ledger.rs` holds dead, which never leaves a block. -/
 structure AState where
   bits : Nat → Bits
   lend : Nat → Bool
@@ -478,11 +497,12 @@ structure AState where
   derived : Pl → Bool
   consumed : Nat → Bool
   gone : Nat → Bool
+  hole : Option Pl
 
 /-- `solve`'s `init`: every cell `Z`, no borrow in force, every flag read stale. -/
 def AState.init : AState :=
   ⟨fun _ => Bits.Z, fun _ => false, fun _ => true, fun _ => false, fun _ => false,
-    fun _ => false⟩
+    fun _ => false, none⟩
 
 def AState.le (P : Prog) (s t : AState) : Bool :=
   ((List.range P.cells.length).all fun x => (s.bits x).le (t.bits x)) &&
@@ -490,7 +510,8 @@ def AState.le (P : Prog) (s t : AState) : Bool :=
   ((List.range P.reads.length).all fun ri => !s.stale ri || t.stale ri) &&
   (P.tracked.all fun q => !s.derived q || t.derived q) &&
   (P.owned.all fun v => !s.consumed v || t.consumed v) &&
-  ((List.range P.refs.length).all fun r => !s.gone r || t.gone r)
+  ((List.range P.refs.length).all fun r => !s.gone r || t.gone r) &&
+  s.hole == t.hole
 
 /-- `own.rs` `may_drop`: every pairing of `q` has a dropped state. -/
 def mayDrop (P : Prog) (s : AState) (q : Pl) : Bool :=
@@ -643,7 +664,8 @@ def renew (P : Prog) (s : AState) (Q : List Pl) (f : Bits → Bits) : AState :=
     stale := s.stale
     derived := fun q => s.derived q && !Q.contains q
     consumed := s.consumed
-    gone := s.gone }
+    gone := s.gone
+    hole := s.hole }
 
 /-- `rewrites[a]`: the borrows a write through `a` rewrites an anchor of. -/
 def rewrites (P : Prog) (a : Nat) (b : Borrow) : Bool :=
@@ -724,8 +746,11 @@ def applyAct (P : Prog) (s : AState) : Act → AState
   | .point r t =>
     { s with gone := fun x => if x == r then P.stillborn s t else s.gone x }
   | .live _ => s
+  | .hole p => { s with hole := some p }
+  | .fill p => { s with hole := if s.hole.all (fills p) then none else s.hole }
+  | .reach _ | .sealed | .guard _ => s
 
-/-- The checks of `own.rs` `apply`. -/
+/-- The checks of `own.rs` `apply` and `ledger.rs` `Hole::apply`. -/
 def checkAct (P : Prog) (s : AState) : Act → Bool
   | .use a => (P.hits a).all fun q => !mayDrop P s q
   | .drop a =>
@@ -735,6 +760,9 @@ def checkAct (P : Prog) (s : AState) : Act → Bool
   | .consume v => if P.owned.contains v then !s.consumed v else P.nulls.contains v
   | .define v => P.owned.contains v && !P.nulls.contains v
   | .live r => !s.gone r
+  | .hole _ | .sealed => s.hole.isNone
+  | .fill p | .reach p => s.hole.all (fills p)
+  | .guard ok => ok
   | _ => true
 
 def applyActs (P : Prog) (s : AState) (acts : List Act) : AState := acts.foldl (applyAct P) s
@@ -923,6 +951,8 @@ structure Store where
   val : Nat → Val
   next : Nat
   ptr : Nat → Ptr
+  /-- The element place of an owning carrier that holds no value. -/
+  hole : Option Pl
 
 inductive Fault where
   | doubleDrop
@@ -932,6 +962,8 @@ inductive Fault where
   | doubleConsume
   | forgedOwner
   | staleBorrow
+  /-- An owning carrier's element read or exposed while it holds no value (§3.5). -/
+  | deadElement
 deriving DecidableEq, Repr
 
 inductive Res where
@@ -973,6 +1005,7 @@ structure Hung (P : Prog) (seed : Borrow → Bool) (kill : Pl → Prop) (σ σ' 
   val : σ'.val = σ.val
   next : σ'.next = σ.next
   ptr : σ'.ptr = σ.ptr
+  hole : σ'.hole = σ.hole
 
 /-- The borrows a new value in the places `fresh` picks ends: those whose one dest it
 is. -/
@@ -1079,6 +1112,23 @@ inductive ActStep (P : Prog) : Store → Act → Res → Prop where
   | live_ok {σ r} : σ.ptr r ≠ .gone → ActStep P σ (.live r) (.ok σ)
   /-- Walking a pointer into storage that has ended. -/
   | live_gone {σ r} : σ.ptr r = .gone → ActStep P σ (.live r) (.fault .staleBorrow)
+  | hole_ok {σ p} : σ.hole = none → ActStep P σ (.hole p) (.ok { σ with hole := some p })
+  /-- A second element dies while one is dead. -/
+  | hole_dead {σ p h} : σ.hole = some h → ActStep P σ (.hole p) (.fault .deadElement)
+  | fill_ok {σ p} : σ.hole.all (fills p) = true →
+      ActStep P σ (.fill p) (.ok { σ with hole := none })
+  /-- A write beside the dead element. -/
+  | fill_dead {σ p} : σ.hole.all (fills p) = false → ActStep P σ (.fill p) (.fault .deadElement)
+  | reach_ok {σ p} : σ.hole.all (fills p) = true → ActStep P σ (.reach p) (.ok σ)
+  /-- A walk through or beside the dead element. -/
+  | reach_dead {σ p} : σ.hole.all (fills p) = false →
+      ActStep P σ (.reach p) (.fault .deadElement)
+  | sealed_ok {σ} : σ.hole = none → ActStep P σ .sealed (.ok σ)
+  /-- A read of, a call beside, or an edge out of a dead element. -/
+  | sealed_dead {σ h} : σ.hole = some h → ActStep P σ .sealed (.fault .deadElement)
+  | guard_ok {σ} : ActStep P σ (.guard true) (.ok σ)
+  /-- A length change no fact bounds can count a dead element as live. -/
+  | guard_dead {σ} : ActStep P σ (.guard false) (.fault .deadElement)
 
 /-- The acts of one instruction, in order, stopping at a fault. -/
 inductive ActsStep (P : Prog) : Store → List Act → Res → Prop where
@@ -1177,6 +1227,7 @@ structure Initial (P : Prog) (σ : Store) : Prop where
   under : ∀ v y, σ.bind v = some y → y ∈ P.under v ∧ y.cut = false
   plain : ∀ v x, P.joinOf v = none → one (P.under v) = some x → σ.bind v = some x
   heap : Heap P σ AState.init
+  hole : σ.hole = none
 
 /-- `c` is reached from the entry of the body. -/
 def Reachable (P : Prog) (c : Cfg) : Prop :=

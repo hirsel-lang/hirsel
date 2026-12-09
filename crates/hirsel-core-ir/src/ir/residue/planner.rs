@@ -321,7 +321,7 @@ fn plan(m: &mut Module, roots: Option<&[FuncId]>) -> bool {
         rewrite(m.functions[id.index()].body.as_mut().unwrap(), changes);
         let sig = &m.signatures[sig_id.index()];
         let body = m.functions[id.index()].body.as_ref().unwrap();
-        if wf::facts::check_body_facts(m, sig, body, &recipes).is_err() {
+        if wf::facts::check_body_facts(m, id.0, sig, body, &recipes).is_err() {
             m.functions[id.index()].body = Some(orig);
         } else {
             changed = true;

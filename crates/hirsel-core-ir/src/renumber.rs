@@ -136,9 +136,10 @@ pub fn body(map: &mut impl Renumber, body: &mut Body) {
                     spawn.r = map.ty(spawn.r);
                 }
             }
-            Inst::Drop { ty, .. } | Inst::Release { ty, .. } | Inst::CompactWidth { ty, .. } => {
-                *ty = map.ty(*ty)
-            }
+            Inst::Drop { ty, .. }
+            | Inst::Release { ty, .. }
+            | Inst::CompactWidth { ty, .. }
+            | Inst::SeqTruncate { ty, .. } => *ty = map.ty(*ty),
             Inst::Alloc {
                 kind: AllocKind::Own { edge },
                 ..

@@ -13,21 +13,22 @@ pub(super) fn inst(c: &mut Ctx, inst: &Inst) -> R {
             element(c, carrier, to)?;
             c.writes(to)
         }
-        Inst::SeqTruncate { carrier, to, fail } => {
-            // Each engine cleans a cut element with its row's one drop; a word
-            // needs none. Any other edge would need a cleaner per field shape.
+        Inst::SeqTruncate {
+            carrier,
+            to,
+            ty,
+            fail,
+        } => {
+            // Each cut element is cleaned as a `drop` of a place of `ty`.
             let e = sequence(c, carrier)?;
+            c.tid(ty)?;
             need(
-                matches!(
-                    e,
-                    hirsel_core_layout::FieldTy::Inline(_)
-                        | hirsel_core_layout::FieldTy::Scalar(_)
-                        | hirsel_core_layout::FieldTy::Vector(_)
-                ),
+                places::unwrap(c.m, places::stated(c.m, PlaceTy::Declared(ty)))
+                    == places::unwrap(c.m, places::field_at(c.m, &e)),
                 || {
                     format!(
-                        "a{}: seq.truncate cuts elements that are neither rows nor words",
-                        carrier.0
+                        "a{}: seq.truncate cleans its elements as t{}, not their row",
+                        carrier.0, ty.0
                     )
                 },
             )?;

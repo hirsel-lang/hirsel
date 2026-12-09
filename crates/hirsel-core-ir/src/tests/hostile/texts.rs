@@ -93,6 +93,7 @@ b0:
 /// Each closed sequence instruction and `exchange` on a `seq` carrier row.
 pub(super) const SEQ_OPS: &str = "core v1
 type t0 = own \"p@0/m/List\" { items: seq u64 }
+type t1 = own \"p@0/m/Word\" { item: u64 }
 sig g0 = (&mut t0) -> ()
 inst n0 = p@0/m/f [] []
 fn f0 = n0 g0 {
@@ -112,7 +113,7 @@ b0(v0: ptr(place t0)):
   seq_push a0, a1
   seq_pop a0, a2
   v2: u64 = const 0
-  seq_truncate a0, v2
+  seq_truncate a0, v2 t1
   store a1, v1
   exchange a1, a2
   dead s1
@@ -121,7 +122,8 @@ b0(v0: ptr(place t0)):
 }
 ";
 
-/// A `seq.truncate` of a sequence of sequences.
+/// A `seq.truncate` of a sequence of sequences that cleans its elements as the
+/// carrier's own row.
 pub(super) const SEQ_NESTED_TRUNCATE: &str = "core v1
 type t0 = own \"p@0/m/Lists\" { items: seq seq u64 }
 sig g0 = (&mut t0) -> ()
@@ -131,7 +133,7 @@ fn f0 = n0 g0 {
 b0(v0: ptr(place t0)):
   address a0
   v1: u64 = const 0
-  seq_truncate a0, v1
+  seq_truncate a0, v1 t0
   return
 }
 ";

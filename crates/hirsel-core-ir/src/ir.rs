@@ -590,11 +590,13 @@ pub enum Inst {
     },
     /// `seq.truncate`: set the length of the sequence carrier at `carrier` to `to`
     /// (a `u64` the body proves at most the length), then clean the cut elements
-    /// `[to, old)` in ascending index order. A finalizer failure still cleans the
-    /// rest and then takes `fail` (FAIL-12); the cause is already in the chain.
+    /// `[to, old)` in ascending index order, each as `drop` of a place of `ty`, the
+    /// row whose place is an element. A finalizer failure still cleans the rest and
+    /// then takes `fail` (FAIL-12); the cause is already in the chain.
     SeqTruncate {
         carrier: AddressId,
         to: ValueId,
+        ty: TypeId,
         fail: Option<BlockId>,
     },
     /// Swap the bytes of two live places of one type. Both stay live.

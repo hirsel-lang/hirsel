@@ -28,19 +28,20 @@ impl FunctionEmitter<'_> {
                 let slot = self.element_at(&at, &len, stride);
                 self.copy_bytes(&to, &slot, stride);
             }
-            Inst::SeqTruncate { carrier, to, fail } => {
-                let (elem, stride) = self.element(carrier);
+            Inst::SeqTruncate {
+                carrier,
+                to,
+                ty,
+                fail,
+            } => {
+                let stride = self.element(carrier).1;
                 let at = self.address(carrier);
                 let to = self.numeric(to);
                 let len_at = self.offset(&at, 8);
                 let old = self.load(&i64, &len_at, 8);
                 self.store(&i64, &to, &len_at, 8);
-                match elem {
-                    FieldTy::Inline(t) if self.recipes[t.index()].drop.is_some() => {
-                        self.cut(&at, &to, &old, stride, TypeId(t.0), fail);
-                    }
-                    FieldTy::Inline(_) | FieldTy::Scalar(_) | FieldTy::Vector(_) => {}
-                    _ => unreachable!("wf: seq.truncate cuts rows or words"),
+                if self.recipes[ty.index()].drop.is_some() {
+                    self.cut(&at, &to, &old, stride, ty, fail);
                 }
             }
             Inst::Exchange { a, b } => {

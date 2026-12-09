@@ -65,6 +65,7 @@ entry of the body to the configuration `c`.
 | `no_double_consume` | Consume: no reachable `free`, `release` or `own` argument gives up a block given up already. |
 | `no_forged_owner` | Forge: no reachable consume is of a pointer that owns no block and is not null. |
 | `no_stale_borrow` | Stale: no reachable walk of a `pointer` result comes after a consume of an owner of the block it points into, or a `dead` of the slot it points into. |
+| `no_dead_element` | Ledger (§3.5): no reachable read, walk, write beside, call, edge or length change sees an owning carrier's element while one is dead, and no length change runs without its proven precondition. |
 | `preservation` | A step from a configuration the accepted start states describe (`Inv`) reaches one they describe; they describe no fault. |
 | `act_sound` | One act: where `apply`'s checks pass on a state that describes the store and its owners, the act does not fault and `apply`'s state describes the store and owners it leaves. |
 | `enter_sound` | One edge: `transfer`'s state describes the store after the edge binds its parameters. |
@@ -133,6 +134,18 @@ and for each value the block it owns, null, or nothing (`Store.heap`, `Store.val
   whose stale bit an edge moves, a write covers (`full`, `deep`, `cased`) or an escape
   sets, and a `pointer` of an owner of no known block, is not lowered: its refusals
   stay `model does not have`.
+- **The element ledger** (`wf/ledger.rs`). An element of an owning carrier is not a place
+  of the lattice; the block's one open hole is `Store.hole`, and `AState.hole` tracks it.
+  `hole p` (a drop, take or whole move out of element place `p`) faults with
+  `deadElement` while a hole is open; `fill p` (a whole write) closes a hole at or under
+  `p` and faults beside one; `reach p` (an address of `p`) faults through or beside one;
+  `sealed` (a read or partial write of an element, any other drop, a call, a closed
+  length instruction, a failure edge, a terminator) faults while one is open. Start
+  states hold no hole, so none lives across an edge. `guard ok` is a length
+  precondition: `facts` proves it (`ok`), or it is a raw store of an owning carrier's
+  word or an unproven closed instruction, which faults (`LenWord` and `ElementHole` both
+  run to `deadElement`). Facts are not modelled: the fixture states each guard as the
+  Rust computed it.
 - **What `Heap` leaves out.** A use of a consumed owner (`UseAfterConsume`), a join of
   two modes (`ModeJoin`), a leak, and the escape checks of `modes.rs` (`BorrowEscape`)
   are not faults of the machine. A failure edge that consumes a call's `own` arguments

@@ -763,7 +763,7 @@ const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
         |m| first!(m, b, Inst::Exchange { a, .. } => *a = AddressId(0)),
     ),
     (
-        "a0: seq.truncate cuts elements that are neither rows nor words",
+        "a0: seq.truncate cleans its elements as t0, not their row",
         SEQ_NESTED_TRUNCATE,
         |_| (),
     ),

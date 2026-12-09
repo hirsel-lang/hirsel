@@ -57,7 +57,7 @@ pub fn specialize_stack_leaves<'a>(
                 || body.insts.iter().any(|inst| {
                     let dropped = match *inst {
                         Inst::Drop { ty, .. } => Some(ty),
-                        _ => super::cut_row(&module.types, body, inst),
+                        _ => super::cut_row(inst),
                     };
                     dropped.is_some_and(|ty| recipes[ty.index()].drop.is_some())
                 })

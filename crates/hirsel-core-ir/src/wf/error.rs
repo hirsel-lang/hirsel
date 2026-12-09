@@ -95,6 +95,13 @@ pub enum RefusalKind {
     WriteThroughShared,
     /// A write to a counted payload that may have another holder (§3.7).
     SharedPayloadWrite,
+    /// An owning carrier's `len`, `cap` or `data` word written other than by a closed
+    /// length instruction, `grow` or a whole-carrier move, or a closed instruction or
+    /// block install whose length precondition no fact proves (§2.7).
+    LenWord,
+    /// An element of an owning carrier read, reached or left dead while an element
+    /// place is dead (§3.5).
+    ElementHole,
 }
 
 /// A refusal of the ownership pass: its kind, the block whose check fails (for the

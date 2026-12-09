@@ -452,8 +452,61 @@ fn solve_entry_states(
     Ok(entry)
 }
 
+/// Whether installing `kind` into an owning carrier has a length precondition. An
+/// owning carrier's elements `[0, len)` are live and `len ≤ cap`, and only a closed
+/// instruction raises `len`: an install starts it at 0, except a view of a carrier
+/// that already holds both (`slice`, `column`) and the empty carrier.
+pub(super) fn checked_install(kind: CarrierKind) -> bool {
+    !matches!(
+        kind,
+        CarrierKind::Empty | CarrierKind::Slice { .. } | CarrierKind::Column { .. }
+    )
+}
+
+/// What `facts` hands `own` for the element ledger of owning carriers (§2.7, §3.5).
+#[derive(Debug, Default)]
+pub(super) struct Ledger {
+    /// Per address: its exact place when it lies in an owning carrier's element.
+    pub(super) elem: Vec<Option<Pl>>,
+    /// Per address: its place when it lies under a `deref` past an owning carrier's
+    /// element (a cut place covers no hole, so reaching it meets any).
+    pub(super) under: Vec<Option<Pl>>,
+    /// Per address: it is a `seq` word of an owning carrier.
+    pub(super) word: Vec<bool>,
+    /// Per address: it is an owning carrier a carrier install, `grow` or closed
+    /// instruction writes.
+    pub(super) owner: Vec<bool>,
+    /// Instructions (indices into `Body::insts`) whose length precondition no fact
+    /// proves: `len < cap` for `seq.push`, `len > 0` for `seq.pop`, `to ≤ len` for
+    /// `seq.truncate`, `len = 0` for an install into an owning carrier, and a
+    /// count of 0 for a ranged move out of an owning carrier's elements.
+    pub(super) unproven: BTreeSet<usize>,
+}
+
+impl Ledger {
+    /// Whether `inst` has a length precondition `facts` checks: a closed length
+    /// instruction, or an install into an owning carrier ([`checked_install`]).
+    pub(super) fn length_checked(&self, inst: &Inst) -> bool {
+        match *inst {
+            Inst::SeqPush { .. } | Inst::SeqPop { .. } | Inst::SeqTruncate { .. } => true,
+            Inst::Carrier { to, kind } => {
+                self.owner.get(to.index()).copied().unwrap_or(false) && checked_install(kind)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the body touches an owning carrier's words or elements at all.
+    pub(super) fn any(&self) -> bool {
+        self.elem.iter().any(Option::is_some)
+            || self.word.iter().any(|&w| w)
+            || self.owner.iter().any(|&o| o)
+    }
+}
+
 /// Run the forward must-analysis on `b` and check Slice 4 clients (`case_field`,
-/// inline-array `index`, fixed-place plain `byte`, and `copy`/`move` bounds).
+/// inline-array `index`, fixed-place plain `byte`, and `copy`/`move` bounds). Returns
+/// the element ledger's facts for `own`.
 pub(super) fn check(
     m: &Module,
     sig: &Signature,
@@ -461,12 +514,21 @@ pub(super) fn check(
     ats: &[Walked],
     roots: &Roots,
     recipes: &[RecipeRow],
+    kernel: bool,
     budget: &Debit<'_>,
-) -> Result<(), Error> {
+) -> Result<Ledger, Error> {
     let scratch = budget.scratch();
     scratch.check()?;
-    let analysis = Analysis::new(m, sig, b, ats, roots, recipes, &scratch)?;
+    let analysis = Analysis::new(m, sig, b, ats, roots, recipes, kernel, &scratch)?;
     let entry = solve_entry_states(&analysis, b, &scratch)?;
+    let mut ledger = Ledger::default();
+    for (a, acc) in analysis.addr_storage.iter().enumerate() {
+        let pl = &analysis.exact_pl[a];
+        ledger.elem.push((acc.elem && !pl.cut).then(|| pl.clone()));
+        ledger.under.push(acc.under.then(|| pl.clone()));
+        ledger.word.push(acc.word);
+        ledger.owner.push(acc.owner);
+    }
 
     // Verification pass over all reachable blocks using converged entry states.
     for (bi, state_opt) in entry.into_iter().enumerate() {
@@ -475,14 +537,23 @@ pub(super) fn check(
             continue;
         };
         let insts = b.blocks[bi].insts.get(&b.insts).unwrap_or_default();
-        let needs_verify = insts.iter().any(needs_fact_verify);
+        let first = b.blocks[bi].insts.start as usize;
+        let needs_verify = insts
+            .iter()
+            .any(|i| needs_fact_verify(i) || analysis.length_bound(i));
         if !needs_verify {
             continue;
         }
         close_lemmas(&mut st.val, &analysis.adds, &analysis.subs);
         analysis.deduce_cases(&mut st);
-        for inst in insts {
+        for (k, inst) in insts.iter().enumerate() {
             scratch.check()?;
+            if analysis.length_bound(inst) && !analysis.proves_length(&st, inst) {
+                close_lemmas(&mut st.val, &analysis.adds, &analysis.subs);
+                if !analysis.proves_length(&st, inst) {
+                    ledger.unproven.insert(first + k);
+                }
+            }
             if needs_fact_verify(inst) {
                 if analysis.verify_inst(bi, &st, inst).is_err() {
                     // Ensure derived facts from recent instructions inside this block are closed.
@@ -496,13 +567,15 @@ pub(super) fn check(
             analysis.step_inst(&mut st, inst);
         }
     }
-    Ok(())
+    Ok(ledger)
 }
 
 /// Standalone `wf::facts` check for one body (used by `residue::planner` so
 /// specialization never drops a proof or lowers `Element` beyond `wf::facts`).
+/// `f` is the function whose body `b` is (its `core_fn` privilege).
 pub(crate) fn check_body_facts(
     m: &Module,
+    f: u32,
     sig: &Signature,
     b: &Body,
     recipes: &[RecipeRow],
@@ -514,7 +587,9 @@ pub(crate) fn check_body_facts(
     let budget = crate::decode::DecodeBudget::built();
     let debit = budget.debit();
     let roots = Roots::new(b, &ats, &debit).map_err(|e| format!("{e:?}"))?;
-    check(m, sig, b, &ats, &roots, recipes, &debit).map_err(|e| format!("{e:?}"))
+    check(m, sig, b, &ats, &roots, recipes, super::core_fn(m, f), &debit)
+        .map(drop)
+        .map_err(|e| format!("{e:?}"))
 }
 
 /// Inline-array `Step::Element` addresses in `b` whose final element index is
@@ -554,7 +629,7 @@ pub(crate) fn proven_element_addresses(
         return BTreeSet::new();
     };
     let scratch = debit.scratch();
-    let Ok(analysis) = Analysis::new(m, sig, b, &ats, &roots, recipes, &scratch) else {
+    let Ok(analysis) = Analysis::new(m, sig, b, &ats, &roots, recipes, false, &scratch) else {
         return BTreeSet::new();
     };
     let Ok(entry) = solve_entry_states(&analysis, b, &scratch) else {

@@ -589,7 +589,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             _ => None,
         };
-        if consuming
+        // Owning elements leave a consumed List only by `seq.pop` (§3.5): it is
+        // reversed in place, then each iteration pops its next element.
+        let popped = match (consuming, sequence, list_carrier) {
+            (true, Some((_, Some(header))), Some(carrier)) if self.live() => {
+                self.closed_row(elem, carrier).map(|row| (header, carrier, row))
+            }
+            _ => None,
+        };
+        if let Some((header, carrier, row)) = popped {
+            self.reverse_owned(header, carrier, row, n);
+            self.pop_owner(header, carrier, row);
+        } else if consuming
             && let (Some((_, Some(header))), Some(next), Some(end), Some(carrier)) =
                 (sequence, index_slot, limit, list_carrier)
             && self.live()
@@ -645,7 +656,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             };
             let condition =
                 if let (Some(carrier), Some((_, Some(header)))) = (list_carrier, sequence) {
-                    if consuming {
+                    if popped.is_some() {
+                        let cur_len = self.carrier_word(header, carrier, SeqWord::Len, n);
+                        let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n).unwrap();
+                        self.list_compare(CompareOp::Ne, cur_len, zero, n)
+                    } else if consuming {
                         let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
                         let lt_end = self.list_compare(CompareOp::Lt, index, limit, n);
                         let lt_cap = self.list_compare(CompareOp::Lt, index, cap, n);
@@ -732,7 +747,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     let element = self.place_ty(elem, n);
                     match (place, element) {
                         (Some(place), Some(element)) => {
-                            let at = if let Some(carrier) = list_carrier {
+                            let at = if let Some((header, carrier, row)) = popped {
+                                let to = self.new_slot(PlaceTy::Declared(row), n);
+                                let root = self.seq_carrier_root(header, carrier, n);
+                                self.inst(Inst::SeqPop { carrier: root, to }, n);
+                                Some(to)
+                            } else if let Some(carrier) = list_carrier {
                                 Some(self.carrier_deref_index(pointer, carrier, index, element, n))
                             } else if matches!(self.t.kind(collection), TyKind::Array(..)) {
                                 let base = self.address(AddressBase::Value(pointer), &[], place, n);

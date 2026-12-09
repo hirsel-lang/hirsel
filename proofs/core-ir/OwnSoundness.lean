@@ -9,8 +9,9 @@ A Lean 4 model of `crates/hirsel-core-ir/src/wf/{own,own_flow,own_names}.rs` and
 that a body the pass accepts drops no place twice (R1), uses no place after its drop (R2),
 drops no `view` parameter's place (R3), neither uses nor drops a view after its anchor
 is dropped or rewritten (OWN-20), gives up no block twice (consume), gives up no block
-through a pointer that owns none (forge), and walks no pointer into a block given up or a
-slot whose storage ended (stale), on any path. The bodies may have joins: pointer block
+through a pointer that owns none (forge), walks no pointer into a block given up or a
+slot whose storage ended (stale), and sees no element of an owning carrier while it holds
+no value (ledger), on any path. The bodies may have joins: pointer block
 parameters that stand for a different place on each incoming edge, as a `match` lowers to.
 
 ## The statement
@@ -22,8 +23,8 @@ entry of the body to `c`.
 
 * `sound : Accepted P → ¬ Reachable P (.fault k)`
 * `no_double_drop`, `no_use_after_drop`, `no_view_drop`, `no_dangling_view`,
-  `no_double_consume`, `no_forged_owner`, `no_stale_borrow`: `sound` for each of the seven
-  faults.
+  `no_double_consume`, `no_forged_owner`, `no_stale_borrow`, `no_dead_element`: `sound`
+  for each of the eight faults.
 * `preservation`: a step from a configuration the accepted start states describe reaches
   one they describe, and they describe no fault.
 
@@ -139,6 +140,12 @@ info: 'Hirsel.CoreIR.Own.no_stale_borrow' depends on axioms: [propext, Classical
 -/
 #guard_msgs in
 #print axioms no_stale_borrow
+
+/--
+info: 'Hirsel.CoreIR.Own.no_dead_element' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms no_dead_element
 
 /-! ### Runs of the machine -/
 

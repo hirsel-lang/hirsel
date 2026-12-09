@@ -21,6 +21,8 @@
 use crate::decode::DecodeBudget;
 use crate::wf::own::modes::Mode;
 use crate::wf::own::{self, Act, Own};
+use crate::wf::facts::Ledger;
+use crate::wf::ledger::{self, Event};
 use crate::wf::own_names::{Layouts, Pl, covers, ptr_args, step};
 use crate::wf::{Error, Refusal, RefusalKind};
 use crate::{AddressBase, AddressId, Arg, Body, EdgeId, Inst, Module, Terminator, ValueId};
@@ -66,10 +68,11 @@ enum Fault {
     DoubleConsume,
     ForgedOwner,
     StaleBorrow,
+    DeadElement,
 }
 
 impl Fault {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::DoubleDrop,
         Self::UseAfterDrop,
         Self::ViewDrop,
@@ -77,6 +80,7 @@ impl Fault {
         Self::DoubleConsume,
         Self::ForgedOwner,
         Self::StaleBorrow,
+        Self::DeadElement,
     ];
 
     fn lean(self) -> &'static str {
@@ -88,6 +92,7 @@ impl Fault {
             Self::DoubleConsume => "doubleConsume",
             Self::ForgedOwner => "forgedOwner",
             Self::StaleBorrow => "staleBorrow",
+            Self::DeadElement => "deadElement",
         }
     }
 
@@ -103,6 +108,7 @@ impl Fault {
                 "releasing_a_borrowed_counted_holder_is_a_forged_owner/release_borrowed"
             }
             Self::StaleBorrow => "a_pointer_into_a_freed_block_is_stale/freed_block",
+            Self::DeadElement => "a_sub_field_hole_hides_every_element/read_in_hole",
         }
     }
 }
@@ -119,6 +125,7 @@ fn verdict(refusal: &Refusal, refs: &[Ref]) -> Result<Verdict, String> {
         K::DropDerived => &[],
         K::DoubleConsume => &[DoubleConsume],
         K::ForgedOwner => &[ForgedOwner],
+        K::LenWord | K::ElementHole => &[DeadElement],
         K::StaleBorrow
             if refs.iter().any(|r| {
                 let text = refusal.to_string();
@@ -314,11 +321,15 @@ fn lower(module: &Module) -> Result<Lowered, String> {
         let Some(body) = &function.body else { continue };
         let signature = &module.signatures[function.signature.index()];
         let ats = crate::wf::places::walk(module, body)?;
+        // `facts` refusing is a check beside the analysis; the body then has no ledger.
+        let mut facts_layouts = Layouts::new(module, &budget);
+        let ledger =
+            crate::wf::ledger_of(module, signature, body, &ats, &mut facts_layouts, &budget).ok();
         match own::prepare(module, signature, body, &ats, &mut layouts, &budget) {
             Err(e) => return Err(format!("refused before the analysis has tables: {e}")),
             Ok(None) => {}
-            Ok(Some(own)) if own.0.tracked.is_empty() => stale_only.push(own),
-            Ok(Some(own)) if found.is_none() => found = Some(own),
+            Ok(Some(own)) if own.0.tracked.is_empty() => stale_only.push((own, ledger)),
+            Ok(Some(own)) if found.is_none() => found = Some((own, ledger)),
             Ok(Some(_)) => return Err("more than one function tracks places".into()),
         }
     }
@@ -329,7 +340,7 @@ fn lower(module: &Module) -> Result<Lowered, String> {
     } else if found.is_none() && stale_only.len() > 1 {
         return Err("more than one function checks its borrows".into());
     }
-    let Some((own, width)) = found else {
+    let Some(((own, width), ledger)) = found else {
         return Err(match checked {
             Ok(()) => "tracks no place, so the analysis checks nothing".into(),
             Err(e) => format!("tracks no place; refused by another check: {e}"),
@@ -337,7 +348,14 @@ fn lower(module: &Module) -> Result<Lowered, String> {
     };
     let mut start = Vec::new();
     let solved = own.solve(module, width, &budget, &mut start);
-    let projection = Projection::new(module, &own)?;
+    let ledger = ledger.filter(crate::wf::facts::Ledger::any);
+    let projection = Projection::new(module, &own, ledger.as_ref())?;
+    // `wf.rs` runs the ledger after the flow, so its refusal stands only where the
+    // flow accepts.
+    let solved = solved.and_then(|()| match &ledger {
+        Some(l) => crate::wf::ledger::check(own.b, l, &budget),
+        None => Ok(()),
+    });
     let verdict = match &solved {
         Ok(()) => Verdict::Accepted,
         Err(Error::Own(refusal)) => verdict(refusal, &projection.refs)?,
@@ -439,6 +457,20 @@ struct Projection<'m, 'o, 'a> {
     /// Per value: whether it is a block parameter.
     params: Vec<bool>,
     refs: Vec<Ref>,
+    /// What `facts` tells the element ledger, where it tracks a carrier.
+    ledger: Option<&'o Ledger>,
+}
+
+/// A ledger event as the machine's act (`Model.lean` `Act.hole` .. `Act.guard`).
+fn ledger_act(e: &Event) -> String {
+    match e {
+        Event::Open(p) => format!(".hole {}", place(p)),
+        Event::Close(p) => format!(".fill {}", place(p)),
+        Event::Walk(p) => format!(".reach {}", place(p)),
+        Event::Elem | Event::Seal => ".sealed".into(),
+        Event::Strand => ".guard false".into(),
+        Event::Guard(ok) => format!(".guard {ok}"),
+    }
 }
 
 fn place(p: &Pl) -> String {
@@ -459,7 +491,7 @@ fn same(a: &[Pl], b: &[Pl]) -> bool {
 }
 
 impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
-    fn new(m: &'m Module, own: &'o Own<'a>) -> Result<Self, String> {
+    fn new(m: &'m Module, own: &'o Own<'a>, ledger: Option<&'o Ledger>) -> Result<Self, String> {
         let b = own.b;
         let wide = own.tracked.iter().chain(own.n.addrs.iter().flatten());
         if wide.flat_map(|p| &p.steps).any(|&(kind, _, _)| kind > 2) {
@@ -484,6 +516,7 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
             pointers,
             params,
             refs: Vec::new(),
+            ledger,
         };
         this.refs = this.refs();
         Ok(this)
@@ -758,14 +791,20 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
         let mut out = String::new();
         let mut used = Vec::new();
         let mut acts = Vec::new();
+        let mut events = Vec::new();
         for (bi, term) in b.terminators.iter().enumerate() {
             out.push_str("    ⟨[\n");
-            for inst in b.blocks[bi].insts.get(&b.insts).unwrap_or_default() {
+            let first = b.blocks[bi].insts.start as usize;
+            for (k, inst) in b.blocks[bi].insts.get(&b.insts).unwrap_or_default().iter().enumerate() {
                 own.acts(self.m, inst, &mut acts);
                 let fail = inst.fail(b);
                 let mut model = Vec::new();
                 for act in &acts {
                     self.act(act, &mut model)?;
+                }
+                if let Some(l) = self.ledger {
+                    ledger::events(b, l, first + k, inst, &mut events);
+                    model.extend(events.iter().map(ledger_act));
                 }
                 if model.is_empty() && fail.is_none() {
                     continue;
@@ -774,6 +813,8 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
                 let drop = matches!(inst, Inst::Drop { .. });
                 writeln!(out, "      ⟨[{}], {fail}, {drop}⟩,", model.join(", ")).unwrap();
             }
+            // No element may be dead where the block ends.
+            let seal = if self.ledger.is_some() { ".sealed" } else { "" };
             let term = match *term {
                 Terminator::Branch { condition, yes, no }
                     if own.flag_of.contains_key(&condition.index()) =>
@@ -781,9 +822,9 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
                     let ri = own.read_idx[&condition.index()];
                     format!(".flagBranch {ri} {} {}", self.edge(yes)?, self.edge(no)?)
                 }
-                Terminator::Jump(e) => format!(".other [] [{}]", self.edge(e)?),
+                Terminator::Jump(e) => format!(".other [{seal}] [{}]", self.edge(e)?),
                 Terminator::Branch { yes, no, .. } => {
-                    format!(".other [] [{}, {}]", self.edge(yes)?, self.edge(no)?)
+                    format!(".other [{seal}] [{}, {}]", self.edge(yes)?, self.edge(no)?)
                 }
                 Terminator::Switch {
                     arms, otherwise, ..
@@ -795,10 +836,11 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
                         .chain([otherwise])
                         .map(|e| self.edge(e))
                         .collect::<Result<Vec<_>, String>>()?;
-                    format!(".other [] [{}]", edges.join(", "))
+                    format!(".other [{seal}] [{}]", edges.join(", "))
                 }
                 Terminator::Raise { cause, cleanup } => {
                     let mut pre = Vec::new();
+                    pre.extend((!seal.is_empty()).then(|| seal.to_owned()));
                     for a in cause.addresses() {
                         self.act(&Act::Use(a), &mut pre)?;
                     }
@@ -806,7 +848,7 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
                     format!(".other [{}] [{edges}]", pre.join(", "))
                 }
                 Terminator::Return(_) | Terminator::Propagate | Terminator::Unreachable => {
-                    ".other [] []".to_owned()
+                    format!(".other [{seal}] []")
                 }
             };
             writeln!(out, "    ], {term}⟩,").unwrap();

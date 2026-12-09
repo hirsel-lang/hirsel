@@ -2626,6 +2626,835 @@ set_option maxRecDepth 100000 in
 theorem «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken».accepted : Accepted «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken» :=
   ⟨«releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken».start, by decide +kernel⟩
 
+/-- `a_push_needs_a_proof_of_room/push_at_cap`: refused at `b1`, faulting [.deadElement]. -/
+def «a_push_needs_a_proof_of_room».«push_at_cap» : Prog where
+  slots := 0
+  roots := 2
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 1 => [⟨0, [(0, 0, 0), (2, 2, 0)], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | 3 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0), (2, 2, 0)], false⟩)
+    | 2 => some (0, ⟨[], false⟩)
+    | 3 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨1, [], false⟩]
+  cells := [.pair ⟨1, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+      ⟨[.use 1], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 2, .drop 3, .invalidate 2, .sealed, .guard false], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+      ⟨[.drop 3, .sealed], none, true⟩,
+    ], .other [.sealed] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_push_needs_a_proof_of_room».«push_at_cap».start : Nat → Option AState := table «a_push_needs_a_proof_of_room».«push_at_cap» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_push_needs_a_proof_of_room».«push_at_cap».refused : refuses «a_push_needs_a_proof_of_room».«push_at_cap» «a_push_needs_a_proof_of_room».«push_at_cap».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_push_needs_a_proof_of_room».«push_at_cap».rejected : ¬ Accepted «a_push_needs_a_proof_of_room».«push_at_cap» :=
+  rejected_of_faults (ks := [.deadElement]) (fuel := 40) (by decide +kernel)
+
+/-- `a_push_needs_a_proof_of_room/push_below_cap`: accepted. -/
+def «a_push_needs_a_proof_of_room».«push_below_cap» : Prog where
+  slots := 0
+  roots := 2
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 1 => [⟨0, [(0, 0, 0), (2, 2, 0)], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | 3 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0), (2, 2, 0)], false⟩)
+    | 2 => some (0, ⟨[], false⟩)
+    | 3 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨1, [], false⟩]
+  cells := [.pair ⟨1, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+      ⟨[.use 1], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 2, .drop 3, .invalidate 2, .sealed, .guard true], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+      ⟨[.drop 3, .sealed], none, true⟩,
+    ], .other [.sealed] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_push_needs_a_proof_of_room».«push_below_cap».start : Nat → Option AState := table «a_push_needs_a_proof_of_room».«push_below_cap» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_push_needs_a_proof_of_room».«push_below_cap».accepted : Accepted «a_push_needs_a_proof_of_room».«push_below_cap» :=
+  ⟨«a_push_needs_a_proof_of_room».«push_below_cap».start, by decide +kernel⟩
+
+/-- `an_element_hole_does_not_live_across_a_call/call_in_hole`: refused at `b1`, faulting [.deadElement]. -/
+def «an_element_hole_does_not_live_across_a_call».«call_in_hole» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 5 => [⟨0, [(0, 0, 0)], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 5 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 2 => some (2, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨2, [], false⟩]
+  cells := [.pair ⟨2, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.drop 1, .hole ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, true⟩,
+      ⟨[.sealed], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.use 2, .drop 2, .write 3, .fill ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+      ⟨[.drop 2, .sealed], none, true⟩,
+    ], .other [.sealed] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «an_element_hole_does_not_live_across_a_call».«call_in_hole».start : Nat → Option AState := table «an_element_hole_does_not_live_across_a_call».«call_in_hole» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «an_element_hole_does_not_live_across_a_call».«call_in_hole».refused : refuses «an_element_hole_does_not_live_across_a_call».«call_in_hole» «an_element_hole_does_not_live_across_a_call».«call_in_hole».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «an_element_hole_does_not_live_across_a_call».«call_in_hole».rejected : ¬ Accepted «an_element_hole_does_not_live_across_a_call».«call_in_hole» :=
+  rejected_of_faults (ks := [.deadElement]) (fuel := 40) (by decide +kernel)
+
+/-- `an_element_hole_does_not_live_across_a_call/refilled_in_place`: accepted. -/
+def «an_element_hole_does_not_live_across_a_call».«refilled_in_place» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 5 => [⟨0, [(0, 0, 0)], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 5 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 2 => some (2, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨2, [], false⟩]
+  cells := [.pair ⟨2, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.drop 1, .hole ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, true⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.use 2, .drop 2, .write 3, .fill ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+      ⟨[.drop 2, .sealed], none, true⟩,
+    ], .other [.sealed] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «an_element_hole_does_not_live_across_a_call».«refilled_in_place».start : Nat → Option AState := table «an_element_hole_does_not_live_across_a_call».«refilled_in_place» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «an_element_hole_does_not_live_across_a_call».«refilled_in_place».accepted : Accepted «an_element_hole_does_not_live_across_a_call».«refilled_in_place» :=
+  ⟨«an_element_hole_does_not_live_across_a_call».«refilled_in_place».start, by decide +kernel⟩
+
+/-- `a_pointer_to_a_popped_element_is_stale/walk_before_pop`: accepted. -/
+def «a_pointer_to_a_popped_element_is_stale».«walk_before_pop» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 6 => [⟨1, [(0, 0, 0)], false⟩]
+    | 2 => [⟨1, [], false⟩]
+    | 3 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 6 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 2 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.reach ⟨1, [(6, 0, 0), (8, 4, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨1, [(6, 0, 0), (8, 4, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨1, [(6, 0, 0), (8, 4, 0), (0, 0, 0), (6, 0, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.use 4, .reach ⟨1, [(6, 0, 0), (8, 4, 0), (0, 0, 0), (6, 0, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 2, .invalidate 2, .write 3, .sealed, .guard true], none, false⟩,
+      ⟨[.drop 3, .sealed], none, true⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+    ], .other [.sealed] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_pointer_to_a_popped_element_is_stale».«walk_before_pop».start : Nat → Option AState := table «a_pointer_to_a_popped_element_is_stale».«walk_before_pop» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_to_a_popped_element_is_stale».«walk_before_pop».accepted : Accepted «a_pointer_to_a_popped_element_is_stale».«walk_before_pop» :=
+  ⟨«a_pointer_to_a_popped_element_is_stale».«walk_before_pop».start, by decide +kernel⟩
+
+/-- `a_raw_data_store_is_refused/smaller_block`: refused at `b0`, faulting [.deadElement]. -/
+def «a_raw_data_store_is_refused».«smaller_block» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [(0, 0, 0), (2, 0, 0)], false⟩]
+    | 1 => [⟨1, [(0, 0, 0), (2, 2, 0)], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 0, 0)], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0), (2, 2, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨1, [(0, 0, 0), (2, 0, 0)], false⟩]
+  cells := [.pair ⟨1, [(0, 0, 0), (2, 0, 0)], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 1], none, false⟩,
+      ⟨[.use 0, .drop 0, .define 4], none, false⟩,
+      ⟨[.consume 4, .sealed], none, false⟩,
+      ⟨[.define 6, .sealed], none, false⟩,
+      ⟨[.consume 6, .write 2], none, false⟩,
+      ⟨[.use 2, .write 0, .sealed, .guard false], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [.sealed] []⟩,
+  ]
+  owned := [4, 6]
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_raw_data_store_is_refused».«smaller_block».start : Nat → Option AState := table «a_raw_data_store_is_refused».«smaller_block» [
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_raw_data_store_is_refused».«smaller_block».refused : refuses «a_raw_data_store_is_refused».«smaller_block» «a_raw_data_store_is_refused».«smaller_block».start 0 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_raw_data_store_is_refused».«smaller_block».rejected : ¬ Accepted «a_raw_data_store_is_refused».«smaller_block» :=
+  rejected_of_faults (ks := [.deadElement]) (fuel := 40) (by decide +kernel)
+
+/-- `a_sub_field_hole_hides_every_element/read_in_hole`: refused at `b1`, faulting [.deadElement]. -/
+def «a_sub_field_hole_hides_every_element».«read_in_hole» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 4 => [⟨0, [(0, 0, 0)], false⟩]
+    | 5 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 4 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 5 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.use 1, .use 4, .drop 1, .define 7, .hole ⟨0, [(6, 0, 0), (8, 1, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 2, 0), (0, 0, 0), (6, 0, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.use 2, .use 5, .reach ⟨0, [(6, 0, 0), (8, 2, 0), (0, 0, 0), (6, 0, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.consume 7, .write 1, .fill ⟨0, [(6, 0, 0), (8, 1, 0), (0, 0, 0)], false⟩], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+    ], .other [.sealed] []⟩,
+  ]
+  owned := [7]
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_sub_field_hole_hides_every_element».«read_in_hole».start : Nat → Option AState := table «a_sub_field_hole_hides_every_element».«read_in_hole» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_sub_field_hole_hides_every_element».«read_in_hole».refused : refuses «a_sub_field_hole_hides_every_element».«read_in_hole» «a_sub_field_hole_hides_every_element».«read_in_hole».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_sub_field_hole_hides_every_element».«read_in_hole».rejected : ¬ Accepted «a_sub_field_hole_hides_every_element».«read_in_hole» :=
+  rejected_of_faults (ks := [.deadElement]) (fuel := 40) (by decide +kernel)
+
+/-- `a_sub_field_hole_hides_every_element/read_after_refill`: accepted. -/
+def «a_sub_field_hole_hides_every_element».«read_after_refill» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 4 => [⟨0, [(0, 0, 0)], false⟩]
+    | 5 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 4 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 5 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.use 1, .use 4, .drop 1, .define 7, .hole ⟨0, [(6, 0, 0), (8, 1, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.consume 7, .write 1, .fill ⟨0, [(6, 0, 0), (8, 1, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 2, 0), (0, 0, 0), (6, 0, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.use 2, .use 5, .reach ⟨0, [(6, 0, 0), (8, 2, 0), (0, 0, 0), (6, 0, 0), (0, 0, 0)], false⟩], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+    ], .other [.sealed] []⟩,
+  ]
+  owned := [7]
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_sub_field_hole_hides_every_element».«read_after_refill».start : Nat → Option AState := table «a_sub_field_hole_hides_every_element».«read_after_refill» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_sub_field_hole_hides_every_element».«read_after_refill».accepted : Accepted «a_sub_field_hole_hides_every_element».«read_after_refill» :=
+  ⟨«a_sub_field_hole_hides_every_element».«read_after_refill».start, by decide +kernel⟩
+
+/-- `an_install_with_live_elements_is_refused/install_len_4`: refused at `b1`, faulting [.deadElement]. -/
+def «an_install_with_live_elements_is_refused».«install_len_4» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.define 3, .sealed], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.drop 0, .sealed], none, true⟩,
+      ⟨[.write 0, .sealed, .guard false], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+    ], .other [.sealed] []⟩,
+  ]
+  owned := [3]
+  nulls := [6]
+
+/-- `solve`'s block start states. -/
+def «an_install_with_live_elements_is_refused».«install_len_4».start : Nat → Option AState := table «an_install_with_live_elements_is_refused».«install_len_4» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «an_install_with_live_elements_is_refused».«install_len_4».refused : refuses «an_install_with_live_elements_is_refused».«install_len_4» «an_install_with_live_elements_is_refused».«install_len_4».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «an_install_with_live_elements_is_refused».«install_len_4».rejected : ¬ Accepted «an_install_with_live_elements_is_refused».«install_len_4» :=
+  rejected_of_faults (ks := [.deadElement]) (fuel := 40) (by decide +kernel)
+
+/-- `an_install_with_live_elements_is_refused/install_len_0`: accepted. -/
+def «an_install_with_live_elements_is_refused».«install_len_0» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.define 3, .sealed], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.drop 0, .sealed], none, true⟩,
+      ⟨[.write 0, .sealed, .guard true], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+    ], .other [.sealed] []⟩,
+  ]
+  owned := [3]
+  nulls := [6]
+
+/-- `solve`'s block start states. -/
+def «an_install_with_live_elements_is_refused».«install_len_0».start : Nat → Option AState := table «an_install_with_live_elements_is_refused».«install_len_0» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «an_install_with_live_elements_is_refused».«install_len_0».accepted : Accepted «an_install_with_live_elements_is_refused».«install_len_0» :=
+  ⟨«an_install_with_live_elements_is_refused».«install_len_0».start, by decide +kernel⟩
+
+/-- `a_hole_is_one_element_refilled_whole_in_its_block/second_hole`: refused at `b1`, faulting [.deadElement]. -/
+def «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole» : Prog where
+  slots := 0
+  roots := 5
+  views := [false, false, false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | 3 => [⟨3, [], false⟩]
+    | 4 => [⟨4, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 8 => [⟨0, [(0, 0, 0)], false⟩]
+    | 9 => [⟨0, [(0, 0, 0)], false⟩]
+    | 3 => [⟨3, [], false⟩]
+    | 4 => [⟨4, [], false⟩]
+    | 5 => [⟨3, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 8 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 9 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 3 => some (3, ⟨[], false⟩)
+    | 4 => some (4, ⟨[], false⟩)
+    | 5 => some (3, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨3, [], false⟩, ⟨4, [], false⟩]
+  cells := [.pair ⟨3, [], false⟩ none,
+    .pair ⟨4, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨3, [], []⟩]⟩,
+    ⟨[
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 2, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.drop 1, .hole ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, true⟩,
+      ⟨[.drop 2, .hole ⟨0, [(6, 0, 0), (8, 2, 0)], false⟩], none, true⟩,
+      ⟨[.use 3, .drop 3, .write 1, .fill ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.use 4, .drop 4, .write 2, .fill ⟨0, [(6, 0, 0), (8, 2, 0)], false⟩], none, false⟩,
+    ], .other [.sealed] [⟨2, [], []⟩]⟩,
+    ⟨[
+    ], .other [.sealed] []⟩,
+    ⟨[
+      ⟨[.drop 3, .sealed], none, true⟩,
+      ⟨[.drop 4, .sealed], none, true⟩,
+    ], .other [.sealed] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole».start : Nat → Option AState := table «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole» [
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[12, 12], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole».refused : refuses «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole» «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole».rejected : ¬ Accepted «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole» :=
+  rejected_of_faults (ks := [.deadElement]) (fuel := 40) (by decide +kernel)
+
+/-- `a_hole_is_one_element_refilled_whole_in_its_block/part_written`: refused at `b1`, faulting [.deadElement]. -/
+def «a_hole_is_one_element_refilled_whole_in_its_block».«part_written» : Prog where
+  slots := 0
+  roots := 5
+  views := [false, false, false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | 3 => [⟨3, [], false⟩]
+    | 4 => [⟨4, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 8 => [⟨0, [(0, 0, 0)], false⟩]
+    | 9 => [⟨0, [(0, 0, 0)], false⟩]
+    | 3 => [⟨3, [], false⟩]
+    | 4 => [⟨4, [], false⟩]
+    | 5 => [⟨3, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 8 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 9 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 3 => some (3, ⟨[], false⟩)
+    | 4 => some (4, ⟨[], false⟩)
+    | 5 => some (3, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨3, [(0, 0, 0)], false⟩, ⟨4, [], false⟩, ⟨3, [], false⟩]
+  cells := [.pair ⟨3, [(0, 0, 0)], false⟩ none,
+    .pair ⟨4, [], false⟩ none,
+    .pair ⟨3, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨3, [], []⟩]⟩,
+    ⟨[
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 2, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.drop 1, .hole ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, true⟩,
+      ⟨[.use 5, .drop 5, .define 9], none, false⟩,
+      ⟨[.consume 9, .write 6, .fill ⟨0, [(6, 0, 0), (8, 1, 0), (0, 0, 0)], false⟩], none, false⟩,
+    ], .other [.sealed] [⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.drop 4, .sealed], none, true⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+      ⟨[.drop 3, .sealed], none, true⟩,
+      ⟨[.drop 4, .sealed], none, true⟩,
+    ], .other [.sealed] []⟩,
+  ]
+  owned := [9]
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_hole_is_one_element_refilled_whole_in_its_block».«part_written».start : Nat → Option AState := table «a_hole_is_one_element_refilled_whole_in_its_block».«part_written» [
+    some ⟨[3, 3, 3], [], [], [false, false, false], [], []⟩,
+    some ⟨[3, 3, 3], [], [], [false, false, false], [], []⟩,
+    some ⟨[12, 3, 3], [], [], [false, false, false], [9], []⟩,
+    some ⟨[3, 3, 3], [], [], [false, false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_hole_is_one_element_refilled_whole_in_its_block».«part_written».refused : refuses «a_hole_is_one_element_refilled_whole_in_its_block».«part_written» «a_hole_is_one_element_refilled_whole_in_its_block».«part_written».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_hole_is_one_element_refilled_whole_in_its_block».«part_written».rejected : ¬ Accepted «a_hole_is_one_element_refilled_whole_in_its_block».«part_written» :=
+  rejected_of_faults (ks := [.deadElement]) (fuel := 40) (by decide +kernel)
+
+/-- `a_hole_is_one_element_refilled_whole_in_its_block/across_edge`: refused at `b1`, faulting [.deadElement]. -/
+def «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge» : Prog where
+  slots := 0
+  roots := 5
+  views := [false, false, false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | 3 => [⟨3, [], false⟩]
+    | 4 => [⟨4, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 8 => [⟨0, [(0, 0, 0)], false⟩]
+    | 9 => [⟨0, [(0, 0, 0)], false⟩]
+    | 3 => [⟨3, [], false⟩]
+    | 4 => [⟨4, [], false⟩]
+    | 5 => [⟨3, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 8 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 9 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 3 => some (3, ⟨[], false⟩)
+    | 4 => some (4, ⟨[], false⟩)
+    | 5 => some (3, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨3, [], false⟩, ⟨4, [], false⟩]
+  cells := [.pair ⟨3, [], false⟩ none,
+    .pair ⟨4, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨3, [], []⟩]⟩,
+    ⟨[
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 2, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.drop 1, .hole ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, true⟩,
+    ], .other [.sealed] [⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 3, .drop 3, .write 1, .fill ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.drop 4, .sealed], none, true⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+      ⟨[.drop 3, .sealed], none, true⟩,
+      ⟨[.drop 4, .sealed], none, true⟩,
+    ], .other [.sealed] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge».start : Nat → Option AState := table «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge» [
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge».refused : refuses «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge» «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge».rejected : ¬ Accepted «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge» :=
+  rejected_of_faults (ks := [.deadElement]) (fuel := 40) (by decide +kernel)
+
+/-- `a_hole_is_one_element_refilled_whole_in_its_block/refilled_whole`: accepted. -/
+def «a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole» : Prog where
+  slots := 0
+  roots := 5
+  views := [false, false, false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | 3 => [⟨3, [], false⟩]
+    | 4 => [⟨4, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 8 => [⟨0, [(0, 0, 0)], false⟩]
+    | 9 => [⟨0, [(0, 0, 0)], false⟩]
+    | 3 => [⟨3, [], false⟩]
+    | 4 => [⟨4, [], false⟩]
+    | 5 => [⟨3, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 8 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 9 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 3 => some (3, ⟨[], false⟩)
+    | 4 => some (4, ⟨[], false⟩)
+    | 5 => some (3, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨3, [], false⟩, ⟨4, [], false⟩]
+  cells := [.pair ⟨3, [], false⟩ none,
+    .pair ⟨4, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨3, [], []⟩]⟩,
+    ⟨[
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 2, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨0, [(6, 0, 0), (8, 1, 0), (0, 0, 0)], false⟩], none, false⟩,
+      ⟨[.drop 1, .hole ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, true⟩,
+      ⟨[.use 3, .drop 3, .write 1, .fill ⟨0, [(6, 0, 0), (8, 1, 0)], false⟩], none, false⟩,
+    ], .other [.sealed] [⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.drop 4, .sealed], none, true⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+      ⟨[.drop 3, .sealed], none, true⟩,
+      ⟨[.drop 4, .sealed], none, true⟩,
+    ], .other [.sealed] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole».start : Nat → Option AState := table «a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole» [
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[12, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole».accepted : Accepted «a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole» :=
+  ⟨«a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole».start, by decide +kernel⟩
+
 /-- `a_pointer_remade_from_a_join_keeps_the_joins_state/whole_ok`: accepted. -/
 def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_ok» : Prog where
   slots := 1
@@ -5224,6 +6053,12 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps/unkept`: refused before the analysis has tables: b0: v2: a borrow of a parameter kept in a place the caller lent, without an anchor
 * `a_projected_borrow_stored_into_a_mut_parameter_keeps_its_anchor/projected_local`: refused before the analysis has tables: b0: v2: a borrow of a local slot kept in a place the caller lent, without an anchor
 * `a_projected_borrow_stored_into_a_mut_parameter_keeps_its_anchor/projected_kept`: lends through a native pointer result
+* `a_length_store_does_not_cover_a_dropped_element/dropped_then_raised`: tracks no place; refused by another check: f0: b1: i2: element place Pl { root: 0, steps: [(6, 0, 0), (9, 3, 0)], cut: false } is dead here
+* `a_length_store_does_not_cover_a_dropped_element/live_element`: tracks no place, so the analysis checks nothing
+* `a_raw_length_store_over_dropped_elements_is_refused/raised_over_dropped`: tracks no place; refused by another check: f0: b2: i1: an owning carrier's length or storage changes outside a proven closed length instruction
+* `a_pointer_to_a_popped_element_is_stale/walk_after_pop`: refused by a check the model does not have: b1: v6: a borrow used where its place may have died
+* `a_ranged_move_out_of_owning_elements_is_refused/ranged_move`: tracks no place; refused by another check: f0: b1: i2: a ranged move out of an owning carrier's elements leaves them dead
+* `a_ranged_move_out_of_owning_elements_is_refused/empty_ranged_move`: tracks no place, so the analysis checks nothing
 * `a_borrow_of_a_dropped_box_is_stale/dropped_box`: refused by a check the model does not have: b0: v1: a borrow used where its place may have died
 * `a_pointer_into_a_grown_carrier_is_stale/grown`: refused by a check the model does not have: b1: v5: a borrow used where its place may have died
 * `a_word_holding_a_pointer_to_a_dead_slot_is_stale/dead_slot`: refused by a check the model does not have: b0: a1: reads a word that may hold a stale borrow
@@ -5292,6 +6127,11 @@ set_option maxRecDepth 100000 in
 theorem canary.staleBorrow : faults «a_pointer_into_a_freed_block_is_stale».«freed_block» [.staleBorrow] 40 = true := by
   decide +kernel
 
+set_option maxRecDepth 100000 in
+/-- `a_sub_field_hole_hides_every_element/read_in_hole` runs to `.deadElement` alone. -/
+theorem canary.deadElement : faults «a_sub_field_hole_hides_every_element».«read_in_hole» [.deadElement] 40 = true := by
+  decide +kernel
+
 /-- Every fault of the machine is reached by a body above. -/
 theorem every_fault_has_canary : ∀ f : Fault, ∃ P : Prog, Reachable P (.fault f)
   | .doubleDrop => ⟨«ownership_rejects_a_drop_repeated_on_its_failure_edge».«twice», reachable_of_faults canary.doubleDrop⟩
@@ -5301,6 +6141,7 @@ theorem every_fault_has_canary : ∀ f : Fault, ∃ P : Prog, Reachable P (.faul
   | .doubleConsume => ⟨«a_loop_freeing_its_owner_each_trip_is_consumed_twice».«loop_free», reachable_of_faults canary.doubleConsume⟩
   | .forgedOwner => ⟨«releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed», reachable_of_faults canary.forgedOwner⟩
   | .staleBorrow => ⟨«a_pointer_into_a_freed_block_is_stale».«freed_block», reachable_of_faults canary.staleBorrow⟩
+  | .deadElement => ⟨«a_sub_field_hole_hides_every_element».«read_in_hole», reachable_of_faults canary.deadElement⟩
 
 /-- Every verdict above, for the axiom audit in `OwnSoundness.lean`. -/
 theorem verdicts :
@@ -5376,6 +6217,28 @@ theorem verdicts :
     refuses «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed» «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed».start 0 = true ∧
     ¬ Accepted «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed» ∧
     Accepted «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken» ∧
+    refuses «a_push_needs_a_proof_of_room».«push_at_cap» «a_push_needs_a_proof_of_room».«push_at_cap».start 1 = true ∧
+    ¬ Accepted «a_push_needs_a_proof_of_room».«push_at_cap» ∧
+    Accepted «a_push_needs_a_proof_of_room».«push_below_cap» ∧
+    refuses «an_element_hole_does_not_live_across_a_call».«call_in_hole» «an_element_hole_does_not_live_across_a_call».«call_in_hole».start 1 = true ∧
+    ¬ Accepted «an_element_hole_does_not_live_across_a_call».«call_in_hole» ∧
+    Accepted «an_element_hole_does_not_live_across_a_call».«refilled_in_place» ∧
+    Accepted «a_pointer_to_a_popped_element_is_stale».«walk_before_pop» ∧
+    refuses «a_raw_data_store_is_refused».«smaller_block» «a_raw_data_store_is_refused».«smaller_block».start 0 = true ∧
+    ¬ Accepted «a_raw_data_store_is_refused».«smaller_block» ∧
+    refuses «a_sub_field_hole_hides_every_element».«read_in_hole» «a_sub_field_hole_hides_every_element».«read_in_hole».start 1 = true ∧
+    ¬ Accepted «a_sub_field_hole_hides_every_element».«read_in_hole» ∧
+    Accepted «a_sub_field_hole_hides_every_element».«read_after_refill» ∧
+    refuses «an_install_with_live_elements_is_refused».«install_len_4» «an_install_with_live_elements_is_refused».«install_len_4».start 1 = true ∧
+    ¬ Accepted «an_install_with_live_elements_is_refused».«install_len_4» ∧
+    Accepted «an_install_with_live_elements_is_refused».«install_len_0» ∧
+    refuses «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole» «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole».start 1 = true ∧
+    ¬ Accepted «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole» ∧
+    refuses «a_hole_is_one_element_refilled_whole_in_its_block».«part_written» «a_hole_is_one_element_refilled_whole_in_its_block».«part_written».start 1 = true ∧
+    ¬ Accepted «a_hole_is_one_element_refilled_whole_in_its_block».«part_written» ∧
+    refuses «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge» «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge».start 1 = true ∧
+    ¬ Accepted «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge» ∧
+    Accepted «a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole» ∧
     Accepted «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_ok» ∧
     refuses «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice» «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice».start 4 = true ∧
     ¬ Accepted «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice» ∧
@@ -5508,6 +6371,28 @@ theorem verdicts :
     «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed».refused,
     «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed».rejected,
     «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken».accepted,
+    «a_push_needs_a_proof_of_room».«push_at_cap».refused,
+    «a_push_needs_a_proof_of_room».«push_at_cap».rejected,
+    «a_push_needs_a_proof_of_room».«push_below_cap».accepted,
+    «an_element_hole_does_not_live_across_a_call».«call_in_hole».refused,
+    «an_element_hole_does_not_live_across_a_call».«call_in_hole».rejected,
+    «an_element_hole_does_not_live_across_a_call».«refilled_in_place».accepted,
+    «a_pointer_to_a_popped_element_is_stale».«walk_before_pop».accepted,
+    «a_raw_data_store_is_refused».«smaller_block».refused,
+    «a_raw_data_store_is_refused».«smaller_block».rejected,
+    «a_sub_field_hole_hides_every_element».«read_in_hole».refused,
+    «a_sub_field_hole_hides_every_element».«read_in_hole».rejected,
+    «a_sub_field_hole_hides_every_element».«read_after_refill».accepted,
+    «an_install_with_live_elements_is_refused».«install_len_4».refused,
+    «an_install_with_live_elements_is_refused».«install_len_4».rejected,
+    «an_install_with_live_elements_is_refused».«install_len_0».accepted,
+    «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole».refused,
+    «a_hole_is_one_element_refilled_whole_in_its_block».«second_hole».rejected,
+    «a_hole_is_one_element_refilled_whole_in_its_block».«part_written».refused,
+    «a_hole_is_one_element_refilled_whole_in_its_block».«part_written».rejected,
+    «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge».refused,
+    «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge».rejected,
+    «a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole».accepted,
     «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_ok».accepted,
     «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice».refused,
     «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice».rejected,
