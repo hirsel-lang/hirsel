@@ -43,14 +43,12 @@ pub fn parse_int(s: String, base: u32) -> Result[i64, ParseError] noalloc {
         9223372036854775807
     }
     let m = digits(b, start, n, base, limit)?
-    if !negative {
-        Ok(int.narrow(m))
-    } else if m == 9223372036854775808 {
-        Ok(-9223372036854775808)
+    let signed: i64 = if negative {
+        int.truncate(int.wrapping_neg(m))
     } else {
-        let x: i64 = int.narrow(m)
-        Ok(-x)
+        int.truncate(m)
     }
+    Ok(signed)
 }
 
 /// Reads ASCII decimal digits in b[start .. end] up to limit. An empty span
@@ -66,7 +64,7 @@ pub fn parse_decimal_span(
     if start > end {
         return Error(Invalid(start))
     }
-    digits(b, start, end, 10, limit)
+    digits_decimal(b, start, end, limit)
 }
 
 // The greatest magnitude for each decimal digit count that always fits u64.
@@ -80,7 +78,121 @@ fn decimal_maxima() -> Inline[u64, 20] noalloc {
     maxima
 }
 
-fn digits(
+cold fn first_non_digit(b: Bytes, start: u64, end: u64) -> u64 noalloc {
+    for i in start .. end {
+        if int.wrapping_sub(b[i], b'0') >= 10 {
+            return i
+        }
+    }
+    start
+}
+
+// Parse 8 ASCII decimal digits at b[at..at+8] via branchless SWAR.
+// Returns Some(value) in 0..=99_999_999, or None if any byte is not '0'..='9'.
+fn parse_decimal_8(b: Bytes, at: u64) -> Option[u64] noalloc {
+    let w: u64 = list.word_le(b, at)
+    let low = w & 0x0F0F0F0F0F0F0F0F
+    let bad = ((w & 0xF0F0F0F0F0F0F0F0) ^ 0x3030303030303030)
+        | (int.wrapping_add(low, 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0)
+    if bad != 0 {
+        return None
+    }
+    let pairs = (int.wrapping_mul(low, 2561) >> 8) & 0x00FF00FF00FF00FF
+    let quads = (int.wrapping_mul(pairs, 6553601) >> 16) & 0x0000FFFF0000FFFF
+    Some(int.wrapping_mul(quads, 0x0000271000000001) >> 32)
+}
+
+// Parse 4 ASCII decimal digits at b[at..at+4] via branchless SWAR.
+fn parse_decimal_4(b: Bytes, at: u64) -> Option[u64] noalloc {
+    let w: u32 = list.word_le(b, at)
+    let low: u32 = w & 0x0F0F0F0F
+    let bad: u32 = ((w & 0xF0F0F0F0) ^ 0x30303030)
+        | (int.wrapping_add(low, 0x06060606) & 0xF0F0F0F0)
+    if bad != 0 {
+        return None
+    }
+    let pairs: u32 = (int.wrapping_mul(low, 2561) >> 8) & 0x00FF00FF
+    let quad: u32 = int.wrapping_mul(pairs, 6553601) >> 16
+    Some(int.widen(quad))
+}
+
+fn digits_decimal(b: Bytes, start: u64, end: u64, limit: u64) -> Result[u64, ParseError] noalloc {
+    let len = end - start
+    if len == 0 {
+        return Ok(0)
+    }
+    if len == 1 {
+        let d = int.wrapping_sub(b[start], b'0')
+        if d >= 10 {
+            return Error(Invalid(start))
+        }
+        let v: u64 = int.widen(d)
+        if v > limit {
+            return Error(OutOfRange)
+        }
+        return Ok(v)
+    }
+    if len <= 18 && DECIMAL_MAX[len] <= limit {
+        let mut i = start
+        let mut v: u64 = 0
+        while end - i >= 8 {
+            let Some(oct) = parse_decimal_8(b, i) else {
+                return Error(Invalid(first_non_digit(b, i, i + 8)))
+            }
+            v = int.wrapping_add(int.wrapping_mul(v, 100000000), oct)
+            i += 8
+        }
+        if end - i >= 4 {
+            let Some(quad) = parse_decimal_4(b, i) else {
+                return Error(Invalid(first_non_digit(b, i, i + 4)))
+            }
+            v = int.wrapping_add(int.wrapping_mul(v, 10000), quad)
+            i += 4
+        }
+        while i < end {
+            let d = int.wrapping_sub(b[i], b'0')
+            if d >= 10 {
+                return Error(Invalid(i))
+            }
+            v = int.wrapping_add(int.wrapping_mul(v, 10), int.widen(d))
+            i += 1
+        }
+        return Ok(v)
+    }
+    // 19 digits with limit >= 10^18 - 1 (covers all 19-digit i64 and u64 values):
+    // the first 18 digits never exceed limit, and the 19-digit total never wraps u64.
+    if len == 19 && limit >= 999999999999999999 {
+        let Some(v0) = parse_decimal_8(b, start) else {
+            return Error(Invalid(first_non_digit(b, start, start + 8)))
+        }
+        let Some(v1) = parse_decimal_8(b, start + 8) else {
+            return Error(Invalid(first_non_digit(b, start + 8, start + 16)))
+        }
+        let d16 = int.wrapping_sub(b[start + 16], b'0')
+        if d16 >= 10 {
+            return Error(Invalid(start + 16))
+        }
+        let d17 = int.wrapping_sub(b[start + 17], b'0')
+        if d17 >= 10 {
+            return Error(Invalid(start + 17))
+        }
+        let d18 = int.wrapping_sub(b[start + 18], b'0')
+        if d18 >= 10 {
+            return Error(Invalid(start + 18))
+        }
+        let prefix16 = int.wrapping_add(int.wrapping_mul(v0, 100000000), v1)
+        let tail2: u64 = int.widen(d16) * 10 + int.widen(d17)
+        let prefix18 = int.wrapping_add(int.wrapping_mul(prefix16, 100), tail2)
+        let total = int.wrapping_add(int.wrapping_mul(prefix18, 10), int.widen(d18))
+        if total > limit {
+            return Error(OutOfRange)
+        }
+        return Ok(total)
+    }
+    digits_radix(b, start, end, 10, limit)
+}
+
+cold fn digits_radix(
     b: Bytes,
     start: u64,
     end: u64,
@@ -88,16 +200,6 @@ fn digits(
     limit: u64,
 ) -> Result[u64, ParseError] noalloc {
     let mut v: u64 = 0
-    let len = end - start
-    if base == 10 && len < 20 && DECIMAL_MAX[len] <= limit {
-        for i in start .. end {
-            let Some(d) = int.ascii_digit(b[i], 10) else {
-                return Error(Invalid(i))
-            }
-            v = int.wrapping_add(int.wrapping_mul(v, 10), int.widen(d))
-        }
-        return Ok(v)
-    }
     for i in start .. end {
         let Some(d) = int.ascii_digit(b[i], base) else {
             return Error(Invalid(i))
@@ -108,6 +210,20 @@ fn digits(
         v = next
     }
     Ok(v)
+}
+
+fn digits(
+    b: Bytes,
+    start: u64,
+    end: u64,
+    base: u32,
+    limit: u64,
+) -> Result[u64, ParseError] noalloc {
+    if base == 10 {
+        digits_decimal(b, start, end, limit)
+    } else {
+        digits_radix(b, start, end, base, limit)
+    }
 }
 
 /// Whether the byte b is b'0'..=b'9' (Rust u8::is_ascii_digit); char.is_ascii_digit is the
