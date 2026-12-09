@@ -161,7 +161,19 @@ fn reverse(data: Bytes) -> Result[Reverse, ZstdError] noalloc {
 
 // A high-aligned 64-bit reservoir. Each input byte is loaded only once;
 // the section end and stop bit are checked before any refill, including tails.
+// Away from the stream start one little-endian word load supplies every whole
+// byte that fits, the same bytes and order as the byte-at-a-time tail.
 fn refill(data: Bytes, mut b: Reverse) -> () noalloc {
+    if b.pos >= 8 {
+        let whole = (64 - b.valid) >> 3
+        if whole > 0 {
+            let w: u64 = list.word_le(data, b.pos - 8)
+            b.buffer = b.buffer | ((w >> (64 - 8 * whole)) << (64 - b.valid - 8 * whole))
+            b.pos -= whole
+            b.valid += 8 * whole
+        }
+        return
+    }
     while b.valid <= 56 && b.pos > 0 {
         b.pos -= 1
         let byte: u64 = int.widen(data[b.pos])
@@ -187,15 +199,25 @@ fn backward(data: Bytes, mut b: Reverse, n: u64) -> Result[u64, ZstdError] noall
     Ok(value)
 }
 
+// An unchecked read: the caller has checked n <= b.left and refilled to n bits.
+fn bits_unchecked(mut b: Reverse, n: u64) -> u64 noalloc {
+    let value = (b.buffer >> 1) >> (63 - n)
+    b.buffer = b.buffer << n
+    b.valid -= n
+    b.left -= n
+    value
+}
+
 // libzstd FSE_buildDTable_internal: -1 counts occupy the table's high end;
 // positive counts spread with the RFC step, then symbolNext builds each state.
 // A single positive count filling the table is valid (all entries use 0 bits).
 // `values` encodes normalized counts plus one (0 = -1, 1 = absent).
-fn build_fse(values: Weights, accuracy: u64) -> Result[Fse, ZstdError] noalloc {
+// The table is built in place after every check, so a refusal leaves it unchanged.
+fn build_fse(values: Weights, accuracy: u64, mut table: Fse) -> Result[(), ZstdError] noalloc {
     let size = 1u64 << accuracy
-    let mut symbols: Inline[u64, 512] = [0; 512]
+    let mut symbols: Inline[u8, 512] = [0; 512]
     let mut high = size
-    let mut next: Inline[u64, 256] = [0; 256]
+    let mut next: Inline[u16, 256] = [0; 256]
     let mut symbol: u64 = 0
     let mut total: u64 = 0
     while symbol < values.len {
@@ -205,11 +227,14 @@ fn build_fse(values: Weights, accuracy: u64) -> Result[Fse, ZstdError] noalloc {
                 return Error(Corrupt())
             }
             high -= 1
-            symbols[high] = symbol
+            symbols[high] = int.narrow(symbol)
             next[symbol] = 1
             total += 1
         } else if v > 1 {
-            next[symbol] = v - 1
+            if v - 1 > size {
+                return Error(Corrupt())
+            }
+            next[symbol] = int.narrow(v - 1)
             total += v - 1
         }
         symbol += 1
@@ -225,7 +250,7 @@ fn build_fse(values: Weights, accuracy: u64) -> Result[Fse, ZstdError] noalloc {
         if v > 1 {
             let mut i: u64 = 0
             while i < v - 1 {
-                symbols[position] = symbol
+                symbols[position] = int.narrow(symbol)
                 position = (position + step) & (size - 1)
                 while position >= high {
                     position = (position + step) & (size - 1)
@@ -238,17 +263,18 @@ fn build_fse(values: Weights, accuracy: u64) -> Result[Fse, ZstdError] noalloc {
     if position != 0 {
         return Error(Corrupt())
     }
-    let mut entries: Inline[u32, 512] = [0; 512]
     let mut i: u64 = 0
     while i < size {
-        let sym = symbols[i]
-        let state = next[sym]
+        let sym: u64 = int.widen(symbols[i])
+        let state: u64 = int.widen(next[sym])
         next[sym] += 1
         let bits = accuracy - log2(state)
-        entries[i] = int.narrow(sym | (bits << 8) | (((state << bits) - size) << 12))
+        table.entries[i] = int.narrow(sym | (bits << 8) | (((state << bits) - size) << 12))
         i += 1
     }
-    Ok(Fse(log: accuracy, present: true, entries: entries))
+    table.log = accuracy
+    table.present = true
+    Ok(())
 }
 
 // Zig Table.decode: variable-width probabilities, zero runs, then byte align.
@@ -257,7 +283,8 @@ fn read_fse(
     mut c: Cursor,
     max_symbols: u64,
     max_log: u64,
-) -> Result[Fse, ZstdError] noalloc {
+    mut table: Fse,
+) -> Result[(), ZstdError] noalloc {
     let chunk = list.slice(data, c.pos, list.len(data))
     let mut b = Bits(pos: 0, loaded: 0, buffer: 0, valid: 0)
     let accuracy = forward(chunk, mut b, 4)? + 5
@@ -310,14 +337,15 @@ fn read_fse(
         }
     }
     c.pos += (b.pos + 7) / 8
-    build_fse(values, accuracy)
+    build_fse(values, accuracy, mut table)
 }
 
 // Zig HuffmanTree.assignWeights: two interleaved FSE states. A state update
 // that crosses the bitstream end emits the other state's final symbol too.
 fn fse_weights(data: Bytes) -> Result[Weights, ZstdError] noalloc {
     let mut c = Cursor(pos: 0)
-    let decoding_table = read_fse(data, mut c, 256, 6)?
+    let mut decoding_table = empty_fse()
+    read_fse(data, mut c, 256, 6, mut decoding_table)?
     let stream = list.slice(data, c.pos, list.len(data))
     let mut b = reverse(stream)?
     let mut state = backward(stream, mut b, decoding_table.log)?
@@ -347,7 +375,8 @@ fn fse_weights(data: Bytes) -> Result[Weights, ZstdError] noalloc {
 // Zig HuffmanTree.build, with the RFC's exact power-of-two remainder check.
 // Weight ordering puts the longest codes first; each fills 2^(weight-1)
 // contiguous lookup entries. Table entries carry the consumed code length.
-fn build_huffman(initial_weights: Weights) -> Result[Huffman, ZstdError] noalloc {
+// The tree is built in place after every check, so a refusal leaves it unchanged.
+fn build_huffman(initial_weights: Weights, mut tree: Huffman) -> Result[(), ZstdError] noalloc {
     let mut weights = initial_weights
     let mut total: u64 = 0
     let mut i: u64 = 0
@@ -379,35 +408,43 @@ fn build_huffman(initial_weights: Weights) -> Result[Huffman, ZstdError] noalloc
     if count[1] < 2 || count[1] % 2 != 0 {
         return Error(Corrupt())
     }
-    let mut entries: Inline[u16, 2048] = [0; 2048]
-    let mut at: u64 = 0
+    // Symbols of one weight are contiguous in ascending order, lighter weights
+    // first, so each weight's first entry is the span of all lighter ones.
+    let mut next: Inline[u64, 12] = [0; 12]
     let mut weight: u64 = 1
+    let mut at: u64 = 0
     while weight <= accuracy {
-        i = 0
-        while i < weights.len {
-            if weights.values[i] == weight {
-                let n = 1u64 << (weight - 1)
-                let mut j: u64 = 0
-                while j < n {
-                    entries[at + j] = int.narrow((i << 4) | (accuracy + 1 - weight))
-                    j += 1
-                }
-                at += n
-            }
-            i += 1
-        }
+        next[weight] = at
+        at += count[weight] << (weight - 1)
         weight += 1
     }
-    Ok(Huffman(log: accuracy, entries: entries))
+    i = 0
+    while i < weights.len {
+        let w = weights.values[i]
+        if w > 0 {
+            let n = 1u64 << (w - 1)
+            let first = next[w]
+            let entry: u16 = int.narrow((i << 4) | (accuracy + 1 - w))
+            let mut j: u64 = 0
+            while j < n {
+                tree.entries[first + j] = entry
+                j += 1
+            }
+            next[w] = first + n
+        }
+        i += 1
+    }
+    tree.log = accuracy
+    Ok(())
 }
 
-fn read_huffman(data: Bytes, mut c: Cursor) -> Result[Huffman, ZstdError] noalloc {
+fn read_huffman(data: Bytes, mut c: Cursor, mut tree: Huffman) -> Result[(), ZstdError] noalloc {
     let header = word(data, mut c, 1)?
     if header < 128 {
         let start_compressed = section(data, mut c, header)?
         let compressed = list.slice(data, start_compressed, c.pos)
         let weights = fse_weights(compressed)?
-        return build_huffman(weights)
+        return build_huffman(weights, mut tree)
     }
     let n = header - 127
     let start_bytes = section(data, mut c, (n + 1) / 2)?
@@ -424,29 +461,71 @@ fn read_huffman(data: Bytes, mut c: Cursor) -> Result[Huffman, ZstdError] noallo
         weight_push(mut weights, w)
         i += 1
     }
-    build_huffman(weights)
+    build_huffman(weights, mut tree)
 }
 
-fn huffman_stream(data: Bytes, tree: Huffman, n: u64, mut out: List[u8]) -> Result[(), ZstdError] {
+fn huffman_symbol(data: Bytes, tree: Huffman, mut b: Reverse) -> Result[u8, ZstdError] noalloc {
+    if b.valid < tree.log {
+        refill(data, mut b)
+    }
+    let entry: u64 = int.widen(tree.entries[b.buffer >> (64 - tree.log)])
+    let bits = entry & 15
+    if bits == 0 || bits > b.left {
+        return Error(Corrupt())
+    }
+    b.left -= bits
+    b.valid -= bits
+    b.buffer = b.buffer << bits
+    Ok(int.truncate(entry >> 4))
+}
+
+// Decode out[lo..hi] in place; the caller sized out.
+fn huffman_stream(
+    data: Bytes,
+    tree: Huffman,
+    lo: u64,
+    hi: u64,
+    mut out: Bytes,
+) -> Result[(), ZstdError] noalloc {
     let mut b = reverse(data)?
-    let mut i: u64 = 0
-    while i < n {
-        if b.valid < tree.log {
-            refill(data, mut b)
-        }
-        let prefix = b.buffer >> (64 - tree.log)
-        let entry: u64 = int.widen(tree.entries[prefix])
-        let bits = entry & 15
-        if bits == 0 || bits > b.left {
-            return Error(Corrupt())
-        }
-        b.left -= bits
-        b.valid -= bits
-        b.buffer = b.buffer << bits
-        let _ = list.push(mut out, int.narrow(entry >> 4))
-        i += 1
+    for i in lo .. hi {
+        out[i] = huffman_symbol(data, tree, mut b)?
     }
     if b.left != 0 {
+        return Error(Corrupt())
+    }
+    Ok(())
+}
+
+// The four streams decode interleaved; every failure is Corrupt, so the
+// order in which streams fail is unobservable.
+fn huffman_four(
+    s1: Bytes,
+    s2: Bytes,
+    s3: Bytes,
+    s4: Bytes,
+    tree: Huffman,
+    quarter: u64,
+    size: u64,
+    mut out: Bytes,
+) -> Result[(), ZstdError] noalloc {
+    let mut b1 = reverse(s1)?
+    let mut b2 = reverse(s2)?
+    let mut b3 = reverse(s3)?
+    let mut b4 = reverse(s4)?
+    let last = size - 3 * quarter
+    for k in 0 .. last {
+        out[k] = huffman_symbol(s1, tree, mut b1)?
+        out[quarter + k] = huffman_symbol(s2, tree, mut b2)?
+        out[2 * quarter + k] = huffman_symbol(s3, tree, mut b3)?
+        out[3 * quarter + k] = huffman_symbol(s4, tree, mut b4)?
+    }
+    for k in last .. quarter {
+        out[k] = huffman_symbol(s1, tree, mut b1)?
+        out[quarter + k] = huffman_symbol(s2, tree, mut b2)?
+        out[2 * quarter + k] = huffman_symbol(s3, tree, mut b3)?
+    }
+    if b1.left != 0 || b2.left != 0 || b3.left != 0 || b4.left != 0 {
         return Error(Corrupt())
     }
     Ok(())
@@ -509,13 +588,14 @@ fn read_literals(
         let chunk = list.slice(data, start_bytes, c.pos)
         let mut at = Cursor(pos: 0)
         if kind == 2 {
-            tables.huffman = read_huffman(chunk, mut at)?
+            read_huffman(chunk, mut at, mut tables.huffman)?
         } else if tables.huffman.log == 0 {
             return Error(Corrupt())
         }
+        list.fill(mut out, size, 0)
         if format == 0 {
             let stream = list.slice(chunk, at.pos, list.len(chunk))
-            huffman_stream(stream, tables.huffman, size, mut out)?
+            huffman_stream(stream, tables.huffman, 0, size, mut out)?
         } else {
             if size < 6 {
                 return Error(Corrupt())
@@ -531,815 +611,10 @@ fn read_literals(
             let start_s3 = section(chunk, mut at, n3)?
             let s3 = list.slice(chunk, start_s3, at.pos)
             let s4 = list.slice(chunk, at.pos, list.len(chunk))
-            huffman_stream(s1, tables.huffman, quarter, mut out)?
-            huffman_stream(s2, tables.huffman, quarter, mut out)?
-            huffman_stream(s3, tables.huffman, quarter, mut out)?
-            huffman_stream(s4, tables.huffman, size - 3 * quarter, mut out)?
+            huffman_four(s1, s2, s3, s4, tables.huffman, quarter, size, mut out)?
         }
     }
     Ok(())
-}
-
-pkg fn predef_weights(which: u64) -> Weights noalloc {
-    // RFC 8878 default distributions, in Zig's count-plus-one representation.
-    if which == 0 {
-        Weights(
-            values: [
-                5,
-                4,
-                3,
-                3,
-                3,
-                3,
-                3,
-                3,
-                3,
-                3,
-                3,
-                3,
-                3,
-                2,
-                2,
-                2,
-                3,
-                3,
-                3,
-                3,
-                3,
-                3,
-                3,
-                3,
-                3,
-                4,
-                3,
-                2,
-                2,
-                2,
-                2,
-                2,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
-            len: 36,
-        )
-    } else if which == 1 {
-        Weights(
-            values: [
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                3,
-                3,
-                3,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
-            len: 29,
-        )
-    } else {
-        Weights(
-            values: [
-                2,
-                5,
-                4,
-                3,
-                3,
-                3,
-                3,
-                3,
-                3,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                2,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
-            len: 53,
-        )
-    }
-}
-
-fn predefined(which: u64) -> Result[Fse, ZstdError] noalloc {
-    build_fse(
-        predef_weights(which),
-        if which == 1 {
-            5u64
-        } else {
-            6u64
-        },
-    )
 }
 
 fn sequence_table(
@@ -1357,7 +632,13 @@ fn sequence_table(
         52u64
     }
     if mode == 0 {
-        decoding_table = predefined(which)?
+        decoding_table = if which == 0 {
+            PREDEF_LITERALS
+        } else if which == 1 {
+            PREDEF_OFFSETS
+        } else {
+            PREDEF_MATCHES
+        }
     } else if mode == 1 {
         let symbol = word(data, mut c, 1)?
         if symbol > max_symbol {
@@ -1367,7 +648,7 @@ fn sequence_table(
         decoding_table.present = true
         decoding_table.entries[0] = int.narrow(symbol)
     } else if mode == 2 {
-        decoding_table = read_fse(
+        read_fse(
             data,
             mut c,
             max_symbol + 1,
@@ -1376,6 +657,7 @@ fn sequence_table(
             } else {
                 9u64
             },
+            mut decoding_table,
         )?
     } else if !decoding_table.present {
         return Error(Corrupt())
@@ -1383,217 +665,19 @@ fn sequence_table(
     Ok(())
 }
 
-pkg const LL_BASE: Inline[
-    u64,
-    36,
-] = [
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    8,
-    9,
-    10,
-    11,
-    12,
-    13,
-    14,
-    15,
-    16,
-    18,
-    20,
-    22,
-    24,
-    28,
-    32,
-    40,
-    48,
-    64,
-    128,
-    256,
-    512,
-    1024,
-    2048,
-    4096,
-    8192,
-    16384,
-    32768,
-    65536,
-]
-
-pkg const LL_BITS: Inline[
-    u64,
-    36,
-] = [
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    1,
-    1,
-    1,
-    1,
-    2,
-    2,
-    3,
-    3,
-    4,
-    6,
-    7,
-    8,
-    9,
-    10,
-    11,
-    12,
-    13,
-    14,
-    15,
-    16,
-]
-
-pkg const ML_BASE: Inline[
-    u64,
-    53,
-] = [
-    3,
-    4,
-    5,
-    6,
-    7,
-    8,
-    9,
-    10,
-    11,
-    12,
-    13,
-    14,
-    15,
-    16,
-    17,
-    18,
-    19,
-    20,
-    21,
-    22,
-    23,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-    30,
-    31,
-    32,
-    33,
-    34,
-    35,
-    37,
-    39,
-    41,
-    43,
-    47,
-    51,
-    59,
-    67,
-    83,
-    99,
-    131,
-    259,
-    515,
-    1027,
-    2051,
-    4099,
-    8195,
-    16387,
-    32771,
-    65539,
-]
-
-pkg const ML_BITS: Inline[
-    u64,
-    53,
-] = [
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    1,
-    1,
-    1,
-    1,
-    2,
-    2,
-    3,
-    3,
-    4,
-    4,
-    5,
-    7,
-    8,
-    9,
-    10,
-    11,
-    12,
-    13,
-    14,
-    15,
-    16,
-]
-
 // Zig Decode.nextSequence: zero literals shift repeat codes by one; code 3
 // then means repeat[0]-1. The repeats survive all blocks, including raw/RLE.
-fn offset(value: u64, literal_length: u64, mut t: Tables) -> Result[u64, ZstdError] noalloc {
+fn offset(
+    value: u64,
+    literal_length: u64,
+    mut repeats: Inline[u64, 3],
+) -> Result[u64, ZstdError] noalloc {
     let mut distance: u64 = 0
     if value > 3 {
         distance = value - 3
-        t.repeats[2] = t.repeats[1]
-        t.repeats[1] = t.repeats[0]
-        t.repeats[0] = distance
+        repeats[2] = repeats[1]
+        repeats[1] = repeats[0]
+        repeats[0] = distance
     } else {
         let index = if literal_length == 0 {
             value
@@ -1601,22 +685,22 @@ fn offset(value: u64, literal_length: u64, mut t: Tables) -> Result[u64, ZstdErr
             value - 1
         }
         if index == 3 {
-            if t.repeats[0] <= 1 {
+            if repeats[0] <= 1 {
                 return Error(Corrupt())
             }
-            distance = t.repeats[0] - 1
-            t.repeats[2] = t.repeats[1]
-            t.repeats[1] = t.repeats[0]
-            t.repeats[0] = distance
+            distance = repeats[0] - 1
+            repeats[2] = repeats[1]
+            repeats[1] = repeats[0]
+            repeats[0] = distance
         } else {
-            distance = t.repeats[index]
+            distance = repeats[index]
             if index == 2 {
-                t.repeats[2] = t.repeats[1]
+                repeats[2] = repeats[1]
             }
             if index > 0 {
-                t.repeats[1] = t.repeats[0]
+                repeats[1] = repeats[0]
             }
-            t.repeats[0] = distance
+            repeats[0] = distance
         }
     }
     if distance == 0 {
@@ -1634,10 +718,10 @@ fn parse_dictionary(data: Bytes, mut c: Cursor, mut t: Tables) -> Result[u64, Zs
     if id == 0 {
         return Error(Corrupt())
     }
-    t.huffman = read_huffman(data, mut c)?
-    t.offsets = read_fse(data, mut c, 32, 8)?
-    t.matches = read_fse(data, mut c, 53, 9)?
-    t.literals = read_fse(data, mut c, 36, 9)?
+    read_huffman(data, mut c, mut t.huffman)?
+    read_fse(data, mut c, 32, 8, mut t.offsets)?
+    read_fse(data, mut c, 53, 9, mut t.matches)?
+    read_fse(data, mut c, 36, 9, mut t.literals)?
     let r1 = word(data, mut c, 4)?
     let r2 = word(data, mut c, 4)?
     let r3 = word(data, mut c, 4)?
@@ -1856,9 +940,12 @@ type Frame: send {
     last: bool
 }
 
+// pending stays filled to its capacity; its first `filled` bytes are the
+// current block's output, so copies write by index and may overrun by a word.
 type Scratch: send {
     history: Bytes,
     pending: Bytes,
+    filled: u64,
     literals: Bytes,
     tables: List[Tables]
 }
@@ -1899,6 +986,9 @@ fn reserve_buffers(mut d: DecodeState, window: u64, output: u64) {
     let decoded_block = smaller(block_size, output)
     list.reserve(mut d.scratch.history, smaller(window, output))
     list.reserve(mut d.scratch.pending, decoded_block)
+    let spare = list.capacity(d.scratch.pending)
+    let _ = list.fill_within(mut d.scratch.pending, spare, 0)
+    d.scratch.filled = 0
     list.reserve(mut d.scratch.literals, decoded_block)
     list.reserve(
         mut d.payload,
@@ -1924,6 +1014,7 @@ fn decode_state(max_window: u64, max_output: u64, reserve_on_header: bool) -> De
     let scratch = Scratch(
         history: list.new(),
         pending: list.new(),
+        filled: 0,
         literals: list.new(),
         tables: take tables,
     )
@@ -1956,31 +1047,55 @@ pub fn decoder(max_window: u64, max_output: u64, take dict: Option[Dictionary]) 
     Decoder(state: decode_state(max_window, max_output, false), dict: take saved)
 }
 
-fn emit(mut f: Frame, mut s: Scratch, value: u8) {
-    let _ = list.push(mut s.pending, value)
-    f.size += 1
-}
-
 // Keep the previous block's history while expanding the new block. This
 // lets a match cross from a dictionary into the initial frame prefix even
-// if its distance exceeds the rolling window.
+// if its distance exceeds the rolling window. Position q lives at slot
+// q % window; the ring is written in at most two runs.
 fn remember(f: Frame, mut s: Scratch) {
-    let n = list.len(s.pending)
-    let start = f.size - n
-    for i in 0 .. n {
-        let slot = (start + i) % f.window
-        let value = s.pending[i]
-        if list.len(s.history) == slot {
-            let _ = list.push(mut s.history, value)
+    let n = s.filled
+    if n == 0 {
+        return
+    }
+    let skip = if n > f.window {
+        n - f.window
+    } else {
+        0u64
+    }
+    let mut from = skip
+    let mut slot = (f.size - n + skip) % f.window
+    while from < n {
+        let run = smaller(n - from, f.window - slot)
+        let source = list.slice(s.pending, from, from + run)
+        let have = list.len(s.history)
+        if slot + run <= have {
+            list.copy_from_slice(mut s.history, slot, source)
+        } else if slot == have {
+            list.append(mut s.history, source)
         } else {
-            s.history[slot] = value
+            let head = have - slot
+            list.copy_from_slice(mut s.history, slot, list.slice(s.pending, from, from + head))
+            list.append(mut s.history, list.slice(s.pending, from + head, from + run))
         }
+        from += run
+        slot = 0
     }
 }
 
-fn emit_literals(mut f: Frame, mut s: Scratch, lo: u64, hi: u64) {
-    let _ = list.append(mut s.pending, list.slice(s.literals, lo, hi))
-    f.size += hi - lo
+fn emit_literals(mut f: Frame, mut s: Scratch, lo: u64, hi: u64) noalloc {
+    let n = hi - lo
+    let dst = s.filled
+    if hi + 8 <= list.len(s.literals) && dst + n + 8 <= list.len(s.pending) {
+        let mut i: u64 = 0
+        while i < n {
+            let w: u64 = list.word_le(s.literals, lo + i)
+            list.set_word_le(mut s.pending, dst + i, w)
+            i += 8
+        }
+    } else {
+        list.copy_from_slice(mut s.pending, dst, list.slice(s.literals, lo, hi))
+    }
+    s.filled += n
+    f.size += n
 }
 
 fn emit_match(
@@ -1989,7 +1104,7 @@ fn emit_match(
     distance: u64,
     n: u64,
     dict: Bytes,
-) -> Result[(), ZstdError] {
+) -> Result[(), ZstdError] noalloc {
     let dictionary_size = list.len(dict)
     // RFC 8878 §5 keeps the dictionary available through exactly Window_Size.
     if distance > f.size {
@@ -1999,26 +1114,55 @@ fn emit_match(
     } else if distance > f.window {
         return Error(Corrupt())
     }
-    let start = f.size - list.len(s.pending)
-    if distance <= f.size && f.size - distance >= start {
-        // The whole match reads this block's own output.
-        for i in f.size - distance - start .. f.size - distance - start + n {
-            let byte = s.pending[i]
-            let _ = list.push(mut s.pending, byte)
+    let start = f.size - s.filled
+    let mut left = n
+    // The part before this block reads the dictionary, then the history ring.
+    while left > 0 && (distance > f.size || f.size - distance < start) {
+        let run = if distance > f.size {
+            let back = distance - f.size
+            let run = smaller(left, back)
+            let from = dictionary_size - back
+            list.copy_from_slice(mut s.pending, s.filled, list.slice(dict, from, from + run))
+            run
+        } else {
+            let at = f.size - distance
+            let slot = at % f.window
+            let run = smaller(smaller(left, f.window - slot), start - at)
+            list.copy_from_slice(mut s.pending, s.filled, list.slice(s.history, slot, slot + run))
+            run
         }
-        f.size += n
+        s.filled += run
+        f.size += run
+        left -= run
+    }
+    if left == 0 {
         return Ok(())
     }
-    for i in 0 .. n {
-        let byte = if distance > f.size {
-            dict[dictionary_size - (distance - f.size)]
-        } else if f.size - distance >= start {
-            s.pending[f.size - distance - start]
-        } else {
-            s.history[(f.size - distance) % f.window]
+    // The rest reads this block's own output, possibly bytes it writes itself.
+    let src = f.size - distance - start
+    let dst = s.filled
+    if distance >= 8 && dst + left + 8 <= list.len(s.pending) {
+        // Each word reads only bytes at least 8 behind the write.
+        let mut i: u64 = 0
+        while i < left {
+            let w: u64 = list.word_le(s.pending, src + i)
+            list.set_word_le(mut s.pending, dst + i, w)
+            i += 8
         }
-        emit(mut f, mut s, byte)
+    } else if distance >= left {
+        list.copy_within(mut s.pending, src, dst, left)
+    } else {
+        // A copy of a whole number of periods continues the period.
+        list.copy_within(mut s.pending, src, dst, distance)
+        let mut done = distance
+        while done < left {
+            let k = smaller(done, left - done)
+            list.copy_within(mut s.pending, src, dst + done, k)
+            done += k
+        }
     }
+    s.filled += left
+    f.size += left
     Ok(())
 }
 
@@ -2075,6 +1219,14 @@ fn compressed_block(
         let mut ll = backward(stream, mut b, s.tables[0].literals.log)?
         let mut off_state = backward(stream, mut b, s.tables[0].offsets.log)?
         let mut ml = backward(stream, mut b, s.tables[0].matches.log)?
+        let mut repeats = s.tables[0].repeats
+        // check_room passes whenever the block stays under all three limits,
+        // since this block started at f.size - s.filled.
+        let start = f.size - s.filled
+        let mut limit = smaller(smaller(f.window, BLOCK_LIMIT), room)
+        if let Some(size) = f.declared {
+            limit = smaller(limit, size - start)
+        }
         for i in 0 .. count {
             let l: u64 = int.widen(s.tables[0].literals.entries[ll])
             let o: u64 = int.widen(s.tables[0].offsets.entries[off_state])
@@ -2088,11 +1240,13 @@ fn compressed_block(
             let off = (1u64 << oc) + backward(stream, mut b, oc)?
             let match_length = ML_BASE[mc] + backward(stream, mut b, ML_BITS[mc])?
             let literal_length = LL_BASE[lc] + backward(stream, mut b, LL_BITS[lc])?
-            let distance = offset(off, literal_length, mut s.tables[0])?
+            let distance = offset(off, literal_length, mut repeats)?
             if literal_length > list.len(s.literals) - used {
                 return Error(Corrupt())
             }
-            check_room(f, list.len(s.pending), literal_length + match_length, room)?
+            if s.filled + literal_length + match_length > limit {
+                check_room(f, s.filled, literal_length + match_length, room)?
+            }
             emit_literals(mut f, mut s, used, used + literal_length)
             used += literal_length
             emit_match(mut f, mut s, distance, match_length, dict)?
@@ -2102,6 +1256,7 @@ fn compressed_block(
                 off_state = (o >> 12) + backward(stream, mut b, (o >> 8) & 15)?
             }
         }
+        s.tables[0].repeats = repeats
         if b.left != 0 {
             return Error(Corrupt())
         }
@@ -2109,7 +1264,7 @@ fn compressed_block(
         return Error(Corrupt())
     }
     let end = list.len(s.literals)
-    check_room(f, list.len(s.pending), end - used, room)?
+    check_room(f, s.filled, end - used, room)?
     emit_literals(mut f, mut s, used, end)
     Ok(())
 }
@@ -2137,22 +1292,22 @@ fn block(
     } else {
         check_room(d.frame, 0, size, room)?
         if kind == 0 {
-            for b in d.payload {
-                emit(mut d.frame, mut d.scratch, b)
-            }
+            list.copy_from_slice(mut d.scratch.pending, 0, d.payload)
         } else if size != 0 {
-            let byte = d.payload[0]
-            for i in 0 .. size {
-                emit(mut d.frame, mut d.scratch, byte)
-            }
+            list.fill_slice(mut d.scratch.pending, 0, size, d.payload[0])
         }
+        d.scratch.filled = size
+        d.frame.size += size
     }
-    remember(d.frame, mut d.scratch)
+    // Only a later block of this frame reads the history.
+    if !d.frame.last {
+        remember(d.frame, mut d.scratch)
+    }
     list.clear(mut d.payload)
-    let n = list.len(d.scratch.pending)
+    let n = d.scratch.filled
     d.total += n
     if d.frame.checksum {
-        xxh_add(mut d.frame.hash, d.scratch.pending)
+        xxh_add(mut d.frame.hash, list.slice(d.scratch.pending, 0, n))
     }
     d.phase = Flush()
     Ok(())
@@ -2222,8 +1377,13 @@ fn frame_header(mut d: DecodeState, dict: Option[View[DictionaryState]]) -> Resu
             if id != 0 {
                 return Error(Corrupt())
             }
-            let t = empty_tables()
-            d.scratch.tables[0] = t
+            // Stale entries are unreachable: a table is read only once present
+            // or rebuilt, and treeless literals need a nonzero Huffman log.
+            d.scratch.tables[0].literals.present = false
+            d.scratch.tables[0].offsets.present = false
+            d.scratch.tables[0].matches.present = false
+            d.scratch.tables[0].huffman.log = 0
+            d.scratch.tables[0].repeats = [1, 4, 8]
         },
     }
     if d.reserve_on_header {
@@ -2349,14 +1509,14 @@ fn advance(
             block(mut d, kind, size, dict)?
         },
         Flush() => {
-            let end = list.len(d.scratch.pending)
+            let end = d.scratch.filled
             let n = smaller(end - d.flushed, limit - list.len(out))
             let _ = list.append(mut out, list.slice(d.scratch.pending, d.flushed, d.flushed + n))
             d.flushed += n
             if d.flushed != end {
                 return Ok(Some(NeedOutput()))
             }
-            list.clear(mut d.scratch.pending)
+            d.scratch.filled = 0
             d.flushed = 0
             if !d.frame.last {
                 d.phase = BlockHeader()
