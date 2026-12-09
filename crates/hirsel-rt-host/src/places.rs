@@ -61,6 +61,8 @@ mod link;
 #[cfg(feature = "unit-check")]
 mod link_check;
 mod wire;
+#[cfg(feature = "unit-check")]
+mod wire_check;
 pub use bound::hirsel_core_child_call;
 use call::{Call, Outgoing};
 #[cfg(all(feature = "unit-check", feature = "record"))]
@@ -68,11 +70,17 @@ pub use fork::check_cut_recording_refusal;
 #[cfg(feature = "unit-check")]
 pub use fork::check_management_reply_shapes;
 #[cfg(feature = "unit-check")]
-pub use link_check::{check_link_carriers, check_numbered_exchanges};
+pub use link_check::{
+    check_dropped_tier0_offer_answers_gone, check_link_carriers, check_numbered_exchanges,
+};
 pub use wire::{
     hirsel_core_place_link_accept, hirsel_core_place_link_open, hirsel_core_place_link_recv,
     hirsel_core_place_link_send,
 };
+#[cfg(feature = "unit-check")]
+pub use wire_check::check_link_ops_225_to_228;
+#[cfg(all(feature = "unit-check", feature = "record"))]
+pub use wire_check::check_link_ops_recording_refusal;
 
 type Answer = (u8, Vec<u8>);
 

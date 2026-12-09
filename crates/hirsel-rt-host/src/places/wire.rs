@@ -209,7 +209,7 @@ unsafe fn lookup(
     host: &str,
     site: u64,
 ) -> Result<Result<IpAddr, Outcome>, u8> {
-    let mut found: Vec<MaybeUninit<Ip>> = Vec::with_capacity(LOOKUP);
+    let mut found: [MaybeUninit<Ip>; LOOKUP] = [MaybeUninit::uninit(); LOOKUP];
     unsafe {
         let mut resolve = ResolveRequest {
             network: NetworkRequest {
@@ -472,7 +472,7 @@ pub unsafe extern "C" fn hirsel_core_place_link_accept(
             return status(UNAVAILABLE);
         };
         let end = match offer.carried {
-            link::Carried::Token(token) => carrier::meet(token, false),
+            link::Carried::Token(token) => carrier::meet(token.claim(), false),
             link::Carried::Socket(fd) => carrier::pump(fd),
         };
         let mut reply = Vec::with_capacity(8 + 1 + 8 + 42);

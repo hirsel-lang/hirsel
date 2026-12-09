@@ -37,8 +37,8 @@ impl Waiter {
     }
 
     /// Answer with the descriptor that rode on the answer; a waiter that stopped waiting
-    /// closes it.
-    fn finish_carrying(self, answer: Answer, carried: Option<OwnedFd>) {
+    /// closes it. Returns whether the answer was delivered to a live waiter.
+    fn finish_carrying(self, answer: Answer, carried: Option<OwnedFd>) -> bool {
         let mut state = self
             .completion
             .0
@@ -52,6 +52,9 @@ impl Waiter {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = carried;
             outside.complete(self.token);
+            true
+        } else {
+            false
         }
     }
 }
@@ -64,9 +67,34 @@ pub(super) enum Source {
     Host,
 }
 
+/// A Tier 0 token on an unaccepted offer. Dropping it before [`Self::claim`] notifies any
+/// waiting opener (or records abandonment) so it hears `Gone` immediately.
+pub(super) struct OfferedToken {
+    token: Option<[u8; 16]>,
+}
+
+impl OfferedToken {
+    pub(super) fn new(token: [u8; 16]) -> Self {
+        Self { token: Some(token) }
+    }
+
+    pub(super) fn claim(mut self) -> [u8; 16] {
+        #[expect(clippy::unwrap_used, reason = "claim consumes OfferedToken once")]
+        self.token.take().unwrap()
+    }
+}
+
+impl Drop for OfferedToken {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            super::carrier::abandon(token);
+        }
+    }
+}
+
 /// How an offered link reaches this run.
 pub(super) enum Carried {
-    Token([u8; 16]),
+    Token(OfferedToken),
     Socket(OwnedFd),
 }
 
@@ -411,7 +439,9 @@ impl Link {
                     return None;
                 };
                 let carried = match (carrier, fd) {
-                    (exchange::Carrier::Tier0(token), None) => Carried::Token(token),
+                    (exchange::Carrier::Tier0(token), None) => {
+                        Carried::Token(OfferedToken::new(token))
+                    }
                     (exchange::Carrier::Tier1, Some(fd)) => Carried::Socket(fd),
                     _ => return None,
                 };
@@ -436,19 +466,25 @@ impl Link {
     }
 
     /// Queue an offer for the next accept. Offer ids rise; an offer past the queue bound
-    /// is dropped, closing its carrier.
+    /// is dropped outside the lock, closing its carrier or abandoning its Tier 0 token.
     fn offered(&self, id: NonZeroU64, offer: Offered) -> Option<()> {
-        let mut state = self.lock();
-        if id.get() <= state.last_offer {
-            return None;
-        }
-        state.last_offer = id.get();
-        if state.offers.len() < exchange::SourceWindow::DEFAULT.get() as usize {
-            state.offers.push_back(offer);
-            if let Some(acceptor) = state.acceptor.take() {
-                acceptor.finish((0, Vec::new()));
+        let mut dropped = None;
+        {
+            let mut state = self.lock();
+            if id.get() <= state.last_offer {
+                return None;
+            }
+            state.last_offer = id.get();
+            if state.offers.len() < exchange::SourceWindow::DEFAULT.get() as usize {
+                state.offers.push_back(offer);
+                if let Some(acceptor) = state.acceptor.take() {
+                    acceptor.finish((0, Vec::new()));
+                }
+            } else {
+                dropped = Some(offer);
             }
         }
+        drop(dropped);
         Some(())
     }
 
@@ -457,22 +493,36 @@ impl Link {
     /// same lock that stops the writer. A link answer must be `valid_link_reply` and carry
     /// one descriptor exactly when it is Tier 1; any other answer carries none.
     fn answered(&self, id: NonZeroU64, reply: &[u8], fd: Option<OwnedFd>) -> Option<()> {
-        let mut state = self.lock();
-        let flight = state.flights.get(&id.get())?;
-        if !flight.sent {
-            return None;
-        }
-        let tier1 = matches!(reply, [0, 2, ..]);
-        if flight.link {
-            if !exchange::valid_link_reply(reply) || tier1 != fd.is_some() {
+        let abandoned = {
+            let mut state = self.lock();
+            let flight = state.flights.get(&id.get())?;
+            if !flight.sent {
                 return None;
             }
-        } else if fd.is_some() {
-            return None;
-        }
-        let flight = state.flights.remove(&id.get())?;
-        if let Some(waiter) = flight.waiter {
-            waiter.finish_carrying((reply[0], reply[1..].to_vec()), fd);
+            let tier1 = matches!(reply, [0, 2, ..]);
+            if flight.link {
+                if !exchange::valid_link_reply(reply) || tier1 != fd.is_some() {
+                    return None;
+                }
+            } else if fd.is_some() {
+                return None;
+            }
+            let flight = state.flights.remove(&id.get())?;
+            let delivered = flight
+                .waiter
+                .is_some_and(|w| w.finish_carrying((reply[0], reply[1..].to_vec()), fd));
+            if flight.link
+                && !delivered
+                && let [0, 1, rest @ ..] = reply
+                && rest.len() == 24
+            {
+                rest[8..].try_into().ok()
+            } else {
+                None
+            }
+        };
+        if let Some(token) = abandoned {
+            super::carrier::abandon(token);
         }
         Some(())
     }

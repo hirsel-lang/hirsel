@@ -242,6 +242,21 @@ fn link_answers_and_offers_carry_their_carriers() -> std::io::Result<()> {
 }
 
 #[test]
+fn dropped_tier0_offer_answers_gone_immediately() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_dropped_tier0_offer_answers_gone()
+}
+
+#[test]
+fn link_ops_225_to_228_translate_frame_gate_and_sequence_ordinals() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_link_ops_225_to_228()
+}
+
+#[test]
+fn link_ops_225_to_228_refuse_under_recording_before_side_effect() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_link_ops_recording_refusal(crate::tape::test_taped_provider())
+}
+
+#[test]
 fn packed_starts_bind_only_their_own_typed_entry_rights() {
     use hirsel_core_net::{CredGrant, SecretGrant, secret_rights::*};
     use hirsel_rt_host::secret::rights::EntryRights;

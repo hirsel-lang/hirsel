@@ -184,52 +184,121 @@ impl Endpoint {
     }
 }
 
-/// A half-met Tier 0 link: the side that arrived first, its peer's queues, and when.
+/// The state of a Tier 0 token waiting in [`MEETINGS`]: either one side arrived first and
+/// left the shared queues, or an unclaimed offer was dropped before the peer arrived.
+enum MeetingState {
+    Waiting {
+        opener: bool,
+        toward_opener: Arc<Queue>,
+        toward_holder: Arc<Queue>,
+    },
+    Abandoned,
+}
+
+/// A half-met or abandoned Tier 0 link and when it entered [`MEETINGS`].
 struct Meeting {
     token: [u8; 16],
-    opener: bool,
-    toward_opener: Arc<Queue>,
-    toward_holder: Arc<Queue>,
+    state: MeetingState,
     at: Instant,
 }
 
-/// Tier 0 tokens one side has claimed and the other has not, process-wide.
+/// Tier 0 tokens one side has claimed or abandoned and the other has not, process-wide.
 static MEETINGS: Mutex<Vec<Meeting>> = Mutex::new(Vec::new());
 
-/// The end of the Tier 0 link `token` for the opener or the holder. Whichever side comes
-/// first leaves the shared queues; the second takes them. A token left unclaimed past
-/// `MAX_TIMEOUT_MS` is dropped and its waiting side hears `Gone`; a side that claims the
-/// same token twice gets a closed end.
-pub(super) fn meet(token: [u8; 16], opener: bool) -> Endpoint {
-    let now = Instant::now();
+fn sweep_meetings(meetings: &mut Vec<Meeting>, now: Instant) {
     let limit = Duration::from_millis(u64::from(hirsel_core_ids::launch::exchange::MAX_TIMEOUT_MS));
-    let mut meetings = MEETINGS.lock().unwrap_or_else(PoisonError::into_inner);
     meetings.retain(|m| {
         let live = now.saturating_duration_since(m.at) < limit;
-        if !live {
-            m.toward_opener.close();
-            m.toward_holder.close();
+        if !live
+            && let MeetingState::Waiting {
+                toward_opener,
+                toward_holder,
+                ..
+            } = &m.state
+        {
+            toward_opener.close();
+            toward_holder.close();
         }
         live
     });
+}
+
+/// The end of the Tier 0 link `token` for the opener or the holder. Whichever side comes
+/// first leaves the shared queues; the second takes them. A token left unclaimed past
+/// `MAX_TIMEOUT_MS` is dropped and its waiting side hears `Gone`; a token whose offer was
+/// already abandoned or that the same side claims twice gets a closed end immediately.
+pub(super) fn meet(token: [u8; 16], opener: bool) -> Endpoint {
+    let now = Instant::now();
+    let mut meetings = MEETINGS.lock().unwrap_or_else(PoisonError::into_inner);
+    sweep_meetings(&mut meetings, now);
     let found = meetings.iter().position(|m| m.token == token);
     match found {
-        Some(at) if meetings[at].opener == opener => Endpoint::closed(),
-        Some(at) => {
-            let m = meetings.swap_remove(at);
-            side(opener, m.toward_opener, m.toward_holder)
-        }
+        Some(at) => match &meetings[at].state {
+            MeetingState::Abandoned => {
+                meetings.swap_remove(at);
+                Endpoint::closed()
+            }
+            MeetingState::Waiting {
+                opener: existing, ..
+            } if *existing == opener => Endpoint::closed(),
+            MeetingState::Waiting { .. } => {
+                let MeetingState::Waiting {
+                    toward_opener,
+                    toward_holder,
+                    ..
+                } = meetings.swap_remove(at).state
+                else {
+                    return Endpoint::closed();
+                };
+                side(opener, toward_opener, toward_holder)
+            }
+        },
         None => {
             let (toward_opener, toward_holder) = (Queue::new(), Queue::new());
             meetings.push(Meeting {
                 token,
-                opener,
-                toward_opener: toward_opener.clone(),
-                toward_holder: toward_holder.clone(),
+                state: MeetingState::Waiting {
+                    opener,
+                    toward_opener: toward_opener.clone(),
+                    toward_holder: toward_holder.clone(),
+                },
                 at: now,
             });
             side(opener, toward_opener, toward_holder)
         }
+    }
+}
+
+/// A Tier 0 offer (or cancelled open answer) was dropped before claiming `token`. If the
+/// peer is already waiting in [`MEETINGS`], close both directions immediately so it hears
+/// `Gone` without waiting for `MAX_TIMEOUT_MS`; otherwise record a tombstone so a peer
+/// that calls [`meet`] later gets an immediately closed end.
+pub(super) fn abandon(token: [u8; 16]) {
+    let now = Instant::now();
+    let waiting = {
+        let mut meetings = MEETINGS.lock().unwrap_or_else(PoisonError::into_inner);
+        sweep_meetings(&mut meetings, now);
+        if let Some(at) = meetings.iter().position(|m| m.token == token) {
+            match meetings.swap_remove(at).state {
+                MeetingState::Waiting {
+                    toward_opener,
+                    toward_holder,
+                    ..
+                } => Some((toward_opener, toward_holder)),
+                MeetingState::Abandoned => None,
+            }
+        } else {
+            meetings.push(Meeting {
+                token,
+                state: MeetingState::Abandoned,
+                at: now,
+            });
+            None
+        }
+    };
+    if let Some((toward_opener, toward_holder)) = waiting {
+        toward_opener.close();
+        toward_holder.close();
     }
 }
 

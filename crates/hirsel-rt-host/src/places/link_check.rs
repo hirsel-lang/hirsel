@@ -252,7 +252,7 @@ pub fn check_link_carriers() -> std::io::Result<()> {
             link::Accepted::Offer(link::Offered {
                 carried: link::Carried::Token(token),
                 ..
-            }) => tokens.push(token[0]),
+            }) => tokens.push(token.claim()[0]),
             link::Accepted::Parked => break completion,
             _ => panic!("an offer lost its carrier"),
         }
@@ -403,4 +403,167 @@ fn received(end: &super::carrier::Endpoint) -> Option<Vec<u8>> {
             }
         }
     }
+}
+
+/// Dropping an unclaimed Tier 0 offer notifies the opener with `Gone` immediately (without
+/// waiting for `MAX_TIMEOUT_MS`), whether the opener arrived first or after the drop, and
+/// whether the offer was dropped by queue overflow or by the link closing/dropping.
+#[expect(
+    clippy::unwrap_used,
+    reason = "a unit check stops at the first broken exchange"
+)]
+pub fn check_dropped_tier0_offer_answers_gone() -> std::io::Result<()> {
+    use super::carrier::{Taken, meet};
+    use exchange::{Carrier, Exchange, LinkKind, LinkSource, Message, SourceWindow};
+    use std::time::Duration;
+
+    let encode = |id: u64, message: Message<'_>| {
+        Exchange {
+            id: NonZeroU64::new(id).unwrap(),
+            message,
+        }
+        .encode()
+        .unwrap()
+    };
+    let wait_woken = |completion: &Completion| -> bool {
+        for _ in 0..200 {
+            if completion.0.lock().unwrap().1.is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    };
+    let waiter = |completion: &Arc<Completion>| link::Waiter {
+        completion: completion.clone(),
+        token: 0,
+    };
+    let birth = [b'c'; 41];
+    let offer = |token| Message::Offer {
+        kind: LinkKind::Wire,
+        carrier: Carrier::Tier0(token),
+        registration: 11,
+        source: LinkSource::Child(&birth),
+    };
+    let window = SourceWindow::DEFAULT.get() as u64;
+    let started = Instant::now();
+
+    // Case 1 & 2: overflow past `SourceWindow::DEFAULT` drops the offer.
+    let (client, mut peer) = UnixStream::pair()?;
+    let link = link::Link::start(client, SourceWindow::DEFAULT)?;
+    for n in 1..=window {
+        peer.write_all(&encode(n, offer([0xa0 + (n as u8 % 32); 16])))?;
+    }
+
+    // Case 1: opener meets and parks on `recv` BEFORE the overflow offer arrives & drops.
+    let token_opener_first = *b"drop-opener-1st!";
+    let opener = meet(token_opener_first, true);
+    let parked = Completion::new();
+    assert!(matches!(
+        opener.inbound.take(|| waiter(&parked)),
+        Taken::Parked
+    ));
+    peer.write_all(&encode(window + 1, offer(token_opener_first)))?;
+    assert!(
+        wait_woken(&parked),
+        "opener parked on Tier 0 recv was not woken when offer overflowed"
+    );
+    assert!(matches!(
+        opener.inbound.take(|| waiter(&Completion::new())),
+        Taken::Closed
+    ));
+    assert_eq!(opener.outbound.push(b"after drop".to_vec()), Err(3));
+
+    // Case 2: overflow offer is dropped BEFORE opener calls `meet`.
+    let token_drop_first = *b"drop-before-met!";
+    peer.write_all(&encode(window + 2, offer(token_drop_first)))?;
+    // Sync with the reader thread via a numbered `0c` round-trip.
+    let sync = Completion::new();
+    let tail = [&3u64.to_le_bytes()[..], &[0; 17]].concat();
+    let sync_id = link
+        .issue(
+            link::Issue {
+                message: Message::Link {
+                    timeout_ms: exchange::MAX_TIMEOUT_MS,
+                    birth: &birth,
+                    base: b"ws://127.0.0.1/p",
+                    tail: &tail,
+                },
+                end: Instant::now() + Duration::from_secs(10),
+            },
+            waiter(&sync),
+        )
+        .unwrap()
+        .get();
+    let mut word = [0; 8];
+    peer.read_exact(&mut word)?;
+    let mut body = vec![0; u64::from_le_bytes(word) as usize];
+    peer.read_exact(&mut body)?;
+    peer.write_all(&encode(sync_id, Message::Answer(&[0, 0])))?;
+    assert!(wait_woken(&sync));
+    let late_opener = meet(token_drop_first, true);
+    assert!(matches!(
+        late_opener.inbound.take(|| waiter(&Completion::new())),
+        Taken::Closed
+    ));
+    assert_eq!(late_opener.outbound.push(b"late".to_vec()), Err(3));
+
+    // Drain the queued offers from link1 cleanly before dropping it.
+    while let link::Accepted::Offer(o) = link.accept(|| waiter(&Completion::new())) {
+        if let link::Carried::Token(t) = o.carried {
+            let _ = t.claim();
+        }
+    }
+    drop(link);
+    drop(peer);
+
+    // Case 3: offer is queued inside `Link`, then `Link` is dropped without accepting.
+    let (client, mut peer) = UnixStream::pair()?;
+    let link = link::Link::start(client, SourceWindow::DEFAULT)?;
+    let token_on_drop = *b"drop-on-link-end";
+    peer.write_all(&encode(1, offer(token_on_drop)))?;
+    let sync = Completion::new();
+    let sync_id = link
+        .issue(
+            link::Issue {
+                message: Message::Link {
+                    timeout_ms: exchange::MAX_TIMEOUT_MS,
+                    birth: &birth,
+                    base: b"ws://127.0.0.1/p",
+                    tail: &tail,
+                },
+                end: Instant::now() + Duration::from_secs(10),
+            },
+            waiter(&sync),
+        )
+        .unwrap()
+        .get();
+    peer.read_exact(&mut word)?;
+    let mut body = vec![0; u64::from_le_bytes(word) as usize];
+    peer.read_exact(&mut body)?;
+    peer.write_all(&encode(sync_id, Message::Answer(&[0, 0])))?;
+    assert!(wait_woken(&sync));
+
+    let opener_on_drop = meet(token_on_drop, true);
+    let parked_on_drop = Completion::new();
+    assert!(matches!(
+        opener_on_drop.inbound.take(|| waiter(&parked_on_drop)),
+        Taken::Parked
+    ));
+    drop(peer);
+    drop(link);
+    assert!(
+        wait_woken(&parked_on_drop),
+        "opener was not woken when Link holding its Tier 0 offer dropped"
+    );
+    assert!(matches!(
+        opener_on_drop.inbound.take(|| waiter(&Completion::new())),
+        Taken::Closed
+    ));
+    assert_eq!(opener_on_drop.outbound.push(b"gone".to_vec()), Err(3));
+    assert!(
+        started.elapsed() < Duration::from_millis(u64::from(exchange::MAX_TIMEOUT_MS) / 2),
+        "dropped Tier 0 offer waited for MAX_TIMEOUT_MS"
+    );
+    Ok(())
 }
