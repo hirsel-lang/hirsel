@@ -106,6 +106,32 @@ fn local_fork_cut(mut db: store.Db) -> Result[(), store.Error] waits {
     store.durable(mut db, cut)
 }
 
+const LOCAL_FORK_ACTIVATION: u64 = 3
+
+fn local_fork_release(_: store.Db) -> Result[store.RestoreRelease, store.Error] waits {
+    Ok(store.RestoreRelease(activation: LOCAL_FORK_ACTIVATION, binding: [0x21u8; 32]))
+}
+
+fn local_fork_put_recipe(mut client: s3.Client) -> Result[Inline[u8, 32], s3.Error] waits {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, b"HIRRECIP\x00\x0f\x00\x0b\x00")
+    list.append(mut raw, b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    list.append(mut raw, b"\x00\x0cx86_64-linux")
+    list.append(mut raw, b"\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00")
+    list.append(mut raw, b"\x00\x00\x00\x00")
+    let hash = store.code_recipe_hash(raw)
+    let mut hash_bytes: Bytes = list.with_capacity(32)
+    for b in hash {
+        list.push(mut hash_bytes, b)
+    }
+    let mut hex = string.with_capacity(64)
+    std.hex.encode(mut hex, hash_bytes)
+    let key = "objects/recipe/\(hex)"
+    let (res, _) = s3.store(mut client, key, take raw, s3.deadline_after_ms(client, 10000))
+    let _ = res?
+    Ok(hash)
+}
+
 fn check_local_bucket_streamed_fork(
     d: Dir,
     c: Clock,
@@ -151,6 +177,36 @@ fn check_local_bucket_streamed_fork(
     let parent_items = store.finish(mut schema, take declaration) ?=> Store
     let _ = store.seal(mut parent, take schema) ?=> Store
     place_law_put(mut parent, parent_items, 1, 11) ?=> Store
+    let act_num = store.version(store.snapshot(parent)) + 1
+    assert(act_num == LOCAL_FORK_ACTIVATION)
+    let mut binding_bytes: Bytes = list.with_capacity(32)
+    let ident: Inline[u8, 32] = [0x21u8; 32]
+    for b in ident {
+        list.push(mut binding_bytes, b)
+    }
+    let mut code = result
+        .unwrap(local.bucket_root_client(
+        tasks,
+        net,
+        c,
+        r,
+        local_fork_backing(endpoint, key, "code"),
+        lanes,
+    ))
+    let recipe = result.unwrap(local_fork_put_recipe(mut code))
+    let act_code = store.manifest.ActivationCode(activation: act_num, identity: ident, recipe)
+    let staged = store.stage_current_layout(parent) ?=> Store
+    store.install_activation_with_horizon(
+        mut parent,
+        take staged,
+        act_num,
+        binding_bytes,
+        Some(store.HorizonOpen(
+            policies: [place_law_sign_policy(fleet, r, 1, 2, PLACE_DESK_T0)],
+            code: Some(ExactActivationCode(act_code)),
+        )),
+    )
+        ?=> Store
     local_fork_cut(mut parent) ?=> Store
     let id = store.identity(parent)
     let epoch = (store.claim_of(parent) ?=> Store).epoch
@@ -164,15 +220,6 @@ fn check_local_bucket_streamed_fork(
         c,
         r,
         local_fork_backing(endpoint, key, "parent/s0"),
-        lanes,
-    ))
-    let code = result
-        .unwrap(local.bucket_root_client(
-        tasks,
-        net,
-        c,
-        r,
-        local_fork_backing(endpoint, key, "code"),
         lanes,
     ))
     let names = store.RestoreNamespaces(
@@ -233,14 +280,50 @@ fn check_local_bucket_streamed_fork(
     let BucketPoint(point) = runner.select_bucket_fork(mut source, query) else {
         fail("streamed local fork lost the selected point")
     }
+    assert(point.activation == act_num)
     let plan = store.ForkRestorePlan(
         point,
         child: store.fork_restore_identity(r, id) ?=> Store,
         attempt: store.restore_attempt(r),
     )
-    // L10: a founder whose request falls outside its found link's terms (the child's own
-    // root, outside `place/8/`) is answered Fatal(Malformed), which ends a founder
-    // Denied (`bucket_founder_refusal`), and writes nothing there.
+    let founder_job = runner.BucketFounderJob(
+        attempt: plan.attempt,
+        generation: 1,
+        plan: clone(plan),
+        resident: 134217728,
+        capture: ceiling,
+        reseal: ceiling,
+    )
+    // L10 (G-103 §4): a founder (plan and found alike) whose request falls outside its
+    // fork link's terms is answered Fatal(Malformed) by the helper, which the founder maps
+    // through `bucket_founder_refusal` to terminal Denied, with zero writes to the child.
+    let (plan_place_worker, plan_place_helper) = local_fork_link_pair(net, c)
+    let (plan_code_worker, plan_code_helper) = local_fork_link_pair(net, c)
+    let plan_role: store.ForkRole = RolePlan(9)
+    result
+        .unwrap(store.journal_fork_links(
+        mut from,
+        store.ForkTerms(role: plan_role, names: ["absent"]),
+        take plan_place_helper,
+        Some(take plan_code_helper),
+    ))
+    let BucketFoundationRefused(
+        Denied,
+    ) = store_tool.linked_founder(
+        tasks,
+        PlanLinks(
+            local_fork_link_client(tasks, c, r, endpoint, take plan_place_worker, "parent/s0/"),
+            local_fork_link_client(tasks, c, r, endpoint, take plan_code_worker, "code/"),
+        ),
+        place_law_checkpoint_verify(ck),
+        "parent/s0/",
+        place_law_scratch(d, "local-fork-plan-"),
+        c,
+        r,
+        clone(founder_job),
+    ) else {
+        fail("L10: a founder plan outside its fork link's terms was not Denied")
+    }
     let (found_worker, found_helper) = local_fork_link_pair(net, c)
     let found: store.ForkRole = RoleFound(8)
     result
@@ -250,49 +333,21 @@ fn check_local_bucket_streamed_fork(
         take found_helper,
         None,
     ))
-    let mut linked = local_fork_link_client(tasks, c, r, endpoint, take found_worker, "child/s0/")
-    let stray_source = store.PlaceSource(
-        place: result
-            .unwrap(local.bucket_root_client(
-            tasks,
-            net,
-            c,
-            r,
-            local_fork_backing(endpoint, key, "parent/s0"),
-            lanes,
-        )),
-        code: result
-            .unwrap(local.bucket_root_client(
-            tasks,
-            net,
-            c,
-            r,
-            local_fork_backing(endpoint, key, "code"),
-            lanes,
-        )),
-        checkpoint: place_law_checkpoint_verify(ck),
-        op_ms: 10000,
-    )
-    let Error(
-        Store(Remote(Fatal(Malformed))),
-    ) = store.found_bucket_restore(
+    let linked = local_fork_link_client(tasks, c, r, endpoint, take found_worker, "child/s0/")
+    let BucketFoundationRefused(
+        Denied,
+    ) = store_tool.linked_founder(
         tasks,
-        Some(Place(take stray_source)),
-        mut linked,
-        "bucket",
-        names,
+        FoundLink(take linked),
+        place_law_checkpoint_verify(ck),
+        "parent/s0/",
         place_law_scratch(d, "local-fork-link-"),
         c,
         r,
-        store.writer_opening(Directory, 134217728, store.default_settings()),
-        plan,
-        store.ForkRestoreBytes(capture: ceiling, reseal: ceiling),
-        10000,
-        store.plain_restore_release,
+        take founder_job,
     ) else {
-        fail("L10: a founder outside its fork link's terms was not refused Malformed")
+        fail("L10: a founder outside its fork link's terms was not Denied")
     }
-    drop(take linked)
     let child_backing = local_fork_backing(endpoint, key, "child/s0")
     let mut dst = result.unwrap(local.bucket_root_client(tasks, net, c, r, child_backing, lanes))
     let mut stray: List[s3.Entry] = list.with_capacity(4)
@@ -314,7 +369,7 @@ fn check_local_bucket_streamed_fork(
         plan,
         store.ForkRestoreBytes(capture: ceiling, reseal: ceiling),
         10000,
-        store.plain_restore_release,
+        local_fork_release,
     )?
     let _ = store.verify_restored_bucket(mut dst, receipt, 10000) ?=> Store
     let mut checkpoints: List[s3.Entry] = list.with_capacity(4)

@@ -1,8 +1,9 @@
-/// G-103 C7, C8 and L9 (fleet.md "Fork links"): a scoped Bucket found dispatch that this
-/// host can never serve is answered with its digest alone (terminal Unsupported) before any
-/// offer: under tape, and when the host's custody is another tenant's. A dispatch the host
-/// can serve but whose helper is not yet connected is answered empty (retried), not the
-/// digest. No case offers a fork link.
+/// G-103 C7, C8 and L9 (fleet.md "Fork links"): a scoped Bucket fork dispatch (both
+/// `ReadForkPoint` and `FoundBucketFork`) that this host can never serve is answered with
+/// its digest alone (terminal Unsupported) before any offer: under tape, and when the host's
+/// custody is another tenant's. A dispatch the host can serve but whose helper is not yet
+/// connected is answered empty (retried), not the digest. No case offers a fork link or
+/// opens a transfer.
 #[test]
 fn fork_dispatch_unsupported_before_any_offer() {
     const LAW: &str = "launcher::laws::fork_dispatch_unsupported_before_any_offer";
@@ -41,7 +42,7 @@ fn fork_dispatch_unsupported_before_any_offer() {
     vault.init([7u8; 32]).unwrap();
     crate::operator_cli::store_custody::custody_init(&state, "deploy-a", "acme", &[], false)
         .unwrap();
-    let mut launcher = Launcher::new(&state, Leader, || Ok(images(&root, &[]))).unwrap();
+    let mut launcher = Launcher::new(&state, Leader, || Ok(images(&root, &[SLEEP]))).unwrap();
     launcher.supervisor.bucket = Some(super::seat::Credentials::Sealed("fleet_bucket".into()));
     // A configured helper that never started, so no transfer can go out.
     launcher.supervise_journal(
@@ -54,6 +55,39 @@ fn fork_dispatch_unsupported_before_any_offer() {
         incarnation: 3,
     };
     let (source, target) = (class(b'b'), class(b'c'));
+    let source_child = Child {
+        group: source.clone(),
+        role: Role::Serving(1),
+    };
+    // Seat a live serving child on Place 17 so `ReadForkPoint` satisfies `serves_fork_source`.
+    let bound = launcher.ask_request(Request::Bind(source.clone(), "127.0.0.1:0".into()));
+    assert!(
+        matches!(bound.as_slice(), [Event::Bound(g, _)] if g == &source),
+        "{case}: source bind failed: {bound:?}"
+    );
+    let started = launcher.ask_request(Request::Start(Launch {
+        group: source.clone(),
+        assembly: vec![0; 32],
+        args: vec!["app".into()],
+        mode: Mode::Serving(1, serve(1, None)),
+        recording: None,
+        assets: None,
+        place: None,
+        seat: None,
+        memory: None,
+    }));
+    assert_eq!(
+        started,
+        [Event::Launched(source_child.clone(), Phase::Started)],
+        "{case}: source start failed"
+    );
+    launcher
+        .supervisor
+        .set_child_place(source_child.clone(), (17, 1));
+    assert!(
+        launcher.supervisor.serves_fork_source(&source_child, 17),
+        "{case}: source child not serving Place 17"
+    );
     let tag: [u8; 16] = {
         use sha2::{Digest, Sha256};
         Sha256::digest(target.name.as_bytes())[..16]
@@ -67,12 +101,53 @@ fn fork_dispatch_unsupported_before_any_offer() {
     let mut job = tag.to_vec();
     job.extend(target.incarnation.to_le_bytes());
     job.extend(b"plan");
+    let mut selection = tag.to_vec();
+    selection.extend(target.incarnation.to_le_bytes());
+    selection.extend(b"select");
     let tenant = if case == "foreign" { "other" } else { "acme" };
+
+    // 1. ReadForkPoint dispatch (source Place 17).
+    let read_events = launcher.ask_request(Request::ReadForkPoint(ForkPointRequest {
+        source: source_child.clone(),
+        target: target.clone(),
+        attempt,
+        generation: 5,
+        place: 17,
+        tenant: tenant.into(),
+        image: b"i".to_vec(),
+        selection: selection.clone(),
+    }));
+    assert!(
+        !read_events
+            .iter()
+            .any(|e| matches!(e, Event::ForkLinkOffered(..))),
+        "{case} (read): a fork link was offered: {read_events:?}"
+    );
+    let read_answers: Vec<&Vec<u8>> = read_events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ForkPointRead(a, 5, answer) if *a == attempt => Some(answer),
+            _ => None,
+        })
+        .collect();
+    let read_digest = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&selection).to_vec()
+    };
+    let want_read = if case == "served" {
+        Vec::new()
+    } else {
+        read_digest
+    };
+    assert_eq!(
+        read_answers,
+        vec![&want_read],
+        "{case} (read): {read_events:?}"
+    );
+
+    // 2. FoundBucketFork dispatch (reserved child Place 18).
     let events = launcher.ask_request(Request::FoundBucketFork(BucketFounderRequest {
-        source: Child {
-            group: source,
-            role: Role::Serving(1),
-        },
+        source: source_child.clone(),
         target,
         attempt,
         generation: 5,
@@ -87,7 +162,7 @@ fn fork_dispatch_unsupported_before_any_offer() {
         !events
             .iter()
             .any(|e| matches!(e, Event::ForkLinkOffered(..))),
-        "{case}: a fork link was offered: {events:?}"
+        "{case} (found): a fork link was offered: {events:?}"
     );
     let answers: Vec<&Vec<u8>> = events
         .iter()
@@ -101,5 +176,7 @@ fn fork_dispatch_unsupported_before_any_offer() {
         Sha256::digest(&job).to_vec()
     };
     let want = if case == "served" { Vec::new() } else { digest };
-    assert_eq!(answers, vec![&want], "{case}: {events:?}");
+    assert_eq!(answers, vec![&want], "{case} (found): {events:?}");
+
+    launcher.ask_request(Request::Kill(source_child));
 }

@@ -434,6 +434,11 @@ impl ChildSupervisor {
             .map_err(|why| io::Error::other(format!("Store control helper: {why}")))
     }
 
+    #[cfg(test)]
+    pub(in crate::launcher) fn set_child_place(&mut self, child: Child, place: (u64, u64)) {
+        self.child_place.insert(child, place);
+    }
+
     /// A started child becomes a kept one. A packed child has no process of its own.
     #[expect(clippy::too_many_arguments, reason = "child promotion state transfer")]
     pub(super) fn promote_started(

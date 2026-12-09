@@ -1,0 +1,445 @@
+// Focused laws exercising `fleet_janitor`'s real `serve_fork` handler (`janitor_main.hirsel`)
+// over a real loopback S3 service, a real `store.JournalService`, and a real `journal_wire`
+// Catalog connection.
+
+type JanitorS3Loopback: send {
+    listener: Listener,
+    service: s3.sim.Loopback,
+    clock: Clock
+}
+
+fn serve_janitor_s3(take job: JanitorS3Loopback) -> () waits {
+    let JanitorS3Loopback(listener: take listener, service: take service, clock: clock) = take job
+    let mut serving = take listener
+    let _ = s3.sim.serve_loopback(mut serving, take service, clock)
+}
+
+fn janitor_fork_endpoint(port: u16) -> String {
+    let mut url = string.from("http://127.0.0.1:")
+    string.push_u64(mut url, int.widen(port))
+    url
+}
+
+fn janitor_socket_pair(n: Net, c: Clock) -> (Socket, Socket) waits {
+    let (take listening, addr) = result.unwrap(host.listen(n, std.net.localhost(0u16), 4u16))
+    let mut listener = take listening
+    let due = core.At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000u64))
+    let a = result.unwrap(host.connect(n, addr, due))
+    let (take b, _) = result.unwrap(host.accept(mut listener, due))
+    (take a, take b)
+}
+
+fn janitor_link_client(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    endpoint: String,
+    take socket: Socket,
+    prefix: String,
+) -> s3.Client {
+    let (take input, take output) = net.split(take socket)
+    let facts = s3.LinkFacts(
+        endpoint: clone(endpoint),
+        aws_region: "us-east-1",
+        bucket: "janitor-fork-law",
+        prefix: string.from(prefix),
+        simulated: false,
+    )
+    result.unwrap(s3.relayed(tasks, c, r, s3.Remote(take input, take output), take facts))
+}
+
+fn no_journal_streams(_transfer: u64) -> Option[runner.JournalStreams] {
+    None
+}
+
+fn no_fork_links(_transfer: u64) -> Option[runner.ForkLinks] {
+    None
+}
+
+fn read_ask(mut rd: ReadHalf) -> platform.journal_wire.Ask waits {
+    let body = option.unwrap(runner.read_frame(mut rd, platform.journal_wire.FRAME_BYTES, Never))
+    let codec: std.codec.Codec[platform.journal_wire.Ask] = std.codec.of()
+    result.unwrap(std.codec.decode(codec, body))
+}
+
+fn send_answer(mut wr: WriteHalf, answer: platform.journal_wire.Answer) waits {
+    let codec: std.codec.Codec[platform.journal_wire.Answer] = std.codec.of()
+    let mut body: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut body, answer))
+    assert(runner.send_frame(mut wr, body, platform.journal_wire.FRAME_BYTES, Never))
+}
+
+type CatalogScript: send {
+    socket: Socket,
+    out: Sender[List[platform.journal_wire.Ask]],
+}
+
+fn run_catalog_script(take job: CatalogScript) -> () waits {
+    let CatalogScript(socket: take sock, out: take out) = take job
+    let (take rd, take wr) = net.split(take sock)
+    let mut r = take rd
+    let mut w = take wr
+    let mut seen: List[platform.journal_wire.Ask] = list.new()
+    let attempt: Inline[u8, 16] = [7u8; 16]
+
+    // 1. Multi-part Read(11): two parts, ForkPart(11) ack between them, then ForkServed(11).
+    let Next = read_ask(mut r) else {
+        fail("janitor_serve_fork: expected Next for case 1")
+    }
+    send_answer(
+        mut w,
+        ServeFork(
+            11,
+            platform.journal_wire.ForkTerms(
+                attempt,
+                generation: 1,
+                role: Read(11),
+                part: ["a/1"],
+                last: false,
+            ),
+        ),
+    )
+    let ForkPart(11) = read_ask(mut r) else {
+        fail("janitor_serve_fork: expected ForkPart(11)")
+    }
+    send_answer(
+        mut w,
+        ServeFork(
+            11,
+            platform.journal_wire.ForkTerms(
+                attempt,
+                generation: 1,
+                role: Read(11),
+                part: ["b/2"],
+                last: true,
+            ),
+        ),
+    )
+    list.push(mut seen, read_ask(mut r))
+    send_answer(mut w, Done)
+
+    // 2. Missing transfer 12 -> ForkUnserved(12, Missing).
+    let Next = read_ask(mut r) else {
+        fail("janitor_serve_fork: expected Next for case 2")
+    }
+    send_answer(
+        mut w,
+        ServeFork(
+            12,
+            platform.journal_wire.ForkTerms(
+                attempt,
+                generation: 1,
+                role: Found(22),
+                part: ["head"],
+                last: true,
+            ),
+        ),
+    )
+    list.push(mut seen, read_ask(mut r))
+    send_answer(mut w, Done)
+
+    // 3. Malformed terms (Read(0)) on transfer 13 -> ForkUnserved(13, Malformed).
+    let Next = read_ask(mut r) else {
+        fail("janitor_serve_fork: expected Next for case 3")
+    }
+    send_answer(
+        mut w,
+        ServeFork(
+            13,
+            platform.journal_wire.ForkTerms(
+                attempt,
+                generation: 1,
+                role: Read(0),
+                part: ["a/1"],
+                last: true,
+            ),
+        ),
+    )
+    list.push(mut seen, read_ask(mut r))
+    send_answer(mut w, Done)
+
+    // 4. Live slot collision on Place 33 (transfer 14) -> ForkUnserved(14, Live).
+    let Next = read_ask(mut r) else {
+        fail("janitor_serve_fork: expected Next for case 4")
+    }
+    send_answer(
+        mut w,
+        ServeFork(
+            14,
+            platform.journal_wire.ForkTerms(
+                attempt,
+                generation: 1,
+                role: Found(33),
+                part: ["head"],
+                last: true,
+            ),
+        ),
+    )
+    list.push(mut seen, read_ask(mut r))
+    send_answer(mut w, Done)
+
+    // 5. Mismatched continuation transfer ID (15 -> 99) -> serve_fork closes with Error(()).
+    let Next = read_ask(mut r) else {
+        fail("janitor_serve_fork: expected Next for case 5")
+    }
+    send_answer(
+        mut w,
+        ServeFork(
+            15,
+            platform.journal_wire.ForkTerms(
+                attempt,
+                generation: 1,
+                role: Read(11),
+                part: ["a/1"],
+                last: false,
+            ),
+        ),
+    )
+    let ForkPart(15) = read_ask(mut r) else {
+        fail("janitor_serve_fork: expected ForkPart(15)")
+    }
+    send_answer(
+        mut w,
+        ServeFork(
+            99,
+            platform.journal_wire.ForkTerms(
+                attempt,
+                generation: 1,
+                role: Read(11),
+                part: ["b/2"],
+                last: true,
+            ),
+        ),
+    )
+    let _ = channel.send(out, take seen)
+}
+
+/// Exercises `fleet_janitor`'s real `poll`/`serve_fork` handler against a live loopback S3
+/// server and `store.JournalService`: multi-part terms accumulation and enforcement on the
+/// served links, Missing transfer, Malformed terms, Live slot refusal, and mismatched
+/// continuation transfer rejection.
+@test
+fn fleet_janitor_serve_fork_enforces_terms_and_refusals(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+) -> Result[(), ()] waits {
+    let (take s3_listener, s3_addr) = result.unwrap(host.listen(n, std.net.localhost(0u16), 64u16))
+    let key = result
+        .unwrap(secret.seal(
+        string.into_bytes(string.from("janitor-fork-s3-secret-000000000")),
+        "kdf",
+    ))
+    let s3_worker = task.spawn(
+        tasks,
+        bytes 67108864u64,
+        JanitorS3Loopback(
+            listener: take s3_listener,
+            service: s3.sim.Loopback(
+                bucket: "janitor-fork-law",
+                access_key: "AKIAJANITORFORK",
+                aws_region: "us-east-1",
+                root: secret.share(key),
+                exists_status: 412u16,
+                max_body: 33554432u64,
+            ),
+            clock: c,
+        ),
+        serve_janitor_s3,
+    )
+    let endpoint = janitor_fork_endpoint(s3_addr.port)
+    let home = s3.Bucket(
+        endpoint: clone(endpoint),
+        aws_region: "us-east-1",
+        bucket: "janitor-fork-law",
+        prefix: "fleet/",
+        style: Path,
+    )
+    let cred: Credential = StaticKey("AKIAJANITORFORK", secret.share(key))
+    let lanes = s3.LaneConfig(requested_lanes: 2, lane_bytes: 1048576)
+    let mut seed = result.unwrap(client(tasks, c, r, n, home, "fleet/", cred, lanes, 10000))
+    let due = s3.deadline_after_ms(seed, 10000)
+    let (r1, _) = s3.store(mut seed, "place/11/data", b"place-ok", due)
+    let _ = result.unwrap(take r1)
+    let (r2, _) = s3.store(mut seed, "code/objects/a/1", b"part-one", due)
+    let _ = result.unwrap(take r2)
+    let (r3, _) = s3.store(mut seed, "code/objects/b/2", b"part-two", due)
+    let _ = result.unwrap(take r3)
+    let (r4, _) = s3.store(mut seed, "code/objects/c/3", b"outside", due)
+    let _ = result.unwrap(take r4)
+    drop(take seed)
+
+    let plan = store.StreamPlan(
+        sid: store.HostStreamId(hi: 9496, lo: 1),
+        prefix: "streams",
+        batching: store.Batching(max_wait_ms: Some(0), max_batch_bytes: Some(16781392)),
+        stream: store.StreamSettings(
+            max_slots: Some(4),
+            max_pins: Some(8),
+            hold_ms: Some(60000),
+            idle_poll_ms: Some(1000),
+            index_every: Some(512),
+            pin_ttl_s: Some(86400),
+            slot_bytes: Some(65536),
+            max_parked: Some(16),
+        ),
+        pool: store.StreamPool(lanes: Some(2), reserve: Some(1)),
+    )
+    let budget = result.unwrap(store.stream_service_bytes(plan, 10000))
+    let object = result.unwrap(client(tasks, c, r, n, home, "fleet/", cred, lanes, 10000))
+    let pool = result.unwrap(client(tasks, c, r, n, home, "fleet/", cred, lanes, 10000))
+    let links = store.stream_links(s3.serve_link, s3.serve_link_stream, s3.relayed, net.split)
+    let svc = result
+        .unwrap(store.journal_service(
+        tasks,
+        store.object_authority(take object, "bucket", 10000),
+        store.object_authority(take pool, "bucket", 10000),
+        plan,
+        budget,
+        c,
+        r,
+        links,
+    ))
+
+    let (take cat_server, take cat_client) = janitor_socket_pair(n, c)
+    let (
+        take seen_tx,
+        take seen_rx,
+    ): (
+        Sender[List[platform.journal_wire.Ask]],
+        Receiver[List[platform.journal_wire.Ask]],
+    ) = channel.new(1)
+    let catalog_task = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        CatalogScript(socket: take cat_server, out: take seen_tx),
+        run_catalog_script,
+    )
+    let (take input, take output) = net.split(take cat_client)
+    let mut h = Host(
+        transfer: no_journal_streams,
+        fork_transfer: no_fork_links,
+        queued_forks: map.new(),
+        tasks,
+        clock: c,
+        random: r,
+        share: 67108864,
+        slot_budget: 4194304,
+        input: take input,
+        output: take output,
+        service: take svc,
+        peers: list.new(),
+        owed_sent: owed_bytes(list.new()),
+        failures: cli_support.bucket_log("hirsel fleet janitor"),
+    )
+
+    // Case 1: multi-part Read(11) served and enforced on both links.
+    let (take p11_worker, take p11_helper) = janitor_socket_pair(n, c)
+    let (take c11_worker, take c11_helper) = janitor_socket_pair(n, c)
+    map.insert(
+        mut h.queued_forks,
+        11u64,
+        runner.ForkLinks(place: take p11_helper, code: Some(take c11_helper)),
+    )
+    assert(poll(mut h) == Ok(true))
+    let mut place_cli = janitor_link_client(
+        tasks,
+        c,
+        r,
+        endpoint,
+        take p11_worker,
+        "fleet/place/11/",
+    )
+    let mut code_cli = janitor_link_client(
+        tasks,
+        c,
+        r,
+        endpoint,
+        take c11_worker,
+        "fleet/code/objects/",
+    )
+    let (
+        f_place,
+        got_place,
+    ) = s3.fetch(
+        mut place_cli,
+        "data",
+        list.with_capacity(64),
+        s3.deadline_after_ms(place_cli, 10000),
+    )
+    let _ = result.unwrap(take f_place)
+    assert(got_place == b"place-ok")
+    let (
+        f_a,
+        got_a,
+    ) = s3.fetch(mut code_cli, "a/1", list.with_capacity(64), s3.deadline_after_ms(code_cli, 10000))
+    let _ = result.unwrap(take f_a)
+    assert(got_a == b"part-one")
+    let (
+        f_b,
+        got_b,
+    ) = s3.fetch(mut code_cli, "b/2", list.with_capacity(64), s3.deadline_after_ms(code_cli, 10000))
+    let _ = result.unwrap(take f_b)
+    assert(got_b == b"part-two")
+    let (
+        f_c,
+        _,
+    ) = s3.fetch(mut code_cli, "c/3", list.with_capacity(64), s3.deadline_after_ms(code_cli, 10000))
+    let Error(Fatal(Malformed)) = f_c else {
+        fail("janitor_serve_fork: code link admitted key outside multi-part closure")
+    }
+    drop(take place_cli)
+    drop(take code_cli)
+
+    // Case 2: transfer 12 missing -> ForkUnserved(12, Missing).
+    assert(poll(mut h) == Ok(true))
+
+    // Case 3: malformed terms (Read(0)) -> ForkUnserved(13, Malformed).
+    let (take _p13_w, take p13_h) = janitor_socket_pair(n, c)
+    let (take _c13_w, take c13_h) = janitor_socket_pair(n, c)
+    map.insert(
+        mut h.queued_forks,
+        13u64,
+        runner.ForkLinks(place: take p13_h, code: Some(take c13_h)),
+    )
+    assert(poll(mut h) == Ok(true))
+
+    // Case 4: live slot at fleet/place/33/ -> Found(33) returns ForkUnserved(14, Live).
+    let live_slot = result.unwrap(store.journal_slot(mut h.service, "fleet/place/33/"))
+    let (take _p14_w, take p14_h) = janitor_socket_pair(n, c)
+    map.insert(mut h.queued_forks, 14u64, runner.ForkLinks(place: take p14_h, code: None))
+    assert(poll(mut h) == Ok(true))
+    drop(take live_slot)
+
+    // Case 5: mismatched continuation transfer ID -> poll returns Error(()).
+    let (take _p15_w, take p15_h) = janitor_socket_pair(n, c)
+    let (take _c15_w, take c15_h) = janitor_socket_pair(n, c)
+    map.insert(
+        mut h.queued_forks,
+        15u64,
+        runner.ForkLinks(place: take p15_h, code: Some(take c15_h)),
+    )
+    assert(poll(mut h) == Error(()))
+
+    let seen = result.unwrap(channel.receive(seen_rx))
+    assert(list.len(seen) == 4)
+    let ForkServed(11) = seen[0] else {
+        fail("janitor_serve_fork: case 1 did not answer ForkServed(11)")
+    }
+    let ForkUnserved(12, Missing) = seen[1] else {
+        fail("janitor_serve_fork: case 2 did not answer ForkUnserved(12, Missing)")
+    }
+    let ForkUnserved(13, Malformed) = seen[2] else {
+        fail("janitor_serve_fork: case 3 did not answer ForkUnserved(13, Malformed)")
+    }
+    let ForkUnserved(14, Live) = seen[3] else {
+        fail("janitor_serve_fork: case 4 did not answer ForkUnserved(14, Live)")
+    }
+
+    let _ = task.join(take catalog_task)
+    let Host(service: take closing, ..) = take h
+    let _ = store.close_journal_service(take closing)
+    let _ = task.cancel_join(take s3_worker)
+    Ok(())
+}
