@@ -1641,14 +1641,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     /// Lower the length of a carrier holding `len` elements to `to <= len` and clean
     /// the cut ones in ascending order; the capacity stays. An owning row is cut by
     /// `seq_truncate` (E5); a plain element needs no cleaning.
-    fn cut_list(
-        &mut self,
-        item: TyId,
-        header: ValueId,
-        carrier: TypeId,
-        to: ValueId,
-        n: NodeId,
-    ) {
+    fn cut_list(&mut self, item: TyId, header: ValueId, carrier: TypeId, to: ValueId, n: NodeId) {
         match self.closed_row(item, carrier) {
             Some(row) => {
                 let root = self.seq_carrier_root(header, carrier, n);
@@ -1687,7 +1680,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.require_invariant(has_room, n);
         let root = self.seq_carrier_root(header, carrier, n);
         self.consume(value, n);
-        self.inst(Inst::SeqPush { carrier: root, from }, n);
+        self.inst(
+            Inst::SeqPush {
+                carrier: root,
+                from,
+            },
+            n,
+        );
         true
     }
 
@@ -1855,9 +1854,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             // E5: the item moves into a local, which trades places with the element.
             let saved = self.new_slot(PlaceTy::Declared(row), n);
             self.copy_to(saved, value, row, n);
-            let element = self.carrier_deref_index(header, carrier, index, PlaceTy::Declared(row), n);
+            let element =
+                self.carrier_deref_index(header, carrier, index, PlaceTy::Declared(row), n);
             self.promote_replaced(item, element, n);
-            self.inst(Inst::Exchange { a: element, b: saved }, n);
+            self.inst(
+                Inst::Exchange {
+                    a: element,
+                    b: saved,
+                },
+                n,
+            );
             let old = self.pointer(saved, n);
             self.temp(item, Some(old));
             return Some(old);

@@ -19,10 +19,10 @@
 //! analysis, is listed with the reason.
 
 use crate::decode::DecodeBudget;
-use crate::wf::own::modes::Mode;
-use crate::wf::own::{self, Act, Own};
 use crate::wf::facts::Ledger;
 use crate::wf::ledger::{self, Event};
+use crate::wf::own::modes::Mode;
+use crate::wf::own::{self, Act, Own};
 use crate::wf::own_names::{Layouts, Pl, covers, ptr_args, step};
 use crate::wf::{Error, Refusal, RefusalKind};
 use crate::{AddressBase, AddressId, Arg, Body, EdgeId, Inst, Module, Terminator, ValueId};
@@ -795,7 +795,13 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
         for (bi, term) in b.terminators.iter().enumerate() {
             out.push_str("    ⟨[\n");
             let first = b.blocks[bi].insts.start as usize;
-            for (k, inst) in b.blocks[bi].insts.get(&b.insts).unwrap_or_default().iter().enumerate() {
+            for (k, inst) in b.blocks[bi]
+                .insts
+                .get(&b.insts)
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+            {
                 own.acts(self.m, inst, &mut acts);
                 let fail = inst.fail(b);
                 let mut model = Vec::new();

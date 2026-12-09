@@ -133,9 +133,7 @@ impl<'a> Analysis<'a> {
         let (carrier, start, len) = match *acc {
             StorageAccess::Index {
                 ref carrier, idx, ..
-            } => {
-                (carrier, idx, range.unwrap_or(Term::Const(1)))
-            }
+            } => (carrier, idx, range.unwrap_or(Term::Const(1))),
             StorageAccess::Byte {
                 ref carrier,
                 off,

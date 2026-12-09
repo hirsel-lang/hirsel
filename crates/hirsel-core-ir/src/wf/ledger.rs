@@ -194,21 +194,30 @@ impl Hole {
         match e {
             Event::Open(k) => {
                 refuse(self.0.is_none(), Kind::ElementHole, || {
-                    format!("an element place dies while {} is dead", open(&self.0).unwrap())
+                    format!(
+                        "an element place dies while {} is dead",
+                        open(&self.0).unwrap()
+                    )
                 })?;
                 self.0 = Some(k.clone());
             }
             Event::Close(k) => match &self.0 {
                 Some(h) if covers(k, h) => self.0 = None,
                 Some(_) => refuse(false, Kind::ElementHole, || {
-                    format!("an element is written while {} is dead", open(&self.0).unwrap())
+                    format!(
+                        "an element is written while {} is dead",
+                        open(&self.0).unwrap()
+                    )
                 })?,
                 None => {}
             },
             Event::Walk(k) => {
                 let through = self.0.as_ref().is_some_and(|h| !covers(k, h));
                 refuse(!through, Kind::ElementHole, || {
-                    format!("an element is reached while {} is dead", open(&self.0).unwrap())
+                    format!(
+                        "an element is reached while {} is dead",
+                        open(&self.0).unwrap()
+                    )
                 })?;
             }
             Event::Elem | Event::Seal => {
@@ -231,7 +240,10 @@ impl Hole {
     /// The block ends: no element may be dead across its edges.
     pub(in crate::wf) fn end(&self) -> Result<(), Refusal> {
         refuse(self.0.is_none(), Kind::ElementHole, || {
-            format!("element place {:?} is dead at the block's end", self.0.as_ref().unwrap())
+            format!(
+                "element place {:?} is dead at the block's end",
+                self.0.as_ref().unwrap()
+            )
         })
     }
 }

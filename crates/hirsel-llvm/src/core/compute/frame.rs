@@ -75,8 +75,7 @@ fn transfer_cells(module: &Module, f: FuncId) -> (Vec<u64>, Vec<u64>, u64) {
 pub(super) fn drops(module: &Module, recipes: &[RecipeRow], body: &Body, inst: &Inst) -> bool {
     match *inst {
         Inst::Drop { ty, .. } | Inst::Release { ty, .. } => needs_drop(module, recipes, ty),
-        _ => hirsel_core_ir::cut_row(inst)
-            .is_some_and(|t| needs_drop(module, recipes, t)),
+        _ => hirsel_core_ir::cut_row(inst).is_some_and(|t| needs_drop(module, recipes, t)),
     }
 }
 

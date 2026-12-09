@@ -452,8 +452,7 @@ b3:
         ),
         (
             "part_written",
-            "  v9: ptr p0 = take a5\n  store a6, v9\n  jump b2\n"
-                .to_string(),
+            "  v9: ptr p0 = take a5\n  store a6, v9\n  jump b2\n".to_string(),
             rest.to_string(),
         ),
         (

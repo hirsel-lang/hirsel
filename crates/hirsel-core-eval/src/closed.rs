@@ -43,19 +43,24 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 let (at, data, len, cap, element) = self.seq_carrier(b, places, carrier);
                 assert!(len < cap, "push onto a full carrier");
                 let n = self.stride(&element);
-                let f = places[from.index()].0;
-                self.touch(from, f, n as usize, false);
-                self.copy_bytes(f, data + len * n, n as usize);
+                // A zero-sized element has no storage: its carrier's data may be null.
+                if n > 0 {
+                    let f = places[from.index()].0;
+                    self.touch(from, f, n as usize, false);
+                    self.copy_bytes(f, data + len * n, n as usize);
+                }
                 self.store(at + 8, 8, len + 1);
             }
             Inst::SeqPop { carrier, to } => {
                 let (at, data, len, _, element) = self.seq_carrier(b, places, carrier);
                 assert!(len > 0, "pop from an empty carrier");
                 let n = self.stride(&element);
-                let t = places[to.index()].0;
-                self.touch(to, t, n as usize, true);
                 self.store(at + 8, 8, len - 1);
-                self.copy_bytes(data + (len - 1) * n, t, n as usize);
+                if n > 0 {
+                    let t = places[to.index()].0;
+                    self.touch(to, t, n as usize, true);
+                    self.copy_bytes(data + (len - 1) * n, t, n as usize);
+                }
             }
             Inst::Exchange { a, b: other } => {
                 let n = self.place_size(b.addresses[a.index()].ty) as usize;

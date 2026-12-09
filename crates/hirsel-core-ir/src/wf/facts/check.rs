@@ -7,7 +7,9 @@ impl<'a> Analysis<'a> {
     pub(super) fn length_bound(&self, inst: &Inst) -> bool {
         match *inst {
             Inst::SeqPush { .. } | Inst::SeqPop { .. } | Inst::SeqTruncate { .. } => true,
-            Inst::Carrier { to, kind } => self.addr_storage[to.index()].owner && checked_install(kind),
+            Inst::Carrier { to, kind } => {
+                self.addr_storage[to.index()].owner && checked_install(kind)
+            }
             Inst::Copy {
                 from,
                 len: CopyLen::Elements(_),
@@ -164,7 +166,11 @@ impl<'a> Analysis<'a> {
             .flatten()
             .copied();
         let caps = (!owning)
-            .then(|| st.mem.carrier_words.get(&(carrier.clone(), CarrierWord::Cap)))
+            .then(|| {
+                st.mem
+                    .carrier_words
+                    .get(&(carrier.clone(), CarrierWord::Cap))
+            })
             .flatten()
             .into_iter()
             .flatten()

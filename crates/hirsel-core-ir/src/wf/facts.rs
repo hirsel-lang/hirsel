@@ -587,9 +587,18 @@ pub(crate) fn check_body_facts(
     let budget = crate::decode::DecodeBudget::built();
     let debit = budget.debit();
     let roots = Roots::new(b, &ats, &debit).map_err(|e| format!("{e:?}"))?;
-    check(m, sig, b, &ats, &roots, recipes, super::core_fn(m, f), &debit)
-        .map(drop)
-        .map_err(|e| format!("{e:?}"))
+    check(
+        m,
+        sig,
+        b,
+        &ats,
+        &roots,
+        recipes,
+        super::core_fn(m, f),
+        &debit,
+    )
+    .map(drop)
+    .map_err(|e| format!("{e:?}"))
 }
 
 /// Inline-array `Step::Element` addresses in `b` whose final element index is

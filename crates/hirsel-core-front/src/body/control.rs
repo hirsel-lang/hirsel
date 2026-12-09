@@ -592,9 +592,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         // Owning elements leave a consumed List only by `seq.pop` (§3.5): it is
         // reversed in place, then each iteration pops its next element.
         let popped = match (consuming, sequence, list_carrier) {
-            (true, Some((_, Some(header))), Some(carrier)) if self.live() => {
-                self.closed_row(elem, carrier).map(|row| (header, carrier, row))
-            }
+            (true, Some((_, Some(header))), Some(carrier)) if self.live() => self
+                .closed_row(elem, carrier)
+                .map(|row| (header, carrier, row)),
             _ => None,
         };
         if let Some((header, carrier, row)) = popped {

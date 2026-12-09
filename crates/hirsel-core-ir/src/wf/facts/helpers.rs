@@ -50,10 +50,12 @@ pub(super) struct AddrStorage {
     pub(super) owner: bool,
 }
 
-/// Whether the carrier `form` (`seq E` or `columns R`) owns its elements: cleaning its
-/// storage drops them (§2.7). Map storage keeps the core kernels' own discipline (G1).
+/// Whether the carrier `form` (`seq E`) owns its elements: cleaning its storage drops
+/// them (§2.7). Map storage keeps the core kernels' own discipline (G1). An owning
+/// `columns R` keeps the `len..cap` bounds until it has per-column closed length
+/// instructions (C6): its push still writes each column at `len` before raising it.
 pub(super) fn owning_carrier(m: &Module, recipes: &[RecipeRow], form: &FieldTy) -> bool {
-    matches!(form, FieldTy::Seq(_) | FieldTy::Columns(_))
+    matches!(form, FieldTy::Seq(_))
         && hirsel_core_layout::cleanup_class(&m.types, recipes, form)
             == Some(hirsel_core_layout::Cleanup::Dynamic)
 }
@@ -93,8 +95,8 @@ pub(super) fn compute_addr_storage(
     let mut owning = |form: &FieldTy| {
         !kernel
             && *owning_rows
-            .entry(form.clone())
-            .or_insert_with(|| owning_carrier(m, recipes, form))
+                .entry(form.clone())
+                .or_insert_with(|| owning_carrier(m, recipes, form))
     };
     for i in 0..b.addresses.len() {
         scratch.check()?;
@@ -206,9 +208,7 @@ pub(super) fn compute_addr_storage(
                     exact_step(&mut pl, s, Some(init_consts));
                 }
                 Step::Seq(_) => {
-                    if is_last
-                        && let At::Field(form) = places::unwrap(m, cur_at)
-                    {
+                    if is_last && let At::Field(form) = places::unwrap(m, cur_at) {
                         st_acc.word = owning(&form);
                     }
                     at = Some(places::stated(m, info.ty));
