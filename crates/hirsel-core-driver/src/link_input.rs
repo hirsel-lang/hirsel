@@ -234,6 +234,22 @@ impl BundleWriter {
 /// read or emitted holds, or a stored object's, read in place and checked
 /// here. Every stored object is checked; the instances of each that fails
 /// are returned.
+/// The instances of `objects` whose stored bytes fail their check, read
+/// without keeping them: a staged link reads them only once the instances can
+/// no longer be rebuilt. An object this build holds or compiled is not read.
+pub(crate) fn refused_objects(objects: &[ObjectProduct]) -> io::Result<Vec<Identity>> {
+    let mut refused = Vec::new();
+    for object in objects {
+        if object.compiled || object.bytes.is_some() || object.range.is_some() {
+            continue;
+        }
+        if object.link_bytes()?.is_none() {
+            refused.push(object.instance.clone());
+        }
+    }
+    Ok(refused)
+}
+
 pub(crate) fn object_members(
     objects: &[&ObjectProduct],
     counters: &mut crate::reach::ReachCounters,

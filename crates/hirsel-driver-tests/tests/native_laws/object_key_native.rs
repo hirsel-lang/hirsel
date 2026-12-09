@@ -670,6 +670,55 @@ fn staged_link_reads_objects_published_before_a_concurrent_flip() {
     );
 }
 
+/// Regression (G-132): a staged Cranelift build takes a stored object without
+/// reading it, and its link runs after `CheckProduct` has dropped, so a stored
+/// object damaged on disk stopped the link with `development object cache
+/// changed during link`. Staging now checks each stored object it did not
+/// compile and rebuilds the damaged one while the product is held. Oracle:
+/// one object damaged, so one refused and rebuilt, and PROG-3 exit 7.
+#[test]
+fn staged_batch_rebuilds_an_object_damaged_in_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = DefPath::from_full("app@1/main/main").unwrap();
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(
+            object_request(SHAPE, dir.path(), "store"),
+            &mut Meter::new(false),
+        )
+        .unwrap();
+    assert!(product.accepted(), "{:?}", product.diagnostics);
+    let options = standalone_options(Backend::Cranelift, dir.path());
+    product.build(&entry, &options).unwrap();
+    let objects = product.emit_reachable(&entry, &options).unwrap();
+    objects
+        .iter()
+        .find(|o| o.instance.definition.0.name == "get")
+        .unwrap()
+        .put_stored(b"bad object")
+        .unwrap();
+    // Two sibling tests share the batch's rows, as `test --link-only` stages them.
+    let shared = hirsel_core_driver::native::StagedObjects::default();
+    let stage = || {
+        let reached = product.reachable_objects(&entry, &options).unwrap();
+        product
+            .stage_cranelift_objects(&entry, reached, &options, &shared)
+            .unwrap()
+    };
+    let (first, second) = (stage(), stage());
+    drop(product);
+    shared.pre_emit_and_release(&[&first, &second]).unwrap();
+    for (staged, refused) in [(first, 1), (second, 0)] {
+        let built = staged
+            .build()
+            .expect("a damaged stored object is rebuilt, not a stopped link");
+        assert_eq!(built.reach.objects_refused, refused);
+        assert_eq!(
+            Command::new(&built.executable).status().unwrap().code(),
+            Some(7)
+        );
+    }
+}
+
 #[test]
 #[ignore = "explicit native integration target"]
 fn opt_goal_separates_std_and_preserves_step_limits_and_failures() {

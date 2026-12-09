@@ -76,7 +76,7 @@ impl CheckProduct {
     pub fn stage_cranelift_objects(
         &self,
         entry: &DefPath,
-        mut reached: Reachable<'_>,
+        reached: Reachable<'_>,
         options: &NativeOptions,
         shared: &StagedObjects,
     ) -> Result<StagedObjectBuild, NativeStop> {
@@ -87,6 +87,50 @@ impl CheckProduct {
         }
         self.walk_program_exports(entry, &reached, options, |_, _, _| Ok(()))?;
         let options = options.with_bound_exec()?.into_owned();
+        // A stored object this staging did not compile is read only by the
+        // link, after `CheckProduct` has dropped and nothing can rebuild it.
+        // So each is checked here, and the instances whose bytes fail are
+        // rebuilt as `build_objects` rebuilds them, before the shared pool
+        // takes any row.
+        let mut refused = BTreeSet::new();
+        let mut rebuild = BTreeSet::new();
+        let mut staged =
+            self.stage_cranelift_once(entry, reached, options.clone(), shared, &rebuild)?;
+        loop {
+            match staged {
+                Ok(mut build) => {
+                    build.counters.objects_refused += refused.len() as u64;
+                    return Ok(build);
+                }
+                Err(instances) => {
+                    let instances: BTreeSet<_> = instances.into_iter().collect();
+                    for instance in &instances {
+                        if !refused.insert(instance.clone()) {
+                            return Err(NativeStop::Link(format!(
+                                "rebuilt object of {} failed its check",
+                                instance.definition
+                            )));
+                        }
+                    }
+                    rebuild = instances;
+                    let again = self.reachable_rebuilding(entry, &options, &rebuild, false)?;
+                    staged =
+                        self.stage_cranelift_once(entry, again, options.clone(), shared, &rebuild)?;
+                }
+            }
+        }
+    }
+
+    /// One staging of `reached`, or the instances whose stored objects failed
+    /// their check.
+    fn stage_cranelift_once(
+        &self,
+        entry: &DefPath,
+        mut reached: Reachable<'_>,
+        options: NativeOptions,
+        shared: &StagedObjects,
+        damaged: &BTreeSet<Identity>,
+    ) -> Result<Result<StagedObjectBuild, Vec<Identity>>, NativeStop> {
         let (link_archives, foreign_modules, address, files, recorded_items, item_paths) = {
             let inputs = reached
                 .native
@@ -138,7 +182,14 @@ impl CheckProduct {
             let reach = reached.reach.as_ref();
             let prior = reach.and_then(|r| r.prior.as_ref());
             match (reach, prior) {
-                (Some(reach), Some(prior)) if reach.entry_live => {
+                (Some(reach), Some(prior))
+                    if reach.entry_live
+                        && prior
+                            .link()
+                            .cleanup
+                            .as_ref()
+                            .is_none_or(|c| !damaged.contains(&c.identity)) =>
+                {
                     let cleanup = prior.link().cleanup.as_ref().map(|c| {
                         ObjectProduct::stored(c.identity.clone(), c.key, &store, c.object, c.debug)
                             .with_definitions(c.definitions.clone())
@@ -147,7 +198,7 @@ impl CheckProduct {
                 }
                 _ => {
                     let (abi, cleanup) =
-                        self.bind_entry_native(entry, &options, inputs, &BTreeSet::new())?;
+                        self.bind_entry_native(entry, &options, inputs, damaged)?;
                     let link = crate::reach::EntryLink {
                         abi,
                         cleanup: cleanup.as_ref().map(|o| crate::reach::Cleanup {
@@ -164,6 +215,10 @@ impl CheckProduct {
         };
         let cleanup_symbol = cleanup.as_ref().map(|o| o.instance.symbol());
         objects.extend(cleanup);
+        let refused = crate::native::link_input::refused_objects(&objects)?;
+        if !refused.is_empty() {
+            return Ok(Err(refused));
+        }
         let place = {
             let instances = reached.require_native(self, entry, &options)?;
             self.place(instances, &reached, &options)?
@@ -283,7 +338,7 @@ impl CheckProduct {
             })
             .collect();
         let (sources, revisions) = intern_sources_and_revisions(pool, sources, revisions);
-        Ok(StagedObjectBuild {
+        Ok(Ok(StagedObjectBuild {
             shared: shared.clone(),
             rows: Vec::new(),
             preemitted: Some((pre_rows, cleanup_symbol)),
@@ -302,6 +357,6 @@ impl CheckProduct {
             entry_cleanup: None,
             staged_reach,
             counters,
-        })
+        }))
     }
 }
