@@ -4925,6 +4925,23 @@ and both are values of a sealed store (host-sealed sources, above).
   and never the bytes. A recorded or replayed run receives no right, so neither entry
   starts under one.
 
+<a id="fork-link-offer"></a>
+
+**Fork link offer.** A class fork's `ReadForkPoint` or `FoundBucketFork` on a Bucket host
+with a journal helper is answered first by `Event::ForkLinkOffered(transfer, attempt,
+generation, place, closure)`, not by a worker. The launcher makes one fresh socket pair
+per link (`place`, plus `code` for a read or plan), passes the helper ends in one datagram
+under a fresh transfer number on the descriptor-transfer channel used by the journal slot
+right below, and holds the worker ends and the job; a fork transfer and a journal slot
+transfer never share a transfer number. It offers only while no fork runs and no journal
+transfer waits. The Catalog answers with `Request::ForkLinkDecision(transfer, attempt,
+generation, refusal)`: `None` starts the worker with the bucket coordinates and its link
+descriptors (`ForkReader::{Place, Code}`, `BucketFounder::{Place, Code}`, set-3 fields
+`FORK_PLACE_LINK` and `FORK_CODE_LINK`) and no credential; any other decision, a lost
+helper or a Catalog restart closes every pair and answers the dispatch empty. A dispatch
+under tape, without a helper or bucket, or whose custody tenant is not the job's, gets its
+digest alone with no offer. See [Fork links](fleet.md#the-seats-journal-slot).
+
 <a id="journal-slot-right"></a>
 
 **Journal slot right.** A streamed [Fleet seat](fleet.md#the-seats-journal-slot)

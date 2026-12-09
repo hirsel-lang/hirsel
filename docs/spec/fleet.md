@@ -1031,7 +1031,22 @@ post-send stall.
   delete anywhere, and `hirsel fleet restore-source --place P` prints that policy. A code
   object the restore cannot read is `Corrupt`. A retired Place's tombstone pair and its
   receipt's name, digest and length come from its `Retained` removal row and nowhere else;
-  the same command prints them from the row, with no bucket request and no LIST.
+  the same command prints them from the row, with no bucket request and no LIST; (6) a
+  class fork's worker (a point reader or a Bucket founder) holds no bucket credential,
+  `Net`, resolver, checkpoint key or `BASE_SIG` material. It reaches the bucket only over
+  [fork links](#the-seats-journal-slot) to the host's journal helper, and only the journal
+  helper signs fork requests. With `B` the enrolled prefix:
+
+  | Principal | Link grants (roots computed by the helper) | Never |
+  |---|---|---|
+  | Point reader and founder plan (`place == 0`) | `place` link, `B place/<Psrc>/`: any key → `Fetch`, `FetchRange`, `FetchChanged`, `Head`. `code` link, `B code/objects/`: the assembly closure's named keys only → the same four | Listing, any write, delete, `EraseVersion`, other Places, the stream root, scratch, `fleet@1`, `certs@1` |
+  | Founder found (`place == Pchild`) | `B place/<Pchild>/`: any key → `ListObjects`, `ListUploads`; the planned keys → `Fetch`, `FetchRange`, `FetchChanged`, `Head`, `PutConditional`, `PutIf`, `Upload`, `Part`, `CompleteConditional`, `Abort` | Unconditional `Put` or `Complete`, `Erase`, `EraseVersion`, the parent, code, the stream root, any other Place |
+
+  A worker launch carries the bucket coordinates and its fork links in set 3 and never
+  `SEAT_CRED`, `SEAT_CRED_MATERIAL`, `BUCKET_READER` or `Net`; a launch carrying both a
+  credential and a link is refused. A fork link carries no `SlotSign` ask. The founder
+  writes nothing outside its reserved child and deletes nothing anywhere; an orphan is
+  reclaimed only by Fleet removal.
 
 ### Membership and peer links
 
@@ -1123,7 +1138,9 @@ RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
   a live roster member at the expected incarnation, and the serving host's live durable Place
   tenure `(epoch, holder)`. A roster pin authenticates the peer host only and never confers a
   Wire Caller, reader-hold right or owner stamp. A target tenure change or withdrawal resets
-  sessions bound to the old tenure and signals revocation on the control stream.
+  sessions bound to the old tenure and signals revocation on the control stream. The Fleet
+  controller is the `HC-8` route-authority issuer, and selective revocation of one route
+  authority is preserved independently of controller takeover; this is unbuilt (Tier 2).
 - **Per-session loss and refusal.** A stream reset is ordinary per-session loss for that single
   session and never triggers transport replay or disturbs sibling streams. Until a reliable
   `hirsel-place-data/1` data binding exists for a target, the Front directory advertises no
@@ -1383,6 +1400,14 @@ Place number. It compares the verified predecessor before committing the signed
 `RestoredForkOrder` and stream inventory together. Replaying the same finish retrieves
 this private order even after first open has claimed the head. A conflicting finish
 cannot replace it. The restored order grants no public route or ordinary genesis.
+
+The founder writes only over a `Found` [fork link](#the-seats-journal-slot) at the held
+number, and only the keys the Catalog charged as cleanup debt before the link was
+served. The Catalog serves no link for a child that is not the Fleet-signed `Reserved`
+hold or for a key not charged. An aborted child is reclaimed by the removal below. A
+pending multipart upload under an aborted child is reclaimed only by the bucket's
+incomplete-upload lifecycle rule, the same residual as STORE-SPEC §12.11.12; a resumed
+founder lists and aborts its own uploads over its link.
 
 The Catalog signs `AbortFork` over the original reservation and its current authenticated incarnation and
 returns Fleet's reservation signature. Fleet signs
@@ -1683,6 +1708,39 @@ lookup even when a genesis CLAIM batch outlives the first child's PlaceOpened.
 | The helper's Continue won before settle, including loss of its CAS reply. | Rebuild the pin, read the current head and recover its own claim before ordinary admission. A fresh ask can close under the new row attempt on the reserved slot. |
 | The catalog ended during adoption, or after the row commit but before the helper received the attempt. | Reconcile existing children and terminate or drain the prior helper operation. Re-read the row. A committed pair already has its attempt. An uncommitted adoption is still eligible under the old claim. |
 | A settle wrote objects, published its head, or released the in-memory pin before a checkpoint. | Only a verified head excluding the batch permits release. If the head still names the batch, retry on the reserved slot. Otherwise a poll or election rebuild clears the pin without another claim. Store resumes index publication, register advancement and retirement in their usual order. |
+
+**Fork links.** A class fork's point reader and Bucket founder reach the bucket through
+the same helper, on `journal_fork_links` (STORE-SPEC §12.11.12). The sequence is:
+1. The Catalog dispatches `ReadForkPoint` or `FoundBucketFork`.
+2. The launcher answers `ForkLinkOffered(transfer, attempt, generation, place, closure)`.
+   It makes one socket pair per link (`place`, plus `code` for a read or plan), passes the
+   helper ends under a fresh transfer number on the descriptor-transfer channel and holds
+   the worker ends and the job. `place` is the source for a read, 0 for a plan and the
+   reserved child for a found; `closure` is the assembly's code object names, empty for a
+   found.
+3. The helper asks `Next`. The Catalog answers `ServeFork(transfer, terms)` with the role
+   and its names in parts of at most one frame each, acknowledged by `ForkPart`.
+4. The helper answers `ForkServed` or `ForkUnserved(reason)`.
+5. The Catalog sends `ForkLinkDecision(transfer, attempt, generation, refusal)`. `None`
+   starts the worker with the coordinates and its links alone; any other decision closes
+   every pair of the transfer and answers the dispatch empty.
+
+The helper takes the Place number and the founder's keys only from `ServeFork`, derives
+every root from its enrolled home prefix, refuses a root over the stream root or (for a
+founder) over a live slot's Place, and refuses non-canonical names. The Catalog checks
+every term from durable rows before `ServeFork`: the reader's Fleet-signed holder on this
+node, the pinned plan, and for a found the signed hold and the charged keys. A failed check
+serves nothing and ends the fork `Denied`. One fork transfer runs per host, with at most
+`FORK_LINKS` = 2 links, on ordinary lanes of a pool of `max_slots + 1 + FORK_LINKS`
+links; admission is all or nothing. A link ends at its socket's EOF, at helper arrival plus
+`FORK_LINK_MS` = 900,000 ms (never extended), when the Catalog connection closes or when
+the helper restarts. Refusals: `Malformed`, `Overlap` and `Live` are terminal `Denied`;
+`Missing` (the transfer was lost) and `Pool` are retried by the next dispatch; `TooLarge`
+is `Unsupported`. A host with no journal helper or no bucket, a dispatch whose custody
+tenant differs from the job's, and a driver under tape (`HIRSEL_RECORD`, `HIRSEL_RECORD_ID`
+or `HIRSEL_REPLAY`) answer the dispatch with its digest alone (terminal `Unsupported`)
+before any offer, so no fork link exists under tape. A worker that receives
+`Fatal(Malformed)` from its link maps it to terminal `Denied` and never retries.
 
 A journal per child would lose cross-Place batching. Putting it under the Place prefix
 also violates Store's disjoint-root rule. A bucket claim fences a head write but
@@ -2145,7 +2203,7 @@ Fleet time is one monotonic clock for the whole Fleet, dating `HORIZON` records 
 
 Every Fleet Bucket Place has an immutable **scope** fixed on its Place row at Placement and carried unchanged across moves: `Group(group, incarnation)` for a root group's own Place, or `Class(hub group, hub incarnation, class, class incarnation)` for a class child. A root group with `pitr_days` may declare Place classes because each class has its own scope and a restore reads one Place. A Directory group never has a horizon and refuses `pitr_days`; a standalone Directory Store, opened by an operator or tool outside the Fleet, is likewise outside the horizon protocol.
 
-A class fork resolves a live source through its creating Catalog. The Catalog signs the Fleet key, link node and incarnation, child group and birth, allocation attempt, class scope, expected StoreId, restore attempt and job generation. The controller derives the Place number from the original allocation and checks its requesting node, signed class seat, current registration, removal state, immutable scope and observed StoreId in one snapshot. A matching live source returns the settled holder node, its incarnation and the observed head epoch. An open move or unsettled holder makes the lookup retryable. Every authenticated reply binds the full query in a separate Fleet signing domain. This reply locates the holder for the settle barrier. The worker needs separately issued read authority for the selected source. A retired Place remains readable only through operator restore.
+A class fork resolves a live source through its creating Catalog. The Catalog signs the Fleet key, link node and incarnation, child group and birth, allocation attempt, class scope, expected StoreId, restore attempt and job generation. The controller derives the Place number from the original allocation and checks its requesting node, signed class seat, current registration, removal state, immutable scope and observed StoreId in one snapshot. A matching live source returns the settled holder node, its incarnation and the observed head epoch. An open move or unsettled holder makes the lookup retryable. Every authenticated reply binds the full query in a separate Fleet signing domain. This reply locates the holder for the settle barrier. The worker reads it only over a `Read` fork link (FLT-10 "Fork links"). A retired Place remains readable only through operator restore.
 
 - **The table.** `fleet.horizon_revisions[(scope, revision)] = { days, committed_at_ms, request, signature }` in the control Store holds every decided revision for a scope, kept while any Place of that scope is not yet `Removed`. `fleet.horizon_requests[(scope, request)] = n` records each deploy request's outcome, a decision or a no-op, as the revision prefix `1..=n` it returned.
 - **The decision (obligation 1).** The deploy transaction that records a release compares the subject's `pitr_days` with the scope's newest revision. Equal days decide nothing; different days, or a first `pitr_days`, decide revision `newest + 1` (dropping `pitr_days` decides `days = 0`). Replay of the same `request` returns the prefix it returned first byte-equal, whatever was decided after it, so revisions for a scope are consecutive from 1. `committed_at_ms` `C` is `max(now, reserved_ms)`; if the controller's synchronized clock is unavailable, the decision is refused `TimeUnavailable`. The controller signs `HorizonPolicy { request, fleet, scope, revision, days, committed_at_ms }` under the Fleet assignment key in the same turn and answers `TimeUnavailable` for that scope on `HorizonTimes` until `now >= C` (obligation 2).
@@ -2165,6 +2223,9 @@ Three points reach below Fleet, and each slice that depends on one names it.
    independent verification. The eraser never opens a serving writer.
 3. **Place numbers never reused.** The Place number space is consumed by removal and the
    controller's Place table is unbounded in number, bounded in live Places.
+4. **Named link grants.** An `s3` link grant (`LinkGrant { root, any, named, keys }`)
+   admits its `named` operations only for `root ‖ k` with `k` in its sorted, unique
+   `keys`, so a fork link can serve a closure or a planned key set and nothing beside it.
 
 ### Implementation slices
 
@@ -2240,6 +2301,20 @@ Three points reach below Fleet, and each slice that depends on one names it.
      proof closes it. Change the head before final dispatch or erasure and observe
      zero deletes. With all proofs and the matching head, crash and redeliver the
      final order and observe one settlement.
+
+7. **Fork links (G-103 Slice 2).** The `s3` named grant (laws L1, L2); the Store
+   service's `journal_fork_links` with its pool and budget (L3: the fork-role terms equal
+   the FLT-6 (6) table; L4: a `Found` link refuses a live slot's prefix, the stream root
+   and the parent); the launcher offer and decision, the Catalog's `ServeFork` and the
+   helper's `fork_transfer` (L5: a reader off the signed holder or generation is `Denied`;
+   L6: a found off the signed hold or with an uncharged key is `Denied`; L7: `Pool` is
+   redispatched exactly once and `Overlap` is terminal; L8: a fork worker's set 3 holds
+   coordinates and its links only; L9: under tape both dispatches answer the digest with no
+   offer); and the workers on `s3.relayed` (L10: the link server refuses a parent write,
+   an unplanned key, an unconditional `Put` and a code object outside the closure, and the
+   worker ends `Denied` with zero writes). End-to-end: `fleet-bucket-place-fork`,
+   `local-bucket-place-fork` and `local-bucket-place-fork-recorded`. Depends on slices 3,
+   4 and 6 and point 4.
 
 #### Class child removal laws
 

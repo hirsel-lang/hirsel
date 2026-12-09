@@ -184,6 +184,12 @@ pub(super) fn bucket_rights(
     )
 }
 
+/// A fork worker's set-3 coordinates (G-103 C1): the helper's home bucket seated on
+/// `prefix`, with no credential, Net or resolver; its fork links carry every request.
+pub(super) fn fork_coordinates(home: &Seat, prefix: &str) -> Vec<SecretRight> {
+    seat_coordinates([&home.endpoint, &home.region, &home.bucket, prefix])
+}
+
 /// A seat's bucket coordinates in set 3: endpoint, region, bucket and optional non-empty
 /// prefix. An empty prefix has no right, since a right holds at least one byte; the runtime
 /// reads its absence as empty.

@@ -335,16 +335,40 @@ pub fn take_right(transfer: u64, role: u64) -> Option<OwnedFd> {
         .take(transfer, role)
 }
 
+// The descriptors of `transfer`. The launcher sends transfers in increasing order, and an
+// offer the Catalog dropped before this helper took it (a refused fork transfer) leaves its
+// datagram queued: each older datagram is consumed and closed on the way. Any other
+// datagram refuses the take.
+fn receive_transfer(
+    socket: &UnixDatagram,
+    receiver: [u8; 16],
+    transfer: u64,
+) -> io::Result<Vec<OwnedFd>> {
+    use hirsel_core_net::ingress::{ATTACH_LEN, attach_record};
+    let wanted = attach_record(receiver, transfer);
+    loop {
+        let mut record = [0; ATTACH_LEN];
+        let (count, delivered) = rights::receive(socket, &mut record)?;
+        if count != ATTACH_LEN || record[..18] != wanted[..18] {
+            return Err(refusal());
+        }
+        let mut number = [0; 8];
+        number.copy_from_slice(&record[18..]);
+        match u64::from_le_bytes(number).cmp(&transfer) {
+            std::cmp::Ordering::Less => drop(delivered),
+            std::cmp::Ordering::Equal => return Ok(delivered),
+            std::cmp::Ordering::Greater => return Err(refusal()),
+        }
+    }
+}
+
 // A fork transfer: the place link, and for a reader or founder plan the code link.
 fn receive_fork_links(
     socket: &UnixDatagram,
     receiver: [u8; 16],
     transfer: u64,
 ) -> io::Result<(UnixStream, Option<UnixStream>)> {
-    let delivered = rights::expect(
-        socket,
-        &hirsel_core_net::ingress::attach_record(receiver, transfer),
-    )?;
+    let delivered = receive_transfer(socket, receiver, transfer)?;
     let mut links = delivered.into_iter().map(checked_stream);
     match (links.next(), links.next(), links.next()) {
         (Some(place), code, None) => Ok((place?, code.transpose()?)),
@@ -357,10 +381,7 @@ fn receive_journal_slot(
     receiver: [u8; 16],
     transfer: u64,
 ) -> io::Result<(UnixStream, UnixStream, UnixStream)> {
-    let delivered = rights::expect(
-        socket,
-        &hirsel_core_net::ingress::attach_record(receiver, transfer),
-    )?;
+    let delivered = receive_transfer(socket, receiver, transfer)?;
     let Ok([data, control, object]) = <[OwnedFd; 3]>::try_from(delivered) else {
         return Err(refusal());
     };

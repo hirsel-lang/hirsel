@@ -634,9 +634,7 @@ impl<I: Images> Launcher<I> {
                     fenced,
                     discard,
                 ),
-            Request::DrainForkReader(source, target, attempt, generation) => {
-                self.drain_fork_reader(source, target, attempt, generation)
-            }
+            Request::DrainForkReader(s, t, a, g) => self.drain_fork_reader(s, t, a, g),
             Request::ReadForkPoint(job) => self.read_fork_point(job),
             Request::FoundBucketFork(job) => self.found_bucket_fork(job),
             Request::RunFork(source, target, attempt, generation, job) => {
@@ -689,8 +687,7 @@ impl<I: Images> Launcher<I> {
                 self.journal_decision(transfer, child, reason);
             }
             Request::DevResult(id, child, why) => self.dev_result(id, child, why),
-            // The launcher offers no fork transfer yet, so no decision names one it holds.
-            Request::ForkLinkDecision(..) => (),
+            Request::ForkLinkDecision(t, a, g, why) => self.fork_link_decision(t, a, g, why),
         }
     }
 

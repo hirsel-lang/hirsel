@@ -60,55 +60,10 @@ impl Broker {
             root,
             &attempt,
             |grant| {
-                grant.u32(3); // local_bucket.StoreOpener
+                grant.u32(1); // local_bucket.StoreOpener
                 grant.u64(place);
             },
             "OK PROTECTED",
-        )
-    }
-
-    pub(super) fn source(
-        &self,
-        root: &Seat,
-        place: u64,
-        attempt: &[u8; 16],
-        members: &[String],
-    ) -> io::Result<(PrivateBytes, Lease)> {
-        if place == 0 {
-            return Err(io::Error::other("unassigned fork source"));
-        }
-        self.issue(
-            root,
-            attempt,
-            |grant| {
-                grant.u32(0); // local_bucket.SourceRead
-                grant.u64(place);
-                grant.strings(members);
-            },
-            "OK",
-        )
-    }
-
-    /// Create-only rights on exactly the planned keys under the reserved child's prefix.
-    pub(super) fn founder(
-        &self,
-        root: &Seat,
-        place: u64,
-        attempt: &[u8; 16],
-        keys: &[String],
-    ) -> io::Result<(PrivateBytes, Lease)> {
-        if place == 0 || keys.is_empty() {
-            return Err(io::Error::other("unplanned fork founder"));
-        }
-        self.issue(
-            root,
-            attempt,
-            |grant| {
-                grant.u32(2); // local_bucket.Founder
-                grant.u64(place);
-                grant.strings(keys);
-            },
-            "OK",
         )
     }
 

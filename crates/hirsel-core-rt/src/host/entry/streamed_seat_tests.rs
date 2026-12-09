@@ -251,7 +251,8 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
 
 /// A fork worker's set-3 right holds its coordinates and fork links only (G-103 C1): a code
 /// link needs a place link, and a credential, Net, journal slot or checkpoint key beside a
-/// fork link refuses the start.
+/// fork link refuses the start, as does a serving (wake) start: fork links belong to the
+/// launcher's fork helpers alone.
 #[test]
 fn fork_worker_takes_only_its_fork_links() {
     const TEST: &str = "host::entry::streamed_seat_tests::fork_worker_takes_only_its_fork_links";
@@ -267,7 +268,7 @@ fn fork_worker_takes_only_its_fork_links() {
         "place-only",
         "code-only",
         "same-fd",
-        "non-wake",
+        "wake",
         "net-and-cred",
         "bucket-reader",
         "journal",
@@ -278,9 +279,8 @@ fn fork_worker_takes_only_its_fork_links() {
     if let Some(case) = std::env::var_os(CHILD) {
         let case = case.to_string_lossy();
         // SAFETY: isolated child process startup thread.
-        let result = unsafe {
-            inspect_fork_bootstrap_for_test(case != "non-wake", case == "place-and-code")
-        };
+        let result =
+            unsafe { inspect_fork_bootstrap_for_test(case == "wake", case == "place-and-code") };
         if matches!(&*case, "place-and-code" | "place-only") {
             result.unwrap();
         } else {

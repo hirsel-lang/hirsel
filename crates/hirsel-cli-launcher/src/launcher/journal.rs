@@ -172,6 +172,8 @@ fn parse_lanes(text: &str) -> Result<(u64, u64), Box<dyn std::error::Error>> {
 
 struct Running {
     incarnation: u64,
+    // The helper's enrolled coordinates: every fork link root is derived from them.
+    home: Seat,
     process: spawn::Spawned,
     exit: Watch,
     start: IngressStart,
@@ -423,6 +425,7 @@ impl Journal {
         match prepared {
             Ok((exit, rights_watch)) => Ok(Running {
                 incarnation,
+                home: seat.clone(),
                 process,
                 exit,
                 start,
@@ -513,6 +516,29 @@ impl Journal {
             }
         }
         events
+    }
+
+    /// Transfer the helper ends of one fork transfer's `links` socket pairs (G-103 §3):
+    /// the helper's home coordinates, the transfer number and the worker ends. A fork goes
+    /// out only behind every journal transfer: the helper takes transfers in order, and an
+    /// older datagram it was never asked to take is dropped on the way to a newer one.
+    pub(super) fn offer_fork(&mut self, links: usize) -> io::Result<(Seat, u64, Vec<UnixStream>)> {
+        let running = self
+            .running
+            .as_ref()
+            .filter(|r| r.confirmed && self.waiting.is_empty() && self.in_flight.is_empty())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+        let (mut workers, mut helpers) = (Vec::new(), Vec::new());
+        for _ in 0..links {
+            let (worker, helper) = UnixStream::pair()?;
+            workers.push(worker);
+            helpers.push(helper);
+        }
+        let transfer = self.next_transfer;
+        let fds: Vec<_> = helpers.iter().map(|h| h.as_fd()).collect();
+        running.start.transfer(transfer, &fds)?;
+        self.next_transfer += 1;
+        Ok((running.home.clone(), transfer, workers))
     }
 
     pub(super) fn decide(
@@ -744,7 +770,18 @@ impl<I: super::Images> super::Launcher<I> {
         for child in released {
             self.supervisor.release_claim(&child);
         }
+        self.journal_changed(&events);
         self.session.extend(events);
+    }
+
+    // A helper that ended or restarted never takes the pending fork transfer.
+    fn journal_changed(&mut self, events: &[Event]) {
+        if events
+            .iter()
+            .any(|e| matches!(e, Event::JournalEnded(..) | Event::JournalConnected(_)))
+        {
+            self.end_fork_offer();
+        }
     }
 
     pub(super) fn journal_decision(&mut self, transfer: u64, child: Child, reason: Option<String>) {
@@ -774,6 +811,7 @@ impl<I: super::Images> super::Launcher<I> {
         for child in journal_released {
             self.supervisor.release_claim(&child);
         }
+        self.journal_changed(&journal_events);
         self.session.extend(journal_events);
         Ok(())
     }

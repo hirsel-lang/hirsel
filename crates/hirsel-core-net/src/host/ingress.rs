@@ -15,7 +15,7 @@ use std::{
 
 pub const VERSION: u8 = 1;
 const ATTACH: u8 = 1;
-const ATTACH_LEN: usize = 26;
+pub const ATTACH_LEN: usize = 26;
 
 /// The record of one transfer: the receiver incarnation it is addressed to and its
 /// single-use number. The supervisor's control frame names the child under the same number.

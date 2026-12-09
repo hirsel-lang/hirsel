@@ -567,9 +567,11 @@ pub(crate) unsafe fn bootstrap(
     *RIGHTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = rights;
+    // A journal slot belongs to a Store-opening (wake) start; a fork link belongs to a
+    // launcher fork helper, never to a serving start (G-103 C1).
     if seat
         .as_ref()
-        .is_some_and(|seat| !wake && (seat.has_journal() || seat.has_fork_link()))
+        .is_some_and(|seat| (!wake && seat.has_journal()) || (wake && seat.has_fork_link()))
     {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }

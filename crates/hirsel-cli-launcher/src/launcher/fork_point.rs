@@ -1,27 +1,97 @@
 use super::super::{
-    local_opener::{Broker, Lease},
-    seat::Credentials,
+    journal::Journal,
     secret_rights::SecretDelivery,
     session::{BucketFounderRequest, Child, ForkPointRequest, Seat, Writer},
-    spawn::layout::{BucketFounder, ForkReader},
+    spawn::layout::{BucketFounder, Destination, ForkReader},
 };
 use super::*;
 use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
 use hirsel_core_ids::{ContentHash, hex};
+use hirsel_core_net::secret_rights::{
+    FLEET_SEAT, FORK_CODE_LINK, FORK_PLACE_LINK, SecretRight, label,
+};
 use sha2::{Digest, Sha256};
+use std::os::unix::net::UnixStream;
 
 pub(super) struct Reading {
-    _grant: Lease,
     pub(super) delivery: Option<SecretDelivery>,
     pub(super) digest: [u8; 32],
     // A founder answers for this Place: 0 for the plan on the parent.
     pub(super) founding: Option<u64>,
 }
 
-// A host whose Bucket credential is not an enforcing per-key broker never hands a
-// fork its shared credential: the dispatch digest alone is a terminal Unsupported.
-// An empty answer (busy, not served here, a failed start) is retried.
-fn unbrokered(dispatch: &[u8]) -> Vec<u8> {
+/// A scoped Bucket fork dispatch: a point read or a founder step.
+pub(super) enum Dispatch {
+    Read(ForkPointRequest),
+    Found(BucketFounderRequest),
+}
+
+impl Dispatch {
+    fn attempt(&self) -> Attempt {
+        match self {
+            Self::Read(job) => job.attempt,
+            Self::Found(job) => job.attempt,
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Read(job) => job.generation,
+            Self::Found(job) => job.generation,
+        }
+    }
+
+    // The Place the offer names: the read source, 0 for a plan, the child for a found.
+    fn place(&self) -> u64 {
+        match self {
+            Self::Read(job) => job.place,
+            Self::Found(job) => job.place,
+        }
+    }
+
+    fn tenant(&self) -> &str {
+        match self {
+            Self::Read(job) => &job.tenant,
+            Self::Found(job) => &job.tenant,
+        }
+    }
+
+    // The bytes whose sha256 prefixes the worker's answer.
+    fn job(&self) -> &[u8] {
+        match self {
+            Self::Read(job) => &job.selection,
+            Self::Found(job) => &job.job,
+        }
+    }
+
+    // A reader and a plan read the assembly closure from the code root; a found writes
+    // only its child.
+    fn reads_code(&self) -> bool {
+        matches!(self, Self::Read(_)) || matches!(self, Self::Found(job) if job.place == 0)
+    }
+
+    fn answer(&self, answer: Vec<u8>) -> Event {
+        match self {
+            Self::Read(job) => Event::ForkPointRead(job.attempt, job.generation, answer),
+            Self::Found(job) => {
+                Event::BucketForkFounded(job.attempt, job.generation, job.place, answer)
+            }
+        }
+    }
+}
+
+/// A fork whose helper ends went out under `transfer`: it waits on the Catalog's
+/// `ForkLinkDecision` with the worker ends (`place`, then `code` for a reader or a plan).
+pub(super) struct Pending {
+    transfer: u64,
+    home: Seat,
+    links: Vec<UnixStream>,
+    dispatch: Dispatch,
+}
+
+// A refused fork: the dispatch digest alone is a terminal Unsupported. An empty answer
+// (busy, not served here, a failed start) is retried.
+fn unsupported(dispatch: &[u8]) -> Vec<u8> {
     Sha256::digest(dispatch).to_vec()
 }
 
@@ -68,7 +138,7 @@ impl<I: super::super::Images> super::super::Launcher<I> {
             && source.group.name != target.name
             && class_tag(&source.group).is_ok_and(|tag| class_tag(&target).ok() == Some(tag))
             && birth_attempt(&target) == attempt.bytes()
-            && self.forks.running.is_none()
+            && !self.forks.busy()
             && let Ok((forks, _lease)) = worker_lease(&self.forks.state)
             && remove_founder_scratch(&forks, &attempt).is_ok()
         {
@@ -90,35 +160,7 @@ impl<I: super::super::Images> super::super::Launcher<I> {
             } else {
                 job.place != job.parent && !job.keys.is_empty()
             };
-        let answer = match &self.supervisor.bucket {
-            Some(Credentials::Local {
-                root,
-                broker: Some(broker),
-                ..
-            }) => {
-                if scoped && self.forks.foreign_custody(&job.tenant) {
-                    unbrokered(&job.job)
-                } else if scoped
-                    && self.forks.running.is_none()
-                    && self
-                        .forks
-                        .start_founder(&self.poll, root, broker, &job)
-                        .is_ok()
-                {
-                    return;
-                } else {
-                    Vec::new()
-                }
-            }
-            _ if scoped => unbrokered(&job.job),
-            _ => Vec::new(),
-        };
-        self.emit(Event::BucketForkFounded(
-            job.attempt,
-            job.generation,
-            job.place,
-            answer,
-        ));
+        self.offer_fork(Dispatch::Found(job), scoped);
     }
 
     pub(in crate::launcher) fn read_fork_point(&mut self, job: ForkPointRequest) {
@@ -130,30 +172,58 @@ impl<I: super::super::Images> super::super::Launcher<I> {
             && birth_attempt(&job.target) == job.attempt.bytes()
             && job.selection.starts_with(&job.attempt.bytes())
             && job.selection.get(16..24) == Some(job.target.incarnation.to_le_bytes().as_slice());
-        let answer = match &self.supervisor.bucket {
-            Some(Credentials::Local {
-                root,
-                broker: Some(broker),
-                ..
-            }) => {
-                if scoped && self.forks.foreign_custody(&job.tenant) {
-                    unbrokered(&job.selection)
-                } else if scoped
-                    && self.forks.running.is_none()
-                    && self
-                        .forks
-                        .start_reader(&self.poll, root, broker, &job)
-                        .is_ok()
-                {
-                    return;
-                } else {
-                    Vec::new()
-                }
-            }
-            _ if scoped => unbrokered(&job.selection),
-            _ => Vec::new(),
+        self.offer_fork(Dispatch::Read(job), scoped);
+    }
+
+    // Offer a scoped dispatch's fork links to the journal helper (G-103 §3). A tape run
+    // (C7), a host with no Bucket or journal helper, and another tenant's custody (C8) can
+    // never serve the fork: each answers the bare digest before any offer. A refused
+    // offer is answered empty, so the Catalog redispatches.
+    fn offer_fork(&mut self, dispatch: Dispatch, scoped: bool) {
+        if !scoped {
+            return self.emit(dispatch.answer(Vec::new()));
+        }
+        if crate::operator_cli::store_process::is_recording_or_replaying()
+            || self.supervisor.bucket.is_none()
+            || !self.journal.enabled()
+            || self.forks.foreign_custody(dispatch.tenant())
+        {
+            return self.emit(dispatch.answer(unsupported(dispatch.job())));
+        }
+        match self.forks.offer(&mut self.journal, dispatch) {
+            Ok(offered) => self.emit(offered),
+            Err(dispatch) => self.emit(dispatch.answer(Vec::new())),
+        }
+    }
+
+    /// The Catalog's verdict on fork `transfer`: `None` starts the worker on its links;
+    /// `Some` drops them, and the dispatch is retried.
+    pub(in crate::launcher) fn fork_link_decision(
+        &mut self,
+        transfer: u64,
+        attempt: Attempt,
+        generation: u64,
+        refused: Option<String>,
+    ) {
+        let Some(pending) = self.forks.pending.take_if(|p| {
+            p.transfer == transfer
+                && p.dispatch.attempt() == attempt
+                && p.dispatch.generation() == generation
+        }) else {
+            return;
         };
-        self.emit(Event::ForkPointRead(job.attempt, job.generation, answer));
+        if refused.is_none() && self.forks.start_linked(&self.poll, &pending).is_ok() {
+            return;
+        }
+        self.emit(pending.dispatch.answer(Vec::new()));
+    }
+
+    /// A helper that ended or restarted takes no pending fork: its offer is answered
+    /// empty, and the Catalog redispatches.
+    pub(in crate::launcher) fn end_fork_offer(&mut self) {
+        if let Some(pending) = self.forks.pending.take() {
+            self.emit(pending.dispatch.answer(Vec::new()));
+        }
     }
 }
 
@@ -174,11 +244,58 @@ impl DirectoryForks {
             .is_ok_and(|custody| custody.tenant != tenant)
     }
 
+    // Transfer the dispatch's helper ends and hold it pending, or give it back.
+    fn offer(&mut self, journal: &mut Journal, dispatch: Dispatch) -> Result<Event, Dispatch> {
+        if self.busy() {
+            return Err(dispatch);
+        }
+        let closure = if dispatch.reads_code() {
+            let image = match &dispatch {
+                Dispatch::Read(job) => &job.image,
+                Dispatch::Found(job) => &job.image,
+            };
+            match closure(&self.state, image) {
+                Ok(names) if !names.is_empty() => names,
+                _ => return Err(dispatch),
+            }
+        } else {
+            Vec::new()
+        };
+        let links = if closure.is_empty() { 1 } else { 2 };
+        let Ok((home, transfer, links)) = journal.offer_fork(links) else {
+            return Err(dispatch);
+        };
+        let offered = Event::ForkLinkOffered(
+            transfer,
+            dispatch.attempt(),
+            dispatch.generation(),
+            dispatch.place(),
+            closure,
+        );
+        self.pending = Some(Pending {
+            transfer,
+            home,
+            links,
+            dispatch,
+        });
+        Ok(offered)
+    }
+
+    // Start the served fork's worker with its coordinates and its links only (G-103 C1).
+    // The launcher's copies of the worker ends close with `pending`, so the helper sees
+    // end of stream once the worker exits.
+    fn start_linked(&mut self, poll: &Readiness, pending: &Pending) -> io::Result<()> {
+        match &pending.dispatch {
+            Dispatch::Read(job) => self.start_reader(poll, &pending.home, &pending.links, job),
+            Dispatch::Found(job) => self.start_founder(poll, &pending.home, &pending.links, job),
+        }
+    }
+
     fn start_founder(
         &mut self,
         poll: &Readiness,
-        root: &Seat,
-        broker: &Broker,
+        home: &Seat,
+        links: &[UnixStream],
         job: &BucketFounderRequest,
     ) -> io::Result<()> {
         let custody = crate::operator_cli::store_custody::read_custody_record(&self.state)?;
@@ -192,38 +309,13 @@ impl DirectoryForks {
         let scratch = private_child(&forks, &format!("bucket-{key}"))?;
         let program = crate::operator_cli::installed("found_fork_bucket")
             .map_err(|e| io::Error::other(e.to_string()))?;
-        let mut services = hirsel_launch::services(&program)?;
-        let parent = format!("{}place/{}/", root.prefix, job.parent);
-        let coords = |prefix| [root.endpoint.as_str(), &root.region, &root.bucket, prefix];
-        // The plan seats on the parent and reads with a source grant alone; the
-        // found dispatch seats on the reserved child with create rights on its keys.
-        let (rights, grant) = if job.place == 0 {
-            let names = closure(&self.state, &job.image)?;
-            let (material, grant) =
-                broker.source(root, job.parent, &job.attempt.bytes(), &names)?;
-            let reader = crate::operator_cli::store_process::bucket_right(
-                hirsel_core_net::secret_rights::BUCKET_READER,
-                material.clone(),
-            );
-            let mut rights = super::super::seat::seat_records(
-                coords(&parent),
-                "local_fork_founder",
-                material,
-                &mut services.resolver,
-            )?;
-            rights.push(reader);
-            (rights, grant)
+        let services = hirsel_launch::services(&program)?;
+        let parent = format!("{}place/{}/", home.prefix, job.parent);
+        // The plan reads the parent; the found dispatch writes the reserved child.
+        let seated = if job.place == 0 {
+            parent.clone()
         } else {
-            let (material, grant) =
-                broker.founder(root, job.place, &job.attempt.bytes(), &job.keys)?;
-            let child = format!("{}place/{}/", root.prefix, job.place);
-            let rights = super::super::seat::seat_records(
-                coords(&child),
-                "local_fork_founder",
-                material,
-                &mut services.resolver,
-            )?;
-            (rights, grant)
+            format!("{}place/{}/", home.prefix, job.place)
         };
         let mut command = super::super::seat_erasure::command(&program, &services)?;
         let mut header = Writer::default();
@@ -232,7 +324,7 @@ impl DirectoryForks {
             custody.deployment.as_bytes(),
             job.tenant.as_bytes(),
             parent.as_bytes(),
-            format!("{}code/", root.prefix).as_bytes(),
+            format!("{}code/", home.prefix).as_bytes(),
         ] {
             header.bytes(field)
         }
@@ -252,13 +344,13 @@ impl DirectoryForks {
             ),
             (above_launch_slots(lease.as_raw_fd())?, BucketFounder::Lease),
         ];
-        if services.resolver.needed() {
-            let channel = services.resolver.start(&mut command, None)?;
-            slots.push((
-                above_launch_slots(channel.as_raw_fd())?,
-                BucketFounder::Resolver,
-            ));
-        }
+        let mut rights = super::super::seat::fork_coordinates(home, &seated);
+        let targets = if job.place == 0 {
+            vec![BucketFounder::Place, BucketFounder::Code]
+        } else {
+            vec![BucketFounder::Place]
+        };
+        push_links(links, &targets, &mut slots, &mut rights)?;
         let mut delivery = SecretDelivery::prepare(
             poll,
             &mut command,
@@ -285,7 +377,6 @@ impl DirectoryForks {
             attempt: job.attempt,
             generation: job.generation,
             reading: Some(Reading {
-                _grant: grant,
                 delivery: Some(delivery),
                 digest: Sha256::digest(&job.job).into(),
                 founding: Some(job.place),
@@ -297,8 +388,8 @@ impl DirectoryForks {
     fn start_reader(
         &mut self,
         poll: &Readiness,
-        root: &Seat,
-        broker: &Broker,
+        home: &Seat,
+        links: &[UnixStream],
         job: &ForkPointRequest,
     ) -> io::Result<()> {
         let custody = crate::operator_cli::store_custody::read_custody_record(&self.state)?;
@@ -307,26 +398,18 @@ impl DirectoryForks {
         }
         let signer =
             hex::decode(&custody.signer).ok_or_else(|| malformed("fork checkpoint signer"))?;
-        let keys = closure(&self.state, &job.image)?;
         let (_, lease) = worker_lease(&self.state)?;
-        let (material, grant) = broker.source(root, job.place, &job.attempt.bytes(), &keys)?;
         let program = crate::operator_cli::installed("read_fork_point")
             .map_err(|e| io::Error::other(e.to_string()))?;
-        let mut services = hirsel_launch::services(&program)?;
-        let prefix = format!("{}place/{}/", root.prefix, job.place);
-        let rights = super::super::seat::seat_records(
-            [&root.endpoint, &root.region, &root.bucket, &prefix],
-            "local_fork_reader",
-            material,
-            &mut services.resolver,
-        )?;
+        let services = hirsel_launch::services(&program)?;
+        let prefix = format!("{}place/{}/", home.prefix, job.place);
         let mut command = super::super::seat_erasure::command(&program, &services)?;
         let mut header = Writer::default();
         for field in [
             signer.as_slice(),
             custody.deployment.as_bytes(),
             job.tenant.as_bytes(),
-            format!("{}code/", root.prefix).as_bytes(),
+            format!("{}code/", home.prefix).as_bytes(),
         ] {
             header.bytes(field)
         }
@@ -342,13 +425,13 @@ impl DirectoryForks {
             (above_launch_slots(null.as_raw_fd())?, ForkReader::Stderr),
             (above_launch_slots(lease.as_raw_fd())?, ForkReader::Lease),
         ];
-        if services.resolver.needed() {
-            let channel = services.resolver.start(&mut command, None)?;
-            slots.push((
-                above_launch_slots(channel.as_raw_fd())?,
-                ForkReader::Resolver,
-            ));
-        }
+        let mut rights = super::super::seat::fork_coordinates(home, &prefix);
+        push_links(
+            links,
+            &[ForkReader::Place, ForkReader::Code],
+            &mut slots,
+            &mut rights,
+        )?;
         let mut delivery =
             SecretDelivery::prepare(poll, &mut command, &mut slots, ForkReader::Secrets, &rights)?;
         delivery.watch.set(super::super::ready::WRITE)?;
@@ -370,7 +453,6 @@ impl DirectoryForks {
             attempt: job.attempt,
             generation: job.generation,
             reading: Some(Reading {
-                _grant: grant,
                 delivery: Some(delivery),
                 digest: Sha256::digest(&job.selection).into(),
                 founding: None,
@@ -378,4 +460,30 @@ impl DirectoryForks {
         });
         Ok(())
     }
+}
+
+// The worker ends at `targets`, in order (place, then code), each named by a set-3 fd
+// right. A dispatch whose link count differs from its slots is refused.
+fn push_links<D: Destination>(
+    links: &[UnixStream],
+    targets: &[D],
+    slots: &mut Vec<(std::os::fd::OwnedFd, D)>,
+    rights: &mut Vec<SecretRight>,
+) -> io::Result<()> {
+    if links.len() != targets.len() {
+        return Err(malformed("fork link count"));
+    }
+    for ((link, target), field) in links
+        .iter()
+        .zip(targets)
+        .zip([FORK_PLACE_LINK, FORK_CODE_LINK])
+    {
+        slots.push((above_launch_slots(link.as_raw_fd())?, *target));
+        rights.push(SecretRight {
+            label: label(FLEET_SEAT, field),
+            policy: "fd".into(),
+            material: target.number().to_string().into_bytes().into(),
+        });
+    }
+    Ok(())
 }

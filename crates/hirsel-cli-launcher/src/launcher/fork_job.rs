@@ -262,7 +262,7 @@ impl<I: super::Images> super::Launcher<I> {
             );
             return;
         }
-        if self.forks.running.is_some() {
+        if self.forks.busy() {
             return;
         }
         if let Ok((forks, lease)) = worker_lease(&self.forks.state) {
@@ -311,6 +311,8 @@ pub(super) struct DirectoryForks {
     pub(super) state: PathBuf,
     groups: GroupDirs,
     running: Option<Running>,
+    // A fork whose links wait on the Catalog's decision; it holds the worker slot.
+    pending: Option<point::Pending>,
 }
 
 impl DirectoryForks {
@@ -319,7 +321,13 @@ impl DirectoryForks {
             state: state.into(),
             groups,
             running: None,
+            pending: None,
         }
+    }
+
+    // A running worker or a fork offer awaiting its decision holds the one worker slot.
+    fn busy(&self) -> bool {
+        self.running.is_some() || self.pending.is_some()
     }
 
     pub(super) fn start(
@@ -355,7 +363,7 @@ impl DirectoryForks {
         {
             return Err(malformed("Directory fork scope"));
         }
-        if self.running.is_some() {
+        if self.busy() {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
         let (forks, lease) = worker_lease(&self.state)?;
@@ -445,7 +453,7 @@ impl DirectoryForks {
             && answer.len() <= MAX_ANSWER as usize
         {
             // A worker that answered nothing is retried; only the launcher itself
-            // sends the bare digest, for a host without a scoped broker.
+            // sends the bare digest, for a fork no link can serve here.
             if let Some(reader) = job.reading.take_if(|_| !answer.is_empty()) {
                 let mut reply = reader.digest.to_vec();
                 reply.extend(answer);
@@ -477,6 +485,7 @@ impl DirectoryForks {
     }
 
     pub(super) fn clear(&mut self) {
+        self.pending = None;
         if let Some(job) = self.running.take() {
             let _ = job.child.signal(libc::SIGKILL);
             let _ = wait_pid(job.child.pid());

@@ -520,8 +520,8 @@ fn read_bucket_fork_request(input: Stdin) -> Result[Bytes, Exit] waits {
     Ok(take raw)
 }
 
-// The launcher supplies the sealed reader via the seat and obtains the public
-// checkpoint identity from its custody record. No writer is installed here.
+// A point reader seats on its source Place and reads over its two fork links (G-103
+// C1); the launcher obtains the public checkpoint identity from its custody record.
 pub fn read_fork_point(
     c: Clock,
     r: Random,
@@ -540,23 +540,14 @@ pub fn read_fork_point(
         take prefix,
         take job,
     ) = std.codec.decode(codec, raw) ?=> |_| usage()
-    let lanes = s3.LaneConfig(requested_lanes: 2, lane_bytes: 83886080)
-    let place = runner.helper_seat_client(tasks, c, r, lanes, ARCHIVE_OP_MS)
-        ?=> |_| Exit(status: 75)
-    let mut code = runner.helper_seat_client(tasks, c, r, lanes, ARCHIVE_OP_MS)
-        ?=> |_| Exit(status: 75)
-    let _ = s3.set_prefix(mut code, take prefix)
-    let mut source = store.PlaceSource(
-        place: take place,
-        code: take code,
-        checkpoint: store.CheckpointVerify(
-            signer: take signer,
-            deployment: take deployment,
-            tenant: take tenant,
-        ),
-        op_ms: ARCHIVE_OP_MS,
+    let place = runner.fork_place_client(tasks, c, r) ?=> |_| Exit(status: 75)
+    let code = runner.fork_code_client(tasks, c, r, take prefix) ?=> |_| Exit(status: 75)
+    let checkpoint = store.CheckpointVerify(
+        signer: take signer,
+        deployment: take deployment,
+        tenant: take tenant,
     )
-    let result = runner.select_bucket_fork(mut source, job)
+    let result = linked_fork_point(take place, take code, take checkpoint, job)
     let enc: std.codec.Codec[runner.BucketForkSelectionResult] = std.codec.of()
     let mut answer: Bytes = list.new()
     std.codec.encode(enc, mut answer, result) ?=> |_| Exit(status: 74)
@@ -564,11 +555,31 @@ pub fn read_fork_point(
     Ok(())
 }
 
+/// A point read on a source Place's `place` and `code` clients.
+pub fn linked_fork_point(
+    take place: s3.Client,
+    take code: s3.Client,
+    take checkpoint: store.CheckpointVerify,
+    job: runner.BucketForkSelection,
+) -> runner.BucketForkSelectionResult waits {
+    let mut source = store.PlaceSource(
+        place: take place,
+        code: take code,
+        checkpoint: take checkpoint,
+        op_ms: ARCHIVE_OP_MS,
+    )
+    runner.select_bucket_fork(mut source, job)
+}
+
 fn fork_location(root: s3.Bucket, prefix: String) -> s3.Bucket {
     let mut loc = clone(root)
     loc.prefix = string.from(prefix)
     take loc
 }
+
+/// A founder's links: a plan reads the parent and its code closure; a found dispatch
+/// writes the reserved child alone.
+pub type FounderLinks = PlanLinks(s3.Client, s3.Client) | FoundLink(s3.Client)
 
 pub fn found_fork_bucket(
     scratch: Dir,
@@ -591,70 +602,93 @@ pub fn found_fork_bucket(
         take code,
         take job,
     ) = std.codec.decode(decoder, raw) ?=> |_| usage()
-    let Some((net, take home, cred)) = runner.fleet_bucket_rights() else {
-        return Error(usage())
-    }
     if job.attempt != job.plan.attempt || job.generation == 0 {
         return Error(usage())
     }
-    let due = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), ARCHIVE_OP_MS))
-    let opening = store.writer_opening(Directory, job.resident, store.default_settings())
-    let budget = store.ForkRestoreBytes(capture: job.capture, reseal: job.reseal)
-    // The launcher seats a plan on the parent with read-only keys and a found
-    // dispatch on the child's Place with a grant for the planned keys only.
-    let outcome = if home.prefix == parent {
-        // The plan reads the parent and its code with the reader key pair only;
-        // the seat's own credential may write its home prefix, which here is the parent.
-        let Some(reader) = runner.bucket_cred(runner.BUCKET_READER) else {
-            return Error(usage())
-        }
-        let place_right = std.cred.credentials(reader, due) ?=> |_| Exit(status: 75)
-        let code_right = std.cred.credentials(reader, due) ?=> |_| Exit(status: 75)
-        let access = PlaceAccess(
-            place: clone(home),
-            code: fork_location(home, code),
-            place_credentials: take place_right,
-            code_credentials: take code_right,
-            checkpoint: CheckpointAccess(signer, deployment, tenant),
-            retired: None,
-        )
-        let source = open_place_restore_source(net, tasks, clock, random, take access, err)?
-        runner.plan_bucket_founder(
-            tasks,
-            take source,
-            scratch,
-            clock,
-            random,
-            opening,
-            job.plan,
-            budget,
-        )
+    // The launcher seats a plan on the parent, with a code link, and a found dispatch on
+    // the child's Place with its place link alone.
+    let place = runner.fork_place_client(tasks, clock, random) ?=> |_| Exit(status: 75)
+    let links = if s3.bucket_config(place).prefix == parent {
+        let code = runner.fork_code_client(tasks, clock, random, take code)
+            ?=> |_| Exit(status: 75)
+        PlanLinks(take place, take code)
     } else {
-        // A standalone child has no host stream yet.
-        let names = store.RestoreNamespaces(
-            source_place: Some(fork_location(home, parent)),
-            host_stream: None,
-        )
-        let dst_cred = std.cred.credentials(cred, due) ?=> |_| Exit(status: 75)
-        let dst = open_tool_bucket(net, tasks, clock, random, take home, take dst_cred, err)?
-        runner.run_bucket_founder(
-            tasks,
-            None,
-            take dst,
-            names,
-            scratch,
-            clock,
-            random,
-            opening,
-            "bucket",
-            job.plan,
-            budget,
-            ARCHIVE_OP_MS,
-        )
+        FoundLink(take place)
     }
+    let checkpoint = store.CheckpointVerify(
+        signer: take signer,
+        deployment: take deployment,
+        tenant: take tenant,
+    )
+    let outcome = linked_founder(
+        tasks,
+        take links,
+        take checkpoint,
+        parent,
+        scratch,
+        clock,
+        random,
+        job,
+    )
     let codec: std.codec.Codec[runner.BucketFoundation] = std.codec.of()
     let mut answer: Bytes = list.new()
     std.codec.encode(codec, mut answer, outcome) ?=> |_| Exit(status: 74)
     stdout.write_bytes(out, answer) ?=> |_| Exit(status: 74)
     Ok(())
+}
+
+/// One founder step on its `links`: the plan on the parent, or the found on the child.
+pub fn linked_founder(
+    tasks: Tasks,
+    take links: FounderLinks,
+    take checkpoint: store.CheckpointVerify,
+    parent: String,
+    scratch: Dir,
+    clock: Clock,
+    random: Random,
+    job: runner.BucketFounderJob,
+) -> runner.BucketFoundation waits {
+    let opening = store.writer_opening(Directory, job.resident, store.default_settings())
+    let budget = store.ForkRestoreBytes(capture: job.capture, reseal: job.reseal)
+    match take links {
+        PlanLinks(take place, take code) => {
+            let source: store.RestoreSource = Place(store.PlaceSource(
+                place: take place,
+                code: take code,
+                checkpoint: take checkpoint,
+                op_ms: ARCHIVE_OP_MS,
+            ))
+            runner.plan_bucket_founder(
+                tasks,
+                take source,
+                scratch,
+                clock,
+                random,
+                opening,
+                job.plan,
+                budget,
+            )
+        },
+        FoundLink(take dst) => {
+            // A standalone child has no host stream yet.
+            let names = store.RestoreNamespaces(
+                source_place: Some(fork_location(s3.bucket_config(dst), parent)),
+                host_stream: None,
+            )
+            runner.run_bucket_founder(
+                tasks,
+                None,
+                take dst,
+                names,
+                scratch,
+                clock,
+                random,
+                opening,
+                "bucket",
+                job.plan,
+                budget,
+                ARCHIVE_OP_MS,
+            )
+        },
+    }
 }

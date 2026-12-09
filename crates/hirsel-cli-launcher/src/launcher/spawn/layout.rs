@@ -56,9 +56,12 @@ layout!(Link { Udp = ingress::FLEET_UDP_FD });
 layout!(Controller { Resolver = resolver::SLOT, Secrets = FIRST_INHERITED_FD });
 layout!(Journal { Rights = ingress::RIGHTS_FD, Resolver = resolver::SLOT, Secrets = 5, Control = ingress::JOURNAL_CONTROL_FD });
 layout!(DirectoryFounder { Capture = FIRST_INHERITED_FD, Target = FIRST_INHERITED_FD + 1, Lease = FIRST_INHERITED_FD + 2 });
-layout!(ForkReader { Resolver = resolver::SLOT, Secrets = 5, Lease = FIRST_INHERITED_FD });
+layout!(ForkReader {
+    Secrets = 5, Lease = FIRST_INHERITED_FD, Place = FIRST_INHERITED_FD + 1, Code = FIRST_INHERITED_FD + 2,
+});
 layout!(BucketFounder {
-    Resolver = resolver::SLOT, Secrets = 5, Scratch = FIRST_INHERITED_FD, Lease = FIRST_INHERITED_FD + 1,
+    Secrets = 5, Scratch = FIRST_INHERITED_FD, Lease = FIRST_INHERITED_FD + 1, Place = FIRST_INHERITED_FD + 2,
+    Code = FIRST_INHERITED_FD + 3,
 });
 layout!(Eraser { Resolver = resolver::SLOT, Secrets = 5 });
 layout!(Publisher { Resolver = resolver::SLOT, Secrets = 5, Code = FIRST_INHERITED_FD });
