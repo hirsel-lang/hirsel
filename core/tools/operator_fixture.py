@@ -74,17 +74,18 @@ def group_dir(state, name):
     return Path(state) / "groups" / leaf
 
 
-def deploy_fixture(directory, name, address, recording=False, front=None):
+def deploy_fixture(directory, name, address, recording=False, front=None, tenant=None):
     """Declare the fixture's release and select host bindings needed for its observations.
     The group's Store is its group directory, `group_dir(state, name)`, and a recorded
     group's tapes are its `recordings/<ID hex>.tape`."""
     directory.mkdir(exist_ok=True, parents=True)
     serve = f", serve: Some([{front}])" if front else ""
     keep = ", keep: Some(Keep(recordings_days: Some(30)))" if recording else ""
+    owner = f", tenant: Some({json.dumps(tenant)})" if tenant else ""
     (directory / "hirsel.hcfg").write_text(
         f'pkg_v1.Package(name: {json.dumps("local/" + name)}, version: "1.0.0", min_hirsel: "0.4.4", '
         'charge: ChargeV1, sources: [], dependencies: [], program: Some(Program()), '
-        f'deploy: Some(Deploy(places: []{serve}{keep})))\n')
+        f'deploy: Some(Deploy(places: []{serve}{keep}{owner})))\n')
     bindings = ["--set", "deploy.trusted=true", "--set", f"deploy.listen={address}"]
     return [str(directory), *bindings]
 

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -39,20 +40,34 @@ def get_status(addr):
     return (end - start) / 1_000_000
 
 
-def pack_host_pid(launcher):
-    [worker] = [pid for pid, argv in descendants(launcher.pid) if argv and Path(argv[0]).name == "pack_host"]
-    return worker
+def static_pool_arg(pool):
+    """Canonical PoolId::Static(pool) hex argument passed to pack_host (session_room.rs)."""
+    raw = pool.encode()
+    return (struct.pack("<II", 0, len(raw)) + raw).hex()
 
 
-def observe_wake(launcher, addr, status):
+def pack_host_pid(launcher, pool=None):
+    hosts = [
+        (pid, argv)
+        for pid, argv in descendants(launcher.pid)
+        if argv and Path(argv[0]).name == "pack_host"
+    ]
+    if pool is not None:
+        arg = static_pool_arg(pool)
+        hosts = [(pid, argv) for pid, argv in hosts if arg in argv[1:]]
+    assert len(hosts) == 1, (pool, hosts)
+    return hosts[0][0]
+
+
+def observe_wake(launcher, addr, status, pool="web"):
     cold = until("group never reported Cold", lambda: cold_status(status()), 120)
-    worker = pack_host_pid(launcher)
+    worker = pack_host_pid(launcher, pool)
     elapsed_ms = get_status(addr)
     after = status()
     print(f"cold wake {elapsed_ms:.3f} ms, generation {cold['generation']} -> {after['generation']}, "
           f"pack host PID {worker}", flush=True)
     assert after["health"] == "Serving" and int(after["generation"]) == int(cold["generation"]) + 1, after
-    assert pack_host_pid(launcher) == worker, "pack host restarted during wake"
+    assert pack_host_pid(launcher, pool) == worker, "pack host restarted during wake"
     assert elapsed_ms <= COLD_WAKE_BUDGET_MS, (
         f"cold wake took {elapsed_ms:.3f} ms, budget {COLD_WAKE_BUDGET_MS} ms"
     )
@@ -120,9 +135,10 @@ def packed_deploy_cold_repeat_phase_budget(hirsel, recipe, code, pin, state, hos
     commands = []
     rows = []
     replies = []
+    pool = "cold-repeat"
     for group in ("first", "second"):
         addr = address()
-        binding = deploy_fixture(work / f"{group}-manifest", group, addr)
+        binding = deploy_fixture(work / f"{group}-manifest", group, addr, tenant=pool)
         command = [str(hirsel), "deploy", "--recipe", recipe, "--code-store", str(code),
                    "--context", str(pin), *binding, "--wait", "--json"]
         commands.append(command)
@@ -135,7 +151,7 @@ def packed_deploy_cold_repeat_phase_budget(hirsel, recipe, code, pin, state, hos
         assert row["group"] == group and row["health"] == "Serving" and row["store_id"], row
         assert row["recipe"] == recipe, row
         rows.append(row)
-        worker = pack_host_pid(host)
+        worker = pack_host_pid(host, pool)
 
         def dispatched():
             phases = [fields for kind, fields in wake_records(wake_log)
