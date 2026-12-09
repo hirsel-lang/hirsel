@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod analysis;
 mod check;
+mod closure;
 mod helpers;
 mod kill;
 mod lemmas;
@@ -22,6 +23,7 @@ mod readonly;
 mod sorted;
 #[cfg(test)]
 mod tests;
+mod trans;
 
 use analysis::Analysis;
 use helpers::*;
