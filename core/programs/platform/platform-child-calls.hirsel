@@ -1,0 +1,426 @@
+// G-122 §1: a serving Hub calls one FromHub entry of its own class child (`0a`). The Catalog
+// verifies the Hub's ChildCall slot and the birth's class before any lookup, reserves the
+// shared Hub call credit, pins the birth on the Hub's Head (26 → 35) and finishes every pin
+// it opened (28 → 37) before it answers the Hub. Owned calls share the 09 ledger's
+// windows, byte credit and session, so `Hello` closes both directions.
+
+// 28 is sent; the answer goes out on 37, or already went out (None).
+type OwnedStage: send = Pinning | Finishing(Option[Bytes])
+
+type OwnedCall: send {
+    source: launcher.Child,
+    n: u64,
+    stamp: runner.OwnerStamp,
+    start: u8,
+    end_ns: u64,
+    local_end: u64,
+    arg: Bytes,
+    charged: u64,
+    pin: runner.HubTicket,
+    stage: OwnedStage,
+}
+
+// The owning Hub's current serving execution, by the Hub-side rules of `current_call_grant`
+// and the execution rules of `called_source`. A class child is never an owning Hub.
+fn owning_source(
+    h: Host,
+    child: launcher.Child,
+) -> Result[(GroupRow, runner.CallExecution), u8] waits {
+    let Serving(gen) = child.role else {
+        return Error(4u8)
+    }
+    let Some(row) = group_row(h, child.group.name) ?=> |_| 5u8 else {
+        return Error(3u8)
+    }
+    if option.is_some(row.class) {
+        return Error(4u8)
+    }
+    let Some(v) = map.get(h.vol, child.group.name) else {
+        return Error(3u8)
+    }
+    let Some(run) = view v.run else {
+        return Error(3u8)
+    }
+    if row.incarnation != child.group.incarnation
+        || serving_ready(h, child.group.name) != Some(gen)
+        || run.gen != gen
+        || run.selected.activation != row.activation
+        || run.selected.assembly != row.assembly
+        || option.is_some(row.retiring)
+        || option.is_some(row.capture_gen)
+        || option.is_some(row.record)
+        || option.is_some(row.recovery)
+        || list.len(row.moved) != 0u64
+        || option.is_some(v.cut)
+        || draining_for_cut(v) {
+        return Error(3u8)
+    }
+    if v.failing || option.is_some(v.deposed) || option.is_some(v.control) {
+        return Error(5u8)
+    }
+    let reader = store.reader(h.db) ?=> |_| 5u8
+    let snap = store.snapshot(h.db)
+    if let Some(d) = store.get(reader, snap, h.t.active, child.group.name) ?=> |_| 5u8 {
+        let Some(request) = store.get(reader, snap, h.t.requests, d) ?=> |_| 5u8 else {
+            return Error(5u8)
+        }
+        if let DrainingClasses = request.status {
+            return Error(3u8)
+        }
+    }
+    let Some(store_id) = row.store_id else {
+        return Error(5u8)
+    }
+    if option.is_some(fleet_bucket(h)) {
+        let seat = launch_seat(h, child.group.name, row.incarnation) ?=> |_| 5u8
+        if !seat.standalone && option.is_none(seat.place) {
+            return Error(5u8)
+        }
+    }
+    let Some(assembly) = inline_hash(row.assembly) else {
+        return Error(5u8)
+    }
+    let source = runner.CallExecution(
+        group: (string.from(child.group.name), row.incarnation),
+        store: store_id,
+        gen,
+        activation: row.activation,
+        assembly,
+    )
+    Ok((take row, take source))
+}
+
+// The stamp for `birth` through the Hub's installed ChildCall slot `(position, parameter)`.
+// A wrong slot or a birth outside the slot's class is Denied before the birth is looked up.
+fn owned_stamp(
+    h: Host,
+    child: launcher.Child,
+    position: u64,
+    parameter: String,
+    birth: String,
+) -> Result[runner.OwnerStamp, u8] waits {
+    let (row, source) = owning_source(h, child)?
+    let HubGrants(
+        out_slots: take slots,
+        ..,
+    ) = selected_hub_grants(h, child.group.name, clone(row.open_binding)) ?=> |_| 4u8
+    let Some(at) = out_slot_index(slots, position, parameter) else {
+        return Error(4u8)
+    }
+    let class = clone(slots[int.widen(at)].class)
+    let mut tag: Bytes = list.new()
+    for i in 0u64 .. 5u64 {
+        list.push(mut tag, class.tag[i])
+    }
+    if runner.place_key_tag(birth) != Some(tag) {
+        return Error(4u8)
+    }
+    let Some(catalog) = catalog_inline(h) else {
+        return Error(5u8)
+    }
+    Ok(runner.OwnerStamp(
+        source: take source,
+        class: take class,
+        birth: string.from(birth),
+        slot: at,
+        catalog,
+    ))
+}
+
+// Calls in flight from `source`, and to the birth `birth`, across both call directions.
+fn call_load(h: Host, source: launcher.Group, birth: String) -> (u64, u64) noalloc {
+    let mut from_source = 0u64
+    let mut at_target = 0u64
+    for (_, call) in h.calls.pending {
+        if launcher.same_group(call.child.group, source) {
+            from_source += 1u64
+        }
+    }
+    for (_, call) in h.calls.owned {
+        if launcher.same_group(call.source.group, source) {
+            from_source += 1u64
+        }
+        if call.stamp.birth == birth {
+            at_target += 1u64
+        }
+    }
+    (from_source, at_target)
+}
+
+fn calls_in_flight(h: Host) -> u64 noalloc {
+    map.len(h.calls.pending) + map.len(h.calls.owned)
+}
+
+fn next_hub_ticket(mut h: Host) -> Option[runner.HubTicket] {
+    let session = h.calls.session?
+    let next = int.checked_add(h.calls.sequence, 1u64)?
+    h.calls.sequence = next
+    Some((session, next))
+}
+
+fn issue_owned_call(
+    mut h: Host,
+    child: launcher.Child,
+    n: u64,
+    parameter: String,
+    packet: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[(), u8] waits {
+    let Serving(gen) = child.role else {
+        return Error(4u8)
+    }
+    if let Some(v) = map.get(h.vol, child.group.name) {
+        if let Some((g, high)) = v.last_hub_request {
+            if gen == g && n <= high {
+                return Ok(())
+            }
+        }
+    }
+    let mut at = 1u64
+    let position = place_word(packet, mut at) ?=> |_| 22u8
+    let end_ns = place_word(packet, mut at) ?=> |_| 22u8
+    if at + 42u64 > list.len(packet) {
+        return Error(22u8)
+    }
+    let start = packet[at]
+    if start > 1u8 {
+        return Error(22u8)
+    }
+    let Some(named) = string.view_utf8(list.slice(packet, at + 1u64, at + 42u64)) else {
+        return Error(22u8)
+    }
+    let birth = string.from(named)
+    at += 42u64
+    let arg = place_field(packet, mut at) ?=> |_| 22u8
+    if at != list.len(packet) {
+        return Error(22u8)
+    }
+    if arg.end - arg.start > 65536u64 {
+        return Error(21u8)
+    }
+    let Some(origin) = h.calls.origin else {
+        return Error(5u8)
+    }
+    if option.is_none(h.calls.session) {
+        return Error(5u8)
+    }
+    let deadline = int.saturating_sub(end_ns, origin)
+    if deadline <= h.observed_mono_ns {
+        return Error(20u8)
+    }
+    if deadline - h.observed_mono_ns > 10000000000u64 {
+        return Error(22u8)
+    }
+    let stamp = owned_stamp(h, child, position, parameter, birth)?
+    let mut v = vol_read(h, child.group.name)
+    v.last_hub_request = Some((gen, n))
+    vol_put(mut h, child.group.name, take v)
+    let (from_source, at_target) = call_load(h, child.group, stamp.birth)
+    if from_source >= HUB_SOURCE_WINDOW {
+        return Error(10u8)
+    }
+    // The 09 charge, with the stamp in place of the grant: both packet copies, the largest
+    // reply at the target and on the relay, the stamp, ticket and envelope words.
+    let charge = 2u64 * list.len(packet) + 2u64 * 65537u64 + list.len(plan_bytes(stamp)) + 1024u64
+    if at_target >= 32u64
+        || calls_in_flight(h) >= 1024u64
+        || charge > 268435456u64 - h.calls.bytes {
+        return Error(10u8)
+    }
+    let id = int.checked_add(h.calls.reservation, 1u64) ?=> |_| 10u8
+    let pin = next_hub_ticket(mut h) ?=> |_| 10u8
+    h.calls.reservation = id
+    h.calls.bytes += charge
+    list.push(mut out, Command(clone(child), HostPinOwned(pin, clone(stamp), end_ns)))
+    map.insert(
+        mut h.calls.owned,
+        id,
+        OwnedCall(
+            source: clone(child),
+            n,
+            stamp: take stamp,
+            start,
+            end_ns,
+            local_end: deadline,
+            arg: clone(field_bytes(packet, arg)),
+            charged: charge,
+            pin,
+            stage: Pinning,
+        ),
+    )
+    Ok(())
+}
+
+fn owned_by_pin(h: Host, source: launcher.Child, ticket: runner.HubTicket) -> Option[u64] {
+    if h.calls.session != Some(ticket.0) {
+        return None
+    }
+    for (id, call) in h.calls.owned {
+        if call.pin == ticket && launcher.same_child(call.source, source) {
+            return Some(id)
+        }
+    }
+    None
+}
+
+// Sends 28 for an open pin; the Hub hears `answer` now (None) or once 37 arrives.
+fn finish_owned_call(
+    mut h: Host,
+    id: u64,
+    take answer: Option[Bytes],
+    release: bool,
+    mut out: List[launcher.Request],
+) {
+    let Some(take held) = map.remove(mut h.calls.owned, id) else {
+        return
+    }
+    let mut call = take held
+    list.push(mut out, Command(clone(call.source), HostFinishOwned(call.pin, release)))
+    call.stage = Finishing(take answer)
+    map.insert(mut h.calls.owned, id, take call)
+}
+
+fn release_owned_call(
+    mut h: Host,
+    id: u64,
+    answer: Option[Bytes],
+    mut out: List[launcher.Request],
+) {
+    let Some(take call) = map.remove(mut h.calls.owned, id) else {
+        return
+    }
+    h.calls.bytes -= call.charged
+    if let Some(reply) = answer {
+        list.push(mut out, PlacesAnswered(clone(call.source), call.n, clone(reply)))
+    }
+}
+
+// 35: a refused pin holds nothing on the Head, so its code answers the Hub at once.
+fn owned_pin_answered(
+    mut h: Host,
+    source: launcher.Child,
+    ticket: runner.HubTicket,
+    pinned: runner.PinResult,
+    mut out: List[launcher.Request],
+) {
+    let Some(id) = owned_by_pin(h, source, ticket) else {
+        return
+    }
+    let pinning = match map.get(h.calls.owned, id) {
+        Some(call) => match call.stage {
+            Pinning => true,
+            _ => false,
+        },
+        None => false,
+    }
+    if !pinning {
+        return
+    }
+    match pinned {
+        PinNo(code) => release_owned_call(mut h, id, Some(place_tag(code)), mut out),
+        PinLive(_) => finish_owned_call(mut h, id, Some(place_tag(5u8)), false, mut out),
+    }
+}
+
+// 37: the pin is closed. Only an answer the Head consented to release reaches the Hub.
+fn owned_finished(
+    mut h: Host,
+    source: launcher.Child,
+    ticket: runner.HubTicket,
+    mut out: List[launcher.Request],
+) {
+    let Some(id) = owned_by_pin(h, source, ticket) else {
+        return
+    }
+    let answer = {
+        let Some(call) = map.get(h.calls.owned, id) else {
+            return
+        }
+        let Finishing(answer) = view call.stage else {
+            return
+        }
+        clone(answer)
+    }
+    release_owned_call(mut h, id, answer, mut out)
+}
+
+// The owned replies (35, 36, 37) come only from the Hub execution the pin was sent to.
+fn owned_placed(
+    mut h: Host,
+    c: launcher.Child,
+    reply: runner.HostReply,
+    mut out: List[launcher.Request],
+) -> bool {
+    match reply {
+        PlaceOwnedPin(ticket, pinned) => owned_pin_answered(mut h, c, ticket, pinned, mut out),
+        PlaceOwnedFinished(ticket, _) => owned_finished(mut h, c, ticket, mut out),
+        // No pin outlives its 35 here before 27 is sent, so a closing pin has nothing to stop.
+        PlaceOwnedClosing(_) => (),
+        _ => return false,
+    }
+    true
+}
+
+// The Hub stopped waiting on request `n`: a pending pin is finished and the Hub hears
+// Unavailable, as a 09 call that was never forwarded does.
+fn cancel_owned_call(mut h: Host, child: launcher.Child, n: u64, mut out: List[launcher.Request]) {
+    let mut found: Option[u64] = None
+    for (id, call) in h.calls.owned {
+        if call.n == n && launcher.same_child(call.source, child) {
+            if let Pinning = call.stage {
+                found = Some(id)
+            }
+        }
+    }
+    if let Some(id) = found {
+        finish_owned_call(mut h, id, None, false, mut out)
+        list.push(mut out, PlacesAnswered(clone(child), n, place_tag(5u8)))
+    }
+}
+
+// Expiry and source loss. An expired pin answers Deadline and still closes with 28; a call
+// whose Hub execution is no longer current is dropped, since nothing can answer it.
+fn schedule_owned_calls(mut h: Host, mut out: List[launcher.Request]) waits {
+    let mut expired: List[u64] = list.new()
+    let mut lost: List[u64] = list.new()
+    for (id, call) in h.calls.owned {
+        let Serving(gen) = call.source.role else {
+            list.push(mut lost, id)
+            continue
+        }
+        if run_gen(h, call.source.group.name) != Some(gen) {
+            list.push(mut lost, id)
+            continue
+        }
+        if let Pinning = call.stage {
+            if h.observed_mono_ns >= call.local_end {
+                list.push(mut expired, id)
+            }
+        }
+    }
+    for id in lost {
+        release_owned_call(mut h, id, None, mut out)
+    }
+    for id in expired {
+        let (source, n) = {
+            let Some(call) = map.get(h.calls.owned, id) else {
+                continue
+            }
+            (clone(call.source), call.n)
+        }
+        finish_owned_call(mut h, id, None, false, mut out)
+        list.push(mut out, PlacesAnswered(take source, n, place_tag(20u8)))
+    }
+}
+
+fn owned_timer(h: Host, prior: Option[u64]) -> Option[u64] {
+    let mut next = prior
+    for (_, call) in h.calls.owned {
+        if let Pinning = call.stage {
+            if option.is_none(next) || call.local_end < option.unwrap(next) {
+                next = Some(call.local_end)
+            }
+        }
+    }
+    next
+}
