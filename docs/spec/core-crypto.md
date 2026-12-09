@@ -145,7 +145,7 @@ with key `0x04 || Qx || Qy` and signature `R || S`.
 | **SV3** S below L | `S` reduced mod `L` instead of checked | `ed25519_test.json` tcId 63 (`S + L`) gives `false`. tcId 3, the same signature with the original `S`, gives `true`. |
 | **SV4** small-order key | a small-order key accepted, which verifies a signature anyone can write | `ed25519_test.json` tcId 152 gives `false`. The key is the identity, `R` is the encoding of `B` and `S = 1`, so `[1]B − [k]·identity = B` satisfies the equation; Wycheproof marks it `acceptable`, and the weak-point rule refuses it. The audit S11-F1 exploit, built by hand, gives `false` over the messages `Zcash` and `any message`: the identity as key and as `R` with `S = 0`. |
 | **SV5** Ed25519 lengths | a wrong length that fails the call, reads past the carrier, or is accepted | Each of these gives `false` and the call does not fail: TEST 1's key cut to 31 bytes, TEST 1's key with `00` appended, TEST 1's signature cut to 63 bytes, and `ed25519_test.json` tcIds 30 (empty signature) and 33 (signature too long). |
-| **SV6** P-256 SigVer | a wrong curve, a truncated digest, or a message passed where the digest belongs | `p256.verify` gives `true` for NIST record 4 (`Result = P`) and `false` for record 1 (`F (3 - S changed)`). |
+| **SV6** P-256 SigVer | a wrong curve, a truncated digest, a message passed where the digest belongs, a carry dropped in the field reduction, or a wrong precomputed multiple of `G` | `p256.verify` gives `true` for NIST record 4 (`Result = P`) and `false` for record 1 (`F (3 - S changed)`). Over all of `ecdsa_secp256r1_sha256_p1363_test.json` with `p256.verify` and all of `ecdsa_secp256r1_sha256_test.json` with `p256.verify_der`: each `valid` case gives `true` and each `invalid` case gives `false`. Neither file has an `acceptable` case. |
 | **SV7** high S | low-S normalisation that rejects a valid signature | `p256.verify` gives `true` for `ecdsa_secp256r1_sha256_p1363_test.json` tcId 64, which is valid with `s > n/2`. `p256.verify_der` gives `true` for `ecdsa_secp256r1_sha256_test.json` tcId 7, the high-S twin of tcId 5. |
 | **SV8** strict DER | a BER-lenient parser, or a sign bit read as magnitude | In `ecdsa_secp256r1_sha256_test.json`, `p256.verify_der` gives `true` for tcId 5. It gives `false` for tcId 8 (the sequence length in long form) and for tcId 6 (`s` without its leading zero, so negative). |
 | **SV9** P-256 forms and lengths | a compressed or bare key decoded on one engine only, or a wrong length that fails the call | Each of these gives `false` and the call does not fail. With NIST record 4's message and signature: the key compressed (`0x02` or `0x03` by `Qy`'s parity, then `Qx`) and the bare 64-byte `Qx \|\| Qy`. With record 4's key and message: the signature cut to 63 bytes. And `ecdsa_secp256r1_sha256_p1363_test.json` tcId 121, a 2-byte signature. |
@@ -161,7 +161,7 @@ with key `0x04 || Qx || Qy` and signature `R || S`.
 
 The laws are cases in the core contract harness, in `core/core/tests/ed25519.hirsel`,
 `core/core/tests/p256.hirsel`, `core/core/tests/p384.hirsel` and `core/core/tests/rsa.hirsel`.
-SV11, SV14 and SV15 walk whole Wycheproof files, which are checked in under
+SV6, SV11, SV14 and SV15 walk whole Wycheproof files, which are checked in under
 `core/core/tests/vectors/` byte for byte from their sources. They take no capability, so the shared walker's `--backend all`
 runs each on the evaluator, Cranelift dev and LLVM release ([README](../../core/std/tests/README.md)).
 

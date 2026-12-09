@@ -1,33 +1,37 @@
-// Fixed-width elements for the public verification curves. Values are
-// canonical residues. Multiplication and exponentiation use Montgomery form.
+// Fixed-width elements for the public verification curves and their scalar fields: six
+// little-endian u64 limbs, of which a 32-byte field uses four. Values are canonical
+// residues. Multiplication and exponentiation use Montgomery form with R = 2^(8 width).
+// Every input here is public.
 pkg type Num {
-    w: Inline[u8, 48]
+    w: Inline[u64, 6]
 }
 
+// `p256` marks the P-256 prime, whose multiply has its own reduction.
 pkg type Field {
     modulus: Num,
+    p256: bool,
     width: u64,
-    inv: u32,
+    inv: u64,
     one: Num,
     rr: Num
 }
 
 pkg fn zero() -> Num noalloc {
-    Num(w: ZERO_ELEMENT)
+    ZERO_NUM
 }
 
 pkg fn words(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Num noalloc {
     let mut res = zero()
-    inline.set_word_le(mut res.w, 0, a)
-    inline.set_word_le(mut res.w, 8, b)
-    inline.set_word_le(mut res.w, 16, c)
-    inline.set_word_le(mut res.w, 24, d)
-    inline.set_word_le(mut res.w, 32, e)
-    inline.set_word_le(mut res.w, 40, f)
+    res.w[0] = a
+    res.w[1] = b
+    res.w[2] = c
+    res.w[3] = d
+    res.w[4] = e
+    res.w[5] = f
     res
 }
 
-pkg fn small(x: u8) -> Num noalloc {
+pkg fn small(x: u64) -> Num noalloc {
     let mut res = zero()
     res.w[0] = x
     res
@@ -37,7 +41,8 @@ pkg fn from_be(input: Bytes) -> Num noalloc {
     let mut res = zero()
     let n = list.len(input)
     for i in 0u64 .. n {
-        res.w[i] = input[n - i - 1]
+        let byte: u64 = int.widen(input[n - 1 - i])
+        res.w[i / 8] |= byte << ((i % 8) * 8)
     }
     res
 }
@@ -45,14 +50,24 @@ pkg fn from_be(input: Bytes) -> Num noalloc {
 pkg fn from_le(input: Bytes) -> Num noalloc {
     let mut res = zero()
     for i in 0u64 .. list.len(input) {
-        res.w[i] = input[i]
+        let byte: u64 = int.widen(input[i])
+        res.w[i / 8] |= byte << ((i % 8) * 8)
     }
     res
 }
 
+// Little-endian byte `i` of `a`.
+pkg fn byte(a: Num, i: u64) -> u8 noalloc {
+    int.truncate(a.w[i / 8] >> ((i % 8) * 8))
+}
+
+pkg fn is_zero(a: Num) -> bool noalloc {
+    (a.w[0] | a.w[1] | a.w[2] | a.w[3] | a.w[4] | a.w[5]) == 0
+}
+
 pkg fn cmp(a: Num, b: Num) -> i32 noalloc {
-    for j in 0u64 .. 48 {
-        let i = 47 - j
+    for j in 0u64 .. 6 {
+        let i = 5 - j
         if a.w[i] < b.w[i] {
             return -1
         }
@@ -63,62 +78,333 @@ pkg fn cmp(a: Num, b: Num) -> i32 noalloc {
     0
 }
 
-pkg fn subtract(a: Num, b: Num, width: u64) -> Num noalloc {
+// a - b mod 2^384, and whether it borrowed. Arithmetic mod m runs on all six limbs for
+// either width: the top limbs of a 32-byte residue are zero, and a borrow into them is
+// undone mod 2^384 by adding m back. Constant bounds let the optimizer unroll each loop.
+fn minus(a: Num, b: Num) -> (Num, bool) noalloc {
     let mut out = zero()
     let mut borrow = 0u64
-    for i in 0u64 .. (width / 4) {
-        let x: u32 = inline.word_le(a.w, 4 * i)
-        let y: u32 = inline.word_le(b.w, 4 * i)
-        let sub = int.widen(y) + borrow
-        let low: u32 = int.truncate(int.wrapping_sub(int.widen(x), sub))
-        inline.set_word_le(mut out.w, 4 * i, low)
-        borrow = if int.widen(x) < sub {
+    for i in 0u64 .. 6 {
+        let y = int.wrapping_add(b.w[i], borrow)
+        let next = a.w[i] < y || y < borrow
+        out.w[i] = int.wrapping_sub(a.w[i], y)
+        borrow = if next {
             1u64
         } else {
             0u64
         }
     }
+    (out, borrow != 0)
+}
+
+// a + b mod 2^384, and whether it carried.
+pkg fn plus(a: Num, b: Num) -> (Num, bool) noalloc {
+    let mut out = zero()
+    let mut carry = 0u64
+    for i in 0u64 .. 6 {
+        let s = int.wrapping_add(a.w[i], carry)
+        let t = int.wrapping_add(s, b.w[i])
+        carry = if s < carry || t < s {
+            1u64
+        } else {
+            0u64
+        }
+        out.w[i] = t
+    }
+    (out, carry != 0)
+}
+
+pkg fn subtract(a: Num, b: Num) -> Num noalloc {
+    let (out, _) = minus(a, b)
     out
 }
 
 pkg fn add(f: Field, a: Num, b: Num) -> Num noalloc {
+    if f.width == 32 {
+        return add4(a, b, f.modulus)
+    }
+    let (s, carry) = plus(a, b)
+    if carry || cmp(s, f.modulus) >= 0 {
+        subtract(s, f.modulus)
+    } else {
+        s
+    }
+}
+
+pkg fn sub(f: Field, a: Num, b: Num) -> Num noalloc {
+    if f.width == 32 {
+        return sub4(a, b, f.modulus)
+    }
+    let (d, borrow) = minus(a, b)
+    if borrow {
+        let (out, _) = plus(d, f.modulus)
+        out
+    } else {
+        d
+    }
+}
+
+fn bit_word(x: bool) -> u64 noalloc {
+    if x {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+// The four limbs of x - m, or of x when `keep` holds, with no data-dependent branch:
+// the choice between them is a coin flip on field data. `top` is x's carry into 2^256.
+fn reduced4(x: Inline[u64, 4], top: u64, m: Num) -> Num noalloc {
+    let mut d: Inline[u64, 4] = ZERO_QUAD
+    let mut borrow = 0u64
+    for j in 0u64 .. 4 {
+        let y = int.wrapping_add(m.w[j], borrow)
+        let next = bit_word(x[j] < y) + bit_word(y < borrow)
+        d[j] = int.wrapping_sub(x[j], y)
+        borrow = next
+    }
+    // Keep x - m when x >= m, which is when the subtraction did not borrow or x carried.
+    let mask = int.wrapping_sub(0u64, top | (borrow ^ 1))
+    let mut out = zero()
+    for j in 0u64 .. 4 {
+        out.w[j] = x[j] ^ ((x[j] ^ d[j]) & mask)
+    }
+    out
+}
+
+// a + b mod m for 32-byte fields.
+fn add4(a: Num, b: Num, m: Num) -> Num noalloc {
+    let mut s: Inline[u64, 4] = ZERO_QUAD
+    let mut carry = 0u64
+    for j in 0u64 .. 4 {
+        let t = int.wrapping_add(a.w[j], carry)
+        let u = int.wrapping_add(t, b.w[j])
+        carry = bit_word(t < carry) + bit_word(u < t)
+        s[j] = u
+    }
+    reduced4(s, carry, m)
+}
+
+// a - b mod m for 32-byte fields: the difference, plus m when it borrowed.
+fn sub4(a: Num, b: Num, m: Num) -> Num noalloc {
+    let mut d: Inline[u64, 4] = ZERO_QUAD
+    let mut borrow = 0u64
+    for j in 0u64 .. 4 {
+        let y = int.wrapping_add(b.w[j], borrow)
+        let next = bit_word(a.w[j] < y) + bit_word(y < borrow)
+        d[j] = int.wrapping_sub(a.w[j], y)
+        borrow = next
+    }
+    let mask = int.wrapping_sub(0u64, borrow)
     let mut out = zero()
     let mut carry = 0u64
-    for i in 0u64 .. (f.width / 4) {
-        let x: u32 = inline.word_le(a.w, 4 * i)
-        let y: u32 = inline.word_le(b.w, 4 * i)
-        let z = carry + int.widen(x) + int.widen(y)
-        let low: u32 = int.truncate(z)
-        inline.set_word_le(mut out.w, 4 * i, low)
-        carry = z >> 32
+    for j in 0u64 .. 4 {
+        let t = int.wrapping_add(d[j], carry)
+        let u = int.wrapping_add(t, m.w[j] & mask)
+        carry = bit_word(t < carry) + bit_word(u < t)
+        out.w[j] = u
     }
-    if carry != 0 || cmp(out, f.modulus) >= 0 {
-        subtract(out, f.modulus, f.width)
+    out
+}
+
+pkg fn neg(f: Field, a: Num) -> Num noalloc {
+    sub(f, zero(), a)
+}
+
+// The high and low words of t + a * b + c, which never exceeds 2^128 - 1.
+fn mac(t: u64, a: u64, b: u64, c: u64) -> (u64, u64) noalloc {
+    let (high, low) = int.mul_wide(a, b)
+    let s = int.wrapping_add(low, t)
+    let h = if s < low {
+        int.wrapping_add(high, 1)
+    } else {
+        high
+    }
+    let r = int.wrapping_add(s, c)
+    if r < s {
+        (int.wrapping_add(h, 1), r)
+    } else {
+        (h, r)
+    }
+}
+
+// a * b / 2^384 mod m for a, b < m, interleaving each row with one reduction step
+// (Koc, Acar and Kaliski, CIOS). The running value stays below 2m.
+fn mont6(a: Num, b: Num, m: Num, inv: u64) -> Num noalloc {
+    let mut t: Inline[u64, 8] = ZERO_WIDE
+    for i in 0u64 .. 6 {
+        let x = b.w[i]
+        let mut c = 0u64
+        for j in 0u64 .. 6 {
+            let (h, l) = mac(t[j], a.w[j], x, c)
+            t[j] = l
+            c = h
+        }
+        let top = int.wrapping_add(t[6], c)
+        let over = if top < c {
+            1u64
+        } else {
+            0u64
+        }
+        let q = int.wrapping_mul(t[0], inv)
+        let (h0, _) = mac(t[0], q, m.w[0], 0)
+        c = h0
+        for j in 1u64 .. 6 {
+            let (h, l) = mac(t[j], q, m.w[j], c)
+            t[j - 1] = l
+            c = h
+        }
+        let s = int.wrapping_add(top, c)
+        t[5] = s
+        t[6] = if s < c {
+            over + 1
+        } else {
+            over
+        }
+    }
+    let mut out = zero()
+    for j in 0u64 .. 6 {
+        out.w[j] = t[j]
+    }
+    if t[6] != 0 || cmp(out, m) >= 0 {
+        subtract(out, m)
     } else {
         out
     }
 }
 
-pkg fn sub(f: Field, a: Num, b: Num) -> Num noalloc {
-    if cmp(a, b) < 0 {
-        subtract(f.modulus, subtract(b, a, f.width), f.width)
-    } else {
-        subtract(a, b, f.width)
+// mont6 for 32-byte fields, a * b / 2^256 mod m.
+// Hirsel gap: no way to ask for one body specialized at constant limb counts, so the two
+// widths are written out.
+fn mont4(a: Num, b: Num, m: Num, inv: u64) -> Num noalloc {
+    let mut t: Inline[u64, 6] = ZERO_ROW
+    for i in 0u64 .. 4 {
+        let x = b.w[i]
+        let mut c = 0u64
+        for j in 0u64 .. 4 {
+            let (h, l) = mac(t[j], a.w[j], x, c)
+            t[j] = l
+            c = h
+        }
+        let top = int.wrapping_add(t[4], c)
+        let over = if top < c {
+            1u64
+        } else {
+            0u64
+        }
+        let q = int.wrapping_mul(t[0], inv)
+        let (h0, _) = mac(t[0], q, m.w[0], 0)
+        c = h0
+        for j in 1u64 .. 4 {
+            let (h, l) = mac(t[j], q, m.w[j], c)
+            t[j - 1] = l
+            c = h
+        }
+        let s = int.wrapping_add(top, c)
+        t[3] = s
+        t[4] = if s < c {
+            over + 1
+        } else {
+            over
+        }
     }
+    let mut low: Inline[u64, 4] = ZERO_QUAD
+    for j in 0u64 .. 4 {
+        low[j] = t[j]
+    }
+    reduced4(low, t[4], m)
+}
+
+// a * b / 2^256 mod p for the P-256 prime: the full product, then redc_p256.
+fn mont_p256(a: Num, b: Num) -> Num noalloc {
+    let mut t: Inline[u64, 8] = ZERO_WIDE
+    for i in 0u64 .. 4 {
+        let x = b.w[i]
+        let mut c = 0u64
+        for j in 0u64 .. 4 {
+            let (h, l) = mac(t[i + j], a.w[j], x, c)
+            t[i + j] = l
+            c = h
+        }
+        t[i + 4] = c
+    }
+    redc_p256(mut t)
+}
+
+// a^2 / 2^256 mod p for the P-256 prime: the doubled cross products plus the squares.
+fn square_p256(a: Num) -> Num noalloc {
+    let mut t: Inline[u64, 8] = ZERO_WIDE
+    for i in 0u64 .. 3 {
+        let x = a.w[i]
+        let mut c = 0u64
+        for j in (i + 1) .. 4 {
+            let (h, l) = mac(t[i + j], a.w[j], x, c)
+            t[i + j] = l
+            c = h
+        }
+        t[i + 4] = c
+    }
+    t[7] = t[6] >> 63
+    for k in 0u64 .. 6 {
+        let j = 6 - k
+        t[j] = (t[j] << 1) | (t[j - 1] >> 63)
+    }
+    let mut c = 0u64
+    for i in 0u64 .. 4 {
+        let (h, l) = int.mul_wide(a.w[i], a.w[i])
+        let (h1, l1) = mac(t[2 * i], 1, l, c)
+        t[2 * i] = l1
+        let (h2, l2) = mac(t[2 * i + 1], 1, h, h1)
+        t[2 * i + 1] = l2
+        c = h2
+    }
+    redc_p256(mut t)
+}
+
+// t / 2^256 mod p for t < p 2^256, one word at a time. The P-256 prime's limbs are
+// 2^64 - 1, 2^32 - 1, 0 and 2^64 - 2^32 + 1. Since p = -1 mod 2^64, each step's
+// multiplier q is the low word itself, and t_i + q (2^64 - 1) = q 2^64 carries exactly q.
+// That carry plus q (2^32 - 1) is q 2^32, so the second word takes a shift, not a multiply.
+fn redc_p256(mut t: Inline[u64, 8]) -> Num noalloc {
+    let mut extra = 0u64
+    for i in 0u64 .. 4 {
+        let q = t[i]
+        let shifted = q << 32
+        let l1 = int.wrapping_add(t[i + 1], shifted)
+        t[i + 1] = l1
+        let h1 = (q >> 32) + bit_word(l1 < shifted)
+        let l2 = int.wrapping_add(t[i + 2], h1)
+        t[i + 2] = l2
+        let (h3, l3) = mac(t[i + 3], q, 0xffffffff00000001, bit_word(l2 < h1))
+        t[i + 3] = l3
+        let s = int.wrapping_add(t[i + 4], h3)
+        let l4 = int.wrapping_add(s, extra)
+        t[i + 4] = l4
+        extra = bit_word(s < h3) + bit_word(l4 < extra)
+    }
+    let mut low: Inline[u64, 4] = ZERO_QUAD
+    for j in 0u64 .. 4 {
+        low[j] = t[4 + j]
+    }
+    reduced4(low, extra, P256_PRIME)
 }
 
 pkg fn mul(f: Field, a: Num, b: Num) -> Num noalloc {
-    let mut out = zero()
-    let words = verify_mont.mul(
-        bytebuf.view_inline(a.w, 0, f.width),
-        bytebuf.view_inline(b.w, 0, f.width),
-        bytebuf.view_inline(f.modulus.w, 0, f.width),
-        f.inv,
-    )
-    for i in 0u64 .. (f.width / 4) {
-        inline.set_word_le(mut out.w, 4 * i, words[i])
+    if f.p256 {
+        mont_p256(a, b)
+    } else if f.width == 32 {
+        mont4(a, b, f.modulus, f.inv)
+    } else {
+        mont6(a, b, f.modulus, f.inv)
     }
-    out
+}
+
+pkg fn square(f: Field, a: Num) -> Num noalloc {
+    if f.p256 {
+        square_p256(a)
+    } else {
+        mul(f, a, a)
+    }
 }
 
 pkg fn encode(f: Field, a: Num) -> Num noalloc {
@@ -130,22 +416,45 @@ pkg fn decode(f: Field, a: Num) -> Num noalloc {
 }
 
 pkg fn bit(s: Num, i: u64) -> bool noalloc {
-    (s.w[i / 8] >> int.narrow(i % 8)) & 1 != 0
+    (s.w[i / 64] >> (i % 64)) & 1 != 0
 }
 
+// a^exponent for a in Montgomery form, by fixed four-bit windows from the top.
 pkg fn power(f: Field, a: Num, exponent: Num) -> Num noalloc {
+    let mut table: Inline[Num, 16] = ZERO_TABLE
+    table[0] = f.one
+    for i in 1u64 .. 16 {
+        table[i] = mul(f, table[i - 1], a)
+    }
     let mut acc = f.one
-    for j in 0u64 .. (8 * f.width) {
-        acc = mul(f, acc, acc)
-        if bit(exponent, 8 * f.width - 1 - j) {
-            acc = mul(f, acc, a)
+    let windows = 2 * f.width
+    for j in 0u64 .. windows {
+        let at = 4 * (windows - 1 - j)
+        if j != 0 {
+            for k in 0u64 .. 4 {
+                acc = square(f, acc)
+            }
+        }
+        let digit = (exponent.w[at / 64] >> (at % 64)) & 15
+        if digit != 0 {
+            acc = mul(f, acc, table[digit])
         }
     }
     acc
 }
 
 pkg fn inverse(f: Field, a: Num) -> Num noalloc {
-    power(f, a, subtract(f.modulus, small(2), f.width))
+    power(f, a, subtract(f.modulus, small(2)))
 }
 
-const ZERO_ELEMENT: Inline[u8, 48] = [0; 48]
+const ZERO_NUM: Num = Num(w: [0; 6])
+
+const ZERO_TABLE: Inline[Num, 16] = [ZERO_NUM; 16]
+
+const ZERO_WIDE: Inline[u64, 8] = [0; 8]
+
+const ZERO_ROW: Inline[u64, 6] = [0; 6]
+
+const ZERO_QUAD: Inline[u64, 4] = [0; 4]
+
+const P256_PRIME: Num = Num(w: [0xffffffffffffffff, 0xffffffff, 0, 0xffffffff00000001, 0, 0])
