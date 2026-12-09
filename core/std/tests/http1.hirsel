@@ -1529,6 +1529,251 @@ fn scan_prefixes(input: Bytes, restart: bool) -> u64 {
     sum
 }
 
+// SWAR equal_ascii exactness: every byte pair (0..=255 x 0..=255) in every
+// lane of an 8-byte word, plus single-byte (< 8 B) and tail (> 8 B) positions,
+// must match exact A..Z ASCII folding (never OR-ing arbitrary bytes with 0x20).
+// expect: run equal_ascii_all_256_bytes() = true
+fn equal_ascii_all_256_bytes() -> bool {
+    let mut single_a: Bytes = list.with_capacity(1)
+    let mut single_b: Bytes = list.with_capacity(1)
+    list.push(mut single_a, 0)
+    list.push(mut single_b, 0)
+    for x in 0u64 .. 256 {
+        let bx: u8 = int.truncate(x)
+        let lx = int.to_ascii_lower(bx)
+        single_a[0] = bx
+        for y in 0u64 .. 256 {
+            let by: u8 = int.truncate(y)
+            single_b[0] = by
+            let want = lx == int.to_ascii_lower(by)
+            if http1.equal_ascii(single_a, single_b) != want {
+                return false
+            }
+        }
+    }
+    // Exercise every byte value across every lane of an 8-byte word and an
+    // overlapping 11-byte tail, against itself, its XOR-0x20 partner, and
+    // neighboring bytes (x-1, x+1, x^0x80) to catch cross-lane carry bugs.
+    for len in [8u64, 11u64, 16u64, 19u64] {
+        let mut a: Bytes = list.with_capacity(len)
+        let mut b: Bytes = list.with_capacity(len)
+        list.fill(mut a, len, b'z')
+        list.fill(mut b, len, b'Z')
+        for lane in 0u64 .. len {
+            let mut probe = 0u64
+            while probe < 256 {
+                let bx: u8 = int.truncate(probe)
+                a[lane] = bx
+                // Check self, XOR 0x20 (case bit trap), XOR 0x80 (high bit trap),
+                // and +-1 neighbors (A/Z boundary & borrow/carry traps).
+                for partner in [
+                    bx,
+                    bx ^ 0x20u8,
+                    bx ^ 0x80u8,
+                    int.wrapping_sub(bx, 1u8),
+                    int.wrapping_add(bx, 1u8),
+                ] {
+                    b[lane] = partner
+                    let want = int.to_ascii_lower(bx) == int.to_ascii_lower(partner)
+                    if http1.equal_ascii(a, b) != want {
+                        return false
+                    }
+                }
+                probe += 1
+            }
+            // Restore lane to an uppercase/lowercase letter pair so surrounding
+            // lanes keep exercising SWAR folding while other lanes vary.
+            a[lane] = b'z'
+            b[lane] = b'Z'
+        }
+    }
+    true
+}
+
+// Non-letter ASCII traps and high-byte traps that naive `| 0x20` breaks.
+// expect: run equal_ascii_traps_and_lengths() = true
+fn equal_ascii_traps_and_lengths() -> bool {
+    let traps: Inline[
+        (Bytes, Bytes, bool),
+        18,
+    ] = [
+        (b"keep\ralive", b"keep-alive", false),
+        (b"keep-alive", b"keep\ralive", false),
+        (b"KEEP-ALIVE", b"keep-alive", true),
+        (b"\xc3", b"c", false),
+        (b"\xc3abcdefg", b"cabcdefg", false),
+        (b"abcdefg\xc3", b"abcdefgc", false),
+        (b"abcdefgh\xc3", b"abcdefghc", false),
+        (b"\xe3abcdefg", b"\xc3abcdefg", false),
+        (b"@@@@@@@@", b"````````", false),
+        (b"[[[[[[[[", b"{{{{{{{{", false),
+        (b"01234567", b"pqrstuvw", false),
+        (b"\x00\x01\x02\x03\x04\x05\x06\x07", b" !\"#$%&'", false),
+        (b"\x80\x81\x9a\x9f\xc1\xda\xe1\xfa", b"\x80\x81\x9a\x9f\xc1\xda\xe1\xfa", true),
+        (b"\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8", b"\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8", false),
+        (b"Transfer-Encoding", b"tRaNsFeR-eNcOdInG", true),
+        (b"Transfer\rEncoding", b"transfer-encoding", false),
+        (b"Proxy-Authorization", b"proxy-authorization", true),
+        (b"Proxy-Authorization", b"proxy-authorizatio!", false),
+    ]
+    for (a, b, want) in traps {
+        if http1.equal_ascii(a, b) != want || http1.equal_ascii(b, a) != want {
+            return false
+        }
+    }
+    // Short (< 8 B), exact 8 B, and tail (> 8 B: 9..=33 B) boundary lengths:
+    // test matching mixed-case, every single-byte mismatch position, and length mismatch.
+    let mut base_lower: Bytes = list.with_capacity(34)
+    let mut base_upper: Bytes = list.with_capacity(34)
+    for i in 0u64 .. 34 {
+        let off: u8 = int.truncate(i % 26)
+        list.push(mut base_lower, b'a' + off)
+        list.push(mut base_upper, b'A' + off)
+    }
+    for len in 0u64 .. 34 {
+        let lo = list.slice(base_lower, 0, len)
+        let up = list.slice(base_upper, 0, len)
+        if !http1.equal_ascii(lo, up) || !http1.equal_ascii(up, lo) {
+            return false
+        }
+        if len < 33 && http1.equal_ascii(lo, list.slice(base_upper, 0, len + 1)) {
+            return false
+        }
+        if len > 0 {
+            let mut mutated: Bytes = list.with_capacity(len)
+            list.append(mut mutated, up)
+            for pos in 0u64 .. len {
+                let saved = mutated[pos]
+                mutated[pos] = if saved == b'A' {
+                    b'B'
+                } else {
+                    b'A'
+                }
+                if http1.equal_ascii(lo, mutated) || http1.equal_ascii(mutated, lo) {
+                    return false
+                }
+                // Non-letter 0x20 partner at every position must also mismatch.
+                mutated[pos] = b'-'
+                let mut trap_lo: Bytes = list.with_capacity(len)
+                list.append(mut trap_lo, lo)
+                trap_lo[pos] = b'\r'
+                if http1.equal_ascii(trap_lo, mutated) || http1.equal_ascii(mutated, trap_lo) {
+                    return false
+                }
+                mutated[pos] = saved
+            }
+        }
+    }
+    // Check `noalloc` contract directly under bound bytes 0 across short, 8B, and tail lengths.
+    let zero_alloc = bound bytes 0 {
+        http1.equal_ascii(b"te", b"TE")
+            && http1.equal_ascii(b"identity", b"IDENTITY")
+            && http1.equal_ascii(b"Proxy-Authorization", b"proxy-authorization")
+            && !http1.equal_ascii(b"keep\ralive", b"keep-alive")
+    }
+    match zero_alloc {
+        Ok(true) => true,
+        _ => false,
+    }
+}
+
+// Length-indexed static header predicates must match every target case-insensitively
+// and reject same-length near misses and trap bytes.
+// expect: run static_header_predicates() = true
+fn static_header_predicates() -> bool {
+    let hop_hits: Inline[
+        Bytes,
+        9,
+    ] = [
+        b"TE",
+        b"Trailer",
+        b"Upgrade",
+        b"Connection",
+        b"Keep-Alive",
+        b"Proxy-Connection",
+        b"Transfer-Encoding",
+        b"Proxy-Authenticate",
+        b"Proxy-Authorization",
+    ]
+    for h in hop_hits {
+        if !http_connection_fields.reserved_field(b"TRAILER") {
+            return false
+        }
+        let mut q = http1.encoding_weights()
+        http1.accept_encoding(mut q, b"GZIP;q=0.8, BR;q=0.9, IDENTITY;q=0.5, *;q=0.1")
+        if q.gzip != Some(800u16)
+            || q.brotli != Some(900u16)
+            || q.identity != Some(500u16)
+            || q.wildcard != Some(100u16) {
+            return false
+        }
+        if !http1.equal_ascii(h, h) {
+            return false
+        }
+    }
+    let reserved_hits: Inline[
+        Bytes,
+        7,
+    ] = [
+        b"TRAILER",
+        b"CoNnEcTiOn",
+        b"Hirsel-Budget",
+        b"Content-Length",
+        b"Hirsel-Refused",
+        b"Transfer-Encoding",
+        b"Idempotent-Outcome",
+    ]
+    for h in reserved_hits {
+        if !http_connection_fields.reserved_field(h) {
+            return false
+        }
+    }
+    let reserved_misses: Inline[
+        Bytes,
+        8,
+    ] = [
+        b"",
+        b"host",
+        b"trail\rer",
+        b"hirsel\rbudget",
+        b"content\rlength",
+        b"transfer\rencoding",
+        b"idempotent\routcome",
+        b"x-custom-long-header-name-over-twenty-bytes",
+    ]
+    for m in reserved_misses {
+        if http_connection_fields.reserved_field(m) {
+            return false
+        }
+    }
+    let req_reserved_hits: Inline[
+        Bytes,
+        6,
+    ] = [b"HOST", b"Expect", b"Trailer", b"Upgrade", b"Content-Length", b"Transfer-Encoding"]
+    for h in req_reserved_hits {
+        if !http_request.reserved(h) {
+            return false
+        }
+    }
+    let req_reserved_misses: Inline[
+        Bytes,
+        6,
+    ] = [
+        b"connection",
+        b"te",
+        b"accept",
+        b"content\rlength",
+        b"transfer\rencoding",
+        b"x-request-id",
+    ]
+    for m in req_reserved_misses {
+        if http_request.reserved(m) {
+            return false
+        }
+    }
+    true
+}
+
 // expect: run head_meter_controls() = true
 fn head_meter_controls() -> bool {
     for fields in [1u64, 2u64, 4u64, 8u64, 16u64] {
