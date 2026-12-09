@@ -158,12 +158,13 @@ fn find_byte4_lanes16(hay: Bytes, n0: u8, n1: u8, n2: u8, n3: u8) -> Option[u64]
 }
 
 // Dedicated single-byte 32-byte SIMD scan for find_byte. Returns the matching
-// absolute index in xs[from..end], or end when absent (avoids Option out-pointer
-// ABI overhead and avoids constructing a fresh Bytes slice in the caller).
-// Requires from <= end <= len(xs) and end - from >= 32.
-fn find_byte1_lanes(xs: Bytes, from: u64, end: u64, byte: u8) -> u64 noalloc {
+// offset in hay[from..len(hay)], or len(hay) when absent (avoids Option out-pointer
+// ABI overhead and keeps end == len(hay) so LLVM hoists the 128-byte bounds checks).
+// Requires from <= len(hay) and len(hay) - from >= 32.
+fn find_byte1_lanes(hay: Bytes, from: u64, byte: u8) -> u64 noalloc {
+    let end = list.len(hay)
     let v: Simd[u8, 32] = simd.splat(byte)
-    let head: Simd[u8, 32] = list.lanes(xs, from)
+    let head: Simd[u8, 32] = list.lanes(hay, from)
     let first_mask = simd.bitmask(simd.eq(head, v))
     if first_mask != 0 {
         let offset: u64 = int.widen(int.trailing_zeros(first_mask))
@@ -173,7 +174,7 @@ fn find_byte1_lanes(xs: Bytes, from: u64, end: u64, byte: u8) -> u64 noalloc {
     if end - i >= 128 {
         let last_group = end - 128
         while i <= last_group {
-            let block = list.slice(xs, i, int.wrapping_add(i, 128))
+            let block = list.slice(hay, i, int.wrapping_add(i, 128))
             let a: Simd[u8, 32] = list.lanes(block, 0)
             let c: Simd[u8, 32] = list.lanes(block, 32)
             let d: Simd[u8, 32] = list.lanes(block, 64)
@@ -202,7 +203,7 @@ fn find_byte1_lanes(xs: Bytes, from: u64, end: u64, byte: u8) -> u64 noalloc {
         }
     }
     while end - i >= 32 {
-        let block: Simd[u8, 32] = list.lanes(xs, i)
+        let block: Simd[u8, 32] = list.lanes(hay, i)
         let mask = simd.bitmask(simd.eq(block, v))
         if mask != 0 {
             let offset: u64 = int.widen(int.trailing_zeros(mask))
@@ -212,7 +213,7 @@ fn find_byte1_lanes(xs: Bytes, from: u64, end: u64, byte: u8) -> u64 noalloc {
     }
     if i < end {
         let at = end - 32
-        let tail: Simd[u8, 32] = list.lanes(xs, at)
+        let tail: Simd[u8, 32] = list.lanes(hay, at)
         let mask = simd.bitmask(simd.eq(tail, v))
         if mask != 0 {
             let offset: u64 = int.widen(int.trailing_zeros(mask))
@@ -220,6 +221,101 @@ fn find_byte1_lanes(xs: Bytes, from: u64, end: u64, byte: u8) -> u64 noalloc {
         }
     }
     end
+}
+
+// Horizontal sum of 32 unsigned byte counters held in a SIMD vector.
+fn sum_byte_lanes32(acc: Simd[u8, 32]) -> u64 noalloc {
+    let mut buf: Inline[u8, 32] = [0; 32]
+    inline.set_lanes(mut buf, 0, acc)
+    let lo_mask: u64 = 0x00ff_00ff_00ff_00ff
+    let mul: u64 = 0x0001_0001_0001_0001
+    let w0: u64 = inline.word_le(buf, 0)
+    let w1: u64 = inline.word_le(buf, 8)
+    let w2: u64 = inline.word_le(buf, 16)
+    let w3: u64 = inline.word_le(buf, 24)
+    let s0 = int.wrapping_mul(int.wrapping_add(w0 & lo_mask, (w0 >> 8) & lo_mask), mul) >> 48
+    let s1 = int.wrapping_mul(int.wrapping_add(w1 & lo_mask, (w1 >> 8) & lo_mask), mul) >> 48
+    let s2 = int.wrapping_mul(int.wrapping_add(w2 & lo_mask, (w2 >> 8) & lo_mask), mul) >> 48
+    let s3 = int.wrapping_mul(int.wrapping_add(w3 & lo_mask, (w3 >> 8) & lo_mask), mul) >> 48
+    int.wrapping_add(int.wrapping_add(s0, s1), int.wrapping_add(s2, s3))
+}
+
+// Count occurrences of byte in hay using 4x32-byte SIMD lane accumulators.
+// Requires len(hay) >= 32.
+fn count_byte_lanes(hay: Bytes, byte: u8) -> u64 noalloc {
+    let n = list.len(hay)
+    let v: Simd[u8, 32] = simd.splat(byte)
+    let zero: Simd[u8, 32] = simd.splat(0)
+    let mut total: u64 = 0
+    let mut i: u64 = 0
+    // Four independent 32-byte lane accumulators hold up to 255 matches per lane
+    // (255 * 128 = 32,640 bytes per outer reduction) without overflowing u8.
+    while n - i >= 128 {
+        let groups = (n - i) >> 7
+        let batch = if groups > 255 {
+            255u64
+        } else {
+            groups
+        }
+        let batch_bytes = batch << 7
+        let chunk = list.slice(hay, i, int.wrapping_add(i, batch_bytes))
+        let mut acc0 = zero
+        let mut acc1 = zero
+        let mut acc2 = zero
+        let mut acc3 = zero
+        for g in 0u64 .. batch {
+            let off = g << 7
+            let block = list.slice(chunk, off, int.wrapping_add(off, 128))
+            let a: Simd[u8, 32] = list.lanes(block, 0)
+            let b: Simd[u8, 32] = list.lanes(block, 32)
+            let c: Simd[u8, 32] = list.lanes(block, 64)
+            let d: Simd[u8, 32] = list.lanes(block, 96)
+            acc0 = simd.wrapping_sub(acc0, simd.eq(a, v))
+            acc1 = simd.wrapping_sub(acc1, simd.eq(b, v))
+            acc2 = simd.wrapping_sub(acc2, simd.eq(c, v))
+            acc3 = simd.wrapping_sub(acc3, simd.eq(d, v))
+        }
+        total = int.wrapping_add(
+            total,
+            int.wrapping_add(
+                int.wrapping_add(sum_byte_lanes32(acc0), sum_byte_lanes32(acc1)),
+                int.wrapping_add(sum_byte_lanes32(acc2), sum_byte_lanes32(acc3)),
+            ),
+        )
+        i = int.wrapping_add(i, batch_bytes)
+    }
+    while n - i >= 32 {
+        let block: Simd[u8, 32] = list.lanes(hay, i)
+        let mask = simd.bitmask(simd.eq(block, v))
+        total = int.wrapping_add(total, int.widen(int.count_ones(mask)))
+        i = int.wrapping_add(i, 32)
+    }
+    if i < n {
+        // Overlap the final 32 bytes and shift out the already-counted prefix.
+        let at = n - 32
+        let skip = i - at
+        let tail: Simd[u8, 32] = list.lanes(hay, at)
+        let mask = simd.bitmask(simd.eq(tail, v)) >> skip
+        total = int.wrapping_add(total, int.widen(int.count_ones(mask)))
+    }
+    total
+}
+
+/// The number of occurrences of byte in xs[start..end].
+/// Fails: Bounds for an invalid range. Alloc: nothing. Cost: O(end - start).
+pub fn count_byte(xs: Bytes, start: u64, end: u64, byte: u8) -> u64 noalloc {
+    let hay = list.slice(xs, start, end)
+    let n = list.len(hay)
+    if n >= 32 {
+        return count_byte_lanes(hay, byte)
+    }
+    let mut total: u64 = 0
+    for i in 0 .. n {
+        if hay[i] == byte {
+            total = int.wrapping_add(total, 1)
+        }
+    }
+    total
 }
 
 /// The first absolute index of byte in xs[start..end], or None (Rust memchr).
@@ -234,9 +330,9 @@ pub fn find_byte(xs: Bytes, start: u64, end: u64, byte: u8) -> Option[u64] noall
         return Some(start)
     }
     if n >= 33 {
-        let found = find_byte1_lanes(xs, int.wrapping_add(start, 1), end, byte)
-        return if found < end {
-            Some(found)
+        let found = find_byte1_lanes(b, 1, byte)
+        return if found < n {
+            Some(int.wrapping_add(start, found))
         } else {
             None
         }

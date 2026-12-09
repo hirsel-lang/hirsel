@@ -15,6 +15,7 @@ value for inline recovery. Plain elements may be passed as `x` without `take`.
 
 `list.find_byte` returns the first absolute byte index in a checked range.
 `list.find_byte2`, `list.find_byte3` and `list.find_byte4` accept several byte values.
+`list.count_byte` counts every occurrence of a byte in a checked range.
 `list.starts_with` compares the list with a prefix of the same element type.
 Both allocate nothing.
 
