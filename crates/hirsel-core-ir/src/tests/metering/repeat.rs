@@ -188,7 +188,7 @@ b2:
   address a1
   address a2
   v9: u64 = held_size t0
-  copy a1, a2, whole move
+  copy a1, a2, whole
   v10: u64 = wrapping_add v7, v6
   jump b1(v10)
 b3:
@@ -238,7 +238,7 @@ b2:
   address a0
   address a1
   v10: u64 = held_size t0
-  copy a0, a1, whole move
+  copy a0, a1, whole
   v11: u64 = wrapping_add v8, v7
   jump b1(v11)
 b3:

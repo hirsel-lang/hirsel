@@ -78,6 +78,51 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         own::a_view_reached_through_a_join_ends_with_its_anchor,
     ),
     (
+        "own_affine",
+        "a_borrowed_box_stored_into_a_holder_is_a_forged_owner",
+        own_affine::a_borrowed_box_stored_into_a_holder_is_a_forged_owner,
+    ),
+    (
+        "own_affine",
+        "a_taken_box_word_leaves_its_holder_dropped",
+        own_affine::a_taken_box_word_leaves_its_holder_dropped,
+    ),
+    (
+        "own_affine",
+        "one_owner_given_to_two_own_parameters_is_consumed_twice",
+        own_affine::one_owner_given_to_two_own_parameters_is_consumed_twice,
+    ),
+    (
+        "own_affine",
+        "a_loop_freeing_its_owner_each_trip_is_consumed_twice",
+        own_affine::a_loop_freeing_its_owner_each_trip_is_consumed_twice,
+    ),
+    (
+        "own_affine",
+        "a_consumed_owner_is_neither_used_nor_given_twice",
+        own_affine::a_consumed_owner_is_neither_used_nor_given_twice,
+    ),
+    (
+        "own_affine",
+        "a_join_of_an_owner_and_a_borrow_is_refused",
+        own_affine::a_join_of_an_owner_and_a_borrow_is_refused,
+    ),
+    (
+        "own_affine",
+        "a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps",
+        own_affine::a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps,
+    ),
+    (
+        "own_affine",
+        "a_projected_borrow_stored_into_a_mut_parameter_keeps_its_anchor",
+        own_affine::a_projected_borrow_stored_into_a_mut_parameter_keeps_its_anchor,
+    ),
+    (
+        "own_affine",
+        "releasing_a_borrowed_counted_holder_is_a_forged_owner",
+        own_affine::releasing_a_borrowed_counted_holder_is_a_forged_owner,
+    ),
+    (
         "own_remade_join",
         "a_pointer_remade_from_a_join_keeps_the_joins_state",
         own_remade_join::a_pointer_remade_from_a_join_keeps_the_joins_state,
@@ -142,6 +187,7 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
 /// The `#[test]` functions of each own test file, read off its source.
 const SOURCES: &[(&str, &str)] = &[
     ("own", include_str!("own.rs")),
+    ("own_affine", include_str!("own_affine.rs")),
     ("own_remade_join", include_str!("own_remade_join.rs")),
     ("own_view", include_str!("own_view.rs")),
     ("own_windows", include_str!("own_windows.rs")),

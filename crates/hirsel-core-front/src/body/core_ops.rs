@@ -352,7 +352,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 let holder = self.t.mk(TyKind::Adt(arc_decl, vec![types[0]]));
                 let id = self.runtime_type(holder, n)?;
                 let handle = self.runtime_handle(vals[0]?, n);
-                let node = self.runtime_handle(vals[1]?, n);
+                // The root takes the published Arc's node: its holder is moved out.
+                let node = self.runtime_take_handle(vals[1]?, n);
                 self.runtime_row(
                     RtOp::LatestPublish { item: id },
                     &[Arg::Value(handle), Arg::Value(node)],
@@ -479,6 +480,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     }
 
     pub(super) fn runtime_handle(&mut self, value: ValueId, n: NodeId) -> ValueId {
+        self.runtime_holder(value, ReadMode::Bits, n)
+    }
+
+    /// The holder word of `value` moved out: the block it owns is the reader's.
+    pub(super) fn runtime_take_handle(&mut self, value: ValueId, n: NodeId) -> ValueId {
+        self.runtime_holder(value, ReadMode::Take, n)
+    }
+
+    fn runtime_holder(&mut self, value: ValueId, mode: ReadMode, n: NodeId) -> ValueId {
         let val_ty = self.b.values[value.index()];
         let field_ty = match self.e.pointee_of(val_ty).cloned() {
             Some(Pointee::Place(PlaceTy::Declared(row))) => {
@@ -494,7 +504,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             PlaceTy::Value(field_ty),
             n,
         );
-        self.read_bits(field, field_ty, n)
+        self.read_mode_word(field, field_ty, mode, n)
     }
 
     pub(super) fn runtime_type(&mut self, ty: TyId, n: NodeId) -> Option<TypeId> {
@@ -983,7 +993,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let logical = self.layout_size(r, true, n)?;
         let xrep = self.rep_at(x, n)?;
         let rid = self.runtime_type(r, n)?;
-        let (xid, input, function) = self.task_entry_adapter(x, r, function, value, n)?;
+        let (xid, input, function, value) = self.task_entry_adapter(x, r, function, value, n)?;
         let u = Ty::Scalar(Scalar::U64);
         let one = self.konst(u, 1, n)?;
         let overhead = self.konst(
@@ -1104,9 +1114,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         // A refusal raises with the value still the caller's, so cleanup drops it.
         let ok = self.runtime_nonzero(node_ty, node, n)?;
+        // The payload is installed through the new block before the holder word
+        // takes it: that store gives up the block's one owner.
         self.runtime_admitted(result, ok, [charge, available], n, |cx, to| {
             cx.consume(value, n);
-            cx.runtime_store(to, &[Step::Field(0)], node_ty, node, n);
             if let Some(at) = cx.owner_payload(node, id, kind.is_some(), n) {
                 let at = match rep {
                     Rep::Scalar(_) => cx.address(
@@ -1119,6 +1130,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 };
                 cx.install(at, rep, value, n);
             }
+            cx.runtime_store(to, &[Step::Field(0)], node_ty, node, n);
         })
     }
 
@@ -1216,9 +1228,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             ok,
             n,
             |cx, to, ty| {
+                // The one count: the holder's node is the reader's to free.
+                let node = cx.runtime_take_handle(value, n);
                 if let Some(payload) = cx.owner_payload(node, id, true, n) {
-                    let value = cx.runtime_read(payload, ty, n);
-                    cx.runtime_case_payload(to, 0, ty, value, n);
+                    let payload = cx.runtime_read(payload, ty, n);
+                    cx.runtime_case_payload(to, 0, ty, payload, n);
                     cx.inst(
                         Inst::Free {
                             block: node,
@@ -1238,7 +1252,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let (charge, _) = self.owner_charge(item, None, n)?;
         let rep = self.rep_at(item, n)?;
         let id = self.runtime_type(item, n)?;
-        let node = self.runtime_handle(value, n);
+        let node = self.runtime_take_handle(value, n);
         let payload = self.owner_payload(node, id, false, n)?;
         self.consume(Some(value), n);
         let value = self.runtime_read(payload, item, n);

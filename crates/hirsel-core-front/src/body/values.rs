@@ -104,19 +104,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     },
                     n,
                 );
-                let holder = cx.address(
-                    AddressBase::Address(to),
-                    &[Step::CaseField { case: 0, field: 0 }],
-                    PlaceTy::Value(cx.b.values[block.index()]),
-                    n,
-                );
-                cx.inst(
-                    Inst::Store {
-                        address: holder,
-                        value: block,
-                    },
-                    n,
-                );
                 let fields_at =
                     cx.address(AddressBase::Value(block), &[], PlaceTy::Declared(rid), n);
                 for (i, r) in reps.iter().enumerate() {
@@ -130,6 +117,20 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         cx.install(at, *r, vals[i], n);
                     }
                 }
+                // The holder takes the block's one owner once its fields are in.
+                let holder = cx.address(
+                    AddressBase::Address(to),
+                    &[Step::CaseField { case: 0, field: 0 }],
+                    PlaceTy::Value(cx.b.values[block.index()]),
+                    n,
+                );
+                cx.inst(
+                    Inst::Store {
+                        address: holder,
+                        value: block,
+                    },
+                    n,
+                );
             },
         )
     }
@@ -823,7 +824,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 Some(at) => at,
                 None => self.address(AddressBase::Address(to), &[field_step(case, i)], place, n),
             };
-            self.install(at, r, vals[i], n);
+            self.install_typed(at, fty, r, vals[i], n);
         }
         let p = self.pointer(to, n);
         for (i, &child) in vals.iter().enumerate() {

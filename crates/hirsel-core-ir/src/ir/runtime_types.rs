@@ -694,8 +694,10 @@ impl RtOp {
                 vec![u8_],
             ),
             RtOp::TryReceive { item } => (vec![w(receiver), out(item)], vec![u8_]),
+            // The root takes the Arc only when it is admitted; a refusal leaves it
+            // the caller's, so the call borrows it, as `SharedNew` takes its place.
             RtOp::LatestNew { item } => (
-                vec![RtParam::own(RtTy::Ptr(RtPtr::LatestArcNode(item)))],
+                vec![w(RtTy::Ptr(RtPtr::LatestArcNode(item)))],
                 vec![latest, u64_],
             ),
             RtOp::ConnNew { .. } => (vec![w(u64_), w(u64_)], vec![client, inbox, u64_]),

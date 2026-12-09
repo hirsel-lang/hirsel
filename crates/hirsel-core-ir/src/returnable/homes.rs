@@ -194,7 +194,7 @@ b0(v0: ptr(place t1)):
         )
         .replace(
             "  v1: ptr(place t0) = pointer a1\n  return v1",
-            "  address a2\n  v1: u64 = held_size t0\n  copy a2, a1, whole move\n  return",
+            "  address a2\n  v1: u64 = held_size t0\n  copy a2, a1, whole lend\n  return",
         );
     for (label, source) in [("value", value), ("address", early)] {
         let mut m = crate::text::parse(&source).unwrap();

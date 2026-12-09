@@ -2461,6 +2461,14 @@ impl Code {
         self.inst(Inst::Store { address, value });
     }
     pub(super) fn read_at(&mut self, address: AddressId, ty: Ty) -> ValueId {
+        self.read_mode(address, ty, ReadMode::Bits)
+    }
+    /// Move the word at `address` out: a holder word's read that takes its
+    /// ownership, leaving the place as a drop leaves it.
+    pub(super) fn take_at(&mut self, address: AddressId, ty: Ty) -> ValueId {
+        self.read_mode(address, ty, ReadMode::Take)
+    }
+    fn read_mode(&mut self, address: AddressId, ty: Ty, mode: ReadMode) -> ValueId {
         let address = if self.body.addresses[address.index()].ty == PlaceTy::Value(ty) {
             address
         } else {
@@ -2470,7 +2478,7 @@ impl Code {
         self.inst(Inst::Read {
             result,
             address,
-            mode: ReadMode::Bits,
+            mode,
         });
         result
     }

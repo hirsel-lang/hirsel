@@ -31,19 +31,22 @@ theorem rejected {P : Prog} {k : Fault} (h : Reachable P (.fault k)) : ¬ Accept
 def Bits.ofNat (n : Nat) : Bits := ⟨n.testBit 0, n.testBit 1, n.testBit 2, n.testBit 3⟩
 
 /-- A block's start state as `solve` leaves it: `now` below `base`, the borrows in force,
-the stale flag reads, and each tracked place's view-derived bit, in `tracked` order. -/
+the stale flag reads, each tracked place's view-derived bit, in `tracked` order, and the
+owners that may be consumed. -/
 structure Row where
   bits : List Nat
   lend : List Bool
   stale : List Bool
   derived : List Bool
+  consumed : List Nat
 
 def Row.state (P : Prog) (r : Row) : AState :=
   ⟨fun x => .ofNat (r.bits.getD x 0), fun k => r.lend.getD k false,
     fun ri => r.stale.getD ri false,
     fun q => match P.tracked.findIdx? (· == q) with
       | some i => r.derived.getD i false
-      | none => false⟩
+      | none => false,
+    fun v => r.consumed.contains v⟩
 
 /-- `solve`'s start states; `none` for a block it does not reach. -/
 def table (P : Prog) (rows : List (Option Row)) : Nat → Option AState := fun b =>

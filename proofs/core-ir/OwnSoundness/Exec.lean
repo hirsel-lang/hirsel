@@ -88,6 +88,9 @@ theorem hung_exec {P : Prog} {σ : Store} {seed : Borrow → Bool} {kill : Pl �
   read := rfl
   loan := rfl
   bind := rfl
+  heap := rfl
+  val := rfl
+  next := rfl
 
 theorem never (p : Pl) : False ↔ (fun (_ : Pl) => false) p = true :=
   ⟨False.elim, fun h => Bool.false_ne_true h⟩
@@ -352,6 +355,19 @@ def execAct (P : Prog) (wr : Bool) (σ : Store) : Act → Option Res
       read := fun r => if r == ri then σ.flag (P.reads.getD ri 0) else σ.read r })
   | .lend k => some (.ok { σ with loan := fun j => j == k || σ.loan j })
   | .derive .. => some (.ok σ)
+  | .consume v =>
+    match σ.val v with
+    | .null => some (.ok σ)
+    | .none => some (.fault .forgedOwner)
+    | .cap b =>
+      if σ.heap b then some (.ok { σ with heap := fun c => if c == b then false else σ.heap c })
+      else some (.fault .doubleConsume)
+  | .define v =>
+    if σ.heap σ.next then none
+    else some (.ok { σ with
+      heap := fun c => c == σ.next || σ.heap c
+      val := fun x => if x == v then .cap σ.next else σ.val x
+      next := σ.next + 1 })
 
 theorem execAct_sound {P : Prog} {wr : Bool} {σ : Store} {act : Act} {res : Res}
     (h : execAct P wr σ act = some res) : ActStep P σ act res := by
@@ -376,6 +392,35 @@ theorem execAct_sound {P : Prog} {wr : Bool} {σ : Store} {act : Act} {res : Res
   | derive dest source =>
     obtain rfl : Res.ok _ = res := Option.some.inj h
     exact .derive
+  | consume v =>
+    simp only [execAct] at h
+    cases hv : σ.val v with
+    | null =>
+      rw [hv] at h
+      obtain rfl : Res.ok _ = res := Option.some.inj h
+      exact .consume_null hv
+    | none =>
+      rw [hv] at h
+      obtain rfl : Res.fault _ = res := Option.some.inj h
+      exact .consume_none hv
+    | cap b =>
+      rw [hv] at h
+      dsimp only at h
+      cases hb : σ.heap b
+      · rw [hb] at h
+        obtain rfl : Res.fault _ = res := Option.some.inj h
+        exact .consume_dead hv hb
+      · rw [hb] at h
+        obtain rfl : Res.ok _ = res := Option.some.inj h
+        exact .consume hv hb
+  | define v =>
+    simp only [execAct] at h
+    cases hn : σ.heap σ.next
+    · rw [hn] at h
+      obtain rfl : Res.ok _ = res := Option.some.inj h
+      exact .define hn
+    · rw [hn] at h
+      cases h
 
 def execActs (P : Prog) (wr : Bool) : Store → List Act → Option Res
   | σ, [] => some (.ok σ)
@@ -477,7 +522,7 @@ theorem execInst_steps {P : Prog} {wr : Bool} {m : Move} {b pc : Nat} {σ : Stor
 def execTerm (P : Prog) (wr : Bool) (m : Move) (b pc : Nat) (σ : Store) : Term → Cfg
   | .flagBranch ri yes no =>
     .run (if σ.read ri then yes else no).target 0
-      (σ.enter (if σ.read ri then yes else no).args)
+      (σ.pass (if σ.read ri then yes else no))
   | .other pre edges =>
     match execActs P wr σ pre with
     | some (.fault k) => .fault k
@@ -485,7 +530,7 @@ def execTerm (P : Prog) (wr : Bool) (m : Move) (b pc : Nat) (σ : Store) : Term 
       (match m with
         | .edge n =>
           (match edges[n]? with
-            | some e => .run e.target 0 (σ'.enter e.args)
+            | some e => .run e.target 0 (σ'.pass e)
             | none => .run b pc σ)
         | .next => .run b pc σ
         | .fail => .run b pc σ)
@@ -505,7 +550,7 @@ theorem execTerm_steps {P : Prog} {wr : Bool} {m : Move} {b pc : Nat} {σ : Stor
           (match m with
             | .edge n =>
               (match edges[n]? with
-                | some e => .run e.target 0 (σ'.enter e.args)
+                | some e => .run e.target 0 (σ'.pass e)
                 | none => .run b pc σ)
             | .next => .run b pc σ
             | .fail => .run b pc σ)
@@ -587,11 +632,51 @@ theorem exec_steps (P : Prog) (wr : Bool) : ∀ ms c, Steps P c (exec P wr ms c)
 
 /-! ## From entry -/
 
-/-- An entry store: every flag holds `fl`, and each parameter that names one place and is
-no join points at it. -/
+/-- An entry store: every flag holds `fl`, each parameter that names one place and is
+no join points at it, each owner `v` holds block `v`, and every other pointer owns
+nothing. -/
 def Store.entry (P : Prog) (fl : Bool) : Store :=
   ⟨fun _ => .live, fun _ => fl, fun _ => false, fun _ => false,
-    fun v => if (P.joinOf v).isSome then none else one (P.under v)⟩
+    fun v => if (P.joinOf v).isSome then none else one (P.under v),
+    fun b => P.owned.contains b && !P.nulls.contains b,
+    fun v => if P.nulls.contains v then .null else if P.owned.contains v then .cap v else .none,
+    P.owned.sum + 1⟩
+
+theorem entry_val {P : Prog} {fl : Bool} {v b : Nat}
+    (h : (Store.entry P fl).val v = .cap b) : v = b ∧ (Store.entry P fl).heap b = true := by
+  simp only [Store.entry] at h ⊢
+  by_cases hn : P.nulls.contains v = true
+  · rw [ifPos hn] at h
+    cases h
+  · rw [ifNeg hn] at h
+    by_cases ho : P.owned.contains v = true
+    · rw [ifPos ho] at h
+      cases h
+      refine ⟨rfl, ?_⟩
+      simp only [ho, Bool.true_and]
+      simpa using hn
+    · rw [ifNeg ho] at h
+      cases h
+
+theorem entry_heap (P : Prog) (fl : Bool) : Heap P (Store.entry P fl) AState.init where
+  live := fun v hv _ => by
+    by_cases hn : P.nulls.contains v = true
+    · left
+      show (if P.nulls.contains v = true then Val.null else _) = _
+      rw [ifPos hn]
+    · right
+      refine ⟨v, ?_, ?_⟩
+      · show (if P.nulls.contains v = true then Val.null
+          else if P.owned.contains v = true then Val.cap v else Val.none) = _
+        rw [ifNeg hn, ifPos (List.elem_iff.mpr hv)]
+      · show (P.owned.contains v && !P.nulls.contains v) = true
+        simp only [List.elem_iff.mpr hv, Bool.true_and]
+        simpa using hn
+  uniq := fun u v b _ _ hne _ _ hu hv =>
+    hne ((entry_val hu).1.trans (entry_val hv).1.symm)
+  null := fun v hv => by
+    show (if P.nulls.contains v = true then Val.null else _) = _
+    rw [ifPos (List.elem_iff.mpr hv)]
 
 theorem entry_initial (P : Prog) (fl : Bool) : Initial P (Store.entry P fl) where
   live := fun _ => rfl
@@ -609,6 +694,7 @@ theorem entry_initial (P : Prog) (fl : Bool) : Initial P (Store.entry P fl) wher
   plain := fun v x hj ho => by
     show (if (P.joinOf v).isSome = true then none else one (P.under v)) = some x
     rw [ifNeg (by rw [hj]; exact Bool.false_ne_true), ho]
+  heap := entry_heap P fl
 
 def Cfg.faultOf : Cfg → Option Fault
   | .fault k => some k

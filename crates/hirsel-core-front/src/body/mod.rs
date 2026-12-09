@@ -1815,6 +1815,16 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         self.copy_bytes_to(to, from, id, transfer, n);
     }
 
+    /// Copy the bytes of row `id` that `from` points at into place `to` as a view:
+    /// owning bytes are lent, their owner keeps them.
+    pub(super) fn copy_lent(&mut self, to: AddressId, from: ValueId, id: TypeId, n: NodeId) {
+        let transfer = if self.e.needs_drop(id) {
+            Transfer::Lend
+        } else {
+            Transfer::Plain
+        };
+        self.copy_bytes_to(to, from, id, transfer, n);
+    }
     /// Copy the bytes of row `id` that `from` points at into place `to`, handing
     /// them over as `transfer` says: a move, or a view that leaves their owner in
     /// place.
@@ -1900,7 +1910,12 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
                     let to = self.return_place.unwrap_or_else(|| {
                         self.address(AddressBase::Value(dest), &[], PlaceTy::Declared(id), n)
                     });
-                    self.copy_to(to, v, id, n);
+                    // A view's or plain parameter's result is a copy its owner keeps.
+                    if self.lends(self.fd.result, id) {
+                        self.copy_lent(to, v, id, n);
+                    } else {
+                        self.copy_to(to, v, id, n);
+                    }
                     if self.e.runs_code(id) && self.drop_id(self.fd.result).is_some() {
                         self.pending = Some((AddressBase::Address(to), id));
                     }
@@ -2036,8 +2051,9 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
                     Mode::Take => Origin::TakeParam,
                 };
                 let binding = match (pd.mode, v) {
-                    // A finalizer receives its resource's block pointer: `t` is a
-                    // holder slot of it, so fields are reached as through any holder.
+                    // A finalizer borrows its resource's block: `t` is bound to the
+                    // block pointer and its fields are where it points. No holder slot
+                    // is made, as storing a borrowed pointer into one would forge an owner.
                     (Mode::Mut, Some(v))
                         if self.live()
                             && self
@@ -2045,28 +2061,10 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
                                 .drop_of
                                 .is_some_and(|d| p.decls[d.index()].repr == Repr::Resource) =>
                     {
-                        let holder = match self.rep(pd.ty) {
-                            Ok(Rep::Place(id)) => {
-                                let h = self.new_slot(PlaceTy::Declared(id), body);
-                                let node_ty = self.e.node_ptr(FieldTy::Inline(TypeRef(id.0)));
-                                let at = self.address(
-                                    AddressBase::Address(h),
-                                    &[],
-                                    PlaceTy::Value(node_ty),
-                                    body,
-                                );
-                                self.inst(
-                                    Inst::Store {
-                                        address: at,
-                                        value: v,
-                                    },
-                                    body,
-                                );
-                                Some(h)
-                            }
-                            _ => None,
-                        };
-                        Binding::Slot(holder)
+                        match self.rep(pd.ty) {
+                            Ok(Rep::Place(_)) => Binding::Value(Some(v)),
+                            _ => Binding::Slot(None),
+                        }
                     }
                     (Mode::Mut, Some(v)) if self.live() => {
                         let ty = match self.rep(pd.ty) {

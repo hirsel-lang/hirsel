@@ -751,7 +751,7 @@ impl Derive<'_> {
             FieldTy::Box(t) => {
                 let t = TypeId(t.0);
                 let nty = node_ptr(self.module, field.clone());
-                let block = c.read_at(at, nty);
+                let block = c.take_at(at, nty);
                 let address = c.address(block, PlaceTy::Declared(t));
                 c.inst(Inst::Drop {
                     address,
@@ -763,7 +763,7 @@ impl Derive<'_> {
             }
             FieldTy::Shared(t) => {
                 let nty = node_ptr(self.module, field.clone());
-                let node = c.read_at(at, nty);
+                let node = c.take_at(at, nty);
                 self.runtime(
                     c,
                     hirsel_core_ir::RtOp::SharedRelease { item: TypeId(t.0) },
@@ -772,7 +772,7 @@ impl Derive<'_> {
             }
             FieldTy::Rc(t) | FieldTy::Arc(t) => {
                 let nty = node_ptr(self.module, field.clone());
-                let node = c.read_at(at, nty);
+                let node = c.take_at(at, nty);
                 c.inst(Inst::Release {
                     node,
                     kind: counted(field),
@@ -795,13 +795,13 @@ impl Derive<'_> {
                 } else {
                     storage_ptr(self.module, field.clone())
                 };
-                let (block, cap) = if is_frozen {
+                let (data, cap) = if is_frozen {
                     let b = c.word_field_addr(at, 0, PlaceTy::Value(data_ty));
                     let cp = c.word_field_addr(at, 2, PlaceTy::Value(u));
-                    (c.read_at(b, data_ty), c.read_at(cp, u))
+                    (b, c.read_at(cp, u))
                 } else {
                     (
-                        c.read_seq_word(at, SeqWord::Data, data_ty),
+                        c.seq_word(at, SeqWord::Data, data_ty),
                         c.read_seq_word(at, SeqWord::Cap, u),
                     )
                 };
@@ -814,6 +814,8 @@ impl Derive<'_> {
                     let len = c.read_seq_word(at, SeqWord::Len, u);
                     self.drop_items(c, item, at, &[Step::Deref], None, len)?;
                 }
+                // The elements are gone; the data word's block is taken last.
+                let block = c.take_at(data, data_ty);
                 let charge = self.seq_charge(c, item, cap);
                 c.inst(Inst::Free { block, charge });
                 c.jump(done, &[]);
@@ -824,13 +826,14 @@ impl Derive<'_> {
             }
             FieldTy::Columns(row) => {
                 let data_ty = storage_ptr(self.module, field.clone());
-                let block = c.read_seq_word(at, SeqWord::Data, data_ty);
                 let cap = c.read_seq_word(at, SeqWord::Cap, Ty::Scalar(Scalar::U64));
                 let zero = c.constant(0);
                 let held = c.compare(CompareOp::Ne, cap, zero);
                 let (yes, done) = (c.block(&[]), c.block(&[]));
                 c.branch(held, yes, done);
                 c.start(yes);
+                let data = c.seq_word(at, SeqWord::Data, data_ty);
+                let block = c.take_at(data, data_ty);
                 let charge = self.seq_charge(c, row, cap);
                 c.inst(Inst::Free { block, charge });
                 c.jump(done, &[]);

@@ -74,6 +74,17 @@ pub enum RefusalKind {
     OwningCopy,
     /// An own row reaching a scoped row that holds a borrow (SCOPE-1).
     ScopedEscape,
+    /// A use of an owned pointer that may be consumed already (§2.4).
+    UseAfterConsume,
+    /// A consume of an owned pointer that may be consumed already (§2.4).
+    DoubleConsume,
+    /// A holder word stored, or a block freed or released, from a pointer that
+    /// owns nothing (§2.4).
+    ForgedOwner,
+    /// A block parameter joining an owned pointer with one that owns nothing (§2.1).
+    ModeJoin,
+    /// A borrow kept past the call that lent it, without an anchor (§3.8).
+    BorrowEscape,
 }
 
 /// A refusal of the ownership pass: its kind, the block whose check fails (for the

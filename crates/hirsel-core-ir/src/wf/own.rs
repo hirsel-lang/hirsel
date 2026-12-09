@@ -50,6 +50,8 @@
 //! places the join names on other paths.
 
 mod acts;
+mod drops;
+pub(super) mod modes;
 
 use super::own_flow::cleaning;
 use super::own_names::{
@@ -114,6 +116,12 @@ pub(super) enum Act {
     Lend(usize, bool),
     /// A copy/move into `to` from `from` of a type that needs cleanup.
     Derive(AddressId, AddressId),
+    /// An owned pointer is consumed: it must be owned and live (§2.4).
+    Consume(ValueId),
+    /// A pointer is used: if owned, it must be live.
+    Live(ValueId),
+    /// An owned pointer is defined anew: it is live.
+    Define(ValueId),
 }
 
 pub(super) struct Own<'a> {
@@ -178,6 +186,11 @@ pub(super) struct Own<'a> {
     /// Per flag slot: indices in `0..flag_reads` that read it.
     reads_of_flag: std::collections::HashMap<usize, Vec<usize>>,
     consts: std::collections::HashMap<usize, u64>,
+    pub(super) modes: modes::Modes,
+    /// The state index of owned value 0's consumed bit.
+    pub(super) consumed: usize,
+    /// Per result: whether the signature hands it over owned.
+    pub(super) own_results: Vec<bool>,
 }
 
 impl Own<'_> {
@@ -418,6 +431,38 @@ impl Own<'_> {
                 now[self.stale_base + ri] = 0;
             }
             Act::Derive(to, from) => self.derive(m, now, to, from),
+            Act::Consume(v) => match self.modes.mode[v.index()] {
+                modes::Mode::Owned => {
+                    let at = self.consumed + self.modes.bit[v.index()] as usize;
+                    if check {
+                        refuse(now[at] == 0, Kind::DoubleConsume, || {
+                            format!("v{}: consumed where it may be consumed already", v.0)
+                        })?;
+                    }
+                    now[at] = 1;
+                }
+                modes::Mode::Null | modes::Mode::Plain => {}
+                modes::Mode::Other => {
+                    if check {
+                        refuse(false, Kind::ForgedOwner, || {
+                            format!("v{}: owns nothing, but is given up as an owner", v.0)
+                        })?;
+                    }
+                }
+            },
+            Act::Live(v) => {
+                if check && self.modes.owned(v) {
+                    let at = self.consumed + self.modes.bit[v.index()] as usize;
+                    refuse(now[at] == 0, Kind::UseAfterConsume, || {
+                        format!("v{}: used where it may be consumed", v.0)
+                    })?;
+                }
+            }
+            Act::Define(v) => {
+                if self.modes.owned(v) {
+                    now[self.consumed + self.modes.bit[v.index()] as usize] = 0;
+                }
+            }
         }
         Ok(())
     }
@@ -478,6 +523,7 @@ pub(super) fn prepare<'a>(
     m: &Module,
     sig: &Signature,
     b: &'a Body,
+    ats: &[super::places::Walked],
     layouts: &mut Layouts<'_, '_>,
     scratch: &Debit<'_>,
 ) -> Result<Option<(Own<'a>, usize)>, Error> {
@@ -504,6 +550,7 @@ pub(super) fn prepare<'a>(
         }
     }
     check_moves(b, layouts)?;
+    let modes = modes::modes(m, sig, b, ats, layouts, scratch)?;
     // A projected call's SSA result identifies a loan just as a canonical
     // destination does. Give each call its own place in the ownership flow.
     let mut projected = Vec::new();
@@ -511,7 +558,7 @@ pub(super) fn prepare<'a>(
         if let Inst::Call { call } = *inst {
             let site = &b.calls[call.index()];
             let signature = &m.signatures[site.signature.index()];
-            if signature.dest.is_none() && !signature.anchors.is_empty() {
+            if signature.dest.is_none() && signature.result_anchors().next().is_some() {
                 scratch.reserve(&mut projected, 1)?;
                 projected.push(site.results.get(&b.pools.values).unwrap()[0]);
             }
@@ -520,6 +567,7 @@ pub(super) fn prepare<'a>(
     scratch.reserve(&mut views, projected.len())?;
     views.resize(entry.len() + projected.len(), true);
     let (n, j, joins) = names(m, b, entry, &projected, layouts, scratch)?;
+    modes::keeps(m, sig, b, &n, &modes, entry.len(), scratch)?;
     // The one loan check: every call's `mut` places against its other arguments
     // in the loan view, whose bytes go back before the flow is built.
     if !b.calls.is_empty() {
@@ -536,74 +584,9 @@ pub(super) fn prepare<'a>(
     for a in 0..b.addresses.len() {
         routed.push(!j.addrs[a].is_empty() || !j.derefs[a].is_empty());
     }
-    // The places some drop may reach, and those a view parameter's drop would.
-    let mut tracked: Vec<Pl> = Vec::new();
-    let mut any_view_drop = false;
-    for i in &b.insts {
-        if let Inst::Drop { address, .. } = *i {
-            for r in &n.addrs[address.index()] {
-                any_view_drop |= r.root >= b.slots.len() && views[r.root - b.slots.len()];
-            }
-            for r in n.addrs[address.index()]
-                .iter()
-                .chain(&j.addrs[address.index()])
-            {
-                if !r.cut && !tracked.contains(r) {
-                    scratch.reserve(&mut tracked, 1)?;
-                    tracked.push(r.clone());
-                }
-            }
-        }
-    }
-    for i in &b.insts {
-        if let Inst::Carrier {
-            to,
-            kind: CarrierKind::Slice { .. },
-        } = *i
-        {
-            let target_drops = match b.addresses[to.index()].ty {
-                PlaceTy::Declared(t) => layouts.rows()?.get(t.index()).is_some_and(|r| r.drops),
-                PlaceTy::Value(_) => false,
-            };
-            if target_drops {
-                let is_dropped = n.addrs[to.index()]
-                    .iter()
-                    .chain(&j.addrs[to.index()])
-                    .any(|p| tracked.iter().any(|t| overlap(p, t)));
-                refuse(!is_dropped, Kind::SliceIntoDropping, || {
-                    format!("a{}: carrier slice targets a dropping place", to.0)
-                })
-                .map_err(Error::Own)?;
-            }
-        }
-    }
+    let (mut tracked, any_view_drop) = drops::tracked(b, &n, &j, &views, layouts, scratch)?;
     let dropping = !tracked.is_empty();
-    // A call whose signature marks its dest a view (OWN-20) makes the dest's places
-    // borrow its anchor arguments' places.
-    let mut borrows = Vec::new();
-    for i in &b.insts {
-        let Inst::Call { call } = *i else { continue };
-        let site = &b.calls[call.index()];
-        let csig = &m.signatures[site.signature.index()];
-        let args = site.args.get(&b.pools.args).unwrap_or_default();
-        if csig.anchors.is_empty() {
-            continue;
-        }
-        let dest = if csig.dest.is_some() {
-            args[0]
-        } else {
-            Arg::Value(site.results.get(&b.pools.values).unwrap()[0])
-        };
-        for p in n.places(dest).iter().chain(j.places(dest)) {
-            if !tracked.contains(p) {
-                scratch.reserve(&mut tracked, 1)?;
-                scratch.allocation::<(u8, u32, u32)>(p.steps.len())?;
-                tracked.push(p.clone());
-            }
-        }
-        scratch.reserve(&mut borrows, 1)?;
-        borrows.push((call.index(), dest));
-    }
+    let borrows = drops::borrows(m, b, &n, &j, &mut tracked, scratch)?;
     // A join place stands for each place its parameter's edges carry; one that an
     // address reaches is tracked when one of those is, so a use through the join
     // after a drop of the slot itself is seen.
@@ -698,7 +681,13 @@ pub(super) fn prepare<'a>(
             n.vals[v.index()].iter().any(|p| p.root < b.slots.len())
         }))
     });
-    if !dropping && !any_view_drop && borrows.is_empty() && !has_slot_return {
+    if !dropping
+        && !any_view_drop
+        && borrows.is_empty()
+        && !has_slot_return
+        && modes.owned == 0
+        && !modes.gives_up
+    {
         return Ok(None);
     }
     let mut hits: Vec<Vec<usize>> = Vec::new();
@@ -896,6 +885,13 @@ pub(super) fn prepare<'a>(
         read_idx: Default::default(),
         reads_of_flag: Default::default(),
         consts: Default::default(),
+        modes,
+        consumed: 0,
+        own_results: sig
+            .results
+            .iter()
+            .map(|r| matches!(r, Result_::Own(_)))
+            .collect(),
     };
     let mut candidate_reads: std::collections::HashMap<usize, usize> = Default::default();
     for i in &b.insts {
@@ -1009,5 +1005,7 @@ pub(super) fn prepare<'a>(
     width += usize::from(has_dest);
     own.derived = width;
     width += own.tracked.len();
+    own.consumed = width;
+    width += own.modes.owned;
     Ok(Some((own, width)))
 }

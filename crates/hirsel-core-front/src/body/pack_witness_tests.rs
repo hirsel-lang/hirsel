@@ -633,6 +633,8 @@ fn packing_operations_check_source_arguments_and_authority() {
         "type BoundAdapter[F] { word: u64 }\n",
         "fn bound_adapter[F](_f: StaticFn[F]) -> BoundAdapter[F] { BoundAdapter(word: 0u64) }\n",
         "fn identity[T: plain](x: T) -> T { x }\n",
+        "fn pair[T: plain](x: T) -> (T, T) { (x, x) }\n",
+        "fn some[T: plain](x: T) -> Option[T] { Some(x) }\n",
         "fn bind() -> BoundAdapter[fn(u64) -> u64] { bound_adapter(identity) }",
     );
     let runner_cases = [

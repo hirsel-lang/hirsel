@@ -10,12 +10,15 @@
 //!   checker names, and the machine runs the body to that kind of fault, so it is not
 //!   `Accepted`;
 //! * refused for a drop of a view-derived place: those start states fail the model's
-//!   checks at the block the checker names (the machine has no fault for it).
+//!   checks at the block the checker names (the machine has no fault for it);
+//! * refused for giving up a block twice or through a pointer that owns none: as for a
+//!   drop, the machine runs the body to that fault.
 //!
 //! A body the model cannot express, or one the checker refuses before or beside the
 //! analysis, is listed with the reason.
 
 use crate::decode::DecodeBudget;
+use crate::wf::own::modes::Mode;
 use crate::wf::own::{self, Act, Own};
 use crate::wf::own_names::{Layouts, Pl, covers, ptr_args, step};
 use crate::wf::{Error, Refusal, RefusalKind};
@@ -59,14 +62,18 @@ enum Fault {
     UseAfterDrop,
     ViewDrop,
     DanglingView,
+    DoubleConsume,
+    ForgedOwner,
 }
 
 impl Fault {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::DoubleDrop,
         Self::UseAfterDrop,
         Self::ViewDrop,
         Self::DanglingView,
+        Self::DoubleConsume,
+        Self::ForgedOwner,
     ];
 
     fn lean(self) -> &'static str {
@@ -75,6 +82,8 @@ impl Fault {
             Self::UseAfterDrop => "useAfterDrop",
             Self::ViewDrop => "viewDrop",
             Self::DanglingView => "danglingView",
+            Self::DoubleConsume => "doubleConsume",
+            Self::ForgedOwner => "forgedOwner",
         }
     }
 
@@ -85,6 +94,10 @@ impl Fault {
             Self::UseAfterDrop => "ownership_follows_a_joined_pointer_along_its_edge/after",
             Self::ViewDrop => "ownership_refuses_to_drop_a_view_parameters_place/dropped",
             Self::DanglingView => "rewriting_an_anchor_ends_the_view_at_the_write/after",
+            Self::DoubleConsume => "a_loop_freeing_its_owner_each_trip_is_consumed_twice/loop_free",
+            Self::ForgedOwner => {
+                "releasing_a_borrowed_counted_holder_is_a_forged_owner/release_borrowed"
+            }
         }
     }
 }
@@ -99,6 +112,8 @@ fn verdict(refusal: &Refusal) -> Result<Verdict, String> {
         K::UseDropped => &[UseAfterDrop, DanglingView],
         K::DropViewParam => &[ViewDrop],
         K::DropDerived => &[],
+        K::DoubleConsume => &[DoubleConsume],
+        K::ForgedOwner => &[ForgedOwner],
         K::PacketReadDropped
         | K::SlotAfterEnd
         | K::SliceIntoDropping
@@ -113,7 +128,10 @@ fn verdict(refusal: &Refusal) -> Result<Verdict, String> {
         | K::AnchorsNotAscending
         | K::AnchorNotAddress
         | K::OwningCopy
-        | K::ScopedEscape => {
+        | K::ScopedEscape
+        | K::UseAfterConsume
+        | K::ModeJoin
+        | K::BorrowEscape => {
             return Err(format!(
                 "refused by a check the model does not have: {refusal}"
             ));
@@ -277,7 +295,8 @@ fn lower(module: &Module) -> Result<Lowered, String> {
     for function in &module.functions {
         let Some(body) = &function.body else { continue };
         let signature = &module.signatures[function.signature.index()];
-        match own::prepare(module, signature, body, &mut layouts, &budget) {
+        let ats = crate::wf::places::walk(module, body)?;
+        match own::prepare(module, signature, body, &ats, &mut layouts, &budget) {
             Err(e) => return Err(format!("refused before the analysis has tables: {e}")),
             Ok(None) => {}
             Ok(Some(own)) if found.is_none() => found = Some(own),
@@ -322,13 +341,20 @@ fn rows(own: &Own<'_>, start: &[Option<Vec<u8>>]) -> String {
             out.push_str("    none,\n");
             continue;
         };
+        let modes = &own.modes;
+        let consumed = (0..modes.mode.len())
+            .filter(|&v| {
+                modes.mode[v] == Mode::Owned && now[own.consumed + modes.bit[v] as usize] != 0
+            })
+            .collect::<Vec<_>>();
         writeln!(
             out,
-            "    some ⟨{:?}, {}, {}, {}⟩,",
+            "    some ⟨{:?}, {}, {}, {}, {:?}⟩,",
             &now[..own.base],
             bools(&now[own.base..own.stale_base]),
             bools(&now[own.stale_base..own.dest_escaped]),
             bools(&now[own.derived..own.derived + own.tracked.len()]),
+            consumed,
         )
         .unwrap();
     }
@@ -553,17 +579,40 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
             Act::Lend(k, false) => out.push(format!(".lend {k}")),
             Act::Lend(_, true) => return Err("lends through a native pointer result".into()),
             Act::Derive(to, from) => out.push(format!(".derive {} {}", to.0, from.0)),
+            Act::Consume(v) => {
+                if self.own.modes.mode[v.index()] != Mode::Plain {
+                    out.push(format!(".consume {}", v.0));
+                }
+            }
+            Act::Define(v) => {
+                if self.own.modes.owned(v) {
+                    out.push(format!(".define {}", v.0));
+                }
+            }
+            // A use of a consumed owner is no fault of the machine.
+            Act::Live(_) => {}
         }
         Ok(())
     }
 
     fn edge(&self, e: EdgeId) -> Result<String, String> {
         let edge = &self.b.edges[e.index()];
-        let args = ptr_args(self.b, edge)
-            .into_iter()
-            .map(|(a, p)| Ok(format!("({}, {})", p.0, self.src(a)?)))
+        let ptrs = ptr_args(self.b, edge);
+        let args = ptrs
+            .iter()
+            .map(|&(a, p)| Ok(format!("({}, {})", p.0, self.src(a)?)))
             .collect::<Result<Vec<_>, String>>()?;
-        Ok(format!("⟨{}, [{}]⟩", edge.target.0, args.join(", ")))
+        let gives = ptrs
+            .iter()
+            .filter(|&&(_, p)| self.own.modes.owned(p))
+            .map(|&(a, p)| format!("({}, {})", p.0, a.0))
+            .collect::<Vec<_>>();
+        Ok(format!(
+            "⟨{}, [{}], [{}]⟩",
+            edge.target.0,
+            args.join(", "),
+            gives.join(", ")
+        ))
     }
 
     fn blocks(&self) -> Result<(String, Vec<usize>), String> {
@@ -615,7 +664,7 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
                     for a in cause.addresses() {
                         self.act(&Act::Use(a), &mut pre)?;
                     }
-                    let edges = cleanup.map_or_else(String::new, |c| format!("⟨{}, []⟩", c.0));
+                    let edges = cleanup.map_or_else(String::new, |c| format!("⟨{}, [], []⟩", c.0));
                     format!(".other [{}] [{edges}]", pre.join(", "))
                 }
                 Terminator::Return(_) | Terminator::Propagate | Terminator::Unreachable => {
@@ -759,6 +808,19 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
             reads[ri] = own.flag_of[value];
         }
         writeln!(out, "  reads := {reads:?}\n  blocks := [\n{blocks}  ]").unwrap();
+        let modes = &own.modes;
+        let of = |m: Mode| {
+            (0..modes.mode.len())
+                .filter(|&v| modes.mode[v] == m)
+                .collect::<Vec<_>>()
+        };
+        writeln!(
+            out,
+            "  owned := {:?}\n  nulls := {:?}",
+            of(Mode::Owned),
+            of(Mode::Null)
+        )
+        .unwrap();
         Ok(out)
     }
 }

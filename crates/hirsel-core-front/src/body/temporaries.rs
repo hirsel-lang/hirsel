@@ -373,6 +373,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     pub(super) fn snapshot(&mut self, from: ValueId, id: TypeId, n: NodeId) -> ValueId {
         let to = self.new_slot(PlaceTy::Declared(id), n);
         self.copy_to(to, from, id, n);
+        self.snapshot_of(from, to, n)
+    }
+    /// A copy of a value whose owner keeps it: owning bytes are lent.
+    pub(super) fn lent_snapshot(&mut self, from: ValueId, id: TypeId, n: NodeId) -> ValueId {
+        let to = self.new_slot(PlaceTy::Declared(id), n);
+        self.copy_lent(to, from, id, n);
+        self.snapshot_of(from, to, n)
+    }
+    fn snapshot_of(&mut self, from: ValueId, to: AddressId, n: NodeId) -> ValueId {
         let value = self.pointer(to, n);
         if let Some(id) = self.descriptors.of(Some(from)) {
             self.descriptors.values.insert(value, id);

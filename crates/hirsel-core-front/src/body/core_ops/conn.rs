@@ -208,7 +208,7 @@ impl Cx<'_, '_, '_> {
     ) -> Option<ValueId> {
         let xrep = self.rep_at(x, n)?;
         let rid = self.runtime_type(r, n)?;
-        let (xid, input, function) = self.task_entry_adapter(x, r, function, value, n)?;
+        let (xid, input, function, value) = self.task_entry_adapter(x, r, function, value, n)?;
         let [task, requested, available, ..] = self.runtime_row(
             RtOp::SpawnUnit { x: xid, r: rid },
             &[

@@ -482,7 +482,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         function: ValueId,
         value: Option<ValueId>,
         n: NodeId,
-    ) -> Option<(TypeId, AddressId, ValueId)> {
+    ) -> Option<(TypeId, AddressId, ValueId, Option<ValueId>)> {
         let (wrapped, callback) = self.task_input_ty(x, r);
         let id = self.runtime_type(wrapped, n)?;
         let input = self.new_slot(PlaceTy::Declared(id), n);
@@ -495,12 +495,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.install(code, Rep::Scalar(fn_ty), Some(function), n);
         let xrep = self.rep_at(x, n)?;
+        let mut held = value;
         if let Some(place) = xrep.stored() {
             let at = self.address(AddressBase::Address(input), &[Step::Field(1)], place, n);
             match (xrep, value) {
-                // The caller still owns the input while spawn admits the task,
-                // and forgets it once the task takes it.
-                (Rep::Place(id), Some(from)) => self.copy_bytes_to(at, from, id, Transfer::Move, n),
+                // The input moves into the task's operand now: until the task takes
+                // it, cleanup drops it there, and a refusal hands it back from there.
+                (Rep::Place(id), Some(from)) => {
+                    self.copy_to(at, from, id, n);
+                    let at = self.pointer(at, n);
+                    self.temp(x, Some(at));
+                    held = Some(at);
+                }
                 _ => self.install(at, xrep, value, n),
             }
         }
@@ -585,7 +591,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        Some((id, input, code))
+        Some((id, input, code, held))
     }
     fn adapter_call(
         &mut self,

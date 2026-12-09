@@ -813,9 +813,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     /// holds its type's own bytes (FORM #56), so its fields are found as the type's.
     pub(super) fn field_address(&mut self, at: At, n: NodeId) -> Option<(AddressId, Rep)> {
         let var = self.var(at.place.slot);
+        // A finalizer's resource is bound to its block pointer (`at_block`): its
+        // fields are already where that points.
+        let mut at_block = false;
         let mut address = match (var.binding, self.rep(var.ty)) {
             (Binding::Value(Some(v)), Ok(r)) => {
                 let id = r.pointee()?;
+                at_block = var.origin == Origin::MutParam && self.e.by_block(id);
                 self.address(AddressBase::Value(v), &[], PlaceTy::Declared(id), n)
             }
             (Binding::Slot(Some(a)), _) => a,
@@ -834,6 +838,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     // holder points at.
                     if let Ok(Rep::Place(id)) = self.rep(ty)
                         && self.e.by_block(id)
+                        && !std::mem::take(&mut at_block)
                     {
                         address = self.fields_of(AddressBase::Address(address), id, n);
                     }
@@ -888,12 +893,22 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     }
     /// The place of row `id` that the view stored at `address` points at.
     pub(super) fn read_bits(&mut self, address: AddressId, t: Ty, n: NodeId) -> ValueId {
+        self.read_mode_word(address, t, ReadMode::Bits, n)
+    }
+    /// Read the word at `address`; a `Take` moves a holder word's block out.
+    pub(super) fn read_mode_word(
+        &mut self,
+        address: AddressId,
+        t: Ty,
+        mode: ReadMode,
+        n: NodeId,
+    ) -> ValueId {
         let result = self.value(t);
         self.inst(
             Inst::Read {
                 result,
                 address,
-                mode: ReadMode::Bits,
+                mode,
             },
             n,
         );
@@ -1131,13 +1146,28 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         ty: Ty,
         n: NodeId,
     ) -> ValueId {
+        self.sequence_word_mode(header, offset, ty, ReadMode::Bits, n)
+    }
+    /// Takes the owning data word out of a Seq carrier that is about to be
+    /// reinstalled or forgotten, so the old block can be freed.
+    pub(super) fn take_sequence_data(&mut self, header: ValueId, ty: Ty, n: NodeId) -> ValueId {
+        self.sequence_word_mode(header, 0, ty, ReadMode::Take, n)
+    }
+    fn sequence_word_mode(
+        &mut self,
+        header: ValueId,
+        offset: u64,
+        ty: Ty,
+        mode: ReadMode,
+        n: NodeId,
+    ) -> ValueId {
         if let Some(address) = self.word_at(AddressBase::Value(header), &[], offset, ty, n) {
             let result = self.value(ty);
             self.inst(
                 Inst::Read {
                     result,
                     address,
-                    mode: ReadMode::Bits,
+                    mode,
                 },
                 n,
             );
@@ -1293,13 +1323,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         }
                     };
                     self.install(address, rep, value, child);
-                    // Keep each completed element owned until the array is complete.
-                    // Failure cleans those temporaries in reverse construction order.
+                    // The array's element owns what was moved in until the array is
+                    // complete; failure cleans those elements in reverse order.
                     if let Some(value) = value
                         && self.drop_id(elem).is_some()
+                        && self.live()
                     {
-                        self.temp(elem, Some(value));
-                        self.array_parts.push(value);
+                        let held = match rep {
+                            Rep::Place(_) => self.pointer(address, child),
+                            _ => value,
+                        };
+                        self.temp(elem, Some(held));
+                        self.array_parts.push(held);
                     }
                 }
             }
@@ -1387,7 +1422,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let a = if at.place.len > 0 {
             self.field_address(at, n)?.0
         } else {
-            match self.var(at.place.slot).binding {
+            let var = self.var(at.place.slot);
+            match var.binding {
+                // A finalizer's resource is its borrowed block, not a place holding it.
+                Binding::Value(_) if var.origin == Origin::MutParam => {
+                    self.gap(n, "a finalizer's resource lent whole");
+                    return None;
+                }
                 Binding::Value(v) => return v,
                 Binding::Slot(a) => a?,
             }
@@ -1417,6 +1458,19 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         && self.type_kind(self.var(at.place.slot).ty) != Kind::Scoped =>
                 {
                     Some(self.pointer(address, n))
+                }
+                // A part of a value this body does not own (a `view` or `mut`
+                // parameter, or a part reached through a view) is lent: its owner
+                // keeps it. A part of an owned local is copied out as `copy_to` says.
+                (address, Rep::Place(id))
+                    if matches!(self.t.kind(at.ty), TyKind::View(_))
+                        || !matches!(
+                            self.var(at.place.slot).origin,
+                            Origin::Let | Origin::LetMut | Origin::TakeParam
+                        ) =>
+                {
+                    let p = self.pointer(address, n);
+                    Some(self.lent_snapshot(p, id, n))
                 }
                 (address, Rep::Place(id)) => {
                     let p = self.pointer(address, n);

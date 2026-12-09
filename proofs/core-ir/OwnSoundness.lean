@@ -7,8 +7,9 @@ import OwnSoundness.Statements
 
 A Lean 4 model of `crates/hirsel-core-ir/src/wf/{own,own_flow,own_names}.rs` and a proof
 that a body the pass accepts drops no place twice (R1), uses no place after its drop (R2),
-drops no `view` parameter's place (R3), and neither uses nor drops a view after its anchor
-is dropped or rewritten (OWN-20), on any path. The bodies may have joins: pointer block
+drops no `view` parameter's place (R3), neither uses nor drops a view after its anchor
+is dropped or rewritten (OWN-20), gives up no block twice (consume) and gives up no block
+through a pointer that owns none (forge), on any path. The bodies may have joins: pointer block
 parameters that stand for a different place on each incoming edge, as a `match` lowers to.
 
 ## The statement
@@ -19,8 +20,8 @@ the checks of `Prog.wf`. `Reachable P c` says the machine of `Model.lean` gets f
 entry of the body to `c`.
 
 * `sound : Accepted P → ¬ Reachable P (.fault k)`
-* `no_double_drop`, `no_use_after_drop`, `no_view_drop`, `no_dangling_view`: `sound` for
-  each of the four faults.
+* `no_double_drop`, `no_use_after_drop`, `no_view_drop`, `no_dangling_view`,
+  `no_double_consume`, `no_forged_owner`: `sound` for each of the six faults.
 * `preservation`: a step from a configuration the accepted start states describe reaches
   one they describe, and they describe no fault.
 
@@ -35,10 +36,11 @@ out, and maps each definition to the Rust it models.
 
 * `Model`: places, the tables `check` builds, the analysis, the machine.
 * `Lemmas`, `Abs`, `Addr`: the invariant `Abs` (an analysis state describes a store) and
-  what an address denotes under it.
-* `Drop`, `Write`, `Acts`: each act keeps `Abs` (`act_sound`).
+  what an address denotes under it. `Heap` (`Model`): the owners describe the heap.
+* `Drop`, `Write`, `Acts`: each act keeps `Abs` and `Heap` (`act_sound`).
 * `Edge`: taking an edge keeps `Abs` (`enter_sound`, `refine_sound`).
-* `Sound`: the block invariant, `preservation`, `sound` and its four corollaries.
+* `Sound`: the owners an edge gives (`pass_sound`), the block invariant, `preservation`,
+  `sound` and its six corollaries.
 * `Exec`: an executable run of the machine (`exec_steps`, `reach_of_exec`).
 * `Fixture`: what the generated fixture states, and `rejected_of_faults`, which checks a
   run the search finds to a fault.
@@ -69,6 +71,12 @@ info: 'Hirsel.CoreIR.Own.enter_sound' depends on axioms: [propext, Classical.cho
 -/
 #guard_msgs in
 #print axioms enter_sound
+
+/--
+info: 'Hirsel.CoreIR.Own.pass_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms pass_sound
 
 /--
 info: 'Hirsel.CoreIR.Own.refine_sound' depends on axioms: [propext, Quot.sound]
@@ -111,6 +119,18 @@ info: 'Hirsel.CoreIR.Own.no_dangling_view' depends on axioms: [propext, Classica
 -/
 #guard_msgs in
 #print axioms no_dangling_view
+
+/--
+info: 'Hirsel.CoreIR.Own.no_double_consume' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms no_double_consume
+
+/--
+info: 'Hirsel.CoreIR.Own.no_forged_owner' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms no_forged_owner
 
 /-! ### Runs of the machine -/
 

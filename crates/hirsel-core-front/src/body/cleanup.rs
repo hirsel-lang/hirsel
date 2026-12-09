@@ -25,10 +25,19 @@ pub(super) enum Owner {
     /// A destructured resource's block, or a borrowed literal's MEM-34 receipt
     /// with its alloc's `available` (1 when no receipt was issued).
     Free {
-        block: ValueId,
+        block: FreeBlock,
         charge: ValueId,
         constant_only: Option<ValueId>,
     },
+}
+/// The block an `Owner::Free` frees.
+#[derive(Clone, Copy)]
+pub(super) enum FreeBlock {
+    /// An owned block value.
+    Value(ValueId),
+    /// The holder word of a destructured resource, taken when the block is freed:
+    /// its fields are moved out through the holder first.
+    Holder(AddressId, Ty),
 }
 /// A statement temporary: an own value no consumer has taken yet.
 #[derive(Clone, Copy)]
@@ -417,6 +426,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 charge,
                 constant_only,
             } => {
+                let block = match block {
+                    FreeBlock::Value(v) => v,
+                    FreeBlock::Holder(at, t) => self.read_mode_word(at, t, ReadMode::Take, n),
+                };
                 if let Some(available) = constant_only {
                     self.refund_literal_charge(block, charge, available, n);
                 } else {
@@ -467,12 +480,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 hirsel_core_layout::TypeRef(id.0),
             ));
             let holder = self.address(AddressBase::Value(value), &[], PlaceTy::Value(node_ty), n);
-            let block = self.read_bits(holder, node_ty, n);
             if let Some(charge) = self.e.resource_charge(id)
                 && let Some(charge) = self.konst(Ty::Scalar(Scalar::U64), charge, n)
             {
                 self.owners.push(Owner::Free {
-                    block,
+                    block: FreeBlock::Holder(holder, node_ty),
                     charge,
                     constant_only: None,
                 });

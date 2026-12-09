@@ -473,7 +473,8 @@ fn infer(m: &Module, imported: &ViewImports, trial: Option<&Trial<'_>>) -> Vec<O
         .enumerate()
         .map(|(i, f)| {
             let sig = signature(i, f);
-            (sig.dest.is_none() && !sig.anchors.is_empty() && f.body.is_some()).then(Vec::new)
+            (sig.dest.is_none() && sig.result_anchors().next().is_some() && f.body.is_some())
+                .then(Vec::new)
         })
         .collect();
     let candidates: Vec<_> = (0..summaries.len())
@@ -762,7 +763,7 @@ pub(crate) fn check_view_returns(m: &Module, imported: &ViewImports) -> Result<(
     let summaries = infer(m, imported, None);
     for (i, f) in m.functions.iter().enumerate() {
         let sig = &m.signatures[f.signature.index()];
-        if sig.dest.is_none() && !sig.anchors.is_empty() && summaries[i].is_none() {
+        if sig.dest.is_none() && sig.result_anchors().next().is_some() && summaries[i].is_none() {
             return Err(format!(
                 "f{i}: return is not a place projected from a result anchor"
             ));

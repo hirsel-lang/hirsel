@@ -122,6 +122,10 @@ inductive Act where
   | fresh (ri : Nat)
   | lend (k : Nat)
   | derive (dest source : Nat)
+  /-- `own.rs` `Consume`: value `v` gives up the block it owns. -/
+  | consume (v : Nat)
+  /-- `own.rs` `Define`: owner `v` is made, owning a new block. -/
+  | define (v : Nat)
 deriving DecidableEq, Repr
 
 /-- An instruction: its acts (`own.rs` `acts`), the failure block it names, and whether it
@@ -144,11 +148,13 @@ inductive Src where
 deriving DecidableEq, Repr
 
 /-- An edge: its target and, for each pointer parameter of the target, its argument
-(`own_names.rs` `ptr_args`). A failure edge and a terminator's other successors have no
-arguments. -/
+(`own_names.rs` `ptr_args`), and for each owning parameter of the target the value it
+is given (`own_flow.rs` `transfer`). A failure edge and a terminator's other successors
+have no arguments. -/
 structure Edge where
   target : Nat
   args : List (Nat × Src)
+  gives : List (Nat × Nat)
 
 /-- A terminator, as `solve` reads it: a branch on flag read `ri`, or anything else, with
 the acts it applies first (`raise fail a` uses `a`) and its edges. -/
@@ -189,7 +195,9 @@ deriving DecidableEq, Repr
 * `sole t` says the place `t` is a single-field record that is not a resource
   (`own_names.rs` `covers`).
 * `cells` are the state indices of `now` below `base`; borrow `k`'s state is `lend k`, and
-  flag read `ri`'s stale bit is `stale ri`, for flag slot `reads[ri]`. -/
+  flag read `ri`'s stale bit is `stale ri`, for flag slot `reads[ri]`.
+* `owned` are the values whose mode is `Owned` and `nulls` those whose mode is `Null`
+  (`own/modes.rs`); every other block pointer owns nothing. -/
 structure Prog where
   slots : Nat
   roots : Nat
@@ -204,6 +212,8 @@ structure Prog where
   borrows : List Borrow
   reads : List Nat
   blocks : List Block
+  owned : List Nat
+  nulls : List Nat
 
 /-- The one place a parameter names, not under a run-time offset. -/
 def one : List Pl → Option Pl
@@ -442,15 +452,18 @@ structure AState where
   lend : Nat → Bool
   stale : Nat → Bool
   derived : Pl → Bool
+  consumed : Nat → Bool
 
 /-- `solve`'s `init`: every cell `Z`, no borrow in force, every flag read stale. -/
-def AState.init : AState := ⟨fun _ => Bits.Z, fun _ => false, fun _ => true, fun _ => false⟩
+def AState.init : AState :=
+  ⟨fun _ => Bits.Z, fun _ => false, fun _ => true, fun _ => false, fun _ => false⟩
 
 def AState.le (P : Prog) (s t : AState) : Bool :=
   ((List.range P.cells.length).all fun x => (s.bits x).le (t.bits x)) &&
   ((List.range P.borrows.length).all fun k => !s.lend k || t.lend k) &&
   ((List.range P.reads.length).all fun ri => !s.stale ri || t.stale ri) &&
-  (P.tracked.all fun q => !s.derived q || t.derived q)
+  (P.tracked.all fun q => !s.derived q || t.derived q) &&
+  (P.owned.all fun v => !s.consumed v || t.consumed v)
 
 /-- `own.rs` `may_drop`: every pairing of `q` has a dropped state. -/
 def mayDrop (P : Prog) (s : AState) (q : Pl) : Bool :=
@@ -601,7 +614,8 @@ def renew (P : Prog) (s : AState) (Q : List Pl) (f : Bits → Bits) : AState :=
       | none => s.bits x
     lend := endAll P s.lend Q
     stale := s.stale
-    derived := fun q => s.derived q && !Q.contains q }
+    derived := fun q => s.derived q && !Q.contains q
+    consumed := s.consumed }
 
 /-- `rewrites[a]`: the borrows a write through `a` rewrites an anchor of. -/
 def rewrites (P : Prog) (a : Nat) (b : Borrow) : Bool :=
@@ -666,6 +680,8 @@ def applyAct (P : Prog) (s : AState) : Act → AState
   | .fresh ri => { s with stale := fun r => if r == ri then false else s.stale r }
   | .lend k => { s with lend := fun j => j == k || s.lend j }
   | .derive dest source => applyDerive P s dest source
+  | .consume v => { s with consumed := fun x => x == v || s.consumed x }
+  | .define v => { s with consumed := fun x => x != v && s.consumed x }
 
 /-- The checks of `own.rs` `apply`. -/
 def checkAct (P : Prog) (s : AState) : Act → Bool
@@ -674,6 +690,8 @@ def checkAct (P : Prog) (s : AState) : Act → Bool
     ((P.names a).all fun r => !P.isView r.root) &&
     ((P.hits a).all fun q => !mayDrop P s q) &&
     ((P.hits a).all fun q => !s.derived q)
+  | .consume v => if P.owned.contains v then !s.consumed v else P.nulls.contains v
+  | .define v => P.owned.contains v && !P.nulls.contains v
   | _ => true
 
 def applyActs (P : Prog) (s : AState) (acts : List Act) : AState := acts.foldl (applyAct P) s
@@ -759,21 +777,40 @@ def transfer (P : Prog) (s : AState) (args : List (Nat × Src)) : AState :=
           | none => s.bits x)
       | none => s.bits x }
 
+/-- `own_flow.rs` `transfer`, for owners: each owned argument is consumed, and its
+parameter takes the argument's state. -/
+def give (P : Prog) (s : AState) (gives : List (Nat × Nat)) : AState :=
+  { s with consumed := fun x =>
+      match gives.lookup x with
+      | some u => P.owned.contains u && s.consumed u
+      | none => s.consumed x || gives.any fun g => g.2 == x }
+
+/-- `own_flow.rs` `check_edges`: an edge gives an owning parameter an owner that is not
+consumed, or null, and no owner twice. -/
+def giveOk (P : Prog) (s : AState) (e : Edge) : Bool :=
+  (e.gives.all fun g =>
+    P.owned.contains g.1 && !P.nulls.contains g.1 &&
+      ((P.owned.contains g.2 && !s.consumed g.2) || P.nulls.contains g.2)) &&
+  decide ((e.gives.map Prod.snd).filter P.owned.contains).Nodup
+
+/-- An edge: the places it binds, then the owners it gives. -/
+def pass (P : Prog) (s : AState) (e : Edge) : AState := give P (transfer P s e.args) e.gives
+
 /-- The states a terminator sends: a branch on a flag read that is not stale refines
 each edge, and every edge transfers. -/
 def termOuts (P : Prog) (s : AState) : Term → List (Nat × AState)
   | .flagBranch ri yes no =>
     (match (if s.stale ri then none else P.reads[ri]?) with
       | some f =>
-        [(yes.target, transfer P (refine P s f true) yes.args),
-          (no.target, transfer P (refine P s f false) no.args)]
-      | none => [(yes.target, transfer P s yes.args), (no.target, transfer P s no.args)])
+        [(yes.target, pass P (refine P s f true) yes),
+          (no.target, pass P (refine P s f false) no)]
+      | none => [(yes.target, pass P s yes), (no.target, pass P s no)])
   | .other pre edges =>
-    edges.map fun e => (e.target, transfer P (applyActs P s pre) e.args)
+    edges.map fun e => (e.target, pass P (applyActs P s pre) e)
 
 def termOk (P : Prog) (s : AState) : Term → Bool
-  | .flagBranch .. => true
-  | .other pre _ => checkActs P s pre
+  | .flagBranch _ yes no => giveOk P s yes && giveOk P s no
+  | .other pre edges => checkActs P s pre && edges.all (giveOk P (applyActs P s pre))
 
 def blockOuts (P : Prog) (s : AState) (b : Block) : List (Nat × AState) :=
   failOuts P s b.insts ++ termOuts P (applyInsts P s b.insts) b.term
@@ -811,21 +848,35 @@ inductive PSt where
   | dangling
 deriving DecidableEq, Repr
 
+/-- What a block pointer value holds: null, the one capability of heap block `b`, or a
+pointer that owns nothing. -/
+inductive Val where
+  | null
+  | cap (b : Nat)
+  | none
+deriving DecidableEq, Repr
+
 /-- The run-time state: each place's contents, each flag slot's value, the value each
 flag read last saw, the borrows in force, and the place each pointer parameter points at
-(`none`: nothing the pass names). -/
+(`none`: nothing the pass names). `heap b` says block `b` is allocated, `val v` is what
+value `v` holds, and `next` is the block the next allocation takes. -/
 structure Store where
   st : Pl → PSt
   flag : Nat → Bool
   read : Nat → Bool
   loan : Nat → Bool
   bind : Nat → Option Pl
+  heap : Nat → Bool
+  val : Nat → Val
+  next : Nat
 
 inductive Fault where
   | doubleDrop
   | useAfterDrop
   | viewDrop
   | danglingView
+  | doubleConsume
+  | forgedOwner
 deriving DecidableEq, Repr
 
 inductive Res where
@@ -863,6 +914,9 @@ structure Hung (P : Prog) (seed : Borrow → Bool) (kill : Pl → Prop) (σ σ' 
   read : σ'.read = σ.read
   loan : σ'.loan = σ.loan
   bind : σ'.bind = σ.bind
+  heap : σ'.heap = σ.heap
+  val : σ'.val = σ.val
+  next : σ'.next = σ.next
 
 /-- The borrows a new value in the places `fresh` picks ends: those whose one dest it
 is. -/
@@ -934,6 +988,23 @@ inductive ActStep (P : Prog) : Store → Act → Res → Prop where
       ActStep P σ (.lend k) (.ok { σ with loan := fun j => j == k || σ.loan j })
   -- The preceding use and write account for the copy in the machine.
   | derive {σ dest source} : ActStep P σ (.derive dest source) (.ok σ)
+  /-- Giving up null gives up nothing. -/
+  | consume_null {σ v} : σ.val v = .null → ActStep P σ (.consume v) (.ok σ)
+  /-- Giving up a pointer that owns nothing forges an owner. -/
+  | consume_none {σ v} : σ.val v = .none → ActStep P σ (.consume v) (.fault .forgedOwner)
+  /-- Giving up a block already given up. -/
+  | consume_dead {σ v b} : σ.val v = .cap b → σ.heap b = false →
+      ActStep P σ (.consume v) (.fault .doubleConsume)
+  | consume {σ v b} : σ.val v = .cap b → σ.heap b = true →
+      ActStep P σ (.consume v)
+        (.ok { σ with heap := fun c => if c == b then false else σ.heap c })
+  /-- A new owner takes a block no one holds. -/
+  | define {σ v} : σ.heap σ.next = false →
+      ActStep P σ (.define v)
+        (.ok { σ with
+          heap := fun c => c == σ.next || σ.heap c
+          val := fun x => if x == v then .cap σ.next else σ.val x
+          next := σ.next + 1 })
 
 /-- The acts of one instruction, in order, stopping at a fault. -/
 inductive ActsStep (P : Prog) : Store → List Act → Res → Prop where
@@ -957,6 +1028,16 @@ def Store.enter (σ : Store) (args : List (Nat × Src)) : Store :=
       | some src => src.eval σ
       | none => σ.bind w }
 
+/-- Taking an edge gives each owning parameter its argument's value, all at once. -/
+def Store.give (σ : Store) (gives : List (Nat × Nat)) : Store :=
+  { σ with val := fun w =>
+      match gives.lookup w with
+      | some u => σ.val u
+      | none => σ.val w }
+
+/-- Taking edge `e`. -/
+def Store.pass (σ : Store) (e : Edge) : Store := (σ.enter e.args).give e.gives
+
 inductive Cfg where
   | run (b pc : Nat) (σ : Store)
   | fault (k : Fault)
@@ -976,10 +1057,10 @@ inductive Step (P : Prog) : Cfg → Cfg → Prop where
       Step P (.run b pc σ) (.run t 0 σ')
   | branch {b pc σ blk ri yes no e} : P.blocks[b]? = some blk → pc = blk.insts.length →
       blk.term = .flagBranch ri yes no → e = (if σ.read ri then yes else no) →
-      Step P (.run b pc σ) (.run e.target 0 (σ.enter e.args))
+      Step P (.run b pc σ) (.run e.target 0 (σ.pass e))
   | goto {b pc σ σ' blk pre edges e} : P.blocks[b]? = some blk → pc = blk.insts.length →
       blk.term = .other pre edges → ActsStep P σ pre (.ok σ') → e ∈ edges →
-      Step P (.run b pc σ) (.run e.target 0 (σ'.enter e.args))
+      Step P (.run b pc σ) (.run e.target 0 (σ'.pass e))
   | exit {b pc σ σ' blk pre} : P.blocks[b]? = some blk → pc = blk.insts.length →
       blk.term = .other pre [] → ActsStep P σ pre (.ok σ') →
       Step P (.run b pc σ) (.done σ')
@@ -991,15 +1072,27 @@ inductive Steps (P : Prog) : Cfg → Cfg → Prop where
   | refl {c} : Steps P c c
   | tail {c c' c''} : Steps P c c' → Step P c' c'' → Steps P c c''
 
+/-- The owners describe the heap: an owner the state does not say may be consumed holds
+null or a block that is allocated, no other such owner holds that block, and a null
+value holds null. -/
+structure Heap (P : Prog) (σ : Store) (s : AState) : Prop where
+  live : ∀ v, v ∈ P.owned → s.consumed v = false →
+    σ.val v = .null ∨ ∃ b, σ.val v = .cap b ∧ σ.heap b = true
+  uniq : ∀ u v b, u ∈ P.owned → v ∈ P.owned → u ≠ v → s.consumed u = false →
+    s.consumed v = false → σ.val u = .cap b → σ.val v = .cap b → False
+  null : ∀ v, v ∈ P.nulls → σ.val v = .null
+
 /-- At entry nothing is dropped and no borrow is in force; the flags hold anything. A
 join's parameter points at nothing yet, a parameter points only at a place it names, and
-one that names a single place and is not a join points at it. -/
+one that names a single place and is not a join points at it. Each owner holds its own
+block or null. -/
 structure Initial (P : Prog) (σ : Store) : Prop where
   live : ∀ p, σ.st p = .live
   loan : ∀ k, σ.loan k = false
   join : ∀ v, (P.joinOf v).isSome = true → σ.bind v = none
   under : ∀ v y, σ.bind v = some y → y ∈ P.under v ∧ y.cut = false
   plain : ∀ v x, P.joinOf v = none → one (P.under v) = some x → σ.bind v = some x
+  heap : Heap P σ AState.init
 
 /-- `c` is reached from the entry of the body. -/
 def Reachable (P : Prog) (c : Cfg) : Prop :=

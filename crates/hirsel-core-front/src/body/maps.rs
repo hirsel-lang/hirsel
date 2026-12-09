@@ -186,7 +186,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let join = self.new_result_join();
         self.list_branch(insertion.existing, replace, absent, n);
         self.start(absent);
-        let to_fallback = if direct_key {
+        // A place key is moved into its entry, so a crowded reprobe after the
+        // append has no key to name: it takes the call's own path.
+        let key_place = matches!(self.rep(types[0]), Ok(Rep::Place(_)));
+        let to_fallback = if direct_key || key_place {
             self.list_bool(BinaryOp::BitOr, insertion.full, insertion.crowded, n)
         } else {
             insertion.full
@@ -225,7 +228,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             [direct_key, direct_value],
             n,
         )?;
-        if direct_key {
+        if direct_key || key_place {
             let commit = self.p.core_helper(crate::CoreHelper::MapCommit)?;
             self.emit_call(
                 commit,
@@ -315,7 +318,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 let data = self.read_sequence_word(header, 0, storage_ty, n);
                 let cap = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
                 let stride = self.layout_size(entry.ty, false, n)?;
-                self.map_relocate(header, entry, data, cap, data, cap, stride, None, n)?;
+                self.map_relocate(header, entry, cap, data, cap, stride, None, n)?;
                 Some(None)
             }
             "copy_entry" => {
@@ -638,7 +641,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             cx.map_relocate(
                 header,
                 entry,
-                old_data,
                 old_cap,
                 block,
                 cap,
@@ -678,7 +680,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         &mut self,
         header: ValueId,
         entry: MapEntry,
-        old_data: ValueId,
         old_cap: ValueId,
         block: ValueId,
         cap: ValueId,
@@ -777,6 +778,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.jump(head, &[next_i, live], n);
         self.start(copied);
         let header_addr = self.address(AddressBase::Value(header), &[], header_place, n);
+        // The header gives up its old block before the new one is installed.
+        let old_data = (!in_place).then(|| {
+            let storage_ty = self.carrier_storage_ptr(header);
+            self.take_sequence_data(header, storage_ty, n)
+        });
         if in_place {
             let fits_slots = self.map_compare(CompareOp::Le, live, slots, n);
             self.require_invariant(fits_slots, n);
@@ -804,7 +810,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        let Some([groups, group_stride, mode]) = index else {
+        let (Some([groups, group_stride, mode]), Some(old_data)) = (index, old_data) else {
             return Some(());
         };
         let group_mask = self.map_binary(BinaryOp::Sub, groups, one, n);

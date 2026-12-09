@@ -115,6 +115,8 @@ const SOURCES: &[(&str, &str)] = &[
     ),
     ("wf/own.rs", include_str!("../wf/own.rs")),
     ("wf/own/acts.rs", include_str!("../wf/own/acts.rs")),
+    ("wf/own/drops.rs", include_str!("../wf/own/drops.rs")),
+    ("wf/own/modes.rs", include_str!("../wf/own/modes.rs")),
     ("wf/own_flow.rs", include_str!("../wf/own_flow.rs")),
     ("wf/own_names.rs", include_str!("../wf/own_names.rs")),
     ("wf/own_proof.rs", include_str!("../wf/own_proof.rs")),

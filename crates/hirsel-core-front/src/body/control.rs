@@ -215,6 +215,30 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             _ => {}
         }
     }
+    /// Copies of `ty`, row `id`, are lent: a view's bytes, or those of a plain
+    /// parameter's placeholder, whose drop recipe cleanup never runs (`drop_id`).
+    pub(super) fn lends(&mut self, ty: TyId, id: TypeId) -> bool {
+        self.is_view(ty)
+            || (self.e.needs_drop(id)
+                && self.e.generic_names.contains_key(&id)
+                && self.drop_id(ty).is_none())
+    }
+    /// Install `v` of type `ty`, lent when its copies are (`lends`).
+    pub(super) fn install_typed(
+        &mut self,
+        address: AddressId,
+        ty: TyId,
+        r: Rep,
+        v: Option<ValueId>,
+        n: NodeId,
+    ) {
+        match (r, v) {
+            (Rep::Place(id), Some(from)) if self.live() && self.lends(ty, id) => {
+                self.copy_lent(address, from, id, n)
+            }
+            _ => self.install(address, r, v, n),
+        }
+    }
 
     /// An `if` or `while` condition; its temporaries end with it (OWN-8).
     pub(super) fn condition(&mut self, n: NodeId) -> Option<ValueId> {

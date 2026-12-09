@@ -33,7 +33,7 @@ b1:
   live s0
   address a3
   v4: u64 = held_size t2
-  copy a3, a2, whole move
+  copy a3, a2, whole lend
   live s1
   address a4
   v5: bool = const true
@@ -120,8 +120,10 @@ pub(super) fn a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it()
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
 sig g0 = (u64, borrow mut(place t0)) -> (u64)
 sig g1 = (borrow mut(node t0)) -> ()
+sig g2 = () -> () dest t0
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
+inst n2 = p@0/m/mk [] []
 fn f0 = n0 g0 {{
   slot s0 = t0
   slot s1 = t0
@@ -165,7 +167,7 @@ b4:
 {clear}  jump b6(v4)
 b5:
   live s2
-  copy a3, a1, whole move
+  call f2 g2 (&a3)
   v11: ptr(place t0) = pointer a3
   jump b6(v11)
 b6(v6: ptr(place t0)):
@@ -180,6 +182,7 @@ b8:
   return v0
 }}
 fn f1 = n1 g1 extern
+fn f2 = n2 g2 extern
 "#
         )
     };
@@ -219,7 +222,7 @@ b0(v0: ptr(place t1), v1: ptr(place t1), v2: u64):
   v4: bool = eq v2, v3
   v5: u64 = held_size t1
   live s0
-  copy a2, a0, whole move
+  copy a2, a0, whole lend
   branch v4, b1, b2
 b1:
 {rewrite}  v6: ptr(place t1) = pointer a2

@@ -284,6 +284,16 @@ pub(super) fn describe(m: &Module, at: &At) -> String {
     }
 }
 
+/// What each of `b`'s addresses is, as `wf::body` records it.
+#[cfg(test)]
+pub(super) fn walk(m: &Module, b: &Body) -> Result<Vec<Walked>, String> {
+    let mut ats = Vec::new();
+    for (i, a) in b.addresses.iter().enumerate() {
+        address(m, b, &mut ats, i, a, |_, _, _| {})?;
+    }
+    Ok(ats)
+}
+
 /// Check address `i`'s steps and record what its place is in `ats[i]`; every
 /// base address precedes it (checked by the caller).
 pub(super) fn address(

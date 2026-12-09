@@ -166,7 +166,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             } else if borrowed {
                 // The caller owns only the constant evaluator's charge receipt.
                 self.owners.push(cleanup::Owner::Free {
-                    block,
+                    block: cleanup::FreeBlock::Value(block),
                     charge,
                     constant_only: Some(available),
                 });

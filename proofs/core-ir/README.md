@@ -2,9 +2,10 @@
 
 A Lean 4 model of the CoreIR ownership pass (`crates/hirsel-core-ir/src/wf/own.rs`,
 `own_flow.rs` and `own_names.rs`) and a proof that a body the pass accepts drops no place
-twice (R1), uses no place after its drop (R2), drops no `view` parameter's place (R3), and
-neither uses nor drops a view after its anchor is dropped or rewritten (OWN-20), on any
-path.
+twice (R1), uses no place after its drop (R2), drops no `view` parameter's place (R3),
+neither uses nor drops a view after its anchor is dropped or rewritten (OWN-20), gives up
+no heap block twice (consume), and gives up no block through a pointer that owns none
+(forge), on any path.
 
 The model has joins: a pointer block parameter that stands for a different place on each
 incoming edge, as a `match` lowers to. The theorem has no hypothesis besides acceptance.
@@ -37,9 +38,9 @@ theorem of "What is proved" is removed or its statement changes (`OwnSoundness/S
 | `OwnSoundness/Simd.lean` | SEM-11 adjacent-pair reduction at 2, 4 and 8 lanes, bounded shuffle indices, and the stage masks for square transpose. |
 | `OwnSoundness/Model.lean` | Places, the tables `prepare` builds, the analysis, the machine. |
 | `OwnSoundness/Lemmas.lean`, `Abs.lean`, `Addr.lean` | The invariant `Abs` (an analysis state describes a store) and what an address denotes under it. |
-| `OwnSoundness/Drop.lean`, `Write.lean`, `Acts.lean` | Each act keeps `Abs` (`act_sound`). |
+| `OwnSoundness/Drop.lean`, `Write.lean`, `Acts.lean` | Each act keeps `Abs` and `Heap` (`act_sound`). |
 | `OwnSoundness/Edge.lean` | Taking an edge keeps `Abs` (`enter_sound`, `refine_sound`). |
-| `OwnSoundness/Sound.lean` | The block invariant, `preservation`, `sound` and its corollaries. |
+| `OwnSoundness/Sound.lean` | The owners an edge gives (`pass_sound`), the block invariant, `preservation`, `sound` and its corollaries. |
 | `OwnSoundness/Exec.lean` | An executable run of the machine, proved to be one of its runs. |
 | `OwnSoundness/Fixture.lean` | What a generated verdict states; `rejected_of_faults`, which turns a run the search finds into `¬ Accepted`. |
 | `OwnSoundness/ProgFixture.lean` | Every body of `tests/own*.rs`, written by `wf/own_proof.rs`, with its verdict. |
@@ -60,9 +61,12 @@ entry of the body to the configuration `c`.
 | `no_use_after_drop` | R2: no reachable use is of a place with a dropped part. |
 | `no_view_drop` | R3: no reachable `drop` is of a `view` parameter's place. |
 | `no_dangling_view` | OWN-20: no reachable use or drop is of a view whose anchor was dropped or rewritten. |
+| `no_double_consume` | Consume: no reachable `free`, `release` or `own` argument gives up a block given up already. |
+| `no_forged_owner` | Forge: no reachable consume is of a pointer that owns no block and is not null. |
 | `preservation` | A step from a configuration the accepted start states describe (`Inv`) reaches one they describe; they describe no fault. |
-| `act_sound` | One act: where `apply`'s checks pass on a state that describes the store, the act does not fault and `apply`'s state describes the store it leaves. |
+| `act_sound` | One act: where `apply`'s checks pass on a state that describes the store and its owners, the act does not fault and `apply`'s state describes the store and owners it leaves. |
 | `enter_sound` | One edge: `transfer`'s state describes the store after the edge binds its parameters. |
+| `pass_sound` | One edge `check_edges` passes: the state after `transfer` describes the store and the owners after the edge gives its owning parameters their arguments. |
 | `refine_sound` | A branch on a flag read that is not stale: the state kept for the edge taken describes the store. |
 | `reach_of_exec` | A body that faults when `exec` runs it along a list of moves reaches that fault in the machine. |
 
@@ -106,7 +110,21 @@ test body, the kernel checks that the start states `solve` reached pass `validat
 
 **What the machine tracks.** For each place: live, dropped, or a dangling view. For each
 flag slot its value, and for each flag read the value it saw. For each pointer parameter
-the place it points at, or nothing.
+the place it points at, or nothing. For each block of the heap whether it is allocated,
+and for each value the block it owns, null, or nothing (`Store.heap`, `Store.val`).
+
+- **Owners.** `consume v` (`Act::Consume`) frees the block `v` owns: it faults with
+  `doubleConsume` if the block is free already and with `forgedOwner` if `v` owns
+  nothing; giving up null does nothing. `define v` (`Act::Define` of an `Owned` value)
+  gives it a fresh block; a value of any other mode owns nothing from entry on. An edge gives each owning
+  parameter its argument's value (`Store.give`). At entry each `Owned` value owns its own
+  block and each `Null` value is null. The invariant `Heap` says an owner the analysis
+  does not mark consumed holds null or an allocated block no other such owner holds.
+- **What `Heap` leaves out.** A use of a consumed owner (`UseAfterConsume`), a join of
+  two modes (`ModeJoin`), a leak, and the escape checks of `modes.rs` (`BorrowEscape`)
+  are not faults of the machine. A failure edge that consumes a call's `own` arguments
+  (`solve`) leaves them unconsumed in the model: the machine frees nothing on it, so
+  `Heap` holds for the state before the call.
 
 - **Places, not values.** A move leaves its source alone, so a use after a move is no
   fault; `check_moves` refuses a `move` of an operand that may
@@ -116,8 +134,8 @@ the place it points at, or nothing.
   the outcomes, which is the stronger claim.
 - **Pointers from elsewhere name nothing.** A pointer from an `alloc`, a load or a
   call's result (`Src.none`) binds a parameter to no place. A drop or write through it
-  is a step that changes nothing, and a use of it never faults. The heap is not
-  modelled.
+  is a step that changes nothing, and a use of it never faults. Its block is modelled
+  only through the owner that holds it (`Store.val`).
 - **Places under a run-time offset** (`cut`). A drop or write through one changes
   nothing in the machine. A use through one faults if any place under its static steps
   is dropped, as the pass assumes. A pointer to one binds a parameter to no place
@@ -168,7 +186,7 @@ bit (`apply`), the checks at a `return` (`solve`, its `step_block`),
 cannot express: a value that changes owner through a `move`, two `mut` or dest
 arguments of a call that are one place, and a pointer or view of a local that outlives
 the body. The theorems say nothing about those faults. The checks change no state the
-four modelled faults depend on, which is why the model can leave them out.
+six modelled faults depend on, which is why the model can leave them out.
 
 **Shape of the definitions.** The walk of `invalidate` carries fuel in Lean; `dfs_spec`
 shows `tracked.length + 1` is never exhausted. `renew` sets all places of a write or a
@@ -250,7 +268,10 @@ its bodies as loaded, which `wf::own` accepts.
 | `applyWrite` | `Act::Write` in `apply` | |
 | `applySlot` | `Act::Begin`, `Act::Dead` in `apply` | |
 | `applyAct` | `apply` | |
-| `checkAct` | `Act::Use`, `Act::Drop` in `apply` | R1, R2, R3 |
+| `checkAct` | `Act::Use`, `Act::Drop`, `Act::Consume`, `Act::Define` in `apply` | R1, R2, R3, consume, forge |
+| `Prog.owned`, `Prog.nulls`, `AState.consumed` | `Own` (`modes`), the consumed bit of `apply` | consume, forge |
+| `give`, `giveOk`, `pass`, `Edge.gives` | `transfer`, `check_edges` | consume, forge |
+| `Val`, `Store.heap`, `Store.val`, `Store.give`, `Heap` | the machine's heap | consume, forge |
 | `failOuts` | `solve`, its `step_block` | |
 | `refine` | `solve`, its `Terminator::Branch` arm | |
 | `Prog.srcs`, `Prog.argOf`, `joinBits`, `bindOne`, `bindBits`, `transfer` | `transfer` | R1, R2 |
@@ -263,6 +284,7 @@ its bodies as loaded, which `wf::own` accepts.
 | `dfs_spec`, `hangs_reach` | `invalidate` reaches every view an anchor leaves dangling | OWN-20 |
 | `drop_sound` | `Act::Drop` in `apply`, `drop_bound`, `drop_shadow`, `drop_shadows` | R1, OWN-20 |
 | `write_sound`, `begin_sound`, `dead_sound` | `Act::Write`, `Act::Begin`, `Act::Dead` in `apply` | |
-| `act_sound` | `apply`, one act | R1, R2, R3, OWN-20 |
+| `act_sound` | `apply`, one act | R1, R2, R3, OWN-20, consume, forge |
 | `enter_sound` | `transfer`, one edge | R1, R2 |
-| `preservation`, `sound` | `solve` | R1, R2, R3, OWN-20 |
+| `pass_sound` | `transfer`, `check_edges`, one edge | consume, forge |
+| `preservation`, `sound` | `solve` | R1, R2, R3, OWN-20, consume, forge |

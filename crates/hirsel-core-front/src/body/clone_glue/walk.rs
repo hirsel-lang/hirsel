@@ -426,8 +426,10 @@ impl Derive<'_> {
                 let nty = node_ptr(self.module, field.clone());
                 let old = c.read_at(x, nty);
                 c.store_at(y, block);
+                // The holder owns the block now: the walk goes on through it.
+                let held = c.read_at(y, nty);
                 let old_at = c.address(old, PlaceTy::Declared(TypeId(t.0)));
-                let new_at = c.address(block, PlaceTy::Declared(TypeId(t.0)));
+                let new_at = c.address(held, PlaceTy::Declared(TypeId(t.0)));
                 let old_p = c.pointer_of(self.module, old_at);
                 let new_p = c.pointer_of(self.module, new_at);
                 c.jump(start(m, t), &[old_p, new_p]);
@@ -593,7 +595,8 @@ impl Derive<'_> {
         Ok(())
     }
 
-    /// Free `block` charged `charge` when it differs from the original's `old`.
+    /// Free `block`, taken from the copy, charged `charge` when it differs from the
+    /// original's `old`: the copy's own block, not the original's lent one.
     fn free_replaced(c: &mut Code, old: ValueId, block: ValueId, charge: ValueId) {
         let replaced = c.compare(CompareOp::Ne, old, block);
         let (yes, join) = (c.block(&[]), c.block(&[]));
@@ -646,7 +649,7 @@ impl Derive<'_> {
                     let y = self.field_place(c, *u, *case, w1, at.0, &at.1)?;
                     let nty = node_ptr(self.module, at.1.clone());
                     let old = c.read_at(x, nty);
-                    let block = c.read_at(y, nty);
+                    let block = c.take_at(y, nty);
                     let charge = c.constant(self.box_charge(TypeId(t.0)));
                     Self::free_replaced(c, old, block, charge);
                     if let Some(join) = after_free {
@@ -678,7 +681,7 @@ impl Derive<'_> {
                         let py = c.sub_addr(ay, &[Step::Field(0), Step::Index(i)], place);
                         let nty = node_ptr(self.module, item.clone());
                         let old = c.read_at(px, nty);
-                        let block = c.read_at(py, nty);
+                        let block = c.take_at(py, nty);
                         let charge = c.constant(self.box_charge(TypeId(t.0)));
                         Self::free_replaced(c, old, block, charge);
                     }
@@ -703,7 +706,7 @@ impl Derive<'_> {
                         let py = c.sub_addr(ay, &[Step::Deref, Step::Index(i)], place);
                         let nty = node_ptr(self.module, item.clone());
                         let old = c.read_at(px, nty);
-                        let block = c.read_at(py, nty);
+                        let block = c.take_at(py, nty);
                         let charge = c.constant(self.box_charge(TypeId(t.0)));
                         Self::free_replaced(c, old, block, charge);
                         c.jump(join, &[]);
@@ -711,8 +714,9 @@ impl Derive<'_> {
                     }
                     self.drop_items(c, item, ay, &[Step::Deref], None, i)?;
                     let data_ty = storage_ptr(self.module, field.clone());
-                    let block = c.read_seq_word(ay, SeqWord::Data, data_ty);
                     let cap = c.read_seq_word(ay, SeqWord::Cap, u);
+                    let data = c.seq_word(ay, SeqWord::Data, data_ty);
+                    let block = c.take_at(data, data_ty);
                     let charge = self.seq_charge(c, item, cap);
                     c.inst(Inst::Free { block, charge });
                 }

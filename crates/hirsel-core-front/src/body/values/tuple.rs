@@ -72,7 +72,7 @@ impl Cx<'_, '_, '_> {
                                         n,
                                     )
                                 };
-                            self.install(address, rep, value, n);
+                            self.install_typed(address, ty, rep, value, n);
                         }
                         Err(what) => self.gap(n, what),
                     }

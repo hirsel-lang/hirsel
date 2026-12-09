@@ -7,6 +7,7 @@ mod guard_kill;
 mod hostile;
 mod metering;
 mod own;
+mod own_affine;
 mod own_modes;
 mod own_proof;
 mod own_remade_join;
@@ -268,9 +269,15 @@ fn text_round_trips_every_sample() {
 /// defined twice, a missing failure block.
 #[test]
 fn every_sample_is_well_formed() {
-    for (name, text) in SAMPLES {
-        wf::module(&load(name, text)).unwrap_or_else(|e| panic!("{name}: {e}"));
-    }
+    let bad: Vec<String> = SAMPLES
+        .iter()
+        .filter_map(|(name, text)| {
+            wf::module(&load(name, text))
+                .err()
+                .map(|e| format!("{name}: {e}"))
+        })
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 /// Bug: two slots share a home and the `dead` of one still ends it, so the other,
@@ -365,14 +372,14 @@ fn well_formedness_rejects_producer_mistakes() {
     // carrier is refused (slice 4), and a bare field step names the whole carrier.
     let carrier_read = "core v1
 type t0 = own \"String\" { bytes: seq u8 }
-sig g0 = (&view t0) -> (own(storage seq u8))
+sig g0 = (&view t0) -> ()
 inst n0 = p@0/m/s [] []
 fn f0 = n0 g0 {
   addr a0 = v0 field 0 seq data : ptr(storage seq u8)
 b0(v0: ptr(place t0)):
   address a0
   v1: ptr(storage seq u8) = read a0
-  return v1
+  return
 }
 ";
     wf::module(&parse(carrier_read).unwrap())

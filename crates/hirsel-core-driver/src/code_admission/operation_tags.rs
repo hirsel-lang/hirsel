@@ -353,6 +353,10 @@ fn every_admitted_tag_lowers_in_both_engines() {
             "variants",
             include_str!("../../../hirsel-core-ir/samples/variants.core"),
         ),
+        (
+            "closed sequences",
+            include_str!("../../../hirsel-core-ir/samples/failure.core"),
+        ),
         ("other instructions", include_str!("operation_tags.core")),
     ];
     let mut exercised = [const { BTreeSet::new() }; 5];

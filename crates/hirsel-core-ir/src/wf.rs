@@ -725,7 +725,7 @@ fn body_with_layouts(
     frame::obligations(m, b, budget)?;
     written::check(m, b, budget)?;
     facts::check(m, sig, b, &ats, &roots, layouts.recipes()?, budget)?;
-    own_flow::check(m, sig, b, layouts, budget)?;
+    own_flow::check(m, sig, b, &ats, layouts, budget)?;
     own_flow::ended(b, &m.signatures, budget)
 }
 

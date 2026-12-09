@@ -12,11 +12,12 @@ pub(super) fn check(
     m: &Module,
     sig: &Signature,
     b: &Body,
+    ats: &[super::places::Walked],
     layouts: &mut Layouts<'_, '_>,
     budget: &Debit<'_>,
 ) -> Result<(), Error> {
     let scratch = budget.scratch();
-    if let Some((own, width)) = prepare(m, sig, b, layouts, &scratch)? {
+    if let Some((own, width)) = prepare(m, sig, b, ats, layouts, &scratch)? {
         own.solve(m, width, &scratch, &mut Vec::new())?;
     }
     Ok(())
@@ -197,6 +198,12 @@ impl Own<'_> {
                 self.acts(m, i, &mut acts);
                 let fail = i.fail(b);
                 if !check && let (Some(f), false) = (fail, matches!(i, Inst::Drop { .. })) {
+                    // A callee owns its `own` arguments from entry: they are
+                    // consumed on its failure edge too (§3.9).
+                    for a in acts.iter().filter(|a| matches!(a, Act::Consume(_))) {
+                        self.apply(m, &mut now, a, false, &mut seen)
+                            .map_err(|e| Error::Own(e.in_block(bi)))?;
+                    }
                     send(start, queued, work, f.index(), &now)?;
                 }
                 for a in &acts {
@@ -208,6 +215,10 @@ impl Own<'_> {
                 }
             }
             let edge = |e: &EdgeId| b.edges[e.index()].target.index();
+            if check {
+                self.check_edges(&now, bi)
+                    .map_err(|e| Error::Own(e.in_block(bi)))?;
+            }
             if let Terminator::Branch { condition, yes, no } = &b.terminators[bi]
                 && let Some(f) = self.flag_of.get(&condition.index())
                 && now[self.stale_base + self.read_idx[&condition.index()]] == 0
@@ -231,7 +242,12 @@ impl Own<'_> {
                     }
                 }
                 if check && let Terminator::Return(r) = b.terminators[bi] {
-                    for v in r.get(&b.pools.values).unwrap_or_default() {
+                    let values = r.get(&b.pools.values).unwrap_or_default();
+                    for (v, _) in values.iter().zip(&self.own_results).filter(|(_, o)| **o) {
+                        self.apply(m, &mut now, &Act::Consume(*v), true, &mut seen)
+                            .map_err(|e| Error::Own(e.in_block(bi)))?;
+                    }
+                    for v in values {
                         for p in &self.n.vals[v.index()] {
                             refuse(p.root >= self.slots, Kind::ReturnsSlotPointer, || {
                                 format!("v{}: returns a pointer into local slot s{}", v.0, p.root)
@@ -413,9 +429,67 @@ impl Own<'_> {
             };
         }
     }
+    /// The edges leaving block `bi` give each owned argument up to its parameter:
+    /// it must be live, and no edge gives one twice (§3.2).
+    fn check_edges(&self, now: &[u8], bi: usize) -> Result<(), Refusal> {
+        let b = self.b;
+        let mut edges = vec![];
+        match &b.terminators[bi] {
+            Terminator::Jump(e) => edges.push(*e),
+            Terminator::Branch { yes, no, .. } => edges.extend([*yes, *no]),
+            Terminator::Switch {
+                arms, otherwise, ..
+            } => {
+                edges.extend(
+                    arms.get(&b.pools.arms)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|a| a.edge),
+                );
+                edges.push(*otherwise);
+            }
+            _ => {}
+        }
+        for e in edges {
+            let args = ptr_args(b, &b.edges[e.index()]);
+            for (k, &(a, _)) in args.iter().enumerate() {
+                if !self.modes.owned(a) {
+                    continue;
+                }
+                let at = self.consumed + self.modes.bit[a.index()] as usize;
+                refuse(now[at] == 0, Kind::DoubleConsume, || {
+                    format!("v{}: an edge gives it up where it may be consumed", a.0)
+                })?;
+                refuse(
+                    args[..k].iter().all(|&(x, _)| x != a),
+                    Kind::DoubleConsume,
+                    || format!("v{}: an edge gives it up twice", a.0),
+                )?;
+            }
+        }
+        Ok(())
+    }
     /// Edge `e` binds each join parameter's places to what its argument names on
     /// this path: each tracked join place takes the state of the places it is now.
+    /// Each owned argument is consumed, and its parameter takes its state.
     pub(super) fn transfer(&self, now: &mut [u8], e: EdgeId) {
+        let mut owners = vec![];
+        for (a, p) in ptr_args(self.b, &self.b.edges[e.index()]) {
+            if self.modes.owned(p) {
+                let bit = |v: ValueId| self.consumed + self.modes.bit[v.index()] as usize;
+                let was = if self.modes.owned(a) { now[bit(a)] } else { 0 };
+                if self.modes.owned(a) {
+                    now[bit(a)] = 1;
+                }
+                owners.push((bit(p), was));
+            }
+        }
+        for (at, was) in owners {
+            now[at] = was;
+        }
+        self.transfer_places(now, e);
+    }
+    fn transfer_places(&self, now: &mut [u8], e: EdgeId) {
         let mut set = vec![];
         let mut derive = vec![];
         let mut bind = vec![];

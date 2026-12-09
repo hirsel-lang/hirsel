@@ -793,8 +793,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     self.gap(pat.site, what);
                 }
                 let value = match (subject.value, self.rep(ty)) {
+                    // A view binder copies bytes their owner keeps: they are lent.
                     (Some(v), Ok(Rep::Place(id))) if !borrowed && self.live() => {
-                        Some(self.snapshot(v, id, pat.site))
+                        Some(if self.is_view(ty) {
+                            self.lent_snapshot(v, id, pat.site)
+                        } else {
+                            self.snapshot(v, id, pat.site)
+                        })
                     }
                     _ => subject.value,
                 };
@@ -1176,6 +1181,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         match self.rep_at(ty, n)? {
             Rep::None => None,
+            Rep::Place(id) if self.lends(ty, id) => Some(self.lent_snapshot(value, id, n)),
             Rep::Place(id) => Some(self.snapshot(value, id, n)),
             // A view of a scalar is the scalar (FORM #56).
             Rep::Scalar(_) => Some(value),

@@ -14,9 +14,11 @@ type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
 sig g0 = (u64, borrow mut(place t0)) -> (u64)
 sig g1 = (borrow mut(node t0)) -> ()
 sig g2 = () -> (own(place t0))
+sig g3 = () -> () dest t0
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 inst n2 = p@0/m/spare [] []
+inst n3 = p@0/m/mk [] []
 fn f0 = n0 g0 {{
   slot s0 = t0
   addr a0 = s0 : t0
@@ -41,7 +43,7 @@ b2:
   jump b3(v5)
 b3(v4: ptr(place t0)):
   address a2
-  copy a2, a1, whole move
+  call f3 g3 (&a2)
 {mid_drop}  v9: ptr(place t0) = pointer a2
   jump b4(v9)
 b4(v6: ptr(place t0)):
@@ -50,10 +52,11 @@ b4(v6: ptr(place t0)):
 }}
 fn f1 = n1 g1 extern
 fn f2 = n2 g2 extern
+fn f3 = n3 g3 extern
 "#
         )
     };
-    let live = "  live s0\n  copy a0, a1, whole move\n";
+    let live = "  live s0\n  call f3 g3 (&a0)\n";
     let drop_once = "  drop a3 t0\n";
     let drop_twice = "  drop a3 t0\n  drop a3 t0\n";
     wf::module(&load("whole_ok", &whole(live, "", drop_once))).unwrap();
@@ -72,7 +75,7 @@ fn f2 = n2 g2 extern
     // `b3` writes whole `*v4` via `copy a2, a1, v7`, reviving `*v4`; without that write,
     // dropping or using `*v6` when `s0` stayed dropped on `b1` must fail.
     err.unwrap();
-    let without_write = whole("", "", drop_once).replace("  copy a2, a1, whole move\n", "");
+    let without_write = whole("", "", drop_once).replace("  call f3 g3 (&a2)\n", "");
     let err = wf::module(&load("whole_undropped_check", &without_write)).unwrap_err();
     assert!(err.contains("may be dropped already"), "{err}");
 
@@ -86,9 +89,11 @@ type t1 = own "p@0/m/Pair" {{ a: t0, b: t0 }}
 sig g0 = (u64, borrow mut(place t1)) -> (u64)
 sig g1 = (borrow mut(node t0)) -> ()
 sig g2 = () -> (own(place t1))
+sig g3 = () -> () dest t1
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 inst n2 = p@0/m/spare [] []
+inst n3 = p@0/m/mk [] []
 fn f0 = n0 g0 {{
   slot s0 = t1
   addr a0 = s0 : t1
@@ -125,10 +130,11 @@ b4(v6: ptr(place t0)):
 }}
 fn f1 = n1 g1 extern
 fn f2 = n2 g2 extern
+fn f3 = n3 g3 extern
 "#
         )
     };
-    let live_pair = "  live s0\n  copy a0, a1, whole move\n";
+    let live_pair = "  live s0\n  call f3 g3 (&a0)\n";
     wf::module(&load("field_ok", &field(live_pair, "", "  drop a5 t0\n"))).unwrap();
     let err = wf::module(&load("field_stale", &field("", "", "  drop a5 t0\n"))).unwrap_err();
     assert!(err.contains("may be dropped already"), "{err}");

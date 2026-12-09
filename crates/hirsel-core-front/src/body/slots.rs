@@ -476,8 +476,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     fn slots_free(&mut self, item: TyId, header: ValueId, n: NodeId) -> Option<()> {
         let edge = self.edge_field(item, n)?;
         let storage_ty = self.e.storage_ptr(FieldTy::Seq(Box::new(edge)));
-        let data = self.read_sequence_word(header, 0, storage_ty, n);
         let capacity = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
+        let data = self.take_sequence_data(header, storage_ty, n);
         let plan = self.list_plan(item, capacity, None, n)?;
         let null = self.konst(storage_ty, 0, n)?;
         let nonnull = self.value(Ty::Scalar(Scalar::Bool));

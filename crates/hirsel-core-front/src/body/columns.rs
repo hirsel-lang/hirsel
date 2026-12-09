@@ -674,6 +674,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         self.jump(copied, &[], n);
         self.start(copied);
+        // The carrier gives up its old block before the new one is installed.
+        let old_data = self.take_sequence_data(c, storage_ty, n);
         let (free, freed) = (self.new_block(&[]), self.new_block(&[]));
         self.list_branch(owned, free, freed, n);
         self.start(free);

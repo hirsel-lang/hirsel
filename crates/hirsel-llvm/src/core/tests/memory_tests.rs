@@ -61,7 +61,7 @@ fn shared_inline_variants_do_not_duplicate_counted_cleanup_code() {
         ));
     }
     source.push_str(&format!(
-        "sig g0 = (borrow mut p0) -> ()\npointee p0 = node rc t{depth}\ninst n0 = test@1/drop/last [] []\nfn f0 = n0 g0 {{\nb0(v0: ptr p0):\n  release v0 rc t{depth}\n  return\n}}\n"
+        "sig g0 = (own p0) -> ()\npointee p0 = node rc t{depth}\ninst n0 = test@1/drop/last [] []\nfn f0 = n0 g0 {{\nb0(v0: ptr p0):\n  release v0 rc t{depth}\n  return\n}}\n"
     ));
     let module = text::parse(&source).unwrap();
     wf::module(&module).unwrap();
