@@ -63,6 +63,8 @@ mod link_check;
 mod wire;
 #[cfg(feature = "unit-check")]
 mod wire_check;
+#[cfg(feature = "unit-check")]
+mod wire_close_check;
 pub use bound::hirsel_core_child_call;
 use call::{Call, Outgoing};
 #[cfg(all(feature = "unit-check", feature = "record"))]
@@ -74,13 +76,19 @@ pub use link_check::{
     check_dropped_tier0_offer_answers_gone, check_link_carriers, check_numbered_exchanges,
 };
 pub use wire::{
-    hirsel_core_place_link_accept, hirsel_core_place_link_open, hirsel_core_place_link_recv,
-    hirsel_core_place_link_send,
+    hirsel_core_place_link_accept, hirsel_core_place_link_close, hirsel_core_place_link_open,
+    hirsel_core_place_link_recv, hirsel_core_place_link_send,
 };
 #[cfg(feature = "unit-check")]
 pub use wire_check::check_link_ops_225_to_228;
 #[cfg(all(feature = "unit-check", feature = "record"))]
 pub use wire_check::check_link_ops_recording_refusal;
+#[cfg(all(feature = "unit-check", feature = "record"))]
+pub use wire_close_check::check_link_close_recording_noop;
+#[cfg(feature = "unit-check")]
+pub use wire_close_check::{
+    check_link_close_both, check_link_close_idempotent_and_unknown, check_link_close_split_half,
+};
 
 type Answer = (u8, Vec<u8>);
 
@@ -124,6 +132,53 @@ impl Service {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         links.ends.get(&ordinal).cloned()
+    }
+
+    /// Close the requested half(es) (`1 = IN`, `2 = OUT`, `3 = BOTH`) of `ordinal`.
+    /// Frees the slot immediately once both halves have been closed. Idempotent on
+    /// unknown or already-closed ordinals; zero heap allocations.
+    fn close_link(&self, ordinal: u64, mask: u8) {
+        let mask = mask & carrier::CLOSE_BOTH;
+        if mask == 0 {
+            return;
+        }
+        let (end, removed) = {
+            let mut links = self
+                .links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(end) = links.ends.get(&ordinal).cloned() else {
+                return;
+            };
+            let both_closed = end.mark_closed(mask);
+            let removed = if both_closed {
+                links.ends.remove(&ordinal)
+            } else {
+                None
+            };
+            (end, removed)
+        };
+        end.apply_close(mask);
+        drop(removed);
+        drop(end);
+    }
+
+    #[cfg(feature = "unit-check")]
+    fn has_link(&self, ordinal: u64) -> bool {
+        let links = self
+            .links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        links.ends.contains_key(&ordinal)
+    }
+
+    #[cfg(feature = "unit-check")]
+    fn link_count(&self) -> usize {
+        let links = self
+            .links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        links.ends.len()
     }
 }
 

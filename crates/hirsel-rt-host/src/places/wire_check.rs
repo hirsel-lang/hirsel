@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-unsafe extern "C" fn nop_diag(_: *mut u8, _: *const u8, _: usize) {}
+pub(super) unsafe extern "C" fn nop_diag(_: *mut u8, _: *const u8, _: usize) {}
 
 unsafe extern "C" fn test_wait(_: *mut u8, _: *mut Request, _: u64) -> Wait {
     Wait::default()
@@ -115,7 +115,7 @@ unsafe extern "C" fn test_issue(_: *mut u8, request: *mut Request, token: u64) -
     step
 }
 
-fn sync_provider() -> Provider {
+pub(super) fn sync_provider() -> Provider {
     Provider {
         state: std::ptr::null_mut(),
         wait: test_wait,
@@ -126,14 +126,14 @@ fn sync_provider() -> Provider {
     }
 }
 
-fn view(bytes: &[u8]) -> View {
+pub(super) fn view(bytes: &[u8]) -> View {
     View {
         data: bytes.as_ptr(),
         len: bytes.len(),
     }
 }
 
-fn empty_buf() -> Buffer {
+pub(super) fn empty_buf() -> Buffer {
     Buffer {
         data: std::ptr::null_mut(),
         len: 0,
@@ -141,7 +141,7 @@ fn empty_buf() -> Buffer {
     }
 }
 
-fn buf_bytes(buf: &Buffer) -> &[u8] {
+pub(super) fn buf_bytes(buf: &Buffer) -> &[u8] {
     if buf.len == 0 {
         &[]
     } else {

@@ -261,6 +261,27 @@ fn link_ops_225_to_228_refuse_under_recording_before_side_effect() -> std::io::R
 }
 
 #[test]
+fn link_close_both_signals_gone_and_frees_slot() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_link_close_both()
+}
+
+#[test]
+fn link_close_split_half_preserves_other_direction_and_frees_on_second_half() -> std::io::Result<()>
+{
+    hirsel_rt_host::places::check_link_close_split_half()
+}
+
+#[test]
+fn link_close_is_idempotent_on_closed_and_unknown_ordinals() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_link_close_idempotent_and_unknown()
+}
+
+#[test]
+fn link_close_is_noop_under_recording() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_link_close_recording_noop(crate::tape::test_taped_provider())
+}
+
+#[test]
 fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io::Result<()> {
     use hirsel_core_ids::launch::exchange::{Carrier, Exchange, LinkKind, LinkSource, Message};
     use hirsel_rt_host::places::{hirsel_core_place_link_accept, hirsel_core_place_link_send};

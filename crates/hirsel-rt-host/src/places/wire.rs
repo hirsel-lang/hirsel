@@ -412,6 +412,9 @@ pub unsafe extern "C" fn hirsel_core_place_link_send(
         let Some(end) = service(context).and_then(|(d, _)| d.service.end(link)) else {
             return status(GONE);
         };
+        if end.is_closed(carrier::CLOSE_OUT) {
+            return status(GONE);
+        }
         let frame = bytes(frame);
         if frame.len() > carrier::FRAME_LIMIT {
             return status(BUSY);
@@ -442,6 +445,9 @@ pub unsafe extern "C" fn hirsel_core_place_link_recv(
         let Some(end) = d.service.end(link) else {
             return status(GONE);
         };
+        if end.is_closed(carrier::CLOSE_IN) {
+            return status(GONE);
+        }
         let mut call = Call::new(Outgoing::Recv(end));
         let outcome = issue(context, d, provider, &mut call, site);
         if outcome.status != 0 || outcome.error != IoError::OK || outcome.value != u64::from(OK) {
@@ -505,6 +511,31 @@ pub unsafe extern "C" fn hirsel_core_place_link_accept(
         }
         crate::host_ops::install_reply(context, &reply, output, outcome)
     }
+}
+
+/// Close one or both halves of a same-host link (`mask`: `1 = IN`, `2 = OUT`, `3 = BOTH`).
+/// Non-blocking, zero heap allocations, idempotent on already-closed or unknown ordinals,
+/// and a no-op under recording (`G-134`). Frees the link slot immediately once both
+/// halves have been closed.
+///
+/// # Safety
+/// `context` is running.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_place_link_close(
+    context: *mut Context,
+    link: u64,
+    mask: u64,
+    _site: u64,
+) -> Outcome {
+    let bits = (mask & u64::from(carrier::CLOSE_BOTH)) as u8;
+    if bits == 0 {
+        return status(OK);
+    }
+    // SAFETY: `context` is running; `service` returns `None` under recording.
+    if let Some((d, _)) = unsafe { service(context) } {
+        d.service.close_link(link, bits);
+    }
+    status(OK)
 }
 
 #[cfg(feature = "unit-check")]

@@ -8,10 +8,13 @@ use std::{
     collections::VecDeque,
     io::Write,
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::net::UnixStream,
     },
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -21,6 +24,10 @@ pub(super) const FRAME_LIMIT: usize = 1 << 24;
 const QUEUE_LIMIT: usize = 256;
 const GONE: u8 = 3;
 const BUSY: u8 = 10;
+/// Half-close bitmask for op 229 (`PLACE_LINK_CLOSE`).
+pub(super) const CLOSE_IN: u8 = 1;
+pub(super) const CLOSE_OUT: u8 = 2;
+pub(super) const CLOSE_BOTH: u8 = CLOSE_IN | CLOSE_OUT;
 
 struct QueueState {
     frames: VecDeque<Vec<u8>>,
@@ -163,24 +170,64 @@ impl Queue {
 pub(super) struct Endpoint {
     pub(super) inbound: Arc<Queue>,
     pub(super) outbound: Arc<Queue>,
+    /// Tier 1 control handle for non-blocking `SHUT_RD` on inbound half-close.
+    socket: Option<UnixStream>,
+    /// Bitmask of locally closed halves (`CLOSE_IN` | `CLOSE_OUT`).
+    closed: AtomicU8,
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.inbound.close();
         self.outbound.close();
+        if let Some(socket) = &self.socket {
+            let _ = socket.shutdown(std::net::Shutdown::Read);
+        }
     }
 }
 
 impl Endpoint {
+    fn new(inbound: Arc<Queue>, outbound: Arc<Queue>, socket: Option<UnixStream>) -> Self {
+        Self {
+            inbound,
+            outbound,
+            socket,
+            closed: AtomicU8::new(0),
+        }
+    }
+
     fn closed() -> Self {
-        let end = Self {
-            inbound: Queue::new(),
-            outbound: Queue::new(),
-        };
+        let end = Self::new(Queue::new(), Queue::new(), None);
         end.inbound.close();
         end.outbound.close();
+        end.closed.store(CLOSE_BOTH, Ordering::Release);
         end
+    }
+
+    /// Record `mask` (`CLOSE_IN` / `CLOSE_OUT`) as closed and return whether both halves
+    /// are now closed. Zero heap allocations.
+    pub(super) fn mark_closed(&self, mask: u8) -> bool {
+        let prev = self.closed.fetch_or(mask & CLOSE_BOTH, Ordering::AcqRel);
+        (prev | (mask & CLOSE_BOTH)) == CLOSE_BOTH
+    }
+
+    /// Whether the given half (`CLOSE_IN` or `CLOSE_OUT`) has been closed locally.
+    pub(super) fn is_closed(&self, bit: u8) -> bool {
+        (self.closed.load(Ordering::Acquire) & bit) != 0
+    }
+
+    /// Apply the half-close(s) in `mask` to the underlying queues and (for Tier 1) socket.
+    /// Zero heap allocations and non-blocking.
+    pub(super) fn apply_close(&self, mask: u8) {
+        if mask & CLOSE_IN != 0 {
+            self.inbound.close();
+            if let Some(socket) = &self.socket {
+                let _ = socket.shutdown(std::net::Shutdown::Read);
+            }
+        }
+        if mask & CLOSE_OUT != 0 {
+            self.outbound.close();
+        }
     }
 }
 
@@ -304,15 +351,9 @@ pub(super) fn abandon(token: [u8; 16]) {
 
 fn side(opener: bool, toward_opener: Arc<Queue>, toward_holder: Arc<Queue>) -> Endpoint {
     if opener {
-        Endpoint {
-            inbound: toward_opener,
-            outbound: toward_holder,
-        }
+        Endpoint::new(toward_opener, toward_holder, None)
     } else {
-        Endpoint {
-            inbound: toward_holder,
-            outbound: toward_opener,
-        }
+        Endpoint::new(toward_holder, toward_opener, None)
     }
 }
 
@@ -320,19 +361,19 @@ fn side(opener: bool, toward_opener: Arc<Queue>, toward_holder: Arc<Queue>) -> E
 /// reads into the inbound queue. A frame up to `INLINE_LIMIT` rides inline as
 /// `u64 len ‖ frame`; a longer one rides as `u64 (len | SEALED)` with one sealed `memfd`
 /// of exactly `len` bytes on its first byte, or inline where no sealed `memfd` can be
-/// made. A broken or ended socket, or a record that breaks these rules, closes both
-/// directions, so a send after the peer left answers `Gone`.
+/// made. A clean half-close shuts down only its direction; a broken socket or invalid
+/// record closes both directions.
 pub(super) fn pump(socket: OwnedFd) -> Endpoint {
     let socket = UnixStream::from(socket);
-    let end = Endpoint {
-        inbound: Queue::new(),
-        outbound: Queue::new(),
-    };
     let Ok(reader) = socket.try_clone() else {
         return Endpoint::closed();
     };
+    let Ok(control) = socket.try_clone() else {
+        return Endpoint::closed();
+    };
+    let end = Endpoint::new(Queue::new(), Queue::new(), Some(control));
     let (inbound, outbound) = (end.inbound.clone(), end.outbound.clone());
-    let (heard, said) = (end.inbound.clone(), end.outbound.clone());
+    let said = end.outbound.clone();
     let wrote = std::thread::Builder::new()
         .name("hirsel-link-write".into())
         .spawn(move || {
@@ -343,8 +384,7 @@ pub(super) fn pump(socket: OwnedFd) -> Endpoint {
                 }
             }
             outbound.close();
-            heard.close();
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+            let _ = socket.shutdown(std::net::Shutdown::Write);
         });
     if wrote.is_err() {
         return Endpoint::closed();
@@ -356,19 +396,48 @@ pub(super) fn pump(socket: OwnedFd) -> Endpoint {
                 stream: reader,
                 fds: Vec::new(),
             };
-            while let Some(frame) = read_frame(&mut reader) {
-                if !inbound.push_blocking(frame) {
-                    break;
+            let broken = loop {
+                match read_frame(&mut reader) {
+                    ReadFrame::Frame(frame) => {
+                        if !inbound.push_blocking(frame) {
+                            break false;
+                        }
+                    }
+                    ReadFrame::Eof => break false,
+                    ReadFrame::Broken => break true,
                 }
-            }
-            said.close();
+            };
             inbound.close();
-            let _ = reader.stream.shutdown(std::net::Shutdown::Both);
+            if broken || peer_hung_up(&reader.stream) {
+                said.close();
+                let _ = reader.stream.shutdown(std::net::Shutdown::Both);
+            } else {
+                let _ = reader.stream.shutdown(std::net::Shutdown::Read);
+            }
         });
     if read.is_err() {
         return Endpoint::closed();
     }
     end
+}
+
+/// Whether the peer has closed its socket entirely (both directions), as opposed to a
+/// half-close (`SHUT_WR` on the peer or `SHUT_RD` locally).
+fn peer_hung_up(stream: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid single-element array for the live fd.
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0
+}
+
+enum ReadFrame {
+    Frame(Vec<u8>),
+    Eof,
+    Broken,
 }
 
 /// The longest frame a Tier 1 record carries inline when a sealed `memfd` can be made.
@@ -388,26 +457,42 @@ fn write_frame(socket: &mut UnixStream, frame: &[u8]) -> std::io::Result<()> {
     socket.write_all(frame)
 }
 
-fn read_frame(reader: &mut Rights) -> Option<Vec<u8>> {
+fn read_frame(reader: &mut Rights) -> ReadFrame {
     let mut word = [0; 8];
-    reader.read_exact(&mut word)?;
+    let Some(first) = reader.receive(&mut word) else {
+        return if reader.fds.is_empty() {
+            ReadFrame::Eof
+        } else {
+            ReadFrame::Broken
+        };
+    };
+    if first < word.len() && reader.read_exact(&mut word[first..]).is_none() {
+        return ReadFrame::Broken;
+    }
     let word = u64::from_le_bytes(word);
     let fd = reader.fds.pop();
-    let len = usize::try_from(word & !SEALED).ok()?;
+    let Ok(len) = usize::try_from(word & !SEALED) else {
+        return ReadFrame::Broken;
+    };
     if len > FRAME_LIMIT {
-        return None;
+        return ReadFrame::Broken;
     }
     if word & SEALED != 0 {
         return if len > INLINE_LIMIT {
-            link_rights::unseal(fd?, len)
+            match fd.and_then(|fd| link_rights::unseal(fd, len)) {
+                Some(frame) => ReadFrame::Frame(frame),
+                None => ReadFrame::Broken,
+            }
         } else {
-            None
+            ReadFrame::Broken
         };
     }
     if fd.is_some() {
-        return None;
+        return ReadFrame::Broken;
     }
     let mut frame = vec![0; len];
-    reader.read_exact(&mut frame)?;
-    reader.fds.is_empty().then_some(frame)
+    if reader.read_exact(&mut frame).is_none() || !reader.fds.is_empty() {
+        return ReadFrame::Broken;
+    }
+    ReadFrame::Frame(frame)
 }

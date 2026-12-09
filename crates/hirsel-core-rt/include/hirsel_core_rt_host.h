@@ -156,6 +156,10 @@ HirselCoreHostOutcome hirsel_core_place_link_recv(HirselCoreContext *, uint64_t 
    output takes its ordinal and stamped peer. */
 HirselCoreHostOutcome hirsel_core_place_link_accept(HirselCoreContext *, uint64_t args,
     HirselCoreBuffer *output, uint64_t site);
+/* HC-6: close one or both halves of a link (mask: 1 = IN, 2 = OUT, 3 = BOTH); noalloc,
+   non-blocking, idempotent, frees the link slot once both halves are closed. */
+HirselCoreHostOutcome hirsel_core_place_link_close(HirselCoreContext *, uint64_t link,
+    uint64_t mask, uint64_t site);
 HirselCoreHostOutcome hirsel_core_places_call(HirselCoreContext *, uint64_t places,
     const HirselCoreView *input, HirselCoreBuffer *output, uint64_t site);
 HirselCoreHostOutcome hirsel_core_places_narrow(HirselCoreContext *, uint64_t places,

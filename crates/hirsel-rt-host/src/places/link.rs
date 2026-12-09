@@ -591,7 +591,7 @@ impl Rights {
 
     /// One read and its descriptors. End of stream, an error, a truncated control
     /// message or a second descriptor on one frame all break the stream.
-    fn receive(&mut self, buf: &mut [u8]) -> Option<usize> {
+    pub(super) fn receive(&mut self, buf: &mut [u8]) -> Option<usize> {
         crate::host::link_rights::receive(&self.stream, buf, &mut self.fds)
     }
 }
