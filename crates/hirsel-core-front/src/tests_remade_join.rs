@@ -157,6 +157,65 @@ fn caller() -> u64 {
     passes_unit_pipeline(unit);
 }
 
+/// Bug (S&R 30583, `drops s37.1 where it may be dropped already`): a call views its
+/// callee, but an `own fn` field of an owned local was copied out by move before the
+/// call, so a fallible argument's failure edge, and every later exit, dropped the
+/// local whole over the moved field. The field is called in place, so it can be
+/// called again and the local is dropped once, whole.
+#[test]
+fn own_fn_field_call_with_fallible_argument_passes_wf_and_residue() {
+    let source = r#"
+type Launch {
+    allowance: u64,
+    go: own[send] fn(take Box[String], take String) -> Result[u64, u64]
+}
+
+fn make() -> Launch {
+    Launch(
+        allowance: 1u64,
+        go: fn(take b: Box[String], take s: String) -> Result[u64, u64] {
+            Ok(string.byte_len(b) + string.byte_len(s))
+        },
+    )
+}
+
+fn run(take source: String, take arg: String) -> u64 {
+    let prepared = make()
+    let n = match (prepared.go)(box.new(take source), take arg) {
+        Ok(take x) => take x,
+        Error(e) => return e,
+    }
+    let again = match (prepared.go)(box.new(string.from("b")), string.from("s")) {
+        Ok(take x) => take x,
+        Error(e) => return e,
+    }
+    n + again + prepared.allowance
+}
+"#;
+    let (index, modules) = program_inputs(source);
+    let program = Program::declare(&index, &modules);
+    assert!(
+        program.refusals.is_empty() && program.gaps.is_empty(),
+        "{:?} {:?}",
+        program.refusals,
+        program.gaps
+    );
+    let mut emitter = Emitter::new();
+    for (f, fd) in program.fns.iter().enumerate() {
+        if !fd.path.package_is("app", "1") {
+            continue;
+        }
+        let check = program.check_lower(f, &mut emitter);
+        assert!(
+            check.refusals.is_empty() && check.gaps.is_empty(),
+            "{}: {check:?}",
+            fd.path
+        );
+    }
+    emitter.seal();
+    passes_unit_pipeline(emitter.module);
+}
+
 /// Runs the emission pipeline a native unit takes, checking the module after each
 /// pass that may break it.
 fn passes_unit_pipeline(module: hirsel_core_ir::Module) {

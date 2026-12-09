@@ -346,7 +346,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let (ty, value) = match self.place(callee) {
             Ok(Some(at)) => {
                 self.use_place(at, Use::View(Hold::CallView(call, u32::MAX)), callee);
-                (at.ty, self.emit_place(at, callee))
+                (at.ty, self.callee_place(at, callee))
             }
             Ok(None) => self.expr_hinted(callee, slot_hint),
             Err(()) => {

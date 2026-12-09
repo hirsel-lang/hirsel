@@ -381,6 +381,19 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.copy_lent(to, from, id, n);
         self.snapshot_of(from, to, n)
     }
+    /// The value of a callee place, which the call views. An owning field of an owned
+    /// local is called in place: copied out, it would move out of the local, which
+    /// cleanup then drops whole (OWN-14 moves only whole slots).
+    pub(super) fn callee_place(&mut self, at: At, n: NodeId) -> Option<ValueId> {
+        let owning_part = at.place.len > 0
+            && !self.is_view(at.ty)
+            && matches!(self.rep(at.ty), Ok(Rep::Place(id)) if self.e.needs_drop(id));
+        if owning_part {
+            self.place_ptr(at, n)
+        } else {
+            self.emit_place(at, n)
+        }
+    }
     fn snapshot_of(&mut self, from: ValueId, to: AddressId, n: NodeId) -> ValueId {
         let value = self.pointer(to, n);
         if let Some(id) = self.descriptors.of(Some(from)) {
