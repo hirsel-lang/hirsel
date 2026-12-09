@@ -202,6 +202,7 @@ fn module_options(
         stack_reserve: hirsel_core_layout::stack::RESERVATION,
         workers: None,
         place_allowance: None,
+        accepts_place_links: false,
         instance_limit: 0,
         directories: Vec::new(),
         grant_mask: 0,

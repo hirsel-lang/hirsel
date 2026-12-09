@@ -77,6 +77,14 @@ pub(crate) fn reaches_place<'d>(
     })
 }
 
+/// Whether the closure accepts same-host links: it reaches `places.accept`, the only
+/// caller of host operation 228 (`PLACE_LINK_ACCEPT`).
+pub(crate) fn accepts_place_links<'d>(
+    definitions: impl IntoIterator<Item = &'d hirsel_core_ids::DefPath>,
+) -> bool {
+    definitions.into_iter().any(|d| d.is_core("places.accept"))
+}
+
 impl crate::CheckProduct {
     pub(crate) fn reaches_place<'i>(
         &self,
@@ -199,6 +207,11 @@ pub struct Plan<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     activation: Option<Activation>,
     place_allowance: Option<u64>,
+    /// The closure accepts same-host links, so the entry links the `places`
+    /// operations without a grant that uses the stream. Absent from every other
+    /// plan's encoding.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    accepts_place_links: bool,
     #[serde(skip)]
     backend: Backend,
     /// `store@1/store/verify_teardown` symbol registered at `@test` startup.
@@ -348,8 +361,21 @@ pub fn launch_plan(
         env_patterns: options.env_patterns.clone(),
         root_limit: options.root_limit,
         place_allowance: options.place_allowance,
+        accepts_place_links: options.accepts_place_links,
         target: options.target.clone(),
     })
+}
+/// A development build's launch plan. The build decides from what it reached the
+/// facts a release takes from its recipe.
+pub(crate) fn reached_launch_plan(
+    identity: &str,
+    parameters: &[hirsel_core_ir::normal::EntryParameter],
+    options: &NativeOptions,
+    instances: &[hirsel_core_ir::Identity],
+) -> std::result::Result<hirsel_core_net::LaunchPlan, NativeStop> {
+    let mut plan = launch_plan(identity, parameters, options)?;
+    plan.accepts_place_links = accepts_place_links(instances.iter().map(|i| &i.definition));
+    Ok(plan)
 }
 fn default_stack_reserve(bytes: &u64) -> bool {
     *bytes == hirsel_core_layout::stack::RESERVATION
@@ -461,6 +487,7 @@ impl<'a> Plan<'a> {
             place: false,
             activation: None,
             place_allowance: launch.place_allowance,
+            accepts_place_links: launch.accepts_place_links,
             backend: options.backend,
             store_teardown_fn: None,
             reach: None,
@@ -476,6 +503,11 @@ impl<'a> Plan<'a> {
                 .as_ref()
                 .map(|p| p.as_os_str().as_bytes().to_vec()),
         })
+    }
+
+    /// Whether the entry takes the launcher's `places` stream (`LaunchPlan::uses_places_stream`).
+    pub(super) fn uses_places_stream(&self) -> bool {
+        self.accepts_place_links || self.parameters.iter().any(|r| r.uses_places_stream())
     }
 
     pub(super) fn is_place(&self) -> bool {

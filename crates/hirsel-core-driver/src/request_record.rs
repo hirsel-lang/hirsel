@@ -146,6 +146,8 @@ pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         stack_reserve,
         workers,
         place_allowance,
+        // The reached closure decides it, and the key covers the closure.
+        accepts_place_links: _,
         instance_limit,
         directories,
         grant_mask,

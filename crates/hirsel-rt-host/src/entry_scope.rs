@@ -159,7 +159,7 @@ impl OsProcess {
             };
             let places = match ops.places_ops.as_ref() {
                 _ if describe_mode => None,
-                Some(ops) => (ops.receive)(startup::requirements(input, true)?)?,
+                Some(ops) => (ops.receive)()?,
                 None => startup::refuse_unused_places()?,
             };
             let assets = if describe_mode || preview_mode || preparing {

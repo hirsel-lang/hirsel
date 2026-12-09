@@ -10,9 +10,9 @@ use crate::normal::{
 use hirsel_core_ids::launch::GrantKind;
 use hirsel_core_ids::{ContentHash, DefPath, ForeignThread, PackageId};
 
-const MAGIC: &[u8] = b"HIRRECIP\0\x0e\x00";
+const MAGIC: &[u8] = b"HIRRECIP\0\x0f\x00";
 const NORMAL_FORM: u16 = crate::normal::VERSION;
-pub const HASH_DOMAIN: &str = "hirsel.release-recipe.v14";
+pub const HASH_DOMAIN: &str = "hirsel.release-recipe.v15";
 
 /// A source file an annex of the closure names, by its path, and the digest
 /// of its text. An annex site names only its file; the digest is the row's.
@@ -145,6 +145,9 @@ pub struct Launch {
     pub n_place: u64,
     /// MAIN's Error payload is Exit, whose status the launcher returns.
     pub exit_status: bool,
+    /// The closure reaches `places.accept` (host operation 228), so the launcher
+    /// passes the run its `places` stream whatever its grants.
+    pub accepts_place_links: bool,
     /// A bounded Runner sizing receipt for this target and root.
     pub sizing: Option<Vec<u8>>,
     pub grants: Vec<GrantBinding>,
@@ -557,6 +560,7 @@ impl Recipe {
             Some(b"HIRRECIP\0\x0b\x00") => "hirsel.release-recipe.v11",
             Some(b"HIRRECIP\0\x0c\x00") => "hirsel.release-recipe.v12",
             Some(b"HIRRECIP\0\x0d\x00") => "hirsel.release-recipe.v13",
+            Some(b"HIRRECIP\0\x0e\x00") => "hirsel.release-recipe.v14",
             _ => return false,
         };
         ContentHash::of_parts(domain, [bytes]) == root
@@ -640,6 +644,7 @@ impl Recipe {
         bytes.extend_from_slice(&launch.root_limit.to_le_bytes());
         bytes.extend_from_slice(&launch.n_place.to_le_bytes());
         bytes.push(u8::from(launch.exit_status));
+        bytes.push(u8::from(launch.accepts_place_links));
         uleb(&mut bytes, launch.grants.len() as u64);
         for grant in &launch.grants {
             uleb(&mut bytes, u64::from(grant.ordinal));
@@ -829,6 +834,7 @@ impl Recipe {
         let root_limit = Wire::read(&mut input)?;
         let n_place = Wire::read(&mut input)?;
         let exit_status = Wire::read(&mut input)?;
+        let accepts_place_links = Wire::read(&mut input)?;
         let mut prev = None;
         let count = input.count()?;
         let grants = input.read_vec(count, |input| {
@@ -920,6 +926,7 @@ impl Recipe {
                 root_limit,
                 n_place,
                 exit_status,
+                accepts_place_links,
                 sizing,
                 grants,
             },

@@ -505,8 +505,8 @@ So exchanging the paths given to two `Dir` parameters changes R. The
 manifest's sorted `grants` strings are derived from the bindings for display and comparison;
 nothing is assembled or launched from them.
 
-Its root is `R = H("hirsel.release-recipe.v14", recipe)`. The header is `HIRRECIP`, a zero
-byte, the 16-bit little-endian version 14 and the 16-bit normal-form version. The export
+Its root is `R = H("hirsel.release-recipe.v15", recipe)`. The header is `HIRRECIP`, a zero
+byte, the 16-bit little-endian version 15 and the 16-bit normal-form version. The export
 directory starts with its unsigned LEB128 row count. A row encodes the name as
 length-prefixed UTF-8, the role as one byte (0 Serve, 1 Replay, 2 Publish), the role data, the
 member's PROG-10 identity, its 32-byte address and its 32-byte signature digest. Serve
@@ -3122,10 +3122,20 @@ issued for that birth byte for byte, all before the Hub's Front directory is con
 failed check answers `Denied`, so a forged `Reach` naming a live sibling never reaches the
 directory. The directory picks the carrier, never an address. A remote, unresolved or
 moving holder answers `Public`, and the caller dials `reach.base` as before. `PlaceWire`
-has no constructor or codec and ends with the run. A re-registration, stop, move or
-revocation closes the link, and the next `wire` resolves again. Host operations 225–228
-(`PLACE_LINK_OPEN`, `PLACE_LINK_SEND`, `PLACE_LINK_RECV`, `PLACE_LINK_ACCEPT`) open a
-link, carry one protocol frame each and accept one.
+is a resource with no constructor or codec. It ends with the run, and it is the authority
+for its link's frames: `places.send(w, frame)` and `places.recv(w)` take only the link.
+A re-registration, stop, move or revocation closes the link, and the next `wire` resolves
+again. On the holder's side, `places.accept(a: Args)` returns
+`Result[places.Inbound, places.HubError]` and waits for the next link the launcher offered
+this serving run. `a` is the run's own `Args`, so an inbound link reaches only the run
+that holds it. A run that is not serving answers `Denied`. `Inbound` carries the
+`PlaceWire`, its `LinkKind` (`WireLink` or `LifecycleLink`), the holder's registration and
+the launcher-stamped `LinkSource` (`SourceHub`, `SourceChild(PlaceKey)` or `SourceHost`).
+An image that reaches `PLACE_LINK_ACCEPT` records `accepts_place_links` in its release
+recipe's launch facts, and admission refuses a recipe whose fact differs from its
+closure. The launcher then passes it the `places` stream even without a `Places`, `Seed`,
+`Hub` or `ChildCall` grant, and a run without the fact refuses the stream. Host operations 225–228 (`PLACE_LINK_OPEN`, `PLACE_LINK_SEND`, `PLACE_LINK_RECV`,
+`PLACE_LINK_ACCEPT`) open a link, carry one protocol frame each and accept one.
 
 `Places(parameter: "sessions", class: "session_pool")` uses that same call path to
 the Hub's registry. It gives the child `ensure` and `list` for a birth-specific key partition

@@ -761,6 +761,7 @@ fn attested_submission_filters_grants_and_new_group_requires_trusted_flag() {
             root_limit: 1,
             n_place: 1,
             exit_status: false,
+            accepts_place_links: false,
             sizing: None,
             grants: vec![],
         },

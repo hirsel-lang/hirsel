@@ -95,6 +95,7 @@ fn release_recipe_canonical_frame() {
             root_limit: 9,
             n_place: 10,
             exit_status: true,
+            accepts_place_links: true,
             sizing: Some(vec![0x21, 0x22]),
             grants: vec![
                 GrantBinding {
@@ -118,7 +119,7 @@ fn release_recipe_canonical_frame() {
         },
     };
     // Independent frame, including two-byte ULEB for the group's length.
-    let mut bytes = b"HIRRECIP\0\x0e\0".to_vec();
+    let mut bytes = b"HIRRECIP\0\x0f\0".to_vec();
     let normal_form = bytes.len();
     bytes.extend_from_slice(&crate::normal::VERSION.to_le_bytes());
     bytes.extend_from_slice(b"\x01\x04main\0");
@@ -156,7 +157,9 @@ fn release_recipe_canonical_frame() {
     bytes.extend_from_slice(b"\0\x06target");
     bytes.extend_from_slice(&9u64.to_le_bytes());
     bytes.extend_from_slice(&10u64.to_le_bytes());
-    bytes.extend_from_slice(b"\x01\x02\x02\0\x02\x01a\x01b\x03\x0c\x01\x13lib@1/wrapper/Audit\x01");
+    bytes.extend_from_slice(
+        b"\x01\x01\x02\x02\0\x02\x01a\x01b\x03\x0c\x01\x13lib@1/wrapper/Audit\x01",
+    );
     bytes.extend_from_slice(&[8; 32]);
     bytes.push(12);
     bytes.extend_from_slice(b"\x01\x02\x21\x22");

@@ -45,6 +45,7 @@ fn relative_directories_resolve_in_each_workdir() {
         env_patterns: None,
         root_limit: 1 << 20,
         place_allowance: None,
+        accepts_place_links: false,
         target: "test".into(),
     };
     assert_eq!(open(first.path(), &plan), Ok(()));
@@ -80,7 +81,7 @@ fn serve(plan: &LaunchPlan, places: bool) -> Result<(), ExecutionRefusal> {
 
 /// A packed Hub's `Places` grant is served from the `places` stream its start
 /// carries, as a dedicated child's is from `HIRSEL_PLACES`: without the stream the
-/// grant has no service, and a stream with no grant that uses it is refused.
+/// grant has no service, and a stream the plan does not take is refused.
 #[test]
 fn a_packed_places_grant_takes_the_stream_of_its_start() {
     let plan = |binding| LaunchPlan {
@@ -94,20 +95,22 @@ fn a_packed_places_grant_takes_the_stream_of_its_start() {
         env_patterns: None,
         root_limit: 1 << 20,
         place_allowance: None,
+        accepts_place_links: false,
         target: "test".into(),
     };
     assert!(serve(&plan(LaunchBinding::Places), true).is_ok());
     assert!(serve(&plan(LaunchBinding::Places), false).is_err());
-    assert!(
-        serve(
-            &plan(LaunchBinding::Masked {
-                kind: MaskedGrant::Random,
-                granted: false,
-            }),
-            true
-        )
-        .is_err()
-    );
+    let bare = LaunchPlan {
+        parameters: Vec::new(),
+        ..plan(LaunchBinding::Places)
+    };
+    assert!(serve(&bare, true).is_err());
+    // HC-6: a closure that accepts same-host links takes the stream without a grant.
+    let accepting = LaunchPlan {
+        accepts_place_links: true,
+        ..bare
+    };
+    assert!(serve(&accepting, true).is_ok());
 }
 
 #[test]
@@ -169,6 +172,7 @@ fn application_grants_cannot_cover_the_launcher_or_operator() {
         env_patterns: None,
         root_limit: 1 << 20,
         place_allowance: None,
+        accepts_place_links: false,
         target: "test".into(),
     };
     let dir = |path: &str| LaunchParameter {
@@ -292,6 +296,7 @@ fn packed_starts_bind_only_their_own_typed_entry_rights() {
         env_patterns: None,
         root_limit: 1 << 20,
         place_allowance: None,
+        accepts_place_links: false,
         target: "test".into(),
     };
     let start = |byte: u8, cred_index| {

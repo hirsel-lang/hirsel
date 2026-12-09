@@ -33,6 +33,8 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
         place_allowance,
         default_place_root,
         entry_providers,
+        // The entry plan carries it, as it links the `places` operations.
+        accepts_place_links: _,
         // `native::environment` covers these.
         compiler: _,
         backend: _,

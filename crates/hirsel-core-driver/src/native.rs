@@ -702,8 +702,12 @@ impl CheckProduct {
             };
             Ok(crate::reach::publish(&store, reach.selection, prior, &head, content)? as u64)
         };
-        let launch =
-            crate::native_entry::launch_plan(&entry.to_string(), &link.abi.parameters, options)?;
+        let launch = crate::native_entry::reached_launch_plan(
+            &entry.to_string(),
+            &link.abi.parameters,
+            options,
+            instances,
+        )?;
         let entry_plan = crate::native_entry::Plan::new(
             Identity::plain(entry.clone()).symbol(),
             entry.to_string(),

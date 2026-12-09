@@ -152,9 +152,9 @@ HirselCoreHostOutcome hirsel_core_place_link_send(HirselCoreContext *, uint64_t 
     const HirselCoreView *frame, uint64_t site);
 HirselCoreHostOutcome hirsel_core_place_link_recv(HirselCoreContext *, uint64_t link,
     HirselCoreBuffer *output, uint64_t site);
-/* HC-6: the next inbound link offered to this run; the output takes its ordinal and
-   stamped peer. */
-HirselCoreHostOutcome hirsel_core_place_link_accept(HirselCoreContext *,
+/* HC-6: the next inbound link offered to the run whose Args the guest passes; the
+   output takes its ordinal and stamped peer. */
+HirselCoreHostOutcome hirsel_core_place_link_accept(HirselCoreContext *, uint64_t args,
     HirselCoreBuffer *output, uint64_t site);
 HirselCoreHostOutcome hirsel_core_places_call(HirselCoreContext *, uint64_t places,
     const HirselCoreView *input, HirselCoreBuffer *output, uint64_t site);

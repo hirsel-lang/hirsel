@@ -28,7 +28,7 @@ pub fn services(plan: &hirsel_core_net::LaunchPlan) -> Services {
     Services {
         resolver: super::resolver::from_grants(&plan.net_rules, plan.cred_grants().flatten()),
         compiler: designates_compiler(&plan.parameters),
-        places: places(&plan.parameters),
+        places: places(&plan.parameters, plan.uses_places_stream()),
     }
 }
 
@@ -78,46 +78,46 @@ fn designates_compiler(parameters: &[hirsel_core_net::LaunchParameter]) -> bool 
         .any(|requirement| requirement.kind() == GrantKind::Compiler && requirement.is_granted())
 }
 
-/// With a `Places` or `places.Seed` parameter, which the `places` stream serves, each
-/// `Places` parameter's position and name.
-fn places(parameters: &[hirsel_core_net::LaunchParameter]) -> Option<hirsel_launch::PlacesService> {
+/// For a run that takes the `places` stream (a grant that uses it, or a closure that
+/// accepts same-host links), each `Places` parameter's position and name.
+fn places(
+    parameters: &[hirsel_core_net::LaunchParameter],
+    uses_stream: bool,
+) -> Option<hirsel_launch::PlacesService> {
     use hirsel_core_ids::launch::GrantKind;
-    parameters
-        .iter()
-        .any(|requirement| requirement.uses_places_stream())
-        .then(|| hirsel_launch::PlacesService {
-            seed: parameters
-                .iter()
-                .any(|p| p.kind() == GrantKind::Seed && p.is_granted()),
-            called: (0u64..)
-                .zip(parameters)
-                .filter_map(|(position, param)| {
-                    use hirsel_core_net::LaunchBinding;
-                    use hirsel_launch::CallSource;
-                    let source = match &param.binding {
-                        LaunchBinding::DelegatedPlaces(_) | LaunchBinding::Hub(Some(_)) => {
-                            CallSource::ClassChild
-                        }
-                        LaunchBinding::ChildCall(Some((manager, _))) => CallSource::OwningHub {
-                            manager: manager.clone(),
-                        },
-                        _ => return None,
-                    };
-                    Some(hirsel_launch::CalledSlot {
-                        position,
-                        name: param.name.clone(),
-                        source,
-                    })
+    uses_stream.then(|| hirsel_launch::PlacesService {
+        seed: parameters
+            .iter()
+            .any(|p| p.kind() == GrantKind::Seed && p.is_granted()),
+        called: (0u64..)
+            .zip(parameters)
+            .filter_map(|(position, param)| {
+                use hirsel_core_net::LaunchBinding;
+                use hirsel_launch::CallSource;
+                let source = match &param.binding {
+                    LaunchBinding::DelegatedPlaces(_) | LaunchBinding::Hub(Some(_)) => {
+                        CallSource::ClassChild
+                    }
+                    LaunchBinding::ChildCall(Some((manager, _))) => CallSource::OwningHub {
+                        manager: manager.clone(),
+                    },
+                    _ => return None,
+                };
+                Some(hirsel_launch::CalledSlot {
+                    position,
+                    name: param.name.clone(),
+                    source,
                 })
-                .collect(),
-            params: (0u64..)
-                .zip(parameters)
-                .filter(|(_, requirement)| {
-                    matches!(requirement.binding, hirsel_core_net::LaunchBinding::Places)
-                })
-                .map(|(position, requirement)| (position, requirement.name.clone()))
-                .collect(),
-        })
+            })
+            .collect(),
+        params: (0u64..)
+            .zip(parameters)
+            .filter(|(_, requirement)| {
+                matches!(requirement.binding, hirsel_core_net::LaunchBinding::Places)
+            })
+            .map(|(position, requirement)| (position, requirement.name.clone()))
+            .collect(),
+    })
 }
 
 pub(super) fn emit(
@@ -146,7 +146,7 @@ pub(super) fn emit(
         let services = Services {
             resolver: ceiling,
             compiler: plan.designates_compiler(),
-            places: places(plan.parameters),
+            places: places(plan.parameters, plan.uses_places_stream()),
         };
         if services.compiler || services.needs_places() || services.resolver.needed() {
             serde_json::to_writer(&mut bytes, &services).map_err(error)?;

@@ -181,12 +181,12 @@ impl ExecutionGrants {
         if let Some(kind) = DEDICATED.into_iter().find(|&kind| plan.has_kind(kind)) {
             return Err(ExecutionRefusal::Kind(kind as u8));
         }
-        // As for a dedicated child, a `places` stream comes only with a grant that uses it.
+        // As for a dedicated child, a `places` stream comes only to a plan that takes it.
         let places = scope.places.is_some();
-        if places && !plan.parameters.iter().any(|p| p.uses_places_stream()) {
+        if places && !plan.uses_places_stream() {
             return Err(ExecutionRefusal::Startup(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a places stream, but no grant that uses it",
+                "a places stream, but the plan does not take it",
             )));
         }
         let directories: Vec<String> = plan

@@ -59,6 +59,7 @@ fn pre_a1_runner_child_is_refused_before_serving() {
             root_limit: 1,
             n_place: 1,
             exit_status: false,
+            accepts_place_links: false,
             sizing: None,
             grants: vec![],
         },

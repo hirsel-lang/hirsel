@@ -549,6 +549,16 @@ pub(super) fn check_bindings(
         .body
         .expect("walked entry body");
     check_launch(recipe, entry_body, bodies, entry_candidate, budget)?;
+    // HC-6: the launcher passes the `places` stream to a run that accepts same-host
+    // links, so the recipe's fact must be the closure's.
+    let accepts_place_links = identities
+        .keys()
+        .any(|identity| identity.definition.is_core("places.accept"));
+    if recipe.launch.accepts_place_links != accepts_place_links {
+        return Err(AdmissionError::Binding(
+            "place link acceptance differs from the closure",
+        ));
+    }
     let backend = recipe.launch.backend;
     if !semantics.supports_target(backend, &recipe.launch.target) {
         return Err(AdmissionError::Unsupported("native backend target"));

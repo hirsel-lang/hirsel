@@ -245,10 +245,24 @@ pub struct LaunchPlan {
     pub env_patterns: Option<EnvPatterns>,
     pub root_limit: u64,
     pub place_allowance: Option<u64>,
+    /// The closure reaches `places.accept` (host operation 228), so the run takes the
+    /// launcher's `places` stream for the links offered to it even without a grant
+    /// that uses the stream.
+    pub accepts_place_links: bool,
     pub target: String,
 }
 
 impl LaunchPlan {
+    /// Whether the run takes the launcher's `places` stream: a grant uses it, or the
+    /// closure accepts same-host links.
+    pub fn uses_places_stream(&self) -> bool {
+        self.accepts_place_links
+            || self
+                .parameters
+                .iter()
+                .any(LaunchParameter::uses_places_stream)
+    }
+
     /// Derive the runtime `OsConfig.grant_mask` bitmask from the bound parameters.
     pub fn grant_mask(&self) -> u64 {
         derived_grant_mask(&self.parameters)

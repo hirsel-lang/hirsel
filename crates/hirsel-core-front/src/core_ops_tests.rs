@@ -193,6 +193,15 @@ fn halves(take s: Socket) { let (r, w) = net.split(take s) }
 fn read(mut r: ReadHalf, mut b: Bytes, c: Clock) waits { let _ = host.recv_bounded(mut r, mut b, 1, At(c, 1)) }
 fn write(mut w: WriteHalf, b: Bytes) waits { let _ = host.send_pair(mut w, b, string.as_bytes(""), Never) }
 fn accepting(mut l: Listener) waits { let _ = host.accept(mut l, Never) }
+fn linked(a: Args) waits {
+    match places.accept(a) {
+        Ok(inbound) => match places.recv(inbound.wire) {
+            Ok(frame) => { let _ = places.send(inbound.wire, frame) },
+            _ => {},
+        },
+        _ => {},
+    }
+}
 "#,
     );
     let p = Program::declare(&index, &modules);

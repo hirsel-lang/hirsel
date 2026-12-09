@@ -176,6 +176,11 @@ pub struct NativeOptions {
     /// `build.workers`: standalone executable unit pool worker count, or `None` to derive `max(1, C - P)`.
     pub workers: Option<u32>,
     pub place_allowance: Option<u64>,
+    /// The release recipe's `accepts_place_links`: the closure reaches `places.accept`
+    /// (host operation 228), so the launch plan takes the `places` stream for the links
+    /// offered to the run. A development build's plan decides it from its reached
+    /// instances (`native_entry::reached_launch_plan`).
+    pub accepts_place_links: bool,
     pub instance_limit: usize,
     pub directories: Vec<String>,
     pub grant_mask: u64,
@@ -334,6 +339,7 @@ impl NativeOptions {
             stack_reserve: hirsel_core_layout::stack::RESERVATION,
             workers: None,
             place_allowance: None,
+            accepts_place_links: false,
             instance_limit: DEFAULT_INSTANCE_LIMIT,
             recording: false,
             store_teardown: false,

@@ -63,6 +63,7 @@ impl Fixture {
                     root_limit: 1024,
                     n_place: 0,
                     exit_status: false,
+                    accepts_place_links: false,
                     sizing: None,
                     grants: vec![],
                 },

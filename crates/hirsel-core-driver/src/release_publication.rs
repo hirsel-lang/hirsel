@@ -626,6 +626,9 @@ impl CheckProduct {
             root_limit,
             n_place,
             exit_status: decl.exit,
+            accepts_place_links: crate::native_entry::accepts_place_links(
+                addresses.keys().map(|instance| &instance.definition),
+            ),
             sizing: options
                 .sizing
                 .as_ref()

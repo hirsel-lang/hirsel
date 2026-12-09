@@ -505,10 +505,11 @@ impl StagedObjectBuild {
         }
         crate::working_sets::settle_for_link();
 
-        let launch = crate::native_entry::launch_plan(
+        let launch = crate::native_entry::reached_launch_plan(
             &self.entry.to_string(),
             &self.entry_abi.parameters,
             &self.options,
+            &instances,
         )?;
         let entry_plan = crate::native_entry::Plan::new(
             Identity::plain(self.entry.clone()).symbol(),

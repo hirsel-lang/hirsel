@@ -448,10 +448,11 @@ pub unsafe extern "C" fn hirsel_core_place_link_recv(
 /// `Gone` (3) once the stream closed.
 ///
 /// # Safety
-/// The execution lends an empty accept carrier.
+/// The execution passes its own Args and lends an empty accept carrier.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_place_link_accept(
     context: *mut Context,
+    _args: u64,
     output: *mut Buffer,
     site: u64,
 ) -> Outcome {

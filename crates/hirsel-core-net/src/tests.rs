@@ -249,6 +249,7 @@ fn secret_grant_policy_grammar() {
         env_patterns: None,
         root_limit: 0,
         place_allowance: None,
+        accepts_place_links: false,
         target: String::new(),
     };
     assert_eq!(

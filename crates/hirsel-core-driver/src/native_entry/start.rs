@@ -166,10 +166,7 @@ pub(super) fn emit(
         plan.replay.is_none() && uses.reads_secret && grant_mask & GrantKind::Stdin.bit() != 0,
         "hirsel_core_os_stdin_secret_ops",
     )?;
-    let places_ops = table(
-        plan.parameters.iter().any(|r| r.uses_places_stream()),
-        "hirsel_core_os_places_ops",
-    )?;
+    let places_ops = table(plan.uses_places_stream(), "hirsel_core_os_places_ops")?;
     let place_ops = table(plan.place, "hirsel_core_os_place_ops")?;
     let revision = f
         .object

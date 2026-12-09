@@ -57,6 +57,7 @@ fn checked_snapshot_preserves_recipes_control_flow_and_sites() {
         root_limit: 4096,
         n_place: 512,
         exit_status: false,
+        accepts_place_links: false,
         sizing: None,
         grants: vec![GrantBinding {
             ordinal: 0,

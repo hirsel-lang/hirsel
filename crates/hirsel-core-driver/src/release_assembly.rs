@@ -17,6 +17,7 @@ pub(super) fn launch_options(
         wire::Backend::Llvm => Backend::Llvm,
     };
     options.root_limit = recipe.launch.root_limit;
+    options.accepts_place_links = recipe.launch.accepts_place_links;
     options.default_place_root = None;
     options.directories.clear();
     options.loader_pools.clear();
@@ -417,6 +418,7 @@ impl Publication {
     ) -> Result<BuildProduct, NativeStop> {
         let mut options = options.clone();
         options.place_allowance = self.reaches_place().then_some(self.recipe.launch.n_place);
+        options.accepts_place_links = self.recipe.launch.accepts_place_links;
         self.assemble_image(&options, counters, library)
     }
 

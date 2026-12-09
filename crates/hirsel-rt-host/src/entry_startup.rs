@@ -438,9 +438,10 @@ pub unsafe fn report_startup(error: StartupError, stderr: i32, names: *const Vie
 /// Own the descriptor a launch passed for an inherited slot, and keep it from
 /// the run's children. A slot the launch did not pass is EBADF.
 /// Receives the launcher's `places` stream. The driver links these operations
-/// only into a build with a Places or Seed grant.
+/// only into a build whose launch plan takes the stream: a grant that uses it, or
+/// a closure that accepts same-host links (`LaunchPlan::uses_places_stream`).
 pub struct PlacesOperations {
-    pub(crate) receive: fn(&[Requirement]) -> Result<Option<OwnedFd>, StartupError>,
+    pub(crate) receive: fn() -> Result<Option<OwnedFd>, StartupError>,
     /// Starts the client over the received stream.
     pub(crate) start: fn(
         OwnedFd,
@@ -455,7 +456,7 @@ pub static hirsel_core_os_places_ops: PlacesOperations = PlacesOperations {
     start: crate::places::start,
 };
 
-/// A build without a Places or Seed grant refuses a `places` carrier.
+/// A build that does not take the `places` stream refuses its carrier.
 pub(crate) fn refuse_unused_places() -> Result<Option<OwnedFd>, StartupError> {
     match std::env::var_os(hirsel_core_ids::launch::PLACES_ENV) {
         Some(_) => Err(unused_places()),
@@ -466,20 +467,17 @@ pub(crate) fn refuse_unused_places() -> Result<Option<OwnedFd>, StartupError> {
 fn unused_places() -> StartupError {
     StartupError::Malformed(
         LauncherService::Places,
-        "HIRSEL_PLACES is set, but this program has no grant that uses it",
+        "HIRSEL_PLACES is set, but this program does not take the places stream",
     )
 }
 
-/// The launcher's `places` stream (`HIRSEL_PLACES`), taken only for a run
-/// whose grants use it. A present but malformed carrier refuses startup.
-fn receive_places(requirements: &[Requirement]) -> Result<Option<OwnedFd>, StartupError> {
+/// The launcher's `places` stream (`HIRSEL_PLACES`), received only by a build
+/// linked with these operations. A present but malformed carrier refuses startup.
+fn receive_places() -> Result<Option<OwnedFd>, StartupError> {
     let Some(value) = std::env::var_os(hirsel_core_ids::launch::PLACES_ENV) else {
         return Ok(None);
     };
     let malformed = |detail| StartupError::Malformed(LauncherService::Places, detail);
-    if !requirements.iter().any(|r| r.uses_places_stream()) {
-        return Err(unused_places());
-    }
     let fd = value
         .to_str()
         .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))

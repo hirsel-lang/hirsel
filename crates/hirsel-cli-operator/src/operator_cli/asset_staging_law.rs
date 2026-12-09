@@ -96,6 +96,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
             root_limit: 1,
             n_place: 1,
             exit_status: false,
+            accepts_place_links: false,
             sizing: None,
             grants: vec![],
         },

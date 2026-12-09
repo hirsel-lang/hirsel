@@ -203,6 +203,7 @@ pub fn test_options(options: &NativeOptions) -> impl Serialize + '_ {
         recording: _,
         replay: _,
         place_allowance: _,
+        accepts_place_links: _,
         default_place_root: _,
         entry_providers: _,
         // The test runner binds a test's Sim providers into its grant mask and
