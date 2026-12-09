@@ -13,7 +13,8 @@ No lane commits a generated file, so no rebase can conflict on one
 - **Build inputs are gitignored and generated on demand.** `sync.py` writes the
   root and `third-party/` `BUCK`, `third-party/Cargo.{toml,lock}` and `lib.rs`,
   `exec_sizes.bzl`, `test_sizes.bzl`, `workspace-metadata.json` and
-  `tools/native-toolchain/pins.bzl`. `prepare.py` generates stale inputs on RE.
+  `tools/native-toolchain/pins.bzl`. `prepare.py` generates stale inputs on RE, where
+  the action cache serves a fresh checkout; `sync.py` regenerates them on this host.
   Generation has two parts, third-party dependencies
   (Cargo metadata, then Reindeer) and the first-party inventory (Cargo
   metadata, then source inspection), and a stamp in `.buck2/` records each

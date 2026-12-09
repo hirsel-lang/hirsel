@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Guard build/test entry before handing the original arguments to pinned Buck2."""
+import fcntl
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -12,6 +15,8 @@ VALUE_OPTIONS = {'--isolation-dir', '-v', '--verbose', '--oncall', '--client-met
                  '--setting', '--agent-context'}
 TOOLCHAIN_TARGETS = {'//:hirsel-toolchain', 'root//:hirsel-toolchain', ':hirsel-toolchain'}
 HEX_LOWER = set('0123456789abcdef')
+# The installed Kiln executor's manifest, as the remote-execution hook finds it first.
+KILN_MANIFEST = '/opt/kiln-executor/current/manifest.env'
 
 
 def command_position(arguments):
@@ -128,6 +133,45 @@ def explain_llvm_bootstrap_failure(llvm, output, wanted):
     return f'LLVM tree {output} failed the private-inode check'
 
 
+def kiln_runtimes(root):
+    """(configured, installed): the Kiln runtime fingerprint `.buckconfig.local` asks workers for and
+    the one the installed executor manifest names, or None when this checkout or host has none."""
+    manifest = Path(os.environ.get('KILN_EXECUTOR_MANIFEST') or KILN_MANIFEST)
+    try:
+        config = (root / '.buckconfig.local').read_text()
+        installed = re.search(r'(?m)^RUNTIME_FINGERPRINT=(\S+)$', manifest.read_text())
+    except (OSError, UnicodeError):
+        return None
+    configured = re.search(r'\bkiln_executor_runtime=([^\s,]+)', config)
+    return (configured[1], installed[1]) if configured and installed else None
+
+
+def refresh_stale_runtime(root):
+    """Re-prepare a checkout whose remote configuration names a Kiln runtime the installed executor
+    no longer runs: its actions would match no worker. prepare.py reruns the hook and restarts the
+    daemon when the configuration changes. A checkout being prepared right now is left to that run."""
+    runtimes = kiln_runtimes(root)
+    if not runtimes or runtimes[0] == runtimes[1]:
+        return
+    try:
+        descriptor = os.open(root / '.buck2/prepare.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(descriptor)
+        return
+    os.close(descriptor)
+    print(f'buck2: .buckconfig.local names Kiln runtime {runtimes[0]}, the executor runs {runtimes[1]}; '
+          'running tools/buck2/prepare.py', file=sys.stderr, flush=True)
+    subprocess.run([sys.executable, str(root / 'tools/buck2/prepare.py')], cwd=root, stdout=sys.stderr)
+    runtimes = kiln_runtimes(root)
+    if runtimes and runtimes[0] != runtimes[1]:
+        print(f'buck2: .buckconfig.local still names Kiln runtime {runtimes[0]}; remote actions may match no worker',
+              file=sys.stderr, flush=True)
+
+
 def main():
     if command(sys.argv[1:]) in ('build', 'test'):
         import generated
@@ -151,6 +195,7 @@ def main():
             sys.exit(f'buck2: {problem}; run python3 tools/buck2/prepare.py')
         if generated.stale(ROOT):
             sys.exit('buck2: generated inputs are stale; run python3 tools/buck2/sync.py --if-stale')
+        refresh_stale_runtime(ROOT)
     import bootstrap_store
     pins = json.loads((ROOT / 'tools/buck2/pins.json').read_text())
     pin = bootstrap_store.host_pin(pins, 'buck2')['executable_sha256']

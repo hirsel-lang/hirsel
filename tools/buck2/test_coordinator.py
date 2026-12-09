@@ -11,7 +11,7 @@ import sys
 import time
 
 
-LOCAL_CPUS = 4
+LOCAL_CPUS = 8
 LOCAL_MEMORY_KIB = 8 * 1024 * 1024
 REMOTE_LIMIT = 32
 QUEUE_SECONDS = 900

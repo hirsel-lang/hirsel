@@ -29,7 +29,11 @@ Either part writes an output only when its bytes change.
 
 Without flags, sync.py regenerates both parts. `--if-stale` regenerates only
 the parts whose outputs are missing or edited or whose inputs read differently
-since they were generated. Both also update the committed Apple target records.
+since they were generated. Generation runs on this host with the pinned Rust
+toolchain and Reindeer that prepare.py installed, in every execution mode, so
+a Rust source edit reruns only the first-party inventory, in seconds. prepare.py
+generates a fresh checkout's inputs on RE instead, where the action cache
+serves a tree another checkout already prepared. Both also update the committed Apple target records.
 `--check` refuses stale Apple records and regenerates stale gitignored parts.
 """
 
@@ -676,9 +680,6 @@ def main() -> int:
                         help="fail on every production test feature, including the explicitly recorded baseline leaks")
     args = parser.parse_args()
     prepare.configure_test_executor(ROOT)
-    if prepare.is_remote(ROOT / ".buckconfig.local"):
-        from remote_prepare import sync
-        return sync(args, sys.argv[1:])
     apple_records.sync(ROOT, args.check)
     if not REINDEER.is_file():
         raise SystemExit("Reindeer is missing. Run `python3 tools/buck2/prepare.py`.")

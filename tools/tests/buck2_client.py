@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """The installed Buck entry point refuses stale inventories before invoking the pinned Buck client."""
+import fcntl
 import hashlib
 import json
 import os
@@ -147,6 +148,37 @@ class BuckClient(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn('python3 tools/buck2/prepare.py', result.stderr)
             self.assertFalse(self.called.exists())
+
+    def test_a_runtime_the_executor_no_longer_runs_is_reprepared_before_buck(self):
+        """A warm checkout reused across a Kiln executor upgrade asks workers for the old runtime and
+        matches none; the guard re-prepares it, unless a preparation holding the lock is running."""
+        manifest = self.root / 'manifest.env'
+        manifest.write_text('# the installed executor\nRUNTIME_FINGERPRINT=kiln-runtime-new\n')
+        local = self.root / '.buckconfig.local'
+        prepared = self.root / 'prepared'
+        # prepare.py reruns the hook, which writes the installed runtime.
+        (self.root / 'tools/buck2/prepare.py').write_text(
+            'from pathlib import Path\n'
+            f'Path({str(prepared)!r}).touch()\n'
+            f'Path({str(local)!r}).write_text("[hirsel]\\nremote_properties = kiln_executor_runtime=kiln-runtime-new\\n")\n')
+        env = dict(os.environ, KILN_EXECUTOR_MANIFEST=str(manifest))
+        for configured, held, reprepared in (('kiln-runtime-new', False, False), ('kiln-runtime-old', True, False),
+                                             ('kiln-runtime-old', False, True)):
+            with self.subTest(configured=configured, held=held):
+                prepared.unlink(missing_ok=True)
+                local.write_text(f'[hirsel]\nremote_properties = kiln_executor_runtime={configured},cpu_class=fast\n')
+                lock = os.open(self.root / '.buck2/prepare.lock', os.O_CREAT | os.O_RDWR)
+                try:
+                    if held:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                    result = subprocess.run([str(self.client), 'build', '//:target'], cwd=self.root, env=env,
+                                            capture_output=True, text=True)
+                finally:
+                    os.close(lock)
+                self.assertEqual(result.returncode, 17, result.stderr)
+                self.assertEqual(self.called.read_text().splitlines(), ['build', '//:target'])
+                self.assertEqual(prepared.exists(), reprepared, result.stderr)
+                self.assertEqual('kiln-runtime-new' in local.read_text(), not held)
 
     def test_bootstrap_failure_names_the_path_or_pin(self):
         for required in self.required_paths:

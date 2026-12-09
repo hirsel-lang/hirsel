@@ -247,14 +247,3 @@ def run(executable, env, *, destination=None, sync=None):
     finally:
         shutil.rmtree(scratch)
 
-
-def sync(args, arguments):
-    try:
-        with bootstrap.preparation_lock(ROOT / '.buck2'):
-            if (args.if_stale or args.check) and not args.strict_production_features and generated.current(ROOT):
-                return 0
-            executable = ROOT / f'.buck2/bin/buck2-{bootstrap.PIN["executable_sha256"]}'
-            run(executable, rust_environment.environment(ROOT), sync=arguments)
-    except (ValueError, OSError, subprocess.CalledProcessError) as error:
-        raise SystemExit(f'RE sync: {error}') from error
-    return 0
