@@ -682,3 +682,214 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
         )
     );
 }
+
+/// G-131 Amendment v1.3 §3.2 (registration fence): a `0c` whose holder is withdrawing
+/// answers `5` (`Unavailable`) and writes no `81` to the withdrawing holder, and a cutover
+/// between two `0c`s hands the second the new registration on the new holder.
+#[test]
+fn withdrawing_holder_refuses_link_and_cutover_hands_new_registration() {
+    use super::super::front::Fronts;
+    use super::{ChildNotice, Conn, Event, Minted, PlacesStream, UNAVAILABLE};
+    use crate::launcher::{
+        ready::Readiness,
+        session::{Child, Group, Role},
+    };
+    use hirsel_core_ids::launch::exchange::{self, Exchange, LinkSource, Message};
+    use std::{
+        io::{Read, Write},
+        num::NonZeroU64,
+        os::unix::net::UnixStream,
+    };
+
+    let poll = Readiness::new().unwrap();
+    let stream = |grants| {
+        let (client, server) = UnixStream::pair().unwrap();
+        (
+            client,
+            PlacesStream::new(Conn::new(&poll, server).unwrap(), grants),
+        )
+    };
+    let caller = Child {
+        group: Group {
+            name: "hub".into(),
+            incarnation: 1,
+        },
+        role: Role::Serving(1),
+    };
+    let target_group = Group {
+        name: format!("c{}", "b".repeat(40)),
+        incarnation: 2,
+    };
+    let holder_old = Child {
+        group: target_group.clone(),
+        role: Role::Serving(1),
+    };
+    let holder_new = Child {
+        group: target_group.clone(),
+        role: Role::Serving(2),
+    };
+
+    let (mut caller_client, mut caller_stream) = stream(hirsel_launch::PlacesService {
+        params: vec![(3, "items".into())],
+        called: Vec::new(),
+        seed: false,
+    });
+    let (mut holder_old_client, mut holder_old_stream) = stream(hirsel_launch::PlacesService {
+        params: Vec::new(),
+        called: Vec::new(),
+        seed: false,
+    });
+    let (holder_new_client, mut holder_new_stream) = stream(hirsel_launch::PlacesService {
+        params: Vec::new(),
+        called: Vec::new(),
+        seed: false,
+    });
+
+    let mut fronts = Fronts::default();
+
+    let link_frame = |id: u64| {
+        let birth = [b'c'; 41];
+        let tail = [&3u64.to_le_bytes()[..], &[0; 16], &[0]].concat();
+        Exchange {
+            id: NonZeroU64::new(id).unwrap(),
+            message: Message::Link {
+                timeout_ms: 2500,
+                birth: &birth,
+                base: b"ws://h/p",
+                tail: &tail,
+            },
+        }
+        .encode()
+        .unwrap()
+    };
+    let answer_frame = |id: u64, reply: &[u8]| {
+        Exchange {
+            id: NonZeroU64::new(id).unwrap(),
+            message: Message::Answer(reply),
+        }
+        .encode()
+        .unwrap()
+    };
+    let mint = |fronts: &Fronts,
+                old: &mut PlacesStream,
+                new: &mut PlacesStream,
+                registration: u64|
+     -> Minted {
+        let Some(holder) = fronts.holder(registration) else {
+            return Minted::Refused(UNAVAILABLE);
+        };
+        if holder == &holder_old {
+            old.offer_link(registration, false, LinkSource::Hub)
+        } else if holder == &holder_new {
+            new.offer_link(registration, false, LinkSource::Hub)
+        } else {
+            Minted::Refused(UNAVAILABLE)
+        }
+    };
+
+    // 1. Holder under registration 7 is withdrawing: `0c` answers `5` (`Unavailable`)
+    //    and writes no `81` to the withdrawing holder.
+    fronts.set_accepting(target_group.clone(), 7, holder_old.clone(), true);
+
+    caller_client.write_all(&link_frame(1)).unwrap();
+    let mut notices = Vec::new();
+    caller_stream.read(&caller, &mut notices);
+    let [ChildNotice::Event(Event::PlacesAsked(_, n1, _, _))] = &notices[..] else {
+        panic!("first 0c must reach the host")
+    };
+    let n1 = *n1;
+    notices.clear();
+
+    let scoped1 = caller_stream
+        .answered(&caller, n1, &[0], &mut Vec::new())
+        .unwrap();
+    assert_eq!(scoped1.n, n1);
+    caller_stream.direct(&caller, n1, Some(101), &mut Vec::new());
+    let local1 = caller_stream
+        .linked(
+            &caller,
+            n1,
+            101,
+            &[&[0, 1][..], &7u64.to_le_bytes()].concat(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+    let minted1 = mint(
+        &fronts,
+        &mut holder_old_stream,
+        &mut holder_new_stream,
+        local1.registration,
+    );
+    caller_stream.answer_link(&local1, minted1);
+    caller_stream.read(&caller, &mut notices);
+
+    let (reply1, fds1) = heard_with_rights(&caller_client);
+    assert!(fds1.is_empty());
+    assert_eq!(reply1, answer_frame(1, &[5]));
+
+    holder_old_client.set_nonblocking(true).unwrap();
+    assert_eq!(
+        holder_old_client.read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "withdrawing holder must receive no 81 offer"
+    );
+
+    // 2. Cutover attaches the new generation under registration 8: a stale `7` is still
+    //    refused, and a second `0c` resolving to `8` delivers `81` to the new holder.
+    fronts.set_accepting(target_group, 8, holder_new.clone(), false);
+    assert!(fronts.holder(7).is_none());
+    assert_eq!(fronts.holder(8), Some(&holder_new));
+
+    caller_client.write_all(&link_frame(2)).unwrap();
+    caller_stream.read(&caller, &mut notices);
+    let [ChildNotice::Event(Event::PlacesAsked(_, n2, _, _))] = &notices[..] else {
+        panic!("second 0c must reach the host")
+    };
+    let n2 = *n2;
+
+    let scoped2 = caller_stream
+        .answered(&caller, n2, &[0], &mut Vec::new())
+        .unwrap();
+    assert_eq!(scoped2.n, n2);
+    caller_stream.direct(&caller, n2, Some(102), &mut Vec::new());
+    let local2 = caller_stream
+        .linked(
+            &caller,
+            n2,
+            102,
+            &[&[0, 1][..], &8u64.to_le_bytes()].concat(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+    let minted2 = mint(
+        &fronts,
+        &mut holder_old_stream,
+        &mut holder_new_stream,
+        local2.registration,
+    );
+    caller_stream.answer_link(&local2, minted2);
+    caller_stream.read(&caller, &mut notices);
+
+    let (offer2, offer_fds) = heard_with_rights(&holder_new_client);
+    assert_eq!(offer_fds.len(), 1);
+    assert_eq!(
+        Exchange::decode(&offer2[8..]).unwrap().message,
+        Message::Offer {
+            kind: exchange::LinkKind::Wire,
+            carrier: exchange::Carrier::Tier1,
+            registration: 8,
+            source: LinkSource::Hub,
+        }
+    );
+    let (reply2, reply_fds) = heard_with_rights(&caller_client);
+    assert_eq!(reply_fds.len(), 1);
+    assert_eq!(
+        reply2,
+        answer_frame(2, &[&[0, 2][..], &8u64.to_le_bytes()].concat())
+    );
+    assert_eq!(
+        holder_old_client.read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "old holder must still receive no 81 offer after cutover"
+    );
+}

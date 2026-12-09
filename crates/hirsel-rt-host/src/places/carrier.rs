@@ -20,7 +20,7 @@ use std::{
 
 /// The largest frame either tier carries; a longer Tier 1 record breaks the link.
 pub(super) const FRAME_LIMIT: usize = 1 << 24;
-/// Frames one direction holds before `send` answers `Busy`.
+/// Frames one direction holds before `send` parks.
 const QUEUE_LIMIT: usize = 256;
 const GONE: u8 = 3;
 const BUSY: u8 = 10;
@@ -34,12 +34,26 @@ struct QueueState {
     closed: bool,
     /// The one task parked on an empty queue; it is woken, never handed a frame.
     waiter: Option<Waiter>,
+    /// The one task parked on a full queue; it is woken, never takes ownership of the frame.
+    send_waiter: Option<Waiter>,
 }
 
 /// One direction of a link.
 pub(super) struct Queue {
     state: Mutex<QueueState>,
     ready: Condvar,
+}
+
+/// What a send finds.
+pub(super) enum Pushed {
+    /// The frame was queued.
+    Queued,
+    /// Closed: the peer is gone.
+    Closed,
+    /// Full; the waiter is parked until room opens or the queue closes.
+    Parked(Vec<u8>),
+    /// Another send already waits on this end.
+    Busy,
 }
 
 /// What a receive finds.
@@ -60,6 +74,7 @@ impl Queue {
                 frames: VecDeque::new(),
                 closed: false,
                 waiter: None,
+                send_waiter: None,
             }),
             ready: Condvar::new(),
         })
@@ -76,7 +91,15 @@ impl Queue {
         self.ready.notify_all();
     }
 
-    /// Queue one frame toward the peer: `Gone` once closed, `Busy` when full.
+    fn wake_sender(&self, state: &mut QueueState) {
+        if let Some(waiter) = state.send_waiter.take() {
+            waiter.finish((0, Vec::new()));
+        }
+        self.ready.notify_all();
+    }
+
+    /// Queue one frame toward the peer without parking: `Gone` once closed, `Busy` when full.
+    #[cfg(feature = "unit-check")]
     pub(super) fn push(&self, frame: Vec<u8>) -> Result<(), u8> {
         let mut state = self.lock();
         if state.closed {
@@ -90,12 +113,31 @@ impl Queue {
         Ok(())
     }
 
+    /// Queue one frame toward the peer, or park `waiter` when full until room opens or
+    /// the queue closes. A second send while one is already parked answers `Busy`.
+    pub(super) fn push_or_park(&self, frame: Vec<u8>, waiter: impl FnOnce() -> Waiter) -> Pushed {
+        let mut state = self.lock();
+        if state.closed {
+            return Pushed::Closed;
+        }
+        if state.frames.len() < QUEUE_LIMIT {
+            state.frames.push_back(frame);
+            self.wake(&mut state);
+            return Pushed::Queued;
+        }
+        if state.send_waiter.is_some() {
+            return Pushed::Busy;
+        }
+        state.send_waiter = Some(waiter());
+        Pushed::Parked(frame)
+    }
+
     /// Take the oldest frame, or park `waiter` until one arrives. Frames queued before
     /// the close are still delivered.
     pub(super) fn take(&self, waiter: impl FnOnce() -> Waiter) -> Taken {
         let mut state = self.lock();
         if let Some(frame) = state.frames.pop_front() {
-            self.ready.notify_all();
+            self.wake_sender(&mut state);
             return Taken::Frame(frame);
         }
         if state.closed {
@@ -108,8 +150,8 @@ impl Queue {
         Taken::Parked
     }
 
-    /// The task parked on `completion` stopped waiting; its frames stay queued, and a task
-    /// that parked after it keeps its place.
+    /// The task parked on `completion` stopped waiting to receive; its frames stay queued,
+    /// and a task that parked after it keeps its place.
     pub(super) fn unpark(&self, completion: &Arc<super::Completion>) {
         let mut state = self.lock();
         if state
@@ -121,10 +163,24 @@ impl Queue {
         }
     }
 
+    /// The task parked on `completion` stopped waiting to send; no frame is queued, and
+    /// a task that parked after it keeps its place.
+    pub(super) fn unpark_send(&self, completion: &Arc<super::Completion>) {
+        let mut state = self.lock();
+        if state
+            .send_waiter
+            .as_ref()
+            .is_some_and(|w| Arc::ptr_eq(&w.completion, completion))
+        {
+            state.send_waiter = None;
+        }
+    }
+
     pub(super) fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
         self.wake(&mut state);
+        self.wake_sender(&mut state);
     }
 
     /// A pump thread's push: wait for room rather than refuse. False once closed.
@@ -151,7 +207,7 @@ impl Queue {
         let mut state = self.lock();
         loop {
             if let Some(frame) = state.frames.pop_front() {
-                self.ready.notify_all();
+                self.wake_sender(&mut state);
                 return Some(frame);
             }
             if state.closed {

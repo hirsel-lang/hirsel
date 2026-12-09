@@ -28,25 +28,34 @@ use std::{
 
 pub(super) unsafe extern "C" fn nop_diag(_: *mut u8, _: *const u8, _: usize) {}
 
-unsafe extern "C" fn test_wait(_: *mut u8, _: *mut Request, _: u64) -> Wait {
+pub(super) unsafe extern "C" fn test_wait(_: *mut u8, _: *mut Request, _: u64) -> Wait {
     Wait::default()
 }
 
-unsafe extern "C" fn test_abort(_: *mut u8, request: *mut Request, _: u64, _: u8) -> Outcome {
+pub(super) unsafe extern "C" fn test_abort(
+    _: *mut u8,
+    request: *mut Request,
+    _: u64,
+    _: u8,
+) -> Outcome {
     if unsafe { (*request).operation } == PLACES_CALL {
         return unsafe { super::abort(&mut *request) };
     }
     Outcome::default()
 }
 
-unsafe extern "C" fn test_deliver(_: *mut u8, _: *mut Request, outcome: Outcome) -> Outcome {
+pub(super) unsafe extern "C" fn test_deliver(
+    _: *mut u8,
+    _: *mut Request,
+    outcome: Outcome,
+) -> Outcome {
     outcome
 }
 
 /// Synchronous test provider for `PLACES_CALL` and `RESOLVE`: drives parked `PLACES_CALL`
 /// steps to completion by waiting on their `Completion` slot, and resolves any host name
 /// to `127.0.0.1` for `Net` rule tests.
-unsafe extern "C" fn test_issue(_: *mut u8, request: *mut Request, token: u64) -> Step {
+pub(super) unsafe extern "C" fn test_issue(_: *mut u8, request: *mut Request, token: u64) -> Step {
     let op = unsafe { (*request).operation };
     if op == RESOLVE {
         let buf = unsafe { &mut (*request).buffer };

@@ -396,8 +396,9 @@ unsafe fn issue(
     unsafe { crate::provider::hirsel_core_host(context, provider, &mut row) }
 }
 
-/// Queue one frame toward the peer: 0, `Gone` (3) on an unissued or closed link, or
-/// `Busy` (10) while the peer has not drained earlier frames.
+/// Queue one frame toward the peer: 0 once queued (parking while the outbound queue is
+/// full), `Gone` (3) on an unissued or closed link, or `Busy` (10) on an oversize frame
+/// or while another send already waits on this link.
 ///
 /// # Safety
 /// The execution owns the link and borrows the frame.
@@ -406,10 +407,13 @@ pub unsafe extern "C" fn hirsel_core_place_link_send(
     context: *mut Context,
     link: u64,
     frame: *const View,
-    _site: u64,
+    site: u64,
 ) -> Outcome {
     unsafe {
-        let Some(end) = service(context).and_then(|(d, _)| d.service.end(link)) else {
+        let Some((d, provider)) = service(context) else {
+            return status(GONE);
+        };
+        let Some(end) = d.service.end(link) else {
             return status(GONE);
         };
         if end.is_closed(carrier::CLOSE_OUT) {
@@ -419,10 +423,8 @@ pub unsafe extern "C" fn hirsel_core_place_link_send(
         if frame.len() > carrier::FRAME_LIMIT {
             return status(BUSY);
         }
-        match end.outbound.push(frame.to_vec()) {
-            Ok(()) => status(OK),
-            Err(value) => status(value),
-        }
+        let mut call = Call::new(Outgoing::Send(end, frame.to_vec()));
+        issue(context, d, provider, &mut call, site)
     }
 }
 

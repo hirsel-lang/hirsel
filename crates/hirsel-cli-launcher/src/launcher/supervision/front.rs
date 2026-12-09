@@ -66,6 +66,24 @@ impl Fronts {
     pub(super) fn unlink(&mut self, ticket: u64) -> Option<(Child, u64)> {
         self.links.remove(&ticket)
     }
+
+    #[cfg(test)]
+    pub(super) fn set_accepting(
+        &mut self,
+        group: Group,
+        transfer: u64,
+        child: Child,
+        withdrawing: bool,
+    ) {
+        self.accepting.insert(
+            group,
+            Accepting {
+                transfer,
+                child,
+                withdrawing,
+            },
+        );
+    }
 }
 
 impl ChildSupervisor {
@@ -219,6 +237,37 @@ impl ChildSupervisor {
         {
             ingress.withdraw(held.transfer);
             held.withdrawing = true;
+        }
+    }
+
+    /// Withdraw `group`'s Front and stop every live, pending or queued child of `group`
+    /// so retiring or closing never leaves a run alive and unregistered (G-131 v1.3 D-9).
+    pub(super) fn withdraw_and_stop(&mut self, group: &Group) {
+        self.withdraw_front(group);
+        let mut live = Vec::new();
+        for (child, kept) in &self.children {
+            if &child.group == group && kept.process.is_some() && !live.contains(child) {
+                live.push(child.clone());
+            }
+        }
+        for child in self.pending.keys().chain(self.start_queue.keys()) {
+            if &child.group == group && !live.contains(child) {
+                live.push(child.clone());
+            }
+        }
+        for pack in self.named_packs.values() {
+            for child in pack.starting.keys().chain(pack.serving.iter()) {
+                if &child.group == group && !live.contains(child) {
+                    live.push(child.clone());
+                }
+            }
+        }
+        for child in live {
+            let sig = match child.role {
+                Role::Install(_) => libc::SIGKILL,
+                _ => libc::SIGTERM,
+            };
+            self.signal(&child, sig);
         }
     }
 

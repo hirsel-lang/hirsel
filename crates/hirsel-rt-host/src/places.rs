@@ -65,6 +65,8 @@ mod wire;
 mod wire_check;
 #[cfg(feature = "unit-check")]
 mod wire_close_check;
+#[cfg(feature = "unit-check")]
+mod wire_send_check;
 pub use bound::hirsel_core_child_call;
 use call::{Call, Outgoing};
 #[cfg(all(feature = "unit-check", feature = "record"))]
@@ -89,6 +91,8 @@ pub use wire_close_check::check_link_close_recording_noop;
 pub use wire_close_check::{
     check_link_close_both, check_link_close_idempotent_and_unknown, check_link_close_split_half,
 };
+#[cfg(feature = "unit-check")]
+pub use wire_send_check::check_link_send_parking_and_cancel;
 
 type Answer = (u8, Vec<u8>);
 

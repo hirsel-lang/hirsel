@@ -24,13 +24,15 @@ pub(super) enum Outgoing {
         tail: Vec<u8>,
         end: Instant,
     },
+    Send(Arc<carrier::Endpoint>, Vec<u8>),
     Recv(Arc<carrier::Endpoint>),
     Accept,
 }
 
-/// A receive or accept: woken by a frame, an offer or a close, then it takes again.
+/// A send, receive or accept: woken by space, a frame, an offer or a close, then it tries again.
 #[derive(Clone)]
 pub(super) enum Parked {
+    Send(Arc<carrier::Endpoint>),
     Recv(Arc<carrier::Endpoint>),
     Accept,
 }
@@ -40,6 +42,8 @@ pub(super) struct Call {
     pub(super) operations: &'static Operations,
     outgoing: Option<Outgoing>,
     pub(super) reply: Vec<u8>,
+    /// The frame a parked send holds until the outbound queue has room.
+    send_frame: Option<Vec<u8>>,
     pub(super) pending: Option<(Arc<Completion>, Option<NonZeroU64>)>,
     parked: Option<Parked>,
     /// The descriptor a Tier 1 link answer carried.
@@ -54,6 +58,7 @@ impl Call {
             operations: &OPERATIONS,
             outgoing: Some(outgoing),
             reply: Vec::new(),
+            send_frame: None,
             pending: None,
             parked: None,
             carried: None,
@@ -84,6 +89,10 @@ pub(super) unsafe fn step_call(row: &mut Request, token: u64, first: bool) -> St
     let designation = unsafe { &*(row.handle as *const Designation) };
     if first {
         match call.outgoing.take() {
+            Some(Outgoing::Send(end, frame)) => {
+                call.send_frame = Some(frame);
+                call.parked = Some(Parked::Send(end));
+            }
             Some(Outgoing::Recv(end)) => call.parked = Some(Parked::Recv(end)),
             Some(Outgoing::Accept) => call.parked = Some(Parked::Accept),
             outgoing => call.outgoing = outgoing,
@@ -140,7 +149,9 @@ pub(super) unsafe fn step_call(row: &mut Request, token: u64, first: bool) -> St
                 };
                 link.issue(issue, waiter).map(Some)
             }
-            Some(Outgoing::Recv(_) | Outgoing::Accept) | None => Err(UNAVAILABLE),
+            Some(Outgoing::Send(..) | Outgoing::Recv(_) | Outgoing::Accept) | None => {
+                Err(UNAVAILABLE)
+            }
         };
         match queued {
             Ok(id) => {
@@ -211,6 +222,22 @@ fn step_parked(call: &mut Call, designation: &Designation, parked: Parked, token
         ..Step::default()
     };
     let taken = match parked {
+        Parked::Send(end) => {
+            let Some(frame) = call.send_frame.take() else {
+                call.parked = None;
+                call.pending = None;
+                return done(wire::GONE);
+            };
+            match end.outbound.push_or_park(frame, waiter) {
+                carrier::Pushed::Queued => Some(OK),
+                carrier::Pushed::Closed => Some(wire::GONE),
+                carrier::Pushed::Busy => Some(wire::BUSY),
+                carrier::Pushed::Parked(frame) => {
+                    call.send_frame = Some(frame);
+                    None
+                }
+            }
+        }
         Parked::Recv(end) => match end.inbound.take(waiter) {
             carrier::Taken::Frame(frame) => {
                 call.reply = frame;
@@ -255,8 +282,10 @@ pub(super) unsafe fn abort_call(row: &mut Request) -> Outcome {
     let call = unsafe { &mut *row.path.cast_mut().cast::<Call>() };
     if let Some(parked) = call.parked.take() {
         let designation = unsafe { &*(row.handle as *const Designation) };
+        call.send_frame = None;
         if let Some((pending, _)) = call.pending.take() {
             match parked {
+                Parked::Send(end) => end.outbound.unpark_send(&pending),
                 Parked::Recv(end) => end.inbound.unpark(&pending),
                 Parked::Accept => designation.service.link.unpark_accept(&pending),
             }

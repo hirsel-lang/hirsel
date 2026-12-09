@@ -256,6 +256,11 @@ fn link_ops_225_to_228_translate_frame_gate_and_sequence_ordinals() -> std::io::
 }
 
 #[test]
+fn link_send_parks_wakes_rejects_second_and_cancels_cleanly() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_link_send_parking_and_cancel()
+}
+
+#[test]
 fn link_ops_225_to_228_refuse_under_recording_before_side_effect() -> std::io::Result<()> {
     hirsel_rt_host::places::check_link_ops_recording_refusal(crate::tape::test_taped_provider())
 }

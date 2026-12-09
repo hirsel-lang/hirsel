@@ -391,7 +391,7 @@ impl ChildSupervisor {
     }
 
     pub(super) fn close(&mut self, group: Group) -> Event {
-        self.withdraw_front(&group);
+        self.withdraw_and_stop(&group);
         if self.listener(&group).is_some()
             && let Some(listener) = self.listeners.remove(group.name.as_str())
         {
@@ -411,7 +411,7 @@ impl ChildSupervisor {
                 socket.disarm();
             }
         }
-        self.withdraw_front(group);
+        self.withdraw_and_stop(group);
         self.check_retired(group, notices);
     }
 
