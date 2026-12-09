@@ -463,7 +463,7 @@ fn m7_requires_exact_backend_semantics() {
         let body = fixture.body(
             "entry",
             "()",
-            "sig g1 = (u64) -> (u64)\nsig g2 = (borrow mut(storage seq u8), u64) -> (u64)\nsig g3 = (borrow mut(place v32xu8)) -> ()",
+            "sig g1 = (u64) -> (u64)\nsig g2 = (borrow view(storage seq u8), u64) -> (u64)\nsig g3 = (borrow mut(place v32xu8)) -> ()",
             "v0: u64 = const 0
 v1: ptr(storage seq u8) = const 0x0
 v2: u64 = call rt.map_place_word g1 (v0)
