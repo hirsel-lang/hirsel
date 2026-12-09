@@ -16,6 +16,7 @@ type ClassCountWait {
     ask: Bytes,
     expires_ns: u64,
     scope: List[(String, runner.ClassCountKey)],
+    wants: List[runner.CountWant],
 }
 
 const CLASS_COUNT_UNAVAILABLE: String = "the Hub's registered child counts are unavailable"
@@ -50,12 +51,47 @@ fn class_count_scope(
     Ok(take scope)
 }
 
-fn class_count_params(counts: List[operator.ClassCount]) -> List[String] {
-    let mut params: List[String] = list.with_capacity(list.len(counts))
-    for c in counts {
-        list.push(mut params, string.from(c.param))
+// What each counted class needs at the Hub: the classes a decision ends, each with the live
+// children the operator was shown (`dropped` ones before any were shown), then the classes
+// whose Room or partition bound a deploy's line changes (`class_room_wants`).
+fn class_count_wants(
+    dropped: List[String],
+    shown: List[operator.ClassCount],
+    rooms: List[(String, runner.CountWant)],
+) -> List[(String, runner.CountWant)] {
+    let mut wants: List[(String, runner.CountWant)] = list.new()
+    for param in dropped {
+        list.push(mut wants, (string.from(param), Children(0u32)))
     }
-    take params
+    for c in shown {
+        list.push(mut wants, (string.from(c.param), Children(c.children)))
+    }
+    for (param, want) in rooms {
+        list.push(mut wants, (string.from(param), clone(want)))
+    }
+    take wants
+}
+
+// Why a counted class refuses its Room change, if it does (G-122 §2).
+fn room_want_refusal(
+    param: String,
+    count: runner.RegistryCount,
+    want: runner.CountWant,
+) -> Option[String] {
+    if runner.count_meets(count, want) {
+        return None
+    }
+    match want {
+        Vacant => Some(
+            "Place class `\(param)` changes its Room while \(count.live:d) births live and \(count.owed:d) owe retirement: retire them first",
+        ),
+        PoolsAtMost(
+            n,
+        ) => Some(
+            "Place class `\(param)` lowers max_pools to \(n:d) below its \(count.pools:d) registered partitions",
+        ),
+        Children(_) => None,
+    }
 }
 
 fn class_count_keys(scope: List[(String, runner.ClassCountKey)]) -> List[runner.ClassCountKey] {
@@ -94,8 +130,8 @@ fn ask_class_counts(
     d: Bytes,
     proposal: RequestRow,
     purpose: CountPurpose,
-    params: List[String],
-    take expected: Option[List[u32]],
+    take counted: List[(String, runner.CountWant)],
+    fence: bool,
 ) waits {
     let name = string.from(proposal.group.name)
     if map.contains(h.class_count_waits, name) {
@@ -105,6 +141,17 @@ fn ask_class_counts(
     let Some(child) = class_count_child(h, proposal.group) else {
         refuse(mut h, conn, BusyClass, CLASS_COUNT_UNAVAILABLE)
         return
+    }
+    let mut params: List[String] = list.with_capacity(list.len(counted))
+    let mut wants: List[runner.CountWant] = list.with_capacity(list.len(counted))
+    for (param, want) in counted {
+        list.push(mut params, string.from(param))
+        list.push(mut wants, clone(want))
+    }
+    let expected = if fence {
+        Some(clone(wants))
+    } else {
+        None
     }
     let scope = match class_count_scope(h, name, params) {
         Ok(take checked) => take checked,
@@ -133,6 +180,7 @@ fn ask_class_counts(
             ask,
             expires_ns: h.observed_mono_ns + LOOKUP_ANSWER_NS,
             scope: take scope,
+            wants: take wants,
         ),
     )
 }
@@ -144,20 +192,10 @@ fn approve_with_class_counts(
     proposal: RequestRow,
     decision: operator.Decision,
     purpose: CountPurpose,
+    rooms: List[(String, runner.CountWant)],
 ) waits {
-    let mut expected: List[u32] = list.with_capacity(list.len(decision.classes))
-    for c in decision.classes {
-        list.push(mut expected, c.children)
-    }
-    ask_class_counts(
-        mut h,
-        conn,
-        d,
-        proposal,
-        purpose,
-        class_count_params(decision.classes),
-        Some(take expected),
-    )
+    let wants = class_count_wants(list.new(), decision.classes, rooms)
+    ask_class_counts(mut h, conn, d, proposal, purpose, take wants, true)
 }
 
 fn release_class_counts(waiting: ClassCountWait, mut out: List[launcher.Request]) {
@@ -220,20 +258,41 @@ fn apply_class_counts(
     }
     if !launcher.same_child(current_child, c)
         || now.mono_ns >= waiting.expires_ns
-        || list.len(counted.children) != list.len(params)
+        || list.len(counted.classes) != list.len(params)
+        || list.len(waiting.wants) != list.len(params)
         || !scope_matches {
         refuse(mut h, waiting.conn, BusyClass, CLASS_COUNT_UNAVAILABLE)
         return false
     }
-    let mut counts: List[operator.ClassCount] = list.with_capacity(list.len(params))
-    for i in 0u64 .. list.len(params) {
-        list.push(
-            mut counts,
-            operator.ClassCount(param: string.from(params[i]), children: counted.children[i]),
-        )
-    }
     let conn = waiting.conn
     let d = clone(waiting.request)
+    // A class decision's count reads every class it ends and every class whose Room or bound
+    // it changes; only the ended ones are the decision's shown counts.
+    let mut counts: List[operator.ClassCount] = list.new()
+    let mut ended: List[String] = list.new()
+    for i in 0u64 .. list.len(params) {
+        if let Some(why) = room_want_refusal(params[i], counted.classes[i], waiting.wants[i]) {
+            match waiting.purpose {
+                HoldClassCounts | HoldRetirementCounts => refuse(mut h, conn, DeniedClass, why),
+                _ => {
+                    let _ = map.remove(mut h.shown, d)
+                    map.insert(mut h.owners, clone(d), conn)
+                    fail_request(mut h, d, DeniedClass, why)
+                },
+            }
+            return false
+        }
+        if let Children(_) = waiting.wants[i] {
+            list.push(
+                mut counts,
+                operator.ClassCount(
+                    param: string.from(params[i]),
+                    children: counted.classes[i].live,
+                ),
+            )
+            list.push(mut ended, string.from(params[i]))
+        }
+    }
     let mut proposal = clone(waiting.proposal)
     let Held(shown) = waiting.proposal.status else {
         return false
@@ -291,11 +350,12 @@ fn apply_class_counts(
                     conn,
                     d,
                     proposal,
-                    params,
+                    ended,
+                    list.len(ended) != list.len(params),
                     now,
                     mut out,
                 ),
-                _ => approve_retirement(mut h, conn, d, proposal, params, mut out),
+                _ => approve_retirement(mut h, conn, d, proposal, ended, mut out),
             }
         },
     }

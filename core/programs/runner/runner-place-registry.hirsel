@@ -963,9 +963,32 @@ pub type ClassCountKey: codec + send {
     fence: Bytes
 }
 
+// One counted class as the Hub's Store holds it: `live` births (routable children and hidden
+// pending slots), `owed` removed births whose retirement is still owed, and `pools` the
+// registered scoped partitions those births hold.
+pub type RegistryCount: codec + key + send {
+    live: u32,
+    owed: u32,
+    pools: u32
+}
+
 pub type RegistryCounts: codec + send {
-    children: List[u32],
+    classes: List[RegistryCount],
     fenced: bool
+}
+
+// What a class decision needs of each counted class before the Hub fences it (G-122 §2): a
+// drop ends exactly the `live` children the operator was shown; a Room change needs no birth
+// live, pending or owed in the old Room; a narrowed `max_pools` needs no more registered
+// partitions than the new bound.
+pub type CountWant: codec + key + send = Children(u32) | Vacant | PoolsAtMost(u32)
+
+pub fn count_meets(c: RegistryCount, want: CountWant) -> bool {
+    match want {
+        Children(n) => c.live == n,
+        Vacant => c.live == 0u32 && c.owed == 0u32,
+        PoolsAtMost(n) => c.pools <= n,
+    }
 }
 
 // Read all the counted classes from one snapshot. A missing or replaced record makes
@@ -973,12 +996,14 @@ pub type RegistryCounts: codec + send {
 fn registry_counts(
     db: store.Db,
     classes: List[ClassCountKey],
-) -> Result[List[u32], store.Error] waits {
+) -> Result[List[RegistryCount], store.Error] waits {
     let (classes_table, _) = place_registry(db)?
+    let retirements = store.place_retirements(db)?
     let reader = store.reader(db)?
     let snap = store.snapshot(db)
     let id = store.identity(db)
-    let mut counts: List[u32] = list.with_capacity(list.len(classes))
+    let mut counts: List[RegistryCount] = list.with_capacity(list.len(classes))
+    let mut numbers: Map[u32, u64] = map.new()
     for class in classes {
         if list.len(class.tag) != 5u64 {
             return Error(Changed("class tag"))
@@ -989,7 +1014,17 @@ fn registry_counts(
         if row.store != id || row.fence != class.fence {
             return Error(Changed("class registry record"))
         }
-        list.push(mut counts, row.live)
+        map.insert(mut numbers, number, list.len(counts))
+        list.push(
+            mut counts,
+            RegistryCount(live: row.live, owed: 0u32, pools: int.narrow(list.len(row.pools))),
+        )
+    }
+    let mut debts = store.scan(reader, snap, retirements, Unbounded, Unbounded)?
+    while let Some((_, debt)) = store.next(reader, mut debts)? {
+        if let Some(i) = map.get(numbers, debt.0) {
+            counts[i].owed = int.checked_add(counts[i].owed, 1u32) ?=> |_| Changed("owed count")
+        }
     }
     Ok(take counts)
 }
@@ -999,7 +1034,7 @@ fn count_registry_decision(
     mut fences: Map[u32, Bytes],
     ask: Bytes,
     classes: List[ClassCountKey],
-    expected: Option[List[u32]],
+    wants: Option[List[CountWant]],
 ) -> Option[RegistryCounts] waits {
     for class in classes {
         if list.len(class.tag) != 5u64 || map.contains(fences, place_class_number(class.tag)) {
@@ -1009,13 +1044,23 @@ fn count_registry_decision(
     let Ok(take counts) = registry_counts(db, classes) else {
         return None
     }
-    let fenced = expected == Some(clone(counts))
+    let mut fenced = false
+    if let Some(wanted) = view wants {
+        fenced = list.len(wanted) == list.len(counts)
+        if fenced {
+            for i in 0u64 .. list.len(counts) {
+                if !count_meets(counts[i], wanted[i]) {
+                    fenced = false
+                }
+            }
+        }
+    }
     if fenced {
         for class in classes {
             map.insert(mut fences, place_class_number(class.tag), clone(ask))
         }
     }
-    Some(RegistryCounts(children: take counts, fenced))
+    Some(RegistryCounts(classes: take counts, fenced))
 }
 
 fn release_registry_decision(mut fences: Map[u32, Bytes], ask: Bytes) {
@@ -1081,7 +1126,7 @@ pub type PlaceRegistryOp: send =
     | RegistryCountsOp(
         Bytes,
         List[ClassCountKey],
-        Option[List[u32]],
+        Option[List[CountWant]],
         Sender[Option[RegistryCounts]],
     )
     | RegistryCountsRelease(Bytes, Sender[()])
