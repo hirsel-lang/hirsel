@@ -720,7 +720,7 @@ pub fn place_registry_remove(
     key: Bytes,
     expected: String,
 ) -> Result[RegistryRemove, store.Error] waits {
-    remove_registry_birth(mut db, class, key, expected, None)
+    remove_registry_birth(mut db, class, key, expected, None, None)
 }
 
 fn remove_registry_birth(
@@ -729,11 +729,13 @@ fn remove_registry_birth(
     key: Bytes,
     expected: String,
     pending: Option[ForkHandoff],
+    partition: Option[Partition],
 ) -> Result[RegistryRemove, store.Error] waits {
     let (class_table, child_table) = place_registry(db)?
     let names = store.place_names(db)?
     let owed = store.place_retirements(db)?
     let local_store = store.identity(db)
+    let want = narrowed_room(class, local_store, partition)
     let removed = store.removed_forks(db)?
     let outcome = store.run(
         mut db,
@@ -749,6 +751,7 @@ fn remove_registry_birth(
             store.copy_env(pending),
             local_store,
             store.copy_env(removed),
+            store.copy_env(want),
         ),
         fn(mut tx, env) -> Result[(String, Option[Bytes]), RemoveAbort] {
             let Some(found) = store.fetch(tx, env.0, env.2) ?=> RemoveStore else {
@@ -758,14 +761,15 @@ fn remove_registry_birth(
             let place = string.from(env.3)
             let Some(child) = store.fetch(tx, env.1, place) ?=> RemoveStore else {
                 if let Some(debt) = store.fetch(tx, env.6, place) ?=> RemoveStore {
-                    if debt.0 == env.2 && debt.1 == env.4 {
+                    if debt.0 == env.2 && debt.1 == env.4 && owed_reachable(rec, place, env.10) {
                         return Error(RemoveDone(RemovedChild(take place, clone(debt.2))))
                     }
                     return Error(RemoveDone(RemoveDenied))
                 }
                 return Error(RemoveDone(RemoveAbsent))
             }
-            if child.class != env.2 || child.key != env.4 {
+            // A narrowed handle reaches only a birth founded in its own partition.
+            if child.class != env.2 || child.key != env.4 || !room_reachable(env.10, child.room) {
                 return Error(RemoveDone(RemoveDenied))
             }
             if let Some(work) = view env.7 {
@@ -833,92 +837,6 @@ fn remove_registry_birth(
         Failed(Drift(take name)) => Error(Drift(take name)),
         _ => Error(Conflict("place registry remove")),
     }
-}
-
-fn key_matches_prefixes(key: Bytes, prefixes: List[Bytes]) -> bool noalloc {
-    for prefix in prefixes {
-        let n = list.len(prefix)
-        if list.len(key) < n || list.slice(key, 0u64, n) != prefix {
-            return false
-        }
-    }
-    true
-}
-
-pub fn place_registry_list(
-    db: store.Db,
-    class: PlaceClassBound,
-    after: Option[String],
-    limit: u64,
-    prefixes: List[Bytes],
-    template: Option[Bytes],
-) -> Result[List[RegistryListItem], store.Error] waits {
-    let (class_table, child_table) = place_registry(db)?
-    let reader = store.reader(db)?
-    let snap = store.snapshot(db)
-    let n = place_class_number(class.tag)
-    let Some(_) = store.get(reader, snap, class_table, n)? else {
-        return Error(Missing("place class"))
-    }
-    let from: store.Bound[String] = match after {
-        Some(a) => Excluded(string.from(a)),
-        None => Unbounded,
-    }
-    let mut rows = store.scan(reader, snap, child_table, take from, Unbounded)?
-    let mut out: List[RegistryListItem] = list.new()
-    while list.len(out) < limit {
-        let Some((place, child)) = store.next(reader, mut rows)? else {
-            break
-        }
-        if child.class != n {
-            continue
-        }
-        let Live(_) = view child.fate else {
-            continue
-        }
-        let same_template = match (view template, view child.template) {
-            (Some(wanted), Some(actual)) => wanted == actual,
-            (Some(_), None) => false,
-            (None, _) => true,
-        }
-        if same_template && key_matches_prefixes(child.key, prefixes) {
-            list.push(
-                mut out,
-                RegistryListItem(
-                    key: clone(child.key),
-                    place: take place,
-                    template: clone(child.template),
-                ),
-            )
-        }
-    }
-    Ok(take out)
-}
-
-// The distinct templates the registered children of `class` name,
-// woken or not. A publication relayed to the Catalog carries them, so the Catalog never
-// evicts a template a registered child still needs (9443 #10).
-pub fn place_registry_templates(
-    db: store.Db,
-    class: PlaceClassBound,
-) -> Result[List[Bytes], store.Error] waits {
-    let (_, child_table) = place_registry(db)?
-    let reader = store.reader(db)?
-    let snap = store.snapshot(db)
-    let n = place_class_number(class.tag)
-    let mut rows = store.scan(reader, snap, child_table, Unbounded, Unbounded)?
-    let mut out: List[Bytes] = list.new()
-    while let Some((_, child)) = store.next(reader, mut rows)? {
-        if child.class != n {
-            continue
-        }
-        if let Some(template) = view child.template {
-            if !list.contains(out, template) {
-                list.push(mut out, clone(template))
-            }
-        }
-    }
-    Ok(take out)
 }
 
 type HostChildAbort: send = HostChildDone(ChildAnswer) | HostChildStore(store.Error)
@@ -999,33 +917,6 @@ pub fn place_registry_host_child(
         Failed(Drift(take name)) => Error(Drift(take name)),
         _ => Error(Conflict("place registry host child")),
     }
-}
-
-pub fn place_registry_lookup_key(
-    db: store.Db,
-    class: PlaceClassBound,
-    key: Bytes,
-) -> Result[Option[(String, Option[Bytes])], store.Error] waits {
-    let (class_table, child_table) = place_registry(db)?
-    let reader = store.reader(db)?
-    let snap = store.snapshot(db)
-    let Some(rec) = store.get(reader, snap, class_table, place_class_number(class.tag))? else {
-        return Ok(None)
-    }
-    let names = store.place_names(db)?
-    let Some(
-        birth,
-    ) = store.get(reader, snap, names, (place_class_number(class.tag), clone(key)))? else {
-        return Ok(None)
-    }
-    let place = place_key_from(class.tag, rec.secret, birth, key)
-    let Some(child) = store.get(reader, snap, child_table, place)? else {
-        return Ok(None)
-    }
-    let Live(_) = view child.fate else {
-        return Ok(None)
-    }
-    Ok(Some((take place, clone(child.template))))
 }
 
 pub fn place_registry_set_template(
@@ -1162,6 +1053,7 @@ pub type PlaceRegistryOp: send =
         Bytes,
         String,
         Option[ForkHandoff],
+        Option[Partition],
         Sender[Result[RegistryRemove, store.Error]],
     )
     | RegistryListOp(
@@ -1170,6 +1062,7 @@ pub type PlaceRegistryOp: send =
         u64,
         List[Bytes],
         Option[Bytes],
+        Option[Partition],
         Sender[Result[List[RegistryListItem], store.Error]],
     )
     | RegistryMarkRetiredOp(String, Sender[Result[(), store.Error]])
@@ -1177,7 +1070,8 @@ pub type PlaceRegistryOp: send =
     | RegistryLookupKeyOp(
         PlaceClassBound,
         Bytes,
-        Sender[Result[Option[(String, Option[Bytes])], store.Error]],
+        Option[Partition],
+        Sender[Result[KeyLookup, store.Error]],
     )
     | RegistrySetTemplateOp(String, Bytes, Sender[Result[(), store.Error]])
     | RegistryTemplatesOp(PlaceClassBound, Sender[Result[List[Bytes], store.Error]])
@@ -1297,23 +1191,39 @@ fn handle_place_registry(
             // try_send-drop-ok: requester-owned reply
             let _ = channel.try_send(reply, take answer)
         },
-        RegistryRemoveOp(take class, take key, take expected, take pending, take reply) => {
+        RegistryRemoveOp(
+            take class,
+            take key,
+            take expected,
+            take pending,
+            take partition,
+            take reply,
+        ) => {
             let res = if map.contains(fences, place_class_number(class.tag)) {
                 Error(Conflict("class retirement decision"))
             } else {
-                remove_registry_birth(mut db, class, take key, take expected, pending)
+                remove_registry_birth(mut db, class, take key, take expected, pending, partition)
             }
             // try_send-drop-ok: requester-owned reply; failure means it gave up
             let _ = channel.try_send(reply, take res)
         },
-        RegistryListOp(take class, take after, limit, take prefixes, take template, take reply) => {
-            let res = place_registry_list(
+        RegistryListOp(
+            take class,
+            take after,
+            limit,
+            take prefixes,
+            take template,
+            take partition,
+            take reply,
+        ) => {
+            let res = place_registry_list_in(
                 db,
                 class,
                 take after,
                 limit,
                 take prefixes,
                 take template,
+                take partition,
             )
             // try_send-drop-ok: requester-owned reply; failure means it gave up
             let _ = channel.try_send(reply, take res)
@@ -1328,8 +1238,8 @@ fn handle_place_registry(
             // try_send-drop-ok: requester-owned reply; failure means it gave up
             let _ = channel.try_send(reply, take res)
         },
-        RegistryLookupKeyOp(take class, take key, take reply) => {
-            let res = place_registry_lookup_key(db, class, take key)
+        RegistryLookupKeyOp(take class, take key, take partition, take reply) => {
+            let res = place_registry_lookup_in(db, class, take key, take partition)
             // try_send-drop-ok: requester-owned reply; failure means it gave up
             let _ = channel.try_send(reply, take res)
         },
@@ -1660,19 +1570,14 @@ fn hub_handle_frame(
         }
         // A scoped class's birth needs the handle's partition, and only a scoped class takes
         // one; the registry checks the same before it founds anything.
-        let in_scope = match view bound.room {
-            ScopedPool(..) => true,
-            _ => false,
+        let mut part_arg = match hub_narrowing(bound, take partition) {
+            Ok(take narrow) => take narrow,
+            Error(_) => return hub_place_tag_reply(PLACE_REPLY_DENIED),
         }
-        if in_scope != option.is_some(partition) {
-            return hub_place_tag_reply(PLACE_REPLY_DENIED)
-        }
-        let mut part_arg: Option[Partition] = match take partition {
-            Some(label) => match string.from_utf8(take label) {
-                Ok(text) => Some(Chosen(text)),
-                Error(_) => return hub_place_tag_reply(PLACE_REPLY_DENIED),
-            },
-            None => None,
+        if let ScopedPool(..) = view bound.room {
+            if option.is_none(part_arg) {
+                return hub_place_tag_reply(PLACE_REPLY_DENIED)
+            }
         }
         if list.len(key) > bound.key_bytes {
             return hub_place_full(2u8, bound.key_bytes)
@@ -1741,18 +1646,19 @@ fn hub_handle_frame(
         let Ok(expected) = string.from_utf8(take raw) else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
         }
-        let Some((param, prefixes, _, partition)) = hub_parse_tail(frame, mut at) else {
+        let Some((param, prefixes, _, take partition)) = hub_parse_tail(frame, mut at) else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
-        }
-        // Not yet matched against the stored birth partition, so a partitioned grant is Denied.
-        if option.is_some(partition) {
-            return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
         if !key_matches_prefixes(key, prefixes) {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
         let Some(bound) = hub_find_class(classes, param) else {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
+        }
+        // A narrowed remove reaches only a birth founded in its own partition.
+        let mut part_arg = match hub_narrowing(bound, take partition) {
+            Ok(take narrow) => take narrow,
+            Error(_) => return hub_place_tag_reply(PLACE_REPLY_DENIED),
         }
         let mut key_arg = Some(take key)
         let ans = host_head(
@@ -1766,6 +1672,7 @@ fn hub_handle_frame(
                     option.unwrap(replace(mut key_arg, None)),
                     string.from(expected),
                     None,
+                    replace(mut part_arg, None),
                     take done,
                 ))))
             },
@@ -1814,16 +1721,17 @@ fn hub_handle_frame(
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
         }
         let Some(
-            (param, take prefixes, take template, partition),
+            (param, take prefixes, take template, take partition),
         ) = hub_parse_tail(frame, mut at) else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
         }
-        // Not yet matched against the stored birth partition, so a partitioned grant is Denied.
-        if option.is_some(partition) {
-            return hub_place_tag_reply(PLACE_REPLY_DENIED)
-        }
         let Some(bound) = hub_find_class(classes, param) else {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
+        }
+        // A narrowed list pages only the births founded in its own partition.
+        let mut part_arg = match hub_narrowing(bound, take partition) {
+            Ok(take narrow) => take narrow,
+            Error(_) => return hub_place_tag_reply(PLACE_REPLY_DENIED),
         }
         let mut after_arg = Some(take after)
         let mut pref_arg = Some(take prefixes)
@@ -1840,6 +1748,7 @@ fn hub_handle_frame(
                     limit,
                     option.unwrap(replace(mut pref_arg, None)),
                     option.unwrap(replace(mut tpl_arg, None)),
+                    replace(mut part_arg, None),
                     take done,
                 ))))
             },
@@ -1905,12 +1814,10 @@ fn hub_handle_frame(
         let Some(take fates) = hub_places_field(frame, mut at) else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
         }
-        let Some((param, prefixes, take template, partition)) = hub_parse_tail(frame, mut at) else {
+        let Some(
+            (param, prefixes, take template, take partition),
+        ) = hub_parse_tail(frame, mut at) else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
-        }
-        // Not yet matched against the stored birth partition, so a partitioned grant is Denied.
-        if option.is_some(partition) {
-            return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
         if !key_matches_prefixes(key, prefixes) {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
@@ -1921,16 +1828,23 @@ fn hub_handle_frame(
         let Some(bound) = hub_find_class(classes, param) else {
             return hub_place_tag_reply(PLACE_REPLY_DENIED)
         }
+        // A narrowed upgrade reaches only a birth founded in its own partition; another
+        // partition's birth is Denied before the Catalog is asked.
+        let mut part_arg = match hub_narrowing(bound, take partition) {
+            Ok(take narrow) => take narrow,
+            Error(_) => return hub_place_tag_reply(PLACE_REPLY_DENIED),
+        }
         let mut key_arg = Some(take key)
         let looked = host_head(
             head,
             scoped fn(
-                take done: Sender[Result[Option[(String, Option[Bytes])], store.Error]],
+                take done: Sender[Result[KeyLookup, store.Error]],
             ) -> Result[HeadInput, Capacity] {
                 Ok(PlaceRegistryCommand(box
                     .new(RegistryLookupKeyOp(
                     clone(bound),
                     option.unwrap(replace(mut key_arg, None)),
+                    replace(mut part_arg, None),
                     take done,
                 ))))
             },
@@ -1939,9 +1853,11 @@ fn hub_handle_frame(
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
         }
         let registered: Option[(String, Option[Bytes])] = match take current {
-            Some(
-                (take name, take previous),
+            KeyLive(
+                take name,
+                take previous,
             ) if string.as_bytes(name) == expected => Some((take name, take previous)),
+            KeyElsewhere => return hub_place_tag_reply(PLACE_REPLY_DENIED),
             _ => None,
         }
         let mut upstream_req: Bytes = list.new()

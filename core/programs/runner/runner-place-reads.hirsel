@@ -1,0 +1,150 @@
+// Read-only queries of a Hub's class registry (9424 §11.3). A handle narrowed to one
+// partition (`places.in_pool`) reads only the births founded in that partition's Room
+// (G-122 §2); an unnarrowed handle reads the whole class.
+
+fn key_matches_prefixes(key: Bytes, prefixes: List[Bytes]) -> bool noalloc {
+    for prefix in prefixes {
+        let n = list.len(prefix)
+        if list.len(key) < n || list.slice(key, 0u64, n) != prefix {
+            return false
+        }
+    }
+    true
+}
+
+pub fn place_registry_list(
+    db: store.Db,
+    class: PlaceClassBound,
+    after: Option[String],
+    limit: u64,
+    prefixes: List[Bytes],
+    template: Option[Bytes],
+) -> Result[List[RegistryListItem], store.Error] waits {
+    place_registry_list_in(db, class, after, limit, prefixes, template, None)
+}
+
+// The list filters by the narrowed Room before paging, so a page never counts a birth the
+// handle cannot reach.
+fn place_registry_list_in(
+    db: store.Db,
+    class: PlaceClassBound,
+    after: Option[String],
+    limit: u64,
+    prefixes: List[Bytes],
+    template: Option[Bytes],
+    partition: Option[Partition],
+) -> Result[List[RegistryListItem], store.Error] waits {
+    let (class_table, child_table) = place_registry(db)?
+    let reader = store.reader(db)?
+    let snap = store.snapshot(db)
+    let n = place_class_number(class.tag)
+    let Some(_) = store.get(reader, snap, class_table, n)? else {
+        return Error(Missing("place class"))
+    }
+    let want = narrowed_room(class, store.identity(db), partition)
+    let from: store.Bound[String] = match after {
+        Some(a) => Excluded(string.from(a)),
+        None => Unbounded,
+    }
+    let mut rows = store.scan(reader, snap, child_table, take from, Unbounded)?
+    let mut out: List[RegistryListItem] = list.new()
+    while list.len(out) < limit {
+        let Some((place, child)) = store.next(reader, mut rows)? else {
+            break
+        }
+        if child.class != n || !room_reachable(want, child.room) {
+            continue
+        }
+        let Live(_) = view child.fate else {
+            continue
+        }
+        let same_template = match (view template, view child.template) {
+            (Some(wanted), Some(actual)) => wanted == actual,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+        if same_template && key_matches_prefixes(child.key, prefixes) {
+            list.push(
+                mut out,
+                RegistryListItem(
+                    key: clone(child.key),
+                    place: take place,
+                    template: clone(child.template),
+                ),
+            )
+        }
+    }
+    Ok(take out)
+}
+
+// The distinct templates the registered children of `class` name,
+// woken or not. A publication relayed to the Catalog carries them, so the Catalog never
+// evicts a template a registered child still needs (9443 #10).
+pub fn place_registry_templates(
+    db: store.Db,
+    class: PlaceClassBound,
+) -> Result[List[Bytes], store.Error] waits {
+    let (_, child_table) = place_registry(db)?
+    let reader = store.reader(db)?
+    let snap = store.snapshot(db)
+    let n = place_class_number(class.tag)
+    let mut rows = store.scan(reader, snap, child_table, Unbounded, Unbounded)?
+    let mut out: List[Bytes] = list.new()
+    while let Some((_, child)) = store.next(reader, mut rows)? {
+        if child.class != n {
+            continue
+        }
+        if let Some(template) = view child.template {
+            if !list.contains(out, template) {
+                list.push(mut out, clone(template))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+// A live birth's key as a narrowed handle sees it. `KeyElsewhere` is a live birth of the key
+// in a Room the handle does not reach; it is Denied without naming that Room.
+type KeyLookup: send = KeyAbsent | KeyLive(String, Option[Bytes]) | KeyElsewhere
+
+pub fn place_registry_lookup_key(
+    db: store.Db,
+    class: PlaceClassBound,
+    key: Bytes,
+) -> Result[Option[(String, Option[Bytes])], store.Error] waits {
+    match place_registry_lookup_in(db, class, key, None)? {
+        KeyLive(place, template) => Ok(Some((place, template))),
+        _ => Ok(None),
+    }
+}
+
+fn place_registry_lookup_in(
+    db: store.Db,
+    class: PlaceClassBound,
+    key: Bytes,
+    partition: Option[Partition],
+) -> Result[KeyLookup, store.Error] waits {
+    let (class_table, child_table) = place_registry(db)?
+    let reader = store.reader(db)?
+    let snap = store.snapshot(db)
+    let Some(rec) = store.get(reader, snap, class_table, place_class_number(class.tag))? else {
+        return Ok(KeyAbsent)
+    }
+    let names = store.place_names(db)?
+    let Some(
+        birth,
+    ) = store.get(reader, snap, names, (place_class_number(class.tag), clone(key)))? else {
+        return Ok(KeyAbsent)
+    }
+    let place = place_key_from(class.tag, rec.secret, birth, key)
+    let Some(child) = store.get(reader, snap, child_table, place)? else {
+        return Ok(KeyAbsent)
+    }
+    let Live(_) = view child.fate else {
+        return Ok(KeyAbsent)
+    }
+    if !room_reachable(narrowed_room(class, store.identity(db), partition), child.room) {
+        return Ok(KeyElsewhere)
+    }
+    Ok(KeyLive(take place, clone(child.template)))
+}
