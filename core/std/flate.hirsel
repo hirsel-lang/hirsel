@@ -265,6 +265,134 @@ fn length_base(code: u64) -> (u64, u64) noalloc {
     }
 }
 
+// The bulk tier follows zlib inffast.c (inflate.c:924 enters it only with
+// input and output to spare). While eight input bytes and 258 output bytes
+// remain, one 64-bit refill covers a whole symbol (at most 15 + 5 + 15 + 13
+// bits), so no read can starve and no write can stop. A literal or a valid
+// match is emitted whole; anything else (block end, a code the careful path
+// refuses, a short margin) is left unread for the careful path, which stays the
+// one oracle for boundaries and errors. On exit the bytes loaded past the
+// reservoir's last partial byte are given back, as the careful path never loads them.
+fn burst(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes, fixed: bool) {
+    let end = list.len(input)
+    let mut at = d.bits.at
+    let mut data = d.bits.data
+    let mut count = d.bits.count
+    while at + 8 <= end && list.len(out) + 258 <= limit {
+        // Bits above count already hold the next unread bytes, so the
+        // overlapping load ORs in the same values.
+        let word: u64 = list.word_le(input, at)
+        data = data | (word << count)
+        at += (63 - count) >> 3
+        count = count | 56
+        let mut bits = data
+        let mut n: u64 = 0
+        let symbol = if fixed {
+            let first = reversed8((bits & 127) << 1)
+            if first < 24 {
+                n = 7
+                first + 256
+            } else {
+                let code = first * 2 + ((bits >> 7) & 1)
+                if code < 192 {
+                    n = 8
+                    code - 48
+                } else if code < 200 {
+                    n = 8
+                    code + 88
+                } else {
+                    n = 9
+                    code * 2 + ((bits >> 8) & 1) - 256
+                }
+            }
+        } else {
+            burst_symbol(d.tables, LITERAL_TABLE, bits, mut n)
+        }
+        if symbol < 256 {
+            emit(mut d, mut out, int.narrow(symbol))
+        } else if symbol == 256 || symbol > 285 {
+            break
+        } else {
+            bits = bits >> n
+            let (base, extra) = length_base(symbol)
+            let length = base + (bits & ((1u64 << extra) - 1))
+            bits = bits >> extra
+            let mut m: u64 = 0
+            let code = if fixed {
+                m = 5
+                reversed8((bits & 31) << 3)
+            } else {
+                burst_symbol(d.tables, DISTANCE_TABLE, bits, mut m)
+            }
+            if code >= 30 {
+                break
+            }
+            bits = bits >> m
+            let (distance, more) = if code < 4 {
+                (code + 1, 0u64)
+            } else {
+                let more = (code - 2) / 2
+                ((((2 + (code & 1)) << more) + 1) + (bits & ((1u64 << more) - 1)), more)
+            }
+            if distance > d.size || distance > d.max_distance {
+                break
+            }
+            n += extra + m + more
+            d.distance = distance
+            for _ in 0 .. length {
+                let byte = match_byte(d)
+                emit(mut d, mut out, byte)
+            }
+        }
+        data = data >> n
+        count -= n
+    }
+    // Entered with under eight bits, so each whole byte held was loaded here.
+    let back = count / 8
+    count -= back * 8
+    d.bits.at = at - back
+    d.bits.count = count
+    d.bits.data = data & ((1u64 << count) - 1)
+}
+
+// Run a burst when the decoder sits between symbols of a Huffman block with
+// the margin for at least one.
+fn bulk(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
+    if d.bits.at + 8 > list.len(input)
+        || list.len(out) + 258 > limit
+        || d.pending != 0
+        || d.bits.used != 0
+        || d.bits.count > 7 {
+        return
+    }
+    match d.phase {
+        Fixed() => burst(mut d, input, limit, mut out, true),
+        Dynamic() => burst(mut d, input, limit, mut out, false),
+        _ => (),
+    }
+}
+
+// read_symbol over bits already in hand; a code the table lacks reads as 288,
+// which the burst leaves to the careful path.
+fn burst_symbol(tables: List[u16], root: u64, bits: u64, mut n: u64) -> u64 noalloc {
+    let max: u64 = int.widen(tables[root])
+    let mut code: u64 = 0
+    let mut first: u64 = 0
+    let mut index = root + 16
+    for length in 1 .. (max + 1) {
+        code = code * 2 + ((bits >> (length - 1)) & 1)
+        let count: u64 = int.widen(tables[root + length])
+        let next = first + count
+        if code < next {
+            n = length
+            return int.widen(tables[index + code - first])
+        }
+        index += count
+        first = next * 2
+    }
+    288
+}
+
 fn advance_symbols(
     mut d: Decoder,
     input: Bytes,
@@ -617,10 +745,16 @@ fn checksum(mut d: Decoder, out: Bytes, lo: u64) noalloc {
 
 fn run(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) -> Result[Stop, FlateError] {
     let mut checked = list.len(out)
+    // A burst pays for its entry and exit only over a few symbols, so a
+    // short slice keeps to the careful path and pays one test per unit.
+    let roomy = list.len(input) >= 32
     while true {
         if let Trailer() = d.phase {
             checksum(mut d, out, checked)
             checked = list.len(out)
+        }
+        if roomy {
+            bulk(mut d, input, limit, mut out)
         }
         match advance(mut d, input, limit, mut out) {
             Ok(None()) => (),
