@@ -31,7 +31,7 @@ import awfy_measure  # noqa: E402
 from perf_board import nightly  # noqa: E402
 from perf_language import PINS, cases_for  # noqa: E402
 import perf_pair  # noqa: E402
-from perf_pair import cross_place_bench  # noqa: E402
+from perf_pair import core_std_bench, cross_place_bench  # noqa: E402
 from perf_board import controller, planner, render, wire  # noqa: E402
 
 loader = SourceFileLoader("perf_i9_lease", str(ROOT / "tools/perf-i9-lease"))
@@ -124,7 +124,17 @@ def cross_place_kit(kit, commit):
     (kit / "kit.json").write_text(json.dumps(manifest))
 
 
-KITS = {"awfy": awfy_kit, "langarena": langarena_kit, "frames": frames_kit, "cross-place": cross_place_kit}
+def core_std_kit(kit, commit):
+    images = [kit / image for image in core_std_bench.ARMS.values()]
+    for image in images:
+        executable(image, commit)
+    manifest = {"suite": "core-std", "peers": {}, "identities": core_std_bench.METHOD,
+                "files": {p.relative_to(kit).as_posix(): digest_file(p) for p in images}}
+    (kit / "kit.json").write_text(json.dumps(manifest))
+
+
+KITS = {"awfy": awfy_kit, "langarena": langarena_kit, "frames": frames_kit, "cross-place": cross_place_kit,
+        "core-std": core_std_kit}
 
 
 def produce(plans, commit):
@@ -316,6 +326,25 @@ class CrossPlaceTest(unittest.TestCase):
         path.write_bytes(wire.canonical(control))
         admission = nightly.admit(night.state, row, planner.bounds(row), night.files)
         self.assertEqual(admission["spreads"], dict.fromkeys(reading, 0.0))
+
+
+class CoreStdTest(unittest.TestCase):
+    def test_core_std_head_ratios_render_beside_awaiting_cases(self):
+        # Bug: the night drops core-std readings, or PERF.md shows base walls or a ratio the wrong way up.
+        measured, waiting = "core-std/zstd-decode", "core-std/crc32"
+        base = {"wall": 1.0, "hirsel_ns": 2_000_000, "sota_ns": 2_000_000}
+        head = {"wall": 1.5, "hirsel_ns": 3_000_000, "sota_ns": 2_000_000}
+        night = Night(self, {measured: (C1, E1, dict.fromkeys(head, 0), 0.03)})
+        for index in range(nightly.PAIR_COUNT):
+            night.window(index, {measured: sample(C1, base)}, {measured: sample(C1, head)})
+        record = night.record()
+        self.assertEqual(record["core_std"], {measured: head})
+        page = render.nightly(night.state)
+        self.assertIn("## Core & Stdlib vs SOTA Baselines", page)
+        row = next(line for line in page.splitlines() if line.startswith("| `zstd-decode` |"))
+        self.assertIn("| 1.50x | 3.00 ms | 2.00 ms |", row)
+        self.assertIn("| `crc32` | crc32fast 1.5.2 (PCLMULQDQ) | Awaiting qualified measurement |", page)
+        self.assertNotIn(waiting, record["core_std"])
 
 
 class LedgerRulesTest(unittest.TestCase):

@@ -22,7 +22,7 @@ from perf_board.nightly import (COUNT, PAIR_COUNT, QUALIFY_COUNT, admit, anchor,
                                 i9_host, pair_receipt, read_json, row_metrics, summarize, windows)
 
 ROOT = Path(__file__).resolve().parents[2]
-KITS = ("awfy", "langarena", "frames", "cross-place")
+KITS = ("awfy", "langarena", "frames", "cross-place", "core-std")
 TARGET = "root//bench/perf-canary:board-"
 PREP_DEADLINE = time(20, 0)
 LAST_START = time(23, 35)

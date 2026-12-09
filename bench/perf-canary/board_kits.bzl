@@ -170,6 +170,7 @@ def perf_board_kits():
         "langarena": rust | {"goose": ":board-goose", "goose-source": ":board-goose-source", "langarena": ":arena-peer", "cmake": ":board-cmake"},
         "structures": rustc,
         "frames": rustc,
+        "core-std": rust,
         "compile-main": rust | {
             "langarena": ":arena-peer",
             "probe-bundle": ":inputs-dev",

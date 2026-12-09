@@ -29,6 +29,8 @@ CROSS_PLACE_ROWS = {
     "cross-place/recovered-write": "Cross-Place recovered write",
 }
 CROSS_PLACE_BACKINGS = ("disk", "bucket")
+# Core & stdlib rows time a Hirsel arm and a SOTA Rust arm in one sample: `wall` is their ratio.
+CORE_STD = "core-std/"
 
 
 def i9_host():
@@ -46,6 +48,8 @@ def row_metrics(row):
             names += ["caller_started_p50_ns", "callee_wire_p50_ns", "caller_fold_p50_ns",
                       "transport_p50_ns", "durable_path_p50_ns"]
         return {f"{backing}_{name}": RATIO for backing in CROSS_PLACE_BACKINGS for name in names}
+    if row.startswith(CORE_STD):
+        return {"wall": RATIO, "hirsel_ns": RATIO, "sota_ns": RATIO}
     if row.startswith("frames/"):
         if row.endswith("/over_budget"):
             return {"over": COUNT, "missed_arrivals": COUNT}
@@ -353,6 +357,13 @@ def _cross_place(pairs, readings):
             for row in CROSS_PLACE_ROWS if row in readings}
 
 
+def _core_std(pairs, readings):
+    """Report the head arm's Hirsel/SOTA ratio and both walls, as the median of the qualified windows."""
+    return {row: {metric: median(pair["arms"]["head"]["samples"][row]["metrics"][metric] for pair in pairs)
+                  for metric in row_metrics(row)}
+            for row in sorted(readings) if row.startswith(CORE_STD)}
+
+
 def summarize(state, night, base, head, outcome, files, *, reason=None, waits=(), kits=None):
     """Record one night. `base` is the head of the last complete or rebased night, None before the first."""
     day = date.fromisoformat(night)
@@ -405,6 +416,7 @@ def summarize(state, night, base, head, outcome, files, *, reason=None, waits=()
         if outcome == "complete":
             result["frames_over"] = _frames_over(pairs)
             result["cross_place"] = _cross_place(pairs, readings)
+            result["core_std"] = _core_std(pairs, readings)
         retain_pairs(root, pairs)
         if retired:
             atomic_write_json(root / "admission.json", policy)

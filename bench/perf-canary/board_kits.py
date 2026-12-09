@@ -144,6 +144,18 @@ def build_kit(name, inputs, kit, work):
         data = store_kit(name, kit, work, identity, llvm)
     elif name == "checkbox":
         data = checkbox_kit(kit, work, source, identity, cargo, inputs)
+    elif name == "core-std":
+        sys.path.insert(0, str(source / "bench/core-std"))
+        from core_std_bench import prepare_kit
+
+        def cargo_build(project, target):
+            vendor(project, inputs)
+            subprocess.run([cargo, "build", "--offline", "--release", "--locked", "--target-dir", target, "-j2"],
+                           cwd=project, check=True)
+            return target / "release/core-std-sota"
+
+        prepare_kit(source, identity, kit, work, cargo_build, clang / "hirsel-clang")
+        return
     elif name == "frames":
         from pair_frames import prepare
 

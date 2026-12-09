@@ -8,7 +8,7 @@ from unittest import mock
 
 from perf_nightly import C1, E1, HEAD, Night, RATIO, ROW, nightly, perf_pair, produce, sample
 from perf_language import catalog
-from perf_pair import pair_frames
+from perf_pair import core_std_bench, pair_frames
 
 
 class MetricContractTest(unittest.TestCase):
@@ -21,7 +21,7 @@ class MetricContractTest(unittest.TestCase):
         with (mock.patch.object(perf_pair.receipt, "smt_activity", return_value=nullcontext({})),
               mock.patch.object(perf_pair.awfy_measure.core_measure, "sample", side_effect=self.compute_sample)):
             for index, (row, (_, identity)) in enumerate(cases.items()):
-                if row.startswith(("frames/", "cross-place/")):
+                if row.startswith(("frames/", "cross-place/", "core-std/")):
                     continue
                 with self.subTest(row=row):
                     group = "langarena" if row.startswith("arena/") else "awfy"
@@ -40,6 +40,22 @@ class MetricContractTest(unittest.TestCase):
             sample["cycles"] = 1000
             counters["cycles:u"] = [[100, 100]]
         return sample | {"pmu_times_ns": counters if pmu_times else {}}
+
+    def test_core_std_observation_meets_the_row_contract_and_fails_a_checksum_split(self):
+        # Bug: the producer emits metrics the nightly cannot compare, inverts the ratio, or admits a case
+        # whose arms computed different results.
+        def timed(kit, case, perf, work):
+            sota = [1, 64, 7, 0]
+            hirsel = [1, 64, 8 if case["id"] == "crc32" else 7, 0]
+            return {"hirsel": {"result": hirsel, "op_ns": 3000}, "sota": {"result": sota, "op_ns": 2000}}
+        with (tempfile.TemporaryDirectory() as root, mock.patch.object(core_std_bench, "time_case", side_effect=timed)):
+            (Path(root) / "kit").mkdir()
+            rows = core_std_bench.observe(Path(root) / "kit", Path(root) / "out")
+        self.assertEqual(set(rows), set(core_std_bench.ROWS))
+        self.assertEqual(rows["core-std/crc32"]["outcome"], "invalid-oracle")
+        reading = rows["core-std/sha256"]
+        self.assertEqual(reading, {"outcome": "ok", "metrics": {"wall": 1.5, "hirsel_ns": 3000, "sota_ns": 2000}})
+        nightly.verify_metric_contract("core-std/sha256", reading["metrics"])
 
     def test_collected_instructions_without_a_comparator_are_refused(self):
         row_metrics = nightly.row_metrics(ROW)

@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 
 from perf_board import output, wire
-from perf_board.nightly import CROSS_PLACE_ROWS, OUTCOMES, row_metrics
+from perf_board.nightly import CORE_STD, CROSS_PLACE_ROWS, OUTCOMES, row_metrics
+
+CORE_STD_CASES = Path(__file__).resolve().parents[2] / "bench/core-std/cases.json"
 
 
 SEVERITY = ("failed", "timed-out", "startup-failed", "refused", "unavailable",
@@ -53,7 +55,8 @@ def nightly(state):
     try:
         report = json.loads((state / "nightly/latest.json").read_bytes())
     except FileNotFoundError:
-        return "Nightly · 0 rows admitted · awaiting the first qualified run\n\n" + cross_place({})
+        return ("Nightly · 0 rows admitted · awaiting the first qualified run\n\n" + cross_place({})
+                + "\n\n" + core_std({}))
     admitted = wire.count(report["admitted"], "admitted rows")
     measured = wire.count(report["measured"], "measured rows")
     previous = report["admitted_week_ago"]
@@ -68,8 +71,8 @@ def nightly(state):
         rows = wire.count(frames["rows"], "Frames rows")
         over = wire.count(report["frames_over"]["head"], "head frames over budget")
         fields.append(f"Frames {paired}/{rows} paired, {over} over budget")
-    return f"Nightly · {' · '.join(fields)} · admitted a week ago {previous}\n\n" + cross_place(
-        report.get("cross_place", {}))
+    return (f"Nightly · {' · '.join(fields)} · admitted a week ago {previous}\n\n"
+            + cross_place(report.get("cross_place", {})) + "\n\n" + core_std(report.get("core_std", {})))
 
 
 def cross_place(results):
@@ -85,6 +88,29 @@ def cross_place(results):
             p50, p99 = (wire.count(metrics[f"{backing}_p{p}_ns"], "cross-Place latency") for p in (50, 99))
             return f"{p50 / 1000:,.1f} / {p99 / 1000:,.1f} µs"
         lines.append(f"| {name} | {display('disk')} | {display('bucket')} |")
+    return "\n".join(lines)
+
+
+def core_std(results):
+    """The core & stdlib table: every case, its head Hirsel/SOTA wall ratio, target and tag."""
+    cases = json.loads(CORE_STD_CASES.read_bytes())
+    wire.object_fields(results, set(), {CORE_STD + case["id"] for case in cases})
+    lines = ["## Core & Stdlib vs SOTA Baselines", "",
+             "Hirsel/SOTA is the head arm's wall ratio; above 1 is slower than the SOTA baseline.", "",
+             "| Case | SOTA baseline | Hirsel / SOTA | Hirsel | SOTA | Target | Tag |",
+             "| --- | --- | ---: | ---: | ---: | ---: | --- |"]
+    for case in cases:
+        metrics = results.get(CORE_STD + case["id"])
+        head = f"| `{case['id']}` | {case['sota']} |"
+        tail = f" {case['target']} | {case['tag']} |"
+        if metrics is None:
+            lines.append(head + " Awaiting qualified measurement | | |" + tail)
+            continue
+        wire.object_fields(metrics, row_metrics(CORE_STD + case["id"]))
+        ratio = metrics["wall"]
+        wire.require(type(ratio) in (int, float) and ratio > 0, "invalid core-std ratio")
+        walls = [wire.count(round(metrics[name]), "core-std wall") / 1e6 for name in ("hirsel_ns", "sota_ns")]
+        lines.append(head + f" {ratio:.2f}x | {walls[0]:,.2f} ms | {walls[1]:,.2f} ms |" + tail)
     return "\n".join(lines)
 
 

@@ -48,7 +48,7 @@ def python_gates(out, reads, root):
         "llvm": "toolchains//:llvm",
     }))
     crates = {}
-    for lock in ("core/langarena/rust/Cargo.lock", "bench/wire/Cargo.lock"):
+    for lock in ("core/langarena/rust/Cargo.lock", "bench/wire/Cargo.lock", "bench/core-std/rust/Cargo.lock"):
         packages = tomllib.loads(reads.text(root / lock))["package"]
         for package in packages:
             if package.get("source") != "registry+https://github.com/rust-lang/crates.io-index":
@@ -87,7 +87,7 @@ def python_gates(out, reads, root):
                             visibility=["//bench/perf-canary:"],
                             srcs=bench_sources(
                                 globs=[
-                                    "bench/awfy/**", "bench/cross-place/**", "bench/structures/**", "bench/wire/**", "core/langarena/**",
+                                    "bench/awfy/**", "bench/core-std/**", "bench/cross-place/**", "bench/structures/**", "bench/wire/**", "core/langarena/**",
                                     "core/tools/*.py", "core/programs/checkbox/**", "core/programs/checkbox_rules/*",
                                     "core/programs/wasm_numbers/*", "core/programs/store/*.hirsel",
                                     "core/programs/store/refusals/*.hirsel", "core/programs/claim_rule/*.hirsel",
@@ -141,7 +141,7 @@ def python_gates(out, reads, root):
         "tools/tests/perf_board_fixture.py",
         "tools/perf_board/output.py", "tools/perf_board/render.py", "tools/perf_board/nightly.py",
         "tools/perf_board/live.py", "tools/perf_board/vopr_status.py",
-        "tools/perf_schedule.py", "tools/perf_build.py",
+        "tools/perf_schedule.py", "tools/perf_build.py", "bench/core-std/cases.json",
     ] + check_jobs
     perf_scheduler = [
         "tools/perf-schedule", "tools/perf_schedule.py", "tools/perf_schedule_worker.py",
@@ -193,7 +193,8 @@ def python_gates(out, reads, root):
         + [f"core/tools/{name}.py" for name in (
             "bench_cpus", "case_progress", "contract_exec", "frame_timing", "langarena", "measure",
             "measurement_artifacts", "scratch_xdg", "std_contracts", "std_native", "timing_shield")]
-        + ["bench/cross-place/cross_place_bench.py", "bench/structures/structures_bench.py",
+        + ["bench/core-std/core_std_bench.py", "bench/core-std/corpora.py", "bench/core-std/cases.json",
+           "bench/cross-place/cross_place_bench.py", "bench/structures/structures_bench.py",
            "tools/perf_board/controller.py", "tools/perf_board/nightly.py", "tools/perf_board/output.py",
            "tools/perf_board/render.py", "tools/perf_board/planner.py", "tools/perf_board/wire.py",
            tools_lib_map["tools/lib/__init__.py"], tools_lib_map["tools/lib/atomic.py"],
