@@ -1,0 +1,588 @@
+// G-136 Store Wave 1c: K7 warm-hint heat/decay boundary-pair laws and
+// eager-halving reference-model differential oracle (`std.prop.check`) for
+// `store-tiered-cache.hirsel` (STORE-SPEC §13.2).
+
+fn warm_law_ref(seq: u64) -> pages.HistoryRef {
+    pages.HistoryRef(seq: seq, epoch: 1, len: 4096 + seq * 64, digest: 1000 + seq)
+}
+
+fn warm_law_heat_of(cache: pager.TieredCache, seq: u64) -> Option[u64] {
+    match map.get(cache.warm, seq) {
+        Some(pack) => Some(pager.warm_heat(pack, cache.warm_era)),
+        None => None,
+    }
+}
+
+// --- Eager-halving reference model (~35 lines) ---
+
+type WarmRefEntry {
+    item: pages.HistoryRef,
+    class: u8,
+    heat: u64
+}
+
+type WarmRefModel {
+    entries: Map[u64, WarmRefEntry],
+    cap: u64,
+    decay: u64,
+    bumps: u64
+}
+
+fn warm_ref_new(cap: u64, decay: u64) -> WarmRefModel {
+    WarmRefModel(entries: map.new(), cap: cap, decay: decay, bumps: 0)
+}
+
+fn warm_ref_count(mut m: WarmRefModel) {
+    m.bumps += 1
+    if m.bumps >= m.decay {
+        m.bumps = 0
+        let mut next: Map[u64, WarmRefEntry] = map.new()
+        for (seq, entry) in m.entries {
+            map.insert(
+                mut next,
+                seq,
+                WarmRefEntry(item: entry.item, class: entry.class, heat: entry.heat / 2),
+            )
+        }
+        m.entries = take next
+    }
+}
+
+fn warm_ref_place(mut m: WarmRefModel, item: pages.HistoryRef, class: u8, heat: u64) {
+    if map.len(m.entries) >= m.cap {
+        let mut coldest: Option[(u64, u64)] = None
+        for (seq, entry) in m.entries {
+            let rank: (u64, u64) = (entry.heat, clone(seq))
+            coldest = match coldest {
+                Some(least) if least <= rank => Some(least),
+                _ => Some(rank),
+            }
+        }
+        if let Some((_, seq)) = coldest {
+            let _ = map.remove(mut m.entries, seq)
+        }
+    }
+    map.insert(mut m.entries, item.seq, WarmRefEntry(item: item, class: class, heat: heat))
+}
+
+fn warm_ref_hit(mut m: WarmRefModel, seq: u64) {
+    let hit = map.update(
+        mut m.entries,
+        seq,
+        fn(mut entry: WarmRefEntry) {
+            if entry.heat < pager.WARM_HEAT_MAX {
+                entry.heat += 1
+            }
+        },
+    )
+    if let Some(()) = hit {
+        warm_ref_count(mut m)
+    }
+}
+
+fn warm_ref_note(mut m: WarmRefModel, item: pages.HistoryRef, class: u8) {
+    if class != 3 && class != 4 {
+        return
+    }
+    if map.contains(m.entries, item.seq) {
+        warm_ref_hit(mut m, item.seq)
+        return
+    }
+    warm_ref_place(mut m, item, class, 1)
+    warm_ref_count(mut m)
+}
+
+fn warm_ref_seed(mut m: WarmRefModel, row: pager.WarmPack) {
+    if map.contains(m.entries, row.item.seq) {
+        return
+    }
+    warm_ref_place(mut m, row.item, row.class, (row.heat + 1) / 2)
+}
+
+fn warm_ref_rows_order(a: pager.WarmPack, b: pager.WarmPack) -> Order {
+    match order.compare(a.class, b.class) {
+        Equal => match order.compare(b.heat, a.heat) {
+            Equal => order.compare(a.item.seq, b.item.seq),
+            other => other,
+        },
+        other => other,
+    }
+}
+
+fn warm_ref_expected_rows(m: WarmRefModel) -> List[pager.WarmPack] {
+    let mut rows: List[pager.WarmPack] = list.new()
+    for (_, entry) in m.entries {
+        if entry.heat != 0 {
+            list.push(
+                mut rows,
+                pager.WarmPack(item: entry.item, class: entry.class, heat: entry.heat, era: 0),
+            )
+        }
+    }
+    list.sort(mut rows, warm_ref_rows_order)
+    rows
+}
+
+fn warm_check_equiv(cache: pager.TieredCache, m: WarmRefModel) -> Result[(), String] {
+    if map.len(cache.warm) != map.len(m.entries) {
+        return Error(string.from("warm table length diverged from reference model"))
+    }
+    if cache.warm_bumps != m.bumps {
+        return Error(string.from("warm_bumps diverged from reference model"))
+    }
+    for (seq, ref_entry) in m.entries {
+        let Some(got) = map.get(cache.warm, seq) else {
+            return Error(string.from("warm table missing seq present in reference model"))
+        }
+        let got_heat = pager.warm_heat(got, cache.warm_era)
+        if got_heat != ref_entry.heat
+            || got.class != ref_entry.class
+            || got.item != ref_entry.item {
+            return Error(string.from("warm table entry heat/class/item diverged from reference"))
+        }
+    }
+    Ok(())
+}
+
+fn warm_check_encode_equiv(mut cache: pager.TieredCache, m: WarmRefModel) -> Result[(), String] {
+    let Ok(encoded) = pager.tiered_warm_encode(mut cache) else {
+        return Error(string.from("tiered_warm_encode failed unexpectedly"))
+    }
+    let expected = warm_ref_expected_rows(m)
+    if list.len(expected) == 0 {
+        if let Some(_) = encoded {
+            return Error(string.from("expected None encoding when all heats are zero"))
+        }
+        return Ok(())
+    }
+    let Some(take body) = encoded else {
+        return Error(string.from("expected Some encoding when non-zero heats exist"))
+    }
+    let Some(decoded) = pager.tiered_warm_decode(body) else {
+        return Error(string.from("tiered_warm_decode failed on freshly encoded hint"))
+    }
+    if list.len(decoded) != list.len(expected) {
+        return Error(string.from("decoded hint row count diverged from reference"))
+    }
+    for i in 0u64 .. list.len(expected) {
+        let got = decoded[i]
+        let want = expected[i]
+        if got.item != want.item
+            || got.class != want.class
+            || got.heat != want.heat
+            || got.era != want.era {
+            return Error(string.from("decoded hint row diverged from reference"))
+        }
+    }
+    Ok(())
+}
+
+// --- Boundary-pair laws ---
+
+@test
+fn test_k7_warm_defaults_and_disabled() -> Result[(), Error] {
+    let mut cache = pager.new_tiered_cache(4096)
+    if cache.warm_on
+        || cache.warm_packs != pager.WARM_PACKS
+        || cache.warm_decay != pager.WARM_DECAY
+        || cache.warm_era != 0
+        || cache.warm_bumps != 0 {
+        fail("K7: new_tiered_cache did not initialize production warm defaults")
+    }
+    // Disabled table ignores notes, hits, seeds, and encodes None.
+    pager.tiered_warm_note(mut cache, warm_law_ref(1), 3)
+    pager.tiered_warm_hit(mut cache, 1)
+    pager.tiered_warm_seed(
+        mut cache,
+        pager.WarmPack(item: warm_law_ref(2), class: 4, heat: 9, era: 0),
+    )
+    if map.len(cache.warm) != 0 || cache.warm_bumps != 0 {
+        fail("K7: disabled warm table mutated state")
+    }
+    match pager.tiered_warm_encode(mut cache) {
+        Ok(None) => (),
+        _ => fail("K7: disabled warm table encoded a hint"),
+    }
+    // Zero cap or zero decay keeps tracking disabled.
+    pager.tiered_warm_enable_with(mut cache, 0, 4)
+    pager.tiered_warm_enable_with(mut cache, 4, 0)
+    if cache.warm_on {
+        fail("K7: zero cap or decay unexpectedly enabled warm tracking")
+    }
+    // Default enable wires WARM_PACKS=256 and WARM_DECAY=4096.
+    pager.tiered_warm_enable(mut cache)
+    if !cache.warm_on || cache.warm_packs != 256 || cache.warm_decay != 4096 {
+        fail("K7: tiered_warm_enable did not wire production defaults 256/4096")
+    }
+    // Class filter boundary: only classes 3 and 4 enter.
+    pager.tiered_warm_note(mut cache, warm_law_ref(10), 0)
+    pager.tiered_warm_note(mut cache, warm_law_ref(11), 2)
+    pager.tiered_warm_note(mut cache, warm_law_ref(12), 5)
+    if map.len(cache.warm) != 0 || cache.warm_bumps != 0 {
+        fail("K7: non-3/4 pack classes entered warm table")
+    }
+    pager.tiered_warm_note(mut cache, warm_law_ref(13), 3)
+    pager.tiered_warm_note(mut cache, warm_law_ref(14), 4)
+    if map.len(cache.warm) != 2 || cache.warm_bumps != 2 {
+        fail("K7: class 3 and 4 packs failed to enter warm table")
+    }
+    // Mute suppresses encoding even with hot entries.
+    pager.tiered_warm_mute(mut cache)
+    match pager.tiered_warm_encode(mut cache) {
+        Ok(None) => (),
+        _ => fail("K7: muted warm table encoded a hint"),
+    }
+    Ok(())
+}
+
+@test
+fn test_k7_warm_cap_boundaries() -> Result[(), Error] {
+    // cap = 4: test cap - 1 (3), cap (4), cap + 1 (5) and coldest/lowest-seq tiebreak.
+    let mut cache = pager.new_tiered_cache(4096)
+    pager.tiered_warm_enable_with(mut cache, 4, 100)
+    // cap - 1 = 3
+    pager.tiered_warm_note(mut cache, warm_law_ref(30), 3)
+    pager.tiered_warm_note(mut cache, warm_law_ref(10), 3)
+    pager.tiered_warm_note(mut cache, warm_law_ref(20), 4)
+    if map.len(cache.warm) != 3 {
+        fail("K7 cap-1: expected 3 tracked packs")
+    }
+    // cap = 4 (exact fill, no eviction)
+    pager.tiered_warm_note(mut cache, warm_law_ref(40), 4)
+    if map.len(cache.warm) != 4
+        || !map.contains(cache.warm, 10)
+        || !map.contains(cache.warm, 20)
+        || !map.contains(cache.warm, 30)
+        || !map.contains(cache.warm, 40) {
+        fail("K7 cap: expected all 4 packs retained at exact cap")
+    }
+    // Equal heat (all 1): cap + 1 must evict lowest seq (10).
+    pager.tiered_warm_note(mut cache, warm_law_ref(50), 3)
+    if map.len(cache.warm) != 4
+        || map.contains(cache.warm, 10)
+        || !map.contains(cache.warm, 20)
+        || !map.contains(cache.warm, 30)
+        || !map.contains(cache.warm, 40)
+        || !map.contains(cache.warm, 50) {
+        fail("K7 cap+1 tiebreak: expected lowest seq (10) evicted among equal heats")
+    }
+    // Raise heat of 20, 30, 50 to 2 so 40 is strictly coldest (heat 1).
+    pager.tiered_warm_hit(mut cache, 20)
+    pager.tiered_warm_hit(mut cache, 30)
+    pager.tiered_warm_hit(mut cache, 50)
+    pager.tiered_warm_note(mut cache, warm_law_ref(60), 4)
+    if map.len(cache.warm) != 4 || map.contains(cache.warm, 40) || !map.contains(cache.warm, 60) {
+        fail("K7 cap+1 coldest: expected strictly coldest seq (40) evicted")
+    }
+    // cap = 1 boundary: 0 -> 1 -> replace sole entry.
+    let mut one = pager.new_tiered_cache(4096)
+    pager.tiered_warm_enable_with(mut one, 1, 10)
+    pager.tiered_warm_note(mut one, warm_law_ref(7), 3)
+    pager.tiered_warm_hit(mut one, 7)
+    if map.len(one.warm) != 1 || warm_law_heat_of(one, 7) != Some(2) {
+        fail("K7 cap=1: expected sole entry with heat 2")
+    }
+    pager.tiered_warm_note(mut one, warm_law_ref(8), 4)
+    if map.len(one.warm) != 1 || map.contains(one.warm, 7) || warm_law_heat_of(one, 8) != Some(1) {
+        fail("K7 cap=1+1: expected seq 7 replaced by seq 8")
+    }
+    // Stale-era heat used for coldest comparison: seq 1 has raw heat 3 at era 0,
+    // which decays to 1 at era 1; seq 2 has raw heat 2 at era 1 -> seq 1 is colder.
+    let mut stale = pager.new_tiered_cache(4096)
+    pager.tiered_warm_enable_with(mut stale, 2, 4)
+    pager.tiered_warm_note(mut stale, warm_law_ref(1), 3) // bumps=1, heat(1)=1
+    pager.tiered_warm_hit(mut stale, 1) // bumps=2, heat(1)=2
+    pager.tiered_warm_hit(mut stale, 1) // bumps=3, heat(1)=3
+    pager.tiered_warm_note(mut stale, warm_law_ref(2), 3) // bumps=4->0, era=1: heat(1)=1, heat(2)=0
+    pager.tiered_warm_hit(mut stale, 2) // era=1, heat(2)=1
+    pager.tiered_warm_hit(
+        mut stale,
+        2,
+    ) // era=1, heat(2)=2 (raw 2 < raw 3 of seq 1, but current 2 > 1)
+    pager.tiered_warm_note(mut stale, warm_law_ref(3), 3)
+    if map.contains(stale.warm, 1) || !map.contains(stale.warm, 2) || !map.contains(stale.warm, 3) {
+        fail("K7 stale-era coldest: expected decayed seq 1 evicted instead of fresher seq 2")
+    }
+    Ok(())
+}
+
+@test
+fn test_k7_warm_decay_and_heat_boundaries() -> Result[(), Error] {
+    // decay = 4: test decay - 1 (3), decay (4), decay + 1 (5), and 2*decay - 1 (7) vs 2*decay (8).
+    let mut cache = pager.new_tiered_cache(4096)
+    pager.tiered_warm_enable_with(mut cache, 8, 4)
+    pager.tiered_warm_note(mut cache, warm_law_ref(1), 3) // bump 1
+    pager.tiered_warm_hit(mut cache, 1) // bump 2
+    pager.tiered_warm_hit(mut cache, 1) // bump 3 (decay - 1)
+    // Untracked hit must NOT bump or trigger decay.
+    pager.tiered_warm_hit(mut cache, 999)
+    if cache.warm_era != 0 || cache.warm_bumps != 3 || warm_law_heat_of(cache, 1) != Some(3) {
+        fail("K7 decay-1: expected era=0, bumps=3, heat=3 before decay boundary")
+    }
+    // 4th bump (exact decay): heat becomes (3 + 1) >> 1 = 2, era = 1, bumps = 0.
+    pager.tiered_warm_hit(mut cache, 1)
+    if cache.warm_era != 1 || cache.warm_bumps != 0 || warm_law_heat_of(cache, 1) != Some(2) {
+        fail("K7 decay: expected era=1, bumps=0, heat=2 at exact decay boundary")
+    }
+    // 5th bump (decay + 1): heat becomes 2 + 1 = 3, era = 1, bumps = 1.
+    pager.tiered_warm_hit(mut cache, 1)
+    if cache.warm_era != 1 || cache.warm_bumps != 1 || warm_law_heat_of(cache, 1) != Some(3) {
+        fail("K7 decay+1: expected era=1, bumps=1, heat=3 after decay boundary")
+    }
+    // 6th, 7th bumps (2*decay - 1): era still 1, bumps = 3, heat = 5.
+    pager.tiered_warm_hit(mut cache, 1)
+    pager.tiered_warm_hit(mut cache, 1)
+    if cache.warm_era != 1 || cache.warm_bumps != 3 || warm_law_heat_of(cache, 1) != Some(5) {
+        fail("K7 2*decay-1: expected era=1, bumps=3, heat=5")
+    }
+    // 8th bump (2*decay): verifies warm_bumps = 0 reset worked! Heat = (5 + 1) >> 1 = 3.
+    pager.tiered_warm_hit(mut cache, 1)
+    if cache.warm_era != 2 || cache.warm_bumps != 0 || warm_law_heat_of(cache, 1) != Some(3) {
+        fail("K7 2*decay: expected era=2, bumps=0, heat=3 (reset check)")
+    }
+    // Seed rounding (heat + 1) / 2 boundaries: 1->1, 2->1, 3->2, 4->2, WARM_HEAT_MAX->2147483648.
+    let mut seeded = pager.new_tiered_cache(4096)
+    pager.tiered_warm_enable_with(mut seeded, 8, 10)
+    pager.tiered_warm_seed(
+        mut seeded,
+        pager.WarmPack(item: warm_law_ref(1), class: 3, heat: 1, era: 0),
+    )
+    pager.tiered_warm_seed(
+        mut seeded,
+        pager.WarmPack(item: warm_law_ref(2), class: 3, heat: 2, era: 0),
+    )
+    pager.tiered_warm_seed(
+        mut seeded,
+        pager.WarmPack(item: warm_law_ref(3), class: 3, heat: 3, era: 0),
+    )
+    pager.tiered_warm_seed(
+        mut seeded,
+        pager.WarmPack(item: warm_law_ref(4), class: 4, heat: 4, era: 0),
+    )
+    pager.tiered_warm_seed(
+        mut seeded,
+        pager.WarmPack(item: warm_law_ref(5), class: 4, heat: pager.WARM_HEAT_MAX, era: 0),
+    )
+    // Duplicate seed for already-tracked seq 1 must be ignored.
+    pager.tiered_warm_seed(
+        mut seeded,
+        pager.WarmPack(item: warm_law_ref(1), class: 4, heat: 99, era: 0),
+    )
+    if seeded.warm_bumps != 0
+        || warm_law_heat_of(seeded, 1) != Some(1)
+        || warm_law_heat_of(seeded, 2) != Some(1)
+        || warm_law_heat_of(seeded, 3) != Some(2)
+        || warm_law_heat_of(seeded, 4) != Some(2)
+        || warm_law_heat_of(seeded, 5) != Some(2147483648) {
+        fail("K7 seed rounding: (heat + 1) / 2 or duplicate-ignore boundary mismatch")
+    }
+    // Age shift clamp boundary: age = 31 (non-zero) vs age = 32 (zero) on WARM_HEAT_MAX.
+    let max_pack = pager.WarmPack(
+        item: warm_law_ref(7),
+        class: 3,
+        heat: pager.WARM_HEAT_MAX,
+        era: 0,
+    )
+    if pager.warm_heat(max_pack, 31) != 1 || pager.warm_heat(max_pack, 32) != 0 {
+        fail("K7 age boundary: expected warm_heat(2^32-1, 31)==1 and warm_heat(2^32-1, 32)==0")
+    }
+    // Saturation at WARM_HEAT_MAX - 1 -> WARM_HEAT_MAX -> stays WARM_HEAT_MAX.
+    let mut sat = pager.new_tiered_cache(4096)
+    pager.tiered_warm_enable_with(mut sat, 4, 10)
+    map.insert(
+        mut sat.warm,
+        1,
+        pager.WarmPack(item: warm_law_ref(1), class: 3, heat: pager.WARM_HEAT_MAX - 1, era: 0),
+    )
+    pager.tiered_warm_hit(mut sat, 1)
+    if warm_law_heat_of(sat, 1) != Some(pager.WARM_HEAT_MAX) || sat.warm_bumps != 1 {
+        fail("K7 saturation-1: expected increment to WARM_HEAT_MAX")
+    }
+    pager.tiered_warm_hit(mut sat, 1)
+    if warm_law_heat_of(sat, 1) != Some(pager.WARM_HEAT_MAX) || sat.warm_bumps != 2 {
+        fail("K7 saturation: expected saturating clamp at WARM_HEAT_MAX with bump")
+    }
+    // Zero-heat filtering on encode: pack with heat=1 decays to 0 after 1 era, stays in table,
+    // encodes as None.
+    let mut zeroed = pager.new_tiered_cache(4096)
+    pager.tiered_warm_enable_with(mut zeroed, 4, 1)
+    pager.tiered_warm_note(mut zeroed, warm_law_ref(1), 3) // heat=1, then decay -> era=1 -> heat=0
+    if !map.contains(zeroed.warm, 1) || warm_law_heat_of(zeroed, 1) != Some(0) {
+        fail("K7 zero-heat: decayed pack should remain in table with heat 0")
+    }
+    match pager.tiered_warm_encode(mut zeroed) {
+        Ok(None) => (),
+        _ => fail("K7 zero-heat: all-zero table should encode as None"),
+    }
+    Ok(())
+}
+
+@test
+fn test_k7_warm_decode_bounds() -> Result[(), Error] {
+    let mut cache = pager.new_tiered_cache(4096)
+    pager.tiered_warm_enable_with(mut cache, 8, 100)
+    pager.tiered_warm_note(mut cache, warm_law_ref(2), 4)
+    pager.tiered_warm_note(mut cache, warm_law_ref(1), 3)
+    let Ok(Some(take good)) = pager.tiered_warm_encode(mut cache) else {
+        fail("K7 decode: expected valid encoded hint")
+    }
+    let Some(rows) = pager.tiered_warm_decode(good) else {
+        fail("K7 decode: valid hint failed to decode")
+    }
+    if list.len(rows) != 2 || rows[0].item.seq != 1 || rows[1].item.seq != 2 {
+        fail("K7 decode: expected class-3 seq 1 before class-4 seq 2")
+    }
+    // Helper to resign a modified hint body with valid xxh3 trailer.
+    let resign = fn(src: Bytes) -> Bytes {
+        let mut buf = clone(src)
+        let end = list.len(buf) - 8
+        let sum = std.check.xxh3(buf, 0, end)
+        list.truncate(mut buf, end)
+        list.put_word_le(mut buf, sum)
+        buf
+    }
+    // count = WARM_PACKS + 1 (257) rejected even with valid checksum.
+    let mut bad_count = clone(good)
+    for b in 0u64 .. 8 {
+        bad_count[16 + b] = 0u8
+    }
+    bad_count[16] = 1u8
+    bad_count[17] = 1u8 // 257 LE
+    if let Some(_) = pager.tiered_warm_decode(resign(bad_count)) {
+        fail("K7 decode: count = WARM_PACKS + 1 was accepted")
+    }
+    // heat = 0 rejected.
+    let mut bad_zero = clone(good)
+    for b in 0u64 .. 8 {
+        bad_zero[24 + 40 + b] = 0u8
+    }
+    if let Some(_) = pager.tiered_warm_decode(resign(bad_zero)) {
+        fail("K7 decode: heat = 0 was accepted")
+    }
+    // heat = WARM_HEAT_MAX + 1 (2^32) rejected.
+    let mut bad_max = clone(good)
+    for b in 0u64 .. 8 {
+        bad_max[24 + 40 + b] = 0u8
+    }
+    bad_max[24 + 44] = 1u8 // 2^32 LE
+    if let Some(_) = pager.tiered_warm_decode(resign(bad_max)) {
+        fail("K7 decode: heat = WARM_HEAT_MAX + 1 was accepted")
+    }
+    // class = 2 rejected.
+    let mut bad_class = clone(good)
+    bad_class[24 + 32] = 2u8
+    if let Some(_) = pager.tiered_warm_decode(resign(bad_class)) {
+        fail("K7 decode: class = 2 was accepted")
+    }
+    // Length WARM_HINT_BYTES - 1 and WARM_HINT_BYTES + 1 rejected.
+    let mut short = clone(good)
+    list.truncate(mut short, pager.WARM_HINT_BYTES - 1)
+    let mut long = clone(good)
+    list.push(mut long, 0u8)
+    if let Some(_) = pager.tiered_warm_decode(short) {
+        fail("K7 decode: WARM_HINT_BYTES - 1 was accepted")
+    }
+    if let Some(_) = pager.tiered_warm_decode(long) {
+        fail("K7 decode: WARM_HINT_BYTES + 1 was accepted")
+    }
+    Ok(())
+}
+
+// --- std.prop.check reference-model differential oracle ---
+
+type WarmOp = WarmOpNote(u64, u8) | WarmOpHit(u64) | WarmOpSeed(u64, u8, u64)
+
+type WarmCase {
+    cap: u64,
+    decay: u64,
+    ops: List[WarmOp]
+}
+
+fn show_warm_case(c: WarmCase, mut out: String) {
+    string.push(mut out, "WarmCase(cap=\(c.cap), decay=\(c.decay), ops=\(list.len(c.ops)))")
+}
+
+fn draw_warm_case(mut s: std.prop.Source) -> WarmCase {
+    let cap = 1 + std.prop.below(mut s, 8)
+    let decay = 1 + std.prop.below(mut s, 6)
+    let n_ops = 100 + std.prop.below(mut s, 201)
+    let key_space = cap + 4
+    let mut ops: List[WarmOp] = list.with_capacity(n_ops)
+    for _ in 0u64 .. n_ops {
+        let kind = std.prop.below(mut s, 10)
+        let seq = 1 + std.prop.below(mut s, key_space)
+        let class_pick = std.prop.below(mut s, 5)
+        let class: u8 = if class_pick == 0 {
+            2u8
+        } else if class_pick <= 2 {
+            3u8
+        } else {
+            4u8
+        }
+        if kind < 5 {
+            list.push(mut ops, WarmOpNote(seq, class))
+        } else if kind < 8 {
+            list.push(mut ops, WarmOpHit(seq))
+        } else {
+            let heat_mode = std.prop.below(mut s, 4)
+            let heat = if heat_mode == 0 {
+                1u64
+            } else if heat_mode == 1 {
+                2 + std.prop.below(mut s, 8)
+            } else if heat_mode == 2 {
+                100 + std.prop.below(mut s, 500)
+            } else {
+                pager.WARM_HEAT_MAX - std.prop.below(mut s, 4)
+            }
+            let seed_class: u8 = if std.prop.below(mut s, 2) == 0 {
+                3u8
+            } else {
+                4u8
+            }
+            list.push(mut ops, WarmOpSeed(seq, seed_class, heat))
+        }
+    }
+    WarmCase(cap: cap, decay: decay, ops: take ops)
+}
+
+fn check_warm_case(c: WarmCase) -> Result[(), String] {
+    let mut cache = pager.new_tiered_cache(4096)
+    pager.tiered_warm_enable_with(mut cache, c.cap, c.decay)
+    let mut model = warm_ref_new(c.cap, c.decay)
+    for i in 0u64 .. list.len(c.ops) {
+        match c.ops[i] {
+            WarmOpNote(seq, class) => {
+                let item = warm_law_ref(seq)
+                pager.tiered_warm_note(mut cache, item, class)
+                warm_ref_note(mut model, item, class)
+            },
+            WarmOpHit(seq) => {
+                pager.tiered_warm_hit(mut cache, seq)
+                warm_ref_hit(mut model, seq)
+            },
+            WarmOpSeed(seq, class, heat) => {
+                let row = pager.WarmPack(item: warm_law_ref(seq), class: class, heat: heat, era: 0)
+                pager.tiered_warm_seed(mut cache, row)
+                warm_ref_seed(mut model, row)
+            },
+        }
+        warm_check_equiv(cache, model)?
+        if i % 50 == 49 {
+            warm_check_encode_equiv(mut cache, model)?
+        }
+    }
+    warm_check_encode_equiv(mut cache, model)?
+    Ok(())
+}
+
+@test
+fn test_k7_warm_prop_differential() -> Result[(), Error] {
+    let gen = std.prop.make(draw_warm_case, show_warm_case)
+    let mut config = std.prop.config()
+    config.seed = 30593
+    config.cases = 80
+    if let Error(_) = std.prop.check(config, take gen, check_warm_case) {
+        fail("K7: warm-hint differential property law failed")
+    }
+    Ok(())
+}
