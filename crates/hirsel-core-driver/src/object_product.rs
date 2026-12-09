@@ -226,6 +226,15 @@ impl ObjectProduct {
         let store = self.store.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
         store.write_blob(self.bare(), bytes)
     }
+    /// [`Self::put_stored`] for this object's stored debug rows.
+    #[doc(hidden)]
+    pub fn put_stored_debug(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let (store, debug) = self
+            .debug_record
+            .as_ref()
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        store.write_blob(*debug, bytes)
+    }
 }
 
 #[cfg(feature = "native-test-fixtures")]

@@ -230,25 +230,33 @@ impl BundleWriter {
     }
 }
 
-/// Each object's checked bytes, in order: the bytes an object this request
-/// read or emitted holds, or a stored object's, read in place and checked
-/// here. Every stored object is checked; the instances of each that fails
-/// are returned.
-/// The instances of `objects` whose stored bytes fail their check, read
-/// without keeping them: a staged link reads them only once the instances can
-/// no longer be rebuilt. An object this build holds or compiled is not read.
+/// The instances of `objects` whose stored bytes or stored debug rows fail
+/// their check, read without keeping them: a staged link reads both (the rows
+/// on every link that is not a slab script) only once the instances can no
+/// longer be rebuilt. An object this build holds or compiled is not read.
 pub(crate) fn refused_objects(objects: &[ObjectProduct]) -> io::Result<Vec<Identity>> {
     let mut refused = Vec::new();
     for object in objects {
         if object.compiled || object.bytes.is_some() || object.range.is_some() {
             continue;
         }
-        if object.link_bytes()?.is_none() {
+        let rows_check = match (&object.debug, &object.debug_record) {
+            (None, Some((store, rows))) => {
+                crate::native_object::load_debug_shared(store, *rows)?.is_some()
+            }
+            _ => true,
+        };
+        if !rows_check || object.link_bytes()?.is_none() {
             refused.push(object.instance.clone());
         }
     }
     Ok(refused)
 }
+
+/// Each object's checked bytes, in order: the bytes an object this request
+/// read or emitted holds, or a stored object's, read in place and checked
+/// here. Every stored object is checked; the instances of each that fails
+/// are returned.
 
 pub(crate) fn object_members(
     objects: &[&ObjectProduct],
