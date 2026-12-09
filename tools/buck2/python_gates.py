@@ -297,6 +297,15 @@ def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="test-ci-cadence", script="tools/ci/test_cadence.py", needs_llvm=False,
                            data=["tools/ci/cadence.py", "tools/ci/tiers.py"],
                            files_env={"HIRSEL_TEST_GIT": "//tools/buck2/native-toolchain:git"}))
+    out.append("\n" + call("hirsel_script_test", name="test-rust-mutants", script="tools/test_rust_mutants.py", needs_llvm=False,
+                           data=["tools/rust_mutants.py",
+                                 "crates/hirsel-rt-host/src/os_tls/cache.rs",
+                                 "crates/hirsel-guard/src/admission/budget.rs",
+                                 "crates/hirsel-code/src/slot.rs",
+                                 "crates/hirsel-client-tap/src/lib.rs",
+                                 "crates/hirsel-core-ir/src/ir/residue/domain.rs"]))
+    out.append("\n" + call("hirsel_script_test", name="test-hirsel-mutants", script="tools/test_hirsel_mutants.py", needs_llvm=False,
+                           data=["tools/hirsel_mutants.py", "core/programs/store/store-tiered-cache.hirsel"]))
     out.append("\n" + call("hirsel_script_test", name="test-darwin-sdk-symbols", script="tools/tests/darwin_symbol_laws.py", needs_llvm=False,
                            data=["//tools/buck2/native-toolchain:darwin_symbols.py", "//tools/buck2/native-toolchain:link-kit-source",
                                  "tools/native-toolchain/apple-targets.json", "tools/native-toolchain/system-libraries.json", "tools/native-toolchain/native.lock.json",
