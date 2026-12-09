@@ -261,6 +261,167 @@ fn link_ops_225_to_228_refuse_under_recording_before_side_effect() -> std::io::R
 }
 
 #[test]
+fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io::Result<()> {
+    use hirsel_core_ids::launch::exchange::{Carrier, Exchange, LinkKind, LinkSource, Message};
+    use hirsel_rt_host::places::{hirsel_core_place_link_accept, hirsel_core_place_link_send};
+    use hirsel_rt_kernel::{
+        Context,
+        process::{Config, MainResult, View, run_contained},
+        provider::{Buffer, IoError},
+    };
+    use std::io::Write;
+    use std::num::NonZeroU64;
+
+    let open_serving_plan = |accepts_place_links: bool, places: Option<UnixStream>| {
+        let dir = tempfile::tempdir().unwrap();
+        let ((front, _f), (control, _c)) =
+            (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
+        let plan = LaunchPlan {
+            parameters: Vec::new(),
+            net_rules: Vec::new(),
+            unix_roots: Default::default(),
+            env_patterns: None,
+            root_limit: 1 << 20,
+            place_allowance: None,
+            accepts_place_links,
+            target: "test".into(),
+        };
+        let scope = ExecutionScope {
+            workdir: std::fs::File::open(dir.path()).unwrap().into(),
+            assets: None,
+            args: Vec::new(),
+            launch: Metadata::source("test", 1, false).with_serving_generation(1),
+            stdout: None,
+            stderr: None,
+            serving: Some(ServingScope {
+                front,
+                control,
+                places,
+                scratch: dir.path().into(),
+            }),
+        };
+        (dir, ExecutionGrants::open(&plan, scope))
+    };
+
+    // 1. Accept-only run (`accepts_place_links: true`, no Places/Hub/ChildCall grant)
+    //    succeeds on op 228, can send on the accepted ordinal via op 226, refuses under
+    //    recording (`DYNAMIC_GRANT` Args -> Unavailable 5) without consuming the offer,
+    //    and observes Gone (3) once the peer closes.
+    let (stream, mut peer) = UnixStream::pair()?;
+    let (_dir_ok, grants_ok) = open_serving_plan(true, Some(stream));
+    let grants_ok = grants_ok.expect("accept-only run admits places stream");
+    let config_ok = grants_ok.config();
+
+    let offer = Exchange {
+        id: NonZeroU64::new(1).unwrap(),
+        message: Message::Offer {
+            kind: LinkKind::Wire,
+            carrier: Carrier::Tier0(*b"accept-only-tok!"),
+            registration: 77,
+            source: LinkSource::Host,
+        },
+    }
+    .encode()
+    .unwrap();
+    peer.write_all(&offer)?;
+    drop(peer);
+
+    unsafe extern "C" fn accept_only_entry(
+        context: *mut Context,
+        _config: *const Config,
+        _result: *mut MainResult,
+    ) -> u8 {
+        let mut out = Buffer {
+            data: std::ptr::null_mut(),
+            len: 0,
+            capacity: 0,
+        };
+        // Recording Args (`DYNAMIC_GRANT`) must fail closed with Unavailable (5)
+        // without consuming the queued offer.
+        let rec = unsafe {
+            hirsel_core_place_link_accept(
+                context,
+                hirsel_rt_host::host_file::DYNAMIC_GRANT | 1,
+                &raw mut out,
+                0,
+            )
+        };
+        assert_eq!((rec.status, rec.error, rec.value), (0, IoError::OK, 5));
+        assert_eq!(out.len, 0);
+
+        // Live accept takes the queued offer -> ordinal 1, Wire, registration 77, Source::Host.
+        let acc = unsafe { hirsel_core_place_link_accept(context, 0, &raw mut out, 0) };
+        assert_eq!((acc.status, acc.error, acc.value), (0, IoError::OK, 0));
+        let bytes = unsafe { std::slice::from_raw_parts(out.data, out.len) };
+        assert_eq!(bytes.len(), 8 + 1 + 8 + 1);
+        let ordinal = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        assert_eq!(ordinal, 1);
+        assert_eq!(bytes[8], LinkKind::Wire as u8);
+        assert_eq!(u64::from_le_bytes(bytes[9..17].try_into().unwrap()), 77);
+        assert_eq!(bytes[17], 2); // Source::Host
+
+        // Op 226 resolves the accepted ordinal through the same accept-only attachment.
+        let payload = b"hello";
+        let frame = View {
+            data: payload.as_ptr(),
+            len: payload.len(),
+        };
+        let sent = unsafe { hirsel_core_place_link_send(context, ordinal, &raw const frame, 0) };
+        assert_eq!((sent.status, sent.error, sent.value), (0, IoError::OK, 0));
+
+        // Peer closed after the offer -> next accept answers Gone (3).
+        let mut eof = Buffer {
+            data: std::ptr::null_mut(),
+            len: 0,
+            capacity: 0,
+        };
+        let gone = unsafe { hirsel_core_place_link_accept(context, 0, &raw mut eof, 0) };
+        assert_eq!((gone.status, gone.error, gone.value), (0, IoError::OK, 3));
+        0
+    }
+
+    assert_eq!(
+        unsafe { run_contained(&config_ok, accept_only_entry) },
+        Ok(0)
+    );
+
+    // 2. A run without `accepts_place_links` refuses the places stream at open, and
+    //    without a stream refuses op 228 with Unavailable (5).
+    let (unused_stream, _unused_peer) = UnixStream::pair()?;
+    let (_dir_refused, refused) = open_serving_plan(false, Some(unused_stream));
+    assert!(refused.is_err());
+
+    let (_dir_no, grants_no) = open_serving_plan(false, None);
+    let grants_no = grants_no.expect("non-accepting run opens without places stream");
+    let config_no = grants_no.config();
+
+    unsafe extern "C" fn non_accepting_entry(
+        context: *mut Context,
+        _config: *const Config,
+        _result: *mut MainResult,
+    ) -> u8 {
+        let mut out = Buffer {
+            data: std::ptr::null_mut(),
+            len: 0,
+            capacity: 0,
+        };
+        let outcome = unsafe { hirsel_core_place_link_accept(context, 0, &raw mut out, 0) };
+        assert_eq!(
+            (outcome.status, outcome.error, outcome.value),
+            (0, IoError::OK, 5)
+        );
+        assert_eq!(out.len, 0);
+        0
+    }
+
+    assert_eq!(
+        unsafe { run_contained(&config_no, non_accepting_entry) },
+        Ok(0)
+    );
+    Ok(())
+}
+
+#[test]
 fn packed_starts_bind_only_their_own_typed_entry_rights() {
     use hirsel_core_net::{CredGrant, SecretGrant, secret_rights::*};
     use hirsel_rt_host::secret::rights::EntryRights;

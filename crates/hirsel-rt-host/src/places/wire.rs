@@ -51,17 +51,26 @@ unsafe fn bytes<'a>(view: *const View) -> &'a [u8] {
     }
 }
 
-/// The run's attachment, found through any Places, Hub or ChildCall grant it holds, and
-/// that grant's provider: 226–228 name no grant of their own.
+/// The run's attachment, found through any Places, Hub or ChildCall grant it holds, or
+/// through its `Args` grant when the run took a `places` stream without one, and that
+/// grant's provider: 226–228 name no Places grant of their own.
 ///
 /// # Safety
 /// `context` is running.
 unsafe fn service(context: *mut Context) -> Option<(&'static Designation, *const Provider)> {
     unsafe {
         let run = &*(*context).run;
+        if !run.provider.is_null() && recorded(run.provider) {
+            return None;
+        }
         (0..run.capabilities_len)
             .map(|at| &*run.capabilities.add(at))
-            .find(|g| g.is(GrantKind::Places) || g.is(GrantKind::Hub) || g.is(GrantKind::ChildCall))
+            .find(|g| {
+                g.is(GrantKind::Places)
+                    || g.is(GrantKind::Hub)
+                    || g.is(GrantKind::ChildCall)
+                    || (g.is(GrantKind::Args) && g.handle != 0)
+            })
             .filter(|g| !recorded(g.provider))
             .map(|g| (&*(g.handle as *const Designation), g.provider))
     }
@@ -273,7 +282,7 @@ fn tail(d: &Designation) -> Result<Vec<u8>, u8> {
     match d.slot {
         Slot::Manager => Ok(d.frame(&[])),
         Slot::Called(_) => delegate::link_tail(d),
-        Slot::Hub { .. } | Slot::ChildCall => Err(DENIED as u8),
+        Slot::Hub { .. } | Slot::ChildCall | Slot::Accept => Err(DENIED as u8),
     }
 }
 
@@ -452,14 +461,20 @@ pub unsafe extern "C" fn hirsel_core_place_link_recv(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_place_link_accept(
     context: *mut Context,
-    _args: u64,
+    args: u64,
     output: *mut Buffer,
     site: u64,
 ) -> Outcome {
+    #[cfg(not(feature = "record"))]
+    let _ = args;
     unsafe {
         let launch = (*(*context).run).launch;
         if launch.is_null() || (*launch).serving_generation() == 0 {
             return status(DENIED as u8);
+        }
+        #[cfg(feature = "record")]
+        if args & crate::host_file::DYNAMIC_GRANT != 0 {
+            return status(UNAVAILABLE);
         }
         let Some((d, provider)) = service(context) else {
             return status(UNAVAILABLE);

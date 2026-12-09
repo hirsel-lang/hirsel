@@ -560,7 +560,11 @@ impl OsProcess {
             metadata.push(Grant {
                 kind: Args as u8,
                 provider: provider_pointer,
-                handle: 0,
+                handle: if describe_mode {
+                    0
+                } else {
+                    places.as_ref().map_or(0, |p| p.attachment)
+                },
                 terminal: false,
             });
             let host = match (host_control, host_scratch) {

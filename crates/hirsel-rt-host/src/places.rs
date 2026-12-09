@@ -234,8 +234,13 @@ fn partition_label(label: &[u8]) -> bool {
 enum Slot {
     Manager,
     Called(Option<Arc<[u8]>>),
-    Hub { serving: bool },
+    Hub {
+        serving: bool,
+    },
     ChildCall,
+    /// The run's attachment for op 228 (`places.accept`) when no `Places`, `Hub` or
+    /// `ChildCall` grant is present; refuses management and link-open calls.
+    Accept,
 }
 
 impl Designation {
@@ -342,9 +347,11 @@ impl Seed {
 }
 
 /// A started client: one grant handle per Places or Seed requirement, in order,
-/// and the owner that pins them through the run.
+/// the run's attachment designation for `Args`, and the owner that pins them through
+/// the run.
 pub(crate) struct Started {
     pub(crate) handles: Vec<u64>,
+    pub(crate) attachment: u64,
     _owner: Box<dyn Send + Sync>,
 }
 
@@ -420,16 +427,23 @@ pub(crate) fn start(
             _ => binding.seed.as_ref().unwrap().handle(),
         })
         .collect();
+    let attachment = binding
+        .places
+        .first()
+        .or(binding.accept.as_ref())
+        .map_or(0, |d| d.handle());
     Ok(Started {
         handles,
+        attachment,
         _owner: Box::new(binding),
     })
 }
 
-/// The run's root designations, one per `Places` parameter in order, and its seed,
-/// pinned through the run.
+/// The run's root designations, one per `Places` parameter in order, an attachment
+/// designation for accept-only runs, and its seed, pinned through the run.
 struct Binding {
     places: Vec<Box<Designation>>,
+    accept: Option<Box<Designation>>,
     seed: Option<Box<Seed>>,
 }
 
@@ -475,14 +489,25 @@ impl Binding {
         } else {
             None
         };
-        let places = if params.is_empty() {
-            Vec::new()
+        let service = Arc::new(Service::new(
+            link::Link::start(stream, window).map_err(|_| "the places helpers did not start")?,
+        ));
+        let (places, accept) = if params.is_empty() {
+            (
+                Vec::new(),
+                Some(Box::new(Designation {
+                    service,
+                    param: 0,
+                    slot: Slot::Accept,
+                    removes: false,
+                    forks: false,
+                    prefixes: Vec::new(),
+                    templates: Vec::new(),
+                    partition: Partition::Any,
+                })),
+            )
         } else {
-            let service = Arc::new(Service::new(
-                link::Link::start(stream, window)
-                    .map_err(|_| "the places helpers did not start")?,
-            ));
-            params
+            let places = params
                 .into_iter()
                 .map(|(param, slot)| {
                     Box::new(Designation {
@@ -496,9 +521,14 @@ impl Binding {
                         partition: Partition::Any,
                     })
                 })
-                .collect()
+                .collect();
+            (places, None)
         };
-        Ok(Self { places, seed })
+        Ok(Self {
+            places,
+            accept,
+            seed,
+        })
     }
 }
 
@@ -585,7 +615,10 @@ pub unsafe extern "C" fn hirsel_core_places_call(
         } else {
             std::slice::from_raw_parts(input.data, input.len)
         };
-        if matches!(designation.slot, Slot::Hub { .. } | Slot::ChildCall) {
+        if matches!(
+            designation.slot,
+            Slot::Hub { .. } | Slot::ChildCall | Slot::Accept
+        ) {
             return Outcome {
                 value: DENIED,
                 ..Outcome::default()
