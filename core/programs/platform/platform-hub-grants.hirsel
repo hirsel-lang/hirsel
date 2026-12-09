@@ -9,10 +9,33 @@ type CalledSlot: send {
 type HubGrants: send {
     classes: List[launcher.ClassBound],
     table: Option[runner.HubBindings],
+    // Outgoing ChildCall slots, ordered by binding slot; a stamp names one by its index.
+    out_slots: List[runner.OutSlot],
 }
 
 fn empty_hub_grants() -> HubGrants {
-    HubGrants(classes: list.new(), table: None)
+    HubGrants(classes: list.new(), table: None, out_slots: list.new())
+}
+
+// The ChildCall approvals of one admitted release, as its verified Serve bindings.
+fn child_call_approvals(bindings: List[launcher.Binding]) -> List[launcher.Binding] {
+    let mut out: List[launcher.Binding] = list.new()
+    for b in bindings {
+        if b.kind == ChildCall {
+            list.push(mut out, clone(b))
+        }
+    }
+    out
+}
+
+// The index of the out slot a Hub's 0a call names by its binding slot and parameter.
+fn out_slot_index(slots: List[runner.OutSlot], position: u64, parameter: String) -> Option[u32] {
+    for i in 0u64 .. list.len(slots) {
+        if int.widen(slots[i].position) == position && slots[i].parameter == parameter {
+            return Some(int.narrow(i))
+        }
+    }
+    None
 }
 
 fn append_called_slots(
@@ -129,6 +152,39 @@ fn checked_hub_managers(begin: Bytes, bindings: List[launcher.Binding]) -> bool 
     true
 }
 
+fn binding_of(description: runner.Describe) -> Option[Binding] {
+    match runner.identity_digest(description) {
+        Ok(
+            take identity,
+        ) => Some(Binding(
+            identity: take identity,
+            n_place: description.n_place,
+            host_entries: if list.len(description.host_entries) == 0u64 {
+                None
+            } else {
+                Some(clone(description.host_entries))
+            },
+            called: list.new(),
+        )),
+        Error(_) => None,
+    }
+}
+
+// A binding rebuilt from a Describe keeps the prior one's ChildCall approvals only when it
+// names the same release; another release's approvals never carry over.
+fn same_release_binding(prior: Option[Binding], take fresh: Option[Binding]) -> Option[Binding] {
+    let Some(take rebuilt) = take fresh else {
+        return None
+    }
+    let mut out = take rebuilt
+    if let Some(old) = view prior {
+        if old.identity == out.identity {
+            out.called = clone(old.called)
+        }
+    }
+    Some(take out)
+}
+
 fn first_hub_binding(
     h: Host,
     hub: String,
@@ -148,9 +204,11 @@ fn first_hub_binding(
         || description.target != admitted.target {
         return Error(Denied("Describe does not match the admitted Hub"))
     }
-    let Some(selected) = binding_of(description) else {
+    let Some(take found) = binding_of(description) else {
         return Error(Denied("invalid Hub release identity"))
     }
+    let mut selected = take found
+    selected.called = child_call_approvals(admitted.bindings)
     let _ = selected_hub_grants(h, hub, Some(clone(selected)))?
     Ok(take selected)
 }
@@ -219,6 +277,7 @@ fn selected_hub_grants(
     ))?
     let mut out: List[launcher.ClassBound] = list.new()
     let mut scopes: Map[String, runner.HubClassScope] = map.new()
+    let mut lines: Map[String, runner.CallScope] = map.new()
     let mut called: List[CalledSlot] = list.new()
     let mut front_origin: Option[String] = None
     while let Some((k, c)) = st(store.next(reader, mut rows))? {
@@ -273,6 +332,16 @@ fn selected_hub_grants(
                 class_name: string.from(k.param),
                 tag: full_tag,
                 fence: clone(fence),
+            ),
+        )
+        map.insert(
+            mut lines,
+            string.from(k.param),
+            runner.CallScope(
+                class_name: string.from(k.param),
+                tag: full_tag,
+                fence: clone(fence),
+                incarnation: c.incarnation,
             ),
         )
         match view c.code {
@@ -342,6 +411,35 @@ fn selected_hub_grants(
             ),
         )
     }
+    // A ChildCall slot names a live class of this Hub; one whose class is ending or gone
+    // is not installed, so the Runner never sees a slot outside its installed classes.
+    let mut out_slots: List[runner.OutSlot] = list.new()
+    if let Some(release) = view selected {
+        for b in release.called {
+            let Some((args, result)) = view b.hub else {
+                continue
+            }
+            if list.len(b.values) != 2u64 {
+                continue
+            }
+            let Some(scope) = map.get(lines, b.values[0u64]) else {
+                continue
+            }
+            let slot = runner.OutSlot(
+                position: b.slot,
+                parameter: string.from(b.param),
+                class: clone(scope),
+                entry: string.from(b.values[1u64]),
+                args: clone(args),
+                result: clone(result),
+            )
+            let mut at = list.len(out_slots)
+            while at > 0u64 && out_slots[at - 1u64].position > slot.position {
+                at -= 1u64
+            }
+            list.insert(mut out_slots, at, take slot)
+        }
+    }
     let table = if list.len(bindings) == 0u64 {
         None
     } else {
@@ -352,20 +450,25 @@ fn selected_hub_grants(
         for i in 0u64 .. 16u64 {
             instance[i] = h.catalog_instance[i]
         }
-        let t = runner.HubBindings(
+        Some(runner.HubBindings(
             hub: string.from(hub),
             activation: 0u64,
             catalog_instance: instance,
             rows: take bindings,
-        )
-        let codec: std.codec.Codec[runner.HubBindings] = std.codec.of()
-        let size = std.codec.encoded_len(codec, t) ?=> |_| Denied("invalid Hub bindings")
-        if size > 1048576u64 {
-            return Error(Denied("Hub binding table exceeds 1 MiB"))
-        }
-        Some(take t)
+        ))
     }
-    Ok(HubGrants(classes: take out, table: take table))
+    let tables = runner.CallTables(
+        hub_bindings: take table,
+        out_slots: take out_slots,
+        child_in: None,
+    )
+    let codec: std.codec.Codec[runner.CallTables] = std.codec.of()
+    let size = std.codec.encoded_len(codec, tables) ?=> |_| Denied("invalid Hub bindings")
+    if size > 1048576u64 {
+        return Error(Denied("Hub binding table exceeds 1 MiB"))
+    }
+    let runner.CallTables(hub_bindings: take table, out_slots: take out_slots, ..) = take tables
+    Ok(HubGrants(classes: take out, table: take table, out_slots: take out_slots))
 }
 
 fn hub_class_bounds(h: Host, hub: String) -> Result[List[launcher.ClassBound], Refused] waits {
