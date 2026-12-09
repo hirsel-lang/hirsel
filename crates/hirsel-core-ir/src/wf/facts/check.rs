@@ -628,8 +628,8 @@ impl<'a> Analysis<'a> {
                 steps: Vec::new(),
                 cut: false,
             },
-            AddressBase::Address(x) => self.addr_pl[x.index()].clone(),
-            AddressBase::Value(v) => base_value_pl(self.b, self.ats, v, &self.addr_pl),
+            AddressBase::Address(x) => self.case_pl[x.index()].clone(),
+            AddressBase::Value(v) => base_value_pl(self.b, self.ats, v, &self.case_pl),
         };
         let counted_start = match info.base {
             AddressBase::Address(x) => self.ats[x.index()].counted.len(),
@@ -661,7 +661,7 @@ impl<'a> Analysis<'a> {
                     };
                     let field = &self.m.types[t.index()].fields(Some(case)).unwrap()[f as usize];
                     at = Some(places::field_at(self.m, &field.ty));
-                    step(&mut pl, s);
+                    exact_step(&mut pl, s, Some(&self.init_consts));
                 }
                 Step::Index(idx) => {
                     match cur_at {
@@ -710,7 +710,7 @@ impl<'a> Analysis<'a> {
                             }
                         }
                     }
-                    step(&mut pl, s);
+                    exact_step(&mut pl, s, Some(&self.init_consts));
                 }
                 Step::Byte(off) => {
                     match &cur_at {
@@ -801,7 +801,7 @@ impl<'a> Analysis<'a> {
                             at = Some(places::stated(self.m, info.ty));
                         }
                     }
-                    step(&mut pl, s);
+                    exact_step(&mut pl, s, Some(&self.init_consts));
                 }
                 Step::Deref => {
                     let node = self.ats[addr.index()]
@@ -815,18 +815,27 @@ impl<'a> Analysis<'a> {
                     enter(&mut pl, node);
                 }
                 Step::Field(f) => {
+                    // As `build_pl`: a carrier wrapper's sole field is the wrapper.
+                    let transparent = f == 0
+                        && (matches!(cur_at, At::Declared(t) if is_sole_carrier_wrapper(self.m, t))
+                            || matches!(
+                                cur_at,
+                                At::Field(FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))
+                            ));
                     at = field_step_at(self.m, cur_at, f);
-                    step(&mut pl, s);
+                    if !transparent {
+                        exact_step(&mut pl, s, Some(&self.init_consts));
+                    }
                 }
                 Step::Element(_) => {
                     if let At::Array(e, _) = cur_at {
                         at = Some(places::field_at(self.m, &e));
                     }
-                    step(&mut pl, s);
+                    exact_step(&mut pl, s, Some(&self.init_consts));
                 }
                 Step::Seq(_) => {
                     at = Some(places::stated(self.m, info.ty));
-                    step(&mut pl, s);
+                    exact_step(&mut pl, s, Some(&self.init_consts));
                 }
             }
         }

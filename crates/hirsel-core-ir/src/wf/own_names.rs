@@ -8,7 +8,9 @@ use crate::decode::Debit;
 /// window is read as. Only its type and static steps follow a window ([`window`]).
 /// The loan view ([`loans`]) adds `(6, node, 0)`, a `deref` (`node` is the counted
 /// node's type index plus one, 0 for a box), and `(7, node, 0)`, a counted node an
-/// ended place lies behind ([`enter`]).
+/// ended place lies behind ([`enter`]). The facts pass keys a variant's case at
+/// the element an `index` or `element` step reaches: `(8, value, 0)`, or `(9, lo,
+/// hi)` for a constant index (`facts::helpers::exact_step`).
 pub(super) type Steps = Vec<(u8, u32, u32)>;
 
 /// A root and its static steps; `cut` when a run-time offset stands for some part
@@ -197,6 +199,8 @@ pub(super) fn overlap(a: &Pl, b: &Pl) -> bool {
         // Two `deref`s of one word enter one place, whatever node each walk
         // knows of it; a `deref` and a static step part.
         (0..=2, 0..=2) | (0..=2, 6) | (6, 0..=2) => true,
+        // Two constant indices name two elements; any other pair may be one.
+        (9, 9) => true,
         _ => false,
     };
     !parted || shared(&a.steps[d..], &b.steps[d..])

@@ -4,7 +4,7 @@
 //! Block entry states intersect predecessors; unvisited blocks start at Top.
 //! All allocations and worklist steps are charged to the decode `Debit`.
 
-use super::own_names::{Pl, enter, overlap, step};
+use super::own_names::{DEEP, Pl, enter, overlap, step};
 use super::places::{self, At, Walked};
 use super::roots::Roots;
 use super::{Error, need};
@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod analysis;
 mod check;
 mod helpers;
+mod kill;
 mod lemmas;
 mod readonly;
 mod sorted;

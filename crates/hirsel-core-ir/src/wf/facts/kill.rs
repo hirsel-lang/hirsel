@@ -1,0 +1,163 @@
+//! Memory-fact kills for writes and calls (COREIR-POINTER-PROVENANCE §4.2).
+
+use super::*;
+
+impl Analysis<'_> {
+    /// Kill memory facts per §4.2's three-clause rule for a write to `written`.
+    pub(super) fn kill_write(&self, st: &mut State, written: AddressId, write_kind: WriteKind) {
+        self.kill_write_from(st, written, write_kind, false);
+    }
+
+    /// As [`Self::kill_write`] for a write of a run of elements or bytes from
+    /// `written`: it may reach past the element `written` names, so it kills the
+    /// case of every element of the sequence or array `written` is in.
+    pub(super) fn kill_ranged_write(&self, st: &mut State, written: AddressId) {
+        self.kill_write_from(st, written, WriteKind::General, true);
+    }
+
+    fn kill_write_from(
+        &self,
+        st: &mut State,
+        written: AddressId,
+        write_kind: WriteKind,
+        ranged: bool,
+    ) {
+        let w_pl = &self.addr_pl[written.index()];
+        let w_priv = self.is_private(w_pl);
+        let w_direct = self.is_direct_slot_or_param(w_pl);
+        let w_ty = self.b.addresses[written.index()].ty;
+
+        // Kill `cases` and `case_vals`, keyed by exact elements.
+        let w_case = if ranged {
+            w_pl
+        } else {
+            &self.case_pl[written.index()]
+        };
+        let (wc_priv, wc_direct) = (
+            self.is_private(w_case),
+            self.is_direct_slot_or_param(w_case),
+        );
+        let kills_variant = |p: &Pl, var_ty: TypeId| -> bool {
+            if w_case.root == p.root {
+                if !overlap(w_case, p) {
+                    return false;
+                }
+                // Clause 1: a write strictly below `p` (into a `CaseField` of `p`) does not kill `Case(p, k)`.
+                if is_strictly_below_variant(w_case, p) {
+                    return false;
+                }
+                return true;
+            }
+            if overlap(w_case, p) {
+                return true;
+            }
+            // Clause 3: different root. Distinct direct local slots and entry
+            // address parameters do not share memory, nor does any private slot
+            // share memory with a different root.
+            if wc_priv || self.is_private(p) || (wc_direct && self.is_direct_slot_or_param(p)) {
+                return false;
+            }
+            match write_kind {
+                WriteKind::SeqWord(_) => false,
+                WriteKind::General => type_may_contain_row(self.m, w_ty, var_ty),
+            }
+        };
+        st.mem
+            .cases
+            .retain(|p, &mut (var_ty, _)| !kills_variant(p, var_ty));
+        st.mem
+            .case_vals
+            .retain(|_, (p, var_ty)| !kills_variant(p, *var_ty));
+
+        // Kill `carrier_words` and `pending_grow`.
+        let w_storage = &self.addr_storage[written.index()];
+        let inside_carrier_storage = |c_pl: &Pl| -> bool {
+            let matches_acc = |acc: &StorageAccess| match acc {
+                StorageAccess::Index { carrier, .. }
+                | StorageAccess::MapHeader { carrier, .. }
+                | StorageAccess::Byte { carrier, .. } => carrier == c_pl,
+                StorageAccess::DirectMapGroups => false,
+            };
+            w_storage.prefix.iter().any(matches_acc)
+                || w_storage.trailing.as_ref().is_some_and(matches_acc)
+        };
+        let kills_carrier = |c_pl: &Pl, word: CarrierWord| -> bool {
+            if matches!(write_kind, WriteKind::General) && !type_may_contain_carrier(self.m, w_ty) {
+                return false;
+            }
+            if inside_carrier_storage(c_pl) {
+                return false;
+            }
+            if w_pl.root == c_pl.root {
+                if !overlap(w_pl, c_pl) {
+                    return false;
+                }
+                if is_strictly_below_carrier(w_pl, c_pl, word) {
+                    return false;
+                }
+                return true;
+            }
+            if overlap(w_pl, c_pl) {
+                return true;
+            }
+            if w_priv || self.is_private(c_pl) || (w_direct && self.is_direct_slot_or_param(c_pl)) {
+                return false;
+            }
+            match write_kind {
+                WriteKind::SeqWord(sw) => {
+                    matches!(
+                        (sw, word),
+                        (SeqWord::Len, CarrierWord::Len) | (SeqWord::Cap, CarrierWord::Cap)
+                    )
+                }
+                WriteKind::General => type_may_contain_carrier(self.m, w_ty),
+            }
+        };
+        st.mem
+            .carrier_words
+            .retain(|(c_pl, word), _| !kills_carrier(c_pl, *word));
+        st.mem
+            .pending_grow
+            .retain(|_, (c_pl, _)| !kills_carrier(c_pl, CarrierWord::Cap));
+        if w_pl.root < self.b.slots.len() && self.slot_private[w_pl.root] {
+            st.mem.slot_u64.remove(&w_pl.root);
+        }
+    }
+
+    pub(super) fn kill_call(&self, st: &mut State, call: &CallSite) {
+        // Clause 2: a call kills every non-private memory fact.
+        st.mem.cases.retain(|p, _| self.is_private(p));
+        st.mem.case_vals.retain(|_, (p, _)| self.is_private(p));
+        st.mem
+            .carrier_words
+            .retain(|(c_pl, _), _| self.is_private(c_pl));
+        st.mem
+            .pending_grow
+            .retain(|_, (c_pl, _)| self.is_private(c_pl));
+
+        // Clause 1: mut / take / dest address arguments also kill overlapping facts.
+        let sig = &self.m.signatures[call.signature.index()];
+        let args = call.args.get(&self.b.pools.args).unwrap_or_default();
+        let skip = usize::from(matches!(call.callee, Callee::Closure(_)));
+        let params = sig
+            .dest
+            .map(|ty| Param::Address {
+                place: PlaceTy::Declared(ty),
+                loan: Loan::Mut,
+            })
+            .into_iter()
+            .chain(sig.params.iter().skip(skip).copied());
+        for (a, p) in args.iter().zip(params) {
+            if let (
+                Arg::Address(addr),
+                Param::Address {
+                    loan: Loan::Mut | Loan::Take,
+                    ..
+                },
+            ) = (*a, p)
+            {
+                self.kill_write(st, addr, WriteKind::General);
+            }
+        }
+    }
+}

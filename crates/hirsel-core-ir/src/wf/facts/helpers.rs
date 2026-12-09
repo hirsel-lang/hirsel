@@ -280,7 +280,17 @@ pub(super) fn is_sole_carrier_wrapper(m: &Module, t: TypeId) -> bool {
     false
 }
 
-pub(super) fn build_pl(m: &Module, b: &Body, ats: &[Walked], roots: &Roots, a: AddressId) -> Pl {
+/// The place `a` names ([`step`]). With `consts`, an `index` or `element` step
+/// keeps the element it reaches ([`exact_step`]): the place a variant's case is
+/// known at.
+pub(super) fn build_pl(
+    m: &Module,
+    b: &Body,
+    ats: &[Walked],
+    roots: &Roots,
+    a: AddressId,
+    consts: Option<&[Option<u64>]>,
+) -> Pl {
     let mut chunks: Vec<(bool, AddressId)> = Vec::new();
     let mut cur = a;
     let base = loop {
@@ -362,7 +372,7 @@ pub(super) fn build_pl(m: &Module, b: &Body, ats: &[Walked], roots: &Roots, a: A
                             ))
                         ));
                 if !transparent {
-                    step(&mut pl, s);
+                    exact_step(&mut pl, s, consts);
                 }
                 at = cur_at.and_then(|c| match *s {
                     Step::Field(f) => field_step_at(m, c, f),
@@ -409,6 +419,27 @@ pub(super) fn build_pl(m: &Module, b: &Body, ats: &[Walked], roots: &Roots, a: A
         }
     }
     pl
+}
+
+/// As [`step`], but with `consts` an `index` or `element` step by value `v` is
+/// `(8, v, 0)`, or `(9, lo, hi)` when `v` is the constant `hi << 32 | lo`, where
+/// [`step`] cuts the place. Each value is defined once and only where it is
+/// available, so a must-fact keyed on `v` holds of the element `v` names: no path
+/// reaches `v`'s definition holding it. A may-fact cannot use these keys: one from
+/// an earlier pass of a loop names another element.
+pub(super) fn exact_step(p: &mut Pl, s: &Step, consts: Option<&[Option<u64>]>) {
+    match (consts, *s) {
+        (Some(consts), Step::Index(v) | Step::Element(v)) if !p.cut && p.steps.len() < DEEP => {
+            p.steps
+                .push(match consts.get(v.index()).copied().flatten() {
+                    Some(k) => (9, k as u32, (k >> 32) as u32),
+                    None => (8, v.0, 0),
+                });
+        }
+        _ => {
+            step(p, s);
+        }
+    }
 }
 
 pub(super) fn base_value_pl(b: &Body, ats: &[Walked], v: ValueId, addr_pl: &[Pl]) -> Pl {
