@@ -5,6 +5,8 @@ type HistoryChunkKey: key {
     first_digest: u64
 }
 
+// A chunk's first and last rows by their writer-free name fields. A depth-0 reuse
+// rechecks every row against the admitted PackRef rows, writer included.
 type HistoryChunk: send {
     reference: pages.HistoryRef,
     row_count: u64,
@@ -14,7 +16,7 @@ type HistoryChunk: send {
 
 pub opaque type HistoryLocator: send {
     checkpoint: Option[pages.HistoryRef],
-    rows: Map[u64, pages.HistoryRef],
+    rows: Map[u64, pages.PackRef],
     chunks: List[pages.HistoryRef],
     reuse: Map[HistoryChunkKey, HistoryChunk],
     last_pack: u64
@@ -30,7 +32,7 @@ pub fn empty_history_locator() -> HistoryLocator {
     )
 }
 
-pub fn locator_rows(located: HistoryLocator) -> View[Map[u64, pages.HistoryRef]] in located {
+pub fn locator_rows(located: HistoryLocator) -> View[Map[u64, pages.PackRef]] in located {
     view located.rows
 }
 
@@ -38,7 +40,7 @@ pub fn locator_chunks(located: HistoryLocator) -> View[List[pages.HistoryRef]] i
     view located.chunks
 }
 
-pub fn locator_for_cut(refs: List[pages.HistoryRef]) -> Result[HistoryLocator, types.Failure] {
+pub fn locator_for_cut(refs: List[pages.PackRef]) -> Result[HistoryLocator, types.Failure] {
     let mut located = empty_history_locator()
     types.capacity(map.try_reserve(mut located.rows, list.len(refs)))?
     for item in refs {
@@ -77,6 +79,24 @@ fn history_remember_chunk(
     Ok(())
 }
 
+// LOCATE rows (STORE-FORMAT LOCATE): depth 0 names packs in 48 B
+// `writer.hi ‖ writer.lo ‖ seq ‖ epoch ‖ len ‖ digest`; depth 1 and above name `l-`
+// chunks in 32 B `seq ‖ epoch ‖ len ‖ digest`.
+pub const LOCATE_PACK_ROW: u64 = 48
+
+pub const LOCATE_CHUNK_ROW: u64 = 32
+
+// One LOCATE frame's payload cap at every depth.
+pub const LOCATE_FRAME_LIMIT: u64 = 1048576
+
+pub fn locate_row_width(depth: u8) -> u64 {
+    if depth == 0 {
+        LOCATE_PACK_ROW
+    } else {
+        LOCATE_CHUNK_ROW
+    }
+}
+
 fn history_locate_row(raw: Bytes, at: u64) -> pages.HistoryRef {
     pages.HistoryRef(
         seq: format.read_le(raw, at, 8),
@@ -84,6 +104,36 @@ fn history_locate_row(raw: Bytes, at: u64) -> pages.HistoryRef {
         len: format.read_le(raw, at + 16, 8),
         digest: format.read_le(raw, at + 24, 8),
     )
+}
+
+pub fn history_locate_pack(raw: Bytes, at: u64) -> pages.PackRef {
+    pages.PackRef(
+        writer: types.StoreKey(hi: format.read_le(raw, at, 8), lo: format.read_le(raw, at + 8, 8)),
+        seq: format.read_le(raw, at + 16, 8),
+        epoch: format.read_le(raw, at + 24, 8),
+        len: format.read_le(raw, at + 32, 8),
+        digest: format.read_le(raw, at + 40, 8),
+    )
+}
+
+// The writer-free fields of row `i` of a frame of `depth` rows.
+pub fn history_locate_name(raw: Bytes, depth: u8, i: u64) -> pages.HistoryRef {
+    if depth == 0 {
+        pages.pack_history_ref(history_locate_pack(raw, i * LOCATE_PACK_ROW))
+    } else {
+        history_locate_row(raw, i * LOCATE_CHUNK_ROW)
+    }
+}
+
+// I-4 and I-5 (STORE-FORMAT LOCATE): a depth-0 row names a nonzero writer, and an
+// own-prefix Store's rows name only itself. I-2 bounds the epoch of its own rows.
+pub fn history_pack_row_valid(pack: pages.PackRef, id: types.StoreKey, epoch: u64) -> bool {
+    !types.same(pack.writer.hi, pack.writer.lo, 0, 0)
+        && types.same(pack.writer.hi, pack.writer.lo, id.hi, id.lo)
+        && pack.seq != 0
+        && pack.epoch != 0
+        && pack.epoch <= epoch
+        && pack.len >= 72
 }
 
 fn history_locator_rows(
@@ -97,26 +147,30 @@ fn history_locator_rows(
     budget: RequestBudget,
     admit: scoped fn(u64) -> Result[(), types.Failure],
 ) -> Result[(), types.Failure] waits {
-    let row_count = list.len(raw) / 32
+    let width = locate_row_width(depth)
+    let row_count = list.len(raw) / width
     for i in 0 .. row_count {
-        let item = history_locate_row(raw, i * 32)
-        if item.seq == 0 || item.epoch == 0 || item.epoch > checkpoint_ref.epoch || item.len < 72 {
-            return Error(format.disk_fault(file, i * 32, Malformed))
-        }
         if depth == 0 {
-            if item.seq <= located.last_pack {
-                return Error(format.disk_fault(file, i * 32, Malformed))
+            let pack = history_locate_pack(raw, i * width)
+            // I-1: seq is unique and strictly ascending across every writer.
+            if !history_pack_row_valid(pack, id, checkpoint_ref.epoch)
+                || pack.seq <= located.last_pack {
+                return Error(format.disk_fault(file, i * width, Malformed))
             }
             // This append-only map grows geometrically. Four slots per
             // insertion fund initial room, growth, and overlap with the old table.
-            admit(4 * (bytes[u64] + bytes[pages.HistoryRef] + 16))?
+            admit(4 * (bytes[u64] + bytes[pages.PackRef] + 16))?
             types.capacity(map.try_reserve(mut located.rows, 1))?
-            map.insert(mut located.rows, item.seq, item)
-            located.last_pack = item.seq
+            map.insert(mut located.rows, pack.seq, pack)
+            located.last_pack = pack.seq
             continue
         }
-        if item.seq > checkpoint_ref.seq || item.len < 88 || item.len > 88 + 1048576 {
-            return Error(format.disk_fault(file, i * 32, Malformed))
+        let item = history_locate_row(raw, i * width)
+        if item.seq == 0 || item.epoch == 0 || item.epoch > checkpoint_ref.epoch || item.len < 72 {
+            return Error(format.disk_fault(file, i * width, Malformed))
+        }
+        if item.seq > checkpoint_ref.seq || item.len < 88 || item.len > 88 + LOCATE_FRAME_LIMIT {
+            return Error(format.disk_fault(file, i * width, Malformed))
         }
         // Both append-only indexes survive the recursive read. A non-leaf
         // chunk also keeps an owned copy of its child refs for cut reuse.
@@ -137,14 +191,15 @@ fn history_locator_rows(
                 let ctx = history_object_context(chunk, id, 8, item, payload)?
                 history_object_digest(chunk, item, payload)?
                 let field = manifest.history_frame(chunk, ctx, payload, 72, 0x00C0)?
-                if field.end != list.len(payload) || (field.end - field.payload) % 32 != 0 {
+                if field.end != list.len(payload)
+                    || (field.end - field.payload) % locate_row_width(depth - 1) != 0 {
                     return Error(format.disk_fault(chunk, 72, Malformed))
                 }
                 Ok(field)
             },
         )?
         let child_rows = list.slice(payload, child.payload, child.end)
-        let child_count = list.len(child_rows) / 32
+        let child_count = list.len(child_rows) / locate_row_width(depth - 1)
         if child_count == 0 {
             return Error(format.disk_fault(chunk, 72, Malformed))
         }
@@ -153,7 +208,7 @@ fn history_locator_rows(
             admit(order.max(4, child_count) * bytes[pages.HistoryRef])?
             types.capacity(list.try_reserve(mut children, child_count))?
             for j in 0 .. child_count {
-                list.push(mut children, history_locate_row(child_rows, j * 32))
+                list.push(mut children, history_locate_row(child_rows, j * LOCATE_CHUNK_ROW))
             }
         }
         history_remember_chunk(
@@ -161,8 +216,8 @@ fn history_locator_rows(
             item,
             depth - 1,
             child_count,
-            history_locate_row(child_rows, 0),
-            history_locate_row(child_rows, (child_count - 1) * 32),
+            history_locate_name(child_rows, depth - 1, 0),
+            history_locate_name(child_rows, depth - 1, child_count - 1),
             take children,
         )?
         history_locator_rows(
@@ -280,10 +335,11 @@ pub fn history_list_page(
     id: types.StoreKey,
     ptr: page_layout.PagePtr,
 ) -> Result[(String, page_layout.Image), types.Failure] waits {
-    let Some(item) = map.get(locator.rows, ptr.pack) else {
+    let Some(pack) = map.get(locator.rows, ptr.pack) else {
         let file = manifest.paged_pack_path(ptr.pack)?
         return Error(format.disk_fault(file, ptr.offset, Dangling(ptr.stamp)))
     }
+    let item = pages.pack_history_ref(pack)
     let path = history_read_key("p-", item)?
     let width: u64 = int.widen(ptr.len)
     if width > manifest.PAGE_LIMIT

@@ -132,9 +132,13 @@ fn object_locator_boundary(
     manifest: pages.HistoryRef,
     mut workspace: history.HistoryBuffers,
 ) -> Result[(), Error] waits {
-    let mut input: List[pages.HistoryRef] = list.with_capacity(32769)
-    for ordinal in 1u64 .. 32770 {
-        list.push(mut input, pages.HistoryRef(seq: ordinal, epoch: 1, len: 96, digest: ordinal * 2))
+    // floor(1 MiB / 48) = 21,845 pack rows fill one LOCATE frame.
+    let mut input: List[pages.PackRef] = list.with_capacity(21846)
+    for ordinal in 1u64 .. 21847 {
+        list.push(
+            mut input,
+            pages.PackRef(writer: head.store, seq: ordinal, epoch: 1, len: 96, digest: ordinal * 2),
+        )
     }
     let flat = failure_result_from_rep(history.history_make_locator(
         mut source.client,
@@ -142,12 +146,15 @@ fn object_locator_boundary(
         5,
         1,
         1,
-        clone(list.slice(input, 0, 32768)),
+        clone(list.slice(input, 0, 21845)),
         mut workspace,
         source.deadline,
     ))?
-    if flat.depth != 0 || list.len(flat.rows) != 32768 {
+    let LocatePacks(flat_rows) = flat else {
         fail("a full LOCATE root grew an extra level")
+    }
+    if list.len(flat_rows) != 21845 {
+        fail("a full LOCATE root lost rows")
     }
     let split = failure_result_from_rep(history.history_make_locator(
         mut source.client,
@@ -159,7 +166,10 @@ fn object_locator_boundary(
         mut workspace,
         source.deadline,
     ))?
-    if split.depth != 1 || list.len(split.rows) != 2 {
+    let LocateChunks(1, split_rows) = clone(split) else {
+        fail("one row above the limit did not add a level")
+    }
+    if list.len(split_rows) != 2 {
         fail("one row above the limit did not make two child chunks")
     }
     let ctx = format.DiskContext(store: head.store, role: 2, seq: 5)
@@ -190,10 +200,82 @@ fn object_locator_boundary(
         workspace.packet,
         source.deadline,
     ))?
-    if map.len(history.locator_rows(loaded)) != 32769
-        || option.unwrap(map.get(history.locator_rows(loaded), 32768)).digest != 65536
-        || option.unwrap(map.get(history.locator_rows(loaded), 32769)).digest != 65538 {
+    if map.len(history.locator_rows(loaded)) != 21846
+        || option.unwrap(map.get(history.locator_rows(loaded), 21845)).digest != 43690
+        || option.unwrap(map.get(history.locator_rows(loaded), 21846)).digest != 43692 {
         fail("the split locator changed the leaf rows at the boundary")
+    }
+    let Some(edge) = map.get(history.locator_rows(loaded), 21846) else {
+        fail("the split locator lost its last pack row")
+    }
+    if !types.same(edge.writer.hi, edge.writer.lo, head.store.hi, head.store.lo) {
+        fail("a 48-byte LOCATE row lost its writer")
+    }
+    locate_rows_refused(mut source, head, manifest, mut workspace)
+}
+
+fn locate_pack_row(writer: types.StoreKey, seq: u64, epoch: u64) -> pages.PackRef {
+    pages.PackRef(writer, seq, epoch, len: 96, digest: seq * 2)
+}
+
+// STORE-FORMAT LOCATE I-1, I-2, I-4 and I-5: a depth-0 root whose rows repeat
+// or descend in seq, carry an own epoch past the checkpoint's, name the zero
+// writer, or name a writer other than an `Own` Store itself is Malformed.
+fn locate_rows_refused(
+    mut source: history.ObjectPackRead,
+    head: history.HistoryHead,
+    manifest: pages.HistoryRef,
+    mut workspace: history.HistoryBuffers,
+) -> Result[(), Error] waits {
+    let own = head.store
+    let foreign = types.StoreKey(hi: own.hi, lo: own.lo + 1)
+    let zero = types.StoreKey(hi: 0, lo: 0)
+    let cases: List[
+        (String, List[pages.PackRef]),
+    ] = [
+        ("I-1 duplicate seq", [locate_pack_row(own, 1, 1), locate_pack_row(own, 1, 1)]),
+        ("I-1 descending seq", [locate_pack_row(own, 2, 1), locate_pack_row(own, 1, 1)]),
+        (
+            "I-2 own epoch past the checkpoint",
+            [locate_pack_row(own, 1, 1), locate_pack_row(own, 2, 2)],
+        ),
+        ("I-4 zero writer", [locate_pack_row(own, 1, 1), locate_pack_row(zero, 2, 1)]),
+        (
+            "I-5 foreign writer in an Own Store",
+            [locate_pack_row(own, 1, 1), locate_pack_row(foreign, 2, 1)],
+        ),
+    ]
+    for (case, rows) in cases {
+        let ctx = format.DiskContext(store: own, role: 2, seq: 5)
+        let mark_entry = failure_result_from_rep(history.history_checkpoint_packet(
+            mut workspace.packet,
+            ctx,
+            1,
+            1,
+            head.entry,
+            manifest,
+            history.history_retention_empty(),
+            history.LocatePacks(clone(rows)),
+            history.HistoryActivation(number: 0, binding: [0; 32]),
+        ))?
+        let mark = failure_result_from_rep(history.history_read_mark(
+            "test checkpoint",
+            own,
+            mark_entry,
+            workspace.packet,
+        ))?
+        let mut observed = head
+        observed.checkpoint = mark_entry
+        match failure_result_from_rep(history.history_locator(
+            mut source.client,
+            observed,
+            mark,
+            workspace.packet,
+            source.deadline,
+        )) {
+            Error(Corrupt(Fault(why: Malformed, ..))) => (),
+            _ => fail(clone(case)),
+        }
     }
     Ok(())
 }
@@ -267,11 +349,20 @@ fn locator_reuse_law(tasks: Tasks, sim: s3.bucket.Bucket) -> Result[(), Error] w
     let mut client = bucket_law_client_with(sim, tasks, "s3.test", 1, true)?
     let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
     let mut workspace = failure_result_from_rep(history.history_buffers(1057000))?
-    let mut input: List[pages.HistoryRef] = list.with_capacity(32770)
-    for pack in 1u64 .. 32771 {
-        list.push(mut input, pages.HistoryRef(seq: pack, epoch: 1, len: 96, digest: pack * 2))
-    }
     let id = StoreId(hi: 2, lo: 7)
+    let mut input: List[pages.PackRef] = list.with_capacity(21847)
+    for pack in 1u64 .. 21848 {
+        list.push(
+            mut input,
+            pages.PackRef(
+                writer: store_key_to_rep(id),
+                seq: pack,
+                epoch: 1,
+                len: 96,
+                digest: pack * 2,
+            ),
+        )
+    }
     let previous = failure_result_from_rep(history.history_make_locator(
         mut client,
         store_key_to_rep(id),
@@ -282,10 +373,13 @@ fn locator_reuse_law(tasks: Tasks, sim: s3.bucket.Bucket) -> Result[(), Error] w
         mut workspace,
         deadline,
     ))?
-    if previous.depth != 1 || list.len(previous.rows) != 2 {
+    let LocateChunks(1, previous_rows) = clone(previous) else {
         fail("the admitted locator has the wrong shape")
     }
-    let unchanged = previous.rows[1]
+    if list.len(previous_rows) != 2 {
+        fail("the admitted locator has the wrong shape")
+    }
+    let unchanged = previous_rows[1]
     let parent = pages.HistoryRef(seq: 19, epoch: 1, len: 112, digest: 19)
     let manifest = pages.HistoryRef(seq: 1, epoch: 1, len: 88, digest: 7)
     let kept = history.history_retention_empty()
@@ -326,7 +420,7 @@ fn locator_reuse_law(tasks: Tasks, sim: s3.bucket.Bucket) -> Result[(), Error] w
         deadline,
     ))?
     let mut located = history.empty_history_locator()
-    let changed: List[pages.HistoryRef] = clone(list.slice(input, 1, 32770))
+    let changed: List[pages.PackRef] = clone(list.slice(input, 1, 21847))
     let updated = failure_result_from_rep(history.history_make_locator_reusing(
         mut client,
         store_key_to_rep(id),
@@ -339,10 +433,12 @@ fn locator_reuse_law(tasks: Tasks, sim: s3.bucket.Bucket) -> Result[(), Error] w
         mut workspace,
         deadline,
     ))?
-    if updated.depth != 1
-        || list.len(updated.rows) != 2
-        || updated.rows[0].seq != 24
-        || !history.history_ref_matches(updated.rows[1], unchanged) {
+    let LocateChunks(1, updated_rows) = clone(updated) else {
+        fail("deleting an earlier row changed the locator depth")
+    }
+    if list.len(updated_rows) != 2
+        || updated_rows[0].seq != 24
+        || !history.history_ref_matches(updated_rows[1], unchanged) {
         fail("deleting an earlier row rewrote an unchanged chunk or misplaced it")
     }
     let current_ctx = format.DiskContext(store: store_key_to_rep(id), role: 2, seq: 24)
@@ -375,11 +471,11 @@ fn locator_reuse_law(tasks: Tasks, sim: s3.bucket.Bucket) -> Result[(), Error] w
         workspace.packet,
         deadline,
     ))?
-    if map.len(history.locator_rows(recovered)) != 32769
+    if map.len(history.locator_rows(recovered)) != 21846
         || map.contains(history.locator_rows(recovered), 1) {
         fail("the reused locator lost or invented pack rows")
     }
-    for pack in 2u64 .. 32771 {
+    for pack in 2u64 .. 21848 {
         let Some(row) = map.get(history.locator_rows(recovered), pack) else {
             fail("missing pack row")
         }

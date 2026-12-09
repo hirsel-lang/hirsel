@@ -1,4 +1,6 @@
-pub const HISTORY_LOCATE_ROWS: u64 = 32768
+// Rows per LOCATE frame at every depth: floor(1 MiB / 48 B), so a frame of 48 B
+// depth-0 rows fits the 1 MiB cap and one fan-out keeps the tree arithmetic.
+pub const HISTORY_LOCATE_ROWS: u64 = 21845
 
 const HISTORY_PART_TARGET: u64 = 8 * MIB
 
@@ -15,9 +17,29 @@ pub fn history_part_width(total: u64) -> u64 {
 
 const HISTORY_UPLOAD_ATTEMPTS: u64 = 5
 
-pub type HistoryLocateRoot {
-    depth: u8,
-    rows: List[pages.HistoryRef]
+// A CHECKPOINT's root LOCATE rows: the packs themselves at depth 0, or `l-` chunk
+// refs at depth 1 and above.
+pub type HistoryLocateRoot =
+    LocatePacks(List[pages.PackRef])
+    | LocateChunks(u8, List[pages.HistoryRef])
+
+pub fn locate_root_depth(root: HistoryLocateRoot) -> u8 {
+    match root {
+        LocatePacks(_) => 0,
+        LocateChunks(depth, _) => depth,
+    }
+}
+
+pub fn locate_root_count(root: HistoryLocateRoot) -> u64 {
+    match root {
+        LocatePacks(packs) => list.len(packs),
+        LocateChunks(_, rows) => list.len(rows),
+    }
+}
+
+// The encoded bytes of the root's LOCATE rows.
+pub fn locate_root_bytes(root: HistoryLocateRoot) -> u64 {
+    locate_root_count(root) * locate_row_width(locate_root_depth(root))
 }
 
 pub type HistoryActivation {
@@ -55,7 +77,7 @@ pub fn history_checkpoint_packet(
     list.fill(mut raw, 16, 0u8)
     history_mark_ref(mut raw, manifest)
     list.put_word_le(mut raw, floor)
-    list.push(mut raw, locator.depth)
+    list.push(mut raw, locate_root_depth(locator))
     let earlier_count: u32 = int.narrow(list.len(retained.earlier))
     list.put_word_le(mut raw, earlier_count)
     list.put_word_le(mut raw, activation.number)
@@ -67,21 +89,43 @@ pub fn history_checkpoint_packet(
     }
     types.capacity(format.history_seal(mut raw, ctx, 112, 0x0090))?
     let at = list.len(raw)
-    history_encode_locator(mut raw, locator.rows)
+    list.fill(mut raw, 16, 0u8)
+    match locator {
+        LocatePacks(packs) => history_encode_packs(mut raw, packs),
+        LocateChunks(_, rows) => history_encode_chunks(mut raw, rows),
+    }
     types.capacity(format.history_seal(mut raw, ctx, at, 0x00C0))?
     Ok(history_new_ref(ctx.seq, epoch, raw))
 }
 
-fn history_encode_locator(mut raw: Bytes, rows: List[pages.HistoryRef]) {
-    list.fill(mut raw, 16, 0u8)
+fn history_encode_chunks(mut raw: Bytes, rows: List[pages.HistoryRef]) {
     for item in rows {
         history_ref_encode(mut raw, item)
     }
 }
 
+pub fn history_encode_packs(mut raw: Bytes, packs: List[pages.PackRef]) {
+    for pack in packs {
+        list.put_word_le(mut raw, pack.writer.hi)
+        list.put_word_le(mut raw, pack.writer.lo)
+        list.put_word_le(mut raw, pack.seq)
+        list.put_word_le(mut raw, pack.epoch)
+        list.put_word_le(mut raw, pack.len)
+        list.put_word_le(mut raw, pack.digest)
+    }
+}
+
+pub fn pack_ref_matches(a: pages.PackRef, b: pages.PackRef) -> bool {
+    types.same(a.writer.hi, a.writer.lo, b.writer.hi, b.writer.lo)
+        && history_ref_matches(pages.pack_history_ref(a), pages.pack_history_ref(b))
+}
+
+// `rows` are the layer's writer-free names; at depth 0, `packs` are the same rows
+// in full and every reused row is checked against the admitted PackRef, writer included.
 fn history_reusable_chunk(
     inherited: HistoryLocator,
     rows: List[pages.HistoryRef],
+    packs: List[pages.PackRef],
     first_index: u64,
     minimum_end: u64,
     depth: u8,
@@ -96,12 +140,11 @@ fn history_reusable_chunk(
     // Strictly ordered leaf rows plus the matching endpoints and count identify
     // the old chunk's range. Check each row against the admitted old locator.
     for i in first_index .. until {
-        let expected: pages.HistoryRef = if depth == 0 {
-            clone(map.get(inherited.rows, rows[i].seq)?)
-        } else {
-            candidate.children[i - first_index]
-        }
-        if !history_ref_matches(rows[i], expected) {
+        if depth == 0 {
+            if !pack_ref_matches(packs[i], map.get(inherited.rows, packs[i].seq)?) {
+                return None
+            }
+        } else if !history_ref_matches(rows[i], candidate.children[i - first_index]) {
             return None
         }
     }
@@ -114,7 +157,7 @@ pub fn history_make_locator_reusing(
     seq: u64,
     epoch: u64,
     kind: u8,
-    take packs: List[pages.HistoryRef],
+    take packs: List[pages.PackRef],
     inherited: HistoryLocator,
     mut located: HistoryLocator,
     mut workspace: HistoryBuffers,
@@ -144,32 +187,48 @@ pub fn history_build_locator(
     seq: u64,
     epoch: u64,
     kind: u8,
-    take packs: List[pages.HistoryRef],
+    take packs: List[pages.PackRef],
     inherited: HistoryLocator,
     mut located: HistoryLocator,
     mut workspace: HistoryBuffers,
     emit: scoped fn(String, mut Bytes, mut Bytes) -> Result[(), types.Failure] waits,
 ) -> Result[HistoryLocateRoot, types.Failure] waits {
-    let mut rows = take packs
+    if list.len(packs) <= HISTORY_LOCATE_ROWS {
+        return Ok(LocatePacks(take packs))
+    }
+    // Each layer's writer-free names; depth 0 also keeps the full pack rows.
+    let mut rows: List[
+        pages.HistoryRef,
+    ] = manifest.disk_allocation(
+        scoped fn() -> Result[List[pages.HistoryRef], types.Failure] {
+            let mut names: List[pages.HistoryRef] = list.with_capacity(list.len(packs))
+            for pack in packs {
+                list.push(mut names, pages.pack_history_ref(pack))
+            }
+            Ok(take names)
+        },
+    )?
     let mut depth = 0u8
     let mut layer_capacity = HISTORY_LOCATE_ROWS
-    // Unbounded: doubles the layer capacity until it holds every row.
+    // Unbounded: multiplies the layer capacity until it holds every row.
     while layer_capacity < list.len(rows) forever {
         let Some(larger) = int.checked_mul(layer_capacity, HISTORY_LOCATE_ROWS) else {
             return Error(Limit(Ids))
         }
         layer_capacity = larger
     }
-    if list.len(rows) > HISTORY_LOCATE_ROWS {
-        list.clear(mut workspace.packet)
-        types
-            .capacity(list.try_reserve(
-            mut workspace.packet,
-            88 + 32 * HISTORY_LOCATE_ROWS + format.BINDING_BYTES,
-        ))?
-        list.clear(mut workspace.compare)
-        types.capacity(list.try_reserve(mut workspace.compare, 88 + 32 * HISTORY_LOCATE_ROWS))?
-    }
+    list.clear(mut workspace.packet)
+    types
+        .capacity(list.try_reserve(
+        mut workspace.packet,
+        88 + LOCATE_PACK_ROW * HISTORY_LOCATE_ROWS + format.BINDING_BYTES,
+    ))?
+    list.clear(mut workspace.compare)
+    types
+        .capacity(list.try_reserve(
+        mut workspace.compare,
+        88 + LOCATE_PACK_ROW * HISTORY_LOCATE_ROWS,
+    ))?
     while list.len(rows) > HISTORY_LOCATE_ROWS limit list.len(rows) {
         let row_count = list.len(rows)
         let length = (row_count - 1) / HISTORY_LOCATE_ROWS + 1
@@ -187,7 +246,14 @@ pub fn history_build_locator(
             let (
                 chunk,
                 chunk_end,
-            ) = match history_reusable_chunk(inherited, rows, first_index, minimum_end, depth) {
+            ) = match history_reusable_chunk(
+                inherited,
+                rows,
+                packs,
+                first_index,
+                minimum_end,
+                depth,
+            ) {
                 Some(found) => found,
                 None => {
                     let mut until = first_index
@@ -196,13 +262,19 @@ pub fn history_build_locator(
                         for probe in minimum_end .. until {
                             if let Some(
                                 _,
-                            ) = history_reusable_chunk(inherited, rows, probe, probe + 1, depth) {
+                            ) = history_reusable_chunk(
+                                inherited,
+                                rows,
+                                packs,
+                                probe,
+                                probe + 1,
+                                depth,
+                            ) {
                                 until = probe
                                 break
                             }
                         }
                     }
-                    let slice_rows = list.slice(rows, first_index, until)
                     list.clear(mut workspace.packet)
                     types
                         .capacity(format.history_append_header(
@@ -211,7 +283,18 @@ pub fn history_build_locator(
                         epoch,
                         kind,
                     ))?
-                    history_encode_locator(mut workspace.packet, slice_rows)
+                    list.fill(mut workspace.packet, 16, 0u8)
+                    if depth == 0 {
+                        history_encode_packs(
+                            mut workspace.packet,
+                            list.slice(packs, first_index, until),
+                        )
+                    } else {
+                        history_encode_chunks(
+                            mut workspace.packet,
+                            list.slice(rows, first_index, until),
+                        )
+                    }
                     types.capacity(format.history_seal(mut workspace.packet, ctx, 72, 0x00C0))?
                     let reference = history_new_ref(seq, epoch, workspace.packet)
                     pager.history_fill_key(mut workspace.key, "l-", reference)
@@ -240,7 +323,7 @@ pub fn history_build_locator(
         rows = take parents
         depth += 1
     }
-    Ok(HistoryLocateRoot(depth, rows: take rows))
+    Ok(LocateChunks(depth, take rows))
 }
 
 pub fn history_make_locator(
@@ -249,7 +332,7 @@ pub fn history_make_locator(
     seq: u64,
     epoch: u64,
     kind: u8,
-    take packs: List[pages.HistoryRef],
+    take packs: List[pages.PackRef],
     mut workspace: HistoryBuffers,
     deadline: u64,
 ) -> Result[HistoryLocateRoot, types.Failure] waits {
@@ -311,7 +394,7 @@ pub fn history_checkpoint_candidate(
     let mut candidate = old
     let seq = history_next_id(candidate.entry.seq)?
     let ctx = format.DiskContext(store: candidate.store, role: 2, seq)
-    let width = 229 + 32 * (list.len(retained.earlier) + list.len(locator.rows))
+    let width = 229 + 32 * list.len(retained.earlier) + locate_root_bytes(locator)
     list.clear(mut workspace.packet)
     types.capacity(list.try_reserve(mut workspace.packet, width + format.BINDING_BYTES))?
     list.clear(mut workspace.compare)
