@@ -1,5 +1,5 @@
-use super::{run_in, stderr, stdout};
-use std::{fs, path::Path};
+use super::{hirsel_bin, run_in, stderr, stdout};
+use std::{fs, path::Path, process::Command};
 
 fn assert_new_package(directory: &Path, name: &str, version: &str, major: u32) {
     let path = directory.join("hirsel.hcfg");
@@ -93,7 +93,16 @@ fn new_scoped_path_keeps_library_and_place_templates() {
             "web/dist/index.html",
         ),
     ] {
-        let output = run_in(work.path(), &["new", name, flag]);
+        // A fresh install has an empty package store: the scaffold lock resolves offline, so
+        // every published root the Starter pins must be one the toolchain vendors.
+        let cache = tempfile::tempdir().unwrap();
+        let output = Command::new(hirsel_bin())
+            .current_dir(work.path())
+            .args(["new", name, flag])
+            .env("XDG_CACHE_HOME", cache.path())
+            .env("HOME", cache.path())
+            .output()
+            .unwrap();
         let (code, out, err) = (output.status.code(), stdout(&output), stderr(&output));
         assert_eq!(code, Some(0), "{name}: {out}\n{err}");
         let directory = work.path().join(label);
@@ -101,7 +110,7 @@ fn new_scoped_path_keeps_library_and_place_templates() {
         assert!(directory.join(template_file).is_file());
         let lock = fs::read_to_string(directory.join("hirsel.lock")).unwrap();
         let dependencies = if flag == "--place" {
-            r#"edges: ["jwtbind@1", "runner@1", "std@1", "store@1"],"#
+            r#"edges: ["hirsel.ai/assets@1", "jwtbind@1", "runner@1", "std@1", "store@1"],"#
         } else {
             r#"edges: ["std@1"],"#
         };

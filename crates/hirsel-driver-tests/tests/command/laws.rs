@@ -520,7 +520,7 @@ fn http_assets_module_graph_agrees_with_from_dir() {
     use hirsel_driver_fixtures::package_entry;
 
     const ASSETS_ROOT: &str =
-        "sha256:cb6f312e2d1ffaefb419324127476341d75efd70ac179eb285b44f50313e8d3a";
+        "sha256:0c75c4056e00fae99196ceb9098a7dd45762d88b0a8fce78369a74f45656963a";
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let law = PackageLaw::new();
     law.write(
