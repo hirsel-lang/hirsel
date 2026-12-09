@@ -39,6 +39,7 @@ case "${1:-}" in
   */cold_wake_probe.py | cold_wake_probe.py | \
   */ingress_front.py | ingress_front.py | \
   */fleet_deploy_delivery.py | fleet_deploy_delivery.py | \
+  */fleet_code_prefix_law.py | fleet_code_prefix_law.py | \
   */fleet_host_erase.py | fleet_host_erase.py | \
   */fleet_host_move.py | fleet_host_move.py | \
   */fleet_journal_law.py | fleet_journal_law.py | \
