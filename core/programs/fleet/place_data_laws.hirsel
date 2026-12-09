@@ -1,0 +1,882 @@
+// Focused Fleet laws for `hirsel-place-data/1` (mutually-pinned reliable QUIC Place-data
+// streams), `hirsel-fleet-5` zero-stream datagram isolation, route authority & tenure checks,
+// and `RemoteRoute` producer wiring into `runner.FrontDirectory`.
+type PlaceDataTestHost {
+    hub: host_links.HostLinks,
+    socket: UdpSocket,
+    incoming: List[host_links.Incoming],
+    pd: List[host_links.PlaceDataEvent],
+    hints: List[host_links.PlaceHintEvent],
+}
+
+fn pd_holder(tag: u8) -> Bytes {
+    let mut b: Bytes = list.with_capacity(16u64)
+    list.fill(mut b, 16u64, tag)
+    take b
+}
+
+fn pd_tenure(epoch: u64, tag: u8) -> host_links.PlaceDataTenure {
+    host_links.PlaceDataTenure(epoch, holder: pd_holder(tag))
+}
+
+fn pd_auth(route_epoch: u64, issuer: u64, take token: Bytes) -> host_links.PlaceDataRouteAuth {
+    host_links.PlaceDataRouteAuth(route_epoch, issuer_node: issuer, token: take token)
+}
+
+fn pd_member(
+    node: u64,
+    incarnation: u64,
+    id: quic.handshake.Identity,
+    addr: Addr,
+) -> fleet_kernel.roster.Member {
+    fleet_kernel.roster.Member(
+        node,
+        incarnation,
+        pin: result.unwrap(host_links.identity_pin(id)),
+        listen: fleet_kernel.roster.listen_addr(addr),
+        revision: 1,
+        status: Serving,
+        compute_egress_bps: None,
+        compute_ingress_bps: None,
+        failure_domain: None,
+    )
+}
+
+fn pd_host(
+    clock: Clock,
+    random: Random,
+    node: u64,
+    incarnation: u64,
+    take key: quic.handshake.Identity,
+    take sock: UdpSocket,
+    take roster: fleet_kernel.roster.Roster,
+    pd_cfg: host_links.PlaceDataTransportSettings,
+) -> PlaceDataTestHost {
+    let hub = result
+        .unwrap(host_links.open_links_with_place_data(
+        clock,
+        random,
+        node,
+        incarnation,
+        0,
+        take key,
+        take roster,
+        host_links.transport_defaults(),
+        host_links.compute_transport_defaults(),
+        pd_cfg,
+    ))
+    PlaceDataTestHost(
+        hub: take hub,
+        socket: take sock,
+        incoming: list.new(),
+        pd: list.new(),
+        hints: list.new(),
+    )
+}
+
+fn pd_tick(mut h: PlaceDataTestHost, clock: Clock) waits {
+    result
+        .unwrap(host_links.drive(
+        mut h.hub,
+        mut h.socket,
+        clock,
+        host.mono_ns(clock),
+        mut h.incoming,
+    ))
+    host_links.place_data_events(mut h.hub, mut h.pd)
+    host_links.place_hints(mut h.hub, mut h.hints)
+}
+
+fn pd_await_ready(mut a: PlaceDataTestHost, mut b: PlaceDataTestHost, clock: Clock) waits {
+    let began = host.mono_ns(clock)
+    while !host_links.connected(a.hub, 1)
+        || !host_links.connected(b.hub, 0)
+        || !host_links.place_data_connected(a.hub, 1)
+        || !host_links.place_data_connected(b.hub, 0)
+        || !host_links.place_data_control_ready(a.hub, 1)
+        || !host_links.place_data_control_ready(b.hub, 0) {
+        pd_tick(mut b, clock)
+        pd_tick(mut a, clock)
+        check_time(clock, began, "hirsel-place-data/1 link and control stream did not come up")
+    }
+}
+
+/// bug: `hirsel-fleet-5` grants streams, drops lossy `Advanced` hints under bulk Place-data load, or lets bulk Place-data starve Fleet control or the reserved control stream.
+/// oracle: On live pinned loopback QUIC hosts, `try_open_fleet_stream` on `hirsel-fleet-5` returns `Transport(Limit)`, oversized datagrams return `BadFrame`, and even while `hirsel-place-data/1` data streams hit `Transport(Limit)` on send budget, `hirsel-place-data/1`'s reserved control stream delivers `ControlPing(42)` and `hirsel-fleet-5` delivers lossy `PlaceHint` datagrams without blocking.
+@test
+fn place_data_fleet_stays_zero_stream_and_hint_lossy(
+    network: Net,
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
+    let (take s0, a0) = bind_host(network, std.net.LOCALHOST_V4)
+    let (take s1, a1) = bind_host(network, V4(127, 0, 0, 2))
+    let k0 = cluster_key(random)
+    let k1 = cluster_key(random)
+    let mut roster = fleet_kernel.roster.empty()
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(0, 5, k0, a0)))
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(1, 6, k1, a1)))
+    let mut pd_cfg = host_links.place_data_transport_defaults()
+    pd_cfg.send_bytes = Some(32768u64)
+    pd_cfg.frame_bytes = Some(4096u32)
+    pd_cfg.round_bytes = Some(4096u64)
+    let mut root = pd_host(clock, random, 0, 5, take k0, take s0, clone(roster), pd_cfg)
+    let mut peer = pd_host(clock, random, 1, 6, take k1, take s1, take roster, pd_cfg)
+    pd_await_ready(mut root, mut peer, clock)
+    // (a) `hirsel-fleet-5` stays strictly zero-stream datagram-only.
+    if let Error(Transport(Limit)) = host_links.try_open_fleet_stream(mut peer.hub, 0) {
+        ()
+    } else {
+        fail("hirsel-fleet-5 permitted opening a stream")
+    }
+    if let Error(Transport(Limit)) = host_links.try_open_fleet_stream(mut root.hub, 1) {
+        ()
+    } else {
+        fail("controller hirsel-fleet-5 permitted opening a stream")
+    }
+    let mut oversized: Bytes = list.with_capacity(host_links.RPC_BODY_MAX + 1)
+    list.fill(mut oversized, host_links.RPC_BODY_MAX + 1, 0xaa)
+    if let Error(BadFrame) = host_links.rpc(mut peer.hub, 0, 1, take oversized) {
+        ()
+    } else {
+        fail("hirsel-fleet-5 admitted a datagram larger than 1,024 B")
+    }
+    // Admit one Place-data session and saturate its data send budget until Transport(Limit).
+    let tenure = pd_tenure(3, 0x11)
+    let auth = pd_auth(1, 0, clone(b"tok-1"))
+    result
+        .unwrap(host_links.place_data_register_target(mut root.hub, clone(b"bulk"), clone(tenure)))
+    result.unwrap(host_links.place_data_authorize_route(mut root.hub, b"bulk", 1, clone(auth)))
+    let stream = result
+        .unwrap(host_links.place_data_open_session(
+        mut peer.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(b"bulk"),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure: clone(tenure),
+            auth: clone(auth),
+            credential: list.new(),
+        ),
+    ))
+    let mut admitted = false
+    let open_start = host.mono_ns(clock)
+    while !admitted {
+        pd_tick(mut peer, clock)
+        pd_tick(mut root, clock)
+        for ev in peer.pd {
+            if let PlaceDataSessionAdmitted(node: 0, stream: s, ..) = ev {
+                if s == stream {
+                    admitted = true
+                }
+            }
+        }
+        check_time(clock, open_start, "Place-data session did not admit")
+    }
+    let mut chunk: Bytes = list.with_capacity(3000u64)
+    list.fill(mut chunk, 3000u64, 0x5au8)
+    let mut hit_limit = false
+    for _ in 0u64 .. 32u64 {
+        match host_links.place_data_send_frame(mut peer.hub, 0, stream, clone(chunk)) {
+            Ok(()) => (),
+            Error(Transport(Limit)) => {
+                hit_limit = true
+                break
+            },
+            Error(_) => fail("unexpected error while saturating Place-data send budget"),
+        }
+    }
+    if !hit_limit {
+        fail("Place-data finite send budget did not bound queued bulk data")
+    }
+    // While data send budget is full, the reserved control stream AND hirsel-fleet-5 hints still send!
+    result.unwrap(host_links.place_data_send_control(mut peer.hub, 0, ControlPing(42u64)))
+    let hint_pos = store.Position(
+        store: store.StoreId(hi: 7u64, lo: 9u64),
+        branch: 1u32,
+        version: 12u64,
+    )
+    result.unwrap(host_links.send_place_hint(mut root.hub, 1, clone(b"bulk"), hint_pos))
+    let mut got_ctrl = false
+    let mut got_hint = false
+    let wait_start = host.mono_ns(clock)
+    while !got_ctrl || !got_hint {
+        pd_tick(mut peer, clock)
+        pd_tick(mut root, clock)
+        for ev in root.pd {
+            if let PlaceDataControlMsg(node: 1, msg: ControlPing(42u64)) = ev {
+                got_ctrl = true
+            }
+        }
+        for h_ev in peer.hints {
+            if h_ev.node == 0
+                && h_ev.key == b"bulk"
+                && h_ev.at.store == hint_pos.store
+                && h_ev.at.branch == hint_pos.branch
+                && h_ev.at.version == hint_pos.version {
+                got_hint = true
+            }
+        }
+        check_time(clock, wait_start, "reserved control stream or hirsel-fleet-5 hint starved")
+    }
+    Ok(())
+}
+
+/// bug: Unpinned peer opens `hirsel-place-data/1`, stream or per-Place share limits are bypassed, frames reorder, or a stream reset kills sibling streams or replays.
+/// oracle: Unpinned host is refused. With `streams: 4` and `per_place_streams: 2`, `place-a` caps at 2 streams while `place-b` admits a 3rd and the 4th stream stays reserved for control. Ordered frame sequences arrive intact on all streams; resetting stream 1 delivers `PlaceDataSessionReset` for stream 1 only, frees its slot, and leaves streams 2 and 3 delivering frames with zero replay.
+@test
+fn place_data_pinned_streams_grants_ordering_and_reset_loss(
+    network: Net,
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
+    let (take s0, a0) = bind_host(network, std.net.LOCALHOST_V4)
+    let (take s1, a1) = bind_host(network, V4(127, 0, 0, 2))
+    let (take s_bad, _) = bind_host(network, V4(127, 0, 0, 3))
+    let k0 = cluster_key(random)
+    let k1 = cluster_key(random)
+    let mut roster = fleet_kernel.roster.empty()
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(0, 5, k0, a0)))
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(1, 6, k1, a1)))
+    let mut pd_cfg = host_links.place_data_transport_defaults()
+    pd_cfg.streams = Some(4u32)
+    pd_cfg.per_place_streams = Some(2u32)
+    pd_cfg.send_bytes = Some(65536u64)
+    pd_cfg.frame_bytes = Some(4096u32)
+    pd_cfg.round_bytes = Some(16384u64)
+    let mut root = pd_host(clock, random, 0, 5, take k0, take s0, clone(roster), pd_cfg)
+    let mut intruder = pd_host(
+        clock,
+        random,
+        1,
+        6,
+        cluster_key(random),
+        take s_bad,
+        clone(roster),
+        pd_cfg,
+    )
+    let mut refused_pin = false
+    let pin_start = host.mono_ns(clock)
+    while !refused_pin {
+        pd_tick(mut intruder, clock)
+        pd_tick(mut root, clock)
+        for ev in root.incoming {
+            if let Refused(NotPinned) = ev {
+                refused_pin = true
+            }
+        }
+        check_time(clock, pin_start, "unpinned intruder was not refused")
+    }
+    if host_links.place_data_connected(root.hub, 1) {
+        fail("unpinned peer connected on hirsel-place-data/1")
+    }
+    let mut peer = pd_host(clock, random, 1, 6, take k1, take s1, take roster, pd_cfg)
+    pd_await_ready(mut root, mut peer, clock)
+    let tenure_a = pd_tenure(10, 0xaa)
+    let tenure_b = pd_tenure(20, 0xbb)
+    let auth_a = pd_auth(1, 0, clone(b"auth-a"))
+    let auth_b = pd_auth(1, 0, clone(b"auth-b"))
+    result
+        .unwrap(host_links.place_data_register_target(
+        mut root.hub,
+        clone(b"place-a"),
+        clone(tenure_a),
+    ))
+    result.unwrap(host_links.place_data_authorize_route(mut root.hub, b"place-a", 1, clone(auth_a)))
+    result
+        .unwrap(host_links.place_data_register_target(
+        mut root.hub,
+        clone(b"place-b"),
+        clone(tenure_b),
+    ))
+    result.unwrap(host_links.place_data_authorize_route(mut root.hub, b"place-b", 1, clone(auth_b)))
+    let st_a1 = result
+        .unwrap(host_links.place_data_open_session(
+        mut peer.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(b"place-a"),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure: clone(tenure_a),
+            auth: clone(auth_a),
+            credential: list.new(),
+        ),
+    ))
+    let st_a2 = result
+        .unwrap(host_links.place_data_open_session(
+        mut peer.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(b"place-a"),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure: clone(tenure_a),
+            auth: clone(auth_a),
+            credential: list.new(),
+        ),
+    ))
+    // 3rd session for place-a must hit per_place_streams = 2.
+    if let Error(
+        PlaceData(PlaceDataPlaceStreamLimit),
+    ) = host_links.place_data_open_session(
+        mut peer.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(b"place-a"),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure: clone(tenure_a),
+            auth: clone(auth_a),
+            credential: list.new(),
+        ),
+    ) {
+        ()
+    } else {
+        fail("per-Place stream share cap was not enforced")
+    }
+    // Quiet place-b can still open its own stream (stream 3 of 3 data streams).
+    let st_b1 = result
+        .unwrap(host_links.place_data_open_session(
+        mut peer.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(b"place-b"),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure: clone(tenure_b),
+            auth: clone(auth_b),
+            credential: list.new(),
+        ),
+    ))
+    // 4th data stream must hit PlaceDataStreamLimit (1 stream strictly reserved for control).
+    if let Error(
+        PlaceData(PlaceDataStreamLimit),
+    ) = host_links.place_data_open_session(
+        mut peer.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(b"place-b"),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure: clone(tenure_b),
+            auth: clone(auth_b),
+            credential: list.new(),
+        ),
+    ) {
+        ()
+    } else {
+        fail("reserved control stream slot was consumed by data sessions")
+    }
+    let mut admitted_count = 0u64
+    let mut srv_a1: Option[quic.StreamId] = None
+    let mut srv_a2: Option[quic.StreamId] = None
+    let mut srv_b1: Option[quic.StreamId] = None
+    let admit_start = host.mono_ns(clock)
+    while admitted_count < 3u64 || srv_b1 == None {
+        pd_tick(mut peer, clock)
+        pd_tick(mut root, clock)
+        for ev in peer.pd {
+            if let PlaceDataSessionAdmitted(node: 0, ..) = ev {
+                admitted_count += 1u64
+            }
+        }
+        for ev in root.pd {
+            if let PlaceDataSessionOpened(node: 1, stream: s, place_key: k, ..) = ev {
+                if k == b"place-a" {
+                    if srv_a1 == None {
+                        srv_a1 = Some(s)
+                    } else {
+                        srv_a2 = Some(s)
+                    }
+                } else if k == b"place-b" {
+                    srv_b1 = Some(s)
+                }
+            }
+        }
+        check_time(clock, admit_start, "three sessions did not admit")
+    }
+    // Reserved control stream still works while all data streams are occupied.
+    result.unwrap(host_links.place_data_send_control(mut peer.hub, 0, ControlPing(77u64)))
+    // Send ordered sequences on st_a1 and st_a2.
+    for i in 0u8 .. 8u8 {
+        let mut msg: Bytes = clone(b"A1:")
+        list.push(mut msg, i)
+        result.unwrap(host_links.place_data_send_frame(mut peer.hub, 0, st_a1, take msg))
+    }
+    for i in 0u8 .. 4u8 {
+        let mut msg: Bytes = clone(b"A2:")
+        list.push(mut msg, i)
+        result.unwrap(host_links.place_data_send_frame(mut peer.hub, 0, st_a2, take msg))
+    }
+    let mut got_a1: List[u8] = list.new()
+    let mut got_a2: List[u8] = list.new()
+    let mut got_ctrl = false
+    let flow_start = host.mono_ns(clock)
+    while list.len(got_a1) < 8u64 || list.len(got_a2) < 4u64 || !got_ctrl {
+        pd_tick(mut peer, clock)
+        pd_tick(mut root, clock)
+        for ev in root.incoming {
+            if let Message(..) | PlaceMessage(..) = ev {
+                fail("Place-data frames leaked into hirsel-fleet-5 Incoming")
+            }
+        }
+        for ev in root.pd {
+            match ev {
+                PlaceDataControlMsg(node: 1, msg: ControlPing(77u64)) => {
+                    got_ctrl = true
+                },
+                PlaceDataSessionFrame(node: 1, payload: p, ..) => {
+                    if list.len(p) == 4u64 && p[0] == b'A' && p[1] == b'1' {
+                        list.push(mut got_a1, p[3])
+                    } else if list.len(p) == 4u64 && p[0] == b'A' && p[1] == b'2' {
+                        list.push(mut got_a2, p[3])
+                    }
+                },
+                _ => (),
+            }
+        }
+        check_time(clock, flow_start, "ordered Place-data frames or control ping did not arrive")
+    }
+    for i in 0u64 .. 8u64 {
+        let want: u8 = int.truncate(i)
+        if got_a1[i] != want {
+            fail("st_a1 frames arrived out of order")
+        }
+    }
+    for i in 0u64 .. 4u64 {
+        let want: u8 = int.truncate(i)
+        if got_a2[i] != want {
+            fail("st_a2 frames arrived out of order")
+        }
+    }
+    // Reset st_a1: must cause ordinary per-session loss for st_a1 only, leaving st_a2 & st_b1 intact.
+    result.unwrap(host_links.place_data_reset_session(mut peer.hub, 0, st_a1, 9u64))
+    result.unwrap(host_links.place_data_send_frame(mut peer.hub, 0, st_a2, clone(b"A2:after")))
+    result.unwrap(host_links.place_data_send_frame(mut peer.hub, 0, st_b1, clone(b"B1:after")))
+    let mut saw_reset = false
+    let mut saw_a2_after = false
+    let mut saw_b1_after = false
+    let reset_start = host.mono_ns(clock)
+    while !saw_reset || !saw_a2_after || !saw_b1_after {
+        pd_tick(mut peer, clock)
+        pd_tick(mut root, clock)
+        for ev in root.pd {
+            match ev {
+                PlaceDataSessionReset(node: 1, stream: s, code: 9u64) => {
+                    if Some(s) == srv_a1 {
+                        saw_reset = true
+                    } else {
+                        fail("reset hit a sibling stream instead of st_a1")
+                    }
+                },
+                PlaceDataSessionFrame(node: 1, payload: p, ..) => {
+                    if p == b"A2:after" {
+                        saw_a2_after = true
+                    } else if p == b"B1:after" {
+                        saw_b1_after = true
+                    }
+                },
+                _ => (),
+            }
+        }
+        check_time(clock, reset_start, "stream reset or sibling continuation did not arrive")
+    }
+    // Sending on reset st_a1 must fail locally (never transport replay).
+    if let Ok(()) = host_links.place_data_send_frame(mut peer.hub, 0, st_a1, clone(b"replay")) {
+        fail("reset stream admitted another frame")
+    }
+    Ok(())
+}
+
+/// bug: A roster pin alone admits a Place-data session, stale tenure is accepted, `Denied` falls back, or a tenure bump fails to reset old sessions and send `ControlTenureRevoke`.
+/// oracle: An enrolled peer without route authority gets `PlaceDataDenied` (and `after_remote_refusal(Denied, true)` refuses without fallback); wrong token gets `PlaceDataDenied`; stale epoch and wrong holder get `PlaceDataStaleTenure`; live tenure admits; updating tenure resets the active session and sends `ControlTenureRevoke` on the reserved control stream.
+@test
+fn place_data_auth_stale_tenure_and_revocation_refused(
+    network: Net,
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
+    let (take s0, a0) = bind_host(network, std.net.LOCALHOST_V4)
+    let (take s1, a1) = bind_host(network, V4(127, 0, 0, 2))
+    let (take s2, a2) = bind_host(network, V4(127, 0, 0, 3))
+    let k0 = cluster_key(random)
+    let k1 = cluster_key(random)
+    let k2 = cluster_key(random)
+    let mut roster = fleet_kernel.roster.empty()
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(0, 5, k0, a0)))
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(1, 6, k1, a1)))
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(2, 7, k2, a2)))
+    let pd_cfg = host_links.place_data_transport_defaults()
+    let mut root = pd_host(clock, random, 0, 5, take k0, take s0, clone(roster), pd_cfg)
+    let mut peer1 = pd_host(clock, random, 1, 6, take k1, take s1, clone(roster), pd_cfg)
+    let mut peer2 = pd_host(clock, random, 2, 7, take k2, take s2, take roster, pd_cfg)
+    let connect_start = host.mono_ns(clock)
+    while !host_links.place_data_control_ready(root.hub, 1)
+        || !host_links.place_data_control_ready(peer1.hub, 0)
+        || !host_links.place_data_control_ready(root.hub, 2)
+        || !host_links.place_data_control_ready(peer2.hub, 0) {
+        pd_tick(mut peer1, clock)
+        pd_tick(mut peer2, clock)
+        pd_tick(mut root, clock)
+        check_time(clock, connect_start, "3-host Place-data links did not connect")
+    }
+    let tenure5 = pd_tenure(5, 0x55)
+    let auth1 = pd_auth(1, 0, clone(b"good-secret"))
+    result
+        .unwrap(host_links.place_data_register_target(
+        mut root.hub,
+        clone(b"vault"),
+        clone(tenure5),
+    ))
+    // Authorize ONLY node 1; node 2 has a valid roster pin but NO route authority.
+    result.unwrap(host_links.place_data_authorize_route(mut root.hub, b"vault", 1, clone(auth1)))
+    let st_unauth = result
+        .unwrap(host_links.place_data_open_session(
+        mut peer2.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(b"vault"),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure: clone(tenure5),
+            auth: clone(auth1),
+            credential: list.new(),
+        ),
+    ))
+    let st_wrong_tok = result
+        .unwrap(host_links.place_data_open_session(
+        mut peer1.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(b"vault"),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure: clone(tenure5),
+            auth: pd_auth(1, 0, clone(b"wrong-secret")),
+            credential: list.new(),
+        ),
+    ))
+    let st_stale_epoch = result
+        .unwrap(host_links.place_data_open_session(
+        mut peer1.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(b"vault"),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure: pd_tenure(4, 0x55),
+            auth: clone(auth1),
+            credential: list.new(),
+        ),
+    ))
+    let st_wrong_holder = result
+        .unwrap(host_links.place_data_open_session(
+        mut peer1.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(b"vault"),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure: pd_tenure(5, 0x99),
+            auth: clone(auth1),
+            credential: list.new(),
+        ),
+    ))
+    let mut got_unauth = false
+    let mut got_wrong_tok = false
+    let mut got_stale = false
+    let mut got_wrong_holder = false
+    let ref_start = host.mono_ns(clock)
+    while !got_unauth || !got_wrong_tok || !got_stale || !got_wrong_holder {
+        pd_tick(mut peer1, clock)
+        pd_tick(mut peer2, clock)
+        pd_tick(mut root, clock)
+        for ev in root.pd {
+            if let PlaceDataSessionOpened(..) = ev {
+                fail("an unauthorized or stale-tenure session was admitted")
+            }
+        }
+        for ev in peer2.pd {
+            if let PlaceDataSessionRefused(node: 0, stream: s, why: PlaceDataDenied) = ev {
+                if s == st_unauth {
+                    got_unauth = true
+                    // No fallback from Denied even if public_authorized is true.
+                    if runner.after_remote_refusal(Denied, true) != RefuseRemote(Denied) {
+                        fail("Denied permitted a fallback")
+                    }
+                }
+            }
+        }
+        for ev in peer1.pd {
+            if let PlaceDataSessionRefused(node: 0, stream: s, why) = ev {
+                if s == st_wrong_tok && why == PlaceDataDenied {
+                    got_wrong_tok = true
+                } else if s == st_stale_epoch && why == PlaceDataStaleTenure {
+                    got_stale = true
+                } else if s == st_wrong_holder && why == PlaceDataStaleTenure {
+                    got_wrong_holder = true
+                }
+            }
+        }
+        check_time(clock, ref_start, "unauthorized or stale-tenure refusals did not arrive")
+    }
+    // Now open with live tenure5 + valid auth1 -> admitted!
+    let st_live = result
+        .unwrap(host_links.place_data_open_session(
+        mut peer1.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(b"vault"),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure: clone(tenure5),
+            auth: clone(auth1),
+            credential: list.new(),
+        ),
+    ))
+    let mut live_admitted = false
+    let live_start = host.mono_ns(clock)
+    while !live_admitted {
+        pd_tick(mut peer1, clock)
+        pd_tick(mut root, clock)
+        for ev in peer1.pd {
+            if let PlaceDataSessionAdmitted(node: 0, stream: s, tenure_epoch: 5, ..) = ev {
+                if s == st_live {
+                    live_admitted = true
+                }
+            }
+        }
+        check_time(clock, live_start, "valid session did not admit")
+    }
+    // Advance target tenure to epoch 6 -> resets st_live and emits ControlTenureRevoke(vault, 5).
+    let tenure6 = pd_tenure(6, 0x66)
+    result
+        .unwrap(host_links.place_data_register_target(
+        mut root.hub,
+        clone(b"vault"),
+        clone(tenure6),
+    ))
+    let mut saw_revoke = false
+    let mut saw_reset = false
+    let rev_start = host.mono_ns(clock)
+    while !saw_revoke || !saw_reset {
+        pd_tick(mut peer1, clock)
+        pd_tick(mut root, clock)
+        for ev in peer1.pd {
+            match ev {
+                PlaceDataControlMsg(node: 0, msg: ControlTenureRevoke(key: k, epoch: 5)) => {
+                    if k == b"vault" {
+                        saw_revoke = true
+                    }
+                },
+                PlaceDataSessionReset(node: 0, stream: s, ..) => {
+                    if s == st_live {
+                        saw_reset = true
+                    }
+                },
+                _ => (),
+            }
+        }
+        check_time(
+            clock,
+            rev_start,
+            "tenure bump did not reset session and send ControlTenureRevoke",
+        )
+    }
+    Ok(())
+}
+
+/// bug: `RemoteRoute` is advertised before a `hirsel-place-data/1` link exists, fails to wire `FrontDirectory` write-leg dials over `hirsel-place-data/1`, or fails to withdraw on target tenure revocation.
+/// oracle: Before `hirsel-place-data/1` connects, `sync_remote_routes` advertises nothing in `FrontDirectory` and `dial_front_place` refuses `Unavailable`. Once connected, `FrontDirectory` advertises `RemoteRoute(0)`, `dial_front_place` opens a `hirsel-place-data/1` session stream carrying ordered bidirectional frames, `deliver_place_hints` delivers `hirsel-fleet-5` lossy hints, and withdrawing target tenure on node 0 revokes and removes `RemoteRoute(0)` on node 1.
+@test
+fn place_data_remote_route_producer_end_to_end(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (take s0, a0) = bind_host(network, std.net.LOCALHOST_V4)
+    let (take s1, a1) = bind_host(network, V4(127, 0, 0, 2))
+    let k0 = cluster_key(random)
+    let k1 = cluster_key(random)
+    let mut roster = fleet_kernel.roster.empty()
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(0, 5, k0, a0)))
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(1, 6, k1, a1)))
+    let pd_cfg = host_links.place_data_transport_defaults()
+    let mut root = pd_host(clock, random, 0, 5, take k0, take s0, clone(roster), pd_cfg)
+    let mut peer = pd_host(clock, random, 1, 6, take k1, take s1, take roster, pd_cfg)
+    let (take reader_dir, take reader_dir_task) = result.unwrap(runner.front_directory(tasks, None))
+    let mut client = place_data_remote.remote_route_client(100u64)
+    let tenure = pd_tenure(8, 0x88)
+    let auth = pd_auth(3, 0, clone(b"orders-auth"))
+    place_data_remote.set_remote_route(
+        mut client,
+        clone(b"orders"),
+        place_data_remote.RemoteRouteSpec(
+            node: 0,
+            incarnation: 5,
+            tenure: clone(tenure),
+            auth: clone(auth),
+        ),
+    )
+    // Phase 1: Before hirsel-place-data/1 connects, NO RemoteRoute is advertised.
+    place_data_remote.sync_remote_routes(mut client, peer.hub, reader_dir, tasks)
+    let due0 = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
+    if runner.front_directory_remote_holder(reader_dir, clone(b"orders"), due0) != None {
+        fail("RemoteRoute was advertised before hirsel-place-data/1 connected")
+    }
+    if let Error(
+        Unavailable,
+    ) = runner.dial_front_place(reader_dir, clone(b"orders"), list.new(), clock, due0) {
+        ()
+    } else {
+        fail("dial_front_place succeeded before a reliable binding existed")
+    }
+    // Phase 2: Bring up hirsel-place-data/1 and register target on node 0.
+    pd_await_ready(mut root, mut peer, clock)
+    result
+        .unwrap(host_links.place_data_register_target(
+        mut root.hub,
+        clone(b"orders"),
+        clone(tenure),
+    ))
+    result.unwrap(host_links.place_data_authorize_route(mut root.hub, b"orders", 1, clone(auth)))
+    place_data_remote.sync_remote_routes(mut client, peer.hub, reader_dir, tasks)
+    let due1 = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
+    if runner.front_directory_remote_holder(reader_dir, clone(b"orders"), due1) != Some(0u64) {
+        fail("RemoteRoute(0) was not advertised after hirsel-place-data/1 connected")
+    }
+    // Spawn a dial through reader_dir -> RemoteRoute(0) -> hirsel-place-data/1 -> node 0.
+    let (dial_done_tx, dial_done_rx): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let dial_task = task.spawn(
+        tasks,
+        bytes 262144u64,
+        (runner.share_directory(reader_dir), clock, take dial_done_tx),
+        fn(take job: (runner.FrontDirectory, Clock, Sender[bool])) waits {
+            let (take dir, c, take done) = take job
+            let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000u64))
+            let ok = match runner.dial_front_place(
+                dir,
+                clone(b"orders"),
+                clone(b"Bearer tok"),
+                c,
+                until,
+            ) {
+                Ok((take to_remote, take from_remote)) => {
+                    let s1 = conn.send(to_remote, clone(b"hello-wire-1"))
+                    let s2 = conn.send(to_remote, clone(b"hello-wire-2"))
+                    match (s1, s2) {
+                        (Ok(()), Ok(())) => match conn.receive_until(from_remote, until) {
+                            Ok(reply) => reply == b"welcome-wire",
+                            Error(_) => false,
+                        },
+                        _ => false,
+                    }
+                },
+                Error(_) => false,
+            }
+            let _ = channel.send(done, ok)
+        },
+    )
+    let mut srv_stream: Option[quic.StreamId] = None
+    let mut srv_cred: Bytes = list.new()
+    let mut srv_frames: List[Bytes] = list.new()
+    let mut replied = false
+    let mut dial_ok: Option[bool] = None
+    let e2e_start = host.mono_ns(clock)
+    while dial_ok == None {
+        pd_tick(mut peer, clock)
+        pd_tick(mut root, clock)
+        place_data_remote.step_remote_client(mut client, mut peer.hub, reader_dir, tasks, peer.pd)
+        for ev in root.pd {
+            match ev {
+                PlaceDataSessionOpened(
+                    node: 1,
+                    stream: s,
+                    place_key: k,
+                    tenure_epoch: 8,
+                    credential: cred,
+                    ..,
+                ) => {
+                    if k == b"orders" {
+                        srv_stream = Some(s)
+                        srv_cred = clone(cred)
+                    }
+                },
+                PlaceDataSessionFrame(node: 1, stream: s, payload: p) => {
+                    if Some(s) == srv_stream {
+                        list.push(mut srv_frames, clone(p))
+                    }
+                },
+                _ => (),
+            }
+        }
+        if list.len(srv_frames) == 2u64 && !replied {
+            if let Some(s) = srv_stream {
+                result
+                    .unwrap(host_links.place_data_send_frame(
+                    mut root.hub,
+                    1,
+                    s,
+                    clone(b"welcome-wire"),
+                ))
+                replied = true
+            }
+        }
+        if let Ok(result_ok) = channel.try_receive(dial_done_rx) {
+            dial_ok = Some(result_ok)
+        }
+        check_time(clock, e2e_start, "end-to-end RemoteRoute write leg did not exchange frames")
+    }
+    let _ = task.join(take dial_task)
+    if dial_ok != Some(true) {
+        fail("reader dial did not receive welcome-wire over hirsel-place-data/1")
+    }
+    if srv_cred != b"Bearer tok"
+        || srv_frames[0] != b"hello-wire-1"
+        || srv_frames[1] != b"hello-wire-2" {
+        fail("end-to-end RemoteRoute frames or credential mismatched")
+    }
+    // Phase 3: Lossy Advanced hint travels over hirsel-fleet-5 and forwards into reader_dir.
+    let hint_pos = store.Position(
+        store: store.StoreId(hi: 1u64, lo: 2u64),
+        branch: 0u32,
+        version: 42u64,
+    )
+    result.unwrap(host_links.send_place_hint(mut root.hub, 1, clone(b"orders"), hint_pos))
+    let mut hints_delivered = 0u64
+    let hint_start = host.mono_ns(clock)
+    while hints_delivered == 0u64 {
+        pd_tick(mut root, clock)
+        result
+            .unwrap(host_links.drive(
+            mut peer.hub,
+            mut peer.socket,
+            clock,
+            host.mono_ns(clock),
+            mut peer.incoming,
+        ))
+        host_links.place_data_events(mut peer.hub, mut peer.pd)
+        hints_delivered += place_data_remote.deliver_place_hints(mut peer.hub, reader_dir)
+        check_time(clock, hint_start, "lossy Advanced hint over hirsel-fleet-5 did not arrive")
+    }
+    // Phase 4: Withdrawing target tenure on node 0 revokes and removes RemoteRoute(0) on node 1.
+    host_links.place_data_withdraw_target(mut root.hub, b"orders")
+    let withdraw_start = host.mono_ns(clock)
+    loop {
+        pd_tick(mut root, clock)
+        pd_tick(mut peer, clock)
+        place_data_remote.step_remote_client(mut client, mut peer.hub, reader_dir, tasks, peer.pd)
+        let due_w = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 500u64))
+        if runner.front_directory_remote_holder(reader_dir, clone(b"orders"), due_w) == None {
+            break
+        }
+        check_time(clock, withdraw_start, "ControlTenureRevoke did not withdraw RemoteRoute(0)")
+    }
+    place_data_remote.shutdown_remote_client(take client)
+    drop(take reader_dir)
+    let _ = task.join(take reader_dir_task)
+    Ok(())
+}

@@ -1053,11 +1053,46 @@ for typed Place requests and replies after that observation expires. Both ends c
 the enrolled identities and incarnations. The serving peer checks its Place tenure
 and epoch, and the client correlates the reply with the requested peer, nonce, Place
 and epoch. Each failed dial waits at least 250 milliseconds
-before retry. Application RPCs carry a caller nonce and up to 1,024 bytes on a QUIC
-datagram. A link's 192 KiB send budget admits a burst of 64 maximum-size RPCs into an
-empty queue. When a datagram's charge exceeds the remaining budget, the call returns
-`Transport(Limit)` without queuing it. Delivery can be lost or reordered. Callers own
-reply correlation and any retry appropriate to the operation.
+before retry. Application RPCs and lossy `Advanced` reader hints carry up to 1,024 bytes on a
+`hirsel-fleet-5` QUIC datagram. A link's 192 KiB send budget admits a burst of 64 maximum-size
+RPCs into an empty queue. When a datagram's charge exceeds the remaining budget, the call returns
+`Transport(Limit)` without queuing it. Delivery can be lost or reordered, and `hirsel-fleet-5`
+grants zero streams. Callers own reply correlation and any retry appropriate to the operation;
+readers follow an `Advanced` hint by calling `fresh`.
+
+### Reliable Place-data links (`hirsel-place-data/1`)
+
+Ordered cross-host Front and Wire sessions (such as a remote reader write leg in
+RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
+`hirsel-place-data/1`, separate from `hirsel-fleet-5` and `hirsel-compute-1`.
+
+- **Shared identity, isolated connection and budgets.** `hirsel-place-data/1` shares the host's
+  UDP socket, enrollment identity and roster SPKI pins, and closes whenever the peer's roster row
+  changes incarnation, is revoked, or loses its verified `hirsel-fleet-5` session. It uses its
+  own QUIC connection with zero datagram grants and explicit finite bidirectional stream count,
+  per-stream window, per-link window and send-byte budgets; `hirsel-fleet-5` remains strictly
+  zero-stream datagram-only and never shims streams over lossy datagrams.
+- **Reserved control stream and ordered session streams.** Each `hirsel-place-data/1` connection
+  reserves one bidirectional control stream (`PlaceControlStream`) with dedicated send and read
+  allowance for link health and tenure revocations. Every admitted logical session occupies one
+  ordered bidirectional stream (`PlaceSessionStream`) drawn from the remaining finite stream
+  grant.
+- **Control protection and bounded shares.** Place-data connection count is capped so Fleet
+  control retains its member slots. Each link enforces a per-Place active stream cap, and each
+  drive round commits Fleet control packets before releasing at most one bounded Place-data
+  burst (`round_bytes`), bounding aggregate NIC and receive work so bulk data cannot starve
+  Fleet control.
+- **Admission and authority.** Opening a `PlaceSessionStream` requires actual route authority,
+  a live roster member at the expected incarnation, and the serving host's live durable Place
+  tenure `(epoch, holder)`. A roster pin authenticates the peer host only and never confers a
+  Wire Caller, reader-hold right or owner stamp. A target tenure change or withdrawal resets
+  sessions bound to the old tenure and signals revocation on the control stream.
+- **Per-session loss and refusal.** A stream reset is ordinary per-session loss for that single
+  session and never triggers transport replay or disturbs sibling streams. Until a reliable
+  `hirsel-place-data/1` data binding exists for a target, the Front directory advertises no
+  `RemoteRoute`: callers use an independently authorized public session where that was the
+  original designation, or refuse. A `Denied` refusal is terminal and never falls back to
+  another carrier.
 
 ## FLT-7: Proof-Ready Protocol Kernel contract (`K1`–`K13`)
 

@@ -1,0 +1,512 @@
+// Module place_data_remote (package fleet): wires `runner.FrontDirectory`'s `RemoteRoute`
+// producer directly to `host_links`'s mutually-pinned reliable `hirsel-place-data/1` service.
+// Advertises no `RemoteRoute` until a reliable `hirsel-place-data/1` binding exists, enforces
+// explicit route authority + live incarnation + target tenure, treats stream reset as ordinary
+// per-session loss (never transport replay), and never falls back from `Denied`.
+pub type RemoteRouteSpec: codec + key + send {
+    node: u64,
+    incarnation: u64,
+    tenure: host_links.PlaceDataTenure,
+    auth: host_links.PlaceDataRouteAuth,
+}
+
+type ActiveProducer {
+    spec: RemoteRouteSpec,
+    producer: runner.RemoteRouteProducer,
+    legs: Receiver[runner.RemoteWriteLeg],
+}
+
+type PendingLeg {
+    key: Bytes,
+    leg: runner.RemoteWriteLeg,
+}
+
+type BridgedLeg {
+    to_local: core.Client[Bytes],
+    from_local: Inbox[Bytes],
+}
+
+pub opaque type RemoteRouteClient {
+    specs: Map[Bytes, RemoteRouteSpec],
+    producers: Map[Bytes, ActiveProducer],
+    pending: Map[(u64, quic.StreamId), PendingLeg],
+    active: Map[(u64, quic.StreamId), BridgedLeg],
+    refusals: List[(Bytes, host_links.PlaceDataRefusal)],
+    resets: List[(u64, quic.StreamId, u64)],
+    next_origin: u64,
+}
+
+pub fn remote_route_client(origin_base: u64) -> RemoteRouteClient {
+    RemoteRouteClient(
+        specs: map.new(),
+        producers: map.new(),
+        pending: map.new(),
+        active: map.new(),
+        refusals: list.new(),
+        resets: list.new(),
+        next_origin: origin_base,
+    )
+}
+
+/// Declare a desired remote holder route for `key`. `sync_remote_routes` advertises it in
+/// `FrontDirectory` only while a live verified `hirsel-place-data/1` link and binding exist.
+pub fn set_remote_route(
+    mut client: RemoteRouteClient,
+    take key: Bytes,
+    take spec: RemoteRouteSpec,
+) {
+    map.insert(mut client.specs, take key, take spec)
+}
+
+/// Remove a desired remote holder route for `key`; the next sync withdraws it if advertised.
+pub fn clear_remote_route(mut client: RemoteRouteClient, key: Bytes) {
+    let _ = map.remove(mut client.specs, key)
+}
+
+pub fn take_remote_refusals(
+    mut client: RemoteRouteClient,
+) -> List[(Bytes, host_links.PlaceDataRefusal)] {
+    replace(mut client.refusals, list.new())
+}
+
+pub fn take_remote_resets(mut client: RemoteRouteClient) -> List[(u64, quic.StreamId, u64)] {
+    replace(mut client.resets, list.new())
+}
+
+pub fn remote_active_session_count(client: RemoteRouteClient) -> u64 noalloc {
+    map.len(client.active)
+}
+
+fn map_refusal(why: host_links.PlaceDataRefusal) -> runner.RemoteRouteRefusal noalloc {
+    match why {
+        PlaceDataDenied => Denied,
+        PlaceDataStaleTenure => StaleTenure,
+        PlaceDataWrongIncarnation => InvalidIncarnation,
+        PlaceDataUnavailable => Unavailable,
+        PlaceDataBusy => Busy,
+        PlaceDataBadRequest => Unavailable,
+    }
+}
+
+fn spec_binding(spec: RemoteRouteSpec) -> runner.RemoteHolderBinding {
+    runner.RemoteHolderBinding(
+        alpn: host_links.PLACE_DATA_ALPN,
+        node: spec.node,
+        incarnation: spec.incarnation,
+        tenure_epoch: spec.tenure.epoch,
+        tenure_holder: clone(spec.tenure.holder),
+        route_epoch: spec.auth.route_epoch,
+        authority: clone(spec.auth.token),
+    )
+}
+
+fn spec_live(h: host_links.HostLinks, spec: RemoteRouteSpec) -> bool {
+    if !host_links.place_data_connected(h, spec.node) {
+        return false
+    }
+    let Some(m) = host_links.member(h, spec.node) else {
+        return false
+    }
+    if m.incarnation != spec.incarnation || (m.status != Serving && m.status != Draining) {
+        return false
+    }
+    match runner.validate_remote_binding(spec_binding(spec)) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+
+/// Synchronize `directory`'s `RemoteRoute` registrations with live `hirsel-place-data/1` links.
+/// No `RemoteRoute` is advertised until a live, verified reliable Place-data binding exists.
+pub fn sync_remote_routes(
+    mut client: RemoteRouteClient,
+    h: host_links.HostLinks,
+    directory: runner.FrontDirectory,
+    tasks: Tasks,
+) waits {
+    let mut existing_keys: List[Bytes] = list.new()
+    for (k, _) in client.producers {
+        list.push(mut existing_keys, clone(k))
+    }
+    for k in existing_keys {
+        let keep = match map.get(client.specs, k) {
+            Some(spec) => match map.get(client.producers, k) {
+                Some(active) => active.spec == spec && spec_live(h, spec),
+                None => false,
+            },
+            None => false,
+        }
+        if !keep {
+            if let Some(take old) = map.remove(mut client.producers, k) {
+                let ActiveProducer(producer: take prod, ..) = take old
+                runner.withdraw_remote_route(take prod)
+            }
+        }
+    }
+    let mut desired: List[(Bytes, RemoteRouteSpec)] = list.new()
+    for (k, spec) in client.specs {
+        if !map.contains(client.producers, k) && spec_live(h, spec) {
+            list.push(mut desired, (clone(k), clone(spec)))
+        }
+    }
+    for (k, spec) in desired {
+        let origin = client.next_origin
+        client.next_origin += 1u64
+        let binding = spec_binding(spec)
+        if let Ok(
+            (take producer, take legs),
+        ) = runner.start_remote_route_producer(directory, tasks, origin, clone(k), take binding) {
+            map.insert(
+                mut client.producers,
+                clone(k),
+                ActiveProducer(spec: clone(spec), producer: take producer, legs: take legs),
+            )
+        }
+    }
+}
+
+/// Drive one turn of the client-side `RemoteRoute` bridge over `hirsel-place-data/1`.
+pub fn step_remote_client(
+    mut client: RemoteRouteClient,
+    mut h: host_links.HostLinks,
+    directory: runner.FrontDirectory,
+    tasks: Tasks,
+    events: List[host_links.PlaceDataEvent],
+) waits {
+    // 1. Handle Place-data transport events first (admit, refuse, deliver frames, reset, revoke).
+    for ev in events {
+        match ev {
+            PlaceDataSessionAdmitted(node, stream, ..) => {
+                if let Some(take held) = map.remove(mut client.pending, (node, stream)) {
+                    let PendingLeg(leg: take leg, ..) = take held
+                    match runner.remote_leg_accept(take leg) {
+                        Ok((take to_local, take from_local)) => {
+                            map.insert(
+                                mut client.active,
+                                (node, stream),
+                                BridgedLeg(to_local: take to_local, from_local: take from_local),
+                            )
+                        },
+                        Error(_) => {
+                            let _ = host_links.place_data_reset_session(
+                                mut h,
+                                node,
+                                stream,
+                                host_links.PLACE_DATA_RESET_SESSION_LOST,
+                            )
+                        },
+                    }
+                }
+            },
+            PlaceDataSessionRefused(node, stream, why) => {
+                if let Some(take held) = map.remove(mut client.pending, (node, stream)) {
+                    let PendingLeg(key: take key, leg: take leg) = take held
+                    list.push(mut client.refusals, (take key, why))
+                    // Terminal refusal: never fall back from Denied, never retry on another carrier.
+                    runner.remote_leg_refuse(take leg, map_refusal(why))
+                }
+            },
+            PlaceDataSessionFrame(node, stream, payload) => {
+                let failed = match map.get(client.active, (node, stream)) {
+                    Some(bridge) => match conn.send(bridge.to_local, clone(payload)) {
+                        Ok(()) => false,
+                        Error(_) => true,
+                    },
+                    None => false,
+                }
+                if failed {
+                    let _ = map.remove(mut client.active, (node, stream))
+                    let _ = host_links.place_data_reset_session(
+                        mut h,
+                        node,
+                        stream,
+                        host_links.PLACE_DATA_RESET_SESSION_LOST,
+                    )
+                }
+            },
+            PlaceDataSessionClosed(node, stream, ..) => {
+                let _ = map.remove(mut client.active, (node, stream))
+                if let Some(take held) = map.remove(mut client.pending, (node, stream)) {
+                    let PendingLeg(leg: take leg, ..) = take held
+                    runner.remote_leg_refuse(take leg, Unavailable)
+                }
+            },
+            PlaceDataSessionReset(node, stream, code) => {
+                // Ordinary per-session loss: close only this leg, never replay.
+                let _ = map.remove(mut client.active, (node, stream))
+                if let Some(take held) = map.remove(mut client.pending, (node, stream)) {
+                    let PendingLeg(leg: take leg, ..) = take held
+                    runner.remote_leg_refuse(take leg, SessionReset(code))
+                }
+                list.push(mut client.resets, (node, stream, code))
+            },
+            PlaceDataControlMsg(node, msg: ControlTenureRevoke(key, epoch)) => {
+                let withdraw = match map.get(client.specs, key) {
+                    Some(spec) => spec.node == node && spec.tenure.epoch == epoch,
+                    None => false,
+                }
+                if withdraw {
+                    let _ = map.remove(mut client.specs, key)
+                }
+            },
+            PlaceDataDown(node) => {
+                let mut dead_pending: List[(u64, quic.StreamId)] = list.new()
+                for (id, _) in client.pending {
+                    if id.0 == node {
+                        list.push(mut dead_pending, id)
+                    }
+                }
+                for id in dead_pending {
+                    if let Some(take held) = map.remove(mut client.pending, id) {
+                        let PendingLeg(leg: take leg, ..) = take held
+                        runner.remote_leg_refuse(take leg, Unavailable)
+                    }
+                }
+                let mut dead_active: List[(u64, quic.StreamId)] = list.new()
+                for (id, _) in client.active {
+                    if id.0 == node {
+                        list.push(mut dead_active, id)
+                    }
+                }
+                for id in dead_active {
+                    let _ = map.remove(mut client.active, id)
+                }
+            },
+            _ => (),
+        }
+    }
+    // 2. Sync advertised directory routes against current link/tenure state.
+    sync_remote_routes(mut client, h, directory, tasks)
+    // 3. Drain newly requested write legs from active producers and open streams on hirsel-place-data/1.
+    let mut prod_keys: List[Bytes] = list.new()
+    for (k, _) in client.producers {
+        list.push(mut prod_keys, clone(k))
+    }
+    for k in prod_keys {
+        if let Some(take active) = map.remove(mut client.producers, k) {
+            loop {
+                match channel.try_receive(active.legs) {
+                    Ok(take leg) => {
+                        let open = host_links.PlaceDataOpen(
+                            place_key: clone(leg.key),
+                            target_node: active.spec.node,
+                            target_incarnation: active.spec.incarnation,
+                            tenure: clone(active.spec.tenure),
+                            auth: clone(active.spec.auth),
+                            credential: clone(leg.credential),
+                        )
+                        match host_links.place_data_open_session(
+                            mut h,
+                            active.spec.node,
+                            take open,
+                        ) {
+                            Ok(stream) => {
+                                map.insert(
+                                    mut client.pending,
+                                    (active.spec.node, stream),
+                                    PendingLeg(key: clone(k), leg: take leg),
+                                )
+                            },
+                            Error(_) => {
+                                runner.remote_leg_refuse(take leg, Busy)
+                            },
+                        }
+                    },
+                    Error(_) => break,
+                }
+            }
+            map.insert(mut client.producers, clone(k), take active)
+        }
+    }
+    // 4. Pump outbound reader frames into their admitted QUIC streams.
+    let mut active_ids: List[(u64, quic.StreamId)] = list.new()
+    for (id, _) in client.active {
+        list.push(mut active_ids, id)
+    }
+    for id in active_ids {
+        let Some(take bridge) = map.remove(mut client.active, id) else {
+            continue
+        }
+        let mut keep = true
+        loop {
+            match conn.try_receive(bridge.from_local) {
+                Ok(take data) => {
+                    if let Error(
+                        _,
+                    ) = host_links.place_data_send_frame(mut h, id.0, id.1, take data) {
+                        let _ = host_links.place_data_reset_session(
+                            mut h,
+                            id.0,
+                            id.1,
+                            host_links.PLACE_DATA_RESET_SESSION_LOST,
+                        )
+                        keep = false
+                        break
+                    }
+                },
+                Error(Empty) => break,
+                Error(Closed) | Error(Capacity(_)) => {
+                    let _ = host_links.place_data_close_session(mut h, id.0, id.1, 1000u16)
+                    keep = false
+                    break
+                },
+            }
+        }
+        if keep {
+            map.insert(mut client.active, id, take bridge)
+        }
+    }
+}
+
+/// Withdraw every advertised `RemoteRoute` and clean up producer tasks.
+pub fn shutdown_remote_client(take client: RemoteRouteClient) waits {
+    let RemoteRouteClient(producers: take held, ..) = take client
+    let mut producers = take held
+    let mut keys: List[Bytes] = list.new()
+    for (k, _) in producers {
+        list.push(mut keys, clone(k))
+    }
+    for k in keys {
+        if let Some(take active) = map.remove(mut producers, k) {
+            let ActiveProducer(producer: take prod, ..) = take active
+            runner.withdraw_remote_route(take prod)
+        }
+    }
+}
+
+pub opaque type RemoteRouteServer {
+    active: Map[(u64, quic.StreamId), BridgedLeg],
+}
+
+pub fn remote_route_server() -> RemoteRouteServer {
+    RemoteRouteServer(active: map.new())
+}
+
+pub fn remote_server_session_count(server: RemoteRouteServer) -> u64 noalloc {
+    map.len(server.active)
+}
+
+/// Drive one turn of the serving (holder) side of `hirsel-place-data/1`, bridging admitted
+/// sessions into the local `FrontDirectory` holder with `caller = None` and `peer = Local`.
+pub fn step_remote_server(
+    mut server: RemoteRouteServer,
+    mut h: host_links.HostLinks,
+    directory: runner.FrontDirectory,
+    clock: Clock,
+    events: List[host_links.PlaceDataEvent],
+) waits {
+    for ev in events {
+        match ev {
+            PlaceDataSessionOpened(node, stream, place_key, credential, ..) => {
+                let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
+                match runner.dial_local_place_holder(
+                    directory,
+                    clone(place_key),
+                    clone(credential),
+                    clock,
+                    until,
+                ) {
+                    Ok((take to_local, take from_local)) => {
+                        map.insert(
+                            mut server.active,
+                            (node, stream),
+                            BridgedLeg(to_local: take to_local, from_local: take from_local),
+                        )
+                    },
+                    Error(_) => {
+                        let _ = host_links.place_data_reset_session(
+                            mut h,
+                            node,
+                            stream,
+                            host_links.PLACE_DATA_RESET_SESSION_LOST,
+                        )
+                    },
+                }
+            },
+            PlaceDataSessionFrame(node, stream, payload) => {
+                let failed = match map.get(server.active, (node, stream)) {
+                    Some(bridge) => match conn.send(bridge.to_local, clone(payload)) {
+                        Ok(()) => false,
+                        Error(_) => true,
+                    },
+                    None => false,
+                }
+                if failed {
+                    let _ = map.remove(mut server.active, (node, stream))
+                    let _ = host_links.place_data_reset_session(
+                        mut h,
+                        node,
+                        stream,
+                        host_links.PLACE_DATA_RESET_SESSION_LOST,
+                    )
+                }
+            },
+            PlaceDataSessionClosed(node, stream, ..) => {
+                let _ = map.remove(mut server.active, (node, stream))
+            },
+            PlaceDataSessionReset(node, stream, ..) => {
+                let _ = map.remove(mut server.active, (node, stream))
+            },
+            PlaceDataDown(node) => {
+                let mut dead: List[(u64, quic.StreamId)] = list.new()
+                for (id, _) in server.active {
+                    if id.0 == node {
+                        list.push(mut dead, id)
+                    }
+                }
+                for id in dead {
+                    let _ = map.remove(mut server.active, id)
+                }
+            },
+            _ => (),
+        }
+    }
+    let mut active_ids: List[(u64, quic.StreamId)] = list.new()
+    for (id, _) in server.active {
+        list.push(mut active_ids, id)
+    }
+    for id in active_ids {
+        let Some(take bridge) = map.remove(mut server.active, id) else {
+            continue
+        }
+        let mut keep = true
+        loop {
+            match conn.try_receive(bridge.from_local) {
+                Ok(take data) => {
+                    if let Error(
+                        _,
+                    ) = host_links.place_data_send_frame(mut h, id.0, id.1, take data) {
+                        let _ = host_links.place_data_reset_session(
+                            mut h,
+                            id.0,
+                            id.1,
+                            host_links.PLACE_DATA_RESET_SESSION_LOST,
+                        )
+                        keep = false
+                        break
+                    }
+                },
+                Error(Empty) => break,
+                Error(Closed) | Error(Capacity(_)) => {
+                    let _ = host_links.place_data_close_session(mut h, id.0, id.1, 1000u16)
+                    keep = false
+                    break
+                },
+            }
+        }
+        if keep {
+            map.insert(mut server.active, id, take bridge)
+        }
+    }
+}
+
+/// Forward any lossy `Advanced` hints received over `hirsel-fleet-5` datagrams into `directory`.
+pub fn deliver_place_hints(mut h: host_links.HostLinks, directory: runner.FrontDirectory) -> u64 {
+    let mut hints: List[host_links.PlaceHintEvent] = list.new()
+    host_links.place_hints(mut h, mut hints)
+    let count = list.len(hints)
+    for hint in hints {
+        runner.hint_front_place(directory, clone(hint.key), hint.at)
+    }
+    count
+}

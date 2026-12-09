@@ -3945,19 +3945,20 @@ behind an Ingress; it differs from a Cloudflare Durable Object, whose name is ro
 one live instance that the platform starts on demand.
 
 **Readers under a key** (RUNNER-SPEC §16.6). A key has at most one holder and at most
-one local reader. The holder is a group of this host, or the peer link that reaches the
-holder's host. Each kind of registration replaces only the earlier one of its kind, and the
-end of a registration changes only its own kind: a reader that withdraws or ends leaves the
-holder, and a holder that moves leaves the reader. An exchange under the key goes to the
-reader while one is registered, and otherwise to the holder; a key whose holder has stopped
-and that has no reader answers as stopped. A reader registers once its first catch-up has
-returned, withdraws while its follower restarts, and is never started by a request: a
+one local reader. The holder is a group of this host, or a verified reliable `hirsel-place-data/1`
+Place-data binding that reaches the holder's host. Until a reliable `hirsel-place-data/1` binding
+exists, no remote holder is advertised for the key. Each kind of registration replaces only the
+earlier one of its kind, and the end of a registration changes only its own kind: a reader that
+withdraws or ends leaves the holder, and a holder that moves leaves the reader. An exchange under
+the key goes to the reader while one is registered, and otherwise to the holder; a key whose holder
+has stopped and that has no reader answers as stopped. A reader registers once its first catch-up
+has returned, withdraws while its follower restarts, and is never started by a request: a
 request for a cold Place wakes or reaches the holder. The reader's session task sends `OpenWriteLeg` on its launcher Front
 stream to reach the holder under its own registered key. The reader sends the client's clear
 Authorization value on that stream before the holder's dial. For an exchange opened on a registered
 group's own launcher stream, the Front sets `caller = Some(PlaceCaller(key, role,
 registration))` from its live table.
-Opens on unauthenticated peer links and all listener opens carry `None`. Dialing the
+Opens delivered from a remote `hirsel-place-data/1` binding and all listener opens carry `None`. Dialing the
 reader group's address follows the same reader-first rule as any other listener.
 The launcher takes the attachment's role from the selected child's placement. The
 role word is 0 for a holder and 1 for a local reader. Reattaching that child

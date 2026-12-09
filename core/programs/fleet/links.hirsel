@@ -169,6 +169,7 @@ pub opaque type HostLinks {
     cursor: u64,
     sync_after: u64,
     compute: ComputeLinks,
+    place_data: PlaceDataLinks,
     joining: Map[quic.ConnectionHandle, bool]
 }
 
@@ -178,6 +179,8 @@ pub type LinkError =
     | Membership(fleet_kernel.roster.RosterError)
     | Settings(TransportError)
     | ComputeSettings(ComputeTransportError)
+    | PlaceDataSettings(PlaceDataTransportError)
+    | PlaceData(PlaceDataError)
     | NotConnected
     | BadFrame
 
@@ -279,8 +282,37 @@ pub fn open_links(
     settings: TransportSettings,
     compute: ComputeTransportSettings,
 ) -> Result[HostLinks, LinkError] {
+    open_links_with_place_data(
+        clock,
+        random,
+        local,
+        incarnation,
+        controller,
+        take id,
+        take members,
+        settings,
+        compute,
+        place_data_transport_defaults(),
+    )
+}
+
+pub fn open_links_with_place_data(
+    clock: Clock,
+    random: Random,
+    local: u64,
+    incarnation: u64,
+    controller: u64,
+    take id: quic.handshake.Identity,
+    take members: fleet_kernel.roster.Roster,
+    settings: TransportSettings,
+    compute: ComputeTransportSettings,
+    place_data: PlaceDataTransportSettings,
+) -> Result[HostLinks, LinkError] {
     let policy = bind_transport(settings)?
     let compute_policy = bind_compute_transport(compute, policy.members) ?=> |e| ComputeSettings(e)
+    let connections: u64 = int.widen(policy.limits.connections)
+    let place_data_policy = bind_place_data_transport(place_data, policy.members, connections)
+        ?=> |e| PlaceDataSettings(e)
     let Some(seed) = fleet_kernel.roster.lookup(members, controller) else {
         return Error(Membership(Unknown))
     }
@@ -288,7 +320,7 @@ pub fn open_links(
         return Error(Membership(Conflict))
     }
     let config = endpoint_config(random, policy)
-    let mut profiles: List[quic.ListenerProfile] = list.with_capacity(2)
+    let mut profiles: List[quic.ListenerProfile] = list.with_capacity(3)
     list.push(
         mut profiles,
         quic.ListenerProfile(
@@ -303,6 +335,13 @@ pub fn open_links(
             transport: compute_transport(compute_policy, Some(pins(members, local))),
         ),
     )
+    list.push(
+        mut profiles,
+        quic.ListenerProfile(
+            identity: Some(identity_copy(id)),
+            transport: place_data_transport(place_data_policy, Some(pins(members, local))),
+        ),
+    )
     if local == controller {
         list.push(
             mut profiles,
@@ -314,7 +353,6 @@ pub fn open_links(
     }
     let ep = quic.endpoint(random, take config, take profiles) ?=> |e| Transport(e)
     let local_host = fleet_kernel.health.LocalHost(node: local, incarnation, controller)
-    let connections: u64 = int.widen(policy.limits.connections)
     let funded = connections >= 2 * (policy.members - 1)
     Ok(HostLinks(
         ep: take ep,
@@ -331,6 +369,7 @@ pub fn open_links(
         cursor: 0,
         sync_after: 0,
         compute: compute_links(compute_policy, funded, policy.max_mtu),
+        place_data: place_data_links(place_data_policy),
         joining: map.new(),
     ))
 }
@@ -388,8 +427,9 @@ fn forget(mut h: HostLinks, node: u64) {
     if let Some(link) = map.remove(mut h.links, node) {
         quic.close(mut h.ep, link.handle, 1, b"fleet membership changed")
     }
-    // A Compute link is bound to the Fleet session that verified its peer.
+    // Compute and Place-data links are bound to the Fleet session that verified their peer.
     close_compute(mut h, node)
+    close_place_data(mut h, node)
 }
 
 fn forget_all(mut h: HostLinks) {
@@ -401,6 +441,7 @@ fn forget_all(mut h: HostLinks) {
         forget(mut h, node)
     }
     close_all_compute(mut h)
+    close_all_place_data(mut h)
 }
 
 /// Install the controller's committed row and invalidate any previous session
@@ -438,11 +479,18 @@ pub fn install(
             forget(mut h, m.node)
         }
     }
-    // `host` listens with both ALPN profiles, so they exist.
+    // `host` listens with Fleet, Compute, and Place-data ALPN profiles, so all three exist.
     result.unwrap(quic.set_client_pins(mut h.ep, ALPN, Some(pins(h.members, h.local.node))))
     result.unwrap(quic.set_client_pins(mut h.ep, COMPUTE_ALPN, Some(pins(h.members, h.local.node))))
-    // A withdrawn or changed row closes its Compute link before any request observes it.
+    result
+        .unwrap(quic.set_client_pins(
+        mut h.ep,
+        PLACE_DATA_ALPN,
+        Some(pins(h.members, h.local.node)),
+    ))
+    // A withdrawn or changed row closes its Compute and Place-data links before any request observes it.
     close_invalid_compute(mut h)
+    close_invalid_place_data(mut h)
     Ok(())
 }
 

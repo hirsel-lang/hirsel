@@ -1,0 +1,288 @@
+// Focused Runner laws for the `RemoteRoute` producer and `hirsel-place-data/1` binding rules.
+fn remote_law_holder_bytes(tag: u8) -> Bytes {
+    let mut holder: Bytes = list.with_capacity(16u64)
+    list.fill(mut holder, 16u64, tag)
+    take holder
+}
+
+fn remote_law_valid_binding(node: u64) -> RemoteHolderBinding {
+    RemoteHolderBinding(
+        alpn: PLACE_DATA_ALPN,
+        node,
+        incarnation: 7u64,
+        tenure_epoch: 3u64,
+        tenure_holder: remote_law_holder_bytes(0x33u8),
+        route_epoch: 2u64,
+        authority: clone(b"route-authority-token"),
+    )
+}
+
+/// bug: Advertise a `RemoteRoute` without a reliable `hirsel-place-data/1` binding, shim over `hirsel-fleet-5`, or fall back from `Denied` to a public session.
+/// oracle: Invalid ALPN (`hirsel-fleet-5`), missing route authority, invalid tenure, zero incarnation, and invalid keys refuse without advertising any directory entry. `select_remote_leg` uses an independently authorized public session only when no binding exists; `after_remote_refusal` never falls back from `Denied`.
+@test
+fn remote_route_producer_requires_reliable_binding_and_no_denied_fallback(
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (take directory, take serving) = result.unwrap(front_directory(tasks, None))
+    let due = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 2000u64))
+    let mut wrong_alpn = remote_law_valid_binding(9u64)
+    wrong_alpn.alpn = string.from("hirsel-fleet-5")
+    if let Error(
+        WrongProtocol,
+    ) = start_remote_route_producer(directory, tasks, 10u64, clone(b"orders"), clone(wrong_alpn)) {
+        ()
+    } else {
+        fail("accepted hirsel-fleet-5 as a reliable RemoteRoute binding")
+    }
+    let mut no_auth = remote_law_valid_binding(9u64)
+    no_auth.authority = list.new()
+    if let Error(
+        MissingAuthority,
+    ) = start_remote_route_producer(directory, tasks, 11u64, clone(b"orders"), take no_auth) {
+        ()
+    } else {
+        fail("accepted a RemoteRoute binding with empty route authority")
+    }
+    let mut bad_tenure = remote_law_valid_binding(9u64)
+    bad_tenure.tenure_epoch = 0u64
+    if let Error(
+        InvalidTenure,
+    ) = start_remote_route_producer(directory, tasks, 12u64, clone(b"orders"), take bad_tenure) {
+        ()
+    } else {
+        fail("accepted a RemoteRoute binding with zero tenure epoch")
+    }
+    let mut short_holder = remote_law_valid_binding(9u64)
+    short_holder.tenure_holder = clone(b"short")
+    if let Error(
+        InvalidTenure,
+    ) = start_remote_route_producer(directory, tasks, 13u64, clone(b"orders"), take short_holder) {
+        ()
+    } else {
+        fail("accepted a RemoteRoute binding with short tenure holder")
+    }
+    let mut zero_inc = remote_law_valid_binding(9u64)
+    zero_inc.incarnation = 0u64
+    if let Error(
+        InvalidIncarnation,
+    ) = start_remote_route_producer(directory, tasks, 14u64, clone(b"orders"), take zero_inc) {
+        ()
+    } else {
+        fail("accepted a RemoteRoute binding with zero incarnation")
+    }
+    if let Error(
+        InvalidKey,
+    ) = start_remote_route_producer(
+        directory,
+        tasks,
+        15u64,
+        clone(b"certs@1"),
+        remote_law_valid_binding(9u64),
+    ) {
+        ()
+    } else {
+        fail("accepted certs@1 as a RemoteRoute key")
+    }
+    // None of the rejected bindings may advertise a RemoteRoute in the directory.
+    if front_directory_remote_holder(directory, clone(b"orders"), due) != None {
+        fail("a rejected binding advertised a RemoteRoute in the directory")
+    }
+    // Carrier selection before a reliable binding exists vs after Denied.
+    if select_remote_leg(None, true) != UsePublicSession {
+        fail(
+            "an independently authorized public session was not selected when no remote binding existed",
+        )
+    }
+    if select_remote_leg(None, false) != RefuseRemote(Unavailable) {
+        fail("missing binding without public authorization was not refused Unavailable")
+    }
+    if select_remote_leg(Some(take wrong_alpn), true) != RefuseRemote(WrongProtocol) {
+        fail("wrong-protocol remote binding fell back instead of refusing")
+    }
+    let valid = remote_law_valid_binding(9u64)
+    if select_remote_leg(Some(clone(valid)), false) != UseRemoteBinding(valid) {
+        fail("valid hirsel-place-data/1 binding was not selected")
+    }
+    // Denied is terminal: never fall back even when public_authorized is true.
+    if after_remote_refusal(Denied, true) != RefuseRemote(Denied) {
+        fail("Denied fell back to another carrier")
+    }
+    if after_remote_refusal(StaleTenure, true) != RefuseRemote(StaleTenure) {
+        fail("StaleTenure fell back to another carrier")
+    }
+    drop(take directory)
+    let _ = task.join(take serving)
+    Ok(())
+}
+
+/// bug: `RemoteRoute` producer fails to route reader write legs, leaks local `PlaceCaller` / `ReaderHold` authority to a remote holder, or leaves a stale route after withdrawal.
+/// oracle: A local reader's `open_write_leg` reaches the registered `RemoteRouteProducer` with its credential and `hirsel-place-data/1` binding, exchanges `Hello` / `Welcome` cleanly, never delivers `ReaderHold` to the remote producer, refuses `dial_local_place_holder` when only `RemoteRoute` exists, and withdraws cleanly.
+@test
+fn remote_route_producer_wires_write_leg_and_rejects_reader_hold_and_ingress(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (take directory, take serving) = result.unwrap(front_directory(tasks, None))
+    let due = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 3000u64))
+    let key: Bytes = clone(b"orders")
+    let (
+        take producer,
+        take legs,
+    ) = result
+        .unwrap(start_remote_route_producer(
+        directory,
+        tasks,
+        10u64,
+        clone(key),
+        remote_law_valid_binding(9u64),
+    ))
+    if front_directory_remote_holder(directory, clone(key), due) != Some(9u64) {
+        fail("valid RemoteRouteProducer was not advertised in FrontDirectory")
+    }
+    // `dial_local_place_holder` must never loop onto a RemoteRoute.
+    if let Error(Unavailable) = dial_local_place_holder(directory, clone(key), list.new(), c, due) {
+        ()
+    } else {
+        fail("dial_local_place_holder routed onto a RemoteRoute")
+    }
+    // Mount a local reader under the same key and open a write leg to the RemoteRoute producer.
+    let (take link, take group) = route_law_link(c, tasks, directory, clone(key), 3u64, ReaderRoute)
+    let (tail, _observe): (Sender[TailInput], Receiver[TailInput]) = channel.new(4u64)
+    let (
+        take reader,
+        take handles,
+    ) = result
+        .unwrap(start_reader_front(
+        take link,
+        tasks,
+        1u64,
+        4u64,
+        FrontFunding(
+            frame_limit: 4096u64,
+            row_bytes: 4068u64,
+            group_bytes: 0u64,
+            reader_bytes: 262144u64,
+            writer_bytes: 131072u64,
+            service_bytes: 262144u64,
+        ),
+        take tail,
+    ))
+    hint_law_ready(reader, c)
+    let PlaceFront(fence: take front, ..) = take reader
+    let client = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        (take front, c),
+        fn(take job: (FrontFence, Clock)) -> bool waits {
+            let (take fence, clock) = take job
+            let config = std.wsock.defaults(std.http_origin.native_origin())
+            let opened = wire_client.open_write_leg(
+                fence,
+                clock,
+                provide.random(54u64),
+                list.new(),
+                Some(clone(b"remote-cred")),
+                config,
+                At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)),
+            )
+            let Ok((_, _, _, caller, _, _, domain)) = take opened else {
+                return false
+            }
+            caller.subject == b"owner" && domain == (store.StoreId(hi: 2u64, lo: 7u64), 1u32)
+        },
+    )
+    let Ok(take leg) = channel.receive_until(legs, due) else {
+        fail("RemoteRouteProducer did not receive the reader write leg")
+    }
+    if leg.key != key
+        || leg.binding.alpn != PLACE_DATA_ALPN
+        || leg.binding.node != 9u64
+        || leg.credential != b"Bearer remote-cred" {
+        fail("RemoteWriteLeg carried unexpected key, binding, or credential")
+    }
+    let (take back, take from_reader) = result.unwrap(remote_leg_accept(take leg))
+    // Receive the WebSocket-framed Hello written by `wire_client.open_write_leg`.
+    let Ok(raw_hello) = conn.receive_until(from_reader, due) else {
+        fail("did not receive Hello bytes over accepted RemoteWriteLeg")
+    }
+    if list.len(raw_hello) == 0u64 {
+        fail("received empty Hello frame on RemoteWriteLeg")
+    }
+    let welcome: Frame = Welcome(
+        store.Caller(issuer: 2u8, subject: b"owner"),
+        1u64,
+        CallCredit(calls: 1u64, byte_count: 1024u64, share_calls: 1u32, share_bytes: 1024u64),
+        1024u32,
+        1024u64,
+        b"",
+        "orders",
+        65536u64,
+        1u64,
+        1000u64,
+        store.StoreId(hi: 2u64, lo: 7u64),
+        1u32,
+    )
+    let encoder = result
+        .unwrap(std.wsock.outbound(
+        Server,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        None,
+    ))
+    let encoded_welcome = result.unwrap(wire_encode(encoder, welcome))
+    result.unwrap(conn.send(back, take encoded_welcome))
+    if !result.unwrap(task.join(take client)) {
+        fail("reader write leg did not complete Welcome over RemoteRouteProducer")
+    }
+    // Withdraw the RemoteRoute producer and confirm the directory clears it immediately.
+    withdraw_remote_route(take producer)
+    if front_directory_remote_holder(directory, clone(key), due) != None {
+        fail("withdrawn RemoteRouteProducer remained advertised in FrontDirectory")
+    }
+    // Verify `dial_local_place_holder` works ONLY on a LocalHolder and stamps `caller = None`.
+    let mut local_holder = route_law_place(
+        n,
+        c,
+        tasks,
+        directory,
+        20u64,
+        Some(clone(key)),
+        HolderRoute,
+    )
+    let local_dial = task.spawn(
+        tasks,
+        bytes 262144u64,
+        (share_directory(directory), clone(key), c),
+        fn(take job: (FrontDirectory, Bytes, Clock)) -> bool waits {
+            let (take dir, take k, clock) = take job
+            let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
+            match dial_local_place_holder(dir, take k, clone(b"Bearer peer-cred"), clock, until) {
+                Ok(_) => true,
+                Error(_) => false,
+            }
+        },
+    )
+    let Open(
+        session: sid,
+        peer: Local,
+        caller: None,
+        credential: got_cred,
+        ..,
+    ) = swap_law_receive(mut local_holder.input) else {
+        fail("dial_local_place_holder did not stamp peer=Local and caller=None")
+    }
+    if got_cred != b"Bearer peer-cred" {
+        fail("dial_local_place_holder altered credential")
+    }
+    swap_law_send(mut local_holder.output, Upgraded(sid))
+    if !result.unwrap(task.join(take local_dial)) {
+        fail("dial_local_place_holder failed against LocalHolder")
+    }
+    finish_front_sessions(take handles)
+    let _ = task.join(take group)
+    route_law_crash(take local_holder)
+    drop(take directory)
+    let _ = task.join(take serving)
+    Ok(())
+}
