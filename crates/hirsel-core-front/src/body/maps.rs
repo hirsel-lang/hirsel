@@ -33,6 +33,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.choose_spare_slot(ty, full, n, |cx| {
             cx.map_field(types, header, count, 1, PlaceTy::Declared(ty), n)
         })
+        .map(|(at, _)| at)
     }
 
     pub(super) fn map_insertion(
@@ -129,7 +130,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.copy_to(saved, pointer, ty, n);
         self.jump(chosen, &[pointer], n);
         self.start(absent);
-        let address = self.choose_spare_slot(ty, full, n, |cx| {
+        let (address, _) = self.choose_spare_slot(ty, full, n, |cx| {
             cx.map_field(types, header, count, 2, place, n)
         })?;
         let pointer = self.pointer(address, n);

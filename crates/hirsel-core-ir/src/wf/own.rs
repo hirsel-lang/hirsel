@@ -52,6 +52,9 @@
 mod acts;
 mod drops;
 pub(super) mod modes;
+mod stale;
+
+pub(super) use acts::Act;
 
 use super::own_flow::cleaning;
 use super::own_names::{
@@ -92,36 +95,6 @@ fn flag(s: u8, value: Option<bool>) -> u8 {
         None => (Z, D),
     };
     (if z { zs } else { 0 }) | (if d { ds } else { 0 })
-}
-
-/// What an instruction does to the tracked places, by address.
-pub(super) enum Act {
-    Use(AddressId),
-    ReadPacket(ValueId),
-    Drop(AddressId),
-    Write(AddressId),
-    /// A successful call initialized its entire result destination.
-    ResultWrite(AddressId),
-    Invalidate(AddressId),
-    /// A copy/move into `dest` from `from`: propagates an active local borrow.
-    CopyToDest(AddressId),
-    /// `StorageLive`: the slot's places begin anew ([`written`] requires their bytes).
-    Begin(usize),
-    /// `StorageDead`: the slot's places are gone until its next `StorageLive`.
-    Dead(usize),
-    Flag(usize, Option<bool>),
-    /// A branch-used read of a drop flag is fresh right after this `Read`.
-    Fresh(usize),
-    /// A call has begun borrow `k`: its dest now views its anchors.
-    Lend(usize, bool),
-    /// A copy/move into `to` from `from` of a type that needs cleanup.
-    Derive(AddressId, AddressId),
-    /// An owned pointer is consumed: it must be owned and live (§2.4).
-    Consume(ValueId),
-    /// A pointer is used: if owned, it must be live.
-    Live(ValueId),
-    /// An owned pointer is defined anew: it is live.
-    Define(ValueId),
 }
 
 pub(super) struct Own<'a> {
@@ -191,6 +164,7 @@ pub(super) struct Own<'a> {
     pub(super) consumed: usize,
     /// Per result: whether the signature hands it over owned.
     pub(super) own_results: Vec<bool>,
+    pub(super) stale: stale::Stale,
 }
 
 impl Own<'_> {
@@ -243,7 +217,7 @@ impl Own<'_> {
         seen: &mut Vec<usize>,
     ) -> Result<(), Refusal> {
         match *act {
-            Act::Use(a) => {
+            Act::Use(a) | Act::Reach(a) => {
                 if check {
                     for &q in self.hits[a.index()]
                         .iter()
@@ -331,7 +305,7 @@ impl Own<'_> {
                 }
             }
             Act::Invalidate(a) => self.invalidate(now, &self.rewrites[a.index()], seen),
-            Act::Write(a) | Act::ResultWrite(a) => {
+            Act::Write(a) | Act::Retag(a, _) | Act::ResultWrite(a) => {
                 self.invalidate(now, &self.rewrites[a.index()], seen);
                 // Any non-`store` write (copy/move/set_case/mut-arg/partial store) that may
                 // touch a drop-flag slot invalidates its tracked value and marks its reads stale.
@@ -463,8 +437,9 @@ impl Own<'_> {
                     now[self.consumed + self.modes.bit[v.index()] as usize] = 0;
                 }
             }
+            Act::Escape(_) | Act::MutArg(_) => {}
         }
-        Ok(())
+        self.stale_act(now, act, check)
     }
     /// Walk active borrow edges with one budgeted work vector. A cycle can add
     /// each tracked destination at most once.
@@ -570,13 +545,15 @@ pub(super) fn prepare<'a>(
     modes::keeps(m, sig, b, &n, &modes, entry.len(), scratch)?;
     // The one loan check: every call's `mut` places against its other arguments
     // in the loan view, whose bytes go back before the flow is built.
-    if !b.calls.is_empty() {
-        let lent = scratch.scratch();
-        let l = loans(m, b, layouts, &lent)?;
-        for i in &b.insts {
-            if let Inst::Call { call } = *i {
-                check_call(m, b, &b.calls[call.index()], &l, &lent)?;
-            }
+    let stale = stale::wanted(m, b, &views);
+    let l = if b.calls.is_empty() && !stale {
+        None
+    } else {
+        Some(loans(m, b, layouts, scratch)?)
+    };
+    for i in &b.insts {
+        if let (Inst::Call { call }, Some(l)) = (i, &l) {
+            check_call(m, b, &b.calls[call.index()], l, scratch)?;
         }
     }
     let mut routed = Vec::new();
@@ -687,6 +664,7 @@ pub(super) fn prepare<'a>(
         && !has_slot_return
         && modes.owned == 0
         && !modes.gives_up
+        && !stale
     {
         return Ok(None);
     }
@@ -892,6 +870,7 @@ pub(super) fn prepare<'a>(
             .iter()
             .map(|r| matches!(r, Result_::Own(_)))
             .collect(),
+        stale: Default::default(),
     };
     let mut candidate_reads: std::collections::HashMap<usize, usize> = Default::default();
     for i in &b.insts {
@@ -1007,5 +986,10 @@ pub(super) fn prepare<'a>(
     width += own.tracked.len();
     own.consumed = width;
     width += own.modes.owned;
+    if let Some(l) = l.filter(|_| stale) {
+        own.stale = stale::Stale::new(m, &own, &l, scratch)?;
+        own.stale.at = width;
+        width += own.stale.width;
+    }
     Ok(Some((own, width)))
 }

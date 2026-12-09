@@ -1,12 +1,54 @@
 use super::*;
 
+/// What an instruction does to the tracked places, by address.
+pub(in crate::wf) enum Act {
+    Use(AddressId),
+    /// An `address` walk: a use of the words it reads on the way, not of the
+    /// place it reaches, which may be dropped until it is read.
+    Reach(AddressId),
+    ReadPacket(ValueId),
+    Drop(AddressId),
+    Write(AddressId),
+    /// A `set_case`: a write of the tag alone, which ends what lies in the payload
+    /// of any other case.
+    Retag(AddressId, u32),
+    /// A successful call initialized its entire result destination.
+    ResultWrite(AddressId),
+    Invalidate(AddressId),
+    /// A copy/move into `dest` from `from`: propagates an active local borrow.
+    CopyToDest(AddressId),
+    /// `StorageLive`: the slot's places begin anew ([`written`] requires their bytes).
+    Begin(usize),
+    /// `StorageDead`: the slot's places are gone until its next `StorageLive`.
+    Dead(usize),
+    Flag(usize, Option<bool>),
+    /// A branch-used read of a drop flag is fresh right after this `Read`.
+    Fresh(usize),
+    /// A call has begun borrow `k`: its dest now views its anchors.
+    Lend(usize, bool),
+    /// A copy/move into `to` from `from` of a type that needs cleanup.
+    Derive(AddressId, AddressId),
+    /// An owned pointer is consumed: it must be owned and live (§2.4).
+    Consume(ValueId),
+    /// A pointer is used: if owned, it must be live.
+    Live(ValueId),
+    /// An owned pointer is defined anew: it is live. A borrow is defined anew:
+    /// it is valid, and a counted node has another holder unless fresh.
+    Define(ValueId),
+    /// A node, or a place reaching one, is shared, stored or given to a call: it
+    /// may have another holder.
+    Escape(Arg),
+    /// A `mut` borrow argument: the callee may write through it.
+    MutArg(ValueId),
+}
+
 impl Own<'_> {
     pub(in crate::wf) fn acts(&self, m: &Module, i: &Inst, out: &mut Vec<Act>) {
         out.clear();
         match *i {
             Inst::Address { address, .. } => {
                 if !self.deref_hits[address.index()].is_empty() {
-                    out.push(Act::Use(address));
+                    out.push(Act::Reach(address));
                 }
             }
             Inst::Read {
@@ -36,8 +78,11 @@ impl Own<'_> {
                 // or pointer slot takes an owned value; any other word borrows it.
                 if self.modes.store_takes(self.b, address, value) {
                     out.push(Act::Consume(value));
-                } else if self.modes.owned(value) {
+                } else if self.modes.owned(value) || self.stale.tracks(value) {
                     out.push(Act::Live(value));
+                }
+                if self.stale.escapes(Arg::Value(value)) {
+                    out.push(Act::Escape(Arg::Value(value)));
                 }
                 out.push(Act::Write(address));
                 if let Some(f) = self.whole_flag(address) {
@@ -47,9 +92,10 @@ impl Own<'_> {
                     ));
                 }
             }
-            Inst::SetCase { address, .. }
-            | Inst::PutLanes { to: address, .. }
-            | Inst::Closure { to: address, .. } => out.push(Act::Write(address)),
+            Inst::SetCase { address, case } => out.push(Act::Retag(address, case)),
+            Inst::PutLanes { to: address, .. } | Inst::Closure { to: address, .. } => {
+                out.push(Act::Write(address))
+            }
             Inst::Carrier { to, kind } => {
                 if let CarrierKind::Slice { from, .. }
                 | CarrierKind::Column { from, .. }
@@ -123,9 +169,17 @@ impl Own<'_> {
                     let Arg::Value(v) = *arg else { continue };
                     match k.checked_sub(dest).and_then(|k| sig.params.get(k + skip)) {
                         Some(Param::Own(_)) => out.push(Act::Consume(v)),
-                        Some(Param::Borrow { .. }) => out.push(Act::Live(v)),
+                        Some(Param::Borrow { loan, .. }) => {
+                            out.push(Act::Live(v));
+                            if *loan == Loan::Mut && self.stale.lends_payload(v) {
+                                out.push(Act::MutArg(v));
+                            }
+                        }
                         _ => {}
                     }
+                }
+                for &arg in args.iter().filter(|&&a| self.stale.escapes(a)) {
+                    out.push(Act::Escape(arg));
                 }
                 if let Some(&k) = self.lends.get(&call.index()) {
                     out.push(Act::Lend(k, sig.dest.is_none()));
@@ -154,6 +208,9 @@ impl Own<'_> {
             | Inst::SimdExtract { .. } => {}
             // A place's address as a value is no access: a later access through it is
             // an `address` whose base dereferences it (`deref_hits`).
+            Inst::Pointer { result, .. } if self.stale.defines(result) => {
+                out.push(Act::Define(result));
+            }
             Inst::Pointer { .. } | Inst::Prefetch { .. } => {}
             // Blocks, regions and counted nodes are owned values (§2.4); their storage
             // is the memory checker's, not this pass's.
@@ -165,6 +222,9 @@ impl Own<'_> {
             | Inst::Release { node: v, .. } => out.push(Act::Consume(v)),
             Inst::Share { to, node, .. } => {
                 out.push(Act::Live(node));
+                if self.stale.escapes(Arg::Value(node)) {
+                    out.push(Act::Escape(Arg::Value(node)));
+                }
                 out.push(Act::Define(to));
             }
             Inst::TryUnwrap { node, .. } => out.push(Act::Live(node)),
@@ -203,27 +263,38 @@ impl Own<'_> {
             | Inst::BuiltinUse { .. }
             | Inst::LoopIteration => {}
         }
-        // A walk through an owned pointer uses it.
+        // A walk through an owned pointer uses it, as one through a borrow, or a
+        // `pointer` made from one, uses the borrow.
         let walked = match *i {
             Inst::Address { address, .. } | Inst::Pointer { address, .. } => Some(address),
             _ => None,
         };
-        for k in 0..out.len() {
-            let a = match out[k] {
+        // A walk's base is used just before the act on the place it reaches, so a
+        // drop through a borrow does not see the borrow it ends as already stale,
+        // and a base given up by an earlier act of the instruction is still seen.
+        let acted = out.len();
+        for k in 0..acted {
+            let act = std::mem::replace(&mut out[k], Act::Reach(AddressId(0)));
+            let base = match act {
                 Act::Use(a)
                 | Act::Drop(a)
                 | Act::Write(a)
+                | Act::Retag(a, _)
                 | Act::ResultWrite(a)
-                | Act::Invalidate(a) => a,
-                _ => continue,
+                | Act::Invalidate(a) => self.modes.base[a.index()]
+                    .filter(|&v| self.modes.owned(v) || self.stale.tracks(v)),
+                _ => None,
             };
-            if let Some(v) = self.modes.base[a.index()].filter(|&v| self.modes.owned(v)) {
+            if let Some(v) = base {
                 out.push(Act::Live(v));
             }
+            out.push(act);
         }
+        out.drain(..acted);
+        let pointer = matches!(i, Inst::Pointer { .. });
         if let Some(v) = walked
             .and_then(|a| self.modes.base[a.index()])
-            .filter(|&v| self.modes.owned(v))
+            .filter(|&v| self.modes.owned(v) || (pointer && self.stale.tracks(v)))
         {
             out.push(Act::Live(v));
         }

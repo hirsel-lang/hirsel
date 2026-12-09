@@ -46,8 +46,8 @@ def «ownership_rejects_a_drop_repeated_on_its_failure_edge».«once» : Prog wh
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_a_drop_repeated_on_its_failure_edge».«once».start : Nat → Option AState := table «ownership_rejects_a_drop_repeated_on_its_failure_edge».«once» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -88,8 +88,8 @@ def «ownership_rejects_a_drop_repeated_on_its_failure_edge».«twice» : Prog w
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_a_drop_repeated_on_its_failure_edge».«twice».start : Nat → Option AState := table «ownership_rejects_a_drop_repeated_on_its_failure_edge».«twice» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -154,12 +154,12 @@ def «ownership_follows_a_joined_pointer_along_its_edge».«loop» : Prog where
 
 /-- `solve`'s block start states. -/
 def «ownership_follows_a_joined_pointer_along_its_edge».«loop».start : Nat → Option AState := table «ownership_follows_a_joined_pointer_along_its_edge».«loop» [
-    some ⟨[3, 3, 3, 3, 3], [], [], [false, false, false], []⟩,
-    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], []⟩,
-    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], []⟩,
-    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], []⟩,
-    some ⟨[15, 15, 3, 15, 15], [], [], [false, false, false], []⟩,
-    some ⟨[15, 15, 12, 15, 15], [], [], [false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3], [], [], [false, false, false], [], []⟩,
+    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], [], []⟩,
+    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], [], []⟩,
+    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], [], []⟩,
+    some ⟨[15, 15, 3, 15, 15], [], [], [false, false, false], [], []⟩,
+    some ⟨[15, 15, 12, 15, 15], [], [], [false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -221,12 +221,12 @@ def «ownership_follows_a_joined_pointer_along_its_edge».«twice» : Prog where
 
 /-- `solve`'s block start states. -/
 def «ownership_follows_a_joined_pointer_along_its_edge».«twice».start : Nat → Option AState := table «ownership_follows_a_joined_pointer_along_its_edge».«twice» [
-    some ⟨[3, 3, 3, 3, 3], [], [], [false, false, false], []⟩,
-    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], []⟩,
-    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], []⟩,
-    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], []⟩,
-    some ⟨[15, 15, 3, 15, 15], [], [], [false, false, false], []⟩,
-    some ⟨[15, 15, 12, 15, 15], [], [], [false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3], [], [], [false, false, false], [], []⟩,
+    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], [], []⟩,
+    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], [], []⟩,
+    some ⟨[15, 15, 15, 15, 15], [], [], [false, false, false], [], []⟩,
+    some ⟨[15, 15, 3, 15, 15], [], [], [false, false, false], [], []⟩,
+    some ⟨[15, 15, 12, 15, 15], [], [], [false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -295,12 +295,12 @@ def «ownership_follows_a_joined_pointer_along_its_edge».«after» : Prog where
 
 /-- `solve`'s block start states. -/
 def «ownership_follows_a_joined_pointer_along_its_edge».«after».start : Nat → Option AState := table «ownership_follows_a_joined_pointer_along_its_edge».«after» [
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 15, 15], [], [], [false, false, false, false], []⟩,
-    some ⟨[3, 12, 15, 12, 15, 15], [], [], [false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 15, 15], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[3, 12, 15, 12, 15, 15], [], [], [false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -363,12 +363,12 @@ def «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«owned» : Pr
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«owned».start : Nat → Option AState := table «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«owned» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -428,12 +428,12 @@ def «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«view» : Pro
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«view».start : Nat → Option AState := table «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«view» [
-    some ⟨[3, 3], [false], [], [false, false], []⟩,
-    some ⟨[3, 3], [false], [], [false, false], []⟩,
-    some ⟨[3, 3], [false], [], [false, false], []⟩,
-    some ⟨[12, 3], [false], [], [false, false], []⟩,
-    some ⟨[12, 15], [true], [], [false, false], []⟩,
-    some ⟨[12, 15], [true], [], [false, false], []⟩,
+    some ⟨[3, 3], [false], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [false], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [false], [], [false, false], [], []⟩,
+    some ⟨[12, 3], [false], [], [false, false], [], []⟩,
+    some ⟨[12, 15], [true], [], [false, false], [], []⟩,
+    some ⟨[12, 15], [true], [], [false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -492,12 +492,12 @@ def «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«projected lo
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«projected loan».start : Nat → Option AState := table «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«projected loan» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
     none,
-    some ⟨[3], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -553,12 +553,12 @@ def «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«projected lo
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«projected loan_2».start : Nat → Option AState := table «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«projected loan_2» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -628,12 +628,12 @@ def «ownership_drops_a_joined_place_only_where_the_join_is_bound».«cleared» 
 
 /-- `solve`'s block start states. -/
 def «ownership_drops_a_joined_place_only_where_the_join_is_bound».«cleared».start : Nat → Option AState := table «ownership_drops_a_joined_place_only_where_the_join_is_bound».«cleared» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 3, 3, 1], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 3, 3, 1], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 15, 15, 9], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 15, 12, 1, 15, 15, 1], [], [false], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 15, 12, 14, 15, 15, 9], [], [false], [false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 3, 3, 1], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 3, 3, 1], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 15, 15, 9], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 15, 12, 1, 15, 15, 1], [], [false], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 15, 12, 14, 15, 15, 9], [], [false], [false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -702,12 +702,12 @@ def «ownership_drops_a_joined_place_only_where_the_join_is_bound».«kept» : P
 
 /-- `solve`'s block start states. -/
 def «ownership_drops_a_joined_place_only_where_the_join_is_bound».«kept».start : Nat → Option AState := table «ownership_drops_a_joined_place_only_where_the_join_is_bound».«kept» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 3, 3, 1], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 3, 3, 1], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 15, 15, 5], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 15, 12, 5, 15, 15, 5], [], [false], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 15, 12, 4, 15, 15, 5], [], [false], [false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 3, 3, 1], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 3, 3, 1], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 15, 15, 5], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 15, 12, 5, 15, 15, 5], [], [false], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 15, 12, 4, 15, 15, 5], [], [false], [false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -781,12 +781,12 @@ def «ownership_drops_a_joined_place_only_where_the_join_is_bound».«cleared_2�
 
 /-- `solve`'s block start states. -/
 def «ownership_drops_a_joined_place_only_where_the_join_is_bound».«cleared_2».start : Nat → Option AState := table «ownership_drops_a_joined_place_only_where_the_join_is_bound».«cleared_2» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 3, 1, 3], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 3, 1, 3], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 15, 9, 15], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 15, 1, 15], [], [false], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 3, 3, 6, 15, 9, 15], [], [false], [false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 3, 1, 3], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 3, 1, 3], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 15, 9, 15], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 15, 1, 15], [], [false], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 3, 3, 6, 15, 9, 15], [], [false], [false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -855,12 +855,12 @@ def «ownership_drops_a_joined_place_only_where_the_join_is_bound».«kept_2» :
 
 /-- `solve`'s block start states. -/
 def «ownership_drops_a_joined_place_only_where_the_join_is_bound».«kept_2».start : Nat → Option AState := table «ownership_drops_a_joined_place_only_where_the_join_is_bound».«kept_2» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 3, 1, 3], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 3, 1, 3], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 15, 5, 15], [], [true], [false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 1, 15, 5, 15], [], [false], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 3, 15, 4, 15, 5, 15], [], [false], [false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 3, 1, 3], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 3, 1, 3], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 15, 5, 15], [], [true], [false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 1, 15, 5, 15], [], [false], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 3, 15, 4, 15, 5, 15], [], [false], [false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -906,9 +906,9 @@ def «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_writ
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_write».«entry_edge».start : Nat → Option AState := table «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_write».«entry_edge» [
-    some ⟨[15], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
+    some ⟨[15], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -969,10 +969,10 @@ def «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_writ
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_write».«stale_flag_read».start : Nat → Option AState := table «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_write».«stale_flag_read» [
-    some ⟨[3, 3, 3], [], [true], [false, false], []⟩,
-    some ⟨[12, 12, 8], [], [true], [false, false], []⟩,
-    some ⟨[12, 12, 8], [], [true], [false, false], []⟩,
-    some ⟨[12, 12, 8], [], [true], [false, false], []⟩,
+    some ⟨[3, 3, 3], [], [true], [false, false], [], []⟩,
+    some ⟨[12, 12, 8], [], [true], [false, false], [], []⟩,
+    some ⟨[12, 12, 8], [], [true], [false, false], [], []⟩,
+    some ⟨[12, 12, 8], [], [true], [false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1033,10 +1033,10 @@ def «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_writ
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_write».«fresh_flag_read».start : Nat → Option AState := table «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_write».«fresh_flag_read» [
-    some ⟨[3, 3, 3], [], [true], [false, false], []⟩,
-    some ⟨[12, 12, 0], [], [false], [false, false], []⟩,
-    some ⟨[12, 12, 8], [], [false], [false, false], []⟩,
-    some ⟨[12, 12, 8], [], [false], [false, false], []⟩,
+    some ⟨[3, 3, 3], [], [true], [false, false], [], []⟩,
+    some ⟨[12, 12, 0], [], [false], [false, false], [], []⟩,
+    some ⟨[12, 12, 8], [], [false], [false, false], [], []⟩,
+    some ⟨[12, 12, 8], [], [false], [false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1094,10 +1094,10 @@ def «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_writ
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_write».«copy_into_flag».start : Nat → Option AState := table «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_write».«copy_into_flag» [
-    some ⟨[3, 3, 3], [], [true], [false, false], []⟩,
-    some ⟨[12, 12, 4], [], [false], [false, false], []⟩,
-    some ⟨[12, 12, 8], [], [false], [false, false], []⟩,
-    some ⟨[12, 12, 12], [], [false], [false, false], []⟩,
+    some ⟨[3, 3, 3], [], [true], [false, false], [], []⟩,
+    some ⟨[12, 12, 4], [], [false], [false, false], [], []⟩,
+    some ⟨[12, 12, 8], [], [false], [false, false], [], []⟩,
+    some ⟨[12, 12, 12], [], [false], [false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1152,7 +1152,7 @@ def «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_writ
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_write».«partial_write».start : Nat → Option AState := table «ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_partial_write».«partial_write» [
-    some ⟨[3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1190,8 +1190,9 @@ def «ownership_rejects_dead_anchor_and_escaping_local_returns».«dead_anchor»
     ⟨[
       ⟨[.begin 0], none, false⟩,
       ⟨[.write 0], none, false⟩,
+      ⟨[.point 0 (.slot 0)], none, false⟩,
       ⟨[.begin 1], none, false⟩,
-      ⟨[.write 1, .use 2, .lend 0], none, false⟩,
+      ⟨[.write 1, .live 0, .use 2, .lend 0], none, false⟩,
       ⟨[.dead 0], none, false⟩,
     ], .other [] [⟨1, [(3, .at ⟨1, [], false⟩)], []⟩]⟩,
     ⟨[
@@ -1200,11 +1201,12 @@ def «ownership_rejects_dead_anchor_and_escaping_local_returns».«dead_anchor»
   ]
   owned := []
   nulls := []
+  refs := [[.slot 0]]
 
 /-- `solve`'s block start states. -/
 def «ownership_rejects_dead_anchor_and_escaping_local_returns».«dead_anchor».start : Nat → Option AState := table «ownership_rejects_dead_anchor_and_escaping_local_returns».«dead_anchor» [
-    some ⟨[3], [false], [], [false], []⟩,
-    some ⟨[15], [true], [], [false], []⟩,
+    some ⟨[3], [false], [], [false], [], []⟩,
+    some ⟨[15], [true], [], [false], [], [0]⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1251,12 +1253,59 @@ def «wf_module_with_budget_bounds_scratch_and_deadline».«budgeted» : Prog wh
 
 /-- `solve`'s block start states. -/
 def «wf_module_with_budget_bounds_scratch_and_deadline».«budgeted».start : Nat → Option AState := table «wf_module_with_budget_bounds_scratch_and_deadline».«budgeted» [
-    some ⟨[3, 3], [], [], [false, false], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
 theorem «wf_module_with_budget_bounds_scratch_and_deadline».«budgeted».accepted : Accepted «wf_module_with_budget_bounds_scratch_and_deadline».«budgeted» :=
   ⟨«wf_module_with_budget_bounds_scratch_and_deadline».«budgeted».start, by decide +kernel⟩
+
+/-- `mutable_call_checks_the_places_carried_by_block_parameters/siblings`: accepted. -/
+def «mutable_call_checks_the_places_carried_by_block_parameters».«siblings» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 2 => [⟨0, [(0, 1, 0)], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [(0, 1, 0)], false⟩]
+    | 2 => [⟨0, [(0, 1, 0)], false⟩]
+    | 3 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (0, ⟨[(0, 1, 0)], false⟩)
+    | 2 => some (2, ⟨[], false⟩)
+    | 3 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+    ], .other [] [⟨1, [(2, .ptr 0 ⟨[(0, 1, 0)], false⟩)], []⟩]⟩,
+    ⟨[
+      ⟨[.write 3, .use 2], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «mutable_call_checks_the_places_carried_by_block_parameters».«siblings».start : Nat → Option AState := table «mutable_call_checks_the_places_carried_by_block_parameters».«siblings» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «mutable_call_checks_the_places_carried_by_block_parameters».«siblings».accepted : Accepted «mutable_call_checks_the_places_carried_by_block_parameters».«siblings» :=
+  ⟨«mutable_call_checks_the_places_carried_by_block_parameters».«siblings».start, by decide +kernel⟩
 
 /-- `storage_dead_leaves_a_dropped_place_dropped/reuse`: accepted. -/
 def «storage_dead_leaves_a_dropped_place_dropped».«reuse» : Prog where
@@ -1297,9 +1346,9 @@ def «storage_dead_leaves_a_dropped_place_dropped».«reuse» : Prog where
 
 /-- `solve`'s block start states. -/
 def «storage_dead_leaves_a_dropped_place_dropped».«reuse».start : Nat → Option AState := table «storage_dead_leaves_a_dropped_place_dropped».«reuse» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[15], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[15], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1346,9 +1395,9 @@ def «storage_dead_leaves_a_dropped_place_dropped».«dead» : Prog where
 
 /-- `solve`'s block start states. -/
 def «storage_dead_leaves_a_dropped_place_dropped».«dead».start : Nat → Option AState := table «storage_dead_leaves_a_dropped_place_dropped».«dead» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[15], [], [], [false], []⟩,
-    some ⟨[12], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[15], [], [], [false], [], []⟩,
+    some ⟨[12], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1395,7 +1444,7 @@ def «rewriting_an_anchor_ends_the_view_at_the_write».«before» : Prog where
 
 /-- `solve`'s block start states. -/
 def «rewriting_an_anchor_ends_the_view_at_the_write».«before».start : Nat → Option AState := table «rewriting_an_anchor_ends_the_view_at_the_write».«before» [
-    some ⟨[3], [false], [], [false], []⟩,
+    some ⟨[3], [false], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1438,7 +1487,7 @@ def «rewriting_an_anchor_ends_the_view_at_the_write».«after» : Prog where
 
 /-- `solve`'s block start states. -/
 def «rewriting_an_anchor_ends_the_view_at_the_write».«after».start : Nat → Option AState := table «rewriting_an_anchor_ends_the_view_at_the_write».«after» [
-    some ⟨[3], [false], [], [false], []⟩,
+    some ⟨[3], [false], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1510,10 +1559,10 @@ def «a_parameter_that_may_be_a_slot_or_a_heap_pointer_is_a_join».«built» : P
 
 /-- `solve`'s block start states. -/
 def «a_parameter_that_may_be_a_slot_or_a_heap_pointer_is_a_join».«built».start : Nat → Option AState := table «a_parameter_that_may_be_a_slot_or_a_heap_pointer_is_a_join».«built» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[3, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[3, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[3, 15, 3, 3, 3, 15, 15, 15], [], [], [false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[3, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[3, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[3, 15, 3, 3, 3, 15, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1580,10 +1629,10 @@ def «a_parameter_that_may_be_a_slot_or_a_heap_pointer_is_a_join».«revived» :
 
 /-- `solve`'s block start states. -/
 def «a_parameter_that_may_be_a_slot_or_a_heap_pointer_is_a_join».«revived».start : Nat → Option AState := table «a_parameter_that_may_be_a_slot_or_a_heap_pointer_is_a_join».«revived» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], []⟩,
-    some ⟨[3, 12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], []⟩,
-    some ⟨[3, 12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], []⟩,
-    some ⟨[3, 12, 3, 15, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[3, 12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[3, 12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[3, 12, 3, 15, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1640,9 +1689,9 @@ def «an_edge_into_the_entry_block_keeps_each_pointer_parameter».«same» : Pro
 
 /-- `solve`'s block start states. -/
 def «an_edge_into_the_entry_block_keeps_each_pointer_parameter».«same».start : Nat → Option AState := table «an_edge_into_the_entry_block_keeps_each_pointer_parameter».«same» [
-    some ⟨[3, 15, 3], [], [], [false, false, false], []⟩,
-    some ⟨[12, 3, 3], [], [], [false, false, false], []⟩,
-    some ⟨[12, 3, 3], [], [], [false, false, false], []⟩,
+    some ⟨[3, 15, 3], [], [], [false, false, false], [], []⟩,
+    some ⟨[12, 3, 3], [], [], [false, false, false], [], []⟩,
+    some ⟨[12, 3, 3], [], [], [false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1711,11 +1760,11 @@ def «a_join_keeps_its_places_through_pointer_and_through_another_join».«laund
 
 /-- `solve`'s block start states. -/
 def «a_join_keeps_its_places_through_pointer_and_through_another_join».«laundered».start : Nat → Option AState := table «a_join_keeps_its_places_through_pointer_and_through_another_join».«laundered» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 15, 3, 15, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 15, 15, 15, 15], [], [], [false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 15, 3, 15, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 15, 15, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1788,11 +1837,11 @@ def «a_join_keeps_its_places_through_pointer_and_through_another_join».«forwa
 
 /-- `solve`'s block start states. -/
 def «a_join_keeps_its_places_through_pointer_and_through_another_join».«forwarded».start : Nat → Option AState := table «a_join_keeps_its_places_through_pointer_and_through_another_join».«forwarded» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 15, 3, 15, 3, 15], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 15, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 15, 3, 15, 3, 15], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 15, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1859,10 +1908,10 @@ def «a_view_reached_through_a_join_ends_with_its_anchor».«before» : Prog whe
 
 /-- `solve`'s block start states. -/
 def «a_view_reached_through_a_join_ends_with_its_anchor».«before».start : Nat → Option AState := table «a_view_reached_through_a_join_ends_with_its_anchor».«before» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3], [false], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3], [true], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3], [true], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 15, 15], [true], [], [false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3], [false], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3], [true], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3], [true], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 15, 15], [true], [], [false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1925,10 +1974,10 @@ def «a_view_reached_through_a_join_ends_with_its_anchor».«after» : Prog wher
 
 /-- `solve`'s block start states. -/
 def «a_view_reached_through_a_join_ends_with_its_anchor».«after».start : Nat → Option AState := table «a_view_reached_through_a_join_ends_with_its_anchor».«after» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3], [false], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3], [true], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3], [true], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 15, 15], [true], [], [false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3], [false], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3], [true], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3], [true], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 15, 15], [true], [], [false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -1979,7 +2028,7 @@ def «a_borrowed_box_stored_into_a_holder_is_a_forged_owner».«forged» : Prog 
 
 /-- `solve`'s block start states. -/
 def «a_borrowed_box_stored_into_a_holder_is_a_forged_owner».«forged».start : Nat → Option AState := table «a_borrowed_box_stored_into_a_holder_is_a_forged_owner».«forged» [
-    some ⟨[3, 3], [], [], [false, false], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2029,7 +2078,7 @@ def «a_borrowed_box_stored_into_a_holder_is_a_forged_owner».«moved» : Prog w
 
 /-- `solve`'s block start states. -/
 def «a_borrowed_box_stored_into_a_holder_is_a_forged_owner».«moved».start : Nat → Option AState := table «a_borrowed_box_stored_into_a_holder_is_a_forged_owner».«moved» [
-    some ⟨[3, 3], [], [], [false, false], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2073,7 +2122,7 @@ def «a_taken_box_word_leaves_its_holder_dropped».«taken_read» : Prog where
 
 /-- `solve`'s block start states. -/
 def «a_taken_box_word_leaves_its_holder_dropped».«taken_read».start : Nat → Option AState := table «a_taken_box_word_leaves_its_holder_dropped».«taken_read» [
-    some ⟨[3], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2122,7 +2171,7 @@ def «a_taken_box_word_leaves_its_holder_dropped».«taken_drop» : Prog where
 
 /-- `solve`'s block start states. -/
 def «a_taken_box_word_leaves_its_holder_dropped».«taken_drop».start : Nat → Option AState := table «a_taken_box_word_leaves_its_holder_dropped».«taken_drop» [
-    some ⟨[3, 3], [], [], [false, false], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2159,7 +2208,7 @@ def «one_owner_given_to_two_own_parameters_is_consumed_twice».«given_twice» 
 
 /-- `solve`'s block start states. -/
 def «one_owner_given_to_two_own_parameters_is_consumed_twice».«given_twice».start : Nat → Option AState := table «one_owner_given_to_two_own_parameters_is_consumed_twice».«given_twice» [
-    some ⟨[], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2196,7 +2245,7 @@ def «one_owner_given_to_two_own_parameters_is_consumed_twice».«given_once» :
 
 /-- `solve`'s block start states. -/
 def «one_owner_given_to_two_own_parameters_is_consumed_twice».«given_once».start : Nat → Option AState := table «one_owner_given_to_two_own_parameters_is_consumed_twice».«given_once» [
-    some ⟨[], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2235,9 +2284,9 @@ def «a_loop_freeing_its_owner_each_trip_is_consumed_twice».«loop_free» : Pro
 
 /-- `solve`'s block start states. -/
 def «a_loop_freeing_its_owner_each_trip_is_consumed_twice».«loop_free».start : Nat → Option AState := table «a_loop_freeing_its_owner_each_trip_is_consumed_twice».«loop_free» [
-    some ⟨[], [], [], [], []⟩,
-    some ⟨[], [], [], [], [0, 3]⟩,
-    some ⟨[], [], [], [], [0, 3]⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [0, 3], []⟩,
+    some ⟨[], [], [], [], [0, 3], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2280,9 +2329,9 @@ def «a_loop_freeing_its_owner_each_trip_is_consumed_twice».«free_once» : Pro
 
 /-- `solve`'s block start states. -/
 def «a_loop_freeing_its_owner_each_trip_is_consumed_twice».«free_once».start : Nat → Option AState := table «a_loop_freeing_its_owner_each_trip_is_consumed_twice».«free_once» [
-    some ⟨[], [], [], [], []⟩,
-    some ⟨[], [], [], [], [0]⟩,
-    some ⟨[], [], [], [], [0, 3]⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [0], []⟩,
+    some ⟨[], [], [], [], [0, 3], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2319,9 +2368,9 @@ def «a_consumed_owner_is_neither_used_nor_given_twice».«freed_borrowed» : Pr
 
 /-- `solve`'s block start states. -/
 def «a_consumed_owner_is_neither_used_nor_given_twice».«freed_borrowed».start : Nat → Option AState := table «a_consumed_owner_is_neither_used_nor_given_twice».«freed_borrowed» [
-    some ⟨[], [], [], [], []⟩,
-    some ⟨[], [], [], [], [0]⟩,
-    some ⟨[], [], [], [], [0]⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [0], []⟩,
+    some ⟨[], [], [], [], [0], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2360,9 +2409,9 @@ def «a_consumed_owner_is_neither_used_nor_given_twice».«edge_freed» : Prog w
 
 /-- `solve`'s block start states. -/
 def «a_consumed_owner_is_neither_used_nor_given_twice».«edge_freed».start : Nat → Option AState := table «a_consumed_owner_is_neither_used_nor_given_twice».«edge_freed» [
-    some ⟨[], [], [], [], []⟩,
-    some ⟨[], [], [], [], [0, 2]⟩,
-    some ⟨[], [], [], [], [0, 2]⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [0, 2], []⟩,
+    some ⟨[], [], [], [], [0, 2], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2406,9 +2455,9 @@ def «a_consumed_owner_is_neither_used_nor_given_twice».«edge_twice» : Prog w
 
 /-- `solve`'s block start states. -/
 def «a_consumed_owner_is_neither_used_nor_given_twice».«edge_twice».start : Nat → Option AState := table «a_consumed_owner_is_neither_used_nor_given_twice».«edge_twice» [
-    some ⟨[], [], [], [], []⟩,
-    some ⟨[], [], [], [], [0, 3]⟩,
-    some ⟨[], [], [], [], [0, 2, 3]⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [0, 3], []⟩,
+    some ⟨[], [], [], [], [0, 2, 3], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2449,13 +2498,53 @@ def «a_join_of_an_owner_and_a_borrow_is_refused».«owner_or_null» : Prog wher
 
 /-- `solve`'s block start states. -/
 def «a_join_of_an_owner_and_a_borrow_is_refused».«owner_or_null».start : Nat → Option AState := table «a_join_of_an_owner_and_a_borrow_is_refused».«owner_or_null» [
-    some ⟨[], [], [], [], []⟩,
-    some ⟨[], [], [], [], [0]⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [0], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
 theorem «a_join_of_an_owner_and_a_borrow_is_refused».«owner_or_null».accepted : Accepted «a_join_of_an_owner_and_a_borrow_is_refused».«owner_or_null» :=
   ⟨«a_join_of_an_owner_and_a_borrow_is_refused».«owner_or_null».start, by decide +kernel⟩
+
+/-- `a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps/kept`: accepted. -/
+def «a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps».«kept» : Prog where
+  slots := 0
+  roots := 2
+  views := [true, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [(0, 0, 0)], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (1, ⟨[(0, 0, 0)], false⟩)
+    | 1 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.write 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps».«kept».start : Nat → Option AState := table «a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps».«kept» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps».«kept».accepted : Accepted «a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps».«kept» :=
+  ⟨«a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps».«kept».start, by decide +kernel⟩
 
 /-- `releasing_a_borrowed_counted_holder_is_a_forged_owner/release_borrowed`: refused at `b0`, faulting [.forgedOwner]. -/
 def «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed» : Prog where
@@ -2488,7 +2577,7 @@ def «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed
 
 /-- `solve`'s block start states. -/
 def «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed».start : Nat → Option AState := table «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed» [
-    some ⟨[], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2530,7 +2619,7 @@ def «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken» 
 
 /-- `solve`'s block start states. -/
 def «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken».start : Nat → Option AState := table «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken» [
-    some ⟨[3], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2594,11 +2683,11 @@ def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_ok» : Prog w
 
 /-- `solve`'s block start states. -/
 def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_ok».start : Nat → Option AState := table «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_ok» [
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 3, 3, 3, 15], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 3, 3, 15, 15], [], [], [false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 3, 3, 3, 15], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 3, 3, 15, 15], [], [], [false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2663,11 +2752,11 @@ def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice» : Pro
 
 /-- `solve`'s block start states. -/
 def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice».start : Nat → Option AState := table «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice» [
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 3, 3, 3, 15], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 3, 3, 15, 15], [], [], [false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 3, 3, 3, 15], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 3, 3, 15, 15], [], [], [false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2736,11 +2825,11 @@ def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_mid_drop» : 
 
 /-- `solve`'s block start states. -/
 def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_mid_drop».start : Nat → Option AState := table «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_mid_drop» [
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 3, 3, 15, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 15, 12, 12, 15, 15], [], [], [false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 3, 3, 15, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 12, 12, 15, 15], [], [], [false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2806,11 +2895,11 @@ def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_dropped_arm»
 
 /-- `solve`'s block start states. -/
 def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_dropped_arm».start : Nat → Option AState := table «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_dropped_arm» [
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 15, 3, 15], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 15, 15], [], [], [false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 15, 3, 15], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 15, 15], [], [], [false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2871,11 +2960,11 @@ def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_undropped_che
 
 /-- `solve`'s block start states. -/
 def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_undropped_check».start : Nat → Option AState := table «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_undropped_check» [
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 15, 3, 15], [], [], [false, false, false, false], []⟩,
-    some ⟨[12, 12, 15, 15, 15, 15], [], [], [false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 15, 3, 15], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 15, 15, 15, 15], [], [], [false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -2947,11 +3036,11 @@ def «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_ok» : Prog w
 
 /-- `solve`'s block start states. -/
 def «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_ok».start : Nat → Option AState := table «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_ok» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 15, 3, 3, 3, 3, 15, 15], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 15, 3, 3, 3, 15, 15, 15], [], [], [false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 3, 3, 3, 3, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 3, 3, 3, 15, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3017,11 +3106,11 @@ def «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_stale» : Pro
 
 /-- `solve`'s block start states. -/
 def «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_stale».start : Nat → Option AState := table «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_stale» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 15, 15, 3, 15, 15], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 15, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 15, 15, 3, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 15, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3094,11 +3183,11 @@ def «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_mid_drop» : 
 
 /-- `solve`'s block start states. -/
 def «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_mid_drop».start : Nat → Option AState := table «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_mid_drop» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 15, 3, 3, 3, 15, 3, 15], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 15, 12, 15, 3, 15, 15, 15], [], [], [false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 3, 3, 3, 15, 3, 15], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 12, 15, 3, 15, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3175,11 +3264,11 @@ def «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_parent_drop»
 
 /-- `solve`'s block start states. -/
 def «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_parent_drop».start : Nat → Option AState := table «a_pointer_remade_from_a_join_keeps_the_joins_state».«field_parent_drop» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 15, 3, 3, 3, 3, 15, 3, 15, 15, 3, 15], [], [], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 15, 15, 12, 15, 3, 15, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 3, 3, 3, 3, 15, 3, 15, 15, 3, 15], [], [], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 15, 12, 15, 3, 15, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3255,11 +3344,11 @@ def «ownership_drops_a_field_handed_on_through_a_second_join_alone».«sibling�
 
 /-- `solve`'s block start states. -/
 def «ownership_drops_a_field_handed_on_through_a_second_join_alone».«sibling».start : Nat → Option AState := table «ownership_drops_a_field_handed_on_through_a_second_join_alone».«sibling» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 15, 15, 15, 15], [], [], [false, false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 15, 15, 15, 15], [], [], [false, false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3333,11 +3422,11 @@ def «ownership_drops_a_field_handed_on_through_a_second_join_alone».«whole» 
 
 /-- `solve`'s block start states. -/
 def «ownership_drops_a_field_handed_on_through_a_second_join_alone».«whole».start : Nat → Option AState := table «ownership_drops_a_field_handed_on_through_a_second_join_alone».«whole» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 15, 15, 3, 15, 15, 15], [], [], [false, false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 15, 15, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 15, 15, 3, 15, 15, 15], [], [], [false, false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 15, 15, 15, 15, 15, 15, 15], [], [], [false, false, false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3409,11 +3498,11 @@ def «ownership_drops_a_field_handed_on_through_a_second_join_alone».«field» 
 
 /-- `solve`'s block start states. -/
 def «ownership_drops_a_field_handed_on_through_a_second_join_alone».«field».start : Nat → Option AState := table «ownership_drops_a_field_handed_on_through_a_second_join_alone».«field» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 15, 15], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 15, 15, 15], [], [], [false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 15, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3484,11 +3573,11 @@ def «ownership_drops_a_field_handed_on_through_a_second_join_alone».«beside»
 
 /-- `solve`'s block start states. -/
 def «ownership_drops_a_field_handed_on_through_a_second_join_alone».«beside».start : Nat → Option AState := table «ownership_drops_a_field_handed_on_through_a_second_join_alone».«beside» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 15, 15, 15], [], [], [false, false, false, false, false], []⟩,
-    some ⟨[12, 12, 3, 15, 3, 15, 15, 15], [], [], [false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 15, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 12, 3, 15, 3, 15, 15, 15], [], [], [false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3561,10 +3650,10 @@ def «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either»
 
 /-- `solve`'s block start states. -/
 def «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either».start : Nat → Option AState := table «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 15, 15, 15, 15], [], [], [false, false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 15, 15, 15, 15], [], [], [false, false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3574,6 +3663,951 @@ theorem «ownership_drops_a_field_handed_on_through_a_second_join_alone».«eith
 set_option maxRecDepth 100000 in
 theorem «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either».rejected : ¬ Accepted «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either» :=
   rejected_of_faults (ks := [.doubleDrop, .danglingView]) (fuel := 40) (by decide +kernel)
+
+/-- `a_borrow_of_a_dropped_box_is_stale/live_box`: accepted. -/
+def «a_borrow_of_a_dropped_box_is_stale».«live_box» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 1], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+      ⟨[.drop 0], none, true⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_borrow_of_a_dropped_box_is_stale».«live_box».start : Nat → Option AState := table «a_borrow_of_a_dropped_box_is_stale».«live_box» [
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_borrow_of_a_dropped_box_is_stale».«live_box».accepted : Accepted «a_borrow_of_a_dropped_box_is_stale».«live_box» :=
+  ⟨«a_borrow_of_a_dropped_box_is_stale».«live_box».start, by decide +kernel⟩
+
+/-- `a_pointer_into_a_grown_carrier_is_stale/not_grown`: accepted. -/
+def «a_pointer_into_a_grown_carrier_is_stale».«not_grown» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 5 => [⟨0, [(0, 0, 0)], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 5 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 2 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.write 3], none, false⟩,
+      ⟨[.use 2, .invalidate 2], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_pointer_into_a_grown_carrier_is_stale».«not_grown».start : Nat → Option AState := table «a_pointer_into_a_grown_carrier_is_stale».«not_grown» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_into_a_grown_carrier_is_stale».«not_grown».accepted : Accepted «a_pointer_into_a_grown_carrier_is_stale».«not_grown» :=
+  ⟨«a_pointer_into_a_grown_carrier_is_stale».«not_grown».start, by decide +kernel⟩
+
+/-- `a_word_holding_a_pointer_to_a_dead_slot_is_stale/live_slot`: accepted. -/
+def «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_slot» : Prog where
+  slots := 2
+  roots := 3
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨1, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.point 0 (.slot 0)], none, false⟩,
+      ⟨[.live 0, .write 1], none, false⟩,
+      ⟨[.use 1], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+  refs := [[.slot 0]]
+
+/-- `solve`'s block start states. -/
+def «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_slot».start : Nat → Option AState := table «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_slot» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_slot».accepted : Accepted «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_slot» :=
+  ⟨«a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_slot».start, by decide +kernel⟩
+
+/-- `a_word_holding_a_pointer_to_a_dead_slot_is_stale/rewritten_word`: accepted. -/
+def «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«rewritten_word» : Prog where
+  slots := 3
+  roots := 4
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [(0, 0, 0)], false⟩]
+    | 3 => [⟨2, [], false⟩]
+    | 4 => [⟨1, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨1, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.begin 2], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.point 0 (.slot 0)], none, false⟩,
+      ⟨[.live 0, .write 1], none, false⟩,
+      ⟨[.write 3], none, false⟩,
+      ⟨[.write 4], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.use 1], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+  refs := [[.slot 0]]
+
+/-- `solve`'s block start states. -/
+def «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«rewritten_word».start : Nat → Option AState := table «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«rewritten_word» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«rewritten_word».accepted : Accepted «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«rewritten_word» :=
+  ⟨«a_word_holding_a_pointer_to_a_dead_slot_is_stale».«rewritten_word».start, by decide +kernel⟩
+
+/-- `a_word_holding_a_pointer_to_a_dead_slot_is_stale/dead_pointer`: refused at `b0`, faulting [.staleBorrow]. -/
+def «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.point 0 (.slot 0)], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.live 0, .use 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+  refs := [[.slot 0]]
+
+/-- `solve`'s block start states. -/
+def «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer».start : Nat → Option AState := table «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer».refused : refuses «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer» «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer».start 0 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer».rejected : ¬ Accepted «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer» :=
+  rejected_of_faults (ks := [.staleBorrow]) (fuel := 40) (by decide +kernel)
+
+/-- `a_word_holding_a_pointer_to_a_dead_slot_is_stale/live_pointer`: accepted. -/
+def «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_pointer» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.point 0 (.slot 0)], none, false⟩,
+      ⟨[.live 0, .use 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+  refs := [[.slot 0]]
+
+/-- `solve`'s block start states. -/
+def «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_pointer».start : Nat → Option AState := table «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_pointer» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_pointer».accepted : Accepted «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_pointer» :=
+  ⟨«a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_pointer».start, by decide +kernel⟩
+
+/-- `a_pointer_to_an_overwritten_case_field_is_stale/same_case`: accepted. -/
+def «a_pointer_to_an_overwritten_case_field_is_stale».«same_case» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [(1, 1, 0)], false⟩]
+    | 2 => [⟨0, [(1, 1, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_pointer_to_an_overwritten_case_field_is_stale».«same_case».start : Nat → Option AState := table «a_pointer_to_an_overwritten_case_field_is_stale».«same_case» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_to_an_overwritten_case_field_is_stale».«same_case».accepted : Accepted «a_pointer_to_an_overwritten_case_field_is_stale».«same_case» :=
+  ⟨«a_pointer_to_an_overwritten_case_field_is_stale».«same_case».start, by decide +kernel⟩
+
+/-- `a_pointer_to_an_overwritten_case_field_is_stale/case_again`: accepted. -/
+def «a_pointer_to_an_overwritten_case_field_is_stale».«case_again» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [(1, 1, 0)], false⟩]
+    | 2 => [⟨0, [(1, 1, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_pointer_to_an_overwritten_case_field_is_stale».«case_again».start : Nat → Option AState := table «a_pointer_to_an_overwritten_case_field_is_stale».«case_again» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_to_an_overwritten_case_field_is_stale».«case_again».accepted : Accepted «a_pointer_to_an_overwritten_case_field_is_stale».«case_again» :=
+  ⟨«a_pointer_to_an_overwritten_case_field_is_stale».«case_again».start, by decide +kernel⟩
+
+/-- `a_pointer_to_an_overwritten_case_field_is_stale/boxed_same_case`: accepted. -/
+def «a_pointer_to_an_overwritten_case_field_is_stale».«boxed_same_case» : Prog where
+  slots := 0
+  roots := 2
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 3 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 3 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0, .use 3], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 2], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_pointer_to_an_overwritten_case_field_is_stale».«boxed_same_case».start : Nat → Option AState := table «a_pointer_to_an_overwritten_case_field_is_stale».«boxed_same_case» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_to_an_overwritten_case_field_is_stale».«boxed_same_case».accepted : Accepted «a_pointer_to_an_overwritten_case_field_is_stale».«boxed_same_case» :=
+  ⟨«a_pointer_to_an_overwritten_case_field_is_stale».«boxed_same_case».start, by decide +kernel⟩
+
+/-- `a_pointer_to_an_overwritten_case_field_is_stale/chain`: accepted. -/
+def «a_pointer_to_an_overwritten_case_field_is_stale».«chain» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := [1]
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [(1, 1, 1)], false⟩]
+    | 3 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (1, ⟨[], false⟩)
+    | 1 => some (1, ⟨[(1, 1, 1)], false⟩)
+    | 3 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+    ], .other [] [⟨1, [(1, .param 0)], []⟩]⟩,
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [] [⟨2, [], []⟩, ⟨3, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 1], none, false⟩,
+    ], .other [] [⟨1, [(1, .none)], []⟩]⟩,
+    ⟨[
+      ⟨[.write 0], none, false⟩,
+      ⟨[.use 3], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_pointer_to_an_overwritten_case_field_is_stale».«chain».start : Nat → Option AState := table «a_pointer_to_an_overwritten_case_field_is_stale».«chain» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_to_an_overwritten_case_field_is_stale».«chain».accepted : Accepted «a_pointer_to_an_overwritten_case_field_is_stale».«chain» :=
+  ⟨«a_pointer_to_an_overwritten_case_field_is_stale».«chain».start, by decide +kernel⟩
+
+/-- `a_counted_payload_written_without_try_unwrap_is_shared/unique`: accepted. -/
+def «a_counted_payload_written_without_try_unwrap_is_shared».«unique» : Prog where
+  slots := 0
+  roots := 2
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.write 1], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_counted_payload_written_without_try_unwrap_is_shared».«unique».start : Nat → Option AState := table «a_counted_payload_written_without_try_unwrap_is_shared».«unique» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_counted_payload_written_without_try_unwrap_is_shared».«unique».accepted : Accepted «a_counted_payload_written_without_try_unwrap_is_shared».«unique» :=
+  ⟨«a_counted_payload_written_without_try_unwrap_is_shared».«unique».start, by decide +kernel⟩
+
+/-- `a_counted_payload_shared_after_try_unwrap_is_shared/shared_after`: accepted. -/
+def «a_counted_payload_shared_after_try_unwrap_is_shared».«shared_after» : Prog where
+  slots := 0
+  roots := 2
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.write 1], none, false⟩,
+      ⟨[.define 4], none, false⟩,
+      ⟨[.consume 4], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+    ], .other [] []⟩,
+  ]
+  owned := [4]
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_counted_payload_shared_after_try_unwrap_is_shared».«shared_after».start : Nat → Option AState := table «a_counted_payload_shared_after_try_unwrap_is_shared».«shared_after» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_counted_payload_shared_after_try_unwrap_is_shared».«shared_after».accepted : Accepted «a_counted_payload_shared_after_try_unwrap_is_shared».«shared_after» :=
+  ⟨«a_counted_payload_shared_after_try_unwrap_is_shared».«shared_after».start, by decide +kernel⟩
+
+/-- `a_pointer_read_from_a_view_is_not_written_through/view_read`: accepted. -/
+def «a_pointer_read_from_a_view_is_not_written_through».«view_read» : Prog where
+  slots := 0
+  roots := 2
+  views := [true, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+      ⟨[.use 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_pointer_read_from_a_view_is_not_written_through».«view_read».start : Nat → Option AState := table «a_pointer_read_from_a_view_is_not_written_through».«view_read» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_read_from_a_view_is_not_written_through».«view_read».accepted : Accepted «a_pointer_read_from_a_view_is_not_written_through».«view_read» :=
+  ⟨«a_pointer_read_from_a_view_is_not_written_through».«view_read».start, by decide +kernel⟩
+
+/-- `a_pointer_read_from_a_view_is_not_written_through/mut_write`: accepted. -/
+def «a_pointer_read_from_a_view_is_not_written_through».«mut_write» : Prog where
+  slots := 0
+  roots := 2
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_pointer_read_from_a_view_is_not_written_through».«mut_write».start : Nat → Option AState := table «a_pointer_read_from_a_view_is_not_written_through».«mut_write» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_read_from_a_view_is_not_written_through».«mut_write».accepted : Accepted «a_pointer_read_from_a_view_is_not_written_through».«mut_write» :=
+  ⟨«a_pointer_read_from_a_view_is_not_written_through».«mut_write».start, by decide +kernel⟩
+
+/-- `a_lent_copy_of_a_given_up_box_is_stale/live_source`: accepted. -/
+def «a_lent_copy_of_a_given_up_box_is_stale».«live_source» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨1, [(0, 0, 0)], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | 3 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := [⟨1, [(0, 0, 0)], false⟩]
+  cells := [.pair ⟨1, [(0, 0, 0)], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 0, .write 2], none, false⟩,
+      ⟨[.use 3], none, false⟩,
+      ⟨[.use 4], none, false⟩,
+      ⟨[.use 1, .drop 1, .define 1], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1]
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_lent_copy_of_a_given_up_box_is_stale».«live_source».start : Nat → Option AState := table «a_lent_copy_of_a_given_up_box_is_stale».«live_source» [
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_lent_copy_of_a_given_up_box_is_stale».«live_source».accepted : Accepted «a_lent_copy_of_a_given_up_box_is_stale».«live_source» :=
+  ⟨«a_lent_copy_of_a_given_up_box_is_stale».«live_source».start, by decide +kernel⟩
+
+/-- `a_walk_through_a_borrow_to_a_dropped_field_is_refused/live_field`: accepted. -/
+def «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«live_field» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | 5 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 5 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 3], none, false⟩,
+      ⟨[.drop 2], none, true⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«live_field».start : Nat → Option AState := table «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«live_field» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«live_field».accepted : Accepted «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«live_field» :=
+  ⟨«a_walk_through_a_borrow_to_a_dropped_field_is_refused».«live_field».start, by decide +kernel⟩
+
+/-- `a_walk_through_a_borrow_to_a_dropped_field_is_refused/taken_word`: accepted. -/
+def «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«taken_word» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [(0, 0, 0)], false⟩]
+    | 5 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 5 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨0, [(0, 0, 0)], false⟩]
+  cells := [.pair ⟨0, [(0, 0, 0)], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 2, .use 5], none, false⟩,
+      ⟨[.drop 2], none, true⟩,
+      ⟨[.use 1, .drop 1, .define 2], none, false⟩,
+      ⟨[.consume 2], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [2]
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«taken_word».start : Nat → Option AState := table «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«taken_word» [
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«taken_word».accepted : Accepted «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«taken_word» :=
+  ⟨«a_walk_through_a_borrow_to_a_dropped_field_is_refused».«taken_word».start, by decide +kernel⟩
+
+/-- `a_pointer_into_a_freed_block_is_stale/freed_block`: refused at `b0`, faulting [.staleBorrow]. -/
+def «a_pointer_into_a_freed_block_is_stale».«freed_block» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | 1 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.point 0 (.owner 0)], none, false⟩,
+      ⟨[.consume 0], none, false⟩,
+      ⟨[.live 0, .use 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [0]
+  nulls := []
+  refs := [[.owner 0]]
+
+/-- `solve`'s block start states. -/
+def «a_pointer_into_a_freed_block_is_stale».«freed_block».start : Nat → Option AState := table «a_pointer_into_a_freed_block_is_stale».«freed_block» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_into_a_freed_block_is_stale».«freed_block».refused : refuses «a_pointer_into_a_freed_block_is_stale».«freed_block» «a_pointer_into_a_freed_block_is_stale».«freed_block».start 0 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_into_a_freed_block_is_stale».«freed_block».rejected : ¬ Accepted «a_pointer_into_a_freed_block_is_stale».«freed_block» :=
+  rejected_of_faults (ks := [.staleBorrow]) (fuel := 40) (by decide +kernel)
+
+/-- `a_pointer_into_a_freed_block_is_stale/live_block`: accepted. -/
+def «a_pointer_into_a_freed_block_is_stale».«live_block» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | 1 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.point 0 (.owner 0)], none, false⟩,
+      ⟨[.live 0, .use 1], none, false⟩,
+      ⟨[.consume 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [0]
+  nulls := []
+  refs := [[.owner 0]]
+
+/-- `solve`'s block start states. -/
+def «a_pointer_into_a_freed_block_is_stale».«live_block».start : Nat → Option AState := table «a_pointer_into_a_freed_block_is_stale».«live_block» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_into_a_freed_block_is_stale».«live_block».accepted : Accepted «a_pointer_into_a_freed_block_is_stale».«live_block» :=
+  ⟨«a_pointer_into_a_freed_block_is_stale».«live_block».start, by decide +kernel⟩
+
+/-- `a_pointer_into_a_freed_block_is_stale/given_block`: refused at `b1`, faulting [.staleBorrow]. -/
+def «a_pointer_into_a_freed_block_is_stale».«given_block» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 4 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | 1 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.point 0 (.owner 0)], none, false⟩,
+    ], .other [] [⟨1, [(4, .param 0)], [(4, 0)]⟩]⟩,
+    ⟨[
+      ⟨[.consume 4], none, false⟩,
+      ⟨[.live 0, .use 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [0, 4]
+  nulls := []
+  refs := [[.owner 4, .owner 0]]
+
+/-- `solve`'s block start states. -/
+def «a_pointer_into_a_freed_block_is_stale».«given_block».start : Nat → Option AState := table «a_pointer_into_a_freed_block_is_stale».«given_block» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [0], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_into_a_freed_block_is_stale».«given_block».refused : refuses «a_pointer_into_a_freed_block_is_stale».«given_block» «a_pointer_into_a_freed_block_is_stale».«given_block».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_into_a_freed_block_is_stale».«given_block».rejected : ¬ Accepted «a_pointer_into_a_freed_block_is_stale».«given_block» :=
+  rejected_of_faults (ks := [.staleBorrow]) (fuel := 40) (by decide +kernel)
+
+/-- `a_pointer_into_a_freed_block_is_stale/given_live`: accepted. -/
+def «a_pointer_into_a_freed_block_is_stale».«given_live» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 4 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | 1 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.point 0 (.owner 0)], none, false⟩,
+    ], .other [] [⟨1, [(4, .param 0)], [(4, 0)]⟩]⟩,
+    ⟨[
+      ⟨[.live 0, .use 1], none, false⟩,
+      ⟨[.consume 4], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [0, 4]
+  nulls := []
+  refs := [[.owner 4, .owner 0]]
+
+/-- `solve`'s block start states. -/
+def «a_pointer_into_a_freed_block_is_stale».«given_live».start : Nat → Option AState := table «a_pointer_into_a_freed_block_is_stale».«given_live» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [0], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_pointer_into_a_freed_block_is_stale».«given_live».accepted : Accepted «a_pointer_into_a_freed_block_is_stale».«given_live» :=
+  ⟨«a_pointer_into_a_freed_block_is_stale».«given_live».start, by decide +kernel⟩
 
 /-- `ownership_refuses_to_drop_a_copy_of_a_view_payload/view_payload_copy`: refused at `b1`: a view-derived place's drop. -/
 def «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy» : Prog where
@@ -3624,10 +4658,10 @@ def «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy»
 
 /-- `solve`'s block start states. -/
 def «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy».start : Nat → Option AState := table «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [true], []⟩,
-    some ⟨[15], [], [], [true], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [true], [], []⟩,
+    some ⟨[15], [], [], [true], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3683,10 +4717,10 @@ def «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2
 
 /-- `solve`'s block start states. -/
 def «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2».start : Nat → Option AState := table «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [true], []⟩,
-    some ⟨[3], [], [], [true], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [true], [], []⟩,
+    some ⟨[3], [], [], [true], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3743,10 +4777,10 @@ def «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3
 
 /-- `solve`'s block start states. -/
 def «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».start : Nat → Option AState := table «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [true], []⟩,
-    some ⟨[15], [], [], [true], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [true], [], []⟩,
+    some ⟨[15], [], [], [true], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3788,8 +4822,8 @@ def «ownership_refuses_to_drop_a_view_parameters_place».«dropped» : Prog whe
 
 /-- `solve`'s block start states. -/
 def «ownership_refuses_to_drop_a_view_parameters_place».«dropped».start : Nat → Option AState := table «ownership_refuses_to_drop_a_view_parameters_place».«dropped» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3835,8 +4869,8 @@ def «ownership_refuses_to_drop_a_view_parameters_place».«taken» : Prog where
 
 /-- `solve`'s block start states. -/
 def «ownership_refuses_to_drop_a_view_parameters_place».«taken».start : Nat → Option AState := table «ownership_refuses_to_drop_a_view_parameters_place».«taken» [
-    some ⟨[3], [], [], [false], []⟩,
-    some ⟨[3], [], [], [false], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -3928,15 +4962,15 @@ def «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«moved
 
 /-- `solve`'s block start states. -/
 def «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«moved».start : Nat → Option AState := table «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«moved» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 15, 15, 3, 3, 15, 15, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 1, 1, 1, 3, 1, 15, 5, 3, 1, 15, 5, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 1, 1, 1, 3, 1, 15, 5, 3, 1, 15, 5, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 15, 11, 15, 15, 15, 11, 15, 15, 15], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 15, 15, 15, 12, 15, 1, 1, 1, 15, 1, 15, 5, 15, 1, 15, 5, 15], [], [false], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 15, 15, 15, 12, 15, 14, 15, 15, 15, 11, 15, 15, 15, 11, 15, 15, 15], [], [false], [false, false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 15, 15, 3, 3, 15, 15, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 1, 1, 1, 3, 1, 15, 5, 3, 1, 15, 5, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 1, 1, 1, 3, 1, 15, 5, 3, 1, 15, 5, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 15, 11, 15, 15, 15, 11, 15, 15, 15], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 15, 15, 12, 15, 1, 1, 1, 15, 1, 15, 5, 15, 1, 15, 5, 15], [], [false], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 15, 15, 12, 15, 14, 15, 15, 15, 11, 15, 15, 15, 11, 15, 15, 15], [], [false], [false, false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -4027,15 +5061,15 @@ def «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept�
 
 /-- `solve`'s block start states. -/
 def «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept».start : Nat → Option AState := table «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept» [
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 15, 15, 3, 3, 15, 15, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 1, 1, 1, 3, 1, 15, 5, 3, 1, 15, 5, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 1, 1, 1, 3, 1, 15, 5, 3, 1, 15, 5, 3], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 3, 3, 3, 3, 3, 1, 1, 1, 15, 5, 15, 5, 15, 5, 15, 5, 15], [], [true], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 15, 15, 15, 12, 15, 5, 5, 5, 15, 5, 15, 5, 15, 5, 15, 5, 15], [], [false], [false, false, false, false, false, false], []⟩,
-    some ⟨[12, 15, 15, 15, 12, 15, 4, 5, 5, 15, 5, 15, 5, 15, 5, 15, 5, 15], [], [false], [false, false, false, false, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 15, 15, 3, 3, 15, 15, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 1, 1, 1, 3, 1, 15, 5, 3, 1, 15, 5, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 1, 1, 1, 3, 1, 15, 5, 3, 1, 15, 5, 3], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 1, 1, 1, 15, 5, 15, 5, 15, 5, 15, 5, 15], [], [true], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 15, 15, 12, 15, 5, 5, 5, 15, 5, 15, 5, 15, 5, 15, 5, 15], [], [false], [false, false, false, false, false, false], [], []⟩,
+    some ⟨[12, 15, 15, 15, 12, 15, 4, 5, 5, 15, 5, 15, 5, 15, 5, 15, 5, 15], [], [false], [false, false, false, false, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -4100,10 +5134,10 @@ def «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound» : Prog w
 
 /-- `solve`'s block start states. -/
 def «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound».start : Nat → Option AState := table «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound» [
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, true, false, true], []⟩,
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, true, false, true], []⟩,
-    some ⟨[15, 3, 3, 3, 15, 15], [], [], [false, true, false, true], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, true, false, true], [], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, true, false, true], [], []⟩,
+    some ⟨[15, 3, 3, 3, 15, 15], [], [], [false, true, false, true], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -4165,10 +5199,10 @@ def «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten» : Pr
 
 /-- `solve`'s block start states. -/
 def «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».start : Nat → Option AState := table «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten» [
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], []⟩,
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, true, false, true], []⟩,
-    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, true, false, true], []⟩,
-    some ⟨[12, 3, 3, 3, 15, 15], [], [], [false, true, false, false], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, false, false, false], [], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, true, false, true], [], []⟩,
+    some ⟨[3, 3, 3, 3, 3, 3], [], [], [false, true, false, true], [], []⟩,
+    some ⟨[12, 3, 3, 3, 15, 15], [], [], [false, true, false, false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
@@ -4182,29 +5216,37 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `memmove_requires_plain_operands_and_preserves_plain_sources/plain`: tracks no place, so the analysis checks nothing
 * `memmove_requires_plain_operands_and_preserves_plain_sources/resource`: refused before the analysis has tables: a1: move requires plain operands
 * `memmove_requires_plain_operands_and_preserves_plain_sources/resource_2`: refused before the analysis has tables: a1: move requires plain operands
-* `mutable_call_checks_the_places_carried_by_block_parameters/siblings`: tracks no place, so the analysis checks nothing
 * `mutable_call_checks_the_places_carried_by_block_parameters/same`: refused before the analysis has tables: a3: a mut place overlaps argument 1
 * `an_edge_into_the_entry_block_keeps_each_pointer_parameter/rebound`: refused before the analysis has tables: an edge into b0 gives pointer parameter v1 v7
 * `a_consumed_owner_is_neither_used_nor_given_twice/borrow_freed`: refused by a check the model does not have: b0: v0: used where it may be consumed
 * `a_join_of_an_owner_and_a_borrow_is_refused/owner_or_borrow`: refused before the analysis has tables: b1: v4: joins an owned pointer with one that owns nothing
 * `a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps/kept_borrow`: refused before the analysis has tables: b0: v0: a borrow of a parameter kept in a place the caller lent, without an anchor
 * `a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps/unkept`: refused before the analysis has tables: b0: v2: a borrow of a parameter kept in a place the caller lent, without an anchor
-* `a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps/kept`: tracks no place, so the analysis checks nothing
 * `a_projected_borrow_stored_into_a_mut_parameter_keeps_its_anchor/projected_local`: refused before the analysis has tables: b0: v2: a borrow of a local slot kept in a place the caller lent, without an anchor
 * `a_projected_borrow_stored_into_a_mut_parameter_keeps_its_anchor/projected_kept`: lends through a native pointer result
-* `mutable_call_compares_byte_windows_of_one_record/apart`: tracks no place, so the analysis checks nothing
+* `a_borrow_of_a_dropped_box_is_stale/dropped_box`: refused by a check the model does not have: b0: v1: a borrow used where its place may have died
+* `a_pointer_into_a_grown_carrier_is_stale/grown`: refused by a check the model does not have: b1: v5: a borrow used where its place may have died
+* `a_word_holding_a_pointer_to_a_dead_slot_is_stale/dead_slot`: refused by a check the model does not have: b0: a1: reads a word that may hold a stale borrow
+* `a_pointer_to_an_overwritten_case_field_is_stale/other_case`: refused by a check the model does not have: b0: v1: a borrow used where its place may have died
+* `a_pointer_to_an_overwritten_case_field_is_stale/boxed_other_case`: refused by a check the model does not have: b1: v2: a borrow used where its place may have died
+* `a_counted_payload_written_without_try_unwrap_is_shared/unchecked`: refused by a check the model does not have: b0: a1: a counted payload whose node may have another holder
+* `a_counted_payload_shared_after_try_unwrap_is_shared/shared_again`: refused by a check the model does not have: b1: a1: a counted payload whose node may have another holder
+* `a_pointer_read_from_a_view_is_not_written_through/view_write`: refused by a check the model does not have: b0: a1: writes through a borrow of a view parameter
+* `a_lent_copy_of_a_given_up_box_is_stale/freed_source`: refused by a check the model does not have: b0: a3: reads a word that may hold a stale borrow
+* `a_walk_through_a_borrow_to_a_dropped_field_is_refused/dropped_field`: refused by a check the model does not have: b0: a3: reaches through a borrow a place that may be dropped
+* `mutable_call_compares_byte_windows_of_one_record/apart`: names byte windows; the model's places overlap by prefix only
 * `mutable_call_compares_byte_windows_of_one_record/shared`: refused before the analysis has tables: a2: a mut place overlaps argument 0
 * `mutable_call_compares_byte_windows_of_one_record/shared_2`: refused before the analysis has tables: a2: a mut place overlaps argument 0
-* `mutable_call_keeps_a_field_inside_its_byte_window/apart`: tracks no place, so the analysis checks nothing
-* `mutable_call_keeps_a_field_inside_its_byte_window/apart_2`: tracks no place, so the analysis checks nothing
+* `mutable_call_keeps_a_field_inside_its_byte_window/apart`: names byte windows; the model's places overlap by prefix only
+* `mutable_call_keeps_a_field_inside_its_byte_window/apart_2`: names byte windows; the model's places overlap by prefix only
 * `mutable_call_keeps_a_field_inside_its_byte_window/shared`: refused before the analysis has tables: a4: a mut place overlaps argument 1
-* `mutable_call_follows_byte_windows_through_a_join/apart`: tracks no place, so the analysis checks nothing
-* `mutable_call_follows_byte_windows_through_a_join/apart_2`: tracks no place, so the analysis checks nothing
+* `mutable_call_follows_byte_windows_through_a_join/apart`: names byte windows; the model's places overlap by prefix only
+* `mutable_call_follows_byte_windows_through_a_join/apart_2`: names byte windows; the model's places overlap by prefix only
 * `mutable_call_follows_byte_windows_through_a_join/shared`: refused before the analysis has tables: a3: a mut place overlaps argument 1
 * `a_dangling_view_spoils_only_its_byte_window/apart`: names byte windows; the model's places overlap by prefix only
 * `a_dangling_view_spoils_only_its_byte_window/apart_2`: names byte windows; the model's places overlap by prefix only
 * `a_dangling_view_spoils_only_its_byte_window/shared`: names byte windows; the model's places overlap by prefix only
-* `mutable_call_tells_fields_of_one_homed_record_apart/apart`: tracks no place, so the analysis checks nothing
+* `mutable_call_tells_fields_of_one_homed_record_apart/apart`: names byte windows; the model's places overlap by prefix only
 * `mutable_call_tells_fields_of_one_homed_record_apart/shared`: refused before the analysis has tables: a2: a mut place overlaps argument 1
 * `replacing_a_frame_view_ends_its_old_borrow/replacement`: names byte windows; the model's places overlap by prefix only
 * `replacing_a_frame_view_ends_its_old_borrow/stale`: names byte windows; the model's places overlap by prefix only
@@ -4245,6 +5287,11 @@ set_option maxRecDepth 100000 in
 theorem canary.forgedOwner : faults «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed» [.forgedOwner] 40 = true := by
   decide +kernel
 
+set_option maxRecDepth 100000 in
+/-- `a_pointer_into_a_freed_block_is_stale/freed_block` runs to `.staleBorrow` alone. -/
+theorem canary.staleBorrow : faults «a_pointer_into_a_freed_block_is_stale».«freed_block» [.staleBorrow] 40 = true := by
+  decide +kernel
+
 /-- Every fault of the machine is reached by a body above. -/
 theorem every_fault_has_canary : ∀ f : Fault, ∃ P : Prog, Reachable P (.fault f)
   | .doubleDrop => ⟨«ownership_rejects_a_drop_repeated_on_its_failure_edge».«twice», reachable_of_faults canary.doubleDrop⟩
@@ -4253,6 +5300,7 @@ theorem every_fault_has_canary : ∀ f : Fault, ∃ P : Prog, Reachable P (.faul
   | .danglingView => ⟨«rewriting_an_anchor_ends_the_view_at_the_write».«after», reachable_of_faults canary.danglingView⟩
   | .doubleConsume => ⟨«a_loop_freeing_its_owner_each_trip_is_consumed_twice».«loop_free», reachable_of_faults canary.doubleConsume⟩
   | .forgedOwner => ⟨«releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed», reachable_of_faults canary.forgedOwner⟩
+  | .staleBorrow => ⟨«a_pointer_into_a_freed_block_is_stale».«freed_block», reachable_of_faults canary.staleBorrow⟩
 
 /-- Every verdict above, for the axiom audit in `OwnSoundness.lean`. -/
 theorem verdicts :
@@ -4287,6 +5335,7 @@ theorem verdicts :
     refuses «ownership_rejects_dead_anchor_and_escaping_local_returns».«dead_anchor» «ownership_rejects_dead_anchor_and_escaping_local_returns».«dead_anchor».start 1 = true ∧
     ¬ Accepted «ownership_rejects_dead_anchor_and_escaping_local_returns».«dead_anchor» ∧
     Accepted «wf_module_with_budget_bounds_scratch_and_deadline».«budgeted» ∧
+    Accepted «mutable_call_checks_the_places_carried_by_block_parameters».«siblings» ∧
     Accepted «storage_dead_leaves_a_dropped_place_dropped».«reuse» ∧
     refuses «storage_dead_leaves_a_dropped_place_dropped».«dead» «storage_dead_leaves_a_dropped_place_dropped».«dead».start 1 = true ∧
     ¬ Accepted «storage_dead_leaves_a_dropped_place_dropped».«dead» ∧
@@ -4323,6 +5372,7 @@ theorem verdicts :
     refuses «a_consumed_owner_is_neither_used_nor_given_twice».«edge_twice» «a_consumed_owner_is_neither_used_nor_given_twice».«edge_twice».start 0 = true ∧
     ¬ Accepted «a_consumed_owner_is_neither_used_nor_given_twice».«edge_twice» ∧
     Accepted «a_join_of_an_owner_and_a_borrow_is_refused».«owner_or_null» ∧
+    Accepted «a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps».«kept» ∧
     refuses «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed» «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed».start 0 = true ∧
     ¬ Accepted «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed» ∧
     Accepted «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken» ∧
@@ -4350,6 +5400,30 @@ theorem verdicts :
     ¬ Accepted «ownership_drops_a_field_handed_on_through_a_second_join_alone».«beside» ∧
     refuses «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either» «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either».start 3 = true ∧
     ¬ Accepted «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either» ∧
+    Accepted «a_borrow_of_a_dropped_box_is_stale».«live_box» ∧
+    Accepted «a_pointer_into_a_grown_carrier_is_stale».«not_grown» ∧
+    Accepted «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_slot» ∧
+    Accepted «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«rewritten_word» ∧
+    refuses «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer» «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer».start 0 = true ∧
+    ¬ Accepted «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer» ∧
+    Accepted «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_pointer» ∧
+    Accepted «a_pointer_to_an_overwritten_case_field_is_stale».«same_case» ∧
+    Accepted «a_pointer_to_an_overwritten_case_field_is_stale».«case_again» ∧
+    Accepted «a_pointer_to_an_overwritten_case_field_is_stale».«boxed_same_case» ∧
+    Accepted «a_pointer_to_an_overwritten_case_field_is_stale».«chain» ∧
+    Accepted «a_counted_payload_written_without_try_unwrap_is_shared».«unique» ∧
+    Accepted «a_counted_payload_shared_after_try_unwrap_is_shared».«shared_after» ∧
+    Accepted «a_pointer_read_from_a_view_is_not_written_through».«view_read» ∧
+    Accepted «a_pointer_read_from_a_view_is_not_written_through».«mut_write» ∧
+    Accepted «a_lent_copy_of_a_given_up_box_is_stale».«live_source» ∧
+    Accepted «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«live_field» ∧
+    Accepted «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«taken_word» ∧
+    refuses «a_pointer_into_a_freed_block_is_stale».«freed_block» «a_pointer_into_a_freed_block_is_stale».«freed_block».start 0 = true ∧
+    ¬ Accepted «a_pointer_into_a_freed_block_is_stale».«freed_block» ∧
+    Accepted «a_pointer_into_a_freed_block_is_stale».«live_block» ∧
+    refuses «a_pointer_into_a_freed_block_is_stale».«given_block» «a_pointer_into_a_freed_block_is_stale».«given_block».start 1 = true ∧
+    ¬ Accepted «a_pointer_into_a_freed_block_is_stale».«given_block» ∧
+    Accepted «a_pointer_into_a_freed_block_is_stale».«given_live» ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy».start 1 = true ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2».start 2 = true ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».start 1 = true ∧
@@ -4393,6 +5467,7 @@ theorem verdicts :
     «ownership_rejects_dead_anchor_and_escaping_local_returns».«dead_anchor».refused,
     «ownership_rejects_dead_anchor_and_escaping_local_returns».«dead_anchor».rejected,
     «wf_module_with_budget_bounds_scratch_and_deadline».«budgeted».accepted,
+    «mutable_call_checks_the_places_carried_by_block_parameters».«siblings».accepted,
     «storage_dead_leaves_a_dropped_place_dropped».«reuse».accepted,
     «storage_dead_leaves_a_dropped_place_dropped».«dead».refused,
     «storage_dead_leaves_a_dropped_place_dropped».«dead».rejected,
@@ -4429,6 +5504,7 @@ theorem verdicts :
     «a_consumed_owner_is_neither_used_nor_given_twice».«edge_twice».refused,
     «a_consumed_owner_is_neither_used_nor_given_twice».«edge_twice».rejected,
     «a_join_of_an_owner_and_a_borrow_is_refused».«owner_or_null».accepted,
+    «a_borrow_stored_into_a_mut_parameter_is_one_the_signature_keeps».«kept».accepted,
     «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed».refused,
     «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed».rejected,
     «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken».accepted,
@@ -4456,6 +5532,30 @@ theorem verdicts :
     «ownership_drops_a_field_handed_on_through_a_second_join_alone».«beside».rejected,
     «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either».refused,
     «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either».rejected,
+    «a_borrow_of_a_dropped_box_is_stale».«live_box».accepted,
+    «a_pointer_into_a_grown_carrier_is_stale».«not_grown».accepted,
+    «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_slot».accepted,
+    «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«rewritten_word».accepted,
+    «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer».refused,
+    «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer».rejected,
+    «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_pointer».accepted,
+    «a_pointer_to_an_overwritten_case_field_is_stale».«same_case».accepted,
+    «a_pointer_to_an_overwritten_case_field_is_stale».«case_again».accepted,
+    «a_pointer_to_an_overwritten_case_field_is_stale».«boxed_same_case».accepted,
+    «a_pointer_to_an_overwritten_case_field_is_stale».«chain».accepted,
+    «a_counted_payload_written_without_try_unwrap_is_shared».«unique».accepted,
+    «a_counted_payload_shared_after_try_unwrap_is_shared».«shared_after».accepted,
+    «a_pointer_read_from_a_view_is_not_written_through».«view_read».accepted,
+    «a_pointer_read_from_a_view_is_not_written_through».«mut_write».accepted,
+    «a_lent_copy_of_a_given_up_box_is_stale».«live_source».accepted,
+    «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«live_field».accepted,
+    «a_walk_through_a_borrow_to_a_dropped_field_is_refused».«taken_word».accepted,
+    «a_pointer_into_a_freed_block_is_stale».«freed_block».refused,
+    «a_pointer_into_a_freed_block_is_stale».«freed_block».rejected,
+    «a_pointer_into_a_freed_block_is_stale».«live_block».accepted,
+    «a_pointer_into_a_freed_block_is_stale».«given_block».refused,
+    «a_pointer_into_a_freed_block_is_stale».«given_block».rejected,
+    «a_pointer_into_a_freed_block_is_stale».«given_live».accepted,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy».refused,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2».refused,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».refused,

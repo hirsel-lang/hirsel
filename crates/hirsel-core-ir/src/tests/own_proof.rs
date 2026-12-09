@@ -133,6 +133,56 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         own_remade_join::ownership_drops_a_field_handed_on_through_a_second_join_alone,
     ),
     (
+        "own_stale",
+        "a_borrow_of_a_dropped_box_is_stale",
+        own_stale::a_borrow_of_a_dropped_box_is_stale,
+    ),
+    (
+        "own_stale",
+        "a_pointer_into_a_grown_carrier_is_stale",
+        own_stale::a_pointer_into_a_grown_carrier_is_stale,
+    ),
+    (
+        "own_stale",
+        "a_word_holding_a_pointer_to_a_dead_slot_is_stale",
+        own_stale::a_word_holding_a_pointer_to_a_dead_slot_is_stale,
+    ),
+    (
+        "own_stale",
+        "a_pointer_to_an_overwritten_case_field_is_stale",
+        own_stale::a_pointer_to_an_overwritten_case_field_is_stale,
+    ),
+    (
+        "own_stale",
+        "a_counted_payload_written_without_try_unwrap_is_shared",
+        own_stale::a_counted_payload_written_without_try_unwrap_is_shared,
+    ),
+    (
+        "own_stale",
+        "a_counted_payload_shared_after_try_unwrap_is_shared",
+        own_stale::a_counted_payload_shared_after_try_unwrap_is_shared,
+    ),
+    (
+        "own_stale",
+        "a_pointer_read_from_a_view_is_not_written_through",
+        own_stale::a_pointer_read_from_a_view_is_not_written_through,
+    ),
+    (
+        "own_stale",
+        "a_lent_copy_of_a_given_up_box_is_stale",
+        own_stale::a_lent_copy_of_a_given_up_box_is_stale,
+    ),
+    (
+        "own_stale",
+        "a_walk_through_a_borrow_to_a_dropped_field_is_refused",
+        own_stale::a_walk_through_a_borrow_to_a_dropped_field_is_refused,
+    ),
+    (
+        "own_stale",
+        "a_pointer_into_a_freed_block_is_stale",
+        own_stale::a_pointer_into_a_freed_block_is_stale,
+    ),
+    (
         "own_view",
         "ownership_refuses_to_drop_a_copy_of_a_view_payload",
         own_view::ownership_refuses_to_drop_a_copy_of_a_view_payload,
@@ -189,6 +239,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("own", include_str!("own.rs")),
     ("own_affine", include_str!("own_affine.rs")),
     ("own_remade_join", include_str!("own_remade_join.rs")),
+    ("own_stale", include_str!("own_stale.rs")),
     ("own_view", include_str!("own_view.rs")),
     ("own_windows", include_str!("own_windows.rs")),
 ];

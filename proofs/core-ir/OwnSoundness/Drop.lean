@@ -151,7 +151,7 @@ theorem bindD_cur {P : Prog} {σ : Store} {s : AState} {own : List Pl} {y rj x0 
     {v x : Nat} {b : Bool} (hwf : P.wf = true) (h : Abs P σ s) (hy : y ∈ P.tracked)
     (hr : Routed P σ own y rj v x0) (ho : P.owner x = some y) (hc : Cur P σ x b) :
     bindD P s y x own b = true := by
-  obtain ⟨hcells, _, _, _⟩ := (wfCells_iff P).mp ((wf_iff P).mp hwf).2.2.2.2.2.2
+  obtain ⟨hcells, _, _, _⟩ := (wfCells_iff P).mp ((wf_iff P).mp hwf).2.2.2.2.2.2.1
   obtain ⟨z, hz⟩ := List.mem_iff_getElem?.mp (hcells y hy rj hr.shadow x ho)
   have hd := h.bound z y rj x (P.guard x) v x0 hz hr.param hr.bind hr.overlap b
     (fun f hf => hc f (by rw [guard_bind hz] at hf; exact hf))
@@ -373,7 +373,7 @@ theorem dropName_spec {P : Prog} {σ : Store} {s : AState} {own : List Pl}
     obtain ⟨rj, v, x0, hrj⟩ := hr hrt
     have hf : ∀ s t, Sub P s (dropShadow P s y t own) := fun s t => dropShadow_sub ..
     have hB : Abs P σ (boundSt P s y own) := h.grow (boundSt_sub ..)
-    obtain ⟨_, hbc, _, _⟩ := (wfCells_iff P).mp ((wf_iff P).mp hwf).2.2.2.2.2.2
+    obtain ⟨_, hbc, _, _⟩ := (wfCells_iff P).mp ((wf_iff P).mp hwf).2.2.2.2.2.2.1
     have hp0 := (hbc y t0 p0 g0 hcell).1
     obtain ⟨b, hb⟩ := cur_exists P σ p0
     have hany : ((P.pairsOf y).any fun x => (boundDrop P s y x own).anyD) = true :=

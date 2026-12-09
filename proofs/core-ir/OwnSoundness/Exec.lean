@@ -91,6 +91,7 @@ theorem hung_exec {P : Prog} {σ : Store} {seed : Borrow → Bool} {kill : Pl �
   heap := rfl
   val := rfl
   next := rfl
+  ptr := rfl
 
 theorem never (p : Pl) : False ↔ (fun (_ : Pl) => false) p = true :=
   ⟨False.elim, fun h => Bool.false_ne_true h⟩
@@ -327,7 +328,8 @@ def ended (P : Prog) (slot : Nat) (p : Pl) : Bool :=
 def execDead (P : Prog) (σ : Store) (slot : Nat) : Option Res :=
   if closed P σ.loan (anchored slot) then
     some (.ok { σ.hung P (anchored slot) (ended P slot) with
-      loan := (σ.hung P (anchored slot) (ended P slot)).endLoans P fun d => d.root == slot })
+      loan := (σ.hung P (anchored slot) (ended P slot)).endLoans P fun d => d.root == slot
+      ptr := fun r => if σ.ptr r == .slot slot then .gone else σ.ptr r })
   else none
 
 theorem execDead_sound {P : Prog} {σ : Store} {slot : Nat} {res : Res}
@@ -360,7 +362,10 @@ def execAct (P : Prog) (wr : Bool) (σ : Store) : Act → Option Res
     | .null => some (.ok σ)
     | .none => some (.fault .forgedOwner)
     | .cap b =>
-      if σ.heap b then some (.ok { σ with heap := fun c => if c == b then false else σ.heap c })
+      if σ.heap b then
+        some (.ok { σ with
+          heap := fun c => if c == b then false else σ.heap c
+          ptr := fun r => if σ.ptr r == .block b then .gone else σ.ptr r })
       else some (.fault .doubleConsume)
   | .define v =>
     if σ.heap σ.next then none
@@ -368,6 +373,8 @@ def execAct (P : Prog) (wr : Bool) (σ : Store) : Act → Option Res
       heap := fun c => c == σ.next || σ.heap c
       val := fun x => if x == v then .cap σ.next else σ.val x
       next := σ.next + 1 })
+  | .point r t => some (.ok { σ with ptr := fun x => if x == r then σ.aim t else σ.ptr x })
+  | .live r => some (if σ.ptr r == .gone then .fault .staleBorrow else .ok σ)
 
 theorem execAct_sound {P : Prog} {wr : Bool} {σ : Store} {act : Act} {res : Res}
     (h : execAct P wr σ act = some res) : ActStep P σ act res := by
@@ -421,6 +428,18 @@ theorem execAct_sound {P : Prog} {wr : Bool} {σ : Store} {act : Act} {res : Res
       exact .define hn
     · rw [hn] at h
       cases h
+  | point r t =>
+    obtain rfl : Res.ok _ = res := Option.some.inj h
+    exact .point
+  | live r =>
+    simp only [execAct] at h
+    by_cases hg : σ.ptr r = .gone
+    · rw [hg] at h
+      obtain rfl : Res.fault _ = res := Option.some.inj h
+      exact .live_gone hg
+    · rw [ifNeg (by simpa using hg)] at h
+      obtain rfl : Res.ok _ = res := Option.some.inj h
+      exact .live_ok hg
 
 def execActs (P : Prog) (wr : Bool) : Store → List Act → Option Res
   | σ, [] => some (.ok σ)
@@ -640,7 +659,7 @@ def Store.entry (P : Prog) (fl : Bool) : Store :=
     fun v => if (P.joinOf v).isSome then none else one (P.under v),
     fun b => P.owned.contains b && !P.nulls.contains b,
     fun v => if P.nulls.contains v then .null else if P.owned.contains v then .cap v else .none,
-    P.owned.sum + 1⟩
+    P.owned.sum + 1, fun _ => .none⟩
 
 theorem entry_val {P : Prog} {fl : Bool} {v b : Nat}
     (h : (Store.entry P fl).val v = .cap b) : v = b ∧ (Store.entry P fl).heap b = true := by
@@ -677,6 +696,11 @@ theorem entry_heap (P : Prog) (fl : Bool) : Heap P (Store.entry P fl) AState.ini
   null := fun v hv => by
     show (if P.nulls.contains v = true then Val.null else _) = _
     rw [ifPos (List.elem_iff.mpr hv)]
+  gone := fun _ h => nomatch h
+  block := fun _ _ h => nomatch h
+  held := fun _ _ _ h => nomatch h
+  slot := fun _ _ h => nomatch h
+  out := fun _ _ => rfl
 
 theorem entry_initial (P : Prog) (fl : Bool) : Initial P (Store.entry P fl) where
   live := fun _ => rfl

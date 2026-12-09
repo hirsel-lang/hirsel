@@ -234,6 +234,29 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.note_pointer(result, address);
         self.entry_address(AddressBase::Value(result), &[], ty)
     }
+    /// The slot temporary `t` is made in, when it is a whole slot of its own.
+    fn own_slot(&self, t: cleanup::Temp) -> Option<SlotId> {
+        let info = &self.b.addresses[self.pointer_address(t.value)?.index()];
+        match info.base {
+            AddressBase::Slot(slot) if info.steps.len == 0 => Some(slot),
+            _ => None,
+        }
+    }
+    /// Storage for temporary `t` that outlives its statement, and whether it is
+    /// where `t` already is. A temporary in a slot of its own stays there, so
+    /// what views or lends from it still names its bytes (OWN-8); the slot is
+    /// live from the entry, so the exit's flagged cleanup names live storage on
+    /// every path. Any other temporary gets a new entry slot.
+    fn lasting_storage(&mut self, t: cleanup::Temp, n: NodeId) -> (AddressId, bool) {
+        match self.own_slot(t) {
+            Some(slot) => {
+                self.entry_setup.push(Inst::StorageLive { slot });
+                let at = self.entry_address(AddressBase::Slot(slot), &[], PlaceTy::Declared(t.id));
+                (at, true)
+            }
+            None => (self.entry_slot(PlaceTy::Declared(t.id), n), false),
+        }
+    }
     pub(super) fn spill_temporary(&mut self, i: usize, n: NodeId) {
         let cleanup::Owner::Temp(t) = self.owners[i] else {
             return;
@@ -241,7 +264,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         if self.temporary_storage(t).is_some() || !self.live() {
             return;
         }
-        let storage = self.entry_slot(PlaceTy::Declared(t.id), n);
+        let (storage, stays) = self.lasting_storage(t, n);
         let flag = self.entry_slot(PlaceTy::Value(Ty::Scalar(Scalar::Bool)), n);
         let off = self.value(Ty::Scalar(Scalar::Bool));
         self.entry_setup.push(Inst::Const {
@@ -252,16 +275,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             address: flag,
             value: off,
         });
-        let from = self.address(AddressBase::Value(t.value), &[], PlaceTy::Declared(t.id), n);
-        self.inst(
-            Inst::Copy {
-                to: storage,
-                from,
-                len: hirsel_core_ir::CopyLen::Whole,
-                transfer: Transfer::Move,
-            },
-            n,
-        );
+        if !stays {
+            let from = self.address(AddressBase::Value(t.value), &[], PlaceTy::Declared(t.id), n);
+            self.inst(
+                Inst::Copy {
+                    to: storage,
+                    from,
+                    len: hirsel_core_ir::CopyLen::Whole,
+                    transfer: Transfer::Move,
+                },
+                n,
+            );
+        }
         let on = self.konst(Ty::Scalar(Scalar::Bool), 1, n).unwrap();
         self.inst(
             Inst::Store {
@@ -292,7 +317,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         if self.temporary_storage(t).is_some() {
             return Some(cleanup::Owner::Temp(t));
         }
-        let storage = self.entry_slot(PlaceTy::Declared(t.id), n);
+        let (storage, _) = self.lasting_storage(t, n);
         let flag = self.entry_slot(PlaceTy::Value(Ty::Scalar(Scalar::Bool)), n);
         let off = self.value(Ty::Scalar(Scalar::Bool));
         self.entry_setup.push(Inst::Const {
@@ -345,7 +370,14 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             _ => None,
         };
         let Some(on) = on else { return };
-        if self.temporary_storage(t) != Some(storage) {
+        let stays = match self.temporary_storage(t) {
+            Some(at) => at == storage,
+            None => self.own_slot(t).is_some_and(|slot| {
+                let info = &self.b.addresses[storage.index()];
+                info.steps.len == 0 && matches!(info.base, AddressBase::Slot(s) if s == slot)
+            }),
+        };
+        if !stays {
             let from = match self.temporary_storage(t) {
                 Some(at) => at,
                 None => self.address(AddressBase::Value(t.value), &[], PlaceTy::Declared(t.id), n),

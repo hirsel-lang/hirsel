@@ -1005,16 +1005,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     /// Select storage before evaluating the element. OWN-11 reserves the list
     /// through the argument, so its allocation and length cannot change. Only
     /// the full path uses a local place, and admission remains after evaluation.
+    /// Returns the full test, the chosen destination and the local place.
     pub(super) fn list_push_destination(
         &mut self,
         item: TyId,
         header: ValueId,
         n: NodeId,
-    ) -> Option<(ValueId, AddressId)> {
+    ) -> Option<(ValueId, AddressId, AddressId)> {
         let ty = self.nonempty_aggregate(item)?;
         let carrier = self.list_carrier(item, n)?;
         let full = self.full_test(header, carrier, n);
-        let slot = self.choose_spare_slot(ty, full, n, |cx| {
+        let (slot, local) = self.choose_spare_slot(ty, full, n, |cx| {
             let len = cx.carrier_word(header, carrier, SeqWord::Len, n);
             let cap = cx.carrier_word(header, carrier, SeqWord::Cap, n);
             let has_room = cx.list_compare(CompareOp::Lt, len, cap, n);
@@ -1022,7 +1023,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             let element = cx.list_element(item, header, len, n)?;
             cx.pointer_address(element)
         })?;
-        Some((full, slot))
+        Some((full, slot, local))
     }
 
     pub(super) fn nonempty_aggregate(&mut self, item: TyId) -> Option<TypeId> {
@@ -1033,22 +1034,27 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             .then_some(ty)
     }
 
+    /// The place an element is evaluated into: a local place when `full`, else
+    /// the spare slot. Returns that place and the local one. The local place is
+    /// live on both arms: the store after `grow` reads it on the full arm alone,
+    /// a correlation a path-blind check cannot see, so the slot it reads is live
+    /// on every path that reaches the store and slot sharing may not reuse it.
     pub(super) fn choose_spare_slot(
         &mut self,
         ty: TypeId,
         full: ValueId,
         n: NodeId,
         spare_slot: impl FnOnce(&mut Self) -> Option<AddressId>,
-    ) -> Option<AddressId> {
+    ) -> Option<(AddressId, AddressId)> {
         let local = self.new_block(&[]);
         let spare = self.new_block(&[]);
         let decl_ty = self.e.decl_ptr(ty);
         let chosen = self.new_block(&[decl_ty]);
-        self.list_branch(full, local, spare, n);
         let place = PlaceTy::Declared(ty);
+        let local_at = self.new_slot(place, n);
+        self.list_branch(full, local, spare, n);
         self.start(local);
-        let at = self.new_slot(place, n);
-        let pointer = self.pointer(at, n);
+        let pointer = self.pointer(local_at, n);
         self.jump(chosen, &[pointer], n);
         self.start(spare);
         let at = spare_slot(self)?;
@@ -1056,7 +1062,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.jump(chosen, &[pointer], n);
         self.start(chosen);
         let pointer = self.block_params(chosen)[0];
-        Some(self.address(AddressBase::Value(pointer), &[], place, n))
+        Some((
+            self.address(AddressBase::Value(pointer), &[], place, n),
+            local_at,
+        ))
     }
 
     pub(super) fn list_push(
@@ -1065,7 +1074,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         header: ValueId,
         value: Option<ValueId>,
         n: NodeId,
-        destination: Option<(ValueId, bool)>,
+        destination: Option<(ValueId, Option<AddressId>)>,
     ) -> Option<ValueId> {
         let Some(carrier) = self.list_carrier(item, n) else {
             self.gap(n, "a push onto a List without its carrier row is not built");
@@ -1077,8 +1086,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             self.gap(n, "push without core's list.grow is not built");
             return None;
         };
-        let (full, direct) =
-            destination.unwrap_or_else(|| (self.full_test(header, carrier, n), false));
+        let (full, local) =
+            destination.unwrap_or_else(|| (self.full_test(header, carrier, n), None));
+        let direct = local.is_some();
         let (grow_block, store) = (self.new_block(&[]), self.new_block(&[]));
         let publish = if direct { self.new_block(&[]) } else { store };
         let cold = self.is_full_test(Some(full));
@@ -1107,6 +1117,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         self.jump(store, &[], n);
         self.start(store);
+        // Evaluated in place, the element reaches the store only on the full path,
+        // where it is in the local place: `grow` may have freed the spare slot the
+        // chosen pointer may also be.
+        let element = match local {
+            Some(at) => Some(self.pointer(at, n)),
+            None => value,
+        };
         let len = self.carrier_word(header, carrier, SeqWord::Len, n);
         let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
         let has_room = self.list_compare(CompareOp::Lt, len, cap, n);
@@ -1131,7 +1148,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         return None;
                     }
                     let at = self.carrier_deref_index(header, carrier, len, place, n);
-                    self.install(at, rep, value, n);
+                    self.install(at, rep, element, n);
                 }
                 ListStorage::Dynamic(on) => {
                     let zero_sized = self.new_block(&[]);
@@ -1142,7 +1159,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     self.jump(installed, &[], n);
                     self.start(stored);
                     let at = self.carrier_deref_index(header, carrier, len, place, n);
-                    self.install(at, rep, value, n);
+                    self.install(at, rep, element, n);
                     self.jump(installed, &[], n);
                     self.start(installed);
                 }

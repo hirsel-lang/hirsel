@@ -74,7 +74,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             self.gap(n, "a prepared push requires its slot preparation body");
             return None;
         };
-        let slot = self.choose_spare_slot(ty, full, n, |cx| {
+        let (slot, _) = self.choose_spare_slot(ty, full, n, |cx| {
             cx.emit_call(prepare, &[item], &[Some(header), Some(index)], UNIT, n);
             Some(cx.slots_at(item, header, index, n)?.0)
         })?;

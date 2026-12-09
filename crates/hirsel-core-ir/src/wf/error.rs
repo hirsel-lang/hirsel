@@ -38,6 +38,9 @@ impl std::error::Error for Error {}
 pub enum RefusalKind {
     /// A use of a place that may be dropped (R2).
     UseDropped,
+    /// A use or drop, through a borrow, of a place that may be dropped while the
+    /// borrow lives (§3.1).
+    UseDroppedThrough,
     /// A packet read of a place that may be dropped (R2).
     PacketReadDropped,
     /// A drop of a `view` parameter's place (R3).
@@ -85,6 +88,13 @@ pub enum RefusalKind {
     ModeJoin,
     /// A borrow kept past the call that lent it, without an anchor (§3.8).
     BorrowEscape,
+    /// A use of a borrow whose place may have died since it was taken, or a load of a
+    /// word that may hold one (§3.1, §3.4).
+    StaleBorrow,
+    /// A write through a borrow of a place lent shared (§3.1).
+    WriteThroughShared,
+    /// A write to a counted payload that may have another holder (§3.7).
+    SharedPayloadWrite,
 }
 
 /// A refusal of the ownership pass: its kind, the block whose check fails (for the

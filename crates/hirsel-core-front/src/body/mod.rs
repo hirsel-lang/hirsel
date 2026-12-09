@@ -2266,6 +2266,15 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         {
             t = payload;
             v = value;
+            // A plain payload is copied out: the holder may be a temporary that is
+            // dropped when the statement ends, before the value is read.
+            if !self.is_view(t)
+                && self.copies(t)
+                && let Some(from) = v
+                && let Ok(Rep::Place(id)) = self.rep(t)
+            {
+                v = Some(self.snapshot(from, id, n));
+            }
             self.anchor_payload(n, t, v);
         }
         if let Some(w) = want.filter(|w| w.payload == 0)

@@ -1,0 +1,154 @@
+//! Where a borrow's places lie, and how a drop, write or walk of one place meets
+//! another's.
+
+use super::*;
+
+/// `base` and then `steps`.
+pub(super) fn extend(base: &Pl, steps: &[(u8, u32, u32)], cut: bool) -> Pl {
+    let mut p = base.clone();
+    if !p.cut {
+        for &s in steps {
+            if p.steps.len() >= DEEP {
+                p.cut = true;
+                break;
+            }
+            p.steps.push(s);
+        }
+        p.cut |= cut;
+    }
+    p
+}
+
+/// `o` lies in `p` (a consume or `dead` of `p` ends it), not strictly holding it.
+pub(super) fn inside(o: &Pl, p: &Pl) -> bool {
+    o.root == p.root && overlap(o, p) && !encloses(o, p)
+}
+/// A drop or take of `p` frees what `o` lies in: `o` is in `p` behind a box or
+/// storage `deref` below it. A borrow of `p`'s own bytes keeps its storage; a walk
+/// through it to the dropped bytes is the walk check's.
+pub(super) fn freed(o: &Pl, p: &Pl) -> bool {
+    inside(o, p)
+        && o.steps
+            .iter()
+            .skip(p.steps.len())
+            .any(|&(k, ..)| matches!(k, 6 | 7))
+}
+/// `o` strictly holds `p`: a walk from `o` may reach it.
+pub(super) fn encloses(o: &Pl, p: &Pl) -> bool {
+    !o.cut && p.steps.len() > o.steps.len() && p.steps.starts_with(&o.steps)
+}
+/// `o` lies under `p` across a `deref` or a case field (a write over `p` ends it).
+pub(super) fn under(o: &Pl, p: &Pl) -> bool {
+    o.root == p.root
+        && o.steps.len() > p.steps.len()
+        && o.steps.starts_with(&p.steps)
+        && o.steps[p.steps.len()..]
+            .iter()
+            .any(|&(k, ..)| matches!(k, 1 | 6 | 7))
+}
+/// A write over `w` writes all of `p`.
+pub(super) fn over(w: &Pl, p: &Pl) -> bool {
+    w.root == p.root && !w.cut && p.steps.starts_with(&w.steps)
+}
+
+/// What resolving a borrow's places needs.
+pub(super) struct Sources<'a> {
+    pub(super) l: &'a Names,
+    pub(super) slots: usize,
+    /// Per value: the address a pointer read out of a word that is no holder word
+    /// reads (`NONE` for others).
+    pub(super) read_of: Vec<u32>,
+    /// Each store of a pointer that owns nothing: (address, value).
+    pub(super) stores: Vec<(usize, usize)>,
+    /// Each `lend` copy: (to, from).
+    pub(super) lends: Vec<(usize, usize)>,
+    /// Per value: whether it is a `view` parameter's pointer.
+    pub(super) view: Vec<bool>,
+}
+
+impl Sources<'_> {
+    /// The places `o` may be, into `out`; `shared` when `o` was loaded out of a
+    /// scoped word in a `view` parameter's place. A holder word's payload is not:
+    /// the view freezes the handle's own bytes, not what its box words own.
+    pub(super) fn resolve(&self, o: &Pl, depth: u8, out: &mut Vec<Pl>, shared: &mut bool) {
+        if !out.contains(o) {
+            out.push(o.clone());
+        }
+        let u = o.root.checked_sub(self.slots);
+        let Some(w) = u.map(|u| self.read_of[u]).filter(|&w| w != NONE) else {
+            for &(to, from) in &self.lends {
+                for t in self.l.addrs[to].iter().filter(|t| over(t, o)) {
+                    for f in &self.l.addrs[from] {
+                        let p = extend(f, &o.steps[t.steps.len()..], o.cut);
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+            return;
+        };
+        let words = &self.l.addrs[w as usize];
+        *shared |= words.iter().any(|p| {
+            p.root
+                .checked_sub(self.slots)
+                .is_some_and(|r| self.view.get(r).copied().unwrap_or(false))
+        });
+        let mut sink = Vec::new();
+        for p in words {
+            if depth > 0 {
+                self.resolve(p, depth - 1, &mut sink, shared);
+            }
+        }
+        if depth == 0 {
+            return;
+        }
+        for &(a, v) in &self.stores {
+            let meets = self.l.addrs[a]
+                .iter()
+                .any(|t| words.iter().any(|p| t.root == p.root && overlap(t, p)));
+            if !meets {
+                continue;
+            }
+            for s in &self.l.vals[v] {
+                sink.clear();
+                self.resolve(s, depth - 1, &mut sink, shared);
+                for r in &sink {
+                    let p = extend(r, &o.steps, o.cut);
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Places by root, each with what it stands for.
+pub(super) struct ByRoot<T> {
+    pub(super) all: Vec<(Pl, T)>,
+    pub(super) roots: HashMap<usize, Vec<usize>>,
+}
+
+impl<T: Copy> ByRoot<T> {
+    pub(super) fn new() -> Self {
+        ByRoot {
+            all: Vec::new(),
+            roots: HashMap::new(),
+        }
+    }
+    pub(super) fn push(&mut self, p: Pl, t: T, scratch: &Debit<'_>) -> Result<(), Error> {
+        scratch.allocation::<(Pl, T)>(1)?;
+        scratch.allocation::<(u8, u32, u32)>(p.steps.len())?;
+        self.roots.entry(p.root).or_default().push(self.all.len());
+        self.all.push((p, t));
+        Ok(())
+    }
+    pub(super) fn at(&self, root: usize) -> impl Iterator<Item = &(Pl, T)> {
+        self.roots
+            .get(&root)
+            .into_iter()
+            .flatten()
+            .map(|&k| &self.all[k])
+    }
+}

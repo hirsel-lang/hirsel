@@ -14,6 +14,8 @@ start states `solve` reached. For each such body:
   parameter's place: those start states fail the model's checks at the block the Rust
   names (`refuses`), and `exec` runs the body to a fault of the kind the Rust names, so
   it is not `Accepted` (`rejected_of_faults`);
+* rejected for a walk of a `pointer` result that may be stale: as for a drop, with the
+  fault `staleBorrow`;
 * rejected for a drop of a view-derived place: those start states fail the model's checks
   at the block the Rust names. The machine has no fault for it.
 
@@ -31,14 +33,15 @@ theorem rejected {P : Prog} {k : Fault} (h : Reachable P (.fault k)) : ¬ Accept
 def Bits.ofNat (n : Nat) : Bits := ⟨n.testBit 0, n.testBit 1, n.testBit 2, n.testBit 3⟩
 
 /-- A block's start state as `solve` leaves it: `now` below `base`, the borrows in force,
-the stale flag reads, each tracked place's view-derived bit, in `tracked` order, and the
-owners that may be consumed. -/
+the stale flag reads, each tracked place's view-derived bit, in `tracked` order, the
+owners that may be consumed, and the pointers that may be stale. -/
 structure Row where
   bits : List Nat
   lend : List Bool
   stale : List Bool
   derived : List Bool
   consumed : List Nat
+  gone : List Nat
 
 def Row.state (P : Prog) (r : Row) : AState :=
   ⟨fun x => .ofNat (r.bits.getD x 0), fun k => r.lend.getD k false,
@@ -46,7 +49,7 @@ def Row.state (P : Prog) (r : Row) : AState :=
     fun q => match P.tracked.findIdx? (· == q) with
       | some i => r.derived.getD i false
       | none => false,
-    fun v => r.consumed.contains v⟩
+    fun v => r.consumed.contains v, fun x => r.gone.contains x⟩
 
 /-- `solve`'s start states; `none` for a block it does not reach. -/
 def table (P : Prog) (rows : List (Option Row)) : Nat → Option AState := fun b =>

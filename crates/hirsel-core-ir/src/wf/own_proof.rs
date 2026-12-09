@@ -11,8 +11,9 @@
 //!   `Accepted`;
 //! * refused for a drop of a view-derived place: those start states fail the model's
 //!   checks at the block the checker names (the machine has no fault for it);
-//! * refused for giving up a block twice or through a pointer that owns none: as for a
-//!   drop, the machine runs the body to that fault.
+//! * refused for giving up a block twice or through a pointer that owns none, or for a
+//!   walk of a `pointer` result that may be stale: as for a drop, the machine runs the
+//!   body to that fault.
 //!
 //! A body the model cannot express, or one the checker refuses before or beside the
 //! analysis, is listed with the reason.
@@ -64,16 +65,18 @@ enum Fault {
     DanglingView,
     DoubleConsume,
     ForgedOwner,
+    StaleBorrow,
 }
 
 impl Fault {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::DoubleDrop,
         Self::UseAfterDrop,
         Self::ViewDrop,
         Self::DanglingView,
         Self::DoubleConsume,
         Self::ForgedOwner,
+        Self::StaleBorrow,
     ];
 
     fn lean(self) -> &'static str {
@@ -84,6 +87,7 @@ impl Fault {
             Self::DanglingView => "danglingView",
             Self::DoubleConsume => "doubleConsume",
             Self::ForgedOwner => "forgedOwner",
+            Self::StaleBorrow => "staleBorrow",
         }
     }
 
@@ -98,13 +102,14 @@ impl Fault {
             Self::ForgedOwner => {
                 "releasing_a_borrowed_counted_holder_is_a_forged_owner/release_borrowed"
             }
+            Self::StaleBorrow => "a_pointer_into_a_freed_block_is_stale/freed_block",
         }
     }
 }
 
 /// The faults the machine may reach in a body the checker refuses for `refusal`, or
-/// why the model does not decide it.
-fn verdict(refusal: &Refusal) -> Result<Verdict, String> {
+/// why the model does not decide it. `refs` are the borrows the model has as pointers.
+fn verdict(refusal: &Refusal, refs: &[Ref]) -> Result<Verdict, String> {
     use Fault::*;
     use RefusalKind as K;
     let faults: &'static [Fault] = match refusal.kind {
@@ -114,6 +119,14 @@ fn verdict(refusal: &Refusal) -> Result<Verdict, String> {
         K::DropDerived => &[],
         K::DoubleConsume => &[DoubleConsume],
         K::ForgedOwner => &[ForgedOwner],
+        K::StaleBorrow
+            if refs.iter().any(|r| {
+                let text = refusal.to_string();
+                text.contains(&format!(": v{}: a borrow used where", r.v))
+            }) =>
+        {
+            &[StaleBorrow]
+        }
         K::PacketReadDropped
         | K::SlotAfterEnd
         | K::SliceIntoDropping
@@ -131,7 +144,11 @@ fn verdict(refusal: &Refusal) -> Result<Verdict, String> {
         | K::ScopedEscape
         | K::UseAfterConsume
         | K::ModeJoin
-        | K::BorrowEscape => {
+        | K::BorrowEscape
+        | K::StaleBorrow
+        | K::UseDroppedThrough
+        | K::WriteThroughShared
+        | K::SharedPayloadWrite => {
             return Err(format!(
                 "refused by a check the model does not have: {refusal}"
             ));
@@ -292,6 +309,7 @@ fn lower(module: &Module) -> Result<Lowered, String> {
     let budget = test_budget.debit();
     let mut layouts = Layouts::new(module, &budget);
     let mut found = None;
+    let mut stale_only = Vec::new();
     for function in &module.functions {
         let Some(body) = &function.body else { continue };
         let signature = &module.signatures[function.signature.index()];
@@ -299,9 +317,17 @@ fn lower(module: &Module) -> Result<Lowered, String> {
         match own::prepare(module, signature, body, &ats, &mut layouts, &budget) {
             Err(e) => return Err(format!("refused before the analysis has tables: {e}")),
             Ok(None) => {}
+            Ok(Some(own)) if own.0.tracked.is_empty() => stale_only.push(own),
             Ok(Some(own)) if found.is_none() => found = Some(own),
             Ok(Some(_)) => return Err("more than one function tracks places".into()),
         }
+    }
+    // A function only the stale-borrow analysis wants stands beside the one that
+    // tracks places; with no such one, it is the body itself.
+    if found.is_none() && stale_only.len() == 1 {
+        found = stale_only.pop();
+    } else if found.is_none() && stale_only.len() > 1 {
+        return Err("more than one function checks its borrows".into());
     }
     let Some((own, width)) = found else {
         return Err(match checked {
@@ -311,17 +337,18 @@ fn lower(module: &Module) -> Result<Lowered, String> {
     };
     let mut start = Vec::new();
     let solved = own.solve(module, width, &budget, &mut start);
+    let projection = Projection::new(module, &own)?;
     let verdict = match &solved {
         Ok(()) => Verdict::Accepted,
-        Err(Error::Own(refusal)) => verdict(refusal)?,
+        Err(Error::Own(refusal)) => verdict(refusal, &projection.refs)?,
         Err(e) => return Err(format!("refused by a check the model does not have: {e}")),
     };
     let beside = match (&solved, checked) {
         (Ok(()), Err(e)) => Some(e),
         _ => None,
     };
-    let prog = Projection::new(module, &own)?.prog()?;
-    let rows = rows(&own, &start);
+    let prog = projection.prog()?;
+    let rows = rows(&own, &projection.refs, &start);
     Ok(Lowered {
         prog,
         rows,
@@ -330,7 +357,7 @@ fn lower(module: &Module) -> Result<Lowered, String> {
     })
 }
 
-fn rows(own: &Own<'_>, start: &[Option<Vec<u8>>]) -> String {
+fn rows(own: &Own<'_>, refs: &[Ref], start: &[Option<Vec<u8>>]) -> String {
     let bools = |s: &[u8]| {
         let s = s.iter().map(|&x| (x != 0).to_string()).collect::<Vec<_>>();
         format!("[{}]", s.join(", "))
@@ -347,18 +374,52 @@ fn rows(own: &Own<'_>, start: &[Option<Vec<u8>>]) -> String {
                 modes.mode[v] == Mode::Owned && now[own.consumed + modes.bit[v] as usize] != 0
             })
             .collect::<Vec<_>>();
+        let gone = (0..refs.len())
+            .filter(|&r| now[refs[r].bit] != 0)
+            .collect::<Vec<_>>();
         writeln!(
             out,
-            "    some ⟨{:?}, {}, {}, {}, {:?}⟩,",
+            "    some ⟨{:?}, {}, {}, {}, {:?}, {:?}⟩,",
             &now[..own.base],
             bools(&now[own.base..own.stale_base]),
             bools(&now[own.stale_base..own.dest_escaped]),
             bools(&now[own.derived..own.derived + own.tracked.len()]),
             consumed,
+            gone,
         )
         .unwrap();
     }
     out
+}
+
+/// Lean's `Tgt`: what a consume or `dead` that ends a pointer gives up.
+#[derive(Clone, Copy, PartialEq)]
+enum Tgt {
+    Owner(usize),
+    Slot(usize),
+}
+
+impl Tgt {
+    fn lean(self) -> String {
+        match self {
+            Self::Owner(v) => format!(".owner {v}"),
+            Self::Slot(s) => format!(".slot {s}"),
+        }
+    }
+}
+
+/// A borrow the model has as a pointer: a `pointer` result whose stale bit only its
+/// `Define`, a consume and a `dead` write, made into the block an owner holds or into
+/// a slot.
+struct Ref {
+    v: usize,
+    /// The state index of its stale bit.
+    bit: usize,
+    /// What it is made into.
+    at: Tgt,
+    /// What ends it: the owners whose consume and the slots whose `dead` set its bit,
+    /// what it is made into, and each owner an edge gives one of those owners to.
+    ends: Vec<Tgt>,
 }
 
 /// Where an address's chain of bases begins.
@@ -377,6 +438,7 @@ struct Projection<'m, 'o, 'a> {
     pointers: HashMap<usize, AddressId>,
     /// Per value: whether it is a block parameter.
     params: Vec<bool>,
+    refs: Vec<Ref>,
 }
 
 fn place(p: &Pl) -> String {
@@ -415,13 +477,78 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
                 params[v.index()] = true;
             }
         }
-        Ok(Self {
+        let mut this = Self {
             m,
             own,
             b,
             pointers,
             params,
-        })
+            refs: Vec::new(),
+        };
+        this.refs = this.refs();
+        Ok(this)
+    }
+
+    /// What a `pointer` of `a` is made into: the block the owner at the start of its
+    /// chain holds, or the slot, unless the chain reads through a `deref`.
+    fn target(&self, a: AddressId) -> Option<Tgt> {
+        let mut p = Pl {
+            root: 0,
+            steps: vec![],
+            cut: false,
+        };
+        if self.walk(a, &mut p) {
+            return None;
+        }
+        match self.b.addresses[a.index()].base {
+            AddressBase::Slot(s) => Some(Tgt::Slot(s.index())),
+            AddressBase::Address(x) => self.target(x),
+            AddressBase::Value(v) => match self.pointers.get(&v.index()) {
+                Some(&x) => self.target(x),
+                None if self.own.modes.owned(v) => Some(Tgt::Owner(v.index())),
+                None => None,
+            },
+        }
+    }
+
+    fn refs(&self) -> Vec<Ref> {
+        let gives: Vec<(usize, usize)> = (self.b.edges.iter())
+            .flat_map(|edge| ptr_args(self.b, edge))
+            .filter(|&(_, p)| self.own.modes.owned(p))
+            .map(|(a, p)| (p.index(), a.index()))
+            .collect();
+        let mut refs = Vec::new();
+        for (v, bit, consumers, slots) in self.own.stale.plain() {
+            if self.params[v] {
+                continue;
+            }
+            let Some(at) = self.pointers.get(&v).and_then(|&a| self.target(a)) else {
+                continue;
+            };
+            let mut ends: Vec<Tgt> = consumers.into_iter().map(Tgt::Owner).collect();
+            ends.extend(slots.into_iter().map(Tgt::Slot));
+            if !ends.contains(&at) {
+                ends.push(at);
+            }
+            // A consume of an owner an edge gives a block to ends what the block's
+            // earlier owner did (`wfGive`).
+            let mut grew = true;
+            while grew {
+                grew = false;
+                for &(to, from) in &gives {
+                    if ends.contains(&Tgt::Owner(from)) && !ends.contains(&Tgt::Owner(to)) {
+                        ends.push(Tgt::Owner(to));
+                        grew = true;
+                    }
+                }
+            }
+            refs.push(Ref { v, bit, at, ends });
+        }
+        refs
+    }
+
+    fn ref_of(&self, v: ValueId) -> Option<(usize, &Ref)> {
+        self.refs.iter().enumerate().find(|(_, r)| r.v == v.index())
     }
 
     /// Where `a`'s base chain begins, and the steps from there to `a`'s base.
@@ -558,7 +685,7 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
 
     fn act(&self, act: &Act, out: &mut Vec<String>) -> Result<(), String> {
         match *act {
-            Act::Use(a) => {
+            Act::Use(a) | Act::Reach(a) => {
                 out.push(format!(".use {}", a.0));
                 if self.has_deref(a.index()) {
                     out.push(format!(".use {}", self.deref(a.index())));
@@ -566,7 +693,9 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
             }
             Act::ReadPacket(_) => return Err("reads a packet, which the model has not".into()),
             Act::Drop(a) => out.push(format!(".drop {}", a.0)),
-            Act::Write(a) | Act::ResultWrite(a) => out.push(format!(".write {}", a.0)),
+            Act::Write(a) | Act::Retag(a, _) | Act::ResultWrite(a) => {
+                out.push(format!(".write {}", a.0))
+            }
             Act::Invalidate(a) => out.push(format!(".invalidate {}", a.0)),
             Act::CopyToDest(_) => {}
             Act::Begin(s) => out.push(format!(".begin {s}")),
@@ -588,9 +717,18 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
                 if self.own.modes.owned(v) {
                     out.push(format!(".define {}", v.0));
                 }
+                if let Some((r, x)) = self.ref_of(v) {
+                    out.push(format!(".point {r} ({})", x.at.lean()));
+                }
             }
-            // A use of a consumed owner is no fault of the machine.
-            Act::Live(_) => {}
+            // A use of a consumed owner is no fault of the machine; a walk of a stale
+            // pointer is.
+            Act::Live(v) => {
+                if let Some((r, _)) = self.ref_of(v) {
+                    out.push(format!(".live {r}"));
+                }
+            }
+            Act::Escape(_) | Act::MutArg(_) => {}
         }
         Ok(())
     }
@@ -821,6 +959,13 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
             of(Mode::Null)
         )
         .unwrap();
+        if !self.refs.is_empty() {
+            let refs = self.refs.iter().map(|r| {
+                let ends = r.ends.iter().map(|t| t.lean());
+                format!("[{}]", ends.collect::<Vec<_>>().join(", "))
+            });
+            writeln!(out, "  refs := [{}]", refs.collect::<Vec<_>>().join(", ")).unwrap();
+        }
         Ok(out)
     }
 }

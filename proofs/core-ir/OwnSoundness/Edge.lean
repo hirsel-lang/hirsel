@@ -359,7 +359,7 @@ theorem bindCell_some {P : Prog} {q t : Pl} {p z : Nat} (h : P.bindCell q t p = 
 /-- A bind state's flag is its pairing's. -/
 theorem guard_bind_eq {P : Prog} {z p : Nat} {q t : Pl} {g : Option Nat} (hwf : P.wf = true)
     (hz : P.cells[z]? = some (.bind q t p g)) : P.guard z = P.guard p := by
-  obtain ⟨_, hbc, _, _⟩ := (wfCells_iff P).mp ((wf_iff P).mp hwf).2.2.2.2.2.2
+  obtain ⟨_, hbc, _, _⟩ := (wfCells_iff P).mp ((wf_iff P).mp hwf).2.2.2.2.2.2.1
   rw [guard_bind hz, (hbc q t p g (List.mem_of_getElem? hz)).2]
 
 theorem bindOne_cases (P : Prog) (s : AState) (q : Pl) (p x : Nat) (y : Pl) :

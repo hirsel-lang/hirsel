@@ -34,6 +34,9 @@ example {P : Prog} (hacc : Accepted P) : ¬ Reachable P (.fault .doubleConsume) 
 example {P : Prog} (hacc : Accepted P) : ¬ Reachable P (.fault .forgedOwner) :=
   no_forged_owner hacc
 
+example {P : Prog} (hacc : Accepted P) : ¬ Reachable P (.fault .staleBorrow) :=
+  no_stale_borrow hacc
+
 example {P : Prog} {start : Nat → Option AState} (hv : validate P start = true)
     {c c' : Cfg} (hinv : Inv P start c) (hstep : Step P c c') : Inv P start c' :=
   preservation hv hinv hstep
@@ -50,10 +53,11 @@ example {P : Prog} {σ : Store} {s : AState} {args : List (Nat × Src)}
   enter_sound hwf hargs h
 
 example {P : Prog} {σ : Store} {s : AState} {e : Edge} (hwf : P.wf = true)
-    (hargs : ∀ ws, ws ∈ e.args → P.wfArg ws.1 ws.2 = true) (h : Abs P σ s)
+    (hargs : ∀ ws, ws ∈ e.args → P.wfArg ws.1 ws.2 = true)
+    (hgv : ∀ g, g ∈ e.gives → P.wfGive g = true) (h : Abs P σ s)
     (hH : Heap P σ s) (hok : giveOk P s e = true) :
     Abs P (σ.pass e) (pass P s e) ∧ Heap P (σ.pass e) (pass P s e) :=
-  pass_sound hwf hargs h hH hok
+  pass_sound hwf hargs hgv h hH hok
 
 example {P : Prog} {σ : Store} {s : AState} (f : Nat) (h : Abs P σ s) :
     Abs P σ (refine P s f (σ.flag f)) :=

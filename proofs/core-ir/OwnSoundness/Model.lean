@@ -109,6 +109,13 @@ end Bits
 
 /-! ## Programs: the acts of a body and the tables `check` builds -/
 
+/-- What a pointer's `dead` or consume ends it with: the block an owner holds, or a
+slot. -/
+inductive Tgt where
+  | owner (v : Nat)
+  | slot (s : Nat)
+deriving DecidableEq, Repr
+
 /-- `own.rs` `Act`, by address. `CopyToDest` is left out: it feeds only the return checks,
 which the model does not have. -/
 inductive Act where
@@ -126,6 +133,10 @@ inductive Act where
   | consume (v : Nat)
   /-- `own.rs` `Define`: owner `v` is made, owning a new block. -/
   | define (v : Nat)
+  /-- `own.rs` `Define` of a `pointer` result: pointer `r` is made into what `t` holds. -/
+  | point (r : Nat) (t : Tgt)
+  /-- `own.rs` `Live`: pointer `r` is walked. -/
+  | live (r : Nat)
 deriving DecidableEq, Repr
 
 /-- An instruction: its acts (`own.rs` `acts`), the failure block it names, and whether it
@@ -197,7 +208,9 @@ deriving DecidableEq, Repr
 * `cells` are the state indices of `now` below `base`; borrow `k`'s state is `lend k`, and
   flag read `ri`'s stale bit is `stale ri`, for flag slot `reads[ri]`.
 * `owned` are the values whose mode is `Owned` and `nulls` those whose mode is `Null`
-  (`own/modes.rs`); every other block pointer owns nothing. -/
+  (`own/modes.rs`); every other block pointer owns nothing.
+* `refs[r]` are what end pointer `r` (`own/stale.rs` `consumes` and `deads`): a consume
+  of one of its owners, a `dead` of one of its slots. -/
 structure Prog where
   slots : Nat
   roots : Nat
@@ -214,6 +227,7 @@ structure Prog where
   blocks : List Block
   owned : List Nat
   nulls : List Nat
+  refs : List (List Tgt) := []
 
 /-- The one place a parameter names, not under a run-time offset. -/
 def one : List Pl → Option Pl
@@ -360,7 +374,16 @@ def named (P : Prog) : Src → Bool
 def wfAct (P : Prog) : Act → Bool
   | .drop a => (P.names a ++ (P.jname a).toList).all fun r => r.cut || P.tracked.contains r
   | .begin s | .dead s => decide (s < P.slots)
+  | .point r t => decide (r < P.refs.length) && (P.refs.getD r []).contains t
+  | .live r => decide (r < P.refs.length)
   | _ => true
+
+/-- What ends a pointer an owner's block ends ends it when the edge gives that block on:
+the `consume` of each owning parameter given the owner (`own_names.rs` spreads an owner's
+places to the parameter it is given to). -/
+def wfGive (P : Prog) (g : Nat × Nat) : Bool :=
+  (List.range P.refs.length).all fun r =>
+    !(P.refs.getD r []).contains (.owner g.2) || (P.refs.getD r []).contains (.owner g.1)
 
 /-- An address names places below the join roots. One based on a parameter names that
 path from each place the parameter may point at, and names one place only when the
@@ -438,7 +461,8 @@ def wf (P : Prog) : Bool :=
   P.addrs.all P.wfAddr &&
   P.borrows.all P.wfBorrow &&
   (P.allEdges.all fun e => e.args.all fun ws => P.wfArg ws.1 ws.2) &&
-  P.wfCells
+  P.wfCells &&
+  P.allEdges.all fun e => e.gives.all P.wfGive
 
 end Prog
 
@@ -446,24 +470,27 @@ end Prog
 
 /-- The analysis state: `bits x` is `now[x]` for cell `x`, `lend k` is `now[base + k] != 0`,
 `stale ri` is `now[stale_base + ri] != 0`, and `derived` is the may-view-derived bit
-for a tracked place. -/
+for a tracked place. `gone r` says pointer `r` may be stale (`own/stale.rs`). -/
 structure AState where
   bits : Nat → Bits
   lend : Nat → Bool
   stale : Nat → Bool
   derived : Pl → Bool
   consumed : Nat → Bool
+  gone : Nat → Bool
 
 /-- `solve`'s `init`: every cell `Z`, no borrow in force, every flag read stale. -/
 def AState.init : AState :=
-  ⟨fun _ => Bits.Z, fun _ => false, fun _ => true, fun _ => false, fun _ => false⟩
+  ⟨fun _ => Bits.Z, fun _ => false, fun _ => true, fun _ => false, fun _ => false,
+    fun _ => false⟩
 
 def AState.le (P : Prog) (s t : AState) : Bool :=
   ((List.range P.cells.length).all fun x => (s.bits x).le (t.bits x)) &&
   ((List.range P.borrows.length).all fun k => !s.lend k || t.lend k) &&
   ((List.range P.reads.length).all fun ri => !s.stale ri || t.stale ri) &&
   (P.tracked.all fun q => !s.derived q || t.derived q) &&
-  (P.owned.all fun v => !s.consumed v || t.consumed v)
+  (P.owned.all fun v => !s.consumed v || t.consumed v) &&
+  ((List.range P.refs.length).all fun r => !s.gone r || t.gone r)
 
 /-- `own.rs` `may_drop`: every pairing of `q` has a dropped state. -/
 def mayDrop (P : Prog) (s : AState) (q : Pl) : Bool :=
@@ -615,7 +642,8 @@ def renew (P : Prog) (s : AState) (Q : List Pl) (f : Bits → Bits) : AState :=
     lend := endAll P s.lend Q
     stale := s.stale
     derived := fun q => s.derived q && !Q.contains q
-    consumed := s.consumed }
+    consumed := s.consumed
+    gone := s.gone }
 
 /-- `rewrites[a]`: the borrows a write through `a` rewrites an anchor of. -/
 def rewrites (P : Prog) (a : Nat) (b : Borrow) : Bool :=
@@ -665,6 +693,12 @@ def applyDerive (P : Prog) (s : AState) (dest source : Nat) : AState :=
         (written.flatMap P.shadow).contains q }
   else s
 
+/-- A pointer made into what `t` holds is stale when `t` is an owner that may be
+consumed, or a value that owns nothing the pass knows of. -/
+def Prog.stillborn (P : Prog) (s : AState) : Tgt → Bool
+  | .owner v => !P.owned.contains v || s.consumed v
+  | .slot _ => false
+
 /-- `own.rs` `apply`, without its checks. -/
 def applyAct (P : Prog) (s : AState) : Act → AState
   | .use _ => s
@@ -672,7 +706,9 @@ def applyAct (P : Prog) (s : AState) : Act → AState
   | .write a => applyWrite P s a
   | .invalidate a => invalidate P s (rewrites P a)
   | .begin slot => applySlot P s slot Bits.begun
-  | .dead slot => applySlot P s slot Bits.drops
+  | .dead slot =>
+    let s := applySlot P s slot Bits.drops
+    { s with gone := fun r => s.gone r || (P.refs.getD r []).contains (.slot slot) }
   | .flag f v =>
     { s with
       bits := fun x => if P.guard x == some f then (s.bits x).flag v else s.bits x
@@ -680,8 +716,14 @@ def applyAct (P : Prog) (s : AState) : Act → AState
   | .fresh ri => { s with stale := fun r => if r == ri then false else s.stale r }
   | .lend k => { s with lend := fun j => j == k || s.lend j }
   | .derive dest source => applyDerive P s dest source
-  | .consume v => { s with consumed := fun x => x == v || s.consumed x }
+  | .consume v =>
+    { s with
+      consumed := fun x => x == v || s.consumed x
+      gone := fun r => s.gone r || (P.refs.getD r []).contains (.owner v) }
   | .define v => { s with consumed := fun x => x != v && s.consumed x }
+  | .point r t =>
+    { s with gone := fun x => if x == r then P.stillborn s t else s.gone x }
+  | .live _ => s
 
 /-- The checks of `own.rs` `apply`. -/
 def checkAct (P : Prog) (s : AState) : Act → Bool
@@ -692,6 +734,7 @@ def checkAct (P : Prog) (s : AState) : Act → Bool
     ((P.hits a).all fun q => !s.derived q)
   | .consume v => if P.owned.contains v then !s.consumed v else P.nulls.contains v
   | .define v => P.owned.contains v && !P.nulls.contains v
+  | .live r => !s.gone r
   | _ => true
 
 def applyActs (P : Prog) (s : AState) (acts : List Act) : AState := acts.foldl (applyAct P) s
@@ -856,10 +899,20 @@ inductive Val where
   | none
 deriving DecidableEq, Repr
 
+/-- What a pointer points into: nothing the pass knows of, heap block `b`, slot `s`, or
+storage that has ended. -/
+inductive Ptr where
+  | none
+  | block (b : Nat)
+  | slot (s : Nat)
+  | gone
+deriving DecidableEq, Repr
+
 /-- The run-time state: each place's contents, each flag slot's value, the value each
 flag read last saw, the borrows in force, and the place each pointer parameter points at
 (`none`: nothing the pass names). `heap b` says block `b` is allocated, `val v` is what
-value `v` holds, and `next` is the block the next allocation takes. -/
+value `v` holds, `next` is the block the next allocation takes, and `ptr r` is what
+pointer `r` points into. -/
 structure Store where
   st : Pl → PSt
   flag : Nat → Bool
@@ -869,6 +922,7 @@ structure Store where
   heap : Nat → Bool
   val : Nat → Val
   next : Nat
+  ptr : Nat → Ptr
 
 inductive Fault where
   | doubleDrop
@@ -877,6 +931,7 @@ inductive Fault where
   | danglingView
   | doubleConsume
   | forgedOwner
+  | staleBorrow
 deriving DecidableEq, Repr
 
 inductive Res where
@@ -917,6 +972,7 @@ structure Hung (P : Prog) (seed : Borrow → Bool) (kill : Pl → Prop) (σ σ' 
   heap : σ'.heap = σ.heap
   val : σ'.val = σ.val
   next : σ'.next = σ.next
+  ptr : σ'.ptr = σ.ptr
 
 /-- The borrows a new value in the places `fresh` picks ends: those whose one dest it
 is. -/
@@ -941,6 +997,15 @@ def Store.begin (P : Prog) (σ : Store) (slot : Nat) : Store :=
   { σ with
     st := fun p => if p.root == slot then .live else σ.st p
     loan := σ.endLoans P fun d => d.root == slot }
+
+/-- What a pointer made into what `t` holds points into: the block an owner holds, gone
+when that block was given up, or a slot. -/
+def Store.aim (σ : Store) : Tgt → Ptr
+  | .owner v =>
+    match σ.val v with
+    | .cap b => if σ.heap b then .block b else .gone
+    | _ => .none
+  | .slot s => .slot s
 
 /-- One act. A use or drop of a place faults when a part of it is not live. A drop kills
 the place and all of its parts, and the views anchored on it dangle. -/
@@ -976,7 +1041,9 @@ inductive ActStep (P : Prog) : Store → Act → Res → Prop where
       Hung P (anchored slot)
         (fun p => ∃ t, t ∈ P.tracked ∧ t.root = slot ∧ inside t p = true) σ σ' →
       ActStep P σ (.dead slot)
-        (.ok { σ' with loan := σ'.endLoans P fun d => d.root == slot })
+        (.ok { σ' with
+          loan := σ'.endLoans P fun d => d.root == slot
+          ptr := fun r => if σ'.ptr r == .slot slot then .gone else σ'.ptr r })
   | flag {σ f v b} : (∀ c, v = some c → b = c) →
       ActStep P σ (.flag f v)
         (.ok { σ with flag := fun g => if g == f then b else σ.flag g })
@@ -997,7 +1064,9 @@ inductive ActStep (P : Prog) : Store → Act → Res → Prop where
       ActStep P σ (.consume v) (.fault .doubleConsume)
   | consume {σ v b} : σ.val v = .cap b → σ.heap b = true →
       ActStep P σ (.consume v)
-        (.ok { σ with heap := fun c => if c == b then false else σ.heap c })
+        (.ok { σ with
+          heap := fun c => if c == b then false else σ.heap c
+          ptr := fun r => if σ.ptr r == .block b then .gone else σ.ptr r })
   /-- A new owner takes a block no one holds. -/
   | define {σ v} : σ.heap σ.next = false →
       ActStep P σ (.define v)
@@ -1005,6 +1074,11 @@ inductive ActStep (P : Prog) : Store → Act → Res → Prop where
           heap := fun c => c == σ.next || σ.heap c
           val := fun x => if x == v then .cap σ.next else σ.val x
           next := σ.next + 1 })
+  | point {σ r t} :
+      ActStep P σ (.point r t) (.ok { σ with ptr := fun x => if x == r then σ.aim t else σ.ptr x })
+  | live_ok {σ r} : σ.ptr r ≠ .gone → ActStep P σ (.live r) (.ok σ)
+  /-- Walking a pointer into storage that has ended. -/
+  | live_gone {σ r} : σ.ptr r = .gone → ActStep P σ (.live r) (.fault .staleBorrow)
 
 /-- The acts of one instruction, in order, stopping at a fault. -/
 inductive ActsStep (P : Prog) : Store → List Act → Res → Prop where
@@ -1074,13 +1148,23 @@ inductive Steps (P : Prog) : Cfg → Cfg → Prop where
 
 /-- The owners describe the heap: an owner the state does not say may be consumed holds
 null or a block that is allocated, no other such owner holds that block, and a null
-value holds null. -/
+value holds null. A pointer into ended storage is one the state says may be stale; a
+pointer into a block points into an allocated one, and, unless the state says it may be
+stale, is ended by a consume of every owner that holds that block; a pointer into a slot
+the state does not say may be stale is ended by that slot's `dead`. -/
 structure Heap (P : Prog) (σ : Store) (s : AState) : Prop where
   live : ∀ v, v ∈ P.owned → s.consumed v = false →
     σ.val v = .null ∨ ∃ b, σ.val v = .cap b ∧ σ.heap b = true
   uniq : ∀ u v b, u ∈ P.owned → v ∈ P.owned → u ≠ v → s.consumed u = false →
     s.consumed v = false → σ.val u = .cap b → σ.val v = .cap b → False
   null : ∀ v, v ∈ P.nulls → σ.val v = .null
+  gone : ∀ r, σ.ptr r = .gone → s.gone r = true
+  block : ∀ r b, σ.ptr r = .block b → σ.heap b = true
+  held : ∀ r b u, σ.ptr r = .block b → s.gone r = false → u ∈ P.owned →
+    s.consumed u = false → σ.val u = .cap b → (P.refs.getD r []).contains (.owner u) = true
+  slot : ∀ r sl, σ.ptr r = .slot sl → s.gone r = false →
+    (P.refs.getD r []).contains (.slot sl) = true
+  out : ∀ r, P.refs.length ≤ r → σ.ptr r = .none
 
 /-- At entry nothing is dropped and no borrow is in force; the flags hold anything. A
 join's parameter points at nothing yet, a parameter points only at a place it names, and

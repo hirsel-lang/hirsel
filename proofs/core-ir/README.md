@@ -4,8 +4,9 @@ A Lean 4 model of the CoreIR ownership pass (`crates/hirsel-core-ir/src/wf/own.r
 `own_flow.rs` and `own_names.rs`) and a proof that a body the pass accepts drops no place
 twice (R1), uses no place after its drop (R2), drops no `view` parameter's place (R3),
 neither uses nor drops a view after its anchor is dropped or rewritten (OWN-20), gives up
-no heap block twice (consume), and gives up no block through a pointer that owns none
-(forge), on any path.
+no heap block twice (consume), gives up no block through a pointer that owns none
+(forge), and walks no pointer into a block given up or a slot whose storage ended
+(stale), on any path.
 
 The model has joins: a pointer block parameter that stands for a different place on each
 incoming edge, as a `match` lowers to. The theorem has no hypothesis besides acceptance.
@@ -63,10 +64,11 @@ entry of the body to the configuration `c`.
 | `no_dangling_view` | OWN-20: no reachable use or drop is of a view whose anchor was dropped or rewritten. |
 | `no_double_consume` | Consume: no reachable `free`, `release` or `own` argument gives up a block given up already. |
 | `no_forged_owner` | Forge: no reachable consume is of a pointer that owns no block and is not null. |
+| `no_stale_borrow` | Stale: no reachable walk of a `pointer` result comes after a consume of an owner of the block it points into, or a `dead` of the slot it points into. |
 | `preservation` | A step from a configuration the accepted start states describe (`Inv`) reaches one they describe; they describe no fault. |
 | `act_sound` | One act: where `apply`'s checks pass on a state that describes the store and its owners, the act does not fault and `apply`'s state describes the store and owners it leaves. |
 | `enter_sound` | One edge: `transfer`'s state describes the store after the edge binds its parameters. |
-| `pass_sound` | One edge `check_edges` passes: the state after `transfer` describes the store and the owners after the edge gives its owning parameters their arguments. |
+| `pass_sound` | One edge `check_edges` passes, over gives `wfGive` admits: the state after `transfer` describes the store and the owners after the edge gives its owning parameters their arguments. |
 | `refine_sound` | A branch on a flag read that is not stale: the state kept for the edge taken describes the store. |
 | `reach_of_exec` | A body that faults when `exec` runs it along a list of moves reaches that fault in the machine. |
 
@@ -120,6 +122,17 @@ and for each value the block it owns, null, or nothing (`Store.heap`, `Store.val
   parameter its argument's value (`Store.give`). At entry each `Owned` value owns its own
   block and each `Null` value is null. The invariant `Heap` says an owner the analysis
   does not mark consumed holds null or an allocated block no other such owner holds.
+- **Stale pointers** (`own/stale.rs`). A `pointer` result the lowering can follow is a
+  pointer `r` of the model with `refs[r]`, the owners whose consume and the slots whose
+  `dead` end it (`consumes`, `deads`), closed under the gives of edges. `point r t`
+  (`Define` of the result) points it into the block owner `t` holds, or into slot `t`;
+  `live r` (`Live`) faults with `staleBorrow` if a consume of an owner of that block, or
+  that slot's `dead`, came since (`Store.ptr`). `Heap` says a pointer the analysis does
+  not mark `gone` points into an allocated block, every owner of it the analysis does
+  not mark consumed ends it, and a pointer into a slot is ended by its `dead`. A borrow
+  whose stale bit an edge moves, a write covers (`full`, `deep`, `cased`) or an escape
+  sets, and a `pointer` of an owner of no known block, is not lowered: its refusals
+  stay `model does not have`.
 - **What `Heap` leaves out.** A use of a consumed owner (`UseAfterConsume`), a join of
   two modes (`ModeJoin`), a leak, and the escape checks of `modes.rs` (`BorrowEscape`)
   are not faults of the machine. A failure edge that consumes a call's `own` arguments
@@ -186,7 +199,7 @@ bit (`apply`), the checks at a `return` (`solve`, its `step_block`),
 cannot express: a value that changes owner through a `move`, two `mut` or dest
 arguments of a call that are one place, and a pointer or view of a local that outlives
 the body. The theorems say nothing about those faults. The checks change no state the
-six modelled faults depend on, which is why the model can leave them out.
+seven modelled faults depend on, which is why the model can leave them out.
 
 **Shape of the definitions.** The walk of `invalidate` carries fuel in Lean; `dfs_spec`
 shows `tracked.length + 1` is never exhausted. `renew` sets all places of a write or a

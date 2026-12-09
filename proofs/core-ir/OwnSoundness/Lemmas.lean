@@ -231,7 +231,8 @@ theorem wf_iff (P : Prog) : P.wf = true ↔
     (∀ a, a ∈ P.addrs → P.wfAddr a = true) ∧
     (∀ b, b ∈ P.borrows → P.wfBorrow b = true) ∧
     (∀ e, e ∈ P.allEdges → ∀ ws, ws ∈ e.args → P.wfArg ws.1 ws.2 = true) ∧
-    P.wfCells = true := by
+    P.wfCells = true ∧
+    (∀ e, e ∈ P.allEdges → ∀ g, g ∈ e.gives → P.wfGive g = true) := by
   simp only [Prog.wf, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, and_assoc]
 
 theorem wfCells_iff (P : Prog) : P.wfCells = true ↔

@@ -11,6 +11,7 @@ mod own_affine;
 mod own_modes;
 mod own_proof;
 mod own_remade_join;
+mod own_stale;
 mod own_view;
 mod own_windows;
 mod provenance;

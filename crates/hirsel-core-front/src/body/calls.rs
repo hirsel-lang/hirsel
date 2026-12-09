@@ -450,7 +450,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         && self.can_construct(e)
                     {
                         push = self.list_push_destination(t, header, e);
-                        push.map(|(_, to)| to)
+                        push.map(|(_, to, _)| to)
                     } else if i == 1
                         && flags & crate::FN_CORE_SLOT_PUSH != 0
                         && let Some(kind) = slots::slot_push_kind(&g.path)
@@ -684,13 +684,19 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         {
             self.builtin_use(f, n);
             self.finish_slot_push(prepared, f, tys[0], header, vals[1], result, n)
-        } else if let Some((full, to)) = push
+        } else if let Some((full, to, local)) = push
             && self.live()
             && let Some(header) = vals[0]
         {
             self.builtin_use(f, n);
             let direct = vals[1].and_then(|v| self.pointer_address(v)) == Some(to);
-            self.list_push(tys[0], header, vals[1], n, Some((full, direct)))
+            self.list_push(
+                tys[0],
+                header,
+                vals[1],
+                n,
+                Some((full, direct.then_some(local))),
+            )
         } else if builtin {
             self.intrinsic(f, tys, vals, n)
         } else {

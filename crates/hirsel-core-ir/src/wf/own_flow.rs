@@ -130,6 +130,7 @@ impl Own<'_> {
             for slot in &mut init[self.derived..] {
                 *slot = 0;
             }
+            self.stale.init(&mut init);
             start[0] = Some(init);
         }
         let mut queued = Vec::new();
@@ -473,6 +474,7 @@ impl Own<'_> {
     /// this path: each tracked join place takes the state of the places it is now.
     /// Each owned argument is consumed, and its parameter takes its state.
     pub(super) fn transfer(&self, now: &mut [u8], e: EdgeId) {
+        self.stale.transfer(now, e);
         let mut owners = vec![];
         for (a, p) in ptr_args(self.b, &self.b.edges[e.index()]) {
             if self.modes.owned(p) {

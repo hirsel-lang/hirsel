@@ -1495,10 +1495,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     Rep::None => return None,
                     Rep::Scalar(t) => t,
                     // The slot may be written again while the value lives on: the
-                    // value is a copy (a move leaves the slot moved out, OWN-6).
+                    // value is a copy (a move leaves the slot moved out, OWN-6). A
+                    // view's copy is lent: the slot keeps what it views.
                     Rep::Place(id) => {
                         let p = self.pointer(address, n);
-                        return Some(self.snapshot(p, id, n));
+                        let ty = var.ty;
+                        return Some(if self.lends(ty, id) {
+                            self.lent_snapshot(p, id, n)
+                        } else {
+                            self.snapshot(p, id, n)
+                        });
                     }
                 };
                 let result = self.value(t);

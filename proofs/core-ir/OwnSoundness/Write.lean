@@ -231,7 +231,7 @@ theorem write_flags {P : Prog} {σ1 : Store} {s : AState} {a : Nat} {y : Pl} {fl
     (hwf : P.wf = true) (h1 : Abs P σ1 (invalidate P s (rewrites P a)))
     (hyn : y ∈ P.names a) (hfl : ∀ f, f ≠ y.root → fl f = σ1.flag f) :
     Abs P { σ1 with flag := fl } (havoc P s a) := by
-  obtain ⟨_, _, hgs, hrs⟩ := (wfCells_iff P).mp ((wf_iff P).mp hwf).2.2.2.2.2.2
+  obtain ⟨_, _, hgs, hrs⟩ := (wfCells_iff P).mp ((wf_iff P).mp hwf).2.2.2.2.2.2.1
   refine Abs.shift h1 (fun x b hx hc => ?_) rfl rfl (fun k hk hl => h1.loan k hk hl)
     (fun ri hr hst => ?_)
   · cases hg : P.guard x with

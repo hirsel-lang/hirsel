@@ -1,0 +1,596 @@
+//! Stale borrows and counted uniqueness (COREIR-OWNERSHIP-AND-LIFETIMES §3.1, §3.4,
+//! §3.7): a borrowed pointer dies with the place it borrows, a word holding one is
+//! not loaded after that place dies, a borrow through a `view` is never written
+//! through, and a counted payload is written only while its node has one holder.
+
+use super::*;
+use crate::decode::DecodeBudget;
+use crate::wf::{Error, RefusalKind};
+
+/// The ownership refusal `wf` gives the body loaded as `name`, and its block.
+fn refusal(name: &str, text: &str) -> Result<(), (RefusalKind, Option<u32>)> {
+    match wf::module_with_budget(&load(name, text), &DecodeBudget::built().debit()) {
+        Ok(()) => Ok(()),
+        Err(Error::Own(r)) => Err((r.kind, r.block)),
+        Err(e) => panic!("{name}: {e}"),
+    }
+}
+
+const BOX: &str = r#"core v1
+type t0 = own "app@1/main/Leaf" { x: u64 }
+type t1 = own "app@1/main/Holder" { b: box t0 }
+pointee p0 = node box t0
+inst n0 = app@1/main/f [] []
+"#;
+
+/// Bug (a): a `Bits` read of a box word borrows the box; once the holder is dropped
+/// the box is freed, and a read through the borrow reads a freed block.
+#[test]
+pub(super) fn a_borrow_of_a_dropped_box_is_stale() {
+    let body = |order: &str| {
+        format!(
+            "{BOX}sig g0 = (&take t1) -> (u64)
+fn f0 = n0 g0 {{
+  addr a0 = v0 : t1
+  addr a1 = v0 field 0 : ptr p0
+  addr a2 = v1 field 0 : u64
+b0(v0: ptr(place t1)):
+  address a0
+  address a1
+  v1: ptr p0 = read a1
+  address a2
+{order}  return v2
+}}
+"
+        )
+    };
+    let (drop, read) = ("  drop a0 t1\n", "  v2: u64 = read a2\n");
+    assert_eq!(
+        refusal("dropped_box", &body(&format!("{drop}{read}"))),
+        Err((RefusalKind::StaleBorrow, Some(0)))
+    );
+    assert_eq!(refusal("live_box", &body(&format!("{read}{drop}"))), Ok(()));
+}
+
+const LIST: &str = r#"core v1
+type t0 = own "app@1/main/List" { items: seq u64 }
+sig g0 = (&mut t0, u64, u64) -> ()
+pointee p0 = storage seq u64
+pointee p1 = place u64
+inst n0 = app@1/main/f [] []
+"#;
+
+/// Bug (b): `grow` moves a carrier's elements to a new block and frees the old one;
+/// a pointer to an element taken before it points into the freed block.
+#[test]
+pub(super) fn a_pointer_into_a_grown_carrier_is_stale() {
+    let body = |order: &str| {
+        format!(
+            "{LIST}fn f0 = n0 g0 {{
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v1 : u64
+  addr a2 = v0 : t0
+  addr a3 = v5 : u64
+b0(v0: ptr(place t0), v1: u64, v2: u64):
+  address a0
+  v3: u64 = read a0
+  v4: bool = lt v1, v3
+  branch v4, b1, b2
+b1:
+  address a1
+  v5: ptr p1 = pointer a1
+  address a2
+  address a3
+{order}  return
+b2:
+  return
+}}
+"
+        )
+    };
+    let grow = "  v6: ptr p0, v7: u64 = grow a2 align 8 charge v2 capacity v2 moved v3 refund v2\n";
+    let store = "  store a3, v2\n";
+    assert_eq!(
+        refusal("grown", &body(&format!("{grow}{store}"))),
+        Err((RefusalKind::StaleBorrow, Some(1)))
+    );
+    assert_eq!(
+        refusal("not_grown", &body(&format!("{store}{grow}"))),
+        Ok(())
+    );
+}
+
+/// Bug (c): a frame word keeps a pointer to a slot past the slot's storage; loading
+/// it after `dead` gives a pointer to storage another slot may reuse.
+#[test]
+pub(super) fn a_word_holding_a_pointer_to_a_dead_slot_is_stale() {
+    let body = |order: &str| {
+        format!(
+            r#"core v1
+type t0 = scoped "app@1/main/View" {{ p: ptr p0 }}
+pointee p0 = place u64
+sig g0 = (u64) -> (u64)
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {{
+  slot s0 = u64
+  slot s1 = t0
+  addr a0 = s0 : u64
+  addr a1 = s1 field 0 : ptr p0
+  addr a2 = v2 : u64
+b0(v0: u64):
+  live s0
+  live s1
+  address a0
+  address a1
+  store a0, v0
+  v1: ptr p0 = pointer a0
+  store a1, v1
+{order}  dead s1
+  return v3
+}}
+"#
+        )
+    };
+    let dead = "  dead s0\n";
+    let load = "  v2: ptr p0 = read a1\n  address a2\n  v3: u64 = read a2\n";
+    assert_eq!(
+        refusal("dead_slot", &body(&format!("{dead}{load}"))),
+        Err((RefusalKind::StaleBorrow, Some(0)))
+    );
+    assert_eq!(
+        refusal("live_slot", &body(&format!("{load}{dead}"))),
+        Ok(())
+    );
+    // The word is written again, with a pointer to a slot that stays live, before
+    // the first slot dies: it no longer holds the borrow the `dead` ends.
+    let rewritten = r#"core v1
+type t0 = scoped "app@1/main/View" { p: ptr p0 }
+pointee p0 = place u64
+sig g0 = (u64) -> (u64)
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  slot s0 = u64
+  slot s1 = t0
+  slot s2 = u64
+  addr a0 = s0 : u64
+  addr a1 = s1 field 0 : ptr p0
+  addr a2 = v2 : u64
+  addr a3 = s2 : u64
+  addr a4 = s1 field 0 : ptr p0
+b0(v0: u64):
+  live s0
+  live s1
+  live s2
+  address a0
+  address a1
+  address a3
+  address a4
+  store a0, v0
+  v1: ptr p0 = pointer a0
+  store a1, v1
+  store a3, v0
+  v4: ptr p0 = pointer a3
+  store a4, v4
+  dead s0
+  v2: ptr p0 = read a1
+  address a2
+  v3: u64 = read a2
+  dead s1
+  return v3
+}
+"#;
+    assert_eq!(refusal("rewritten_word", rewritten), Ok(()));
+    // The pointer itself, not a word holding it, outlives the slot.
+    let direct = |order: &str| {
+        format!(
+            r#"core v1
+sig g0 = (u64) -> (u64)
+pointee p0 = place u64
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {{
+  slot s0 = u64
+  addr a0 = s0 : u64
+  addr a1 = v1 : u64
+b0(v0: u64):
+  live s0
+  address a0
+  store a0, v0
+  v1: ptr p0 = pointer a0
+{order}  return v2
+}}
+"#
+        )
+    };
+    let read = "  address a1\n  v2: u64 = read a1\n";
+    assert_eq!(
+        refusal("dead_pointer", &direct(&format!("{dead}{read}"))),
+        Err((RefusalKind::StaleBorrow, Some(0)))
+    );
+    assert_eq!(
+        refusal("live_pointer", &direct(&format!("{read}{dead}"))),
+        Ok(())
+    );
+}
+
+/// Bug (d): `set_case` gives a variant place another case, whose bytes overlay the
+/// old case's fields; a pointer to an old case field now reads the new case.
+#[test]
+pub(super) fn a_pointer_to_an_overwritten_case_field_is_stale() {
+    let body = |order: &str| {
+        format!(
+            r#"core v1
+type t0 = own "app@1/main/Maybe" | None {{ }} | Some {{ x: u64 }}
+pointee p0 = place u64
+sig g0 = (u64) -> (u64)
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  addr a0 = s0 : t0
+  addr a1 = s0 case 1 0 : u64
+  addr a2 = v1 : u64
+b0(v0: u64):
+  live s0
+  address a0
+  set_case a0, 1
+  address a1
+  store a1, v0
+  v1: ptr p0 = pointer a1
+  address a2
+{order}  dead s0
+  return v2
+}}
+"#
+        )
+    };
+    let (reset, read) = ("  set_case a0, 0\n", "  v2: u64 = read a2\n");
+    assert_eq!(
+        refusal("other_case", &body(&format!("{reset}{read}"))),
+        Err((RefusalKind::StaleBorrow, Some(0)))
+    );
+    assert_eq!(
+        refusal("same_case", &body(&format!("{read}{reset}"))),
+        Ok(())
+    );
+    // Setting the case the borrow is in again writes only the tag, even where the
+    // body sets another case elsewhere.
+    let again = "  set_case a0, 1\n";
+    assert_eq!(
+        refusal("case_again", &body(&format!("{again}{read}{reset}"))),
+        Ok(())
+    );
+    // Behind a box the drop flow tracks no place: the case kill alone ends the borrow.
+    let boxed = |order: &str| {
+        format!(
+            r#"core v1
+type t0 = own "app@1/main/Maybe" | None {{ }} | Some {{ x: u64 }}
+type t1 = own "app@1/main/Holder" {{ b: box t0 }}
+pointee p0 = place u64
+sig g0 = (&mut t1, u64) -> (u64)
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {{
+  addr a0 = v0 field 0 deref : t0
+  addr a1 = a0 case 1 0 : u64
+  addr a2 = v2 : u64
+b0(v0: ptr(place t1), v1: u64):
+  address a0
+  v3: u32 = case a0
+  switch v3 [1 -> b1] else b2
+b1:
+  address a1
+  v2: ptr p0 = pointer a1
+  address a2
+{order}  store a1, v1
+  set_case a0, 1
+  return v4
+b2:
+  return v1
+}}
+"#
+        )
+    };
+    let (reset, read) = ("  set_case a0, 0\n", "  v4: u64 = read a2\n");
+    assert_eq!(
+        refusal("boxed_other_case", &boxed(&format!("{reset}{read}"))),
+        Err((RefusalKind::StaleBorrow, Some(1)))
+    );
+    assert_eq!(
+        refusal("boxed_same_case", &boxed(&format!("{read}{reset}"))),
+        Ok(())
+    );
+    // A borrow walked down a chain may be any link, but never lies in the place it
+    // points at: a `set_case` through it ends no borrow it is.
+    let chain = r#"core v1
+type t0 = own "app@1/main/Chain" | Nil { } | Link { 0: u64, 1: box t0 }
+pointee p0 = place t0
+pointee p1 = node box t0
+sig g0 = (&mut t0) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v1 : t0
+  addr a1 = a0 case 1 1 : ptr p1
+  addr a2 = v3 : t0
+  addr a3 = v1 : t0
+b0(v0: ptr(place t0)):
+  jump b1(v0)
+b1(v1: ptr p0):
+  address a0
+  v2: u32 = case a0
+  switch v2 [1 -> b2] else b3
+b2:
+  address a1
+  v3: ptr p1 = read a1
+  address a2
+  v4: ptr p0 = pointer a2
+  jump b1(v4)
+b3:
+  set_case a0, 0
+  address a3
+  v5: u32 = case a3
+  return
+}
+"#;
+    assert_eq!(refusal("chain", chain), Ok(()));
+}
+
+const RC: &str = r#"core v1
+type t0 = own "app@1/main/Data" { v: u64 }
+type t1 = own "app@1/main/H" { r: rc t0 }
+pointee p0 = node rc t0
+sig g0 = (&mut t1, u64) -> ()
+inst n0 = app@1/main/f [] []
+"#;
+
+/// A body writing payload field 1 of the node `v0`'s holder word holds, after
+/// `before`, in the block `try_unwrap`'s true edge enters when `unwrap`.
+fn payload_write(before: &str, unwrap: bool) -> String {
+    let write = format!("  address a1\n{before}  store a1, v1\n  return\n");
+    let body = if unwrap {
+        format!("  v3: bool = try_unwrap v2 rc\n  branch v3, b1, b2\nb1:\n{write}b2:\n  return\n")
+    } else {
+        write
+    };
+    format!(
+        "{RC}fn f0 = n0 g0 {{
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v2 field 1 field 0 : u64
+b0(v0: ptr(place t1), v1: u64):
+  address a0
+  v2: ptr p0 = read a0
+{body}}}
+"
+    )
+}
+
+/// Bug (e): another holder of an `Rc` sees its payload frozen; a write with no
+/// uniqueness test changes it under them.
+#[test]
+pub(super) fn a_counted_payload_written_without_try_unwrap_is_shared() {
+    assert_eq!(
+        refusal("unchecked", &payload_write("", false)),
+        Err((RefusalKind::SharedPayloadWrite, Some(0)))
+    );
+    assert_eq!(refusal("unique", &payload_write("", true)), Ok(()));
+}
+
+/// Bug (f): `share` after the uniqueness test makes a second holder; a write after
+/// it changes the payload that holder sees.
+#[test]
+pub(super) fn a_counted_payload_shared_after_try_unwrap_is_shared() {
+    let share = "  v4: ptr p0 = share v2 rc\n";
+    let release = "  release v4 rc t0\n";
+    let write =
+        payload_write(share, true).replace("  return\nb2:", &format!("{release}  return\nb2:"));
+    assert_eq!(
+        refusal("shared_again", &write),
+        Err((RefusalKind::SharedPayloadWrite, Some(1)))
+    );
+    let after =
+        payload_write("", true).replace("  return\nb2:", &format!("{share}{release}  return\nb2:"));
+    assert_eq!(refusal("shared_after", &after), Ok(()));
+}
+
+/// Bug (g): a pointer read out of a `view` parameter's place is a shared borrow; a
+/// write through it changes what the caller lent read-only.
+#[test]
+pub(super) fn a_pointer_read_from_a_view_is_not_written_through() {
+    let body = |loan: &str, access: &str| {
+        format!(
+            r#"core v1
+type t0 = scoped "app@1/main/View" {{ p: ptr p0 }}
+pointee p0 = place u64
+sig g0 = (&{loan} t0, u64) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {{
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v2 : u64
+b0(v0: ptr(place t0), v1: u64):
+  address a0
+  v2: ptr p0 = read a0
+  address a1
+{access}  return
+}}
+"#
+        )
+    };
+    let (write, read) = ("  store a1, v1\n", "  v3: u64 = read a1\n");
+    assert_eq!(
+        refusal("view_write", &body("view", write)),
+        Err((RefusalKind::WriteThroughShared, Some(0)))
+    );
+    assert_eq!(refusal("view_read", &body("view", read)), Ok(()));
+    assert_eq!(refusal("mut_write", &body("mut", write)), Ok(()));
+}
+
+/// Bug (h): a `lend` copy holds the source's box word; once the source gives the
+/// box up, walking the copy's word reads a freed block.
+#[test]
+pub(super) fn a_lent_copy_of_a_given_up_box_is_stale() {
+    let body = |order: &str| {
+        format!(
+            "{BOX}sig g0 = (&take t1) -> (u64)
+fn f0 = n0 g0 {{
+  slot s0 = t1
+  addr a0 = v0 : t1
+  addr a1 = v0 field 0 : ptr p0
+  addr a2 = s0 : t1
+  addr a3 = s0 field 0 : ptr p0
+  addr a4 = v2 field 0 : u64
+b0(v0: ptr(place t1)):
+  live s0
+  address a0
+  address a1
+  address a2
+  address a3
+  copy a2, a0, whole lend
+  v4: u64 = const 8
+{order}  dead s0
+  return v3
+}}
+"
+        )
+    };
+    let free = "  v1: ptr p0 = take a1\n  free v1 charge v4\n";
+    let walk = "  v2: ptr p0 = read a3\n  address a4\n  v3: u64 = read a4\n";
+    assert_eq!(
+        refusal("freed_source", &body(&format!("{free}{walk}"))),
+        Err((RefusalKind::StaleBorrow, Some(0)))
+    );
+    assert_eq!(
+        refusal("live_source", &body(&format!("{walk}{free}"))),
+        Ok(())
+    );
+}
+
+/// Bug (i): a borrow of a whole place outlives a drop of its field; a walk through
+/// it to that field reads what the drop cleaned.
+#[test]
+pub(super) fn a_walk_through_a_borrow_to_a_dropped_field_is_refused() {
+    let body = |order: &str| {
+        format!(
+            r#"core v1
+type t0 = own "app@1/main/Leaf" {{ x: u64 }}
+type t1 = own "app@1/main/Holder" {{ b: box t0 }}
+type t2 = own "app@1/main/Outer" {{ h: t1, n: u64 }}
+type t3 = own "app@1/main/Boxed" {{ o: box t2 }}
+pointee p0 = node box t0
+pointee p1 = node box t2
+pointee p2 = place t2
+sig g0 = (&take t3) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {{
+  addr a0 = v0 field 0 : ptr p1
+  addr a1 = v0 field 0 deref : t2
+  addr a2 = a1 field 0 : t1
+  addr a3 = v1 field 0 field 0 : ptr p0
+b0(v0: ptr(place t3)):
+  address a0
+  address a1
+  address a2
+  v1: ptr p2 = pointer a1
+  address a3
+{order}  return
+}}
+"#
+        )
+    };
+    let (drop, read) = ("  drop a2 t1\n", "  v2: ptr p0 = read a3\n");
+    assert_eq!(
+        refusal("dropped_field", &body(&format!("{drop}{read}"))),
+        Err((RefusalKind::UseDroppedThrough, Some(0)))
+    );
+    assert_eq!(
+        refusal("live_field", &body(&format!("{read}{drop}"))),
+        Ok(())
+    );
+    // The box word the dropped field lies behind is not the field: taking it and
+    // freeing its block reaches no dropped byte.
+    let taken = r#"core v1
+type t0 = own "app@1/main/Leaf" { x: u64 }
+type t1 = own "app@1/main/Holder" { b: box t0 }
+type t2 = own "app@1/main/Outer" { h: t1, n: u64 }
+type t3 = own "app@1/main/Boxed" { o: box t2 }
+pointee p0 = node box t2
+pointee p1 = place t3
+sig g0 = (&take t3) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 : t3
+  addr a1 = v1 field 0 : ptr p0
+  addr a2 = v1 field 0 deref field 0 : t1
+b0(v0: ptr(place t3)):
+  address a0
+  v1: ptr p1 = pointer a0
+  address a2
+  drop a2 t1
+  address a1
+  v2: ptr p0 = take a1
+  v3: u64 = const 16
+  free v2 charge v3
+  return
+}
+"#;
+    assert_eq!(refusal("taken_word", taken), Ok(()));
+}
+
+/// Bug (j): a `pointer` into an owner's block dies when the owner gives the block up;
+/// a read through it after the `free` reads a freed block.
+#[test]
+pub(super) fn a_pointer_into_a_freed_block_is_stale() {
+    let body = |order: &str| {
+        format!(
+            "{BOX}pointee p1 = place u64
+sig g0 = (own p0) -> ()
+fn f0 = n0 g0 {{
+  addr a0 = v0 field 0 : u64
+  addr a1 = v1 : u64
+b0(v0: ptr p0):
+  v2: u64 = const 8
+  address a0
+  v1: ptr p1 = pointer a0
+{order}  return
+}}
+"
+        )
+    };
+    let (free, read) = (
+        "  free v0 charge v2\n",
+        "  address a1\n  v3: u64 = read a1\n",
+    );
+    assert_eq!(
+        refusal("freed_block", &body(&format!("{free}{read}"))),
+        Err((RefusalKind::StaleBorrow, Some(0)))
+    );
+    assert_eq!(
+        refusal("live_block", &body(&format!("{read}{free}"))),
+        Ok(())
+    );
+    // The owner moves to another block's parameter before the `free`; the pointer
+    // still borrows the block that parameter now owns.
+    let given = |order: &str| {
+        format!(
+            "{BOX}pointee p1 = place u64
+sig g0 = (own p0) -> ()
+fn f0 = n0 g0 {{
+  addr a0 = v0 field 0 : u64
+  addr a1 = v1 : u64
+b0(v0: ptr p0):
+  v2: u64 = const 8
+  address a0
+  v1: ptr p1 = pointer a0
+  jump b1(v0)
+b1(v4: ptr p0):
+{order}  return
+}}
+"
+        )
+    };
+    let free = "  free v4 charge v2\n";
+    assert_eq!(
+        refusal("given_block", &given(&format!("{free}{read}"))),
+        Err((RefusalKind::StaleBorrow, Some(1)))
+    );
+    assert_eq!(
+        refusal("given_live", &given(&format!("{read}{free}"))),
+        Ok(())
+    );
+}
