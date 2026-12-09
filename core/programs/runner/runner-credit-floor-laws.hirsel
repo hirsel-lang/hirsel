@@ -1,0 +1,340 @@
+// RUNNER-SPEC §3.1 "Idle floor" on the Place's credit book. A floor is F = (1, f), with
+// f = min(4096, max), and the cap is N = min(W.calls/2, W.bytes/2f, (W.bytes - max)/f).
+
+const FLOOR_LAW_DELAY: u64 = 1000u64
+
+fn floor_law_book(limit: CreditAmount, maximum: u64, pool: u64) -> PlaceCredit {
+    let mut book = place_credit(limit, 4294967296u64, 4294967296u64, WIRE_SESSION_CEILING)
+    credit_floor_setup(mut book, maximum, pool, FLOOR_LAW_DELAY)
+    book
+}
+
+fn floor_law_want(size: u64) -> WindowWant {
+    WindowWant(calls: 1u32, byte_count: size, head_bytes: int.narrow(size))
+}
+
+fn floor_law_item(size: u64) -> CreditAmount {
+    CreditAmount(calls: 1u64, byte_count: size)
+}
+
+fn floor_law_caller(caller: u8) -> Bytes {
+    let mut key: Bytes = list.with_capacity(1u64)
+    list.push(mut key, caller)
+    key
+}
+
+// A connection of `caller` asks for one item of `size` bytes, is raised and sends it at `now`.
+fn floor_law_call(mut book: PlaceCredit, caller: u8, size: u64, now: u64) -> Option[u64] {
+    let epoch = credit_join(
+        mut book,
+        floor_law_caller(caller),
+        floor_law_want(size),
+        one_reply_bound(DEFAULT_REPLY_MAX),
+    )
+    let _ = credit_raises(mut book)
+    if !floor_law_send(mut book, epoch, size, now) {
+        return None
+    }
+    Some(epoch)
+}
+
+// The connection reports an idle Want with nothing forfeited, then its Call arrives at `now`.
+fn floor_law_send(mut book: PlaceCredit, epoch: u64, size: u64, now: u64) -> bool {
+    let spent = option.unwrap(seat_value(book.peers, epoch)).window.arrived
+    if credit_window_update(mut book, epoch, spent, wire_idle_want()) == InvalidWindow
+        || !credit_arrived(mut book, epoch, floor_law_item(size)) {
+        return false
+    }
+    credit_floor_arrived(mut book, epoch, now)
+    true
+}
+
+fn wire_idle_want() -> WindowWant {
+    WindowWant(calls: 0u32, byte_count: 0u64, head_bytes: 0u32)
+}
+
+fn floor_law_finish(mut book: PlaceCredit, epoch: u64, size: u64, now: u64) {
+    credit_finished(mut book, epoch, floor_law_item(size), DEFAULT_REPLY_MAX)
+    credit_floor_finished(mut book, epoch, now)
+    let _ = credit_raises(mut book)
+}
+
+fn floor_law_holds(book: PlaceCredit, epoch: u64) -> bool {
+    match seat_value(book.peers, epoch) {
+        Some(peer) => peer.floor,
+        None => false,
+    }
+}
+
+fn floor_law_share(book: PlaceCredit, epoch: u64) -> CreditAmount {
+    option.unwrap(seat_value(book.peers, epoch)).window.share
+}
+
+/// bug: an idle connection forfeited every unspent grant, so each idle call paid a
+/// Window → Credit round trip before its Call could leave.
+@test
+fn idle_floor_funds_the_next_call() -> Result[(), String] {
+    let floor = floor_law_item(FLOOR_ITEM_BYTES)
+    let mut book = floor_law_book(
+        CreditAmount(calls: 4096u64, byte_count: 786432u64),
+        262132u64,
+        4294967296u64,
+    )
+    let Some(epoch) = floor_law_call(mut book, 1u8, 100u64, 0u64) else {
+        return Error("the first call was not funded")
+    }
+    if !floor_law_holds(book, epoch) {
+        return Error("the first call did not admit a floor")
+    }
+    // The refill is raised on arrival, ahead of the reply.
+    let _ = credit_raises(mut book)
+    if credit_available(book, epoch) != floor
+        || !credit_within(floor, floor_law_share(book, epoch)) {
+        return Error("the spent floor was not refilled inside the share")
+    }
+    floor_law_finish(mut book, epoch, 100u64, 10u64)
+    // An idle Window forfeiting nothing keeps the floor past the reclaim delay.
+    let spent = option.unwrap(seat_value(book.peers, epoch)).window.arrived
+    if credit_window_update(mut book, epoch, spent, wire_idle_want()) == InvalidWindow {
+        return Error("the idle Window was refused")
+    }
+    credit_floor_finished(mut book, epoch, 10u64 + 2u64 * FLOOR_LAW_DELAY)
+    if !floor_law_holds(book, epoch) || credit_available(book, epoch) != floor {
+        return Error("an idle holder lost its floor while no connection waited")
+    }
+    // The next idle call of up to f bytes rides the floor: no Window before it.
+    if !credit_arrived(mut book, epoch, floor) {
+        return Error("the floor did not fund an idle call of f bytes")
+    }
+    credit_floor_arrived(mut book, epoch, 3u64 * FLOOR_LAW_DELAY)
+    let _ = credit_raises(mut book)
+    if credit_available(book, epoch) != floor {
+        return Error("the second spent floor was not refilled")
+    }
+    Ok(())
+}
+
+/// bug: an item above f was held back on the floor, or its grant took the floor with it.
+@test
+fn floor_large_item_asks_for_credit() -> Result[(), String] {
+    let floor = floor_law_item(FLOOR_ITEM_BYTES)
+    let mut book = floor_law_book(
+        CreditAmount(calls: 4096u64, byte_count: 786432u64),
+        262132u64,
+        4294967296u64,
+    )
+    let Some(epoch) = floor_law_call(mut book, 1u8, 100u64, 0u64) else {
+        return Error("the first call was not funded")
+    }
+    floor_law_finish(mut book, epoch, 100u64, 10u64)
+    let large = 5000u64
+    if credit_arrived(mut book, epoch, floor_law_item(large)) {
+        return Error("an item above f was charged against the floor alone")
+    }
+    let spent = option.unwrap(seat_value(book.peers, epoch)).window.arrived
+    if credit_window_update(mut book, epoch, spent, floor_law_want(large)) == InvalidWindow {
+        return Error("the Window asking for the large item was refused")
+    }
+    let _ = credit_raises(mut book)
+    if !credit_within(floor_law_item(large), credit_available(book, epoch)) {
+        return Error("the large item was not granted on demand")
+    }
+    if !floor_law_send(mut book, epoch, large, 20u64) {
+        return Error("the granted large item did not arrive")
+    }
+    let _ = credit_raises(mut book)
+    if !floor_law_holds(book, epoch) || !credit_within(floor, credit_available(book, epoch)) {
+        return Error("the large item cost the connection its floor")
+    }
+    Ok(())
+}
+
+// Two floors (W = (4, 4f), max = f): N = min(2, 2, 3).
+fn floor_law_two() -> PlaceCredit {
+    floor_law_book(
+        CreditAmount(calls: 4u64, byte_count: 4u64 * FLOOR_ITEM_BYTES),
+        FLOOR_ITEM_BYTES,
+        4294967296u64,
+    )
+}
+
+/// bug: floors went in first-call order, so one Caller opening connections took every
+/// floor ahead of a Caller that held none.
+@test
+fn floors_go_round_robin_by_caller() -> Result[(), String] {
+    let mut book = floor_law_two()
+    let Some(a1) = floor_law_call(mut book, 1u8, 100u64, 0u64) else {
+        return Error("a1 was not funded")
+    }
+    let Some(a2) = floor_law_call(mut book, 1u8, 100u64, 0u64) else {
+        return Error("a2 was not funded")
+    }
+    floor_law_finish(mut book, a1, 100u64, 0u64)
+    floor_law_finish(mut book, a2, 100u64, 0u64)
+    let Some(a3) = floor_law_call(mut book, 1u8, 100u64, 0u64) else {
+        return Error("a3 was not funded")
+    }
+    let Some(b1) = floor_law_call(mut book, 2u8, 100u64, 0u64) else {
+        return Error("b1 was not funded")
+    }
+    if !floor_law_holds(book, a1) || !floor_law_holds(book, a2) || book.floor_waiting != 2u64 {
+        return Error("past the cap a call did not queue for a floor")
+    }
+    credit_leave(mut book, a1)
+    if !floor_law_holds(book, b1) || floor_law_holds(book, a3) {
+        return Error("the freed floor went to the Caller already holding one")
+    }
+    credit_leave(mut book, a2)
+    if !floor_law_holds(book, a3) || book.floors != 2u64 || book.floor_waiting != 0u64 {
+        return Error("the next freed floor did not reach the remaining queued connection")
+    }
+    Ok(())
+}
+
+/// bug: a withdrawn, released or departed floor kept its share or its pool backing, so the
+/// queued connection never got it, or the Place leaked the floor budget.
+@test
+fn floor_budget_returns() -> Result[(), String] {
+    let floor = floor_law_item(FLOOR_ITEM_BYTES)
+    let mut book = floor_law_book(
+        CreditAmount(calls: 4u64, byte_count: 4u64 * FLOOR_ITEM_BYTES),
+        FLOOR_ITEM_BYTES,
+        credit_backing(floor, DEFAULT_REPLY_MAX),
+    )
+    // The pool backs one floor.
+    let Some(h) = floor_law_call(mut book, 1u8, 100u64, 0u64) else {
+        return Error("h was not funded")
+    }
+    floor_law_finish(mut book, h, 100u64, 0u64)
+    let held_share = floor_law_share(book, h)
+    // w queues before the delay: h keeps its floor.
+    let Some(w) = floor_law_call(mut book, 2u8, 100u64, FLOOR_LAW_DELAY / 2u64) else {
+        return Error("w was not funded")
+    }
+    if !floor_law_holds(book, h) || floor_law_holds(book, w) {
+        return Error("a floor moved before the reclaim delay or past the pool")
+    }
+    // The delay passes on w's finish: h is withdrawn and w admitted.
+    floor_law_finish(mut book, w, 100u64, 2u64 * FLOOR_LAW_DELAY)
+    if floor_law_holds(book, h)
+        || !floor_law_holds(book, w)
+        || floor_law_share(book, h) != credit_left(held_share, floor) {
+        return Error("the idle floor was not withdrawn to the waiting connection")
+    }
+    // h forfeits the withdrawn floor as ordinary excess.
+    let granted = option.unwrap(seat_value(book.peers, h)).window.granted
+    if credit_window_update(mut book, h, granted, wire_idle_want()) == InvalidWindow {
+        return Error("h's forfeit was refused")
+    }
+    // h calls again and queues; w gives back every unspent grant, which releases its floor.
+    let _ = credit_raises(mut book)
+    let spent = option.unwrap(seat_value(book.peers, h)).window.arrived
+    if credit_window_update(mut book, h, spent, floor_law_want(100u64)) == InvalidWindow {
+        return Error("h's Window was refused")
+    }
+    let _ = credit_raises(mut book)
+    // Within the delay of w's admission at 2 * FLOOR_LAW_DELAY.
+    let later = 2u64 * FLOOR_LAW_DELAY + FLOOR_LAW_DELAY / 2u64
+    if !floor_law_send(mut book, h, 100u64, later) || floor_law_holds(book, h) {
+        return Error("h's call did not queue behind w's floor")
+    }
+    let _ = credit_raises(mut book)
+    let given = option.unwrap(seat_value(book.peers, w)).window.granted
+    if credit_window_update(mut book, w, given, wire_idle_want()) == InvalidWindow {
+        return Error("w's give-back was refused")
+    }
+    if floor_law_holds(book, w) || !floor_law_holds(book, h) {
+        return Error("a give-back did not release the floor to the queued connection")
+    }
+    floor_law_finish(mut book, h, 100u64, later)
+    credit_leave(mut book, h)
+    credit_leave(mut book, w)
+    if book.floors != 0u64 || book.floor_backing != 0u64 || book.held != NO_CREDIT {
+        return Error("disconnect did not return the floor budget")
+    }
+    Ok(())
+}
+
+/// bug: the cap or the pool check let floors take the window or pool the oldest head needs.
+@test
+fn floor_cap_at_defaults() -> Result[(), String] {
+    let mut book = floor_law_book(
+        CreditAmount(calls: 4096u64, byte_count: 786432u64),
+        262132u64,
+        4294967296u64,
+    )
+    if book.floor_cap != 96u64 {
+        return Error("the default window does not fund 96 floors")
+    }
+    for i in 0u64 .. 97u64 {
+        if let None = floor_law_call(mut book, int.narrow(i), 100u64, 0u64) {
+            return Error("a call beyond the floors was not funded")
+        }
+    }
+    if book.floors != 96u64 || book.floor_waiting != 1u64 {
+        return Error("connection 97 did not queue for a floor")
+    }
+    let floor = floor_law_item(FLOOR_ITEM_BYTES)
+    let mut short = floor_law_book(
+        CreditAmount(calls: 4096u64, byte_count: 786432u64),
+        262132u64,
+        2u64 * credit_backing(floor, DEFAULT_REPLY_MAX),
+    )
+    for i in 0u64 .. 3u64 {
+        if let None = floor_law_call(mut short, int.narrow(i), 100u64, 0u64) {
+            return Error("a call beyond the pool's floors was not funded")
+        }
+    }
+    if short.floors != 2u64 || short.floor_waiting != 1u64 {
+        return Error("a floor the pool cannot back was admitted")
+    }
+    Ok(())
+}
+
+/// bug: an idle client forfeited its floor or re-reported an unchanged idle Want, so its
+/// next idle call paid a Window → Credit round trip.
+@test
+fn idle_client_keeps_its_floor() -> Result[(), String] {
+    let f = FLOOR_ITEM_BYTES
+    // Granted (5, 5f + 300), spent (4, 4f + 300): exactly F = (1, f) unused, inside a share of F.
+    let mut w = wire_client.ClientWindow(
+        epoch: 1u64,
+        grant: CallCredit(
+            calls: 5u64,
+            byte_count: 5u64 * f + 300u64,
+            share_calls: 1u32,
+            share_bytes: f,
+        ),
+        frame_max: 262144u32,
+        spent_calls: 4u64,
+        spent_bytes: 4u64 * f + 300u64,
+        reported: wire_client.IDLE_WINDOW,
+    )
+    if wire_client.window_news(w, wire_client.IDLE_WINDOW, wire_client.IDLE_WINDOW) {
+        return Error("an idle client holding only its floor sent a Window")
+    }
+    if !wire_client.can_send(w, f) {
+        return Error("the kept floor did not fund an item of f bytes")
+    }
+    // Unused (3, f + 700) is above the share: the Window forfeits all but F.
+    w.spent_calls = 2u64
+    w.spent_bytes = 4u64 * f - 400u64
+    if !wire_client.window_news(w, wire_client.IDLE_WINDOW, wire_client.IDLE_WINDOW) {
+        return Error("an idle client holding excess sent no Window")
+    }
+    let Window(
+        _,
+        _,
+        calls,
+        size,
+    ) = wire_client.report_window(mut w, wire_client.IDLE_WINDOW, wire_client.IDLE_WINDOW) else {
+        return Error("report_window did not build a Window")
+    }
+    if calls != 4u64 || size != 4u64 * f + 300u64 {
+        return Error("the Window did not forfeit down to exactly F: spent \(calls), \(size)")
+    }
+    if wire_client.window_news(w, wire_client.IDLE_WINDOW, wire_client.IDLE_WINDOW) {
+        return Error("the reported floor was reported again")
+    }
+    Ok(())
+}

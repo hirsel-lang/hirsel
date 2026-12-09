@@ -46,27 +46,37 @@ WORKERS = os.environ.get('TLC_WORKERS') or str(min(8, os.cpu_count() or 1))
 # can commit, join, resend a duplicate and cross a reopen in one behaviour.
 # Credit: three connections under two Callers (README.md "Call credit"); credit-live
 # gives each one item, small enough for the temporal property; credit-adverse has
-# a socket that stops draining and a client that never forfeits. A value starting
-# with "<-" substitutes a definition of the module.
+# a socket that stops draining and a client that never forfeits. Their pool funds
+# no idle floor (NFloor = 0). credit-floor is one connection per Caller under a pool
+# that funds one floor; credit-giver makes its first client the bare connection,
+# which gives unused credit back. A value starting with "<-" substitutes a
+# definition of the module.
 CREDIT = {"Caller": "<- TwoCallers", "Queue": "<- Items", "Stalled": "{}", "Rogue": "{}",
-          "WCalls": "3", "WBytes": "4", "SP": "3", "Su": "2", "Sig": "1", "Pool": "9", "Ceil": "7",
-          "FrameItem": "8"}
+          "Givers": "{}", "WCalls": "3", "WBytes": "4", "SP": "3", "Su": "2", "Sig": "1",
+          "Pool": "9", "Ceil": "7", "FrameItem": "8", "FloorBytes": "1"}
+FLOOR = {**CREDIT, "Caller": "<- OneEach", "Queue": "<- FloorItems", "Pool": "10"}
 BOUNDS = {"gate": {"NStreams": "2", "MaxPos": "2", "MaxSend": "6", "MaxCrash": "1"},
           "credit": CREDIT, "credit-live": {**CREDIT, "Queue": "<- OneItem"},
-          "credit-adverse": {**CREDIT, "Stalled": "{1}", "Rogue": "{2}"}}
+          "credit-adverse": {**CREDIT, "Stalled": "{1}", "Rogue": "{2}"},
+          "credit-floor": FLOOR, "credit-giver": {**FLOOR, "Givers": "{1}"}}
 INVARIANTS = {"RunnerGate": ["NoByteBeforeDurable", "FrontWatermarkGate", "CommitlessAfterSeen", "ReleaseInCommitOrder",
                              "AtMostOnceEffect", "DuplicateEqualsStored"],
-              "RunnerCredit": ["Accounting", "Bounds", "NoBypass", "ShareRestored", "Settled"]}
+              "RunnerCredit": ["Accounting", "Bounds", "NoBypass", "ShareRestored", "Settled",
+                             "FloorAccounting", "FloorKept", "FloorFunded"]}
 PROPERTIES = {"RunnerGate": [], "RunnerCredit": ["OldestServed"]}
 # (name, module, bounds, temporal properties checked with every invariant)
 BASELINES = [("gate", "RunnerGate", "gate", []), ("credit", "RunnerCredit", "credit", []),
              ("credit-live", "RunnerCredit", "credit-live", ["OldestServed"]),
-             ("credit-adverse", "RunnerCredit", "credit-adverse", [])]
+             ("credit-adverse", "RunnerCredit", "credit-adverse", []),
+             ("credit-floor", "RunnerCredit", "credit-floor", []),
+             ("credit-giver", "RunnerCredit", "credit-giver", [])]
 COVERS = [("NoJoinReleased", "RunnerGate", "gate"), ("NoCommitlessHeld", "RunnerGate", "gate"),
           ("NoSplitGroup", "RunnerGate", "gate"), ("NoRunAhead", "RunnerGate", "gate"),
           ("NoRecoveredDuplicate", "RunnerGate", "gate"), ("NoReclaim", "RunnerCredit", "credit"),
           ("NoGrantAboveShare", "RunnerCredit", "credit"), ("NoRefusal", "RunnerCredit", "credit"),
-          ("NoTimer", "RunnerCredit", "credit")]
+          ("NoTimer", "RunnerCredit", "credit"), ("NoFloor", "RunnerCredit", "credit-floor"),
+          ("NoFloorQueue", "RunnerCredit", "credit-floor"), ("NoFloorRefill", "RunnerCredit", "credit-floor"),
+          ("NoWithdraw", "RunnerCredit", "credit-floor"), ("NoGiveBack", "RunnerCredit", "credit-giver")]
 
 
 def tlc(module, mutant, bounds, checks, tmp, violation=None, *, witness=False):

@@ -26,6 +26,19 @@
  * share when its head does not fit. A Rogue client never forfeits. A
  * Stalled connection's rows are never written until its write deadline
  * closes it.
+ *
+ * Idle floor (§3.1 "Idle floor"): a connection is admitted to a floor
+ * F = <<1, f>> on its first Call, up to NFloor, fewest floors per Caller
+ * first and then in first-call order. Admitted floors come off the top of the
+ * place window before the max-min division, and a holder's share is its
+ * division share plus F. The raise keeps a holder's unused credit at F on top
+ * of what it has outstanding, and reclaim never takes F. Withdraw is the
+ * reclaim delay passing with no call outstanding: the floor leaves the share
+ * and the client forfeits it as ordinary excess. A Giver client (the bare
+ * connection, which reads only while its application waits on it) instead
+ * forfeits all unused credit its head does not need. A Window that forfeits
+ * part of a holder's floor releases the floor, and only the connection's next
+ * Call queues it again, so a Giver never holds a floor it cannot answer for.
  *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -34,7 +47,9 @@ CONSTANTS
     Queue,      \* connection -> the item sizes its application queues, in order
     Stalled,    \* connections whose socket stops draining
     Rogue,      \* connections whose client never forfeits
+    Givers,     \* connections whose client forfeits all unused credit its head does not need
     WCalls, WBytes, SP, Su, Sig, Pool, Ceil, FrameItem,
+    FloorBytes, \* FLOOR_ITEM_BYTES
     Mutant
 
 Conns == DOMAIN Caller
@@ -55,6 +70,12 @@ Item(n) == <<1, n>>
 PlaceLimit == <<Min(WCalls, SP), WBytes>>
 \* §3.1 "max", with no fixed charges and a frame allowance of FrameItem bytes.
 MaxItem == Min(Min(FrameItem, WBytes), Sat(Min(Pool, Ceil), Sig) \div 2)
+\* §3.1 "Idle floor": f, F and the cap N_floor, whose last term leaves the pool
+\* able to back one largest item beside every floor.
+FloorAmt == <<1, Min(FloorBytes, MaxItem)>>
+NFloor == Min(Min(PlaceLimit[1] \div 2, PlaceLimit[2] \div (2 * FloorAmt[2])),
+              Min(Sat(PlaceLimit[2], MaxItem) \div FloorAmt[2],
+                  Sat(Pool, Rho(Item(MaxItem))) \div Rho(FloorAmt)))
 
 RECURSIVE SumSeq(_)
 SumSeq(s) == IF s = <<>> THEN 0 ELSE Head(s) + SumSeq(Tail(s))
@@ -92,13 +113,22 @@ Shares(ds, total) ==
          IN Give(ds, l, total - SumMinL(ds, l))
 
 LiveOf(lv, u) == {d \in Conns : lv[d] /\ Caller[d] = u}
-ShareR(lv, w, c, r) ==
+Floors(fl) == Cardinality({d \in Conns : fl[d]})
+CallerFloors(fl, u) == Cardinality({d \in Conns : fl[d] /\ Caller[d] = u})
+\* The window the max-min division shares out: W less every admitted floor.
+Divided(fl) == Sub(PlaceLimit, <<Floors(fl) * FloorAmt[1], Floors(fl) * FloorAmt[2]>>)
+ShareR(lv, w, fl, c, r) ==
     LET us == TLCEval(SortedSeq({u \in Callers : LiveOf(lv, u) # {}}))
         ud == TLCEval([i \in DOMAIN us |-> SumN(LiveOf(lv, us[i]), [d \in Conns |-> Demand(w[d])[r]])])
         cs == TLCEval(SortedSeq(LiveOf(lv, Caller[c])))
         cd == TLCEval([i \in DOMAIN cs |-> Demand(w[cs[i]])[r]])
-    IN Shares(cd, Shares(ud, PlaceLimit[r])[Pos(us, Caller[c])])[Pos(cs, c)]
-ShareOf(lv, w, c) == IF lv[c] THEN <<ShareR(lv, w, c, 1), ShareR(lv, w, c, 2)>> ELSE Zero
+    IN Shares(cd, Shares(ud, Divided(fl)[r])[Pos(us, Caller[c])])[Pos(cs, c)]
+\* The division share alone, the ordinary raise's limit.
+WShareOf(lv, w, fl, c) == IF lv[c] THEN <<ShareR(lv, w, fl, c, 1), ShareR(lv, w, fl, c, 2)>> ELSE Zero
+FloorOf(fl, c) == IF fl[c] THEN FloorAmt ELSE Zero
+\* The advertised share: a holder's floor sits inside it.
+ShareOf(lv, w, fl, c) ==
+    Add(WShareOf(lv, w, fl, c), IF Mutant = "share_floor" THEN Zero ELSE FloorOf(fl, c))
 
 VARIABLES
     \* client
@@ -123,10 +153,14 @@ VARIABLES
     cut,        \* connections whose published share is a reclaim reduction
     reclaimHead,\* the head the reductions are for (0: none)
     timer,      \* the forfeit timer runs
-    bypass      \* ghost: the last step raised a younger connection past the oldest waiting head
+    floor,      \* the connection holds an idle floor
+    fq,         \* connections queued for a floor, in first-call order
+    bypass,     \* ghost: the last step raised a younger connection past the oldest waiting head
+    withdrew    \* ghost: how floors left live connections ("delay", "giveback")
 
 vars == <<live, q, lastWant, S, seen, adv, refused, inb, bound, msg, G, A, R, wantK, pend, fifo,
-          ages, keepSent, cut, reclaimHead, timer, bypass>>
+          ages, keepSent, cut, reclaimHead, timer, floor, fq, bypass, withdrew>>
+floors == <<floor, fq, withdrew>>
 client == <<q, lastWant, S, seen, adv, inb>>
 
 \* ---------------------------------------------------------------------------
@@ -140,7 +174,14 @@ Needs(x, g, c) == x.live[c] /\ HeadNeed(x, g, c) # Zero
 Held(x, g) == TLCEval(SumF(Conns, [c \in Conns |-> Owed(x, g, c)]))
 CallerHeld(x, g, u) == SumF({d \in Conns : Caller[d] = u}, [c \in Conns |-> Owed(x, g, c)])[1]
 Backed(x, g) == TLCEval(SumN(Conns, [c \in Conns |-> Rho(Owed(x, g, c))]))
-Target(x, c) == MinA(Demand(x.want[c]), x.share[c])
+Target(x, c) == MinA(Demand(x.want[c]), x.wshare[c])
+\* What a holder lacks of an unused floor.
+FloorGap(x, g, c) == IF Mutant = "no_refill" THEN Zero ELSE Sub(FloorOf(x.fl, c), Unused(x, g, c))
+\* Unused credit reclaim may take: never a holder's floor.
+Spare(x, g, c) == IF Mutant = "reclaim_floor" THEN Unused(x, g, c) ELSE Sub(Unused(x, g, c), FloorOf(x.fl, c))
+MaxA(x, y) == <<Max(x[1], y[1]), Max(x[2], y[2])>>
+\* No reduction advertises a holder less than its floor.
+Kept(x, c) == IF Mutant = "reclaim_floor" THEN Zero ELSE FloorOf(x.fl, c)
 
 \* Bounds 2 and 3: the place window, S_P and the Caller's S_u.
 Avail(x, g, c) ==
@@ -152,10 +193,11 @@ SessionBlocks(x, g, c) == Rho(HeadNeed(x, g, c)) > Sat(Ceil, Rho(Owed(x, g, c)))
 
 Blocked(x, g, c) ==
     ~Le(HeadNeed(x, g, c), Avail(x, g, c)) \/ Rho(HeadNeed(x, g, c)) > Room(x, g, c)
-\* The head in full first, then the target: bytes first, then whole calls.
+\* The head in full first, then the target or the floor: bytes first, then whole calls.
 Raise(x, g, c) ==
     LET need == HeadNeed(x, g, c)
-        ord == MinA(Sub(Target(x, c), Add(Owed(x, g, c), need)), Sub(Avail(x, g, c), need))
+        ord == MinA(MaxA(Sub(Target(x, c), Add(Owed(x, g, c), need)), Sub(FloorGap(x, g, c), need)),
+                    Sub(Avail(x, g, c), need))
         left == Room(x, g, c) - Rho(need)
         bytes == Min(ord[2], left \div 2)
         calls == Min(ord[1], (left - 2 * bytes) \div Sig)
@@ -188,11 +230,11 @@ Request(av, same, sh) ==
         ctop == Min(av[1] - calls, (after + Sig - 1) \div Sig)
     IN <<calls + ctop, bytes + btop>>
 
-\* Descending unused backing, ties youngest FIFO age first.
+\* Descending spare backing, ties youngest FIFO age first.
 RECURSIVE Holders(_, _, _, _)
 Holders(x, g, a, H) ==
     IF H = {} THEN <<>>
-    ELSE LET r(c) == Rho(Unused(x, g, c))
+    ELSE LET r(c) == Rho(Spare(x, g, c))
              f == CHOOSE c \in H : \A d \in H \ {c} :
                       r(c) > r(d) \/ (r(c) = r(d) /\ Pos(a, c) > Pos(a, d))
          IN <<f>> \o Holders(x, g, a, H \ {f})
@@ -203,7 +245,7 @@ Reclaim(x, g, h, hs, sh, plan) ==
     ELSE LET d == Head(hs)
              keep == IF plan[d] = <<>> THEN Unused(x, g, d) ELSE MinA(plan[d][1], Unused(x, g, d))
              same == Caller[d] = Caller[h]
-             req == Request(keep, same, sh)
+             req == Request(MinA(keep, Spare(x, g, d)), same, sh)
              kept == MinA(x.share[d], Sub(keep, req))
          IN IF req = Zero THEN Reclaim(x, g, h, Tail(hs), sh, plan)
             ELSE Reclaim(x, g, h, Tail(hs), Reduce(sh, same, Sub(keep, kept)),
@@ -226,7 +268,7 @@ Plan(x, g, h, ages1) ==
     IN IF h = 0 \/ Mutant = "skip_reclaim" \/ SessionBlocks(x, g, h) \/ NoShort(sh0)
        THEN NoPlan
        ELSE Reclaim(x, g, h,
-                    Holders(x, g, ages1, {d \in Conns : x.live[d] /\ d # h /\ Unused(x, g, d) # Zero}),
+                    Holders(x, g, ages1, {d \in Conns : x.live[d] /\ d # h /\ Spare(x, g, d) # Zero}),
                     Prior(x, g, h, {d \in Conns : prior(d)}, sh0),
                     [d \in Conns |-> IF prior(d) THEN <<MinA(keepSent[d], x.share[d])>> ELSE <<>>])
 
@@ -234,6 +276,7 @@ Plan(x, g, h, ages1) ==
 Publish1(x, ages1, g, fifo2, h, byp, keep) ==
     LET changed(d) == g[d] # G[d] \/ keep[d] # keepSent[d]
     IN /\ live' = x.live /\ wantK' = x.want /\ A' = x.A /\ R' = x.R /\ pend' = x.pend
+       /\ floor' = x.fl /\ fq' = x.fq
        /\ G' = g
        /\ fifo' = fifo2
        /\ ages' = ages1
@@ -251,7 +294,7 @@ Publish1(x, ages1, g, fifo2, h, byp, keep) ==
 Publish(x, ages1, g, fifo2, h, plan, byp) ==
     Publish1(x, ages1, g, fifo2, h, byp,
              TLCEval([d \in Conns |-> IF ~x.live[d] THEN Zero
-                                     ELSE IF plan[d] # <<>> THEN plan[d][1]
+                                     ELSE IF plan[d] # <<>> THEN MinA(x.share[d], MaxA(Kept(x, d), plan[d][1]))
                                      ELSE IF Mutant = "no_restore" /\ d \in cut THEN keepSent[d]
                                      ELSE x.share[d]]))
 
@@ -265,7 +308,8 @@ Settle4(x, fifo1, ages1, g) ==
 \* Raises in FIFO order, then ordinary raises, stopping at the first blocked head.
 Settle3(x, fifo1, ages1) ==
     LET ordinary == SortedSeq({c \in Conns : x.live[c] /\ ~Needs(x, G, c)
-                                             /\ ~Le(Target(x, c), Owed(x, G, c))})
+                                             /\ (~Le(Target(x, c), Owed(x, G, c))
+                                                 \/ FloorGap(x, G, c) # Zero)})
         order == (IF Mutant = "youngest_first" THEN Reverse(fifo1) ELSE fifo1) \o ordinary
     IN Settle4(x, fifo1, ages1, TLCEval(Raises(x, order, G)))
 
@@ -276,12 +320,26 @@ Settle2(x, joined) ==
 Settle1(x) ==
     Settle2(x, TLCEval(SortedSeq({c \in Conns : Needs(x, G, c) /\ c \notin Range(fifo)})))
 
-\* One session-task step after an event that left (lv, w, a, r, p). It sets
-\* every session-task variable. The stages pass each value as an operator
-\* argument, which TLC evaluates once.
-Settle(lv, w, a, r, p) ==
-    Settle1(TLCEval([live |-> lv, want |-> w, A |-> a, R |-> r, pend |-> p,
-                     share |-> [d \in Conns |-> ShareOf(lv, w, d)]]))
+\* Floor admission: while a floor is free, the queued connection whose Caller
+\* holds the fewest floors, the earliest first call among those.
+RECURSIVE Admit(_, _)
+Admit(fl, wq) ==
+    IF wq = <<>> \/ Floors(fl) >= NFloor THEN <<fl, wq>>
+    ELSE LET least == CHOOSE k \in {CallerFloors(fl, Caller[d]) : d \in Range(wq)} :
+                          \A d \in Range(wq) : k <= CallerFloors(fl, Caller[d])
+             i == CHOOSE i \in DOMAIN wq : CallerFloors(fl, Caller[wq[i]]) = least
+                                           /\ \A j \in 1..(i - 1) : CallerFloors(fl, Caller[wq[j]]) > least
+         IN Admit([fl EXCEPT ![wq[i]] = TRUE], SelectSeq(wq, LAMBDA d : d # wq[i]))
+
+\* One session-task step after an event that left (lv, w, a, r, p) and the
+\* floors (fl, wq) before admission. It sets every session-task variable. The
+\* stages pass each value as an operator argument, which TLC evaluates once.
+Settle(lv, w, a, r, p, fl0, wq0) ==
+    LET adm == TLCEval(Admit(fl0, wq0))
+        fl == adm[1]
+    IN Settle1(TLCEval([live |-> lv, want |-> w, A |-> a, R |-> r, pend |-> p, fl |-> fl, fq |-> adm[2],
+                        wshare |-> [d \in Conns |-> WShareOf(lv, w, fl, d)],
+                        share |-> [d \in Conns |-> ShareOf(lv, w, fl, d)]]))
 
 \* ---------------------------------------------------------------------------
 
@@ -303,7 +361,10 @@ Init ==
     /\ cut = {}
     /\ reclaimHead = 0
     /\ timer = [c \in Conns |-> FALSE]
+    /\ floor = [c \in Conns |-> FALSE]
+    /\ fq = <<>>
     /\ bypass = FALSE
+    /\ withdrew = {}
 
 Fits(c) == q[c] # <<>> /\ Le(Item(Head(q[c])), Sub(seen[c], S[c]))
 
@@ -314,11 +375,13 @@ SendItem(c) ==
     /\ inb' = [inb EXCEPT ![c] = Append(@, [t |-> "call", n |-> Head(q[c])])]
     /\ q' = [q EXCEPT ![c] = Tail(@)]
     /\ UNCHANGED <<live, lastWant, seen, adv, refused, bound, msg, G, A, R, wantK, pend, fifo,
-                   ages, keepSent, cut, reclaimHead, timer, bypass>>
+                   ages, keepSent, cut, reclaimHead, timer, floors, bypass>>
 
 \* A Window reports the current Want and, unless the head fits, forfeits the
 \* unused credit above the advertised share.
-Forfeit(c) == IF c \in Rogue \/ Fits(c) THEN Zero ELSE Sub(Sub(seen[c], S[c]), adv[c])
+Forfeit(c) == IF c \in Rogue \/ Fits(c) THEN Zero
+              ELSE IF c \in Givers THEN Sub(Sub(seen[c], S[c]), IF q[c] = <<>> THEN Zero ELSE Item(Head(q[c])))
+              ELSE Sub(Sub(seen[c], S[c]), adv[c])
 SendWindow(c) ==
     /\ live[c]
     /\ WantOf(q[c]) # lastWant[c] \/ Forfeit(c) # Zero
@@ -327,14 +390,14 @@ SendWindow(c) ==
                                             w |-> WantOf(q[c])])]
     /\ lastWant' = [lastWant EXCEPT ![c] = WantOf(q[c])]
     /\ UNCHANGED <<live, q, seen, adv, refused, bound, msg, G, A, R, wantK, pend, fifo, ages,
-                   keepSent, cut, reclaimHead, timer, bypass>>
+                   keepSent, cut, reclaimHead, timer, floors, bypass>>
 
 \* The application drops its queue: the demand ends.
 Abandon(c) ==
     /\ live[c] /\ q[c] # <<>>
     /\ q' = [q EXCEPT ![c] = <<>>]
     /\ UNCHANGED <<live, lastWant, S, seen, adv, refused, inb, bound, msg, G, A, R, wantK, pend,
-                   fifo, ages, keepSent, cut, reclaimHead, timer, bypass>>
+                   fifo, ages, keepSent, cut, reclaimHead, timer, floors, bypass>>
 
 \* The application gets the refusal for its head, if still queued, and drops it.
 TakeRefusal(c) ==
@@ -342,14 +405,14 @@ TakeRefusal(c) ==
     /\ q' = [q EXCEPT ![c] = IF @ # <<>> /\ Head(@) > MaxItem THEN Tail(@) ELSE @]
     /\ refused' = [refused EXCEPT ![c] = FALSE]
     /\ UNCHANGED <<live, lastWant, S, seen, adv, inb, bound, msg, G, A, R, wantK, pend, fifo,
-                   ages, keepSent, cut, reclaimHead, timer, bypass>>
+                   ages, keepSent, cut, reclaimHead, timer, floors, bypass>>
 
 \* The Front installs the Bound before the Credit it precedes.
 InstallBound(c) ==
     /\ live[c] /\ bound[c] # G[c]
     /\ bound' = [bound EXCEPT ![c] = G[c]]
     /\ UNCHANGED <<live, q, lastWant, S, seen, adv, refused, inb, msg, G, A, R, wantK, pend, fifo,
-                   ages, keepSent, cut, reclaimHead, timer, bypass>>
+                   ages, keepSent, cut, reclaimHead, timer, floors, bypass>>
 
 \* The client accepts a Credit only when neither count decreases (fencing).
 Deliver(c) ==
@@ -358,20 +421,26 @@ Deliver(c) ==
     /\ adv' = [adv EXCEPT ![c] = msg[c][1].k]
     /\ msg' = [msg EXCEPT ![c] = <<>>]
     /\ UNCHANGED <<live, q, lastWant, S, refused, inb, bound, G, A, R, wantK, pend, fifo, ages,
-                   keepSent, cut, reclaimHead, timer, bypass>>
+                   keepSent, cut, reclaimHead, timer, floors, bypass>>
 
 \* The session task takes the next Call or Window in stream order.
 Arrive(c) ==
     /\ live[c] /\ inb[c] # <<>>
     /\ LET m == Head(inb[c])
        IN IF m.t = "call"
+          \* A Call from a connection without a floor queues it for one.
           THEN /\ Settle(live, wantK, [A EXCEPT ![c] = Add(@, Item(m.n))], R,
-                         [pend EXCEPT ![c] = Append(@, m.n)])
-               /\ UNCHANGED refused
+                         [pend EXCEPT ![c] = Append(@, m.n)], floor,
+                         IF NFloor = 0 \/ floor[c] \/ c \in Range(fq) THEN fq ELSE Append(fq, c))
+               /\ UNCHANGED <<refused, withdrew>>
           ELSE LET over == m.w.h > MaxItem
+                   \* The Window forfeits part of the holder's floor.
+                   release == floor[c] /\ Sub(m.s, A[c]) # Zero /\ ~Le(FloorAmt, Sub(G[c], m.s))
                IN /\ Settle(live, [wantK EXCEPT ![c] = IF over THEN NoWant ELSE m.w],
-                            [A EXCEPT ![c] = m.s], [R EXCEPT ![c] = Add(@, Sub(m.s, A[c]))], pend)
+                            [A EXCEPT ![c] = m.s], [R EXCEPT ![c] = Add(@, Sub(m.s, A[c]))], pend,
+                            [floor EXCEPT ![c] = @ /\ ~release], fq)
                   /\ refused' = [refused EXCEPT ![c] = over]
+                  /\ withdrew' = IF release THEN withdrew \cup {"giveback"} ELSE withdrew
     /\ inb' = [inb EXCEPT ![c] = Tail(@)]
     /\ UNCHANGED <<q, lastWant, S, seen, adv, bound>>
 
@@ -380,13 +449,23 @@ Arrive(c) ==
 Return(c) ==
     /\ pend[c] # <<>> /\ (c \notin Stalled \/ ~live[c])
     /\ Settle(live, wantK, A, [R EXCEPT ![c] = Add(@, Item(Head(pend[c])))],
-              [pend EXCEPT ![c] = Tail(@)])
+              [pend EXCEPT ![c] = Tail(@)], floor, fq)
+    /\ UNCHANGED <<client, refused, bound, withdrew>>
+
+\* The reclaim delay passes with no call outstanding: the floor is withdrawn and
+\* the next queued connection may take it.
+Withdraw(c) ==
+    /\ live[c] /\ floor[c] /\ pend[c] = <<>>
+    /\ Settle(live, wantK, A, R, pend, [floor EXCEPT ![c] = FALSE], fq)
+    /\ withdrew' = withdrew \cup {"delay"}
     /\ UNCHANGED <<client, refused, bound>>
 
 \* The session ends: unused grants return at once, sent items still return.
 End(c) ==
     /\ Settle([live EXCEPT ![c] = FALSE], [wantK EXCEPT ![c] = NoWant], A,
-              [R EXCEPT ![c] = Add(@, Sub(G[c], A[c]))], pend)
+              [R EXCEPT ![c] = Add(@, Sub(G[c], A[c]))], pend,
+              [floor EXCEPT ![c] = FALSE], SelectSeq(fq, LAMBDA d : d # c))
+    /\ UNCHANGED withdrew
     /\ q' = [q EXCEPT ![c] = <<>>] /\ lastWant' = [lastWant EXCEPT ![c] = NoWant]
     /\ S' = [S EXCEPT ![c] = Zero] /\ seen' = [seen EXCEPT ![c] = Zero]
     /\ adv' = [adv EXCEPT ![c] = Zero] /\ inb' = [inb EXCEPT ![c] = <<>>]
@@ -403,7 +482,7 @@ Next ==
     \E c \in Conns :
         \/ SendItem(c) \/ SendWindow(c) \/ Abandon(c) \/ TakeRefusal(c) \/ Close(c)
         \/ InstallBound(c) \/ Deliver(c) \/ Arrive(c) \/ Return(c) \/ Expire(c)
-        \/ WriteDeadline(c)
+        \/ WriteDeadline(c) \/ Withdraw(c)
 
 Fairness ==
     \A c \in Conns :
@@ -423,6 +502,11 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TwoCallers == <<1, 1, 2>>
 Items == <<<<1, 3>>, <<3>>, <<4>>>>
 OneItem == <<<<2>>, <<3>>, <<4>>>>
+\* The floor bounds (Pool 10, so NFloor = 1): one connection per Caller. The
+\* first connection's second item rides its refilled floor; the second's head
+\* above f takes its credit from a window the first connection's floor shares.
+OneEach == <<1, 2>>
+FloorItems == <<<<1, 1>>, <<3>>>>
 
 \* ---------------------------------------------------------------------------
 \* Properties
@@ -450,7 +534,7 @@ NoBypass == ~bypass
 
 \* Once no head waits, every delivered share is the fair share again (:459).
 ShareRestored ==
-    \A c \in Conns : live[c] /\ fifo = <<>> /\ msg[c] = <<>> => adv[c] = ShareOf(live, wantK, c)
+    \A c \in Conns : live[c] /\ fifo = <<>> /\ msg[c] = <<>> => adv[c] = ShareOf(live, wantK, floor, c)
 
 RECURSIVE Spend(_, _)
 Spend(a, ms) == IF ms = <<>> THEN a
@@ -475,12 +559,37 @@ Bounds ==
     /\ SumN(Conns, [c \in Conns |-> Rho(Owing(c))]) <= Min(Pool, Rho(<<WCalls, WBytes>>))
     /\ \A c \in Conns : Rho(Owing(c)) <= Ceil
 
+\* §3.1 "Idle floor". At most NFloor floors, each held by a live connection,
+\* and no holder queued for another.
+FloorAccounting ==
+    /\ Floors(floor) <= NFloor
+    /\ \A c \in Conns : floor[c] => live[c] /\ c \notin Range(fq)
+    /\ \A c \in Range(fq) : live[c]
+
+\* An idle holder never forfeits F: every share published to a holder, reclaim
+\* reductions included, keeps F, and so does the share it last accepted.
+FloorKept ==
+    \A c \in Conns : live[c] /\ floor[c] =>
+        /\ Le(FloorAmt, keepSent[c])
+        /\ (msg[c] = <<>> => Le(FloorAmt, adv[c]))
+
+\* Once every fair action has run, each holder can send an item of f bytes at
+\* once: its floor was refilled and it kept it.
+FloorFunded ==
+    FairEnabled \/ \A c \in Conns : live[c] /\ floor[c] => Le(FloorAmt, Sub(seen[c], S[c]))
+
 \* Reachability witnesses: each must be violated.
 NoReclaim == cut = {}
-NoGrantAboveShare == \A c \in Conns : live[c] => Le(Sub(G[c], A[c]), ShareOf(live, wantK, c))
+NoGrantAboveShare == \A c \in Conns : live[c] => Le(Sub(G[c], A[c]), ShareOf(live, wantK, floor, c))
 NoRefusal == \A c \in Conns : ~refused[c]
 NoTimer == \A c \in Conns : ~timer[c]
 NoParkedBlock ==
     \A h \in Conns : Oldest = h =>
         ~\E d \in Conns : d # h /\ live[d] /\ Sub(G[d], A[d]) # Zero /\ ~Le(Sub(G[d], A[d]), keepSent[d])
+NoFloor == \A c \in Conns : ~floor[c]
+NoFloorQueue == fq = <<>>
+\* A holder's floor is refilled while the call that spent it is still outstanding.
+NoFloorRefill == \A c \in Conns : ~(floor[c] /\ pend[c] # <<>> /\ Le(FloorAmt, Sub(G[c], A[c])))
+NoWithdraw == "delay" \notin withdrew
+NoGiveBack == "giveback" \notin withdrew
 =============================================================================

@@ -461,6 +461,8 @@ pub type ClientWindow: shareable + send {
     frame_max: u32,
     spent_calls: u64,
     spent_bytes: u64,
+    // The Want of the last Window sent.
+    reported: runner.WindowWant,
 }
 
 pub fn grant(mut window: ClientWindow, epoch: u64, value: runner.CallCredit) {
@@ -488,23 +490,59 @@ pub fn one_call(amount: u64) -> runner.WindowWant {
     runner.WindowWant(calls: 1u32, byte_count: amount, head_bytes: int.narrow(amount))
 }
 
-// Report the queue and forfeit any unspent grant beyond the item we will send.
+// What a Window keeps: `keep`, and never less of the unused grant than the advertised
+// share, so an idle client keeps its floor (RUNNER-SPEC §3.1 "Idle floor").
+fn share_keep(w: ClientWindow, keep: runner.WindowWant) -> (u64, u64) noalloc {
+    let unused_calls = int.saturating_sub(w.grant.calls, w.spent_calls)
+    let unused_bytes = int.saturating_sub(w.grant.byte_count, w.spent_bytes)
+    (
+        order.max(int.widen(keep.calls), order.min(unused_calls, int.widen(w.grant.share_calls))),
+        order.max(keep.byte_count, order.min(unused_bytes, w.grant.share_bytes)),
+    )
+}
+
+// Whether a Window keeping `keep` forfeits any unspent grant.
+pub fn forfeits(w: ClientWindow, keep: runner.WindowWant) -> bool noalloc {
+    let (calls, byte_count) = share_keep(w, keep)
+    int.saturating_sub(w.grant.calls, w.spent_calls) > calls
+        || int.saturating_sub(w.grant.byte_count, w.spent_bytes) > byte_count
+}
+
+// Whether a Window reporting `want` and keeping `keep` tells the place anything: a new
+// Want or a forfeit.
+pub fn window_news(
+    w: ClientWindow,
+    want: runner.WindowWant,
+    keep: runner.WindowWant,
+) -> bool noalloc {
+    want.calls != w.reported.calls
+        || want.byte_count != w.reported.byte_count
+        || want.head_bytes != w.reported.head_bytes
+        || forfeits(w, keep)
+}
+
+// Report the queue and forfeit any unspent grant beyond the item we will send and the
+// advertised share.
 pub fn report_window(
     mut w: ClientWindow,
     want: runner.WindowWant,
     keep: runner.WindowWant,
 ) -> runner.Frame {
-    w
-        .spent_calls = order.max(
-        w.spent_calls,
-        int.saturating_sub(w.grant.calls, int.widen(keep.calls)),
-    )
-    w
-        .spent_bytes = order.max(
-        w.spent_bytes,
-        int.saturating_sub(w.grant.byte_count, keep.byte_count),
-    )
+    let (calls, byte_count) = share_keep(w, keep)
+    w.spent_calls = order.max(w.spent_calls, int.saturating_sub(w.grant.calls, calls))
+    w.spent_bytes = order.max(w.spent_bytes, int.saturating_sub(w.grant.byte_count, byte_count))
+    w.reported = want
     Window(w.epoch, want, w.spent_calls, w.spent_bytes)
+}
+
+// An idle bare connection reads only while its application waits on it, so it cannot
+// answer a later share cut: it forfeits every unspent grant, its floor included, and the
+// place releases the floor until its next Call.
+fn give_back(mut w: ClientWindow) -> runner.Frame {
+    w.spent_calls = order.max(w.spent_calls, w.grant.calls)
+    w.spent_bytes = order.max(w.spent_bytes, w.grant.byte_count)
+    w.reported = IDLE_WINDOW
+    Window(w.epoch, IDLE_WINDOW, w.spent_calls, w.spent_bytes)
 }
 
 pub type Resume: send {
@@ -863,6 +901,7 @@ fn greet(
             frame_max: maximum,
             spent_calls: 0u64,
             spent_bytes: 0u64,
+            reported: IDLE_WINDOW,
         ),
         domain,
     ))
@@ -1172,7 +1211,7 @@ fn try_send_item(c: Conn, amount: u64, take call: runner.Frame) -> Result[(), Se
             return Error(Gone)
         }
         while !can_send(window, amount) {
-            match accept_wire(c, hear_wire(c)) {
+            match accept_wire(c, hear_wire(c), false) {
                 Some(Gone) => return Error(Gone),
                 Some(
                     Got(WindowRefused(epoch, size, limit), _),
@@ -1191,9 +1230,11 @@ fn try_send_item(c: Conn, amount: u64, take call: runner.Frame) -> Result[(), Se
         }
     }
     // Withdraw demand before the Call can release backing for a speculative refill.
-    let empty = report_window(mut window, IDLE_WINDOW, head)
-    if let Error(_) = channel.send(c.to, Send(take empty)) {
-        return Error(Gone)
+    if window_news(window, IDLE_WINDOW, head) {
+        let empty = report_window(mut window, IDLE_WINDOW, head)
+        if let Error(_) = channel.send(c.to, Send(take empty)) {
+            return Error(Gone)
+        }
     }
     window.spent_calls += 1u64
     window.spent_bytes += amount
@@ -1214,7 +1255,7 @@ pub fn room_send(
     take message: Bytes,
 ) -> Result[(), std.wsock.Error] waits {
     while cell.get(c.room_sent) == cell.get(c.room_credit) {
-        match accept_wire(c, hear_wire(c)) {
+        match accept_wire(c, hear_wire(c), true) {
             Some(Gone) => return Error(Eof),
             Some(take event) => {
                 let over = match event {
@@ -1567,7 +1608,8 @@ fn hear_wire(c: Conn) -> Incoming waits {
     }
 }
 
-fn accept_wire(c: Conn, take event: Incoming) -> Option[Incoming] {
+// `idle`: no send waits for credit, so an unspent grant goes back (give_back).
+fn accept_wire(c: Conn, take event: Incoming, idle: bool) -> Option[Incoming] {
     if let Woke(_) = event {} else {
         cell.set(c.read_pending, false)
     }
@@ -1575,6 +1617,18 @@ fn accept_wire(c: Conn, take event: Incoming) -> Option[Incoming] {
         Got(Credit(epoch, g), _) => {
             let mut window = cell.get(c.window)
             grant(mut window, epoch, g)
+            if idle
+                && (
+                    window.grant.calls > window.spent_calls
+                        || window.grant.byte_count > window.spent_bytes
+                ) {
+                let mut given = window
+                let back = give_back(mut given)
+                // A full writer queue keeps the grant; the next Credit or send reports it.
+                if let Ok(()) = channel.try_send(c.to, Send(take back)) {
+                    window = given
+                }
+            }
             cell.set(c.window, window)
             None
         },
@@ -1612,7 +1666,7 @@ pub fn try_next(c: Conn) -> Result[runner.Frame, ReceiveError] {
     loop {
         let event = match deferred(c) {
             Some(take saved) => Some(take saved),
-            None => accept_wire(c, try_wire(c)?),
+            None => accept_wire(c, try_wire(c)?, true),
         }
         match take event {
             Some(Got(take f, _)) => return Ok(take f),
@@ -1627,7 +1681,7 @@ pub fn wait(c: Conn) -> Incoming waits {
         return take saved
     }
     loop {
-        if let Some(take event) = accept_wire(c, hear_wire(c)) {
+        if let Some(take event) = accept_wire(c, hear_wire(c), true) {
             return take event
         }
     }

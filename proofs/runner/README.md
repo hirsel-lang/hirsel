@@ -100,12 +100,13 @@ blocked head, plans reclaim for the oldest head and publishes each connection's 
 | Action | Rule |
 |---|---|
 | `SendItem(c)` | The SDK sends a head its credit covers at once (L73). |
-| `SendWindow(c)` | A Window reports the current Want and, unless the head fits, forfeits unused credit above the advertised share. A `Rogue` client never forfeits. |
+| `SendWindow(c)` | A Window reports the current Want and, unless the head fits, forfeits unused credit above the advertised share. A `Rogue` client never forfeits. A `Givers` client (the bare connection) forfeits all unused credit its head does not need. |
 | `Arrive(c)` | The session task takes the next Call or Window in stream order. A Window whose head is above `max` is refused and its Want counts as none (WindowRefused). |
 | `Return(c)` | An item's credit returns. A `Stalled` connection returns nothing before its session ends. |
 | `InstallBound(c)`, `Deliver(c)` | The Front installs the Bound before the Credit it precedes; the client accepts a Credit only when neither count decreases. |
 | `Abandon(c)`, `TakeRefusal(c)` | The application drops its queue, or takes the refusal of its head. |
 | `Close(c)`, `Expire(c)`, `WriteDeadline(c)` | The client closes; the forfeit timer ends a session that kept excess; a stalled socket's write deadline ends it. |
+| `Withdraw(c)` | §3.1 "Idle floor": a holder with no call outstanding loses its floor; its share falls by F and its client forfeits F as excess. A Window that leaves a holder less than F unused releases its floor in `Arrive`. |
 
 Every action except `Abandon` and `Close` is weakly fair.
 
@@ -117,24 +118,36 @@ Every action except `Abandon` and `Close` is weakly fair.
 | `ShareRestored` | Once no head waits, every delivered share is the connection's fair share again. |
 | `Accounting` | A, R ≤ G; R plus pending items equals A (G after the session ends); S ≤ Bound ≤ G; the client's seen grant ≤ G; the session task's A plus messages in transit equals S. |
 | `Bounds` | Σ O_c within the place window, each Caller's outstanding calls within S_u, Σ ρ(O_c) ≤ min(pool, ρ(W)) and ρ(O_c) within the session ceiling (§3.1 "Peak charged bytes with a stalled reader"). |
+| `FloorAccounting` | At most N_floor floors, each held by a live connection that is not also queued for one. |
+| `FloorKept` | Every share published to a holder, reclaim reductions included, keeps F, and so does the share it last accepted: an idle holder never forfeits its floor. |
+| `FloorFunded` | Once every fair action has run, each holder can send an item of f bytes at once: its spent floor was refilled and it kept it. |
 
 Mutants (`mutants.txt`): raises that run the youngest FIFO waiter first (caught by `NoBypass`), no
 reclaim for the oldest head (`Settled`), and a cut share kept after the head fits
-(`ShareRestored`). The witnesses `NoReclaim`, `NoGrantAboveShare`, `NoRefusal` and `NoTimer` must
-each be violated, so a reclaim reduction, a one-item grant above share, a WindowRefused and a running
-forfeit timer all occur within the bound.
+(`ShareRestored`), a floor left out of the advertised share, reclaim that takes a holder's floor
+(both `FloorKept`) and a floor refilled only when the spending call returns (`FloorFunded`). The
+witnesses `NoReclaim`, `NoGrantAboveShare`, `NoRefusal` and `NoTimer` must each be violated, so a
+reclaim reduction, a one-item grant above share, a WindowRefused and a running forfeit timer all
+occur within the bound. On the floor bounds `NoFloor`, `NoFloorQueue`, `NoFloorRefill`,
+`NoWithdraw` and `NoGiveBack` must be violated too, so an admitted floor, a connection queued for
+one, a refill while the spending call is outstanding, a withdrawal and a giver's release all occur.
 
 ### Bounds and limits
 
 Every bound has three connections, two of Caller 1 and one of Caller 2, a place window of 3 calls
 and 4 bytes, S_P = 3, S_u = 2, σ = 1, a pool of 9, a session ceiling of 7 and a frame allowance of
-8, so `max` is 3 bytes and the third connection's 4-byte item is refused.
+8, so `max` is 3 bytes and the third connection's 4-byte item is refused. With f = 1 that window
+admits N_floor = 1 floor, and the first three bounds' pool of 9 cannot back it beside one largest
+item, so they run with no floor. The floor bounds raise the pool to 10, which funds exactly one, so
+the second connection queues for it.
 
 | Bound | Queues | Checks | Distinct states |
 |---|---|---|---|
 | `credit` | `<<1, 3>>`, `<<3>>`, `<<4>>` | every invariant, `Settled`, the mutants and witnesses | 301,169 |
 | `credit-live` | `<<2>>`, `<<3>>`, `<<4>>` | every invariant and `OldestServed` under fairness | 61,963 |
 | `credit-adverse` | as `credit`, connection 1 `Stalled`, connection 2 `Rogue` | every invariant and `Settled` | 57,475 |
+| `credit-floor` | two connections, one per Caller: `<<1, 1>>`, `<<3>>`; pool 10, f = 1 | every invariant, `Settled`, the floor mutants and witnesses | 500,081 |
+| `credit-giver` | as `credit-floor`, connection 1 a giver | every invariant and `Settled` | 632,048 |
 
 `OldestServed` runs only on `credit-live`: TLC's liveness checking is about 25 times slower than
 safety here, and `credit` would take about 40 minutes. A full run at the earlier bound with two
@@ -151,5 +164,8 @@ Gaps in §3.1 and where the model follows the code:
   a forfeit; a client that forfeits per §3.1 makes progress, which `OldestServed` checks.
 - "Send the restoration before advertising a reduction for another head" is subsumed: a Credit is a
   latest-value slot, so the restoration and a later reduction are never both pending.
+- §3.1 withdraws a floor only while a connection queues for one and its holder has been idle for
+  the reclaim delay. The model's `Withdraw` needs neither, so it checks a superset of the code's
+  withdrawals.
 - Not modelled: per-connection σ (one Sig for all), fixed pool and session charges, the reply-max
   refund, epochs and reconnect, the head inbox and Store admission, and multi-item Calls.
