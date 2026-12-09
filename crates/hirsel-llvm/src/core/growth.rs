@@ -360,17 +360,9 @@ impl FunctionEmitter<'_> {
         (block, room)
     }
 
-    /// Zero an `alloc` block of `kind`; frozen bytes are a static tag.
-    pub(super) fn zero_allocated(
-        &mut self,
-        kind: &AllocKind,
-        extent: AllocSize,
-        block: &Value,
-        bytes: &Value,
-    ) {
-        if !matches!(kind, AllocKind::Own { edge } if **edge == FieldTy::FrozenBytes) {
-            self.zero_block(block, None, bytes, matches!(extent, AllocSize::Capacity(_)));
-        }
+    /// Zero an `alloc` block.
+    pub(super) fn zero_allocated(&mut self, extent: AllocSize, block: &Value, bytes: &Value) {
+        self.zero_block(block, None, bytes, matches!(extent, AllocSize::Capacity(_)));
     }
 
     /// Zero bytes `from..bytes` of the block at `at`, unless it is null.

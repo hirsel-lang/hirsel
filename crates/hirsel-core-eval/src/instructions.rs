@@ -605,15 +605,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         slot.class = Some(kind.cleanup(&self.m.types, &self.recipes));
                         (vals[result.index()], vals[available.index()]) = (p, 0);
                     }
-                    Ok(())
-                        if matches!(
-                            kind,
-                            AllocKind::Own { edge } if **edge == FieldTy::FrozenBytes
-                        ) =>
-                    {
-                        let receipt = self.try_block(0, Some(l), n, None)?;
-                        (vals[result.index()], vals[available.index()]) = (receipt | 1, 0);
-                    }
                     Ok(()) => {
                         let res = match kind {
                             AllocKind::Resource { grant, .. } => Some(Res {
@@ -1027,10 +1018,11 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         let meta = self.read_scalar(fp + 8, 8);
                         let src_cap = self.read_scalar(fp + 16, 8);
                         let len = if meta & 1 != 0 { src_cap } else { meta >> 1 };
+                        // Word 2 is a static carrier's length, a heap one's capacity.
                         if len == 0 {
                             (0, 0, 0)
                         } else {
-                            (src_data, len, 0)
+                            (src_data, len, src_cap)
                         }
                     }
                 };

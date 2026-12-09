@@ -386,7 +386,7 @@ impl Derive<'_> {
                     let at = c.word_field_addr(from, 1, PlaceTy::Value(u));
                     let meta = c.read_at(at, u);
                     // A native static carrier is immutable and owns no charge.
-                    // The evaluator's charged static carrier takes the copy path.
+                    // The evaluator copies it at its logical charge (MEM-24).
                     let shareable = self
                         .runtime(c, hirsel_core_ir::RtOp::ShareStaticFrozen, &[meta])
                         .expect("share returns a bool");

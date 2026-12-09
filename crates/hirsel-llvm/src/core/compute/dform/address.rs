@@ -770,6 +770,11 @@ impl Dfn<'_, '_> {
         self.cond(&null, STOP_NULL, ok);
         self.block(ok);
     }
+    /// The 8-byte word `offset` bytes into the carrier at `p`.
+    pub(super) fn load_word(&mut self, p: &Value, offset: u64) -> Value {
+        let at = self.offset_word(p, offset);
+        self.load_at(&Type::I64, &at, 8)
+    }
     pub(super) fn offset_word(&mut self, p: &Value, n: u64) -> Value {
         if n == 0 {
             p.clone()

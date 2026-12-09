@@ -1200,7 +1200,7 @@ impl Function<'_, '_, '_> {
                         let len = self.b.ins().select(is_static, src_cap, heap_len);
                         let empty = self.b.ins().icmp_imm(IntCC::Equal, len, 0);
                         let data = self.b.ins().select(empty, zero, src_data);
-                        (data, len, zero)
+                        (data, len, self.b.ins().select(empty, zero, src_cap))
                     }
                 };
                 self.b.ins().store(MemFlags::new(), data, dst, 0);

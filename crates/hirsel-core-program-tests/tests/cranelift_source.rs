@@ -201,7 +201,11 @@ fn static_bytes_preserve_budget_law() {
         &program,
         &[
             (names["literal_refusal"], vec![0]),
+            (names["literal_refusal"], vec![1]),
+            (names["refusal_after_handover"], vec![0]),
+            (names["refusal_after_handover"], vec![1]),
             (names["refund_after_handover"], vec![0]),
+            (names["refund_after_handover"], vec![1]),
             (names["empty_is_free"], vec![]),
             (names["inline_capacity"], vec![]),
         ],
@@ -210,7 +214,7 @@ fn static_bytes_preserve_budget_law() {
     let f = names["static_and_clone"];
     let expected = eval::run(&program, f, &[32], 4096);
     assert_eq!(expected.outcome, eval::Outcome::Returned(vec![1]));
-    // This codegen case checks that our backend elides the static copy.
+    // The reference copies the clone; this backend shares the static carrier.
     for optimize in [false, true] {
         execute_reports_checked(
             &program,

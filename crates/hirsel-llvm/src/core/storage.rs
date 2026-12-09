@@ -747,15 +747,6 @@ impl FunctionEmitter<'_> {
         align: u64,
         overflow: Option<ValueId>,
     ) -> (Value, Value) {
-        if matches!(
-            kind,
-            AllocKind::Own { edge } if **edge == FieldTy::FrozenBytes
-        ) {
-            return (
-                Value::IntToPtr(hirsel_core_layout::FROZEN_STATIC_UNCHARGED),
-                int(0),
-            );
-        }
         // The prefix follows the block's cleanup class (crate docs,
         // "Cleanup classes"): terminal blocks carry only the payer word.
         let native_kind = match kind.cleanup(&self.module.types, self.recipes) {
@@ -989,7 +980,7 @@ impl FunctionEmitter<'_> {
                     ));
                     self.put(token, &entry);
                 }
-                self.zero_allocated(kind, extent, &block, &size);
+                self.zero_allocated(extent, &block, &size);
                 self.put(result, &block);
                 self.put(available, &room);
                 if let Some(counted) = kind.counted() {

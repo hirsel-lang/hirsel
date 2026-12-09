@@ -510,7 +510,8 @@ pub enum RtOp {
     },
     /// Relocate a loaded image's owned static `String` literal into its `CauseData` R/NX mapping.
     StaticString,
-    /// Relocate a loaded image's owned static `FrozenBytes` literal into its `CauseData` R/NX mapping.
+    /// The metadata of a static `FrozenBytes` over `(data, len)`: the static tag,
+    /// or a loaded image's literal relocated into its `CauseData` R/NX mapping.
     StaticFrozen,
     /// Read the writable capacity word of the `carrier` row. A loaded String
     /// literal's tagged owner reads as no capacity. A generic carrier is
@@ -973,14 +974,7 @@ impl RtOp {
                 vec![w(RtTy::Ptr(RtPtr::StaticBytes)), w(u64_)],
                 vec![byte_storage, u64_],
             ),
-            RtOp::StaticFrozen => (
-                vec![
-                    w(RtTy::Ptr(RtPtr::StaticBytes)),
-                    w(RtTy::Ptr(RtPtr::Token(TokenKind::NoStorage))),
-                    w(u64_),
-                ],
-                vec![byte_storage, u64_],
-            ),
+            RtOp::StaticFrozen => (vec![w(byte_storage), w(u64_)], vec![byte_storage, u64_]),
             RtOp::DataDecode {
                 witness,
                 bytes,

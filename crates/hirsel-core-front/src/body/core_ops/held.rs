@@ -122,19 +122,44 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         Some(self.pointer(to, n))
     }
 
-    pub(in crate::body) fn static_frozen_literal(
+    /// Write the static FrozenBytes over static byte carrier `from` into `to`:
+    /// `{data, meta, len}`, where `meta` is the static tag or a loaded image's
+    /// literal owner (`RtOp::StaticFrozen`). It allocates nothing.
+    pub(in crate::body) fn static_frozen(
         &mut self,
-        source: ValueId,
-        block: ValueId,
-        length: ValueId,
+        from: AddressId,
+        to: AddressId,
         n: NodeId,
-    ) -> Option<(ValueId, ValueId)> {
+    ) -> Option<()> {
+        let u = Ty::Scalar(Scalar::U64);
+        let storage_ty = self.e.byte_storage_ptr();
+        let data_at = self.address(
+            AddressBase::Address(from),
+            &[Step::Seq(SeqWord::Data)],
+            PlaceTy::Value(storage_ty),
+            n,
+        );
+        let data = self.read_bits(data_at, storage_ty, n);
+        let len_at = self.address(
+            AddressBase::Address(from),
+            &[Step::Seq(SeqWord::Len)],
+            PlaceTy::Value(u),
+            n,
+        );
+        let length = self.read_bits(len_at, u, n);
         let [data, meta, ..] = self.runtime_row(
             hirsel_core_ir::RtOp::StaticFrozen,
-            &[Arg::Value(source), Arg::Value(block), Arg::Value(length)],
+            &[Arg::Value(data), Arg::Value(length)],
             n,
         )?;
-        Some((data, meta))
+        for (index, (value, word_ty)) in [(data, storage_ty), (meta, u), (length, u)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = self.byte_word(AddressBase::Address(to), index as u64, word_ty, n)?;
+            self.inst(Inst::Store { address: at, value }, n);
+        }
+        Some(())
     }
 
     pub(in crate::body) fn record_resource_origin(

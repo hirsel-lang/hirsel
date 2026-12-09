@@ -92,7 +92,7 @@ impl Cx<'_, '_, '_> {
             // view of its slot where a view is expected.
             let viewed = !frozen
                 && want.is_some_and(|w| matches!(self.t.kind(w.ty), TyKind::View(x) if *x == ty));
-            let v = static_id.and_then(|id| self.computed_bytes(id, ty, frozen, !viewed, n));
+            let v = static_id.and_then(|id| self.computed_bytes(id, ty, frozen, n));
             if viewed {
                 return (self.t.mk(TyKind::View(ty)), v);
             }

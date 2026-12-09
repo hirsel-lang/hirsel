@@ -105,9 +105,6 @@ impl Dfn<'_, '_> {
             (_, AllocPlace::ConstantCharge, _) => {
                 constant(self, hirsel_core_ir::CONSTANT_CHARGE_SKIPPED, 1)
             }
-            (AllocKind::Own { edge }, _, _) if **edge == FieldTy::FrozenBytes => {
-                constant(self, hirsel_core_layout::FROZEN_STATIC_UNCHARGED, 0)
-            }
             (_, AllocPlace::Region(region), _) => {
                 let region = self.typed(region);
                 let charge = self.typed(charge);
@@ -471,9 +468,12 @@ impl Dfn<'_, '_> {
             RtOp::StaticFrozen => {
                 let (x, t) = a[0].clone();
                 result(self, 0, x, t);
-                let (x, t) = a[1].clone();
-                let x = self.code.coerce(&x, &t, &Type::I64);
-                result(self, 1, x, Type::I64);
+                result(
+                    self,
+                    1,
+                    int(hirsel_core_layout::FROZEN_STATIC_UNCHARGED),
+                    Type::I64,
+                );
             }
             RtOp::ShareStaticFrozen => {
                 let (x, t) = a[0].clone();

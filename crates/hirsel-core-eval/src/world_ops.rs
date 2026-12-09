@@ -531,11 +531,10 @@ impl Machine<'_> {
             RtOp::ResourceOrigin { .. } | RtOp::ReleaseStaticBytes => vec![],
             RtOp::StaticString => vec![a[0], 0],
             RtOp::DropStaticStrings => vec![],
-            RtOp::ShareStaticFrozen => vec![u64::from(
-                a[0] == hirsel_core_layout::FROZEN_STATIC_UNCHARGED,
-            )],
+            // The reference copies every clone at its logical charge (MEM-24).
+            RtOp::ShareStaticFrozen => vec![0],
             RtOp::ByteCapacity { .. } => vec![a[0]],
-            RtOp::StaticFrozen => vec![a[0], a[1]],
+            RtOp::StaticFrozen => vec![a[0], hirsel_core_layout::FROZEN_STATIC_UNCHARGED],
             RtOp::HeldNew { item } => {
                 if let Err(room) = self.admit(cur, a[2]) {
                     return Ok(vec![0, room]);

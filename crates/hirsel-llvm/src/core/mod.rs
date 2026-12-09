@@ -1867,17 +1867,16 @@ impl FunctionEmitter<'_> {
                     CarrierKind::FrozenView { from } => {
                         let fp = self.address(from);
                         let src_data = self.load(&Type::Ptr, &fp, 8);
-                        let meta_at = self.offset(&fp, 8);
-                        let cap_at = self.offset(&fp, 16);
-                        let meta = self.load(&Type::I64, &meta_at, 8);
-                        let src_cap = self.load(&Type::I64, &cap_at, 8);
+                        let meta = self.load_native(&fp, 8, Type::I64);
+                        let src_cap = self.load_native(&fp, 16, Type::I64);
                         let tag = self.bin(Binary::And, &Type::I64, &meta, &int(1));
                         let is_static = self.cmp(Predicate::Ne, &Type::I64, &tag, &int(0));
                         let heap_len = self.bin(Binary::LShr, &Type::I64, &meta, &int(1));
                         let len = self.select(&Type::I64, &is_static, &src_cap, &heap_len);
                         let empty = self.cmp(Predicate::Eq, &Type::I64, &len, &int(0));
                         let data = self.select(&Type::Ptr, &empty, &Value::Null, &src_data);
-                        (data, len, int(0))
+                        let cap = self.select(&Type::I64, &empty, &int(0), &src_cap);
+                        (data, len, cap)
                     }
                 };
                 let memory = Memory {

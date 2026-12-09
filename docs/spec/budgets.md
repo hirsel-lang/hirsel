@@ -328,9 +328,9 @@ resource type Log grant bytes 256 { sink: Sender[String] }
 ### MEM-28: Charges are an upper bound
 
 A build charges each allocation at most its logical charge (MEM-24) and at least the logical
-charge of the block it really makes. An allocation a build does not make charges 0: a
-`FrozenBytes` literal held in read-only static storage ([core](core.md)), a copy the build
-elides, a scratch block it does without. Charges are deterministic per build: every run of
+charge of the block it really makes. An allocation a build does not make charges 0: a copy the build
+elides, such as the clone of a static `FrozenBytes` ([core](core.md)), or a scratch block it
+does without. Charges are deterministic per build: every run of
 one build admits at the same operations, charges the same amounts, sees the same refunds and
 is refused at the same points ([SEM-8](semantics.md#sem-8-determinism)). Across builds they
 are a safety contract, not an observable to match: a body that fits under `bound bytes n` by

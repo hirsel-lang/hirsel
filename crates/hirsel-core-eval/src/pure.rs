@@ -651,11 +651,11 @@ impl<'m> Host<'m> for Pure<'m> {
             }
             RtOp::StaticString => Ok(vec![a[0], 0]),
             RtOp::DropStaticStrings => Ok(vec![]),
-            RtOp::ShareStaticFrozen => Ok(vec![u64::from(
-                a[0] == hirsel_core_layout::FROZEN_STATIC_UNCHARGED,
-            )]),
+            // The reference copies every clone at its logical charge (MEM-24);
+            // a native engine may share a static carrier instead (MEM-28).
+            RtOp::ShareStaticFrozen => Ok(vec![0]),
             RtOp::ByteCapacity { .. } => Ok(vec![a[0]]),
-            RtOp::StaticFrozen => Ok(vec![a[0], a[1]]),
+            RtOp::StaticFrozen => Ok(vec![a[0], hirsel_core_layout::FROZEN_STATIC_UNCHARGED]),
             RtOp::ReleaseStaticBytes => Ok(vec![]),
             _ => Err(Stop::Run(PureStop::WorldOperation)),
         }

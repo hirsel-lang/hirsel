@@ -232,17 +232,7 @@ impl Function<'_, '_, '_> {
                 // Allocation = {pointer, Capacity{requested,available}}, a C
                 // struct of three words. On refusal only the pointer is null;
                 // there is no guessed function status or call to the old runtime.
-                let values = if matches!(
-                    kind,
-                    AllocKind::Own { edge } if **edge == hirsel_core_layout::FieldTy::FrozenBytes
-                ) {
-                    let tag = self.b.ins().iconst(
-                        types::I64,
-                        hirsel_core_layout::FROZEN_STATIC_UNCHARGED as i64,
-                    );
-                    let zero = self.b.ins().iconst(types::I64, 0);
-                    [tag, zero, zero]
-                } else if let AllocPlace::LentFrame(frame) = place {
+                let values = if let AllocPlace::LentFrame(frame) = place {
                     let frame = self.addr(frame);
                     let overflow = overflow.map_or_else(
                         || self.b.ins().iconst(types::I8, 0),
@@ -333,10 +323,7 @@ impl Function<'_, '_, '_> {
                     self.b.switch_to_block(join);
                     self.set(token, self.b.block_params(join)[0]);
                 }
-                if !matches!(kind, AllocKind::Own { edge } if **edge == hirsel_core_layout::FieldTy::FrozenBytes)
-                {
-                    self.zero_block(values[0], None, bytes, carrier)?;
-                }
+                self.zero_block(values[0], None, bytes, carrier)?;
                 let refused = self.b.ins().icmp_imm_s(IntCC::Equal, values[0], 0);
                 if let Some(count) = counted {
                     let init = self.b.create_block();

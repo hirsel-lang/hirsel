@@ -217,7 +217,8 @@ at the operation:
 - the creation of an owning closure, a resource, a task, a channel, a counted or boxed
   value or a region, and every other operation that
   [MEM-24](budgets.md#mem-24-logical-charges) charges, a byte-string literal used as an
-  owned `Bytes` included;
+  owned `Bytes` included (a `String` or `FrozenBytes` literal, and a read of a static
+  computed constant, charges nothing and is allowed);
 - `clone` of a value that is not `plain`;
 - the drop of a value whose type is not `noalloc_drop`
   ([OWN-4](ownership.md#own-4-bounds)).
@@ -1039,8 +1040,7 @@ bytes:
 - a `String` constant reads as the string literal: static, capacity 0, allocating nothing
   and never charged, and `""` when it is empty;
 - a `FrozenBytes` constant reads as the byte-string literal where `FrozenBytes` is expected:
-  read-only static storage, with the literal's reference charge, which an engine can omit
-  ([MEM-28](budgets.md#mem-28-charges-are-an-upper-bound)).
+  read-only static storage, allocating nothing and never charged.
 
 There is no second representation: no program can tell a static computed constant from the
 literal with the same bytes, by content, length, capacity or charge.

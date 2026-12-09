@@ -4,7 +4,9 @@ fn static_bytes_preserve_budget_law() {
     let (program, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
     let cases = [
         ("literal_refusal", vec![0], 1615, 32),
+        ("literal_refusal", vec![1], 0, 0),
         ("refusal_after_handover", vec![0], 800, 32),
+        ("refusal_after_handover", vec![1], 7000, 0),
         ("refund_after_handover", vec![0], 90, 0),
         ("refund_after_handover", vec![1], 90, 0),
         ("empty_is_free", vec![], 0, 0),

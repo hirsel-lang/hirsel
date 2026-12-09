@@ -1167,17 +1167,16 @@ impl Dfn<'_, '_> {
                         let fp = self.addr(from);
                         let src_data_32 = self.load_at(&Type::I32, &fp, 4);
                         let src_data = self.zext(&Type::I32, &src_data_32, &Type::I64);
-                        let meta_at = self.offset_word(&fp, 8);
-                        let cap_at = self.offset_word(&fp, 16);
-                        let meta = self.load_at(&Type::I64, &meta_at, 8);
-                        let src_cap = self.load_at(&Type::I64, &cap_at, 8);
+                        let meta = self.load_word(&fp, 8);
+                        let src_cap = self.load_word(&fp, 16);
                         let tag = self.bin(Binary::And, &Type::I64, &meta, &int(1));
                         let is_static = self.cmp(Predicate::Ne, &Type::I64, &tag, &int(0));
                         let heap_len = self.bin(Binary::LShr, &Type::I64, &meta, &int(1));
                         let len = self.select(&Type::I64, &is_static, &src_cap, &heap_len);
                         let empty = self.cmp(Predicate::Eq, &Type::I64, &len, &int(0));
                         let data = self.select(&Type::I64, &empty, &int(0), &src_data);
-                        (data, len, int(0))
+                        let cap = self.select(&Type::I64, &empty, &int(0), &src_cap);
+                        (data, len, cap)
                     }
                 };
                 let data_32 = self.cast(Cast::Trunc, &Type::I64, &data, &Type::I32);

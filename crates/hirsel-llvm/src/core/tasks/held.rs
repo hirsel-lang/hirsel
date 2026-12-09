@@ -70,11 +70,13 @@ impl FunctionEmitter<'_> {
                     self.native_call(
                         hirsel_core_static_frozen,
                         &[P, U],
-                        &[p(&args[0]), u(&args[2])],
+                        &[p(&args[0]), u(&args[1])],
                     )
                 } else {
-                    let token = self.cast(Cast::PtrToInt, &Type::Ptr, &args[1], &Type::I64);
-                    vec![args[0].clone(), token]
+                    vec![
+                        args[0].clone(),
+                        int(hirsel_core_layout::FROZEN_STATIC_UNCHARGED),
+                    ]
                 }
             }
             RtOp::ByteCapacity { carrier }

@@ -108,13 +108,16 @@ impl Function<'_, '_, '_> {
                         hirsel_core_static_frozen,
                         &[P, U],
                         &[P, U],
-                        &[args[0], args[2]],
+                        &[args[0], args[1]],
                     )?;
                     outputs[0] = pair[0];
                     outputs[1] = pair[1];
                 } else {
                     outputs[0] = args[0];
-                    outputs[1] = args[1];
+                    outputs[1] = self.b.ins().iconst(
+                        types::I64,
+                        hirsel_core_layout::FROZEN_STATIC_UNCHARGED as i64,
+                    );
                 }
                 2
             }
