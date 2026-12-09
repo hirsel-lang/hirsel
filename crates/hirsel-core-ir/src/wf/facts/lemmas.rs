@@ -93,6 +93,16 @@ fn spellings(a: Term, ca: Term) -> impl Iterator<Item = Term> {
     std::iter::once(a).chain((ca != a).then_some(ca))
 }
 
+/// The distinct pairs among `(a, b)`, `(ca, cb)`, `(a, cb)` and `(ca, b)`: each
+/// spelling of `a` against each spelling of `b`, without probing one pair twice.
+fn probes(a: Term, b: Term, ca: Term, cb: Term) -> impl Iterator<Item = (Term, Term)> {
+    let both = ca != a && cb != b;
+    std::iter::once((a, b))
+        .chain(((ca, cb) != (a, b)).then_some((ca, cb)))
+        .chain(both.then_some((a, cb)))
+        .chain(both.then_some((ca, b)))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BoolExpr {
     Cmp {
@@ -281,21 +291,26 @@ impl ValueFacts {
     }
 
     pub(super) fn has_ne(&self, a: Term, b: Term) -> bool {
-        let (ca, cb) = (self.canon(a), self.canon(b));
+        self.has_ne_canon(a, b, self.canon(a), self.canon(b))
+    }
+
+    /// `has_ne` with `ca` and `cb` the canonical spellings of `a` and `b`.
+    fn has_ne_canon(&self, a: Term, b: Term, ca: Term, cb: Term) -> bool {
         if let (Term::Const(x), Term::Const(y)) = (ca, cb) {
             return x != y;
         }
-        for (x, y) in [(a, b), (ca, cb), (a, cb), (ca, b)] {
+        probes(a, b, ca, cb).any(|(x, y)| {
             let pair = if x < y { (x, y) } else { (y, x) };
-            if self.ne.contains(&pair) {
-                return true;
-            }
-        }
-        false
+            self.ne.contains(&pair)
+        })
     }
 
     pub(super) fn proves_le(&self, a: Term, b: Term) -> bool {
-        let (ca, cb) = (self.canon(a), self.canon(b));
+        self.proves_le_canon(a, b, self.canon(a), self.canon(b))
+    }
+
+    /// `proves_le` with `ca` and `cb` the canonical spellings of `a` and `b`.
+    fn proves_le_canon(&self, a: Term, b: Term, ca: Term, cb: Term) -> bool {
         if ca == cb || a == b {
             return true;
         }
@@ -305,10 +320,10 @@ impl ValueFacts {
         if let (Term::Const(x), Term::Const(y)) = (ca, cb) {
             return x <= y;
         }
-        for (x, y) in [(a, b), (ca, cb), (a, cb), (ca, b)] {
-            if x == y || self.le.contains(&(x, y)) || self.lt.contains(&(x, y)) {
-                return true;
-            }
+        if probes(a, b, ca, cb)
+            .any(|(x, y)| x == y || self.le.contains(&(x, y)) || self.lt.contains(&(x, y)))
+        {
+            return true;
         }
         if let Term::Const(c) = cb {
             for x in spellings(a, ca) {
@@ -347,13 +362,10 @@ impl ValueFacts {
         if let (Term::Const(x), Term::Const(y)) = (ca, cb) {
             return x < y;
         }
-        for (x, y) in [(a, b), (ca, cb), (a, cb), (ca, b)] {
-            if self.lt.contains(&(x, y)) {
-                return true;
-            }
-            if self.proves_le(x, y) && self.has_ne(x, y) {
-                return true;
-            }
+        if probes(a, b, ca, cb)
+            .any(|(x, y)| self.lt.contains(&(x, y)) || (self.proves_le(x, y) && self.has_ne(x, y)))
+        {
+            return true;
         }
         if let Term::Const(c) = cb
             && c > 0
@@ -612,12 +624,15 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
 
         let le_snap: Vec<(Term, Term)> = facts.le.iter().copied().collect();
         for &(a, b) in &le_snap {
+            let (mut ca, mut cb) = (facts.canon(a), facts.canon(b));
             // Antisymmetry: Le(a, b) && Le(b, a) => Eq(a, b)
-            if facts.proves_le(b, a) {
-                let (ca, cb) = (facts.canon(a), facts.canon(b));
+            if facts.proves_le_canon(b, a, cb, ca) {
                 match (ca, cb) {
                     (Term::Val(v), Term::Const(k)) | (Term::Const(k), Term::Val(v)) => {
-                        changed |= facts.consts.insert(v, k) != Some(k);
+                        if facts.consts.insert(v, k) != Some(k) {
+                            changed = true;
+                            (ca, cb) = (facts.canon(a), facts.canon(b));
+                        }
                     }
                     _ if a != b => {
                         let pair = if a < b { (a, b) } else { (b, a) };
@@ -627,11 +642,10 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
                 }
             }
             // Le(a, b) && Ne(a, b) => Lt(a, b)
-            if facts.has_ne(a, b) && facts.lt.insert((a, b)) {
+            if facts.has_ne_canon(a, b, ca, cb) && facts.lt.insert((a, b)) {
                 changed = true;
             }
             // Mirror against known constants for direct comparisons.
-            let (ca, cb) = (facts.canon(a), facts.canon(b));
             if (ca, cb) != (a, b) && !(matches!(ca, Term::Const(_)) && matches!(cb, Term::Const(_)))
             {
                 changed |= facts.le.insert((ca, cb));
@@ -653,33 +667,25 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
 
         // 2. Transitivity over Le / Lt (capped to avoid blowup on large bodies).
         if facts.le.len() <= 256 {
+            // Both snapshots are sorted, so the pairs leaving `b` are one run.
             let le_all: Vec<(Term, Term)> = facts.le.iter().copied().collect();
             let lt_all: Vec<(Term, Term)> = facts.lt.iter().copied().collect();
             for &(a, b) in &le_all {
-                for &(b2, c) in &le_all {
-                    if b == b2
-                        && a != c
-                        && !(matches!(a, Term::Const(_)) && matches!(c, Term::Const(_)))
-                    {
+                for &(_, c) in leaving(&le_all, b) {
+                    if a != c && !(matches!(a, Term::Const(_)) && matches!(c, Term::Const(_))) {
                         changed |= facts.le.insert((a, c));
                     }
                 }
-                for &(b2, c) in &lt_all {
-                    if b == b2
-                        && a != c
-                        && !(matches!(a, Term::Const(_)) && matches!(c, Term::Const(_)))
-                    {
+                for &(_, c) in leaving(&lt_all, b) {
+                    if a != c && !(matches!(a, Term::Const(_)) && matches!(c, Term::Const(_))) {
                         changed |= facts.lt.insert((a, c));
                         changed |= facts.le.insert((a, c));
                     }
                 }
             }
             for &(a, b) in &lt_all {
-                for &(b2, c) in &le_all {
-                    if b == b2
-                        && a != c
-                        && !(matches!(a, Term::Const(_)) && matches!(c, Term::Const(_)))
-                    {
+                for &(_, c) in leaving(&le_all, b) {
+                    if a != c && !(matches!(a, Term::Const(_)) && matches!(c, Term::Const(_))) {
                         changed |= facts.lt.insert((a, c));
                         changed |= facts.le.insert((a, c));
                     }
@@ -823,6 +829,13 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
             break;
         }
     }
+}
+
+/// The pairs of the sorted `pairs` whose left term is `b`.
+fn leaving(pairs: &[(Term, Term)], b: Term) -> &[(Term, Term)] {
+    let start = pairs.partition_point(|&(x, _)| x < b);
+    let end = start + pairs[start..].partition_point(|&(x, _)| x == b);
+    &pairs[start..end]
 }
 
 pub(super) fn upper_const(facts: &ValueFacts, t: Term) -> Option<u64> {
