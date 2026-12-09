@@ -19,17 +19,34 @@ pub opaque type HistoryLocator: send {
     rows: Map[u64, pages.PackRef],
     chunks: List[pages.HistoryRef],
     reuse: Map[HistoryChunkKey, HistoryChunk],
-    last_pack: u64
+    last_pack: u64,
+    // Where `rows` name their packs (`pager.pack_key`).
+    home: pager.PackHome
 }
 
-pub fn empty_history_locator() -> HistoryLocator {
+pub fn empty_history_locator(take home: pager.PackHome) -> HistoryLocator {
     HistoryLocator(
         checkpoint: None,
         rows: map.new(),
         chunks: list.new(),
         reuse: map.new(),
         last_pack: 0,
+        home: take home,
     )
+}
+
+pub fn locator_home(located: HistoryLocator) -> View[pager.PackHome] in located {
+    view located.home
+}
+
+/// The Bucket name of the pack a row of `located` names, relative to
+/// `pager.at_pack_home(located.home)`.
+pub fn locator_pack_key(
+    located: HistoryLocator,
+    own: types.StoreKey,
+    pack: pages.PackRef,
+) -> Result[String, types.Failure] {
+    pager.pack_key(located.home, own, pack)
 }
 
 pub fn locator_rows(located: HistoryLocator) -> View[Map[u64, pages.PackRef]] in located {
@@ -40,8 +57,11 @@ pub fn locator_chunks(located: HistoryLocator) -> View[List[pages.HistoryRef]] i
     view located.chunks
 }
 
-pub fn locator_for_cut(refs: List[pages.PackRef]) -> Result[HistoryLocator, types.Failure] {
-    let mut located = empty_history_locator()
+pub fn locator_for_cut(
+    refs: List[pages.PackRef],
+    take home: pager.PackHome,
+) -> Result[HistoryLocator, types.Failure] {
+    let mut located = empty_history_locator(take home)
     types.capacity(map.try_reserve(mut located.rows, list.len(refs)))?
     for item in refs {
         map.insert(mut located.rows, item.seq, item)
@@ -126,13 +146,23 @@ pub fn history_locate_name(raw: Bytes, depth: u8, i: u64) -> pages.HistoryRef {
 }
 
 // I-4 and I-5 (STORE-FORMAT LOCATE): a depth-0 row names a nonzero writer, and an
-// own-prefix Store's rows name only itself. I-2 bounds the epoch of its own rows.
-pub fn history_pack_row_valid(pack: pages.PackRef, id: types.StoreKey, epoch: u64) -> bool {
+// `Own` Store's rows name only itself. I-2 bounds the epoch of its own rows only.
+pub fn history_pack_row_valid(
+    pack: pages.PackRef,
+    id: types.StoreKey,
+    epoch: u64,
+    home: pager.PackHome,
+) -> bool {
+    let own = types.same(pack.writer.hi, pack.writer.lo, id.hi, id.lo)
+    let pooled = match home {
+        Own => false,
+        Pool(_) => true,
+    }
     !types.same(pack.writer.hi, pack.writer.lo, 0, 0)
-        && types.same(pack.writer.hi, pack.writer.lo, id.hi, id.lo)
+        && (own || pooled)
         && pack.seq != 0
         && pack.epoch != 0
-        && pack.epoch <= epoch
+        && (!own || pack.epoch <= epoch)
         && pack.len >= 72
 }
 
@@ -153,7 +183,7 @@ fn history_locator_rows(
         if depth == 0 {
             let pack = history_locate_pack(raw, i * width)
             // I-1: seq is unique and strictly ascending across every writer.
-            if !history_pack_row_valid(pack, id, checkpoint_ref.epoch)
+            if !history_pack_row_valid(pack, id, checkpoint_ref.epoch, located.home)
                 || pack.seq <= located.last_pack {
                 return Error(format.disk_fault(file, i * width, Malformed))
             }
@@ -241,8 +271,17 @@ pub fn history_locator(
     mark: HistoryMark,
     raw: Bytes,
     deadline: u64,
+    take home: pager.PackHome,
 ) -> Result[HistoryLocator, types.Failure] waits {
-    history_locator_at(mut client, head.store, head.checkpoint, mark, raw, StepUntil(deadline))
+    history_locator_at(
+        mut client,
+        head.store,
+        head.checkpoint,
+        mark,
+        raw,
+        StepUntil(deadline),
+        take home,
+    )
 }
 
 pub fn history_locator_at(
@@ -252,6 +291,7 @@ pub fn history_locator_at(
     mark: HistoryMark,
     raw: Bytes,
     budget: RequestBudget,
+    take home: pager.PackHome,
 ) -> Result[HistoryLocator, types.Failure] waits {
     history_locator_admitted(
         mut client,
@@ -260,6 +300,7 @@ pub fn history_locator_at(
         mark,
         raw,
         budget,
+        take home,
         scoped fn(_size: u64) -> Result[(), types.Failure] {
             Ok(())
         },
@@ -273,10 +314,11 @@ pub fn history_locator_admitted(
     mark: HistoryMark,
     raw: Bytes,
     budget: RequestBudget,
+    take home: pager.PackHome,
     admit: scoped fn(u64) -> Result[(), types.Failure],
 ) -> Result[HistoryLocator, types.Failure] waits {
     admit(64)?
-    let mut state = empty_history_locator()
+    let mut state = empty_history_locator(take home)
     state.checkpoint = Some(checkpoint)
     let file = history_read_key("e-", checkpoint)?
     history_locator_rows(
@@ -306,10 +348,18 @@ pub type ObjectPackRead {
     deadline: u64,
     admitted_base: Option[HistoryOpenBase],
     stream_root: Option[String],
-    cache: Option[pager.ObjectsCache]
+    cache: Option[pager.ObjectsCache],
+    // The offered pack home until the open admits a head, then the recorded one.
+    home: pager.PackHome
 }
 
-pub fn history_reader(take client: s3.Client, deadline: u64) -> ObjectPackRead {
+/// A reader at `home`: the offer until an open admits the recorded home. A
+/// genesis records the offer, so its first cut uploads at the same home.
+pub fn history_reader(
+    take client: s3.Client,
+    deadline: u64,
+    take home: pager.PackHome,
+) -> ObjectPackRead {
     ObjectPackRead(
         following: false,
         last_domain: 0,
@@ -319,11 +369,12 @@ pub fn history_reader(take client: s3.Client, deadline: u64) -> ObjectPackRead {
         writer_claim: false,
         authority_kind: 1,
         client: take client,
-        locator: empty_history_locator(),
+        locator: empty_history_locator(clone(home)),
         deadline,
         admitted_base: None,
         stream_root: None,
         cache: None,
+        home: take home,
     )
 }
 
@@ -340,7 +391,9 @@ pub fn history_list_page(
         return Error(format.disk_fault(file, ptr.offset, Dangling(ptr.stamp)))
     }
     let item = pages.pack_history_ref(pack)
-    let path = history_read_key("p-", item)?
+    let path = locator_pack_key(locator, id, pack)?
+    // I-3: a pack's frames bind to the writer its row names.
+    let writer = pack.writer
     let width: u64 = int.widen(ptr.len)
     if width > manifest.PAGE_LIMIT
         || ptr.offset < 72
@@ -351,7 +404,7 @@ pub fn history_list_page(
     let (lo, hi) = (ptr.offset, ptr.offset + 16 + width)
     if let Some(mut local) = cache {
         if let Some(take cached) = pager.pack_cache_read_range(mut local, item, lo, hi) {
-            if let Ok(take image) = manifest.decode_list_page(path, id, ptr, take cached) {
+            if let Ok(take image) = manifest.decode_list_page(path, writer, ptr, take cached) {
                 return Ok((take path, take image))
             }
             pager.pack_cache_discard_range(mut local, item, lo, hi)
@@ -360,16 +413,25 @@ pub fn history_list_page(
         let wlo = pager.tiered_tile(item.len, lo / pager.TIERED_GET_MIN).lo
         let whi = pager.tiered_tile(item.len, (hi - 1) / pager.TIERED_GET_MIN).hi
         let mut window = manifest.disk_read_buffer(whi - wlo)?
-        history_range(mut client, path, item, wlo, whi, mut window, deadline)?
+        pack_range(mut client, locator.home, path, item, wlo, whi, mut window, deadline)?
         let mut raw = manifest.disk_read_buffer(16 + width)?
         list.append(mut raw, list.slice(window, lo - wlo, hi - wlo))
-        let image = manifest.decode_list_page(path, id, ptr, take raw)?
+        let image = manifest.decode_list_page(path, writer, ptr, take raw)?
         let _ = pager.pack_cache_write_range(mut local, item, wlo, window)
         return Ok((take path, take image))
     }
     let mut raw = manifest.disk_read_buffer(16 + width)?
-    history_range(mut client, path, item, ptr.offset, ptr.offset + 16 + width, mut raw, deadline)?
-    let image = manifest.decode_list_page(path, id, ptr, take raw)?
+    pack_range(
+        mut client,
+        locator.home,
+        path,
+        item,
+        ptr.offset,
+        ptr.offset + 16 + width,
+        mut raw,
+        deadline,
+    )?
+    let image = manifest.decode_list_page(path, writer, ptr, take raw)?
     Ok((take path, take image))
 }
 

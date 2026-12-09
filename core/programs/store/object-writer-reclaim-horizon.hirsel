@@ -19,6 +19,8 @@ pub type HorizonScope {
     h_generation: u64,
     h_next_pack: u64,
     h_reach: Map[String, ()],
+    // The Store's pack home: a `Pool` Store's packs are never selected (D-24).
+    home: pager.PackHome,
     // False when h's entry, MANIFEST or locator could not be read: h is
     // retained, so the pass treats it as an unreadable neighbour.
     h_read: bool
@@ -104,6 +106,7 @@ fn horizon_base_read(
     h: pages.HistoryRef,
     mut reach: Map[String, ()],
     deadline: u64,
+    home: pager.PackHome,
 ) -> Result[(u64, u64, u64), types.Failure] waits {
     let path = history.history_read_key("e-", h)?
     let raw = history.history_read_object(mut client, path, h, deadline)?
@@ -112,7 +115,7 @@ fn horizon_base_read(
             history.history_read_mark(path, at.store, h, raw)
         },
     )?
-    live_reclaim_checkpoint(mut client, at, h, h_mark, raw, mut reach, deadline)?
+    live_reclaim_checkpoint(mut client, at, h, h_mark, raw, mut reach, deadline, home)?
     let loaded = history.history_read_manifest(mut client, at.store, h_mark, h.seq, deadline)?
     Ok((h.seq, h_mark.manifest.seq, loaded.next_pack))
 }
@@ -123,6 +126,7 @@ pub fn horizon_scope(
     mark: history.HistoryMark,
     take record: manifest.HorizonRecord,
     deadline: u64,
+    take home: pager.PackHome,
 ) -> Result[HorizonScope, types.Failure] waits {
     let horizon = manifest.horizon_of(at.floor, record.from)
     let found = if horizon == at.checkpoint.seq {
@@ -139,7 +143,7 @@ pub fn horizon_scope(
     let mut frontier = (0u64, 0u64, 0u64)
     let mut h_read = false
     if let Some(h) = found {
-        if let Ok(read) = horizon_base_read(mut client, at, h, mut reach, deadline) {
+        if let Ok(read) = horizon_base_read(mut client, at, h, mut reach, deadline, home) {
             frontier = read
             h_read = true
         }
@@ -158,6 +162,7 @@ pub fn horizon_scope(
         h_generation,
         h_next_pack,
         h_reach: take reach,
+        home: take home,
         h_read,
     ))
 }
@@ -290,11 +295,16 @@ fn horizon_walk(
                 history.history_locate_pack(raw, at),
                 scope.head.store,
                 scope.head.checkpoint.epoch,
+                scope.home,
             ) {
             return Error(format.disk_fault("locator", at, Malformed))
         }
         if item.seq == 0 || item.epoch == 0 || item.len < 72 {
             return Error(format.disk_fault("locator", at, Malformed))
+        }
+        // D-24: a pooled pack is never deleted; its chunk is the Store's own.
+        if depth == 0 && pager.pack_home_pooled(scope.home) {
+            continue
         }
         let lead = if depth == 0 {
             "p-"
@@ -391,7 +401,7 @@ fn horizon_decider_names(
         return Ok(())
     }
     let mut names: Map[String, ()] = map.new()
-    retained_checkpoint_names(mut client, scope.head, item, mut names, deadline)?
+    retained_checkpoint_names(mut client, scope.head, item, mut names, deadline, scope.home)?
     types.capacity(map.try_reserve(mut deciders, 1))?
     map.insert(mut deciders, item.seq, take names)
     Ok(())
@@ -655,6 +665,10 @@ fn horizon_entry_packs(
         }
         at = frame.end
     }
+    // D-24: a pooled Store's direct packs live in the pool and are never deleted.
+    if pager.pack_home_pooled(scope.home) {
+        return Ok(())
+    }
     for place in places {
         let name = history.history_read_key("p-", place)?
         if horizon_debris(pass, scope, name) {
@@ -812,6 +826,9 @@ pub fn horizon_reclaim_select(
     if !stopped {
         let leads = ["m-", "l-", "p-", "i-"]
         for k in 0 .. manifest.HORIZON_SWEEPS {
+            if leads[k] == "p-" && pager.pack_home_pooled(scope.home) {
+                continue
+            }
             let from = sweeps[k]
             let next = horizon_debris_page(
                 mut lane,

@@ -800,3 +800,138 @@ fn test_overlay_delta_is_the_net_change(c: Clock, r: Random) -> Result[(), Error
     assert(ov_refused(export_delta(base)))
     Ok(())
 }
+
+// D-33 and D-31 on a Bucket Place. A `Pool` Store uploads every pack as
+// `<root><writer_hex32>/p-…` and none under its own prefix; its AUTHORITY
+// records the root, so a reopen offered another root or none is `Foreign`, and
+// one offered the recorded root reads its rows back from the pool. A recorded
+// `Own` Store offered a root stays `Own`. Wrong implementations caught: cut
+// uploads that ignore the home, a genesis that records the offer but writes
+// under the prefix, an open that adopts the offered home, and an open that
+// accepts a recorded `Pool` Store without its root.
+@test
+fn test_pool_home_names_packs_and_fixes_the_root(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), DeployError] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(124590))
+    let mut db = deploy_result(pool_law_open(sim, tasks, r, 30, "place/", true, Some("pool/")))?
+    let rows = deploy_result(bucket_law_rows_table(mut db))?
+    deploy_result(b6_put_at(mut db, rows, 1, b"pooled", B6_T0 + 1000))?
+    deploy_result(bucket_law_checkpoint(mut db))?
+    deploy_result(close(take db))?
+    let mut root = deploy_result(stream_service_client(sim, tasks, 39, "", "us-east-1"))?
+    let due = s3.deadline_after_ms(root, DF_OP_MS)
+    let mut members: List[s3.Entry] = list.new()
+    deploy_result(pool_law_list(mut root, mut members, "pool/", due))?
+    if list.len(members) == 0 {
+        fail("a Pool Store's cut wrote no pack under its root")
+    }
+    for member in members {
+        let mut name = string.new()
+        s3.push_key(mut name, member.key)
+        // "pool/" + 32 hex + "/p-": the writer directory is the Store's id.
+        let raw = string.as_bytes(name)
+        if list.len(raw) < 40 || raw[37] != 0x2f || raw[38] != 0x70 || raw[39] != 0x2d {
+            fail("a pool pack is not named <root><writer_hex32>/p-")
+        }
+    }
+    deploy_result(pool_law_list(mut root, mut members, "place/p-", due))?
+    if list.len(members) != 0 {
+        fail("a Pool Store wrote a pack under its own prefix")
+    }
+    let offers: List[Option[String]] = [Some("other/"), None]
+    for offer in offers {
+        match pool_law_open(sim, tasks, r, 31, "place/", false, offer) {
+            Error(Foreign) => (),
+            Ok(take wrong) => {
+                let _ = close(take wrong)
+                fail("a Pool Store opened without its recorded root")
+            },
+            Error(take e) => return Error(Store(take e)),
+        }
+    }
+    let mut back = deploy_result(pool_law_open(sim, tasks, r, 32, "place/", false, Some("pool/")))?
+    let again = deploy_result(bucket_law_rows_table(mut back))?
+    let seen = deploy_result(b6_capture_scan(back, again))?
+    if list.len(seen) != 1 || seen[0].1 != b"pooled" {
+        fail("a reopened Pool Store did not read its rows from the pool")
+    }
+    deploy_result(close(take back))?
+    // A recorded `Own` Store keeps its packs under its prefix whatever it is offered.
+    let mut own = deploy_result(pool_law_open(sim, tasks, r, 33, "own/", true, None))?
+    let own_rows = deploy_result(bucket_law_rows_table(mut own))?
+    deploy_result(b6_put_at(mut own, own_rows, 1, b"own", B6_T0 + 1000))?
+    deploy_result(close(take own))?
+    let mut offered = deploy_result(pool_law_open(
+        sim,
+        tasks,
+        r,
+        34,
+        "own/",
+        false,
+        Some("pool2/"),
+    ))?
+    let offered_rows = deploy_result(bucket_law_rows_table(mut offered))?
+    deploy_result(b6_put_at(mut offered, offered_rows, 2, b"still own", B6_T0 + 2000))?
+    deploy_result(bucket_law_checkpoint(mut offered))?
+    deploy_result(close(take offered))?
+    deploy_result(pool_law_list(mut root, mut members, "pool2/", due))?
+    if list.len(members) != 0 {
+        fail("a recorded Own Store adopted an offered pool root")
+    }
+    deploy_result(pool_law_list(mut root, mut members, "own/p-", due))?
+    if list.len(members) == 0 {
+        fail("a recorded Own Store wrote no pack under its prefix")
+    }
+    let _ = take root
+    let _ = s3.bucket.finish(take sim)
+    Ok(())
+}
+
+fn pool_law_list(
+    mut root: s3.Client,
+    mut members: List[s3.Entry],
+    prefix: String,
+    due: u64,
+) -> Result[(), Error] waits {
+    list.clear(mut members)
+    let page = s3.list(mut root, mut members, prefix, "", s3.LIST_PAGE_MAX, due)
+    let _ = page ?=> |problem| Remote(problem)
+    Ok(())
+}
+
+fn pool_law_open(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+    host_id: u64,
+    prefix: String,
+    create: bool,
+    pool: Option[String],
+) -> Result[Db, Error] waits {
+    let client = stream_service_client(sim, tasks, host_id, prefix, "us-east-1")?
+    let signed = with_checkpoint_signer(
+        object_authority(take client, "bucket", DF_OP_MS),
+        b6_checkpoint_sign(b6_rfc8032_test1()),
+    )
+    let auth = match pool {
+        Some(root) => with_pack_pool(take signed, root)?,
+        None => take signed,
+    }
+    let mut supplied = default_settings()
+    supplied.create = Some(create)
+    supplied.group_bytes = Some(65536)
+    supplied.group_commits = Some(1)
+    supplied.head_poll_ms = Some(10000)
+    supplied.compact_permille = Some(0)
+    let mut options = writer_opening(Bucket(Lanes(bucket_law_lanes(0))), 2147483648, take supplied)
+    if !create {
+        options.claim_auth = Some(bucket_law_adopt_auth())
+    }
+    match open_authority(tasks, take auth, sim.time, r, options) {
+        Ok(take db) => Ok(take db),
+        Error(Refusal(error: take problem, ..)) => Error(take problem),
+    }
+}

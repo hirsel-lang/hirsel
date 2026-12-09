@@ -11,6 +11,7 @@ fn bucket_test_m2_head_vectors() -> Result[(), Error] {
             prefix: "",
             style: Path,
         ),
+        Own,
         "bucket",
     )
     let payload = failure_result_from_rep(history.history_config_bytes(config))?
@@ -160,17 +161,37 @@ fn bucket_test_m2_head_vectors() -> Result[(), Error] {
         _ => fail("unknown authority style"),
     }
     // Format 23 AUTHORITY `pack_home` follows the prefix: style (1) + endpoint
-    // (2 + 24) + region (2 + 9) + bucket (2 + 6) + prefix (2 + 0) = byte 48.
-    // Only 0 (`Own`) is defined.
-    let mut bad_home = failure_result_from_rep(types.copied(payload))?
-    if bad_home[48] != 0u8 {
-        fail("AUTHORITY has no Own pack_home after its prefix")
+    // (2 + 24) + region (2 + 9) + bucket (2 + 6) = byte 46 holds the prefix's
+    // u16 length (0 here), and byte 48 is `pack_home`. Each vector below sets the
+    // prefix to "s/" and spells pack_home by hand: 1 is `Pool`, then a u16 root.
+    if payload[46] != 0u8 || payload[47] != 0u8 || payload[48] != 0u8 {
+        fail("AUTHORITY has no empty prefix and Own pack_home at byte 46")
     }
-    bad_home[48] = 1u8
-    failure_result_from_rep(history.history_encode_head(mut raw, first, bad_home))?
-    match failure_result_from_rep(history.history_decode_head(raw)) {
-        Error(Corrupt(Fault(file: f, offset: 224, why: Malformed))) if f == "head" => (),
-        _ => fail("a pack_home other than Own"),
+    let malformed: List[
+        (Bytes, String),
+    ] = [
+        (b"\x02\x00s/\x02", "pack_home byte 2"),
+        (b"\x02\x00s/\x01\x00\x00", "an empty pool root"),
+        (b"\x02\x00s/\x01\x04\x00pool", "a pool root without a trailing /"),
+        (b"\x02\x00s/\x01\x04\x00s/x/", "a pool root inside the Store prefix"),
+        (b"\x04\x00s/a/\x01\x02\x00s/", "a pool root the Store prefix lies inside"),
+    ]
+    for (spliced, why) in malformed {
+        let vector = home_vector(payload, spliced)?
+        failure_result_from_rep(history.history_encode_head(mut raw, first, vector))?
+        match failure_result_from_rep(history.history_decode_head(raw)) {
+            Error(Corrupt(Fault(file: f, offset: 224, why: Malformed))) if f == "head" => (),
+            _ => fail(clone(why)),
+        }
+    }
+    let pooled = home_vector(payload, b"\x02\x00s/\x01\x05\x00pool/")?
+    failure_result_from_rep(history.history_encode_head(mut raw, first, pooled))?
+    let read = failure_result_from_rep(history.history_decode_head(raw))?
+    let Pool(root) = clone(read.config.home) else {
+        fail("a Pool pack_home did not decode as Pool")
+    }
+    if root != "pool/" || read.config.place.prefix != "s/" {
+        fail("a Pool pack_home did not decode its root beside the prefix")
     }
     // Unknown MUST=1 frame kind 0x0050 in a current-format head is refused Unsupported(0x0050).
     let ctx1 = format.DiskContext(store: first.store, role: 7, seq: first.entry.seq)
@@ -185,6 +206,15 @@ fn bucket_test_m2_head_vectors() -> Result[(), Error] {
     }
 }
 
+// `payload` with its prefix length and pack_home byte (46..49) replaced.
+fn home_vector(payload: Bytes, spliced: Bytes) -> Result[Bytes, Error] {
+    let mut out: Bytes = list.with_capacity(list.len(payload) + list.len(spliced))
+    list.append(mut out, list.slice(payload, 0, 46))
+    list.append(mut out, spliced)
+    list.append(mut out, list.slice(payload, 49, list.len(payload)))
+    Ok(take out)
+}
+
 @test
 fn bucket_tombstone_reseals_authority(c: Clock, tasks: Tasks) -> Result[(), Error] waits {
     let sim = s3.bucket.start(tasks, c, s3.bucket.spec(30217));
@@ -196,7 +226,7 @@ fn bucket_tombstone_reseals_authority(c: Clock, tasks: Tasks) -> Result[(), Erro
 fn bucket_tombstone_wire(sim: s3.bucket.Bucket, tasks: Tasks) -> Result[(), Error] waits {
     let mut client = stream_service_client(sim, tasks, 60, "pA/", "us-east-1")?
     let payload = failure_result_from_rep(history.history_config_bytes(
-        history.object_history_config(s3.bucket_config(client), "primary-copy"),
+        history.object_history_config(s3.bucket_config(client), Own, "primary-copy"),
     ))?
     let store = types.StoreKey(hi: 9, lo: 10)
     let entry = pages.HistoryRef(seq: 13, epoch: 1, len: 189, digest: 0x2701)
@@ -286,10 +316,12 @@ fn bucket_tombstone_wire(sim: s3.bucket.Bucket, tasks: Tasks) -> Result[(), Erro
     fail("trailing bytes supplied terminal evidence")
 }
 
-// §12.11.2: the largest valid head is 72 + 152 + (16 + 4,281) + (16 + 526)
-// + (16 + 49) = 5,128 bytes, derived from the field limits by hand. It is
+// §12.11.2: the largest valid head is 72 + 152 + (16 + 5,308) + (16 + 526)
+// + (16 + 49) = 6,155 bytes, derived from the field limits by hand: the widest
+// AUTHORITY is 1 + 2,050 + 66 + 65 + 1,026 + (1 + 2 + 1,024) + 1 + 16 × 67,
+// a `Pool` pack_home with a 1,024-byte root. It is
 // encoded in, and read through, a holder's own head buffers (§12.9). Open
-// refuses a head one byte longer, and one longer than the 5,168-byte buffer,
+// refuses a head one byte longer, and one longer than the 6,192-byte buffer,
 // with Corrupt(Malformed) at offset 0.
 @test
 fn bucket_test_head_bound(c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
@@ -324,6 +356,8 @@ fn bucket_head_bound(r: Random, tasks: Tasks, s: s3.bucket.Bucket) -> Result[(),
     for lead in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"] {
         list.push(mut names, bound_text(lead, 64))
     }
+    let mut root = bound_text("q", 1023)
+    string.push(mut root, "/")
     let config = history.HistoryConfig(
         place: s3.Bucket(
             endpoint: bound_text("h", 2048),
@@ -332,11 +366,12 @@ fn bucket_head_bound(r: Random, tasks: Tasks, s: s3.bucket.Bucket) -> Result[(),
             prefix: bound_text("p", 1024),
             style: Path,
         ),
+        home: Pool(take root),
         levels: take names,
     )
     let payload = failure_result_from_rep(history.history_config_bytes(config))?
-    if list.len(payload) != 4281 {
-        fail("the widest AUTHORITY payload is not 4,281 bytes")
+    if list.len(payload) != 5308 {
+        fail("the widest AUTHORITY payload is not 5,308 bytes")
     }
     let store = types.StoreKey(hi: 30426, lo: 1)
     let head = history.HistoryHead(
@@ -362,8 +397,8 @@ fn bucket_head_bound(r: Random, tasks: Tasks, s: s3.bucket.Bucket) -> Result[(),
         payload,
         Some(attach),
     ))?
-    if list.len(written.body) != 5128 {
-        fail("the largest valid head is not 5,128 bytes")
+    if list.len(written.body) != 6155 {
+        fail("the largest valid head is not 6,155 bytes")
     }
     let mut client = bucket_law_client_with(s, tasks, "s3.test", 2, true)?
     let due = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
@@ -385,10 +420,10 @@ fn bucket_head_bound(r: Random, tasks: Tasks, s: s3.bucket.Bucket) -> Result[(),
     if list.len(back.sealed) != 8 || option.is_none(capture.head.origin) {
         fail("the largest head did not read back whole")
     }
-    for over in [5129u64, 5169u64] {
+    for over in [6156u64, 6193u64] {
         let mut longer: Bytes = list.with_capacity(over)
         list.append(mut longer, written.body)
-        list.fill(mut longer, over - 5128, 0u8)
+        list.fill(mut longer, over - 6155, 0u8)
         let (planted, _) = s3.store(mut client, "head", take longer, due)
         let _ = planted ?=> |problem| Remote(problem)
         let authority = bucket_law_authority(s, tasks, "s3.test", 3 + over)?
@@ -415,7 +450,7 @@ fn checkpoint_floor_is_derived_from_retained_rows(
     let mut client = bucket_law_client_with(sim, tasks, "s3.test", 1, true)?
     let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
     let authority = failure_result_from_rep(history.history_config_bytes(
-        history.object_history_config(s3.bucket_config(client), "bucket"),
+        history.object_history_config(s3.bucket_config(client), Own, "bucket"),
     ))?
     let store = store_key_to_rep(StoreId(hi: 2, lo: 7))
     let ten = pages.HistoryRef(seq: 10, epoch: 1, len: 229, digest: 10)
@@ -603,7 +638,7 @@ fn reseal_head_origin_payload(
 fn claim_origin_encodes_only_canonical_receipts(c: Clock, tasks: Tasks) -> Result[(), Error] waits {
     let sim = s3.bucket.start(tasks, c, s3.bucket.spec(30545))
     let mut client = bucket_law_client_with(sim, tasks, "s3.test", 1, true)?
-    let config = history.object_history_config(s3.bucket_config(client), "bucket")
+    let config = history.object_history_config(s3.bucket_config(client), Own, "bucket")
     let payload = failure_result_from_rep(history.history_config_bytes(config))?
     let store = store_key_to_rep(StoreId(hi: 9, lo: 10))
     let holder = types.StoreKey(hi: 1, lo: 2)
@@ -773,5 +808,51 @@ fn claim_origin_encodes_only_canonical_receipts(c: Clock, tasks: Tasks) -> Resul
     }
     let _ = take client
     let _ = bucket_law_finish(take sim)
+    Ok(())
+}
+
+// D-31 pack names, hand-spelled from STORE-FORMAT's `p-<seq20>-<epoch20>-<digest16>`
+// and the `<writer_hex32>/` pool directory. `Own` names only the Store's own
+// packs (I-5) and `Pool` refuses a zero writer; a LOCATE row naming another
+// writer is valid only in a `Pool` Store. Wrong implementations caught: a pool
+// name without its writer directory or with the hex halves swapped, an `Own`
+// name for a foreign pack, and an `Own` Store accepting a foreign row.
+@test
+fn bucket_test_pack_key_vectors() -> Result[(), Error] {
+    let own = types.StoreKey(hi: 9, lo: 10)
+    let other = types.StoreKey(hi: 0x0a, lo: 0x0b)
+    let mine = pages.PackRef(writer: own, seq: 3, epoch: 4, len: 189, digest: 0x2702)
+    let theirs = pages.PackRef(writer: other, seq: 3, epoch: 4, len: 189, digest: 0x2702)
+    let zero = pages.PackRef(
+        writer: types.StoreKey(hi: 0, lo: 0),
+        seq: 3,
+        epoch: 4,
+        len: 189,
+        digest: 0x2702,
+    )
+    let name = "p-00000000000000000003-00000000000000000004-0000000000002702"
+    if failure_result_from_rep(pager.pack_key(Own, own, mine))? != name {
+        fail("an Own pack name is not p-<seq>-<epoch>-<digest>")
+    }
+    let pooled = failure_result_from_rep(pager.pack_key(Pool("pool/"), own, theirs))?
+    if pooled
+        != "000000000000000a000000000000000b/p-00000000000000000003-00000000000000000004-0000000000002702" {
+        fail("a Pool pack name is not <writer_hex32>/p-…")
+    }
+    let Error(
+        Corrupt(Fault(why: Malformed, ..)),
+    ) = failure_result_from_rep(pager.pack_key(Own, own, theirs)) else {
+        fail("an Own Store named another writer's pack")
+    }
+    let Error(
+        Corrupt(Fault(why: Malformed, ..)),
+    ) = failure_result_from_rep(pager.pack_key(Pool("pool/"), own, zero)) else {
+        fail("a Pool Store named a zero writer's pack")
+    }
+    if history.history_pack_row_valid(theirs, own, 4, Own)
+        || !history.history_pack_row_valid(theirs, own, 4, Pool("pool/"))
+        || history.history_pack_row_valid(zero, own, 4, Pool("pool/")) {
+        fail("LOCATE row validity does not follow the Store's home")
+    }
     Ok(())
 }

@@ -8,46 +8,54 @@ fn history_check_list_pack(
     next_stamp: u64,
     offsets: List[u64],
 ) -> Result[pages.PagePack, types.Failure] waits {
-    let item = pages
-        .pack_history_ref(clone(option.unwrap(map.get(history.locator_rows(locator), seq))))
-    let path = history.history_read_key("p-", item)?
+    let row = clone(option.unwrap(map.get(history.locator_rows(locator), seq)))
+    let path = history.locator_pack_key(locator, id, row)?
+    // I-3: a pack's frames bind to the writer its row names.
+    let writer = row.writer
+    let item = pages.pack_history_ref(row)
     let mut stream = history.history_pack_stream(item)?
-    let Some(take local) = replace(mut cache, None) else {
-        return history.history_scan_list_pack(
-            mut client,
-            deadline,
-            path,
-            mut stream,
-            id,
-            next_stamp,
-            offsets,
-        )
-    }
-    history.pack_stream_attach(mut stream, take local)
-    let mut checked = history.history_scan_list_pack(
+    pager.at_pack_home(
         mut client,
-        deadline,
-        path,
-        mut stream,
-        id,
-        next_stamp,
-        offsets,
+        history.locator_home(locator),
+        scoped fn(mut c: s3.Client) -> Result[pages.PagePack, types.Failure] waits {
+            let Some(take local) = replace(mut cache, None) else {
+                return history.history_scan_list_pack(
+                    mut c,
+                    deadline,
+                    path,
+                    mut stream,
+                    writer,
+                    next_stamp,
+                    offsets,
+                )
+            }
+            history.pack_stream_attach(mut stream, take local)
+            let mut checked = history.history_scan_list_pack(
+                mut c,
+                deadline,
+                path,
+                mut stream,
+                writer,
+                next_stamp,
+                offsets,
+            )
+            // Slab bytes that fail are a miss: only the bucket's bytes are judged.
+            if history.pack_stream_tiled(stream) && result.is_err(view checked) {
+                history.pack_stream_refetch(mut stream)
+                checked = history.history_scan_list_pack(
+                    mut c,
+                    deadline,
+                    path,
+                    mut stream,
+                    writer,
+                    next_stamp,
+                    offsets,
+                )
+            }
+            cache = history.pack_stream_detach(mut stream, result.is_ok(view checked))
+            take checked
+        },
     )
-    // Slab bytes that fail are a miss: only the bucket's bytes are judged.
-    if history.pack_stream_tiled(stream) && result.is_err(view checked) {
-        history.pack_stream_refetch(mut stream)
-        checked = history.history_scan_list_pack(
-            mut client,
-            deadline,
-            path,
-            mut stream,
-            id,
-            next_stamp,
-            offsets,
-        )
-    }
-    cache = history.pack_stream_detach(mut stream, result.is_ok(view checked))
-    take checked
 }
 
 pub fn history_load_data_pack(
@@ -60,9 +68,11 @@ pub fn history_load_data_pack(
     pack: pages.PagePack,
     next_stamp: u64,
 ) -> Result[(String, manifest.LoadedPack), types.Failure] waits {
-    let item = pages
-        .pack_history_ref(clone(option.unwrap(map.get(history.locator_rows(locator), seq))))
-    let name = history.history_read_key("p-", item)?
+    let row = clone(option.unwrap(map.get(history.locator_rows(locator), seq)))
+    let name = history.locator_pack_key(locator, id, row)?
+    // I-3: a pack's frames bind to the writer its row names.
+    let writer = row.writer
+    let item = pages.pack_history_ref(row)
     let frame_room = if pack.class == 0 {
         manifest.PAGE_LIMIT
     } else {
@@ -72,17 +82,26 @@ pub fn history_load_data_pack(
     if item.len > 72 + rows * (16 + frame_room) + manifest.UNKNOWN_ROOM {
         return Error(Corrupt(types.FaultRep(file: take name, offset: 0, why: Malformed)))
     }
-    let (take raw, verified) = match cache {
-        Some(mut local) if pager.pack_cache_fits(local, item) => {
-            let mut bytes_in = manifest.disk_read_buffer(item.len)?
-            history_read_pack(mut client, name, item, mut local, mut bytes_in, deadline)?
-            (take bytes_in, true)
+    let (
+        take raw,
+        verified,
+    ) = pager.at_pack_home(
+        mut client,
+        history.locator_home(locator),
+        scoped fn(mut c: s3.Client) -> Result[(Bytes, bool), types.Failure] waits {
+            match cache {
+                Some(mut local) if pager.pack_cache_fits(local, item) => {
+                    let mut bytes_in = manifest.disk_read_buffer(item.len)?
+                    history_read_pack(mut c, name, item, mut local, mut bytes_in, deadline)?
+                    Ok((take bytes_in, true))
+                },
+                _ => Ok((history.history_read_object(mut c, name, item, deadline)?, false)),
+            }
         },
-        _ => (history.history_read_object(mut client, name, item, deadline)?, false),
-    }
+    )?
     let payloads = manifest.disk_allocation(
         scoped fn() -> Result[Map[u64, format.DiskFrame], types.Failure] {
-            let ctx = history.history_object_context(name, id, 3, item, raw)?
+            let ctx = history.history_object_context(name, writer, 3, item, raw)?
             if !verified {
                 history.history_object_digest(name, item, raw)?
             }
@@ -372,6 +391,7 @@ pub fn history_open_checkpoint(
         mark,
         checkpoint_data,
         source.deadline,
+        clone(source.home),
     )?
     let name = history.history_read_key("m-", mark.manifest)?
     let cache = history.pack_cache_directory(source.cache)
@@ -421,13 +441,14 @@ pub fn history_open_checkpoint(
 pub fn check_paused_checkpoint(mut lane: ObjectJournalSession) -> Result[(), types.Failure] waits {
     let head = paused_head(lane)
     let deadline = paused_deadline(lane)
-    teardown_validate_bucket_checkpoint(mut lane.client, head, deadline)
+    teardown_validate_bucket_checkpoint(mut lane.client, head, deadline, clone(lane.home))
 }
 
 pub fn teardown_validate_bucket_checkpoint(
     mut client: s3.Client,
     head: history.HistoryHead,
     deadline: u64,
+    take home: pager.PackHome,
 ) -> Result[(), types.Failure] waits {
     if head.checkpoint.seq == 0 {
         return Ok(())
@@ -440,7 +461,14 @@ pub fn teardown_validate_bucket_checkpoint(
         head.checkpoint.seq,
         deadline,
     )?
-    let locator = history.history_locator(mut client, head, mark, checkpoint_data, deadline)?
+    let locator = history.history_locator(
+        mut client,
+        head,
+        mark,
+        checkpoint_data,
+        deadline,
+        take home,
+    )?
     let name = history.history_read_key("m-", mark.manifest)?
     let _ = validate_bucket_graph(
         mut client,

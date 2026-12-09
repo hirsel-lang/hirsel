@@ -147,6 +147,20 @@ pub fn live_reclaim_name(
     Ok(())
 }
 
+// A pack's live name is its `pack_key`: an `Own` Store's names match its listing;
+// a `Pool` Store's never do, so reclaim never deletes a pool pack (D-24).
+pub fn live_reclaim_pack(
+    mut live_bytes: Map[String, ()],
+    located: history.HistoryLocator,
+    own: types.StoreKey,
+    pack: pages.PackRef,
+) -> Result[(), types.Failure] {
+    let name = history.locator_pack_key(located, own, pack)?
+    types.capacity(map.try_reserve(mut live_bytes, 1))?
+    map.insert(mut live_bytes, take name, ())
+    Ok(())
+}
+
 fn live_reclaim_checkpoint(
     mut client: s3.Client,
     captured: history.HistoryHead,
@@ -155,16 +169,17 @@ fn live_reclaim_checkpoint(
     raw: Bytes,
     mut live_bytes: Map[String, ()],
     deadline: u64,
+    home: pager.PackHome,
 ) -> Result[(), types.Failure] waits {
     let mut at = captured
     at.checkpoint = reference
-    let located = history.history_locator(mut client, at, mark, raw, deadline)?
+    let located = history.history_locator(mut client, at, mark, raw, deadline, clone(home))?
     live_reclaim_name(mut live_bytes, "m-", mark.manifest)?
     for item in history.locator_chunks(located) {
         live_reclaim_name(mut live_bytes, "l-", item)?
     }
     for (_, item) in history.locator_rows(located) {
-        live_reclaim_name(mut live_bytes, "p-", pages.pack_history_ref(item))?
+        live_reclaim_pack(mut live_bytes, located, captured.store, item)?
     }
     Ok(())
 }
@@ -175,6 +190,7 @@ fn retained_checkpoint_names(
     item: pages.HistoryRef,
     mut keep: Map[String, ()],
     deadline: u64,
+    home: pager.PackHome,
 ) -> Result[(), types.Failure] waits {
     let path = history.history_key("e-", item)
     let raw = history.history_read_object(mut client, path, item, deadline)?
@@ -183,7 +199,7 @@ fn retained_checkpoint_names(
             history.history_read_mark(path, at.store, item, raw)
         },
     )?
-    live_reclaim_checkpoint(mut client, at, item, mark, raw, mut keep, deadline)
+    live_reclaim_checkpoint(mut client, at, item, mark, raw, mut keep, deadline, home)
 }
 
 fn reclaim_chain(
@@ -224,6 +240,7 @@ fn reclaim_capture(
     fixed: ObjectReclaimCapture,
     newest: pages.HistoryRef,
     deadline: u64,
+    home: pager.PackHome,
 ) -> Result[ReclaimPass, types.Failure] waits {
     let at = fixed.head
     let (
@@ -239,7 +256,14 @@ fn reclaim_capture(
     )?
     let (scope, floor) = match clone(loaded.horizon) {
         Some(take record) => {
-            let found = horizon_scope(mut client, at, selected_mark, take record, deadline)?
+            let found = horizon_scope(
+                mut client,
+                at,
+                selected_mark,
+                take record,
+                deadline,
+                clone(home),
+            )?
             let bound = horizon_sweep_bound(found)
             (Some(take found), bound)
         },
@@ -255,9 +279,10 @@ fn reclaim_capture(
         selected_bytes,
         mut keep,
         deadline,
+        home,
     )?
     for item in selected_mark.retained {
-        retained_checkpoint_names(mut client, at, item, mut keep, deadline)?
+        retained_checkpoint_names(mut client, at, item, mut keep, deadline, home)?
     }
     let oldest = if list.len(selected_mark.retained) == 0 {
         at.checkpoint
@@ -268,6 +293,7 @@ fn reclaim_capture(
     // scheduled pass waits. Both ends are bound by the predecessor chain.
     let _ = history.retained_entry_names(
         mut client,
+        home,
         at.store,
         newest,
         oldest,
@@ -442,7 +468,14 @@ fn add_lease_names(
                 let path = history.history_key("e-", ref)
                 if !map.contains(names, path) {
                     live_reclaim_name(mut names, "e-", ref)?
-                    retained_checkpoint_names(mut lane.client, head, ref, mut names, deadline)?
+                    retained_checkpoint_names(
+                        mut lane.client,
+                        head,
+                        ref,
+                        mut names,
+                        deadline,
+                        lane.home,
+                    )?
                 }
             },
         }
@@ -465,6 +498,7 @@ fn add_lease_names(
         if head.entry.seq > floor_ref.seq {
             let _ = history.retained_entry_names(
                 mut lane.client,
+                lane.home,
                 head.store,
                 head.entry,
                 floor_ref,
@@ -480,10 +514,13 @@ fn add_lease_names(
     Ok(())
 }
 
-fn cut_locator_names(locator: history.HistoryLocator) -> Result[Map[String, ()], types.Failure] {
+fn cut_locator_names(
+    locator: history.HistoryLocator,
+    own: types.StoreKey,
+) -> Result[Map[String, ()], types.Failure] {
     let mut names: Map[String, ()] = map.new()
     for (_, item) in history.locator_rows(locator) {
-        live_reclaim_name(mut names, "p-", pages.pack_history_ref(item))?
+        live_reclaim_pack(mut names, locator, own, item)?
     }
     for item in history.locator_chunks(locator) {
         live_reclaim_name(mut names, "l-", item)?
@@ -498,7 +535,7 @@ pub fn reclaim_pass_for_lane(
     drop_released: bool,
 ) -> Result[ReclaimPass, types.Failure] waits {
     let current = history.register_head(lane.register)
-    let mut pass = reclaim_capture(mut lane.client, fixed, current.entry, deadline)?
+    let mut pass = reclaim_capture(mut lane.client, fixed, current.entry, deadline, lane.home)?
     if let Some(attach) = history.register_attach(lane.register) {
         if let Some(slot) = view lane.stream {
             host_stream.reclaim_attached_packs(
@@ -567,6 +604,9 @@ pub fn history_execute_reclaim(
     history_reclaim_prefix(mut lane, pass, "e-", take start_live, mut members, deadline)?
     history_abort_reclaimed_uploads(mut lane, pass, deadline)?
     for lead in ["m-", "l-", "p-"] {
+        if lead == "p-" && pager.pack_home_pooled(lane.home) {
+            continue
+        }
         history_reclaim_prefix(mut lane, pass, lead, string.new(), mut members, deadline)?
     }
     Ok(())
@@ -591,6 +631,11 @@ pub fn schedule_reclaim(
         next_pack,
         read_packs: take read_packs,
     ))
+}
+
+/// D-24: whether this Store's packs are pooled, so reclaim names none of them.
+pub fn reclaim_packs_pooled(lane: ObjectJournalSession) -> bool {
+    pager.pack_home_pooled(lane.home)
 }
 
 pub fn paused_sweep(lane: ObjectJournalSession) -> manifest.SweepCursor {
@@ -623,7 +668,7 @@ pub fn list_reclaim_uploads(
     mut uploads: List[s3.PendingUpload],
     deadline: u64,
 ) -> Result[Option[s3.UploadCursor], s3.Error] waits {
-    if s3.linked(lane.client) {
+    if s3.linked(lane.client) || pager.pack_home_pooled(lane.home) {
         return Ok(None)
     }
     s3.pending_uploads_page(mut lane.client, mut uploads, "p-", after, deadline)
