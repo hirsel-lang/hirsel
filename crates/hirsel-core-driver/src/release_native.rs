@@ -18,11 +18,11 @@ mod partitioning;
 mod parts;
 use super::{recipe_build::Unit, std_release::StdSide};
 use hirsel_core_ir::{Callee, FuncId, RtOp};
-pub(crate) use partitioning::compute_partition_workers;
 #[cfg(any(test, feature = "native-test-fixtures"))]
 pub use partitioning::{
     PARTITION_PEAK, RELEASE_BUDGET, RELEASE_JOBS, RELEASE_LOWERED, RELEASE_PARTITION, RELEASE_PEAK,
 };
+pub(crate) use partitioning::{compute_partition_workers, std_module_workers};
 use partitioning::{partition_bound, partition_workers};
 #[cfg(any(test, feature = "native-test-fixtures"))]
 use parts::PARTS_SCHEMA;

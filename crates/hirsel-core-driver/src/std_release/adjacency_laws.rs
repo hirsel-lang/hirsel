@@ -126,7 +126,10 @@ fn write_part(side: &StdSide, i: usize, callee: Option<&str>, legacy: bool) {
     );
 
     match (parts.prebuilt, legacy) {
-        (true, false) => stored::write_prebuilt_object(store, key, &object, &names).unwrap(),
+        (true, false) => {
+            stored::put_prebuilt_object(store, key, &stored::object_frame(&object).unwrap(), &names)
+                .unwrap()
+        }
         (true, true) => stored::write_legacy_object(store, key, &object),
         (false, false) => {
             native_object::publish_std(store, key, &object, &names).unwrap();

@@ -43,6 +43,13 @@ pub(crate) fn compute_partition_workers() -> usize {
     workers(COMPUTE_PARTITION_PEAK)
 }
 
+/// How many release std modules lower, optimise and generate at once. A
+/// module is cut at the partition bound, so it peaks at [`PARTITION_PEAK`]
+/// like a partition.
+pub(crate) fn std_module_workers() -> usize {
+    workers(PARTITION_PEAK)
+}
+
 fn workers(peak: u64) -> usize {
     let jobs = hirsel_guard::jobs();
     let left = hirsel_guard::limit()

@@ -33,16 +33,27 @@ fn decompress(frame: &[u8]) -> io::Result<Vec<u8>> {
 
 /// A side's lent bodies, as the frame [`StdSide::lent_bytes`] reads.
 pub(super) fn put_lent(store: &Store, lent: &[u8]) -> io::Result<Bare> {
-    store.put_blob(&compress(lent)?)
+    store.put_blob(&lent_frame(lent)?)
 }
 
-pub(super) fn write_prebuilt_object(
+/// The frame a side keeps a module's lent bodies in.
+pub(super) fn lent_frame(lent: &[u8]) -> io::Result<Vec<u8>> {
+    compress(lent)
+}
+
+/// The frame a prebuilt side keeps a part's object in.
+pub(super) fn object_frame(object: &NativeObject) -> io::Result<Vec<u8>> {
+    compress(&encode(object)?)
+}
+
+/// Put a part's object frame ([`object_frame`]) and its adjacency under `key`.
+pub(super) fn put_prebuilt_object(
     store: &Store,
     key: ContentHash,
-    object: &NativeObject,
+    frame: &[u8],
     adjacency: &Adjacency,
 ) -> io::Result<()> {
-    let blob = store.put_blob(&compress(&encode(object)?)?)?;
+    let blob = store.put_blob(frame)?;
     store.put_keyed_value(key, &(blob, adjacency))
 }
 
