@@ -215,7 +215,7 @@ def check_dx(compiler, scratch, node, tsc):
     native.mkdir()
     (scratch / 'hirsel.hcfg').write_text('pkg_v1.Workspace(members: ["app", "native"])\n')
     (native / 'hirsel.hcfg').write_text(
-        'pkg_v1.Package(name: "app.example/native", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, '
+        'pkg_v1.Package(name: "app.example/native", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, '
         'sources: [("native.hirsel", "native")], dependencies: [], program: Some(Program(grants: Some([Clock])))'
         ')\n')
     (native / 'native.hirsel').write_text('pub fn read_clock(clock: Clock) -> u64 { 7 }\n')
@@ -224,7 +224,7 @@ def check_dx(compiler, scratch, node, tsc):
 
     def manifest(entries, profile=''):
         (package / 'hirsel.hcfg').write_text(
-            'pkg_v1.Package(name: "app.example/compute_dx", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, '
+            'pkg_v1.Package(name: "app.example/compute_dx", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, '
             'sources: [("ledger.hirsel", "ledger"), ("labels.hirsel", "labels"), '
             '("overlap.hirsel", "labels.apply")], '
             f'dependencies: [{STD}], compute_exports: Some({json.dumps(entries)}){profile})\n')
@@ -411,7 +411,7 @@ def check_reservation(compiler, scratch, env, node):
     package.mkdir()
     name = 'app.example/reservation_consumer'
     (package / 'hirsel.hcfg').write_text(
-        f'pkg_v1.Package(name: "{name}", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, '
+        f'pkg_v1.Package(name: "{name}", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, '
         'sources: [("client.hirsel", "client")], '
         f'dependencies: [{STD}, ("reservation", Toolchain(package: "reservation", major: 1, authority: []))], '
         'compute_exports: Some(["client.amount"]))\n')
@@ -504,7 +504,7 @@ def parity(compiler, scratch, env):
 
     def manifest(state=''):
         (package / 'hirsel.hcfg').write_text(
-            'pkg_v1.Package(name: "app.example/parity", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, '
+            'pkg_v1.Package(name: "app.example/parity", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, '
             f'sources: [("parity.hirsel", "parity")], dependencies: []{state})\n')
 
     manifest()
@@ -678,7 +678,7 @@ def check_sizes(compiler, work):
             package = scratch / name
             package.mkdir()
             (package / 'hirsel.hcfg').write_text(
-                f'pkg_v1.Package(name: "app.example/{name}", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, '
+                f'pkg_v1.Package(name: "app.example/{name}", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, '
                 f'sources: [("{name}.hirsel", "{name}")], dependencies: [{", ".join(deps)}])\n')
             (package / f'{name}.hirsel').write_text(
                 (ROOT / source).read_text() if source else 'pub fn identity(value: u64) -> u64 { value }\n')
