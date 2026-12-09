@@ -798,6 +798,9 @@ fn main() -> Result[(), ()] {
         let reached = product.reachable_recipe(&entry, &warm_options).unwrap();
         let warm_instances = reached.require().unwrap().to_vec();
         let recipe_hits = reached.materialized.recipe_table.len();
+        let (warm_leaves, warm_outside) =
+            crate::test_inputs::retained_test_closure(&product, &reached).unwrap();
+        let warm_law_sites = reached.law_sites().unwrap();
         let place = product
             .publish_place_release(&entry, &reached, &warm_options, &durable_store, 0)
             .unwrap();
@@ -810,6 +813,9 @@ fn main() -> Result[(), ()] {
 
         assert_eq!(warm_instances, cold_instances, "{label}: instances");
         assert_eq!(warm_root, cold_root, "{label}: place root");
+        assert!(!warm_leaves.is_empty(), "{label}: retained test leaves");
+        assert_eq!(warm_outside, None, "{label}: outside reason");
+        assert!(warm_law_sites.is_empty(), "{label}: law sites");
         if expect_reuse {
             assert!(recipe_hits > 0, "{label}: expected recipe walk hits");
             assert!(
@@ -875,5 +881,83 @@ fn main() -> Result[(), ()] {
         assert_eq!(place.root(), cold_root, "recovery root");
         crate::working_sets::finish_dev_materialisation();
         drop(dev);
+    }
+}
+
+/// Regression law for warm-store second-pass reuse (`instances.rs` `pass_row` / `law_sites`):
+/// when a second recipe walk reuses a prior `RecipeWalk` so reached instances live in
+/// `recipe_table` rather than `rows`, both `retained_test_closure` and `Reachable::law_sites`
+/// must succeed and match a cold walk exactly (both on an unchanged second pass and across edits).
+#[test]
+fn warm_recipe_walk_retained_test_closure_and_law_sites_match_cold() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+    let entry = DefPath::from_full("local/app@1/main/law_test").unwrap();
+    let base = r#"
+fn id[T](take x: T) -> T { x }
+fn holds(n: u64) -> Result[(), String] {
+    if id(n) == n { Ok(()) } else { Error("mismatch") }
+}
+
+fn law_test() -> bool {
+    let mut cfg = std.prop.config()
+    cfg.cases = 4
+    match std.prop.check(cfg, std.prop.u64_in(0, 10), holds) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+"#;
+    let edited = base.replace("cfg.cases = 4", "cfg.cases = 8");
+    let mut record = None;
+
+    for (label, source, expect_all_hits, expect_some_hits) in [
+        ("cold pass 1", base, false, false),
+        ("warm unchanged pass 2", base, true, true),
+        ("warm edited pass 3", edited.as_str(), false, true),
+    ] {
+        let product = check(source, dir.path(), &mut driver);
+        let reached = product
+            .reachable_recipe_record(&entry, 1024, &mut record, None, false)
+            .unwrap();
+        assert!(reached.accepted(), "{label}: {:?}", reached.instances);
+        let total = reached.require().unwrap().len();
+        let hits = reached.materialized.recipe_table.len();
+        if expect_all_hits {
+            assert_eq!(
+                hits, total,
+                "{label}: every unchanged instance should hit recipe_table"
+            );
+            assert_eq!(
+                reached.materialized.rows_len(),
+                0,
+                "{label}: unchanged second pass should not materialize into rows"
+            );
+        } else if expect_some_hits {
+            assert!(
+                hits > 0 && hits < total,
+                "{label}: expected partial recipe_table reuse ({hits}/{total})"
+            );
+        }
+        let warm_closure = crate::test_inputs::retained_test_closure(&product, &reached).unwrap();
+        let warm_laws = reached.law_sites().unwrap();
+        assert!(
+            !warm_laws.is_empty(),
+            "{label}: expected prop.check law site"
+        );
+
+        let cold_dir = tempfile::tempdir().unwrap();
+        let cold_product = check(
+            source,
+            cold_dir.path(),
+            &mut Driver::new(hirsel_compiler_id::IDENTITY),
+        );
+        let cold_reached = cold_product.reachable(&entry, 1024).unwrap();
+        let cold_closure =
+            crate::test_inputs::retained_test_closure(&cold_product, &cold_reached).unwrap();
+        let cold_laws = cold_reached.law_sites().unwrap();
+
+        assert_eq!(warm_closure, cold_closure, "{label}: retained_test_closure");
+        assert_eq!(warm_laws, cold_laws, "{label}: law_sites");
     }
 }

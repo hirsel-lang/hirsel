@@ -538,26 +538,90 @@ impl InstanceSet {
                 .entry(idx),
         )
     }
-    pub(crate) fn pass_row<'a>(
+    pub(crate) fn law_sites<'a>(
         &'a self,
         key: &Identity,
         prior: Option<&'a crate::reach::Reach>,
-    ) -> (
-        ContentHash,
-        &'a [Identity],
-        &'a [ContentHash],
-        &'a crate::test_inputs::PassFacts,
-    ) {
+    ) -> &'a [(u64, DefPath, u32)] {
         if let Some(&row) = self.rows.get(key) {
-            let body = &self.bodies[row];
-            return (body.body, &body.slots, &body.signatures.values, &body.pass);
+            return &self.bodies[row].pass.law_sites;
+        }
+        if let Some(&idx) = self.recipe_table.get(key) {
+            return &self
+                .recipe_prior
+                .as_ref()
+                .expect("a recipe table hit has its prior walk")
+                .entry(idx as usize)
+                .law_sites;
         }
         if let Some(row) = self.hits.get(key) {
-            return (row.body, &row.slots, &row.signatures.values, &row.pass);
+            return &row.pass.law_sites;
+        }
+        let prior = prior.expect("a retained instance has its record");
+        &prior
+            .entry(prior.instance(key).expect("the instance is in its record"))
+            .pass
+            .law_sites
+    }
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn pass_row<'a>(
+        &'a self,
+        product: &CheckProduct,
+        key: &Identity,
+        prior: Option<&'a crate::reach::Reach>,
+    ) -> Result<
+        (
+            ContentHash,
+            &'a [Identity],
+            &'a [ContentHash],
+            Arc<crate::test_inputs::PassFacts>,
+        ),
+        InstanceStop,
+    > {
+        if let Some(&row) = self.rows.get(key) {
+            let body = &self.bodies[row];
+            return Ok((
+                body.body,
+                &body.slots,
+                &body.signatures.values,
+                Arc::clone(&body.pass),
+            ));
+        }
+        if let Some(&idx) = self.recipe_table.get(key) {
+            let entry = self
+                .recipe_prior
+                .as_ref()
+                .expect("a recipe table hit has its prior walk")
+                .entry(idx as usize);
+            let target = self
+                .target
+                .unwrap_or_else(|| crate::reachability::default_target().into());
+            let pass = if entry.own != Some(ContentHash::default())
+                && let Some(made) =
+                    crate::working_sets::MATERIALISED.get(&(key.clone(), entry.own, target))
+            {
+                made.pass
+            } else {
+                product.materialize_recipe_instance(key, self)?.pass
+            };
+            return Ok((entry.body, &entry.slots, &entry.signatures.values, pass));
+        }
+        if let Some(row) = self.hits.get(key) {
+            return Ok((
+                row.body,
+                &row.slots,
+                &row.signatures.values,
+                Arc::clone(&row.pass),
+            ));
         }
         let prior = prior.expect("a retained instance has its record");
         let row = prior.entry(prior.instance(key).expect("the instance is in its record"));
-        (row.body, &row.slots, &row.signatures.values, &row.pass)
+        Ok((
+            row.body,
+            &row.slots,
+            &row.signatures.values,
+            Arc::clone(&row.pass),
+        ))
     }
 
     /// The source items `key`'s module names: its record's, on a hit.

@@ -108,14 +108,13 @@ impl Reachable<'_> {
     }
 
     /// Law-call sites across every reached instance `(callee, item, byte_offset)`,
-    /// read from each instance's `PassFacts` (materialised body, instance record,
-    /// or reach table) without a second reach walk or IR decode.
+    /// read from each instance's `PassFacts` (materialised body, recipe walk,
+    /// instance record, or reach table) without a second reach walk or IR decode.
     pub fn law_sites(&self) -> Result<Vec<(u64, DefPath, u32)>, NativeStop> {
         let prior = self.reach.as_ref().and_then(|r| r.prior.as_ref());
         let mut sites = Vec::new();
         for identity in self.require()? {
-            let (_, _, _, facts) = self.materialized.pass_row(identity, prior);
-            sites.extend(facts.law_sites.iter().cloned());
+            sites.extend(self.materialized.law_sites(identity, prior).iter().cloned());
         }
         Ok(sites)
     }

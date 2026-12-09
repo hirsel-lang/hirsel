@@ -127,6 +127,7 @@ pub(crate) struct RecipeEntry {
     pub(crate) adapters: Arc<[Adapter]>,
     pub(crate) described: Arc<[Identity]>,
     pub(crate) values: Bindings,
+    pub(crate) law_sites: Box<[(u64, DefPath, u32)]>,
     /// Range into `RecipeWalk::children_pool` for non-foreign children.
     pub(crate) children_start: u32,
     pub(crate) children_len: u32,
@@ -337,6 +338,7 @@ impl RecipeWalk {
                     adapters: Arc::clone(&body.adapters),
                     described: Arc::clone(&body.described),
                     values: body.values.clone(),
+                    law_sites: body.pass.law_sites.as_slice().into(),
                     children_start,
                     children_len: tmp_children.len() as u32,
                 });

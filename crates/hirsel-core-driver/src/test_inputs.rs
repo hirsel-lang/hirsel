@@ -313,7 +313,10 @@ pub fn retained_test_closure(
     let instances = reached.require()?;
     let mut rows = Vec::with_capacity(instances.len());
     for identity in instances {
-        let (body, slots, values, facts) = reached.materialized.pass_row(identity, prior);
+        let (body, slots, values, facts) = reached
+            .materialized
+            .pass_row(product, identity, prior)
+            .map_err(NativeStop::Instances)?;
         rows.push((identity, body, slots, values, facts));
     }
     let items = rows
