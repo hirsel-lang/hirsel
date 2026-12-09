@@ -222,8 +222,8 @@ fn application_grants_cannot_cover_the_launcher_or_operator() {
 }
 
 #[test]
-fn ensure_receives_the_registry_durability_refusal() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_registry_durability_refusal()
+fn management_replies_keep_their_shapes() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_management_reply_shapes()
 }
 
 #[test]

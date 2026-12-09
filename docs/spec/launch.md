@@ -3203,7 +3203,9 @@ as its admission `Failure` does. `Fates` is the fates value of a deploy (RUNNER-
 "The activation fate"), declared in core's `places` module so that a Hub names it without
 the runner. `Limit` gains
 `Templates(u32)`, `SourceBytes(u64)`, `ImageBytes(u64)`, `Memory(u64)`, `BuildMemory(u64)`, `TenantBytes(u64)`,
-`Cpu`, `Wall` and `Rate`, and `Refused` gains `Unpublished`.
+`Cpu`, `Wall`, `Rate` and `Pools(u32)`, and `Refused` gains `Unpublished`. A `Full` reply
+is `01 ‖ kind ‖ u64le(bound)` with kinds 0–13 in declaration order (`Pools` is 13, a
+`ScopedPool` class's distinct registered partitions); the host refuses any other kind.
 
 `on(p, template)` narrows the grant to one template
 ([CAP-7](capabilities.md#cap-7-attenuation)). It asks the host nothing. Through the

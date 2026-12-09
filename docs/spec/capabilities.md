@@ -247,7 +247,7 @@ pub opaque type PlaceKey: codec + key + send
 pub type Reach: codec + send { place: PlaceKey, base: String }
 pub type Child: codec + send { key: Bytes, reach: Reach }
 pub type Ensured: codec + send = Created(Reach) | Exists(Reach)
-pub type Limit: codec + send = Class(u32) | Tenant(u64) | KeyBytes(u32) | SeedBytes(u32) | Templates(u32) | SourceBytes(u64) | ImageBytes(u64) | Memory(u64) | BuildMemory(u64) | TenantBytes(u64) | Cpu | Wall | Rate
+pub type Limit: codec + send = Class(u32) | Tenant(u64) | KeyBytes(u32) | SeedBytes(u32) | Templates(u32) | SourceBytes(u64) | ImageBytes(u64) | Memory(u64) | BuildMemory(u64) | TenantBytes(u64) | Cpu | Wall | Rate | Pools(u32)
 pub type Refused: codec + send = Full(Limit) | Conflict | Gone | Denied | Unavailable | Unpublished
 pub type ForkAt: codec + send = Latest | Version(u64) | At(u64)
 pub type TargetMiss: codec + send = Past | Future | NoData | InGap | BelowFloor | VersionAbsent

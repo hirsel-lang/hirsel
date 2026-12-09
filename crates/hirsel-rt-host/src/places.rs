@@ -27,6 +27,7 @@ use std::{
 
 /// The answer tags the core `places` module reads.
 const OK: u8 = 0;
+const FULL: u8 = 1;
 const DENIED: u64 = 4;
 const UNAVAILABLE: u8 = 5;
 /// The last answer tag, `Failed`.
@@ -91,9 +92,22 @@ fn exchange(stream: &mut UnixStream, frame: &[u8]) -> std::io::Result<Answer> {
 fn valid_management_reply(request: Option<u8>, tag: u8, reply: &[u8]) -> bool {
     match request {
         Some(ENSURE_FROM) => valid_fork_reply(tag, reply),
+        _ if tag == FULL => valid_full(reply),
         Some(ENSURE) if tag == 0x18 => reply.is_empty(),
         _ => tag <= LAST_TAG,
     }
+}
+
+/// A `Full` payload: a `places.Limit` kind, `Class` 0 through `Pools` 13, then its bound,
+/// which fits a u32 for `Class`, `KeyBytes`, `SeedBytes`, `Templates` and `Pools`.
+fn valid_full(body: &[u8]) -> bool {
+    let [kind @ 0..=13, bound @ ..] = body else {
+        return false;
+    };
+    let Ok(word) = <[u8; 8]>::try_from(bound) else {
+        return false;
+    };
+    !matches!(kind, 0 | 2..=4 | 13) || u32::try_from(u64::from_le_bytes(word)).is_ok()
 }
 
 fn valid_fork_reply(tag: u8, mut body: &[u8]) -> bool {
@@ -107,15 +121,7 @@ fn valid_fork_reply(tag: u8, mut body: &[u8]) -> bool {
                 take_field(&mut body).is_some_and(|value| std::str::from_utf8(value).is_ok())
             }) && body.is_empty()
         }
-        1 => {
-            let [kind @ 0..=12, bound @ ..] = body else {
-                return false;
-            };
-            let Ok(word) = <[u8; 8]>::try_from(bound) else {
-                return false;
-            };
-            !matches!(kind, 0 | 2..=4) || u32::try_from(u64::from_le_bytes(word)).is_ok()
-        }
+        FULL => valid_full(body),
         15 => matches!(body, [0..=5]),
         2..=6 | 10 | 13 | 14 | 16..=19 => body.is_empty(),
         _ => false,
@@ -900,18 +906,25 @@ unsafe fn abort_call(row: &mut Request) -> Outcome {
 }
 
 #[cfg(feature = "unit-check")]
-pub fn check_registry_durability_refusal() -> std::io::Result<()> {
+pub fn check_management_reply_shapes() -> std::io::Result<()> {
+    let full = |kind: u8, bound: u64| [&[FULL, kind][..], &bound.to_le_bytes()].concat();
     for (request, payload, expected) in [
-        (ENSURE, &[0x18][..], true),
-        (ENSURE, &[0x18, 0], false),
-        (LIST, &[0x18], false),
+        (ENSURE, vec![0x18], true),
+        (ENSURE, vec![0x18, 0], false),
+        (LIST, vec![0x18], false),
+        // `Full(Pools(n))` is limit 13 with a u32 bound; no later kind exists.
+        (ENSURE, full(13, u64::from(u32::MAX)), true),
+        (ENSURE, full(13, 1 << 32), false),
+        (ENSURE, full(14, 0), false),
+        (UPGRADE, full(12, 0), true),
+        (UPGRADE, full(12, 0)[..9].to_vec(), false),
     ] {
         let (mut client, mut registry) = UnixStream::pair()?;
         registry.write_all(&(payload.len() as u64).to_le_bytes())?;
-        registry.write_all(payload)?;
+        registry.write_all(&payload)?;
         let response = exchange(&mut client, &[request]);
         if expected {
-            assert_eq!(response?, (0x18, Vec::new()));
+            assert_eq!(response?, (payload[0], payload[1..].to_vec()));
         } else {
             assert!(matches!(response, Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
         }
