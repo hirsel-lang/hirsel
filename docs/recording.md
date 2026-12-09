@@ -1909,8 +1909,8 @@ prefix through the launch arguments to find and verify the pin.
   with the grant as object and the call's `exchange::Message::Issue` tail (`slot`,
   `timeout_ms`, target and argument, never `exchange_id`) as canonical arguments. The
   delivery's `value` is 0 and its payload is the answer: `00` followed by the reply, or one
-  status byte. `HUB_CALL` and `CHILD_CALL` answers must pass `exchange::valid_reply`;
-  a `PLACES_CALL` answer with a nonzero status carries no further bytes. `PLACE_LINK_OPEN`
+  status byte, exactly as `exchange::valid_reply` admits it, and replay checks it with that
+  function. `PLACE_LINK_OPEN`
   answers `00` followed by the link ordinal and stamped peer, or one refusal byte;
   `PLACE_LINK_SEND` answers one status byte and its arguments are the frame's digest;
   `PLACE_LINK_RECV` answers `00` followed by the full frame. A failed delivery carries no

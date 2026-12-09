@@ -79,7 +79,7 @@ pub(super) fn slot_payload(op: u8, ok: bool, payload: &[u8]) -> Result<(), Corru
         (true, [status, rest @ ..]) => {
             (*status == 0 || rest.is_empty())
                 && match op {
-                    HUB_CALL | CHILD_CALL => valid_reply(payload),
+                    PLACES_CALL | HUB_CALL | CHILD_CALL => valid_reply(payload),
                     PLACE_LINK_OPEN => *status != 0 || !rest.is_empty(),
                     PLACE_LINK_SEND => rest.is_empty(),
                     _ => true,
