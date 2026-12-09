@@ -124,4 +124,111 @@ fn serving_assignment_encodes_both_hub_binding_kinds() {
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
         fixture
     );
+    // The fixture's Catalog tail survives the one decoder byte for byte.
+    let decoded = Metadata::from_serving_fields(&installed).expect("installed fields decode");
+    assert_eq!(decoded.serving_fields(), installed);
+}
+
+/// A managed tape launch keeps only `serving_fields()` (G-131 §1.3), so its decoder must
+/// give back every field Runner and the Places startup verdict read, and nothing a
+/// second spelling of the same bytes could smuggle in.
+#[test]
+fn serving_fields_decode_exactly_what_runner_reads() {
+    let classes = vec![
+        LaunchClass {
+            param: 2,
+            tag: [1, 2, 3, 4, 5],
+            bound: 64,
+            fence: b"f".into(),
+            key_bytes: 128,
+            seed_bytes: 4096,
+            front_origin: "https://o".into(),
+            name: "room".into(),
+            incarnation: 7,
+            room: LaunchRoom::Pool("p".into()),
+            tenant: "t".into(),
+            hub: ("h".into(), 3),
+        },
+        LaunchClass {
+            param: 5,
+            tag: [9; 5],
+            bound: 1,
+            fence: Vec::new(),
+            key_bytes: 0,
+            seed_bytes: 0,
+            front_origin: String::new(),
+            name: "solo".into(),
+            incarnation: 0,
+            room: LaunchRoom::ScopedPool(3),
+            tenant: String::new(),
+            hub: (String::new(), 0),
+        },
+    ];
+    let mut launch = Metadata::embedded(Some([7; 32]), "x86_64-unknown-linux-gnu", 419, false)
+        .with_launch_identity(Some([3; 32]), true)
+        .with_wake(250)
+        .with_store_id(Some((5, 6)))
+        .with_witness(Some(11))
+        .with_move_envelope(b"mv".into())
+        .with_serving_generation(9)
+        .with_retention(vec![0x3c])
+        .with_classes(classes.clone());
+    launch.set_seated(true);
+    launch.set_has_places(true);
+    launch.source_window = exchange::SourceWindow::from_installed(4).unwrap();
+    let bytes = launch.serving_fields();
+    let d = Metadata::from_serving_fields(&bytes).expect("served fields decode");
+    assert_eq!(
+        (d.n_place(), d.n_place_explicit(), d.revision(), d.digest()),
+        (419, true, Some([3; 32]), &[7; 32][..])
+    );
+    assert_eq!(d.target(), "x86_64-unknown-linux-gnu");
+    assert_eq!(
+        (d.is_wake(), d.idle_ms(), d.store_id()),
+        (true, 250, Some((5, 6)))
+    );
+    assert_eq!((d.witness(), d.serving_generation()), (Some(11), 9));
+    assert_eq!((d.has_places(), d.source_window.get()), (true, 4));
+    assert_eq!(d.classes(), &classes[..]);
+    assert_eq!(d.serving_fields(), bytes);
+
+    // `Metadata::source("t", 1, false)`, laid out by hand from the Runner field order:
+    // n_place 0..8, explicit 8, revision 9.., digest 13.., target 17..22, wake 22,
+    // idle 23.., store 31.., witness 35.., envelope 43.., generation 47.., seated 55,
+    // has_places 56, classes 57.., retention 61.., window 65.., call tables 69..81.
+    let plain = Metadata::source("t", 1, false).serving_fields();
+    assert_eq!(plain.len(), 81);
+    let d = Metadata::from_serving_fields(&plain).expect("plain fields decode");
+    assert!(d.digest().is_empty() && d.revision().is_none() && d.witness().is_none());
+    assert_eq!(d.serving_fields(), plain);
+    let patched = |at: usize, with: &[u8]| {
+        let mut b = plain.clone();
+        b[at..at + with.len()].copy_from_slice(with);
+        b
+    };
+    let refused = [
+        ("short", plain[..80].to_vec()),
+        ("trailing byte", [&plain[..], &[0]].concat()),
+        ("explicit flag 2", patched(8, &[2])),
+        (
+            "revision of 31 bytes",
+            [&plain[..9], &[31, 0, 0, 0], &[0; 31], &plain[13..]].concat(),
+        ),
+        (
+            "digest of 31 bytes",
+            [&plain[..13], &[31, 0, 0, 0], &[0; 31], &plain[17..]].concat(),
+        ),
+        ("target not UTF-8", patched(21, &[0xff])),
+        ("wake flag 2", patched(22, &[2])),
+        ("store flag 2", patched(31, &[2])),
+        ("seated flag 2", patched(55, &[2])),
+        ("has_places flag 2", patched(56, &[2])),
+        ("a class count past the end", patched(57, &[1])),
+        ("window 0", patched(65, &[0])),
+        ("window 33", patched(65, &[33])),
+        ("call tables with present word 2", patched(69, &[2])),
+    ];
+    for (case, bytes) in refused {
+        assert!(Metadata::from_serving_fields(&bytes).is_none(), "{case}");
+    }
 }

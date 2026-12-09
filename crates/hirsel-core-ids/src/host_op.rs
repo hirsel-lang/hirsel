@@ -228,6 +228,11 @@ host_ops! {
     PLACES_SCOPE = 222,
     HUB_CALL = 223,
     CHILD_CALL = 224,
+    /// HC-6 `places.wire`: open a same-host link to a Place in scope whose issued
+    /// base equals the `Reach`'s, and send or receive one protocol frame on it.
+    PLACE_LINK_OPEN = 225,
+    PLACE_LINK_SEND = 226,
+    PLACE_LINK_RECV = 227,
 }
 
 // OpenMode's appended case numbers. Existing cases and tape records keep

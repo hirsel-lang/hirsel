@@ -31,6 +31,8 @@ mod sites;
 pub(crate) mod testing {
     pub use super::sites::{RuntimeUses, check_linked_sites};
 }
+#[cfg(test)]
+mod recording_slots_law;
 pub(crate) mod slab_host;
 mod start;
 use code::{Code, I8, I32, I64};
@@ -244,21 +246,6 @@ pub fn launch_plan(
     use hirsel_core_net::{LaunchBinding, LaunchParameter, MaskedGrant};
     crate::native::recipe_grants::refuse_unmatched_grants(identity, parameters, options)?;
     crate::native::recipe_grants::refuse_ungranted_foreign(parameters, options)?;
-    if !options.child_calls.is_empty() && (options.recording || options.replay.is_some()) {
-        return Err(NativeStop::Entry(
-            "recording a ChildCall slot is unsupported".into(),
-        ));
-    }
-    if !options.hub_entries.is_empty() && (options.recording || options.replay.is_some()) {
-        return Err(NativeStop::Entry(
-            "recording a Hub slot is unsupported".into(),
-        ));
-    }
-    if !options.delegated_places.is_empty() && (options.recording || options.replay.is_some()) {
-        return Err(NativeStop::Entry(
-            "recording a delegated Places slot is unsupported".into(),
-        ));
-    }
     let mut ordinals = [0u64; hirsel_pkg::grant::GRANT_NAMES.len()];
     let mut matched_secrets = 0usize;
     let mut matched_creds = 0usize;

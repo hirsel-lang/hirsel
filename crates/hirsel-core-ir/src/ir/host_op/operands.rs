@@ -46,6 +46,12 @@ impl HostOp {
                 outcome,
             ),
             HostOp::PlacesNarrow => (vec![v(u64_), v(bytes), v(u64_)], outcome),
+            // Places, Net, the Reach's place and base, then the link and its peer.
+            HostOp::PlaceLinkOpen => (
+                vec![v(u64_), v(u64_), v(bytes), v(bytes), v(bytes)],
+                outcome,
+            ),
+            HostOp::PlaceLinkSend | HostOp::PlaceLinkRecv => (vec![v(u64_), v(bytes)], outcome),
             HostOp::SeedRead => (vec![v(u64_), v(u64_), v(bytes)], outcome),
             HostOp::PlacesScope => (vec![v(u64_), v(u64_), v(bytes)], outcome),
             HostOp::CompilerReadSource => (

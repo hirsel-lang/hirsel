@@ -71,6 +71,31 @@ impl ClientCheck {
 }
 
 impl Machine<'_> {
+    /// NET-18 part 2: a served Net connect only `Public` rules cover, which
+    /// its server is told.
+    pub(super) fn public_only(&self, a: &[u64]) -> bool {
+        self.host
+            .world
+            .network
+            .grants
+            .get(&a[0])
+            .is_some_and(|rules| {
+                let rules = rules.iter().filter_map(|rule| match rule {
+                    hirsel_core_net::GrantRule::Address(rule) => Some(*rule),
+                    _ => None,
+                });
+                hirsel_core_net::public_only(rules, a[1] as u8, a[2], a[3], a[4] as u16)
+            })
+    }
+
+    /// A public-only connect its server answered `Denied` counts as `own_address`.
+    pub(super) fn own_address(&mut self, public: bool, port: usize, row: Vec<u64>) -> Vec<u64> {
+        if public && row[1] == 1 {
+            *self.host.world.own_address.entry(Some(port)).or_default() += 1;
+        }
+        row
+    }
+
     pub(super) fn net_permits_connect(&self, a: &[u64]) -> bool {
         self.host
             .world

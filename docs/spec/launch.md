@@ -3074,6 +3074,18 @@ maximum. The entry may declare a smaller reply limit. Zero timeout returns
 failure in an admitted handler can return `Failed` after an effect. An explicit
 retry of an effect needs the application's own durable operation ID.
 
+`places.wire(p, n, reach)` returns `Result[places.WireOpen, places.HubError]` and
+waits. `WireOpen` is `Linked(PlaceWire)` or `Public`. Before the host consults the
+launcher's directory, `reach.place` must lie inside `p`'s scope and `n` must permit the
+public route of `reach.base`. After the directory resolves the holder, its issued base
+must equal `reach.base` byte for byte. A failed check answers `Denied`. The directory picks the carrier, never an
+address. A remote, unresolved or moving holder answers `Public`, and the caller dials
+`reach.base` as before. `PlaceWire` has no constructor or codec and ends with the run.
+A re-registration, stop, move or revocation closes the link, and the next `wire` resolves
+again. Host operations 225–227 (`PLACE_LINK_OPEN`, `PLACE_LINK_SEND`, `PLACE_LINK_RECV`)
+open the link and carry one protocol frame each. Until the launcher serves links, every
+open answers `Unavailable`.
+
 `Places(parameter: "sessions", class: "session_pool")` uses that same call path to
 the Hub's registry. It gives the child `ensure` and `list` for a birth-specific key partition
 of the named class. Every handle shares the target class's existing bounds. The prefix

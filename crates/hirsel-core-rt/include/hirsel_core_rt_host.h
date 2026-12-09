@@ -143,6 +143,15 @@ HirselCoreHostOutcome hirsel_core_child_call(HirselCoreContext *, uint64_t child
     HirselCoreBuffer *output, uint64_t site);
 HirselCoreHostOutcome hirsel_core_hub_call(HirselCoreContext *, uint64_t hub,
     const HirselCoreView *input, uint32_t timeout_ms, HirselCoreBuffer *output, uint64_t site);
+/* HC-6 places.wire: open a same-host link (the output takes the link and its peer), then
+   send or receive one protocol frame on it. */
+HirselCoreHostOutcome hirsel_core_place_link_open(HirselCoreContext *, uint64_t places,
+    uint64_t net, const HirselCoreView *place, const HirselCoreView *base,
+    HirselCoreBuffer *output, uint64_t site);
+HirselCoreHostOutcome hirsel_core_place_link_send(HirselCoreContext *, uint64_t link,
+    const HirselCoreView *frame, uint64_t site);
+HirselCoreHostOutcome hirsel_core_place_link_recv(HirselCoreContext *, uint64_t link,
+    HirselCoreBuffer *output, uint64_t site);
 HirselCoreHostOutcome hirsel_core_places_call(HirselCoreContext *, uint64_t places,
     const HirselCoreView *input, HirselCoreBuffer *output, uint64_t site);
 HirselCoreHostOutcome hirsel_core_places_narrow(HirselCoreContext *, uint64_t places,

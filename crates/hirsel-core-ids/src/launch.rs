@@ -448,6 +448,7 @@ pub struct Metadata {
 }
 
 mod embedded;
+mod serving;
 
 #[path = "launch_class.rs"]
 mod launch_class;
@@ -662,57 +663,6 @@ impl Metadata {
 
     pub fn has_places(&self) -> bool {
         self.has_places
-    }
-
-    /// Encode the fixed ServingFields value Runner reads when its factory starts.
-    /// No environment or descriptor names enter the value.
-    pub fn serving_fields(&self) -> Vec<u8> {
-        fn bytes(out: &mut Vec<u8>, data: &[u8]) {
-            out.extend_from_slice(
-                &u32::try_from(data.len())
-                    .expect("launch field fits the value codec")
-                    .to_le_bytes(),
-            );
-            out.extend_from_slice(data);
-        }
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.n_place.to_le_bytes());
-        out.push(u8::from(self.n_place_explicit));
-        bytes(
-            &mut out,
-            self.revision.as_ref().map_or(&[], |r| r.as_slice()),
-        );
-        bytes(&mut out, self.digest());
-        bytes(&mut out, self.target.as_bytes());
-        out.push(u8::from(self.wake));
-        out.extend_from_slice(&self.idle_ms.to_le_bytes());
-        out.extend_from_slice(&u32::from(self.store_id.is_some()).to_le_bytes());
-        if let Some((hi, lo)) = self.store_id {
-            out.extend_from_slice(&hi.to_le_bytes());
-            out.extend_from_slice(&lo.to_le_bytes());
-        }
-        out.extend_from_slice(&self.witness.unwrap_or(0).to_le_bytes());
-        bytes(&mut out, &self.move_envelope);
-        out.extend_from_slice(&self.serving_generation.to_le_bytes());
-        out.push(u8::from(self.seated));
-        out.push(u8::from(self.has_places));
-        out.extend_from_slice(
-            &u32::try_from(self.classes.len())
-                .expect("launch classes fit the value codec")
-                .to_le_bytes(),
-        );
-        for class in &self.classes {
-            class.encode_into(&mut out);
-        }
-        bytes(&mut out, &self.retention);
-        out.extend_from_slice(&self.source_window.get().to_le_bytes());
-        // The Catalog's `CallTables` descriptor is the exact tail; none installs no tables.
-        if self.hub_bindings.is_empty() {
-            out.extend_from_slice(&[0; 12]);
-        } else {
-            out.extend_from_slice(&self.hub_bindings);
-        }
-        out
     }
 
     /// Encode the fields available to the checked Packed Prepare entry.
