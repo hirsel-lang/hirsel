@@ -702,7 +702,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Rep::Place(id) => {
                 let source = self.pointer(payload, n);
                 let slot = self.new_slot(PlaceTy::Declared(id), n);
-                self.copy_to(slot, source, id, n);
+                // A view payload, or a plain type parameter's placeholder, is lent:
+                // the option's owner keeps its bytes.
+                if self.lends(output, id) {
+                    self.copy_lent(slot, source, id, n);
+                } else {
+                    self.copy_to(slot, source, id, n);
+                }
                 let value = self.pointer(slot, n);
                 self.temp(output, Some(value));
                 Some(value)

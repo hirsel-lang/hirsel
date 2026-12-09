@@ -726,8 +726,17 @@ impl Derive<'_> {
         let mut steps = prefix.to_vec();
         steps.push(Step::Index(j));
         let p_raw = c.sub_addr(at, &steps, place);
-        let p_ptr = c.pointer_of(self.module, p_raw);
-        let p = c.address(p_ptr, place);
+        // A holder word is taken where the walk names it: through a pointer to the
+        // element it is a bare pointer word, which owns nothing.
+        let p = if matches!(
+            item,
+            FieldTy::Box(_) | FieldTy::Rc(_) | FieldTy::Arc(_) | FieldTy::Shared(_)
+        ) {
+            p_raw
+        } else {
+            let p_ptr = c.pointer_of(self.module, p_raw);
+            c.address(p_ptr, place)
+        };
         self.drop_field(c, item, p)?;
         c.jump(head, &[j]);
         c.start(done);
@@ -1098,80 +1107,4 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
 }
 
 #[cfg(test)]
-mod kernel_clone_tests {
-    use super::*;
-    use hirsel_core_layout::{Carried, Field, FuncRef, Repr, Shape, TypeRef};
-
-    #[test]
-    fn every_clone_walk_gaps_on_kernel_storage_and_finalizers() {
-        let field = |name: &str, ty| Field {
-            name: name.into(),
-            ty,
-        };
-        let row = |name: &str, fields, finalizer| {
-            hirsel_core_layout::Row::new(Shape {
-                presentation: Default::default(),
-                name: name.into(),
-                repr: Repr::Own,
-                carried: Carried::Address,
-                body: ShapeBody::Record(fields),
-                finalizer,
-                clone: None,
-                codec: None,
-                key_codec: None,
-                grant: 0,
-                send: false,
-                held: None,
-            })
-        };
-        let mut base = Module::default();
-        base.types = vec![
-            row(
-                "Plain",
-                vec![field("x", FieldTy::Scalar(Scalar::U64))],
-                None,
-            ),
-            row(
-                "core@1/list/Slots[u64]",
-                vec![field(
-                    "raw",
-                    FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U64))),
-                )],
-                None,
-            ),
-            row(
-                "RecursiveWrapper",
-                vec![
-                    field("self", FieldTy::Box(TypeRef(2))),
-                    field(
-                        "values",
-                        FieldTy::Seq(Box::new(FieldTy::Inline(TypeRef(1)))),
-                    ),
-                ],
-                None,
-            ),
-            row(
-                "core@1/test/Guard",
-                vec![field("x", FieldTy::Scalar(Scalar::U64))],
-                Some(FuncRef(0)),
-            ),
-            row(
-                "OrdinaryList",
-                vec![field(
-                    "raw",
-                    FieldTy::Seq(Box::new(FieldTy::Inline(TypeRef(0)))),
-                )],
-                None,
-            ),
-        ];
-        for ty in [1, 2, 3] {
-            let error = super::super::key_glue::ensure(&mut base.clone(), TypeId(ty), KeyOp::Clone)
-                .unwrap_err();
-            assert_eq!(
-                error,
-                "core-declared clone bodies for slot storage and core finalizers are not built"
-            );
-        }
-        super::super::key_glue::ensure(&mut base, TypeId(4), KeyOp::Clone).unwrap();
-    }
-}
+mod kernel_clone_tests;

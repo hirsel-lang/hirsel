@@ -220,6 +220,41 @@ fn accepting(mut l: Listener) waits { let _ = host.accept(mut l, Never) }
     }
 }
 
+/// `unwrap` of a view payload lends it (OWN-8): the option's owner, here a view
+/// parameter, keeps the bytes. Moving them out drops a place this body does not own.
+#[test]
+fn unwrap_of_a_view_payload_lends_it() {
+    let (index, modules) = canonical(
+        r#"
+fn some(upper: Option[View[Bytes]]) -> u64 { list.len(option.unwrap(upper)) }
+fn ok(upper: Result[View[Bytes], u64]) -> u64 { list.len(result.unwrap(upper)) }
+"#,
+    );
+    let p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+    for (f, function) in p
+        .fns
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.path.package_is("app", "1"))
+    {
+        let mut emitter = Emitter::new();
+        let checked = p.check_lower(f, &mut emitter);
+        assert!(
+            checked.refusals.is_empty() && checked.gaps.is_empty(),
+            "{}: {checked:?}",
+            function.path
+        );
+        wf::module(&emitter.module).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}\n{}",
+                function.path,
+                hirsel_core_ir::text::print(&emitter.module)
+            )
+        });
+    }
+}
+
 #[test]
 fn wire_socket_resources_are_move_only_send_and_size_eight() {
     for name in [
