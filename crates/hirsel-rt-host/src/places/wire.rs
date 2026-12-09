@@ -62,8 +62,20 @@ unsafe fn service(context: *mut Context) -> Option<(&'static Designation, *const
         (0..run.capabilities_len)
             .map(|at| &*run.capabilities.add(at))
             .find(|g| g.is(GrantKind::Places) || g.is(GrantKind::Hub) || g.is(GrantKind::ChildCall))
+            .filter(|g| !recorded(g.provider))
             .map(|g| (&*(g.handle as *const Designation), g.provider))
     }
+}
+
+/// Whether `provider` is the recording provider: links have no tape rows, so 225–228
+/// refuse under recording before any side effect.
+fn recorded(_provider: *const Provider) -> bool {
+    #[cfg(feature = "record")]
+    // SAFETY: a grant's provider lives as long as the run.
+    if unsafe { hirsel_rt_kernel::recording::owns(&*_provider) } {
+        return true;
+    }
+    false
 }
 
 /// The `ws`/`wss` endpoint of a base: whether it is secure, its host and its port. A
@@ -282,6 +294,9 @@ pub unsafe extern "C" fn hirsel_core_place_link_open(
 ) -> Outcome {
     let start = Instant::now();
     unsafe {
+        if recorded(entry::hirsel_core_capability_provider(context, places)) {
+            return status(UNAVAILABLE);
+        }
         let d = super::designation(context, places);
         let tail = match tail(d) {
             Ok(tail) => tail,
