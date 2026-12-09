@@ -68,6 +68,66 @@ b0(v0: ptr(place t1), v1: ptr(place t1)):
     wf::module(&m).expect("sharing keeps it well formed");
 }
 
+/// Bug (Runtime 9479b, `specialize_unit input: f0: b95: v54`): wf reads every
+/// place in a `lend` copy's destination slot as the copy's source place too. s0
+/// is a `lend` copy of s2 and s1 is begun after s0 ends, so sharing gave s1 s0's
+/// home; the borrow v3 of s1 then died with s2 while still walked.
+/// Law: a body well formed before `share_slots` is well formed after it.
+#[test]
+fn shared_slots_keep_a_lend_copy_destination_apart() {
+    let mut m = load(
+        "lent_destination",
+        r#"core v1
+type t0 = own "app@1/main/Leaf" { x: u64 }
+type t1 = own "app@1/main/Holder" { b: box t0 }
+pointee p0 = node box t0
+pointee p1 = place t1
+sig g0 = (&take t1, &view t1) -> (u64)
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  slot s0 = t1
+  slot s1 = t1
+  slot s2 = t1
+  addr a0 = v0 : t1
+  addr a1 = v1 : t1
+  addr a2 = s0 : t1
+  addr a3 = s1 : t1
+  addr a4 = s0 field 0 : ptr p0
+  addr a5 = v3 field 0 : ptr p0
+  addr a6 = v4 field 0 : u64
+  addr a7 = s2 : t1
+b0(v0: ptr(place t1), v1: ptr(place t1)):
+  live s2
+  address a0
+  address a7
+  copy a7, a0, whole move
+  live s0
+  address a2
+  copy a2, a7, whole lend
+  address a4
+  v2: ptr p0 = read a4
+  dead s0
+  live s1
+  address a1
+  address a3
+  copy a3, a1, whole lend
+  v3: ptr p1 = pointer a3
+  drop a7 t1
+  dead s2
+  address a5
+  v4: ptr p0 = read a5
+  address a6
+  v5: u64 = read a6
+  dead s1
+  return v5
+}
+"#,
+    );
+    wf::module(&m).expect("the unshared body is well formed");
+    crate::extent::share_slots(m.functions[0].body.as_mut().unwrap(), &m.signatures);
+    wf::module(&m).expect("sharing keeps it well formed");
+}
+
 #[test]
 pub(super) fn sharing_preserves_conditional_initialization() {
     let mut m = load(

@@ -201,6 +201,38 @@ fn run(take source: String, take arg: String) -> u64 {
     lower_and_check(source);
 }
 
+/// Bug (Runtime 9508, `store@1/txn/visit_materialized_edit`, `specialize_unit input:
+/// f0: b14: v66`): a tuple field's destination pointer was taken before its operand
+/// ran. `view chunk.stored` views the `Arc` in a temporary first, and wf reads the
+/// field's place as the `lend` copy's source (behind that temporary), so writing
+/// the temporary ended the pointer before the copy through it.
+#[test]
+fn lent_field_through_a_viewed_temporary_passes_wf_and_residue() {
+    let source = r#"
+type Chunk: shareable + send {
+    n: u64,
+    stored: Arc[Bytes]
+}
+
+type Staged: shareable + send =
+    Raw(Bytes)
+    | Sealed(Arc[Chunk])
+
+fn visit(
+    staged: Option[Staged],
+    f: scoped fn(Option[(View[Bytes], Option[View[Arc[Bytes]]])]) -> u64,
+) -> u64 {
+    let value: Option[(View[Bytes], Option[View[Arc[Bytes]]])] = match view staged {
+        Some(Sealed(chunk)) => Some((view chunk.stored, Some(view chunk.stored))),
+        Some(Raw(raw)) => Some((raw, None)),
+        None => None,
+    }
+    f(value)
+}
+"#;
+    lower_and_check(source);
+}
+
 /// Runs the emission pipeline a native unit takes, checking the module after each
 /// pass that may break it.
 fn passes_unit_pipeline(module: hirsel_core_ir::Module) {

@@ -1825,35 +1825,6 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         };
         self.copy_bytes_to(to, from, id, transfer, n);
     }
-    /// Copy the bytes of row `id` that `from` points at into place `to`, handing
-    /// them over as `transfer` says: a move, or a view that leaves their owner in
-    /// place.
-    fn copy_bytes_to(
-        &mut self,
-        to: AddressId,
-        from: ValueId,
-        id: TypeId,
-        transfer: Transfer,
-        n: NodeId,
-    ) {
-        if self.pointer_address(from) == Some(to) {
-            return;
-        }
-        let from_place = match self.e.pointee_of(self.b.values[from.index()]) {
-            Some(Pointee::Place(p)) => *p,
-            _ => PlaceTy::Declared(id),
-        };
-        let from = self.address(AddressBase::Value(from), &[], from_place, n);
-        self.inst(
-            Inst::Copy {
-                to,
-                from,
-                len: hirsel_core_ir::CopyLen::Whole,
-                transfer,
-            },
-            n,
-        );
-    }
     /// A fresh place holding a copy of the value `from` points at; its pointer.
     /// Install at `to` the view of the `elem` value at `pointer`: its own bytes, a
     /// copy nobody cleans (FORM #56).

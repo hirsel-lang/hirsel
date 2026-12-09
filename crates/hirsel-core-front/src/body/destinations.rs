@@ -69,6 +69,50 @@ impl Cx<'_, '_, '_> {
         }
     }
 
+    /// Copy the bytes of row `id` that `from` points at into place `to`, handing
+    /// them over as `transfer` says: a move, or a view that leaves their owner in
+    /// place.
+    pub(super) fn copy_bytes_to(
+        &mut self,
+        to: AddressId,
+        from: ValueId,
+        id: TypeId,
+        transfer: Transfer,
+        n: NodeId,
+    ) {
+        if self.pointer_address(from) == Some(to) {
+            return;
+        }
+        // wf reads a `lend` copy's destination as its source's place too, so a
+        // pointer to it taken before the operand ran (a field destination) dies
+        // with what the operand wrote on the way. Take it again here.
+        let info = &self.b.addresses[to.index()];
+        let to = match (transfer, info.base, info.steps.len, info.ty) {
+            (Transfer::Lend, AddressBase::Value(p), 0, ty) => match self.pointer_address(p) {
+                Some(place) => {
+                    let pointer = self.pointer(place, n);
+                    self.address(AddressBase::Value(pointer), &[], ty, n)
+                }
+                None => to,
+            },
+            _ => to,
+        };
+        let from_place = match self.e.pointee_of(self.b.values[from.index()]) {
+            Some(Pointee::Place(p)) => *p,
+            _ => PlaceTy::Declared(id),
+        };
+        let from = self.address(AddressBase::Value(from), &[], from_place, n);
+        self.inst(
+            Inst::Copy {
+                to,
+                from,
+                len: hirsel_core_ir::CopyLen::Whole,
+                transfer,
+            },
+            n,
+        );
+    }
+
     // The enclosing recipe may describe the field as a carrier or holder.
     // Its constructor uses the field value's own declared recipe.
     pub(super) fn field_destination(
