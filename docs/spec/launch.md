@@ -3021,9 +3021,10 @@ a class child:
 The owner of the Place route agreed these three on 2026-12-01. They change one earlier
 rule of that route: a registered cold Place used to answer 404 or 503.
 
-The Front does not authorize. The Hub calls a child by an ordinary wire call to
-`Reach.base` under the child's own `Caller` policy, dialled with the Hub's `Net` grant.
-The platform attests nothing about a caller on that route.
+Front traffic remains subject to the application's `Caller` policy. A serving Hub can
+instead call a `FromHub` entry of its own registered child through an approved `ChildCall`
+slot. Runner authenticates the owning Hub and both births on private host channels; this
+operation does not use `Reach.base` or `Net`.
 
 #### Child calls to the Hub
 
