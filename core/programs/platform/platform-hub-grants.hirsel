@@ -11,10 +11,145 @@ type HubGrants: send {
     table: Option[runner.HubBindings],
     // Outgoing ChildCall slots, ordered by binding slot; a stamp names one by its index.
     out_slots: List[runner.OutSlot],
+    // A class child's incoming FromHub table, less the launch facts `serving_launch` adds.
+    child: Option[ChildFacts],
+}
+
+type ChildFacts: send {
+    owner: runner.OwnerBirth,
+    class: runner.CallScope,
+    birth: String,
+    template: Option[Inline[u8, 32]],
+    catalog: Inline[u8, 16],
+    rows: List[runner.HubEntryBinding],
 }
 
 fn empty_hub_grants() -> HubGrants {
-    HubGrants(classes: list.new(), table: None, out_slots: list.new())
+    HubGrants(classes: list.new(), table: None, out_slots: list.new(), child: None)
+}
+
+// A release's FromHub exports, strictly ascending by name bytes. A repeated name gives no
+// table: the child would refuse it whole.
+fn from_hub_rows(exports: List[runner.HostExport]) -> List[runner.HubEntryBinding] {
+    let mut rows: List[runner.HubEntryBinding] = list.new()
+    for export in exports {
+        if export.direction != FromHub {
+            continue
+        }
+        let name = string.as_bytes(export.entry.name)
+        let mut at = list.len(rows)
+        while at > 0u64 && string.as_bytes(rows[at - 1u64].name) > name {
+            at -= 1u64
+        }
+        if at > 0u64 && string.as_bytes(rows[at - 1u64].name) == name {
+            return list.new()
+        }
+        list.insert(mut rows, at, clone(export.entry))
+    }
+    rows
+}
+
+fn inline_hash(raw: Bytes) -> Option[Inline[u8, 32]] {
+    if list.len(raw) != 32u64 {
+        return None
+    }
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32u64 {
+        out[i] = raw[i]
+    }
+    Some(out)
+}
+
+fn catalog_inline(h: Host) -> Option[Inline[u8, 16]] {
+    if list.len(h.catalog_instance) != 16u64 {
+        return None
+    }
+    let mut out: Inline[u8, 16] = [0u8; 16]
+    for i in 0u64 .. 16u64 {
+        out[i] = h.catalog_instance[i]
+    }
+    Some(out)
+}
+
+// A class child's owner birth, class scope, template and the FromHub exports of the
+// admitted release it was born from: the class image for Pinned code, the held template's
+// Describe for Published. No table when the owner has no Store yet, the class is ending,
+// or the release exports nothing to its Hub.
+fn child_call_facts(h: Host, name: String) -> Result[Option[ChildFacts], Refused] waits {
+    let Some(g) = group_row(h, name)? else {
+        return Ok(None)
+    }
+    let Some(id) = view g.class else {
+        return Ok(None)
+    }
+    let Some(hub) = group_row(h, id.hub)? else {
+        return Ok(None)
+    }
+    let Some(owner_store) = hub.store_id else {
+        return Ok(None)
+    }
+    let Some(catalog) = catalog_inline(h) else {
+        return Ok(None)
+    }
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let Some(c) = st(store.get(reader, snap, h.t.classes, clone(id)))? else {
+        return Ok(None)
+    }
+    if option.is_some(c.ending) {
+        return Ok(None)
+    }
+    let tag = runner.place_class_tag(id.hub, id.param)
+    let fence = match st(store.get(reader, snap, h.t.class_fences, clone(tag)))? {
+        Some(take found) => take found,
+        None => list.new(),
+    }
+    let template = match view g.class_template {
+        Some(raw) => {
+            let Some(hash) = inline_hash(raw) else {
+                return Ok(None)
+            }
+            Some(hash)
+        },
+        None => None,
+    }
+    let rows = match view c.code {
+        Pinned(_) => match view c.image {
+            Some(image) if option.is_none(template) => clone(image.from_hub),
+            _ => list.new(),
+        },
+        Published(_, _) => {
+            let mut found: List[runner.HubEntryBinding] = list.new()
+            for t in c.published {
+                if option.is_some(template) && inline_hash(t.recipe) == template {
+                    if let Ok(description) = runner.decode_description(t.describe) {
+                        found = from_hub_rows(description.host_entries)
+                    }
+                }
+            }
+            take found
+        },
+    }
+    if list.len(rows) == 0u64 {
+        return Ok(None)
+    }
+    let mut full_tag: Inline[u8, 5] = [0u8; 5]
+    for i in 0u64 .. 5u64 {
+        full_tag[i] = tag[i]
+    }
+    Ok(Some(ChildFacts(
+        owner: runner.OwnerBirth(hub: (string.from(id.hub), hub.incarnation), store: owner_store),
+        class: runner.CallScope(
+            class_name: string.from(id.param),
+            tag: full_tag,
+            fence: take fence,
+            incarnation: c.incarnation,
+        ),
+        birth: string.from(name),
+        template: template,
+        catalog: catalog,
+        rows: take rows,
+    )))
 }
 
 // The ChildCall approvals of one admitted release, as its verified Serve bindings.
@@ -462,13 +597,37 @@ fn selected_hub_grants(
         out_slots: take out_slots,
         child_in: None,
     )
+    // Runner refuses a ChildIn beside out slots, so a Hub with ChildCall approvals is not
+    // itself callable from its owner.
+    let child = if list.len(tables.out_slots) == 0u64 {
+        child_call_facts(h, hub)?
+    } else {
+        None
+    }
     let codec: std.codec.Codec[runner.CallTables] = std.codec.of()
-    let size = std.codec.encoded_len(codec, tables) ?=> |_| Denied("invalid Hub bindings")
+    let mut size = std.codec.encoded_len(codec, tables) ?=> |_| Denied("invalid Hub bindings")
+    let mut rows = list.len(tables.out_slots)
+    if let Some(t) = view tables.hub_bindings {
+        rows += list.len(t.rows)
+    }
+    if let Some(f) = view child {
+        let facts: std.codec.Codec[List[runner.HubEntryBinding]] = std.codec.of()
+        size += std.codec.encoded_len(facts, f.rows) ?=> |_| Denied("invalid FromHub entries")
+        rows += list.len(f.rows)
+    }
     if size > 1048576u64 {
         return Error(Denied("Hub binding table exceeds 1 MiB"))
     }
+    if rows > 16384u64 {
+        return Error(Denied("Hub binding table exceeds 16384 rows"))
+    }
     let runner.CallTables(hub_bindings: take table, out_slots: take out_slots, ..) = take tables
-    Ok(HubGrants(classes: take out, table: take table, out_slots: take out_slots))
+    Ok(HubGrants(
+        classes: take out,
+        table: take table,
+        out_slots: take out_slots,
+        child: take child,
+    ))
 }
 
 fn hub_class_bounds(h: Host, hub: String) -> Result[List[launcher.ClassBound], Refused] waits {
