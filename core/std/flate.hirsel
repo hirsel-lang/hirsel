@@ -61,8 +61,11 @@ pub opaque type Decoder: send {
     bits: Bits,
     window: Bytes,
     tables: List[u16],
+    fast: List[u32],
     size: u64,
     max_distance: u64,
+    out_origin: u64,
+    one_shot: bool,
     last: bool,
     pending: u64,
     distance: u64,
@@ -87,12 +90,18 @@ const DISTANCE_TABLE: u64 = 659
 
 const TABLE_SIZE: u64 = 707
 
-/// Start a raw, zlib or gzip decoder with an admitted window and tables.
-pub fn decoder(format: Format) -> Decoder {
-    let mut window: Bytes = list.with_capacity(WINDOW)
-    list.fill(mut window, WINDOW, 0)
+fn decoder_with(format: Format, one_shot: bool, out_origin: u64) -> Decoder {
+    let mut window: Bytes = if one_shot {
+        list.new()
+    } else {
+        let mut w: Bytes = list.with_capacity(WINDOW)
+        list.fill(mut w, WINDOW, 0)
+        take w
+    }
     let mut tables: List[u16] = list.with_capacity(TABLE_SIZE)
     list.fill(mut tables, TABLE_SIZE, 0)
+    let mut fast: List[u32] = list.with_capacity(FAST_SIZE)
+    list.fill(mut fast, FAST_SIZE, 0)
     Decoder(
         format: format,
         phase: Start(),
@@ -100,8 +109,11 @@ pub fn decoder(format: Format) -> Decoder {
         bits: Bits(data: 0, count: 0, used: 0, at: 0, offset: 0),
         window: take window,
         tables: take tables,
+        fast: take fast,
         size: 0,
         max_distance: WINDOW,
+        out_origin: out_origin,
+        one_shot: one_shot,
         last: false,
         pending: 0,
         distance: 0,
@@ -110,6 +122,11 @@ pub fn decoder(format: Format) -> Decoder {
         adler_a: 1,
         adler_b: 0,
     )
+}
+
+/// Start a raw, zlib or gzip decoder with an admitted window and tables.
+pub fn decoder(format: Format) -> Decoder {
+    decoder_with(format, false, 0)
 }
 
 fn read_bits(mut b: Bits, input: Bytes, n: u64) -> Result[u64, FlateError] noalloc {
@@ -246,151 +263,18 @@ fn after_block(last: bool) -> Phase noalloc {
 
 fn emit(mut d: Decoder, mut out: Bytes, byte: u8) {
     let _ = list.push(mut out, byte)
-    d.window[d.size & (WINDOW - 1)] = byte
+    if !d.one_shot {
+        d.window[d.size & (WINDOW - 1)] = byte
+    }
     d.size += 1
 }
 
-fn match_byte(d: Decoder) -> u8 noalloc {
-    d.window[(d.size - d.distance) & (WINDOW - 1)]
-}
-
-fn length_base(code: u64) -> (u64, u64) noalloc {
-    if code < 265 {
-        (code - 254, 0u64)
-    } else if code == 285 {
-        (258u64, 0u64)
+fn match_byte(d: Decoder, out: Bytes) -> u8 noalloc {
+    if d.one_shot {
+        out[list.len(out) - d.distance]
     } else {
-        let extra = (code - 261) / 4
-        (((4 + ((code - 265) & 3)) << extra) + 3, extra)
+        d.window[(d.size - d.distance) & (WINDOW - 1)]
     }
-}
-
-// The bulk tier follows zlib inffast.c (inflate.c:924 enters it only with
-// input and output to spare). While eight input bytes and 258 output bytes
-// remain, one 64-bit refill covers a whole symbol (at most 15 + 5 + 15 + 13
-// bits), so no read can starve and no write can stop. A literal or a valid
-// match is emitted whole; anything else (block end, a code the careful path
-// refuses, a short margin) is left unread for the careful path, which stays the
-// one oracle for boundaries and errors. On exit the bytes loaded past the
-// reservoir's last partial byte are given back, as the careful path never loads them.
-fn burst(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes, fixed: bool) {
-    let end = list.len(input)
-    let mut at = d.bits.at
-    let mut data = d.bits.data
-    let mut count = d.bits.count
-    while at + 8 <= end && list.len(out) + 258 <= limit {
-        // Bits above count already hold the next unread bytes, so the
-        // overlapping load ORs in the same values.
-        let word: u64 = list.word_le(input, at)
-        data = data | (word << count)
-        at += (63 - count) >> 3
-        count = count | 56
-        let mut bits = data
-        let mut n: u64 = 0
-        let symbol = if fixed {
-            let first = reversed8((bits & 127) << 1)
-            if first < 24 {
-                n = 7
-                first + 256
-            } else {
-                let code = first * 2 + ((bits >> 7) & 1)
-                if code < 192 {
-                    n = 8
-                    code - 48
-                } else if code < 200 {
-                    n = 8
-                    code + 88
-                } else {
-                    n = 9
-                    code * 2 + ((bits >> 8) & 1) - 256
-                }
-            }
-        } else {
-            burst_symbol(d.tables, LITERAL_TABLE, bits, mut n)
-        }
-        if symbol < 256 {
-            emit(mut d, mut out, int.narrow(symbol))
-        } else if symbol == 256 || symbol > 285 {
-            break
-        } else {
-            bits = bits >> n
-            let (base, extra) = length_base(symbol)
-            let length = base + (bits & ((1u64 << extra) - 1))
-            bits = bits >> extra
-            let mut m: u64 = 0
-            let code = if fixed {
-                m = 5
-                reversed8((bits & 31) << 3)
-            } else {
-                burst_symbol(d.tables, DISTANCE_TABLE, bits, mut m)
-            }
-            if code >= 30 {
-                break
-            }
-            bits = bits >> m
-            let (distance, more) = if code < 4 {
-                (code + 1, 0u64)
-            } else {
-                let more = (code - 2) / 2
-                ((((2 + (code & 1)) << more) + 1) + (bits & ((1u64 << more) - 1)), more)
-            }
-            if distance > d.size || distance > d.max_distance {
-                break
-            }
-            n += extra + m + more
-            d.distance = distance
-            for _ in 0 .. length {
-                let byte = match_byte(d)
-                emit(mut d, mut out, byte)
-            }
-        }
-        data = data >> n
-        count -= n
-    }
-    // Entered with under eight bits, so each whole byte held was loaded here.
-    let back = count / 8
-    count -= back * 8
-    d.bits.at = at - back
-    d.bits.count = count
-    d.bits.data = data & ((1u64 << count) - 1)
-}
-
-// Run a burst when the decoder sits between symbols of a Huffman block with
-// the margin for at least one.
-fn bulk(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
-    if d.bits.at + 8 > list.len(input)
-        || list.len(out) + 258 > limit
-        || d.pending != 0
-        || d.bits.used != 0
-        || d.bits.count > 7 {
-        return
-    }
-    match d.phase {
-        Fixed() => burst(mut d, input, limit, mut out, true),
-        Dynamic() => burst(mut d, input, limit, mut out, false),
-        _ => (),
-    }
-}
-
-// read_symbol over bits already in hand; a code the table lacks reads as 288,
-// which the burst leaves to the careful path.
-fn burst_symbol(tables: List[u16], root: u64, bits: u64, mut n: u64) -> u64 noalloc {
-    let max: u64 = int.widen(tables[root])
-    let mut code: u64 = 0
-    let mut first: u64 = 0
-    let mut index = root + 16
-    for length in 1 .. (max + 1) {
-        code = code * 2 + ((bits >> (length - 1)) & 1)
-        let count: u64 = int.widen(tables[root + length])
-        let next = first + count
-        if code < next {
-            n = length
-            return int.widen(tables[index + code - first])
-        }
-        index += count
-        first = next * 2
-    }
-    288
 }
 
 fn advance_symbols(
@@ -404,7 +288,7 @@ fn advance_symbols(
         if list.len(out) == limit {
             return Ok(Some(NeedOutput()))
         }
-        let byte = match_byte(d)
+        let byte = match_byte(d, out)
         emit(mut d, mut out, byte)
         d.pending -= 1
     }
@@ -621,6 +505,15 @@ fn advance(
                     || !build_codes(mut d.tables, DISTANCE_TABLE, nlit, ndist) {
                     return Error(Corrupt(unit_offset(d.bits)))
                 }
+                build_fast_table(mut d.fast, d.tables, LITERAL_TABLE, LIT_FAST_OFF, LIT_ROOT, true)
+                build_fast_table(
+                    mut d.fast,
+                    d.tables,
+                    DISTANCE_TABLE,
+                    DIST_FAST_OFF,
+                    DIST_ROOT,
+                    false,
+                )
                 d.phase = Dynamic()
             } else {
                 d.phase = Lengths(nlit, ndist, end)
@@ -635,6 +528,7 @@ fn advance(
                 d.bits.used += (d.bits.count - d.bits.used) % 8
                 d.phase = StoredHeader()
             } else if kind == 1 {
+                build_fixed_fast(mut d.fast)
                 d.phase = Fixed()
             } else if kind == 2 {
                 d.phase = DynamicHeader()
@@ -653,13 +547,19 @@ fn advance(
             d.phase = Stored(length)
         },
         Stored(left) => {
-            let mut remaining = left
-            while remaining > 0 && list.len(out) < limit && d.bits.at < list.len(input) {
-                let value = input[d.bits.at]
-                emit(mut d, mut out, value)
-                d.bits.at += 1
-                remaining -= 1
+            let avail_in = list.len(input) - d.bits.at
+            let avail_out = limit - list.len(out)
+            let n = order.min(left, order.min(avail_in, avail_out))
+            if n > 0 {
+                let start_out = list.len(out)
+                let _ = list.append(mut out, list.slice(input, d.bits.at, d.bits.at + n))
+                if !d.one_shot {
+                    sync_window(mut d.window, d.size, out, start_out, n)
+                }
+                d.bits.at += n
+                d.size += n
             }
+            let remaining = left - n
             if remaining == 0 {
                 d.phase = after_block(d.last)
             } else {
@@ -771,6 +671,7 @@ fn run(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) -> Result[Stop,
                 d.fault = Some(error)
                 d.window = list.new()
                 d.tables = list.new()
+                d.fast = list.new()
                 return Error(error)
             },
         }
@@ -839,7 +740,7 @@ pub fn next_member(mut d: Decoder) noalloc {
 /// its entry length. Work and allocation are linear.
 pub fn decode(mut out: Bytes, format: Format, data: Bytes, max_output: u64) -> Result[(), Error] {
     let entry = list.len(out)
-    let mut d = decoder(format)
+    let mut d = decoder_with(format, true, entry)
     while true {
         let room = list.capacity(out) - entry
         let limit = entry + order.min(room, max_output)
