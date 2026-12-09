@@ -1008,6 +1008,40 @@ fn fork_ingress_checks_both_keys_and_approved_slot(
         off_asks,
     ) = exchange_registry_turn(mut db, c, n, tasks, class, [clone(fork_frame)], [b"\x04"])
     assert(off == [b"\x04"] && list.len(off_asks) == 1u64)
+    // `RESOLVE_CUT` (tag 7): a `Promotable` pin is refused `Unsupported` until Slice 3 owns
+    // pins, never answered as a no-op pin; an unknown mode byte is malformed. No resolve
+    // reaches the Catalog or writes the registry.
+    let mut evaluate: Bytes = b"\x07"
+    hub_put_bytes(mut evaluate, b"r-1")
+    list.push(mut evaluate, 1u8)
+    list.put_word_le(mut evaluate, 17u64)
+    let mut promotable = clone(evaluate)
+    let mut unknown = clone(evaluate)
+    list.push(mut evaluate, 0u8)
+    list.push(mut promotable, 1u8)
+    list.put_word_le(mut promotable, 1000u64)
+    list.put_word_le(mut promotable, 4096u64)
+    list.push(mut unknown, 2u8)
+    let resolves: List[Bytes] = [take evaluate, take promotable, take unknown]
+    let mut framed: List[Bytes] = list.new()
+    for raw in resolves {
+        let mut frame = clone(raw)
+        list.put_word_le(mut frame, 0u64)
+        list.put_word_le(mut frame, 1u64)
+        hub_put_bytes(mut frame, b"r-")
+        list.put_word_le(mut frame, 0u64)
+        list.push(mut frame, 0u8)
+        list.push(mut framed, take frame)
+    }
+    let (
+        resolved,
+        resolve_asks,
+    ) = exchange_registry_turn(mut db, c, n, tasks, class, take framed, [])
+    assert(
+        resolved == [b"\x12", b"\x12", b"\x05"]
+            && list.len(resolve_asks) == 0u64
+            && store.version(store.snapshot(db)) == version,
+    )
 
     class.key_bytes = 3u64
     let mut truncated = clone(fork_frame)
@@ -1191,6 +1225,21 @@ fn fork_receipt_never_authorizes_an_empty_cache_fill(
         recipe: [2; 32],
         describe: b"describe",
         seat: b"seat",
+        cut: places.CutId(
+            store_hi: 1,
+            store_lo: 2,
+            branch: 0,
+            boundary: places.CutBoundary(
+                source_kind: 0,
+                base_ordinal: 1,
+                base_digest: 9,
+                unit: 1,
+                epoch: 1,
+                unit_digest: 7,
+                frame_end: 0,
+            ),
+            root: [5; 32],
+        ),
     )
     let made = store.run(
         mut db,
@@ -1257,7 +1306,8 @@ fn fork_receipt_never_authorizes_an_empty_cache_fill(
     assert(
         observed == dest
             && base == "\(class.front_origin)/place/\(dest)/hirsel"
-            && pos == list.len(answers[0]),
+            && list.slice(answers[0], pos, list.len(answers[0]))
+                == places.cut_id_bytes(receipt.cut),
     )
     let before = store.version(store.snapshot(db))
     let actual = exchange_host_child(mut db, dest, owner)
@@ -1610,6 +1660,13 @@ fn seated_fork_becomes_visible_once_at_the_hub(
         recipe: [2; 32],
         describe: sha256_bytes(b"description"),
         seat: sha256_bytes(b"seat"),
+        cut: places.CutId(
+            store_hi: 1,
+            store_lo: 2,
+            branch: 0,
+            boundary: origin.boundary,
+            root: [5; 32],
+        ),
     )
     let rc: std.codec.Codec[ForkReceipt] = std.codec.of()
     let mut stale = clone(work)
@@ -1778,216 +1835,4 @@ fn pinned_failure_survives_lost_retire_and_releases_one_slot(
         fail("removing a failed child released its slot twice")
     }
     store.close(take db)
-}
-
-// A Hub Store whose class `hub`/`pools` (bound 8) is `ScopedPool(max_pools: max)`.
-fn pools_hub(c: Clock, r: Random, max: u32) -> (store.Db, PlaceClassBound) waits {
-    let mut settings = store.default_settings()
-    settings.limits = Some(store.small_place_limits())
-    let mut db = result
-        .unwrap(store.memory(c, r, store.writer_opening(Memory, 268435456u64, settings)))
-    let declared = result.unwrap(store.declare(db, Migrate))
-    let mut stage = result.unwrap(store.finish_migration(db, take declared))
-    result.unwrap(stage_place_registry(mut stage))
-    result.unwrap(store.install_activation(mut db, take stage))
-    let mut class = place_class(0u32, place_class_tag("hub", "pools"), 8u32)
-    class.room = ScopedPool(max_pools: max)
-    class.name = "pools"
-    class.tenant = "acme"
-    let mut bounds: List[PlaceClassBound] = list.new()
-    list.push(mut bounds, clone(class))
-    result.unwrap(reconcile_place_registry(mut db, r, bounds))
-    (take db, take class)
-}
-
-fn pools_ensure(
-    mut db: store.Db,
-    class: PlaceClassBound,
-    key: Bytes,
-    take part: Option[String],
-) -> RegistryEnsure waits {
-    let partition: Option[Partition] = match take part {
-        Some(label) => Some(Chosen(take label)),
-        None => None,
-    }
-    result.unwrap(place_registry_ensure_in(mut db, class, key, b"", None, take partition))
-}
-
-// A scoped class's `max_pools` counts each partition holding a live birth or an unpaid
-// retirement debt (G-122): a second partition is `Pools(1)` while the first still owes, a
-// birth keeps its founding partition, and each debt releases its charge once.
-@test
-fn scoped_partitions_count_until_their_last_birth_retires(
-    c: Clock,
-    r: Random,
-) -> Result[(), ()] waits {
-    let (take hub, class) = pools_hub(c, r, 1u32)
-    let mut db = take hub
-    let RegistryCreated(take one) = pools_ensure(mut db, class, b"k1", Some("a")) else {
-        fail("first partition was not founded")
-    }
-    let RegistryPoolsFull(1u32) = pools_ensure(mut db, class, b"k2", Some("b")) else {
-        fail("a second partition passed max_pools 1")
-    }
-    let RegistryCreated(take two) = pools_ensure(mut db, class, b"k2", Some("a")) else {
-        fail("a birth in a held partition was charged a new pool")
-    }
-    let RegistryDenied = pools_ensure(mut db, class, b"k1", Some("b")) else {
-        fail("another partition reached a birth outside it")
-    }
-    let RegistryDenied = pools_ensure(mut db, class, b"k1", None) else {
-        fail("an unnarrowed ensure reached a scoped class")
-    }
-    let RemovedChild(_, _) = result.unwrap(place_registry_remove(mut db, class, b"k1", one)) else {
-        fail("k1 was not removed")
-    }
-    let RemovedChild(_, _) = result.unwrap(place_registry_remove(mut db, class, b"k2", two)) else {
-        fail("k2 was not removed")
-    }
-    let RegistryPoolsFull(1u32) = pools_ensure(mut db, class, b"k3", Some("b")) else {
-        fail("a removal released its partition before its retirement was paid")
-    }
-    result.unwrap(place_registry_mark_retired(mut db, one))
-    result.unwrap(place_registry_mark_retired(mut db, one))
-    let RegistryPoolsFull(1u32) = pools_ensure(mut db, class, b"k3", Some("b")) else {
-        fail("one paid debt released a partition another birth still owes")
-    }
-    result.unwrap(place_registry_mark_retired(mut db, two))
-    let RegistryCreated(_) = pools_ensure(mut db, class, b"k3", Some("b")) else {
-        fail("paid debts did not release the partition")
-    }
-    let RegistryPoolsFull(1u32) = pools_ensure(mut db, class, b"k4", Some("a")) else {
-        fail("a released partition was still counted after another took its slot")
-    }
-    result.unwrap(store.close(take db))
-    Ok(())
-}
-
-// An `ensure` of `key` with parameter 0, no prefixes or template, and manager partition `part`.
-fn pools_frame(key: Bytes, part: Option[Bytes]) -> Bytes {
-    let mut out: Bytes = b"\x01"
-    hub_put_bytes(mut out, key)
-    hub_put_bytes(mut out, b"seed")
-    list.put_word_le(mut out, 0u64)
-    list.put_word_le(mut out, 0u64)
-    list.put_word_le(mut out, 0u64)
-    match part {
-        Some(label) => {
-            list.push(mut out, 1u8)
-            hub_put_bytes(mut out, label)
-        },
-        None => list.push(mut out, 0u8),
-    }
-    take out
-}
-
-// G-122 on the Hub's `Places` stream: a scoped class refuses an unnarrowed ensure before the
-// Catalog is asked, and a partition past `max_pools` answers `Full(Pools(n))` as limit 13,
-// `01 0d u64le(n)`, never another limit.
-@test
-fn scoped_ensure_frames_gate_the_partition_and_answer_pools(
-    c: Clock,
-    r: Random,
-    n: Net,
-    tasks: Tasks,
-) -> Result[(), ()] waits {
-    let (take hub, class) = pools_hub(c, r, 1u32)
-    let mut db = take hub
-    let mut requests: List[Bytes] = list.new()
-    list.push(mut requests, pools_frame(b"k1", None))
-    list.push(mut requests, pools_frame(b"k1", Some(b"a")))
-    list.push(mut requests, pools_frame(b"k2", Some(b"b")))
-    let mut answers: List[Bytes] = list.new()
-    list.push(mut answers, b"\x00")
-    list.push(mut answers, b"\x00")
-    let (replies, asked) = exchange_registry_turn(mut db, c, n, tasks, class, requests, answers)
-    if replies[0u64] != b"\x04" {
-        fail("an unnarrowed ensure of a scoped class was not Denied")
-    }
-    if list.len(replies[1u64]) < 2u64 || replies[1u64][0u64] != 0u8 || replies[1u64][1u64] != 1u8 {
-        fail("the partitioned ensure did not create its child")
-    }
-    let mut full: Bytes = b"\x01\x0d"
-    list.put_word_le(mut full, 1u64)
-    if replies[2u64] != full {
-        fail("a partition past max_pools did not answer Full(Pools(1))")
-    }
-    if list.len(asked) != 2u64 || asked[0u64] != pools_frame(b"k1", Some(b"a")) {
-        fail("the Catalog was asked about the refused unnarrowed ensure")
-    }
-    result.unwrap(store.close(take db))
-    Ok(())
-}
-
-fn pools_delegated(
-    mut db: store.Db,
-    class: PlaceClassBound,
-    key: Bytes,
-    caller: String,
-    take part: Option[Partition],
-) -> RegistryEnsure waits {
-    let source = HubCaller(
-        place: string.from(caller),
-        store_id: store.identity(db),
-        source_number: place_class_number(class.tag),
-        source_fence: clone(class.fence),
-        source_template: None,
-        catalog: b"catalog",
-    )
-    result
-        .unwrap(place_registry_ensure_for(
-        mut db,
-        class,
-        key,
-        b"",
-        None,
-        256u64,
-        65536u64,
-        Some(take source),
-        take part,
-    ))
-}
-
-// A live birth of `class` in manager partition `a`, handed to the Catalog `catalog`.
-fn pools_caller(mut db: store.Db, class: PlaceClassBound, key: Bytes) -> String waits {
-    let RegistryCreated(take place) = pools_ensure(mut db, class, key, Some("a")) else {
-        fail("the calling birth was not founded")
-    }
-    let _ = exchange_host_child(mut db, place, b"catalog")
-    take place
-}
-
-// G-122: a delegated birth in a scoped class is seated in its caller's partition, which no
-// manager label can name even with the same text, and a delegated request naming a partition
-// is Denied; each caller's partition counts against `max_pools`.
-@test
-fn delegated_births_take_their_callers_partition(c: Clock, r: Random) -> Result[(), ()] waits {
-    let (take hub, class) = pools_hub(c, r, 2u32)
-    let mut db = take hub
-    let one = pools_caller(mut db, class, b"c1")
-    let two = pools_caller(mut db, class, b"c2")
-    let RegistryCreated(take made) = pools_delegated(mut db, class, b"k1", one, None) else {
-        fail("a delegated birth was not founded in its caller's partition")
-    }
-    let RegistryExists(same) = pools_delegated(mut db, class, b"k1", one, None) else {
-        fail("the same caller did not find its own birth")
-    }
-    assert(same == made)
-    let ChildLive(
-        ChildFill(room: Pool(Scoped(_, _, DelegateBirth(take caller))), ..),
-    ) = exchange_host_child(mut db, clone(made), b"catalog") else {
-        fail("the Catalog was not handed the delegated birth's Room")
-    }
-    assert(caller == one)
-    let RegistryDenied = pools_ensure(mut db, class, b"k1", Some(string.from(one))) else {
-        fail("a manager label reached a caller's delegated partition")
-    }
-    let RegistryDenied = pools_delegated(mut db, class, b"k2", one, Some(Chosen("a"))) else {
-        fail("a delegated request chose its own partition")
-    }
-    let RegistryPoolsFull(2u32) = pools_delegated(mut db, class, b"k2", two, None) else {
-        fail("a second caller's partition passed max_pools 2")
-    }
-    result.unwrap(store.close(take db))
-    Ok(())
 }

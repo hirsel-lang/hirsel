@@ -57,17 +57,7 @@ fn hub_fork_request(frame: Bytes) -> Option[HubForkRequest] {
     let take destination = hub_places_field(frame, mut pos)?
     let take seed = hub_places_field(frame, mut pos)?
     let take source = hub_places_field(frame, mut pos)?
-    if pos == list.len(frame) {
-        return None
-    }
-    let selector = frame[pos]
-    pos += 1u64
-    let at: places.ForkAt = match selector {
-        0u8 => Latest,
-        1u8 => Version(hub_places_word(frame, mut pos)?),
-        2u8 => At(hub_places_word(frame, mut pos)?),
-        _ => return None,
-    }
+    let at = hub_fork_selector(frame, mut pos)?
     let (param, take prefixes, take template, take label) = hub_parse_tail(frame, mut pos)?
     // A valid label is lower-case ASCII, so it is always text.
     let partition: Option[Partition] = match take label {
@@ -223,7 +213,103 @@ fn same_fork_selector(left: places.ForkAt, right: places.ForkAt) -> bool {
         (Latest, Latest) => true,
         (Version(a), Version(b)) => a == b,
         (At(a), At(b)) => a == b,
+        (Cut(a), Cut(b)) => places.cut_id_bytes(a) == places.cut_id_bytes(b),
         _ => false,
+    }
+}
+
+// A `ForkAt` selector (§1.2): 0 Latest, 1 Version ‖ u64, 2 At ‖ u64, 3 Cut ‖ 101 B.
+fn hub_fork_selector(frame: Bytes, mut pos: u64) -> Option[places.ForkAt] {
+    if pos == list.len(frame) {
+        return None
+    }
+    let selector = frame[pos]
+    pos += 1u64
+    match selector {
+        0u8 => Some(Latest),
+        1u8 => Some(Version(hub_places_word(frame, mut pos)?)),
+        2u8 => Some(At(hub_places_word(frame, mut pos)?)),
+        3u8 => Some(Cut(hub_places_cut(frame, mut pos)?)),
+        _ => None,
+    }
+}
+
+type HubResolveCutRequest: send {
+    source: Bytes,
+    at: places.ForkAt,
+    mode: places.CutMode,
+    param: u64,
+    prefixes: List[Bytes],
+    partition: Option[Bytes],
+}
+
+// `RESOLVE_CUT` (tag 7, §1.4 D-6): `put_bytes(parent_key) ‖ selector ‖ mode ‖ tail`, where
+// mode is `0` EvaluateOnly or `1 ‖ until_ms ‖ budget_bytes` Promotable.
+fn hub_resolve_cut_request(frame: Bytes) -> Option[HubResolveCutRequest] {
+    let mut pos = 1u64
+    let take source = hub_places_field(frame, mut pos)?
+    let at = hub_fork_selector(frame, mut pos)?
+    if pos == list.len(frame) {
+        return None
+    }
+    let flag = frame[pos]
+    pos += 1u64
+    let mode: places.CutMode = match flag {
+        0u8 => EvaluateOnly,
+        1u8 => Promotable(hub_places_word(frame, mut pos)?, hub_places_word(frame, mut pos)?),
+        _ => return None,
+    }
+    let (param, take prefixes, _, take partition) = hub_parse_tail(frame, mut pos)?
+    Some(HubResolveCutRequest(
+        source: take source,
+        at,
+        mode,
+        param,
+        prefixes: take prefixes,
+        partition: take partition,
+    ))
+}
+
+// The Hub admits a resolve as it admits a fork of the same parent. `Promotable` pins
+// arrive with Slice 3's Fleet GC and are refused `Unsupported` until then. An
+// `EvaluateOnly` resolve runs the fork planners with no child; until the Catalog has
+// that no-child selection leg it is refused `Unsupported` too. The Hub never answers a
+// cut from its own rows or with a root it did not verify.
+fn hub_resolve_cut_frame(frame: Bytes, classes: List[PlaceClassBound]) -> Bytes {
+    let Some(request) = hub_resolve_cut_request(frame) else {
+        return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
+    }
+    let Some(class) = hub_find_class(classes, request.param) else {
+        return hub_place_tag_reply(PLACE_REPLY_DENIED)
+    }
+    let in_scope = match view class.room {
+        ScopedPool(..) => true,
+        _ => false,
+    }
+    if in_scope != option.is_some(request.partition)
+        || !key_matches_prefixes(request.source, request.prefixes) {
+        return hub_place_tag_reply(PLACE_REPLY_DENIED)
+    }
+    if list.len(request.source) > class.key_bytes {
+        return hub_place_full(2u8, class.key_bytes)
+    }
+    match request.mode {
+        Promotable(_, _) => fork_refused_reply(Unsupported),
+        EvaluateOnly => fork_refused_reply(Unsupported),
+    }
+}
+
+// Selector 3's 101-byte `CutId` (G-124 §1.1 D-2). A body that is short or names a
+// retired or unknown source kind is malformed.
+fn hub_places_cut(frame: Bytes, mut pos: u64) -> Option[places.CutId] {
+    if list.len(frame) - pos < 101u64 {
+        return None
+    }
+    let raw = list.slice(frame, pos, pos + 101u64)
+    pos += 101u64
+    match places.cut_id_of_bytes(raw) {
+        Ok(id) => Some(id),
+        Error(_) => None,
     }
 }
 
@@ -743,17 +829,9 @@ fn send_hub_fork(
     }
 }
 
-// S1d replaces the zero root commitment with `receipt.cut` once ForkReceipt carries it.
+// Every `ensure_from` OK reply names the exact cut the child was founded from (§1.3 D-5).
 fn hub_put_fork_cut(mut out: Bytes, receipt: ForkReceipt) {
-    let origin = option.unwrap(store.manifest.restore_origin_from_payload(receipt.origin))
-    let cut = places.CutId(
-        store_hi: origin.parent.hi,
-        store_lo: origin.parent.lo,
-        branch: origin.branch,
-        boundary: origin.boundary,
-        root: [0u8; 32],
-    )
-    list.append(mut out, places.cut_id_bytes(cut))
+    list.append(mut out, places.cut_id_bytes(receipt.cut))
 }
 
 pub fn definitive_fork_refusal(reason: Bytes) -> bool noalloc {
@@ -853,9 +931,20 @@ fn verify_fork_receipt(work: ForkHandoff, receipt: ForkReceipt) -> Result[(), st
         || origin.at != receipt.main_at {
         return Error(Foreign)
     }
+    // The receipt's cut names the founded boundary, and a `Cut` selector founds only
+    // the exact cut it named, root included.
+    if receipt.cut.store_hi != origin.parent.hi
+        || receipt.cut.store_lo != origin.parent.lo
+        || receipt.cut.branch != origin.branch
+        || receipt.cut.boundary != origin.boundary {
+        return Error(Foreign)
+    }
     match work.intent.at {
         Version(v) if origin.version != v => return Error(Foreign),
         At(t) if origin.at > t => return Error(Foreign),
+        Cut(id) if places.cut_id_bytes(id) != places.cut_id_bytes(receipt.cut) => {
+            return Error(Foreign)
+        },
         _ => (),
     }
     Ok(())
