@@ -156,6 +156,9 @@ type LinkGrant: send = GrantRead(u64) | GrantBound(u64, u64)
 // a unit behind the release watermark rereads the watermark at this period.
 const LINK_RELEASE_POLL_MS: u64 = 1u64
 
+// How long a guarded unit waits for the row's answer, as the Front waits.
+const LINK_PROBE_MS: u64 = 100u64
+
 fn released_at(version: u64) -> u64 noalloc {
     version
 }
@@ -183,7 +186,8 @@ fn link_writer(
     report: scoped fn(take LinkEvent) -> bool waits,
 ) waits {
     let mut owed: Deque[LinkOut] = deque.new()
-    let mut probing = false
+    // A guard probe's answer deadline: the Front's, and an unanswered probe closes.
+    let mut probing: Option[u64] = None
     let mut verdict: Option[Option[bool]] = None
     loop {
         loop {
@@ -193,11 +197,11 @@ fn link_writer(
                 Some(_) => return,
                 None => break,
             }
-            if released_at(latest.read(released)) < dep || probing {
+            if released_at(latest.read(released)) < dep || option.is_some(probing) {
                 break
             }
             if release.guarded && option.is_none(verdict) {
-                probing = true
+                probing = Some(std.clock.deadline_after_ms(host.mono_ns(clock), LINK_PROBE_MS))
                 if !report(LinkProbe) {
                     return
                 }
@@ -223,10 +227,17 @@ fn link_writer(
                 return
             }
         }
-        let held = deque.len(owed) != 0u64 && !probing
-        let got = if held {
-            let wake = std.clock.deadline_after_ms(host.mono_ns(clock), LINK_RELEASE_POLL_MS)
-            channel.receive_until(rx, At(clock, wake))
+        let wake = match probing {
+            Some(until) => Some(until),
+            None if deque.len(owed)
+                != 0u64 => Some(std.clock.deadline_after_ms(
+                host.mono_ns(clock),
+                LINK_RELEASE_POLL_MS,
+            )),
+            None => None,
+        }
+        let got = if let Some(at) = wake {
+            channel.receive_until(rx, At(clock, at))
         } else {
             match channel.receive(rx) {
                 Ok(take out) => Ok(take out),
@@ -240,12 +251,17 @@ fn link_writer(
             Ok(LinkBound(calls, count)) => {
                 let _ = channel.send(grants, GrantBound(calls, count))
             },
-            Ok(LinkGuard(answer)) => if probing {
-                probing = false
+            Ok(LinkGuard(answer)) => if option.is_some(probing) {
+                probing = None
                 verdict = Some(answer)
             },
             Ok(take unit) => deque.push_back(mut owed, take unit),
-            Error(Empty) => {},
+            Error(Empty) => if let Some(until) = probing {
+                if host.mono_ns(clock) >= until {
+                    let _ = report(LinkEnded(None))
+                    return
+                }
+            },
             Error(_) => return,
         }
     }
