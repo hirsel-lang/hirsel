@@ -1471,8 +1471,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     ) -> Option<ValueId> {
         let u64_ = Ty::Scalar(Scalar::U64);
         let len = self.read_sequence_word(header, 8, u64_, n);
-        let work = match width {
-            Scalar::U32 => table::CRC32C,
+        let work = match op {
+            hirsel_core_ir::RtOp::Crc32 => table::CRC32,
+            hirsel_core_ir::RtOp::Crc32c => table::CRC32C,
             _ => table::CRC64,
         };
         self.charge_work(work, len, n)?;
@@ -1480,8 +1481,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
         let update = self.new_block(&[]);
         let done = self.new_block(&[Ty::Scalar(width)]);
-        let yes = self.edge(update, &[]);
-        let no = self.edge(done, &[crc]);
+        let (yes, no) = (self.edge(update, &[]), self.edge(done, &[crc]));
         self.end(
             Terminator::Branch {
                 condition: nonempty,

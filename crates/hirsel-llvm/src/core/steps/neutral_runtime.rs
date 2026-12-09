@@ -23,6 +23,7 @@ pub(super) fn neutral_runtime(op: RtOp) -> bool {
             | RtOp::ZeroBytes
             | RtOp::Sha256Blocks
             | RtOp::Sha512Blocks
+            | RtOp::Crc32
             | RtOp::Crc32c
             | RtOp::Crc64Nvme
             | RtOp::TelemetryEmit

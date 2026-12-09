@@ -140,6 +140,7 @@ fn no_callback(op: RtOp) -> bool {
             | ZeroBytes
             | Xxh3Short
             | Xxh3Stripes
+            | Crc32
             | Crc32c
             | Crc64Nvme
             | CtBarrier

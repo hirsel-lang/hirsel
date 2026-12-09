@@ -33,8 +33,8 @@ fn builtin_arity(module: &str, name: &str) -> Option<(usize, usize)> {
         ("list" | "deque" | "heap", "slots_put" | "slots_shift") => (1, 3),
         ("list" | "deque" | "heap", "slots_move" | "slots_list_move") => (1, 5),
         (
-            "int" | "string" | "list" | "deque" | "log" | "compiler" | "hashbank" | "crc32c"
-            | "crc64nvme",
+            "int" | "string" | "list" | "deque" | "log" | "compiler" | "hashbank" | "crc32"
+            | "crc32c" | "crc64nvme",
             "work_steps",
         ) => (0, 2),
         ("string", "base64_tail_publish") => (0, 2),
@@ -90,7 +90,7 @@ fn builtin_arity(module: &str, name: &str) -> Option<(usize, usize)> {
         ("check", "xxh3_stripe" | "xxh3_stripes") => (0, 4),
         ("simd", "native_aes" | "native_clmul") => (0, 3),
         ("ct", "opaque_word" | "private_buffer" | "require_shape") => (0, 1),
-        ("crc32c" | "crc64nvme", "native_update") => (0, 2),
+        ("crc32" | "crc32c" | "crc64nvme", "native_update") => (0, 2),
         ("telemetry", "emit") => (1, 3),
         ("telemetry", "open") => (0, 2),
         ("telemetry", "close") => (1, 4),
@@ -204,7 +204,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return Some(None);
         }
         if name == "work_steps"
-            && matches!(module, [m] if matches!(m.as_str(), "int" | "string" | "list" | "deque" | "log" | "compiler" | "hashbank" | "crc32c" | "crc64nvme"))
+            && matches!(module, [m] if matches!(m.as_str(), "int" | "string" | "list" | "deque" | "log" | "compiler" | "hashbank" | "crc32" | "crc32c" | "crc64nvme"))
         {
             // MEM-30's work charge for a loop written in core source: the
             // table row is named by a constant code (hirsel_core_ids
@@ -313,6 +313,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return Some(self.private_buffer(input, result, n));
         }
         let checksum = match (module, name) {
+            ([m], "native_update") if m == "crc32" => Some((RtOp::Crc32, Scalar::U32)),
             ([m], "native_update") if m == "crc32c" => Some((RtOp::Crc32c, Scalar::U32)),
             ([m], "native_update") if m == "crc64nvme" => Some((RtOp::Crc64Nvme, Scalar::U64)),
             _ => None,

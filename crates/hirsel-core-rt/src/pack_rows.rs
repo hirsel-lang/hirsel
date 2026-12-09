@@ -18,6 +18,7 @@ mod functions {
     pub(super) use crate::test_teardown::*;
     pub(super) use hirsel_rt_host::argon2id::*;
     pub(super) use hirsel_rt_host::crc::*;
+    pub(super) use hirsel_rt_host::crc32::*;
     pub(super) use hirsel_rt_host::crc32c::*;
     pub(super) use hirsel_rt_host::cred::*;
     pub(super) use hirsel_rt_host::crypto_packet::*;

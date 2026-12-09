@@ -118,6 +118,7 @@ void hirsel_core_sha256_blocks(uint32_t *state, const uint8_t *data, uint64_t bl
 void hirsel_core_sha512_blocks(uint64_t *state, const uint8_t *data, uint64_t blocks);
 
 /* Extend a finalized CRC. Zero length reads nothing. */
+uint32_t hirsel_core_crc32(uint32_t crc, const uint8_t *data, uint64_t len);
 uint32_t hirsel_core_crc32c(uint32_t crc, const uint8_t *data, uint64_t len);
 uint64_t hirsel_core_ct_barrier(uint64_t value);
 void hirsel_core_ct_erase(uint8_t *storage, uint64_t len);

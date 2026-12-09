@@ -498,6 +498,11 @@ impl FunctionEmitter<'_> {
                 &[],
                 &[p(&args[0]), p(&args[1]), u(&args[2])],
             ),
+            RtOp::Crc32 => self.native_call(
+                hirsel_core_crc32,
+                &[W],
+                &[arg(Type::I32, args[0].clone()), p(&args[1]), u(&args[2])],
+            ),
             RtOp::Crc32c => self.native_call(
                 hirsel_core_crc32c,
                 &[W],

@@ -105,6 +105,7 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
             ("replace", 1),
         ],
     ),
+    ("crc32", &[("native_update", 1), ("work_steps", 1)]),
     ("crc32c", &[("native_update", 1), ("work_steps", 1)]),
     ("crc64nvme", &[("native_update", 1), ("work_steps", 1)]),
     ("cred", &[("fetch", 1)]),

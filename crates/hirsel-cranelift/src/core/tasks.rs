@@ -466,6 +466,10 @@ impl Function<'_, '_, '_> {
             RtOp::GlueMark | RtOp::GluePush { .. } | RtOp::GluePop { .. } | RtOp::GlueCut => {
                 self.glue_worklist(op, &args, &mut outputs)?
             }
+            RtOp::Crc32 => {
+                outputs[0] = self.c_call(hirsel_core_crc32, &[W, P, U], &[W], &args[..3])?[0];
+                1
+            }
             RtOp::Crc32c => {
                 outputs[0] = self.c_call(hirsel_core_crc32c, &[W, P, U], &[W], &args[..3])?[0];
                 1

@@ -179,6 +179,7 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::CodeRevision
         | RtOp::TryAesRound
         | RtOp::TryClmul
+        | RtOp::Crc32
         | RtOp::Crc32c
         | RtOp::Crc64Nvme
         | RtOp::Mldsa65Verify => Err(format!("unavailable runtime operation {op:?}")),
@@ -199,7 +200,7 @@ pub fn instruction(
             Callee::Direct(_) => Ok(()),
             // These pure accelerators exist only in the native compute image.
             Callee::Runtime(
-                RtOp::Crc32c | RtOp::Crc64Nvme | RtOp::TryAesRound | RtOp::TryClmul,
+                RtOp::Crc32 | RtOp::Crc32c | RtOp::Crc64Nvme | RtOp::TryAesRound | RtOp::TryClmul,
             ) if matches!(target, hirsel_core_layout::BuildTarget::Native(_)) => Ok(()),
             Callee::Runtime(RtOp::Host(op)) if packet_fixture && packet_symbol(op).is_some() => {
                 Ok(())

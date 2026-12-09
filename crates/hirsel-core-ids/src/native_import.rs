@@ -79,6 +79,7 @@ macro_rules! native_imports {
             hirsel_core_contain_leave Metered,
             hirsel_core_count_overflow Metered,
             hirsel_core_counted_init Metered,
+            hirsel_core_crc32 Pure,
             hirsel_core_crc32c Pure,
             hirsel_core_crc64nvme Pure,
             hirsel_core_cred_fetch Provider,

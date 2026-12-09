@@ -160,6 +160,7 @@ impl Node {
             | RtOp::CtBarrier
             | RtOp::TryAesRound
             | RtOp::TryClmul
+            | RtOp::Crc32
             | RtOp::Crc32c
             | RtOp::Crc64Nvme
             | RtOp::Mldsa65Verify

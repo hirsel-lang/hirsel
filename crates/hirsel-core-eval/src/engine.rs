@@ -248,11 +248,11 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             // Evaluated code takes the portable Hirsel definition.
             RtOp::TryAesRound | RtOp::TryClmul => vec![0],
             RtOp::CtBarrier => vec![a[0]],
-            RtOp::Crc32c | RtOp::Crc64Nvme => {
-                let (poly, mask) = if op == RtOp::Crc32c {
-                    (0x82f63b78, u64::from(u32::MAX))
-                } else {
-                    (0x9a6c9329ac4bc9b5, u64::MAX)
+            RtOp::Crc32 | RtOp::Crc32c | RtOp::Crc64Nvme => {
+                let (poly, mask) = match op {
+                    RtOp::Crc32 => (0xedb88320, u64::from(u32::MAX)),
+                    RtOp::Crc32c => (0x82f63b78, u64::from(u32::MAX)),
+                    _ => (0x9a6c9329ac4bc9b5, u64::MAX),
                 };
                 let mut crc = a[0] ^ mask;
                 if a[2] != 0 {

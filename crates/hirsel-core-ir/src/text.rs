@@ -1837,8 +1837,6 @@ impl BodyParser {
                 "glue_push" => RtOp::GluePush { frame: tys(1)?[0] },
                 "glue_pop" => RtOp::GluePop { frame: tys(1)?[0] },
                 "glue_cut" => RtOp::GlueCut,
-                "crc32c" => RtOp::Crc32c,
-                "crc64nvme" => RtOp::Crc64Nvme,
                 name if let Some(op) = runtime::telemetry(name) => op,
                 name if let Some(op) = runtime::verify(name) => op,
                 "argon2id" => RtOp::Argon2id,

@@ -7,6 +7,7 @@ pub mod abi_host;
 pub mod abi_sites;
 pub mod argon2id;
 pub mod crc;
+pub mod crc32;
 pub mod crc32c;
 pub mod cred;
 pub mod crypto_packet;

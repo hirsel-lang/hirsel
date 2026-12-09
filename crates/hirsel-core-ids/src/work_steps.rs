@@ -169,6 +169,8 @@ pub mod table {
     pub const SHA256: Work = Work::per(8);
     /// `sha512.blocks`: units are bytes.
     pub const SHA512: Work = Work::per(5);
+    /// `crc32.update_bytes`: units are bytes.
+    pub const CRC32: Work = Work::per(12);
     /// `crc32c.update`: units are bytes.
     pub const CRC32C: Work = Work::per(12);
     /// `crc64nvme.update`: units are bytes.
@@ -245,6 +247,7 @@ pub mod code {
     pub const P256_VERIFY: u64 = 16;
     pub const P384_VERIFY: u64 = 17;
     pub const ARGON2_BLOCK: u64 = 18;
+    pub const CRC32: u64 = 19;
 
     /// The table row a core-source code names.
     pub fn work(code: u64) -> Option<Work> {
@@ -257,6 +260,7 @@ pub mod code {
             COPY => table::COPY,
             UTF8_ASCII => table::UTF8_ASCII,
             BANK_KEY => table::BANK_KEY,
+            CRC32 => table::CRC32,
             CRC32C => table::CRC32C,
             CRC64 => table::CRC64,
             KECCAK_F => table::KECCAK_F,

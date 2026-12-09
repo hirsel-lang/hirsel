@@ -58,7 +58,12 @@ const CORPORA: &[(&str, &[&str])] = &[
     ),
     (
         "crc32",
-        &["castagnoli_contract", "nvme_and_combine_contract"],
+        &[
+            "ieee_vectors",
+            "ieee_contract",
+            "castagnoli_contract",
+            "nvme_and_combine_contract",
+        ],
     ),
     (
         "check",
@@ -223,7 +228,7 @@ fn accounting(libraries: &Path, kit: &ComputeKit) -> Result<(), Box<dyn Error>> 
         .into());
     }
     println!(
-        "10 digest operations matched Eval at exact and one-under step bounds with zero byte credit"
+        "11 digest operations matched Eval at exact and one-under step bounds with zero byte credit"
     );
     Ok(())
 }

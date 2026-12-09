@@ -440,6 +440,7 @@ impl<'a> Facts<'a> {
         }
         let (work, stride) = match op {
             RtOp::ZeroBytes => (table::COPY, 1),
+            RtOp::Crc32 => (table::CRC32, 1),
             RtOp::Crc32c => (table::CRC32C, 1),
             RtOp::Crc64Nvme => (table::CRC64, 1),
             RtOp::Sha1Blocks => (table::SHA1, 1),

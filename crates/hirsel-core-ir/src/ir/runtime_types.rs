@@ -419,9 +419,9 @@ pub enum RtOp {
         input: TypeId,
     },
 
-    /// Extend a finalized Castagnoli CRC over a readable byte range.
+    /// Extend a finalized IEEE CRC-32, Castagnoli CRC-32C, or NVME CRC-64 over a byte range.
+    Crc32,
     Crc32c,
-    /// Extend a finalized NVME CRC over a readable byte range.
     Crc64Nvme,
     /// Append one telemetry record to the executing unit's ring (TEL-1).
     TelemetryEmit,
@@ -537,8 +537,7 @@ pub enum RtOp {
     CodeIdentity,
     /// `code.revision(c)`: optional PROG-9 revision bytes view anchored in `c` (PACK-14).
     CodeRevision,
-    /// Specialization only. True when more than the count of steps can run
-    /// before the next slice end, draw or refusal. Changes nothing.
+    /// Specialization only. True when enough steps remain before the next slice end, draw or refusal.
     StepRoom,
     /// Specialization only. Spend the count unchecked under a `StepRoom` grant.
     StepPaid,
@@ -584,7 +583,7 @@ impl RtOp {
     /// | `zero_bytes` | `block: ptr`, `at: ptr`, `len: u64` | (crate docs, "Zero fill") |
     /// | `sha256_blocks` | state `ptr`, `data: ptr`, `blocks: u64` | (crate docs, "SHA-256") |
     /// | `sha512_blocks` | state `ptr`, `data: ptr`, `blocks: u64` | (crate docs, "SHA-512") |
-    /// | `crc32c` | `crc: u32`, `data: ptr`, `len: u64` | `u32`: updated CRC-32C |
+    /// | `crc32`, `crc32c` | `crc: u32`, `data: ptr`, `len: u64` | `u32`: updated IEEE / Castagnoli CRC-32 |
     /// | `crc64nvme` | `crc: u64`, `data: ptr`, `len: u64` | `u64`: updated CRC-64/NVME |
     /// | `telemetry_emit` | `name: u32`, `data: ptr`, `len: u64` | |
     /// | `telemetry_open` | `span: u64` | |
@@ -794,7 +793,7 @@ impl RtOp {
                 vec![w(RtTy::Ptr(RtPtr::PlainMut(64))), w(rd), w(u64_)],
                 vec![],
             ),
-            RtOp::Crc32c => (vec![w(u32_), w(rd), w(u64_)], vec![u32_]),
+            RtOp::Crc32 | RtOp::Crc32c => (vec![w(u32_), w(rd), w(u64_)], vec![u32_]),
             RtOp::CtBarrier => (vec![w(u64_)], vec![u64_]),
             RtOp::TryAesRound => {
                 let packet = w(RtTy::Ptr(RtPtr::PlainMut(16)));
@@ -1277,6 +1276,7 @@ impl RtOp {
             | RtOp::GlueCut
             | RtOp::Sha256Blocks
             | RtOp::Sha512Blocks
+            | RtOp::Crc32
             | RtOp::Crc32c
             | RtOp::Crc64Nvme
             | RtOp::CtBarrier

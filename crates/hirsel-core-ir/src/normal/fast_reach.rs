@@ -927,6 +927,7 @@ impl FastReachState<'_, '_> {
             | RtOp::IngressRight
             | RtOp::SeatRight
             | RtOp::ReleaseBindings
+            | RtOp::Crc32
             | RtOp::Crc32c
             | RtOp::Crc64Nvme
             | RtOp::CtBarrier

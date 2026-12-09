@@ -580,6 +580,7 @@ tags!(RtOp {
     147 => CtBarrier,
     149 => TryAesRound,
     150 => TryClmul,
+    151 => Crc32,
 });
 
 tags!(Wait {

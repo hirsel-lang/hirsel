@@ -334,6 +334,8 @@ operations! {
     ("simd", "native_clmul", Lane::Value, "A", "pqc-phase-1a", true),
     ("ct", "opaque_word", Lane::Value, "A", "pqc-phase-1a", true),
     ("ct", "private_buffer", Lane::Value, "A", "pqc-phase-1a", true),
+    ("crc32", "native_update", Lane::Value, "A", "crc32-clmul", true),
+    ("crc32", "work_steps", Lane::Value, "A", "brownout-mem30-metering-3197", true),
     ("crc32c", "native_update", Lane::Value, "A", "crc32c-hw-1794", true),
     ("crc32c", "work_steps", Lane::Value, "A", "brownout-mem30-metering-3197", true),
     ("crc64nvme", "native_update", Lane::Value, "A", "crc64-combine-1817", true),

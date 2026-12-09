@@ -184,6 +184,9 @@ pub(super) fn crypto(name: &str) -> Option<RtOp> {
         "sha1_compress" => RtOp::Sha1Compress,
         "sha256_blocks" => RtOp::Sha256Blocks,
         "sha512_blocks" => RtOp::Sha512Blocks,
+        "crc32" => RtOp::Crc32,
+        "crc32c" => RtOp::Crc32c,
+        "crc64nvme" => RtOp::Crc64Nvme,
         _ => return None,
     })
 }
@@ -263,6 +266,7 @@ pub(super) fn rt(op: RtOp) -> String {
         RtOp::GlueCut => "rt.glue_cut".into(),
         RtOp::Sha256Blocks => "rt.sha256_blocks".into(),
         RtOp::Sha512Blocks => "rt.sha512_blocks".into(),
+        RtOp::Crc32 => "rt.crc32".into(),
         RtOp::Crc32c => "rt.crc32c".into(),
         RtOp::CtBarrier => "rt.ct_barrier".into(),
         RtOp::TryAesRound => "rt.try_aes_round".into(),
