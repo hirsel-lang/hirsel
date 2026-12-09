@@ -1,4 +1,4 @@
-"""Load the pinned Wycheproof cases and RFC 7515 Appendix A.2's JWS."""
+"""Load the pinned Wycheproof cases, the OpenSSL-signed key widths and RFC 7515 Appendix A.2's JWS."""
 
 import base64
 from pathlib import Path
@@ -10,9 +10,11 @@ sys.path.insert(0, str(HERE.parent))
 from signature_vectors import fixture, read_groups, table, validity
 
 
-def cases(name, *, sha256_only=False):
+def cases(name, *, sha256_only=False, kind=None):
     for group in read_groups(HERE / name):
         if sha256_only and group['sha'] != 'SHA-256':
+            continue
+        if kind is not None and group['type'] != kind:
             continue
         key = group['privateKey' if sha256_only else 'publicKey']
         n = bytes.fromhex(key['modulus'])
@@ -55,6 +57,11 @@ def main():
     table('wycheproof_small_modulus', [
         (test['tcId'], *parts, bounded_key_oracle(test)) for test, *parts in small
     ])
+    for kind in ('pkcs1', 'pss'):
+        table(f'widths_{kind}', [
+            (test['tcId'], *parts, validity(test))
+            for test, *parts in cases('rsa_widths_sha256_test.json', kind=kind)
+        ])
 
     n, e, msg, sig = next(parts for test, *parts in pkcs1 if test['tcId'] == 1)
     fixture('pkcs1_tc1', n, e, msg, sig)

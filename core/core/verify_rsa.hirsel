@@ -1,5 +1,5 @@
-// RFC 8017 public verification. Operands in the arithmetic workspace are
-// little-endian whole words; encoded messages on the wire are big-endian.
+// RFC 8017 public verification. The arithmetic runs on little-endian base 2^64 limbs;
+// encoded messages on the wire are big-endian. Every input here is public.
 fn skip_zeros(value: Bytes) -> u64 noalloc {
     let mut i = 0u64
     while i < list.len(value) && value[i] == 0 {
@@ -8,60 +8,190 @@ fn skip_zeros(value: Bytes) -> u64 noalloc {
     i
 }
 
-fn product(
-    a: Inline[u8, 1024],
-    b: Inline[u8, 1024],
-    m: Inline[u8, 1024],
-    width: u64,
-    inv: u32,
-) -> Inline[u8, 1024] noalloc {
-    let mut out: Inline[u8, 1024] = ZERO_OPERAND
-    let words = verify_mont.mul(
-        bytebuf.view_inline(a, 0, width),
-        bytebuf.view_inline(b, 0, width),
-        bytebuf.view_inline(m, 0, width),
-        inv,
-    )
-    for i in 0u64 .. (width / 4) {
-        inline.set_word_le(mut out, 4 * i, words[i])
+// The high and low words of t + a * b + c, which never exceeds 2^128 - 1.
+fn mac(t: u64, a: u64, b: u64, c: u64) -> (u64, u64) noalloc {
+    let (high, low) = int.mul_wide(a, b)
+    let s = int.wrapping_add(low, t)
+    let h = if s < low {
+        int.wrapping_add(high, 1)
+    } else {
+        high
     }
-    out
+    let r = int.wrapping_add(s, c)
+    if r < s {
+        (int.wrapping_add(h, 1), r)
+    } else {
+        (h, r)
+    }
 }
 
-fn double(mut x: Inline[u8, 1024], m: Inline[u8, 1024], width: u64) noalloc {
-    let mut carry = 0u64
-    for i in 0u64 .. (width / 4) {
-        let w: u32 = inline.word_le(x, 4 * i)
-        let z = 2u64 * int.widen(w) + carry
-        let low: u32 = int.truncate(z)
-        inline.set_word_le(mut x, 4 * i, low)
-        carry = z >> 32
+// -m0^-1 mod 2^64 for odd m0. Each Newton step doubles the correct low bits from three.
+fn inverse_word(m0: u64) -> u64 noalloc {
+    let mut x = m0
+    for i in 0u64 .. 5 {
+        x = int.wrapping_mul(x, int.wrapping_sub(2, int.wrapping_mul(m0, x)))
     }
-    let mut reduce = true
-    if carry == 0 {
-        for j in 0u64 .. width {
-            let at = width - 1 - j
-            if x[at] != m[at] {
-                reduce = x[at] > m[at]
+    int.wrapping_neg(x)
+}
+
+// x - m in place over n limbs, when the n limbs of x and the carry word `top` are at least m.
+fn reduce(mut x: Inline[u64, 128], top: u64, m: Inline[u64, 128], n: u64) noalloc {
+    if top == 0 {
+        let mut j = n
+        while j > 0 {
+            j -= 1
+            if x[j] != m[j] {
+                if x[j] < m[j] {
+                    return
+                }
                 break
             }
         }
     }
-    if reduce {
-        let mut borrow = 0u64
-        for i in 0u64 .. (width / 4) {
-            let a: u32 = inline.word_le(x, 4 * i)
-            let b: u32 = inline.word_le(m, 4 * i)
-            let sub = int.widen(b) + borrow
-            let low: u32 = int.truncate(int.wrapping_sub(int.widen(a), sub))
-            inline.set_word_le(mut x, 4 * i, low)
-            borrow = if int.widen(a) < sub {
-                1u64
-            } else {
-                0u64
-            }
+    let mut borrow = 0u64
+    for i in 0u64 .. n {
+        let y = int.wrapping_add(m[i], borrow)
+        let carry = y < borrow
+        let next = x[i] < y || carry
+        x[i] = int.wrapping_sub(x[i], y)
+        borrow = if next {
+            1u64
+        } else {
+            0u64
         }
     }
+}
+
+// 2x mod m in place, for x < m.
+fn double(mut x: Inline[u64, 128], m: Inline[u64, 128], n: u64) noalloc {
+    let mut carry = 0u64
+    for i in 0u64 .. n {
+        let w = x[i]
+        x[i] = (w << 1) | carry
+        carry = w >> 63
+    }
+    reduce(mut x, carry, m, n)
+}
+
+// t[at + j] += x * a[j] for j in from .. n, carried along; returns the carry out of
+// t[at + n - 1]. Two limbs per step.
+fn add_row(
+    mut t: Inline[u64, 256],
+    at: u64,
+    x: u64,
+    a: Inline[u64, 128],
+    from: u64,
+    n: u64,
+) -> u64 noalloc {
+    // Bounding the indices here lets the optimizer drop their checks in the loop.
+    if n > 128 || at > 128 {
+        return 0
+    }
+    let mut c = 0u64
+    let mut j = from
+    while j + 1 < n {
+        let (h0, l0) = mac(t[at + j], x, a[j], c)
+        t[at + j] = l0
+        let (h1, l1) = mac(t[at + j + 1], x, a[j + 1], h0)
+        t[at + j + 1] = l1
+        c = h1
+        j += 2
+    }
+    if j < n {
+        let (h, l) = mac(t[at + j], x, a[j], c)
+        t[at + j] = l
+        c = h
+    }
+    c
+}
+
+// out = t / 2^(64n) mod m for t < m * 2^(64n), by Montgomery reduction one limb at a time
+// (Koc, Acar and Kaliski, SOS).
+fn redc(
+    mut out: Inline[u64, 128],
+    mut t: Inline[u64, 256],
+    m: Inline[u64, 128],
+    n: u64,
+    inv: u64,
+) noalloc {
+    if n > 128 {
+        return
+    }
+    let mut extra = 0u64
+    for i in 0u64 .. n {
+        let c = add_row(mut t, i, int.wrapping_mul(t[i], inv), m, 0, n)
+        let (h, l) = mac(t[i + n], 1, c, extra)
+        t[i + n] = l
+        extra = h
+    }
+    for i in 0u64 .. n {
+        out[i] = t[n + i]
+    }
+    reduce(mut out, extra, m, n)
+}
+
+// Montgomery product a * b / 2^(64n) mod m, for a, b < m.
+fn product(
+    mut out: Inline[u64, 128],
+    a: Inline[u64, 128],
+    b: Inline[u64, 128],
+    m: Inline[u64, 128],
+    n: u64,
+    inv: u64,
+) noalloc {
+    if n > 128 {
+        return
+    }
+    let mut t: Inline[u64, 256] = ZERO_DOUBLE
+    for i in 0u64 .. n {
+        let c = add_row(mut t, i, b[i], a, 0, n)
+        t[i + n] = c
+    }
+    redc(mut out, mut t, m, n, inv)
+}
+
+// Montgomery square a * a / 2^(64n) mod m: the doubled cross products plus the diagonal.
+fn square(
+    mut out: Inline[u64, 128],
+    a: Inline[u64, 128],
+    m: Inline[u64, 128],
+    n: u64,
+    inv: u64,
+) noalloc {
+    if n > 128 {
+        return
+    }
+    let mut t: Inline[u64, 256] = ZERO_DOUBLE
+    for i in 0u64 .. n {
+        let c = add_row(mut t, i, a[i], a, i + 1, n)
+        t[i + n] = c
+    }
+    let mut carry = 0u64
+    for i in 0u64 .. (2 * n) {
+        let w = t[i]
+        t[i] = (w << 1) | carry
+        carry = w >> 63
+    }
+    let mut c = 0u64
+    for i in 0u64 .. n {
+        let (h, l) = int.mul_wide(a[i], a[i])
+        let (h1, l1) = mac(t[2 * i], 1, l, c)
+        t[2 * i] = l1
+        let (h2, l2) = mac(t[2 * i + 1], 1, h, h1)
+        t[2 * i + 1] = l2
+        c = h2
+    }
+    redc(mut out, mut t, m, n, inv)
+}
+
+// The limbs of the big-endian `k` bytes of `value` from `at`.
+fn limbs(value: Bytes, at: u64, k: u64) -> Inline[u64, 128] noalloc {
+    let mut out: Inline[u64, 128] = ZERO_LIMBS
+    for j in 0u64 .. k {
+        let byte: u64 = int.widen(value[at + k - 1 - j])
+        out[j / 8] |= byte << ((j % 8) * 8)
+    }
+    out
 }
 
 const OID: Inline[u8, 19] = [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
@@ -173,40 +303,63 @@ pkg fn verify(n: Bytes, e: Bytes, msg: Bytes, sig: Bytes, use_pss: bool) -> bool
     if !less || skip_zeros(sig) == k {
         return false
     }
-    let width = ((k + 3) / 4) * 4
-    let mut m: Inline[u8, 1024] = ZERO_OPERAND
-    let mut base: Inline[u8, 1024] = ZERO_OPERAND
-    for i in 0u64 .. k {
-        m[i] = n[begin + k - 1 - i]
-        base[i] = sig[k - 1 - i]
+    let words = (k + 7) / 8
+    let m = limbs(n, begin, k)
+    let base = limbs(sig, 0, k)
+    let inv = inverse_word(m[0])
+    // R = 2^(64 words). Start from the top bit of m, which is below m, and double to R mod m,
+    // then 64 more times to the Montgomery form of 2^64. Raising that to `words` by its bits
+    // gives the Montgomery form of R, which is R^2 mod m.
+    let bits = 8 * k - int.widen(int.leading_zeros(n[begin]))
+    let mut rr: Inline[u64, 128] = ZERO_LIMBS
+    rr[(bits - 1) / 64] = 1u64 << ((bits - 1) % 64)
+    for i in 0u64 .. (64 * words - bits + 65) {
+        double(mut rr, m, words)
     }
-    let inv = verify_mont.inverse_word(bytebuf.view_inline(m, 0, width))
-    for i in 0u64 .. (width * 8) {
-        double(mut base, m, width)
+    let mut step = 1u64 << int.narrow(63 - int.leading_zeros(words))
+    let mut scratch: Inline[u64, 128] = ZERO_LIMBS
+    while step > 1 {
+        step >>= 1
+        square(mut scratch, rr, m, words, inv)
+        rr = scratch
+        if words & step != 0 {
+            for i in 0u64 .. 64 {
+                double(mut rr, m, words)
+            }
+        }
     }
-    let mut acc = base
+    let mut encoded: Inline[u64, 128] = ZERO_LIMBS
+    product(mut encoded, base, rr, m, words, inv)
+    // The exponent is odd, so its last bit multiplies by the plain base and leaves
+    // Montgomery form.
+    let mut acc = encoded
     let mut bit = 1u64 << int.narrow(63 - int.leading_zeros(exponent))
     while bit > 1 {
         bit >>= 1
-        acc = product(acc, acc, m, width, inv)
-        if exponent & bit != 0 {
-            acc = product(acc, base, m, width, inv)
+        square(mut scratch, acc, m, words, inv)
+        if bit == 1 {
+            product(mut acc, scratch, base, m, words, inv)
+        } else if exponent & bit != 0 {
+            product(mut acc, scratch, encoded, m, words, inv)
+        } else {
+            acc = scratch
         }
     }
-    let mut one: Inline[u8, 1024] = ZERO_OPERAND
-    one[0] = 1
-    let plain = product(acc, one, m, width, inv)
     let mut out: Inline[u8, 1024] = ZERO_OPERAND
     for i in 0u64 .. k {
-        out[i] = plain[k - 1 - i]
+        out[k - 1 - i] = int.truncate(acc[i / 8] >> ((i % 8) * 8))
     }
-    let encoded = bytebuf.view_inline(out, 0, k)
+    let em = bytebuf.view_inline(out, 0, k)
     if use_pss {
-        pss(encoded, k * 8 - int.widen(int.leading_zeros(n[begin])) - 1, msg)
+        pss(em, bits - 1, msg)
     } else {
-        pkcs1(encoded, msg)
+        pkcs1(em, msg)
     }
 }
+
+const ZERO_LIMBS: Inline[u64, 128] = [0; 128]
+
+const ZERO_DOUBLE: Inline[u64, 256] = [0; 256]
 
 const ZERO_OPERAND: Inline[u8, 1024] = [0; 1024]
 
