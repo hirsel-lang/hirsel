@@ -30,108 +30,425 @@ pub const HEAD_MAX: u64 = 32768
 pub type Progress: key = Partial | Complete | Bad | TooLarge
 
 // The caller retains the growing buffer, Head and Cursor until completion.
-// No offsets or fields are rediscovered after a fragment boundary.
-type Scan: key =
-    Leading
-    | LeadingLf
-    | Method
-    | Target
-    | Version
-    | RequestEnd
-    | RequestLf
-    | FieldStart
-    | Name
-    | Value
-    | FieldLf
-    | EndLf
-    | StatusLeading
-    | StatusLeadingLf
-    | StatusSpace
-    | StatusDigits
-    | AfterStatus
-    | Reason
-    | ReasonLf
+// A line parser reads one complete line from cur.line and moves cur.line past
+// its LF; on Invalid and on a 65th field, cur.line is the stop. [line, probed)
+// holds no LF.
+type Phase: key = RequestLine | StatusLine | FieldLines
 
 pub type Cursor {
-    state: Scan,
-    response: bool,
-    offset: u64,
-    line_end: u64,
-    line_start: u64,
-    start: u64,
-    name_end: u64,
-    value_start: u64,
-    value_end: u64,
-    part: u64,
-    utf8_left: u8,
-    utf8_low: u8,
-    utf8_high: u8,
-    examined: u64,
+    phase: Phase,
+    line: u64,
+    probed: u64,
     result: Progress
 }
 
-/// Starts a request scan beside a fresh head. examined counts actual byte reads.
-/// Ex: `let mut cur = http1.cursor()`.
+type Step: key = Next | End | Short | Invalid | Full
+
+/// Starts a request scan beside a fresh head. Ex: `let mut cur = http1.cursor()`.
 pub fn cursor() -> Cursor noalloc {
-    Cursor(
-        state: Leading,
-        response: false,
-        offset: 0,
-        line_end: 0,
-        line_start: 0,
-        start: 0,
-        name_end: 0,
-        value_start: 0,
-        value_end: 0,
-        part: 0,
-        utf8_left: 0,
-        utf8_low: 128,
-        utf8_high: 191,
-        examined: 0,
-        result: Partial,
-    )
+    Cursor(phase: RequestLine, line: 0, probed: 0, result: Partial)
 }
 
 /// Starts a response scan, including any leading empty lines.
 pub fn response_cursor() -> Cursor noalloc {
-    let mut cur = cursor()
-    cur.response = true
-    cur.state = StatusLeading
-    cur
+    Cursor(phase: StatusLine, line: 0, probed: 0, result: Partial)
 }
 
-fn finish_field(mut h: Head, mut cur: Cursor) noalloc {
-    h.fields[
-        h.count
-    ] = Header(
-        name: Span(start: cur.start, end: cur.name_end),
-        value: Span(start: cur.value_start, end: cur.value_end),
-    )
-    h.count += 1
+/// Whether a TooLarge head stopped inside a request line that starts the
+/// input, which a server answers with 414 rather than 431.
+pub fn line_too_large(cur: Cursor) -> bool noalloc {
+    cur.phase == RequestLine && cur.line == 0
 }
 
-fn target_byte(c: u8, mut cur: Cursor) -> bool noalloc {
-    if cur.utf8_left > 0 {
-        if c < cur.utf8_low || c > cur.utf8_high {
-            return false
+// CR LF or LF at at; the line ends after it.
+fn line_end(b: Bytes, limit: u64, at: u64, mut cur: Cursor) -> Step noalloc {
+    if at == limit {
+        return Short
+    }
+    let c = b[at]
+    if c == 10 {
+        cur.line = at + 1
+        return Next
+    }
+    if c != 13 {
+        cur.line = at + 1
+        return Invalid
+    }
+    if at + 1 == limit {
+        return Short
+    }
+    cur.line = at + 2
+    if b[at + 1] != 10 {
+        return Invalid
+    }
+    Next
+}
+
+// "HTTP/1." then 0 or 1, from prefix byte part.
+fn http_version(
+    b: Bytes,
+    limit: u64,
+    from: u64,
+    first: u64,
+    mut h: Head,
+    mut cur: Cursor,
+) -> u64 noalloc {
+    let prefix = string.as_bytes("HTTP/1.")
+    let mut at = from
+    let mut part = first
+    loop {
+        if at == limit {
+            return 0
         }
-        cur.utf8_left -= 1
-        cur.utf8_low = 128
-        cur.utf8_high = 191
-        return true
+        let c = b[at]
+        at += 1
+        if part >= 7 {
+            if c != b'0' && c != b'1' {
+                cur.line = at
+                return 1
+            }
+            h.version = c - b'0'
+            return at
+        }
+        if c != prefix[part] {
+            cur.line = at
+            return 1
+        }
+        part += 1
     }
-    if c < 128 {
-        return c >= 33 && c != 127
+}
+
+fn request_line(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor) -> Step noalloc {
+    let mut at = cur.line
+    // Empty lines before the request line are lines of their own.
+    loop {
+        if at == limit {
+            return Short
+        }
+        let c = b[at]
+        if c != 13 && c != 10 {
+            break
+        }
+        let step = line_end(b, limit, at, mut cur)
+        if step != Next {
+            return step
+        }
+        at = cur.line
     }
-    cur.utf8_low = 128
-    cur.utf8_high = 191
-    let Some(shape) = string.utf8_head(c) else {
-        return false
+    let first = b[at]
+    if !token(first) {
+        cur.line = at + 1
+        return Invalid
     }
-    cur.utf8_left = int.narrow(shape.width - 1)
-    cur.utf8_low = shape.low
-    cur.utf8_high = shape.high
-    true
+    let (stop, scanned) = scan_token(b, first, at + 1, limit, b' ')
+    if scanned == Partial {
+        return Short
+    }
+    if scanned == Bad {
+        cur.line = stop
+        return Invalid
+    }
+    h.method = Span(start: at, end: stop - 1)
+    at = stop
+    let start = at
+    let mut left: u8 = 0
+    let mut low: u8 = 128
+    let mut high: u8 = 191
+    loop {
+        if at == limit {
+            return Short
+        }
+        let c = b[at]
+        at += 1
+        if left > 0 {
+            if c < low || c > high {
+                cur.line = at
+                return Invalid
+            }
+            left -= 1
+            low = 128
+            high = 191
+        } else if c == b' ' {
+            if at - 1 == start {
+                cur.line = at
+                return Invalid
+            }
+            h.target = Span(start: start, end: at - 1)
+            break
+        } else if c < 128 {
+            if c < 33 || c == 127 {
+                cur.line = at
+                return Invalid
+            }
+        } else {
+            let Some(shape) = string.utf8_head(c) else {
+                cur.line = at
+                return Invalid
+            }
+            left = int.narrow(shape.width - 1)
+            low = shape.low
+            high = shape.high
+        }
+    }
+    if at + 8 <= limit {
+        // The version is one little-endian word. Ignore only the bit
+        // distinguishing HTTP/1.0 and 1.1.
+        let word = list.word_le(b, at)
+        let mismatch = (word & 0xfeffffffffffffff) ^ 0x302e312f50545448
+        if mismatch != 0 {
+            let bit: u64 = int.widen(int.trailing_zeros(mismatch))
+            cur.line = at + (bit >> 3) + 1
+            return Invalid
+        }
+        let minor: u8 = int.truncate(word >> 56)
+        h.version = minor - b'0'
+        at += 8
+    } else {
+        at = http_version(b, limit, at, 0u64, mut h, mut cur)
+        if at == 0 {
+            return Short
+        }
+        if at == 1 {
+            return Invalid
+        }
+    }
+    let step = line_end(b, limit, at, mut cur)
+    if step == Next {
+        cur.phase = FieldLines
+    }
+    step
+}
+
+fn status_line(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor) -> Step noalloc {
+    let mut at = cur.line
+    loop {
+        if at == limit {
+            return Short
+        }
+        if b[at] == b'H' {
+            break
+        }
+        let step = line_end(b, limit, at, mut cur)
+        if step != Next {
+            return step
+        }
+        at = cur.line
+    }
+    at = http_version(b, limit, at + 1, 1u64, mut h, mut cur)
+    if at == 0 {
+        return Short
+    }
+    if at == 1 {
+        return Invalid
+    }
+    let mut status = 0u64
+    for i in 0u64 .. 4 {
+        if at == limit {
+            return Short
+        }
+        let c = b[at]
+        at += 1
+        if i == 0 && c != b' ' || i > 0 && !int.is_ascii_digit(c) {
+            cur.line = at
+            return Invalid
+        }
+        if i > 0 {
+            status = status * 10 + int.widen(c - b'0')
+        }
+    }
+    h.status = int.narrow(status)
+    if at == limit {
+        return Short
+    }
+    let c = b[at]
+    if c == b' ' {
+        at += 1
+        let start = at
+        loop {
+            if at == limit {
+                return Short
+            }
+            let r = b[at]
+            if r == 13 || r == 10 {
+                break
+            }
+            at += 1
+            if r < 32 && r != 9 || r == 127 {
+                cur.line = at
+                return Invalid
+            }
+        }
+        h.reason = Span(start: start, end: at)
+    } else if c == 13 || c == 10 {
+        h.reason = Span(start: at, end: at)
+    } else {
+        cur.line = at + 1
+        return Invalid
+    }
+    let step = line_end(b, limit, at, mut cur)
+    if step == Next {
+        cur.phase = FieldLines
+    }
+    step
+}
+
+// Field lines until the blank line. Each completed field line commits.
+fn field_lines(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor) -> Step noalloc {
+    loop {
+        let mut at = cur.line
+        if at == limit {
+            return Short
+        }
+        let first = b[at]
+        if first == 13 || first == 10 {
+            let step = line_end(b, limit, at, mut cur)
+            if step == Next {
+                h.end = cur.line
+                return End
+            }
+            return step
+        }
+        if h.count == 64 {
+            cur.line = at + 1
+            return Full
+        }
+        if !token(first) {
+            cur.line = at + 1
+            return Invalid
+        }
+        let (stop, scanned) = scan_token(b, first, at + 1, limit, b':')
+        if scanned == Partial {
+            return Short
+        }
+        if scanned == Bad {
+            cur.line = stop
+            return Invalid
+        }
+        let name = Span(start: at, end: stop - 1)
+        at = stop
+        let mut start = at
+        let mut end = at
+        if at == limit {
+            return Short
+        }
+        let mut value = b[at]
+        at += 1
+        'value_bytes: loop {
+            if value == 13 || value == 10 {
+                break
+            }
+            if value < 32 && value != 9 || value == 127 {
+                cur.line = at
+                return Invalid
+            }
+            if value == b' ' || value == 9 {
+                // An empty span still tracks the first possible value byte.
+                if start == end {
+                    start = at
+                    end = at
+                }
+            } else {
+                end = at
+            }
+            // Visit common value bytes in full eight-byte groups. Stop the
+            // group on the first exceptional byte, so a field or head
+            // terminator never reads into the next one.
+            while at + 8 <= limit {
+                let begin = at
+                for _ in 0u64 .. 8 {
+                    value = b[at]
+                    at += 1
+                    if value <= 32 || value == 127 {
+                        if at > begin + 1 {
+                            end = at - 1
+                        }
+                        continue 'value_bytes
+                    }
+                }
+                end = at
+            }
+            if at == limit {
+                return Short
+            }
+            value = b[at]
+            at += 1
+        }
+        if value == 13 {
+            if at == limit {
+                return Short
+            }
+            at += 1
+            if b[at - 1] != 10 {
+                cur.line = at
+                return Invalid
+            }
+        }
+        cur.line = at
+        h.fields[h.count] = Header(name: name, value: Span(start: start, end: end))
+        h.count += 1
+    }
+}
+
+/// Resumes over a growing buffer whose earlier bytes have not changed.
+/// Initialize h with head() and cur with cursor() or response_cursor() per head. Terminal
+/// results are sticky. A line is parsed once its LF is in view, so a malformed
+/// line is Bad when its LF arrives, or TooLarge at HEAD_MAX. Each head byte is
+/// read at most twice; no allocation or I/O. Ex: `http1.resume(b, mut h, mut cur)`.
+pub fn resume(b: Bytes, mut h: Head, mut cur: Cursor) -> Progress noalloc {
+    if cur.result != Partial {
+        return cur.result
+    }
+    let limit = order.min(HEAD_MAX, list.len(b))
+    // Every LF ends a line, so each line that starts before the last LF in
+    // view is whole: parse only up to it. [line, probed) holds no LF, so the
+    // probe walks back over new bytes only. At the cap, parse all of it.
+    let mut end = limit
+    if limit < HEAD_MAX {
+        let floor = order.max(cur.line, cur.probed)
+        while end > floor && b[end - 1] != 10 {
+            end -= 1
+        }
+        if end == floor && (cur.phase != FieldLines || h.count < 64 || cur.line == limit) {
+            cur.probed = limit
+            return Partial
+        }
+        if end == floor {
+            end = limit
+        }
+    }
+    let mut step = Short
+    if cur.phase == FieldLines {
+        step = field_lines(b, end, mut h, mut cur)
+    } else {
+        step = if cur.phase == RequestLine {
+            request_line(b, end, mut h, mut cur)
+        } else {
+            status_line(b, end, mut h, mut cur)
+        }
+        if step == Next {
+            step = field_lines(b, end, mut h, mut cur)
+        }
+    }
+    // The 65th field is due at its first byte, before its LF.
+    if step == Short && h.count == 64 && end < limit {
+        step = field_lines(b, limit, mut h, mut cur)
+    }
+    let result = match step {
+        End => Complete,
+        Invalid => Bad,
+        Full => TooLarge,
+        Next | Short => {
+            if limit > cur.line {
+                cur.probed = limit
+            }
+            if limit < HEAD_MAX {
+                return Partial
+            }
+            TooLarge
+        },
+    }
+    cur.result = result
+    result
 }
 
 // The component owns its ASCII run until a separator, invalid byte, or
@@ -161,328 +478,6 @@ fn scan_token(
         c = b[next]
         next += 1
     }
-}
-
-/// Resumes over a growing buffer whose examined prefix has not changed.
-/// Initialize h with head() and cur with cursor() or response_cursor() per head. Terminal
-/// results are sticky. Each head byte is read once; no allocation or I/O.
-/// Ex: `http1.resume(b, mut h, mut cur)`.
-pub fn resume(b: Bytes, mut h: Head, mut cur: Cursor) -> Progress noalloc {
-    if cur.result != Partial {
-        return cur.result
-    }
-    let limit = order.min(HEAD_MAX, list.len(b))
-    let mut next = cur.offset
-    let mut state = cur.state
-    let mut result: Progress = Partial
-    while next < limit {
-        let at = next
-        let c = b[at]
-        next += 1
-        match state {
-            Leading => {
-                if c == 13 {
-                    state = LeadingLf
-                } else if c == 10 {
-                    cur.line_start = next
-                } else {
-                    if !token(c) {
-                        result = Bad
-                    } else {
-                        cur.start = at
-                        state = Method
-                    }
-                }
-            },
-            LeadingLf => {
-                if c != 10 {
-                    result = Bad
-                } else {
-                    cur.line_start = next
-                    state = Leading
-                }
-            },
-            Method => {
-                let (stop, scanned) = scan_token(b, c, next, limit, b' ')
-                next = stop
-                if scanned == Complete {
-                    h.method = Span(start: cur.start, end: next - 1)
-                    cur.start = next
-                    state = Target
-                } else {
-                    result = scanned
-                }
-            },
-            Target => {
-                if c == b' ' && cur.utf8_left == 0 {
-                    if at == cur.start {
-                        result = Bad
-                    } else {
-                        h.target = Span(start: cur.start, end: at)
-                        cur.part = 0
-                        if next + 8 <= limit {
-                            // The version is one little-endian word. Ignore
-                            // only the bit distinguishing HTTP/1.0 and 1.1.
-                            let word = list.word_le(b, next)
-                            let mismatch = (word & 0xfeffffffffffffff) ^ 0x302e312f50545448
-                            if mismatch == 0 {
-                                let minor: u8 = int.truncate(word >> 56)
-                                h.version = minor - b'0'
-                                cur.part = 7
-                                next += 8
-                                state = RequestEnd
-                            } else {
-                                // Keep the first bad byte as the cursor's stop,
-                                // while charging every byte in the loaded word.
-                                let bit: u64 = int.widen(int.trailing_zeros(mismatch))
-                                let scanned = (bit >> 3) + 1
-                                cur.part = order.min(scanned, 7)
-                                cur.examined += 8 - scanned
-                                next += scanned
-                                state = Version
-                                result = Bad
-                            }
-                        } else {
-                            state = Version
-                        }
-                    }
-                } else if !target_byte(c, mut cur) {
-                    result = Bad
-                }
-            },
-            Version => {
-                let prefix = string.as_bytes("HTTP/1.")
-                let mut part = cur.part
-                let mut version_byte = c
-                loop {
-                    if part >= 7 {
-                        if version_byte == b'0' || version_byte == b'1' {
-                            h.version = version_byte - b'0'
-                            state = if cur.response {
-                                StatusSpace
-                            } else {
-                                RequestEnd
-                            }
-                        } else {
-                            result = Bad
-                        }
-                        break
-                    }
-                    let expected = prefix[part]
-                    part += 1
-                    if version_byte != expected {
-                        result = Bad
-                        break
-                    }
-                    if next == limit {
-                        break
-                    }
-                    version_byte = b[next]
-                    next += 1
-                }
-                cur.part = part
-            },
-            StatusLeading => {
-                if c == 13 {
-                    state = StatusLeadingLf
-                } else if c == b'H' {
-                    cur.part = 1
-                    state = Version
-                } else if c != 10 {
-                    result = Bad
-                }
-            },
-            StatusLeadingLf => {
-                if c == 10 {
-                    state = StatusLeading
-                } else {
-                    result = Bad
-                }
-            },
-            StatusSpace => {
-                if c == b' ' {
-                    cur.part = 0
-                    cur.start = 0
-                    state = StatusDigits
-                } else {
-                    result = Bad
-                }
-            },
-            StatusDigits => {
-                if int.is_ascii_digit(c) {
-                    cur.start = cur.start * 10 + int.widen(c - b'0')
-                    cur.part += 1
-                    if cur.part == 3 {
-                        h.status = int.narrow(cur.start)
-                        state = AfterStatus
-                    }
-                } else {
-                    result = Bad
-                }
-            },
-            AfterStatus => {
-                if c == b' ' {
-                    cur.start = next
-                    state = Reason
-                } else if c == 13 || c == 10 {
-                    h.reason = Span(start: at, end: at)
-                    state = if c == 13 {
-                        ReasonLf
-                    } else {
-                        FieldStart
-                    }
-                } else {
-                    result = Bad
-                }
-            },
-            Reason => {
-                if c == 13 || c == 10 {
-                    h.reason = Span(start: cur.start, end: at)
-                    state = if c == 13 {
-                        ReasonLf
-                    } else {
-                        FieldStart
-                    }
-                } else if c < 32 && c != 9 || c == 127 {
-                    result = Bad
-                }
-            },
-            ReasonLf => {
-                if c == 10 {
-                    state = FieldStart
-                } else {
-                    result = Bad
-                }
-            },
-            RequestEnd => {
-                if c == 13 {
-                    state = RequestLf
-                } else if c == 10 {
-                    cur.line_end = next
-                    state = FieldStart
-                } else {
-                    result = Bad
-                }
-            },
-            RequestLf => {
-                if c == 10 {
-                    cur.line_end = next
-                    state = FieldStart
-                } else {
-                    result = Bad
-                }
-            },
-            FieldStart => {
-                if c == 13 {
-                    state = EndLf
-                } else if c == 10 {
-                    h.end = next
-                    result = Complete
-                } else if h.count == 64 {
-                    result = TooLarge
-                } else if token(c) {
-                    cur.start = at
-                    state = Name
-                } else {
-                    result = Bad
-                }
-            },
-            Name => {
-                let (stop, scanned) = scan_token(b, c, next, limit, b':')
-                next = stop
-                if scanned == Complete {
-                    cur.name_end = next - 1
-                    cur.value_start = next
-                    cur.value_end = next
-                    state = Value
-                } else {
-                    result = scanned
-                }
-            },
-            Value => {
-                let mut start = cur.value_start
-                let mut end = cur.value_end
-                let mut value = c
-                'value_bytes: loop {
-                    if value == 13 || value == 10 {
-                        state = if value == 13 {
-                            FieldLf
-                        } else {
-                            FieldStart
-                        }
-                        break
-                    }
-                    if value < 32 && value != 9 || value == 127 {
-                        result = Bad
-                        break
-                    }
-                    if value == b' ' || value == 9 {
-                        // An empty span still tracks the first possible value byte.
-                        if start == end {
-                            start = next
-                            end = next
-                        }
-                    } else {
-                        end = next
-                    }
-                    // Visit common value bytes in full eight-byte groups.
-                    // Stop the group on the first exceptional byte, so a
-                    // field or head terminator never reads into the next one.
-                    while next + 8 <= limit {
-                        let begin = next
-                        for _ in 0u64 .. 8 {
-                            value = b[next]
-                            next += 1
-                            if value <= 32 || value == 127 {
-                                if next > begin + 1 {
-                                    end = next - 1
-                                }
-                                continue 'value_bytes
-                            }
-                        }
-                        end = next
-                    }
-                    if next == limit {
-                        break
-                    }
-                    value = b[next]
-                    next += 1
-                }
-                cur.value_start = start
-                cur.value_end = end
-                if state == FieldStart {
-                    finish_field(mut h, mut cur)
-                }
-            },
-            FieldLf => {
-                if c == 10 {
-                    finish_field(mut h, mut cur)
-                    state = FieldStart
-                } else {
-                    result = Bad
-                }
-            },
-            EndLf => {
-                if c == 10 {
-                    h.end = next
-                    result = Complete
-                } else {
-                    result = Bad
-                }
-            }
-        }
-        if result != Partial {
-            break
-        }
-    }
-    cur.examined += next - cur.offset
-    cur.offset = next
-    cur.state = state
-    if result == Partial && next == HEAD_MAX {
-        result = TooLarge
-    }
-    cur.result = result
-    result
 }
 
 /// Empty offset head; parsers reset it before each call. No allocation.
@@ -560,7 +555,7 @@ pub fn valid_field(name: Bytes, value: Bytes) -> bool noalloc {
 
 /// Parses one request head, capped at HEAD_MAX bytes and 64 fields. A complete
 /// head sets h.end; any read-ahead remains in b[h.end..]. O(head), no allocation.
-/// Partial keeps initialized fields. Ex: `http1.request(b, mut h)`.
+/// Partial keeps the fields of complete lines. Ex: `http1.request(b, mut h)`.
 pub fn request(b: Bytes, mut h: Head) -> Progress noalloc {
     h = head()
     let mut cur = cursor()

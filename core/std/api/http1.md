@@ -4,19 +4,20 @@
 
 `head` creates fixed storage for 64 header fields. `cursor` creates the fixed
 request scan state. `resume(b, mut h, mut cur)` receives the growing buffer,
-with its examined prefix unchanged, beside a head and cursor initialized once
-per request. It retains partial token, UTF-8 and CRLF state and never rereads a
-head byte. `cur.examined` counts actual byte reads. Complete, Bad and TooLarge
-are sticky until the caller initializes a new head and cursor. `cur.line_end`
-is zero until the request line ends, and `cur.line_start` excludes initial empty
-lines. TooLarge maps to 414 only when the request line alone fills `HEAD_MAX`
-bytes (`line_end == 0` and `offset - line_start == HEAD_MAX`); every other head/field
-overflow maps to 431.
+with its earlier bytes unchanged, beside a head and cursor initialized once
+per request. It parses a line only once that line's LF is in view, by walking
+back from the end of the buffer to the last LF, so each line is parsed once and
+each head byte is read at most twice. A malformed line is `Bad` when its
+LF arrives, or `TooLarge` at `HEAD_MAX`. Complete, Bad and TooLarge
+are sticky until the caller initializes a new head and cursor.
+`line_too_large(cur)` holds when TooLarge stopped inside a request line that
+starts the input, with no initial empty lines: that maps to 414; every other
+head/field overflow maps to 431.
 
 `request` and `response`
 reset that storage and parse one bounded head. `Complete` sets `end` to the
 first byte after the head; bytes beyond it remain available to the next
-protocol. `Partial` preserves initialized field offsets. `Bad` is malformed
+protocol. `Partial` preserves the offsets of complete lines. `Bad` is malformed
 input; `TooLarge` means more than `HEAD_MAX` (32768) head bytes or 64 fields.
 `HEAD_MAX` is the one HTTP/1 head bound: servers may lower it with
 `http.Config.head_max`; clients and WebSocket upgrades use it as is. Neither parser

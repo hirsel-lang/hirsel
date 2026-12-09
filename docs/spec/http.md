@@ -239,8 +239,9 @@ A successful join returns the outcome and connection state. HTTP-7 decides reuse
 ### HTTP-3: Head parsing, once and resumable
 
 `http1.resume(b, mut h, mut cur)` on successive fragments returns the same progress and head
-as `http1.request` on the same bytes. Across fragment boundaries the cursor retains progress
-and examines each head byte once. Framing, ingress, routing and WebSocket acceptance use
+as `http1.request` on the same bytes. Across fragment boundaries the cursor retains the
+complete lines already parsed. A line is parsed once its LF is in view, so each head byte is
+read at most twice and a malformed line is `Bad` when its LF arrives. Framing, ingress, routing and WebSocket acceptance use
 that head. Its end marks the first byte available to the next protocol. The parser accepts
 LF or CRLF in heads and initial empty lines. It preserves field order and duplicates. `Bad`
 gives 400 and `TooLarge` gives 431, except that overflow of the request line alone gives
