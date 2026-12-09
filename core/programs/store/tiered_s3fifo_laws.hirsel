@@ -1,5 +1,5 @@
 // S3-FIFO boundary-pair laws and deterministic trace differential oracles
-// for both RAM `TieredCache` and NVMe `PackCacheIndex` (STORE-SPEC §13.2,
+// for both RAM `TieredCache` and the NVMe slab's pinning `S3Fifo` (STORE-SPEC §13.2,
 // SOSP '23 Algorithm 1: move-to-main threshold = 2 hits / `frequency > 1`,
 // frequency reset to 0 on small->main promotion, bounded ghost list).
 
@@ -222,9 +222,59 @@ fn s3_model_nvme_admit(mut m: S3Model, key: u64, size: u64) -> bool {
     true
 }
 
-fn s3_nvme_room(mut index: pager.PackCacheIndex, size: u64) -> Result[bool, Error] waits {
-    match failure_result_from_rep(pager.pack_cache_make_room(mut index, size, 0))? {
-        Room => Ok(true),
+// The NVMe tier's policy as its index drives it: a victim is taken only when
+// a new tile needs room, and pinned tiles are skipped.
+type S3Nvme {
+    policy: pager.S3Fifo[u64],
+    capacity: u64
+}
+
+type S3Room = S3Fits | S3Pinned | S3Exhausted
+
+fn s3_nvme_new(capacity: u64) -> S3Nvme {
+    S3Nvme(policy: pager.s3fifo_new(capacity / 10, 3072, 1024), capacity)
+}
+
+fn s3_nvme_publish(mut index: S3Nvme, key: u64, size: u64) -> Result[(), types.Failure] {
+    pager.s3fifo_admit(mut index.policy, key, size, 0)
+}
+
+fn s3_nvme_evict(mut index: S3Nvme) -> Result[bool, types.Failure] waits {
+    let ended = pager.s3fifo_evict_one(
+        mut index.policy,
+        scoped fn(_key: u64) -> Result[(), types.Failure] waits {
+            Ok(())
+        },
+    )?
+    match ended {
+        Evicted(..) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+fn s3_nvme_make_room(mut index: S3Nvme, width: u64) -> Result[S3Room, Error] waits {
+    if width > index.capacity {
+        return Ok(S3Exhausted)
+    }
+    let files = pager.s3fifo_len(index.policy) + 1
+    while index.policy.used > index.capacity - width limit files {
+        match failure_result_from_rep(pager.s3fifo_evict_one(
+            mut index.policy,
+            scoped fn(_key: u64) -> Result[(), types.Failure] waits {
+                Ok(())
+            },
+        ))? {
+            Evicted(..) => (),
+            AllPinned => return Ok(S3Pinned),
+            Vacant => return Ok(S3Exhausted),
+        }
+    }
+    Ok(S3Fits)
+}
+
+fn s3_nvme_room(mut index: S3Nvme, size: u64) -> Result[bool, Error] waits {
+    match s3_nvme_make_room(mut index, size)? {
+        S3Fits => Ok(true),
         _ => Ok(false),
     }
 }
@@ -239,9 +289,8 @@ fn s3_ram_key(stamp: u64) -> pager.TieredCacheKey {
     pager.tiered_cache_key(format.tiered_frame_id(l70_cache_target(stamp)))
 }
 
-fn s3_nvme_key(id: u64) -> pager.PackCacheKey {
-    let item = pages.HistoryRef(seq: id + 1, epoch: 1, len: 65536, digest: id + 100)
-    pager.pack_cache_key(item, 0, item.len)
+fn s3_nvme_key(id: u64) -> u64 {
+    id
 }
 
 fn s3_ram_assert_eq(
@@ -269,13 +318,8 @@ fn s3_ram_assert_eq(
     Ok(())
 }
 
-fn s3_nvme_assert_eq(
-    index: pager.PackCacheIndex,
-    model: S3Model,
-    keys: u64,
-    step: u64,
-) -> Result[(), Error] {
-    if pager.pack_cache_used(index) != model.used
+fn s3_nvme_assert_eq(index: S3Nvme, model: S3Model, keys: u64, step: u64) -> Result[(), Error] {
+    if index.policy.used != model.used
         || index.policy.small_bytes != model.small_bytes
         || pager.tiered_fifo_len(index.policy.small) != list.len(model.small)
         || pager.tiered_fifo_len(index.policy.main) != list.len(model.main) {
@@ -283,7 +327,7 @@ fn s3_nvme_assert_eq(
     }
     for k in 0u64 .. keys {
         let nk = s3_nvme_key(k)
-        let resident = pager.pack_cache_bytes(index, nk) != None
+        let resident = pager.s3fifo_size(index.policy, nk) != None
         if resident != map.contains(model.sizes, k) {
             fail("S3-FIFO NVMe resident mismatch for key \(k) at step \(step)")
         }
@@ -425,14 +469,14 @@ fn test_s3fifo_ram_boundaries() -> Result[(), Error] waits {
     Ok(())
 }
 
-// Exact S3-FIFO boundary pairs on NVMe `PackCacheIndex`:
+// Exact S3-FIFO boundary pairs on NVMe `S3Fifo`:
 // 1. 0 hits -> evicted to ghost
 // 2. 1 hit (freq == 1) -> evicted to ghost (below move-to-main threshold 2)
 // 3. 2 hits (freq == 2) -> promoted to main with frequency reset to 0
 // 4. promoted entry with 0 main hits -> evicted on first main pass before peer
 // 5. promoted entry with 1 main hit -> survives one pass then evicts
 @test
-fn test_s3fifo_nvme_boundaries(d: Dir) -> Result[(), Error] waits {
+fn test_s3fifo_nvme_boundaries() -> Result[(), Error] waits {
     let unit = 1000u64
     let capacity = 10 * unit
     let k1 = s3_nvme_key(1)
@@ -441,19 +485,14 @@ fn test_s3fifo_nvme_boundaries(d: Dir) -> Result[(), Error] waits {
 
     // 0 hits -> evicted to ghost.
     {
-        let mut index = pager
-            .pack_cache_index(pager.ObjectsCache(
-            dir: disk_test_directory(d),
-            capacity_bytes: capacity,
-            warmup_budget_bytes: 0,
-        ))
-        failure_result_from_rep(pager.pack_cache_published(mut index, k1, unit))?
-        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
-        let evicted = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        let mut index = s3_nvme_new(capacity)
+        failure_result_from_rep(s3_nvme_publish(mut index, k1, unit))?
+        failure_result_from_rep(s3_nvme_publish(mut index, k2, unit))?
+        let evicted = failure_result_from_rep(s3_nvme_evict(mut index))?
         if !evicted
-            || pager.pack_cache_bytes(index, k1) != None
+            || pager.s3fifo_size(index.policy, k1) != None
             || !map.contains(index.policy.ghost_numbers, k1)
-            || pager.pack_cache_bytes(index, k2) != Some(unit)
+            || pager.s3fifo_size(index.policy, k2) != Some(unit)
             || pager.tiered_fifo_len(index.policy.small) != 1
             || pager.tiered_fifo_len(index.policy.main) != 0 {
             fail("NVMe boundary 1: 0-hit entry must evict to ghost")
@@ -462,20 +501,15 @@ fn test_s3fifo_nvme_boundaries(d: Dir) -> Result[(), Error] waits {
 
     // 1 hit (freq == 1) -> evicted to ghost.
     {
-        let mut index = pager
-            .pack_cache_index(pager.ObjectsCache(
-            dir: disk_test_directory(d),
-            capacity_bytes: capacity,
-            warmup_budget_bytes: 0,
-        ))
-        failure_result_from_rep(pager.pack_cache_published(mut index, k1, unit))?
-        pager.pack_cache_touch(mut index, k1)
-        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
-        let evicted = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        let mut index = s3_nvme_new(capacity)
+        failure_result_from_rep(s3_nvme_publish(mut index, k1, unit))?
+        pager.s3fifo_touch(mut index.policy, k1)
+        failure_result_from_rep(s3_nvme_publish(mut index, k2, unit))?
+        let evicted = failure_result_from_rep(s3_nvme_evict(mut index))?
         if !evicted
-            || pager.pack_cache_bytes(index, k1) != None
+            || pager.s3fifo_size(index.policy, k1) != None
             || !map.contains(index.policy.ghost_numbers, k1)
-            || pager.pack_cache_bytes(index, k2) != Some(unit)
+            || pager.s3fifo_size(index.policy, k2) != Some(unit)
             || pager.tiered_fifo_len(index.policy.small) != 1
             || pager.tiered_fifo_len(index.policy.main) != 0 {
             fail("NVMe boundary 2: 1-hit entry (freq == 1) must evict to ghost")
@@ -485,34 +519,29 @@ fn test_s3fifo_nvme_boundaries(d: Dir) -> Result[(), Error] waits {
     // 2 hits (freq == 2) -> promoted to main;
     // then 0 main hits -> evicted on first main pass before a ghost-admitted peer.
     {
-        let mut index = pager
-            .pack_cache_index(pager.ObjectsCache(
-            dir: disk_test_directory(d),
-            capacity_bytes: capacity,
-            warmup_budget_bytes: 0,
-        ))
-        failure_result_from_rep(pager.pack_cache_published(mut index, k1, unit))?
-        pager.pack_cache_touch(mut index, k1)
-        pager.pack_cache_touch(mut index, k1)
-        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
-        failure_result_from_rep(pager.pack_cache_published(mut index, k3, unit))?
-        let evicted = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        let mut index = s3_nvme_new(capacity)
+        failure_result_from_rep(s3_nvme_publish(mut index, k1, unit))?
+        pager.s3fifo_touch(mut index.policy, k1)
+        pager.s3fifo_touch(mut index.policy, k1)
+        failure_result_from_rep(s3_nvme_publish(mut index, k2, unit))?
+        failure_result_from_rep(s3_nvme_publish(mut index, k3, unit))?
+        let evicted = failure_result_from_rep(s3_nvme_evict(mut index))?
         if !evicted
-            || pager.pack_cache_bytes(index, k1) != Some(unit)
+            || pager.s3fifo_size(index.policy, k1) != Some(unit)
             || map.contains(index.policy.ghost_numbers, k1)
-            || pager.pack_cache_bytes(index, k2) != None
+            || pager.s3fifo_size(index.policy, k2) != None
             || !map.contains(index.policy.ghost_numbers, k2)
             || pager.tiered_fifo_len(index.policy.main) != 1
             || pager.tiered_fifo_len(index.policy.small) != 1 {
             fail("NVMe boundary 3: 2-hit entry must promote from small to main")
         }
         // Re-admit ghost k2 into main behind k1: main = [k1, k2], small = [k3].
-        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
-        let evicted_main = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        failure_result_from_rep(s3_nvme_publish(mut index, k2, unit))?
+        let evicted_main = failure_result_from_rep(s3_nvme_evict(mut index))?
         if !evicted_main
-            || pager.pack_cache_bytes(index, k1) != None
+            || pager.s3fifo_size(index.policy, k1) != None
             || map.contains(index.policy.ghost_numbers, k1)
-            || pager.pack_cache_bytes(index, k2) != Some(unit)
+            || pager.s3fifo_size(index.policy, k2) != Some(unit)
             || pager.tiered_fifo_len(index.policy.main) != 1 {
             fail("NVMe boundary 4: promoted entry with 0 main hits must evict on first main pass")
         }
@@ -520,30 +549,25 @@ fn test_s3fifo_nvme_boundaries(d: Dir) -> Result[(), Error] waits {
 
     // Promoted entry with 1 main hit -> survives one pass (peer k2 evicts first), then evicts.
     {
-        let mut index = pager
-            .pack_cache_index(pager.ObjectsCache(
-            dir: disk_test_directory(d),
-            capacity_bytes: capacity,
-            warmup_budget_bytes: 0,
-        ))
-        failure_result_from_rep(pager.pack_cache_published(mut index, k1, unit))?
-        pager.pack_cache_touch(mut index, k1)
-        pager.pack_cache_touch(mut index, k1)
-        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
-        failure_result_from_rep(pager.pack_cache_published(mut index, k3, unit))?
-        let _ = failure_result_from_rep(pager.pack_cache_evict(mut index))?
-        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
-        pager.pack_cache_touch(mut index, k1)
-        let first = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        let mut index = s3_nvme_new(capacity)
+        failure_result_from_rep(s3_nvme_publish(mut index, k1, unit))?
+        pager.s3fifo_touch(mut index.policy, k1)
+        pager.s3fifo_touch(mut index.policy, k1)
+        failure_result_from_rep(s3_nvme_publish(mut index, k2, unit))?
+        failure_result_from_rep(s3_nvme_publish(mut index, k3, unit))?
+        let _ = failure_result_from_rep(s3_nvme_evict(mut index))?
+        failure_result_from_rep(s3_nvme_publish(mut index, k2, unit))?
+        pager.s3fifo_touch(mut index.policy, k1)
+        let first = failure_result_from_rep(s3_nvme_evict(mut index))?
         if !first
-            || pager.pack_cache_bytes(index, k1) != Some(unit)
-            || pager.pack_cache_bytes(index, k2) != None
+            || pager.s3fifo_size(index.policy, k1) != Some(unit)
+            || pager.s3fifo_size(index.policy, k2) != None
             || pager.tiered_fifo_len(index.policy.main) != 1 {
             fail("NVMe boundary 5: promoted entry with 1 main hit must survive one main pass")
         }
-        let second = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        let second = failure_result_from_rep(s3_nvme_evict(mut index))?
         if !second
-            || pager.pack_cache_bytes(index, k1) != None
+            || pager.s3fifo_size(index.policy, k1) != None
             || pager.tiered_fifo_len(index.policy.main) != 0 {
             fail("NVMe boundary 5: promoted entry must evict on second main pass")
         }
@@ -649,20 +673,15 @@ fn test_s3fifo_ram_differential_oracle() -> Result[(), Error] waits {
     Ok(())
 }
 
-// Deterministic trace differential oracle for NVMe `PackCacheIndex` (250 seeded ops):
+// Deterministic trace differential oracle for NVMe `S3Fifo` (250 seeded ops):
 // mixes 1-hit scans, 2-hit promotions, hot hits, ghost re-admissions, pins, and
 // variable-size byte-budget evictions against the canonical S3-FIFO model.
 @test
-fn test_s3fifo_nvme_differential_oracle(d: Dir) -> Result[(), Error] waits {
+fn test_s3fifo_nvme_differential_oracle() -> Result[(), Error] waits {
     let unit = 1000u64
     let capacity = 10 * unit
     let keys = 24u64
-    let mut index = pager
-        .pack_cache_index(pager.ObjectsCache(
-        dir: disk_test_directory(d),
-        capacity_bytes: capacity,
-        warmup_budget_bytes: 0,
-    ))
+    let mut index = s3_nvme_new(capacity)
     let mut model = s3_model_new(capacity, capacity / 10, 4096)
     let mut seed = 0x53334649464f0002u64
 
@@ -680,10 +699,10 @@ fn test_s3fifo_nvme_differential_oracle(d: Dir) -> Result[(), Error] waits {
             // 1-hit scan from cold band [12..24).
             let k = 12 + (raw_k % 12)
             let nk = s3_nvme_key(k)
-            if pager.pack_cache_bytes(index, nk) == None {
+            if pager.s3fifo_size(index.policy, nk) == None {
                 let fit = s3_nvme_room(mut index, size)?
                 if fit {
-                    failure_result_from_rep(pager.pack_cache_published(mut index, nk, size))?
+                    failure_result_from_rep(s3_nvme_publish(mut index, nk, size))?
                 }
                 let model_fit = s3_model_nvme_admit(mut model, k, size)
                 if fit != model_fit {
@@ -694,24 +713,24 @@ fn test_s3fifo_nvme_differential_oracle(d: Dir) -> Result[(), Error] waits {
             // Promotion candidate from warm band [0..12): publish + 2 touches.
             let k = raw_k % 12
             let nk = s3_nvme_key(k)
-            if pager.pack_cache_bytes(index, nk) == None {
+            if pager.s3fifo_size(index.policy, nk) == None {
                 let fit = s3_nvme_room(mut index, size)?
                 if fit {
-                    failure_result_from_rep(pager.pack_cache_published(mut index, nk, size))?
+                    failure_result_from_rep(s3_nvme_publish(mut index, nk, size))?
                 }
                 let model_fit = s3_model_nvme_admit(mut model, k, size)
                 if fit != model_fit {
                     fail("S3-FIFO NVMe fit mismatch at step \(step)")
                 }
             }
-            pager.pack_cache_touch(mut index, nk)
-            pager.pack_cache_touch(mut index, nk)
+            pager.s3fifo_touch(mut index.policy, nk)
+            pager.s3fifo_touch(mut index.policy, nk)
             s3_model_touch(mut model, k)
             s3_model_touch(mut model, k)
         } else if action < 7 {
             // Single touch on warm band.
             let k = raw_k % 12
-            pager.pack_cache_touch(mut index, s3_nvme_key(k))
+            pager.s3fifo_touch(mut index.policy, s3_nvme_key(k))
             s3_model_touch(mut model, k)
         } else if action == 7 {
             // Re-admit a ghost key if present.
@@ -728,10 +747,10 @@ fn test_s3fifo_nvme_differential_oracle(d: Dir) -> Result[(), Error] waits {
             } else {
                 unit
             }
-            if pager.pack_cache_bytes(index, nk) == None {
+            if pager.s3fifo_size(index.policy, nk) == None {
                 let fit = s3_nvme_room(mut index, gsize)?
                 if fit {
-                    failure_result_from_rep(pager.pack_cache_published(mut index, nk, gsize))?
+                    failure_result_from_rep(s3_nvme_publish(mut index, nk, gsize))?
                 }
                 let model_fit = s3_model_nvme_admit(mut model, target_k, gsize)
                 if fit != model_fit {
@@ -743,41 +762,25 @@ fn test_s3fifo_nvme_differential_oracle(d: Dir) -> Result[(), Error] waits {
             if list.len(model.pinned) < 2 {
                 let k = raw_k % 12
                 let nk = s3_nvme_key(k)
-                if pager.pack_cache_bytes(index, nk) != None && !list.contains(model.pinned, k) {
-                    let _ = pager.pack_cache_pin(mut index, nk)
+                if pager.s3fifo_size(index.policy, nk) != None && !list.contains(model.pinned, k) {
+                    let _ = pager.s3fifo_pin(mut index.policy, nk)
                     list.push(mut model.pinned, k)
                 }
             } else {
                 for k in model.pinned {
-                    pager.pack_cache_unpin(mut index, s3_nvme_key(k))
+                    pager.s3fifo_unpin(mut index.policy, s3_nvme_key(k))
                 }
                 list.clear(mut model.pinned)
             }
         } else {
             for k in model.pinned {
-                pager.pack_cache_unpin(mut index, s3_nvme_key(k))
+                pager.s3fifo_unpin(mut index.policy, s3_nvme_key(k))
             }
             list.clear(mut model.pinned)
         }
         s3_nvme_assert_eq(index, model, keys, step)?
     }
     Ok(())
-}
-
-fn s3_nvme_index(dir: Dir, capacity: u64) -> pager.PackCacheIndex {
-    pager
-        .pack_cache_index(pager.ObjectsCache(
-        dir: dir,
-        capacity_bytes: capacity,
-        warmup_budget_bytes: 0,
-    ))
-}
-
-fn s3_nvme_make_room(
-    mut index: pager.PackCacheIndex,
-    width: u64,
-) -> Result[pager.PackCacheRoom, Error] waits {
-    failure_result_from_rep(pager.pack_cache_make_room(mut index, width, 0))
 }
 
 // NVMe pins (§13.2 "The files a pager batch has read or written stay pinned"):
@@ -790,140 +793,114 @@ fn s3_nvme_make_room(
 //    it), and becomes a victim only at the second release;
 // 4. a pinned file forgotten mid-batch leaves no pin behind.
 @test
-fn test_s3fifo_nvme_pins(d: Dir) -> Result[(), Error] waits {
+fn test_s3fifo_nvme_pins() -> Result[(), Error] waits {
     let unit = 1000u64
     let k1 = s3_nvme_key(1)
     let k2 = s3_nvme_key(2)
     let k3 = s3_nvme_key(3)
     {
-        let mut index = s3_nvme_index(disk_test_directory(d), 10 * unit)
-        failure_result_from_rep(pager.pack_cache_published(mut index, k1, unit))?
-        pager.pack_cache_touch(mut index, k1)
-        pager.pack_cache_touch(mut index, k1)
-        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
-        failure_result_from_rep(pager.pack_cache_published(mut index, k3, unit))?
-        let _ = pager.pack_cache_pin(mut index, k2)
-        let _ = pager.pack_cache_pin(mut index, k2)
-        let _ = pager.pack_cache_pin(mut index, k3)
+        let mut index = s3_nvme_new(10 * unit)
+        failure_result_from_rep(s3_nvme_publish(mut index, k1, unit))?
+        pager.s3fifo_touch(mut index.policy, k1)
+        pager.s3fifo_touch(mut index.policy, k1)
+        failure_result_from_rep(s3_nvme_publish(mut index, k2, unit))?
+        failure_result_from_rep(s3_nvme_publish(mut index, k3, unit))?
+        let _ = pager.s3fifo_pin(mut index.policy, k2)
+        let _ = pager.s3fifo_pin(mut index.policy, k2)
+        let _ = pager.s3fifo_pin(mut index.policy, k3)
         if index.policy.pinned != 2 || index.policy.small_pinned != 2 {
             fail("NVMe pins 3: two pins of one file must count one pinned file")
         }
         // k1 (2 hits) moves to main; small = [k2, k3], both pinned, 2,000 B over
         // its 1,000 B limit. Main's k1 (0 main hits) is the victim.
-        let evicted = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        let evicted = failure_result_from_rep(s3_nvme_evict(mut index))?
         if !evicted
-            || pager.pack_cache_bytes(index, k1) != None
-            || pager.pack_cache_bytes(index, k2) != Some(unit)
-            || pager.pack_cache_bytes(index, k3) != Some(unit) {
+            || pager.s3fifo_size(index.policy, k1) != None
+            || pager.s3fifo_size(index.policy, k2) != Some(unit)
+            || pager.s3fifo_size(index.policy, k3) != Some(unit) {
             fail("NVMe pins 1 (B7): pinned small files must not hide main's unpinned victim")
         }
-        let Pinned = s3_nvme_make_room(mut index, 9 * unit)? else {
+        let S3Pinned = s3_nvme_make_room(mut index, 9 * unit)? else {
             fail("NVMe pins 2: only pinned files left must be Pinned")
         }
-        if pager.pack_cache_used(index) != 2 * unit {
+        if index.policy.used != 2 * unit {
             fail("NVMe pins 2: a Pinned probe must evict no pinned file")
         }
-        let Exhausted = s3_nvme_make_room(mut index, 11 * unit)? else {
+        let S3Exhausted = s3_nvme_make_room(mut index, 11 * unit)? else {
             fail("NVMe pins 2: a width over the capacity must be Exhausted")
         }
-        pager.pack_cache_unpin(mut index, k3)
-        pager.pack_cache_unpin(mut index, k2)
+        pager.s3fifo_unpin(mut index.policy, k3)
+        pager.s3fifo_unpin(mut index.policy, k2)
         if !pager.s3fifo_pinned(index.policy, k2) || index.policy.pinned != 1 {
             fail("NVMe pins 3 (B-L4): one reader's release must keep the other reader's pin")
         }
-        let Pinned = s3_nvme_make_room(mut index, 10 * unit)? else {
+        let S3Pinned = s3_nvme_make_room(mut index, 10 * unit)? else {
             fail("NVMe pins 3 (B-L4): a file still pinned by a reader must not be a victim")
         }
-        pager.pack_cache_unpin(mut index, k2)
+        pager.s3fifo_unpin(mut index.policy, k2)
         if index.policy.pinned != 0 || pager.s3fifo_pinned(index.policy, k2) {
             fail("NVMe pins 3: the last release must free the file")
         }
-        let Room = s3_nvme_make_room(mut index, 9 * unit)? else {
+        let S3Fits = s3_nvme_make_room(mut index, 9 * unit)? else {
             fail("NVMe pins 2: the same probe must fit once the batch ends")
         }
-        if pager.pack_cache_used(index) > unit {
+        if index.policy.used > unit {
             fail("NVMe pins 2: the fitted probe must leave room for its width")
         }
     }
     {
-        let mut index = s3_nvme_index(disk_test_directory(d), 10 * unit)
-        failure_result_from_rep(pager.pack_cache_published(mut index, k1, unit))?
-        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
-        let _ = pager.pack_cache_pin(mut index, k1)
-        pager.pack_cache_forget(mut index, k1)
-        let evicted = failure_result_from_rep(pager.pack_cache_evict(mut index))?
-        if index.policy.pinned != 0 || !evicted || pager.pack_cache_bytes(index, k2) != None {
+        let mut index = s3_nvme_new(10 * unit)
+        failure_result_from_rep(s3_nvme_publish(mut index, k1, unit))?
+        failure_result_from_rep(s3_nvme_publish(mut index, k2, unit))?
+        let _ = pager.s3fifo_pin(mut index.policy, k1)
+        let _ = pager.s3fifo_forget(mut index.policy, k1)
+        let evicted = failure_result_from_rep(s3_nvme_evict(mut index))?
+        if index.policy.pinned != 0 || !evicted || pager.s3fifo_size(index.policy, k2) != None {
             fail("NVMe pins 4: a forgotten pinned file must leave no pin behind")
         }
     }
     Ok(())
 }
 
-// A victim whose unlink fails stays indexed and charged, with no ghost; the
-// retry after the obstacle is gone evicts that same file.
+// B-L6: opening the slab index removes every name the span layout or a
+// crash left (whole and range pack files, staging names, junk, a
+// directory) and keeps the lock another opener contends on: its bytes
+// survive, so it was never unlinked and recreated.
 @test
-fn test_s3fifo_nvme_unlink_failure(d: Dir) -> Result[(), Error] waits {
-    let unit = 1000u64
-    let k1 = s3_nvme_key(1)
-    let k2 = s3_nvme_key(2)
-    let dir = disk_test_directory(d)
-    let mut index = s3_nvme_index(dir, 10 * unit)
-    failure_result_from_rep(pager.pack_cache_published(mut index, k1, unit))?
-    failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
-    // A non-empty directory where k1's file would be: its unlink fails.
-    let name = failure_result_from_rep(pager.pack_cache_name(k1))?
-    result.unwrap(host.mkdir(dir, name))
-    let blocker = result.unwrap(host.open_dir(dir, name))
-    result.unwrap(std.file.write(blocker, "x", b"x"))
-    let Error(_) = pager.pack_cache_evict(mut index) else {
-        fail("NVMe unlink: a failed unlink must be an error")
+fn test_pack_cache_open_keeps_only_lock_and_slab(d: Dir) -> Result[(), Error] waits {
+    let cache = history
+        .pack_cache_directory(Some(pager.ObjectsCache(
+        dir: disk_test_directory(d),
+        capacity_bytes: 2 * pager.PACK_CACHE_SLOT_STRIDE,
+        warmup_budget_bytes: 0,
+    )))
+    let Some(local) = cache else {
+        fail("B-L6: no objects-cache directory")
     }
-    if pager.pack_cache_used(index) != 2 * unit
-        || index.policy.small_bytes != 2 * unit
-        || pager.pack_cache_bytes(index, k1) != Some(unit)
-        || pager.s3fifo_ghost_held(index.policy, k1)
-        || pager.tiered_fifo_len(index.policy.small) != 2 {
-        fail("NVMe unlink: the victim must stay indexed and charged until its unlink succeeds")
+    let mut mark: Bytes = list.with_capacity(8)
+    list.fill(mut mark, 8, 7u8)
+    for name in ["lock", "p-1-1-2a", "p-1-1-2a-0-131072", "incoming-3", "junk"] {
+        result.unwrap(std.file.write(local.dir, name, mark))
     }
-    result.unwrap(std.dir.remove_all(dir, name))
-    let evicted = failure_result_from_rep(pager.pack_cache_evict(mut index))?
-    if !evicted
-        || pager.pack_cache_bytes(index, k1) != None
-        || !pager.s3fifo_ghost_held(index.policy, k1)
-        || pager.pack_cache_used(index) != unit {
-        fail("NVMe unlink: the retry must evict the same file")
+    result.unwrap(std.dir.create_dir(local.dir, "spans"))
+    result.unwrap(std.file.write(result.unwrap(std.dir.narrow(local.dir, "spans")), "p-2", mark))
+    let Some(take index) = pager.pack_cache_open_index(cache) else {
+        fail("B-L6: the slab index did not open")
     }
-    Ok(())
-}
-
-fn s3_nvme_fill(dir: Dir) -> Result[(u64, u64), Error] waits {
-    let mut index = s3_nvme_index(dir, 1099511627776)
-    for id in 0u64 .. pager.PACK_CACHE_FILES + pager.PACK_CACHE_GHOSTS {
-        let item = pages.HistoryRef(seq: id + 1, epoch: 1, len: 65536, digest: id + 100)
-        let key = pager.pack_cache_key(item, 0, 4096)
-        let Room = s3_nvme_make_room(mut index, 4096)? else {
-            fail("NVMe bound: an unpinned index must make room")
+    let mut names: List[std.dir.Entry] = list.new()
+    result.unwrap(std.dir.list(local.dir, mut names, None))
+    let mut kept = 0u64
+    for entry in names {
+        if entry.name != pager.PACK_CACHE_LOCK && entry.name != pager.PACK_CACHE_SLAB {
+            fail("B-L6: the open kept \(entry.name)")
         }
-        failure_result_from_rep(pager.pack_cache_published(mut index, key, 4096))?
+        kept += 1
     }
-    Ok((pager.s3fifo_len(index.policy), map.len(index.policy.ghost_numbers)))
-}
-
-// The index at its caps (PACK_CACHE_FILES spans of distinct packs and
-// PACK_CACHE_GHOSTS ghosts) fits PACK_CACHE_INDEX_BYTES in all.
-@test
-fn test_s3fifo_nvme_index_bound(d: Dir) -> Result[(), Error] waits {
-    let dir = disk_test_directory(d)
-    let held = bound bytes pager.PACK_CACHE_INDEX_BYTES {
-        s3_nvme_fill(dir)
+    let mut lock: Bytes = list.with_capacity(16)
+    result.unwrap(std.file.read(local.dir, mut lock, pager.PACK_CACHE_LOCK))
+    if kept != 2 || lock != mark {
+        fail("B-L6: the open lost the slab or replaced the lock")
     }
-    let (files, ghosts) = match take held {
-        Ok(Ok(counts)) => counts,
-        Ok(Error(take problem)) => return Error(take problem),
-        Error(_) => fail("NVMe bound: the bound's entry was refused"),
-    }
-    if files != pager.PACK_CACHE_FILES || ghosts != pager.PACK_CACHE_GHOSTS {
-        fail("NVMe bound: the fill must reach both caps (\(files) files, \(ghosts) ghosts)")
-    }
+    drop(take index)
     Ok(())
 }

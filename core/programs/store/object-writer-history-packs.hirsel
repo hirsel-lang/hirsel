@@ -11,46 +11,42 @@ fn history_check_list_pack(
     let item: pages.HistoryRef = clone(option.unwrap(map.get(history.locator_rows(locator), seq)))
     let path = history.history_read_key("p-", item)?
     let mut stream = history.history_pack_stream(item)?
-    if let Some(mut local) = cache {
-        let key = pager.pack_cache_key(item, 0, item.len)
-        if let Some(take file) = history.pack_cache_open(local.cache, path, item.len) {
-            history.pack_stream_cache(mut stream, take file)
-            let verified = history.history_scan_list_pack(
-                mut client,
-                deadline,
-                path,
-                mut stream,
-                id,
-                next_stamp,
-                offsets,
-            )
-            if let Ok(found) = verified {
-                pager.pack_cache_touch(mut local, key)
-                return Ok(found)
-            }
-            history.pack_stream_refetch(mut stream)
-            pager.pack_cache_forget(mut local, key)
-            history.pack_cache_discard(local.cache, path)
-        }
-        if let Some(take file) = pack_cache_stage_checkpoint(mut local, item.len) {
-            history.pack_stream_stage(mut stream, take file)
-            let checked = history.history_scan_list_pack(
-                mut client,
-                deadline,
-                path,
-                mut stream,
-                id,
-                next_stamp,
-                offsets,
-            )
-            if let Some(take staged) = history.pack_stream_staged(mut stream) {
-                let verified = result.is_ok(view checked)
-                pack_cache_finish_checkpoint(mut local, item, path, take staged, verified)
-            }
-            return take checked
-        }
+    let Some(take local) = replace(mut cache, None) else {
+        return history.history_scan_list_pack(
+            mut client,
+            deadline,
+            path,
+            mut stream,
+            id,
+            next_stamp,
+            offsets,
+        )
     }
-    history.history_scan_list_pack(mut client, deadline, path, mut stream, id, next_stamp, offsets)
+    history.pack_stream_attach(mut stream, take local)
+    let mut checked = history.history_scan_list_pack(
+        mut client,
+        deadline,
+        path,
+        mut stream,
+        id,
+        next_stamp,
+        offsets,
+    )
+    // Slab bytes that fail are a miss: only the bucket's bytes are judged.
+    if history.pack_stream_tiled(stream) && result.is_err(view checked) {
+        history.pack_stream_refetch(mut stream)
+        checked = history.history_scan_list_pack(
+            mut client,
+            deadline,
+            path,
+            mut stream,
+            id,
+            next_stamp,
+            offsets,
+        )
+    }
+    cache = history.pack_stream_detach(mut stream, result.is_ok(view checked))
+    take checked
 }
 
 pub fn history_load_data_pack(
@@ -75,7 +71,7 @@ pub fn history_load_data_pack(
         return Error(Corrupt(types.FaultRep(file: take name, offset: 0, why: Malformed)))
     }
     let (take raw, verified) = match cache {
-        Some(mut local) if item.len <= local.cache.capacity_bytes => {
+        Some(mut local) if pager.pack_cache_fits(local, item) => {
             let mut bytes_in = manifest.disk_read_buffer(item.len)?
             history_read_pack(mut client, name, item, mut local, mut bytes_in, deadline)?
             (take bytes_in, true)
@@ -156,6 +152,8 @@ pub fn validate_bucket_graph_admitted(
     cache: Option[pager.ObjectsCache],
     admit: scoped fn(u64) -> Result[(), types.Failure],
 ) -> Result[manifest.ValidatedPageManifest, types.Failure] waits {
+    // Recovery's one slab index, released before the pager opens its own.
+    let mut index = pager.pack_cache_open_index(cache)
     let read: scoped fn(
         mut s3.Client,
         types.StoreKey,
@@ -173,7 +171,7 @@ pub fn validate_bucket_graph_admitted(
         let (
             take name,
             take image,
-        ) = history.history_list_page(mut reader_client, locator, due, cache, store_id, ptr)?
+        ) = history.history_list_page(mut reader_client, locator, due, mut index, store_id, ptr)?
         admit(manifest.recovery_list_page_work(image))?
         Ok((take name, take image))
     }
@@ -243,7 +241,6 @@ pub fn validate_bucket_graph_admitted(
     if map.len(history.locator_rows(locator)) != local_count {
         return Error(format.disk_fault(file, 72, Malformed))
     }
-    let mut index = pack_cache_open_index(cache)
     for (seq, offsets) in lists.class_two {
         admit(
             64

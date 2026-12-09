@@ -100,7 +100,7 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
         ) => PagerObjects(
             take requests,
             op_ms,
-            pack_cache_open_index(history.pack_cache_directory(cache)),
+            pager.pack_cache_open_index(history.pack_cache_directory(cache)),
         ),
     }
     let mut private_cache = pager.new_tiered_cache(shared)
@@ -195,6 +195,13 @@ fn tiered_pager_handle(
             let _ = channel.try_send(answer, take result)
         },
         PagerKick => (),
+        PagerFill(item, take wire) => {
+            if let PagerObjects(_, _, mut cache) = input {
+                if let Some(mut local) = cache {
+                    pager.pack_cache_write_pack(mut local, item, wire)
+                }
+            }
+        },
         PagerWarm(answer) => {
             // No body before the warm-up has ended: the table still lacks
             // the previous hint's packs.
@@ -266,8 +273,8 @@ fn tiered_warm_end(mut warm: TieredWarmRun) {
 }
 
 // The first step reads the hint. Each later step takes one row and, when its
-// pack fits the budget and is not cached whole, fetches it into the NVMe
-// tier. Every failure drops the row or ends the warm-up and is reported
+// pack fits the budget and the slab and is not held whole, fetches its tiles
+// into the NVMe tier. Every failure drops the row or ends the warm-up and is reported
 // nowhere else.
 fn tiered_warm_step(
     mut input: pager.TieredPagerInput,
@@ -300,53 +307,92 @@ fn tiered_warm_step(
             }
             let item = warm.rows[warm.next].item
             warm.next += 1
-            let held = match cache {
-                Some(index) => match pager.pack_cache_covering(index, item, 0, item.len) {
-                    Some(_) => true,
-                    None => false,
+            match cache {
+                None => {
+                    warm.report.skipped += 1
                 },
-                None => true,
-            }
-            if item.len == 0 || item.len > warm.left || held {
-                warm.report.skipped += 1
-                return
-            }
-            warm.left -= item.len
-            warm.report.requested += item.len
-            let request = pager.TieredBucketGet(
-                pack_ref: item,
-                window: pager.TieredRange(lo: 0, hi: item.len),
-                deadline,
-            )
-            let fetched = read_checked_bucket_window(
-                client,
-                mut cache,
-                request,
-                scoped fn(raw: Bytes) -> Result[(), types.Failure] {
-                    if std.check.xxh3(raw, 0, list.len(raw)) != item.digest {
-                        return Error(Missing("warm pack digest"))
+                Some(mut local) => {
+                    if item.len == 0
+                        || item.len > warm.left
+                        || !pager.pack_cache_fits(local, item)
+                        || pager.pack_cache_holds_pack(local, item) {
+                        warm.report.skipped += 1
+                        return
                     }
-                    Ok(())
-                },
-            )
-            match take fetched {
-                Ok(_) => {
-                    warm.report.packs += 1
-                },
-                // A pack that arrived and failed its digest keeps its charge.
-                Error(Missing(what)) if what == "warm pack digest" => {
-                    warm.report.skipped += 1
-                },
-                // Nothing was stored for this row: its bytes go back.
-                Error(_) => {
-                    warm.left += item.len
-                    warm.report.requested -= item.len
-                    warm.report.skipped += 1
+                    warm.left -= item.len
+                    warm.report.requested += item.len
+                    match tiered_warm_pack(client, mut local, item, deadline) {
+                        Ok(true) => {
+                            warm.report.packs += 1
+                        },
+                        // A pack that arrived and failed its digest keeps its charge.
+                        Ok(false) => {
+                            warm.report.skipped += 1
+                        },
+                        // Nothing was kept for this row: its bytes go back.
+                        Error(()) => {
+                            warm.left += item.len
+                            warm.report.requested -= item.len
+                            warm.report.skipped += 1
+                        },
+                    }
                 },
             }
         },
         _ => tiered_warm_end(mut warm),
     }
+}
+
+// Fetches a warm pack into the slab in tile-aligned GETs of at most two tiles:
+// tile 0 alone when the pack has an odd tile count, then pairs, so every GET
+// stays within TIERED_GET_MAX. Tiles already held are read from the slab for
+// the digest. Ok(false): the pack failed its digest and its tiles are dropped.
+fn tiered_warm_pack(
+    client: s3.Opener,
+    mut index: pager.PackCacheIndex,
+    item: pages.HistoryRef,
+    deadline: u64,
+) -> Result[bool, ()] waits {
+    let count = pager.tiered_tile_count(item.len)
+    let Ok(
+        take buffer,
+    ) = manifest.disk_read_buffer(order.min(item.len, pager.TIERED_GET_MAX)) else {
+        return Error(())
+    }
+    let mut held = take buffer
+    let mut check = std.check.start()
+    let mut k = 0u64
+    while k < count limit count {
+        let span = if k == 0 && count % 2 == 1 {
+            1u64
+        } else {
+            2u64
+        }
+        let lo = pager.tiered_tile(item.len, k).lo
+        let hi = pager.tiered_tile(item.len, k + span - 1).hi
+        if pager.pack_cache_read_into(mut index, item, lo, hi, mut held) {
+            std.check.add(mut check, held, 0, list.len(held))
+        } else {
+            let fetched = history.read_tiered_bucket_window(
+                client,
+                item,
+                pager.TieredRange(lo: lo, hi: hi),
+                deadline,
+            )
+            let Ok(take raw) = take fetched else {
+                pager.pack_cache_discard_pack(mut index, item)
+                return Error(())
+            }
+            std.check.add(mut check, raw, 0, list.len(raw))
+            let _ = pager.pack_cache_write_range(mut index, item, lo, raw)
+        }
+        k += span
+    }
+    if std.check.finish(check) == item.digest {
+        return Ok(true)
+    }
+    pager.pack_cache_discard_pack(mut index, item)
+    Ok(false)
 }
 
 // Ok(None): no hint, or one that does not decode. Error: the read failed

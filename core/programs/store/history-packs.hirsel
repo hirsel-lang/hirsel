@@ -276,7 +276,7 @@ pub fn history_list_page(
     mut client: s3.Client,
     locator: HistoryLocator,
     deadline: u64,
-    cache: Option[pager.ObjectsCache],
+    mut cache: Option[pager.PackCacheIndex],
     id: types.StoreKey,
     ptr: page_layout.PagePtr,
 ) -> Result[(String, page_layout.Image), types.Failure] waits {
@@ -292,18 +292,24 @@ pub fn history_list_page(
         || 16 + width > item.len - ptr.offset {
         return Error(format.disk_fault(path, ptr.offset, Malformed))
     }
-    if let Some(local) = cache {
-        if let Some(take opened) = pack_cache_open(local, path, item.len) {
-            let mut file = take opened
-            let mut raw = manifest.disk_read_buffer(16 + width)?
-            if pack_cache_span(mut file, ptr.offset, 16 + width, mut raw) {
-                if let Ok(take image) = manifest.decode_list_page(path, id, ptr, take raw) {
-                    return Ok((take path, take image))
-                }
+    let (lo, hi) = (ptr.offset, ptr.offset + 16 + width)
+    if let Some(mut local) = cache {
+        if let Some(take cached) = pager.pack_cache_read_range(mut local, item, lo, hi) {
+            if let Ok(take image) = manifest.decode_list_page(path, id, ptr, take cached) {
+                return Ok((take path, take image))
             }
-            drop(take file)
-            pack_cache_discard(local, path)
+            pager.pack_cache_discard_range(mut local, item, lo, hi)
         }
+        // A miss fetches the page's tiles, so they serve the next recovery.
+        let wlo = pager.tiered_tile(item.len, lo / pager.TIERED_GET_MIN).lo
+        let whi = pager.tiered_tile(item.len, (hi - 1) / pager.TIERED_GET_MIN).hi
+        let mut window = manifest.disk_read_buffer(whi - wlo)?
+        history_range(mut client, path, item, wlo, whi, mut window, deadline)?
+        let mut raw = manifest.disk_read_buffer(16 + width)?
+        list.append(mut raw, list.slice(window, lo - wlo, hi - wlo))
+        let image = manifest.decode_list_page(path, id, ptr, take raw)?
+        let _ = pager.pack_cache_write_range(mut local, item, wlo, window)
+        return Ok((take path, take image))
     }
     let mut raw = manifest.disk_read_buffer(16 + width)?
     history_range(mut client, path, item, ptr.offset, ptr.offset + 16 + width, mut raw, deadline)?
@@ -313,14 +319,17 @@ pub fn history_list_page(
 
 const HISTORY_LIST_WINDOW: u64 = 65536
 
+// A class-2 pack read in windows: from its slab tiles when the index holds
+// them all, else from the bucket, staging each window into the slab.
 pub opaque type HistoryPackStream {
     reference: pages.HistoryRef,
     read_through: u64,
     offset: u64,
     available: Bytes,
     digest: std.check.Xxh3,
-    cached: Option[HostFile],
-    staging: Option[HostFile]
+    index: Option[pager.PackCacheIndex],
+    tiles: bool,
+    stage: Option[pager.PackCacheStage]
 }
 
 pub fn history_pack_stream(
@@ -333,29 +342,62 @@ pub fn history_pack_stream(
         offset: 0,
         available: take available,
         digest: std.check.start(),
-        cached: None,
-        staging: None,
+        index: None,
+        tiles: false,
+        stage: None,
     ))
 }
 
-pub fn pack_stream_cache(mut stream: HistoryPackStream, take file: HostFile) {
-    stream.cached = Some(take file)
+// Lends the stream the cache index: it reads the pack's tiles when all are
+// held, and otherwise stages the bucket bytes it reads.
+pub fn pack_stream_attach(mut stream: HistoryPackStream, take index: pager.PackCacheIndex) waits {
+    let mut local = take index
+    stream.tiles = pager.pack_cache_holds_pack(local, stream.reference)
+    if !stream.tiles {
+        stream.stage = pager.pack_cache_stage_begin(mut local, stream.reference)
+    }
+    stream.index = Some(take local)
 }
 
-pub fn pack_stream_refetch(mut stream: HistoryPackStream) {
-    stream.cached = None
+pub fn pack_stream_tiled(stream: HistoryPackStream) -> bool {
+    stream.tiles
+}
+
+// Restarts a stream whose tiles failed from the bucket; the tiles are dropped
+// and the bucket bytes staged in their place.
+pub fn pack_stream_refetch(mut stream: HistoryPackStream) waits {
     stream.read_through = 0
     stream.offset = 0
     list.clear(mut stream.available)
     stream.digest = std.check.start()
+    stream.tiles = false
+    if let Some(take local) = replace(mut stream.index, None) {
+        let mut index = take local
+        if let Some(take stage) = replace(mut stream.stage, None) {
+            pager.pack_cache_stage_release(mut index, take stage)
+        }
+        stream.stage = pager.pack_cache_stage_begin(mut index, stream.reference)
+        stream.index = Some(take index)
+    }
 }
 
-pub fn pack_stream_stage(mut stream: HistoryPackStream, take file: HostFile) {
-    stream.staging = Some(take file)
-}
-
-pub fn pack_stream_staged(mut stream: HistoryPackStream) -> Option[HostFile] {
-    replace(mut stream.staging, None)
+// Returns the index, indexing the staged tiles when the pack verified.
+pub fn pack_stream_detach(
+    mut stream: HistoryPackStream,
+    verified: bool,
+) -> Option[pager.PackCacheIndex] waits {
+    let Some(take local) = replace(mut stream.index, None) else {
+        return None
+    }
+    let mut index = take local
+    if let Some(take stage) = replace(mut stream.stage, None) {
+        if verified {
+            pager.pack_cache_stage_commit(mut index, take stage)
+        } else {
+            pager.pack_cache_stage_release(mut index, take stage)
+        }
+    }
+    Some(take index)
 }
 
 fn history_stream_refill(
@@ -369,8 +411,20 @@ fn history_stream_refill(
         return Error(format.disk_fault(path, at, Truncated))
     }
     let limit = at + order.min(stream.reference.len - at, HISTORY_LIST_WINDOW)
-    if let Some(mut local) = stream.cached {
-        if !pack_cache_span(mut local, at, limit - at, mut stream.available) {
+    if stream.tiles {
+        let read = match stream.index {
+            Some(
+                mut local,
+            ) => pager.pack_cache_read_into(
+                mut local,
+                stream.reference,
+                at,
+                limit,
+                mut stream.available,
+            ),
+            None => false,
+        }
+        if !read {
             return Error(format.disk_fault(path, at, Truncated))
         }
     } else {
@@ -383,15 +437,18 @@ fn history_stream_refill(
             mut stream.available,
             deadline,
         )?
-        let written = match stream.staging {
-            Some(mut file) => match std.file.write_all(mut file, stream.available) {
-                Ok(()) => true,
-                Error(_) => false,
-            },
-            None => true,
+        let mut staged = true
+        if let Some(mut local) = stream.index {
+            if let Some(mut stage) = stream.stage {
+                staged = pager.pack_cache_stage_add(mut local, mut stage, stream.available)
+            }
         }
-        if !written {
-            stream.staging = None
+        if !staged {
+            if let Some(take stage) = replace(mut stream.stage, None) {
+                if let Some(mut local) = stream.index {
+                    pager.pack_cache_stage_release(mut local, take stage)
+                }
+            }
         }
     }
     stream.read_through = limit

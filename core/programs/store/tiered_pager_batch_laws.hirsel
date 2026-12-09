@@ -129,19 +129,24 @@ fn l84_bucket_pager_batch(
     let mut input: pager.TieredPagerInput = PagerObjects(
         s3.opener(client),
         BUCKET_LAW_OP_MS,
-        object_writer.pack_cache_open_index(history.pack_cache_directory(cache)),
+        pager.pack_cache_open_index(history.pack_cache_directory(cache)),
     )
     let runs = if let None = cache {
         2u64
     } else {
-        3u64
+        4u64
     }
     let mut cache_state = pager.new_tiered_cache(1048576)
     for pass in 0 .. runs {
         if let Some(local) = cache {
             cache_state = pager.new_tiered_cache(1048576)
-            if pass == 2 {
-                corrupt_one_cached_pack(local.dir, true)
+            if pass >= 2 {
+                if corrupt_cached_tiles(local.dir, local.capacity_bytes, Some(second), false) != 1 {
+                    fail("L84: the cold pass did not store the target pack's tile")
+                }
+            }
+            if pass == 3 {
+                l84_rot_bucket_frame(model, tasks, second, second_blobs[0u64])?
             }
         }
         let delivered = failure_result_from_rep(object_writer.tiered_pager_point(
@@ -149,7 +154,28 @@ fn l84_bucket_pager_batch(
             mut cache_state,
             store_key_to_rep(owner),
             demand,
-        ))?
+        ))
+        // B-L5: slab rot is a miss the Bucket repairs; Bucket rot is Corrupt.
+        if pass == 3 {
+            let rotted = match delivered {
+                Ok(got) => match clone(got.failure) {
+                    Some((_, take problem)) => match failure_from_rep(take problem) {
+                        Corrupt(Fault(why: Checksum, ..)) => true,
+                        _ => false,
+                    },
+                    None => false,
+                },
+                Error(Corrupt(Fault(why: Checksum, ..))) => true,
+                Error(_) => false,
+            }
+            if !rotted {
+                fail(
+                    "L84: a flipped Bucket byte behind a flipped slab tile was not Corrupt(Checksum)",
+                )
+            }
+            continue
+        }
+        let delivered = delivered?
         if let Some(_) = delivered.failure {
             fail("L84: all requested frames exist")
         }
@@ -162,6 +188,39 @@ fn l84_bucket_pager_batch(
             fail("L84: the pager must deliver the requested target and siblings in logical order")
         }
     }
+    Ok(())
+}
+
+// Flips one byte of a BLOB frame in its stored Bucket object.
+fn l84_rot_bucket_frame(
+    model: s3.bucket.Bucket,
+    tasks: Tasks,
+    item: pages.HistoryRef,
+    target: format.TieredTarget,
+) -> Result[(), Error] waits {
+    let TieredBlob(reference) = target else {
+        fail("L84: the rotted target is a BLOB")
+    }
+    let mut client = bucket_law_client_lanes(model, tasks, "s3.test", 803, true, 2)?
+    let key = history.history_key("p-", item)
+    let (
+        take fetched,
+        take raw,
+    ) = s3.fetch(
+        mut client,
+        clone(key),
+        list.with_capacity(item.len),
+        s3.deadline_after_ms(client, BUCKET_LAW_OP_MS),
+    )
+    let _ = fetched ?=> |problem| Remote(problem)
+    let mut body = take raw
+    let at = reference.offset + 20
+    body[at] ^= 1u8
+    let (
+        take stored,
+        _,
+    ) = s3.store(mut client, key, take body, s3.deadline_after_ms(client, BUCKET_LAW_OP_MS))
+    let _ = stored ?=> |problem| Remote(problem)
     Ok(())
 }
 
@@ -492,4 +551,127 @@ fn test_l84_pager_coalesces_sibling_demands(c: Clock, tasks: Tasks) -> Result[()
     let _ = s3.bucket.finish(take values_model)
     values_result?
     Ok(())
+}
+
+// Slots whose descriptor names a tile in the slab file itself.
+fn l84_slab_slots_held(cache: Option[pager.ObjectsCache]) -> u64 waits {
+    let Some(local) = cache else {
+        return 0
+    }
+    let slots = pager.pack_cache_slots(local.capacity_bytes)
+    let mut slab = result.unwrap(host.open(local.dir, pager.PACK_CACHE_SLAB, Read))
+    let mut table: Bytes = list.with_capacity(slots * 48)
+    while list.len(table) < slots * 48 limit slots * 48 {
+        if result.unwrap(host.read_at(mut slab, list.len(table), mut table)) == 0 {
+            break
+        }
+    }
+    let mut held = 0u64
+    for slot in 0 .. list.len(table) / 48 {
+        let generation: u64 = list.word_le(table, slot * 48 + 40)
+        if generation != 0 {
+            held += 1
+        }
+    }
+    held
+}
+
+// B-L3: the 30594 nvme_warm trace left pack 1 (175,846 bytes) in four
+// overlapping span files, 3.15 times its size. Its four demand windows,
+// replayed as the tiles that cover them, hold the pack once: two tiles of
+// 175,846 bytes in all, and the same after a reopen.
+@test
+fn test_l84_slab_holds_each_tile_once(d: Dir) -> Result[(), Error] waits {
+    let total = 175846u64
+    let mut raw: Bytes = list.with_capacity(total)
+    for i in 0 .. total {
+        list.push(mut raw, int.truncate(i * 31 + i / 251))
+    }
+    let item = pages.HistoryRef(seq: 1, epoch: 1, len: total, digest: std.check.xxh3(raw, 0, total))
+    let cache = history
+        .pack_cache_directory(Some(pager.ObjectsCache(
+        dir: disk_test_directory(d),
+        capacity_bytes: 8 * pager.PACK_CACHE_SLOT_STRIDE,
+        warmup_budget_bytes: 0,
+    )))
+    let starts = [0u64, 14596u64, 18227u64, 44774u64]
+    let ends = [131072u64, 175846u64, 149299u64, 175846u64]
+    let Some(take opened) = pager.pack_cache_open_index(cache) else {
+        fail("B-L3: the slab index did not open")
+    }
+    let mut index = take opened
+    for span in 0u64 .. 4 {
+        let lo = pager.tiered_tile(total, starts[span] / pager.TIERED_GET_MIN).lo
+        let hi = pager.tiered_tile(total, (ends[span] - 1) / pager.TIERED_GET_MIN).hi
+        let mut window: Bytes = list.with_capacity(hi - lo)
+        list.append(mut window, list.slice(raw, lo, hi))
+        let _ = pager.pack_cache_write_range(mut index, item, lo, window)
+    }
+    if pager.pack_cache_tiles(index) != 2
+        || pager.pack_cache_used(index) != total
+        || l84_slab_slots_held(cache) != 2 {
+        fail("B-L3: overlapping demands duplicated slab tiles")
+    }
+    drop(take index)
+    let Some(take reopened) = pager.pack_cache_open_index(cache) else {
+        fail("B-L3: the slab index did not reopen")
+    }
+    let mut again = take reopened
+    if pager.pack_cache_tiles(again) != 2 || pager.pack_cache_used(again) != total {
+        fail("B-L3: recovery found duplicated or missing slab tiles")
+    }
+    let mut read: Bytes = list.with_capacity(total)
+    if !pager.pack_cache_read_pack(mut again, item, mut read) || read != raw {
+        fail("B-L3: the recovered tiles do not read back the pack")
+    }
+    Ok(())
+}
+
+// Flips one byte of each slab slot holding a tile of `item` (of the first
+// held slot when `item` is None): a payload byte, or with `descriptor` a byte
+// of the slot's descriptor xxh3. Returns how many slots it damaged.
+fn corrupt_cached_tiles(
+    d: Dir,
+    capacity: u64,
+    item: Option[pages.HistoryRef],
+    descriptor: bool,
+) -> u64 waits {
+    let dir = result.unwrap(std.dir.narrow(d, history.OBJECTS_CACHE_DIR))
+    let slots = pager.pack_cache_slots(capacity)
+    let base = (slots * 48 + 4095) / 4096 * 4096
+    let mut slab = result.unwrap(host.open(dir, pager.PACK_CACHE_SLAB, ReadWrite))
+    let mut table: Bytes = list.with_capacity(slots * 48)
+    while list.len(table) < slots * 48 limit slots * 48 {
+        if result.unwrap(host.read_at(mut slab, list.len(table), mut table)) == 0 {
+            break
+        }
+    }
+    let mut damaged = 0u64
+    for slot in 0 .. list.len(table) / 48 {
+        let at = slot * 48
+        let generation: u64 = list.word_le(table, at + 40)
+        if generation == 0 {
+            continue
+        }
+        let seq: u64 = list.word_le(table, at)
+        let digest: u64 = list.word_le(table, at + 16)
+        let matches = match item {
+            Some(wanted) => wanted.seq == seq && wanted.digest == digest,
+            None => damaged == 0,
+        }
+        if !matches {
+            continue
+        }
+        let offset = if descriptor {
+            at + 32
+        } else {
+            base + slot * pager.TIERED_GET_MIN
+        }
+        let mut damage: Bytes = list.with_capacity(1)
+        result.unwrap(host.read_at(mut slab, offset, mut damage))
+        damage[0u64] ^= 1u8
+        result.unwrap(std.file.write_at(mut slab, offset, damage))
+        damaged += 1
+    }
+    damaged
 }

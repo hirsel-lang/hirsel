@@ -1,325 +1,205 @@
-// STORE-SPEC §13.2 "NVMe tier": one owner's index of the objects-cache files.
-// The owner lists the directory once, then keeps the index as it publishes,
-// discards and evicts. Callers hold the cache mutation lock for every change.
-pub const PACK_CACHE_INCOMING: String = "incoming"
+// STORE-SPEC §13.2 "NVMe tier": one slab file of fixed 128 KiB tile slots and
+// its one owner's index. The owner holds the directory's `lock` for the
+// index's whole life, so no second index of the directory exists meanwhile;
+// an open that finds the lock held runs without a cache.
+pub const PACK_CACHE_LOCK: String = "lock"
 
-pub const PACK_CACHE_CHECKPOINT: String = "checkpoint-incoming"
+pub const PACK_CACHE_SLAB: String = "tiles.slab"
 
-// The directory's change counter. Each owner that publishes or evicts raises it
-// first, so another owner's index lists the directory again before it changes it.
-const PACK_CACHE_GENERATION: String = "generation"
+// A slot's share of the capacity: its 128 KiB payload and its 48-byte
+// descriptor, rounded up to 64.
+pub const PACK_CACHE_SLOT_STRIDE: u64 = 131136
 
-// The span end that names a whole pack object, whatever its length.
-pub const PACK_CACHE_WHOLE: u64 = 18446744073709551615u64
+// `{seq u64, epoch u64, digest u64, tile_k u32, len u32, xxh3 u64,
+// valid_gen u64}`, little-endian. The xxh3 covers the first 32 bytes and then
+// the payload; valid_gen 0 marks a free slot.
+const PACK_CACHE_DESCRIPTOR: u64 = 48
 
-// The index's RAM (§13.2): at most PACK_CACHE_FILES files and
-// PACK_CACHE_GHOSTS ghost keys, so that every table of it (the S3-FIFO slots,
-// queues and ghosts, and the span lists) fits PACK_CACHE_INDEX_BYTES in all.
-pub const PACK_CACHE_INDEX_BYTES: u64 = 2097152
+const PACK_CACHE_DESCRIPTOR_KEY: u64 = 32
 
-pub const PACK_CACHE_FILES: u64 = 3072
+// A cached tile: the pack's (seq, epoch, digest) and the tile number.
+pub type PackCacheKey = (u64, u64, u64, u64)
 
-pub const PACK_CACHE_GHOSTS: u64 = 1024
-
-// A cached file: the pack's (seq, epoch, digest) and its span [lo, hi), or
-// (0, PACK_CACHE_WHOLE) for the whole object.
-pub type PackCacheKey = (u64, u64, u64, u64, u64)
-
-// The index's S3-FIFO policy holds each file's size, and its mark is the
-// directory listing that last saw the file.
+// The index's S3-FIFO policy holds each tile's width, and its mark is the
+// tile's slot. `hashes` holds each held slot's descriptor xxh3.
 pub type PackCacheIndex: send {
     cache: ObjectsCache,
+    lock: HostFile,
+    slab: HostFile,
+    slots: u64,
+    data_base: u64,
     policy: S3Fifo[PackCacheKey],
-    spans: Map[(u64, u64, u64), List[(u64, u64)]],
+    hashes: List[u64],
+    free: List[u64],
     generation: u64,
-    synced: bool,
-    walks: u64
+    scratch: Bytes,
+    head: Bytes
 }
 
-// What making room found: the bytes fit, only pinned files are left to evict,
-// or the request is larger than the capacity beside the staged bytes.
-pub type PackCacheRoom = Room | Pinned | Exhausted
-
-pub fn pack_cache_index(cache: ObjectsCache) -> PackCacheIndex {
-    PackCacheIndex(
-        cache,
-        policy: s3fifo_new(cache.capacity_bytes / 10, PACK_CACHE_FILES, PACK_CACHE_GHOSTS),
-        spans: map.new(),
-        generation: 0,
-        synced: false,
-        walks: 0,
-    )
+// The slots `capacity_bytes` funds.
+pub fn pack_cache_slots(capacity_bytes: u64) -> u64 {
+    capacity_bytes / PACK_CACHE_SLOT_STRIDE
 }
 
-// Directory listings this index has made.
-pub fn pack_cache_walks(index: PackCacheIndex) -> u64 {
-    index.walks
+// Slot payloads start after the descriptor table, 4 KiB aligned.
+fn pack_cache_data_base(slots: u64) -> u64 {
+    (slots * PACK_CACHE_DESCRIPTOR + 4095) / 4096 * 4096
+}
+
+pub fn pack_cache_tile_key(item: pages.HistoryRef, k: u64) -> PackCacheKey {
+    (item.seq, item.epoch, item.digest, k)
 }
 
 pub fn pack_cache_used(index: PackCacheIndex) -> u64 {
     index.policy.used
 }
 
-pub fn pack_cache_key(item: pages.HistoryRef, lo: u64, hi: u64) -> PackCacheKey {
-    if lo == 0 && hi == item.len {
-        (item.seq, item.epoch, item.digest, 0, PACK_CACHE_WHOLE)
-    } else {
-        (item.seq, item.epoch, item.digest, lo, hi)
+pub fn pack_cache_tiles(index: PackCacheIndex) -> u64 {
+    s3fifo_len(index.policy)
+}
+
+pub fn pack_cache_holds(index: PackCacheIndex, item: pages.HistoryRef, k: u64) -> bool {
+    s3fifo_size(index.policy, pack_cache_tile_key(item, k)) != None
+}
+
+// Every tile of the pack is held.
+pub fn pack_cache_holds_pack(index: PackCacheIndex, item: pages.HistoryRef) -> bool {
+    let count = tiered_tile_count(item.len)
+    for k in 0 .. count {
+        if !pack_cache_holds(index, item, k) {
+            return false
+        }
+    }
+    count != 0
+}
+
+// The slab has a slot for every tile of the pack.
+pub fn pack_cache_fits(index: PackCacheIndex, item: pages.HistoryRef) -> bool {
+    tiered_tile_count(item.len) <= index.slots
+}
+
+// The directory's lock file, locked; None when another owner holds it.
+pub fn pack_cache_lock(d: Dir) -> Option[HostFile] waits {
+    let Ok(take opened) = host.open(d, PACK_CACHE_LOCK, ReadWrite) else {
+        return None
+    }
+    let mut file = take opened
+    match host.try_lock(mut file) {
+        Ok(true) => Some(take file),
+        _ => None,
     }
 }
 
-// `p-<seq>-<epoch>-<digest>` for a whole object, with `-<lo>-<hi>` for a span.
-pub fn pack_cache_name(key: PackCacheKey) -> Result[String, types.Failure] {
-    let (seq, epoch, digest, lo, hi) = key
-    types.capacity(
-        bound bytes 104 {
-            let mut path = string.with_capacity(104)
-            history_fill_key(mut path, "p-", pages.HistoryRef(seq, epoch, len: 0, digest))
-            if hi != PACK_CACHE_WHOLE {
-                string.push(mut path, "-\(lo)-\(hi)")
-            }
-            take path
-        },
-    )
+// The owner's index of the narrowed objects-cache directory: removes every
+// file but the lock and the slab, sizes the slab for the capacity's slots
+// (recreating it when that changed), and loads the descriptor table in one
+// read. None without slots or when another owner holds the lock.
+pub fn pack_cache_open_index(directory: Option[ObjectsCache]) -> Option[PackCacheIndex] waits {
+    let Some(local) = directory else {
+        return None
+    }
+    let slots = pack_cache_slots(local.capacity_bytes)
+    if slots == 0 {
+        return None
+    }
+    let Some(take lock) = pack_cache_lock(local.dir) else {
+        return None
+    }
+    match pack_cache_load(local, slots, take lock) {
+        Ok(take index) => Some(take index),
+        Error(_) => None,
+    }
 }
 
-fn pack_cache_parse(raw: Bytes, from: u64, end: u64) -> Option[PackCacheKey] {
-    let width = end - from
-    if width < 60
-        || raw[from] != b'p'
-        || raw[from + 1] != b'-'
-        || raw[from + 22] != b'-'
-        || raw[from + 43] != b'-' {
-        return None
+fn pack_cache_load(
+    local: ObjectsCache,
+    slots: u64,
+    take lock: HostFile,
+) -> Result[PackCacheIndex, types.Failure] waits {
+    pack_cache_sweep(local.dir)?
+    let data_base = pack_cache_data_base(slots)
+    let mut slab = pack_cache_slab(local.dir, data_base + slots * TIERED_GET_MIN)?
+    let table_bytes = slots * PACK_CACHE_DESCRIPTOR
+    let mut table = manifest.disk_read_buffer(table_bytes)?
+    while list.len(table) < table_bytes limit table_bytes {
+        let received = manifest.disk_io(host.read_at(mut slab, list.len(table), mut table))?
+        if received == 0 {
+            break
+        }
     }
-    let Ok(seq) = int.parse_decimal_span(raw, from + 2, from + 22, PACK_CACHE_WHOLE) else {
-        return None
-    }
-    let Ok(epoch) = int.parse_decimal_span(raw, from + 23, from + 43, PACK_CACHE_WHOLE) else {
-        return None
-    }
-    let mut digest = 0u64
-    for at in from + 44 .. from + 60 {
-        let digit = raw[at]
-        if digit >= b'0' && digit <= b'9' {
-            digest = (digest << 4) | int.widen(digit - b'0')
-        } else if digit >= b'a' && digit <= b'f' {
-            digest = (digest << 4) | int.widen(10 + digit - b'a')
+    let mut hashes: List[u64] = list.new()
+    let mut gens: List[u64] = list.new()
+    let mut free: List[u64] = list.new()
+    types.capacity(list.try_reserve(mut hashes, slots))?
+    types.capacity(list.try_reserve(mut gens, slots))?
+    types.capacity(list.try_reserve(mut free, slots))?
+    list.fill(mut hashes, slots, 0u64)
+    list.fill(mut gens, slots, 0u64)
+    let mut policy: S3Fifo[
+        PackCacheKey,
+    ] = s3fifo_new(slots * TIERED_GET_MIN / 10, slots, (slots + 2) / 3)
+    let mut newest = 0u64
+    let complete = list.len(table) == table_bytes
+    for slot in 0 .. slots {
+        let at = slot * PACK_CACHE_DESCRIPTOR
+        let generation: u64 = if complete {
+            list.word_le(table, at + 40)
         } else {
-            return None
+            0u64
         }
-    }
-    if width == 60 {
-        return Some((seq, epoch, digest, 0, PACK_CACHE_WHOLE))
-    }
-    if width < 64 || raw[from + 60] != b'-' {
-        return None
-    }
-    let mut split = from + 61
-    while split < end && raw[split] != b'-' limit width {
-        split += 1
-    }
-    if split == from + 61 || split + 1 >= end {
-        return None
-    }
-    let Ok(lo) = int.parse_decimal_span(raw, from + 61, split, PACK_CACHE_WHOLE) else {
-        return None
-    }
-    let Ok(hi) = int.parse_decimal_span(raw, split + 1, end, PACK_CACHE_WHOLE) else {
-        return None
-    }
-    if lo >= hi || hi == PACK_CACHE_WHOLE {
-        return None
-    }
-    Some((seq, epoch, digest, lo, hi))
-}
-
-// The cached file that holds [lo, hi) of the object: the whole object first,
-// then the exact span, then any cached span [s, e) with s <= lo and hi <= e.
-pub fn pack_cache_covering(
-    index: PackCacheIndex,
-    item: pages.HistoryRef,
-    lo: u64,
-    hi: u64,
-) -> Option[PackCacheKey] {
-    let Some(held) = map.get(index.spans, (item.seq, item.epoch, item.digest)) else {
-        return None
-    }
-    let mut found: Option[(u64, u64)] = None
-    for span in held {
-        let (s, e) = span
-        if e == PACK_CACHE_WHOLE {
-            return Some((item.seq, item.epoch, item.digest, 0, PACK_CACHE_WHOLE))
+        let width: u32 = if complete {
+            list.word_le(table, at + 28)
+        } else {
+            0u32
         }
-        if s == lo && e == hi {
-            found = Some(span)
-        } else if s <= lo && hi <= e && found == None {
-            found = Some(span)
+        if generation == 0 || width == 0 || int.widen(width) > TIERED_GET_MIN {
+            list.push(mut free, slot)
+            continue
         }
-    }
-    match found {
-        Some((s, e)) => Some((item.seq, item.epoch, item.digest, s, e)),
-        None => None,
-    }
-}
-
-// The size the index recorded for a file.
-pub fn pack_cache_bytes(index: PackCacheIndex, key: PackCacheKey) -> Option[u64] {
-    s3fifo_size(index.policy, key)
-}
-
-// A served read counts toward the file's S3-FIFO frequency, capped at 3.
-pub fn pack_cache_touch(mut index: PackCacheIndex, key: PackCacheKey) {
-    s3fifo_touch(mut index.policy, key)
-}
-
-// The pager pins every file its current batch reads or writes, so making room
-// for a later window of the batch never evicts an earlier one. Each pin is
-// released by its own `pack_cache_unpin`. True when the pin was taken.
-pub fn pack_cache_pin(mut index: PackCacheIndex, key: PackCacheKey) -> bool {
-    s3fifo_pin(mut index.policy, key)
-}
-
-pub fn pack_cache_unpin(mut index: PackCacheIndex, key: PackCacheKey) {
-    s3fifo_unpin(mut index.policy, key)
-}
-
-// Drops a file from the index without touching the directory: it was
-// discarded, or another owner removed it.
-pub fn pack_cache_forget(mut index: PackCacheIndex, key: PackCacheKey) {
-    if let Some(_) = s3fifo_forget(mut index.policy, key) {
-        pack_cache_unspan(mut index, key)
-    }
-}
-
-fn pack_cache_unspan(mut index: PackCacheIndex, key: PackCacheKey) {
-    let (seq, epoch, digest, lo, hi) = key
-    let object = (seq, epoch, digest)
-    let emptied = map.update(
-        mut index.spans,
-        object,
-        scoped fn(mut held: List[(u64, u64)]) -> bool {
-            let mut at = 0u64
-            while at < list.len(held) limit list.len(held) {
-                if held[at] == (lo, hi) {
-                    let _ = list.swap_remove(mut held, at)
-                    break
-                }
-                at += 1
+        let tile: u32 = list.word_le(table, at + 24)
+        let tile_k: u64 = int.widen(tile)
+        let key = (
+            list.word_le(table, at),
+            list.word_le(table, at + 8),
+            list.word_le(table, at + 16),
+            tile_k,
+        )
+        // A crash can leave two slots naming one tile: the newer one wins.
+        if let Some(earlier) = s3fifo_mark_of(policy, key) {
+            if gens[earlier] >= generation {
+                list.push(mut free, slot)
+                continue
             }
-            list.len(held) == 0
-        },
-    )
-    if emptied == Some(true) {
-        let _ = map.remove(mut index.spans, object)
-    }
-}
-
-// Records a published file of `size`. S3-FIFO admits a ghost key to main and
-// any other key to small. A key already indexed keeps its place.
-fn pack_cache_record(
-    mut index: PackCacheIndex,
-    key: PackCacheKey,
-    size: u64,
-) -> Result[(), types.Failure] {
-    let walk = index.walks
-    if s3fifo_size(index.policy, key) != None {
-        return s3fifo_admit(mut index.policy, key, size, walk)
-    }
-    let (seq, epoch, digest, lo, hi) = key
-    let object = (seq, epoch, digest)
-    if s3fifo_len(index.policy) >= PACK_CACHE_FILES {
-        return Error(Full(Allocation(Capacity(requested: 1, available: 0))))
-    }
-    types.capacity(map.try_reserve(mut index.spans, 1))?
-    if !map.contains(index.spans, object) {
-        map.insert(mut index.spans, object, list.new())
-    }
-    let added = map.update(
-        mut index.spans,
-        object,
-        scoped fn(mut held: List[(u64, u64)]) -> Result[(), Capacity] {
-            list.try_reserve(mut held, 1)?
-            list.push(mut held, (lo, hi))
-            Ok(())
-        },
-    )
-    if let Some(Error(problem)) = added {
-        pack_cache_unspan(mut index, key)
-        return Error(Full(Allocation(problem)))
-    }
-    if let Error(problem) = s3fifo_admit(mut index.policy, key, size, walk) {
-        pack_cache_unspan(mut index, key)
-        return Error(problem)
-    }
-    Ok(())
-}
-
-// One S3-FIFO eviction over the files (as the RAM cache's, §13.2). The victim
-// stays indexed and charged until its file is unlinked (or already gone), so a
-// failed unlink leaves the index as it was. True when a file was evicted,
-// false when every file left is pinned or none is left.
-pub fn pack_cache_evict(mut index: PackCacheIndex) -> Result[bool, types.Failure] waits {
-    match pack_cache_evict_one(mut index)? {
-        Evicted(_, _) => Ok(true),
-        _ => Ok(false),
-    }
-}
-
-fn pack_cache_evict_one(
-    mut index: PackCacheIndex,
-) -> Result[S3Evict[PackCacheKey], types.Failure] waits {
-    let d = index.cache.dir
-    let ended = s3fifo_evict_one(
-        mut index.policy,
-        scoped fn(key: PackCacheKey) -> Result[(), types.Failure] waits {
-            let name = pack_cache_name(key)?
-            match host.remove(d, name) {
-                Ok(()) => Ok(()),
-                Error(NotFound) => Ok(()),
-                Error(problem) => Error(Io(problem)),
-            }
-        },
-    )?
-    if let Evicted(key, _) = ended {
-        pack_cache_unspan(mut index, key)
-    }
-    Ok(ended)
-}
-
-// Evicts until `width` more bytes fit beside the files and `reserved` staged
-// bytes, and one more file fits the count. `Pinned` when only the batch's
-// pinned files are left to evict; `Exhausted` when the capacity beside the
-// staged bytes is smaller than `width`.
-pub fn pack_cache_make_room(
-    mut index: PackCacheIndex,
-    width: u64,
-    reserved: u64,
-) -> Result[PackCacheRoom, types.Failure] waits {
-    let Some(limit) = int.checked_sub(index.cache.capacity_bytes, reserved) else {
-        return Ok(Exhausted)
-    }
-    let Some(available) = int.checked_sub(limit, width) else {
-        return Ok(Exhausted)
-    }
-    let files = s3fifo_len(index.policy) + 1
-    while index.policy.used > available
-        || s3fifo_len(index.policy) >= PACK_CACHE_FILES limit files {
-        match pack_cache_evict_one(mut index)? {
-            Evicted(_, _) => (),
-            AllPinned => return Ok(Pinned),
-            Vacant => return Ok(Exhausted),
+            let _ = s3fifo_forget(mut policy, key)
+            list.push(mut free, earlier)
         }
+        s3fifo_admit(mut policy, key, int.widen(width), slot)?
+        let _ = list.set(mut hashes, slot, list.word_le(table, at + 32))
+        let _ = list.set(mut gens, slot, generation)
+        newest = order.max(newest, generation)
     }
-    Ok(Room)
+    let scratch = manifest.disk_read_buffer(TIERED_GET_MIN)?
+    let head = manifest.disk_read_buffer(PACK_CACHE_DESCRIPTOR)?
+    Ok(PackCacheIndex(
+        cache: local,
+        lock: take lock,
+        slab: take slab,
+        slots,
+        data_base,
+        policy: take policy,
+        hashes: take hashes,
+        free: take free,
+        generation: newest + 1,
+        scratch: take scratch,
+        head: take head,
+    ))
 }
 
-// The one directory listing: the index learns each published file and its
-// size and forgets the files another owner removed. Recency survives for the
-// files it already held.
-fn pack_cache_walk(mut index: PackCacheIndex) -> Result[(), types.Failure] waits {
-    index.walks += 1
-    let d = index.cache.dir
+// Removes every directory entry but the lock and the slab: span files of an
+// earlier layout, staging files and anything else unknown. The lock stays, so
+// the flock this owner holds is never on an unlinked file.
+fn pack_cache_sweep(d: Dir) -> Result[(), types.Failure] waits {
+    let mut names: List[String] = list.new()
     let mut listing = manifest.disk_io(host.entries(d, None))?
     let mut buf = manifest.disk_read_buffer(host.ENTRY_RECORD_BYTES)?
     // Unbounded: directory entry batches until the host reports none.
@@ -330,102 +210,498 @@ fn pack_cache_walk(mut index: PackCacheIndex) -> Result[(), types.Failure] waits
         }
         let mut offset = 0u64
         while offset < list.len(buf) limit list.len(buf) {
-            let kind = buf[offset]
             let size: u16 = list.word_le(buf, offset + 1)
             let from = offset + 3
             offset = from + int.widen(size)
-            if kind == 1u8 || kind == 2u8 || size < 60u16 || size > 104u16 {
+            let mut raw = manifest.disk_read_buffer(int.widen(size))?
+            list.append(mut raw, list.slice(buf, from, offset))
+            let Ok(take name) = string.from_utf8(take raw) else {
                 continue
             }
-            let Some(key) = pack_cache_parse(buf, from, offset) else {
+            if name == PACK_CACHE_LOCK || name == PACK_CACHE_SLAB {
                 continue
             }
-            let name = pack_cache_name(key)?
-            if !pack_cache_canonical(name, buf, from) {
-                continue
-            }
-            let status = manifest.disk_io(host.stat(d, name))?
-            let File = status.kind else {
-                continue
-            }
-            if s3fifo_size(index.policy, key) == None
-                && s3fifo_len(index.policy) >= PACK_CACHE_FILES
-                && !pack_cache_evict(mut index)? {
-                manifest.disk_io(host.remove(d, name))?
-                continue
-            }
-            pack_cache_record(mut index, key, status.size)?
+            types.capacity(list.try_reserve(mut names, 1))?
+            list.push(mut names, take name)
         }
     }
-    let gone = s3fifo_unmarked(index.policy, index.walks)?
-    for key in gone {
-        pack_cache_forget(mut index, key)
+    for name in names {
+        match host.remove(d, name) {
+            Ok(()) => (),
+            Error(NotFound) => (),
+            Error(_) => {
+                let _ = host.remove_tree(d, name)
+            },
+        }
     }
-    index.synced = true
     Ok(())
 }
 
-// The listed name is the one this index would write for the key it parsed.
-fn pack_cache_canonical(name: String, raw: Bytes, from: u64) -> bool {
-    let rendered = string.as_bytes(name)
-    for at in 0 .. list.len(rendered) {
-        if raw[from + at] != rendered[at] {
+// The slab, `size` bytes long. A slab of another size was laid out for
+// another capacity: it is removed and made again, every slot free.
+fn pack_cache_slab(d: Dir, size: u64) -> Result[HostFile, types.Failure] waits {
+    let mut slab = manifest.disk_io(host.open(d, PACK_CACHE_SLAB, ReadWrite))?
+    let status = manifest.disk_io(host.stat_file(mut slab))?
+    if status.size == size {
+        return Ok(take slab)
+    }
+    manifest.disk_io(host.close(take slab))?
+    match host.remove(d, PACK_CACHE_SLAB) {
+        Ok(()) => (),
+        Error(NotFound) => (),
+        Error(problem) => return Error(Io(problem)),
+    }
+    let mut fresh = manifest.disk_io(host.open(d, PACK_CACHE_SLAB, ReadWrite))?
+    host.write_at(mut fresh, size - 1, b"\0") ?=> |problem| Io(problem.error)
+    Ok(take fresh)
+}
+
+// The first 32 descriptor bytes of a tile `width` bytes wide.
+pub fn pack_cache_head(mut head: Bytes, key: PackCacheKey, width: u64) {
+    let (seq, epoch, digest, k) = key
+    list.clear(mut head)
+    list.put_word_le(mut head, seq)
+    list.put_word_le(mut head, epoch)
+    list.put_word_le(mut head, digest)
+    let tile: u32 = int.truncate(k)
+    let len: u32 = int.truncate(width)
+    list.put_word_le(mut head, tile)
+    list.put_word_le(mut head, len)
+}
+
+pub fn pack_cache_offset(index: PackCacheIndex, slot: u64) -> u64 {
+    index.data_base + slot * TIERED_GET_MIN
+}
+
+// Loads a held tile into `scratch` and checks its width and descriptor xxh3.
+// A tile that fails is discarded: a miss, never a corrupt pack.
+fn pack_cache_load_tile(mut index: PackCacheIndex, item: pages.HistoryRef, k: u64) -> bool waits {
+    let key = pack_cache_tile_key(item, k)
+    let Some(slot) = s3fifo_mark_of(index.policy, key) else {
+        return false
+    }
+    let tile = tiered_tile(item.len, k)
+    let width = tile.hi - tile.lo
+    let at = pack_cache_offset(index, slot)
+    list.clear(mut index.scratch)
+    let mut whole = s3fifo_size(index.policy, key) == Some(width)
+    while whole && list.len(index.scratch) < width limit width {
+        match host.read_at(mut index.slab, at + list.len(index.scratch), mut index.scratch) {
+            Ok(0) => {
+                whole = false
+            },
+            Ok(_) => (),
+            Error(_) => {
+                whole = false
+            },
+        }
+    }
+    if whole {
+        list.truncate(mut index.scratch, width)
+        pack_cache_head(mut index.head, key, width)
+        let mut check = std.check.start()
+        std.check.add(mut check, index.head, 0, PACK_CACHE_DESCRIPTOR_KEY)
+        std.check.add(mut check, index.scratch, 0, width)
+        if std.check.finish(check) == index.hashes[slot] {
+            s3fifo_touch(mut index.policy, key)
+            return true
+        }
+    }
+    pack_cache_discard(mut index, key)
+    false
+}
+
+// Appends a held tile's bytes to `raw`.
+pub fn pack_cache_read_tile(
+    mut index: PackCacheIndex,
+    item: pages.HistoryRef,
+    k: u64,
+    mut raw: Bytes,
+) -> bool waits {
+    if !pack_cache_load_tile(mut index, item, k) {
+        return false
+    }
+    list.append(mut raw, index.scratch)
+    true
+}
+
+// Appends the bytes [lo, hi) of `item` from its held tiles to `raw`. False
+// (with `raw` cleared) when one is missing or fails its check.
+pub fn pack_cache_read_into(
+    mut index: PackCacheIndex,
+    item: pages.HistoryRef,
+    lo: u64,
+    hi: u64,
+    mut raw: Bytes,
+) -> bool waits {
+    list.clear(mut raw)
+    if lo >= hi || hi > item.len {
+        return false
+    }
+    let first = lo / TIERED_GET_MIN
+    let last = (hi - 1) / TIERED_GET_MIN
+    for k in first .. last + 1 {
+        if !pack_cache_holds(index, item, k) {
             return false
+        }
+    }
+    for k in first .. last + 1 {
+        if !pack_cache_load_tile(mut index, item, k) {
+            list.clear(mut raw)
+            return false
+        }
+        let tile = tiered_tile(item.len, k)
+        let from = order.max(lo, tile.lo) - tile.lo
+        let to = order.min(hi, tile.hi) - tile.lo
+        list.append(mut raw, list.slice(index.scratch, from, to))
+    }
+    true
+}
+
+// The bytes [lo, hi) of `item` from its held tiles, or None.
+pub fn pack_cache_read_range(
+    mut index: PackCacheIndex,
+    item: pages.HistoryRef,
+    lo: u64,
+    hi: u64,
+) -> Option[Bytes] waits {
+    if lo >= hi || hi > item.len {
+        return None
+    }
+    let Ok(take buffer) = manifest.disk_read_buffer(hi - lo) else {
+        return None
+    }
+    let mut raw = take buffer
+    if pack_cache_read_into(mut index, item, lo, hi, mut raw) {
+        return Some(take raw)
+    }
+    None
+}
+
+// The whole pack from its tiles, checked against its digest; a pack that
+// fails loses its tiles.
+pub fn pack_cache_read_pack(
+    mut index: PackCacheIndex,
+    item: pages.HistoryRef,
+    mut raw: Bytes,
+) -> bool waits {
+    list.clear(mut raw)
+    if !pack_cache_holds_pack(index, item) {
+        return false
+    }
+    for k in 0 .. tiered_tile_count(item.len) {
+        if !pack_cache_read_tile(mut index, item, k, mut raw) {
+            list.clear(mut raw)
+            return false
+        }
+    }
+    if std.check.xxh3(raw, 0, list.len(raw)) == item.digest {
+        return true
+    }
+    pack_cache_discard_pack(mut index, item)
+    list.clear(mut raw)
+    false
+}
+
+// A free slot, or the slot of one S3-FIFO victim. None when only pinned
+// tiles are left.
+fn pack_cache_take_slot(mut index: PackCacheIndex) -> Option[u64] waits {
+    if let Some(slot) = list.pop(mut index.free) {
+        return Some(slot)
+    }
+    let ended = s3fifo_evict_one(
+        mut index.policy,
+        scoped fn(_key: PackCacheKey) -> Result[(), types.Failure] waits {
+            Ok(())
+        },
+    )
+    match ended {
+        Ok(Evicted(_, _, slot)) => Some(slot),
+        _ => None,
+    }
+}
+
+// Writes a descriptor; false when the write failed.
+fn pack_cache_describe(
+    mut index: PackCacheIndex,
+    slot: u64,
+    key: PackCacheKey,
+    width: u64,
+    hash: u64,
+) -> bool waits {
+    pack_cache_head(mut index.head, key, width)
+    list.put_word_le(mut index.head, hash)
+    list.put_word_le(mut index.head, index.generation)
+    index.generation += 1
+    match host.write_at(mut index.slab, slot * PACK_CACHE_DESCRIPTOR, index.head) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+
+// Stores tile k of `item` from raw[from .. from + width): payload first, then
+// its descriptor, so a torn write fails the descriptor check and reads as a
+// miss. A held tile is only touched, so a tile has one slot. False when no
+// unpinned slot is left or a write fails.
+pub fn pack_cache_write_tile(
+    mut index: PackCacheIndex,
+    item: pages.HistoryRef,
+    k: u64,
+    raw: Bytes,
+    from: u64,
+) -> bool waits {
+    let key = pack_cache_tile_key(item, k)
+    if s3fifo_size(index.policy, key) != None {
+        s3fifo_touch(mut index.policy, key)
+        return true
+    }
+    let tile = tiered_tile(item.len, k)
+    let width = tile.hi - tile.lo
+    if tile.lo >= tile.hi || from + width > list.len(raw) {
+        return false
+    }
+    let Some(slot) = pack_cache_take_slot(mut index) else {
+        return false
+    }
+    let at = pack_cache_offset(index, slot)
+    let written = match host.write_at(mut index.slab, at, list.slice(raw, from, from + width)) {
+        Ok(()) => {
+            pack_cache_head(mut index.head, key, width)
+            let mut check = std.check.start()
+            std.check.add(mut check, index.head, 0, PACK_CACHE_DESCRIPTOR_KEY)
+            std.check.add(mut check, raw, from, from + width)
+            let hash = std.check.finish(check)
+            if pack_cache_describe(mut index, slot, key, width, hash) {
+                let _ = list.set(mut index.hashes, slot, hash)
+                true
+            } else {
+                false
+            }
+        },
+        Error(_) => false,
+    }
+    if written {
+        if let Ok(()) = s3fifo_admit(mut index.policy, key, width, slot) {
+            return true
+        }
+    }
+    list.push(mut index.free, slot)
+    false
+}
+
+// Stores the tiles that [lo, lo + len(raw)) of `item` wholly covers, and
+// returns their keys.
+pub fn pack_cache_write_range(
+    mut index: PackCacheIndex,
+    item: pages.HistoryRef,
+    lo: u64,
+    raw: Bytes,
+) -> List[PackCacheKey] waits {
+    let mut stored: List[PackCacheKey] = list.new()
+    let hi = lo + list.len(raw)
+    let first = (lo + TIERED_GET_MIN - 1) / TIERED_GET_MIN
+    let mut k = first
+    let count = tiered_tile_count(item.len)
+    while k < count limit count {
+        let tile = tiered_tile(item.len, k)
+        if tile.hi > hi {
+            break
+        }
+        if pack_cache_write_tile(mut index, item, k, raw, tile.lo - lo) {
+            if let Ok(()) = list.try_reserve(mut stored, 1) {
+                list.push(mut stored, pack_cache_tile_key(item, k))
+            }
+        }
+        k += 1
+    }
+    take stored
+}
+
+// Stores a whole pack whose bytes match its digest.
+pub fn pack_cache_write_pack(mut index: PackCacheIndex, item: pages.HistoryRef, raw: Bytes) waits {
+    if list.len(raw) != item.len || std.check.xxh3(raw, 0, list.len(raw)) != item.digest {
+        return
+    }
+    let _ = pack_cache_write_range(mut index, item, 0, raw)
+}
+
+// The pager pins every tile its current batch reads or writes, so making room
+// for a later window of the batch never evicts an earlier one. Each pin is
+// released by its own `pack_cache_unpin`. True when the pin was taken.
+pub fn pack_cache_pin(mut index: PackCacheIndex, key: PackCacheKey) -> bool {
+    s3fifo_pin(mut index.policy, key)
+}
+
+pub fn pack_cache_unpin(mut index: PackCacheIndex, key: PackCacheKey) {
+    s3fifo_unpin(mut index.policy, key)
+}
+
+// Frees a tile's slot and clears its descriptor (best effort: a stale
+// descriptor fails its check on a later read).
+pub fn pack_cache_discard(mut index: PackCacheIndex, key: PackCacheKey) waits {
+    let Some(slot) = s3fifo_mark_of(index.policy, key) else {
+        return
+    }
+    let _ = s3fifo_forget(mut index.policy, key)
+    list.clear(mut index.head)
+    list.fill(mut index.head, PACK_CACHE_DESCRIPTOR, 0u8)
+    let _ = host.write_at(mut index.slab, slot * PACK_CACHE_DESCRIPTOR, index.head)
+    list.push(mut index.free, slot)
+}
+
+// Drops the tiles that [lo, hi) of `item` spans.
+pub fn pack_cache_discard_range(
+    mut index: PackCacheIndex,
+    item: pages.HistoryRef,
+    lo: u64,
+    hi: u64,
+) waits {
+    if lo >= hi {
+        return
+    }
+    for k in lo / TIERED_GET_MIN .. (hi - 1) / TIERED_GET_MIN + 1 {
+        pack_cache_discard(mut index, pack_cache_tile_key(item, k))
+    }
+}
+
+pub fn pack_cache_discard_pack(mut index: PackCacheIndex, item: pages.HistoryRef) waits {
+    for k in 0 .. tiered_tile_count(item.len) {
+        pack_cache_discard(mut index, pack_cache_tile_key(item, k))
+    }
+}
+
+// A pack a recovery stream writes into the slab as it reads it from the
+// bucket: its tiles' slots are taken up front and indexed only once the whole
+// pack has verified, so a pack that fails is never served (§13.2).
+pub type PackCacheStage: send {
+    item: pages.HistoryRef,
+    slots: List[u64],
+    hashes: List[u64],
+    check: std.check.Xxh3,
+    written: u64
+}
+
+fn pack_cache_stage_tile(mut index: PackCacheIndex, mut stage: PackCacheStage, k: u64) {
+    let tile = tiered_tile(stage.item.len, k)
+    pack_cache_head(mut index.head, pack_cache_tile_key(stage.item, k), tile.hi - tile.lo)
+    stage.check = std.check.start()
+    std.check.add(mut stage.check, index.head, 0, PACK_CACHE_DESCRIPTOR_KEY)
+}
+
+// Takes a slot for each tile of `item`, dropping any tiles of it already held.
+// None, with nothing taken, when there are not enough unpinned slots.
+pub fn pack_cache_stage_begin(
+    mut index: PackCacheIndex,
+    item: pages.HistoryRef,
+) -> Option[PackCacheStage] waits {
+    let count = tiered_tile_count(item.len)
+    if count == 0 || count > index.slots {
+        return None
+    }
+    pack_cache_discard_pack(mut index, item)
+    let mut slots: List[u64] = list.new()
+    let mut hashes: List[u64] = list.new()
+    if let Error(_) = list.try_reserve(mut slots, count) {
+        return None
+    }
+    if let Error(_) = list.try_reserve(mut hashes, count) {
+        return None
+    }
+    while list.len(slots) < count limit count {
+        let Some(slot) = pack_cache_take_slot(mut index) else {
+            for taken in slots {
+                list.push(mut index.free, taken)
+            }
+            return None
+        }
+        list.push(mut slots, slot)
+    }
+    let mut stage = PackCacheStage(
+        item,
+        slots: take slots,
+        hashes: take hashes,
+        check: std.check.start(),
+        written: 0,
+    )
+    pack_cache_stage_tile(mut index, mut stage, 0)
+    Some(take stage)
+}
+
+// Writes the pack's next bytes into their slots. False when a write fails or
+// the bytes run past the pack; the stage is then released by the caller.
+pub fn pack_cache_stage_add(
+    mut index: PackCacheIndex,
+    mut stage: PackCacheStage,
+    raw: Bytes,
+) -> bool waits {
+    let item = stage.item
+    if list.len(raw) > item.len - stage.written {
+        return false
+    }
+    let mut from = 0u64
+    let width = list.len(raw)
+    while from < width limit width {
+        let k = stage.written / TIERED_GET_MIN
+        let tile = tiered_tile(item.len, k)
+        let portion = order.min(width - from, tile.hi - stage.written)
+        let at = pack_cache_offset(index, stage.slots[k]) + stage.written - tile.lo
+        if let Error(_) = host.write_at(mut index.slab, at, list.slice(raw, from, from + portion)) {
+            return false
+        }
+        std.check.add(mut stage.check, raw, from, from + portion)
+        stage.written += portion
+        from += portion
+        if stage.written == tile.hi {
+            list.push(mut stage.hashes, std.check.finish(stage.check))
+            if stage.written < item.len {
+                pack_cache_stage_tile(mut index, mut stage, k + 1)
+            }
         }
     }
     true
 }
 
-fn pack_cache_generation(d: Dir) -> Result[(HostFile, u64), types.Failure] waits {
-    let mut file = manifest.disk_io(host.open(d, PACK_CACHE_GENERATION, ReadWrite))?
-    let mut raw = manifest.disk_read_buffer(8)?
-    let _ = manifest.disk_io(host.read_at(mut file, 0, mut raw))?
-    let seen = if list.len(raw) == 8 {
-        list.word_le(raw, 0)
-    } else {
-        0u64
+// Indexes a staged pack whose bytes verified: one descriptor per tile, written
+// after its payload. A stage that did not reach the pack's end is released.
+pub fn pack_cache_stage_commit(mut index: PackCacheIndex, take stage: PackCacheStage) waits {
+    let item = stage.item
+    let count = list.len(stage.slots)
+    if stage.written != item.len || list.len(stage.hashes) != count {
+        pack_cache_stage_release(mut index, take stage)
+        return
     }
-    Ok((take file, seen))
+    for k in 0 .. count {
+        let slot = stage.slots[k]
+        let key = pack_cache_tile_key(item, k)
+        let tile = tiered_tile(item.len, k)
+        let width = tile.hi - tile.lo
+        let hash = stage.hashes[k]
+        let described = pack_cache_describe(mut index, slot, key, width, hash)
+        if described && result.is_ok(s3fifo_admit(mut index.policy, key, width, slot)) {
+            let _ = list.set(mut index.hashes, slot, hash)
+        } else {
+            list.push(mut index.free, slot)
+        }
+    }
 }
 
-// Under the mutation lock: lists the directory only when this index has not
-// yet, or another owner changed it since this index last did.
-pub fn pack_cache_sync(mut index: PackCacheIndex) -> Result[(), types.Failure] waits {
-    let (take file, seen) = pack_cache_generation(index.cache.dir)?
-    manifest.disk_io(host.close(take file))?
-    if !index.synced || seen != index.generation {
-        pack_cache_walk(mut index)?
-        index.generation = seen
+pub fn pack_cache_stage_release(mut index: PackCacheIndex, take stage: PackCacheStage) {
+    for slot in stage.slots {
+        list.push(mut index.free, slot)
     }
-    Ok(())
 }
 
-// Under the mutation lock, before this owner publishes or evicts: raises the
-// directory's counter so every other index lists it again before its next
-// change. Raising it first leaves no change unseen if the owner stops midway.
-pub fn pack_cache_bump(mut index: PackCacheIndex) -> Result[(), types.Failure] waits {
-    let (take opened, seen) = pack_cache_generation(index.cache.dir)?
-    let mut file = take opened
-    let next = if seen == PACK_CACHE_WHOLE {
-        1u64
-    } else {
-        seen + 1
+// The keys of the tiles a window spans.
+pub fn pack_cache_window_keys(request: TieredBucketGet) -> List[PackCacheKey] {
+    let mut keys: List[PackCacheKey] = list.new()
+    let (lo, hi) = (request.window.lo, request.window.hi)
+    if lo >= hi {
+        return take keys
     }
-    let mut raw = manifest.disk_read_buffer(8)?
-    list.put_word_le(mut raw, next)
-    host.write_at(mut file, 0, raw) ?=> |problem| Io(problem.error)
-    manifest.disk_io(host.close(take file))?
-    if seen == index.generation {
-        index.generation = next
+    for k in lo / TIERED_GET_MIN .. (hi - 1) / TIERED_GET_MIN + 1 {
+        if let Ok(()) = list.try_reserve(mut keys, 1) {
+            list.push(mut keys, pack_cache_tile_key(request.pack_ref, k))
+        }
     }
-    Ok(())
-}
-
-// Under the mutation lock: records a file this owner just published.
-pub fn pack_cache_published(
-    mut index: PackCacheIndex,
-    key: PackCacheKey,
-    size: u64,
-) -> Result[(), types.Failure] {
-    pack_cache_record(mut index, key, size)
+    take keys
 }

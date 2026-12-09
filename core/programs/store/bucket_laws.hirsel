@@ -944,8 +944,9 @@ fn bucket_upload_checkpoint(
     tasks: Tasks,
     sim: s3.bucket.Bucket,
     required_kinds: u8,
-    published: Option[Dir],
+    published: Option[pager.ObjectsCache],
 ) -> Result[(history.ObjectPackRead, history.HistoryHead), Error] waits {
+    let mut slab = pager.pack_cache_open_index(published)
     let (id, take selected) = read_page_manifest_file(d)?
     let tiered = selected.account_tiered != 0
     let validated = validate_directory_graph(d, id, take selected, tiered)?
@@ -966,13 +967,14 @@ fn bucket_upload_checkpoint(
         let mut raw = bucket_checkpoint_pack(d, id, seq)?
         let item = history.history_new_ref(seq, 1, raw)
         let name = history.history_key("p-", item)
-        if let Some(local) = published {
-            result.unwrap(std.file.write(local, name, raw))
+        if let Some(mut local) = slab {
+            pager.pack_cache_write_pack(mut local, item, raw)
         }
         let mut buffer: Bytes = list.with_capacity(item.len)
         failure_result_from_rep(history.history_create(mut client, name, mut raw, mut buffer, due))?
         list.push(mut refs, item)
     }
+    drop(take slab)
     if kinds & required_kinds != required_kinds {
         fail("the checkpoint fixture missed a pack class")
     }
@@ -1524,23 +1526,6 @@ fn check_cached_reopen(
     Ok(())
 }
 
-fn corrupt_one_cached_pack(d: Dir, partial: bool) waits {
-    let dir = result.unwrap(std.dir.narrow(d, history.OBJECTS_CACHE_DIR))
-    let mut listing: List[std.dir.Entry] = list.new()
-    result.unwrap(std.dir.list(dir, mut listing, None))
-    for member in listing {
-        if string.starts_with(member.name, "p-") && (string.byte_len(member.name) > 60) == partial {
-            let mut file = result.unwrap(host.open(dir, member.name, ReadWrite))
-            let mut damage: Bytes = list.with_capacity(1)
-            result.unwrap(host.read_at(mut file, 0, mut damage))
-            damage[0u64] ^= 1u8
-            result.unwrap(std.file.write_at(mut file, 0, damage))
-            return
-        }
-    }
-    fail("cold recovery did not fill the cache")
-}
-
 fn bucket_cache_samples(report: s3.sim.Report, samples: u64, out: Stdout) waits {
     let mut sample_at = 0u64
     let mut gets = 0u64
@@ -1562,7 +1547,7 @@ fn bucket_cache_samples(report: s3.sim.Report, samples: u64, out: Stdout) waits 
             2 => "after cold",
             _ => "after warm",
         }
-        let damaged = sample_at == samples - 1
+        let damaged = sample_at >= samples - 2
         if damaged {
             if pack_gets != 1 {
                 fail("corrupt cache entry did not trigger exactly one Bucket pack GET")
@@ -1620,10 +1605,16 @@ fn bucket_test_pack_cache(
             check_cached_reopen(tasks, sim, head, cache)?
         }
     }
-    corrupt_one_cached_pack(local.dir, false)
-    check_cached_reopen(tasks, sim, head, Some(local))?
+    // B-L5: a flipped slab payload byte, then a flipped descriptor byte, is a
+    // miss that one Bucket GET repairs; the reopen still reads every row.
+    for descriptor in [false, true] {
+        if corrupt_cached_tiles(local.dir, local.capacity_bytes, None, descriptor) != 1 {
+            fail("cold recovery did not fill the slab")
+        }
+        check_cached_reopen(tasks, sim, head, Some(local))?
+    }
     let report = bucket_law_finish(take sim)
-    bucket_cache_samples(report, 4 * BUCKET_LAW_ROUNDS + 1, out)
+    bucket_cache_samples(report, 4 * BUCKET_LAW_ROUNDS + 2, out)
     let cold_pager = s3.bucket.start(tasks, c, s3.bucket.spec(8464))
     let window_cache = pager.ObjectsCache(
         dir: disk_test_directory(d),
@@ -1633,8 +1624,11 @@ fn bucket_test_pack_cache(
     let paging = l84_bucket_pager_batch(cold_pager, tasks, Some(window_cache))
     let requests = s3.bucket.finish(take cold_pager)
     paging?
-    // Three PUTs, three cold GETs and one refetch of the damaged range.
-    if requests.attempts != 7 {
+    // Three PUTs and three cold GETs; the warm pass refetches only the large
+    // frame, whose edge tiles the exact G3 GET did not cover; each damaged
+    // pass refetches the flipped tile and the large frame again, and the
+    // Bucket rot costs one GET and one PUT: a Corrupt read is never retried.
+    if requests.attempts != 13 {
         fail("the restarted pager did not reuse and refetch the expected ranges")
     }
     Ok(())
@@ -1693,30 +1687,32 @@ fn cache_fill_marker(mut source: history.ObjectPackRead, key: String) waits {
 fn cache_fill_read(
     db: Db,
     rows: Table[u64, Bytes],
-    local: pager.ObjectsCache,
-    cold: pages.HistoryRef,
     mut source: history.ObjectPackRead,
-) -> Result[bool, Error] waits {
+) -> Result[(), Error] waits {
     let reading = reader(db)?
     let snap = snapshot(db)
-    // Hold the mutation lock even when the checkpoint scan has released it.
-    let held = history.pack_cache_lock(local.dir)
     if get(reading, snap, rows, 1)? != Some(b"warm") {
         fail("the writer lost the row in the published cache entry")
     }
-    drop(take held)
     cache_fill_marker(mut source, "cache-fill-warm-end")
     if get(reading, snap, rows, 2)? != Some(bucket_m2_pack_value()) {
         fail("the writer lost the row in the fetched window")
     }
-    let mut raw: Bytes = list.with_capacity(cold.len)
-    Ok(history.pack_cache_read(
-        local,
-        history.history_key("p-", cold),
-        cold.len,
-        Some(cold.digest),
-        mut raw,
-    ))
+    Ok(())
+}
+
+// The writer's pager stored a tile of the Cold pack it fetched: read once the
+// pager, which owns the slab while the writer is open, has closed.
+fn cache_fill_stored(local: pager.ObjectsCache, cold: pages.HistoryRef) -> bool waits {
+    let Some(index) = pager.pack_cache_open_index(Some(local)) else {
+        return false
+    }
+    for k in 0 .. pager.tiered_tile_count(cold.len) {
+        if pager.pack_cache_holds(index, cold, k) {
+            return true
+        }
+    }
+    false
 }
 
 fn cache_fill_run(
@@ -1736,7 +1732,7 @@ fn cache_fill_run(
         capacity_bytes: 1048576,
         warmup_budget_bytes: 0,
     ))))
-    let (take initial, head) = bucket_upload_checkpoint(d, tasks, sim, 29, Some(local.dir))?
+    let (take initial, head) = bucket_upload_checkpoint(d, tasks, sim, 29, Some(local))?
     let mut source = take initial
     let mut workspace = failure_result_from_rep(history.history_buffers(1024))?
     let cfg = history.object_history_config(s3.bucket_config(source.client), "bucket")
@@ -1779,8 +1775,9 @@ fn cache_fill_run(
     let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
     let plan = result.unwrap(follower_plan_funded(kind, options))
     let service = follower_law_service(tasks, plan, 1)?
-    result.unwrap(host.remove(local.dir, blocked))
-    result.unwrap(host.remove(local.dir, history.history_key("p-", cold)))
+    // The writer's slab tiles of the Cold pack fail their check: its row reads
+    // through a Bucket GET during the follower's checkpoint fill.
+    let _ = corrupt_cached_tiles(cache_dir, local.capacity_bytes, Some(cold), false)
     let following = task.spawn(
         tasks,
         bytes 16777216,
@@ -1788,7 +1785,8 @@ fn cache_fill_run(
             tasks,
             endpoint: sim.endpoint,
             time: sim.time,
-            cache_dir,
+            // The follower's own NVMe tier: the writer's pager owns its slab.
+            cache_dir: disk_test_directory(d),
             slot: follower_slot(follower_owner(service)?, plan)?,
             owner: identity(db),
             version: version(snapshot(db)),
@@ -1797,12 +1795,13 @@ fn cache_fill_run(
     )
     result.unwrap(s3.sim.requested(sim.endpoint, "GET", blocked, nth))
     cache_fill_marker(mut source, "cache-fill-warm-start")
-    let published = cache_fill_read(db, rows, local, cold, mut source)
+    let published = cache_fill_read(db, rows, mut source)
     cache_fill_marker(mut source, "cache-fill-release")
     result.unwrap(task.join(take following))?
     close_follower_service(take service)?
     close(take db)?
-    take published
+    published?
+    Ok(cache_fill_stored(local, cold))
 }
 
 fn cache_fill_pack(
@@ -1844,13 +1843,10 @@ fn bucket_test_pack_cache_during_fill(
         "p-",
         history.history_new_ref(seq, 1, bucket_checkpoint_pack(checkpoint_dir, owner, seq)?),
     )
-    // Each nonempty manifest list has one page. The scan request follows those reads.
-    let mut nth = 1u64
-    for root in [record.pack_root, record.deferred_frees, record.lineage] {
-        if root.stamp != 0 && root.pack == seq {
-            nth += 1
-        }
-    }
+    // The follower's first GET of the checkpoint pack fetches its first list
+    // page's tiles, which serve its later pages and scan: holding it holds
+    // the checkpoint fill.
+    let nth = 1u64
     let mut holds: List[s3.sim.Hold] = list.with_capacity(1)
     list.push(
         mut holds,
