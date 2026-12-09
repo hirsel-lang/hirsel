@@ -71,6 +71,7 @@ fn publication_library_evidence_uses_checked_bodies_and_submitted_source_on_cach
             id: id.clone(),
             version: hirsel_pkg::package_manifest::name::Version::parse("1.0.0").unwrap(),
             min_hirsel: hirsel_core_ids::hirsel_version::Core::minimum_base(),
+            comptime: Default::default(),
             bindings: BTreeMap::new(),
             foreign: BTreeMap::new(),
             files: BTreeMap::from([(

@@ -5,7 +5,7 @@ use super::*;
 pub(super) fn refuse_factory(module: &mut Module, row: usize, helper: Helper) {
     use hirsel_core_ir::{
         AddressBase, AddressId, AddressInfo, Block, Body, PlaceTy, PoolRange, RaiseCause, Scalar,
-        SeqWord, SlotId, Static, StaticId, Step, TypeId, ValueId,
+        SeqWord, SlotId, Static, StaticId, TypeId, ValueId,
     };
     use hirsel_core_layout::{Carried, Field, FieldTy, Repr, Shape};
     let text: &[u8] = match helper {
@@ -101,23 +101,8 @@ pub(super) fn refuse_factory(module: &mut Module, row: usize, helper: Helper) {
     body.insts.push(Inst::Call {
         call: hirsel_core_ir::CallId(0),
     });
-    for (word, v) in [
-        (SeqWord::Data, data_ptr),
-        (SeqWord::Len, len),
-        (SeqWord::Cap, cap),
-    ] {
-        let address = AddressId(body.addresses.len() as u32);
-        body.addresses.push(AddressInfo {
-            base: AddressBase::Slot(slot),
-            steps: PoolRange::push(&mut body.pools.steps, [Step::Field(0), Step::Seq(word)]),
-            ty: PlaceTy::Value(word.ty(storage_pt)),
-        });
-        body.insts.push(Inst::Address {
-            address,
-            fail: None,
-        });
-        body.insts.push(Inst::Store { address, value: v });
-    }
+    // The pinned block becomes the String's carrier as an ordinary Hirsel
+    // literal does: data and cap words are written only by a carrier or grow.
     let whole = AddressId(body.addresses.len() as u32);
     body.addresses.push(AddressInfo {
         base: AddressBase::Slot(slot),
@@ -127,6 +112,14 @@ pub(super) fn refuse_factory(module: &mut Module, row: usize, helper: Helper) {
     body.insts.push(Inst::Address {
         address: whole,
         fail: None,
+    });
+    body.insts.push(Inst::Carrier {
+        to: whole,
+        kind: hirsel_core_ir::CarrierKind::Block {
+            block: data_ptr,
+            len,
+            capacity: cap,
+        },
     });
     body.blocks.push(Block {
         params,
@@ -140,4 +133,34 @@ pub(super) fn refuse_factory(module: &mut Module, row: usize, helper: Helper) {
         cleanup: None,
     });
     module.functions[row].body = Some(body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Helper;
+
+    /// Bug (wf.rs carrier words): the refusal stored the pinned literal's data
+    /// and cap words directly, so every Place unit holding a refused factory
+    /// failed `specialize_unit input` before emission.
+    #[test]
+    fn refused_factory_body_is_well_formed() {
+        let source = "core v1
+type t0 = own \"Result\" send | Ok { 0: t1 } | Error { 0: t2 }
+type t1 = own \"()\" nothing send { }
+type t2 = own \"Exit\" send { status: u8 }
+sig g0 = (u64, u64) -> () dest t0
+pointee p0 = place t0
+inst n0 = local/app@1/main/$prepare$serve [] []
+fn f0 = n0 g0 {
+b0(v0: ptr p0, v1: u64, v2: u64):
+  return
+}
+";
+        for helper in [Helper::Install, Helper::Prepare] {
+            let mut module = hirsel_core_ir::text::parse(source).unwrap();
+            super::refuse_factory(&mut module, 0, helper);
+            hirsel_core_ir::wf::module(&module)
+                .unwrap_or_else(|e| panic!("{e}\n{}", hirsel_core_ir::text::print(&module)));
+        }
+    }
 }
