@@ -227,6 +227,7 @@ impl Plan {
 
 struct Region {
     fd: OwnedFd,
+    mapping: Option<Mapping>,
     kind: Kind,
     name: String,
     /// Its process has not ended.
@@ -256,6 +257,27 @@ pub(super) struct Sinks(Rc<RefCell<Regions>>);
 pub(super) struct Lease {
     sinks: Sinks,
     id: u64,
+}
+
+impl Lease {
+    /// Non-consumingly peek bounded records from this dedicated child's telemetry region.
+    pub(super) fn peek(
+        &self,
+        cursor: &[u8],
+        max_bytes: usize,
+    ) -> io::Result<hirsel_rt_kernel::telemetry::TailSlice> {
+        let mut regions = self.sinks.0.borrow_mut();
+        let geometry = regions.geometry;
+        let region = regions
+            .regions
+            .get_mut(&self.id)
+            .ok_or_else(|| io::Error::other("telemetry region released"))?;
+        if region.mapping.is_none() {
+            region.mapping = Some(Mapping::open(region.fd.as_fd(), Some(geometry))?);
+        }
+        let mapping = region.mapping.as_ref().expect("mapped above");
+        Ok(mapping.region().peek_all(self.id, cursor, max_bytes))
+    }
 }
 
 impl Drop for Lease {
@@ -315,6 +337,7 @@ impl Sinks {
             id,
             Region {
                 fd,
+                mapping: None,
                 kind,
                 name: name.to_owned(),
                 live: true,

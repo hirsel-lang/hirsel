@@ -220,6 +220,8 @@ pub(super) enum Order {
     /// Give up the candidate the Place's head refused: release its lease and
     /// finish its table now.
     Abandon(Child),
+    /// Non-consuming bounded tail poll for one serving packed Place.
+    Tail(u64, Child, Vec<u8>, u64),
 }
 
 /// Why a Stage or Publish order was not carried out. The Place serves on.
@@ -245,6 +247,7 @@ pub(super) enum Notice {
     /// A Stage or Publish order the host did not carry out.
     Unstaged(Child, Unstaged),
     Drain(Child),
+    Tailed(u64, super::session::TailOutcome),
 }
 
 /// A Place between its start order and its end.
@@ -340,6 +343,8 @@ struct Held {
     /// The plan the Execution's grants were opened from.
     plan: LaunchPlan,
     slot: PackedSlot,
+    execution: usize,
+    tail_source: u64,
 }
 
 impl Held {
@@ -513,6 +518,7 @@ impl Host<'_> {
                 ],
             );
         }
+        let execution_addr = std::ptr::from_ref(place.execution()).addr();
         let head = place.head_checkout();
         let launch = serving_launch(&recipe, start.digest, &plan.target, start.n_place)
             .with_caller_birth(
@@ -631,6 +637,8 @@ impl Host<'_> {
                         workspace: hold,
                     },
                 );
+                static NEXT_TAIL_SOURCE: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
                 let held = Held {
                     staged: None,
                     root,
@@ -638,6 +646,9 @@ impl Host<'_> {
                     head,
                     plan,
                     slot,
+                    execution: execution_addr,
+                    tail_source: NEXT_TAIL_SOURCE
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 };
                 self.places.insert(child, held);
             }
@@ -849,6 +860,13 @@ impl Host<'_> {
                             .unwrap()
                             .tell(Notice::Unstaged(child, why));
                     }
+                }
+                Order::Tail(req_id, child, cursor, max_bytes) => {
+                    let outcome = self.tail_place(&child, &cursor, max_bytes as usize);
+                    self.board
+                        .lock()
+                        .unwrap()
+                        .tell(Notice::Tailed(req_id, outcome));
                 }
             }
         }

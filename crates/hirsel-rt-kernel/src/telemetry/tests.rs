@@ -263,3 +263,152 @@ fn a_record_longer_than_the_ring_discards_the_backlog() {
     assert!(!release(|t| released.push(t)));
     assert_eq!(released, [0x9125]);
 }
+
+#[test]
+fn peek_is_non_consuming_and_survives_exporter_drain() {
+    let (writer, reader) = mapped(config(4096));
+    let wsink = writer.region().sink(0).unwrap();
+    let rsink = reader.region().sink(0).unwrap();
+
+    wsink.emit(1, b"first", 100);
+    wsink.emit(2, b"second", 200);
+
+    // Peek before Telemetry Unit drains: must see both records without advancing TAIL.
+    let first = reader.region().peek_all(77, &[], MAX_TAIL_BYTES);
+    assert!(!first.gap);
+    let mut raw = first.records.as_slice();
+    let (r1, n1) = decode(raw).unwrap();
+    raw = &raw[n1..];
+    let (r2, n2) = decode(raw).unwrap();
+    assert_eq!(raw.len(), n2);
+    assert_eq!(
+        r1,
+        Record::Event {
+            name: 1,
+            stamp: 100,
+            body: b"first"
+        }
+    );
+    assert_eq!(
+        r2,
+        Record::Event {
+            name: 2,
+            stamp: 200,
+            body: b"second"
+        }
+    );
+
+    // Exporter drain still receives every record untouched.
+    let mut drained = Vec::new();
+    rsink.drain(|r| match r {
+        Record::Event { name, .. } => drained.push(name),
+        _ => panic!("unexpected record"),
+    });
+    assert_eq!(drained, [1, 2]);
+    assert!(rsink.is_empty());
+
+    // Emit a third record, drain it immediately with the exporter, then peek from the cursor:
+    // the ring still retains the record words until the writer wraps `cap - LONGEST_WORDS`.
+    wsink.emit(3, b"third", 300);
+    rsink.drain(|_| {});
+    assert!(rsink.is_empty());
+
+    let second = reader.region().peek_all(77, &first.cursor, MAX_TAIL_BYTES);
+    assert!(!second.gap);
+    let (r3, n3) = decode(&second.records).unwrap();
+    assert_eq!(second.records.len(), n3);
+    assert_eq!(
+        r3,
+        Record::Event {
+            name: 3,
+            stamp: 300,
+            body: b"third"
+        }
+    );
+}
+
+#[test]
+fn peek_detects_ring_wrap_and_resyncs() {
+    let (writer, reader) = mapped(config(4096));
+    let wsink = writer.region().sink(0).unwrap();
+    let rsink = reader.region().sink(0).unwrap();
+
+    wsink.emit(1, b"init", 1);
+    let initial = reader.region().peek_all(5, &[], MAX_TAIL_BYTES);
+    assert!(!initial.gap);
+
+    // Advance HEAD well past one full ring while the exporter keeps draining TAIL.
+    for i in 0..400u64 {
+        wsink.emit(2, &[0xAB; 32], 10 + i);
+        if i % 8 == 0 {
+            rsink.drain(|_| {});
+        }
+    }
+    let after = reader.region().peek_all(5, &initial.cursor, MAX_TAIL_BYTES);
+    assert!(after.gap, "overwritten cursor must report a gap");
+    // Every returned byte must still decode into whole valid records.
+    let mut raw = after.records.as_slice();
+    while !raw.is_empty() {
+        let (_, size) = decode(raw).expect("peek must never return torn records");
+        raw = &raw[size..];
+    }
+}
+
+#[test]
+fn packed_slot_reuse_isolates_executions() {
+    let (writer, reader) = mapped(config(4096));
+    let wsink = writer.region().unit(0).unwrap();
+
+    // Execution A claims slot 0 at head 0, emits two records, then retires at head_a_end.
+    let a_start = wsink.head();
+    wsink.emit(10, b"place-a-1", 10);
+    wsink.emit(11, b"place-a-2", 11);
+    let a_end = wsink.head();
+
+    // Execution B reuses slot 0 at head_a_end, emits two records, and stays live.
+    let b_start = wsink.head();
+    wsink.emit(20, b"place-b-1", 20);
+    wsink.emit(21, b"place-b-2", 21);
+
+    let slice_a = tail::peek_spans_for_test(
+        reader.region(),
+        &[(1, 0, a_start, Some(a_end))],
+        100,
+        &[],
+        MAX_TAIL_BYTES,
+    );
+    let mut names_a = Vec::new();
+    let mut raw = slice_a.records.as_slice();
+    while let Some((rec, size)) = decode(raw) {
+        if let Record::Event { name, .. } = rec {
+            names_a.push(name);
+        }
+        raw = &raw[size..];
+    }
+    assert_eq!(
+        names_a,
+        [10, 11],
+        "Place A must never see Place B's records"
+    );
+
+    let slice_b = tail::peek_spans_for_test(
+        reader.region(),
+        &[(1, 0, b_start, None)],
+        200,
+        &[],
+        MAX_TAIL_BYTES,
+    );
+    let mut names_b = Vec::new();
+    let mut raw = slice_b.records.as_slice();
+    while let Some((rec, size)) = decode(raw) {
+        if let Record::Event { name, .. } = rec {
+            names_b.push(name);
+        }
+        raw = &raw[size..];
+    }
+    assert_eq!(
+        names_b,
+        [20, 21],
+        "Place B must never see Place A's records"
+    );
+}

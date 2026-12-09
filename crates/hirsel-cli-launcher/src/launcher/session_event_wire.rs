@@ -1,5 +1,48 @@
 use super::*;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TailOutcome {
+    Records {
+        cursor: Vec<u8>,
+        gap: bool,
+        records: Vec<u8>,
+    },
+    Unavailable,
+    Stopped,
+}
+
+impl Wire for TailOutcome {
+    fn put(&self, w: &mut Writer) {
+        match self {
+            Self::Records {
+                cursor,
+                gap,
+                records,
+            } => {
+                w.u32(0);
+                w.bytes(cursor);
+                w.bool(*gap);
+                w.bytes(records);
+            }
+            Self::Unavailable => w.u32(1),
+            Self::Stopped => w.u32(2),
+        }
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        match r.u32()? {
+            0 => Ok(Self::Records {
+                cursor: r.bytes()?,
+                gap: r.bool()?,
+                records: r.bytes()?,
+            }),
+            1 => Ok(Self::Unavailable),
+            2 => Ok(Self::Stopped),
+            _ => Err(malformed("tail outcome tag")),
+        }
+    }
+}
+
 /// One Bucket founder dispatch. Place 0 plans on the parent with read-only keys;
 /// Place P founds the reserved child with a grant for exactly `keys`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,6 +411,8 @@ session_wire!(Event, "event tag", w, r;
         => Self::BucketForkFounded(Attempt::get(r)?, r.u64()?, r.u64()?, r.bytes()?),
     50 => PlacesCancelled(child, n) { child.put(w); w.u64(*n); }
         => Self::PlacesCancelled(Child::get(r)?, r.u64()?),
+    51 => TelemetryTailed(conn, outcome) { w.u64(*conn); outcome.put(w); }
+        => Self::TelemetryTailed(r.u64()?, TailOutcome::get(r)?),
     47 => InstalledHubBindings(child, table) { child.put(w); w.bytes(table); }
         => Self::InstalledHubBindings(Child::get(r)?, super::mode::binding_bytes(r)?),
 );

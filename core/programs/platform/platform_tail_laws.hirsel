@@ -1,0 +1,152 @@
+// Platform bounded telemetry tail feed laws (TELEMETRY-T7).
+fn check_tail_req(
+    reqs: List[launcher.Request],
+    conn: u64,
+    name: String,
+    cursor: Bytes,
+    max_bytes: u64,
+) {
+    expect(list.len(reqs) == 1u64, "expected one TailTelemetry request")
+    let req = clone(reqs[0u64])
+    match take req {
+        TailTelemetry(req_conn, take child, take req_cursor, capped) => {
+            expect(req_conn == conn, "TailTelemetry conn mismatch")
+            expect(child.group.name == name, "TailTelemetry group mismatch")
+            expect(req_cursor == cursor, "TailTelemetry cursor mismatch")
+            expect(capped == max_bytes, "TailTelemetry max_bytes mismatch")
+        },
+        _ => fail("expected TailTelemetry request"),
+    }
+}
+
+fn tail_reply(r: Rig, conn: u64) -> operator.Answer {
+    let replies = got_on(r, conn)
+    expect(list.len(replies) == 1u64, "expected one tail reply")
+    clone(replies[0u64])
+}
+
+@test
+fn telemetry_tail_feed_serves_and_caps(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4u64)
+    add(mut r, "p", "t")
+    op_wake(mut r, "p")
+    answer_opened(mut r, "p", 1u64)
+
+    // 1. Serving group: max_bytes is capped at 65536 and records/cursor/gap flow through.
+    let conn = 910u64
+    let reqs = asked(
+        mut r.h,
+        conn,
+        Uid(0u32),
+        operator.ask_bytes(TelemetryTailAsk("p", None, b"c0", 131072u64)),
+        r.now,
+    )
+    check_tail_req(reqs, conn, "p", b"c0", 65536u64)
+    let c1: Bytes = b"c1"
+    let rec: Bytes = b"rec"
+    let outcome: launcher.TailOutcome = TailRecords(take c1, true, take rec)
+    let ev: launcher.Event = TelemetryTailed(conn, take outcome)
+    feed(mut r, [take ev])
+    let ans1 = tail_reply(r, conn)
+    let page: operator.TelemetryTail = match ans1 {
+        TelemetryTailAnswer(single) => clone(single),
+        _ => fail("expected TelemetryTailAnswer"),
+    }
+    let inc = page.group.incarnation
+    expect(page.group.name == "p", "TelemetryTailAnswer group mismatch")
+    expect(option.is_some(page.generation), "TelemetryTailAnswer missing generation")
+    expect(page.cursor == b"c1", "TelemetryTailAnswer cursor mismatch")
+    expect(page.gap, "TelemetryTailAnswer gap mismatch")
+    expect(page.records == b"rec", "TelemetryTailAnswer records mismatch")
+
+    // 2. Unavailable telemetry reports InvalidClass.
+    let conn2 = 911u64
+    let reqs2 = asked(
+        mut r.h,
+        conn2,
+        Uid(0u32),
+        operator.ask_bytes(TelemetryTailAsk("p", Some(inc), b"", 4096u64)),
+        r.now,
+    )
+    expect(list.len(reqs2) == 1u64, "expected second TailTelemetry request")
+    feed(mut r, [TelemetryTailed(conn2, TailUnavailable)])
+    let ans2 = tail_reply(r, conn2)
+    expect(
+        match ans2 {
+            ErrorAnswer(InvalidClass, _) => true,
+            _ => false,
+        },
+        "expected InvalidClass for unavailable telemetry",
+    )
+
+    // 3. Stopped race returns generation = None.
+    let conn3 = 912u64
+    let reqs3 = asked(
+        mut r.h,
+        conn3,
+        Uid(0u32),
+        operator.ask_bytes(TelemetryTailAsk("p", None, b"", 0u64)),
+        r.now,
+    )
+    expect(list.len(reqs3) == 1u64, "expected third TailTelemetry request")
+    feed(mut r, [TelemetryTailed(conn3, TailStopped)])
+    let ans3 = tail_reply(r, conn3)
+    let stopped_page: operator.TelemetryTail = match ans3 {
+        TelemetryTailAnswer(single) => clone(single),
+        _ => fail("expected TelemetryTailAnswer on TailStopped"),
+    }
+    expect(option.is_none(stopped_page.generation), "TailStopped kept generation")
+    unplug(mut r)
+    Ok(())
+}
+
+@test
+fn telemetry_tail_feed_refusals_and_parked(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4u64)
+    add(mut r, "p", "t")
+    op_wake(mut r, "p")
+    answer_opened(mut r, "p", 1u64)
+    let live = last(r, "p")
+
+    // Wrong incarnation and oversized cursor are refused without calling launcher.
+    let foreign = observe_answer(
+        mut r,
+        TelemetryTailAsk("p", Some(live.group.incarnation + 99u64), b"", 4096u64),
+    )
+    expect(
+        match foreign {
+            ErrorAnswer(UnknownGroupClass, _) => true,
+            _ => false,
+        },
+        "expected UnknownGroupClass for mismatched incarnation",
+    )
+    let mut big_cursor: Bytes = list.new()
+    for _ in 0u64 .. 4097u64 {
+        list.push(mut big_cursor, 1u8)
+    }
+    let big = observe_answer(mut r, TelemetryTailAsk("p", None, take big_cursor, 4096u64))
+    expect(
+        match big {
+            ErrorAnswer(InvalidClass, _) => true,
+            _ => false,
+        },
+        "expected InvalidClass for oversized cursor",
+    )
+
+    // Parked group answers immediately with generation = None and sends no launcher request.
+    idle_stop(mut r, "p", None)
+    let before = list.len(r.asked)
+    let parked_reply = observe_answer(mut r, TelemetryTailAsk("p", None, b"", 4096u64))
+    let parked: operator.TelemetryTail = match parked_reply {
+        TelemetryTailAnswer(single) => clone(single),
+        _ => fail("expected TelemetryTailAnswer for parked group"),
+    }
+    expect(
+        option.is_none(parked.generation)
+            && list.len(parked.records) == 0u64
+            && list.len(r.asked) == before,
+        "parked group tail woke the place or returned records",
+    )
+    unplug(mut r)
+    Ok(())
+}

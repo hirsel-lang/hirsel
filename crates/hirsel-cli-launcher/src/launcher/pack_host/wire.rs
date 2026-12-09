@@ -63,6 +63,13 @@ impl Wire for Order {
                 w.u32(6);
                 child.put(w);
             }
+            Self::Tail(req_id, child, cursor, max_bytes) => {
+                w.u32(7);
+                w.u64(*req_id);
+                child.put(w);
+                w.bytes(cursor);
+                w.u64(*max_bytes);
+            }
         }
     }
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
@@ -106,6 +113,7 @@ impl Wire for Order {
             })),
             5 => Self::Publish(Child::get(r)?),
             6 => Self::Abandon(Child::get(r)?),
+            7 => Self::Tail(r.u64()?, Child::get(r)?, r.bytes()?, r.u64()?),
             _ => return Err(malformed("pack host order")),
         })
     }
@@ -145,6 +153,11 @@ impl Wire for Notice {
             Self::Drain(child) => {
                 w.u32(7);
                 child.put(w);
+            }
+            Self::Tailed(req_id, outcome) => {
+                w.u32(8);
+                w.u64(*req_id);
+                outcome.put(w);
             }
             Self::Unstaged(child, why) => {
                 w.u32(6);
@@ -189,7 +202,34 @@ impl Wire for Notice {
                 Self::Unstaged(child, why)
             }
             7 => Self::Drain(Child::get(r)?),
+            8 => Self::Tailed(r.u64()?, crate::launcher::session::TailOutcome::get(r)?),
             _ => return Err(malformed("pack host notice")),
         })
+    }
+}
+
+impl super::Host<'_> {
+    pub(super) fn tail_place(
+        &self,
+        child: &Child,
+        cursor: &[u8],
+        max_bytes: usize,
+    ) -> crate::launcher::session::TailOutcome {
+        let Some(held) = self.places.get(child) else {
+            return crate::launcher::session::TailOutcome::Stopped;
+        };
+        match hirsel_rt_kernel::telemetry::peek_execution(
+            held.execution,
+            held.tail_source,
+            cursor,
+            max_bytes,
+        ) {
+            Some(slice) => crate::launcher::session::TailOutcome::Records {
+                cursor: slice.cursor,
+                gap: slice.gap,
+                records: slice.records,
+            },
+            None => crate::launcher::session::TailOutcome::Unavailable,
+        }
     }
 }

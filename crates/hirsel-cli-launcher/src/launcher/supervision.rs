@@ -34,6 +34,7 @@ mod front;
 mod listening;
 mod pack_slots;
 pub(super) mod packed;
+mod tail;
 pub(in crate::launcher) use pack_slots::PackSlots;
 mod pending;
 mod places;

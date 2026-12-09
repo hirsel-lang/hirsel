@@ -203,6 +203,7 @@ impl UnitDirectory {
         };
         LIVE.fetch_add(1, Ordering::SeqCst);
         claims.join(execution, claim);
+        crate::telemetry::on_unit_join(execution, claim.slot());
         Ok(claim)
     }
 
@@ -246,7 +247,12 @@ impl UnitDirectory {
         // The retiring dispatch still owns the occupant through the index.
         let unit = unsafe { &*up.0 };
         let key = unit.key();
-        claims.leave(ptr::from_ref(unit.execution()).addr(), key.slot());
+        let exec_addr = ptr::from_ref(unit.execution()).addr();
+        claims.leave(exec_addr, key.slot());
+        crate::telemetry::on_unit_leave(exec_addr, key.slot());
+        if last {
+            crate::telemetry::forget_execution(exec_addr);
+        }
         let abandoned = unit.take_dispatch();
         let chunk = self.chunk(key.slot()).expect("retiring Unit");
         let occupant = chunk

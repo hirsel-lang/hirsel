@@ -344,9 +344,7 @@ pub enum Request {
     PlacesAnswered(Child, u64, Vec<u8>),
     /// The host's answer about a key the ingress sought.
     PlaceFound(String, Finding),
-    /// Run the Fleet link helper on this listen address for this node and incarnation,
-    /// with this roster row (fleet.md FLT-10). A helper of another incarnation is ended
-    /// first; one of this incarnation is left running.
+    /// Run the Fleet link helper for this node and incarnation (fleet.md FLT-10).
     StartLink(String, u64, u64, Vec<u8>),
     /// The whole edge routing table from the catalog (launch.md "The edge feed").
     EdgeRoutes(Vec<u8>),
@@ -371,6 +369,7 @@ pub enum Request {
     ReadForkPoint(ForkPointRequest),
     DrainForkReader(Child, Group, Attempt, u64),
     FoundBucketFork(BucketFounderRequest),
+    TailTelemetry(u64, Child, Vec<u8>, u64),
 }
 
 /// What the host says of a key under which no Place is live.
@@ -487,9 +486,9 @@ pub enum Event {
     /// A founder's answer for (attempt, generation, Place): the job digest, then the
     /// encoded `runner.BucketFoundation`; only the digest when the founder failed.
     BucketForkFounded(Attempt, u64, u64, Vec<u8>),
-    /// The child cancelled the numbered call it sent as `PlacesAsked` request `n`. The
-    /// request is still answered.
+    /// The child cancelled the numbered call it sent as `PlacesAsked` request `n`.
     PlacesCancelled(Child, u64),
+    TelemetryTailed(u64, TailOutcome),
 }
 
 /// A certificate row the ingress did not install: its name, the certificate Place snapshot
@@ -968,12 +967,14 @@ session_wire!(Request, "request tag", w, r;
         => Self::DrainForkReader(Child::get(r)?, Group::get(r)?, Attempt::get(r)?, r.u64()?),
     41 => ReadForkPoint(job) { job.put(w); } => Self::ReadForkPoint(ForkPointRequest::get(r)?),
     43 => FoundBucketFork(job) { job.put(w); } => Self::FoundBucketFork(BucketFounderRequest::get(r)?),
+    44 => TailTelemetry(conn, child, cursor, max_bytes) { w.u64(*conn); child.put(w); w.bytes(cursor); w.u64(*max_bytes); }
+        => Self::TailTelemetry(r.u64()?, Child::get(r)?, r.bytes()?, r.u64()?),
     40 => ReadHubBindings(child) { child.put(w); } => Self::ReadHubBindings(Child::get(r)?),
 );
 
 #[path = "session_event_wire.rs"]
 mod event_wire;
-pub use event_wire::BucketFounderRequest;
+pub use event_wire::{BucketFounderRequest, TailOutcome};
 
 #[path = "session_room.rs"]
 mod room;

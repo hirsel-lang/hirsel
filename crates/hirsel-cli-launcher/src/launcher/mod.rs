@@ -562,29 +562,33 @@ impl<I: Images> Launcher<I> {
             Request::Hello => self.hello(),
             Request::Bind(group, address) => self.bind_group(group, &address),
             Request::Close(group) => {
-                let event = self.supervisor.close(group);
-                self.emit(event);
+                let ev = self.supervisor.close(group);
+                self.emit(ev);
             }
             Request::Start(launch) => self.start(launch),
             Request::StartCapture(launch, a, ordinary) => self.start_capture(launch, a, &ordinary),
             Request::ReadCapture(a, offset, room) => self.read_capture(a, offset, room),
             Request::SampleWorkloads(conn, children) => {
-                let samples = children
+                let s = children
                     .into_iter()
-                    .filter_map(|child| self.supervisor.sample_workload(child))
+                    .filter_map(|c| self.supervisor.sample_workload(c))
                     .collect();
-                self.emit(Event::WorkloadsSampled(conn, samples));
+                self.emit(Event::WorkloadsSampled(conn, s));
+            }
+            Request::TailTelemetry(conn, c, cur, max) => {
+                if let Some(ev) = self.supervisor.tail_telemetry(conn, c, cur, max) {
+                    self.emit(ev);
+                }
             }
             Request::DropCapture(a) => self.captures.forget(a),
-            Request::SelectServing(child, cut) => self.supervisor.select_serving(&child, cut),
-            Request::SuspendServing(child) => self.supervisor.suspend_serving(&child),
-            Request::Stop(child) => {
-                let sig = if matches!(child.role, Role::Install(_)) {
-                    libc::SIGKILL
-                } else {
-                    libc::SIGTERM
+            Request::SelectServing(c, cut) => self.supervisor.select_serving(&c, cut),
+            Request::SuspendServing(c) => self.supervisor.suspend_serving(&c),
+            Request::Stop(c) => {
+                let sig = match c.role {
+                    Role::Install(_) => libc::SIGKILL,
+                    _ => libc::SIGTERM,
                 };
-                self.signal_child(&child, sig);
+                self.signal_child(&c, sig);
             }
             Request::Kill(child) => self.signal_child(&child, libc::SIGKILL),
             Request::Acknowledge(child) => self.supervisor.acknowledge(&child),

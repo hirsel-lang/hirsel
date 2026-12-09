@@ -21,9 +21,12 @@ const RELAXED: Ordering = Ordering::Relaxed;
 
 mod record;
 mod sim;
+mod tail;
 pub use record::decode;
 use sim::now;
 pub use sim::{bind_sim, process_region};
+pub use tail::{MAX_TAIL_BYTES, MAX_TAIL_CURSOR_BYTES, Peek, TailSlice, peek_execution};
+pub(crate) use tail::{forget_execution, on_unit_join, on_unit_leave};
 
 /// The bit of a name that marks a record reporting a failed status. The ring
 /// admits such a record into its reserved eighth.

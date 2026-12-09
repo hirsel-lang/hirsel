@@ -223,7 +223,7 @@ pub(super) fn front_session_pair<D: Destination>(
 }
 
 pub(super) enum ChildTelemetry {
-    Host { _lease: super::telemetry::Lease },
+    Host { lease: super::telemetry::Lease },
     Dev(crate::dev_telemetry::Reader),
 }
 
@@ -832,7 +832,7 @@ pub(super) fn spawn_child(
             &mut command,
             &mut slots,
         )?
-        .map(|_lease| ChildTelemetry::Host { _lease })
+        .map(|lease| ChildTelemetry::Host { lease })
     };
     let verified_image = match file {
         ImageFile::Verified(file) => {

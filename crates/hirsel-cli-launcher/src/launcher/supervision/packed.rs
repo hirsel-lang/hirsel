@@ -128,7 +128,9 @@ pub(in crate::launcher) struct PackHost {
     unreaped: bool,
     /// Starts the pack host has not answered.
     pub(super) starting: FxHashMap<Child, PreparedChild>,
-    serving: FxHashSet<Child>,
+    pub(super) serving: FxHashSet<Child>,
+    /// In-flight telemetry tail requests forwarded to this pack host.
+    pub(super) tailing: Vec<(u64, Child)>,
     /// The launch of each child the pack host starts or serves.
     launches: FxHashMap<Child, Launch>,
     /// Stage and Published commands whose step the pack host has not answered,
@@ -259,6 +261,7 @@ impl PackHost {
             unreaped: false,
             starting: FxHashMap::default(),
             serving: FxHashSet::default(),
+            tailing: Vec::new(),
             launches: FxHashMap::default(),
             relays: VecDeque::new(),
             answering: FxHashSet::default(),
@@ -302,7 +305,7 @@ impl PackHost {
 
     /// Send an order that carries no rights to a running pack host. A failed
     /// write marks the host lost for the launcher's next turn.
-    fn tell(&mut self, order: &Order) {
+    pub(super) fn tell(&mut self, order: &Order) {
         if let Some(running) = &mut self.running {
             let _ = running.order(order, vec![]);
         }
@@ -849,6 +852,7 @@ impl ChildSupervisor {
         if lost {
             pack.reap();
             pack.release(&mut self.pack_slots);
+            super::tail::stop_pack_tails(&mut pack.tailing, None, notices);
             eprintln!("hirsel launcher: the pack host was lost");
         }
         for notice in told {
@@ -871,6 +875,9 @@ impl ChildSupervisor {
                         self.signal_packed(&child, libc::SIGKILL);
                     }
                 }
+                Notice::Tailed(conn, outcome) => {
+                    super::tail::finish_pack_tail(&mut pack.tailing, conn, outcome, notices);
+                }
                 Notice::Refused(child, why) => {
                     pack.launches.remove(&child);
                     if let Some(prepared) = pack.starting.remove(&child) {
@@ -888,6 +895,7 @@ impl ChildSupervisor {
                     pack.relays.retain(|relay| relay.child != child);
                     pack.answering.remove(&child);
                     pack.launches.remove(&child);
+                    super::tail::stop_pack_tails(&mut pack.tailing, Some(&child), notices);
                     let cold = pack.cold.remove(&child);
                     if pack.serving.remove(&child) {
                         self.ended(&child, status, None, notices)?;

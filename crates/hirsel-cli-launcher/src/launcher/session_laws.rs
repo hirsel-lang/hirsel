@@ -597,6 +597,25 @@ fn session_vectors() {
             "250000000f000000000000000100000001000000670300000000000000010000000700000000000000000000000100000011000000000000000300000000000000",
         ),
         (
+            Event::TelemetryTailed(
+                15,
+                TailOutcome::Records {
+                    cursor: vec![0xaa],
+                    gap: true,
+                    records: vec![0xbb, 0xcc],
+                },
+            ),
+            "330000000f000000000000000000000001000000aa0102000000bbcc",
+        ),
+        (
+            Event::TelemetryTailed(15, TailOutcome::Unavailable),
+            "330000000f0000000000000001000000",
+        ),
+        (
+            Event::TelemetryTailed(15, TailOutcome::Stopped),
+            "330000000f0000000000000002000000",
+        ),
+        (
             Event::Placed(
                 serving(),
                 HostReply::Child(
