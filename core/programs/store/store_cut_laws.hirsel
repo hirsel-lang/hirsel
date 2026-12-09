@@ -131,6 +131,34 @@ fn test_cut_id_names_branch_and_boundary(
     assert(places.cut_id_bytes(main_id) != places.cut_id_bytes(side_id))
     assert(cut_id(by_time) == Some(main_id))
     assert(after_id.branch == 0 && after_id.boundary != main_id.boundary)
+    // A mounted Cut seeds an overlay too: it reads the base row, takes a write
+    // once it declares the base schema, and exports only that write.
+    let mut mounted = deploy_result(overlay(c, r, clone(on_main), ov_opening()))?
+    let read = deploy_result(reader(mounted))?
+    assert(deploy_result(get(read, snapshot(mounted), rows, 1))? == Some(b"one"))
+    let mut d = deploy_result(declare(mounted, Open))?
+    let declared = deploy_result(declare_table(
+        mut d,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    ))?
+    let _ = deploy_result(finish(mut d, take declared))?
+    let _ = deploy_result(seal(mut mounted, take d))?
+    let wrote = deploy_result(run(
+        mut mounted,
+        None,
+        copy_env(rows),
+        fn(mut tx, t) -> Result[(), Error] {
+            put(mut tx, t, 9u64, b"overlay")
+        },
+    ))?
+    let Committed(_) = wrote else {
+        fail("overlay law: a mounted overlay's write did not commit")
+    }
+    let delta = deploy_result(export_delta(mounted))?
+    assert(list.len(delta.tables) == 1 && delta.tables[0u64].name == "rows")
+    assert(list.len(delta.tables[0u64].rows) == 1 && delta.tables[0u64].rows[0u64].key == ov_key(9))
     let Some(token) = on_main.token else {
         fail("cut law: a mount's Cut has no token")
     }
@@ -172,5 +200,603 @@ fn test_cut_id_names_branch_and_boundary(
     }
     assert(shifted_id.root != main_id.root && shifted_id != main_id)
     let _ = bucket_law_finish(take sim)
+    Ok(())
+}
+
+// G-124 S2 overlay laws. The base holds `rows` (u64 -> u64) with a Many index
+// `by_mod` (v % 10) and a Unique index `by_value` (v), `labels` for
+// mark_version, and a reserved table with an index. Seed: rows 1 -> 11 and
+// 2 -> 22, reserved 1 -> 7.
+type OvHandles {
+    rows: Table[u64, u64],
+    by_mod: Index[u64, u64, u64, ()],
+    by_value: Index[u64, u64, u64, ()],
+    labels: Table[u64, Position],
+    reserved: Table[u64, u64],
+    by_reserved: Index[u64, u64, u64, ()]
+}
+
+fn ov_mod(_k: u64, v: u64) -> Result[List[u64], Capacity] {
+    let mut keys: List[u64] = list.new()
+    list.push(mut keys, v % 10)
+    Ok(take keys)
+}
+
+fn ov_value(_k: u64, v: u64) -> Result[List[u64], Capacity] {
+    let mut keys: List[u64] = list.new()
+    list.push(mut keys, v)
+    Ok(take keys)
+}
+
+fn ov_declare(mut db: Db, mode: Mode, extra: bool) -> Result[OvHandles, Error] waits {
+    let mut d = declare(db, mode)?
+    let mut rows = declare_table(mut d, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let by_mod = index(mut d, mut rows, "by_mod", Many, code.describe(ov_mod), std.codec.key_u64())?
+    let by_value = index(
+        mut d,
+        mut rows,
+        "by_value",
+        Unique,
+        code.describe(ov_value),
+        std.codec.key_u64(),
+    )?
+    let rows_table = finish(mut d, take rows)?
+    let labels_decl = declare_table(
+        mut d,
+        "labels",
+        std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[Position]),
+    )?
+    let labels = finish(mut d, take labels_decl)?
+    let mut held = declare_table_inner(
+        mut d,
+        "hirsel.overlay_law",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let by_reserved = index(
+        mut d,
+        mut held,
+        "by_reserved",
+        Many,
+        code.describe(ov_mod),
+        std.codec.key_u64(),
+    )?
+    let reserved = finish(mut d, take held)?
+    if extra {
+        let more = declare_table(mut d, "extra", std.codec.key_u64(), std.codec.of_u64())?
+        let _ = finish(mut d, take more)?
+    }
+    let _ = seal(mut db, take d)?
+    Ok(OvHandles(
+        rows: rows_table,
+        by_mod: by_mod,
+        by_value: by_value,
+        labels: labels,
+        reserved: reserved,
+        by_reserved: by_reserved,
+    ))
+}
+
+fn ov_base(c: Clock, lo: u64) -> Result[(Db, OvHandles), Error] waits {
+    let mut db = cut_law_db(c, StoreId(hi: 124, lo: lo))
+    let h = ov_declare(mut db, Migrate, false)?
+    let seeded = run(
+        mut db,
+        None,
+        (copy_env(h.rows), copy_env(h.reserved)),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, 1u64, 11u64)?
+            put(mut tx, env.0, 2u64, 22u64)?
+            put(mut tx, env.1, 1u64, 7u64)
+        },
+    )?
+    let Committed(_) = seeded else {
+        fail("overlay law: the base seed did not commit")
+    }
+    Ok((take db, h))
+}
+
+fn ov_opening() -> Opening {
+    writer_opening(Memory, 1074790400u64, default_settings())
+}
+
+// An overlay of `base`'s current head, declared with the base schema.
+fn ov_open(c: Clock, r: Random, mut base: Db) -> Result[Db, Error] waits {
+    let at = snapshot(base)
+    let from = cut(mut base, at)?
+    let mut ov = overlay(c, r, from, ov_opening())?
+    let _ = ov_declare(mut ov, Open, false)?
+    Ok(take ov)
+}
+
+// 0 committed, 1 refused by the Unique index `by_value`, 9 anything else.
+fn ov_code(done: Outcome[(), Error]) -> u64 {
+    match done {
+        Committed(_) => 0,
+        Aborted(Undone(value: Conflict(name), ..)) if name == "by_value" => 1,
+        _ => 9,
+    }
+}
+
+fn ov_put(mut db: Db, t: Table[u64, u64], k: u64, v: u64) -> Result[u64, Error] waits {
+    let done = run(
+        mut db,
+        None,
+        (copy_env(t), k, v),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, env.1, env.2)
+        },
+    )?
+    Ok(ov_code(done))
+}
+
+fn ov_delete(mut db: Db, t: Table[u64, u64], k: u64) -> Result[u64, Error] waits {
+    let done = run(
+        mut db,
+        None,
+        (copy_env(t), k),
+        fn(mut tx, env) -> Result[(), Error] {
+            let _ = delete(mut tx, env.0, env.1)?
+            Ok(())
+        },
+    )?
+    Ok(ov_code(done))
+}
+
+// The secondary-index scenario: an insert, a Unique conflict, an update that
+// moves both index entries, a delete, and an insert that reuses the deleted
+// row's Unique value.
+fn ov_scenario(mut db: Db, t: Table[u64, u64]) -> Result[List[u64], Error] waits {
+    let mut codes: List[u64] = list.new()
+    list.push(mut codes, ov_put(mut db, t, 3, 33)?)
+    list.push(mut codes, ov_put(mut db, t, 4, 22)?)
+    list.push(mut codes, ov_put(mut db, t, 2, 25)?)
+    list.push(mut codes, ov_delete(mut db, t, 1)?)
+    list.push(mut codes, ov_put(mut db, t, 5, 11)?)
+    Ok(take codes)
+}
+
+fn ov_lookup(tx: Tx, ix: Index[u64, u64, u64, ()], at: u64) -> Result[List[(u64, u64)], Error] {
+    let mut rows = lookup(tx, ix, Included(at), Included(at))?
+    let mut out: List[(u64, u64)] = list.new()
+    // Unbounded: walks the index cursor until exhausted.
+    while let Some(row) = next_indexed(mut rows)? forever {
+        list.push(mut out, row)
+    }
+    Ok(take out)
+}
+
+// Hirsel gap: a run body returning List[List[(u64, u64)]] panics the residue
+// planner ("storage index not proven below carrier length"), so lookups are
+// flattened. Each lookup's row count, then its (key, value) pairs.
+fn ov_flatten(mut out: List[u64], rows: List[(u64, u64)]) {
+    list.push(mut out, list.len(rows))
+    for (k, v) in rows {
+        list.push(mut out, k)
+        list.push(mut out, v)
+    }
+}
+
+// by_value at 22, 25, 11, then by_mod at 5, 1, 3, 2, flattened.
+fn ov_indexes(mut db: Db, h: OvHandles) -> Result[List[u64], Error] waits {
+    let done = run(
+        mut db,
+        None,
+        (copy_env(h.by_value), copy_env(h.by_mod)),
+        fn(mut tx, env) -> Result[List[u64], Error] {
+            let mut found: List[u64] = list.new()
+            ov_flatten(mut found, ov_lookup(tx, env.0, 22)?)
+            ov_flatten(mut found, ov_lookup(tx, env.0, 25)?)
+            ov_flatten(mut found, ov_lookup(tx, env.0, 11)?)
+            ov_flatten(mut found, ov_lookup(tx, env.1, 5)?)
+            ov_flatten(mut found, ov_lookup(tx, env.1, 1)?)
+            ov_flatten(mut found, ov_lookup(tx, env.1, 3)?)
+            ov_flatten(mut found, ov_lookup(tx, env.1, 2)?)
+            Ok(take found)
+        },
+    )?
+    let Committed(take seen) = take done else {
+        fail("overlay law: the index read did not commit")
+    }
+    let Done(value: take found, ..) = take seen
+    Ok(take found)
+}
+
+// No row (k = None), or the one row (k, v).
+fn ov_rows(k: Option[u64], v: u64) -> List[(u64, u64)] {
+    let mut out: List[(u64, u64)] = list.new()
+    if let Some(at) = k {
+        list.push(mut out, (at, v))
+    }
+    take out
+}
+
+fn ov_foreign[T](got: Result[T, Error]) -> bool {
+    match got {
+        Error(Foreign) => true,
+        _ => false,
+    }
+}
+
+fn ov_refused[T](got: Result[T, Error]) -> bool {
+    match got {
+        Error(Unsupported(code)) => code == OVERLAY_REFUSED,
+        _ => false,
+    }
+}
+
+fn ov_undeclared[T](got: Result[T, Error]) -> bool {
+    match got {
+        Error(Undeclared(_)) => true,
+        _ => false,
+    }
+}
+
+// Every hot page reachable from `tree`, by stamp.
+fn ov_pages(tree: pages.PageTree, mut into: List[(u64, Bytes)]) {
+    let mut stack: List[Arc[page_layout.Page]] = list.new()
+    list.push(mut stack, clone(tree.root))
+    // Unbounded: walks a finite page tree.
+    while let Some(page) = list.pop(mut stack) forever {
+        let image = page_layout.image_of(page)
+        list.push(mut into, (page_layout.stamp(image), clone(page_layout.payload(image))))
+        let mut slot = 0u64
+        // Unbounded: walks the page's child slots until they run out.
+        while let Some(kid) = page_layout.child_slot(page, slot) forever {
+            if let HotPage(child) = kid {
+                list.push(mut stack, clone(child))
+            }
+            slot = slot + 1
+        }
+    }
+}
+
+fn ov_all_pages(roots: pages.Roots) -> List[(u64, Bytes)] {
+    let mut found: List[(u64, Bytes)] = list.new()
+    ov_pages(roots.collections, mut found)
+    ov_pages(roots.streams, mut found)
+    ov_pages(roots.catalog, mut found)
+    take found
+}
+
+// Invariant 1. Both sides write after the cut. Every page the overlay holds
+// whose id names a page of the Cut is that very page, and the overlay issued
+// ids of its own; it reads base rows below the watermark. A Cut at the last
+// id, or one whose root lies above its watermark, refuses. Wrong
+// implementations caught: an overlay that issues ids from 0 or from its own
+// empty head, and one that trusts the Snapshot's watermark.
+@test
+fn test_overlay_node_ids_are_disjoint(c: Clock, r: Random) -> Result[(), Error] waits {
+    let (take base0, h) = ov_base(c, 1)?
+    let mut base = take base0
+    for k in 10u64 .. 20 {
+        let _ = ov_put(mut base, h.rows, k, 100 + k)?
+    }
+    let at = snapshot(base)
+    let mut ov = ov_open(c, r, mut base)?
+    for k in 30u64 .. 40 {
+        assert(ov_put(mut ov, h.rows, k, 300 + k)? == 0)
+        assert(ov_put(mut base, h.rows, k, 500 + k)? == 0)
+    }
+    let mut below: Map[u64, Bytes] = map.new()
+    for (stamp, image) in ov_all_pages(at.roots) {
+        map.insert(mut below, stamp, clone(image))
+    }
+    let mut issued = 0u64
+    for (stamp, image) in ov_all_pages(snapshot(ov).roots) {
+        match map.get(below, stamp) {
+            Some(held) => assert(held == image),
+            None => {
+                assert(stamp > at.watermark)
+                issued = issued + 1
+            },
+        }
+    }
+    assert(issued != 0)
+    let tip = snapshot(ov)
+    let read = reader(ov)?
+    assert(get(read, tip, h.rows, 1)? == Some(11u64))
+    assert(get(read, tip, h.rows, 35)? == Some(335u64))
+    let mut at_top = clone(at)
+    at_top.watermark = 18446744073709551615u64
+    let Error(
+        Limit(Ids),
+    ) = overlay(
+        c,
+        r,
+        Cut(base: at_top, token: None, base_manifest_digest: [0u8; 48]),
+        ov_opening(),
+    ) else {
+        fail("overlay law: a Cut at the last node id opened")
+    }
+    let mut stale = clone(at)
+    stale.watermark = 1
+    let Error(
+        Corrupt(_),
+    ) = overlay(
+        c,
+        r,
+        Cut(base: stale, token: None, base_manifest_digest: [0u8; 48]),
+        ov_opening(),
+    ) else {
+        fail("overlay law: a Cut whose root lies above its watermark opened")
+    }
+    Ok(())
+}
+
+// Invariant 2. The overlay's index bindings come from its declaration of the
+// base schema: before it, a write fails instead of skipping the indexes; after
+// it, inserts, a Unique conflict, an update and a delete leave the same rows
+// and index entries as a native Store (hand-derived below). A schema change
+// refuses. Wrong implementations caught: an overlay with no index bindings,
+// one that writes rows unindexed, and one that lets a Migrate evolve the base.
+@test
+fn test_overlay_indexes_match_native(c: Clock, r: Random) -> Result[(), Error] waits {
+    let (take native0, hn) = ov_base(c, 2)?
+    let mut native = take native0
+    let (take base0, h) = ov_base(c, 3)?
+    let mut base = take base0
+    let at = snapshot(base)
+    let from = cut(mut base, at)?
+    let mut ov = overlay(c, r, from, ov_opening())?
+    match ov_put(mut ov, h.rows, 9, 99) {
+        Ok(0) => fail("overlay law: an undeclared overlay committed an indexed write"),
+        _ => (),
+    }
+    let _ = ov_declare(mut ov, Open, false)?
+    let mut codes: List[u64] = list.new()
+    list.push(mut codes, 0)
+    list.push(mut codes, 1)
+    list.push(mut codes, 0)
+    list.push(mut codes, 0)
+    list.push(mut codes, 0)
+    assert(ov_scenario(mut native, hn.rows)? == codes)
+    assert(ov_scenario(mut ov, h.rows)? == codes)
+    // by_value: 22 none, 25 -> (2, 25), 11 -> (5, 11); by_mod: 5 -> (2, 25),
+    // 1 -> (5, 11), 3 -> (3, 33), 2 none.
+    let mut expected: List[u64] = list.new()
+    for n in [
+        0u64,
+        1u64,
+        2u64,
+        25u64,
+        1u64,
+        5u64,
+        11u64,
+        1u64,
+        2u64,
+        25u64,
+        1u64,
+        5u64,
+        11u64,
+        1u64,
+        3u64,
+        33u64,
+        0u64,
+    ] {
+        list.push(mut expected, n)
+    }
+    assert(ov_indexes(mut native, hn)? == expected)
+    assert(ov_indexes(mut ov, h)? == expected)
+    // The base schema plus one table: a native Store takes it, an overlay refuses.
+    assert(ov_refused(ov_declare(mut ov, Migrate, true)))
+    let _ = ov_declare(mut native, Migrate, true)?
+    Ok(())
+}
+
+// Invariant 3 and depth 1. The base, an overlay and a sibling overlay of one
+// Cut refuse each other's Snapshots, Readers and Tickets as Foreign, a
+// Snapshot that differs from the overlay's only in its domain included; the
+// overlay refuses every operation that would make it more than a depth-1
+// scratch Store. Wrong implementations caught: an overlay that reuses the
+// base's open number or domain, a Reader that skips the domain, and a missing
+// refusal.
+@test
+fn test_overlay_isolation(c: Clock, r: Random) -> Result[(), Error] waits {
+    let (take base0, h) = ov_base(c, 4)?
+    let mut base = take base0
+    let mut one = ov_open(c, r, mut base)?
+    let mut two = ov_open(c, r, mut base)?
+    let wrote = run(
+        mut one,
+        None,
+        copy_env(h.rows),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env, 3u64, 33u64)
+        },
+    )?
+    let Committed(take done) = take wrote else {
+        fail("overlay law: the overlay write did not commit")
+    }
+    let ticket = done.ticket
+    let at_base = snapshot(base)
+    let at_one = snapshot(one)
+    let at_two = snapshot(two)
+    let read_base = reader(base)?
+    let read_one = reader(one)?
+    let read_two = reader(two)?
+    assert(get(read_one, at_one, h.rows, 3)? == Some(33u64))
+    assert(get(read_base, at_base, h.rows, 3)? == None)
+    assert(ov_foreign(get(read_base, at_one, h.rows, 1)))
+    assert(ov_foreign(get(read_one, at_base, h.rows, 1)))
+    assert(ov_foreign(get(read_one, at_two, h.rows, 1)))
+    assert(ov_foreign(get(read_two, at_one, h.rows, 1)))
+    let mut other_domain = clone(at_one)
+    other_domain.domain = other_domain.domain ^ 1
+    assert(ov_foreign(get(read_one, other_domain, h.rows, 1)))
+    assert(ov_foreign(changes(read_one, at_base, at_one)))
+    assert(ov_foreign(durable(mut base, ticket)))
+    assert(ov_foreign(ticket_acknowledged(two, ticket)))
+    assert(ov_foreign(fork(mut base, "x", at_one)))
+    let (side, _) = fork(mut base, "side", at_base)?
+    assert(ov_refused(fork(mut one, "x", at_one)))
+    assert(ov_refused(adopt(mut one, side)))
+    assert(ov_refused(position(mut one, ticket)))
+    assert(ov_refused(pin(mut one, "p", at_one)))
+    assert(ov_refused(cut(mut one, at_one)))
+    assert(ov_refused(overlay(
+        c,
+        r,
+        Cut(base: clone(at_one), token: None, base_manifest_digest: [0u8; 48]),
+        ov_opening(),
+    )))
+    let marked = run(
+        mut one,
+        None,
+        copy_env(h.labels),
+        fn(mut tx, env) -> Result[(), Error] {
+            mark_version(mut tx, env, 1u64)
+        },
+    )?
+    let Aborted(Undone(value: Unsupported(code), ..)) = take marked else {
+        fail("overlay law: mark_version on an overlay was not refused")
+    }
+    assert(code == OVERLAY_REFUSED)
+    Ok(())
+}
+
+// Whether a transaction on `db` refuses the reserved row and its index entry
+// as Undeclared (`refused`), or else reads both.
+fn ov_reserved(mut db: Db, h: OvHandles, refused: bool) -> Result[bool, Error] waits {
+    let done = run(
+        mut db,
+        None,
+        (copy_env(h.reserved), copy_env(h.by_reserved), refused),
+        fn(mut tx, env) -> Result[bool, Error] {
+            if env.2 {
+                return Ok(
+                    ov_undeclared(fetch(tx, env.0, 1u64)) && ov_undeclared(ov_lookup(tx, env.1, 7)),
+                )
+            }
+            Ok(
+                fetch(tx, env.0, 1u64)? == Some(7u64)
+                    && ov_lookup(tx, env.1, 7)? == ov_rows(Some(1u64), 7),
+            )
+        },
+    )?
+    let Committed(take seen) = take done else {
+        fail("overlay law: the reserved read did not commit")
+    }
+    let Done(value: found, ..) = take seen
+    Ok(found)
+}
+
+// Invariant 4. Every Reader and transaction of an overlay is app-scoped: a
+// reserved table and its index refuse through the overlay, while the base's
+// own Reader and transaction read them. Wrong implementations caught: an
+// overlay Reader or Tx minted unscoped, and a reserved write admitted.
+@test
+fn test_overlay_is_app_scoped(c: Clock, r: Random) -> Result[(), Error] waits {
+    let (take base0, h) = ov_base(c, 5)?
+    let mut base = take base0
+    let mut ov = ov_open(c, r, mut base)?
+    let tip = snapshot(ov)
+    let read = reader(ov)?
+    assert(get(read, tip, h.rows, 1)? == Some(11u64))
+    assert(ov_undeclared(get(read, tip, h.reserved, 1)))
+    let read_base = reader(base)?
+    assert(get(read_base, snapshot(base), h.reserved, 1)? == Some(7u64))
+    let wrote = run(
+        mut ov,
+        None,
+        copy_env(h.reserved),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env, 2u64, 8u64)
+        },
+    )?
+    let Aborted(Undone(value: Undeclared(_), ..)) = take wrote else {
+        fail("overlay law: an overlay wrote a reserved table")
+    }
+    assert(ov_reserved(mut ov, h, true)?)
+    let looked = look(
+        read,
+        tip,
+        None,
+        copy_env(h.reserved),
+        fn(tx, t) -> Result[Option[u64], Error] {
+            fetch(tx, t, 1u64)
+        },
+    )?
+    let Seen(take seen) = take looked else {
+        fail("overlay law: the overlay look did not run")
+    }
+    assert(ov_undeclared(seen.value))
+    assert(ov_reserved(mut base, h, false)?)
+    Ok(())
+}
+
+fn ov_key(k: u8) -> Bytes {
+    let mut out: Bytes = list.new()
+    for _ in 0u64 .. 7 {
+        list.push(mut out, 0u8)
+    }
+    list.push(mut out, k)
+    take out
+}
+
+fn ov_delta_row(k: u8, v: Option[u64]) -> Result[DeltaRow, Error] {
+    let value = match v {
+        Some(n) => {
+            let mut encoded: Bytes = list.new()
+            result.unwrap(std.codec.encode(std.codec.of_u64(), mut encoded, n))
+            Some(DeltaValue(schema: 0, bytes: take encoded))
+        },
+        None => None,
+    }
+    Ok(DeltaRow(key: ov_key(k), value: take value))
+}
+
+fn ov_encoded(d: OverlayDelta) -> Bytes {
+    let mut out: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut out, d))
+    take out
+}
+
+// The Delta is the net row change since the Cut, by table name and key:
+// two overlays that reach one state through different transactions, one with a
+// row written and deleted again, export byte-equal Deltas, equal to the
+// hand-built one (schema 0, u64 keys as 8 big-endian bytes, a deleted base row
+// as a tombstone, no index or reserved rows). The base never sees an overlay
+// write. Wrong implementations caught: a Delta that replays history, one that
+// leaks index rows or the Store's schema tag, and an overlay that writes
+// through to its base.
+@test
+fn test_overlay_delta_is_the_net_change(c: Clock, r: Random) -> Result[(), Error] waits {
+    let (take base0, h) = ov_base(c, 6)?
+    let mut base = take base0
+    let mut stepped = ov_open(c, r, mut base)?
+    let mut batched = ov_open(c, r, mut base)?
+    assert(ov_put(mut stepped, h.rows, 6, 66)? == 0)
+    let _ = ov_scenario(mut stepped, h.rows)?
+    assert(ov_delete(mut stepped, h.rows, 6)? == 0)
+    let once = run(
+        mut batched,
+        None,
+        copy_env(h.rows),
+        fn(mut tx, env) -> Result[(), Error] {
+            let _ = delete(mut tx, env, 1u64)?
+            put(mut tx, env, 2u64, 25u64)?
+            put(mut tx, env, 3u64, 33u64)?
+            put(mut tx, env, 5u64, 11u64)
+        },
+    )?
+    assert(ov_code(once) == 0)
+    let read_base = reader(base)?
+    let at_base = snapshot(base)
+    assert(get(read_base, at_base, h.rows, 1)? == Some(11u64))
+    assert(get(read_base, at_base, h.rows, 2)? == Some(22u64))
+    assert(get(read_base, at_base, h.rows, 3)? == None)
+    let mut rows: List[DeltaRow] = list.new()
+    list.push(mut rows, ov_delta_row(1, None)?)
+    list.push(mut rows, ov_delta_row(2, Some(25))?)
+    list.push(mut rows, ov_delta_row(3, Some(33))?)
+    list.push(mut rows, ov_delta_row(5, Some(11))?)
+    let mut tables: List[DeltaTable] = list.new()
+    list.push(mut tables, DeltaTable(name: "rows", rows: take rows))
+    let expected = ov_encoded(OverlayDelta(tables: take tables))
+    assert(ov_encoded(export_delta(stepped)?) == expected)
+    assert(ov_encoded(export_delta(batched)?) == expected)
+    assert(ov_refused(export_delta(base)))
     Ok(())
 }

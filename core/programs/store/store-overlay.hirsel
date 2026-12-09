@@ -1,0 +1,312 @@
+// G-124 S1: an in-memory overlay Db over a Cut, and the store-neutral Delta of its
+// writes. An overlay is a Memory Db whose main head starts at the Cut's Snapshot. It
+// is depth 1 and never a serving Store: it forks, adopts, pins, cuts, overlays, names
+// a Position and evolves its schema never (`OVERLAY_REFUSED`).
+
+/// The `Unsupported` code an overlay refuses an operation with.
+pub const OVERLAY_REFUSED: u64 = 0x0124
+
+// An overlay open number: both top bits set, which no disk open (< 2^63) and no
+// follower open (2^63 | a count) carries, then the low 62 bits of a fresh draw.
+const OVERLAY_OPEN_TAG: u64 = 0xC000000000000000
+
+const OVERLAY_OPEN_LOW: u64 = 0x3FFFFFFFFFFFFFFF
+
+// The overlay's own identity and the Snapshot it started at. Its Readers, Snapshots
+// and Tickets carry `open` and `domain`, so a base's or a sibling's are Foreign.
+type OverlayMark {
+    open: u64,
+    domain: u64,
+    genesis: Snapshot
+}
+
+/// Whether `db` is an overlay.
+pub fn is_overlay(db: Db) -> bool {
+    option.is_some(db.overlay)
+}
+
+fn overlay_open(open: u64) -> bool {
+    (open & OVERLAY_OPEN_TAG) == OVERLAY_OPEN_TAG
+}
+
+// The domain every Snapshot of this open carries: an overlay's own, else 0.
+fn open_domain(db: Db) -> u64 {
+    match view db.overlay {
+        Some(mark) => mark.domain,
+        None => 0,
+    }
+}
+
+// An open's number: an overlay's own, a disk open's, else 0.
+fn open_number(db: Db) -> u64 {
+    if let Some(mark) = view db.overlay {
+        return mark.open
+    }
+    if is_disk(db) {
+        disk_state(db).open
+    } else {
+        0u64
+    }
+}
+
+// Section 1.9 and 1.12: fork and pin take only a Snapshot of this open, whose
+// node ids this open issued.
+fn this_open(db: Db, s: Snapshot) -> Result[(), Error] {
+    if !types.same(s.store.hi, s.store.lo, db.store.hi, db.store.lo)
+        || s.open != open_number(db)
+        || s.domain != open_domain(db) {
+        return Error(Foreign)
+    }
+    Ok(())
+}
+
+fn refuse_overlay(db: Db) -> Result[(), Error] {
+    if is_overlay(db) {
+        return Error(Unsupported(OVERLAY_REFUSED))
+    }
+    Ok(())
+}
+
+// Invariant 1: every base root lies below the watermark, so the overlay's ids, issued
+// from the watermark up, name no base page. A Tiered or replayed root reads Cold pages
+// the overlay has no reader for.
+fn overlay_root(tree: pages.PageTree, watermark: u64) -> Result[(), Error] {
+    if option.is_some(tree.paging) || option.is_some(tree.replay) {
+        return Error(Unsupported(OVERLAY_REFUSED))
+    }
+    let stamp = pages.tree_stamp(tree)
+    if stamp >= watermark {
+        return Error(Corrupt(Fault(file: "overlay", offset: stamp, why: Regressed)))
+    }
+    Ok(())
+}
+
+// The next collection id after every id the base catalog names.
+fn overlay_next_table(roots: pages.Roots) -> Result[u32, Error] {
+    let mut next = 1u32
+    let mut rows = failure_result_from_rep(pages.open_page_range(
+        roots.catalog,
+        None,
+        true,
+        false,
+        None,
+    ))?
+    // Unbounded: walks a cursor until its rows run out.
+    while let Some((_, raw)) = failure_result_from_rep(catalog.next_page_range(mut rows))? forever {
+        let stored = decode_catalog(raw)?
+        let mut highest = stored.id
+        if let CatalogSeqTable(counter) = stored.record {
+            highest = order.max(highest, counter)
+        }
+        if highest == 4294967295u32 {
+            return Error(Limit(Ids))
+        }
+        next = order.max(next, highest + 1)
+    }
+    Ok(next)
+}
+
+/// An in-memory overlay over `base`. `input` must open a Memory Store, priced as one,
+/// with no horizon and no evolution. The overlay's main branch starts at the Cut's
+/// Snapshot; it issues node ids from the Cut's watermark up. Its Readers and its
+/// transactions are application-scoped. A declaration on it may only state the base's
+/// schema: `seal` then installs the index bindings, and any change is refused.
+pub fn overlay(c: Clock, r: Random, base: Cut, input: Opening) -> Result[Db, Error] {
+    let Memory = input.kind else {
+        return Error(Unsupported(OVERLAY_REFUSED))
+    }
+    if option.is_some(input.horizon) || option.is_some(input.evolution) {
+        return Error(Unsupported(OVERLAY_REFUSED))
+    }
+    let s = view base.base
+    // Depth 1: no overlay starts from another overlay's Snapshot.
+    if overlay_open(s.open) {
+        return Error(Unsupported(OVERLAY_REFUSED))
+    }
+    // A head at the largest id leaves the overlay none to issue.
+    if s.watermark == 18446744073709551615u64 {
+        return Error(Limit(Ids))
+    }
+    if option.is_some(s.bases) {
+        return Error(Unsupported(OVERLAY_REFUSED))
+    }
+    overlay_root(s.roots.collections, s.watermark)?
+    overlay_root(s.roots.streams, s.watermark)?
+    overlay_root(s.roots.catalog, s.watermark)?
+    for tree in s.roots.keyed {
+        overlay_root(tree, s.watermark)?
+    }
+    let plan = resolve_opening(input, input.settings)?
+    let next_table = overlay_next_table(s.roots)?
+    let drawn = types.make_id(r)
+    let domain = if drawn.hi == 0 {
+        1u64
+    } else {
+        drawn.hi
+    }
+    let open = OVERLAY_OPEN_TAG | (drawn.lo & OVERLAY_OPEN_LOW)
+    let at = match s.clock {
+        Some(t) => t,
+        None => 0u64,
+    }
+    let mut db = memory_at(c, s.store, plan)
+    let unseeded = manifest.keyed_root_record_bytes(
+        pages.holder_heads(db.holders)[0u64].roots.keyed,
+    )
+    let bank = directory_build(
+        s.roots.collections.root,
+        directory_shape(s.roots.collections.root)?,
+    )?
+    pages.replace_head(
+        mut db.holders,
+        0,
+        pages.share_roots(s.roots),
+        s.head,
+        at,
+        unseeded,
+        manifest.keyed_root_record_bytes(s.roots.keyed),
+    )
+    pages.install_bank(mut db.holders, 0, take bank)
+    // `next_node` is the last id issued: the first the overlay issues is the watermark's successor.
+    pages.set_next_node(mut db.holders, s.watermark)
+    catalog.set_next_table(mut db.schema, next_table)
+    db.accounting.resident = pages.one_page_account(s.roots)
+    let genesis = Snapshot(
+        domain: domain,
+        clock: s.clock,
+        lease: None,
+        store: s.store,
+        open: open,
+        branch: 0,
+        head: s.head,
+        roots: pages.share_roots(s.roots),
+        watermark: int.saturating_add(s.watermark, 1),
+        bases: pages.no_tail_bases(),
+    )
+    db.overlay = Some(OverlayMark(open: open, domain: domain, genesis: take genesis))
+    Ok(take db)
+}
+
+/// One value an overlay wrote: the value schema number it was encoded under, and its
+/// encoding without the Store's schema tag.
+pub type DeltaValue: codec + send {
+    schema: u16,
+    bytes: Bytes
+}
+
+/// One row an overlay changed: its encoded key, and its value at the overlay's tip, or
+/// None (a tombstone) where the overlay deleted a base row.
+pub type DeltaRow: codec + send {
+    key: Bytes,
+    value: Option[DeltaValue]
+}
+
+/// The changed rows of one table, named as the application declared it, by key.
+pub type DeltaTable: codec + send {
+    name: String,
+    rows: List[DeltaRow]
+}
+
+/// The rows an overlay changed since its Cut, by table name then key. It names no Store,
+/// version, page or handle, so any Store with the same tables can take it. (The
+/// projector API's `Delta[K, V]` holds the shorter name.)
+pub type OverlayDelta: codec + send {
+    tables: List[DeltaTable]
+}
+
+// How a changed collection enters a Delta: a table's rows by name, an index's not at all
+// (the destination's own bindings rebuild it), and any other kind refuses.
+type DeltaSource = DeltaRows(String) | DeltaDerived
+
+fn delta_sources(roots: pages.Roots) -> Result[Map[u32, DeltaSource], Error] {
+    let mut found: Map[u32, DeltaSource] = map.new()
+    let mut rows = failure_result_from_rep(pages.open_page_range(
+        roots.catalog,
+        None,
+        true,
+        false,
+        None,
+    ))?
+    // Unbounded: walks a cursor until its rows run out.
+    while let Some(
+        (take key, raw),
+    ) = failure_result_from_rep(catalog.next_page_range(mut rows))? forever {
+        let stored = decode_catalog(raw)?
+        match view stored.record {
+            CatalogTable => {
+                let name = failure_result_from_rep(catalog.catalog_collection_name(key))?
+                map.insert(mut found, stored.id, DeltaRows(take name))
+            },
+            CatalogIndex(_) => map.insert(mut found, stored.id, DeltaDerived),
+            _ => {},
+        }
+    }
+    Ok(take found)
+}
+
+/// The Delta of `db`'s writes: the row changes from the overlay's genesis Snapshot to its
+/// tip. It is an evaluation readout; nothing applies it to a Store or Place. A change it
+/// cannot express by table and key (a cell, log, blob store or sequence, or a whole-range
+/// trim) refuses.
+pub fn export_delta(db: Db) -> Result[OverlayDelta, Error] waits {
+    let Some(mark) = view db.overlay else {
+        return Error(Unsupported(OVERLAY_REFUSED))
+    }
+    let r = reader(db)?
+    let tip = snapshot(db)
+    let found = changes(r, mark.genesis, tip)?
+    if list.len(found.trimmed) != 0 || list.len(found.incarnations) != 0 {
+        return Error(Unsupported(OVERLAY_REFUSED))
+    }
+    let sources = delta_sources(tip.roots)?
+    let mut tables: List[DeltaTable] = list.new()
+    let mut current: Option[u32] = None
+    let mut open_name = ""
+    let mut open_rows: List[DeltaRow] = list.new()
+    for change in found.rows {
+        if list.len(change.tree_key) < 4 {
+            return Error(Corrupt(Fault(file: "overlay", offset: 0, why: Malformed)))
+        }
+        let id: u32 = list.word_be(change.tree_key, 0)
+        let name = match map.get(sources, id) {
+            Some(DeltaRows(name)) => name,
+            Some(DeltaDerived) => continue,
+            None => return Error(Unsupported(OVERLAY_REFUSED)),
+        }
+        if current != Some(id) {
+            if option.is_some(current) {
+                list.push(mut tables, DeltaTable(name: take open_name, rows: take open_rows))
+            }
+            open_name = clone(name)
+            open_rows = list.new()
+            current = Some(id)
+        }
+        let key = failure_result_from_rep(types
+            .copied(list.slice(change.tree_key, 4, list.len(change.tree_key))))?
+        let value = match view change.value {
+            Some(raw) => {
+                if list.len(raw) < types.SCHEMA_PREFIX_BYTES {
+                    return Error(Corrupt(Fault(file: "overlay", offset: 0, why: Malformed)))
+                }
+                let schema: u16 = list.word_le(raw, 0)
+                Some(DeltaValue(
+                    schema: schema,
+                    bytes: failure_result_from_rep(types
+                        .copied(list.slice(raw, types.SCHEMA_PREFIX_BYTES, list.len(raw))))?,
+                ))
+            },
+            None => None,
+        }
+        list.push(mut open_rows, DeltaRow(key: take key, value: take value))
+    }
+    if option.is_some(current) {
+        list.push(mut tables, DeltaTable(name: take open_name, rows: take open_rows))
+    }
+    list.sort(
+        mut tables,
+        scoped fn(a: DeltaTable, b: DeltaTable) -> Order {
+            order.compare(a.name, b.name)
+        },
+    )
+    Ok(OverlayDelta(tables: take tables))
+}
