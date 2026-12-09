@@ -144,87 +144,16 @@ pub fn find(s: String, start: u64, pat: String) -> Option[u64] noalloc {
     if m == 0 {
         return Some(start)
     }
-    let first = needle[0]
-    let last = m - 1
-    let last_byte = needle[last]
-    let mut from: u64 = 0
-    let mut misses: u64 = 0
-    while from <= rest - m {
-        let Some(end) = list.find_byte(hay, from + last, rest, last_byte) else {
-            return None
-        }
-        let at = end - last
-        from = at + 1
-        if hay[at] == first {
-            if m <= 2 || list.starts_with_at(hay, at, needle) {
-                return Some(start + at)
-            }
-            // Go's cutover on false hits, scaled by the cost of a full check.
-            // Short needles have constant check cost. For longer ones, limit
-            // failed checks to two upfront plus one per needle length scanned.
-            if m > 8 {
-                misses += 1
-                if misses > 2 + at / m {
-                    let Some(found) = find_two_way(hay, from, needle, m, rest - m, false) else {
-                        return None
-                    }
-                    return Some(start + found)
-                }
-            }
-        }
-        // A sparse last byte is cheap to scan on its own. After two rejected
-        // hits, check both endpoints together if there is a long span left.
-        if m <= 8 {
-            misses += 1
-            if misses == 2 && rest - m - at >= 128 {
-                return match find_short(hay, from, needle, m, rest - m - 31) {
-                    Some(found) => Some(start + found),
-                    None => None,
-                }
-            }
-        }
+    match find_multi(hay, needle, m) {
+        Some(found) => Some(start + found),
+        None => None,
     }
-    None
 }
 
 /// Whether pat occurs in s. The empty pattern is present in every string.
 /// Alloc: nothing. Cost: as find. Ex: `string.contains(name, "/")`
 pub fn contains(s: String, pat: String) -> bool noalloc {
     find(s, 0, pat) != None
-}
-
-// Filter 32 candidate starts at once. The last load in each pair ends at or
-// before the end of hay, including when the final group overlaps the one before it.
-fn find_short(
-    hay: Bytes,
-    from: u64,
-    needle: Bytes,
-    m: u64,
-    last_group: u64,
-) -> Option[u64] noalloc {
-    let first: Simd[u8, 32] = simd.splat(needle[0])
-    let last: Simd[u8, 32] = simd.splat(needle[m - 1])
-    let mut at = from
-    loop {
-        let heads: Simd[u8, 32] = list.lanes(hay, at)
-        let tails: Simd[u8, 32] = list.lanes(hay, at + m - 1)
-        let mut matches = simd.bitmask(simd.eq(heads, first) & simd.eq(tails, last))
-        while matches != 0 {
-            let lane: u64 = int.widen(int.trailing_zeros(matches))
-            let candidate = at + lane
-            if m == 2 || list.starts_with_at(hay, candidate, needle) {
-                return Some(candidate)
-            }
-            matches = matches & (matches - 1)
-        }
-        if at == last_group {
-            return None
-        }
-        at += 32
-        if at > last_group {
-            at = last_group
-        }
-    }
 }
 
 // Both directions use the same Two-Way search. In reverse, logical byte zero
@@ -719,7 +648,7 @@ fn fold_case(c: char) -> CaseMapping noalloc {
 /// Alloc: GROWTH of the folded byte length, reserved once. Cost: O(byte_len(s) + 1).
 /// Ex: `string.push_case_fold(mut out, "Straße")` appends "strasse".
 pub fn push_case_fold(mut out: String, s: String) {
-    push_converted(mut out, s, fold_case, FOLD_EXPANSIONS, b'A')
+    push_case_fold_fast(mut out, s)
 }
 
 /// Whether a and b have the same Unicode default full case fold. Fails: Capacity.
@@ -756,235 +685,12 @@ const NORM_T_COUNT: u32 = 28
 
 const NORM_LV_COUNT: u32 = NORM_V_COUNT * NORM_T_COUNT
 
-// Each record has a search key in its high bits and the value in its low bits.
-fn normalization_record(
-    table: FrozenBytes,
-    key: u64,
-    shift: u64,
-    start: u64,
-    end: u64,
-) -> u64 noalloc {
-    let data = bytebuf.as_bytes(table)
-    let mut low = start
-    let mut high = end
-    while low < high {
-        let mid = low + (high - low) / 2
-        let entry: u64 = list.word_le(data, mid * 8)
-        let code = entry >> shift
-        if code == key {
-            return entry
-        }
-        if code < key {
-            low = mid + 1
-        } else {
-            high = mid
-        }
-    }
-    0
-}
-
-fn normalization_page(index: FrozenBytes, code: u32) -> (u64, u64) noalloc {
-    let data = bytebuf.as_bytes(index)
-    let at: u64 = int.widen((code >> 8) * 2)
-    if at + 4 > list.len(data) {
-        return (0, 0)
-    }
-    let start: u16 = list.word_le(data, at)
-    let end: u16 = list.word_le(data, at + 2)
-    (int.widen(start), int.widen(end))
-}
-
-fn combining_class(code: u32) -> u32 {
-    if code < 0x300 {
-        return 0
-    }
-    let data = bytebuf.as_bytes(NORM_COMBINING_CLASS)
-    let (start, end) = normalization_page(NORM_COMBINING_PAGES, code)
-    let mut low = start
-    let mut high = end
-    while low < high {
-        let mid = low + (high - low) / 2
-        let entry: u32 = list.word_le(data, mid * 4)
-        let scalar = entry >> 8
-        if scalar == code {
-            return entry & 255
-        }
-        if scalar < code {
-            low = mid + 1
-        } else {
-            high = mid
-        }
-    }
-    0
-}
-
-fn compose_pair(a: u32, b: u32) -> u32 {
-    if a == 0 || b < 0x300 {
-        return NORM_NO_SCALAR
-    }
-    if a >= NORM_L_BASE
-        && a < NORM_L_BASE + 19
-        && b >= NORM_V_BASE
-        && b < NORM_V_BASE + NORM_V_COUNT {
-        return NORM_HANGUL_BASE
-            + (a - NORM_L_BASE) * NORM_LV_COUNT
-            + (b - NORM_V_BASE) * NORM_T_COUNT
-    }
-    if a >= NORM_HANGUL_BASE
-        && a < NORM_HANGUL_END
-        && (a - NORM_HANGUL_BASE) % NORM_T_COUNT == 0
-        && b > NORM_T_BASE
-        && b < NORM_T_BASE + NORM_T_COUNT {
-        return a + b - NORM_T_BASE
-    }
-    let first: u64 = int.widen(a)
-    let second: u64 = int.widen(b)
-    let key = (first << 21) | second
-    let pair = normalization_record(NORM_COMPOSITION, key, 21, 0, NORM_COMPOSITION_COUNT)
-    if pair == 0 {
-        return NORM_NO_SCALAR
-    }
-    int.truncate(pair & 0x1fffff)
-}
-
-type Normalization {
-    starter: u32,
-    marks: List[u32],
-    needs_sort: bool,
-    compose: bool
-}
-
-fn compare_combining_class(a: u32, b: u32) -> Order noalloc {
-    order.compare(a >> 21, b >> 21)
-}
-
-fn append_scalar(mut out: String, code: u32) {
-    string.push_char(mut out, option.unwrap(char.from_u32(code)))
-}
-
-fn flush_normalization(mut out: String, mut state: Normalization, next: u32) {
-    if state.needs_sort {
-        list.sort_stable(mut state.marks, compare_combining_class)
-        state.needs_sort = false
-    }
-    if state.compose && state.starter != NORM_NO_SCALAR {
-        // Only retained marks block subsequent composition, including when the
-        // next starter has class zero. Preserve the order of equal-class marks.
-        let mut retained: u64 = 0
-        let mut last_class: u32 = 0
-        for i in 0 .. list.len(state.marks) {
-            let mark = state.marks[i]
-            let class = mark >> 21
-            let pair = if last_class < class {
-                compose_pair(state.starter, mark & NORM_SCALAR_MASK)
-            } else {
-                NORM_NO_SCALAR
-            }
-            if pair != NORM_NO_SCALAR {
-                state.starter = pair
-            } else {
-                state.marks[retained] = mark
-                retained += 1
-                last_class = class
-            }
-        }
-        list.truncate(mut state.marks, retained)
-        if retained == 0 && next != NORM_NO_SCALAR {
-            let pair = compose_pair(state.starter, next)
-            if pair != NORM_NO_SCALAR {
-                state.starter = pair
-                return
-            }
-        }
-    }
-    if state.starter != NORM_NO_SCALAR {
-        append_scalar(mut out, state.starter)
-    }
-    for mark in state.marks {
-        append_scalar(mut out, mark & NORM_SCALAR_MASK)
-    }
-    list.clear(mut state.marks)
-    state.starter = next
-}
-
-fn accept_normalization(mut out: String, mut state: Normalization, code: u32) {
-    let class = combining_class(code)
-    if class == 0 {
-        flush_normalization(mut out, mut state, code)
-        return
-    }
-    let n = list.len(state.marks)
-    if n != 0 && state.marks[n - 1] >> 21 > class {
-        state.needs_sort = true
-    }
-    list.push(mut state.marks, (class << 21) | code)
-}
-
-fn decompose_scalar(mut out: String, mut state: Normalization, code: u32, compatibility: bool) {
-    if code < 0x80 {
-        accept_normalization(mut out, mut state, code)
-        return
-    }
-    if code >= NORM_HANGUL_BASE && code < NORM_HANGUL_END {
-        let syllable = code - NORM_HANGUL_BASE
-        accept_normalization(mut out, mut state, NORM_L_BASE + syllable / NORM_LV_COUNT)
-        accept_normalization(
-            mut out,
-            mut state,
-            NORM_V_BASE + (syllable / NORM_T_COUNT) % NORM_V_COUNT,
-        )
-        let trailing = syllable % NORM_T_COUNT
-        if trailing != 0 {
-            accept_normalization(mut out, mut state, NORM_T_BASE + trailing)
-        }
-        return
-    }
-    let (start, limit) = normalization_page(NORM_DECOMPOSITION_PAGES, code)
-    let record = normalization_record(NORM_DECOMPOSITION, int.widen(code), 42, start, limit)
-    let span = (
-        if compatibility {
-            record >> 21
-        } else {
-            record
-        }
-    )
-        & 0x1fffff
-    if span == 0 {
-        accept_normalization(mut out, mut state, code)
-        return
-    }
-    let mut at = span >> 6
-    let end = at + (span & 63)
-    while at < end {
-        let (value, next) = option.unwrap(string.next_scalar(NORM_DECOMPOSED, at))
-        accept_normalization(mut out, mut state, char.to_u32(value))
-        at = next
-    }
-}
-
 /// Appends the Unicode normalization of s in form. Fails: Capacity. Alloc: GROWTH of out as
 /// the normalized text is produced, plus one run of combining marks. The appended UTF-8 byte
 /// length is bounded by the maximum decomposition expansion for the selected form.
 /// Ex: `string.push_normalized(mut out, "e\u{301}", NFC)` appends "\u{e9}".
 pub fn push_normalized(mut out: String, s: String, form: NormalizationForm) {
-    let (compatibility, compose) = match form {
-        NFC => (false, true),
-        NFD => (false, false),
-        NFKC => (true, true),
-        NFKD => (true, false),
-    }
-    let mut state = Normalization(
-        starter: NORM_NO_SCALAR,
-        marks: list.new(),
-        needs_sort: false,
-        compose,
-    )
-    let mut at: u64 = 0
-    while let Some((c, next)) = string.next_scalar(s, at) {
-        decompose_scalar(mut out, mut state, char.to_u32(c), compatibility)
-        at = next
-    }
-    flush_normalization(mut out, mut state, NORM_NO_SCALAR)
+    push_normalized_fast(mut out, s, form)
 }
 
 // BEGIN generated by core/tools/unicode_tables.py

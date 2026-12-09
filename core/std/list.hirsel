@@ -68,7 +68,7 @@ fn find_byte_lanes(
                 mc = mc | other_byte_matches(c, v1, v2, v3);
                 md = md | other_byte_matches(d, v1, v2, v3);
             }
-            if simd.any((ma | mb) | (mc | md)) {
+            if simd.bitmask((ma | mb) | (mc | md)) != 0 {
                 let low = simd.bitmask(ma) | (simd.bitmask(mb) << 32)
                 if low != 0 {
                     let offset: u64 = int.widen(int.trailing_zeros(low))
@@ -78,7 +78,7 @@ fn find_byte_lanes(
                 let offset: u64 = int.widen(int.trailing_zeros(high))
                 return Some(i + 64 + offset)
             }
-            i += 128
+            i = int.wrapping_add(i, 128)
         }
     }
     while end - i >= 32 {
@@ -157,69 +157,119 @@ fn find_byte4_lanes16(hay: Bytes, n0: u8, n1: u8, n2: u8, n3: u8) -> Option[u64]
     None
 }
 
+// Dedicated single-byte 32-byte SIMD scan for find_byte. Returns the matching
+// absolute index in xs[from..end], or end when absent (avoids Option out-pointer
+// ABI overhead and avoids constructing a fresh Bytes slice in the caller).
+// Requires from <= end <= len(xs) and end - from >= 32.
+fn find_byte1_lanes(xs: Bytes, from: u64, end: u64, byte: u8) -> u64 noalloc {
+    let v: Simd[u8, 32] = simd.splat(byte)
+    let head: Simd[u8, 32] = list.lanes(xs, from)
+    let first_mask = simd.bitmask(simd.eq(head, v))
+    if first_mask != 0 {
+        let offset: u64 = int.widen(int.trailing_zeros(first_mask))
+        return int.wrapping_add(from, offset)
+    }
+    let mut i = int.wrapping_add(from, 32)
+    if end - i >= 128 {
+        let last_group = end - 128
+        while i <= last_group {
+            let block = list.slice(xs, i, int.wrapping_add(i, 128))
+            let a: Simd[u8, 32] = list.lanes(block, 0)
+            let c: Simd[u8, 32] = list.lanes(block, 32)
+            let d: Simd[u8, 32] = list.lanes(block, 64)
+            let e: Simd[u8, 32] = list.lanes(block, 96)
+            let ma = simd.eq(a, v)
+            let mb = simd.eq(c, v)
+            let mc = simd.eq(d, v)
+            let md = simd.eq(e, v)
+            if simd.bitmask((ma | mb) | (mc | md)) != 0 {
+                let low = simd.bitmask(ma) | (simd.bitmask(mb) << 32)
+                let high = simd.bitmask(mc) | (simd.bitmask(md) << 32)
+                let mask = if low != 0 {
+                    low
+                } else {
+                    high
+                }
+                let base = if low != 0 {
+                    i
+                } else {
+                    int.wrapping_add(i, 64)
+                }
+                let offset: u64 = int.widen(int.trailing_zeros(mask))
+                return int.wrapping_add(base, offset)
+            }
+            i = int.wrapping_add(i, 128)
+        }
+    }
+    while end - i >= 32 {
+        let block: Simd[u8, 32] = list.lanes(xs, i)
+        let mask = simd.bitmask(simd.eq(block, v))
+        if mask != 0 {
+            let offset: u64 = int.widen(int.trailing_zeros(mask))
+            return int.wrapping_add(i, offset)
+        }
+        i = int.wrapping_add(i, 32)
+    }
+    if i < end {
+        let at = end - 32
+        let tail: Simd[u8, 32] = list.lanes(xs, at)
+        let mask = simd.bitmask(simd.eq(tail, v))
+        if mask != 0 {
+            let offset: u64 = int.widen(int.trailing_zeros(mask))
+            return int.wrapping_add(at, offset)
+        }
+    }
+    end
+}
+
 /// The first absolute index of byte in xs[start..end], or None (Rust memchr).
 /// Fails: Bounds for an invalid range. Alloc: nothing. Cost: O(end - start).
 pub fn find_byte(xs: Bytes, start: u64, end: u64, byte: u8) -> Option[u64] noalloc {
     let b = list.slice(xs, start, end)
     let n = list.len(b)
-    let one: u64 = int.widen(byte)
-    let spread = one * 0x0101010101010101
-    let mut at: u64 = 0
-    if n >= 160 {
-        // Check the first 32 bytes with scalar words so nearby matches avoid SIMD dispatch.
-        while at < 32 {
-            let low = int.zero_byte_marks(list.word_le(b, at) ^ spread)
-            let high = int.zero_byte_marks(list.word_le(b, at + 8) ^ spread)
-            if low | high != 0 {
-                let low_bit: u64 = int.widen(int.trailing_zeros(low))
-                let high_bit: u64 = int.widen(int.trailing_zeros(high))
-                return Some(
-                    if low != 0 {
-                        start + at + (low_bit >> 3)
-                    } else {
-                        start + at + 8 + (high_bit >> 3)
-                    },
-                )
-            }
-            at += 16
-        }
-        return match find_byte_lanes(b, 32, byte, byte, byte, byte, false) {
-            Some(found) => Some(start + found),
-            None => None,
+    if n == 0 {
+        return None
+    }
+    if b[0] == byte {
+        return Some(start)
+    }
+    if n >= 33 {
+        let found = find_byte1_lanes(xs, int.wrapping_add(start, 1), end, byte)
+        return if found < end {
+            Some(found)
+        } else {
+            None
         }
     }
-    if n >= 16 {
-        let last_block = n - 16
-        while at <= last_block {
-            let low = int.zero_byte_marks(list.word_le(b, at) ^ spread)
-            let high = int.zero_byte_marks(list.word_le(b, at + 8) ^ spread)
-            if low | high != 0 {
-                let low_bit: u64 = int.widen(int.trailing_zeros(low))
-                let high_bit: u64 = int.widen(int.trailing_zeros(high))
-                return Some(
-                    if low != 0 {
-                        start + at + (low_bit >> 3)
-                    } else {
-                        start + at + 8 + (high_bit >> 3)
-                    },
-                )
+    let one: u64 = int.widen(byte)
+    let spread = one * 0x0101010101010101
+    let mut at: u64 = 1
+    if n >= 17 {
+        let low = int.zero_byte_marks(list.word_le(b, 1) ^ spread)
+        let high = int.zero_byte_marks(list.word_le(b, 9) ^ spread)
+        if (low | high) != 0 {
+            let offset: u64 = if low != 0 {
+                int.widen(int.trailing_zeros(low)) >> 3
+            } else {
+                int.wrapping_add(8, int.widen(int.trailing_zeros(high)) >> 3)
             }
-            at += 16
+            return Some(int.wrapping_add(start, int.wrapping_add(1, offset)))
         }
+        at = 17
     }
     if n - at >= 8 {
         let marks = int.zero_byte_marks(list.word_le(b, at) ^ spread)
         if marks != 0 {
             let bit: u64 = int.widen(int.trailing_zeros(marks))
-            return Some(start + at + (bit >> 3))
+            return Some(int.wrapping_add(start, int.wrapping_add(at, bit >> 3)))
         }
-        at += 8
+        at = int.wrapping_add(at, 8)
     }
     while at < n {
         if b[at] == byte {
-            return Some(start + at)
+            return Some(int.wrapping_add(start, at))
         }
-        at += 1
+        at = int.wrapping_add(at, 1)
     }
     None
 }
