@@ -34,7 +34,7 @@ use uses::map_uses;
 
 use crate::extent::{operands, terminator_uses};
 use crate::liveness::{Set, cut, has, join, live_after, params, put, successors};
-use homes::homed_slots;
+use homes::homed_slots_with_sites;
 mod homes;
 mod projected;
 mod shape;
@@ -46,7 +46,9 @@ use job::transfer_job;
 mod row;
 use row::Row;
 mod report;
+mod reuse;
 mod sites;
+mod slot_checks;
 mod spawns;
 use crate::*;
 use hirsel_core_ids::ContentHash;
@@ -373,71 +375,7 @@ fn forwarded(body: &Body) -> Body {
     if to.is_empty() {
         return b;
     }
-    let mut f = |v: ValueId| resolve(&to, v);
-    for inst in &mut b.insts {
-        *inst = map_uses(inst, &mut f);
-    }
-    for call in &mut b.calls {
-        if let Callee::Indirect(v) | Callee::PackExport(v) = &mut call.callee {
-            *v = f(*v);
-        }
-    }
-    for arg in &mut b.pools.args {
-        if let Arg::Value(v) = arg {
-            *v = f(*v);
-        }
-    }
-    for info in &mut b.addresses {
-        if let AddressBase::Value(v) = &mut info.base {
-            *v = f(*v);
-        }
-    }
-    for step in &mut b.pools.steps {
-        if let Step::Index(x) | Step::Element(x) | Step::Byte(x) = step {
-            *x = f(*x);
-        }
-    }
-    for t in &mut b.terminators {
-        match t {
-            Terminator::Branch { condition, .. } => *condition = f(*condition),
-            Terminator::Switch { value, .. } => *value = f(*value),
-            Terminator::Raise {
-                cause:
-                    RaiseCause::Capacity {
-                        requested,
-                        available,
-                    },
-                ..
-            } => {
-                *requested = f(*requested);
-                *available = f(*available);
-            }
-            _ => {}
-        }
-    }
-    // Edge arguments and returned values are uses; they get ranges of their
-    // own, since results and block parameters share the value pool.
-    for e in 0..b.edges.len() {
-        let args: Vec<ValueId> = b.edges[e]
-            .args
-            .get(&b.pools.values)
-            .unwrap_or_default()
-            .iter()
-            .map(|&v| f(v))
-            .collect();
-        b.edges[e].args = PoolRange::push(&mut b.pools.values, args);
-    }
-    for t in 0..b.terminators.len() {
-        if let Terminator::Return(r) = b.terminators[t] {
-            let values: Vec<ValueId> = r
-                .get(&b.pools.values)
-                .unwrap_or_default()
-                .iter()
-                .map(|&v| f(v))
-                .collect();
-            b.terminators[t] = Terminator::Return(PoolRange::push(&mut b.pools.values, values));
-        }
-    }
+    uses::rewrite_values(&mut b, |v| resolve(&to, v));
     b
 }
 
@@ -594,6 +532,8 @@ struct Shape {
     /// Record offset of each slot a resume may read; the others stay in the
     /// frame.
     slot_at: Vec<Option<u64>>,
+    /// Slots live across each site instruction index.
+    site_slots: BTreeMap<usize, Vec<usize>>,
     /// The result place's parameter, type, record offset and size. A backend may
     /// keep a result it returns in registers in a place of the frame, which a
     /// resume would find empty, so the variant builds it in the record and

@@ -270,9 +270,39 @@ pub(super) fn build(
     };
     let zero = b.konst(u64_, 0);
     // A homed slot is a place in the record; the others stay slots of the frame.
+    // Unescaped whole-slot `bool` homes (drop flags) stay in local `bool` slots
+    // and sync with their record fields across parks and resumes so `wf::own`
+    // retains drop-flag tracking on promoted slots.
+    let shadowed = slot_checks::shadowed_bool_slots(old, &s.slot_at, &s.site_slots);
+    let mut shadow_addrs: HashMap<usize, (AddressId, AddressId)> = HashMap::new();
+    let shadow_false = shadowed
+        .iter()
+        .any(|&x| x)
+        .then(|| b.konst(Ty::Scalar(Scalar::Bool), 0));
     let mut slot_base = Vec::with_capacity(s.slot_at.len());
     for (k, off) in s.slot_at.iter().enumerate() {
         slot_base.push(match *off {
+            Some(off) if shadowed[k] => {
+                b.n.slots.push(old.slots[k]);
+                let local_slot = SlotId(b.n.slots.len() as u32 - 1);
+                let local_addr = b.address(AddressBase::Slot(local_slot), &[], old.slots[k]);
+                b.emit(Inst::Address {
+                    address: local_addr,
+                    fail: None,
+                });
+                b.emit(Inst::Store {
+                    address: local_addr,
+                    value: shadow_false.unwrap(),
+                });
+                let rec_ptr = b.at_place(pointees, row, rec, off, old.slots[k]);
+                let rec_addr = b.address(AddressBase::Value(rec_ptr), &[], old.slots[k]);
+                b.emit(Inst::Address {
+                    address: rec_addr,
+                    fail: None,
+                });
+                shadow_addrs.insert(k, (local_addr, rec_addr));
+                AddressBase::Slot(local_slot)
+            }
             Some(off) => AddressBase::Value(b.at_place(pointees, row, rec, off, old.slots[k])),
             None => {
                 b.n.slots.push(old.slots[k]);
@@ -340,6 +370,7 @@ pub(super) fn build(
     let skip: BTreeSet<usize> = pointers.into_iter().collect();
     // A demoted value lives in a frame slot of its own, which the engine can
     // keep in a register; its place in the record is written only by a park.
+    let mut homes = Vec::with_capacity(s.demoted.len());
     for &v in &s.demoted {
         let ty = PlaceTy::Value(old.values[v.index()]);
         b.n.slots.push(ty);
@@ -350,6 +381,7 @@ pub(super) fn build(
             fail: None,
         });
         b.home.insert(v, home);
+        homes.push(home);
     }
     // Each site's kept values in the record, in its list's order.
     let mut kept_at: HashMap<(usize, ValueId), AddressId> = HashMap::new();
@@ -385,6 +417,25 @@ pub(super) fn build(
                 address: to,
                 value: x,
             });
+        }
+        for &slot_idx in s.site_slots.get(&k).into_iter().flatten() {
+            if let Some(&(local_addr, rec_addr)) = shadow_addrs.get(&slot_idx) {
+                let (from, to) = if to_record {
+                    (local_addr, rec_addr)
+                } else {
+                    (rec_addr, local_addr)
+                };
+                let x = b.value(Ty::Scalar(Scalar::Bool));
+                b.emit(Inst::Read {
+                    result: x,
+                    address: from,
+                    mode: ReadMode::Bits,
+                });
+                b.emit(Inst::Store {
+                    address: to,
+                    value: x,
+                });
+            }
         }
     };
     let sites: Vec<(usize, Site)> = s.sites.iter().map(|(&k, &v)| (k, v)).collect();
@@ -487,9 +538,11 @@ pub(super) fn build(
             if hoisted(inst).is_some() || skip.contains(&k) {
                 continue;
             }
-            // A frame slot keeps its extent; a homed slot is in use throughout.
+            // A frame slot keeps its extent; a homed or shadowed slot is in use throughout.
             if let Inst::StorageLive { slot } | Inst::StorageDead { slot } = *inst {
-                if let AddressBase::Slot(slot) = slot_base[slot.index()] {
+                if !shadowed[slot.index()]
+                    && let AddressBase::Slot(slot) = slot_base[slot.index()]
+                {
                     b.cur.push((
                         match *inst {
                             Inst::StorageLive { .. } => Inst::StorageLive { slot },
@@ -629,7 +682,10 @@ pub(super) fn build(
                     let mut info = old.addresses[a.index()].clone();
                     info.base = match info.base {
                         AddressBase::Slot(slot) => slot_base[slot.index()],
-                        AddressBase::Value(v) => AddressBase::Value(b.get(v)),
+                        AddressBase::Value(v) => AddressBase::Value(match dest {
+                            Some((d, _, home, _)) if d == v => home,
+                            _ => b.get(v),
+                        }),
                         AddressBase::Address(x) => {
                             AddressBase::Address(*fresh.get(&x).unwrap_or(&x))
                         }
@@ -713,7 +769,11 @@ pub(super) fn build(
                         info.base = slot_base[slot.index()];
                     }
                     if let AddressBase::Value(v) = info.base {
-                        info.base = AddressBase::Value(b.get(v));
+                        let v = match dest {
+                            Some((d, _, home, _)) if d == v => home,
+                            _ => b.get(v),
+                        };
+                        info.base = AddressBase::Value(v);
                     }
                     let steps: Vec<Step> = info
                         .steps
@@ -896,5 +956,7 @@ pub(super) fn build(
         b.n.blocks[current.index()].decision = old.blocks[bi].decision;
         ends.push(current);
     }
-    (b.finish(), ends)
+    let mut body = b.finish();
+    reuse::reuse_demoted_values(pointees, &mut body, &homes);
+    (body, ends)
 }

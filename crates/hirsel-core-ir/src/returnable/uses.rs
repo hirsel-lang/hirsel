@@ -176,3 +176,200 @@ pub(super) fn map_uses(inst: &Inst, f: &mut impl FnMut(ValueId) -> ValueId) -> I
     }
     i
 }
+
+/// Rewrite every value use in `b` through `f`.
+pub(super) fn rewrite_values(b: &mut Body, f: impl Fn(ValueId) -> ValueId) {
+    let mut map = |v: ValueId| f(v);
+    for inst in &mut b.insts {
+        *inst = map_uses(inst, &mut map);
+    }
+    for call in &mut b.calls {
+        if let Callee::Indirect(v) | Callee::PackExport(v) = &mut call.callee {
+            *v = f(*v);
+        }
+    }
+    for arg in &mut b.pools.args {
+        if let Arg::Value(v) = arg {
+            *v = f(*v);
+        }
+    }
+    for info in &mut b.addresses {
+        if let AddressBase::Value(v) = &mut info.base {
+            *v = f(*v);
+        }
+    }
+    for step in &mut b.pools.steps {
+        if let Step::Index(x) | Step::Element(x) | Step::Byte(x) = step {
+            *x = f(*x);
+        }
+    }
+    for t in &mut b.terminators {
+        match t {
+            Terminator::Branch { condition, .. } => *condition = f(*condition),
+            Terminator::Switch { value, .. } => *value = f(*value),
+            Terminator::Raise {
+                cause:
+                    RaiseCause::Capacity {
+                        requested,
+                        available,
+                    },
+                ..
+            } => {
+                *requested = f(*requested);
+                *available = f(*available);
+            }
+            _ => {}
+        }
+    }
+    // Edge arguments and returned values are uses; they get ranges of their
+    // own, since results and block parameters share the value pool.
+    for e in 0..b.edges.len() {
+        let old = b.edges[e].args.get(&b.pools.values).unwrap_or_default();
+        if old.iter().any(|&v| f(v) != v) {
+            let args: Vec<ValueId> = old.iter().map(|&v| f(v)).collect();
+            b.edges[e].args = PoolRange::push(&mut b.pools.values, args);
+        }
+    }
+    for t in 0..b.terminators.len() {
+        if let Terminator::Return(r) = b.terminators[t] {
+            let old = r.get(&b.pools.values).unwrap_or_default();
+            if old.iter().any(|&v| f(v) != v) {
+                let values: Vec<ValueId> = old.iter().map(|&v| f(v)).collect();
+                b.terminators[t] = Terminator::Return(PoolRange::push(&mut b.pools.values, values));
+            }
+        }
+    }
+}
+
+/// Rewrite every value definition of `inst` through `f`.
+fn map_defs(inst: &mut Inst, f: impl Fn(ValueId) -> ValueId) {
+    match inst {
+        Inst::Const { result, .. }
+        | Inst::LayoutConst { result, .. }
+        | Inst::ReadStatic { result, .. }
+        | Inst::FunctionRef { result, .. }
+        | Inst::DescriptorRef { result, .. }
+        | Inst::RegionOpen { result }
+        | Inst::Simd { result, .. }
+        | Inst::SimdExtract { result, .. }
+        | Inst::Unary { result, .. }
+        | Inst::CompactWidth { result, .. }
+        | Inst::ScalarUnary { result, .. }
+        | Inst::SimdShuffle { result, .. }
+        | Inst::Binary { result, .. }
+        | Inst::Compare { result, .. }
+        | Inst::SimdTernary { result, .. }
+        | Inst::MulAdd { result, .. }
+        | Inst::Read { result, .. }
+        | Inst::Pointer { result, .. }
+        | Inst::Case { result, .. }
+        | Inst::UpdateMask { result, .. }
+        | Inst::FrameActive { result, .. }
+        | Inst::Share { to: result, .. }
+        | Inst::TryUnwrap { result, .. } => *result = f(*result),
+        Inst::Convert { result, flag, .. } | Inst::IntArith { result, flag, .. } => {
+            *result = f(*result);
+            if let Some(fl) = flag {
+                *fl = f(*fl);
+            }
+        }
+        Inst::Alloc {
+            result,
+            available,
+            region_entry,
+            ..
+        } => {
+            *result = f(*result);
+            *available = f(*available);
+            if let Some(re) = region_entry {
+                *re = f(*re);
+            }
+        }
+        Inst::FrameAdmit {
+            admitted,
+            available,
+            ..
+        }
+        | Inst::LimitEnter {
+            admitted,
+            available,
+            ..
+        } => {
+            *admitted = f(*admitted);
+            *available = f(*available);
+        }
+        Inst::Grow {
+            result, available, ..
+        } => {
+            *result = f(*result);
+            *available = f(*available);
+        }
+        Inst::PutLanes { .. }
+        | Inst::Address { .. }
+        | Inst::Store { .. }
+        | Inst::StorageLive { .. }
+        | Inst::StorageDead { .. }
+        | Inst::BuiltinUse { .. }
+        | Inst::LoopIteration
+        | Inst::LimitExit
+        | Inst::Step { .. }
+        | Inst::StackCheck { .. }
+        | Inst::Call { .. }
+        | Inst::Free { .. }
+        | Inst::FrameRefund { .. }
+        | Inst::Prefetch { .. }
+        | Inst::PromoteFrame { .. }
+        | Inst::Copy { .. }
+        | Inst::Move { .. }
+        | Inst::SetCase { .. }
+        | Inst::Drop { .. }
+        | Inst::RegionClose { .. }
+        | Inst::Trim { .. }
+        | Inst::Release { .. }
+        | Inst::SeqPush { .. }
+        | Inst::SeqPop { .. }
+        | Inst::SeqTruncate { .. }
+        | Inst::Exchange { .. }
+        | Inst::Closure { .. }
+        | Inst::Carrier { .. } => {}
+    }
+}
+
+/// Remove `dead` value IDs from `b.values` and renumber surviving values densely.
+/// Callers must already have replaced all uses and deleted the definitions of `dead`.
+pub(super) fn compact_values(b: &mut Body, dead: &[bool]) {
+    if !dead.iter().any(|&d| d) {
+        return;
+    }
+    let mut remap = vec![ValueId(0); b.values.len()];
+    let mut next_values = Vec::with_capacity(b.values.len());
+    for (i, &ty) in b.values.iter().enumerate() {
+        if !dead[i] {
+            remap[i] = ValueId(next_values.len() as u32);
+            next_values.push(ty);
+        }
+    }
+    b.values = next_values;
+    let map = |v: ValueId| remap[v.index()];
+    for v in &mut b.callable_parameters {
+        *v = map(*v);
+    }
+    rewrite_values(b, map);
+    for inst in &mut b.insts {
+        map_defs(inst, map);
+    }
+    for bi in 0..b.blocks.len() {
+        let old = b.blocks[bi].params.get(&b.pools.values).unwrap_or_default();
+        if old.iter().any(|&v| map(v) != v) {
+            let params: Vec<ValueId> = old.iter().map(|&v| map(v)).collect();
+            b.blocks[bi].params = PoolRange::push(&mut b.pools.values, params);
+        }
+    }
+    for ci in 0..b.calls.len() {
+        let old = b.calls[ci].results.get(&b.pools.values).unwrap_or_default();
+        if old.iter().any(|&v| map(v) != v) {
+            let results: Vec<ValueId> = old.iter().map(|&v| map(v)).collect();
+            b.calls[ci].results = PoolRange::push(&mut b.pools.values, results);
+        }
+    }
+}

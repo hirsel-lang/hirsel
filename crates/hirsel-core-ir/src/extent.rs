@@ -364,7 +364,13 @@ fn escaping(
                                 | RtOp::TryReceive { .. }
                         )
                     );
+                let sent = loans != Loans::Escape
+                    && matches!(
+                        site.callee,
+                        Callee::Runtime(RtOp::Send { .. } | RtOp::TrySend { .. })
+                    );
                 let lent = received
+                    || sent
                     || loans != Loans::Escape && matches!(site.callee, Callee::Direct(_))
                     || loans == Loans::Typed
                         && matches!(site.callee, Callee::Indirect(_) | Callee::Closure(_));

@@ -36,7 +36,12 @@ pub(super) fn shape(
     let live = live_after(body, &wanted);
     let job_dead = job::job_dead(body, dest.map(|d| d.0), &live);
     let mut demote = vec![false; nv];
-    let homed = homed_slots(body, &module.signatures, &wanted, &live);
+    let (homed, site_slots) = homed_slots_with_sites(body, &module.signatures, &wanted, &live);
+    if slot_checks::homed_slot_stores_borrow(module, signature, body, &homed)
+        || slot_checks::homed_slot_needs_storage_live(module, body, &homed)
+    {
+        return Err(Refusal::LiveAddress);
+    }
     let mut saved_addresses = BTreeMap::new();
     let origins = std::cell::OnceCell::new();
     let has_calls = body.calls.iter().any(|c| {
@@ -298,6 +303,7 @@ pub(super) fn shape(
         reevaluated: addresses,
         cloned,
         slot_at,
+        site_slots,
         kept_at,
         child_at,
         saved_addresses,

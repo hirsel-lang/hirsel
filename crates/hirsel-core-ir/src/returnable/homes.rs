@@ -17,12 +17,22 @@ use super::*;
 ///
 /// Every other slot stays a frame slot of the variant, with its markers, so
 /// the engine can still promote or share it.
+#[cfg(test)]
 pub(super) fn homed_slots(
     b: &Body,
     signatures: &[Signature],
     sites: &BTreeSet<usize>,
     live: &BTreeMap<usize, Set>,
 ) -> Vec<bool> {
+    homed_slots_with_sites(b, signatures, sites, live).0
+}
+
+pub(super) fn homed_slots_with_sites(
+    b: &Body,
+    signatures: &[Signature],
+    sites: &BTreeSet<usize>,
+    live: &BTreeMap<usize, Set>,
+) -> (Vec<bool>, BTreeMap<usize, Vec<usize>>) {
     let facts = crate::extent::slot_facts(b, signatures);
     let k = b.slots.len();
     let words = k.div_ceil(64).max(1);
@@ -40,7 +50,12 @@ pub(super) fn homed_slots(
     let n = b.blocks.len();
     let mut live_in: Vec<Set> = vec![vec![0; words]; n];
     let mut homed = facts.escapes.clone();
-    let pass = |live_in: &mut Vec<Set>, homed: &mut Vec<bool>, record: bool| -> bool {
+    let mut site_slots: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let pass = |live_in: &mut Vec<Set>,
+                homed: &mut Vec<bool>,
+                site_slots: &mut BTreeMap<usize, Vec<usize>>,
+                record: bool|
+     -> bool {
         let mut changed = false;
         for bi in (0..n).rev() {
             let mut now = vec![0; words];
@@ -64,9 +79,14 @@ pub(super) fn homed_slots(
                 if record && sites.contains(&(first + j)) {
                     // `now` holds what the site uses, what follows it, and what
                     // its failure continues with.
+                    let mut live_here = Vec::new();
                     for (s, h) in homed.iter_mut().enumerate() {
-                        *h |= has(&now, s);
+                        if has(&now, s) {
+                            *h = true;
+                            live_here.push(s);
+                        }
                     }
+                    site_slots.insert(first + j, live_here);
                 }
             }
             if now != live_in[bi] {
@@ -76,8 +96,8 @@ pub(super) fn homed_slots(
         }
         changed
     };
-    while pass(&mut live_in, &mut homed, false) {}
-    pass(&mut live_in, &mut homed, true);
+    while pass(&mut live_in, &mut homed, &mut site_slots, false) {}
+    pass(&mut live_in, &mut homed, &mut site_slots, true);
     let nv = b.values.len();
     for set in live.values() {
         for v in (0..nv).filter(|&v| has(set, v)) {
@@ -86,7 +106,7 @@ pub(super) fn homed_slots(
             }
         }
     }
-    homed
+    (homed, site_slots)
 }
 
 #[cfg(test)]
