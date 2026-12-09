@@ -619,6 +619,43 @@ can request local founder placement, which also verifies its Catalog attestation
   the effective Room on the Placement or signed want. Fleet persists it on the Place row
   across moves and reconstructs per-node pool membership with the slot counts. A Place
   with no destination stays on the draining node and the drain stays incomplete.
+- **Co-location affinity.** A Place may declare a deployment co-location edge (`PlaceAffinity`)
+  to an approved anchor Place (`anchor > 0`, `anchor != place`) with one of three strengths:
+  `PreferSameHost` (best effort), `RequireSameHost` (hard same-host co-location), or
+  `RequireSamePackHost` (hard same-PackHost co-location). A `ScopedPool` fixes a birth's
+  executor partition and does not itself promise same-host residency across Fleet; a `Process`
+  seat always runs in its own OS process.
+  - *Compatibility and seat checks.* `RequireSamePackHost` is impossible when either endpoint
+    runs as a `Process` seat or when the two endpoints have distinct resolved
+    `runner.ResolvedRoom` values (`PoolId`). Fleet refuses impossible edges at initial
+    placement (`AffinityIncompatible`), class-child `PlaceWant` (`AffinityRefused`), and move,
+    before writing any Place row or permit. A hard edge naming an unknown, self, or removed
+    anchor is likewise refused `AffinityIncompatible`.
+  - *Hard-edge placement and move veto.* Fleet persists `affinity` on the Place row and keeps
+    bidirectional hard-edge indexes across both hot and cold Places. Initial placement with a
+    hard edge constrains the target to the anchor's current host and refuses if that host is
+    excluded (`AffinitySplit`) or unavailable (`TargetNotServing`, `TargetUnhealthy`,
+    `TargetFull`). Normal single-Place `FleetMove` (`request_move`, operator `Placement` with
+    `move_existing: true`) and any partial unit move that would split a `RequireSameHost` or
+    `RequireSamePackHost` pair (moving either the dependent or the anchor away from its live
+    partner, including cold dependents) are vetoed **before cut** with `AffinitySplit`, writing
+    no permit and sending no claim. Moving a closed hard-affinity unit together (`MoveUnit` /
+    `request_co_move`, or a unit-preserving drain start) commits permits for every member in
+    one atomic controller Store transaction only when the destination has capacity for the
+    entire unit; otherwise it refuses before cut (`TargetFull`) and drain leaves the unit
+    intact rather than splitting it. Moving a separated Place onto its anchor's current host
+    preserves co-location and succeeds.
+  - *Soft preference.* `PreferSameHost` prefers the anchor's host while below
+    `fleet.place.score_max_ppm` when capacity allows, degrades gracefully to the next best
+    eligible host when capacity, health or drain forces separation, and never blocks failover
+    or moves.
+  - *Honest availability and latency.* Residency never guarantees a µs latency SLO. Unexpected
+    hardware loss may make a hard edge unavailable: recovery never silently splits a hard
+    unit onto separate hosts and fails closed if co-located recovery is unavailable.
+  Laws `fleet_affinity_rejects_impossible_same_pack_host`,
+  `fleet_move_vetoes_splitting_hard_affinity_pair_before_cut`,
+  `fleet_co_move_and_drain_keep_hard_affinity_pair_colocated`, and
+  `fleet_prefer_same_host_prefers_anchor_and_degrades_gracefully`.
 - **Drain status.** The controller answers one record per node, read from its committed
   Place rows and the roster:
   - `accepted`: the roster marks the node `Draining`, so admission to it is closed.

@@ -791,6 +791,7 @@ impl Declaration {
                 fronts,
                 assets: None,
                 pitr_days,
+                affinity: None,
             },
             desired_digest: desired.digest,
             approvals,

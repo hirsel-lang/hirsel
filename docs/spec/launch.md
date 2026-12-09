@@ -2871,6 +2871,28 @@ If a class omits its room and its ceiling needs a service the packed executor
 cannot supply, the launcher selects Process. An explicit Pool requires an
 image the packed executor can serve.
 
+#### Co-location affinity
+
+A deployment may declare a `GroupAffinity` edge (`PreferSameHost`, `RequireSameHost`, or
+`RequireSamePackHost`) naming an approved anchor group. `ScopedPool` fixes a birth's typed
+executor partition and does not itself promise same-host placement across Fleet; `Process`
+remains a dedicated process.
+
+- **Preview and registration.** `RegisterAsk` and `BeginAsk` reject self or empty anchors,
+  unregistered or retiring hard anchors on the host, and any `RequireSamePackHost` edge where
+  either endpoint resolves to `Process` (including recorded groups) or where the subject and
+  anchor have distinct resolved `runner.ResolvedRoom` (`PoolId`) values (`InvalidClass`).
+- **Start, placement forwarding and move acceptance.** Before launching a serving child,
+  forwarding `PlacementAsk`, issuing a `PlaceWant`, or accepting a Fleet assignment/move order,
+  the Catalog re-checks hard-edge compatibility against the resolved `runner.ResolvedRoom` and
+  refuses impossible `RequireSamePackHost` seats (`Denied` / `InvalidClass`) and unseated hard
+  anchors on Fleet hosts without emitting any launcher `Start`.
+- **Best-effort soft affinity and honest SLOs.** `PreferSameHost` never blocks preview, start,
+  failover, or moves. Co-location residency never promises a µs latency SLO; hardware loss may
+  make a hard edge unavailable.
+Laws `platform_affinity_refuses_impossible_same_pack_host_at_preview` and
+`platform_affinity_refuses_incompatible_start_and_move_accept`.
+
 #### What `ensure` supplies
 
 `ensure(p, key, seed)` supplies an application key and seed bytes. Through a published

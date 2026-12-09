@@ -1,0 +1,611 @@
+// Co-location affinity enforcement for Fleet placement, moves, drains and recovery
+// (docs/spec/fleet.md FLT-4 "Co-location affinity", G-125 HC-7).
+//
+// `PreferSameHost` prefers the anchor's host when capacity allows and never blocks
+// placement, moves, drains or failover. `RequireSameHost` and `RequireSamePackHost` are
+// hard invariants: incompatible `RequireSamePackHost` edges (any `Process` seat or
+// distinct `runner.ResolvedRoom`s) are refused, and any single-Place or partial move
+// that would split a hard-affinity pair is vetoed before cut. Moving a closed
+// hard-affinity unit together to one host with capacity for every member commits all
+// permits in one atomic controller Store transaction.
+fn is_hard_affinity(kind: platform.operator.AffinityKind) -> bool noalloc {
+    match kind {
+        PreferSameHost => false,
+        RequireSameHost | RequireSamePackHost => true,
+    }
+}
+
+fn affinity_room_compatible(
+    kind: platform.operator.AffinityKind,
+    subject_room: runner.ResolvedRoom,
+    anchor_room: runner.ResolvedRoom,
+) -> bool {
+    match kind {
+        PreferSameHost | RequireSameHost => true,
+        RequireSamePackHost => match subject_room {
+            Process => false,
+            Pool(a) => match anchor_room {
+                Process => false,
+                Pool(b) => a == b,
+            },
+        },
+    }
+}
+
+// Keep bidirectional hard-affinity indexes in sync with every live `PlaceRow` (hot and cold)
+// so a move of either endpoint sees cold dependents without scanning `fleet.places`.
+fn charge_affinity(mut c: Control, row: PlaceRow, up: bool) {
+    let Some(edge) = view row.affinity else {
+        return
+    }
+    if !is_hard_affinity(edge.kind) {
+        return
+    }
+    let place = row.kernel.place_id
+    if up {
+        map.insert(mut c.hard_out, place, clone(edge))
+        let mut deps = match map.remove(mut c.hard_in, edge.anchor) {
+            Some(take existing) => take existing,
+            None => list.new(),
+        }
+        if !std.list.contains(deps, place) {
+            list.push(mut deps, place)
+        }
+        map.insert(mut c.hard_in, edge.anchor, take deps)
+    } else {
+        let _ = map.remove(mut c.hard_out, place)
+        if let Some(take existing) = map.remove(mut c.hard_in, edge.anchor) {
+            let mut kept: List[u64] = list.new()
+            for dep in existing {
+                if dep != place {
+                    list.push(mut kept, dep)
+                }
+            }
+            if list.len(kept) > 0u64 {
+                map.insert(mut c.hard_in, edge.anchor, take kept)
+            }
+        }
+    }
+}
+
+// Read a live (non-removed, non-staging) PlaceRow from `c.hot` or `fleet.places`.
+fn live_place_row(
+    c: Control,
+    db: store.Db,
+    place: u64,
+) -> Result[Option[PlaceRow], MoveError] waits {
+    if place == 0u64 {
+        return Ok(None)
+    }
+    if let Some(entry) = map.get(c.hot, place) {
+        return Ok(Some(clone(entry.row)))
+    }
+    if map.contains(c.staging, place) {
+        return Ok(None)
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    if option.is_some(store.get(reader, snap, c.tables.removals, place) ?=> |_| Storage) {
+        return Ok(None)
+    }
+    let Some(entry) = store.get(reader, snap, c.tables.places, place) ?=> |_| Storage else {
+        return Ok(None)
+    }
+    Ok(Some(open_row(c.policy, entry)?))
+}
+
+fn preferred_anchor_node(
+    c: Control,
+    db: store.Db,
+    row: PlaceRow,
+) -> Result[Option[u64], MoveError] waits {
+    let Some(edge) = view row.affinity else {
+        return Ok(None)
+    }
+    if is_hard_affinity(edge.kind) {
+        return Ok(None)
+    }
+    let Some(anchor_row) = live_place_row(c, db, edge.anchor)? else {
+        return Ok(None)
+    }
+    Ok(Some(anchor_row.kernel.incumbent_node))
+}
+
+// Validate a new Placement's affinity edge and return `(preferred_node, required_node)`.
+fn resolve_new_placement_affinity(
+    c: Control,
+    db: store.Db,
+    place: u64,
+    room: runner.ResolvedRoom,
+    affinity: Option[platform.operator.PlaceAffinity],
+) -> Result[(Option[u64], Option[u64]), MoveError] waits {
+    let Some(edge) = affinity else {
+        return Ok((None, None))
+    }
+    if edge.anchor == 0u64 || edge.anchor == place {
+        return Error(AffinityIncompatible)
+    }
+    if edge.kind == RequireSamePackHost {
+        if let Process = room {
+            return Error(AffinityIncompatible)
+        }
+    }
+    let anchor_row = live_place_row(c, db, edge.anchor)?
+    if !is_hard_affinity(edge.kind) {
+        return match anchor_row {
+            Some(a) => Ok((Some(a.kernel.incumbent_node), None)),
+            None => Ok((None, None)),
+        }
+    }
+    let Some(a) = anchor_row else {
+        return Error(AffinityIncompatible)
+    }
+    if !affinity_room_compatible(edge.kind, room, a.room) {
+        return Error(AffinityIncompatible)
+    }
+    if list.len(a.kernel.open_permits) != 0u64 {
+        return Error(Busy)
+    }
+    Ok((None, Some(a.kernel.incumbent_node)))
+}
+
+// True when `partner` is already seated on `target` (with no open permit away) or has an
+// open permit already moving it to `target`.
+fn partner_at_target(partner: PlaceRow, target: u64) -> bool {
+    if partner.kernel.incumbent_node == target && list.len(partner.kernel.open_permits) == 0u64 {
+        return true
+    }
+    if list.len(partner.kernel.open_permits) != 0u64 {
+        for permit in partner.kernel.open_permits {
+            if permit.target_node != target {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+// Check that moving `place` (with `row`) to `target` while `co_moving` moves to `target`
+// in the same atomic commit preserves every live hard affinity edge (outgoing and incoming).
+fn check_move_affinity(
+    c: Control,
+    db: store.Db,
+    place: u64,
+    row: PlaceRow,
+    target: u64,
+    co_moving: List[u64],
+) -> Result[(), MoveError] waits {
+    if let Some(edge) = view row.affinity {
+        if is_hard_affinity(edge.kind) {
+            if edge.anchor == 0u64 || edge.anchor == place {
+                return Error(AffinityIncompatible)
+            }
+            let Some(anchor_row) = live_place_row(c, db, edge.anchor)? else {
+                return Error(AffinityIncompatible)
+            }
+            if !affinity_room_compatible(edge.kind, clone(row.room), clone(anchor_row.room)) {
+                return Error(AffinityIncompatible)
+            }
+            if !std.list.contains(co_moving, edge.anchor)
+                && !partner_at_target(anchor_row, target) {
+                return Error(AffinitySplit)
+            }
+        }
+    }
+    if let Some(deps) = map.get(c.hard_in, place) {
+        for dep in deps {
+            if std.list.contains(co_moving, dep) {
+                continue
+            }
+            let Some(dep_row) = live_place_row(c, db, dep)? else {
+                continue
+            }
+            let Some(dep_edge) = view dep_row.affinity else {
+                continue
+            }
+            if !is_hard_affinity(dep_edge.kind) || dep_edge.anchor != place {
+                continue
+            }
+            if !affinity_room_compatible(dep_edge.kind, clone(dep_row.room), clone(row.room)) {
+                return Error(AffinityIncompatible)
+            }
+            if !partner_at_target(dep_row, target) {
+                return Error(AffinitySplit)
+            }
+        }
+    }
+    Ok(())
+}
+
+// Compute `(preferred_node, required_node)` for a single-Place operator move Placement,
+// vetoing before target selection when moving `place` alone would split a hard edge.
+fn resolve_single_move_affinity(
+    c: Control,
+    db: store.Db,
+    place: u64,
+    row: PlaceRow,
+) -> Result[(Option[u64], Option[u64]), MoveError] waits {
+    let mut required: Option[u64] = None
+    let mut preferred: Option[u64] = None
+    if let Some(edge) = view row.affinity {
+        if is_hard_affinity(edge.kind) {
+            if edge.anchor == 0u64 || edge.anchor == place {
+                return Error(AffinityIncompatible)
+            }
+            let Some(anchor_row) = live_place_row(c, db, edge.anchor)? else {
+                return Error(AffinityIncompatible)
+            }
+            if !affinity_room_compatible(edge.kind, clone(row.room), clone(anchor_row.room)) {
+                return Error(AffinityIncompatible)
+            }
+            let anchor_node = anchor_row.kernel.incumbent_node
+            if anchor_node == row.kernel.incumbent_node
+                && list.len(anchor_row.kernel.open_permits) == 0u64 {
+                return Error(AffinitySplit)
+            }
+            if list.len(anchor_row.kernel.open_permits) != 0u64 {
+                required = Some(anchor_row.kernel.open_permits[0].target_node)
+            } else {
+                required = Some(anchor_node)
+            }
+        } else if let Some(anchor_row) = live_place_row(c, db, edge.anchor)? {
+            preferred = Some(anchor_row.kernel.incumbent_node)
+        }
+    }
+    if let Some(deps) = map.get(c.hard_in, place) {
+        for dep in deps {
+            let Some(dep_row) = live_place_row(c, db, dep)? else {
+                continue
+            }
+            let Some(dep_edge) = view dep_row.affinity else {
+                continue
+            }
+            if !is_hard_affinity(dep_edge.kind) || dep_edge.anchor != place {
+                continue
+            }
+            if !affinity_room_compatible(dep_edge.kind, clone(dep_row.room), clone(row.room)) {
+                return Error(AffinityIncompatible)
+            }
+            let dep_node = dep_row.kernel.incumbent_node
+            if dep_node == row.kernel.incumbent_node
+                && list.len(dep_row.kernel.open_permits) == 0u64 {
+                return Error(AffinitySplit)
+            }
+            let needed = if list.len(dep_row.kernel.open_permits) != 0u64 {
+                dep_row.kernel.open_permits[0].target_node
+            } else {
+                dep_node
+            }
+            if let Some(prev) = required {
+                if prev != needed {
+                    return Error(AffinitySplit)
+                }
+            } else {
+                required = Some(needed)
+            }
+        }
+    }
+    Ok((preferred, required))
+}
+
+// Validate a class child's `PlaceWant` affinity edge on `from`. Returns true if refused.
+fn want_affinity_refused(
+    c: Control,
+    db: store.Db,
+    from: u64,
+    want: platform.operator.PlaceWant,
+) -> Result[bool, MoveError] waits {
+    let Some(edge) = view want.affinity else {
+        return Ok(false)
+    }
+    if edge.anchor == 0u64 || edge.anchor == want.place {
+        return Ok(true)
+    }
+    if !is_hard_affinity(edge.kind) {
+        return Ok(false)
+    }
+    if edge.kind == RequireSamePackHost {
+        if let Process = want.room {
+            return Ok(true)
+        }
+    }
+    let Some(anchor_row) = live_place_row(c, db, edge.anchor)? else {
+        return Ok(true)
+    }
+    if !affinity_room_compatible(edge.kind, clone(want.room), clone(anchor_row.room)) {
+        return Ok(true)
+    }
+    if anchor_row.kernel.incumbent_node != from
+        || list.len(anchor_row.kernel.open_permits) != 0u64 {
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+// The closed connected component of live Places linked to `seed` by hard affinity edges
+// (`RequireSameHost` / `RequireSamePackHost`), sorted in Place order.
+pub fn hard_unit_places(c: Control, db: store.Db, seed: u64) -> Result[List[u64], MoveError] waits {
+    let mut visited: List[u64] = list.new()
+    let mut queue: List[u64] = list.new()
+    if option.is_none(live_place_row(c, db, seed)?) {
+        return Ok(take visited)
+    }
+    list.push(mut visited, seed)
+    list.push(mut queue, seed)
+    let mut head = 0u64
+    while head < list.len(queue) {
+        let cur = queue[head]
+        head += 1u64
+        if let Some(edge) = map.get(c.hard_out, cur) {
+            if !std.list.contains(visited, edge.anchor)
+                && option.is_some(live_place_row(c, db, edge.anchor)?) {
+                list.push(mut visited, edge.anchor)
+                list.push(mut queue, edge.anchor)
+            }
+        }
+        if let Some(deps) = map.get(c.hard_in, cur) {
+            for dep in deps {
+                if !std.list.contains(visited, dep) && option.is_some(live_place_row(c, db, dep)?) {
+                    list.push(mut visited, dep)
+                    list.push(mut queue, dep)
+                }
+            }
+        }
+    }
+    std.list.sort_ordered(mut visited)
+    Ok(take visited)
+}
+
+// Recovery target selection respecting hard co-location edges: hard-affinity Places never
+// silently split onto a different host when a primary target dies; `PreferSameHost`
+// prefers its anchor's host when eligible and falls back to any eligible host.
+fn affinity_recovery_target(
+    c: Control,
+    hub: host_links.HostLinks,
+    db: store.Db,
+    row: PlaceRow,
+) -> Result[Option[u64], MoveError] waits {
+    let primary = row.kernel.open_permits[0]
+    let source = row.kernel.incumbent_node
+    if reachable(hub, primary.target_node) {
+        let Some(member) = host_links.member(hub, primary.target_node) else {
+            return Ok(None)
+        }
+        if member.incarnation != primary.target_incarnation && eligible(c, hub, member.node) {
+            return Ok(Some(member.node))
+        }
+        return Ok(None)
+    }
+    let unit = hard_unit_places(c, db, row.kernel.place_id)?
+    if list.len(unit) > 1u64 {
+        if eligible(c, hub, source) {
+            return Ok(Some(source))
+        }
+        return Ok(None)
+    }
+    let preferred = preferred_anchor_node(c, db, row)?
+    if let Some(other) = destination_prefer(c, hub, source, row.room, preferred) {
+        return Ok(Some(other))
+    }
+    if eligible(c, hub, source) {
+        return Ok(Some(source))
+    }
+    Ok(None)
+}
+
+// Atomically commit a closed set of PlaceRows in one controller Store transaction and
+// update `Control.load`, `Control.pool_members`, hard-affinity indexes and `Control.hot`.
+fn commit_places(
+    mut c: Control,
+    mut db: store.Db,
+    rows: List[(u64, PlaceRow)],
+) -> Result[(), MoveError] waits {
+    let tables = (store.copy_env(c.tables.places), store.copy_env(c.tables.removals))
+    let ran = store.run(
+        mut db,
+        None,
+        (take tables, store.copy_env(rows)),
+        fn(mut tx, e) -> Result[List[(Option[PlaceRow], bool)], store.Error] {
+            let mut prevs: List[(Option[PlaceRow], bool)] = list.new()
+            for entry in e.1 {
+                let ended = option.is_some(store.fetch(tx, e.0.1, entry.0)?)
+                let old: Option[PlaceRow] = if ended {
+                    None
+                } else {
+                    store.fetch(tx, e.0.0, entry.0)?
+                }
+                if !ended {
+                    store.put(mut tx, e.0.0, entry.0, clone(entry.1))?
+                }
+                list.push(mut prevs, (take old, ended))
+            }
+            Ok(take prevs)
+        },
+    )
+        ?=> |_| Storage
+    let Committed(store.Done(value: take prevs, ticket, ..)) = take ran else {
+        return Error(Storage)
+    }
+    let _ = store.durable(mut db, ticket) ?=> |_| Storage
+    let mut i = 0u64
+    for entry in rows {
+        let (old, ended) = clone(prevs[i])
+        if let Some(was) = old {
+            charge(mut c, was, false)
+        }
+        if !ended {
+            charge(mut c, clone(entry.1), true)
+            put_hot_row(mut c, entry.0, clone(entry.1), false)
+            set_sent_at(mut c, entry.0, 0)
+        }
+        i += 1u64
+    }
+    Ok(())
+}
+
+/// Authorize a co-located unit move of `places` to `target`. Refuses before cut if `places`
+/// is empty, names an unknown Place, would split any hard affinity edge, violates
+/// `RequireSamePackHost` Room compatibility, lacks head or capacity for every member, or
+/// if any member already has an open move. All permits commit in one controller transaction.
+pub fn request_co_move(
+    mut c: Control,
+    mut d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    places: List[u64],
+    target: u64,
+) -> Result[List[(u64, fleet_kernel.move_kernel.Id16)], MoveError] waits {
+    let mut unique: List[u64] = list.new()
+    for p in places {
+        if p == 0u64 {
+            return Error(UnknownPlace)
+        }
+        if !std.list.contains(unique, p) {
+            list.push(mut unique, p)
+        }
+    }
+    if list.len(unique) == 0u64 {
+        return Error(InvalidRequest)
+    }
+    std.list.sort_ordered(mut unique)
+    permit_admission(mut c, mut db, hub)?
+    let Some(m) = host_links.member(hub, target) else {
+        return Error(TargetNotServing)
+    }
+    if target == c.me || m.status != Serving {
+        return Error(TargetNotServing)
+    }
+    if host_links.health(hub, target) != Healthy || !host_links.connected(hub, target) {
+        return Error(TargetUnhealthy)
+    }
+    let Some(seen) = fresh_witness(c, hub, target) else {
+        return Error(TargetUnhealthy)
+    }
+    if int.saturating_sub(seen.slots, reserved(c, target)) < list.len(unique) {
+        return Error(TargetFull)
+    }
+    for p in unique {
+        if !load_place(mut c, mut d, db, p)? {
+            return Error(UnknownPlace)
+        }
+        let Some(row) = hot_row(c, p) else {
+            return Error(UnknownPlace)
+        }
+        if list.len(row.kernel.open_permits) != 0u64 || row.kernel.incumbent_node == target {
+            return Error(Busy)
+        }
+        check_move_affinity(c, db, p, row, target, unique)?
+    }
+    for p in unique {
+        if !observe(mut c, mut db, p)? {
+            return Error(NoHead)
+        }
+    }
+    permit_admission(mut c, mut db, hub)?
+    let Some(m2) = host_links.member(hub, target) else {
+        return Error(TargetNotServing)
+    }
+    if target == c.me || m2.status != Serving {
+        return Error(TargetNotServing)
+    }
+    let Some(seen2) = fresh_witness(c, hub, target) else {
+        return Error(TargetUnhealthy)
+    }
+    if int.saturating_sub(seen2.slots, reserved(c, target)) < list.len(unique) {
+        return Error(TargetFull)
+    }
+    let mut prepared: List[(u64, PlaceRow)] = list.new()
+    let mut attempts: List[(u64, fleet_kernel.move_kernel.Id16)] = list.new()
+    for p in unique {
+        let Some(row) = hot_row(c, p) else {
+            return Error(UnknownPlace)
+        }
+        if row.head_store == None {
+            return Error(NoHead)
+        }
+        check_move_affinity(c, db, p, clone(row), target, unique)?
+        let mut admitted = clone(row.kernel)
+        admitted.frozen = false
+        let (
+            take kernel,
+            _,
+        ) = fleet_kernel.move_kernel.step_with(
+            c.policy,
+            take admitted,
+            RequestMove(target, m2.incarnation, row.kernel.desired_generation + 1, 0),
+        )
+        if list.len(kernel.open_permits) != 1 || list.len(row.kernel.open_permits) != 0 {
+            return Error(Busy)
+        }
+        let attempt = kernel.open_permits[0].attempt
+        list.push(
+            mut prepared,
+            (
+                p,
+                PlaceRow(
+                    kernel: take kernel,
+                    head_store: row.head_store,
+                    scope: clone(row.scope),
+                    room: clone(row.room),
+                    affinity: clone(row.affinity),
+                ),
+            ),
+        )
+        list.push(mut attempts, (p, attempt))
+    }
+    commit_places(mut c, mut db, prepared)?
+    Ok(take attempts)
+}
+
+// Drain starts: attempt at most `DRAIN_STARTS` moves per turn from `c.drain_from`,
+// counting every attempt (permitted or refused) so a failing Place does not starve others.
+// A Place with live hard affinity edges (`RequireSameHost` / `RequireSamePackHost`) moves
+// only with its whole hard-affinity unit onto a destination that can seat every member.
+fn drain_start_step(
+    mut c: Control,
+    mut d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+) -> Result[(), MoveError] waits {
+    let mut drain_starts = 0u64
+    for place in ordered_hot_places(c, c.drain_from) {
+        if drain_starts >= DRAIN_STARTS {
+            break
+        }
+        let Some(row) = hot_row(c, place) else {
+            continue
+        }
+        if row.head_store == None || list.len(row.kernel.open_permits) != 0 {
+            continue
+        }
+        let Some(m) = host_links.member(hub, row.kernel.incumbent_node) else {
+            continue
+        }
+        if m.status != Draining {
+            continue
+        }
+        let unit = hard_unit_places(c, db, place)?
+        if list.len(unit) > 1u64 {
+            let Some(target) = destination_for_unit(c, hub, m.node, row.room, list.len(unit)) else {
+                continue
+            }
+            drain_starts += 1
+            c.drain_from = place
+            if let Error(Storage) = request_co_move(mut c, mut d, mut db, hub, unit, target) {
+                return Error(Storage)
+            }
+        } else {
+            let preferred = preferred_anchor_node(c, db, row)?
+            let Some(target) = destination_prefer(c, hub, m.node, row.room, preferred) else {
+                continue
+            }
+            drain_starts += 1
+            c.drain_from = place
+            if let Error(Storage) = request_move(mut c, mut d, mut db, hub, place, target) {
+                return Error(Storage)
+            }
+        }
+    }
+    Ok(())
+}

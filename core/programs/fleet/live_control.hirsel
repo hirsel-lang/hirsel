@@ -20,7 +20,8 @@ pub type PlaceRow: codec + key + send {
     // Codec encoding of the Place's `ScopeSubject`, at most 254 bytes (9431 SPEC §4.1).
     // Fixed at Placement and carried unchanged across moves.
     scope: Option[Bytes],
-    room: runner.ResolvedRoom
+    room: runner.ResolvedRoom,
+    affinity: Option[platform.operator.PlaceAffinity] = None
 }
 
 // Every assigned Place's head is read at this period.
@@ -253,6 +254,8 @@ pub type Control {
     // Each node's share of the live Place rows, kept at every Place-row commit.
     load: Map[u64, NodeLoad],
     pool_members: Map[(u64, runner.PoolId), u64],
+    hard_out: Map[u64, platform.operator.PlaceAffinity],
+    hard_in: Map[u64, List[u64]],
     // The bytes a Place row has for its encoded Room.
     room_bytes: u64,
     score_prefer_ppm: u64,
@@ -342,6 +345,7 @@ fn shift(mut load: Map[u64, NodeLoad], node: u64, by: NodeLoad, up: bool) {
 
 // Add (`up`) or take away one live row's share of each node's counts.
 fn charge(mut c: Control, row: PlaceRow, up: bool) {
+    charge_affinity(mut c, row, up)
     let holder = row.kernel.incumbent_node
     if let Pool(pool) = view row.room {
         let key = (holder, clone(pool))
@@ -760,6 +764,7 @@ fn fixed_control_row_bytes() -> u64 {
         head_store: Some(store.StoreId(hi: 0, lo: 0)),
         scope: Some(take max_scope),
         room: Process,
+        affinity: Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 0u64)),
     )
     // The row's bytes without its Room: `room_bytes` bounds the encoded Room itself.
     let rooms: std.codec.Codec[runner.ResolvedRoom] = std.codec.of()
@@ -860,6 +865,8 @@ pub fn control_open(
         gauge: map.new(),
         load: map.new(),
         pool_members: map.new(),
+        hard_out: map.new(),
+        hard_in: map.new(),
         room_bytes: room - fleet_kernel.move_kernel.collection_bytes(policy),
         score_prefer_ppm: SCORE_ONE,
         score_max_ppm: 2 * SCORE_ONE,
@@ -889,6 +896,9 @@ pub fn control_open(
 pub fn places_open(mut c: Control, mut d: Deliveries, db: store.Db) -> Result[(), MoveError] waits {
     c.hot = map.new()
     c.load = map.new()
+    c.pool_members = map.new()
+    c.hard_out = map.new()
+    c.hard_in = map.new()
     d.hot = map.new()
     d.sent_at = map.new()
     d.moved_at = map.new()
@@ -1109,6 +1119,7 @@ fn head_seen(
                 head_store: Some(id),
                 scope: clone(row.scope),
                 room: clone(row.room),
+                affinity: clone(row.affinity),
             ),
             winner,
         )?
@@ -1195,6 +1206,7 @@ pub fn assign(
             head_store: None,
             scope: None,
             room: Process,
+            affinity: None,
         ),
         None,
     )?
@@ -1262,6 +1274,10 @@ fn prepare_move(
     if !load_place(mut c, mut d, db, place)? {
         return Error(UnknownPlace)
     }
+    let Some(before_row) = hot_row(c, place) else {
+        return Error(UnknownPlace)
+    }
+    check_move_affinity(c, db, place, before_row, target, [place])?
     let Some(m) = host_links.member(hub, target) else {
         return Error(TargetNotServing)
     }
@@ -1286,6 +1302,7 @@ fn prepare_move(
     if row.head_store == None {
         return Error(NoHead)
     }
+    check_move_affinity(c, db, place, clone(row), target, [place])?
     permit_admission(mut c, mut db, hub)?
     let mut admitted = clone(row.kernel)
     admitted.frozen = false
@@ -1305,6 +1322,7 @@ fn prepare_move(
         head_store: row.head_store,
         scope: clone(row.scope),
         room: clone(row.room),
+        affinity: clone(row.affinity),
     ))
 }
 
@@ -1341,24 +1359,13 @@ fn eligible(c: Control, hub: host_links.HostLinks, node: u64) -> bool {
 
 // The contender for an open permit whose primary cannot claim (FLT-2). Every
 // contender's permit expects the same pair, so at most one installs (Rule F1).
-fn recovery_target(c: Control, hub: host_links.HostLinks, row: PlaceRow) -> Option[u64] {
-    let primary = row.kernel.open_permits[0]
-    let source = row.kernel.incumbent_node
-    if reachable(hub, primary.target_node) {
-        // A restarted primary contends once its new incarnation's worker has reported.
-        let member = host_links.member(hub, primary.target_node)?
-        if member.incarnation != primary.target_incarnation && eligible(c, hub, member.node) {
-            return Some(member.node)
-        }
-        return None
-    }
-    if let Some(other) = destination(c, hub, source, row.room) {
-        return Some(other)
-    }
-    if eligible(c, hub, source) {
-        return Some(source)
-    }
-    None
+fn recovery_target(
+    c: Control,
+    hub: host_links.HostLinks,
+    db: store.Db,
+    row: PlaceRow,
+) -> Result[Option[u64], MoveError] waits {
+    affinity_recovery_target(c, hub, db, row)
 }
 
 /// True when `place` is bound to its Store and has no open move.
@@ -1521,6 +1528,7 @@ pub type OperatorAsk: codec + send =
     | RestoreFrom(u64)
     | RevokeInvited(u64)
     | WithdrawInvite(Bytes)
+    | MoveUnit(List[u64], u64)
 
 /// The controller's reply. `DrainAccepted` says only that admission is closed; completion
 /// is read from the record. `StaleController` carries the identity that answered.
@@ -1558,6 +1566,7 @@ pub type OperatorAnswer: codec + send =
     | InvitationWithdrawn
     | InviteRevoked(u64)
     | NotInvited(u64)
+    | UnitMoved(List[(u64, fleet_kernel.move_kernel.Id16)])
 
 /// Answer one operator request. `DrainNode` commits the roster's drain intent before it
 /// answers, and the same request again returns the same receipt. `DrainRecord` answers
@@ -1711,6 +1720,13 @@ pub fn operator(
             None => NoDeploy(place),
         },
         MintInvite(expiry, label) => operator_invite(c, d, mut db, hub, expiry, label),
+        MoveUnit(
+            places,
+            target,
+        ) => match request_co_move(mut c, mut d, mut db, hub, places, target) {
+            Ok(take attempts) => UnitMoved(take attempts),
+            Error(e) => DeployRefused(e),
+        },
     }
 }
 
@@ -1849,7 +1865,7 @@ pub fn control_pump_at(
         set_sent_at(mut c, place, stamp_now)
         let primary = row.kernel.open_permits[0]
         if list.len(row.kernel.open_permits) == 1 {
-            if let Some(target) = recovery_target(c, hub, row) {
+            if let Some(target) = recovery_target(c, hub, db, row)? {
                 let Some(m) = host_links.member(hub, target) else {
                     continue
                 }
@@ -1877,34 +1893,7 @@ pub fn control_pump_at(
             }
         }
     }
-    // Drain starts: attempt at most `DRAIN_STARTS` moves per turn from `c.drain_from`,
-    // counting every attempt (permitted or refused) so a failing Place does not starve others.
-    let mut drain_starts = 0u64
-    for place in ordered_hot_places(c, c.drain_from) {
-        if drain_starts >= DRAIN_STARTS {
-            break
-        }
-        let Some(row) = hot_row(c, place) else {
-            continue
-        }
-        if row.head_store == None || list.len(row.kernel.open_permits) != 0 {
-            continue
-        }
-        let Some(m) = host_links.member(hub, row.kernel.incumbent_node) else {
-            continue
-        }
-        if m.status != Draining {
-            continue
-        }
-        let Some(target) = destination(c, hub, m.node, row.room) else {
-            continue
-        }
-        drain_starts += 1
-        c.drain_from = place
-        if let Error(Storage) = request_move(mut c, mut d, mut db, hub, place, target) {
-            return Error(Storage)
-        }
-    }
+    drain_start_step(mut c, mut d, mut db, hub)?
     // 4. Shared scheduler: cold-head sweep, paged drain pass, and due retained removals.
     sweep_step(mut c, db, now)?
     drain_pass_step(mut c, mut d, db)?

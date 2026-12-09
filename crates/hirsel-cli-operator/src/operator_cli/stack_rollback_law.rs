@@ -161,6 +161,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         classes: vec![],
         assets: None,
         pitr_days: None,
+        affinity: None,
         desired: vec![],
     };
 

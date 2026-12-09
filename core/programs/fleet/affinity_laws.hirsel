@@ -1,0 +1,626 @@
+// Laws of Fleet co-location affinity edges (`PreferSameHost`, `RequireSameHost`,
+// `RequireSamePackHost`, docs/spec/fleet.md FLT-4 "Co-location affinity", G-125 HC-7).
+
+fn affinity_placement(
+    id: u8,
+    place: u64,
+    node: Option[u64],
+    group: String,
+    moving: bool,
+    take room: runner.ResolvedRoom,
+    take affinity: Option[platform.operator.PlaceAffinity],
+) -> platform.operator.Placement {
+    let mut request: Bytes = list.new()
+    list.fill(mut request, 16, id)
+    let allowed: Option[List[u64]] = match node {
+        Some(n) => Some([n]),
+        None => None,
+    }
+    platform.operator.Placement(
+        request: take request,
+        group: clone(group),
+        place,
+        allowed: take allowed,
+        move_existing: moving,
+        room: take room,
+        affinity: take affinity,
+        scope: root_scope(group),
+    )
+}
+
+fn test_scoped_room(label: String) -> runner.ResolvedRoom {
+    let space = runner.OwnerSpace(
+        tenant: "acme",
+        owner: runner.OwnerBirth(hub: ("hub", 1u64), store: (1u64, 2u64)),
+    )
+    let scope = runner.CallScope(
+        class_name: "workers",
+        tag: [1u8, 2u8, 3u8, 4u8, 5u8],
+        fence: list.new(),
+        incarnation: 1u64,
+    )
+    Pool(Scoped(space, scope, Chosen(string.from(label))))
+}
+
+fn genesis_on(mut cl: MoveCluster, clock: Clock, random: Random, place: u64, node: u64) waits {
+    let cfg = lease_directory.DirectoryConfig(
+        partition_id: place,
+        drift_ppm: 200,
+        default_lease_ns: 50000000,
+        max_lease_cap_ns: 60000000000,
+        first_renew_ns: 50000000,
+        wait_unit: Nanoseconds,
+    )
+    if node == 1 {
+        let _ = result
+            .unwrap(live.worker_genesis(mut cl.w1, clock, random, place, cfg, 0u64, 999u64))
+    } else {
+        let _ = result
+            .unwrap(live.worker_genesis(mut cl.w2, clock, random, place, cfg, 0u64, 999u64))
+    }
+}
+
+fn wait_bound(mut cl: MoveCluster, clock: Clock, random: Random, place: u64, node: u64) waits {
+    let start = host.mono_ns(clock)
+    while live.route(cl.control, cl.db, place) != Some((node, 1u64)) {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "affinity law: Place did not bind its genesis head")
+    }
+}
+
+fn wait_settled_on(mut cl: MoveCluster, clock: Clock, random: Random, place: u64, node: u64) waits {
+    let start = host.mono_ns(clock)
+    loop {
+        if let Some((holder, _)) = live.route(cl.control, cl.db, place) {
+            if holder == node && live.settled(cl.control, cl.db, place) {
+                return
+            }
+        }
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "affinity law: Place did not settle on target")
+    }
+}
+
+/// bug: Fleet admits an impossible `RequireSamePackHost` edge across distinct resolved Rooms
+/// (static or scoped `PoolId`) or targeting a `Process` seat, or accepts an invalid anchor.
+/// oracle: G-125 HC-7 and FLT-4 "Co-location affinity". With anchor 1 in `Pool(Static("a"))`
+/// and anchor 2 in `Process` on node 1, Placements requiring `SamePackHost(1)` in
+/// `Pool(Static("b"))`, in a `Scoped` pool, or in `Process` are refused `AffinityIncompatible`
+/// without writing any Place row; `RequireSamePackHost(2)` from a packed Room is refused
+/// `AffinityIncompatible`; self/zero/unknown anchors are refused `AffinityIncompatible`; and a
+/// host `PlaceWant` with an impossible `RequireSamePackHost` edge is refused `AffinityRefused`.
+@test
+fn fleet_affinity_rejects_impossible_same_pack_host(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let room_a: runner.ResolvedRoom = Pool(Static("a"))
+    let room_b: runner.ResolvedRoom = Pool(Static("b"))
+    let scoped_a = test_scoped_room("alpha")
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(1, 1, Some(1), "a", false, clone(room_a), None)),
+    ) else {
+        fail("fixture: anchor 1 did not deploy")
+    }
+    let Deployed(
+        2,
+        7,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(2, 2, Some(2), "p", false, Process, None)),
+    ) else {
+        fail("fixture: process anchor 2 did not deploy")
+    }
+    let before = result.unwrap(live.control_bytes(cl.db, cl.control))
+    let DeployRefused(
+        AffinityIncompatible,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            3,
+            3,
+            None,
+            "b",
+            false,
+            clone(room_b),
+            Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 1)),
+        )),
+    ) else {
+        fail("distinct static Rooms must refuse RequireSamePackHost")
+    }
+    let DeployRefused(
+        AffinityIncompatible,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            4,
+            4,
+            None,
+            "sc",
+            false,
+            clone(scoped_a),
+            Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 1)),
+        )),
+    ) else {
+        fail("scoped vs static Room must refuse RequireSamePackHost")
+    }
+    let DeployRefused(
+        AffinityIncompatible,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            5,
+            5,
+            None,
+            "proc",
+            false,
+            Process,
+            Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 1)),
+        )),
+    ) else {
+        fail("Process subject must refuse RequireSamePackHost")
+    }
+    let DeployRefused(
+        AffinityIncompatible,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            6,
+            6,
+            None,
+            "to-proc",
+            false,
+            clone(room_a),
+            Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 2)),
+        )),
+    ) else {
+        fail("Process anchor must refuse RequireSamePackHost")
+    }
+    let DeployRefused(
+        AffinityIncompatible,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            7,
+            7,
+            None,
+            "self",
+            false,
+            clone(room_a),
+            Some(platform.operator.PlaceAffinity(kind: RequireSameHost, anchor: 7)),
+        )),
+    ) else {
+        fail("self-anchor must refuse AffinityIncompatible")
+    }
+    let DeployRefused(
+        AffinityIncompatible,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            8,
+            8,
+            None,
+            "missing",
+            false,
+            clone(room_a),
+            Some(platform.operator.PlaceAffinity(kind: RequireSameHost, anchor: 999)),
+        )),
+    ) else {
+        fail("unknown hard anchor must refuse AffinityIncompatible")
+    }
+    if result.unwrap(live.control_bytes(cl.db, cl.control)) != before {
+        fail("refused affinity Placements mutated fleet.places")
+    }
+    // Same resolved Room succeeds and automatically binds onto anchor 1's host (node 1).
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            9,
+            9,
+            None,
+            "mate",
+            false,
+            clone(room_a),
+            Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 1)),
+        )),
+    ) else {
+        fail("matching PackHost Room did not deploy onto anchor 1's host")
+    }
+    // A class child want with an impossible `RequireSamePackHost` is refused `AffinityRefused`.
+    let key = want_key(mut cl, random)
+    let mut bad_want = platform.operator.PlaceWant(
+        request: unhex(KID_A),
+        place: KID_A_PLACE,
+        group: "kid-a",
+        group_incarnation: 1,
+        hub: "hub",
+        node: 1,
+        incarnation: 6,
+        stream: ("streams/", 0u64, 1u64),
+        scope: class_scope(),
+        room: clone(room_b),
+        affinity: Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 1)),
+        signature: list.new(),
+    )
+    let mut sig: Bytes = list.with_capacity(64)
+    let _ = result
+        .unwrap(secret.sign(
+        key,
+        Ed25519,
+        random,
+        platform.operator.place_want_message(bad_want),
+        mut sig,
+    ))
+    bad_want.signature = take sig
+    live.queue_want(mut cl.deliveries, cl.control, 1, 6, take bad_want)
+    want_turn(mut cl, clock)
+    let start = host.mono_ns(clock)
+    let mut saw_refusal = false
+    while !saw_refusal {
+        move_step(mut cl, clock, random)
+        for msg in cl.wires1 {
+            if let PlaceRefused(refusal) = msg {
+                if refusal.request == unhex(KID_A) && refusal.why == AffinityRefused {
+                    saw_refusal = true
+                }
+            }
+        }
+        check_time(clock, start, "impossible PlaceWant was not refused AffinityRefused")
+    }
+    move_done(take cl)
+}
+
+/// bug: Normal `FleetMove` silently splits a `RequireSameHost` or `RequireSamePackHost` pair,
+/// or misses a cold dependent after quiescence eviction.
+/// oracle: G-125 HC-7 and FLT-4 "Co-location affinity". Pair (1, 2) has `RequireSameHost(1)`
+/// and pair (3, 4) has `RequireSamePackHost(3)` in the same `Scoped` Room, all on node 1.
+/// Every solo move of 1, 2, 3, or 4 to node 2 (via `request_move`, `PlaceCommand`, or a
+/// partial `MoveUnit`) is refused `AffinitySplit` before cut with byte-identical
+/// `control_bytes` and zero incoming permits on node 2. After evicting Place 2 cold via
+/// `control_settle`, moving anchor 1 alone is still vetoed `AffinitySplit`.
+@test
+fn fleet_move_vetoes_splitting_hard_affinity_pair_before_cut(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    // (a) RequireSameHost pair (1, 2) on node 1, including cold-dependent eviction check.
+    {
+        let mut cl = move_cluster(network, clock, random, tasks)
+        let Deployed(
+            1,
+            6,
+        ) = operator_ask(
+            mut cl,
+            PlaceCommand(affinity_placement(1, 1, Some(1), "a1", false, Process, None)),
+        ) else {
+            fail("fixture: anchor 1 did not deploy")
+        }
+        let Deployed(
+            1,
+            6,
+        ) = operator_ask(
+            mut cl,
+            PlaceCommand(affinity_placement(
+                2,
+                2,
+                None,
+                "b1",
+                false,
+                Process,
+                Some(platform.operator.PlaceAffinity(kind: RequireSameHost, anchor: 1)),
+            )),
+        ) else {
+            fail("fixture: dependent 2 did not deploy")
+        }
+        cl.answer1 = Some(Taken)
+        for p in [1u64, 2u64] {
+            genesis_on(mut cl, clock, random, p, 1)
+            wait_bound(mut cl, clock, random, p, 1)
+        }
+        let before = result.unwrap(live.control_bytes(cl.db, cl.control))
+        let Error(AffinitySplit) = ask_move(mut cl, 2, 2) else {
+            fail("moving RequireSameHost dependent alone was not vetoed")
+        }
+        let Error(AffinitySplit) = ask_move(mut cl, 1, 2) else {
+            fail("moving RequireSameHost anchor alone was not vetoed")
+        }
+        let DeployRefused(
+            AffinitySplit,
+        ) = operator_ask(
+            mut cl,
+            PlaceCommand(affinity_placement(
+                10,
+                2,
+                Some(2),
+                "b1",
+                true,
+                Process,
+                Some(platform.operator.PlaceAffinity(kind: RequireSameHost, anchor: 1)),
+            )),
+        ) else {
+            fail("operator PlaceCommand move splitting RequireSameHost was not vetoed")
+        }
+        if result.unwrap(live.control_bytes(cl.db, cl.control)) != before {
+            fail("vetoed RequireSameHost moves mutated fleet.places")
+        }
+        assert(drain_of(cl, 2).incoming_permits == 0 && drain_of(cl, 1).held == 2)
+        // Wait for Taken outcomes so Place 2 can be evicted cold, then verify cold veto.
+        let start = host.mono_ns(clock)
+        while deploy_outcome(mut cl, 2) != Some(Taken) {
+            move_step(mut cl, clock, random)
+            check_time(clock, start, "fixture: Place 2 delivery was not taken")
+        }
+        live.control_settle(mut cl.control, mut cl.deliveries, cl.root.hub)
+        assert(!map.contains(cl.control.hot, 2u64))
+        let Error(AffinitySplit) = ask_move(mut cl, 1, 2) else {
+            fail("moving anchor 1 while hard dependent 2 is cold was not vetoed")
+        }
+        move_done(take cl)?
+    }
+    // (b) RequireSamePackHost pair (3, 4) in identical ScopedPool on node 1.
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let scoped_room = test_scoped_room("proj-1")
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(3, 3, Some(1), "a2", false, clone(scoped_room), None)),
+    ) else {
+        fail("fixture: pack anchor 3 did not deploy")
+    }
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            4,
+            4,
+            None,
+            "b2",
+            false,
+            clone(scoped_room),
+            Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 3)),
+        )),
+    ) else {
+        fail("fixture: pack dependent 4 did not deploy")
+    }
+    for p in [3u64, 4u64] {
+        genesis_on(mut cl, clock, random, p, 1)
+        wait_bound(mut cl, clock, random, p, 1)
+    }
+    let before = result.unwrap(live.control_bytes(cl.db, cl.control))
+    let Error(AffinitySplit) = ask_move(mut cl, 4, 2) else {
+        fail("moving RequireSamePackHost dependent alone was not vetoed")
+    }
+    let Error(AffinitySplit) = ask_move(mut cl, 3, 2) else {
+        fail("moving RequireSamePackHost anchor alone was not vetoed")
+    }
+    let DeployRefused(AffinitySplit) = operator_ask(mut cl, MoveUnit([3u64], 2)) else {
+        fail("partial MoveUnit omitting hard partner was not vetoed")
+    }
+    if result.unwrap(live.control_bytes(cl.db, cl.control)) != before {
+        fail("vetoed RequireSamePackHost moves mutated fleet.places")
+    }
+    assert(drain_of(cl, 2).incoming_permits == 0 && drain_of(cl, 1).held == 2)
+    move_done(take cl)
+}
+
+/// bug: A co-located hard-affinity pair cannot move together as one unit when destination
+/// capacity allows, or splits under drain when the destination has only one free slot.
+/// oracle: G-125 HC-7 and FLT-4 "Co-location affinity". (a) With node 2 offering 1 slot,
+/// `MoveUnit([1, 2], 2)` refuses `TargetFull` before cut and `DrainNode(1)` leaves both
+/// Places on node 1. (b) With node 2 offering >= 2 slots, `MoveUnit([1, 2], 2)` moves both
+/// Places together to node 2 where both settle; draining node 2 then moves the whole pair
+/// back to node 1 together and completes the drain.
+@test
+fn fleet_co_move_and_drain_keep_hard_affinity_pair_colocated(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let scoped_room = test_scoped_room("proj-co")
+    // (a) Destination capacity 1 cannot host a 2-Place hard unit: refuses without splitting.
+    {
+        let mut tight = move_cluster_offering(network, clock, random, tasks, 1)
+        let Deployed(
+            1,
+            6,
+        ) = operator_ask(
+            mut tight,
+            PlaceCommand(affinity_placement(1, 1, Some(1), "a", false, clone(scoped_room), None)),
+        ) else {
+            fail("fixture: anchor 1 did not deploy")
+        }
+        let Deployed(
+            1,
+            6,
+        ) = operator_ask(
+            mut tight,
+            PlaceCommand(affinity_placement(
+                2,
+                2,
+                None,
+                "b",
+                false,
+                clone(scoped_room),
+                Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 1)),
+            )),
+        ) else {
+            fail("fixture: mate 2 did not deploy")
+        }
+        genesis_on(mut tight, clock, random, 1, 1)
+        genesis_on(mut tight, clock, random, 2, 1)
+        wait_bound(mut tight, clock, random, 1, 1)
+        wait_bound(mut tight, clock, random, 2, 1)
+        let DeployRefused(TargetFull) = operator_ask(mut tight, MoveUnit([1u64, 2u64], 2)) else {
+            fail("MoveUnit with insufficient slots for whole unit did not refuse TargetFull")
+        }
+        let DrainAccepted(_, _) = operator_ask(mut tight, DrainNode(1)) else {
+            fail("fixture: DrainNode(1) was not accepted")
+        }
+        for _ in 0u64 .. 12u64 {
+            move_step(mut tight, clock, random)
+        }
+        let st = drain_of(tight, 1)
+        assert(!st.completed && st.held == 2 && drain_of(tight, 2).incoming_permits == 0)
+        move_done(take tight)?
+    }
+    // (b) With capacity for the whole unit, MoveUnit and DrainNode move the pair together.
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(1, 1, Some(1), "a", false, clone(scoped_room), None)),
+    ) else {
+        fail("fixture: anchor 1 did not deploy")
+    }
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            2,
+            2,
+            None,
+            "b",
+            false,
+            clone(scoped_room),
+            Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 1)),
+        )),
+    ) else {
+        fail("fixture: mate 2 did not deploy")
+    }
+    genesis_on(mut cl, clock, random, 1, 1)
+    genesis_on(mut cl, clock, random, 2, 1)
+    wait_bound(mut cl, clock, random, 1, 1)
+    wait_bound(mut cl, clock, random, 2, 1)
+    let UnitMoved(attempts) = operator_ask(mut cl, MoveUnit([1u64, 2u64], 2)) else {
+        fail("MoveUnit for closed RequireSamePackHost pair was refused")
+    }
+    assert(list.len(attempts) == 2u64)
+    wait_settled_on(mut cl, clock, random, 1, 2)
+    wait_settled_on(mut cl, clock, random, 2, 2)
+    assert(drain_of(cl, 2).held == 2 && drain_of(cl, 1).held == 0)
+    // Draining node 2 moves the hard-affinity pair back to node 1 together.
+    let DrainAccepted(_, _) = operator_ask(mut cl, DrainNode(2)) else {
+        fail("fixture: DrainNode(2) was not accepted")
+    }
+    let start = host.mono_ns(clock)
+    while !drain_of(cl, 2).completed {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "drain did not co-move hard-affinity pair back to node 1")
+    }
+    wait_settled_on(mut cl, clock, random, 1, 1)
+    wait_settled_on(mut cl, clock, random, 2, 1)
+    move_done(take cl)
+}
+
+/// bug: `PreferSameHost` fails to prefer the anchor's host when capacity allows, blocks
+/// placement when capacity forces separation, or blocks moving the anchor.
+/// oracle: G-125 HC-7 and FLT-4 "Co-location affinity". (a) `lowest_score` picks the
+/// preferred anchor host while below `max_ppm` even at higher score, and falls back when the
+/// preferred host reaches `max_ppm`. (b) With node 2 offering 1 slot and holding anchor 1,
+/// placing Place 2 with `PreferSameHost(1)` degrades gracefully to node 1 instead of refusing.
+/// (c) With node 1 holding anchor 1 and free capacity, placing Place 3 with `PreferSameHost(1)`
+/// co-locates on node 1 even though node 2 is empty; moving anchor 1 alone to node 2 then
+/// succeeds because `PreferSameHost` is best-effort.
+@test
+fn fleet_prefer_same_host_prefers_anchor_and_degrades_gracefully(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    // (a) Score ranking with soft anchor preference and graceful fallback above max_ppm.
+    let mut pref_views = law_views((0, 0, 1000), (5, 0, 1000), None)
+    pref_views[1].preferred_anchor = true
+    assert(live.lowest_score(pref_views, 10, 1000000, 2000000) == Some(2u64))
+    let mut full_pref = law_views((2, 0, 1000), (20, 0, 1000), None)
+    full_pref[1].preferred_anchor = true
+    assert(live.lowest_score(full_pref, 10, 1000000, 2000000) == Some(1u64))
+    // (b) Anchor on full node 2 (1 slot): PreferSameHost(1) gracefully lands on node 1.
+    {
+        let mut tight = move_cluster_offering(network, clock, random, tasks, 1)
+        let Deployed(
+            2,
+            7,
+        ) = operator_ask(
+            mut tight,
+            PlaceCommand(affinity_placement(1, 1, Some(2), "a", false, Process, None)),
+        ) else {
+            fail("fixture: anchor 1 did not deploy to node 2")
+        }
+        let Deployed(
+            1,
+            6,
+        ) = operator_ask(
+            mut tight,
+            PlaceCommand(affinity_placement(
+                2,
+                2,
+                None,
+                "soft",
+                false,
+                Process,
+                Some(platform.operator.PlaceAffinity(kind: PreferSameHost, anchor: 1)),
+            )),
+        ) else {
+            fail("PreferSameHost did not degrade gracefully when anchor host was full")
+        }
+        move_done(take tight)?
+    }
+    // (c) Anchor on node 1 with free slots: PreferSameHost(1) co-locates on node 1 even
+    // though node 2 has 0 load, and moving anchor 1 alone to node 2 is NOT blocked.
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(1, 1, Some(1), "a", false, Process, None)),
+    ) else {
+        fail("fixture: anchor 1 did not deploy to node 1")
+    }
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            2,
+            2,
+            None,
+            "soft",
+            false,
+            Process,
+            Some(platform.operator.PlaceAffinity(kind: PreferSameHost, anchor: 1)),
+        )),
+    ) else {
+        fail("PreferSameHost did not co-locate onto anchor 1's host when capacity allowed")
+    }
+    genesis_on(mut cl, clock, random, 1, 1)
+    wait_bound(mut cl, clock, random, 1, 1)
+    let Ok(_) = ask_move(mut cl, 1, 2) else {
+        fail("PreferSameHost blocked moving its anchor")
+    }
+    wait_settled_on(mut cl, clock, random, 1, 2)
+    move_done(take cl)
+}

@@ -467,6 +467,7 @@ fn op_get_await_decision_flattens_plan_drops_uncomputed_and_keeps_u32_numeric() 
             }],
             assets: None,
             pitr_days: None,
+            affinity: None,
         }),
         entries: None,
         incarnation: Some(9),

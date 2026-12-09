@@ -36,6 +36,8 @@ pub type MoveError: codec + key + send =
     | PlacementConflict
     | InvalidRequest
     | DisruptionFrozen
+    | AffinityIncompatible
+    | AffinitySplit
 
 /// What a host's node view says about the Places it runs, carried by its `MoveReport`: per
 /// reason, the Places that stayed awake past their idle deadline (SPEC 9424 §11.9), and the
@@ -658,7 +660,8 @@ pub type ScoreView {
     held: u64,
     wanted_bytes: u64,
     capacity_bytes: u64,
-    shares_pool: bool
+    shares_pool: bool,
+    preferred_anchor: bool
 }
 
 // A member's move score in parts of `SCORE_ONE`: the larger of its wanted bytes against its
@@ -677,14 +680,15 @@ fn move_score(v: ScoreView, host_max: u64) -> u64 noalloc {
     }
 }
 
-/// Below the preferred threshold, reuse the destination Room when possible.
+/// Prefer a soft-affinity anchor host while below `max_ppm`; below the preferred threshold,
+/// reuse the destination Room when possible.
 pub fn lowest_score(
     views: List[ScoreView],
     host_max: u64,
     prefer_ppm: u64,
     max_ppm: u64,
 ) -> Option[u64] {
-    let mut best: Option[(bool, u64, u64)] = None
+    let mut best: Option[(bool, bool, u64, u64)] = None
     for v in views {
         let score = move_score(v, host_max)
         if score >= max_ppm {
@@ -692,7 +696,9 @@ pub fn lowest_score(
         }
         let reuse = v.shares_pool && score < prefer_ppm
         let better = match best {
-            Some((prior, low, at)) => if prior != reuse {
+            Some((prior_pref, prior, low, at)) => if prior_pref != v.preferred_anchor {
+                v.preferred_anchor
+            } else if prior != reuse {
                 reuse
             } else {
                 score < low || (score == low && v.node < at)
@@ -700,21 +706,22 @@ pub fn lowest_score(
             None => true,
         }
         if better {
-            best = Some((reuse, score, v.node))
+            best = Some((v.preferred_anchor, reuse, score, v.node))
         }
     }
     match best {
-        Some((_, _, node)) => Some(node),
+        Some((_, _, _, node)) => Some(node),
         None => None,
     }
 }
 
 // `node`'s score view from the controller's count and its current incarnation's gauge.
-fn score_view(
+fn score_view_prefer(
     c: Control,
     hub: host_links.HostLinks,
     node: u64,
     room: runner.ResolvedRoom,
+    preferred: Option[u64],
 ) -> ScoreView {
     let incarnation = match host_links.member(hub, node) {
         Some(m) => Some(m.incarnation),
@@ -728,15 +735,34 @@ fn score_view(
         Pool(pool) => option.is_some(map.get(c.pool_members, (node, clone(pool)))),
         Process => false,
     }
-    ScoreView(node, held: load_of(c, node).held, wanted_bytes, capacity_bytes, shares_pool)
+    ScoreView(
+        node,
+        held: load_of(c, node).held,
+        wanted_bytes,
+        capacity_bytes,
+        shares_pool,
+        preferred_anchor: preferred == Some(node),
+    )
 }
 
-// The eligible node other than `leaving` with a free slot and the lowest move score.
-fn destination(
+fn score_view(
+    c: Control,
+    hub: host_links.HostLinks,
+    node: u64,
+    room: runner.ResolvedRoom,
+) -> ScoreView {
+    score_view_prefer(c, hub, node, room, None)
+}
+
+// The eligible node other than `leaving` with at least `slots_needed` free slots and the
+// lowest move score, preferring `preferred` when eligible.
+fn destination_for_slots(
     c: Control,
     hub: host_links.HostLinks,
     leaving: u64,
     room: runner.ResolvedRoom,
+    slots_needed: u64,
+    preferred: Option[u64],
 ) -> Option[u64] {
     let mut views: List[ScoreView] = list.new()
     for m in host_links.member_rows(hub) {
@@ -746,9 +772,39 @@ fn destination(
         let Some(seen) = fresh_witness(c, hub, m.node) else {
             continue
         }
-        if int.saturating_sub(seen.slots, reserved(c, m.node)) > 0 {
-            list.push(mut views, score_view(c, hub, m.node, room))
+        if int.saturating_sub(seen.slots, reserved(c, m.node)) >= slots_needed {
+            list.push(mut views, score_view_prefer(c, hub, m.node, room, preferred))
         }
     }
     lowest_score(views, c.place_host_max, c.score_prefer_ppm, c.score_max_ppm)
+}
+
+fn destination_prefer(
+    c: Control,
+    hub: host_links.HostLinks,
+    leaving: u64,
+    room: runner.ResolvedRoom,
+    preferred: Option[u64],
+) -> Option[u64] {
+    destination_for_slots(c, hub, leaving, room, 1u64, preferred)
+}
+
+fn destination_for_unit(
+    c: Control,
+    hub: host_links.HostLinks,
+    leaving: u64,
+    room: runner.ResolvedRoom,
+    slots_needed: u64,
+) -> Option[u64] {
+    destination_for_slots(c, hub, leaving, room, slots_needed, None)
+}
+
+// The eligible node other than `leaving` with a free slot and the lowest move score.
+fn destination(
+    c: Control,
+    hub: host_links.HostLinks,
+    leaving: u64,
+    room: runner.ResolvedRoom,
+) -> Option[u64] {
+    destination_for_slots(c, hub, leaving, room, 1u64, None)
 }

@@ -50,18 +50,39 @@ fn placement_incarnation(c: Control, m: fleet_kernel.roster.Member) -> u64 {
 }
 
 // The allowed host with a free slot and the lowest move score, ties to the lower node
-// (FLT-4 "Destination choice").
+// (FLT-4 "Destination choice"), constrained by any hard affinity (`required`) and softly
+// preferring `preferred` when capacity allows.
 fn placement_target(
     c: Control,
     hub: host_links.HostLinks,
     command: platform.operator.Placement,
     leaving: Option[u64],
     room: runner.ResolvedRoom,
+    preferred: Option[u64],
+    required: Option[u64],
 ) -> Result[(u64, u64), MoveError] {
     let excluded_local = if command.move_existing {
         Some(c.me)
     } else {
         None
+    }
+    if let Some(req) = required {
+        if let Some(nodes) = command.allowed {
+            if !std.list.contains(nodes, req) {
+                return Error(AffinitySplit)
+            }
+        }
+        if leaving == Some(req) {
+            return Error(AffinitySplit)
+        }
+        if excluded_local == Some(req) {
+            return Error(TargetNotServing)
+        }
+        let Some(m) = host_links.member(hub, req) else {
+            return Error(TargetNotServing)
+        }
+        let _ = placement_capacity(c, hub, m)?
+        return Ok((m.node, placement_incarnation(c, m)))
     }
     if let Some(nodes) = command.allowed {
         if list.len(nodes) == 1 {
@@ -89,7 +110,7 @@ fn placement_target(
             }
         }
         if let Ok(_) = placement_capacity(c, hub, m) {
-            list.push(mut views, score_view(c, hub, m.node, room))
+            list.push(mut views, score_view_prefer(c, hub, m.node, room, preferred))
         }
     }
     let Some(
@@ -141,7 +162,7 @@ fn plan_placement(
         let Some(current) = hot_row(c, command.place) else {
             return Error(UnknownPlace)
         }
-        // A move carries the Place's scope unchanged (9431 SPEC §4.1).
+        // A move carries the Place's scope and affinity unchanged (9431 SPEC §4.1, G-125 HC-7).
         match map.get(d.hot, command.place) {
             Some(
                 sent,
@@ -149,12 +170,18 @@ fn plan_placement(
             Some(_) => return Error(PlacementConflict),
             None => return Error(UnknownPlace),
         }
+        if command.affinity != current.affinity {
+            return Error(PlacementConflict)
+        }
+        let (preferred, required) = resolve_single_move_affinity(c, db, command.place, current)?
         let target = placement_target(
             c,
             hub,
             command,
             Some(current.kernel.incumbent_node),
             current.room,
+            preferred,
+            required,
         )?
         let row = prepare_move(mut c, mut d, mut db, hub, command.place, target.0)?
         return Ok(PlacementEdit(row: take row, delivery: None, target))
@@ -167,7 +194,11 @@ fn plan_placement(
         Some(HorizonGroupScope(name, inc)) if name == command.group && inc != 0u64 => (),
         _ => return Error(InvalidRequest),
     }
-    let target = placement_target(c, hub, command, None, command.room)?
+    let (
+        preferred,
+        required,
+    ) = resolve_new_placement_affinity(c, db, command.place, command.room, command.affinity)?
+    let target = placement_target(c, hub, command, None, command.room, preferred, required)?
     let (
         take row,
         take sent,
@@ -181,6 +212,7 @@ fn plan_placement(
         target.1,
         clone(command.scope),
         clone(command.room),
+        clone(command.affinity),
     )?
     Ok(PlacementEdit(row: take row, delivery: Some(take sent), target))
 }
@@ -498,7 +530,11 @@ pub fn round_command[R](
     take reply: R,
 ) -> Result[List[(R, platform.operator.Answer)], MoveError] waits {
     let mut out: List[(R, platform.operator.Answer)] = list.new()
-    if turn_names(round.turn, command.place) {
+    let anchor_staged = match view command.affinity {
+        Some(edge) => turn_names(round.turn, edge.anchor),
+        None => false,
+    }
+    if turn_names(round.turn, command.place) || anchor_staged {
         out = round_close(mut c, mut d, mut db, mut hub, clock, mut round)?
     }
     if let Some(why) = c.unprotected {
@@ -558,6 +594,8 @@ fn placement_result(verdict: Result[(u64, u64), MoveError]) -> platform.operator
         Error(InvalidRequest) => PlacementDenied(InvalidClass, "InvalidRequest"),
         Error(PlacementConflict) => PlacementDenied(ConflictClass, "PlacementConflict"),
         Error(MoveSetting(name)) => PlacementDenied(InvalidClass, clone(name)),
+        Error(AffinityIncompatible) => PlacementDenied(InvalidClass, "AffinityIncompatible"),
+        Error(AffinitySplit) => PlacementDenied(ConflictClass, "AffinitySplit"),
         _ => PlacementDenied(StoreClass, "Storage"),
     }
     result
@@ -734,6 +772,9 @@ fn want_decision(
     if host_place_full(c, reader, snap, queued.from)? {
         return Ok(Some(Refused(Full)))
     }
+    if want_affinity_refused(c, db, queued.from, queued.want)? {
+        return Ok(Some(Refused(AffinityRefused)))
+    }
     Ok(None)
 }
 
@@ -814,6 +855,7 @@ fn want_commit(
         queued.incarnation,
         clone(queued.want.scope),
         clone(queued.want.room),
+        clone(queued.want.affinity),
     )
     let (take row, take sent) = match take prepared {
         Ok(take rows) => take rows,

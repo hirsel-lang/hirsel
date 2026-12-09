@@ -1,0 +1,269 @@
+// Co-location affinity compatibility and seat checks at preview, start, placement and move
+// acceptance (G-125 HC-7, launch.md "Co-location affinity", fleet.md FLT-4).
+//
+// `PreferSameHost` is best-effort and never blocks preview, start, failover or moves.
+// `RequireSameHost` requires co-location with the approved anchor on the same host.
+// `RequireSamePackHost` requires co-location in the same PackHost process, which is
+// impossible for any `Process` seat or across distinct resolved `runner.ResolvedRoom`s.
+// Residency never promises a latency SLO; hardware loss may make a hard edge unavailable.
+pub fn affinity_room_refusal(
+    kind: operator.AffinityKind,
+    subject_room: runner.ResolvedRoom,
+    anchor_room: runner.ResolvedRoom,
+) -> Option[String] {
+    match kind {
+        PreferSameHost | RequireSameHost => None,
+        RequireSamePackHost => match subject_room {
+            Process => Some("require SamePackHost is impossible with a Process seat"),
+            Pool(a) => match anchor_room {
+                Process => Some("require SamePackHost is impossible with a Process seat"),
+                Pool(b) if a == b => None,
+                Pool(
+                    _,
+                ) => Some("require SamePackHost is impossible across distinct resolved Rooms"),
+            },
+        },
+    }
+}
+
+fn affinity_is_hard(kind: operator.AffinityKind) -> bool noalloc {
+    match kind {
+        PreferSameHost => false,
+        RequireSameHost | RequireSamePackHost => true,
+    }
+}
+
+// Preview and registration compatibility check for a group's declared affinity edge.
+fn group_affinity_refusal(
+    h: Host,
+    spec: operator.Registration,
+) -> Option[(operator.Class, String)] waits {
+    let Some(edge) = view spec.affinity else {
+        return None
+    }
+    if edge.anchor == "" || edge.anchor == spec.name {
+        return Some((InvalidClass, "affinity anchor must name another group"))
+    }
+    let anchor_row = match group_row(h, edge.anchor) {
+        Ok(Some(take row)) => take row,
+        Ok(None) => return if affinity_is_hard(edge.kind) {
+            Some((InvalidClass, "affinity anchor group is not registered on this host"))
+        } else {
+            None
+        },
+        Error(_) => return Some((StoreClass, "the catalog could not read the affinity anchor")),
+    }
+    if option.is_some(anchor_row.retiring) {
+        return if affinity_is_hard(edge.kind) {
+            Some((InvalidClass, "affinity anchor group is retiring"))
+        } else {
+            None
+        }
+    }
+    let subject_room = match group_row(h, spec.name) {
+        Ok(Some(existing)) => group_room(spec.name, existing),
+        _ => group_room(spec.name, registered_row(spec, 0u64)),
+    }
+    let anchor_room = group_room(edge.anchor, anchor_row)
+    if let Some(why) = affinity_room_refusal(edge.kind, subject_room, anchor_room) {
+        return Some((InvalidClass, why))
+    }
+    None
+}
+
+// Start-time seat and Room check before waking or launching a serving child.
+fn check_start_affinity(h: Host, name: String, g: GroupRow) -> Result[(), Refused] waits {
+    let Some(edge) = view g.affinity else {
+        return Ok(())
+    }
+    if edge.anchor == "" || edge.anchor == name {
+        return Error(Invalid("affinity anchor must name another group"))
+    }
+    if !affinity_is_hard(edge.kind) {
+        return Ok(())
+    }
+    let Some(anchor_row) = group_row(h, edge.anchor)? else {
+        return Error(Denied("affinity anchor \(edge.anchor) is not registered on this host"))
+    }
+    if option.is_some(anchor_row.retiring) {
+        return Error(Denied("affinity anchor \(edge.anchor) is retiring"))
+    }
+    if option.is_some(fleet_bucket(h)) && option.is_some(group_place(h, name)?) {
+        if option.is_none(group_place(h, edge.anchor)?) {
+            return Error(Denied(
+                "hard co-location anchor \(edge.anchor) is not seated on this host",
+            ))
+        }
+    }
+    if let Some(
+        why,
+    ) = affinity_room_refusal(edge.kind, group_room(name, g), group_room(edge.anchor, anchor_row)) {
+        return Error(Denied(why))
+    }
+    Ok(())
+}
+
+// Transaction-side check when accepting a Fleet assignment or move order on this host.
+fn check_accept_affinity_in_tx(
+    tx: store.Tx,
+    t: Tables,
+    name: String,
+    found: GroupRow,
+) -> Result[(), Refused] {
+    let Some(edge) = view found.affinity else {
+        return Ok(())
+    }
+    if !affinity_is_hard(edge.kind) {
+        return Ok(())
+    }
+    if edge.anchor == "" || edge.anchor == name {
+        return Error(Denied("affinity anchor must name another group"))
+    }
+    let Some(anchor_row) = st(store.fetch(tx, t.groups, edge.anchor))? else {
+        return Error(Denied("affinity anchor \(edge.anchor) is not registered on this host"))
+    }
+    if option.is_some(anchor_row.retiring) {
+        return Error(Denied("affinity anchor \(edge.anchor) is retiring"))
+    }
+    if let Some(
+        why,
+    ) = affinity_room_refusal(
+        edge.kind,
+        group_room(name, found),
+        group_room(edge.anchor, anchor_row),
+    ) {
+        return Error(Denied(why))
+    }
+    Ok(())
+}
+
+// True when `found` carries a hard co-location edge whose anchor is not yet seated on this host.
+// `accept` records the seat (`AcceptedOnly`) without launching the child until its anchor seats.
+fn hard_affinity_anchor_unseated_in_tx(
+    tx: store.Tx,
+    t: Tables,
+    found: GroupRow,
+) -> Result[bool, Refused] {
+    let Some(edge) = view found.affinity else {
+        return Ok(false)
+    }
+    if !affinity_is_hard(edge.kind) {
+        return Ok(false)
+    }
+    Ok(option.is_none(st(store.fetch(tx, t.assignments, edge.anchor))?))
+}
+
+// Resolves a forwarded Placement's affinity edge against the Catalog's anchor group and Room.
+fn stamp_placement_affinity(
+    h: Host,
+    name: String,
+    g: GroupRow,
+    room: runner.ResolvedRoom,
+    given: Option[operator.PlaceAffinity],
+    place: u64,
+) -> Result[Option[operator.PlaceAffinity], (operator.Class, String)] waits {
+    if let Some(edge) = view g.affinity {
+        let anchor_row = match group_row(h, edge.anchor) {
+            Ok(Some(take row)) => take row,
+            Ok(None) => return if affinity_is_hard(edge.kind) {
+                Error((InvalidClass, "affinity anchor group is not registered on this host"))
+            } else {
+                Ok(None)
+            },
+            Error(
+                _,
+            ) => return Error((StoreClass, "the catalog could not read the affinity anchor")),
+        }
+        if option.is_some(anchor_row.retiring) {
+            return if affinity_is_hard(edge.kind) {
+                Error((InvalidClass, "affinity anchor group is retiring"))
+            } else {
+                Ok(None)
+            }
+        }
+        if let Some(
+            why,
+        ) = affinity_room_refusal(edge.kind, clone(room), group_room(edge.anchor, anchor_row)) {
+            return Error((InvalidClass, why))
+        }
+        let anchor_place = match group_place(h, edge.anchor) {
+            Ok(found) => found,
+            Error(
+                _,
+            ) => return Error((StoreClass, "the catalog could not read the affinity anchor")),
+        }
+        return match anchor_place {
+            Some(
+                p,
+            ) if p == 0u64
+                || p == place => Error((InvalidClass, "affinity anchor must name another Place")),
+            Some(p) => Ok(Some(operator.PlaceAffinity(kind: edge.kind, anchor: p))),
+            None => if affinity_is_hard(edge.kind) {
+                Error((DeniedClass, "affinity anchor group has no Fleet Place"))
+            } else {
+                Ok(None)
+            },
+        }
+    }
+    if let Some(edge) = given {
+        if edge.anchor == 0u64 || edge.anchor == place {
+            return Error((InvalidClass, "affinity anchor must name another Place"))
+        }
+        if edge.kind == RequireSamePackHost {
+            if let Process = room {
+                return Error((
+                    InvalidClass,
+                    "require SamePackHost is impossible with a Process seat",
+                ))
+            }
+        }
+        return Ok(Some(edge))
+    }
+    Ok(None)
+}
+
+// Resolves a class child's PlaceWant affinity edge at one snapshot, or refuses impossible
+// hard edges before asking Fleet.
+fn want_affinity_in_snap(
+    h: Host,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    name: String,
+    g: GroupRow,
+    room: runner.ResolvedRoom,
+) -> Result[Option[operator.PlaceAffinity], Refused] waits {
+    let Some(edge) = view g.affinity else {
+        return Ok(None)
+    }
+    if edge.anchor == "" || edge.anchor == name {
+        return Error(Invalid("affinity anchor must name another group"))
+    }
+    let Some(anchor_row) = st(store.get(reader, snap, h.t.groups, edge.anchor))? else {
+        return if affinity_is_hard(edge.kind) {
+            Error(Denied("affinity anchor \(edge.anchor) is not registered on this host"))
+        } else {
+            Ok(None)
+        }
+    }
+    if option.is_some(anchor_row.retiring) {
+        return if affinity_is_hard(edge.kind) {
+            Error(Denied("affinity anchor \(edge.anchor) is retiring"))
+        } else {
+            Ok(None)
+        }
+    }
+    if let Some(
+        why,
+    ) = affinity_room_refusal(edge.kind, clone(room), group_room(edge.anchor, anchor_row)) {
+        return Error(Denied(why))
+    }
+    let anchor_assignment = st(store.get(reader, snap, h.t.assignments, edge.anchor))?
+    match anchor_assignment {
+        Some(a) => Ok(Some(operator.PlaceAffinity(kind: edge.kind, anchor: a.place))),
+        None => if affinity_is_hard(edge.kind) {
+            Error(Denied("affinity anchor group has no Fleet Place"))
+        } else {
+            Ok(None)
+        },
+    }
+}
