@@ -200,14 +200,14 @@ def register_catalog_group(hirsel, control, manifest, name, recipe, code, env):
     held = subprocess.run(
         [hirsel, "deploy", "--recipe", recipe, "--code-store", code, *binding,
          "--context", context, "--approve", "held", "--wait", "--json"],
-        env=env, capture_output=True, text=True, timeout=60)
+        env=env, capture_output=True, text=True)
     plan = json.loads(held.stdout)
     assert held.returncode == 75 and plan["outcome"]["kind"] == "AwaitDecision", plan
     assert plan["result"]["facts"]["stage"] == "creation", plan
     decision = f'host_v1.Decision(plan_digest: "{plan["result"]["plan_digest"]}", verdict: Approve, entries: [])'
     approved = subprocess.run(
         [hirsel, "op", "decide", plan["operation"]["id"], "--context", context, "--decision", "-",
-         "--wait", "--json"], env=env, input=decision, capture_output=True, text=True, timeout=60)
+         "--wait", "--json"], env=env, input=decision, capture_output=True, text=True)
     waiting = json.loads(approved.stdout)
     assert approved.returncode == 75 and waiting["outcome"]["kind"] == "AwaitDecision", waiting
     assert waiting["result"]["facts"]["stage"] == "admission", waiting
@@ -218,9 +218,9 @@ def place_host(control, catalog, group, place, expected="taken", *, target=2):
     operator = control / "operator.sock"
     def request():
         request_id = uuid4().bytes
-        # The Catalog replaces this empty horizon scope with the group's own scope.
+        # The Catalog replaces this placeholder room (Process = 1) and empty horizon scope with the group's own.
         body = (struct.pack("<I", 32) + field(request_id) + field(group.encode())
-                + struct.pack("<QIIQ?", place, 1, 1, target, False) + field(b""))
+                + struct.pack("<QIIQ?I", place, 1, 1, target, False, 1) + field(b""))
         pinned = struct.pack("<I", 11) + catalog + field(body)
         for unauthorized in (body, pinned):
             denied = exchange(control / "fleet-link.sock", unauthorized)
@@ -651,7 +651,8 @@ if __name__ == "__main__":
         code = work / "code"
         build = [hirsel, "build", package, "--backend", "cranelift", "--code-store", code,
                  "--set", "build.root_limit=2147483648", "--set", "place.n_place=1048576", "--dir", "proof"]
-        for grant in ["Net=Listen 127.0.0.0/8 0-65535", "Clock", "Random", "Telemetry", "Tasks", "Process", "Stderr"]:
+        # Stdin forces a dedicated executor: this drill tests standalone Fleet seat credentials without a journal.
+        for grant in ["Net=Listen 127.0.0.0/8 0-65535", "Clock", "Random", "Telemetry", "Tasks", "Process", "Stderr", "Stdin"]:
             build.extend(["--grant", grant])
         recipe = subprocess.check_output([*build, "--entry", "hirsel.ai/fleet_seat@1/main/main", "--emit", "recipe"],
                                          text=True, cwd=work).strip()

@@ -13,7 +13,7 @@ from urllib.request import urlopen
 
 from fleet_deploy_delivery import (
     SeatHandler, address, assignment_key, controlling_host, descendants, enroll_host, place_host, deploy_fixture, link_identity, pin_host,
-    process, redeem_host, release_artifact, seal_writer, serving, submit_fixture, until,
+    process, redeem_host, register_catalog_group, release_artifact, seal_writer, serving, submit_fixture, until,
 )
 from scratch_xdg import scratch_xdg
 from store_object_server import ObjectServer, KEYS
@@ -186,6 +186,7 @@ def run_case(hirsel, work, interrupt_close):
             submit_fixture([str(hirsel), "deploy", "--recipe", recipe, "--code-store", str(code),
                             "--context", str(pin), *binding, "--wait", "--json"],
                            env=env, placed=False)
+            register_catalog_group(hirsel, control, work / f"catalog-{name}", name, recipe, code, env)
 
         def deploy(name, number):
             place_host(control, catalog, name, number)

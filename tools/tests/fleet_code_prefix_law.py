@@ -22,7 +22,8 @@ from operator_fixture import deploy_fixture, pin_host
 from store_object_server import KEYS, ObjectServer
 from fleet_deploy_delivery import (
     SeatHandler, address, assignment_key, controlling_host, enroll_host,
-    link_identity, place_host, process, redeem_host, seal_writer, until, verify_code_closure,
+    link_identity, place_host, process, redeem_host, register_catalog_group, seal_writer, until,
+    verify_code_closure,
 )
 
 
@@ -497,6 +498,7 @@ def law_8c_code_prefix_record(hirsel, work):
         assert not objects.denied, objects.denied
 
         # Seat cp_app at Place 1 so it finishes genesis, then verify v2 upgrade over v1.
+        register_catalog_group(hirsel, control, work / "catalog-cp_app", "cp_app", recipe_v1, code_v1, env)
         place_host(control, catalog, "cp_app", 1)
         before_app = until("cp_app did not open its seat",
                            lambda: (s := status_group("cp_app"))["health"] == "Serving" and s)

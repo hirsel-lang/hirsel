@@ -13,7 +13,7 @@ from urllib.request import urlopen
 
 from fleet_deploy_delivery import (
     SeatHandler, address, assignment_key, controlling_host, deploy_fixture, descendants, enroll_host,
-    link_identity, pin_host, place_host, process, redeem_host, release_artifact, seal_writer, serving,
+    link_identity, pin_host, place_host, process, redeem_host, register_catalog_group, release_artifact, seal_writer, serving,
     submit_fixture, until,
 )
 from fleet_journal_law import build_cell_place, head_frames, kill_child, swap
@@ -187,6 +187,7 @@ def move(hirsel, work, receipt):
         stack.callback(bucket.release.set)
         source, target = hosts
 
+        register_catalog_group(hirsel, control, work / "catalog-web", "web", recipe, code, env)
         place_host(control, catalog, "web", 173)
         opened = until("the source did not serve", lambda: (s := status(source))["health"] == "Serving" and s)
         assert not serving(target.launcher) and status(target)["store_id"] is None
