@@ -1,0 +1,1297 @@
+// -----------------------------------------------------------------------------
+// Group C: Iterative flat-arena RFC 6902 patch_with
+// -----------------------------------------------------------------------------
+
+const NONE_ID: u64 = 0xffffffffffffffffu64
+
+type ArenaNode: plain + send {
+    kind: ValueKind,
+    val_start: u64,
+    val_end: u64,
+    key_start: u64,
+    key_end: u64,
+    has_key: bool,
+    first_child: u64,
+    last_child: u64,
+    next_sibling: u64,
+    child_count: u64
+}
+
+type PatchArena {
+    nodes: List[ArenaNode],
+    text: Bytes,
+    root: u64
+}
+
+type TokenList {
+    data: Bytes,
+    spans: List[(u64, u64)]
+}
+
+/// Applies an RFC 6902 `ops` array to `input`, iteratively in a flat arena.
+/// Borrows both inputs and publishes only a complete new `DeepDocument` (or None if root removed).
+pub fn patch_with(
+    mut t: Traversal,
+    input: DeepDocument,
+    ops: DeepDocument,
+) -> Result[Option[DeepDocument], DeepError] {
+    list.clear(mut t.frames)
+    let result = patch_with_run(mut t, input, ops)
+    list.clear(mut t.frames)
+    take result
+}
+
+fn patch_with_run(
+    mut t: Traversal,
+    input: DeepDocument,
+    ops: DeepDocument,
+) -> Result[Option[DeepDocument], DeepError] {
+    let ops_root = root(ops)
+    if ops.nodes[ops_root.index].kind != JsonArray {
+        return Error(Patch(InvalidPatch))
+    }
+    let mut w = work_budget(t)
+    let mut arena = PatchArena(nodes: list.new(), text: list.new(), root: NONE_ID)
+    let imported = arena_import(mut t, mut w, mut arena, input, root(input), 0)?
+    arena.root = imported
+    let mut ordinal = 0u64
+    let mut op_opt = first_child(ops, ops_root)
+    while let Some(op_id) = op_opt {
+        deep_patch_step(mut t, mut w, mut arena, ops, op_id, ordinal)?
+        ordinal += 1
+        op_opt = next_sibling(ops, ops_root, op_id)
+    }
+    if arena.root == NONE_ID {
+        return Ok(None)
+    }
+    let doc = arena_emit_document(mut t, arena)?
+    Ok(Some(take doc))
+}
+
+fn arena_push_node(
+    mut w: WorkBudget,
+    mut arena: PatchArena,
+    node: ArenaNode,
+) -> Result[u64, DeepError] {
+    let id = list.len(arena.nodes)
+    work_push(mut w, mut arena.nodes, node)?
+    Ok(id)
+}
+
+fn arena_attach_last(mut arena: PatchArena, parent_id: u64, child_id: u64) noalloc {
+    arena.nodes[child_id].next_sibling = NONE_ID
+    let last = arena.nodes[parent_id].last_child
+    if last == NONE_ID {
+        arena.nodes[parent_id].first_child = child_id
+    } else {
+        arena.nodes[last].next_sibling = child_id
+    }
+    arena.nodes[parent_id].last_child = child_id
+    arena.nodes[parent_id].child_count += 1
+}
+
+fn arena_import(
+    mut t: Traversal,
+    mut w: WorkBudget,
+    mut arena: PatchArena,
+    doc: DeepDocument,
+    subroot: NodeId,
+    depth_at: u64,
+) -> Result[u64, DeepError] {
+    list.clear(mut t.frames)
+    let max_depth: u64 = int.widen(t.limits.depth)
+    let end_idx = doc.nodes[subroot.index].subtree_end
+    let mut imported_root = NONE_ID
+    for idx in subroot.index .. end_idx {
+        while list.len(t.frames) != 0 && t.frames[list.len(t.frames) - 1].cursor == idx {
+            let _ = list.pop(mut t.frames)
+        }
+        let src = doc.nodes[idx]
+        if (src.kind == JsonArray || src.kind == JsonObject) && list.len(t.frames) == max_depth {
+            list.clear(mut t.frames)
+            return Error(Depth(depth_at))
+        }
+        let mut key_start = 0u64
+        let mut key_end = 0u64
+        let mut has_key = false
+        if idx > subroot.index && src.key_start < src.key_end {
+            has_key = true
+            key_start = list.len(arena.text)
+            work_decode_into(mut w, mut arena.text, doc.source, src.key_start + 1)?
+            key_end = list.len(arena.text)
+        }
+        let mut val_start = 0u64
+        let mut val_end = 0u64
+        match src.kind {
+            JsonBool => {
+                val_start = if at(doc.source, src.start) == b't' {
+                    1
+                } else {
+                    0
+                }
+            },
+            JsonNumber => {
+                val_start = list.len(arena.text)
+                work_append_bytes(
+                    mut w,
+                    mut arena.text,
+                    list.slice(string.as_bytes(doc.source), src.start, src.end),
+                )?
+                val_end = list.len(arena.text)
+            },
+            JsonString => {
+                val_start = list.len(arena.text)
+                work_decode_into(mut w, mut arena.text, doc.source, src.start + 1)?
+                val_end = list.len(arena.text)
+            },
+            _ => {},
+        }
+        let new_id = arena_push_node(
+            mut w,
+            mut arena,
+            ArenaNode(
+                kind: src.kind,
+                val_start,
+                val_end,
+                key_start,
+                key_end,
+                has_key,
+                first_child: NONE_ID,
+                last_child: NONE_ID,
+                next_sibling: NONE_ID,
+                child_count: 0,
+            ),
+        )?
+        if list.len(t.frames) == 0 {
+            imported_root = new_id
+        } else {
+            let parent_id = t.frames[list.len(t.frames) - 1].start
+            arena_attach_last(mut arena, parent_id, new_id)
+        }
+        if src.kind == JsonArray || src.kind == JsonObject {
+            let _ = list.push_within(
+                mut t.frames,
+                DeepFrame(
+                    kind: 0,
+                    phase: 0,
+                    count: 0,
+                    start: new_id,
+                    cursor: src.subtree_end,
+                    child: 0,
+                ),
+            )
+        }
+    }
+    list.clear(mut t.frames)
+    Ok(imported_root)
+}
+
+fn deep_doc_height(
+    mut t: Traversal,
+    doc: DeepDocument,
+    subroot: NodeId,
+) -> Result[u64, DeepError] noalloc {
+    list.clear(mut t.frames)
+    let end_idx = doc.nodes[subroot.index].subtree_end
+    let mut best = 0u64
+    let mut open = 0u64
+    for idx in subroot.index .. end_idx {
+        while list.len(t.frames) != 0 && t.frames[list.len(t.frames) - 1].cursor == idx {
+            let _ = list.pop(mut t.frames)
+            open -= 1
+        }
+        let kind = doc.nodes[idx].kind
+        if kind == JsonArray || kind == JsonObject {
+            open += 1
+            best = order.max(best, open)
+            if idx + 1 < doc.nodes[idx].subtree_end {
+                if !list.push_within(
+                    mut t.frames,
+                    DeepFrame(
+                        kind: 0,
+                        phase: 0,
+                        count: 0,
+                        start: 0,
+                        cursor: doc.nodes[idx].subtree_end,
+                        child: 0,
+                    ),
+                ) {
+                    list.clear(mut t.frames)
+                    return Error(Depth(0))
+                }
+            } else {
+                open -= 1
+            }
+        }
+    }
+    list.clear(mut t.frames)
+    Ok(best)
+}
+
+fn arena_height(mut t: Traversal, arena: PatchArena, node_id: u64) -> u64 noalloc {
+    list.clear(mut t.frames)
+    let root_kind = arena.nodes[node_id].kind
+    if root_kind != JsonArray && root_kind != JsonObject {
+        return 0
+    }
+    let first = arena.nodes[node_id].first_child
+    if first == NONE_ID {
+        return 1
+    }
+    let mut best = 1u64
+    let _ = list.push_within(
+        mut t.frames,
+        DeepFrame(kind: 0, phase: 0, count: 0, start: node_id, cursor: first, child: 0),
+    )
+    while list.len(t.frames) != 0 {
+        let top = list.len(t.frames) - 1
+        let child = t.frames[top].cursor
+        if child == NONE_ID {
+            let _ = list.pop(mut t.frames)
+            continue
+        }
+        t.frames[top].cursor = arena.nodes[child].next_sibling
+        let kind = arena.nodes[child].kind
+        if kind == JsonArray || kind == JsonObject {
+            let depth = list.len(t.frames) + 1
+            best = order.max(best, depth)
+            let sub = arena.nodes[child].first_child
+            if sub != NONE_ID {
+                let _ = list.push_within(
+                    mut t.frames,
+                    DeepFrame(kind: 0, phase: 0, count: 0, start: child, cursor: sub, child: 0),
+                )
+            }
+        }
+    }
+    best
+}
+
+fn arena_copy(
+    mut t: Traversal,
+    mut w: WorkBudget,
+    mut arena: PatchArena,
+    src_root: u64,
+) -> Result[u64, DeepError] {
+    list.clear(mut t.frames)
+    let first_copy = arena_clone_node(mut w, mut arena, src_root, false)?
+    let first_child = arena.nodes[src_root].first_child
+    if first_child == NONE_ID {
+        return Ok(first_copy)
+    }
+    let _ = list.push_within(
+        mut t.frames,
+        DeepFrame(kind: 0, phase: 0, count: 0, start: first_copy, cursor: first_child, child: 0),
+    )
+    while list.len(t.frames) != 0 {
+        let top = list.len(t.frames) - 1
+        let src_child = t.frames[top].cursor
+        if src_child == NONE_ID {
+            let _ = list.pop(mut t.frames)
+            continue
+        }
+        let dst_parent = t.frames[top].start
+        t.frames[top].cursor = arena.nodes[src_child].next_sibling
+        let dst_child = arena_clone_node(
+            mut w,
+            mut arena,
+            src_child,
+            arena.nodes[src_child].has_key,
+        )?
+        arena_attach_last(mut arena, dst_parent, dst_child)
+        let sub = arena.nodes[src_child].first_child
+        if sub != NONE_ID {
+            let _ = list.push_within(
+                mut t.frames,
+                DeepFrame(kind: 0, phase: 0, count: 0, start: dst_child, cursor: sub, child: 0),
+            )
+        }
+    }
+    list.clear(mut t.frames)
+    Ok(first_copy)
+}
+
+fn arena_clone_node(
+    mut w: WorkBudget,
+    mut arena: PatchArena,
+    src_id: u64,
+    keep_key: bool,
+) -> Result[u64, DeepError] {
+    let src = arena.nodes[src_id]
+    // Values and keys in arena.text are immutable once appended, so clones share spans safely.
+    arena_push_node(
+        mut w,
+        mut arena,
+        ArenaNode(
+            kind: src.kind,
+            val_start: src.val_start,
+            val_end: src.val_end,
+            key_start: if keep_key {
+                src.key_start
+            } else {
+                0
+            },
+            key_end: if keep_key {
+                src.key_end
+            } else {
+                0
+            },
+            has_key: keep_key,
+            first_child: NONE_ID,
+            last_child: NONE_ID,
+            next_sibling: NONE_ID,
+            child_count: 0,
+        ),
+    )
+}
+
+fn arena_text_view(arena: PatchArena, start: u64, end: u64) -> View[String] in arena noalloc {
+    match string.view_utf8(list.slice(arena.text, start, end)) {
+        Some(v) => v,
+        None => fail("patch arena text is UTF-8"),
+    }
+}
+
+fn token_at(tokens: TokenList, i: u64) -> View[String] in tokens noalloc {
+    let (lo, hi) = tokens.spans[i]
+    match string.view_utf8(list.slice(tokens.data, lo, hi)) {
+        Some(v) => v,
+        None => fail("pointer token is UTF-8"),
+    }
+}
+
+fn token_list_release(mut w: WorkBudget, tokens: TokenList) noalloc {
+    work_release_seq(mut w, tokens.data)
+    work_release_seq(mut w, tokens.spans)
+}
+
+fn deep_doc_decode_str(
+    mut w: WorkBudget,
+    doc: DeepDocument,
+    start_quote: u64,
+) -> Result[Bytes, DeepError] {
+    let mut buf: Bytes = list.new()
+    work_decode_into(mut w, mut buf, doc.source, start_quote + 1)?
+    Ok(take buf)
+}
+
+fn deep_op_required(
+    mut w: WorkBudget,
+    ops: DeepDocument,
+    op_id: NodeId,
+    name: String,
+    ordinal: u64,
+) -> Result[NodeId, DeepError] {
+    let mut found: Option[NodeId] = None
+    let mut child_opt = first_child(ops, op_id)
+    let mut scratch: Bytes = list.new()
+    while let Some(child) = child_opt {
+        let node = ops.nodes[child.index]
+        list.clear(mut scratch)
+        work_decode_into(mut w, mut scratch, ops.source, node.key_start + 1)?
+        if list.compare_bytes(scratch, string.as_bytes(name)) == Equal {
+            if option.is_some(found) {
+                work_release_seq(mut w, scratch)
+                return Error(Patch(InvalidOperation(ordinal)))
+            }
+            found = Some(child)
+        }
+        child_opt = next_sibling(ops, op_id, child)
+    }
+    work_release_seq(mut w, scratch)
+    match found {
+        Some(id) => Ok(id),
+        None => Error(Patch(InvalidOperation(ordinal))),
+    }
+}
+
+fn deep_parse_tokens(mut w: WorkBudget, s: String, ordinal: u64) -> Result[TokenList, DeepError] {
+    let mut data: Bytes = list.new()
+    let mut spans: List[(u64, u64)] = list.new()
+    let n = string.byte_len(s)
+    if n == 0 {
+        return Ok(TokenList(data: take data, spans: take spans))
+    }
+    if at(s, 0) != b'/' {
+        return Error(Patch(InvalidPointer(ordinal)))
+    }
+    let mut start = 1u64
+    loop {
+        let end = match string.find(s, start, "/") {
+            Some(i) => i,
+            None => n,
+        }
+        let lo = list.len(data)
+        let seg = string.slice(s, start, end)
+        let mut p = 0u64
+        let seg_len = string.byte_len(seg)
+        while let Some(t_at) = string.find(seg, p, "~") {
+            work_append_bytes(mut w, mut data, list.slice(string.as_bytes(seg), p, t_at))?
+            match at(seg, t_at + 1) {
+                b'0' => work_push(mut w, mut data, b'~')?,
+                b'1' => work_push(mut w, mut data, b'/')?,
+                _ => {
+                    work_release_seq(mut w, data)
+                    work_release_seq(mut w, spans)
+                    return Error(Patch(InvalidPointer(ordinal)))
+                },
+            }
+            p = t_at + 2
+        }
+        work_append_bytes(mut w, mut data, list.slice(string.as_bytes(seg), p, seg_len))?
+        let hi = list.len(data)
+        work_push(mut w, mut spans, (lo, hi))?
+        if end == n {
+            return Ok(TokenList(data: take data, spans: take spans))
+        }
+        start = end + 1
+    }
+}
+
+fn deep_op_path(
+    mut w: WorkBudget,
+    ops: DeepDocument,
+    op_id: NodeId,
+    field: String,
+    ordinal: u64,
+) -> Result[TokenList, DeepError] {
+    let id = deep_op_required(mut w, ops, op_id, field, ordinal)?
+    let node = ops.nodes[id.index]
+    if node.kind != JsonString {
+        return Error(Patch(InvalidOperation(ordinal)))
+    }
+    let raw_bytes = deep_doc_decode_str(mut w, ops, node.start)?
+    let text = match string.view_utf8(raw_bytes) {
+        Some(v) => v,
+        None => fail("decoded JSON string is UTF-8"),
+    }
+    let parsed = deep_parse_tokens(mut w, text, ordinal)
+    work_release_seq(mut w, raw_bytes)
+    take parsed
+}
+
+fn deep_tokens_prefix(from: TokenList, path: TokenList) -> bool noalloc {
+    if list.len(from.spans) > list.len(path.spans) {
+        return false
+    }
+    for i in 0 .. list.len(from.spans) {
+        if token_at(from, i) != token_at(path, i) {
+            return false
+        }
+    }
+    true
+}
+
+fn arena_find_member(
+    arena: PatchArena,
+    obj_id: u64,
+    key: String,
+    ordinal: u64,
+) -> Result[Option[(u64, u64)], DeepError] noalloc {
+    let mut found: Option[(u64, u64)] = None
+    let mut prev = NONE_ID
+    let mut cur = arena.nodes[obj_id].first_child
+    while cur != NONE_ID {
+        let node = arena.nodes[cur]
+        if arena_text_view(arena, node.key_start, node.key_end) == key {
+            if option.is_some(found) {
+                return Error(Patch(MissingTarget(ordinal)))
+            }
+            found = Some((prev, cur))
+        }
+        prev = cur
+        cur = node.next_sibling
+    }
+    Ok(found)
+}
+
+fn arena_array_at(arena: PatchArena, arr_id: u64, index: u64) -> (u64, u64) noalloc {
+    let mut prev = NONE_ID
+    let mut cur = arena.nodes[arr_id].first_child
+    for _ in 0 .. index {
+        prev = cur
+        cur = arena.nodes[cur].next_sibling
+    }
+    (prev, cur)
+}
+
+fn arena_lookup(
+    arena: PatchArena,
+    tokens: TokenList,
+    count: u64,
+    ordinal: u64,
+) -> Result[u64, DeepError] noalloc {
+    let mut cur = arena.root
+    for i in 0 .. count {
+        let token = token_at(tokens, i)
+        match arena.nodes[cur].kind {
+            JsonObject => match arena_find_member(arena, cur, token, ordinal)? {
+                Some((_, child)) => {
+                    cur = child
+                },
+                None => return Error(Patch(MissingTarget(ordinal))),
+            },
+            JsonArray => {
+                let idx = patch_index(token, arena.nodes[cur].child_count, false, ordinal) ?=> Patch
+                let (_, child) = arena_array_at(arena, cur, idx)
+                cur = child
+            },
+            _ => return Error(Patch(MissingTarget(ordinal))),
+        }
+    }
+    Ok(cur)
+}
+
+fn arena_detach(mut arena: PatchArena, parent_id: u64, prev_id: u64, child_id: u64) noalloc {
+    let next = arena.nodes[child_id].next_sibling
+    if prev_id == NONE_ID {
+        arena.nodes[parent_id].first_child = next
+    } else {
+        arena.nodes[prev_id].next_sibling = next
+    }
+    if arena.nodes[parent_id].last_child == child_id {
+        arena.nodes[parent_id].last_child = prev_id
+    }
+    arena.nodes[parent_id].child_count -= 1
+    arena.nodes[child_id].next_sibling = NONE_ID
+}
+
+fn arena_replace_child(
+    mut arena: PatchArena,
+    parent_id: u64,
+    prev_id: u64,
+    old_id: u64,
+    new_id: u64,
+) noalloc {
+    let next = arena.nodes[old_id].next_sibling
+    arena.nodes[new_id].next_sibling = next
+    if prev_id == NONE_ID {
+        arena.nodes[parent_id].first_child = new_id
+    } else {
+        arena.nodes[prev_id].next_sibling = new_id
+    }
+    if arena.nodes[parent_id].last_child == old_id {
+        arena.nodes[parent_id].last_child = new_id
+    }
+}
+
+fn arena_insert_before(
+    mut arena: PatchArena,
+    parent_id: u64,
+    prev_id: u64,
+    next_id: u64,
+    new_id: u64,
+) noalloc {
+    arena.nodes[new_id].next_sibling = next_id
+    if prev_id == NONE_ID {
+        arena.nodes[parent_id].first_child = new_id
+    } else {
+        arena.nodes[prev_id].next_sibling = new_id
+    }
+    if next_id == NONE_ID {
+        arena.nodes[parent_id].last_child = new_id
+    }
+    arena.nodes[parent_id].child_count += 1
+}
+
+fn arena_remove_at(
+    mut arena: PatchArena,
+    tokens: TokenList,
+    ordinal: u64,
+) -> Result[u64, DeepError] noalloc {
+    let n = list.len(tokens.spans)
+    let parent = arena_lookup(arena, tokens, n - 1, ordinal)?
+    let last = token_at(tokens, n - 1)
+    match arena.nodes[parent].kind {
+        JsonObject => match arena_find_member(arena, parent, last, ordinal)? {
+            Some((prev, child)) => {
+                arena_detach(mut arena, parent, prev, child)
+                Ok(child)
+            },
+            None => Error(Patch(MissingTarget(ordinal))),
+        },
+        JsonArray => {
+            let idx = patch_index(last, arena.nodes[parent].child_count, false, ordinal) ?=> Patch
+            let (prev, child) = arena_array_at(arena, parent, idx)
+            arena_detach(mut arena, parent, prev, child)
+            Ok(child)
+        },
+        _ => Error(Patch(MissingTarget(ordinal))),
+    }
+}
+
+fn arena_put_node(
+    mut w: WorkBudget,
+    mut arena: PatchArena,
+    tokens: TokenList,
+    node_id: u64,
+    height: u64,
+    max_depth: u64,
+    add: bool,
+    ordinal: u64,
+) -> Result[(), DeepError] {
+    let n = list.len(tokens.spans)
+    if work_checked_add(n, height)? > max_depth {
+        return Error(Depth(ordinal))
+    }
+    if n == 0 {
+        arena.nodes[node_id].has_key = false
+        arena.nodes[node_id].key_start = 0
+        arena.nodes[node_id].key_end = 0
+        arena.nodes[node_id].next_sibling = NONE_ID
+        arena.root = node_id
+        return Ok(())
+    }
+    let parent = arena_lookup(arena, tokens, n - 1, ordinal)?
+    let last = token_at(tokens, n - 1)
+    match arena.nodes[parent].kind {
+        JsonObject => {
+            let key_start = list.len(arena.text)
+            work_append_bytes(mut w, mut arena.text, string.as_bytes(last))?
+            let key_end = list.len(arena.text)
+            arena.nodes[node_id].has_key = true
+            arena.nodes[node_id].key_start = key_start
+            arena.nodes[node_id].key_end = key_end
+            match arena_find_member(arena, parent, last, ordinal)? {
+                Some((prev, old)) => arena_replace_child(mut arena, parent, prev, old, node_id),
+                None => {
+                    if !add {
+                        return Error(Patch(MissingTarget(ordinal)))
+                    }
+                    arena_attach_last(mut arena, parent, node_id)
+                },
+            }
+            Ok(())
+        },
+        JsonArray => {
+            arena.nodes[node_id].has_key = false
+            arena.nodes[node_id].key_start = 0
+            arena.nodes[node_id].key_end = 0
+            let idx = patch_index(last, arena.nodes[parent].child_count, add, ordinal) ?=> Patch
+            let (prev, cur) = arena_array_at(arena, parent, idx)
+            if add {
+                arena_insert_before(mut arena, parent, prev, cur, node_id)
+            } else {
+                arena_replace_child(mut arena, parent, prev, cur, node_id)
+            }
+            Ok(())
+        },
+        _ => Error(Patch(MissingTarget(ordinal))),
+    }
+}
+
+fn deep_patch_step(
+    mut t: Traversal,
+    mut w: WorkBudget,
+    mut arena: PatchArena,
+    ops: DeepDocument,
+    op_id: NodeId,
+    ordinal: u64,
+) -> Result[(), DeepError] {
+    if ops.nodes[op_id.index].kind != JsonObject {
+        return Error(Patch(InvalidOperation(ordinal)))
+    }
+    let name_id = deep_op_required(mut w, ops, op_id, "op", ordinal)?
+    if ops.nodes[name_id.index].kind != JsonString {
+        return Error(Patch(InvalidOperation(ordinal)))
+    }
+    let name_bytes = deep_doc_decode_str(mut w, ops, ops.nodes[name_id.index].start)?
+    let path = deep_op_path(mut w, ops, op_id, "path", ordinal)
+    let action_text = match string.view_utf8(name_bytes) {
+        Some(v) => v,
+        None => fail("decoded op name is UTF-8"),
+    }
+    let max_depth: u64 = int.widen(t.limits.depth)
+    let res = match take path {
+        Ok(take tokens) => {
+            let step = deep_patch_apply(
+                mut t,
+                mut w,
+                mut arena,
+                ops,
+                op_id,
+                action_text,
+                tokens,
+                max_depth,
+                ordinal,
+            )
+            token_list_release(mut w, tokens)
+            step
+        },
+        Error(take e) => Error(take e),
+    }
+    work_release_seq(mut w, name_bytes)
+    res
+}
+
+fn deep_patch_apply(
+    mut t: Traversal,
+    mut w: WorkBudget,
+    mut arena: PatchArena,
+    ops: DeepDocument,
+    op_id: NodeId,
+    action: String,
+    tokens: TokenList,
+    max_depth: u64,
+    ordinal: u64,
+) -> Result[(), DeepError] {
+    let path_len = list.len(tokens.spans)
+    if path_len == 0 {
+        if action == "add" {
+            let val_id = deep_op_required(mut w, ops, op_id, "value", ordinal)?
+            let h = deep_doc_height(mut t, ops, val_id)?
+            if h > max_depth {
+                return Error(Depth(ordinal))
+            }
+            let imported = arena_import(mut t, mut w, mut arena, ops, val_id, ordinal)?
+            arena.root = imported
+            return Ok(())
+        }
+        if action == "remove" {
+            if arena.root != NONE_ID {
+                arena.root = NONE_ID
+                return Ok(())
+            }
+            return Error(Patch(MissingTarget(ordinal)))
+        }
+    }
+    if arena.root == NONE_ID {
+        return Error(Patch(MissingTarget(ordinal)))
+    }
+    if action == "add" || action == "replace" {
+        let val_id = deep_op_required(mut w, ops, op_id, "value", ordinal)?
+        let h = deep_doc_height(mut t, ops, val_id)?
+        if work_checked_add(path_len, h)? > max_depth {
+            return Error(Depth(ordinal))
+        }
+        let imported = arena_import(mut t, mut w, mut arena, ops, val_id, ordinal)?
+        return arena_put_node(
+            mut w,
+            mut arena,
+            tokens,
+            imported,
+            h,
+            max_depth,
+            action == "add",
+            ordinal,
+        )
+    }
+    if action == "remove" {
+        let _ = arena_remove_at(mut arena, tokens, ordinal)?
+        return Ok(())
+    }
+    if action == "test" {
+        let expected = deep_op_required(mut w, ops, op_id, "value", ordinal)?
+        let target = arena_lookup(arena, tokens, path_len, ordinal)?
+        if !arena_equal_deep(mut t, mut w, arena, target, ops, expected)? {
+            return Error(Patch(TestFailed(ordinal)))
+        }
+        return Ok(())
+    }
+    if action != "copy" && action != "move" {
+        return Error(Patch(InvalidOperation(ordinal)))
+    }
+    let from = deep_op_path(mut w, ops, op_id, "from", ordinal)?
+    let res = if action == "copy" {
+        let src_result = arena_lookup(arena, from, list.len(from.spans), ordinal)
+        match src_result {
+            Ok(src_id) => {
+                let h = arena_height(mut t, arena, src_id)
+                if work_checked_add(path_len, h)? > max_depth {
+                    Error(Depth(ordinal))
+                } else {
+                    match arena_copy(mut t, mut w, mut arena, src_id) {
+                        Ok(
+                            copied,
+                        ) => arena_put_node(
+                            mut w,
+                            mut arena,
+                            tokens,
+                            copied,
+                            h,
+                            max_depth,
+                            true,
+                            ordinal,
+                        ),
+                        Error(take e) => Error(take e),
+                    }
+                }
+            },
+            Error(take e) => Error(take e),
+        }
+    } else if deep_tokens_prefix(from, tokens) {
+        if list.len(from.spans) < path_len {
+            Error(Patch(MoveIntoChild(ordinal)))
+        } else {
+            match arena_lookup(arena, from, list.len(from.spans), ordinal) {
+                Ok(_) => Ok(()),
+                Error(take e) => Error(take e),
+            }
+        }
+    } else {
+        match arena_remove_at(mut arena, from, ordinal) {
+            Ok(moved) => {
+                let h = arena_height(mut t, arena, moved)
+                arena_put_node(mut w, mut arena, tokens, moved, h, max_depth, true, ordinal)
+            },
+            Error(take e) => Error(take e),
+        }
+    }
+    token_list_release(mut w, from)
+    res
+}
+
+fn arena_equal_deep(
+    mut t: Traversal,
+    mut w: WorkBudget,
+    arena: PatchArena,
+    a_root: u64,
+    ops: DeepDocument,
+    b_root: NodeId,
+) -> Result[bool, DeepError] {
+    let mut stack: List[(u64, u64)] = list.new()
+    let mut scratch: Bytes = list.new()
+    let mut eq = true
+    let push_res = work_push(mut w, mut stack, (a_root, b_root.index))
+    if let Error(take e) = take push_res {
+        work_release_seq(mut w, stack)
+        return Error(take e)
+    }
+    while let Some((a_id, b_idx)) = list.pop(mut stack) {
+        let a = arena.nodes[a_id]
+        let b = ops.nodes[b_idx]
+        if a.kind != b.kind {
+            eq = false
+            break
+        }
+        match a.kind {
+            JsonNull => {},
+            JsonBool => {
+                let b_true = at(ops.source, b.start) == b't'
+                if (a.val_start != 0) != b_true {
+                    eq = false
+                    break
+                }
+            },
+            JsonNumber => {
+                let a_num = arena_text_view(arena, a.val_start, a.val_end)
+                let b_num = string.slice(ops.source, b.start, b.end)
+                if !patch_number_equal(a_num, b_num) {
+                    eq = false
+                    break
+                }
+            },
+            JsonString => {
+                list.clear(mut scratch)
+                if let Error(
+                    take e,
+                ) = work_decode_into(mut w, mut scratch, ops.source, b.start + 1) {
+                    work_release_seq(mut w, scratch)
+                    work_release_seq(mut w, stack)
+                    return Error(take e)
+                }
+                let a_str = list.slice(arena.text, a.val_start, a.val_end)
+                if list.compare_bytes(a_str, scratch) != Equal {
+                    eq = false
+                    break
+                }
+            },
+            JsonArray => {
+                let mut b_count = 0u64
+                let mut bc = first_child(ops, NodeId(index: b_idx))
+                while let Some(c) = bc {
+                    b_count += 1
+                    bc = next_sibling(ops, NodeId(index: b_idx), c)
+                }
+                if a.child_count != b_count {
+                    eq = false
+                    break
+                }
+                let mut ac = a.first_child
+                let mut b_cur = first_child(ops, NodeId(index: b_idx))
+                while ac != NONE_ID {
+                    let Some(bc_id) = b_cur else {
+                        eq = false
+                        break
+                    }
+                    if let Error(take e) = work_push(mut w, mut stack, (ac, bc_id.index)) {
+                        work_release_seq(mut w, scratch)
+                        work_release_seq(mut w, stack)
+                        return Error(take e)
+                    }
+                    ac = arena.nodes[ac].next_sibling
+                    b_cur = next_sibling(ops, NodeId(index: b_idx), bc_id)
+                }
+                if !eq {
+                    break
+                }
+            },
+            JsonObject => {
+                let mut b_count = 0u64
+                let mut bc = first_child(ops, NodeId(index: b_idx))
+                while let Some(c) = bc {
+                    b_count += 1
+                    bc = next_sibling(ops, NodeId(index: b_idx), c)
+                }
+                if a.child_count != b_count {
+                    eq = false
+                    break
+                }
+                if a.child_count == 0 {
+                    continue
+                }
+                if a.child_count == 1 {
+                    let ac = a.first_child
+                    let Some(bc_id) = first_child(ops, NodeId(index: b_idx)) else {
+                        eq = false
+                        break
+                    }
+                    list.clear(mut scratch)
+                    if let Error(
+                        take e,
+                    ) = work_decode_into(
+                        mut w,
+                        mut scratch,
+                        ops.source,
+                        ops.nodes[bc_id.index].key_start + 1,
+                    ) {
+                        work_release_seq(mut w, scratch)
+                        work_release_seq(mut w, stack)
+                        return Error(take e)
+                    }
+                    let a_key = list.slice(
+                        arena.text,
+                        arena.nodes[ac].key_start,
+                        arena.nodes[ac].key_end,
+                    )
+                    if list.compare_bytes(a_key, scratch) != Equal {
+                        eq = false
+                        break
+                    }
+                    if let Error(take e) = work_push(mut w, mut stack, (ac, bc_id.index)) {
+                        work_release_seq(mut w, scratch)
+                        work_release_seq(mut w, stack)
+                        return Error(take e)
+                    }
+                    continue
+                }
+                let mut b_map = deep_key_map_new()
+                let mut dup = false
+                let mut b_cur = first_child(ops, NodeId(index: b_idx))
+                while let Some(bc_id) = b_cur {
+                    list.clear(mut scratch)
+                    if let Error(
+                        take e,
+                    ) = work_decode_into(
+                        mut w,
+                        mut scratch,
+                        ops.source,
+                        ops.nodes[bc_id.index].key_start + 1,
+                    ) {
+                        deep_key_map_release(mut w, b_map)
+                        work_release_seq(mut w, scratch)
+                        work_release_seq(mut w, stack)
+                        return Error(take e)
+                    }
+                    let key_view = match string.view_utf8(scratch) {
+                        Some(v) => v,
+                        None => fail("decoded key is UTF-8"),
+                    }
+                    match deep_key_map_insert(mut w, mut b_map, key_view, bc_id.index) {
+                        Ok(true) => {},
+                        Ok(false) => {
+                            dup = true
+                            break
+                        },
+                        Error(take e) => {
+                            deep_key_map_release(mut w, b_map)
+                            work_release_seq(mut w, scratch)
+                            work_release_seq(mut w, stack)
+                            return Error(take e)
+                        },
+                    }
+                    b_cur = next_sibling(ops, NodeId(index: b_idx), bc_id)
+                }
+                if dup {
+                    deep_key_map_release(mut w, b_map)
+                    eq = false
+                    break
+                }
+                let mut ac = a.first_child
+                while ac != NONE_ID {
+                    let a_key = arena_text_view(
+                        arena,
+                        arena.nodes[ac].key_start,
+                        arena.nodes[ac].key_end,
+                    )
+                    let Some(b_match) = map.remove(mut b_map.entries, a_key) else {
+                        eq = false
+                        break
+                    }
+                    if let Error(take e) = work_push(mut w, mut stack, (ac, b_match)) {
+                        deep_key_map_release(mut w, b_map)
+                        work_release_seq(mut w, scratch)
+                        work_release_seq(mut w, stack)
+                        return Error(take e)
+                    }
+                    ac = arena.nodes[ac].next_sibling
+                }
+                deep_key_map_release(mut w, b_map)
+                if !eq {
+                    break
+                }
+            },
+        }
+    }
+    work_release_seq(mut w, scratch)
+    work_release_seq(mut w, stack)
+    Ok(eq)
+}
+
+fn quoted_bytes_len(b: Bytes) -> Result[u64, DeepError] noalloc {
+    let mut n = 2u64
+    let end = list.len(b)
+    let mut i = 0u64
+    while i < end {
+        let next = json_scan.next_quote_escape(b, i, end)
+        n = work_checked_add(n, next - i)?
+        if next == end {
+            break
+        }
+        let esc = json_scan.quoted_escape(json_scan.ESCAPES, b[next])
+        n = work_checked_add(n, string.byte_len(esc))?
+        i = next + 1
+    }
+    Ok(n)
+}
+
+fn arena_measure_output(
+    mut t: Traversal,
+    arena: PatchArena,
+) -> Result[(u64, u64), DeepError] noalloc {
+    list.clear(mut t.frames)
+    let mut nodes = 0u64
+    let mut bytes_out = 0u64
+    let mut cur = arena.root
+    let mut has_cur = true
+    loop {
+        if has_cur {
+            has_cur = false
+            let node = arena.nodes[cur]
+            nodes = work_checked_add(nodes, 1)?
+            if list.len(t.frames) != 0 {
+                let top = list.len(t.frames) - 1
+                if t.frames[top].count != 0 {
+                    bytes_out = work_checked_add(bytes_out, 1)?
+                }
+                t.frames[top].count += 1
+                if t.frames[top].kind == b'}' {
+                    let klen = quoted_bytes_len(list.slice(
+                        arena.text,
+                        node.key_start,
+                        node.key_end,
+                    ))?
+                    bytes_out = work_checked_add(bytes_out, work_checked_add(klen, 1)?)?
+                }
+            }
+            match node.kind {
+                JsonNull => {
+                    bytes_out = work_checked_add(bytes_out, 4)?
+                },
+                JsonBool => {
+                    bytes_out = work_checked_add(
+                        bytes_out,
+                        if node.val_start != 0 {
+                            4
+                        } else {
+                            5
+                        },
+                    )?
+                },
+                JsonNumber => {
+                    bytes_out = work_checked_add(bytes_out, node.val_end - node.val_start)?
+                },
+                JsonString => {
+                    let slen = quoted_bytes_len(list.slice(
+                        arena.text,
+                        node.val_start,
+                        node.val_end,
+                    ))?
+                    bytes_out = work_checked_add(bytes_out, slen)?
+                },
+                JsonArray => {
+                    bytes_out = work_checked_add(bytes_out, 2)?
+                    if node.first_child != NONE_ID {
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: b']',
+                                phase: 0,
+                                count: 0,
+                                start: cur,
+                                cursor: node.first_child,
+                                child: 0,
+                            ),
+                        )
+                    }
+                },
+                JsonObject => {
+                    bytes_out = work_checked_add(bytes_out, 2)?
+                    if node.first_child != NONE_ID {
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: b'}',
+                                phase: 0,
+                                count: 0,
+                                start: cur,
+                                cursor: node.first_child,
+                                child: 0,
+                            ),
+                        )
+                    }
+                },
+            }
+            continue
+        }
+        if list.len(t.frames) == 0 {
+            return Ok((nodes, bytes_out))
+        }
+        let top = list.len(t.frames) - 1
+        let next = t.frames[top].cursor
+        if next == NONE_ID {
+            let _ = list.pop(mut t.frames)
+        } else {
+            t.frames[top].cursor = arena.nodes[next].next_sibling
+            cur = next
+            has_cur = true
+        }
+    }
+}
+
+fn arena_emit_document(mut t: Traversal, arena: PatchArena) -> Result[DeepDocument, DeepError] {
+    let (total_nodes, total_bytes) = arena_measure_output(mut t, arena)?
+    let mut out_nodes: List[DeepNode] = list.new()
+    list.try_reserve(mut out_nodes, total_nodes) ?=> Workspace
+    let mut out_bytes: Bytes = list.new()
+    list.try_reserve(mut out_bytes, total_bytes) ?=> Workspace
+    list.clear(mut t.frames)
+    let mut cur = arena.root
+    let mut has_cur = true
+    loop {
+        if has_cur {
+            has_cur = false
+            let node = arena.nodes[cur]
+            let mut key_start = 0u64
+            let mut key_end = 0u64
+            let parent_idx = if list.len(t.frames) == 0 {
+                0u64
+            } else {
+                let top = list.len(t.frames) - 1
+                if t.frames[top].count != 0 {
+                    list.push(mut out_bytes, b',')
+                }
+                t.frames[top].count += 1
+                if t.frames[top].kind == b'}' {
+                    key_start = list.len(out_bytes)
+                    append_quoted(
+                        mut out_bytes,
+                        arena_text_view(arena, node.key_start, node.key_end),
+                    )
+                    key_end = list.len(out_bytes)
+                    list.push(mut out_bytes, b':')
+                }
+                t.frames[top].child
+            }
+            let out_idx = list.len(out_nodes)
+            let val_start = list.len(out_bytes)
+            match node.kind {
+                JsonNull => list.append(mut out_bytes, string.as_bytes("null")),
+                JsonBool => list.append(
+                    mut out_bytes,
+                    string.as_bytes(
+                        if node.val_start != 0 {
+                            "true"
+                        } else {
+                            "false"
+                        },
+                    ),
+                ),
+                JsonNumber => list.append(
+                    mut out_bytes,
+                    list.slice(arena.text, node.val_start, node.val_end),
+                ),
+                JsonString => append_quoted(
+                    mut out_bytes,
+                    arena_text_view(arena, node.val_start, node.val_end),
+                ),
+                JsonArray => list.push(mut out_bytes, b'['),
+                JsonObject => list.push(mut out_bytes, b'{'),
+            }
+            let _ = list.push_within(
+                mut out_nodes,
+                DeepNode(
+                    kind: node.kind,
+                    start: val_start,
+                    end: list.len(out_bytes),
+                    subtree_end: out_idx + 1,
+                    key_start,
+                    key_end,
+                    parent: parent_idx,
+                ),
+            )
+            if node.kind == JsonArray || node.kind == JsonObject {
+                if node.first_child == NONE_ID {
+                    list.push(
+                        mut out_bytes,
+                        if node.kind == JsonArray {
+                            b']'
+                        } else {
+                            b'}'
+                        },
+                    )
+                    out_nodes[out_idx].end = list.len(out_bytes)
+                } else {
+                    let close: u8 = if node.kind == JsonArray {
+                        b']'
+                    } else {
+                        b'}'
+                    }
+                    let _ = list.push_within(
+                        mut t.frames,
+                        DeepFrame(
+                            kind: close,
+                            phase: 0,
+                            count: 0,
+                            start: cur,
+                            cursor: node.first_child,
+                            child: out_idx,
+                        ),
+                    )
+                }
+            }
+            continue
+        }
+        if list.len(t.frames) == 0 {
+            break
+        }
+        let top = list.len(t.frames) - 1
+        let next = t.frames[top].cursor
+        if next == NONE_ID {
+            list.push(mut out_bytes, t.frames[top].kind)
+            let out_idx = t.frames[top].child
+            out_nodes[out_idx].end = list.len(out_bytes)
+            out_nodes[out_idx].subtree_end = list.len(out_nodes)
+            let _ = list.pop(mut t.frames)
+        } else {
+            t.frames[top].cursor = arena.nodes[next].next_sibling
+            cur = next
+            has_cur = true
+        }
+    }
+    let source = match string.from_utf8(take out_bytes) {
+        Ok(take text) => take text,
+        Error(_) => fail("emitted JSON document is UTF-8"),
+    }
+    Ok(DeepDocument(source: take source, nodes: take out_nodes))
+}

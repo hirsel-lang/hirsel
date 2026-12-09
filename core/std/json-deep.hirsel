@@ -1,0 +1,814 @@
+// Iterative, caller-funded deep JSON traversal, document, patch and typed wire operations.
+// Ordinary compact JSON (depth 128) and B-4/external typed JSON (depth 64) stay unchanged.
+
+/// Depth and total traversal workspace bounds for deep JSON operations.
+/// Zero depth permits scalars only. `work_bytes` bounds fixed frame storage plus
+/// temporary width-dependent workspace (indexes, keys, reordering, source marks).
+pub type DeepLimits: key + send {
+    depth: u32,
+    work_bytes: u64
+}
+
+/// Errors reported by deep JSON operations.
+pub type DeepError =
+    Depth(u64)
+    | Workspace(Capacity)
+    | Overflow
+    | Syntax(Error)
+    | Typed(TypedError)
+    | Write(TypedWriteError)
+    | Patch(PatchError)
+
+type DeepFrame: plain + send {
+    kind: u8,
+    phase: u8,
+    count: u64,
+    start: u64,
+    cursor: u64,
+    child: u64
+}
+
+/// Reusable, prepaid traversal workspace. Reset on every return.
+pub opaque type Traversal: send {
+    limits: DeepLimits,
+    fixed_bytes: u64,
+    extra_bytes: u64,
+    frames: List[DeepFrame]
+}
+
+/// Checked node handle inside a `DeepDocument`.
+pub opaque type NodeId: key + send {
+    index: u64
+}
+
+type DeepNode: plain + send {
+    kind: ValueKind,
+    start: u64,
+    end: u64,
+    subtree_end: u64,
+    key_start: u64,
+    key_end: u64,
+    parent: u64
+}
+
+/// An owned validated JSON source plus its flat preorder node table.
+pub opaque type DeepDocument: send {
+    source: String,
+    nodes: List[DeepNode]
+}
+
+/// Exact fixed frame workspace bytes required to construct a `Traversal` for `depth`.
+pub fn traversal_bytes(depth: u32) -> Option[u64] noalloc {
+    charge.seq(bytes[DeepFrame], int.widen(depth))
+}
+
+/// Exact bytes for a `DeepDocument` with `nodes` nodes and a source of `source_capacity` bytes.
+pub fn document_bytes(nodes: u64, source_capacity: u64) -> Option[u64] noalloc {
+    let index = charge.seq(bytes[DeepNode], nodes)?
+    let text = charge.seq(bytes[u8], source_capacity)?
+    int.checked_add(index, text)
+}
+
+/// Constructs a reusable `Traversal`, reserving its fixed frame workspace upfront.
+pub fn traversal(limits: DeepLimits) -> Result[Traversal, DeepError] {
+    let Some(fixed) = traversal_bytes(limits.depth) else {
+        return Error(Overflow)
+    }
+    if limits.work_bytes < fixed {
+        return Error(Workspace(Capacity(requested: fixed, available: limits.work_bytes)))
+    }
+    let mut frames: List[DeepFrame] = list.new()
+    list.try_reserve(mut frames, int.widen(limits.depth)) ?=> Workspace
+    Ok(Traversal(
+        limits,
+        fixed_bytes: fixed,
+        extra_bytes: limits.work_bytes - fixed,
+        frames: take frames,
+    ))
+}
+
+// -----------------------------------------------------------------------------
+// WorkBudget: enforces `limits.work_bytes - fixed_bytes` on temporary scratch
+// without charging separately-accounted document or output buffers.
+// -----------------------------------------------------------------------------
+
+type WorkBudget {
+    limit: u64,
+    used: u64
+}
+
+fn work_budget(t: Traversal) -> WorkBudget noalloc {
+    WorkBudget(limit: t.extra_bytes, used: 0)
+}
+
+fn work_checked_add(a: u64, b: u64) -> Result[u64, DeepError] noalloc {
+    match int.checked_add(a, b) {
+        Some(n) => Ok(n),
+        None => Error(Overflow),
+    }
+}
+
+fn work_checked_mul(a: u64, b: u64) -> Result[u64, DeepError] noalloc {
+    match int.checked_mul(a, b) {
+        Some(n) => Ok(n),
+        None => Error(Overflow),
+    }
+}
+
+fn work_seq_charge(slot: u64, cap: u64) -> Result[u64, DeepError] noalloc {
+    match charge.seq(slot, cap) {
+        Some(n) => Ok(n),
+        None => Error(Overflow),
+    }
+}
+
+fn work_map_charge(k: u64, v: u64, cap: u64) -> Result[u64, DeepError] noalloc {
+    match charge.map(k, v, cap) {
+        Some(n) => Ok(n),
+        None => Error(Overflow),
+    }
+}
+
+fn work_check(w: WorkBudget, need: u64) -> Result[(), DeepError] noalloc {
+    let avail = w.limit - w.used
+    if need > avail {
+        return Error(Workspace(Capacity(requested: need, available: avail)))
+    }
+    Ok(())
+}
+
+fn work_reserve_seq[T](mut w: WorkBudget, mut xs: List[T], add: u64) -> Result[(), DeepError] {
+    let len = list.len(xs)
+    let cap = list.capacity(xs)
+    let need = work_checked_add(len, add)?
+    if need <= cap {
+        return Ok(())
+    }
+    let old_charge = work_seq_charge(bytes[T], cap)?
+    let doubled = work_checked_mul(cap, 2)?
+    let grown = order.max(4u64, order.max(need, doubled))
+    let new_charge = work_seq_charge(bytes[T], grown)?
+    work_check(w, new_charge)?
+    list.try_reserve(mut xs, add) ?=> Workspace
+    let actual = work_seq_charge(bytes[T], list.capacity(xs))?
+    w.used = (w.used - old_charge) + actual
+    Ok(())
+}
+
+fn work_release_seq[T](mut w: WorkBudget, xs: List[T]) noalloc {
+    if let Some(c) = charge.seq(bytes[T], list.capacity(xs)) {
+        w.used = int.saturating_sub(w.used, c)
+    }
+}
+
+fn work_push[T](mut w: WorkBudget, mut xs: List[T], take item: T) -> Result[(), DeepError] {
+    work_reserve_seq(mut w, mut xs, 1)?
+    list.push(mut xs, take item)
+    Ok(())
+}
+
+fn work_append_bytes(mut w: WorkBudget, mut dst: Bytes, src: Bytes) -> Result[(), DeepError] {
+    work_reserve_seq(mut w, mut dst, list.len(src))?
+    list.append(mut dst, src)
+    Ok(())
+}
+
+fn work_clone_string(mut w: WorkBudget, s: String) -> Result[(String, u64), DeepError] {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0 {
+        return Ok((string.new(), 0))
+    }
+    let need = work_seq_charge(bytes[u8], n)?
+    work_check(w, need)?
+    let mut cloned: Bytes = list.new()
+    list.try_reserve(mut cloned, n) ?=> Workspace
+    list.append(mut cloned, b)
+    let actual = work_seq_charge(bytes[u8], list.capacity(cloned))?
+    w.used += actual
+    let owned = match string.from_utf8(take cloned) {
+        Ok(take text) => take text,
+        Error(_) => fail("cloned JSON string is UTF-8"),
+    }
+    Ok((take owned, actual))
+}
+
+fn work_clone_bytes(mut w: WorkBudget, b: Bytes) -> Result[(Bytes, u64), DeepError] {
+    let n = list.len(b)
+    if n == 0 {
+        return Ok((list.new(), 0))
+    }
+    let need = work_seq_charge(bytes[u8], n)?
+    work_check(w, need)?
+    let mut cloned: Bytes = list.new()
+    list.try_reserve(mut cloned, n) ?=> Workspace
+    list.append(mut cloned, b)
+    let actual = work_seq_charge(bytes[u8], list.capacity(cloned))?
+    w.used += actual
+    Ok((take cloned, actual))
+}
+
+fn work_decode_into(
+    mut w: WorkBudget,
+    mut dst: Bytes,
+    s: String,
+    start: u64,
+) -> Result[(), DeepError] {
+    let mut i = start
+    while at(s, i) != b'"' {
+        let part = decoded_string_part(s, mut i) ?=> Syntax
+        match part {
+            StringRun(
+                from,
+                end,
+            ) => work_append_bytes(mut w, mut dst, list.slice(string.as_bytes(s), from, end))?,
+            StringEscape(c) => {
+                let mut tmp = string.new()
+                let n = char.utf8_len(c)
+                let need = work_seq_charge(bytes[u8], order.max(4u64, n))?
+                work_check(w, need)?
+                string.push_char(mut tmp, c)
+                work_append_bytes(mut w, mut dst, string.as_bytes(tmp))?
+            },
+        }
+    }
+    Ok(())
+}
+
+// Tracked maps for duplicate-key detection and object comparison inside WorkBudget.
+type DeepStrSet {
+    entries: Map[String, ()],
+    cap: u64,
+    key_bytes: u64
+}
+
+fn deep_str_set_new() -> DeepStrSet noalloc {
+    DeepStrSet(entries: map.new(), cap: 0, key_bytes: 0)
+}
+
+fn deep_str_set_insert(
+    mut w: WorkBudget,
+    mut set: DeepStrSet,
+    key: String,
+) -> Result[bool, DeepError] {
+    if map.contains(set.entries, key) {
+        return Ok(false)
+    }
+    let kb = work_seq_charge(bytes[u8], string.byte_len(key))?
+    if map.len(set.entries) == set.cap {
+        let next_cap = if set.cap == 0 {
+            4u64
+        } else {
+            work_checked_mul(set.cap, 2)?
+        }
+        let old_mc = work_map_charge(bytes[String], bytes[()], set.cap)?
+        let new_mc = work_map_charge(bytes[String], bytes[()], next_cap)?
+        let peak = work_checked_add(new_mc, kb)?
+        work_check(w, peak)?
+        map.try_reserve(mut set.entries, 1) ?=> Workspace
+        w.used = (w.used - old_mc) + new_mc
+        set.cap = next_cap
+    }
+    let (take owned, actual_kb) = work_clone_string(mut w, key)?
+    set.key_bytes += actual_kb
+    map.insert(mut set.entries, take owned, ())
+    Ok(true)
+}
+
+fn deep_str_set_release(mut w: WorkBudget, set: DeepStrSet) noalloc {
+    if let Some(mc) = charge.map(bytes[String], bytes[()], set.cap) {
+        w.used = int.saturating_sub(w.used, mc)
+    }
+    w.used = int.saturating_sub(w.used, set.key_bytes)
+}
+
+type DeepBytesSet {
+    entries: Map[Bytes, ()],
+    cap: u64,
+    key_bytes: u64
+}
+
+fn deep_bytes_set_new() -> DeepBytesSet noalloc {
+    DeepBytesSet(entries: map.new(), cap: 0, key_bytes: 0)
+}
+
+fn deep_bytes_set_insert(
+    mut w: WorkBudget,
+    mut set: DeepBytesSet,
+    key: Bytes,
+) -> Result[bool, DeepError] {
+    if map.contains(set.entries, key) {
+        return Ok(false)
+    }
+    let kb = work_seq_charge(bytes[u8], list.len(key))?
+    if map.len(set.entries) == set.cap {
+        let next_cap = if set.cap == 0 {
+            4u64
+        } else {
+            work_checked_mul(set.cap, 2)?
+        }
+        let old_mc = work_map_charge(bytes[Bytes], bytes[()], set.cap)?
+        let new_mc = work_map_charge(bytes[Bytes], bytes[()], next_cap)?
+        let peak = work_checked_add(new_mc, kb)?
+        work_check(w, peak)?
+        map.try_reserve(mut set.entries, 1) ?=> Workspace
+        w.used = (w.used - old_mc) + new_mc
+        set.cap = next_cap
+    }
+    let (take owned, actual_kb) = work_clone_bytes(mut w, key)?
+    set.key_bytes += actual_kb
+    map.insert(mut set.entries, take owned, ())
+    Ok(true)
+}
+
+fn deep_bytes_set_release(mut w: WorkBudget, set: DeepBytesSet) noalloc {
+    if let Some(mc) = charge.map(bytes[Bytes], bytes[()], set.cap) {
+        w.used = int.saturating_sub(w.used, mc)
+    }
+    w.used = int.saturating_sub(w.used, set.key_bytes)
+}
+
+type DeepKeyMap {
+    entries: Map[String, u64],
+    cap: u64,
+    key_bytes: u64
+}
+
+fn deep_key_map_new() -> DeepKeyMap noalloc {
+    DeepKeyMap(entries: map.new(), cap: 0, key_bytes: 0)
+}
+
+fn deep_key_map_insert(
+    mut w: WorkBudget,
+    mut m: DeepKeyMap,
+    key: String,
+    value: u64,
+) -> Result[bool, DeepError] {
+    if map.contains(m.entries, key) {
+        return Ok(false)
+    }
+    let kb = work_seq_charge(bytes[u8], string.byte_len(key))?
+    if map.len(m.entries) == m.cap {
+        let next_cap = if m.cap == 0 {
+            4u64
+        } else {
+            work_checked_mul(m.cap, 2)?
+        }
+        let old_mc = work_map_charge(bytes[String], bytes[u64], m.cap)?
+        let new_mc = work_map_charge(bytes[String], bytes[u64], next_cap)?
+        let peak = work_checked_add(new_mc, kb)?
+        work_check(w, peak)?
+        map.try_reserve(mut m.entries, 1) ?=> Workspace
+        w.used = (w.used - old_mc) + new_mc
+        m.cap = next_cap
+    }
+    let (take owned, actual_kb) = work_clone_string(mut w, key)?
+    m.key_bytes += actual_kb
+    map.insert(mut m.entries, take owned, value)
+    Ok(true)
+}
+
+fn deep_key_map_release(mut w: WorkBudget, m: DeepKeyMap) noalloc {
+    if let Some(mc) = charge.map(bytes[String], bytes[u64], m.cap) {
+        w.used = int.saturating_sub(w.used, mc)
+    }
+    w.used = int.saturating_sub(w.used, m.key_bytes)
+}
+
+// -----------------------------------------------------------------------------
+// Group A: size_with and skip_with
+// -----------------------------------------------------------------------------
+
+/// Computes the same compact logical size as `size`, iteratively up to `t`'s depth.
+pub fn size_with(mut t: Traversal, s: String) -> Result[u64, DeepError] noalloc {
+    list.clear(mut t.frames)
+    let mut i = 0u64
+    let sized = deep_sized_value(mut t, s, mut i)
+    list.clear(mut t.frames)
+    let n = sized?
+    skip(s, mut i)
+    if i != string.byte_len(s) {
+        return Error(Syntax(Syntax(i)))
+    }
+    Ok(n)
+}
+
+/// Validates one JSON value starting at `byte_offset`, advancing it on success only.
+pub fn skip_with(
+    mut t: Traversal,
+    s: String,
+    mut byte_offset: u64,
+) -> Result[(), DeepError] noalloc {
+    list.clear(mut t.frames)
+    let mut pos = byte_offset
+    let skipped = deep_sized_value(mut t, s, mut pos)
+    list.clear(mut t.frames)
+    let _ = skipped?
+    byte_offset = pos
+    Ok(())
+}
+
+fn deep_sized_value(mut t: Traversal, s: String, mut i: u64) -> Result[u64, DeepError] noalloc {
+    let max_depth: u64 = int.widen(t.limits.depth)
+    let mut n = 0u64
+    loop {
+        skip(s, mut i)
+        let start = i
+        let opened: u8 = match value_start(s, mut i) ?=> Syntax {
+            JsonNull => {
+                n = work_checked_add(n, 1)?
+                0
+            },
+            JsonBool => {
+                n = work_checked_add(n, 1)?
+                0
+            },
+            JsonString => {
+                let w = string_size(s, mut i) ?=> Syntax
+                n = work_checked_add(n, work_checked_add(5, w)?)?
+                0
+            },
+            JsonNumber => {
+                let w = number_size(s, mut i) ?=> Syntax
+                n = work_checked_add(n, work_checked_add(5, w)?)?
+                0
+            },
+            JsonArray => b']',
+            JsonObject => b'}',
+        }
+        if opened != 0 {
+            if list.len(t.frames) == max_depth {
+                return Error(Depth(start))
+            }
+            n = work_checked_add(n, 9)?
+        }
+        if opened != 0 && !ends(s, mut i, opened) {
+            let _ = list.push_within(
+                mut t.frames,
+                DeepFrame(kind: opened, phase: 0, count: 0, start, cursor: 0, child: 0),
+            )
+        } else {
+            while list.len(t.frames) != 0 {
+                let top = t.frames[list.len(t.frames) - 1]
+                if after_item(s, mut i, top.kind) ?=> Syntax {
+                    let _ = list.pop(mut t.frames)
+                } else {
+                    break
+                }
+            }
+        }
+        if list.len(t.frames) == 0 {
+            return Ok(n)
+        }
+        n = work_checked_add(n, 4)?
+        if t.frames[list.len(t.frames) - 1].kind == b'}' {
+            let (_, _, width) = member_name(s, mut i) ?=> Syntax
+            n = work_checked_add(n, work_checked_add(4, width)?)?
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Group B: DeepDocument, parse_with, accessors, and parse_tree_with
+// -----------------------------------------------------------------------------
+
+/// Parses `s` iteratively into a flat-indexed `DeepDocument`, retaining `s` once.
+pub fn parse_with(mut t: Traversal, take s: String) -> Result[DeepDocument, DeepError] {
+    list.clear(mut t.frames)
+    let counted = deep_count_nodes(mut t, s)
+    list.clear(mut t.frames)
+    let nodes = counted?
+    let mut table: List[DeepNode] = list.new()
+    list.try_reserve(mut table, nodes) ?=> Workspace
+    deep_fill_nodes(mut t, s, mut table)
+    list.clear(mut t.frames)
+    Ok(DeepDocument(source: take s, nodes: take table))
+}
+
+fn deep_count_nodes(mut t: Traversal, s: String) -> Result[u64, DeepError] noalloc {
+    let max_depth: u64 = int.widen(t.limits.depth)
+    let mut i = 0u64
+    let mut nodes = 0u64
+    loop {
+        skip(s, mut i)
+        let start = i
+        let opened: u8 = match value_start(s, mut i) ?=> Syntax {
+            JsonNull => 0,
+            JsonBool => 0,
+            JsonString => {
+                let _ = string_size(s, mut i) ?=> Syntax
+                0
+            },
+            JsonNumber => {
+                let _ = number_size(s, mut i) ?=> Syntax
+                0
+            },
+            JsonArray => b']',
+            JsonObject => b'}',
+        }
+        nodes = work_checked_add(nodes, 1)?
+        if opened != 0 && list.len(t.frames) == max_depth {
+            return Error(Depth(start))
+        }
+        if opened != 0 && !ends(s, mut i, opened) {
+            let _ = list.push_within(
+                mut t.frames,
+                DeepFrame(kind: opened, phase: 0, count: 0, start, cursor: 0, child: 0),
+            )
+        } else {
+            while list.len(t.frames) != 0 {
+                let top = t.frames[list.len(t.frames) - 1]
+                if after_item(s, mut i, top.kind) ?=> Syntax {
+                    let _ = list.pop(mut t.frames)
+                } else {
+                    break
+                }
+            }
+        }
+        if list.len(t.frames) == 0 {
+            skip(s, mut i)
+            if i != string.byte_len(s) {
+                return Error(Syntax(Syntax(i)))
+            }
+            return Ok(nodes)
+        }
+        if t.frames[list.len(t.frames) - 1].kind == b'}' {
+            let _ = member_name(s, mut i) ?=> Syntax
+        }
+    }
+}
+
+fn deep_fill_nodes(mut t: Traversal, s: String, mut table: List[DeepNode]) noalloc {
+    let mut i = 0u64
+    let mut key_start = 0u64
+    let mut key_end = 0u64
+    loop {
+        skip(s, mut i)
+        let val_start = i
+        let parent = if list.len(t.frames) == 0 {
+            0u64
+        } else {
+            t.frames[list.len(t.frames) - 1].child
+        }
+        let node_idx = list.len(table)
+        let c = at(s, i)
+        let (kind, opened): (ValueKind, u8) = if c == b'n' {
+            i += 4
+            (JsonNull, 0)
+        } else if c == b't' {
+            i += 4
+            (JsonBool, 0)
+        } else if c == b'f' {
+            i += 5
+            (JsonBool, 0)
+        } else if c == b'"' {
+            let _ = string_size(s, mut i)
+            (JsonString, 0)
+        } else if c == b'[' {
+            i += 1
+            (JsonArray, b']')
+        } else if c == b'{' {
+            i += 1
+            (JsonObject, b'}')
+        } else {
+            i = number_end(s, val_start)
+            (JsonNumber, 0)
+        }
+        let _ = list.push_within(
+            mut table,
+            DeepNode(
+                kind,
+                start: val_start,
+                end: i,
+                subtree_end: node_idx + 1,
+                key_start,
+                key_end,
+                parent,
+            ),
+        )
+        key_start = 0
+        key_end = 0
+        if opened != 0 {
+            if ends(s, mut i, opened) {
+                table[node_idx].end = i
+                table[node_idx].subtree_end = node_idx + 1
+            } else {
+                let _ = list.push_within(
+                    mut t.frames,
+                    DeepFrame(
+                        kind: opened,
+                        phase: 0,
+                        count: 0,
+                        start: val_start,
+                        cursor: 0,
+                        child: node_idx,
+                    ),
+                )
+                if opened == b'}' {
+                    skip(s, mut i)
+                    key_start = i
+                    let _ = string_size(s, mut i)
+                    key_end = i
+                    skip(s, mut i)
+                    i += 1
+                }
+                continue
+            }
+        }
+        while list.len(t.frames) != 0 {
+            let top = t.frames[list.len(t.frames) - 1]
+            skip(s, mut i)
+            if at(s, i) == top.kind {
+                i += 1
+                table[top.child].end = i
+                table[top.child].subtree_end = list.len(table)
+                let _ = list.pop(mut t.frames)
+            } else {
+                i += 1
+                if top.kind == b'}' {
+                    skip(s, mut i)
+                    key_start = i
+                    let _ = string_size(s, mut i)
+                    key_end = i
+                    skip(s, mut i)
+                    i += 1
+                }
+                break
+            }
+        }
+        if list.len(t.frames) == 0 {
+            return
+        }
+    }
+}
+
+/// Root node of a `DeepDocument`.
+pub fn root(_doc: DeepDocument) -> NodeId noalloc {
+    NodeId(index: 0)
+}
+
+/// Total number of nodes in `doc`.
+pub fn node_count(doc: DeepDocument) -> u64 noalloc {
+    list.len(doc.nodes)
+}
+
+/// Value kind of `id`, or None if `id` is out of range for `doc`.
+pub fn node_kind(doc: DeepDocument, id: NodeId) -> Option[ValueKind] noalloc {
+    if id.index >= list.len(doc.nodes) {
+        return None
+    }
+    Some(doc.nodes[id.index].kind)
+}
+
+/// First child of `id` in `doc`, or None for scalars, empty containers, or invalid `id`.
+pub fn first_child(doc: DeepDocument, id: NodeId) -> Option[NodeId] noalloc {
+    if id.index >= list.len(doc.nodes) {
+        return None
+    }
+    let next = id.index + 1
+    if next < doc.nodes[id.index].subtree_end {
+        Some(NodeId(index: next))
+    } else {
+        None
+    }
+}
+
+/// Next sibling of `id` under `parent`, checked against both handles and `doc`.
+pub fn next_sibling(doc: DeepDocument, parent: NodeId, id: NodeId) -> Option[NodeId] noalloc {
+    let n = list.len(doc.nodes)
+    if parent.index >= n || id.index >= n {
+        return None
+    }
+    if id.index <= parent.index || doc.nodes[id.index].parent != parent.index {
+        return None
+    }
+    let next = doc.nodes[id.index].subtree_end
+    if next < doc.nodes[parent.index].subtree_end {
+        Some(NodeId(index: next))
+    } else {
+        None
+    }
+}
+
+/// Original validated JSON text of `id` in `doc`, or None if `id` is invalid.
+pub fn raw(doc: DeepDocument, id: NodeId) -> Option[View[String]] in doc noalloc {
+    if id.index >= list.len(doc.nodes) {
+        return None
+    }
+    let node = doc.nodes[id.index]
+    Some(string.slice(doc.source, node.start, node.end))
+}
+
+/// Original quoted key token of an object member `id`, or None if not a member or invalid.
+pub fn key_raw(doc: DeepDocument, id: NodeId) -> Option[View[String]] in doc noalloc {
+    if id.index >= list.len(doc.nodes) {
+        return None
+    }
+    let node = doc.nodes[id.index]
+    if node.key_start < node.key_end {
+        Some(string.slice(doc.source, node.key_start, node.key_end))
+    } else {
+        None
+    }
+}
+
+type DeepTreeFrame[T] = DeepTreeArr(List[T]) | DeepTreeObj(Map[String, T], String)
+
+/// Iterative fold matching `parse_tree`'s `before`/`make`/`wrap` order up to `t`'s depth.
+pub fn parse_tree_with[T, E](
+    mut t: Traversal,
+    s: String,
+    before: scoped fn() -> Result[(), E],
+    make: scoped fn(take TreeValue[T]) -> T,
+    wrap: scoped fn(take DeepError) -> E,
+) -> Result[T, E] {
+    list.clear(mut t.frames)
+    let max_depth: u64 = int.widen(t.limits.depth)
+    let mut i = 0u64
+    let mut stack: List[DeepTreeFrame[T]] = list.new()
+    loop {
+        before()?
+        skip(s, mut i)
+        let value_at = i
+        let kind = value_start(s, mut i) ?=> |e| wrap(Syntax(e))
+        if (kind == JsonArray || kind == JsonObject) && list.len(stack) == max_depth {
+            return Error(wrap(Depth(value_at)))
+        }
+        let mut built: Option[T] = None
+        match kind {
+            JsonNull => {
+                built = Some(make(Null))
+            },
+            JsonBool => {
+                built = Some(make(
+                    if at(s, value_at) == b't' {
+                        True
+                    } else {
+                        False
+                    },
+                ))
+            },
+            JsonNumber => {
+                let _ = read_number(s, mut i) ?=> |e| wrap(Syntax(e))
+                let spelling = string.from(string.slice(s, value_at, i))
+                built = Some(make(Num(take spelling)))
+            },
+            JsonString => {
+                let _ = string_size(s, mut i) ?=> |e| wrap(Syntax(e))
+                let value = decode_string(s, value_at + 1) ?=> |e| wrap(Syntax(e))
+                built = Some(make(Str(take value)))
+            },
+            JsonArray => if ends(s, mut i, b']') {
+                built = Some(make(Arr(list.new())))
+            } else {
+                list.push(mut stack, DeepTreeArr(list.new()))
+                continue
+            },
+            JsonObject => if ends(s, mut i, b'}') {
+                built = Some(make(Obj(map.new())))
+            } else {
+                let (start, _, _) = member_name(s, mut i) ?=> |e| wrap(Syntax(e))
+                let key = decode_string(s, start) ?=> |e| wrap(Syntax(e))
+                list.push(mut stack, DeepTreeObj(map.new(), take key))
+                continue
+            },
+        }
+        let Some(take done) = take built else {
+            fail("tree node was built")
+        }
+        let mut current = take done
+        loop {
+            let Some(take frame) = list.pop(mut stack) else {
+                skip(s, mut i)
+                if i != string.byte_len(s) {
+                    return Error(wrap(Syntax(Syntax(i))))
+                }
+                return Ok(take current)
+            }
+            match take frame {
+                DeepTreeArr(take values) => {
+                    let mut xs = take values
+                    list.push(mut xs, take current)
+                    if after_item(s, mut i, b']') ?=> |e| wrap(Syntax(e)) {
+                        current = make(Arr(take xs))
+                    } else {
+                        list.push(mut stack, DeepTreeArr(take xs))
+                        break
+                    }
+                },
+                DeepTreeObj(take members, take key) => {
+                    let mut ms = take members
+                    map.insert(mut ms, take key, take current)
+                    if after_item(s, mut i, b'}') ?=> |e| wrap(Syntax(e)) {
+                        current = make(Obj(take ms))
+                    } else {
+                        let (start, _, _) = member_name(s, mut i) ?=> |e| wrap(Syntax(e))
+                        let next_key = decode_string(s, start) ?=> |e| wrap(Syntax(e))
+                        list.push(mut stack, DeepTreeObj(take ms, take next_key))
+                        break
+                    }
+                },
+            }
+        }
+    }
+}

@@ -267,3 +267,38 @@ decoded code points, arrays in order, and objects by their uniquely named
 members in any order. Results keep number spellings, object member order and
 the JSON document's nesting limit. Working allocations include the editable
 tree, copies requested by the patch, and a serialization of the final result.
+
+## Prepaid deep JSON traversal
+
+Ordinary compact JSON (`size`, `parse`, `skip_value`, `parse_tree`, `patch`)
+keeps its 128-container limit, and typed/B-4 JSON keeps its 64-container limit
+and 1024-byte inline writer cursor. When an application needs deeper nesting, it
+purchases explicit traversal workspace with `DeepLimits(depth, work_bytes)`.
+
+`traversal_bytes(depth)` quotes the exact fixed frame storage for `depth`
+simultaneously open JSON containers (depth zero permits scalars only).
+`traversal(limits)` reserves those fixed frames upfront and bounds all temporary
+width-dependent workspace (indexes, duplicate-key tables, record reordering,
+path stacks, and patch arenas) within `limits.work_bytes`. Document and output
+storage remain separately charged. A `Traversal` resets its stack on every
+return and can be reused after errors.
+
+- `size_with(mut t, s)` computes the same compact logical size as `size`.
+- `skip_with(mut t, s, mut byte_offset)` validates one value and advances
+  `byte_offset` on success only.
+- `parse_with(mut t, take s)` retains the validated source once with a flat
+  preorder node table (`DeepDocument`). Quote its storage separately with
+  `document_bytes(nodes, source_capacity)`. Navigate with `root`, `node_count`,
+  `node_kind`, checked `first_child` and `next_sibling`, `raw`, and `key_raw`.
+- `parse_tree_with(mut t, s, before, make, wrap)` folds `s` iteratively in the
+  same preorder/postorder sequence as `parse_tree`.
+- `patch_with(mut t, input, ops)` applies an RFC 6902 array iteratively in a
+  flat edit arena, bounding interim depth (`parent_depth + moved_subtree_height`)
+  on every add, replace, copy, and move, and publishing only a complete new
+  `DeepDocument` (or `None` when the root is removed).
+- `wire_bytes_with`, `wire_length_with`, `write_wire_with`, `typed_length_with`,
+  and `write_typed_with` perform iterative deep codec-wire conversions with
+  preflight validation before streaming callbacks and `wire_bytes_budget_with`
+  to quote deep canonical read workspace. Transparent `via` layers and
+  `Option.Some` do not count as open JSON containers.
+

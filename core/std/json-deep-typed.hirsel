@@ -1,0 +1,1961 @@
+// -----------------------------------------------------------------------------
+// Group D: Deep typed wire measurement, streaming, reading, and budget quote
+// -----------------------------------------------------------------------------
+
+type DeepWriteCursor {
+    depth: u64,
+    pos: u64,
+    pending: Option[u64]
+}
+
+fn deep_write_open(
+    t: Traversal,
+    mut cursor: DeepWriteCursor,
+    open_at: u64,
+) -> Result[(), DeepError] noalloc {
+    if cursor.depth == int.widen(t.limits.depth) {
+        return Error(Depth(open_at))
+    }
+    cursor.depth += 1
+    Ok(())
+}
+
+fn deep_write_push(mut t: Traversal, node: u64, kind: u8, state: u64) noalloc {
+    let _ = list.push_within(
+        mut t.frames,
+        DeepFrame(kind, phase: 0, count: state, start: node, cursor: 0, child: 0),
+    )
+}
+
+fn deep_write_end(
+    mut t: Traversal,
+    mut cursor: DeepWriteCursor,
+    piece: WritePiece,
+    levels: u64,
+) -> Result[Option[WritePiece], DeepError] noalloc {
+    let _ = list.pop(mut t.frames)
+    cursor.depth -= levels
+    Ok(Some(piece))
+}
+
+fn deep_next_piece(
+    mut t: Traversal,
+    plan: JsonPlan,
+    binary: Bytes,
+    mut cursor: DeepWriteCursor,
+) -> Result[Option[WritePiece], DeepError] noalloc {
+    loop {
+        if let Some(node) = cursor.pending {
+            cursor.pending = None
+            let id = plan.facts[node].form
+            match plan.shapes[id] {
+                Atom(op) => return Ok(Some(Scalar(op))),
+                Optional(item) => {
+                    let tag = binary_read(codec.take_tag(binary, mut cursor.pos, 2)) ?=> Write
+                    if tag == 0 {
+                        return Ok(Some(NullPiece))
+                    }
+                    cursor.pending = Some(item)
+                },
+                Array(item) => {
+                    let open_at = cursor.pos
+                    let n: u64 = int.widen(
+                        binary_read(codec.take_u32(binary, mut cursor.pos)) ?=> Write,
+                    )
+                    if let Atom(3) = plan.shapes[item] {
+                        let lo = cursor.pos
+                        binary_read(codec.need(binary, lo, n)) ?=> Write
+                        cursor.pos = lo + n
+                        return Ok(Some(TextBytes(lo, lo + n)))
+                    }
+                    deep_write_open(t, mut cursor, open_at)?
+                    if n == 0 {
+                        cursor.depth -= 1
+                        return Ok(Some(Two(b'[', b']')))
+                    }
+                    deep_write_push(mut t, id, int.truncate(FRAME_ARRAY), n - 1)
+                    cursor.pending = Some(item)
+                    return Ok(Some(One(b'[')))
+                },
+                Pairs(key, _) => {
+                    let open_at = cursor.pos
+                    let n: u64 = int.widen(
+                        binary_read(codec.take_u32(binary, mut cursor.pos)) ?=> Write,
+                    )
+                    deep_write_open(t, mut cursor, open_at)?
+                    if string_map(plan, key) {
+                        deep_write_push(mut t, id, int.truncate(FRAME_STRING_MAP), n << 1)
+                        return Ok(Some(One(b'{')))
+                    }
+                    deep_write_push(mut t, id, int.truncate(FRAME_MAP), n * 3)
+                    return Ok(Some(One(b'[')))
+                },
+                Outcome(ok, err) => {
+                    let open_at = cursor.pos
+                    let is_ok = (binary_read(codec.take_tag(binary, mut cursor.pos, 2)) ?=> Write)
+                        == 0
+                    deep_write_open(t, mut cursor, open_at)?
+                    deep_write_push(mut t, id, int.truncate(FRAME_OBJECT), 0)
+                    cursor.pending = Some(
+                        if is_ok {
+                            ok
+                        } else {
+                            err
+                        },
+                    )
+                    return Ok(Some(OutcomeKey(is_ok)))
+                },
+                Tuple(_) => {
+                    deep_write_open(t, mut cursor, cursor.pos)?
+                    deep_write_push(mut t, id, int.truncate(FRAME_TUPLE), 0)
+                    return Ok(Some(One(b'[')))
+                },
+                Record(_) => {
+                    deep_write_open(t, mut cursor, cursor.pos)?
+                    deep_write_push(mut t, id, int.truncate(FRAME_RECORD), 0)
+                    return Ok(Some(One(b'{')))
+                },
+                Sum(variants) => {
+                    let tag_at = cursor.pos
+                    let tag: u64 = int.widen(
+                        binary_read(codec.take_tag(
+                            binary,
+                            mut cursor.pos,
+                            int.narrow(list.len(variants)),
+                        ))
+                            ?=> Write,
+                    )
+                    let variant = variants[tag]
+                    if !variant.live {
+                        return Error(Write(Binary(Invalid(tag_at))))
+                    }
+                    let count = list.len(variant.fields)
+                    if count != 0 {
+                        deep_write_open(t, mut cursor, tag_at)?
+                        if count == 1 {
+                            deep_write_push(mut t, id, int.truncate(FRAME_OBJECT), 0)
+                            cursor.pending = Some(variant.fields[0])
+                        } else {
+                            deep_write_open(t, mut cursor, tag_at)?
+                            deep_write_push(mut t, id, int.truncate(FRAME_VARIANT), tag << 32)
+                        }
+                    }
+                    return Ok(Some(VariantKey(id, tag, count)))
+                },
+                Via(_) => fail("prepared JSON form has no via layer"),
+            }
+            continue
+        }
+        if list.len(t.frames) == 0 {
+            return Ok(None)
+        }
+        let top = list.len(t.frames) - 1
+        let frame = t.frames[top]
+        let id = frame.start
+        let state = frame.count
+        match frame.kind {
+            3 => return deep_write_end(mut t, mut cursor, One(b'}'), 1),
+            0 => {
+                if state == 0 {
+                    return deep_write_end(mut t, mut cursor, One(b']'), 1)
+                }
+                let Array(item) = plan.shapes[id] else {
+                    fail("array frame has an array shape")
+                }
+                t.frames[top].count = state - 1
+                cursor.pending = Some(item)
+                return Ok(Some(One(b',')))
+            },
+            1 => {
+                if state == 0 {
+                    return deep_write_end(mut t, mut cursor, One(b']'), 1)
+                }
+                let Pairs(key, value) = plan.shapes[id] else {
+                    fail("map frame has a map shape")
+                }
+                t.frames[top].count = state - 1
+                match state % 3 {
+                    0 => {
+                        deep_write_open(t, mut cursor, cursor.pos)?
+                        cursor.pending = Some(key)
+                        return Ok(Some(One(b'[')))
+                    },
+                    2 => {
+                        cursor.pending = Some(value)
+                        return Ok(Some(One(b',')))
+                    },
+                    _ => {
+                        cursor.depth -= 1
+                        return Ok(Some(
+                            if state > 1 {
+                                Two(b']', b',')
+                            } else {
+                                One(b']')
+                            },
+                        ))
+                    },
+                }
+            },
+            2 => {
+                let Record(fields) = plan.shapes[id] else {
+                    fail("record frame has a record shape")
+                }
+                let field = state >> 1
+                if field == list.len(fields) {
+                    return deep_write_end(mut t, mut cursor, One(b'}'), 1)
+                }
+                let mut shape = fields[field].shape
+                if json_schema.external_shape(plan.profile) {
+                    if let Optional(child) = plan.shapes[plan.facts[shape].form] {
+                        let tag = binary_read(codec.take_tag(binary, mut cursor.pos, 2)) ?=> Write
+                        if tag == 0 {
+                            t.frames[top].count = state + 2
+                            continue
+                        }
+                        shape = child
+                    }
+                }
+                t.frames[top].count = (state + 2) | 1
+                cursor.pending = Some(shape)
+                return Ok(Some(RecordKey(id, field, state & 1 != 0)))
+            },
+            5 => {
+                let remaining = state >> 1
+                if remaining == 0 {
+                    return deep_write_end(mut t, mut cursor, One(b'}'), 1)
+                }
+                let Pairs(_, value) = plan.shapes[id] else {
+                    fail("string map frame has a map shape")
+                }
+                t.frames[top].count = (state - 2) | 1
+                cursor.pending = Some(value)
+                return Ok(Some(InteropKey(state & 1 != 0)))
+            },
+            6 => {
+                let Tuple(fields) = plan.shapes[id] else {
+                    fail("tuple frame has a tuple shape")
+                }
+                if state == list.len(fields) {
+                    return deep_write_end(mut t, mut cursor, One(b']'), 1)
+                }
+                t.frames[top].count = state + 1
+                cursor.pending = Some(fields[state])
+                if state != 0 {
+                    return Ok(Some(One(b',')))
+                }
+            },
+            _ => {
+                let Sum(variants) = plan.shapes[id] else {
+                    fail("variant frame has a sum shape")
+                }
+                let fields = variants[state >> 32].fields
+                let item = state & 0xffffffff
+                if item == list.len(fields) {
+                    return deep_write_end(mut t, mut cursor, Two(b']', b'}'), 2)
+                }
+                t.frames[top].count = state + 1
+                cursor.pending = Some(fields[item])
+                if item > 0 {
+                    return Ok(Some(One(b',')))
+                }
+            },
+        }
+    }
+}
+
+/// Measures canonical JSON for codec bytes using `t`'s depth bound without allocating.
+pub fn wire_length_with(
+    mut t: Traversal,
+    plan: JsonPlan,
+    root: u64,
+    binary: Bytes,
+) -> Result[u64, DeepError] noalloc {
+    list.clear(mut t.frames)
+    let mut cursor = DeepWriteCursor(depth: 0, pos: 0, pending: Some(root))
+    let mut length = 0u64
+    let res = deep_measure_loop(mut t, plan, binary, mut cursor, mut length)
+    list.clear(mut t.frames)
+    res?
+    if cursor.pos != list.len(binary) {
+        return Error(Write(Binary(Trailing(cursor.pos))))
+    }
+    Ok(length)
+}
+
+fn deep_measure_loop(
+    mut t: Traversal,
+    plan: JsonPlan,
+    binary: Bytes,
+    mut cursor: DeepWriteCursor,
+    mut length: u64,
+) -> Result[(), DeepError] noalloc {
+    while let Some(piece) = deep_next_piece(mut t, plan, binary, mut cursor)? {
+        let n = piece_size(plan, binary, mut cursor.pos, piece) ?=> Write
+        output_count(mut length, n) ?=> Write
+    }
+    Ok(())
+}
+
+/// Preflights and streams JSON measured by `wire_length_with` using `t`'s depth bound.
+/// Rejects validation or depth errors before writing or calling `flush`, and stops on a false flush.
+pub fn write_wire_with(
+    mut t: Traversal,
+    plan: JsonPlan,
+    root: u64,
+    binary: Bytes,
+    mut chunk: Bytes,
+    flush: scoped fn(Bytes) -> bool waits,
+) -> Result[bool, DeepError] waits {
+    list.clear(mut chunk)
+    let _ = wire_length_with(mut t, plan, root, binary)?
+    if list.capacity(chunk) == 0u64 {
+        return Ok(false)
+    }
+    list.clear(mut t.frames)
+    let mut cursor = DeepWriteCursor(depth: 0, pos: 0, pending: Some(root))
+    while let Some(piece) = deep_next_piece(mut t, plan, binary, mut cursor)? {
+        let keep = stream_piece(plan, binary, mut cursor.pos, piece, mut chunk, flush) ?=> Write
+        if !keep {
+            list.clear(mut t.frames)
+            return Ok(false)
+        }
+    }
+    list.clear(mut t.frames)
+    if cursor.pos != list.len(binary) {
+        return Error(Write(Binary(Trailing(cursor.pos))))
+    }
+    Ok(list.len(chunk) == 0u64 || flush(chunk))
+}
+
+/// Measures canonical JSON for a prepared `Format[T]`'s codec bytes up to `t`'s depth bound.
+pub fn typed_length_with[T](
+    mut t: Traversal,
+    format: Format[T],
+    binary: Bytes,
+) -> Result[u64, DeepError] noalloc {
+    wire_length_with(mut t, format.plan, format.plan.root, binary)
+}
+
+/// Preflights and streams a prepared `Format[T]`'s codec bytes one byte at a time up to `t`'s depth.
+pub fn write_typed_with[T](
+    mut t: Traversal,
+    format: Format[T],
+    binary: Bytes,
+    send: scoped fn(u8),
+) -> Result[u64, DeepError] {
+    let expected = wire_length_with(mut t, format.plan, format.plan.root, binary)?
+    list.clear(mut t.frames)
+    let mut cursor = DeepWriteCursor(depth: 0, pos: 0, pending: Some(format.plan.root))
+    let mut length = 0u64
+    let w = TypedWriter(
+        byte: scoped fn(x: u8) {
+            send(x)
+        },
+        pass: WriteMeasured,
+    )
+    while let Some(piece) = deep_next_piece(mut t, format.plan, binary, mut cursor)? {
+        render_piece(format.plan, binary, mut cursor.pos, piece, w, mut length) ?=> Write
+    }
+    list.clear(mut t.frames)
+    if length != expected {
+        fail("deep write_typed_with length must match wire_length_with")
+    }
+    Ok(length)
+}
+
+// -----------------------------------------------------------------------------
+// Deep typed wire reader (wire_bytes_with)
+// -----------------------------------------------------------------------------
+
+const R_ARRAY: u8 = 0
+
+const R_STRING_MAP: u8 = 1
+
+const R_MAP: u8 = 2
+
+const R_MAP_PAIR: u8 = 3
+
+const R_TUPLE: u8 = 4
+
+const R_RECORD: u8 = 5
+
+const R_SINGLE_CLOSE: u8 = 6
+
+const R_VARIANT_TUPLE: u8 = 7
+
+const R_SKIP_ARR: u8 = 8
+
+const R_SKIP_OBJ: u8 = 9
+
+type DeepRecordState {
+    definition: u64,
+    out_start: u64,
+    parts_base: u64,
+    bits_base: u64,
+    path_len: u64,
+    next: u64,
+    ordered: bool,
+    current_field: u64,
+    field_start: u64,
+    has_ignored: bool
+}
+
+type DeepRead {
+    pos: u64,
+    path: List[PointerToken],
+    declarations: List[String],
+    decl_bytes: u64,
+    parts: List[RecordPart],
+    seen_fields: bitset.BitSet,
+    seen_cap_words: u64,
+    reordered: Bytes,
+    records: List[DeepRecordState],
+    str_sets: List[DeepStrSet],
+    byte_sets: List[DeepBytesSet]
+}
+
+/// Appends codec bytes for `input` under `plan` iteratively up to `t`'s depth and work budget.
+/// Errors leave `out` at its entry length.
+pub fn wire_bytes_with(
+    mut t: Traversal,
+    mut out: Bytes,
+    plan: JsonPlan,
+    input: String,
+) -> Result[(), DeepError] {
+    list.clear(mut t.frames)
+    let from = list.len(out)
+    let res = deep_read_wire(mut t, mut out, plan, input)
+    list.clear(mut t.frames)
+    if let Error(take e) = take res {
+        list.truncate(mut out, from)
+        return Error(take e)
+    }
+    Ok(())
+}
+
+fn deep_input_issue(s: String, d: DeepRead, pos: u64, issue: InputIssue) -> DeepError {
+    Typed(Input(pos, render_pointer(s, d.declarations, d.path), issue))
+}
+
+fn deep_lex_error[T](s: String, take r: Result[T, Error], d: DeepRead) -> Result[T, DeepError] {
+    match take r {
+        Ok(take x) => Ok(take x),
+        Error(Syntax(pos)) => Error(deep_input_issue(s, d, pos, ExpectedValue)),
+        Error(NotFinite(pos)) => Error(deep_input_issue(s, d, pos, InvalidNumber)),
+        _ => fail("deep typed JSON uses lexical readers"),
+    }
+}
+
+fn deep_push_path(
+    mut w: WorkBudget,
+    mut d: DeepRead,
+    token: PointerToken,
+) -> Result[(), DeepError] {
+    work_push(mut w, mut d.path, token)
+}
+
+fn deep_declared_path(mut w: WorkBudget, mut d: DeepRead, name: String) -> Result[(), DeepError] {
+    let slot = list.len(d.declarations)
+    let (take owned, kb) = work_clone_string(mut w, name)?
+    d.decl_bytes += kb
+    work_push(mut w, mut d.declarations, take owned)?
+    work_push(mut w, mut d.path, Declared(slot))
+}
+
+fn deep_open(t: Traversal, s: String, bracket: u8, mut d: DeepRead) -> Result[u64, DeepError] {
+    let start = d.pos
+    if at(s, start) != bracket {
+        return Error(deep_input_issue(s, d, start, ExpectedValue))
+    }
+    if list.len(t.frames) == int.widen(t.limits.depth) {
+        return Error(Depth(start))
+    }
+    d.pos += 1
+    Ok(start)
+}
+
+fn deep_close(s: String, bracket: u8, mut d: DeepRead) -> Result[(), DeepError] {
+    deep_lex_error(s, opening(s, mut d.pos, bracket), d)
+}
+
+fn deep_after(s: String, bracket: u8, mut d: DeepRead) -> Result[bool, DeepError] {
+    deep_lex_error(s, after_item(s, mut d.pos, bracket), d)
+}
+
+scoped type DeepText {
+    source: View[String],
+    decoded: Bytes
+}
+
+fn deep_read_text[in a](
+    mut w: WorkBudget,
+    mut input: DeepText in a,
+    colon: bool,
+    mut d: DeepRead,
+) -> Result[View[String], DeepError] in input {
+    if at(input.source, d.pos) != b'"' {
+        return Error(deep_input_issue(input.source, d, d.pos, ExpectedValue))
+    }
+    let start = d.pos + 1
+    let width = deep_lex_error(input.source, string_size(input.source, mut d.pos), d)?
+    let end = d.pos - 1
+    if colon {
+        deep_close(input.source, b':', mut d)?
+    }
+    if end - start == width {
+        return Ok(string.slice(input.source, start, end))
+    }
+    list.clear(mut input.decoded)
+    work_decode_into(mut w, mut input.decoded, input.source, start)?
+    match string.view_utf8(input.decoded) {
+        Some(v) => Ok(v),
+        None => fail("decoded JSON string is UTF-8"),
+    }
+}
+
+fn deep_bitset_grow(mut w: WorkBudget, mut d: DeepRead, new_len: u64) -> Result[(), DeepError] {
+    let words = if new_len == 0 {
+        0u64
+    } else {
+        (new_len - 1) / 64 + 1
+    }
+    if words > d.seen_cap_words {
+        let old_c = work_seq_charge(bytes[u64], d.seen_cap_words)?
+        let grown = order.max(4u64, order.max(words, work_checked_mul(d.seen_cap_words, 2)?))
+        let new_c = work_seq_charge(bytes[u64], grown)?
+        work_check(w, new_c)?
+        bitset.try_resize(mut d.seen_fields, new_len) ?=> Workspace
+        w.used = (w.used - old_c) + new_c
+        d.seen_cap_words = grown
+        return Ok(())
+    }
+    bitset.try_resize(mut d.seen_fields, new_len) ?=> Workspace
+    Ok(())
+}
+
+fn deep_read_atom[in a](
+    mut w: WorkBudget,
+    profile: Profile,
+    op: u8,
+    s: String,
+    mut d: DeepRead,
+    mut out: Bytes,
+    mut text_buf: DeepText in a,
+) -> Result[(), DeepError] {
+    let start = d.pos
+    match op {
+        0 => deep_lex_error(s, literal(s, mut d.pos, "null"), d),
+        1 => {
+            let yes = at(s, start) == b't'
+            let parsed = literal(
+                s,
+                mut d.pos,
+                if yes {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            deep_lex_error(s, take parsed, d)?
+            codec.put_bool(mut out, yes)
+            Ok(())
+        },
+        2 => {
+            let text = deep_read_text(mut w, mut text_buf, false, mut d)?
+            let Some((scalar, end)) = string.next_scalar(text, 0) else {
+                return Error(deep_input_issue(s, d, start, ExpectedValue))
+            }
+            if end != string.byte_len(text) {
+                return Error(deep_input_issue(s, d, start, ExpectedValue))
+            }
+            codec.put_char(mut out, scalar)
+            Ok(())
+        },
+        3 => {
+            codec.put_u8(mut out, int.truncate(deep_read_small_u(s, 255, mut d)?))
+            Ok(())
+        },
+        4 => {
+            codec.put_u16(mut out, int.truncate(deep_read_small_u(s, 65535, mut d)?))
+            Ok(())
+        },
+        5 => {
+            codec.put_u32(mut out, int.truncate(deep_read_small_u(s, 4294967295, mut d)?))
+            Ok(())
+        },
+        11 => deep_read_float(mut w, profile, op, s, mut d, mut out, mut text_buf),
+        12 => deep_read_float(mut w, profile, op, s, mut d, mut out, mut text_buf),
+        13 => {
+            let text = deep_read_text(mut w, mut text_buf, false, mut d)?
+            codec.put_string(mut out, text) ?=> |_| Typed(LengthOverflow)
+            Ok(())
+        },
+        20 => Error(deep_input_issue(s, d, start, ExpectedValue)),
+        _ => deep_read_integer(mut w, profile, op, s, mut d, mut out, mut text_buf),
+    }
+}
+
+fn deep_read_small_u(s: String, limit: u64, mut d: DeepRead) -> Result[u64, DeepError] {
+    let start = d.pos
+    let first = at(s, start)
+    if !int.is_ascii_digit(first) {
+        let issue = if first == b'-' {
+            InvalidNumber
+        } else {
+            ExpectedValue
+        }
+        return Error(deep_input_issue(s, d, start, issue))
+    }
+    let data = string.as_bytes(s)
+    let end = list.len(data)
+    let mut i = start + 1
+    let mut value: u64 = int.widen(first - b'0')
+    while i < end {
+        let c = data[i]
+        if !int.is_ascii_digit(c) {
+            if is_number_byte(c) {
+                return Error(deep_input_issue(s, d, start, InvalidNumber))
+            }
+            break
+        }
+        let digit: u64 = int.widen(c - b'0')
+        value = int.wrapping_add(int.wrapping_mul(value, 10), digit)
+        if first == b'0' || value > limit {
+            return Error(deep_input_issue(s, d, start, InvalidNumber))
+        }
+        i += 1
+    }
+    d.pos = i
+    Ok(value)
+}
+
+fn deep_bare_number(s: String, mut d: DeepRead) -> Result[u64, DeepError] {
+    let start = d.pos
+    let first = at(s, start)
+    if first != b'-' && !int.is_ascii_digit(first) {
+        return Error(deep_input_issue(s, d, start, ExpectedValue))
+    }
+    d.pos = number_end(s, start)
+    Ok(d.pos)
+}
+
+fn deep_put_integer(
+    s: String,
+    op: u8,
+    spelling: String,
+    start: u64,
+    d: DeepRead,
+    mut out: Bytes,
+) -> Result[(), DeepError] {
+    if !canonical_decimal(spelling) {
+        return Error(deep_input_issue(s, d, start, InvalidNumber))
+    }
+    match op {
+        6 => {
+            let parsed: Result[u64, ParseError] = int.parse(spelling)
+            let Ok(n) = parsed else {
+                return Error(deep_input_issue(s, d, start, InvalidNumber))
+            }
+            codec.put_u64(mut out, n)
+        },
+        7 => {
+            let parsed: Result[i8, ParseError] = int.parse(spelling)
+            let Ok(n) = parsed else {
+                return Error(deep_input_issue(s, d, start, InvalidNumber))
+            }
+            codec.put_i8(mut out, n)
+        },
+        8 => {
+            let parsed: Result[i16, ParseError] = int.parse(spelling)
+            let Ok(n) = parsed else {
+                return Error(deep_input_issue(s, d, start, InvalidNumber))
+            }
+            codec.put_i16(mut out, n)
+        },
+        9 => {
+            let parsed: Result[i32, ParseError] = int.parse(spelling)
+            let Ok(n) = parsed else {
+                return Error(deep_input_issue(s, d, start, InvalidNumber))
+            }
+            codec.put_i32(mut out, n)
+        },
+        _ => {
+            let parsed: Result[i64, ParseError] = int.parse(spelling)
+            let Ok(n) = parsed else {
+                return Error(deep_input_issue(s, d, start, InvalidNumber))
+            }
+            codec.put_i64(mut out, n)
+        },
+    }
+    Ok(())
+}
+
+fn deep_read_integer[in a](
+    mut w: WorkBudget,
+    profile: Profile,
+    op: u8,
+    s: String,
+    mut d: DeepRead,
+    mut out: Bytes,
+    mut text_buf: DeepText in a,
+) -> Result[(), DeepError] {
+    let start = d.pos
+    if profile == Strict && (op == 6 || op == 10) {
+        let text = deep_read_text(mut w, mut text_buf, false, mut d)?
+        return deep_put_integer(s, op, text, start, d, mut out)
+    }
+    let end = deep_bare_number(s, mut d)?
+    deep_put_integer(s, op, string.slice(s, start, end), start, d, mut out)
+}
+
+fn deep_read_float[in a](
+    mut w: WorkBudget,
+    profile: Profile,
+    op: u8,
+    s: String,
+    mut d: DeepRead,
+    mut out: Bytes,
+    mut text_buf: DeepText in a,
+) -> Result[(), DeepError] {
+    let start = d.pos
+    if profile == Strict && at(s, start) == b'"' {
+        let text = deep_read_text(mut w, mut text_buf, false, mut d)?
+        let bits: u64 = if text == "NaN" {
+            0x7ff8000000000000
+        } else if text == "Infinity" {
+            0x7ff0000000000000
+        } else if text == "-Infinity" {
+            0xfff0000000000000
+        } else {
+            return Error(deep_input_issue(s, d, start, InvalidNumber))
+        }
+        if op == 11 {
+            let negative: u32 = int.truncate((bits >> 32) & 0x80000000)
+            let nan: u32 = if bits == 0x7ff8000000000000 {
+                0x400000
+            } else {
+                0
+            }
+            codec.put_f32(mut out, float.from_bits32(negative | 0x7f800000 | nan))
+            return Ok(())
+        }
+        codec.put_f64(mut out, float.from_bits64(bits))
+        return Ok(())
+    }
+    if op == 12 {
+        let first = at(s, start)
+        if first != b'-' && !int.is_ascii_digit(first) {
+            return Error(deep_input_issue(s, d, start, ExpectedValue))
+        }
+        let value = deep_lex_error(s, read_number(s, mut d.pos), d)?
+        codec.put_f64(mut out, value)
+        return Ok(())
+    }
+    let end = deep_bare_number(s, mut d)?
+    match float.parse32(string.slice(s, start, end)) {
+        Ok(v) => {
+            codec.put_f32(mut out, v)
+            Ok(())
+        },
+        Error(Invalid(i)) => Error(deep_input_issue(s, d, start + i, ExpectedValue)),
+        Error(_) => Error(deep_input_issue(s, d, start, InvalidNumber)),
+    }
+}
+
+fn deep_read_base64[in a](
+    mut w: WorkBudget,
+    s: String,
+    mut d: DeepRead,
+    mut out: Bytes,
+    mut text_buf: DeepText in a,
+) -> Result[(), DeepError] {
+    let start = d.pos
+    let text = deep_read_text(mut w, mut text_buf, false, mut d)?
+    let raw = string.as_bytes(text)
+    let max_dec = (list.len(raw) / 4) * 3
+    let mut decoded: Bytes = list.new()
+    if max_dec > 0 {
+        work_reserve_seq(mut w, mut decoded, max_dec)?
+    }
+    if !base64.decode(mut decoded, raw) {
+        work_release_seq(mut w, decoded)
+        return Error(deep_input_issue(s, d, start, InvalidBase64))
+    }
+    let n = list.len(decoded)
+    if n > 4294967295 {
+        work_release_seq(mut w, decoded)
+        return Error(Typed(LengthOverflow))
+    }
+    codec.put_u32(mut out, int.truncate(n))
+    list.append(mut out, decoded)
+    work_release_seq(mut w, decoded)
+    Ok(())
+}
+
+fn deep_single_member_end[in a](
+    mut w: WorkBudget,
+    s: String,
+    key_quote_at: u64,
+    mut d: DeepRead,
+    mut text_buf: DeepText in a,
+) -> Result[(), DeepError] {
+    if deep_after(s, b'}', mut d)? {
+        return Ok(())
+    }
+    skip(s, mut d.pos)
+    let start = d.pos
+    let extra = deep_read_text(mut w, mut text_buf, true, mut d)?
+    deep_push_path(mut w, mut d, InputMember(start))?
+    let mut orig: Bytes = list.new()
+    work_decode_into(mut w, mut orig, s, key_quote_at + 1)?
+    let same = list.compare_bytes(string.as_bytes(extra), orig) == Equal
+    work_release_seq(mut w, orig)
+    if same {
+        Error(deep_input_issue(s, d, start, DuplicateMember))
+    } else {
+        Error(deep_input_issue(s, d, start, UnknownMember))
+    }
+}
+
+fn deep_reorder_record(
+    mut w: WorkBudget,
+    plan: JsonPlan,
+    rec: DeepRecordState,
+    fields: List[Field],
+    s: String,
+    mut d: DeepRead,
+    mut out: Bytes,
+) -> Result[(), DeepError] {
+    list.clear(mut d.reordered)
+    let span_len = list.len(out) - rec.out_start
+    work_append_bytes(mut w, mut d.reordered, list.slice(out, rec.out_start, list.len(out)))?
+    list.truncate(mut out, rec.out_start)
+    for i in 0 .. list.len(fields) {
+        if bitset.get(d.seen_fields, rec.bits_base + i) {
+            let part = d.parts[rec.parts_base + i]
+            list.append(
+                mut out,
+                list.slice(d.reordered, part.start - rec.out_start, part.end - rec.out_start),
+            )
+        } else if let Some(
+            value,
+        ) = codec.schema_default(plan.description, rec.definition, fields[i].name) {
+            list.append(mut out, value)
+        } else if let Optional(_) = plan.shapes[plan.facts[fields[i].shape].form] {
+            codec.put_tag(mut out, 0)
+        } else {
+            deep_declared_path(mut w, mut d, fields[i].name)?
+            return Error(deep_input_issue(s, d, d.pos - 1, MissingMember))
+        }
+    }
+    let _ = span_len
+    Ok(())
+}
+
+// Mode of the next action in the unified iterative read/skip machine.
+const MODE_DONE: u8 = 0
+
+const MODE_SHAPE: u8 = 1
+
+const MODE_SKIP: u8 = 2
+
+fn deep_read_wire(
+    mut t: Traversal,
+    mut out: Bytes,
+    plan: JsonPlan,
+    s: String,
+) -> Result[(), DeepError] {
+    let mut w = work_budget(t)
+    let mut d = DeepRead(
+        pos: 0,
+        path: list.new(),
+        declarations: list.new(),
+        decl_bytes: 0,
+        parts: list.new(),
+        seen_fields: bitset.new(0),
+        seen_cap_words: 0,
+        reordered: list.new(),
+        records: list.new(),
+        str_sets: list.new(),
+        byte_sets: list.new(),
+    )
+    let mut text_buf = DeepText(source: view s, decoded: list.new())
+    let mut mode: u8 = MODE_SHAPE
+    let mut pending_shape = plan.root
+    loop {
+        if mode == MODE_SHAPE {
+            skip(s, mut d.pos)
+            let form = plan.facts[pending_shape].form
+            match plan.shapes[form] {
+                Atom(op) => {
+                    deep_read_atom(mut w, plan.profile, op, s, mut d, mut out, mut text_buf)?
+                    mode = MODE_DONE
+                },
+                Optional(item) => {
+                    if at(s, d.pos) == b'n' {
+                        deep_lex_error(s, literal(s, mut d.pos, "null"), d)?
+                        codec.put_tag(mut out, 0)
+                        mode = MODE_DONE
+                    } else {
+                        codec.put_tag(mut out, 1)
+                        pending_shape = item
+                        continue
+                    }
+                },
+                Array(item) => if let Atom(3) = plan.shapes[item] {
+                    deep_read_base64(mut w, s, mut d, mut out, mut text_buf)?
+                    mode = MODE_DONE
+                } else {
+                    let _ = deep_open(t, s, b'[', mut d)?
+                    let out_start = list.len(out)
+                    codec.put_u32(mut out, 0)
+                    if ends(s, mut d.pos, b']') {
+                        mode = MODE_DONE
+                    } else {
+                        let path_len = list.len(d.path)
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: R_ARRAY,
+                                phase: 0,
+                                count: 0,
+                                start: out_start,
+                                cursor: path_len,
+                                child: item,
+                            ),
+                        )
+                        deep_push_path(mut w, mut d, Index(0))?
+                        pending_shape = item
+                        continue
+                    }
+                },
+                Pairs(key, value) => if string_map(plan, key) {
+                    let _ = deep_open(t, s, b'{', mut d)?
+                    let out_start = list.len(out)
+                    codec.put_u32(mut out, 0)
+                    if ends(s, mut d.pos, b'}') {
+                        mode = MODE_DONE
+                    } else {
+                        let path_len = list.len(d.path)
+                        work_push(mut w, mut d.str_sets, deep_str_set_new())?
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: R_STRING_MAP,
+                                phase: 0,
+                                count: 0,
+                                start: out_start,
+                                cursor: path_len,
+                                child: value,
+                            ),
+                        )
+                        deep_start_string_map_member(mut w, s, mut d, mut out, mut text_buf)?
+                        pending_shape = value
+                        continue
+                    }
+                } else {
+                    let _ = deep_open(t, s, b'[', mut d)?
+                    let out_start = list.len(out)
+                    codec.put_u32(mut out, 0)
+                    if ends(s, mut d.pos, b']') {
+                        mode = MODE_DONE
+                    } else {
+                        let path_len = list.len(d.path)
+                        work_push(mut w, mut d.byte_sets, deep_bytes_set_new())?
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: R_MAP,
+                                phase: 0,
+                                count: 0,
+                                start: out_start,
+                                cursor: path_len,
+                                child: form,
+                            ),
+                        )
+                        deep_push_path(mut w, mut d, Index(0))?
+                        pending_shape = deep_open_map_pair(mut t, mut w, s, key, mut d, out)?
+                        continue
+                    }
+                },
+                Outcome(ok, err) => {
+                    let _ = deep_open(t, s, b'{', mut d)?
+                    skip(s, mut d.pos)
+                    let key_at = d.pos
+                    let name = deep_read_text(mut w, mut text_buf, true, mut d)?
+                    let path_len = list.len(d.path)
+                    deep_push_path(mut w, mut d, InputMember(key_at))?
+                    if name == "ok" {
+                        codec.put_tag(mut out, 0)
+                        pending_shape = ok
+                    } else if name == "error" {
+                        codec.put_tag(mut out, 1)
+                        pending_shape = err
+                    } else {
+                        return Error(deep_input_issue(s, d, key_at, UnknownMember))
+                    }
+                    let _ = list.push_within(
+                        mut t.frames,
+                        DeepFrame(
+                            kind: R_SINGLE_CLOSE,
+                            phase: 0,
+                            count: 0,
+                            start: key_at,
+                            cursor: path_len,
+                            child: 0,
+                        ),
+                    )
+                    continue
+                },
+                Tuple(fields) => {
+                    let _ = deep_open(t, s, b'[', mut d)?
+                    if list.len(fields) == 0 {
+                        deep_close(s, b']', mut d)?
+                        mode = MODE_DONE
+                    } else {
+                        let path_len = list.len(d.path)
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: R_TUPLE,
+                                phase: 0,
+                                count: 0,
+                                start: form,
+                                cursor: path_len,
+                                child: 0,
+                            ),
+                        )
+                        deep_push_path(mut w, mut d, Index(0))?
+                        pending_shape = fields[0]
+                        continue
+                    }
+                },
+                Record(fields) => {
+                    let _ = deep_open(t, s, b'{', mut d)?
+                    let count = list.len(fields)
+                    let out_start = list.len(out)
+                    let parts_base = list.len(d.parts)
+                    let bits_base = bitset.len(d.seen_fields)
+                    if count > 0 {
+                        work_reserve_seq(mut w, mut d.parts, count)?
+                        list.fill(
+                            mut d.parts,
+                            count,
+                            RecordPart(start: 0, end: 0, marks: 0, mark_end: 0),
+                        )
+                        deep_bitset_grow(mut w, mut d, bits_base + count)?
+                    }
+                    let path_len = list.len(d.path)
+                    let rec = DeepRecordState(
+                        definition: form,
+                        out_start,
+                        parts_base,
+                        bits_base,
+                        path_len,
+                        next: 0,
+                        ordered: true,
+                        current_field: NONE_ID,
+                        field_start: 0,
+                        has_ignored: false,
+                    )
+                    if ends(s, mut d.pos, b'}') {
+                        if count != 0 {
+                            deep_reorder_record(mut w, plan, rec, fields, s, mut d, mut out)?
+                        }
+                        list.truncate(mut d.parts, parts_base)
+                        let _ = bitset.try_resize(mut d.seen_fields, bits_base)
+                        mode = MODE_DONE
+                    } else {
+                        work_push(mut w, mut d.records, take rec)?
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: R_RECORD,
+                                phase: 0,
+                                count: 0,
+                                start: form,
+                                cursor: path_len,
+                                child: 0,
+                            ),
+                        )
+                        let (
+                            next_mode,
+                            next_shape,
+                        ) = deep_start_record_member(
+                            mut w,
+                            plan,
+                            fields,
+                            s,
+                            mut d,
+                            out,
+                            mut text_buf,
+                        )?
+                        mode = next_mode
+                        pending_shape = next_shape
+                        continue
+                    }
+                },
+                Sum(variants) => {
+                    let wrapped = at(s, d.pos) == b'{'
+                    if wrapped {
+                        let _ = deep_open(t, s, b'{', mut d)?
+                        skip(s, mut d.pos)
+                    }
+                    let key_at = d.pos
+                    let name = deep_read_text(mut w, mut text_buf, wrapped, mut d)?
+                    let path_len = list.len(d.path)
+                    deep_push_path(mut w, mut d, InputMember(key_at))?
+                    let mut matched: Option[u64] = None
+                    for tag in 0 .. list.len(variants) {
+                        if variants[tag].live && variants[tag].name == name {
+                            matched = Some(tag)
+                            break
+                        }
+                    }
+                    let Some(tag) = matched else {
+                        return Error(deep_input_issue(s, d, key_at, UnknownMember))
+                    }
+                    let fields = variants[tag].fields
+                    let n = list.len(fields)
+                    if wrapped != (n != 0) {
+                        return Error(deep_input_issue(s, d, key_at, ExpectedValue))
+                    }
+                    if tag > 4294967295 {
+                        return Error(Typed(LengthOverflow))
+                    }
+                    codec.put_u32(mut out, int.truncate(tag))
+                    if n == 0 {
+                        list.truncate(mut d.path, path_len)
+                        mode = MODE_DONE
+                    } else if n == 1 {
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: R_SINGLE_CLOSE,
+                                phase: 0,
+                                count: 0,
+                                start: key_at,
+                                cursor: path_len,
+                                child: 0,
+                            ),
+                        )
+                        pending_shape = fields[0]
+                        continue
+                    } else {
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: R_SINGLE_CLOSE,
+                                phase: 0,
+                                count: 0,
+                                start: key_at,
+                                cursor: path_len,
+                                child: 0,
+                            ),
+                        )
+                        skip(s, mut d.pos)
+                        let _ = deep_open(t, s, b'[', mut d)?
+                        let tuple_path = list.len(d.path)
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: R_VARIANT_TUPLE,
+                                phase: 0,
+                                count: 0,
+                                start: form,
+                                cursor: tuple_path,
+                                child: tag,
+                            ),
+                        )
+                        deep_push_path(mut w, mut d, Index(0))?
+                        pending_shape = fields[0]
+                        continue
+                    }
+                },
+                Via(_) => fail("prepared JSON form has no via layer"),
+            }
+        } else if mode == MODE_SKIP {
+            skip(s, mut d.pos)
+            let start = d.pos
+            let close: u8 = match deep_lex_error(s, value_start(s, mut d.pos), d)? {
+                JsonArray => b']',
+                JsonObject => b'}',
+                JsonString => {
+                    let _ = deep_lex_error(s, string_size(s, mut d.pos), d)?
+                    0
+                },
+                JsonNumber => {
+                    let _ = deep_lex_error(s, number_size(s, mut d.pos), d)?
+                    0
+                },
+                _ => 0,
+            }
+            if close == 0 {
+                mode = MODE_DONE
+            } else {
+                if list.len(t.frames) == int.widen(t.limits.depth) {
+                    return Error(Depth(start))
+                }
+                if ends(s, mut d.pos, close) {
+                    mode = MODE_DONE
+                } else {
+                    let path_len = list.len(d.path)
+                    if close == b']' {
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: R_SKIP_ARR,
+                                phase: 0,
+                                count: 0,
+                                start: 0,
+                                cursor: path_len,
+                                child: 0,
+                            ),
+                        )
+                        deep_push_path(mut w, mut d, Index(0))?
+                    } else {
+                        work_push(mut w, mut d.str_sets, deep_str_set_new())?
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: R_SKIP_OBJ,
+                                phase: 0,
+                                count: 0,
+                                start: 0,
+                                cursor: path_len,
+                                child: 0,
+                            ),
+                        )
+                        deep_start_skip_member(mut w, s, mut d, mut text_buf)?
+                    }
+                    continue
+                }
+            }
+        }
+        // MODE_DONE: propagate completion up the container stack.
+        loop {
+            if list.len(t.frames) == 0 {
+                skip(s, mut d.pos)
+                if d.pos != string.byte_len(s) {
+                    return Error(deep_input_issue(s, d, d.pos, ExpectedValue))
+                }
+                return Ok(())
+            }
+            let top = list.len(t.frames) - 1
+            let frame = t.frames[top]
+            match frame.kind {
+                0 => {
+                    list.truncate(mut d.path, frame.cursor)
+                    let n = frame.count + 1
+                    t.frames[top].count = n
+                    if deep_after(s, b']', mut d)? {
+                        patch_typed_count(mut out, frame.start, n) ?=> Typed
+                        let _ = list.pop(mut t.frames)
+                    } else {
+                        deep_push_path(mut w, mut d, Index(n))?
+                        mode = MODE_SHAPE
+                        pending_shape = frame.child
+                        break
+                    }
+                },
+                1 => {
+                    list.truncate(mut d.path, frame.cursor)
+                    let n = frame.count + 1
+                    t.frames[top].count = n
+                    if deep_after(s, b'}', mut d)? {
+                        patch_typed_count(mut out, frame.start, n) ?=> Typed
+                        if let Some(take set) = list.pop(mut d.str_sets) {
+                            deep_str_set_release(mut w, set)
+                        }
+                        let _ = list.pop(mut t.frames)
+                    } else {
+                        deep_start_string_map_member(mut w, s, mut d, mut out, mut text_buf)?
+                        mode = MODE_SHAPE
+                        pending_shape = frame.child
+                        break
+                    }
+                },
+                3 => {
+                    let parent_map = t.frames[top - 1]
+                    let Pairs(_, val_shape) = plan.shapes[parent_map.child] else {
+                        fail("map frame has Pairs shape")
+                    }
+                    if frame.phase == 0 {
+                        let encoded = list.slice(out, frame.start, list.len(out))
+                        let set_idx = list.len(d.byte_sets) - 1
+                        let inserted = deep_bytes_set_insert(
+                            mut w,
+                            mut d.byte_sets[set_idx],
+                            encoded,
+                        )?
+                        if !inserted {
+                            return Error(deep_input_issue(s, d, frame.child, DuplicateMember))
+                        }
+                        list.truncate(mut d.path, frame.cursor)
+                        deep_close(s, b',', mut d)?
+                        deep_push_path(mut w, mut d, Index(1))?
+                        t.frames[top].phase = 1
+                        mode = MODE_SHAPE
+                        pending_shape = val_shape
+                        break
+                    } else {
+                        list.truncate(mut d.path, frame.cursor)
+                        deep_close(s, b']', mut d)?
+                        let _ = list.pop(mut t.frames)
+                    }
+                },
+                2 => {
+                    list.truncate(mut d.path, frame.cursor)
+                    let n = frame.count + 1
+                    t.frames[top].count = n
+                    if deep_after(s, b']', mut d)? {
+                        patch_typed_count(mut out, frame.start, n) ?=> Typed
+                        if let Some(take set) = list.pop(mut d.byte_sets) {
+                            deep_bytes_set_release(mut w, set)
+                        }
+                        let _ = list.pop(mut t.frames)
+                    } else {
+                        let Pairs(key_shape, _) = plan.shapes[frame.child] else {
+                            fail("map frame has Pairs shape")
+                        }
+                        deep_push_path(mut w, mut d, Index(n))?
+                        pending_shape = deep_open_map_pair(mut t, mut w, s, key_shape, mut d, out)?
+                        mode = MODE_SHAPE
+                        break
+                    }
+                },
+                4 => {
+                    let Tuple(fields) = plan.shapes[frame.start] else {
+                        fail("tuple frame has Tuple shape")
+                    }
+                    list.truncate(mut d.path, frame.cursor)
+                    let next = frame.count + 1
+                    t.frames[top].count = next
+                    if next == list.len(fields) {
+                        deep_close(s, b']', mut d)?
+                        let _ = list.pop(mut t.frames)
+                    } else {
+                        deep_close(s, b',', mut d)?
+                        deep_push_path(mut w, mut d, Index(next))?
+                        mode = MODE_SHAPE
+                        pending_shape = fields[next]
+                        break
+                    }
+                },
+                7 => {
+                    let Sum(variants) = plan.shapes[frame.start] else {
+                        fail("variant tuple frame has Sum shape")
+                    }
+                    let fields = variants[frame.child].fields
+                    list.truncate(mut d.path, frame.cursor)
+                    let next = frame.count + 1
+                    t.frames[top].count = next
+                    if next == list.len(fields) {
+                        deep_close(s, b']', mut d)?
+                        let _ = list.pop(mut t.frames)
+                    } else {
+                        deep_close(s, b',', mut d)?
+                        deep_push_path(mut w, mut d, Index(next))?
+                        mode = MODE_SHAPE
+                        pending_shape = fields[next]
+                        break
+                    }
+                },
+                6 => {
+                    list.truncate(mut d.path, frame.cursor)
+                    deep_single_member_end(mut w, s, frame.start, mut d, mut text_buf)?
+                    let _ = list.pop(mut t.frames)
+                },
+                5 => {
+                    let Record(fields) = plan.shapes[frame.start] else {
+                        fail("record frame has Record shape")
+                    }
+                    let rec_idx = list.len(d.records) - 1
+                    let field_i = d.records[rec_idx].current_field
+                    if field_i != NONE_ID {
+                        let base = d.records[rec_idx].parts_base
+                        let fstart = d.records[rec_idx].field_start
+                        d.parts[
+                            base + field_i
+                        ] = RecordPart(start: fstart, end: list.len(out), marks: 0, mark_end: 0)
+                        d.records[rec_idx].current_field = NONE_ID
+                    }
+                    list.truncate(mut d.path, frame.cursor)
+                    if deep_after(s, b'}', mut d)? {
+                        let Some(take rec) = list.pop(mut d.records) else {
+                            fail("record state missing")
+                        }
+                        if rec.has_ignored {
+                            if let Some(take set) = list.pop(mut d.str_sets) {
+                                deep_str_set_release(mut w, set)
+                            }
+                        }
+                        if !rec.ordered || rec.next != list.len(fields) {
+                            deep_reorder_record(mut w, plan, rec, fields, s, mut d, mut out)?
+                        }
+                        list.truncate(mut d.parts, rec.parts_base)
+                        let _ = bitset.try_resize(mut d.seen_fields, rec.bits_base)
+                        let _ = list.pop(mut t.frames)
+                    } else {
+                        let (
+                            next_mode,
+                            next_shape,
+                        ) = deep_start_record_member(
+                            mut w,
+                            plan,
+                            fields,
+                            s,
+                            mut d,
+                            out,
+                            mut text_buf,
+                        )?
+                        mode = next_mode
+                        pending_shape = next_shape
+                        break
+                    }
+                },
+                8 => {
+                    list.truncate(mut d.path, frame.cursor)
+                    let n = frame.count + 1
+                    t.frames[top].count = n
+                    if deep_after(s, b']', mut d)? {
+                        let _ = list.pop(mut t.frames)
+                    } else {
+                        deep_push_path(mut w, mut d, Index(n))?
+                        mode = MODE_SKIP
+                        break
+                    }
+                },
+                _ => {
+                    list.truncate(mut d.path, frame.cursor)
+                    if deep_after(s, b'}', mut d)? {
+                        if let Some(take set) = list.pop(mut d.str_sets) {
+                            deep_str_set_release(mut w, set)
+                        }
+                        let _ = list.pop(mut t.frames)
+                    } else {
+                        deep_start_skip_member(mut w, s, mut d, mut text_buf)?
+                        mode = MODE_SKIP
+                        break
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn deep_start_string_map_member[in a](
+    mut w: WorkBudget,
+    s: String,
+    mut d: DeepRead,
+    mut out: Bytes,
+    mut text_buf: DeepText in a,
+) -> Result[(), DeepError] {
+    skip(s, mut d.pos)
+    let pos = d.pos
+    let name = deep_read_text(mut w, mut text_buf, true, mut d)?
+    deep_push_path(mut w, mut d, InputMember(pos))?
+    let set_idx = list.len(d.str_sets) - 1
+    if !deep_str_set_insert(mut w, mut d.str_sets[set_idx], name)? {
+        return Error(deep_input_issue(s, d, pos, DuplicateMember))
+    }
+    codec.put_string(mut out, name) ?=> |_| Typed(LengthOverflow)
+    Ok(())
+}
+
+fn deep_open_map_pair(
+    mut t: Traversal,
+    mut w: WorkBudget,
+    s: String,
+    key_shape: u64,
+    mut d: DeepRead,
+    out: Bytes,
+) -> Result[u64, DeepError] {
+    skip(s, mut d.pos)
+    let _ = deep_open(t, s, b'[', mut d)?
+    let pair_path = list.len(d.path)
+    deep_push_path(mut w, mut d, Index(0))?
+    skip(s, mut d.pos)
+    let source = d.pos
+    let key_start = list.len(out)
+    let _ = list.push_within(
+        mut t.frames,
+        DeepFrame(
+            kind: R_MAP_PAIR,
+            phase: 0,
+            count: 0,
+            start: key_start,
+            cursor: pair_path,
+            child: source,
+        ),
+    )
+    Ok(key_shape)
+}
+
+fn deep_start_skip_member[in a](
+    mut w: WorkBudget,
+    s: String,
+    mut d: DeepRead,
+    mut text_buf: DeepText in a,
+) -> Result[(), DeepError] {
+    skip(s, mut d.pos)
+    let pos = d.pos
+    let name = deep_read_text(mut w, mut text_buf, true, mut d)?
+    deep_push_path(mut w, mut d, InputMember(pos))?
+    let set_idx = list.len(d.str_sets) - 1
+    if !deep_str_set_insert(mut w, mut d.str_sets[set_idx], name)? {
+        return Error(deep_input_issue(s, d, pos, DuplicateMember))
+    }
+    Ok(())
+}
+
+fn deep_start_record_member[in a](
+    mut w: WorkBudget,
+    plan: JsonPlan,
+    fields: List[Field],
+    s: String,
+    mut d: DeepRead,
+    out: Bytes,
+    mut text_buf: DeepText in a,
+) -> Result[(u8, u64), DeepError] {
+    skip(s, mut d.pos)
+    let member_at = d.pos
+    let name = deep_read_text(mut w, mut text_buf, true, mut d)?
+    deep_push_path(mut w, mut d, InputMember(member_at))?
+    let rec_idx = list.len(d.records) - 1
+    if let Some(i) = field_index(fields, name) {
+        let bit = d.records[rec_idx].bits_base + i
+        if bitset.get(d.seen_fields, bit) {
+            return Error(deep_input_issue(s, d, member_at, DuplicateMember))
+        }
+        bitset.set(mut d.seen_fields, bit)
+        d.records[rec_idx].ordered = d.records[rec_idx].ordered && i == d.records[rec_idx].next
+        d.records[rec_idx].next += 1
+        d.records[rec_idx].current_field = i
+        d.records[rec_idx].field_start = list.len(out)
+        return Ok((MODE_SHAPE, fields[i].shape))
+    }
+    if json_schema.rejects_unknown(plan.profile) {
+        return Error(deep_input_issue(s, d, member_at, UnknownMember))
+    }
+    if !d.records[rec_idx].has_ignored {
+        work_push(mut w, mut d.str_sets, deep_str_set_new())?
+        d.records[rec_idx].has_ignored = true
+    }
+    let set_idx = list.len(d.str_sets) - 1
+    if !deep_str_set_insert(mut w, mut d.str_sets[set_idx], name)? {
+        return Error(deep_input_issue(s, d, member_at, DuplicateMember))
+    }
+    d.records[rec_idx].current_field = NONE_ID
+    Ok((MODE_SKIP, 0))
+}
+
+// -----------------------------------------------------------------------------
+// Deep canonical wire read budget quote (wire_bytes_budget_with)
+// -----------------------------------------------------------------------------
+
+fn quote_growth_seq(slot: u64, n: u64) -> Result[u64, DeepError] noalloc {
+    match json.budget.growing_seq(slot, n) {
+        Ok(c) => Ok(c),
+        Error(_) => Error(Overflow),
+    }
+}
+
+fn quote_growth_map(k: u64, v: u64, n: u64) -> Result[u64, DeepError] noalloc {
+    match json.budget.growing_map(k, v, n) {
+        Ok(c) => Ok(c),
+        Error(_) => Error(Overflow),
+    }
+}
+
+/// Quotes `work_bytes` sufficient to fund `wire_bytes_with` on the canonical JSON
+/// of `binary` at `t`'s depth bound. Validates framing and depth iteratively first.
+pub fn wire_bytes_budget_with(
+    mut t: Traversal,
+    plan: JsonPlan,
+    binary: Bytes,
+) -> Result[u64, DeepError] noalloc {
+    let _ = wire_length_with(mut t, plan, plan.root, binary)?
+    list.clear(mut t.frames)
+    let quoted = deep_quote_walk(mut t, plan, binary)
+    list.clear(mut t.frames)
+    quoted
+}
+
+// Reuses DeepFrame fields for an iterative walk over validated codec bytes:
+//   kind = FRAME_*, start = shape_id, count = state, cursor = key_start / field_count, child = saved_depth
+fn deep_quote_walk(
+    mut t: Traversal,
+    plan: JsonPlan,
+    binary: Bytes,
+) -> Result[u64, DeepError] noalloc {
+    let mut pos = 0u64
+    let mut pending: Option[u64] = Some(plan.root)
+    let mut path_depth = 0u64
+    let mut max_path = 0u64
+    let mut parts_live = 0u64
+    let mut max_parts = 0u64
+    let mut recs_live = 0u64
+    let mut max_recs = 0u64
+    let mut smaps_live = 0u64
+    let mut max_smaps = 0u64
+    let mut bmaps_live = 0u64
+    let mut max_bmaps = 0u64
+    let mut max_scratch = 0u64
+    let mut max_base64 = 0u64
+    let mut reorder = false
+    let mut total = t.fixed_bytes
+    loop {
+        if let Some(node) = pending {
+            pending = None
+            max_path = order.max(max_path, path_depth)
+            let id = plan.facts[node].form
+            match plan.shapes[id] {
+                Atom(13) => {
+                    let n = codec.schema_word(binary, pos)
+                    pos += 4
+                    let text = list.slice(binary, pos, pos + n)
+                    pos += n
+                    for octet in text {
+                        if json.glyphs.quoted_byte_size(octet) != 1 {
+                            max_scratch = order.max(max_scratch, n)
+                            break
+                        }
+                    }
+                },
+                Atom(op) => {
+                    let _ = codec.skip_scalar(int.widen(op), binary, mut pos)
+                    if op == 2 {
+                        max_scratch = order.max(max_scratch, 4)
+                    }
+                },
+                Optional(item) => {
+                    let tag = codec.schema_word(binary, pos)
+                    pos += 4
+                    if tag != 0 {
+                        pending = Some(item)
+                    }
+                },
+                Array(item) => {
+                    let n = codec.schema_word(binary, pos)
+                    pos += 4
+                    if let Atom(3) = plan.shapes[item] {
+                        pos += n
+                        let padded = ((n + 2) / 3) * 3
+                        max_base64 = order.max(max_base64, padded)
+                    } else if n > 0 {
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: int.truncate(FRAME_ARRAY),
+                                phase: 0,
+                                count: n - 1,
+                                start: id,
+                                cursor: 0,
+                                child: path_depth,
+                            ),
+                        )
+                        path_depth += 1
+                        pending = Some(item)
+                    }
+                },
+                Pairs(key, _) => {
+                    let n = codec.schema_word(binary, pos)
+                    pos += 4
+                    if n > 0 {
+                        if string_map(plan, key) {
+                            smaps_live += 1
+                            max_smaps = order.max(max_smaps, smaps_live)
+                            total = work_checked_add(
+                                total,
+                                quote_growth_map(bytes[String], bytes[()], n)?,
+                            )?
+                            let _ = list.push_within(
+                                mut t.frames,
+                                DeepFrame(
+                                    kind: int.truncate(FRAME_STRING_MAP),
+                                    phase: 0,
+                                    count: n,
+                                    start: id,
+                                    cursor: 0,
+                                    child: path_depth,
+                                ),
+                            )
+                        } else {
+                            bmaps_live += 1
+                            max_bmaps = order.max(max_bmaps, bmaps_live)
+                            total = work_checked_add(
+                                total,
+                                quote_growth_map(bytes[Bytes], bytes[()], n)?,
+                            )?
+                            let _ = list.push_within(
+                                mut t.frames,
+                                DeepFrame(
+                                    kind: int.truncate(FRAME_MAP),
+                                    phase: 0,
+                                    count: n * 2,
+                                    start: id,
+                                    cursor: pos,
+                                    child: path_depth,
+                                ),
+                            )
+                        }
+                    }
+                },
+                Outcome(ok, err) => {
+                    let tag = codec.schema_word(binary, pos)
+                    pos += 4
+                    let _ = list.push_within(
+                        mut t.frames,
+                        DeepFrame(
+                            kind: int.truncate(FRAME_OBJECT),
+                            phase: 0,
+                            count: 0,
+                            start: id,
+                            cursor: 0,
+                            child: path_depth,
+                        ),
+                    )
+                    path_depth += 1
+                    pending = Some(
+                        if tag == 0 {
+                            ok
+                        } else {
+                            err
+                        },
+                    )
+                },
+                Tuple(fields) => if list.len(fields) > 0 {
+                    let _ = list.push_within(
+                        mut t.frames,
+                        DeepFrame(
+                            kind: int.truncate(FRAME_TUPLE),
+                            phase: 0,
+                            count: 0,
+                            start: id,
+                            cursor: 0,
+                            child: path_depth,
+                        ),
+                    )
+                },
+                Record(fields) => {
+                    let fcount = list.len(fields)
+                    parts_live = work_checked_add(parts_live, fcount)?
+                    max_parts = order.max(max_parts, parts_live)
+                    recs_live += 1
+                    max_recs = order.max(max_recs, recs_live)
+                    let _ = list.push_within(
+                        mut t.frames,
+                        DeepFrame(
+                            kind: int.truncate(FRAME_RECORD),
+                            phase: 0,
+                            count: 0,
+                            start: id,
+                            cursor: fcount,
+                            child: path_depth,
+                        ),
+                    )
+                },
+                Sum(variants) => {
+                    let tag = codec.schema_word(binary, pos)
+                    pos += 4
+                    let variant = variants[tag]
+                    let n = list.len(variant.fields)
+                    max_path = order.max(max_path, path_depth + 1)
+                    for octet in string.as_bytes(variant.name) {
+                        if json.glyphs.quoted_byte_size(octet) != 1 {
+                            max_scratch = order.max(max_scratch, string.byte_len(variant.name))
+                            break
+                        }
+                    }
+                    if n == 1 {
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: int.truncate(FRAME_OBJECT),
+                                phase: 0,
+                                count: 0,
+                                start: id,
+                                cursor: 0,
+                                child: path_depth,
+                            ),
+                        )
+                        path_depth += 1
+                        pending = Some(variant.fields[0])
+                    } else if n > 1 {
+                        max_path = order.max(max_path, path_depth + 2)
+                        let _ = list.push_within(
+                            mut t.frames,
+                            DeepFrame(
+                                kind: int.truncate(FRAME_VARIANT),
+                                phase: 0,
+                                count: tag << 32,
+                                start: id,
+                                cursor: 0,
+                                child: path_depth,
+                            ),
+                        )
+                    }
+                },
+                Via(_) => fail("prepared JSON form has no via layer"),
+            }
+            continue
+        }
+        if list.len(t.frames) == 0 {
+            break
+        }
+        let top = list.len(t.frames) - 1
+        let frame = t.frames[top]
+        match frame.kind {
+            3 => {
+                path_depth = frame.child
+                let _ = list.pop(mut t.frames)
+            },
+            0 => {
+                if frame.count == 0 {
+                    path_depth = frame.child
+                    let _ = list.pop(mut t.frames)
+                } else {
+                    let Array(item) = plan.shapes[frame.start] else {
+                        fail("array frame has Array shape")
+                    }
+                    t.frames[top].count = frame.count - 1
+                    pending = Some(item)
+                }
+            },
+            5 => {
+                if frame.count == 0 {
+                    path_depth = frame.child
+                    smaps_live -= 1
+                    let _ = list.pop(mut t.frames)
+                } else {
+                    let Pairs(_, value) = plan.shapes[frame.start] else {
+                        fail("string map frame has Pairs shape")
+                    }
+                    let klen = codec.schema_word(binary, pos)
+                    pos += 4
+                    let kbytes = list.slice(binary, pos, pos + klen)
+                    pos += klen
+                    for octet in kbytes {
+                        if json.glyphs.quoted_byte_size(octet) != 1 {
+                            max_scratch = order.max(max_scratch, klen)
+                            break
+                        }
+                    }
+                    total = work_checked_add(total, work_seq_charge(bytes[u8], klen)?)?
+                    t.frames[top].count = frame.count - 1
+                    path_depth = frame.child + 1
+                    pending = Some(value)
+                }
+            },
+            1 => {
+                if frame.count == 0 {
+                    path_depth = frame.child
+                    bmaps_live -= 1
+                    let _ = list.pop(mut t.frames)
+                } else {
+                    let Pairs(key, value) = plan.shapes[frame.start] else {
+                        fail("map frame has Pairs shape")
+                    }
+                    t.frames[top].count = frame.count - 1
+                    if frame.count % 2 == 0 {
+                        t.frames[top].cursor = pos
+                        path_depth = frame.child + 2
+                        pending = Some(key)
+                    } else {
+                        let key_wire_len = pos - frame.cursor
+                        total = work_checked_add(total, work_seq_charge(bytes[u8], key_wire_len)?)?
+                        path_depth = frame.child + 2
+                        pending = Some(value)
+                    }
+                }
+            },
+            6 => {
+                let Tuple(fields) = plan.shapes[frame.start] else {
+                    fail("tuple frame has Tuple shape")
+                }
+                if frame.count == list.len(fields) {
+                    path_depth = frame.child
+                    let _ = list.pop(mut t.frames)
+                } else {
+                    t.frames[top].count = frame.count + 1
+                    path_depth = frame.child + 1
+                    pending = Some(fields[frame.count])
+                }
+            },
+            2 => {
+                let Record(fields) = plan.shapes[frame.start] else {
+                    fail("record frame has Record shape")
+                }
+                if frame.count == list.len(fields) {
+                    path_depth = frame.child
+                    parts_live -= frame.cursor
+                    recs_live -= 1
+                    let _ = list.pop(mut t.frames)
+                } else {
+                    let f = fields[frame.count]
+                    t.frames[top].count = frame.count + 1
+                    if json_schema.external_shape(plan.profile) {
+                        if let Optional(child) = plan.shapes[plan.facts[f.shape].form] {
+                            let tag = codec.schema_word(binary, pos)
+                            pos += 4
+                            if tag == 0 {
+                                reorder = true
+                                continue
+                            }
+                            for octet in string.as_bytes(f.name) {
+                                if json.glyphs.quoted_byte_size(octet) != 1 {
+                                    max_scratch = order.max(max_scratch, string.byte_len(f.name))
+                                    break
+                                }
+                            }
+                            path_depth = frame.child + 1
+                            pending = Some(child)
+                            continue
+                        }
+                    }
+                    for octet in string.as_bytes(f.name) {
+                        if json.glyphs.quoted_byte_size(octet) != 1 {
+                            max_scratch = order.max(max_scratch, string.byte_len(f.name))
+                            break
+                        }
+                    }
+                    path_depth = frame.child + 1
+                    pending = Some(f.shape)
+                }
+            },
+            _ => {
+                let Sum(variants) = plan.shapes[frame.start] else {
+                    fail("variant frame has Sum shape")
+                }
+                let fields = variants[frame.count >> 32].fields
+                let item = frame.count & 0xffffffff
+                if item == list.len(fields) {
+                    path_depth = frame.child
+                    let _ = list.pop(mut t.frames)
+                } else {
+                    t.frames[top].count = frame.count + 1
+                    path_depth = frame.child + 2
+                    pending = Some(fields[item])
+                }
+            },
+        }
+    }
+    total = work_checked_add(total, quote_growth_seq(bytes[PointerToken], max_path)?)?
+    total = work_checked_add(total, quote_growth_seq(bytes[RecordPart], max_parts)?)?
+    let words = if max_parts == 0 {
+        0u64
+    } else {
+        (max_parts - 1) / 64 + 1
+    }
+    total = work_checked_add(total, quote_growth_seq(bytes[u64], words)?)?
+    total = work_checked_add(total, quote_growth_seq(bytes[DeepRecordState], max_recs)?)?
+    total = work_checked_add(total, quote_growth_seq(bytes[DeepStrSet], max_smaps)?)?
+    total = work_checked_add(total, quote_growth_seq(bytes[DeepBytesSet], max_bmaps)?)?
+    total = work_checked_add(total, quote_growth_seq(bytes[u8], max_scratch)?)?
+    total = work_checked_add(total, quote_growth_seq(bytes[u8], max_base64)?)?
+    if reorder {
+        total = work_checked_add(total, quote_growth_seq(bytes[u8], list.len(binary))?)?
+    }
+    Ok(total)
+}
