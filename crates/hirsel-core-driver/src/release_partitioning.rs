@@ -43,14 +43,38 @@ pub(crate) fn compute_partition_workers() -> usize {
     workers(COMPUTE_PARTITION_PEAK)
 }
 
+/// What the release std prebuild keeps beside its module workers: the
+/// calling thread's run of generated objects before it puts and commits
+/// them, LLVM code generation threads, and allocator slack. Without it, 8
+/// workers at [`PARTITION_PEAK`] took the whole 3.7 GiB a 4 GiB limit left
+/// the platform pack, and LLVM failed to allocate.
+pub(crate) const STD_MODULE_RESERVE: u64 = 1 << 30;
+
 /// How many release std modules lower, optimise and generate at once. A
 /// module is cut at the partition bound, so it peaks at [`PARTITION_PEAK`]
-/// like a partition.
+/// like a partition, in the memory left beyond [`STD_MODULE_RESERVE`].
 pub(crate) fn std_module_workers() -> usize {
-    workers(PARTITION_PEAK)
+    let (jobs, left) = budget();
+    std_module_width(jobs, left)
+}
+
+/// [`std_module_workers`] for `jobs` and `left` bytes under the limit.
+fn std_module_width(jobs: usize, left: Option<u64>) -> usize {
+    width(
+        jobs,
+        left.map(|left| left.saturating_sub(STD_MODULE_RESERVE)),
+        PARTITION_PEAK,
+    )
 }
 
 fn workers(peak: u64) -> usize {
+    let (jobs, left) = budget();
+    width(jobs, left, peak)
+}
+
+/// The build's jobs, and the memory the limit leaves (none without a limit),
+/// or a test's.
+fn budget() -> (usize, Option<u64>) {
     let jobs = hirsel_guard::jobs();
     let left = hirsel_guard::limit()
         .map(|limit| limit.saturating_sub(hirsel_guard::data_used().unwrap_or(0)));
@@ -59,6 +83,10 @@ fn workers(peak: u64) -> usize {
         RELEASE_JOBS.get().unwrap_or(jobs),
         RELEASE_BUDGET.get().or(left),
     );
+    (jobs, left)
+}
+
+fn width(jobs: usize, left: Option<u64>, peak: u64) -> usize {
     let held = left.map_or(usize::MAX, |left| {
         usize::try_from(left / peak).unwrap_or(usize::MAX)
     });
@@ -73,4 +101,29 @@ pub(super) fn partition_bound() -> usize {
         return bound;
     }
     hirsel_llvm_lazy::core::partition_instructions()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The platform pack under the default 4 GiB limit on 32 CPUs, with the
+    /// 370 MiB it held when the prebuild started: 8 workers at
+    /// [`PARTITION_PEAK`] took all 3.7 GiB left and LLVM failed to allocate.
+    /// (4096 - 370 - 1024) MiB / 450 MiB is 6 workers. At every width above
+    /// one, the workers' peaks and the reserve fit in what is left.
+    #[test]
+    fn std_module_workers_keep_the_reserve() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(std_module_width(32, Some((4096 - 370) * MIB)), 6);
+        assert_eq!(std_module_width(32, None), 32);
+        assert_eq!(std_module_width(32, Some(STD_MODULE_RESERVE)), 1);
+        for left in (0..16 << 10).step_by(37).map(|mib| mib * MIB) {
+            let width = std_module_width(32, Some(left));
+            assert!(
+                width == 1 || width as u64 * PARTITION_PEAK + STD_MODULE_RESERVE <= left,
+                "{width} workers in {left} bytes"
+            );
+        }
+    }
 }

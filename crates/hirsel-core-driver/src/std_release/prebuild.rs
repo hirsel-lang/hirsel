@@ -2,13 +2,17 @@
 //! optimised and, for a prebuilt side, generated for every variant.
 use super::*;
 
+/// How many modules [`PrebuiltStd::lower`] generates before it puts and
+/// commits them: a constant, so the store's packs do not depend on the width.
+const MODULE_RUN: usize = 32;
+
 impl PrebuiltStd {
     /// Lower the side for each variant a release build takes, generate every
     /// part's object, and publish them. Each module is specialised once, then
     /// lowered, optimised and generated for every variant on one of
-    /// [`std_module_workers`] workers. The calling thread then puts each
-    /// module's parts and commits them in module order, so the store's packs
-    /// are the same at every width.
+    /// [`std_module_workers`] workers, [`MODULE_RUN`] modules at a time. The
+    /// calling thread puts each run's parts and commits them in module order
+    /// before the next run, so the store's packs are the same at every width.
     ///
     /// [`std_module_workers`]: crate::native::release::std_module_workers
     pub fn lower(self, consumer_llvm: Option<&Path>) -> Result<(), NativeStop> {
@@ -61,53 +65,67 @@ impl PrebuiltStd {
                 hirsel_core_layout::Target::from_triple(&self.target).ok_or_else(|| {
                     NativeStop::Entry(format!("`target` names no target {}", self.target))
                 })?;
-            let width = crate::native::release::std_module_workers();
-            let _context = hirsel_guard::process_memory_context(format_args!(
-                "prebuilding release code for {} modules on {width} workers",
-                self.modules.len(),
-            ));
-            let modules = hirsel_guard::in_order_on(
-                hirsel_guard::Pool {
-                    threads: width,
-                    stack: hirsel_guard::JOB_STACK,
-                },
-                self.modules.into_iter().enumerate().collect(),
-                |(index, module)| {
-                    let reached = module
-                        .reached
-                        .into_iter()
-                        .map(|identity| {
-                            let unit = units[&identity].clone();
-                            (identity, unit)
-                        })
-                        .collect();
-                    let prepared = prepare(module.roots, reached, &files, store, false, false)?;
-                    let generated = generating
-                        .iter()
-                        .map(|generator| {
-                            let emitted = emit_module(generator, &prepared, index, store)?;
-                            generate_module(generator.codegen, target, &prepared, emitted, store)
-                        })
-                        .collect::<Result<Vec<_>, NativeStop>>()?;
-                    Ok::<_, NativeStop>((prepared.kept, generated))
-                },
-            )?;
-            for (kept, generated) in modules {
-                for ((_, key, record), generated) in records.iter_mut().zip(generated) {
-                    let offset = record.parts.len();
-                    for (j, (frame, adjacency)) in generated.objects.iter().enumerate() {
-                        stored::put_prebuilt_object(
-                            store,
-                            part_name(*key, offset + j)?,
-                            frame,
-                            adjacency,
-                        )?;
+            let total = self.modules.len();
+            let mut modules = self.modules.into_iter().enumerate().peekable();
+            // A run of modules at a time: the calling thread puts and commits
+            // each run before the next starts, so the heap holds one run's
+            // objects, and each run's width reads the memory then left. The
+            // run is a constant, so the puts and commits keep module order.
+            while modules.peek().is_some() {
+                let run: Vec<_> = modules.by_ref().take(MODULE_RUN).collect();
+                let width = crate::native::release::std_module_workers();
+                let _context = hirsel_guard::process_memory_context(format_args!(
+                    "prebuilding release code for {total} modules on {width} workers",
+                ));
+                let built = hirsel_guard::in_order_on(
+                    hirsel_guard::Pool {
+                        threads: width,
+                        stack: hirsel_guard::JOB_STACK,
+                    },
+                    run,
+                    |(index, module)| {
+                        let reached = module
+                            .reached
+                            .into_iter()
+                            .map(|identity| {
+                                let unit = units[&identity].clone();
+                                (identity, unit)
+                            })
+                            .collect();
+                        let prepared = prepare(module.roots, reached, &files, store, false, false)?;
+                        let generated = generating
+                            .iter()
+                            .map(|generator| {
+                                let emitted = emit_module(generator, &prepared, index, store)?;
+                                generate_module(
+                                    generator.codegen,
+                                    target,
+                                    &prepared,
+                                    emitted,
+                                    store,
+                                )
+                            })
+                            .collect::<Result<Vec<_>, NativeStop>>()?;
+                        Ok::<_, NativeStop>((prepared.kept, generated))
+                    },
+                )?;
+                for (kept, generated) in built {
+                    for ((_, key, record), generated) in records.iter_mut().zip(generated) {
+                        let offset = record.parts.len();
+                        for (j, (frame, adjacency)) in generated.objects.iter().enumerate() {
+                            stored::put_prebuilt_object(
+                                store,
+                                part_name(*key, offset + j)?,
+                                frame,
+                                adjacency,
+                            )?;
+                        }
+                        let lent = store.put_blob(&generated.lent)?;
+                        record.keep(&kept, generated.parts, lent)?;
                     }
-                    let lent = store.put_blob(&generated.lent)?;
-                    record.keep(&kept, generated.parts, lent)?;
+                    // A product store holds what it has not published on the heap.
+                    store.commit()?;
                 }
-                // A product store holds what it has not published on the heap.
-                store.commit()?;
             }
         }
         for (kin, key, mut record) in records {
