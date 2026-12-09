@@ -571,6 +571,84 @@ fn package_l57_minimum_decides_before_the_encoding_version() {
     );
 }
 
+#[test]
+fn package_store_v5_entry_reports_unknown_encoding_not_damaged() {
+    use crate::package_content::Root;
+    use crate::package_resolve::Resolution;
+    use crate::package_sources::PackageSources;
+    use crate::package_workspace::Workspace;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    let app_dir = dir.path().join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::write(
+        app_dir.join("main.hirsel"),
+        "pub fn main() -> u64 { 0u64 }\n",
+    )
+    .unwrap();
+
+    // Intact v5 content bytes whose SHA-256 matches its store root.
+    let version_5 = b"\x05\x00\x04\x04\x11fixture.test/demo\x01\x00\x00\x00\x09charge-v1\x00\x01\x0bdemo.hirsel\x01\x04demo\x00\x00";
+    let v5_root = Root::of(version_5);
+    let store = PackageSources::new(Some(store_dir.clone())).unwrap();
+    store.cache.install_entry(v5_root, version_5).unwrap();
+
+    let direct_err = store
+        .cache
+        .read(v5_root)
+        .err()
+        .expect("v5 entry must be refused as unsupported encoding");
+    assert!(
+        direct_err.to_string().contains("unknown encoding 5"),
+        "expected unknown encoding 5, got: {direct_err}"
+    );
+
+    std::fs::write(
+        app_dir.join(crate::package_dir::MANIFEST),
+        format!(
+            r#"pkg_v1.Package(
+    name: "local/app",
+    version: "1.0.0",
+    min_hirsel: "0.5.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [("demo", Published(package: "fixture.test/demo", major: 1, root: "{v5_root}", locator: Store, authority: []))],
+)
+"#
+        ),
+    )
+    .unwrap();
+
+    let workspace = Workspace::discover(&app_dir).unwrap().unwrap();
+    let error = Resolution::resolve(workspace, store.clone(), true)
+        .err()
+        .expect("resolving v5 root must fail")
+        .to_string();
+    assert!(
+        error.contains("unknown encoding 5"),
+        "expected unknown encoding 5, got: {error}"
+    );
+    assert!(
+        !error.contains("damaged in the package store"),
+        "must not misreport v5 entry as store damage: {error}"
+    );
+
+    // A genuinely corrupted store entry (hash mismatch) still reports store damage.
+    let mut flipped = version_5.to_vec();
+    flipped[0] ^= 0xff;
+    store.cache.install_entry(v5_root, &flipped).unwrap();
+    let workspace = Workspace::discover(&app_dir).unwrap().unwrap();
+    let damaged = Resolution::resolve(workspace, store, true)
+        .err()
+        .expect("corrupted entry must fail")
+        .to_string();
+    assert!(
+        damaged.contains("damaged in the package store"),
+        "corrupted entry should still report store damage, got: {damaged}"
+    );
+}
+
 /// FFI-2 / packages §1: two packages that differ only in an archive row's `system` list
 /// have distinct canonical `C` roots, matching hand-encoded C v6 bytes.
 #[test]

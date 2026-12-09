@@ -93,7 +93,14 @@ pub(crate) fn acquire_any(
 ) -> Result<Acquisition, Failure> {
     let (archive, len, locator) = match source {
         Source::Store(root) => {
-            let library = match store.cache.read(*root)? {
+            let library = match store.cache.read(*root).map_err(|error| -> Failure {
+                if let Some(encoding) = error.get_ref().and_then(|error| {
+                    error.downcast_ref::<hirsel_pkg::package_store::UnsupportedEncoding>()
+                }) {
+                    return format!("root {encoding}\n  {root}").into();
+                }
+                error.into()
+            })? {
                 Entry::Present(library) => library,
                 Entry::Missing => {
                     return Err(format!("root is not in the package store\n  {root}").into());

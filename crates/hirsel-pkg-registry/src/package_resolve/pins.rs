@@ -185,7 +185,18 @@ pub(super) fn fetch_workspace_dependencies(
         if crate::package_content::is_vendored(*root) && supplied {
             continue;
         }
-        match resolution.store.cache.read(*root)? {
+        match resolution
+            .store
+            .cache
+            .read(*root)
+            .map_err(|error| -> super::Failure {
+                if let Some(encoding) = error.get_ref().and_then(|error| {
+                    error.downcast_ref::<hirsel_pkg::package_store::UnsupportedEncoding>()
+                }) {
+                    return format!("{id} {root} {encoding}").into();
+                }
+                error.into()
+            })? {
             Entry::Present(_) if supplied => continue,
             Entry::Present(_) => {}
             Entry::Damaged => {

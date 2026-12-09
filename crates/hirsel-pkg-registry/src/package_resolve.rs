@@ -375,6 +375,15 @@ fn acquire(
                                         hirsel_core_ids::hirsel_version::minimum_remedy(),
                                     ).into();
                                 }
+                                if let Some(encoding) = error.get_ref().and_then(|error| {
+                                    error.downcast_ref::<hirsel_pkg::package_store::UnsupportedEncoding>()
+                                }) {
+                                    let paths = best_paths(graph, &libraries);
+                                    let required_by = paths.get(&Node::Published(id.clone(), root))
+                                        .map(|path| format!("\n  required by: {}", path_text(path)))
+                                        .unwrap_or_default();
+                                    return format!("{id} {root} {encoding}{required_by}").into();
+                                }
                                 error.into()
                             })? {
                                 Entry::Present(_) if !store.cache.supplies(source, root)? => {

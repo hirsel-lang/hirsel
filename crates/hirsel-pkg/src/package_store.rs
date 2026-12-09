@@ -345,6 +345,24 @@ impl std::fmt::Display for UnsatisfiedMinimum {
 
 impl std::error::Error for UnsatisfiedMinimum {}
 
+#[derive(Debug)]
+pub struct UnsupportedEncoding {
+    pub encoding: u64,
+}
+
+impl std::fmt::Display for UnsupportedEncoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "uses unknown encoding {}; this Hirsel reads package encoding {}",
+            self.encoding,
+            crate::package_content::CONTENT_VERSION
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedEncoding {}
+
 fn capture(file: File, length: usize, root: Root, mut buffer: BytesMut) -> io::Result<Entry> {
     let needed = length + 1;
     let spare = &mut buffer.spare_capacity_mut()[..needed];
@@ -369,14 +387,19 @@ fn capture(file: File, length: usize, root: Root, mut buffer: BytesMut) -> io::R
     let running = crate::installed::running_version()?;
     match Content::decode_for(&encoded, false, running) {
         Ok(content) => Ok(Entry::Present(Library { content, encoded })),
-        Err(_) => match Content::unsatisfied_minimum(&encoded, running) {
-            Some(required) => Err(io::Error::other(UnsatisfiedMinimum {
-                subject: Content::minimum_subject(&encoded),
-                required,
-                running,
-            })),
-            None => Ok(Entry::Damaged),
-        },
+        Err(_) => {
+            if let Some(required) = Content::unsatisfied_minimum(&encoded, running) {
+                Err(io::Error::other(UnsatisfiedMinimum {
+                    subject: Content::minimum_subject(&encoded),
+                    required,
+                    running,
+                }))
+            } else if let Some(encoding) = Content::unsupported_encoding(&encoded, running) {
+                Err(io::Error::other(UnsupportedEncoding { encoding }))
+            } else {
+                Ok(Entry::Damaged)
+            }
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::package_dir::{module_path, path_rule};
+use crate::package_dir::module_path;
 use crate::package_manifest::name::{self as names, Version};
 use bytes::Bytes;
 use hirsel_bundled::TOOLCHAIN;
@@ -14,8 +14,10 @@ pub const ARCHIVE_LIMIT: usize = ARCHIVE_LIMIT_MIB << 20;
 const FILE_LIMIT: usize = 65_536;
 pub const PACKAGE_LIMIT: usize = 4096;
 mod archive;
+mod path_tree;
 pub(crate) use archive::archive_file;
 pub use archive::{LockArchive, frame_encoder, frame_reader_bytes};
+pub(crate) use path_tree::{PathTree, admit_path};
 pub const CHARGE: &str = "charge-v1";
 
 pub fn toolchain_major(name: &str) -> Option<u32> {
@@ -358,6 +360,29 @@ impl Content {
         let mut input = Reader::new(bytes, CONTENT_LIMIT).ok()?;
         let (_, minimum) = leading_items(&mut input).ok()?;
         (!running.satisfies(minimum)).then_some(minimum)
+    }
+
+    /// The encoding version `bytes` declares when `decode_for` refuses it as an unknown
+    /// encoding (below `CONTENT_VERSION`, or above `CONTENT_VERSION` with a satisfied
+    /// minimum per MIN-3), as a value for callers that distinguish an unsupported
+    /// encoding from generic store damage.
+    pub fn unsupported_encoding(bytes: &Bytes, running: &HirselVersion) -> Option<u64> {
+        let mut input = Reader::new(bytes, CONTENT_LIMIT).ok()?;
+        let version = input.number(u64::MAX).ok()?;
+        if version < CONTENT_VERSION {
+            return Some(version);
+        }
+        if version > CONTENT_VERSION {
+            let minimum = Core::new(
+                input.number(u32::MAX as u64).ok()? as u32,
+                input.number(u32::MAX as u64).ok()? as u32,
+                input.number(u32::MAX as u64).ok()? as u32,
+            );
+            if running.satisfies(minimum) {
+                return Some(version);
+            }
+        }
+        None
     }
 
     /// The identity prefix of a known encoding, useful to name the subject of a
@@ -736,63 +761,6 @@ fn add_files(count: usize, added: usize) -> Result<usize, String> {
         .checked_add(added)
         .filter(|&total| total <= FILE_LIMIT)
         .ok_or_else(|| format!("over the limit of {FILE_LIMIT} files and archive rows"))
-}
-
-#[derive(Default)]
-pub(crate) struct PathTree {
-    // Each key is a folded component prefix. The first complete path that
-    // introduced it supplies the spelling for any diagnostic.
-    prefixes: BTreeMap<String, (String, String, bool)>,
-}
-
-impl PathTree {
-    pub fn insert(&mut self, path: &str) -> Result<(), String> {
-        let mut prefix = String::new();
-        let mut components = path.split('/').peekable();
-        while let Some(component) = components.next() {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(&component.to_ascii_lowercase());
-            let file = components.peek().is_none();
-            if let Some((spelling, first, prior_file)) = self.prefixes.get(&prefix) {
-                match (*prior_file, file) {
-                    (true, true) if path == first => {
-                        return Err(format!("{path:?} is named twice"));
-                    }
-                    (true, true) => {
-                        return Err(format!("{first:?} and {path:?} differ only in case"));
-                    }
-                    (true, false) => {
-                        return Err(format!(
-                            "{first:?} is a file and also a directory of {path:?}"
-                        ));
-                    }
-                    (false, true) => {
-                        return Err(format!(
-                            "{path:?} is a file and also a directory of {first:?}"
-                        ));
-                    }
-                    (false, false) if spelling != component => {
-                        return Err(format!(
-                            "{first:?} and {path:?} spell directory {spelling:?} differently"
-                        ));
-                    }
-                    _ => {}
-                }
-            } else {
-                self.prefixes
-                    .insert(prefix.clone(), (component.into(), path.into(), file));
-            }
-        }
-        Ok(())
-    }
-}
-
-fn admit_path(paths: &mut PathTree, path: &str, suffix: &str) -> Result<(), String> {
-    path_rule(path, suffix)
-        .and_then(|()| paths.insert(path))
-        .map_err(|rule| format!("bad path {path:?}: {rule}"))
 }
 
 struct Writer {

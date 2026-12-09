@@ -861,16 +861,21 @@ impl Finding {
 }
 
 pub fn require_active(findings: &BTreeMap<Id, Finding>) -> Result<(), Failure> {
-    for (id, finding) in findings {
-        if finding.status != "active" {
-            return Err(format!(
+    let inactive: Vec<_> = findings
+        .iter()
+        .filter(|(_, finding)| finding.status != "active")
+        .map(|(id, finding)| {
+            format!(
                 "{id} is {} ({}: {})",
                 finding.status,
                 finding.reason.as_deref().unwrap_or_default(),
                 finding.message.as_deref().unwrap_or_default()
             )
-            .into());
-        }
+        })
+        .collect();
+    if inactive.is_empty() {
+        Ok(())
+    } else {
+        Err(inactive.join("\n").into())
     }
-    Ok(())
 }

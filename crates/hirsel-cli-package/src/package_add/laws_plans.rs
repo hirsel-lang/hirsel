@@ -346,3 +346,34 @@ fn member_dependency_delta() {
             .any(|row| row["id"] == "std@1" && row["before"].is_null())
     );
 }
+
+#[test]
+fn update_plan_lists_all_refusals() {
+    let law = PackageLaw::new();
+    law.app(
+        "app",
+        &format!(
+            "dependencies: [{}, {}],",
+            exact_row("alpha", 1, PACKAGE_X),
+            exact_row("beta", 1, PACKAGE_Y),
+        ),
+    );
+    // alpha.hpkg is missing; beta.hpkg is invalid archive bytes.
+    law.write("app/beta.hpkg", b"not a valid package archive");
+    let before = fs::read(law.path("app/hirsel.hcfg")).unwrap();
+    let (status, out, error) = result(
+        invocation_command(&law, "app", "update", &["--offline", "--plan"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(status, Some(2), "{out}\n{error}");
+    assert!(
+        error.contains("alpha.hpkg"),
+        "expected first refusal (alpha.hpkg) in:\n{error}"
+    );
+    assert!(
+        error.contains("beta.hpkg"),
+        "expected second refusal (beta.hpkg) in:\n{error}"
+    );
+    assert_eq!(fs::read(law.path("app/hirsel.hcfg")).unwrap(), before);
+}

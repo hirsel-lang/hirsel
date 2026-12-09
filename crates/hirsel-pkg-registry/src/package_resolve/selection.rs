@@ -38,7 +38,7 @@ pub fn select(
         let mut young = direct_trials.clone();
         let logged = logged_floors(&graph, &libraries, &declared, &paths);
         let mut new_candidates = false;
-        let mut refusal = None;
+        let mut refusals: Vec<Failure> = Vec::new();
         let mut matched = false;
         for (id, edges) in requirements(graph.members, &libraries, &paths, None) {
             if graph.members.contains_key(&id) {
@@ -55,7 +55,13 @@ pub fn select(
             {
                 let prior = workspace.selections.get(&id);
                 if named(&id) {
-                    let origin = registry.open(&id.name, None)?;
+                    let origin = match registry.open(&id.name, None) {
+                        Ok(origin) => origin,
+                        Err(error) => {
+                            refusals.push(error);
+                            continue;
+                        }
+                    };
                     let tested = edges
                         .iter()
                         .max_by_key(|e| e.floor(id.major))
@@ -67,19 +73,27 @@ pub fn select(
                         major: Some(id.major),
                         exact: version.cloned(),
                     };
-                    let selected = registry.select(
-                        &query,
-                        Some((&origin, current, &id.name)),
-                        |id| bounds.get(id).or(running.as_ref()),
-                        |root, v| edges.iter().all(|e| e.accepts(root, v)),
-                    )?;
-                    let selected = selected.for_trial(store, &mut young)?;
+                    let selected = match registry
+                        .select(
+                            &query,
+                            Some((&origin, current, &id.name)),
+                            |id| bounds.get(id).or(running.as_ref()),
+                            |root, v| edges.iter().all(|e| e.accepts(root, v)),
+                        )
+                        .and_then(|selected| selected.for_trial(store, &mut young))
+                    {
+                        Ok(selected) => selected,
+                        Err(error) => {
+                            refusals.push(error);
+                            continue;
+                        }
+                    };
                     let root = selected.root;
                     if version.is_some() {
                         matched = true;
                     }
                     libraries.insert(root, selected.library);
-                    check_versions(
+                    if let Err(error) = check_versions(
                         &id,
                         &edges,
                         &libraries,
@@ -89,7 +103,10 @@ pub fn select(
                             by: origin.to_string(),
                             path: &edges[0].path,
                         }),
-                    )?;
+                    ) {
+                        refusals.push(error);
+                        continue;
+                    }
                     if roots.iter().any(|r| *r != root) {
                         next.insert(id, (root, Some(SourceLocation::Registry(origin))));
                         new_candidates = true;
@@ -135,46 +152,41 @@ pub fn select(
                 .max();
             if let Some((_, root)) = choice {
                 if let Err(error) = check_versions(&id, &edges, &libraries, None) {
-                    refusal.get_or_insert(error);
+                    refusals.push(error);
                 } else if roots.len() > 1 {
                     let source = selection_source(workspace, &declared, &id, root);
                     next.insert(id.clone(), (root, source));
                 }
             } else if let Err(error) = bind(&id, &edges, &libraries, None) {
-                refusal.get_or_insert(error);
+                refusals.push(error);
             } else if let Some(version) = version {
-                refusal.get_or_insert_with(|| {
-                    let mut reason = format!("no edge names {id} version {version}");
-                    if let Some(edge) = edges
-                        .iter()
-                        .find(|e| matches!(e.binding, Binding::Exact(_)))
-                    {
-                        reason.push('\n');
-                        reason.push_str(&exact_pin(&edge.path, edge.root));
-                    }
-                    reason.into()
-                });
+                let mut reason = format!("no edge names {id} version {version}");
+                if let Some(edge) = edges
+                    .iter()
+                    .find(|e| matches!(e.binding, Binding::Exact(_)))
+                {
+                    reason.push('\n');
+                    reason.push_str(&exact_pin(&edge.path, edge.root));
+                }
+                refusals.push(reason.into());
             }
         }
         if next == selections {
-            let error = if let Some(error) = refusal {
-                Some(error)
-            } else if let Some((id, version)) = requested
+            if refusals.is_empty()
+                && let Some((id, version)) = requested
                 && !matched
             {
-                Some(format!("no edge names {id} version {version}").into())
-            } else {
-                None
-            };
-            let Some(error) = error else {
+                refusals.push(format!("no edge names {id} version {version}").into());
+            }
+            if refusals.is_empty() {
                 return Ok((next, libraries, young));
-            };
+            }
             if let Some(found) =
                 search_fixed_point(workspace, &graph, &libraries, &declared, requested)
             {
                 return Ok((found, libraries, direct_trials));
             }
-            return Err(error);
+            return Err(combine_selection_refusals(refusals));
         }
         let roots: Vec<_> = next
             .iter()
@@ -200,6 +212,33 @@ pub fn select(
         }
         selections = next;
     }
+}
+
+fn combine_selection_refusals(mut refusals: Vec<Failure>) -> Failure {
+    if refusals.len() == 1 {
+        return refusals.pop().unwrap();
+    }
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::new();
+    for error in refusals {
+        let text = error.to_string();
+        if seen.insert(text.clone()) {
+            unique.push(text);
+        }
+    }
+    if unique.len() == 1 {
+        return unique.pop().unwrap().into();
+    }
+    format!(
+        "{} refusals in update plan:\n{}",
+        unique.len(),
+        unique
+            .into_iter()
+            .map(|text| format!("- {}", text.replace('\n', "\n  ")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+    .into()
 }
 
 fn selection_source(

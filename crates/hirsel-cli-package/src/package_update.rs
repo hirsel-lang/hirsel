@@ -119,6 +119,8 @@ struct Refresh<'a> {
     libraries: Libraries,
     rebound: Vec<Rebound>,
     captured: BTreeMap<SourceLocation, (Id, Root, SourceLocation)>,
+    collect_refusals: bool,
+    refusals: Vec<Failure>,
 }
 
 impl Refresh<'_> {
@@ -169,6 +171,109 @@ impl Refresh<'_> {
         Ok(Some((*root, fresh.clone())))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_row(
+        &mut self,
+        file: &mut Edit,
+        alias: &str,
+        dependency: &Dependency,
+        id: &Id,
+        before: Root,
+        source: &SourceLocation,
+        target: &Target<'_>,
+        shared: bool,
+        alias_scope: bool,
+        young: &mut YoungTrials,
+    ) -> Result<(), Failure> {
+        let source = match source {
+            SourceLocation::Archive(path) => {
+                let root_relative = archive_path(&file.relative, path)
+                    .ok_or("archive is not inside the workspace")?;
+                SourceLocation::Archive(root_relative)
+            }
+            _ => source.clone(),
+        };
+        let (root, fresh) = if let SourceLocation::Registry(origin) = &source {
+            let exact = match target {
+                Target::Version(_, v) | Target::AliasVersion(_, v) => Some(v.clone()),
+                _ => None,
+            };
+            let query = hirsel_pkg_registry::registry_select::Query {
+                name: id.name.clone(),
+                major: Some(id.major),
+                exact,
+            };
+            let mut blocked = None;
+            let choice = self.registry.select(
+                &query,
+                Some((origin, before, if alias_scope { alias } else { &id.name })),
+                |id| self.bounds.get(id).or(self.running_bound.as_ref()),
+                |root, version| {
+                    let accepts = self.constraints.accepts(id, root, version);
+                    if !accepts && blocked.is_none() {
+                        blocked = self
+                            .constraints
+                            .blocking_exact(id, root)
+                            .map(|pin| format!("{id} {version} {root} is blocked because {pin}"));
+                    }
+                    accepts
+                },
+            );
+            let choice = match (choice, blocked) {
+                (Ok(choice), Some(blocked)) => {
+                    self.blocked.insert(id.clone(), blocked);
+                    choice
+                }
+                (Err(error), Some(blocked))
+                    if error.is::<hirsel_pkg_registry::registry_select::NoEligible>() =>
+                {
+                    return Err(format!("{error}\n{blocked}").into());
+                }
+                (result, _) => result?,
+            };
+            let choice = choice.for_trial(self.store, young)?;
+            self.choices
+                .entry(id.clone())
+                .or_default()
+                .insert(choice.root);
+            self.editable
+                .insert((file.relative.clone(), alias.to_owned(), shared));
+            self.libraries.insert(choice.root, choice.library);
+            (choice.root, source.clone())
+        } else {
+            let Some(refresh) = self.capture(&source, id, before)? else {
+                return Ok(());
+            };
+            refresh
+        };
+        if root == before && fresh == source {
+            return Ok(());
+        }
+        let declared = match dependency {
+            Dependency::Published(_, _, Some(SourceLocation::Archive(path)), _) => {
+                SourceLocation::Archive(path.clone())
+            }
+            _ => fresh.clone(),
+        };
+        let form = edit::Form::Published(root, Some(&declared));
+        let text = if shared {
+            edit::shared(&file.after.bytes, alias, id, &form, None, false)?
+        } else {
+            edit::binding(&file.after.bytes, alias, id, &form, None)?
+        };
+        file.replace(text);
+        self.rebound.push(Rebound {
+            row: format!(
+                "{}: {}dependencies.{alias}",
+                file.relative.join(MANIFEST).display(),
+                if shared { "workspace." } else { "" }
+            ),
+            old: before.to_string(),
+            new: root.to_string(),
+        });
+        Ok(())
+    }
+
     fn rows(
         &mut self,
         file: &mut Edit,
@@ -185,94 +290,54 @@ impl Refresh<'_> {
             if !target.includes(id, alias, alias_scope) {
                 continue;
             }
-            let source = match source {
-                SourceLocation::Archive(path) => {
-                    let root_relative = archive_path(&file.relative, path)
-                        .ok_or("archive is not inside the workspace")?;
-                    SourceLocation::Archive(root_relative)
+            if let Err(error) = self.refresh_row(
+                file,
+                alias,
+                dependency,
+                id,
+                *before,
+                source,
+                target,
+                shared,
+                alias_scope,
+                young,
+            ) {
+                if self.collect_refusals {
+                    self.refusals.push(error);
+                } else {
+                    return Err(error);
                 }
-                _ => source.clone(),
-            };
-            let (root, fresh) = if let SourceLocation::Registry(origin) = &source {
-                let exact = match target {
-                    Target::Version(_, v) | Target::AliasVersion(_, v) => Some(v.clone()),
-                    _ => None,
-                };
-                let query = hirsel_pkg_registry::registry_select::Query {
-                    name: id.name.clone(),
-                    major: Some(id.major),
-                    exact,
-                };
-                let mut blocked = None;
-                let choice = self.registry.select(
-                    &query,
-                    Some((origin, *before, if alias_scope { alias } else { &id.name })),
-                    |id| self.bounds.get(id).or(self.running_bound.as_ref()),
-                    |root, version| {
-                        let accepts = self.constraints.accepts(id, root, version);
-                        if !accepts && blocked.is_none() {
-                            blocked = self.constraints.blocking_exact(id, root).map(|pin| {
-                                format!("{id} {version} {root} is blocked because {pin}")
-                            });
-                        }
-                        accepts
-                    },
-                );
-                let choice = match (choice, blocked) {
-                    (Ok(choice), Some(blocked)) => {
-                        self.blocked.insert(id.clone(), blocked);
-                        choice
-                    }
-                    (Err(error), Some(blocked))
-                        if error.is::<hirsel_pkg_registry::registry_select::NoEligible>() =>
-                    {
-                        return Err(format!("{error}\n{blocked}").into());
-                    }
-                    (result, _) => result?,
-                };
-                let choice = choice.for_trial(self.store, young)?;
-                self.choices
-                    .entry(id.clone())
-                    .or_default()
-                    .insert(choice.root);
-                self.editable
-                    .insert((file.relative.clone(), alias.clone(), shared));
-                self.libraries.insert(choice.root, choice.library);
-                (choice.root, source.clone())
-            } else {
-                let Some(refresh) = self.capture(&source, id, *before)? else {
-                    continue;
-                };
-                refresh
-            };
-            if root == *before && fresh == source {
-                continue;
             }
-            let declared = match dependency {
-                Dependency::Published(_, _, Some(SourceLocation::Archive(path)), _) => {
-                    SourceLocation::Archive(path.clone())
-                }
-                _ => fresh.clone(),
-            };
-            let form = edit::Form::Published(root, Some(&declared));
-            let text = if shared {
-                edit::shared(&file.after.bytes, alias, id, &form, None, false)?
-            } else {
-                edit::binding(&file.after.bytes, alias, id, &form, None)?
-            };
-            file.replace(text);
-            self.rebound.push(Rebound {
-                row: format!(
-                    "{}: {}dependencies.{alias}",
-                    file.relative.join(MANIFEST).display(),
-                    if shared { "workspace." } else { "" }
-                ),
-                old: before.to_string(),
-                new: root.to_string(),
-            });
         }
         Ok(())
     }
+}
+
+fn combine_refusals(mut refusals: Vec<Failure>) -> Failure {
+    if refusals.len() == 1 {
+        return refusals.pop().unwrap();
+    }
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::new();
+    for error in refusals {
+        let text = error.to_string();
+        if seen.insert(text.clone()) {
+            unique.push(text);
+        }
+    }
+    if unique.len() == 1 {
+        return unique.pop().unwrap().into();
+    }
+    format!(
+        "{} refusals in update plan:\n{}",
+        unique.len(),
+        unique
+            .into_iter()
+            .map(|text| format!("- {}", text.replace('\n', "\n  ")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+    .into()
 }
 
 fn directory(workspace: &Workspace, relative: &Path) -> Result<File, Failure> {
@@ -395,6 +460,8 @@ pub(crate) fn execute(
         libraries: Libraries::new(),
         rebound: Vec::new(),
         captured: BTreeMap::new(),
+        collect_refusals: plan_only,
+        refusals: Vec::new(),
     };
     let alias_version = if let Target::AliasVersion(alias, version) = &target {
         let id = selected
@@ -419,6 +486,7 @@ pub(crate) fn execute(
         refresh.choices.clear();
         refresh.blocked.clear();
         refresh.rebound.clear();
+        refresh.refusals.clear();
         let mut young = YoungTrials::default();
         let mut root = Edit::new(&workspace, scope.try_clone()?, PathBuf::new())?;
         if let Some(shared) = &config.workspace {
@@ -458,6 +526,9 @@ pub(crate) fn execute(
                     edits.push(edit);
                 }
             }
+        }
+        if !refresh.refusals.is_empty() {
+            return Err(combine_refusals(std::mem::take(&mut refresh.refusals)));
         }
         edits.push(root);
 
@@ -654,6 +725,33 @@ pub(crate) fn execute(
     if !receipt.machine() {
         report.print(change);
     }
+    if plan_only {
+        let mut refusals: Vec<Failure> = Vec::new();
+        if !checked.authority.is_empty() {
+            refusals.push(
+                crate::package_add::consent::authority_denied(
+                    &checked.authority.join("\nhirsel: "),
+                    &checked.authority_violations,
+                    cwd,
+                )
+                .into(),
+            );
+        }
+        if let Some(hint) = young.reason() {
+            refusals.push(
+                EditFailure::blocked(
+                    hirsel_envelope::RefusalCode::RegistryCooldown,
+                    &report::cooldown(hint),
+                )
+                .into(),
+            );
+        }
+        if !refusals.is_empty() {
+            return Err(combine_refusals(refusals));
+        }
+        receipt.review(expansion);
+        return Ok(());
+    }
     if !checked.authority.is_empty() {
         return Err(crate::package_add::consent::authority_denied(
             &checked.authority.join("\nhirsel: "),
@@ -668,10 +766,6 @@ pub(crate) fn execute(
             &report::cooldown(hint),
         )
         .into());
-    }
-    if plan_only {
-        receipt.review(expansion);
-        return Ok(());
     }
     if !receipt.authorize(expansion)? {
         return Ok(());
