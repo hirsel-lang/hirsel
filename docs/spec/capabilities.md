@@ -249,10 +249,14 @@ pub type Child: codec + send { key: Bytes, reach: Reach }
 pub type Ensured: codec + send = Created(Reach) | Exists(Reach)
 pub type Limit: codec + send = Class(u32) | Tenant(u64) | KeyBytes(u32) | SeedBytes(u32) | Templates(u32) | SourceBytes(u64) | ImageBytes(u64) | Memory(u64) | BuildMemory(u64) | TenantBytes(u64) | Cpu | Wall | Rate | Pools(u32)
 pub type Refused: codec + send = Full(Limit) | Conflict | Gone | Denied | Unavailable | Unpublished
-pub type ForkAt: codec + send = Latest | Version(u64) | At(u64)
+pub type CutBoundary: codec + key + shareable + send { source_kind: u8, base_ordinal: u64, base_digest: u64, unit: u64, epoch: u64, unit_digest: u64, frame_end: u64 }
+pub type CutId: codec + key + shareable + send { store_hi: u64, store_lo: u64, branch: u32, boundary: CutBoundary, root: Inline[u8, 32] }
+pub type Forked: codec + send { ensured: Ensured, cut: CutId }
+pub type CutMode: codec + send = EvaluateOnly | Promotable(u64, u64)
+pub type ForkAt: codec + send = Latest | Version(u64) | At(u64) | Cut(CutId)
 pub type TargetMiss: codec + send = Past | Future | NoData | InGap | BelowFloor | VersionAbsent
-pub type ForkLimit: codec + send = Limit(Limit) | ForkPhysicalBytes
-pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied | Unpublished | Busy | Unavailable | SourceMissing | NoHistory | Target(TargetMiss) | Unverified | Damaged | Unsupported
+pub type ForkLimit: codec + send = Limit(Limit) | ForkPhysicalBytes | CutBudget
+pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied | Unpublished | Busy | Unavailable | SourceMissing | NoHistory | Target(TargetMiss) | Unverified | Damaged | Unsupported | CutMismatch | CutExpired
 pub opaque type Template: codec + key + send
 pub type Tree: codec + send { package: String, grants: List[String], files: List[TreeFile] }
 pub type TreeFile: codec + send { path: String, content: Bytes }
@@ -267,7 +271,10 @@ pub type Fates: codec + send { all: Option[HeldFate], entries: List[EntryFate] }
 
 ```hirsel signatures core/places
 pub fn ensure(p: Places, key: Bytes, seed: Bytes) -> Result[Ensured, Refused] waits
-pub fn ensure_from(p: Places, key: Bytes, seed: Bytes, parent_key: Bytes, at: ForkAt) -> Result[Ensured, ForkRefused] waits
+pub fn ensure_from(p: Places, key: Bytes, seed: Bytes, parent_key: Bytes, at: ForkAt) -> Result[Forked, ForkRefused] waits
+pub fn resolve_cut(p: Places, parent_key: Bytes, at: ForkAt, mode: CutMode) -> Result[CutId, ForkRefused] waits
+pub fn cut_id_bytes(id: CutId) -> Bytes
+pub fn cut_id_of_bytes(raw: Bytes) -> Result[CutId, ForkRefused]
 pub fn remove(p: Places, key: Bytes, expected: PlaceKey) -> Result[(), Refused] waits
 pub fn list(p: Places, after: Option[PlaceKey], limit: u32) -> Result[List[Child], Refused] waits
 pub fn publish(p: Places, tree: Tree) -> Result[Published, PublishRefused] waits

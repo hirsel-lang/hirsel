@@ -58,6 +58,18 @@ pub use hirsel_tape_format as format;
 use schedule::TapeState;
 #[cfg(test)]
 pub(crate) mod schedule_cases;
+
+#[cfg(test)]
+pub(crate) fn test_taped_provider() -> Provider {
+    Provider {
+        state: std::ptr::null_mut(),
+        wait: hirsel_rt_host::provider::immediate::wait,
+        issue: dispatch::issue,
+        resume: hirsel_rt_host::provider::immediate::resume,
+        abort: hirsel_rt_host::provider::immediate::abort,
+        deliver: hirsel_rt_host::provider::deliver,
+    }
+}
 #[cfg(test)]
 mod tests;
 

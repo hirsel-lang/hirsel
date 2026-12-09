@@ -220,13 +220,20 @@ pub type CutId: codec + key + shareable + send {
     root: Inline[u8, 32]
 }
 
-// A fork selects one physical boundary of the parent's main branch. `At` is
-// recorded Unix milliseconds, not the caller's clock.
-pub type ForkAt: codec + send = Latest | Version(u64) | At(u64)
+pub type Forked: codec + send {
+    ensured: Ensured,
+    cut: CutId
+}
+
+pub type CutMode: codec + send = EvaluateOnly | Promotable(u64, u64)
+
+// A fork selects one physical boundary of the parent's main branch, or a specific `CutId`.
+// `At` is recorded Unix milliseconds, not the caller's clock.
+pub type ForkAt: codec + send = Latest | Version(u64) | At(u64) | Cut(CutId)
 
 pub type TargetMiss: codec + send = Past | Future | NoData | InGap | BelowFloor | VersionAbsent
 
-pub type ForkLimit: codec + send = Limit(Limit) | ForkPhysicalBytes
+pub type ForkLimit: codec + send = Limit(Limit) | ForkPhysicalBytes | CutBudget
 
 pub type ForkRefused: codec + send =
     Full(ForkLimit)
@@ -242,6 +249,8 @@ pub type ForkRefused: codec + send =
     | Unverified
     | Damaged
     | Unsupported
+    | CutMismatch
+    | CutExpired
 
 // Fixed 101-byte little-endian wire layout for `CutId`:
 // store_hi[8] || store_lo[8] || branch[4] || source_kind[1] || base_ordinal[8] ||
@@ -360,9 +369,9 @@ pub type Fates: codec + send {
 // answer's payload to the empty `reply`; it returns the answer's tag: 0 for `Ok`, then
 // 1 `Full`, 2 `Conflict`, 3 `Gone`, 4 `Denied`, 5 `Unavailable`, 6 `Unpublished`,
 // 7 `Uncompiled`, 8 `Red`, 9 `Invalid`, 10 `Busy`, 11 `Unsettled`, 12 `Failed`;
-// for `ensure_from`, 13–19 are `SourceMissing`, `NoHistory`, `Target`, `Unverified`,
-// `Damaged`, `Unsupported`, and `Full(ForkPhysicalBytes)`. An excluded call answers 4
-// before any host effect.
+// for `ensure_from` and `resolve_cut`, 13–22 are `SourceMissing`, `NoHistory`, `Target`,
+// `Unverified`, `Damaged`, `Unsupported`, `Full(ForkPhysicalBytes)`, `CutMismatch`,
+// `CutExpired`, and `Full(CutBudget)`. An excluded call answers 4 before any host effect.
 fn call(p: Places, request: Bytes, mut reply: Bytes) -> u64 waits
 
 // A narrower designation of `p`, with no host effect. `how` 0 keeps keys that also start
@@ -404,14 +413,58 @@ pub fn ensure_from(
     seed: Bytes,
     parent_key: Bytes,
     at: ForkAt,
-) -> Result[Ensured, ForkRefused] waits {
+) -> Result[Forked, ForkRefused] waits {
     let mut request: Bytes = list.with_capacity(
-        34 + list.len(key) + list.len(seed) + list.len(parent_key),
+        128 + list.len(key) + list.len(seed) + list.len(parent_key),
     )
     list.push(mut request, 8u8)
     put_bytes(mut request, key)
     put_bytes(mut request, seed)
     put_bytes(mut request, parent_key)
+    put_fork_at(mut request, at)
+    let mut reply: Bytes = list.new()
+    let tag = call(p, request, mut reply)
+    if tag != 0 {
+        return Error(fork_refusal(tag, reply))
+    }
+    let mut at_pos: u64 = 1
+    let reach = read_reach(reply, mut at_pos)
+    let ensured = if reply[0] == 1u8 {
+        Created(reach)
+    } else {
+        Exists(reach)
+    }
+    let cut = cut_id_of_bytes(list.slice(reply, at_pos, list.len(reply)))?
+    Ok(Forked(ensured, cut))
+}
+
+pub fn resolve_cut(
+    p: Places,
+    parent_key: Bytes,
+    at: ForkAt,
+    mode: CutMode,
+) -> Result[CutId, ForkRefused] waits {
+    let mut request: Bytes = list.with_capacity(128 + list.len(parent_key))
+    list.push(mut request, 7u8)
+    put_bytes(mut request, parent_key)
+    put_fork_at(mut request, at)
+    match mode {
+        EvaluateOnly => list.push(mut request, 0u8),
+        Promotable(until_ms, budget_bytes) => {
+            list.push(mut request, 1u8)
+            list.put_word_le(mut request, until_ms)
+            list.put_word_le(mut request, budget_bytes)
+        },
+    }
+    let mut reply: Bytes = list.new()
+    let tag = call(p, request, mut reply)
+    if tag != 0 {
+        return Error(fork_refusal(tag, reply))
+    }
+    cut_id_of_bytes(reply)
+}
+
+fn put_fork_at(mut request: Bytes, at: ForkAt) {
     match at {
         Latest => list.push(mut request, 0u8),
         Version(v) => {
@@ -422,35 +475,43 @@ pub fn ensure_from(
             list.push(mut request, 2u8)
             list.put_word_le(mut request, t)
         },
+        Cut(id) => {
+            list.push(mut request, 3u8)
+            list.append(mut request, cut_id_bytes(id))
+        },
     }
-    let mut reply: Bytes = list.new()
-    match call(p, request, mut reply) {
-        0 => Ok(ensured(reply)),
+}
+
+fn fork_refusal(tag: u64, reply: Bytes) -> ForkRefused noalloc {
+    match tag {
         1 => match full_limit(reply) {
-            Some(limit) => Error(Full(Limit(limit))),
-            None => Error(Unavailable),
+            Some(limit) => Full(Limit(limit)),
+            None => Unavailable,
         },
-        2 => Error(Conflict),
-        3 => Error(Gone),
-        4 => Error(Denied),
-        6 => Error(Unpublished),
-        10 => Error(Busy),
-        13 => Error(SourceMissing),
-        14 => Error(NoHistory),
+        2 => Conflict,
+        3 => Gone,
+        4 => Denied,
+        6 => Unpublished,
+        10 => Busy,
+        13 => SourceMissing,
+        14 => NoHistory,
         15 => match reply[0] {
-            0u8 => Error(Target(Past)),
-            1u8 => Error(Target(Future)),
-            2u8 => Error(Target(NoData)),
-            3u8 => Error(Target(InGap)),
-            4u8 => Error(Target(BelowFloor)),
-            5u8 => Error(Target(VersionAbsent)),
-            _ => Error(Unavailable),
+            0u8 => Target(Past),
+            1u8 => Target(Future),
+            2u8 => Target(NoData),
+            3u8 => Target(InGap),
+            4u8 => Target(BelowFloor),
+            5u8 => Target(VersionAbsent),
+            _ => Unavailable,
         },
-        16 => Error(Unverified),
-        17 => Error(Damaged),
-        18 => Error(Unsupported),
-        19 => Error(Full(ForkPhysicalBytes)),
-        _ => Error(Unavailable),
+        16 => Unverified,
+        17 => Damaged,
+        18 => Unsupported,
+        19 => Full(ForkPhysicalBytes),
+        20 => CutMismatch,
+        21 => CutExpired,
+        22 => Full(CutBudget),
+        _ => Unavailable,
     }
 }
 

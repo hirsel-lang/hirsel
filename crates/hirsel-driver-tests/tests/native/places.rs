@@ -124,14 +124,20 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
             return Error(Exit(status: 23))
         }
     }
-    let Ok(Created(reach)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", Latest) else {
+    let Ok(places.Forked(ensured: Created(reach), cut: first_cut)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", Latest) else {
         return Error(Exit(status: 24))
     }
-    let Ok(Exists(again)) = places.ensure_from(narrowed, b"a/y1", b"seed", b"a/y2", Version(773)) else {
+    let Ok(places.Forked(ensured: Exists(again), cut: again_cut)) = places.ensure_from(narrowed, b"a/y1", b"seed", b"a/y2", Version(773)) else {
         return Error(Exit(status: 25))
     }
-    if reach.place != again.place || again.base != "/place/fork/hirsel" {
+    if reach.place != again.place || again.base != "/place/fork/hirsel" || first_cut != again_cut {
         return Error(Exit(status: 26))
+    }
+    let Ok(places.Forked(ensured: Exists(by_cut), cut: third_cut)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", Cut(first_cut)) else {
+        return Error(Exit(status: 36))
+    }
+    if by_cut.place != reach.place || third_cut != first_cut {
+        return Error(Exit(status: 37))
     }
     for i in 0u64 .. 17 {
         match (i, places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024))) {
@@ -160,6 +166,15 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     }
     let Error(Full(ForkPhysicalBytes)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024)) else {
         return Error(Exit(status: 29))
+    }
+    let Error(CutMismatch) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024)) else {
+        return Error(Exit(status: 38))
+    }
+    let Error(CutExpired) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024)) else {
+        return Error(Exit(status: 39))
+    }
+    let Error(Full(CutBudget)) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024)) else {
+        return Error(Exit(status: 40))
     }
     let Error(Unavailable) = places.ensure_from(narrowed, b"a/y1", b"", b"a/y2", At(1024)) else {
         return Error(Exit(status: 30))
@@ -193,6 +208,11 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         out.extend_from_slice(bytes);
     };
+    let mut sample_cut = vec![0u8; 101];
+    sample_cut[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    sample_cut[20] = 2; // PLACE
+    sample_cut[69..101].fill(0x5c);
+    let sample_cut_for_service = sample_cut.clone();
     let service = std::thread::spawn(move || {
         // The places service as the platform host runs it: every frame it
         // receives, answered `Ok` so that a leaked call is visible to main.
@@ -200,6 +220,7 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         let mut publishes = 0u8;
         let mut fork_replies = [
             vec![0, 1],
+            vec![0, 0],
             vec![0, 0],
             vec![1, 2, 255, 0, 0, 0, 0, 0, 0, 0],
             vec![2],
@@ -220,9 +241,13 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
             vec![17],
             vec![18],
             vec![19],
+            vec![20],
+            vec![21],
+            vec![22],
             vec![0, 1],
         ]
         .into_iter();
+        let mut fork_ok_count = 0usize;
         let mut word = [0; 8];
         while server.read_exact(&mut word).is_ok() {
             let mut frame = vec![0; u64::from_le_bytes(word) as usize];
@@ -260,9 +285,15 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
                     reply = fork_replies
                         .next()
                         .expect("an extra fork reached the service");
-                    if frames.last().is_some_and(|last: &Vec<u8>| last[0] != 8) || reply == [0, 0] {
+                    if reply[0] == 0 {
+                        fork_ok_count += 1;
                         field(&mut reply, b"fork");
                         field(&mut reply, b"/place/fork/hirsel");
+                        // The first three OK replies append the 101 B CutId; the fourth omits it
+                        // to confirm `valid_fork_reply` rejects the old shape and breaks the stream.
+                        if fork_ok_count <= 3 {
+                            reply.extend_from_slice(&sample_cut_for_service);
+                        }
                     }
                 }
                 _ => {}
@@ -354,6 +385,8 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         frame.push(0);
         frame
     };
+    let mut cut_selector = vec![3u8];
+    cut_selector.extend_from_slice(&sample_cut);
     let mut expected = vec![
         ensure,
         listing,
@@ -367,10 +400,11 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         pool_ensure(None, &[b'a'; 64]),
         fork(b"", &[0]),
         fork(b"seed", &[1, 5, 3, 0, 0, 0, 0, 0, 0]),
+        fork(b"", &cut_selector),
     ];
     expected.extend(std::iter::repeat_n(
         fork(b"", &[2, 0, 4, 0, 0, 0, 0, 0, 0]),
-        20,
+        23,
     ));
     assert_eq!(service.join().unwrap(), expected);
 }
@@ -590,4 +624,235 @@ pub fn main(args: Args, vendor: places.Hub[u16, u32], mirror: places.Hub[u16, u3
         .unwrap();
     observer.join().unwrap();
     assert!(output.status.success(), "{output:?}");
+}
+
+/// G-124 §1.1 & §1.4: 101-byte CutId codec round-trip, Rust/Hirsel cross-check on one
+/// hand-built §1.1 vector, and `places.resolve_cut` (tag 7) narrowing, framing and reply checks.
+#[test]
+fn cut_id_codec_and_resolve_cut_wire() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+pub fn main(hub: places.Places) -> Result[(), Exit] waits {
+    let mut expected_root: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32 {
+        expected_root[i] = int.truncate(0xa0u64 + i)
+    }
+    let id = places.CutId(
+        store_hi: 0x0102030405060708u64,
+        store_lo: 0x1112131415161718u64,
+        branch: 0x21222324u32,
+        boundary: places.CutBoundary(
+            source_kind: 2u8,
+            base_ordinal: 0x3132333435363738u64,
+            base_digest: 0x4142434445464748u64,
+            unit: 0x5152535455565758u64,
+            epoch: 0x6162636465666768u64,
+            unit_digest: 0x7172737475767778u64,
+            frame_end: 0x8182838485868788u64,
+        ),
+        root: expected_root,
+    )
+    let raw = places.cut_id_bytes(id)
+    if list.len(raw) != 101 {
+        return Error(Exit(status: 11))
+    }
+    let Ok(decoded) = places.cut_id_of_bytes(raw) else {
+        return Error(Exit(status: 12))
+    }
+    if decoded != id {
+        return Error(Exit(status: 13))
+    }
+    // Short and long give Damaged; retired source_kind (1) and unknown (3) give Unsupported.
+    let Error(Damaged) = places.cut_id_of_bytes(list.slice(raw, 0, 100)) else {
+        return Error(Exit(status: 14))
+    }
+    let mut too_long = clone(raw)
+    list.push(mut too_long, 0u8)
+    let Error(Damaged) = places.cut_id_of_bytes(too_long) else {
+        return Error(Exit(status: 15))
+    }
+    let mut retired = clone(raw)
+    retired[20] = 1u8
+    let Error(Unsupported) = places.cut_id_of_bytes(retired) else {
+        return Error(Exit(status: 16))
+    }
+    let mut invalid_kind = clone(raw)
+    invalid_kind[20] = 3u8
+    let Error(Unsupported) = places.cut_id_of_bytes(invalid_kind) else {
+        return Error(Exit(status: 17))
+    }
+
+    // Narrowing denies resolve_cut before any frame reaches the service.
+    let narrowed = places.within(hub, b"a/")
+    let Error(Denied) = places.resolve_cut(narrowed, b"b/x", Latest, EvaluateOnly) else {
+        return Error(Exit(status: 21))
+    }
+    let Error(Denied) = places.resolve_cut(places.without_fork(narrowed), b"a/x", Latest, EvaluateOnly) else {
+        return Error(Exit(status: 22))
+    }
+    let Error(Denied) = places.resolve_cut(places.ensure_only(narrowed), b"a/x", Latest, EvaluateOnly) else {
+        return Error(Exit(status: 23))
+    }
+    let Error(Denied) = places.resolve_cut(places.in_pool(narrowed, ""), b"a/x", Latest, EvaluateOnly) else {
+        return Error(Exit(status: 24))
+    }
+
+    // Rust service sends the hand-built §1.1 vector; Hirsel decodes and cross-checks it.
+    let Ok(got) = places.resolve_cut(narrowed, b"a/x", Version(773), EvaluateOnly) else {
+        return Error(Exit(status: 31))
+    }
+    if got != id || places.cut_id_bytes(got) != raw {
+        return Error(Exit(status: 32))
+    }
+    let Error(Unsupported) = places.resolve_cut(
+        narrowed,
+        b"a/x",
+        At(1024),
+        Promotable(1700000000000u64, 4194304u64),
+    ) else {
+        return Error(Exit(status: 33))
+    }
+    let Error(SourceMissing) = places.resolve_cut(narrowed, b"a/x", Latest, EvaluateOnly) else {
+        return Error(Exit(status: 34))
+    }
+    let Error(Target(VersionAbsent)) = places.resolve_cut(narrowed, b"a/x", Latest, EvaluateOnly) else {
+        return Error(Exit(status: 35))
+    }
+    let Error(CutMismatch) = places.resolve_cut(narrowed, b"a/x", Cut(id), EvaluateOnly) else {
+        return Error(Exit(status: 38))
+    }
+    let Error(CutExpired) = places.resolve_cut(narrowed, b"a/x", Cut(id), EvaluateOnly) else {
+        return Error(Exit(status: 39))
+    }
+    let Error(Full(CutBudget)) = places.resolve_cut(
+        narrowed,
+        b"a/x",
+        Latest,
+        Promotable(1700000000000u64, 4194304u64),
+    ) else {
+        return Error(Exit(status: 40))
+    }
+    // A malformed 100-byte OK reply breaks the stream; the next call must not reach it.
+    let Error(Unavailable) = places.resolve_cut(narrowed, b"a/x", Latest, EvaluateOnly) else {
+        return Error(Exit(status: 36))
+    }
+    let Error(Unavailable) = places.resolve_cut(narrowed, b"a/x", Latest, EvaluateOnly) else {
+        return Error(Exit(status: 37))
+    }
+    Ok(())
+}
+"#;
+    let mut request = source_request(source, dir.path());
+    request.inputs.packages[1] =
+        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(
+        product.accepted(),
+        "{:?} {:?}",
+        product.diagnostics,
+        product.incomplete
+    );
+    let entry = DefPath::from_full("app@1/main/main").unwrap();
+    let mut options = native_options(Backend::Cranelift, dir.path());
+    options.grant_mask = 1 << grant_kind("Places").unwrap();
+    let built = product.build(&entry, &options).unwrap();
+
+    // Hand-built §1.1 101-byte LE vector (oracle: contract §1.1 table).
+    let mut vector = Vec::with_capacity(101);
+    vector.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    vector.extend_from_slice(&0x1112_1314_1516_1718u64.to_le_bytes());
+    vector.extend_from_slice(&0x2122_2324u32.to_le_bytes());
+    vector.push(2u8);
+    vector.extend_from_slice(&0x3132_3334_3536_3738u64.to_le_bytes());
+    vector.extend_from_slice(&0x4142_4344_4546_4748u64.to_le_bytes());
+    vector.extend_from_slice(&0x5152_5354_5556_5758u64.to_le_bytes());
+    vector.extend_from_slice(&0x6162_6364_6566_6768u64.to_le_bytes());
+    vector.extend_from_slice(&0x7172_7374_7576_7778u64.to_le_bytes());
+    vector.extend_from_slice(&0x8182_8384_8586_8788u64.to_le_bytes());
+    for i in 0u8..32 {
+        vector.push(0xa0 + i);
+    }
+    assert_eq!(vector.len(), 101);
+
+    let (mut server, child) = UnixStream::pair().unwrap();
+    let field = |out: &mut Vec<u8>, bytes: &[u8]| {
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes);
+    };
+    let ok_reply = [&[0u8][..], &vector].concat();
+    let bad_ok_reply = [&[0u8][..], &vector[..100]].concat();
+    let service = std::thread::spawn(move || {
+        let mut frames = Vec::new();
+        let mut replies = [
+            ok_reply,
+            vec![18],
+            vec![13],
+            vec![15, 5],
+            vec![20],
+            vec![21],
+            vec![22],
+            bad_ok_reply,
+        ]
+        .into_iter();
+        let mut word = [0; 8];
+        while server.read_exact(&mut word).is_ok() {
+            let mut frame = vec![0; u64::from_le_bytes(word) as usize];
+            server.read_exact(&mut frame).unwrap();
+            let reply = replies
+                .next()
+                .expect("an extra resolve_cut reached the service");
+            server
+                .write_all(&(reply.len() as u64).to_le_bytes())
+                .unwrap();
+            server.write_all(&reply).unwrap();
+            frames.push(frame);
+        }
+        frames
+    });
+    let output = Command::new(&built.executable)
+        .env_clear()
+        .env(hirsel_core_ids::launch::PLACES_ENV, "0")
+        .stdin(std::os::fd::OwnedFd::from(child))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "cut_id_codec_and_resolve_cut_wire failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let resolve_frame = |selector: &[u8], mode: &[u8]| {
+        let mut frame = vec![7];
+        field(&mut frame, b"a/x");
+        frame.extend_from_slice(selector);
+        frame.extend_from_slice(mode);
+        frame.extend_from_slice(&0u64.to_le_bytes());
+        frame.extend_from_slice(&1u64.to_le_bytes());
+        field(&mut frame, b"a/");
+        frame.extend_from_slice(&0u64.to_le_bytes());
+        frame.push(0);
+        frame
+    };
+    let mut promotable = vec![1u8];
+    promotable.extend_from_slice(&1_700_000_000_000u64.to_le_bytes());
+    promotable.extend_from_slice(&4_194_304u64.to_le_bytes());
+    let mut cut_sel = vec![3u8];
+    cut_sel.extend_from_slice(&vector);
+    let expected = vec![
+        resolve_frame(&[1, 5, 3, 0, 0, 0, 0, 0, 0], &[0]),
+        resolve_frame(&[2, 0, 4, 0, 0, 0, 0, 0, 0], &promotable),
+        resolve_frame(&[0], &[0]),
+        resolve_frame(&[0], &[0]),
+        resolve_frame(&cut_sel, &[0]),
+        resolve_frame(&cut_sel, &[0]),
+        resolve_frame(&[0], &promotable),
+        resolve_frame(&[0], &[0]),
+    ];
+    assert_eq!(service.join().unwrap(), expected);
 }

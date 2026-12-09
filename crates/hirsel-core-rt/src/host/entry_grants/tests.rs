@@ -227,6 +227,11 @@ fn management_replies_keep_their_shapes() -> std::io::Result<()> {
 }
 
 #[test]
+fn cut_surfaces_refuse_under_recording_before_send() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_cut_recording_refusal(crate::tape::test_taped_provider())
+}
+
+#[test]
 fn numbered_places_answers_route_by_id_within_the_window() -> std::io::Result<()> {
     hirsel_rt_host::places::check_numbered_exchanges()
 }

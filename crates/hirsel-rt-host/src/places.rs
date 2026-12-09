@@ -42,6 +42,7 @@ const LIST: u8 = 3;
 const SEED: u8 = 4;
 const PUBLISH: u8 = 5;
 const UPGRADE: u8 = 6;
+const RESOLVE_CUT: u8 = 7;
 const ENSURE_FROM: u8 = 8;
 /// `narrow`'s `how`: keep a prefix, drop remove and fork, keep a template, drop fork, or
 /// keep a manager partition.
@@ -53,11 +54,16 @@ const NARROW_PARTITION: u64 = 4;
 
 mod bound;
 mod delegate;
+mod fork;
 mod link;
 #[cfg(feature = "unit-check")]
 mod link_check;
 mod wire;
 pub use bound::hirsel_core_child_call;
+#[cfg(all(feature = "unit-check", feature = "record"))]
+pub use fork::check_cut_recording_refusal;
+#[cfg(feature = "unit-check")]
+pub use fork::check_management_reply_shapes;
 #[cfg(feature = "unit-check")]
 pub use link_check::check_numbered_exchanges;
 pub use wire::{
@@ -101,7 +107,8 @@ fn exchange(stream: &mut UnixStream, frame: &[u8]) -> std::io::Result<Answer> {
 
 fn valid_management_reply(request: Option<u8>, tag: u8, reply: &[u8]) -> bool {
     match request {
-        Some(ENSURE_FROM) => valid_fork_reply(tag, reply),
+        Some(ENSURE_FROM) => fork::valid_fork_reply(tag, reply),
+        Some(RESOLVE_CUT) => fork::valid_resolve_cut_reply(tag, reply),
         _ if tag == FULL => valid_full(reply),
         Some(ENSURE) if tag == 0x18 => reply.is_empty(),
         _ => tag <= LAST_TAG,
@@ -120,40 +127,12 @@ fn valid_full(body: &[u8]) -> bool {
     !matches!(kind, 0 | 2..=4 | 13) || u32::try_from(u64::from_le_bytes(word)).is_ok()
 }
 
-fn valid_fork_reply(tag: u8, mut body: &[u8]) -> bool {
-    match tag {
-        OK => {
-            let [0 | 1, rest @ ..] = body else {
-                return false;
-            };
-            body = rest;
-            (0..2).all(|_| {
-                take_field(&mut body).is_some_and(|value| std::str::from_utf8(value).is_ok())
-            }) && body.is_empty()
-        }
-        FULL => valid_full(body),
-        15 => matches!(body, [0..=5]),
-        2..=6 | 10 | 13 | 14 | 16..=19 => body.is_empty(),
-        _ => false,
-    }
-}
-
 fn take_field<'a>(body: &mut &'a [u8]) -> Option<&'a [u8]> {
     let (word, rest) = body.split_first_chunk::<8>()?;
     let len = usize::try_from(u64::from_le_bytes(*word)).ok()?;
     let (value, rest) = rest.split_at_checked(len)?;
     *body = rest;
     Some(value)
-}
-
-fn fork_keys(mut body: &[u8]) -> Option<(&[u8], &[u8])> {
-    let destination = take_field(&mut body)?;
-    let _seed = take_field(&mut body)?;
-    let source = take_field(&mut body)?;
-    match body {
-        [0] | [1 | 2, _, _, _, _, _, _, _, _] => Some((destination, source)),
-        _ => None,
-    }
 }
 
 /// A `Places` grant: the service, whether removal and fork are kept, every prefix a key
@@ -225,7 +204,12 @@ impl Designation {
             [ENSURE_FROM, body @ ..] => {
                 self.forks
                     && self.template().is_some()
-                    && fork_keys(body).is_some_and(|(dst, src)| keyed(dst) && keyed(src))
+                    && fork::fork_keys(body).is_some_and(|(dst, src)| keyed(dst) && keyed(src))
+            }
+            [RESOLVE_CUT, body @ ..] => {
+                self.forks
+                    && self.template().is_some()
+                    && fork::resolve_cut_key(body).is_some_and(keyed)
             }
             [ENSURE, ..] => self.template().is_some() && keyed(field(request, 1)),
             [REMOVE, ..] => self.removes && keyed(field(request, 1)),
@@ -575,6 +559,18 @@ pub unsafe extern "C" fn hirsel_core_places_call(
                 value: DENIED,
                 ..Outcome::default()
             };
+        }
+        // G-134: tag 7 (`RESOLVE_CUT`) and selector 3 (`ForkAt::Cut`) are not taped and fail
+        // closed with `Unavailable` under recording before any frame is sent.
+        #[cfg(feature = "record")]
+        {
+            let provider = *entry::hirsel_core_capability_provider(context, grant);
+            if hirsel_rt_kernel::recording::owns(&provider) && fork::cut_surface_request(request) {
+                return Outcome {
+                    value: u64::from(UNAVAILABLE),
+                    ..Outcome::default()
+                };
+            }
         }
         let outgoing = if called {
             match delegate::frame(designation, request) {
@@ -966,31 +962,4 @@ unsafe fn abort_call(row: &mut Request) -> Outcome {
         }
     }
     Outcome::CANCELLED
-}
-
-#[cfg(feature = "unit-check")]
-pub fn check_management_reply_shapes() -> std::io::Result<()> {
-    let full = |kind: u8, bound: u64| [&[FULL, kind][..], &bound.to_le_bytes()].concat();
-    for (request, payload, expected) in [
-        (ENSURE, vec![0x18], true),
-        (ENSURE, vec![0x18, 0], false),
-        (LIST, vec![0x18], false),
-        // `Full(Pools(n))` is limit 13 with a u32 bound; no later kind exists.
-        (ENSURE, full(13, u64::from(u32::MAX)), true),
-        (ENSURE, full(13, 1 << 32), false),
-        (ENSURE, full(14, 0), false),
-        (UPGRADE, full(12, 0), true),
-        (UPGRADE, full(12, 0)[..9].to_vec(), false),
-    ] {
-        let (mut client, mut registry) = UnixStream::pair()?;
-        registry.write_all(&(payload.len() as u64).to_le_bytes())?;
-        registry.write_all(&payload)?;
-        let response = exchange(&mut client, &[request]);
-        if expected {
-            assert_eq!(response?, (payload[0], payload[1..].to_vec()));
-        } else {
-            assert!(matches!(response, Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
-        }
-    }
-    Ok(())
 }

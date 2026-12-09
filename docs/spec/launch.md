@@ -2902,7 +2902,10 @@ requires `places.on` for the source's current template and the selected historic
 Both application keys must satisfy all grant prefixes and the class key-size bound.
 A parent outside template scope is indistinguishable from a missing parent.
 
-`Latest`, `Version(v)` and `At(unix_ms)` select main (branch 0). `At` uses recorded time
+`Latest`, `Version(v)`, `At(unix_ms)` and `Cut(id)` select a boundary; `Latest`,
+`Version(v)` and `At(unix_ms)` select main (branch 0), while `Cut(id)` selects the exact
+101-byte `CutId` (selector 3). `ensure_from` returns `Forked { ensured, cut }`, naming the
+exact `CutId` the child was founded from even for convenience selectors. `At` uses recorded time
 and takes the last qualifying physical transition, including equal-time ties. It cannot
 round a request outside coverage to a retained boundary. Every branch, pin and catalog
 row is restored from the *same* boundary. The child runs the still-approved historical
@@ -2929,6 +2932,15 @@ pinned intent keeps its refusal under the same key and cannot silently select ag
 
 The caller and native attenuation are defined here; hosts must not enable classes for
 forking until the trusted Hub handoff, Store foundation and seating path are available.
+
+`places.resolve_cut(p, parent_key, at, mode)` (management request tag 7) resolves a
+selector on `parent_key` into a fixed 101-byte little-endian `CutId` carrying the Store
+identity, branch, `CutBoundary` (`source_kind` 0 backup or 2 Place; 1 is retired) and
+32-byte root commitment over the signed base manifest (`cut_id_bytes` / `cut_id_of_bytes`).
+`EvaluateOnly` resolves without pinning; `Promotable(until_ms, budget_bytes)` requests a
+bounded Fleet GC root (refused with `Unsupported` until GC pins land). `resolve_cut` follows
+the same narrowing as `ensure_from`, and under recording both tag 7 and `ForkAt` selector 3
+fail closed with `Unavailable` before send (G-134; tape format stays at 34).
 
 #### Identity
 
