@@ -27,7 +27,10 @@ fn fork_dispatch_unsupported_before_any_offer() {
                 command.env("HIRSEL_RECORD", dir.path().join("tape"));
             }
             let status = command.status().unwrap();
-            assert!(status.success(), "fork dispatch case {case} failed: {status}");
+            assert!(
+                status.success(),
+                "fork dispatch case {case} failed: {status}"
+            );
         }
         return;
     };
@@ -53,7 +56,9 @@ fn fork_dispatch_unsupported_before_any_offer() {
     let (source, target) = (class(b'b'), class(b'c'));
     let tag: [u8; 16] = {
         use sha2::{Digest, Sha256};
-        Sha256::digest(target.name.as_bytes())[..16].try_into().unwrap()
+        Sha256::digest(target.name.as_bytes())[..16]
+            .try_into()
+            .unwrap()
     };
     let attempt = Attempt {
         hi: u64::from_le_bytes(tag[..8].try_into().unwrap()),
@@ -79,7 +84,9 @@ fn fork_dispatch_unsupported_before_any_offer() {
         job: job.clone(),
     }));
     assert!(
-        !events.iter().any(|e| matches!(e, Event::ForkLinkOffered(..))),
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ForkLinkOffered(..))),
         "{case}: a fork link was offered: {events:?}"
     );
     let answers: Vec<&Vec<u8>> = events
