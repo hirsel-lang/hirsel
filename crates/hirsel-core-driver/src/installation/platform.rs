@@ -73,10 +73,14 @@ impl PlatformPack {
     }
 
     /// Build in private stores, then publish the complete container atomically.
+    /// `consumer_llvm` is the libLLVM file the installation's compiler loads,
+    /// when it is not this process's: a cross-target pack keys its release
+    /// side for the shipped engine, as `std-product --consumer-llvm` does.
     pub fn publish(
         directory: &Path,
         checked: &CheckProduct,
         options: &NativeOptions,
+        consumer_llvm: Option<&Path>,
         signer: &Ed25519KeyPair,
     ) -> io::Result<PlatformSelection> {
         let public = signer
@@ -84,15 +88,21 @@ impl PlatformPack {
             .as_ref()
             .try_into()
             .expect("Ed25519 public key");
-        Self::produce(directory, checked, options, public, &|message| {
-            Ok(signer.sign(message).as_ref().to_vec())
-        })
+        Self::produce(
+            directory,
+            checked,
+            options,
+            consumer_llvm,
+            public,
+            &|message| Ok(signer.sign(message).as_ref().to_vec()),
+        )
     }
 
     fn produce(
         directory: &Path,
         checked: &CheckProduct,
         options: &NativeOptions,
+        consumer_llvm: Option<&Path>,
         public: [u8; 32],
         sign: &dyn Fn(&[u8]) -> io::Result<Vec<u8>>,
     ) -> io::Result<PlatformSelection> {
@@ -115,7 +125,7 @@ impl PlatformPack {
             .map_err(io::Error::other)?;
         checked
             .prebuilt_std_into(&options.target, release.clone(), roots.clone())
-            .and_then(|side| side.lower(None))
+            .and_then(|side| side.lower(consumer_llvm))
             .map_err(io::Error::other)?;
         let mut instances = 0;
         // Development objects are individually keyed. Release decoded IR and
@@ -228,10 +238,11 @@ impl Installed {
         compiler: CompilerIdentity,
         root: &Path,
         inputs: &Path,
+        consumer_llvm: Option<&Path>,
         signer: &Ed25519KeyPair,
     ) -> io::Result<()> {
         Self::produce_platform(compiler, root, inputs, |dir, checked, options| {
-            PlatformPack::publish(dir, checked, options, signer)
+            PlatformPack::publish(dir, checked, options, consumer_llvm, signer)
         })
     }
 
@@ -239,6 +250,7 @@ impl Installed {
         compiler: CompilerIdentity,
         root: &Path,
         inputs: &Path,
+        consumer_llvm: Option<&Path>,
         seals: &Path,
     ) -> io::Result<()> {
         let selections: BTreeMap<String, PlatformSelection> =
@@ -247,9 +259,14 @@ impl Installed {
             let published = selections.get(&options.target).ok_or_else(|| {
                 io::Error::other("missing published platform signature for target")
             })?;
-            PlatformPack::produce(dir, checked, options, published.public, &|_| {
-                Ok(published.signature.clone())
-            })
+            PlatformPack::produce(
+                dir,
+                checked,
+                options,
+                consumer_llvm,
+                published.public,
+                &|_| Ok(published.signature.clone()),
+            )
         })
     }
 

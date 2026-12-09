@@ -30,6 +30,12 @@ pub(super) fn try_run(
     {
         use hirsel_core_driver::installation::Installed;
         let root = Path::new(root);
+        // A cross-target bundle is packed by the build host's compiler, which
+        // keys the release side for the bundle's own libLLVM.
+        let (consumer_llvm, arguments) = match arguments {
+            [flag, file, rest @ ..] if flag == "--consumer-llvm" => (Some(Path::new(file)), rest),
+            _ => (None, arguments),
+        };
         match arguments {
             [] => {
                 let key = ring::signature::Ed25519KeyPair::generate_pkcs8(
@@ -38,12 +44,26 @@ pub(super) fn try_run(
                 .map_err(|_| "creating the platform signing key failed")?;
                 let signer = ring::signature::Ed25519KeyPair::from_pkcs8(key.as_ref())
                     .map_err(|_| "invalid platform signing key")?;
-                Installed::publish_platform(compiler, root, Path::new(inputs), &signer)?;
+                Installed::publish_platform(
+                    compiler,
+                    root,
+                    Path::new(inputs),
+                    consumer_llvm,
+                    &signer,
+                )?;
             }
-            [flag, seals] if flag == "--reproduce" => {
-                Installed::reproduce_platform(compiler, root, Path::new(inputs), Path::new(seals))?
+            [flag, seals] if flag == "--reproduce" => Installed::reproduce_platform(
+                compiler,
+                root,
+                Path::new(inputs),
+                consumer_llvm,
+                Path::new(seals),
+            )?,
+            _ => {
+                return Err(
+                    "platform-pack ROOT INPUTS [--consumer-llvm FILE] [--reproduce SEALS]".into(),
+                );
             }
-            _ => return Err("platform-pack ROOT INPUTS [--reproduce SEALS]".into()),
         }
         return Ok(Some(Outcome::Exit(0)));
     }

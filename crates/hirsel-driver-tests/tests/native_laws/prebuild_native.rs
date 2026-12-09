@@ -218,6 +218,9 @@ fn a_prebuilt_image_compiles_no_plain_library_object() {
     assert_eq!(compiled, reached, "other options compile their own objects");
 }
 
+/// Law: a pack published for a consumer's libLLVM (a cross-target bundle
+/// packed by the build host's compiler) serves the release std to a compiler
+/// that loads that file, whatever engine the producer itself loaded.
 #[test]
 #[ignore = "explicit native integration target"]
 fn prebuilt_package_release_is_reproducible_and_refuses_a_damaged_pack() {
@@ -267,9 +270,18 @@ fn prebuilt_package_release_is_reproducible_and_refuses_a_damaged_pack() {
     let (library, _) = prebuild_check(&image, &root.join("producer"), vec![], None);
     let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x5a; 32]).unwrap();
     let options = dev("publish");
-    let selection =
-        hirsel_core_driver::installation::PlatformPack::publish(root, &library, &options, &signer)
-            .unwrap();
+    // The consumer's engine stands in for the shipped libLLVM of another host.
+    let consumer = root.join("libLLVM-consumer.so");
+    std::fs::write(&consumer, [0x5a, 0x5a, 0x5a, 0xc0]).unwrap();
+    let selection = hirsel_core_driver::installation::PlatformPack::publish(
+        root,
+        &library,
+        &options,
+        Some(&consumer),
+        &signer,
+    )
+    .unwrap();
+    crate::tool_inputs::LLVM_LIBRARY.set(Some(consumer));
     let path = hirsel_core_driver::installation::PlatformPack::path(root, &selection);
     let open = |selected| {
         hirsel_core_driver::installation::PlatformPack::open(
@@ -346,4 +358,5 @@ fn prebuilt_package_release_is_reproducible_and_refuses_a_damaged_pack() {
         open(&selection).err().unwrap().kind(),
         std::io::ErrorKind::InvalidData
     );
+    crate::tool_inputs::LLVM_LIBRARY.set(None);
 }

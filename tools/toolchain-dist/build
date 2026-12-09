@@ -19,8 +19,9 @@ beside it, the only binary it is valid for. The aarch64 Linux compiler is not
 BOLTed (product.py compiler_bolted), so there it writes and takes only the PGO profile. An unprofiled Linux bundle uses the pinned
 glibc 2.28 sysroot on Kiln. On an x86_64 release host, Buck cross-builds the
 release std, toolchain packages, `store_retain`, and helpers with the native
-compiler and links C and Rust on Kiln. Only AArch64 base installation and final
-bundle assembly execute the target compiler through binfmt. Profiled releases use
+compiler and links C and Rust on Kiln. Bundle assembly runs the x86_64 builder
+compiler over the AArch64 prefix, keying its packs for the shipped libLLVM; only
+the AArch64 witness executes the target compiler through binfmt. Profiled releases use
 `--local` on a clean runner in the pinned glibc 2.28 image. `--host aarch64-apple-darwin` builds on an Apple Silicon Mac with Cargo
 and packages runtime archives from a Linux bundle (`product.py export-runtimes`). Training
 uses one tools/capped command at a time. Keep output and work outside the
@@ -671,7 +672,25 @@ def train(output, work, options, cpu, profdata, jobs):
     pin(fdata, output, '.fdata')
 
 
-def produce_docs_sidecar(output, release_tag, commit, *, target=HOST_TARGET, signing_key=None,
+def builder_compiler(options):
+    """The x86_64 builder compiler a cross bundle's AArch64 std was prebuilt with
+    (toolchain_dist.bzl `_arm_cross_dep`): the build host runs it over the
+    foreign prefix and never executes the target binary. A Linux compiler's
+    identity names its source closure and the bundle every Linux host shares, so
+    this one's equals the shipped compiler's; only its libLLVM file differs."""
+    # `options` opens with the target platform main chose for the bundle.
+    builder = ['--target-platforms', '//tools/buck2:dist-floor-' + HOST_TARGET.split('-')[0], *options[2:]]
+    (compiler,) = build_targets('off', builder, COMPILER_TARGET)
+    return compiler
+
+
+def consumer_llvm(output):
+    """The libLLVM file the prefix's own compiler loads, which keys its LLVM packs."""
+    (library,) = (output / 'lib').glob('libLLVM.so.*')
+    return library
+
+
+def produce_docs_sidecar(output, release_tag, commit, *, producer, signing_key=None,
                          trust_root=None, trust_keys=None):
     """Build the offline docs sidecar (`share/hirsel/docs/manifest.v1`) after compiler stamping."""
     if signing_key is None:
@@ -679,13 +698,6 @@ def produce_docs_sidecar(output, release_tag, commit, *, target=HOST_TARGET, sig
     trust_dir = Path(__file__).resolve().parent / 'release-trust'
     root_pub = trust_root or (trust_dir / 'root.pub')
     keys_json = trust_keys or (trust_dir / 'keys.json')
-    if target == HOST_TARGET or (target == darwin_host.TARGET and platform.system() == 'Darwin'):
-        producer = output / 'hirsel'
-    else:
-        producer = Path(subprocess.check_output(
-            [str(BUCK), 'build', '--show-full-output', COMPILER_TARGET],
-            cwd=ROOT, text=True,
-        ).strip().split()[-1])
     command = [
         producer, 'toolchain-docs', output,
         '--source-root', ROOT,
@@ -699,8 +711,13 @@ def produce_docs_sidecar(output, release_tag, commit, *, target=HOST_TARGET, sig
     return output / 'share/hirsel/docs/manifest.v1'
 
 
-def manifest(output, release_tag, mode, fdata, *, darwin_llvm=None, target=HOST_TARGET, thin=False,
+def manifest(output, release_tag, mode, fdata, *, darwin_llvm=None, target=HOST_TARGET, builder=None, thin=False,
              linux_only=False, docs_signing_key=None, docs_trust_root=None, docs_trust_keys=None, platform_seals=None):
+    """Stamp the prefix and complete its record. A cross bundle (`target` other
+    than the host) passes `builder`, the host compiler that produces its docs and
+    platform packs; a native bundle runs its own stamped compiler."""
+    if (target != HOST_TARGET and darwin_llvm is None) != (builder is not None):
+        raise ValueError(f'a {target} bundle on {HOST_TARGET} needs the builder compiler exactly when it is foreign')
     def command(*args):
         return subprocess.check_output(args, cwd=ROOT, text=True).strip()
     commit = command('git', 'rev-parse', 'HEAD')
@@ -711,17 +728,19 @@ def manifest(output, release_tag, mode, fdata, *, darwin_llvm=None, target=HOST_
         # Package resolution checks the installed version against the compiler stamp.
         # Complete the record after the compiler produces the packs and optional docs.
         build_record.write_text(json.dumps({'version': version}, indent=2) + '\n')
+        producer = builder or output / 'hirsel'
         docs_manifest = produce_docs_sidecar(
             output, release_tag, commit,
-            target=target,
+            producer=producer,
             signing_key=docs_signing_key,
             trust_root=docs_trust_root,
             trust_keys=docs_trust_keys,
         )
-        # Run the installed compiler so release parts carry its own LLVM identity,
-        # including when the build host runs the target compiler through binfmt.
+        # Release parts carry the LLVM identity of the compiler the prefix ships:
+        # its own, or for a cross bundle the shipped libLLVM the builder keys them for.
         # The signed release archive binds this build's pack verifier and index.
-        subprocess.run([output / 'hirsel', 'platform-pack', output, ROOT / 'tools/toolchain-dist/platform',
+        subprocess.run([producer, 'platform-pack', output, ROOT / 'tools/toolchain-dist/platform',
+                        *(['--consumer-llvm', consumer_llvm(output)] if builder else []),
                         *(['--reproduce', platform_seals] if platform_seals else [])],
                        cwd=ROOT, check=True)
         inventory = inventory_at(PRODUCT, target, output)
@@ -925,7 +944,9 @@ def main():
         return
     if profile is None:
         build('off', output, options, work, linux_only=args.linux_only)
-        manifest(output, release_tag, 'off', None, target=target, thin=args.thin_lto, linux_only=args.linux_only, **docs_opts)
+        builder = builder_compiler(options) if target != HOST_TARGET else None
+        manifest(output, release_tag, 'off', None, target=target, builder=builder, thin=args.thin_lto,
+                 linux_only=args.linux_only, **docs_opts)
         witness(output, target)
         return
     with profile_lock():
