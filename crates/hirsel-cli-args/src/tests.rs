@@ -71,7 +71,7 @@ fn slice3_rejects_retired_commands_and_declares_their_replacements() {
             "new",
         ],
         &["tape", "show", "--help"],
-        &["replay", "--help"],
+        &["replay", ".", "--tape", "run.htape"],
         &["dev", "--wait"],
         &["dev", "--stop"],
         &["dev", "--status"],

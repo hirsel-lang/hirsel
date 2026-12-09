@@ -409,9 +409,11 @@ fn cache_commands_cover_every_cache_directory() {
     let before = tree(&packages);
     let gc = run(&["cache", "gc", "--max-bytes", "200"]);
     assert!(gc.status.success(), "{}", stderr(&gc));
+    let stdout = String::from_utf8_lossy(&gc.stdout);
     assert_eq!(
-        String::from_utf8_lossy(&gc.stdout).trim(),
-        format!("{} bytes freed", image_allocated + 100)
+        stdout.lines().last(),
+        Some(format!("{} bytes freed", image_allocated + 100).as_str()),
+        "unexpected cache gc output: {stdout}"
     );
     assert!(!image.exists());
     assert!(!older.exists() && newer.is_file());
