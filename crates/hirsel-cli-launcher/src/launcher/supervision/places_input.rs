@@ -4,12 +4,19 @@ use super::{Conn, REQUEST_BYTES};
 use hirsel_core_ids::launch::exchange;
 use std::io::{self, Read};
 
-/// The outer length, opcode, id and slot before an issue's timeout.
-const TIMEOUT_AT: usize = 8 + 1 + 8 + 8;
+/// Where a timed frame's `ms` starts: after the outer length, opcode and id, and for an
+/// issue its slot. A `0c` names no slot.
+fn timeout_at(op: u8) -> usize {
+    if op == exchange::LINK {
+        8 + 1 + 8
+    } else {
+        8 + 1 + 8 + 8
+    }
+}
 
 /// Whether a frame with this opcode carries a timeout that bounds its own arrival.
 fn timed(op: u8) -> bool {
-    matches!(op, exchange::HUB | exchange::CHILD)
+    matches!(op, exchange::HUB | exchange::CHILD | exchange::LINK)
 }
 
 #[derive(Default)]
@@ -24,7 +31,8 @@ impl Input {
             return None;
         }
         let ms = bytes
-            .get(TIMEOUT_AT..TIMEOUT_AT + 4)
+            .get(8)
+            .and_then(|op| bytes.get(timeout_at(*op)..timeout_at(*op) + 4))
             .map_or(exchange::MAX_TIMEOUT_MS, |raw| {
                 u32::from_le_bytes(raw.try_into().expect("four bytes"))
                     .min(exchange::MAX_TIMEOUT_MS)
@@ -53,8 +61,9 @@ impl Input {
                     }
                     // Read the timeout before taking any argument payload.
                     let end = 8 + size as usize;
-                    if timed(bytes[8]) && bytes.len() < TIMEOUT_AT + 4 {
-                        end.min(TIMEOUT_AT + 4)
+                    let at = timeout_at(bytes[8]);
+                    if timed(bytes[8]) && bytes.len() < at + 4 {
+                        end.min(at + 4)
                     } else {
                         end
                     }

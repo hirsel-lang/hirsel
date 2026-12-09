@@ -42,6 +42,17 @@ pub(super) struct Fronts {
 
 use super::control::Input;
 
+impl Fronts {
+    /// The child whose Front the ingress accepts under `transfer`, unless it is
+    /// withdrawing: the holder a same-host link to that registration reaches.
+    pub(super) fn holder(&self, transfer: u64) -> Option<&Child> {
+        self.accepting
+            .values()
+            .find(|a| a.transfer == transfer && !a.withdrawing)
+            .map(|a| &a.child)
+    }
+}
+
 impl ChildSupervisor {
     /// The certificate rows the running ingress holds refused.
     pub(in crate::launcher) fn edge_refused(&self) -> &[EdgeRefused] {

@@ -53,6 +53,8 @@ const NARROW_WITHOUT_FORK: u64 = 3;
 const NARROW_PARTITION: u64 = 4;
 
 mod bound;
+mod call;
+mod carrier;
 mod delegate;
 mod fork;
 mod link;
@@ -60,12 +62,13 @@ mod link;
 mod link_check;
 mod wire;
 pub use bound::hirsel_core_child_call;
+use call::{Call, Outgoing};
 #[cfg(all(feature = "unit-check", feature = "record"))]
 pub use fork::check_cut_recording_refusal;
 #[cfg(feature = "unit-check")]
 pub use fork::check_management_reply_shapes;
 #[cfg(feature = "unit-check")]
-pub use link_check::check_numbered_exchanges;
+pub use link_check::{check_link_carriers, check_numbered_exchanges};
 pub use wire::{
     hirsel_core_place_link_accept, hirsel_core_place_link_open, hirsel_core_place_link_recv,
     hirsel_core_place_link_send,
@@ -73,9 +76,47 @@ pub use wire::{
 
 type Answer = (u8, Vec<u8>);
 
-/// The run's one attachment. Dropping the last designation closes it.
+/// The run's one attachment and its HC-6 links. Dropping the last designation closes it.
 pub(crate) struct Service {
     link: Arc<link::Link>,
+    links: Mutex<Links>,
+}
+
+/// The run's link ends by ordinal. Opens and accepts share one counter from 1; an ordinal
+/// is never reused, and its end lives until the run ends.
+#[derive(Default)]
+struct Links {
+    last: u64,
+    ends: std::collections::HashMap<u64, Arc<carrier::Endpoint>>,
+}
+
+impl Service {
+    fn new(link: Arc<link::Link>) -> Self {
+        Self {
+            link,
+            links: Mutex::default(),
+        }
+    }
+
+    /// The next ordinal, naming `end`. Assigned as the op retires, never by a helper.
+    fn bind(&self, end: carrier::Endpoint) -> u64 {
+        let mut links = self
+            .links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        links.last += 1;
+        let ordinal = links.last;
+        links.ends.insert(ordinal, Arc::new(end));
+        ordinal
+    }
+
+    fn end(&self, ordinal: u64) -> Option<Arc<carrier::Endpoint>> {
+        let links = self
+            .links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        links.ends.get(&ordinal).cloned()
+    }
 }
 
 impl Drop for Service {
@@ -84,7 +125,20 @@ impl Drop for Service {
     }
 }
 
-pub struct Completion(Mutex<(Option<Outside>, Option<Answer>)>);
+/// A waiting task's answer, and the descriptor that rode on it.
+pub struct Completion(
+    Mutex<(Option<Outside>, Option<Answer>)>,
+    Mutex<Option<std::os::fd::OwnedFd>>,
+);
+
+impl Completion {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(
+            Mutex::new((Some(Outside::begin()), None)),
+            Mutex::new(None),
+        ))
+    }
+}
 
 /// A seed read before the attachment's helpers start.
 fn exchange(stream: &mut UnixStream, frame: &[u8]) -> std::io::Result<Answer> {
@@ -416,10 +470,10 @@ impl Binding {
         let places = if params.is_empty() {
             Vec::new()
         } else {
-            let service = Arc::new(Service {
-                link: link::Link::start(stream, window)
+            let service = Arc::new(Service::new(
+                link::Link::start(stream, window)
                     .map_err(|_| "the places helpers did not start")?,
-            });
+            ));
             params
                 .into_iter()
                 .map(|(param, slot)| {
@@ -470,9 +524,9 @@ pub struct Operations {
 }
 
 static OPERATIONS: Operations = Operations {
-    issue: issue_call,
-    step: step_call,
-    abort: abort_call,
+    issue: call::issue_call,
+    step: call::step_call,
+    abort: call::abort_call,
 };
 
 /// # Safety
@@ -499,27 +553,6 @@ pub(crate) unsafe fn step(row: &mut Request, token: u64, first: bool) -> Step {
 /// `row` is an outstanding `PLACES_CALL`.
 pub(crate) unsafe fn abort(row: &mut Request) -> Outcome {
     unsafe { (operations(row).abort)(row) }
-}
-
-/// What a call writes: a management request, or a numbered issue whose id is minted when
-/// it is queued.
-enum Outgoing {
-    Management(Vec<u8>),
-    Numbered {
-        slot: u64,
-        timeout_ms: u32,
-        child: Option<(bool, [u8; 41])>,
-        argument: Vec<u8>,
-        end: Instant,
-    },
-}
-
-/// The provider row's call state, pinned by the caller until delivery or abort.
-struct Call {
-    operations: &'static Operations,
-    outgoing: Option<Outgoing>,
-    pub reply: Vec<u8>,
-    pub pending: Option<(Arc<Completion>, Option<NonZeroU64>)>,
 }
 
 /// Send one request and install the answer's payload in `output`; the value is
@@ -659,12 +692,7 @@ unsafe fn send_frame(
 ) -> Outcome {
     unsafe {
         let numbered = matches!(outgoing, Outgoing::Numbered { .. });
-        let mut call = Call {
-            operations: &OPERATIONS,
-            outgoing: Some(outgoing),
-            reply: Vec::new(),
-            pending: None,
-        };
+        let mut call = Call::new(outgoing);
         let mut row = Request {
             operation: crate::provider::PLACES_CALL,
             mode: 0,
@@ -843,123 +871,4 @@ pub unsafe extern "C" fn hirsel_core_seed_read(
         let seed = &*(entry::hirsel_core_capability_handle(context, grant) as *const Seed);
         crate::host_ops::install_reply(context, &seed.0[part as usize], output, Outcome::default())
     }
-}
-
-/// The OS provider's issue of `PLACES_CALL`, on the host stack.
-///
-/// # Safety
-/// As for [`step`].
-unsafe fn issue_call(row: &mut Request, token: u64) -> Step {
-    hirsel_rt_kernel::tasks::on_host_stack(
-        false,
-        #[cfg(feature = "prof")]
-        row.site,
-        || unsafe { step_call(row, token, true) },
-    )
-}
-
-/// The OS provider's step for `PLACES_CALL`.
-///
-/// # Safety
-/// The adapter pins the row's Call and designation until delivery or abort.
-unsafe fn step_call(row: &mut Request, token: u64, first: bool) -> Step {
-    let call = unsafe { &mut *row.path.cast_mut().cast::<Call>() };
-    let answer = if first {
-        let designation = unsafe { &*(row.handle as *const Designation) };
-        let completion = Arc::new(Completion(Mutex::new((Some(Outside::begin()), None))));
-        let waiter = link::Waiter {
-            completion: completion.clone(),
-            token,
-        };
-        let link = &designation.service.link;
-        let queued = match call.outgoing.take() {
-            Some(Outgoing::Management(frame)) => link.manage(frame, waiter).map(|()| None),
-            Some(Outgoing::Numbered {
-                slot,
-                timeout_ms,
-                child,
-                argument,
-                end,
-            }) => {
-                let target = match &child {
-                    None => exchange::Target::Hub,
-                    Some((wake, birth)) => exchange::Target::Child { wake: *wake, birth },
-                };
-                let issue = link::Issue {
-                    slot,
-                    timeout_ms,
-                    target,
-                    argument: &argument,
-                    end,
-                };
-                link.issue(issue, waiter).map(Some)
-            }
-            None => Err(UNAVAILABLE),
-        };
-        match queued {
-            Ok(id) => {
-                call.pending = Some((completion, id));
-                None
-            }
-            Err(tag) => {
-                completion
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .0
-                    .take();
-                Some((tag, Vec::new()))
-            }
-        }
-    } else {
-        #[expect(
-            clippy::unwrap_used,
-            reason = "a later step follows the first, which set pending"
-        )]
-        let (pending, _) = call.pending.as_ref().unwrap();
-        pending
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .1
-            .take()
-    };
-    match answer {
-        Some((tag, reply)) => {
-            call.reply = reply;
-            call.pending = None;
-            Step {
-                outcome: Outcome {
-                    value: u64::from(tag),
-                    ..Outcome::default()
-                },
-                ..Step::default()
-            }
-        }
-        None => Step {
-            kind: STEP_PENDING,
-            ..Step::default()
-        },
-    }
-}
-
-/// Stop waiting. A numbered call that left is cancelled on the wire.
-///
-/// # Safety
-/// As for [`step`].
-unsafe fn abort_call(row: &mut Request) -> Outcome {
-    let call = unsafe { &mut *row.path.cast_mut().cast::<Call>() };
-    if let Some((pending, id)) = call.pending.take() {
-        pending
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
-            .take();
-        if let Some(id) = id {
-            let designation = unsafe { &*(row.handle as *const Designation) };
-            designation.service.link.cancel(id);
-        }
-    }
-    Outcome::CANCELLED
 }

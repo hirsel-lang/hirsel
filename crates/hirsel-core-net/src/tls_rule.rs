@@ -178,6 +178,13 @@ impl TlsRule {
             && self.patterns.iter().any(|pattern| pattern.covers(name))
     }
 
+    /// Whether the rule permits `name` at `port` under some trust: the check a link open
+    /// makes before the caller picks its trust (HC-6).
+    pub fn covers(&self, name: &Name, port: u16) -> bool {
+        (self.first..=self.last).contains(&port)
+            && self.patterns.iter().any(|pattern| pattern.covers(name))
+    }
+
     /// Whether the rule's ports and trust hold `port` and `trust`, whatever
     /// the name: `accept_verified`'s check before issue (TLS-9).
     pub fn holds(&self, port: u16, trust: TlsTrust) -> bool {

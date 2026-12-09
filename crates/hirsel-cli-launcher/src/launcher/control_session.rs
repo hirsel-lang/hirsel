@@ -29,6 +29,9 @@ pub(super) struct Conn {
     front_offer: Option<FrontOffer>,
     /// Bytes through the end of one frame whose delivery the sender must observe.
     through_frame: Option<usize>,
+    /// Descriptors that ride on the first byte of a queued frame, by that byte's offset
+    /// in `output`, in order.
+    rights: std::collections::VecDeque<(usize, std::os::fd::OwnedFd)>,
     pub(super) closed: bool,
     /// Reading is held back while an admission's input waits for its worker.
     pub(super) paused: bool,
@@ -44,9 +47,20 @@ impl Conn {
             output: Vec::new(),
             front_offer: None,
             through_frame: None,
+            rights: std::collections::VecDeque::new(),
             closed: false,
             paused: false,
         })
+    }
+
+    /// Queue `frame` with `right` on its first byte, which a `sendmsg` carries as
+    /// `SCM_RIGHTS`. Bytes queued before it are written first.
+    pub(super) fn queue_with_right(&mut self, frame: &[u8], right: std::os::fd::OwnedFd) {
+        if frame.is_empty() || self.closed {
+            return;
+        }
+        self.rights.push_back((self.output.len(), right));
+        self.output.extend_from_slice(frame);
     }
 
     pub(super) fn watch(&mut self) -> io::Result<()> {
@@ -145,9 +159,28 @@ impl Conn {
                 }
                 continue;
             }
-            match self.stream.write(&self.output[..count]) {
+            // A descriptor rides on its frame's first byte; bytes before it go plain.
+            let (count, right) = match self.rights.front() {
+                Some(&(0, ref fd)) => {
+                    let end = self.rights.get(1).map_or(count, |(at, _)| (*at).min(count));
+                    (end, Some(fd.as_raw_fd()))
+                }
+                Some(&(at, _)) => (at.min(count), None),
+                None => (count, None),
+            };
+            let written = match right {
+                Some(fd) => send_with_right(&self.stream, &self.output[..count], fd),
+                None => self.stream.write(&self.output[..count]),
+            };
+            match written {
                 Ok(0) => self.closed = true,
                 Ok(n) => {
+                    if right.is_some() {
+                        self.rights.pop_front();
+                    }
+                    for (at, _) in &mut self.rights {
+                        *at -= n;
+                    }
                     drop(self.output.drain(..n));
                     if let Some(remaining) = &mut self.through_frame {
                         *remaining = remaining.saturating_sub(n);
@@ -160,6 +193,37 @@ impl Conn {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => self.closed = true,
             }
+        }
+    }
+}
+
+/// One `sendmsg` of `bytes` with `fd` as `SCM_RIGHTS` on the first byte.
+fn send_with_right(stream: &UnixStream, bytes: &[u8], fd: std::os::fd::RawFd) -> io::Result<usize> {
+    let mut control = [0u64; 4];
+    let mut data = libc::iovec {
+        iov_base: bytes.as_ptr().cast_mut().cast(),
+        iov_len: bytes.len(),
+    };
+    // SAFETY: every msghdr pointer borrows a live, aligned buffer through sendmsg.
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &raw mut data;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        let size = std::mem::size_of::<std::os::fd::RawFd>() as u32;
+        msg.msg_controllen = libc::CMSG_SPACE(size) as _;
+        let header = libc::CMSG_FIRSTHDR(&msg);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(size) as _;
+        libc::CMSG_DATA(header)
+            .cast::<std::os::fd::RawFd>()
+            .write_unaligned(fd);
+        let n = libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
         }
     }
 }

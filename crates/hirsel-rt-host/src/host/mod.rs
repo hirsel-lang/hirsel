@@ -48,6 +48,7 @@ pub mod ingress {
         None
     }
 }
+pub(crate) mod link_rights;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod resolver;

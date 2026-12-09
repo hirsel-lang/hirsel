@@ -292,7 +292,7 @@ pub unsafe fn permits_address(handle: u64, address: &Address, dir: AddressDirect
     }
 }
 
-fn rule_view(_provider: &Provider, handle: u64) -> u64 {
+pub(crate) fn rule_view(_provider: &Provider, handle: u64) -> u64 {
     #[cfg(feature = "record")]
     if hirsel_rt_kernel::recording::owns(_provider) {
         return crate::recording::net_rules(_provider, handle);

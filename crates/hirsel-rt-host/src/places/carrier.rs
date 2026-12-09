@@ -1,0 +1,344 @@
+//! HC-6 link carriers. Every link end is two frame queues, one per direction. A Tier 0
+//! link's two ends share their queues inside one process, met through a token the
+//! launcher minted; a Tier 1 end pumps its queues over the socket the launcher passed,
+//! one record per frame: inline through 4 KiB, one sealed `memfd` above.
+use super::link::{Rights, Waiter};
+use crate::host::link_rights;
+use std::{
+    collections::VecDeque,
+    io::Write,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
+
+/// The largest frame either tier carries; a longer Tier 1 record breaks the link.
+pub(super) const FRAME_LIMIT: usize = 1 << 24;
+/// Frames one direction holds before `send` answers `Busy`.
+const QUEUE_LIMIT: usize = 256;
+const GONE: u8 = 3;
+const BUSY: u8 = 10;
+
+struct QueueState {
+    frames: VecDeque<Vec<u8>>,
+    closed: bool,
+    /// The one task parked on an empty queue; it is woken, never handed a frame.
+    waiter: Option<Waiter>,
+}
+
+/// One direction of a link.
+pub(super) struct Queue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+/// What a receive finds.
+pub(super) enum Taken {
+    Frame(Vec<u8>),
+    /// Empty and closed: the peer is gone.
+    Closed,
+    /// Empty; the waiter is parked until a frame or the close.
+    Parked,
+    /// Another task already waits on this end.
+    Busy,
+}
+
+impl Queue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(QueueState {
+                frames: VecDeque::new(),
+                closed: false,
+                waiter: None,
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wake(&self, state: &mut QueueState) {
+        if let Some(waiter) = state.waiter.take() {
+            waiter.finish((0, Vec::new()));
+        }
+        self.ready.notify_all();
+    }
+
+    /// Queue one frame toward the peer: `Gone` once closed, `Busy` when full.
+    pub(super) fn push(&self, frame: Vec<u8>) -> Result<(), u8> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(GONE);
+        }
+        if state.frames.len() >= QUEUE_LIMIT {
+            return Err(BUSY);
+        }
+        state.frames.push_back(frame);
+        self.wake(&mut state);
+        Ok(())
+    }
+
+    /// Take the oldest frame, or park `waiter` until one arrives. Frames queued before
+    /// the close are still delivered.
+    pub(super) fn take(&self, waiter: impl FnOnce() -> Waiter) -> Taken {
+        let mut state = self.lock();
+        if let Some(frame) = state.frames.pop_front() {
+            self.ready.notify_all();
+            return Taken::Frame(frame);
+        }
+        if state.closed {
+            return Taken::Closed;
+        }
+        if state.waiter.is_some() {
+            return Taken::Busy;
+        }
+        state.waiter = Some(waiter());
+        Taken::Parked
+    }
+
+    /// The task parked on `completion` stopped waiting; its frames stay queued, and a task
+    /// that parked after it keeps its place.
+    pub(super) fn unpark(&self, completion: &Arc<super::Completion>) {
+        let mut state = self.lock();
+        if state
+            .waiter
+            .as_ref()
+            .is_some_and(|w| Arc::ptr_eq(&w.completion, completion))
+        {
+            state.waiter = None;
+        }
+    }
+
+    pub(super) fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        self.wake(&mut state);
+    }
+
+    /// A pump thread's push: wait for room rather than refuse. False once closed.
+    fn push_blocking(&self, frame: Vec<u8>) -> bool {
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return false;
+            }
+            if state.frames.len() < QUEUE_LIMIT {
+                state.frames.push_back(frame);
+                self.wake(&mut state);
+                return true;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// A pump thread's take: the next frame, or None once closed and drained.
+    fn take_blocking(&self) -> Option<Vec<u8>> {
+        let mut state = self.lock();
+        loop {
+            if let Some(frame) = state.frames.pop_front() {
+                self.ready.notify_all();
+                return Some(frame);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// One end of a link. Dropping it closes both directions, so the peer drains what was
+/// sent and then hears `Gone`.
+pub(super) struct Endpoint {
+    pub(super) inbound: Arc<Queue>,
+    pub(super) outbound: Arc<Queue>,
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.inbound.close();
+        self.outbound.close();
+    }
+}
+
+impl Endpoint {
+    fn closed() -> Self {
+        let end = Self {
+            inbound: Queue::new(),
+            outbound: Queue::new(),
+        };
+        end.inbound.close();
+        end.outbound.close();
+        end
+    }
+}
+
+/// A half-met Tier 0 link: the side that arrived first, its peer's queues, and when.
+struct Meeting {
+    token: [u8; 16],
+    opener: bool,
+    toward_opener: Arc<Queue>,
+    toward_holder: Arc<Queue>,
+    at: Instant,
+}
+
+/// Tier 0 tokens one side has claimed and the other has not, process-wide.
+static MEETINGS: Mutex<Vec<Meeting>> = Mutex::new(Vec::new());
+
+/// The end of the Tier 0 link `token` for the opener or the holder. Whichever side comes
+/// first leaves the shared queues; the second takes them. A token left unclaimed past
+/// `MAX_TIMEOUT_MS` is dropped and its waiting side hears `Gone`; a side that claims the
+/// same token twice gets a closed end.
+pub(super) fn meet(token: [u8; 16], opener: bool) -> Endpoint {
+    let now = Instant::now();
+    let limit = Duration::from_millis(u64::from(hirsel_core_ids::launch::exchange::MAX_TIMEOUT_MS));
+    let mut meetings = MEETINGS.lock().unwrap_or_else(PoisonError::into_inner);
+    meetings.retain(|m| {
+        let live = now.saturating_duration_since(m.at) < limit;
+        if !live {
+            m.toward_opener.close();
+            m.toward_holder.close();
+        }
+        live
+    });
+    let found = meetings.iter().position(|m| m.token == token);
+    match found {
+        Some(at) if meetings[at].opener == opener => Endpoint::closed(),
+        Some(at) => {
+            let m = meetings.swap_remove(at);
+            side(opener, m.toward_opener, m.toward_holder)
+        }
+        None => {
+            let (toward_opener, toward_holder) = (Queue::new(), Queue::new());
+            meetings.push(Meeting {
+                token,
+                opener,
+                toward_opener: toward_opener.clone(),
+                toward_holder: toward_holder.clone(),
+                at: now,
+            });
+            side(opener, toward_opener, toward_holder)
+        }
+    }
+}
+
+fn side(opener: bool, toward_opener: Arc<Queue>, toward_holder: Arc<Queue>) -> Endpoint {
+    if opener {
+        Endpoint {
+            inbound: toward_opener,
+            outbound: toward_holder,
+        }
+    } else {
+        Endpoint {
+            inbound: toward_holder,
+            outbound: toward_opener,
+        }
+    }
+}
+
+/// The end of a Tier 1 link over `socket`: one thread writes the outbound queue, one
+/// reads into the inbound queue. A frame up to `INLINE_LIMIT` rides inline as
+/// `u64 len ‖ frame`; a longer one rides as `u64 (len | SEALED)` with one sealed `memfd`
+/// of exactly `len` bytes on its first byte, or inline where no sealed `memfd` can be
+/// made. A broken or ended socket, or a record that breaks these rules, closes both
+/// directions, so a send after the peer left answers `Gone`.
+pub(super) fn pump(socket: OwnedFd) -> Endpoint {
+    let socket = UnixStream::from(socket);
+    let end = Endpoint {
+        inbound: Queue::new(),
+        outbound: Queue::new(),
+    };
+    let Ok(reader) = socket.try_clone() else {
+        return Endpoint::closed();
+    };
+    let (inbound, outbound) = (end.inbound.clone(), end.outbound.clone());
+    let (heard, said) = (end.inbound.clone(), end.outbound.clone());
+    let wrote = std::thread::Builder::new()
+        .name("hirsel-link-write".into())
+        .spawn(move || {
+            let mut socket = socket;
+            while let Some(frame) = outbound.take_blocking() {
+                if write_frame(&mut socket, &frame).is_err() {
+                    break;
+                }
+            }
+            outbound.close();
+            heard.close();
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        });
+    if wrote.is_err() {
+        return Endpoint::closed();
+    }
+    let read = std::thread::Builder::new()
+        .name("hirsel-link-read".into())
+        .spawn(move || {
+            let mut reader = Rights {
+                stream: reader,
+                fds: Vec::new(),
+            };
+            while let Some(frame) = read_frame(&mut reader) {
+                if !inbound.push_blocking(frame) {
+                    break;
+                }
+            }
+            said.close();
+            inbound.close();
+            let _ = reader.stream.shutdown(std::net::Shutdown::Both);
+        });
+    if read.is_err() {
+        return Endpoint::closed();
+    }
+    end
+}
+
+/// The longest frame a Tier 1 record carries inline when a sealed `memfd` can be made.
+pub(super) const INLINE_LIMIT: usize = 4096;
+/// The record-header bit that says the frame rides in the record's sealed `memfd`.
+pub(super) const SEALED: u64 = 1 << 63;
+
+fn write_frame(socket: &mut UnixStream, frame: &[u8]) -> std::io::Result<()> {
+    if frame.len() > INLINE_LIMIT
+        && let Some(fd) = link_rights::sealed(frame)
+    {
+        let header = (frame.len() as u64 | SEALED).to_le_bytes();
+        let n = link_rights::send_with_right(socket, &header, fd.as_fd())?;
+        return socket.write_all(&header[n..]);
+    }
+    socket.write_all(&(frame.len() as u64).to_le_bytes())?;
+    socket.write_all(frame)
+}
+
+fn read_frame(reader: &mut Rights) -> Option<Vec<u8>> {
+    let mut word = [0; 8];
+    reader.read_exact(&mut word)?;
+    let word = u64::from_le_bytes(word);
+    let fd = reader.fds.pop();
+    let len = usize::try_from(word & !SEALED).ok()?;
+    if len > FRAME_LIMIT {
+        return None;
+    }
+    if word & SEALED != 0 {
+        return if len > INLINE_LIMIT {
+            link_rights::unseal(fd?, len)
+        } else {
+            None
+        };
+    }
+    if fd.is_some() {
+        return None;
+    }
+    let mut frame = vec![0; len];
+    reader.read_exact(&mut frame)?;
+    reader.fds.is_empty().then_some(frame)
+}

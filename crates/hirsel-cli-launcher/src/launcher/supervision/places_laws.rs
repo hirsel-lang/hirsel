@@ -352,3 +352,265 @@ fn request_param_follows_each_request_kind() {
     assert_eq!(request_param(&[4]), Some(None));
     assert_eq!(request_param(&ensure[..10]), None);
 }
+
+/// One frame from `socket` and the descriptors that rode on it.
+fn heard_with_rights(
+    socket: &std::os::unix::net::UnixStream,
+) -> (Vec<u8>, Vec<std::os::fd::OwnedFd>) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let mut bytes = Vec::new();
+    let mut fds = Vec::new();
+    let mut want = 8;
+    while bytes.len() < want {
+        let mut buf = vec![0u8; want - bytes.len()];
+        let mut control = [0u64; 8];
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: plain data; the pointers live through recvmsg.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = &raw mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = std::mem::size_of_val(&control) as _;
+        // SAFETY: message describes live buffers.
+        let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
+        assert!(n > 0, "the stream ended before a whole frame");
+        // SAFETY: recvmsg filled the control buffer with valid headers.
+        unsafe {
+            let mut header = libc::CMSG_FIRSTHDR(&message);
+            while !header.is_null() {
+                if (*header).cmsg_type == libc::SCM_RIGHTS {
+                    let data = libc::CMSG_DATA(header).cast::<i32>();
+                    let count =
+                        ((*header).cmsg_len as usize - (data as usize - header as usize)) / 4;
+                    for at in 0..count {
+                        fds.push(OwnedFd::from_raw_fd(data.add(at).read_unaligned()));
+                    }
+                }
+                header = libc::CMSG_NXTHDR(&message, header);
+            }
+        }
+        bytes.extend_from_slice(&buf[..n as usize]);
+        if bytes.len() == 8 {
+            want = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        }
+    }
+    (bytes, fds)
+}
+
+/// A `0c` reaches the host only on a parameter the child holds toward the Hub, as the
+/// `0c` packet under its cutoff. An open has no effect, so its refusals are `Deadline` and
+/// `Unavailable`, never `InDoubt`, and a cancelled or late open mints nothing. A local
+/// holder hears its `81` before the caller its `80`: a Tier 1 pair puts one socket on each,
+/// and a Tier 0 token is the same on both.
+#[test]
+fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
+    use super::{ChildNotice, Conn, Event, Minted, PlacesStream};
+    use crate::launcher::ready::Readiness;
+    use crate::launcher::session::{Child, Group, Role};
+    use hirsel_core_ids::launch::exchange::{self, Exchange, LinkSource, Message};
+    use std::{
+        io::{Read, Write},
+        num::NonZeroU64,
+        os::unix::net::UnixStream,
+    };
+    let child = Child {
+        group: Group {
+            name: format!("c{}", "a".repeat(40)),
+            incarnation: 7,
+        },
+        role: Role::Serving(23),
+    };
+    let poll = Readiness::new().unwrap();
+    let stream = |grants| {
+        let (client, server) = UnixStream::pair().unwrap();
+        (
+            client,
+            PlacesStream::new(Conn::new(&poll, server).unwrap(), grants),
+        )
+    };
+    let called = hirsel_launch::PlacesService {
+        params: Vec::new(),
+        called: vec![hirsel_launch::CalledSlot {
+            position: 3,
+            name: "sessions".into(),
+            source: hirsel_launch::CallSource::ClassChild,
+        }],
+        seed: false,
+    };
+    let (mut client, mut relay) = stream(called);
+    let fixture_id = 0x0102_0304_0506_0708;
+    let link = |n: u64, param: u64| {
+        let birth = [b'c'; 41];
+        let tail = [&param.to_le_bytes()[..], &[0; 16], &[0]].concat();
+        Exchange {
+            id: NonZeroU64::new(n).unwrap(),
+            message: Message::Link {
+                timeout_ms: 2500,
+                birth: &birth,
+                base: b"ws://h/p",
+                tail: &tail,
+            },
+        }
+        .encode()
+        .unwrap()
+    };
+    let answer = |n: u64, reply: &[u8]| {
+        Exchange {
+            id: NonZeroU64::new(n).unwrap(),
+            message: Message::Answer(reply),
+        }
+        .encode()
+        .unwrap()
+    };
+    let heard = |client: &mut UnixStream| {
+        let mut size = [0; 8];
+        client.read_exact(&mut size).unwrap();
+        let mut body = vec![0; u64::from_le_bytes(size) as usize];
+        client.read_exact(&mut body).unwrap();
+        [&size[..], &body].concat()
+    };
+    let mut notices = Vec::new();
+    let ask = |relay: &mut PlacesStream, client: &mut UnixStream, frame: &[u8]| {
+        let mut notices = Vec::new();
+        client.write_all(frame).unwrap();
+        relay.read(&child, &mut notices);
+        match &notices[..] {
+            [ChildNotice::Event(Event::PlacesAsked(c, n, name, packet))] => {
+                assert_eq!((c, name.as_str()), (&child, "sessions"));
+                Some((*n, packet.clone()))
+            }
+            [] => None,
+            _ => panic!("one open asks the host once"),
+        }
+    };
+    // The fixture's open: relayed as `0c ‖ end ‖ birth ‖ base_len ‖ base ‖ tail`.
+    let start = hirsel_rt_kernel::tasks::clock::monotonic_ns();
+    let open = fixture("Link");
+    let (n, packet) = ask(&mut relay, &mut client, &open).unwrap();
+    let end = u64::from_le_bytes(packet[1..9].try_into().unwrap());
+    assert!(
+        (start..=hirsel_rt_kernel::tasks::clock::monotonic_ns()).contains(&(end - 2_500_000_000))
+    );
+    assert_eq!(
+        packet,
+        [&[exchange::LINK][..], &end.to_le_bytes(), &open[8 + 13..]].concat()
+    );
+    assert!(
+        relay
+            .answered(&child, n, &[0, 0], &mut Vec::new())
+            .is_none()
+    );
+    assert_eq!(heard(&mut client), fixture("LinkPublic"));
+    // A parameter the child holds no grant on never reaches the host.
+    assert!(ask(&mut relay, &mut client, &link(fixture_id + 1, 9)).is_none());
+    assert_eq!(heard(&mut client), answer(fixture_id + 1, &[4]));
+    // A host answer outside the link table, or a call's `InDoubt`, is `Unavailable`.
+    for (k, reply, status) in [(2, &[0, 1][..], 5), (3, &[24], 5), (4, &[20], 20)] {
+        let (n, _) = ask(&mut relay, &mut client, &link(fixture_id + k, 3)).unwrap();
+        assert!(relay.answered(&child, n, reply, &mut Vec::new()).is_none());
+        assert_eq!(heard(&mut client), answer(fixture_id + k, &[status]));
+    }
+    // A cancelled open hears `Deadline` at once; the host's later local answer mints nothing.
+    let (cancelled, _) = ask(&mut relay, &mut client, &link(fixture_id + 5, 3)).unwrap();
+    let cancel = Exchange {
+        id: NonZeroU64::new(fixture_id + 5).unwrap(),
+        message: Message::Cancel,
+    };
+    client.write_all(&cancel.encode().unwrap()).unwrap();
+    relay.read(&child, &mut notices);
+    assert_eq!(heard(&mut client), answer(fixture_id + 5, &[20]));
+    let local = [&[0, 1][..], &7u64.to_le_bytes()].concat();
+    assert!(
+        relay
+            .answered(&child, cancelled, &local, &mut Vec::new())
+            .is_none()
+    );
+    // A late open hears `Deadline`, and one the host abandoned `Unavailable`.
+    let (_, _) = ask(&mut relay, &mut client, &link(fixture_id + 6, 3)).unwrap();
+    relay.expire(u64::MAX);
+    assert_eq!(heard(&mut client), answer(fixture_id + 6, &[20]));
+    let (_, _) = ask(&mut relay, &mut client, &link(fixture_id + 7, 3)).unwrap();
+    relay.abandon();
+    assert_eq!(heard(&mut client), answer(fixture_id + 7, &[5]));
+    // A local holder in another process: its `81` carries one socket and is written before
+    // the caller's `80`, which carries the other end.
+    let (holder_client, mut holder) = stream(hirsel_launch::PlacesService {
+        params: Vec::new(),
+        called: Vec::new(),
+        seed: false,
+    });
+    let (n, _) = ask(&mut relay, &mut client, &link(fixture_id + 8, 3)).unwrap();
+    let local = relay.answered(&child, n, &local, &mut Vec::new()).unwrap();
+    let minted = holder.offer_link(7, false, LinkSource::Hub);
+    client.set_nonblocking(true).unwrap();
+    assert!(
+        client.read(&mut [0]).is_err(),
+        "the caller heard before the holder"
+    );
+    client.set_nonblocking(false).unwrap();
+    let (offer, mut theirs) = heard_with_rights(&holder_client);
+    assert_eq!(
+        Exchange::decode(&offer[8..]).unwrap().message,
+        Message::Offer {
+            kind: exchange::LinkKind::Wire,
+            carrier: exchange::Carrier::Tier1,
+            registration: 7,
+            source: LinkSource::Hub,
+        }
+    );
+    relay.answer_link(&local, minted);
+    relay.read(&child, &mut notices);
+    let (reply, mut ours) = heard_with_rights(&client);
+    assert_eq!(
+        reply,
+        answer(fixture_id + 8, &[&[0, 2][..], &7u64.to_le_bytes()].concat())
+    );
+    let (mut theirs, mut ours) = (
+        UnixStream::from(theirs.pop().unwrap()),
+        UnixStream::from(ours.pop().unwrap()),
+    );
+    ours.write_all(b"hi").unwrap();
+    let mut got = [0; 2];
+    theirs.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"hi", "the two ends are one pair");
+    // The same process: one token on both, and no socket.
+    let (n, _) = ask(&mut relay, &mut client, &link(fixture_id + 9, 3)).unwrap();
+    let local = relay
+        .answered(
+            &child,
+            n,
+            &[&[0, 1][..], &7u64.to_le_bytes()].concat(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+    let birth = [b'c'; 41];
+    let minted = holder.offer_link(7, true, LinkSource::Child(&birth));
+    let Minted::Tier0(token) = minted else {
+        panic!("a same-process holder gets a token")
+    };
+    let (offer, fds) = heard_with_rights(&holder_client);
+    assert!(fds.is_empty());
+    assert_eq!(
+        Exchange::decode(&offer[8..]).unwrap().message,
+        Message::Offer {
+            kind: exchange::LinkKind::Wire,
+            carrier: exchange::Carrier::Tier0(token),
+            registration: 7,
+            source: LinkSource::Child(&birth),
+        }
+    );
+    relay.answer_link(&local, Minted::Tier0(token));
+    relay.read(&child, &mut notices);
+    let (reply, fds) = heard_with_rights(&client);
+    assert!(fds.is_empty());
+    assert_eq!(
+        reply,
+        answer(
+            fixture_id + 9,
+            &[&[0, 1][..], &7u64.to_le_bytes(), &token].concat()
+        )
+    );
+}

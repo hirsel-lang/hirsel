@@ -1027,7 +1027,7 @@ pub unsafe extern "C" fn hirsel_core_net_narrow_end(
     unsafe { narrow(context, builder.net, &builder.rules, site) }
 }
 
-pub(crate) use addr::narrow;
+pub(crate) use addr::{narrow, rule_view};
 
 pub fn tls_failure(case: u8, detail: u8) -> Outcome {
     Outcome {

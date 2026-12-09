@@ -3,13 +3,20 @@
 //! `09`/`0a` issues, at most the installed window of them unanswered, each answered by its
 //! own `80` frame in any order. A cancelled or locally expired call keeps its id, and its
 //! place in the window, until that answer arrives.
+//!
+//! A `0c` link open is numbered like a call. Its `80` answer may carry one descriptor,
+//! and the launcher's `81` offers of inbound links may too; every read takes descriptors,
+//! and one on any other frame breaks the stream.
 use super::{Answer, Completion, REPLY_LIMIT, UNAVAILABLE};
-use hirsel_core_ids::launch::exchange::{self, Exchange, Message};
+use hirsel_core_ids::launch::exchange::{self, Exchange, LinkKind, LinkSource, Message};
 use std::{
     collections::{HashMap, VecDeque},
-    io::{Read, Write},
+    io::Write,
     num::NonZeroU64,
-    os::unix::net::UnixStream,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::net::UnixStream,
+    },
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::Instant,
 };
@@ -25,7 +32,13 @@ pub(super) struct Waiter {
 }
 
 impl Waiter {
-    fn finish(self, answer: Answer) {
+    pub(super) fn finish(self, answer: Answer) {
+        self.finish_carrying(answer, None);
+    }
+
+    /// Answer with the descriptor that rode on the answer; a waiter that stopped waiting
+    /// closes it.
+    fn finish_carrying(self, answer: Answer, carried: Option<OwnedFd>) {
         let mut state = self
             .completion
             .0
@@ -33,9 +46,44 @@ impl Waiter {
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(outside) = state.0.take() {
             state.1 = Some(answer);
+            *self
+                .completion
+                .1
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = carried;
             outside.complete(self.token);
         }
     }
+}
+
+/// The source the launcher stamped on an offer.
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    Hub,
+    Child([u8; 41]),
+    Host,
+}
+
+/// How an offered link reaches this run.
+pub(super) enum Carried {
+    Token([u8; 16]),
+    Socket(OwnedFd),
+}
+
+/// An inbound link the launcher offered and no accept has taken yet.
+pub(super) struct Offered {
+    pub(super) kind: LinkKind,
+    pub(super) registration: u64,
+    pub(super) source: Source,
+    pub(super) carried: Carried,
+}
+
+/// What an accept finds.
+pub(super) enum Accepted {
+    Offer(Offered),
+    Closed,
+    Parked,
+    Busy,
 }
 
 /// One numbered call, from issue to its answer.
@@ -44,6 +92,8 @@ struct Flight {
     end: Instant,
     /// Whether any byte of the issue may have reached the peer.
     sent: bool,
+    /// A `0c`, whose answer `valid_link_reply` checks and which may carry a descriptor.
+    link: bool,
 }
 
 struct Job {
@@ -60,6 +110,11 @@ struct State {
     awaiting: Option<Job>,
     last_id: u64,
     flights: HashMap<u64, Flight>,
+    /// Offers no accept has taken, oldest first, at most `SourceWindow::DEFAULT`.
+    offers: VecDeque<Offered>,
+    /// The one accept parked on an empty offer queue; it is woken, never handed one.
+    acceptor: Option<Waiter>,
+    last_offer: u64,
 }
 
 pub(super) struct Link {
@@ -68,12 +123,9 @@ pub(super) struct Link {
     window: usize,
 }
 
-/// A numbered issue before its id is minted.
+/// A numbered issue before its id is minted: a call or a link open.
 pub(super) struct Issue<'a> {
-    pub(super) slot: u64,
-    pub(super) timeout_ms: u32,
-    pub(super) target: exchange::Target<'a>,
-    pub(super) argument: &'a [u8],
+    pub(super) message: Message<'a>,
     pub(super) end: Instant,
 }
 
@@ -92,6 +144,9 @@ impl Link {
                 awaiting: None,
                 last_id: 0,
                 flights: HashMap::new(),
+                offers: VecDeque::new(),
+                acceptor: None,
+                last_offer: 0,
             }),
             ready: Condvar::new(),
             window: window.get() as usize,
@@ -140,14 +195,10 @@ impl Link {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(UNAVAILABLE)?;
+        let link = matches!(issue.message, Message::Link { .. });
         let frame = Exchange {
             id,
-            message: Message::Issue {
-                slot: issue.slot,
-                timeout_ms: issue.timeout_ms,
-                target: issue.target,
-                argument: issue.argument,
-            },
+            message: issue.message,
         }
         .encode()
         .ok_or(22u8)?;
@@ -158,6 +209,7 @@ impl Link {
                 waiter: Some(waiter),
                 end: issue.end,
                 sent: false,
+                link,
             },
         );
         state.sending.push_back((Some(id), frame));
@@ -192,8 +244,37 @@ impl Link {
         self.ready.notify_all();
     }
 
-    /// Answer every waiter whose cutoff passed: `Deadline` when its issue never left,
-    /// `InDoubt` when it may have.
+    /// Take the oldest offer, or park `waiter` until one arrives: `Busy` while another
+    /// accept waits, `Closed` once the stream is gone.
+    pub(super) fn accept(&self, waiter: impl FnOnce() -> Waiter) -> Accepted {
+        let mut state = self.lock();
+        if let Some(offer) = state.offers.pop_front() {
+            return Accepted::Offer(offer);
+        }
+        if !state.open {
+            return Accepted::Closed;
+        }
+        if state.acceptor.is_some() {
+            return Accepted::Busy;
+        }
+        state.acceptor = Some(waiter());
+        Accepted::Parked
+    }
+
+    /// The accept parked on `completion` stopped waiting.
+    pub(super) fn unpark_accept(&self, completion: &Arc<Completion>) {
+        let mut state = self.lock();
+        if state
+            .acceptor
+            .as_ref()
+            .is_some_and(|w| Arc::ptr_eq(&w.completion, completion))
+        {
+            state.acceptor = None;
+        }
+    }
+
+    /// Answer every waiter whose cutoff passed: `Deadline` when its issue never left or
+    /// is a link open, which has no effect, and `InDoubt` when a call may have left.
     fn sweep(state: &mut State, now: Instant) {
         let mut unsent = Vec::new();
         for (&id, flight) in &mut state.flights {
@@ -201,7 +282,7 @@ impl Link {
                 continue;
             }
             if let Some(waiter) = flight.waiter.take() {
-                if flight.sent {
+                if flight.sent && !flight.link {
                     waiter.finish((IN_DOUBT, Vec::new()));
                 } else {
                     unsent.push(id);
@@ -271,55 +352,127 @@ impl Link {
         let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 
-    fn read_loop(&self, mut stream: UnixStream) {
-        while self.read_one(&mut stream).is_ok() {}
+    fn read_loop(&self, stream: UnixStream) {
+        let mut reader = Rights {
+            stream,
+            fds: Vec::new(),
+        };
+        while self.read_one(&mut reader).is_some() {}
         self.close();
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        let _ = reader.stream.shutdown(std::net::Shutdown::Both);
     }
 
-    fn read_one(&self, stream: &mut UnixStream) -> std::io::Result<()> {
-        let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    /// One frame and the descriptors that rode on it. None breaks the stream.
+    fn read_one(&self, reader: &mut Rights) -> Option<()> {
         let mut word = [0; 8];
-        stream.read_exact(&mut word)?;
+        reader.read_exact(&mut word)?;
         let len = u64::from_le_bytes(word);
         if len == 0 || len > REPLY_LIMIT {
-            return Err(bad());
+            return None;
         }
         let mut op = [0];
-        stream.read_exact(&mut op)?;
-        if op[0] == exchange::ANSWER
+        reader.read_exact(&mut op)?;
+        if matches!(op[0], exchange::ANSWER | exchange::OFFER)
             && exchange::max_body(op[0]).is_some_and(|max| len > max as u64)
         {
-            return Err(bad());
+            return None;
         }
         let mut body = vec![0; len as usize];
         body[0] = op[0];
-        stream.read_exact(&mut body[1..])?;
-        if op[0] == exchange::ANSWER {
-            let Some(Exchange {
-                id,
-                message: Message::Answer(reply),
-            }) = Exchange::decode(&body)
-            else {
-                return Err(bad());
-            };
-            self.answered(id, reply).ok_or_else(bad)
-        } else {
-            self.managed(body).ok_or_else(bad)
+        reader.read_exact(&mut body[1..])?;
+        let mut fds = std::mem::take(&mut reader.fds);
+        if fds.len() > 1 {
+            return None;
         }
+        let fd = fds.pop();
+        match op[0] {
+            exchange::ANSWER => {
+                let Some(Exchange {
+                    id,
+                    message: Message::Answer(reply),
+                }) = Exchange::decode(&body)
+                else {
+                    return None;
+                };
+                self.answered(id, reply, fd)
+            }
+            exchange::OFFER => {
+                let Some(Exchange {
+                    id,
+                    message:
+                        Message::Offer {
+                            kind,
+                            carrier,
+                            registration,
+                            source,
+                        },
+                }) = Exchange::decode(&body)
+                else {
+                    return None;
+                };
+                let carried = match (carrier, fd) {
+                    (exchange::Carrier::Tier0(token), None) => Carried::Token(token),
+                    (exchange::Carrier::Tier1, Some(fd)) => Carried::Socket(fd),
+                    _ => return None,
+                };
+                let source = match source {
+                    LinkSource::Hub => Source::Hub,
+                    LinkSource::Child(birth) => Source::Child(*birth),
+                    LinkSource::Host => Source::Host,
+                };
+                self.offered(
+                    id,
+                    Offered {
+                        kind,
+                        registration,
+                        source,
+                        carried,
+                    },
+                )
+            }
+            _ if fd.is_some() => None,
+            _ => self.managed(body),
+        }
+    }
+
+    /// Queue an offer for the next accept. Offer ids rise; an offer past the queue bound
+    /// is dropped, closing its carrier.
+    fn offered(&self, id: NonZeroU64, offer: Offered) -> Option<()> {
+        let mut state = self.lock();
+        if id.get() <= state.last_offer {
+            return None;
+        }
+        state.last_offer = id.get();
+        if state.offers.len() < exchange::SourceWindow::DEFAULT.get() as usize {
+            state.offers.push_back(offer);
+            if let Some(acceptor) = state.acceptor.take() {
+                acceptor.finish((0, Vec::new()));
+            }
+        }
+        Some(())
     }
 
     /// Route answer `id`. An answer to an id that is not in flight, or to an issue that
     /// never left, breaks the stream; a refused entry stays for `close` to answer under the
-    /// same lock that stops the writer.
-    fn answered(&self, id: NonZeroU64, reply: &[u8]) -> Option<()> {
+    /// same lock that stops the writer. A link answer must be `valid_link_reply` and carry
+    /// one descriptor exactly when it is Tier 1; any other answer carries none.
+    fn answered(&self, id: NonZeroU64, reply: &[u8], fd: Option<OwnedFd>) -> Option<()> {
         let mut state = self.lock();
-        if !state.flights.get(&id.get())?.sent {
+        let flight = state.flights.get(&id.get())?;
+        if !flight.sent {
+            return None;
+        }
+        let tier1 = matches!(reply, [0, 2, ..]);
+        if flight.link {
+            if !exchange::valid_link_reply(reply) || tier1 != fd.is_some() {
+                return None;
+            }
+        } else if fd.is_some() {
             return None;
         }
         let flight = state.flights.remove(&id.get())?;
         if let Some(waiter) = flight.waiter {
-            waiter.finish((reply[0], reply[1..].to_vec()));
+            waiter.finish_carrying((reply[0], reply[1..].to_vec()), fd);
         }
         Some(())
     }
@@ -344,6 +497,9 @@ impl Link {
         let mut state = self.lock();
         state.open = false;
         state.sending.clear();
+        if let Some(acceptor) = state.acceptor.take() {
+            acceptor.finish((0, Vec::new()));
+        }
         let jobs: Vec<Job> = state
             .awaiting
             .take()
@@ -355,10 +511,37 @@ impl Link {
         }
         for (_, flight) in state.flights.drain() {
             if let Some(waiter) = flight.waiter {
-                let tag = if flight.sent { IN_DOUBT } else { UNAVAILABLE };
+                let tag = if flight.sent && !flight.link {
+                    IN_DOUBT
+                } else {
+                    UNAVAILABLE
+                };
                 waiter.finish((tag, Vec::new()));
             }
         }
         self.ready.notify_all();
+    }
+}
+
+/// The read half of a stream: bytes through `recvmsg`, gathering every descriptor that
+/// rides on them until the frame they belong to is complete.
+pub(super) struct Rights {
+    pub(super) stream: UnixStream,
+    pub(super) fds: Vec<OwnedFd>,
+}
+
+impl Rights {
+    pub(super) fn read_exact(&mut self, mut buf: &mut [u8]) -> Option<()> {
+        while !buf.is_empty() {
+            let n = self.receive(buf)?;
+            buf = &mut buf[n..];
+        }
+        Some(())
+    }
+
+    /// One read and its descriptors. End of stream, an error, a truncated control
+    /// message or a second descriptor on one frame all break the stream.
+    fn receive(&mut self, buf: &mut [u8]) -> Option<usize> {
+        crate::host::link_rights::receive(&self.stream, buf, &mut self.fds)
     }
 }

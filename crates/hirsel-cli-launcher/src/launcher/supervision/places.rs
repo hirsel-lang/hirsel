@@ -4,11 +4,15 @@
 //! the installed window at once, each answered by its id; a cancel goes to the host as
 //! `PlacesCancelled`. A Hub's requests name its `Places` parameters; a class child's one
 //! management request is for its own seed.
+//!
+//! A `0c` asks the host for a same-host link to a Place. On a local holder the relay
+//! mints the carrier: a Tier 0 token when the holder shares the caller's process, else a
+//! Tier 1 socket pair. It offers the holder its end (`81`) before it answers the caller.
 use super::super::Conn;
 use super::super::session::{Child, Event};
 use super::{ChildNotice, ChildSupervisor, WatchTarget};
 use hirsel_core_ids::launch::exchange::{self, Exchange, HostDirection, Message, SourceWindow};
-use std::{collections::BTreeMap, io, num::NonZeroU64};
+use std::{collections::BTreeMap, io, num::NonZeroU64, os::unix::net::UnixStream};
 
 #[path = "places_input.rs"]
 mod input;
@@ -31,6 +35,30 @@ const MALFORMED: u8 = 22;
 
 const IN_DOUBT: u8 = 24;
 
+/// One numbered call the host has not answered: its id, its cutoff, and whether it is a
+/// `0c`, whose answers never say `InDoubt` because an open has no effect.
+struct Flight {
+    id: NonZeroU64,
+    end: u64,
+    link: bool,
+}
+
+/// The host's answer to a `0c` on a local holder: mint a carrier for this registration.
+pub(super) struct LocalLink {
+    id: NonZeroU64,
+    registration: u64,
+}
+
+/// The host's answer to a `0c`: `00 00` Public, `00 01 ‖ registration` local, or one
+/// status byte.
+fn hub_link_reply(reply: &[u8]) -> Option<Result<u64, &[u8]>> {
+    match reply {
+        [0, 0] | [3 | 4 | 5 | 10 | 20] => Some(Err(reply)),
+        [0, 1, registration @ ..] => Some(Ok(u64::from_le_bytes(registration.try_into().ok()?))),
+        _ => None,
+    }
+}
+
 pub(in crate::launcher) struct PlacesStream {
     conn: Conn,
     input: input::Input,
@@ -40,10 +68,12 @@ pub(in crate::launcher) struct PlacesStream {
     next: u64,
     /// The management request the host has not answered yet.
     asked: Option<u64>,
-    /// Numbered calls the host has not answered, by request number: id and cutoff.
-    flights: BTreeMap<u64, (NonZeroU64, u64)>,
+    /// Numbered calls the host has not answered, by request number.
+    flights: BTreeMap<u64, Flight>,
     /// The last call id the child issued; each issue must name a larger one.
     last_id: u64,
+    /// The id of the last `81` offered to this stream's child.
+    last_offer: u64,
 }
 
 impl PlacesStream {
@@ -56,6 +86,7 @@ impl PlacesStream {
             asked: None,
             flights: BTreeMap::new(),
             last_id: 0,
+            last_offer: 0,
         }
     }
 
@@ -84,7 +115,7 @@ impl PlacesStream {
     }
 
     fn deadline(&self) -> Option<u64> {
-        let calls = self.flights.values().map(|(_, end)| *end).min();
+        let calls = self.flights.values().map(|f| f.end).min();
         match (calls, self.input.deadline(&self.conn.input)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -105,7 +136,7 @@ impl PlacesStream {
         self.next = next;
         // A child sends no answers here, so its 0x80 is the management fork grant check.
         match body.first() {
-            Some(&(exchange::HUB | exchange::CHILD | exchange::CANCEL)) => {
+            Some(&(exchange::HUB | exchange::CHILD | exchange::LINK | exchange::CANCEL)) => {
                 self.call(child, n, &body, cutoff, notices)
             }
             _ => self.ask(child, n, body, notices),
@@ -131,7 +162,13 @@ impl PlacesStream {
             if id.get() > self.last_id || body.len() != 9 {
                 return self.input.close(&mut self.conn);
             }
-            if let Some((&asked, _)) = self.flights.iter().find(|(_, (i, _))| *i == id) {
+            if let Some((&asked, flight)) = self.flights.iter().find(|(_, f)| f.id == id) {
+                // A cancelled open mints nothing: it hears `Deadline` now, and the host's
+                // late answer is stale.
+                if flight.link {
+                    self.flights.remove(&asked);
+                    self.answer(id, &[DEADLINE]);
+                }
                 notices.push(ChildNotice::Event(Event::PlacesCancelled(
                     child.clone(),
                     asked,
@@ -143,6 +180,9 @@ impl PlacesStream {
             return self.input.close(&mut self.conn);
         }
         self.last_id = id.get();
+        if body[0] == exchange::LINK {
+            return self.link(child, n, id, body, cutoff, notices);
+        }
         let Some(Exchange {
             message:
                 Message::Issue {
@@ -194,13 +234,195 @@ impl PlacesStream {
         }
         packet.extend((argument.len() as u64).to_le_bytes());
         packet.extend_from_slice(argument);
-        self.flights.insert(n, (id, end));
+        self.flights.insert(
+            n,
+            Flight {
+                id,
+                end,
+                link: false,
+            },
+        );
         notices.push(ChildNotice::Event(Event::PlacesAsked(
             child.clone(),
             n,
             name,
             packet,
         )));
+    }
+
+    /// One `0c`: admitted iff its designation's parameter is a manager `Places` of the
+    /// image or a delegated `ToHub` slot, and relayed as `0c ‖ end ‖ birth ‖ field(base) ‖
+    /// tail` under that parameter's name.
+    fn link(
+        &mut self,
+        child: &Child,
+        n: u64,
+        id: NonZeroU64,
+        body: &[u8],
+        cutoff: Option<u64>,
+        notices: &mut Vec<ChildNotice>,
+    ) {
+        let Some(Exchange {
+            message: Message::Link {
+                birth, base, tail, ..
+            },
+            ..
+        }) = Exchange::decode(body)
+        else {
+            return self.answer(id, &[UNAVAILABLE]);
+        };
+        if self.flights.len() >= SourceWindow::DEFAULT.get() as usize {
+            return self.answer(id, &[BUSY]);
+        }
+        let param = u64::from_le_bytes(tail[..8].try_into().expect("a checked tail"));
+        let name = self
+            .grants
+            .params
+            .iter()
+            .find(|(at, _)| *at == param)
+            .map(|(_, name)| name.clone())
+            .or_else(|| {
+                self.grants
+                    .called
+                    .iter()
+                    .find(|s| s.position == param && s.source.direction() == HostDirection::ToHub)
+                    .map(|s| s.name.clone())
+            });
+        let Some(name) = name else {
+            return self.answer(id, &[DENIED]);
+        };
+        if !matches!(child.role, super::super::session::Role::Serving(_)) {
+            return self.answer(id, &[DENIED]);
+        }
+        let end = cutoff.expect("link frames carry the first-byte deadline");
+        if hirsel_rt_kernel::tasks::clock::monotonic_ns() >= end {
+            return self.answer(id, &[DEADLINE]);
+        }
+        let mut packet = Vec::with_capacity(exchange::LINK_HEADER + base.len() + tail.len());
+        packet.push(exchange::LINK);
+        packet.extend(end.to_le_bytes());
+        packet.extend_from_slice(birth);
+        packet.extend((base.len() as u64).to_le_bytes());
+        packet.extend_from_slice(base);
+        packet.extend_from_slice(tail);
+        self.flights.insert(
+            n,
+            Flight {
+                id,
+                end,
+                link: true,
+            },
+        );
+        notices.push(ChildNotice::Event(Event::PlacesAsked(
+            child.clone(),
+            n,
+            name,
+            packet,
+        )));
+    }
+
+    /// Where an inbound link from this stream's child comes from, as the launcher knows
+    /// it: a class child names its birth (its group), a Hub with manager roots is the Hub.
+    fn source(&self, child: &Child) -> Option<[u8; 41]> {
+        let class_child = self
+            .grants
+            .called
+            .iter()
+            .any(|s| s.source.direction() == HostDirection::ToHub);
+        let birth: [u8; 41] = child.group.name.as_bytes().try_into().ok()?;
+        (class_child && exchange::valid_birth(&birth)).then_some(birth)
+    }
+
+    fn offer(
+        &mut self,
+        registration: u64,
+        carrier: exchange::Carrier,
+        source: exchange::LinkSource<'_>,
+    ) -> Option<Vec<u8>> {
+        let id = NonZeroU64::new(self.last_offer.checked_add(1)?)?;
+        self.last_offer = id.get();
+        Exchange {
+            id,
+            message: Message::Offer {
+                kind: exchange::LinkKind::Wire,
+                carrier,
+                registration,
+                source,
+            },
+        }
+        .encode()
+    }
+
+    /// Offer this stream's child the holder end of a new link to `registration`: a Tier 0
+    /// token when it shares the caller's process, else one end of a socket pair. The `81`
+    /// is queued and flushed before the caller hears anything, so the holder's offer is
+    /// never behind the opener's first frame.
+    pub(super) fn offer_link(
+        &mut self,
+        registration: u64,
+        same: bool,
+        source: exchange::LinkSource<'_>,
+    ) -> Minted {
+        if self.conn.closed {
+            return Minted::Refused(UNAVAILABLE);
+        }
+        let minted = if same {
+            let mut token = [0u8; 16];
+            // SAFETY: getrandom fills only the 16 bytes it is lent.
+            let n = unsafe { libc::getrandom(token.as_mut_ptr().cast(), token.len(), 0) };
+            if n != token.len() as isize {
+                return Minted::Refused(UNAVAILABLE);
+            }
+            let Some(frame) = self.offer(registration, exchange::Carrier::Tier0(token), source)
+            else {
+                return Minted::Refused(UNAVAILABLE);
+            };
+            self.conn.output.extend_from_slice(&frame);
+            Minted::Tier0(token)
+        } else {
+            let Ok((theirs, ours)) = UnixStream::pair() else {
+                return Minted::Refused(UNAVAILABLE);
+            };
+            let Some(frame) = self.offer(registration, exchange::Carrier::Tier1, source) else {
+                return Minted::Refused(UNAVAILABLE);
+            };
+            self.conn.queue_with_right(&frame, theirs.into());
+            Minted::Tier1(ours.into())
+        };
+        self.conn.flush();
+        self.conn.paused = !self.conn.output.is_empty();
+        let _ = self.conn.watch();
+        minted
+    }
+
+    /// The caller's `80` for a minted link: `00 01 ‖ registration ‖ token`, or
+    /// `00 02 ‖ registration` with its socket on the frame's first byte.
+    pub(super) fn answer_link(&mut self, local: &LocalLink, minted: Minted) {
+        let mut reply = vec![0];
+        let right = match minted {
+            Minted::Refused(status) => return self.answer(local.id, &[status]),
+            Minted::Tier0(token) => {
+                reply.push(1);
+                reply.extend(local.registration.to_le_bytes());
+                reply.extend(token);
+                None
+            }
+            Minted::Tier1(fd) => {
+                reply.push(2);
+                reply.extend(local.registration.to_le_bytes());
+                Some(fd)
+            }
+        };
+        let frame = Exchange {
+            id: local.id,
+            message: Message::Answer(&reply),
+        }
+        .encode()
+        .expect("a canonical link answer");
+        match right {
+            Some(fd) => self.conn.queue_with_right(&frame, fd),
+            None => self.conn.output.extend_from_slice(&frame),
+        }
     }
 
     /// One management request; a second before the first is answered closes the stream.
@@ -228,22 +450,36 @@ impl PlacesStream {
     }
 
     /// The host's reply to request `n`. A reply to any other request is stale and dropped.
-    fn answered(&mut self, child: &Child, n: u64, reply: &[u8], notices: &mut Vec<ChildNotice>) {
+    /// A `0c` answered with a local holder is returned for the supervisor to mint.
+    fn answered(
+        &mut self,
+        child: &Child,
+        n: u64,
+        reply: &[u8],
+        notices: &mut Vec<ChildNotice>,
+    ) -> Option<LocalLink> {
+        let late = |end| hirsel_rt_kernel::tasks::clock::monotonic_ns() >= end;
         if self.asked == Some(n) {
             self.asked = None;
             self.reply(reply);
-        } else if let Some((id, end)) = self.flights.remove(&n) {
-            if hirsel_rt_kernel::tasks::clock::monotonic_ns() >= end
-                || !super::super::session::valid_hub_reply(reply)
-            {
+        } else if let Some(Flight { id, end, link }) = self.flights.remove(&n) {
+            if link {
+                match hub_link_reply(reply) {
+                    _ if late(end) => self.answer(id, &[DEADLINE]),
+                    None => self.answer(id, &[UNAVAILABLE]),
+                    Some(Err(answer)) => self.answer(id, answer),
+                    Some(Ok(registration)) => return Some(LocalLink { id, registration }),
+                }
+            } else if late(end) || !super::super::session::valid_hub_reply(reply) {
                 self.answer(id, &[IN_DOUBT]);
             } else {
                 self.answer(id, reply);
             }
         } else {
-            return;
+            return None;
         }
         self.read(child, notices);
+        None
     }
 
     /// Answer every call whose cutoff passed `InDoubt`, and close a partial frame whose
@@ -252,12 +488,12 @@ impl PlacesStream {
         let late: Vec<u64> = self
             .flights
             .iter()
-            .filter(|(_, (_, end))| *end <= now)
+            .filter(|(_, f)| f.end <= now)
             .map(|(n, _)| *n)
             .collect();
         for n in late {
-            if let Some((id, _)) = self.flights.remove(&n) {
-                self.answer(id, &[IN_DOUBT]);
+            if let Some(f) = self.flights.remove(&n) {
+                self.answer(f.id, &[if f.link { DEADLINE } else { IN_DOUBT }]);
             }
         }
         if self
@@ -278,8 +514,8 @@ impl PlacesStream {
         if self.asked.take().is_some() {
             self.reply(&[UNAVAILABLE]);
         }
-        for (_, (id, _)) in std::mem::take(&mut self.flights) {
-            self.answer(id, &[IN_DOUBT]);
+        for (_, f) in std::mem::take(&mut self.flights) {
+            self.answer(f.id, &[if f.link { UNAVAILABLE } else { IN_DOUBT }]);
         }
         self.conn.flush();
         self.conn.paused = !self.conn.output.is_empty();
@@ -301,6 +537,20 @@ impl PlacesStream {
             .extend_from_slice(&(body.len() as u64).to_le_bytes());
         self.conn.output.extend_from_slice(body);
     }
+}
+
+/// The carrier minted for a caller's `0c`, its holder already offered the other end; or
+/// the status the caller hears instead.
+pub(super) enum Minted {
+    Tier0([u8; 16]),
+    Tier1(std::os::fd::OwnedFd),
+    Refused(u8),
+}
+
+#[derive(PartialEq, Eq)]
+enum Process {
+    Pack(crate::launcher::session::PoolId),
+    Dedicated(Child),
 }
 
 /// The position of the `Places` parameter a request names: `Some(None)` for a request that
@@ -430,13 +680,60 @@ impl ChildSupervisor {
         reply: &[u8],
         notices: &mut Vec<ChildNotice>,
     ) {
-        if let Some(stream) = self.places_of(child) {
-            let previous = stream.deadline();
-            stream.answered(child, n, reply, notices);
-            let _ = stream.conn.watch();
-            let next = stream.deadline();
-            self.update_places_deadline(child, previous, next);
+        let Some(stream) = self.places_of(child) else {
+            return;
+        };
+        let previous = stream.deadline();
+        let local = stream.answered(child, n, reply, notices);
+        let _ = stream.conn.watch();
+        let next = stream.deadline();
+        self.update_places_deadline(child, previous, next);
+        if let Some(local) = local {
+            let minted = self.mint_link(child, local.registration);
+            if let Some(stream) = self.places_of(child) {
+                stream.answer_link(&local, minted);
+                stream.read(child, notices);
+                let _ = stream.conn.watch();
+            }
         }
+    }
+
+    /// The carrier for a `0c` on a local holder. The holder is the child whose Front the
+    /// ingress accepts under `registration`; it shares the caller's process when both are
+    /// the same child or packed in the same pack host. A holder that is gone, withdrawing
+    /// or without an open `places` stream mints nothing (`5`).
+    fn mint_link(&mut self, caller: &Child, registration: u64) -> Minted {
+        let Some(holder) = self.fronts.holder(registration).cloned() else {
+            return Minted::Refused(UNAVAILABLE);
+        };
+        let Some((birth, hub)) = self
+            .places_of(caller)
+            .map(|s| (s.source(caller), !s.grants.params.is_empty()))
+        else {
+            return Minted::Refused(UNAVAILABLE);
+        };
+        let source = match &birth {
+            Some(birth) => exchange::LinkSource::Child(birth),
+            None if hub => exchange::LinkSource::Hub,
+            None => exchange::LinkSource::Host,
+        };
+        let same = self
+            .process_of(caller)
+            .is_some_and(|p| Some(p) == self.process_of(&holder));
+        match self.places_of(&holder) {
+            Some(stream) => stream.offer_link(registration, same, source),
+            None => Minted::Refused(UNAVAILABLE),
+        }
+    }
+
+    /// The OS process a child runs in: a packed child shares its pack host's.
+    fn process_of(&self, child: &Child) -> Option<Process> {
+        if let Some((room, _)) = self.named_packs.iter().find(|(_, pack)| pack.holds(child)) {
+            return Some(Process::Pack(room.clone()));
+        }
+        self.children
+            .contains_key(child)
+            .then(|| Process::Dedicated(child.clone()))
     }
 
     /// Hello: every request a host had is answered. A frame still arriving keeps its

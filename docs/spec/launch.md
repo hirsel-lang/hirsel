@@ -3125,8 +3125,7 @@ moving holder answers `Public`, and the caller dials `reach.base` as before. `Pl
 has no constructor or codec and ends with the run. A re-registration, stop, move or
 revocation closes the link, and the next `wire` resolves again. Host operations 225–228
 (`PLACE_LINK_OPEN`, `PLACE_LINK_SEND`, `PLACE_LINK_RECV`, `PLACE_LINK_ACCEPT`) open a
-link, carry one protocol frame each and accept one. Until the launcher serves links, every
-open and accept answers `Unavailable`.
+link, carry one protocol frame each and accept one.
 
 `Places(parameter: "sessions", class: "session_pool")` uses that same call path to
 the Hub's registry. It gives the child `ensure` and `list` for a birth-specific key partition
