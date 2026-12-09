@@ -140,6 +140,7 @@ impl Cx<'_, '_, '_> {
                 to: dst_blob,
                 from: blob,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Lend,
             },
             n,
         );
@@ -550,6 +551,7 @@ impl Cx<'_, '_, '_> {
                     to: dst_blob,
                     from: blob,
                     len: hirsel_core_ir::CopyLen::Whole,
+                    transfer: Transfer::Lend,
                 },
                 n,
             );

@@ -27,10 +27,13 @@ impl Substitution<'_> {
             match param {
                 Param::Value(t) => self.ty_val(t),
                 Param::Address { place, .. } => self.place(place),
+                Param::Own(pt) | Param::Borrow { pt, .. } => *pt = self.pt(*pt),
             }
         }
         for r in &mut sig.results {
-            self.ty_val(r);
+            if let Some(pt) = r.pt_mut() {
+                *pt = self.pt(*pt);
+            }
         }
         sig.dest = sig.dest.map(|id| self.ty(id));
         self.intern_signature(sig)
@@ -43,10 +46,13 @@ impl Substitution<'_> {
                     PlaceTy::Declared(id) => *id = self.signature_type(*id),
                     PlaceTy::Value(t) => self.ty_val(t),
                 },
+                Param::Own(pt) | Param::Borrow { pt, .. } => *pt = self.pt(*pt),
             }
         }
         for r in &mut sig.results {
-            self.ty_val(r);
+            if let Some(pt) = r.pt_mut() {
+                *pt = self.pt(*pt);
+            }
         }
         sig.dest = sig.dest.map(|id| self.signature_type(id));
     }

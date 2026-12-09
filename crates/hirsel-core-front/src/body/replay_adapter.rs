@@ -23,7 +23,7 @@ impl Emitter {
         let mut sig = c.e.module.signatures[signature.index()].clone();
         let word = Param::Value(Ty::Scalar(Scalar::U64));
         if sig.params.len() != 5
-            || !matches!(sig.params[0], Param::Value(Ty::Ptr(_)))
+            || !matches!(sig.params[0], Param::Borrow { .. })
             || sig.params[1..] != [word; 4]
             || !sig.results.is_empty()
         {

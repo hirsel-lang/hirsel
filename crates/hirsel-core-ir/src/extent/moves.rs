@@ -361,7 +361,7 @@ fn round(m: &Module, recipes: &[RecipeRow], b: &Body) -> Vec<Merge> {
             .iter()
             .enumerate()
         {
-            let Inst::Copy { to, from, len } = *inst else {
+            let Inst::Copy { to, from, len, .. } = *inst else {
                 continue;
             };
             let (Some(dst), Some(src)) = (&roots[to.index()], &roots[from.index()]) else {
@@ -491,8 +491,7 @@ fn anchored(b: &Body, signatures: &[Signature], from: &[Vec<u32>]) -> Vec<bool> 
                     loan: Loan::View, ..
                 },
             ) = (*arg, param)
-                && (g.results.iter().any(|t| matches!(t, Ty::Ptr(_)))
-                    || g.anchors.contains(&((i + skip) as u32)))
+                && (g.returns_pointer() || g.result_keeps(i + skip))
             {
                 for &s in &from[b.values.len() + x.index()] {
                     out[s as usize] = true;
@@ -611,7 +610,7 @@ fn accesses(
                                 ..
                             }
                             | Inst::Case { address, .. } => (u != n + address.index(), false),
-                            Inst::Copy { to, from, len } => {
+                            Inst::Copy { to, from, len, .. } => {
                                 let whole_len = match len {
                                     CopyLen::Whole => true,
                                     CopyLen::Bytes(bytes) => {

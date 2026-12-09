@@ -72,6 +72,10 @@ impl Glues {
                     Inst::Drop { ty, .. } => {
                         needed.insert(ty.index());
                     }
+                    // A cut row is dropped in place, as by `Inst::Drop`.
+                    Inst::SeqTruncate { .. } => {
+                        needed.extend(c::cut_row(&input.types, body, inst).map(|t| t.index()));
+                    }
                     Inst::Release { ty, .. } => {
                         roots.insert(ty.index());
                     }

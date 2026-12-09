@@ -284,10 +284,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             entry_tys.push(child.e.decl_ptr(dest));
         }
         for p in &sig.params {
-            match *p {
-                Param::Value(t) => entry_tys.push(t),
-                Param::Address { place, .. } => entry_tys.push(child.e.place_ptr(place)),
-            }
+            entry_tys.push(p.word(|place| child.e.place_ptr(place)));
         }
         let block = child.new_block(&entry_tys);
         child.start(block);

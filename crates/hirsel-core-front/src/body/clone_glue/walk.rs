@@ -507,6 +507,7 @@ impl Derive<'_> {
                 to: dst,
                 from: src,
                 len: CopyLen::Elements(len),
+                transfer: Transfer::Lend,
             });
         }
         let xw = c.sub_addr(x, &[], PlaceTy::Declared(wrap));

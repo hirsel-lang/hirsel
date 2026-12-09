@@ -224,7 +224,7 @@ pub fn eval_outcome(module: &IrModule, call: &CallSpec, report: &eval::Report) -
             words
                 .iter()
                 .zip(&sig.results)
-                .map(|(&w, &ty)| eval::observed(ty, w))
+                .map(|(&w, &ty)| eval::observed(ty.ty(), w))
                 .collect(),
         ),
         EvalOutcome::Failed(causes) => Outcome::Failed(
@@ -295,7 +295,12 @@ fn result_layout(s: &ir::Signature) -> (bool, Vec<u32>, u32) {
     let mut offset = 0u32;
     let mut align = 1u32;
     let mut offsets = Vec::with_capacity(s.results.len() + 1);
-    for t in s.results.iter().copied().chain([Ty::Scalar(Scalar::U8)]) {
+    for t in s
+        .results
+        .iter()
+        .map(|r| r.ty())
+        .chain([Ty::Scalar(Scalar::U8)])
+    {
         let size = match t {
             Ty::Ptr(_) => 8,
             Ty::Scalar(sc) => sc.size() as u32,
@@ -381,8 +386,8 @@ pub fn run_native(
     for (i, s) in module.signatures.iter().enumerate() {
         if !s.has_vectors() && !s.results.is_empty() {
             write!(source, "struct r{i} {{ ")?;
-            for (j, &t) in s.results.iter().enumerate() {
-                write!(source, "{} v{j}; ", ctype(t))?;
+            for (j, t) in s.results.iter().enumerate() {
+                write!(source, "{} v{j}; ", ctype(t.ty()))?;
             }
             source.push_str("uint8_t status; };\n");
         }
@@ -409,10 +414,7 @@ pub fn run_native(
             source.push_str(", void*");
         }
         for p in &s.params {
-            let c = match p {
-                Param::Value(t) => ctype(*t),
-                Param::Address { .. } => "void*",
-            };
+            let c = p.value().map_or("void*", ctype);
             write!(source, ", {c}")?;
         }
         source.push_str(", uint64_t);\n");
@@ -529,7 +531,8 @@ pub fn run_native(
             "uint64_t count = {}; fwrite(&count, 8, 1, stdout);",
             s.results.len()
         )?;
-        for (j, &t) in s.results.iter().enumerate() {
+        for (j, t) in s.results.iter().enumerate() {
+            let t = t.ty();
             writeln!(source, "uint64_t out{i}_{j} = 0;")?;
             if indirect {
                 let sz = match t {
@@ -666,7 +669,7 @@ pub fn run_native(
                 let observed = payload
                     .iter()
                     .zip(&s.results)
-                    .map(|(&w, &ty)| eval::observed(ty, w))
+                    .map(|(&w, &ty)| eval::observed(ty.ty(), w))
                     .collect();
                 results.push(Outcome::Returned(observed));
             } else {
@@ -799,7 +802,7 @@ pub fn run_source_batch(
                 words
                     .iter()
                     .zip(&sig.results)
-                    .map(|(&word, &ty)| eval::observed(ty, scalar_word(ty, word)))
+                    .map(|(&word, &ty)| eval::observed(ty.ty(), scalar_word(ty.ty(), word)))
                     .collect(),
             ),
             other => other.clone(),
@@ -835,7 +838,11 @@ pub fn run_source_batch(
         for (call, spec) in calls.iter().zip(&counted) {
             let entry = roots.iter().position(|r| *r == call.export).unwrap() as u32;
             let f = &module.functions[spec.func.index()];
-            let results = &module.signatures[f.signature.index()].results;
+            let results: &[Ty] = &module.signatures[f.signature.index()]
+                .results
+                .iter()
+                .map(|r| r.ty())
+                .collect::<Vec<_>>();
             let words = match hc
                 .invoke(entry, &call.args, results, call.limit, u64::MAX)?
                 .outcome

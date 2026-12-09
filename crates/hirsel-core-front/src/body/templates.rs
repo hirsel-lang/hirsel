@@ -648,8 +648,8 @@ impl Substitution<'_> {
                     } else {
                         Some(d)
                     }
-                } else if let Some(&t) = gsig.results.first() {
-                    Some(self.scalar_row(t))
+                } else if let Some(r) = gsig.results.first() {
+                    Some(self.scalar_row(r.ty()))
                 } else {
                     None
                 };
@@ -920,7 +920,6 @@ fn fill(
             Inst::Drop { ty, .. } | Inst::Release { ty, .. } | Inst::CompactWidth { ty, .. } => {
                 *ty = s.ty(*ty)
             }
-            Inst::Mark { ty, .. } | Inst::Unmark { ty, .. } => s.place(ty),
             _ => {}
         }
     }

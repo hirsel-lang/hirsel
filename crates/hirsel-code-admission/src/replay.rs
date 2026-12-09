@@ -41,7 +41,12 @@ pub(super) fn check_adapter(
     let path = &helper_slot.identity.definition;
     let trusted = recipe.toolchain.binary_search(&path.0.package).is_ok();
     let helper_signature = &module.signatures[call.signature.index()];
-    let [Param::Value(Ty::Ptr(factory_type)), providers @ ..] = helper_signature.params.as_slice()
+    let [
+        Param::Borrow {
+            pt: factory_type, ..
+        },
+        providers @ ..,
+    ] = helper_signature.params.as_slice()
     else {
         return Err(refused());
     };

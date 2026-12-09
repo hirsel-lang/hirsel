@@ -18,6 +18,7 @@ pub(super) fn results<'a>(inst: &'a Inst, body: &'a Body) -> impl Iterator<Item 
         | Inst::Case { result, .. }
         | Inst::RegionOpen { result }
         | Inst::TryUnwrap { result, .. }
+        | Inst::Share { to: result, .. }
         | Inst::LayoutConst { result, .. }
         | Inst::CompactWidth { result, .. }
         | Inst::FrameActive { result, .. }
@@ -69,10 +70,11 @@ pub(super) fn results<'a>(inst: &'a Inst, body: &'a Body) -> impl Iterator<Item 
         | Inst::LoopIteration
         | Inst::LimitExit
         | Inst::Drop { .. }
-        | Inst::Share { .. }
         | Inst::Release { .. }
-        | Inst::Mark { .. }
-        | Inst::Unmark { .. }
+        | Inst::SeqPush { .. }
+        | Inst::SeqPop { .. }
+        | Inst::SeqTruncate { .. }
+        | Inst::Exchange { .. }
         | Inst::Step { .. }
         | Inst::StackCheck { .. }
         | Inst::PromoteFrame { .. }

@@ -26,7 +26,7 @@ impl Function<'_, '_, '_> {
         }
     }
 
-    fn small_copy(&mut self, to: Value, from: Value, bytes: Value) -> bool {
+    pub(super) fn small_copy(&mut self, to: Value, from: Value, bytes: Value) -> bool {
         let ValueDef::Result(inst, _) = self.b.func.dfg.value_def(bytes) else {
             return false;
         };
@@ -402,7 +402,7 @@ impl Function<'_, '_, '_> {
                     }
                 }
             }
-            Inst::Share { node, kind } => {
+            Inst::Share { to, node, kind } => {
                 let node = self.get(node);
                 fast::share(
                     &mut self.b,
@@ -412,6 +412,7 @@ impl Function<'_, '_, '_> {
                     node,
                     kind == Counted::Arc,
                 )?;
+                self.set(to, node);
             }
             Inst::TryUnwrap { result, node, kind } => {
                 let node = self.get(node);
@@ -582,7 +583,7 @@ impl Function<'_, '_, '_> {
                     .ins()
                     .stack_store(types::I64, inactive, obligation, 8);
             }
-            Inst::Copy { to, from, len } => {
+            Inst::Copy { to, from, len, .. } => {
                 let split = c::native_layout::copies::split(
                     self.input,
                     self.layouts,
@@ -750,6 +751,10 @@ impl Function<'_, '_, '_> {
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
             }
+            Inst::SeqPush { .. }
+            | Inst::SeqPop { .. }
+            | Inst::SeqTruncate { .. }
+            | Inst::Exchange { .. } => self.closed(inst)?,
             _ => {
                 return Err(unsupported(format!(
                     "core failure/count/resource runtime: {inst:?}"

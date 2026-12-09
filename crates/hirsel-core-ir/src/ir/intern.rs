@@ -38,10 +38,19 @@ fn remap_signature(sig: &mut Signature, pts: &[PtId]) {
         match p {
             Param::Value(ty) => remap_ty(ty, pts),
             Param::Address { place, .. } => remap_place_ty(place, pts),
+            Param::Own(pt) | Param::Borrow { pt, .. } => {
+                if let Some(&mapped) = pts.get(pt.index()) {
+                    *pt = mapped;
+                }
+            }
         }
     }
     for r in &mut sig.results {
-        remap_ty(r, pts);
+        if let Some(pt) = r.pt_mut()
+            && let Some(&mapped) = pts.get(pt.index())
+        {
+            *pt = mapped;
+        }
     }
 }
 
@@ -163,9 +172,6 @@ impl Module {
                                 ..
                             } => {
                                 std::sync::Arc::make_mut(edge).map_refs(&mut remap);
-                            }
-                            Inst::Mark { ty, .. } | Inst::Unmark { ty, .. } => {
-                                remap_place_ty(ty, &pt_remap);
                             }
                             _ => {}
                         }

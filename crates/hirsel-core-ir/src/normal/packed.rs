@@ -169,21 +169,15 @@ impl PackedClosureBuilder {
         for (s, sig) in local_sigs.iter().enumerate() {
             let out = &mut edges[nt + s];
             for param in &sig.params {
-                match *param {
-                    Param::Value(Ty::Ptr(pt)) => out.push(nt + ns + pt.index()),
-                    Param::Address {
-                        place: PlaceTy::Declared(t),
-                        ..
-                    } => out.push(t.index()),
-                    Param::Address {
-                        place: PlaceTy::Value(Ty::Ptr(pt)),
-                        ..
-                    } => out.push(nt + ns + pt.index()),
-                    _ => {}
+                if let Some(pt) = param.pointee() {
+                    out.push(nt + ns + pt.index());
+                }
+                if let Some(t) = param.row() {
+                    out.push(t.index());
                 }
             }
             for &res in &sig.results {
-                if let Ty::Ptr(pt) = res {
+                if let Some(pt) = res.pt() {
                     out.push(nt + ns + pt.index());
                 }
             }
@@ -325,17 +319,12 @@ impl PackedClosureBuilder {
                         self.sigs.push(idx);
                         let sig = &self.local_sigs[idx];
                         for param in &sig.params {
-                            match *param {
-                                Param::Value(Ty::Ptr(pt))
-                                | Param::Address {
-                                    place: PlaceTy::Value(Ty::Ptr(pt)),
-                                    ..
-                                } => self.pointee(pt),
-                                _ => {}
+                            if let Some(pt) = param.pointee() {
+                                self.pointee(pt);
                             }
                         }
                         for &res in &sig.results {
-                            if let Ty::Ptr(pt) = res {
+                            if let Some(pt) = res.pt() {
                                 self.pointee(pt);
                             }
                         }
@@ -699,20 +688,12 @@ impl PackedClosure {
             }
         }
         for sig in &signatures {
-            let valid = sig.params.iter().all(|param| match *param {
-                Param::Value(Ty::Ptr(pt)) => pt.index() < pt_len,
-                Param::Address {
-                    place: PlaceTy::Declared(t),
-                    ..
-                } => t.index() < type_len,
-                Param::Address {
-                    place: PlaceTy::Value(Ty::Ptr(pt)),
-                    ..
-                } => pt.index() < pt_len,
-                _ => true,
+            let valid = sig.params.iter().all(|param| {
+                param.pointee().is_none_or(|pt| pt.index() < pt_len)
+                    && param.row().is_none_or(|t| t.index() < type_len)
             }) && sig.results.iter().all(|res| match *res {
-                Ty::Ptr(pt) => pt.index() < pt_len,
-                _ => true,
+                Result_::Own(pt) | Result_::Borrow(pt) => pt.index() < pt_len,
+                Result_::Value(_) => true,
             }) && sig.dest.is_none_or(|t| t.index() < type_len);
             if !valid {
                 return Err(wire::invalid(
@@ -1169,21 +1150,15 @@ fn remap_signature_with(
     mut map_pt: impl FnMut(u32) -> u32,
 ) {
     for param in &mut sig.params {
-        match param {
-            Param::Value(Ty::Ptr(pt)) => pt.0 = map_pt(pt.0),
-            Param::Address {
-                place: PlaceTy::Declared(t),
-                ..
-            } => t.0 = map_ty(t.0),
-            Param::Address {
-                place: PlaceTy::Value(Ty::Ptr(pt)),
-                ..
-            } => pt.0 = map_pt(pt.0),
-            _ => {}
+        if let Some(pt) = param.pointee_mut() {
+            pt.0 = map_pt(pt.0);
+        }
+        if let Some(t) = param.row_mut() {
+            t.0 = map_ty(t.0);
         }
     }
     for res in &mut sig.results {
-        if let Ty::Ptr(pt) = res {
+        if let Some(pt) = res.pt_mut() {
             pt.0 = map_pt(pt.0);
         }
     }
@@ -1198,36 +1173,21 @@ fn remap_signature_checked(
     mut map_pt: impl FnMut(u32) -> Option<u32>,
 ) -> bool {
     for param in &mut sig.params {
-        match param {
-            Param::Value(Ty::Ptr(pt)) => {
-                let Some(local) = map_pt(pt.0) else {
-                    return false;
-                };
-                pt.0 = local;
-            }
-            Param::Address {
-                place: PlaceTy::Declared(t),
-                ..
-            } => {
-                let Some(local) = map_ty(t.0) else {
-                    return false;
-                };
-                t.0 = local;
-            }
-            Param::Address {
-                place: PlaceTy::Value(Ty::Ptr(pt)),
-                ..
-            } => {
-                let Some(local) = map_pt(pt.0) else {
-                    return false;
-                };
-                pt.0 = local;
-            }
-            _ => {}
+        if let Some(pt) = param.pointee_mut() {
+            let Some(local) = map_pt(pt.0) else {
+                return false;
+            };
+            pt.0 = local;
+        }
+        if let Some(t) = param.row_mut() {
+            let Some(local) = map_ty(t.0) else {
+                return false;
+            };
+            t.0 = local;
         }
     }
     for res in &mut sig.results {
-        if let Ty::Ptr(pt) = res {
+        if let Some(pt) = res.pt_mut() {
             let Some(local) = map_pt(pt.0) else {
                 return false;
             };

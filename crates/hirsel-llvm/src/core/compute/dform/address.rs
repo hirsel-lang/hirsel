@@ -86,8 +86,6 @@ fn passes(inst: &Inst, body: &Body) -> bool {
                 | Inst::Move { .. }
                 | Inst::Case { .. }
                 | Inst::SetCase { .. }
-                | Inst::Mark { .. }
-                | Inst::Unmark { .. }
                 | Inst::LayoutConst { .. }
                 | Inst::CompactWidth { .. }
                 | Inst::BuiltinUse { .. }

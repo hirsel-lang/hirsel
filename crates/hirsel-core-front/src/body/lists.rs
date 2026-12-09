@@ -917,6 +917,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     to: to_data,
                     from,
                     len: hirsel_core_ir::CopyLen::Elements(len),
+                    transfer: Transfer::Move,
                 },
                 n,
             );
@@ -1116,6 +1117,19 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     self.consume(value, n);
                 }
                 ListStorage::Stored => {
+                    if !direct && let Some(from) = self.pushed_from(item, carrier, value, n) {
+                        // E5: the element moves in and the length rises in one step.
+                        let root = self.seq_carrier_root(header, carrier, n);
+                        self.consume(value, n);
+                        self.inst(
+                            Inst::SeqPush {
+                                carrier: root,
+                                from,
+                            },
+                            n,
+                        );
+                        return None;
+                    }
                     let at = self.carrier_deref_index(header, carrier, len, place, n);
                     self.install(at, rep, value, n);
                 }
@@ -1623,6 +1637,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     to,
                     from,
                     len: hirsel_core_ir::CopyLen::Elements(count),
+                    transfer: Transfer::Plain,
                 },
                 n,
             );
@@ -1682,7 +1697,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        if let Some(place) = rep.stored() {
+        let closed = rep.stored().and(self.closed_row(item, carrier));
+        if let (Some(place), Some(_)) = (rep.stored(), closed) {
+            // E5: the last element moves out and the length falls in one step.
+            let to = self.address(
+                AddressBase::Address(out),
+                &[Step::CaseField { case: 1, field: 0 }],
+                place,
+                n,
+            );
+            let root = self.seq_carrier_root(header, carrier, n);
+            self.inst(Inst::SeqPop { carrier: root, to }, n);
+        } else if let Some(place) = rep.stored() {
             let element = self.list_element(item, header, last, n)?;
             let value = match rep {
                 Rep::Scalar(ty) => {
@@ -1699,7 +1725,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             );
             self.install(to, rep, Some(value), n);
         }
-        self.set_carrier_word(header, carrier, SeqWord::Len, last, n);
+        if closed.is_none() {
+            self.set_carrier_word(header, carrier, SeqWord::Len, last, n);
+        }
         self.jump(done, &[], n);
         self.start(done);
         let value = self.pointer(out, n);
@@ -1713,15 +1741,34 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         };
         let len = self.carrier_word(header, carrier, SeqWord::Len, n);
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n).unwrap();
-        // The carrier retains its allocation, while a drain owns the old elements.
-        // Advancing that drain before each drop also resumes correctly on failure.
-        self.set_carrier_word(header, carrier, SeqWord::Len, zero, n);
+        self.cut_list(item, header, carrier, zero, len, n);
+    }
+
+    /// Lower the length of a carrier holding `len` elements to `to <= len` and clean
+    /// the cut ones in ascending order; the capacity stays. An inline owning row is
+    /// cut by `seq_truncate` (E5). Any other owning element keeps a drain that owns
+    /// the old elements, advanced before each drop so it resumes after a failure.
+    fn cut_list(
+        &mut self,
+        item: TyId,
+        header: ValueId,
+        carrier: TypeId,
+        to: ValueId,
+        len: ValueId,
+        n: NodeId,
+    ) {
+        if let Some(row) = self.closed_row(item, carrier) {
+            let root = self.seq_carrier_root(header, carrier, n);
+            self.emit_truncate(root, to, row, n);
+            return;
+        }
+        self.set_carrier_word(header, carrier, SeqWord::Len, to, n);
         if self.drop_id(item).is_some() {
             let next = self.new_slot(PlaceTy::Value(Ty::Scalar(Scalar::U64)), n);
             self.inst(
                 Inst::Store {
                     address: next,
-                    value: zero,
+                    value: to,
                 },
                 n,
             );
@@ -1731,9 +1778,45 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
     }
 
-    /// `list.truncate`: when `keep < len`, the length drops to `keep` first and a
-    /// drain then cleans the cut elements in ascending index order, as
-    /// `list.clear` does; the capacity stays. Plain elements cost no loop.
+    /// The row of a carrier's elements when the closed sequence instructions move
+    /// and cut them (E5): an inline row that needs a drop. A plain element keeps
+    /// its raw length stores, and so does a holder element (`Box`, `Rc`), which no
+    /// engine cuts as one row.
+    fn closed_row(&mut self, item: TyId, carrier: TypeId) -> Option<TypeId> {
+        let row = self.drop_id(item)?;
+        if self.e.generic_names.contains_key(&row) {
+            return None;
+        }
+        let edge = hirsel_core_ir::carrier_edge(&self.e.module.types, PlaceTy::Declared(carrier))?;
+        match edge {
+            hirsel_core_layout::FieldTy::Seq(e) => {
+                matches!(**e, hirsel_core_layout::FieldTy::Inline(t) if t.0 == row.0).then_some(row)
+            }
+            _ => None,
+        }
+    }
+
+    /// The place of the value `value` points at, when a push moves it in with
+    /// `seq_push`: an element of [`Self::closed_row`] held in its own place.
+    fn pushed_from(
+        &mut self,
+        item: TyId,
+        carrier: TypeId,
+        value: Option<ValueId>,
+        n: NodeId,
+    ) -> Option<AddressId> {
+        let row = self.closed_row(item, carrier)?;
+        let value = value?;
+        let place = match self.e.pointee_of(self.b.values[value.index()]) {
+            Some(Pointee::Place(p)) => *p,
+            _ => PlaceTy::Declared(row),
+        };
+        (place == PlaceTy::Declared(row))
+            .then(|| self.address(AddressBase::Value(value), &[], place, n))
+    }
+
+    /// `list.truncate`: when `keep < len`, the list is cut to `keep` as
+    /// `list.clear` cuts it to 0. Plain elements cost no loop.
     pub(super) fn list_truncate(&mut self, item: TyId, header: ValueId, keep: ValueId, n: NodeId) {
         let Some(carrier) = self.list_carrier(item, n) else {
             return;
@@ -1744,20 +1827,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let done = self.new_block(&[]);
         self.list_branch(shorter, cut, done, n);
         self.start(cut);
-        self.set_carrier_word(header, carrier, SeqWord::Len, keep, n);
-        if self.drop_id(item).is_some() {
-            let next = self.new_slot(PlaceTy::Value(Ty::Scalar(Scalar::U64)), n);
-            self.inst(
-                Inst::Store {
-                    address: next,
-                    value: keep,
-                },
-                n,
-            );
-            let mark = self.owner_mark();
-            self.drain_owner(header, carrier, next, len, item);
-            self.end_owners(mark, None, false, n);
-        }
+        self.cut_list(item, header, carrier, keep, len, n);
         self.jump(done, &[], n);
         self.start(done);
     }

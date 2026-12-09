@@ -15,10 +15,7 @@ pub fn entry_params(m: &Module, s: &Signature) -> Vec<Ty> {
     s.dest
         .map(|t| place_ptr(PlaceTy::Declared(t)))
         .into_iter()
-        .chain(s.params.iter().map(|p| match *p {
-            Param::Value(t) => t,
-            Param::Address { place, .. } => place_ptr(place),
-        }))
+        .chain(s.params.iter().map(|p| p.word(&place_ptr)))
         .collect()
 }
 
@@ -31,10 +28,7 @@ pub fn entry_params_mut(m: &mut Module, s: &Signature) -> Vec<Ty> {
         ));
     }
     for p in &s.params {
-        out.push(match *p {
-            Param::Value(t) => t,
-            Param::Address { place, .. } => Ty::Ptr(m.intern_pointee(Pointee::Place(place))),
-        });
+        out.push(p.word(|place| Ty::Ptr(m.intern_pointee(Pointee::Place(place)))));
     }
     out
 }

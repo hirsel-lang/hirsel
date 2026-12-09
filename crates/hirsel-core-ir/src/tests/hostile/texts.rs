@@ -31,7 +31,7 @@ b1(v2: u64):
 /// A store into a counted node's count word.
 pub(super) const COUNTED_WORD: &str = "core v1
 type t0 = own \"D\" { v: u64 }
-sig g0 = (ptr p0) -> ()
+sig g0 = (borrow mut p0) -> ()
 pointee p0 = node rc t0
 inst n0 = p@0/m/f [] []
 fn f0 = n0 g0 {
@@ -90,6 +90,52 @@ b0:
 }
 ";
 
+/// Each closed sequence instruction and `exchange` on a `seq` carrier row.
+pub(super) const SEQ_OPS: &str = "core v1
+type t0 = own \"p@0/m/List\" { items: seq u64 }
+sig g0 = (&mut t0) -> ()
+inst n0 = p@0/m/f [] []
+fn f0 = n0 g0 {
+  slot s0 = u64
+  slot s1 = u64
+  addr a0 = v0 : t0
+  addr a1 = s0 : u64
+  addr a2 = s1 : u64
+b0(v0: ptr(place t0)):
+  live s0
+  live s1
+  address a0
+  address a1
+  address a2
+  v1: u64 = const 7
+  store a1, v1
+  seq_push a0, a1
+  seq_pop a0, a2
+  v2: u64 = const 0
+  seq_truncate a0, v2
+  store a1, v1
+  exchange a1, a2
+  dead s1
+  dead s0
+  return
+}
+";
+
+/// A `seq.truncate` of a sequence of sequences.
+pub(super) const SEQ_NESTED_TRUNCATE: &str = "core v1
+type t0 = own \"p@0/m/Lists\" { items: seq seq u64 }
+sig g0 = (&mut t0) -> ()
+inst n0 = p@0/m/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 : t0
+b0(v0: ptr(place t0)):
+  address a0
+  v1: u64 = const 0
+  seq_truncate a0, v1
+  return
+}
+";
+
 /// An overflowing add anchored in core, in a body of another package.
 pub(super) const CORE_ANCHOR: &str = "core v1
 item i0 = core@1/m/f
@@ -106,7 +152,7 @@ b0(v0: i32, v1: i32):
 /// fixed place (`a1`, `a3`); `v7` points at a single byte.
 pub(super) const PACKET: &str = "core v1
 type t0 = own \"Bytes\" { words: array 32 u8 }
-sig g0 = (u8, ptr(place u8)) -> (u8)
+sig g0 = (u8, borrow mut(place u8)) -> (u8)
 inst n0 = p@0/m/f [] []
 fn f0 = n0 g0 {
   slot s0 = t0
@@ -182,7 +228,7 @@ pub(super) const STATIC_STRING: &str = "core v1
 type t0 = own \"String\" { bytes: seq u8 }
 static d0 = align 1 hex 68656c6c6f
 sig g0 = () -> (u8)
-sig g1 = (ptr(static d0), u64) -> (ptr(storage seq u8), u64)
+sig g1 = (borrow view(static d0), u64) -> (own(storage seq u8), u64)
 inst n0 = p@0/m/f [] []
 fn f0 = n0 g0 {
   slot s0 = t0
@@ -392,7 +438,7 @@ b2:
 /// The code of descriptor `v0` and the entry of pack `v1`, both of `g0`.
 pub(super) const DESCRIPTOR: &str = "core v1
 sig g0 = () -> ()
-sig g1 = (ptr(descriptor g0), ptr(pack g0)) -> ()
+sig g1 = (borrow mut(descriptor g0), borrow mut(pack g0)) -> ()
 inst n0 = p@0/m/f [] []
 fn f0 = n0 g1 {
   addr a0 = v0 : ptr(fn g0)
@@ -411,8 +457,8 @@ pub(super) const CALLBACK: &str = "core v1
 type t0 = own \"Callback\" { f: ownfn g1 }
 type t1 = own \"Captures\" { x: u64 }
 sig g0 = () -> ()
-sig g1 = (ptr(token env), &mut t0) -> ()
-sig g2 = (ptr(env t1), &mut t0) -> ()
+sig g1 = (borrow view(token env), &mut t0) -> ()
+sig g2 = (borrow view(env t1), &mut t0) -> ()
 inst n0 = p@0/m/run [] []
 inst n1 = p@0/m/apply [] []
 fn f0 = n0 g0 {

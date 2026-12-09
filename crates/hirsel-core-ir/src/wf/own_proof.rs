@@ -111,7 +111,9 @@ fn verdict(refusal: &Refusal) -> Result<Verdict, String> {
         | K::MoveNotPlain
         | K::AnchorsNoDest
         | K::AnchorsNotAscending
-        | K::AnchorNotAddress => {
+        | K::AnchorNotAddress
+        | K::OwningCopy
+        | K::ScopedEscape => {
             return Err(format!(
                 "refused by a check the model does not have: {refusal}"
             ));
@@ -734,7 +736,7 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
             let sig = &self.m.signatures[site.signature.index()];
             let args = site.args.get(&b.pools.args).unwrap_or_default();
             let mut anchor = Vec::new();
-            for &n in &sig.anchors {
+            for n in sig.result_anchors() {
                 let Arg::Address(a) = args[usize::from(sig.dest.is_some()) + n as usize] else {
                     unreachable!("checked view anchor")
                 };

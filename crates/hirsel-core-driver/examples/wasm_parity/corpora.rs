@@ -217,7 +217,7 @@ pub fn run_core_ir(
             {
                 match p {
                     Param::Value(t) => args.push(eval::scalar(*t, a.trim())),
-                    Param::Address { .. } => scalar_ok = false,
+                    _ => scalar_ok = false,
                 }
             }
             if !scalar_ok {

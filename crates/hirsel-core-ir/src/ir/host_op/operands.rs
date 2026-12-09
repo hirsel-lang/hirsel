@@ -17,7 +17,7 @@ impl HostOp {
         let receipt = RtTy::Ptr(RtPtr::Place(PlaceTy::Value(Ty::Scalar(Scalar::U64))));
         let sender = RtTy::Ptr(RtPtr::Token(TokenKind::Handle(Handle::Sender)));
         let conn = RtTy::Ptr(RtPtr::ConnHandle);
-        let v = RtParam::Value;
+        let v = RtParam::word;
         let op = self;
         let outcome = vec![u64_, u8_, u32_, u64_];
         // `TlsConnect`'s outcome words, then its 32-byte peer digest.
@@ -586,7 +586,7 @@ impl HostOp {
         let short = RtTy::Scalar(Scalar::U16);
         let word = RtTy::Scalar(Scalar::U32);
         let long = RtTy::Scalar(Scalar::U64);
-        let v = RtParam::Value;
+        let v = RtParam::word;
         let mut args = vec![v(long)];
         match self {
             Self::Listen | Self::UdpBind | Self::UdpBindGroup => {

@@ -1085,41 +1085,6 @@ fn every_whole_v1_memory_sample_matches_the_evaluator() {
     println!("whole-v1 memory sample executions: {count}");
 }
 
-/// Bug: LLVM emits code for a `mark` (FORM v1c), which has no run-time effect, or
-/// lets one change what the rest of the body becomes (an empty bound scope it
-/// breaks up, a value numbering it shifts).
-#[test]
-fn marks_emit_nothing() {
-    let module = text::parse(include_str!("../../../hirsel-core-ir/samples/kernel.core")).unwrap();
-    let stripped = wf::without_marks(Cow::Borrowed(&module)).into_owned();
-    assert_ne!(stripped, module, "the sample has marks");
-    for opt in [Optimization::None, Optimization::Speed] {
-        assert!(
-            emitted_ir(&module, opt).unwrap() == emitted_ir(&stripped, opt).unwrap(),
-            "a mark changed the IR at {opt:?}"
-        );
-    }
-}
-
-#[test]
-fn metered_kernel_marks_and_unmarks_do_not_change_exposure() {
-    let source = include_str!("../../../hirsel-core-ir/samples/kernel.core")
-        .replace("  call f3 ", "  step\n  call f3 ");
-    for marker in ["mark", "unmark"] {
-        let source = source.replace("  mark ", &format!("  {marker} "));
-        let module = text::parse(&source).unwrap();
-        wf::module(&module).unwrap();
-        let stripped = wf::without_marks(Cow::Borrowed(&module)).into_owned();
-        assert_ne!(stripped, module);
-        for opt in [Optimization::None, Optimization::Speed] {
-            assert!(
-                emitted_ir(&module, opt).unwrap() == emitted_ir(&stripped, opt).unwrap(),
-                "a metered {marker} changed the IR at {opt:?}"
-            );
-        }
-    }
-}
-
 #[test]
 fn every_guarded_admission_refusal_matches_the_evaluator() {
     let admission = include_str!("../../../hirsel-core-ir/samples/admission.core");

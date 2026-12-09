@@ -299,10 +299,10 @@ fn run(units: &Units, root: &Identity, policy: ComptimeEnvelope) -> Run {
         hirsel_core_eval::PureInput::constant(policy),
     );
     let signature = &module.signatures[module.functions[entry.index()].signature.index()];
-    let ty = match (signature.dest, signature.results.first()) {
+    let ty = match (signature.dest, signature.results.first().map(|r| r.ty())) {
         (Some(t), _) => Some(FieldTy::Inline(hirsel_core_layout::TypeRef(t.0))),
-        (None, Some(Ty::Scalar(s))) => Some(FieldTy::Scalar(*s)),
-        (None, Some(Ty::Vector(v))) => Some(FieldTy::Vector(*v)),
+        (None, Some(Ty::Scalar(s))) => Some(FieldTy::Scalar(s)),
+        (None, Some(Ty::Vector(v))) => Some(FieldTy::Vector(v)),
         _ => None,
     };
     let name = |f: hirsel_core_ir::FuncId| {

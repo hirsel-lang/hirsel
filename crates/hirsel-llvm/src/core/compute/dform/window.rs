@@ -100,7 +100,7 @@ impl Dfn<'_, '_> {
         let (mut regions, mut groups) = steps::batch(self.module(), body, &self.plan.neutral, true);
         let unbatched = |i: usize| {
             let inst = &body.insts[i];
-            frame::drops(self.module(), self.input.recipes, inst) || self.transfers(i, inst)
+            frame::drops(self.module(), self.input.recipes, body, inst) || self.transfers(i, inst)
         };
         let block = |b: usize| {
             let range = body.blocks[b].insts;

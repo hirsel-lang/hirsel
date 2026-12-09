@@ -86,8 +86,21 @@ impl Cx<'_, '_, '_> {
             self.e.place_ptr(b_place),
             self.e.place_ptr(PlaceTy::Value(BYTE)),
         ];
+        // The adapter borrows the code and item, and writes the state, output and flag.
+        let loans = [
+            Loan::View,
+            Loan::Mut,
+            Loan::View,
+            Loan::View,
+            Loan::Mut,
+            Loan::Mut,
+        ];
         let sig = Signature::new(
-            arguments.iter().copied().map(Param::Value).collect(),
+            arguments
+                .iter()
+                .zip(loans)
+                .map(|(&t, loan)| lent_param(loan, t))
+                .collect(),
             Vec::new(),
             None,
         );

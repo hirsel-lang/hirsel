@@ -47,7 +47,7 @@ impl CallbackSites {
                         && sig
                             .params
                             .iter()
-                            .any(|p| matches!(p, Param::Value(Ty::Ptr(_))))
+                            .any(|p| matches!(p, Param::Own(_) | Param::Borrow { .. }))
                         && sig.params.iter().any(|p| {
                             matches!(
                                 p,
@@ -120,7 +120,7 @@ pub(super) fn definition(
         _ if batch_steps
             && called_in_loop
             && body.insts.len() <= 96
-            && matches!(sig.results.as_slice(), [Ty::Scalar(Scalar::Bool | Scalar::U8 | Scalar::I8)])
+            && matches!(sig.results.as_slice(), [hirsel_core_ir::Result_::Value(Ty::Scalar(Scalar::Bool | Scalar::U8 | Scalar::I8))])
             && sig.params.iter().any(|p| matches!(p, Param::Address { loan: Loan::View, .. }))
             && empty::loop_free(body) =>
         {

@@ -73,7 +73,7 @@ fn bounded_integer_controls() {
                 })
                 .collect::<Vec<_>>();
             let [mono, generic] = functions.map(|f| eval::run(&module, f, &words, 1 << 20));
-            let scalar = signature.results[0];
+            let scalar = signature.results[0].ty();
             let expected = match expected {
                 Ok(value) => {
                     eval::Outcome::Returned(vec![eval::scalar(scalar, &value.to_string())])
@@ -148,6 +148,7 @@ pub(super) fn closed_float_code(units: &[hirsel_core_materialize::Unit<'_>]) {
         else {
             panic!("scalar float result")
         };
+        let ty = &ty.ty();
         let width = match ty {
             Ty::Scalar(Scalar::F32) => 32,
             Ty::Scalar(Scalar::F64) => 64,

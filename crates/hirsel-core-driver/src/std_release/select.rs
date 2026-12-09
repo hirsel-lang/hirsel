@@ -49,7 +49,7 @@ pub(super) fn program_side(
                     // These calls pass only floating-point values: the side
                     // can optimise the routine before the caller inlines it.
                     if signature.dest.is_none()
-                        && matches!(signature.results.as_slice(), [ty] if ty.is_float())
+                        && matches!(signature.results.as_slice(), [r] if r.ty().is_float())
                         && signature
                             .params
                             .iter()

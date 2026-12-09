@@ -43,7 +43,7 @@ pub(super) fn native_report(
         eval::Outcome::Returned(
             values
                 .enumerate()
-                .map(|(i, v)| eval::observed(signature.results[i], v.parse().unwrap()))
+                .map(|(i, v)| eval::observed(signature.results[i].ty(), v.parse().unwrap()))
                 .collect(),
         )
     } else {

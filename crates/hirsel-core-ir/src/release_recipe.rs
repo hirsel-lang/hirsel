@@ -10,9 +10,9 @@ use crate::normal::{
 use hirsel_core_ids::launch::GrantKind;
 use hirsel_core_ids::{ContentHash, DefPath, ForeignThread, PackageId};
 
-const MAGIC: &[u8] = b"HIRRECIP\0\x0d\x00";
+const MAGIC: &[u8] = b"HIRRECIP\0\x0e\x00";
 const NORMAL_FORM: u16 = crate::normal::VERSION;
-pub const HASH_DOMAIN: &str = "hirsel.release-recipe.v13";
+pub const HASH_DOMAIN: &str = "hirsel.release-recipe.v14";
 
 /// A source file an annex of the closure names, by its path, and the digest
 /// of its text. An annex site names only its file; the digest is the row's.
@@ -556,6 +556,7 @@ impl Recipe {
             Some(b"HIRRECIP\0\x0a\x00") => "hirsel.release-recipe.v10",
             Some(b"HIRRECIP\0\x0b\x00") => "hirsel.release-recipe.v11",
             Some(b"HIRRECIP\0\x0c\x00") => "hirsel.release-recipe.v12",
+            Some(b"HIRRECIP\0\x0d\x00") => "hirsel.release-recipe.v13",
             _ => return false,
         };
         ContentHash::of_parts(domain, [bytes]) == root

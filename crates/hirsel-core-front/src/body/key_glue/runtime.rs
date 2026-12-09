@@ -47,8 +47,8 @@ impl Derive<'_> {
             .map(|(rp, arg)| match (rp, *arg) {
                 (RtParam::Value(RtTy::Scalar(s)), _) => Param::Value(Ty::Scalar(*s)),
                 (RtParam::Value(RtTy::Vector(v)), _) => Param::Value(Ty::Vector(*v)),
-                (RtParam::Value(RtTy::Ptr(_)), Arg::Value(v)) => {
-                    Param::Value(c.body.values[v.index()])
+                (RtParam::Own(_) | RtParam::Borrow { .. }, Arg::Value(v)) => {
+                    crate::body::rt_param(*rp, c.body.values[v.index()])
                 }
                 (RtParam::Address { loan, .. }, Arg::Address(a)) => Param::Address {
                     place: c.body.addresses[a.index()].ty,
@@ -57,13 +57,13 @@ impl Derive<'_> {
                 (rp, arg) => panic!("glue runtime arg mismatch for {op:?}: {rp:?} vs {arg:?}"),
             })
             .collect();
-        let results_tys: Vec<Ty> = rt_sig
+        let results_tys: Vec<Result_> = rt_sig
             .results
             .iter()
             .map(|rt| match rt {
-                RtTy::Scalar(s) => Ty::Scalar(*s),
-                RtTy::Vector(v) => Ty::Vector(*v),
-                RtTy::Ptr(rp) => match *rp {
+                RtTy::Scalar(s) => Result_::Value(Ty::Scalar(*s)),
+                RtTy::Vector(v) => Result_::Value(Ty::Vector(*v)),
+                RtTy::Ptr(rp) => Result_::carried(match *rp {
                     hirsel_core_ir::RtPtr::Place(place) => {
                         ptr_ty(self.module, Pointee::Place(place))
                     }
@@ -89,11 +89,11 @@ impl Derive<'_> {
                     hirsel_core_ir::RtPtr::Token(kind) => ptr_ty(self.module, Pointee::Token(kind)),
                     hirsel_core_ir::RtPtr::ByteStorage => byte_storage_ptr(self.module),
                     other => panic!("glue runtime op {op:?} returned pointer {other:?}"),
-                },
+                }),
             })
             .collect();
         let sig = Signature::new(params, results_tys, None);
-        let result = sig.results.first().map(|&ty| c.value(ty));
+        let result = sig.results.first().map(|r| c.value(r.ty()));
         let signature = signature_id(self.module, sig);
         let args = PoolRange::push(&mut c.body.pools.args, args.iter().copied());
         let results = PoolRange::push(&mut c.body.pools.values, result);

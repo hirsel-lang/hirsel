@@ -189,14 +189,14 @@ fn execute_target_object_checked(
     for (i, f) in module.functions.iter().enumerate() {
         let s = &module.signatures[f.signature.index()];
         let vector = |t: &Ty| matches!(t, Ty::Vector(_));
-        if s.results.iter().any(vector)
+        if s.results.iter().any(|r| vector(&r.ty()))
             || s.params
                 .iter()
                 .any(|p| matches!(p, Param::Value(t) if vector(t)))
         {
             continue;
         }
-        let mut fields = s.results.clone();
+        let mut fields: Vec<Ty> = s.results.iter().map(|r| r.ty()).collect();
         fields.push(Ty::Scalar(Scalar::U8));
         let ret = if fields.len() == 1 {
             "uint8_t".into()
@@ -220,9 +220,9 @@ fn execute_target_object_checked(
             symbol(module, FuncId(i as u32)),
             std::iter::once("void *")
                 .chain(s.dest.iter().map(|_| "void *"))
-                .chain(s.params.iter().map(|p| match p {
-                    Param::Value(t) => cty(*t),
-                    Param::Address { .. } => "void *",
+                .chain(s.params.iter().map(|p| match p.value() {
+                    Some(t) => cty(t),
+                    None => "void *",
                 }))
                 .chain(std::iter::once("uint64_t"))
                 .collect::<Vec<_>>()
@@ -380,7 +380,7 @@ static void diagnostic(void *state, const uint8_t *s, size_t n) { (void)state; f
             "if ({status}) {{ printf(\"F\"); }} else {{ printf(\"R\");"
         )
         .unwrap();
-        for (j, &t) in sig.results.iter().enumerate() {
+        for (j, t) in sig.results.iter().map(|r| r.ty()).enumerate() {
             writeln!(c,"uint64_t b{k}_{j}=0; memcpy(&b{k}_{j},&r{k}.r{j},{}); printf(\" %llu\",(unsigned long long)b{k}_{j});",match t { Ty::Ptr(_) => 8, Ty::Scalar(s) => s.size(), Ty::Vector(_) => unreachable!("vectors cannot cross the test's C boundary") }).unwrap();
         }
         c.push_str("}\n");

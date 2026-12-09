@@ -44,8 +44,12 @@ fn scalar_instances_use_closed_signatures() {
                     .unwrap();
                 match row.carried {
                     hirsel_core_ir::Carried::Value(t) => {
-                        assert_eq!(sig.params, [Param::Value(t)], "{key:?}");
-                        assert_eq!(sig.results, [t], "{key:?}");
+                        assert_eq!(sig.params, [Param::carried(t)], "{key:?}");
+                        assert_eq!(
+                            sig.results,
+                            [hirsel_core_ir::Result_::carried(t)],
+                            "{key:?}"
+                        );
                         assert_eq!(sig.dest, None, "{key:?}");
                     }
                     hirsel_core_ir::Carried::Nothing => {

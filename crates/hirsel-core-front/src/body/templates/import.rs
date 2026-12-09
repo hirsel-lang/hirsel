@@ -67,18 +67,15 @@ pub(super) fn import(
             }
             let mut sig = self.closure.signatures[idx].clone();
             for param in &mut sig.params {
-                match param {
-                    Param::Value(Ty::Ptr(pt)) => *pt = self.resolve_pt(pt.index()),
-                    Param::Address { place, .. } => match place {
-                        PlaceTy::Declared(id) => *id = self.rows[id.index()],
-                        PlaceTy::Value(Ty::Ptr(pt)) => *pt = self.resolve_pt(pt.index()),
-                        _ => {}
-                    },
-                    _ => {}
+                if let Some(id) = param.row_mut() {
+                    *id = self.rows[id.index()];
+                }
+                if let Some(pt) = param.pointee_mut() {
+                    *pt = self.resolve_pt(pt.index());
                 }
             }
             for r in &mut sig.results {
-                if let Ty::Ptr(pt) = r {
+                if let Some(pt) = r.pt_mut() {
                     *pt = self.resolve_pt(pt.index());
                 }
             }
@@ -182,18 +179,15 @@ pub(super) fn import(
 
 fn remap_sig(sig: &mut Signature, rows: &[TypeId], pts: &[PtId]) {
     for param in &mut sig.params {
-        match param {
-            Param::Value(Ty::Ptr(pt)) => *pt = pts[pt.index()],
-            Param::Address { place, .. } => match place {
-                PlaceTy::Declared(id) => *id = rows[id.index()],
-                PlaceTy::Value(Ty::Ptr(pt)) => *pt = pts[pt.index()],
-                _ => {}
-            },
-            _ => {}
+        if let Some(id) = param.row_mut() {
+            *id = rows[id.index()];
+        }
+        if let Some(pt) = param.pointee_mut() {
+            *pt = pts[pt.index()];
         }
     }
     for r in &mut sig.results {
-        if let Ty::Ptr(pt) = r {
+        if let Some(pt) = r.pt_mut() {
             *pt = pts[pt.index()];
         }
     }

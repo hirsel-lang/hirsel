@@ -245,7 +245,7 @@ pub(super) fn slots(body: &Body, flow: &flow::Flow<'_>) -> Vec<bool> {
                         read(v);
                     }
                 }
-                Inst::LimitEnter { bytes, .. } => read(bytes),
+                Inst::LimitEnter { bytes, .. } | Inst::SeqTruncate { to: bytes, .. } => read(bytes),
                 Inst::Trim {
                     block,
                     region,
@@ -303,10 +303,11 @@ pub(super) fn slots(body: &Body, flow: &flow::Flow<'_>) -> Vec<bool> {
                 | Inst::LoopIteration
                 | Inst::LimitExit
                 | Inst::Drop { .. }
-                | Inst::Mark { .. }
-                | Inst::Unmark { .. }
                 | Inst::FrameRefund { .. }
-                | Inst::FrameActive { .. } => {}
+                | Inst::FrameActive { .. }
+                | Inst::SeqPush { .. }
+                | Inst::SeqPop { .. }
+                | Inst::Exchange { .. } => {}
             }
         }
         let mut read = |v: ValueId| {
@@ -417,9 +418,7 @@ pub(super) fn address_slots(body: &Body, flow: &flow::Flow<'_>) -> Vec<bool> {
                 | Inst::Case { address, .. }
                 | Inst::SetCase { address, .. }
                 | Inst::Drop { address, .. }
-                | Inst::Closure { to: address, .. }
-                | Inst::Mark { address, .. }
-                | Inst::Unmark { address, .. } => read(address),
+                | Inst::Closure { to: address, .. } => read(address),
                 Inst::Alloc {
                     place: AllocPlace::LentFrame(address),
                     ..
@@ -437,11 +436,20 @@ pub(super) fn address_slots(body: &Body, flow: &flow::Flow<'_>) -> Vec<bool> {
                         _ => {}
                     }
                 }
-                Inst::Copy { to, from, .. } | Inst::Move { to, from, .. } => {
+                Inst::Copy { to, from, .. }
+                | Inst::Move { to, from, .. }
+                | Inst::SeqPush { carrier: to, from }
+                | Inst::SeqPop {
+                    carrier: to,
+                    to: from,
+                }
+                | Inst::Exchange { a: to, b: from } => {
                     read(to);
                     read(from);
                 }
-                Inst::Grow { carrier, .. } | Inst::PromoteFrame { carrier } => read(carrier),
+                Inst::Grow { carrier, .. }
+                | Inst::SeqTruncate { carrier, .. }
+                | Inst::PromoteFrame { carrier } => read(carrier),
                 Inst::Call { call } => {
                     let site = &body.calls[call.index()];
                     if let Callee::Closure(addr) = site.callee {

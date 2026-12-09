@@ -7,7 +7,7 @@ impl Facts {
     pub fn returned_carrier(&self, m: &Module, function: FuncId, body: &Body) -> Option<usize> {
         let f = &m.functions[function.index()];
         let sig = &m.signatures[f.signature.index()];
-        if !matches!(sig.results.as_slice(), [Ty::Ptr(_)])
+        if !matches!(sig.results.as_slice(), [Result_::Borrow(_)])
             || sig.anchors.is_empty()
             || sig.dest.is_some()
         {
@@ -40,7 +40,7 @@ impl Facts {
             }
         }
         let i = identity?;
-        if !sig.anchors.contains(&i)
+        if !sig.result_keeps(i as usize)
             || !matches!(
                 sig.params.get(i as usize),
                 Some(Param::Address {

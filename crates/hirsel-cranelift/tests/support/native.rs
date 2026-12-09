@@ -48,7 +48,12 @@ fn result_layout(s: &c::Signature) -> (bool, Vec<u32>, u32) {
     let mut offset = 0u32;
     let mut align = 1u32;
     let mut offsets = Vec::with_capacity(s.results.len() + 1);
-    for t in s.results.iter().copied().chain([Ty::Scalar(Scalar::U8)]) {
+    for t in s
+        .results
+        .iter()
+        .map(|r| r.ty())
+        .chain([Ty::Scalar(Scalar::U8)])
+    {
         let size = match t {
             Ty::Ptr(_) => 8,
             Ty::Scalar(s) => s.size() as u32,
@@ -65,7 +70,7 @@ fn result_layout(s: &c::Signature) -> (bool, Vec<u32>, u32) {
         hirsel_core_layout::CAbi::Aapcs64 | hirsel_core_layout::CAbi::DarwinPcs => true,
     } && !s.results.is_empty()
         && s.results.len() <= 4
-        && s.results[0].is_float()
+        && s.results[0].ty().is_float()
         && s.results.iter().all(|t| *t == s.results[0]);
     (offset > 16 && !homogeneous, offsets, offset)
 }
@@ -90,7 +95,7 @@ fn declare_functions(source: &mut String, module: &c::Module, sites: &[u64]) {
     for (i, s) in module.signatures.iter().enumerate() {
         if !s.has_vectors() && !s.results.is_empty() {
             write!(source, "struct r{i} {{ ").unwrap();
-            for (j, &t) in s.results.iter().enumerate() {
+            for (j, t) in s.results.iter().map(|r| r.ty()).enumerate() {
                 write!(source, "{} v{j};", ctype(t)).unwrap();
             }
             source.push_str("uint8_t status; };\n");
@@ -120,9 +125,9 @@ fn declare_functions(source: &mut String, module: &c::Module, sites: &[u64]) {
             source.push_str(", void*");
         }
         for p in &s.params {
-            let c = match p {
-                Param::Value(t) => ctype(*t),
-                Param::Address { .. } => "void*",
+            let c = match p.value() {
+                Some(t) => ctype(t),
+                None => "void*",
             };
             write!(source, ", {c}").unwrap();
         }
@@ -330,7 +335,7 @@ static void diagnostic(void *s,const uint8_t *p,size_t n) { __builtin_abort(); }
                     values
                         .iter()
                         .zip(&s.results)
-                        .map(|(&word, &ty)| eval::observed(ty, word)),
+                        .map(|(&word, r)| eval::observed(r.ty(), word)),
                 );
             }
             Outcome::Failed(causes) => {
@@ -519,17 +524,17 @@ static void diagnostic(void *s,const uint8_t *p,size_t n) { __builtin_abort(); }
             s.results.len()
         )
         .unwrap();
-        for (j, t) in s.results.iter().enumerate() {
+        for (j, t) in s.results.iter().map(|r| r.ty()).enumerate() {
             let expr = format!("value.v{j}");
             if via_storage {
-                writeln!(source, "uint64_t out{i}_{j} = 0; memcpy(&out{i}_{j}, returned_place + {}, sizeof({}));", result_offsets[j], ctype(*t)).unwrap();
+                writeln!(source, "uint64_t out{i}_{j} = 0; memcpy(&out{i}_{j}, returned_place + {}, sizeof({}));", result_offsets[j], ctype(t)).unwrap();
             } else {
                 writeln!(source, "uint64_t out{i}_{j} = 0;").unwrap();
             }
             // Values are raw low bits, even when the language type is signed.
             if t.is_float() && !via_storage {
                 writeln!(source, "memcpy(&out{i}_{j}, &{expr}, sizeof({expr}));").unwrap();
-                let (exponent, fraction, canonical) = if *t == Ty::Scalar(Scalar::F32) {
+                let (exponent, fraction, canonical) = if t == Ty::Scalar(Scalar::F32) {
                     (0x7f800000u64, 0x007fffffu64, 0x7fc00000u64)
                 } else {
                     (0x7ff0000000000000, 0x000fffffffffffff, 0x7ff8000000000000)

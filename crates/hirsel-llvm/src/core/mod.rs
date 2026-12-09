@@ -8,6 +8,7 @@ mod build;
 mod bytes;
 mod case;
 mod cleanup;
+mod closed;
 mod collections;
 pub mod compute;
 mod contain;
@@ -1667,11 +1668,7 @@ impl FunctionEmitter<'_> {
                 self.store_with(&ty(self.vty(value)), &x, &p, &memory);
             }
             Inst::StorageLive { slot } => self.storage_live(slot),
-            Inst::StorageDead { .. }
-            | Inst::BuiltinUse { .. }
-            | Inst::LoopIteration
-            | Inst::Mark { .. }
-            | Inst::Unmark { .. } => {}
+            Inst::StorageDead { .. } | Inst::BuiltinUse { .. } | Inst::LoopIteration => {}
             Inst::UpdateMask {
                 result,
                 mask,

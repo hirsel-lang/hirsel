@@ -33,7 +33,7 @@ b1:
   live s0
   address a3
   v4: u64 = held_size t2
-  copy a3, a2, whole
+  copy a3, a2, whole move
   live s1
   address a4
   v5: bool = const true
@@ -81,7 +81,7 @@ pub(super) fn ownership_refuses_to_drop_a_view_parameters_place() {
             r#"core v1
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
 sig g0 = (&{loan} t0) -> ()
-sig g1 = (ptr(node t0)) -> ()
+sig g1 = (borrow mut(node t0)) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 fn f0 = n0 g0 {{
@@ -118,8 +118,8 @@ pub(super) fn a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it()
         format!(
             r#"core v1
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
-sig g0 = (u64, ptr(place t0)) -> (u64)
-sig g1 = (ptr(node t0)) -> ()
+sig g0 = (u64, borrow mut(place t0)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 fn f0 = n0 g0 {{
@@ -148,12 +148,12 @@ b0(v0: u64, v1: ptr(place t0)):
   branch v2, b1, b2
 b1:
   live s0
-  copy a0, a1, whole
+  copy a0, a1, whole move
   v3: ptr(place t0) = pointer a0
   jump b3(v3)
 b2:
   live s1
-  copy a2, a1, whole
+  copy a2, a1, whole move
   v5: ptr(place t0) = pointer a2
   jump b3(v5)
 b3(v4: ptr(place t0)):
@@ -165,7 +165,7 @@ b4:
 {clear}  jump b6(v4)
 b5:
   live s2
-  copy a3, a1, whole
+  copy a3, a1, whole move
   v11: ptr(place t0) = pointer a3
   jump b6(v11)
 b6(v6: ptr(place t0)):
@@ -200,7 +200,7 @@ pub(super) fn a_drop_through_a_join_reads_what_the_join_is_bound_to() {
             r#"core v1
 type t0 = resource "p@0/m/Resource" {{ id: u64 }}
 type t1 = own "p@0/m/Holder" {{ resource: t0 }}
-sig g0 = (&view t1, ptr(place t1), u64) -> ()
+sig g0 = (&view t1, borrow mut(place t1), u64) -> ()
 inst n0 = p@0/m/consume [] []
 fn f0 = n0 g0 {{
   slot s0 = t1
@@ -219,14 +219,14 @@ b0(v0: ptr(place t1), v1: ptr(place t1), v2: u64):
   v4: bool = eq v2, v3
   v5: u64 = held_size t1
   live s0
-  copy a2, a0, whole
+  copy a2, a0, whole move
   branch v4, b1, b2
 b1:
 {rewrite}  v6: ptr(place t1) = pointer a2
   jump b3(v6)
 b2:
   live s1
-  copy a3, a1, whole
+  copy a3, a1, whole move
   v7: ptr(place t1) = pointer a3
   jump b3(v7)
 b3(v8: ptr(place t1)):
@@ -242,5 +242,5 @@ b3(v8: ptr(place t1)):
         error.contains("b3: a4: drops a view-derived place"),
         "{error}"
     );
-    wf::module(&load("rewritten", &body("  copy a2, a1, whole\n"))).unwrap();
+    wf::module(&load("rewritten", &body("  copy a2, a1, whole move\n"))).unwrap();
 }

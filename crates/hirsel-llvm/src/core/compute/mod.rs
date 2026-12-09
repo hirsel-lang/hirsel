@@ -17,7 +17,7 @@ pub use super::partition::compute_unit::{
 };
 
 use super::*;
-use hirsel_core_layout::{Layout, PhysicalLayout, RecipeRow, Repr};
+use hirsel_core_layout::{Layout, PhysicalLayout, RecipeRow, Repr, TypeRef};
 use std::collections::BTreeMap;
 
 const PHYSICAL: PhysicalLayout = PhysicalLayout::Wasm32;
@@ -233,6 +233,19 @@ fn needs_drop(module: &Module, recipes: &[RecipeRow], ty: TypeId) -> bool {
     module.types[ty.index()].repr == Repr::Resource || recipes[ty.index()].drop.is_some()
 }
 
+/// The row whose drop function `inst` runs: a drop's or release's, an owning
+/// closure environment's, or that of each element a `seq.truncate` cuts.
+fn dropped(module: &Module, body: &Body, inst: &Inst) -> Option<TypeRef> {
+    match *inst {
+        Inst::Drop { ty, .. } | Inst::Release { ty, .. } => Some(TypeRef(ty.0)),
+        Inst::Alloc {
+            kind: AllocKind::Environment { ty },
+            ..
+        } => Some(ty),
+        _ => hirsel_core_ir::cut_row(&module.types, body, inst).map(|t| TypeRef(t.0)),
+    }
+}
+
 fn is_map(op: RtOp) -> bool {
     matches!(
         op,
@@ -280,12 +293,10 @@ fn live(input: &Input<'_>, classes: &classify::Classification) -> BTreeSet<FuncI
                     pending.push(function);
                     continue;
                 }
-                Inst::Drop { ty, .. } | Inst::Release { ty, .. } => ty.index(),
-                Inst::Alloc {
-                    kind: AllocKind::Environment { ty },
-                    ..
-                } => ty.index(),
-                _ => continue,
+                _ => match dropped(module, body, inst) {
+                    Some(t) => t.0 as usize,
+                    None => continue,
+                },
             };
             let row = &module.types[ty];
             pending.extend(

@@ -877,7 +877,7 @@ pub(super) fn run_expect(
             sig.results
                 .iter()
                 .zip(xs)
-                .map(|(&t, x)| eval::observed(t, x))
+                .map(|(&t, x)| eval::observed(t.ty(), x))
                 .collect(),
         ),
         failed => failed,
@@ -903,7 +903,7 @@ pub(super) fn run_expect(
                 sig.results
                     .iter()
                     .zip(&rs)
-                    .map(|(&t, r)| eval::observed(t, eval::scalar(t, r)))
+                    .map(|(&t, r)| eval::observed(t.ty(), eval::scalar(t.ty(), r)))
                     .collect(),
             )
         }

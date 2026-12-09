@@ -25,7 +25,6 @@ pub use closure::{Closure, ClosureHook, ClosureKind, ClosureRow};
 pub use compact_encode::{write_compact_debug_rows, write_compact_module};
 mod host_op;
 mod intern;
-mod marks;
 mod pointee;
 mod stack;
 pub use stack::{STACK_LEAF_SLOT_BYTES, frame_slot_bytes, specialize_stack_leaves};
@@ -36,9 +35,10 @@ pub use allocation::*;
 pub use body::{Body, Pools};
 pub use closed::CLOSED;
 pub use host_op::{HostOp, host_drop_symbol};
-pub use marks::without_marks;
+mod signature;
 pub use pointee::{CarrierKind, Pointee, PtId, TokenKind};
 pub use runtime_types::{RtOp, RtParam, RtPtr, RtSig, RtTy, Wait};
+pub use signature::{Held, Kept, Loan, Param, Result_, Signature};
 pub use simd::{LaneMap, SimdOp, SimdTernaryOp};
 
 use crate::decode::{Debit, DecodeResult};
@@ -366,6 +366,7 @@ pub enum Inst {
         to: AddressId,
         from: AddressId,
         len: CopyLen,
+        transfer: Transfer,
     },
     /// `grow` (crate docs, "Growth"): replace the storage the sequence carrier at
     /// `carrier` owns (its capacity is not 0) with a block for `capacity`
@@ -447,7 +448,10 @@ pub enum Inst {
         fail: Option<BlockId>,
     },
     /// Add a holder to a counted node (MEM-16); past `2^64 - 1` holders is a run stop.
+    /// `to` is the new holder: the node's address, owning that one holder count, so a
+    /// shared holder word is stored from `to` and never from `node`.
     Share {
+        to: ValueId,
         node: ValueId,
         kind: Counted,
     },
@@ -467,31 +471,6 @@ pub enum Inst {
         result: ValueId,
         node: ValueId,
         kind: Counted,
-    },
-    // ---- FORM v1c ----
-    /// `mark a, vN, live|empty : ty`: the `count` consecutive slots from `address`,
-    /// each a place of `ty` at its size's stride, now hold a value (`live`, after a
-    /// put or a move in) or none (`empty`, after a take or a move out). Only core's
-    /// slot kernels emit it. It has no run-time effect: engines emit nothing for
-    /// it, and the evaluator keeps it as a liveness shadow that stops the run on a
-    /// take of an empty slot, a put over a live one, a read of an empty one and a
-    /// free of a block with a live one (crate docs, "Slot kernels").
-    Mark {
-        address: AddressId,
-        count: ValueId,
-        live: bool,
-        ty: PlaceTy,
-    },
-    /// `unmark a, vN, live|empty : ty`: the inverse of `mark`. The `count` slots from
-    /// `address` leave the liveness shadow and is ordinary storage again, and the kernel
-    /// states which way it leaves: `live` (a value the storage now holds) or `empty`.
-    /// Like `mark` it has no run-time effect; the evaluator stops the run when the
-    /// shadow shows the other state, and a slot never marked passes.
-    Unmark {
-        address: AddressId,
-        count: ValueId,
-        live: bool,
-        ty: PlaceTy,
     },
     /// One MEM-30 source call, loop latch or entry from core into user code.
     /// The attempted step fails before the source operation when exhausted.
@@ -594,6 +573,48 @@ pub enum Inst {
         to: AddressId,
         kind: CarrierKind,
     },
+    // ---- normal form 11: the closed length instructions of an owning carrier ----
+    /// `seq.push`: move the element place `from` into element `len` of the
+    /// sequence carrier at `carrier`, then add one to its length. The body proves
+    /// `len < cap`; `from` is dead afterwards. Allocates nothing.
+    SeqPush {
+        carrier: AddressId,
+        from: AddressId,
+    },
+    /// `seq.pop`: take one from the length of the sequence carrier at `carrier`,
+    /// then move element `len` into the dead element place `to`. The body proves
+    /// `len > 0`; `to` holds a value afterwards.
+    SeqPop {
+        carrier: AddressId,
+        to: AddressId,
+    },
+    /// `seq.truncate`: set the length of the sequence carrier at `carrier` to `to`
+    /// (a `u64` the body proves at most the length), then clean the cut elements
+    /// `[to, old)` in ascending index order. A finalizer failure still cleans the
+    /// rest and then takes `fail` (FAIL-12); the cause is already in the chain.
+    SeqTruncate {
+        carrier: AddressId,
+        to: ValueId,
+        fail: Option<BlockId>,
+    },
+    /// Swap the bytes of two live places of one type. Both stay live.
+    Exchange {
+        a: AddressId,
+        b: AddressId,
+    },
+}
+
+/// What a `copy` hands over (crate docs, "Copies").
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Transfer {
+    /// Neither side's bytes own anything.
+    Plain,
+    /// `from` is taken: its place no longer holds a value, and `to` (dead before)
+    /// owns what it held.
+    Move,
+    /// `to` becomes a view of `from`: never dropped, taken or grown, valid while
+    /// `from` is.
+    Lend,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
@@ -741,81 +762,6 @@ pub struct Anchor {
 pub struct CompactRoot {
     pub ty: TypeId,
     pub width: u8,
-}
-
-/// How a parameter is passed.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum Param {
-    Value(Ty),
-    /// A pointer to a place of the declared type, owned by the caller, lent for
-    /// the whole call under `loan` (crate docs, "Loans").
-    Address {
-        place: PlaceTy,
-        loan: Loan,
-    },
-}
-
-/// How a by-address parameter's place is lent to the callee (OWN-7..11). The extent
-/// is the call: entry to every exit, failure cleanup included.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum Loan {
-    /// Exclusive: during the call no other argument's place, and no other path the
-    /// callee can reach, overlaps it. Its bytes may change.
-    Mut,
-    /// Frozen: no write anywhere touches its bytes during the call. Other views of
-    /// the same place may be passed alongside it.
-    View,
-    /// The callee owns the value: it consumes the place by reading it into its own
-    /// slot or by dropping or moving out of it in place, and neither it nor
-    /// anything else writes the place during the call. A copyable value may be
-    /// lent from a place other arguments still view. A refusal before the callee's
-    /// commit point leaves it the caller's. See the crate docs, "Loans", for what
-    /// `noalias` on it claims.
-    Take,
-}
-
-/// An instantiated signature. `dest` is the declared type of a result returned
-/// through a caller-provided destination, passed as a leading pointer parameter.
-/// `never` (FORM v1a) is a function whose result type is `Never`: it has no results
-/// and no `dest`, its body never returns, and a call of it ends its block, followed
-/// by `Unreachable`.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct Signature {
-    pub params: Vec<Param>,
-    pub results: Vec<Ty>,
-    pub dest: Option<TypeId>,
-    /// The parameters (indices into `params`, ascending) a `dest` result is a view
-    /// anchored on (OWN-20): the destination borrows their places, so it dangles
-    /// once one of them is dropped. Empty for an owned result or no `dest`.
-    pub anchors: Vec<u32>,
-    pub never: bool,
-}
-
-impl Signature {
-    /// A signature that returns, with no dest view.
-    pub fn new(params: Vec<Param>, results: Vec<Ty>, dest: Option<TypeId>) -> Self {
-        let (anchors, never) = (vec![], false);
-        Signature {
-            params,
-            results,
-            dest,
-            anchors,
-            never,
-        }
-    }
-    pub fn has_vectors(&self) -> bool {
-        self.results.iter().any(|t| matches!(t, Ty::Vector(_)))
-            || self.params.iter().any(|p| {
-                matches!(
-                    p,
-                    Param::Value(Ty::Vector(_))
-                        | Param::Address {
-                            place: PlaceTy::Value(Ty::Vector(_)),
-                            ..
-                        },
-                )
-            })
-    }
 }
 
 /// One instantiation as a row of its module (see the crate docs, "Instances"): its

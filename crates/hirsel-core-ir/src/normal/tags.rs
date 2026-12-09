@@ -355,7 +355,7 @@ tags!(Inst {
     19 => Alloc { result, available, region_entry, kind, place, charge, overflow, size, align },
     20 => Free { block, charge },
     // Tag 21 was the count-based frame refund.
-    22 => Copy { to, from, len },
+    22 => Copy { to, from, len, transfer },
     23 => Grow { result, available, carrier, charge, overflow, align, capacity, moved, refund },
     24 => Case { result, address },
     25 => SetCase { address, case @ index },
@@ -365,11 +365,10 @@ tags!(Inst {
     29 => LimitEnter { admitted, available, bytes },
     30 => LimitExit,
     31 => Drop { address, ty, fail },
-    32 => Share { node, kind },
+    32 => Share { to, node, kind },
     33 => Release { node, kind, ty },
     34 => TryUnwrap { result, node, kind },
-    35 => Mark { address, count, live, ty },
-    36 => Unmark { address, count, live, ty },
+    // Tags 35 and 36 were the slot-kernel liveness marks.
     37 => Step { fail },
     38 => PromoteFrame { carrier },
     39 => LayoutConst { result, query },
@@ -389,6 +388,16 @@ tags!(Inst {
     53 => SimdExtract { result, operand, index },
     54 => Closure { to, code, env },
     55 => Carrier { to, kind },
+    56 => SeqPush { carrier, from },
+    57 => SeqPop { carrier, to },
+    58 => SeqTruncate { carrier, to, fail },
+    59 => Exchange { a, b },
+});
+
+tags!(Transfer {
+    0 => Plain,
+    1 => Move,
+    2 => Lend,
 });
 
 tags!(LayoutQuery {
@@ -845,6 +854,19 @@ tags!(Terminator {
 tags!(Param {
     0 => Value(part0),
     1 => Address { place, loan },
+    2 => Own(part0),
+    3 => Borrow { pt, loan },
+});
+
+tags!(Result_ {
+    0 => Value(part0),
+    1 => Own(part0),
+    2 => Borrow(part0),
+});
+
+tags!(Held {
+    0 => Result,
+    1 => Param(part0),
 });
 
 tags!(Loan {

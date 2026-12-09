@@ -17,7 +17,7 @@ use crate::extent::operands;
 use crate::liveness::{has, live_after};
 use crate::{
     AddressBase, AddressId, AddressInfo, Arg, BlockId, Body, CallId, CallSite, Callee, FuncId,
-    Function, Inst, InstanceId, InstanceKey, Module, Param, PlaceTy, PoolRange, RtOp, Scalar,
+    Function, Inst, InstanceId, InstanceKey, Loan, Module, Param, PlaceTy, PoolRange, RtOp, Scalar,
     SigId, Signature, SlotId, Step, Terminator, Ty, TypeId, ValueId,
 };
 use hirsel_core_ids::DefPath;
@@ -590,11 +590,17 @@ pub fn apply(module: &mut Module) -> Result<(), String> {
         let body_ref = module.functions[f].body.take().expect("a laid out body");
         let fields = frame_type(module, &recipes, &body_ref, f, frame);
         let ty = fields.ty;
-        let frame_ptr =
-            Ty::Ptr(module.intern_pointee(crate::Pointee::Place(PlaceTy::Declared(ty))));
+        let frame_pt = module.intern_pointee(crate::Pointee::Place(PlaceTy::Declared(ty)));
         let signature = sig_id(
             module,
-            Signature::new(vec![Param::Value(frame_ptr)], vec![], None),
+            Signature::new(
+                vec![Param::Borrow {
+                    pt: frame_pt,
+                    loan: Loan::Mut,
+                }],
+                vec![],
+                None,
+            ),
         );
         let entries = [
             declare(module, ENTER_PATH, ty, signature),

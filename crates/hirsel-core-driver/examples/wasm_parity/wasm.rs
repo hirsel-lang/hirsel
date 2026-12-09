@@ -518,7 +518,8 @@ fn run_calls(
         let f = &module.functions[call.func.index()];
         let s = &module.signatures[f.signature.index()];
         let id = export_ids[&module.identity(f.instance)];
-        let outcome = hc.invoke(id, &call.args, &s.results, call.limit, call.steps)?;
+        let results: Vec<Ty> = s.results.iter().map(|r| r.ty()).collect();
+        let outcome = hc.invoke(id, &call.args, &results, call.limit, call.steps)?;
         if matches!(outcome.outcome, Outcome::Stopped(_)) {
             hc = Hc::new(wasm, Some(observe.clone()), sites.clone())?;
         }

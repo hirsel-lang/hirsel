@@ -35,10 +35,13 @@ pub fn signature(map: &mut impl Renumber, signature: &mut Signature) {
         match p {
             Param::Value(v) => ty(map, v),
             Param::Address { place: p, .. } => place(map, p),
+            Param::Own(pt) | Param::Borrow { pt, .. } => *pt = map.pointee(*pt),
         }
     }
     for r in &mut signature.results {
-        ty(map, r);
+        if let Some(pt) = r.pt_mut() {
+            *pt = map.pointee(*pt);
+        }
     }
     signature.dest = signature.dest.map(|t| map.ty(t));
 }
@@ -136,7 +139,6 @@ pub fn body(map: &mut impl Renumber, body: &mut Body) {
             Inst::Drop { ty, .. } | Inst::Release { ty, .. } | Inst::CompactWidth { ty, .. } => {
                 *ty = map.ty(*ty)
             }
-            Inst::Mark { ty, .. } | Inst::Unmark { ty, .. } => place(map, ty),
             Inst::Alloc {
                 kind: AllocKind::Own { edge },
                 ..

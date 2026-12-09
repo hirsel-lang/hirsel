@@ -859,9 +859,31 @@ pub(super) fn check_call(
     Ok(())
 }
 
-/// FORM #112 is memmove of plain bytes, including overlapping ranges.
+/// FORM #112 is memmove of plain bytes, including overlapping ranges. A `Plain`
+/// copy duplicates bytes that own nothing: a row with a drop recipe (a holder
+/// word, a carrier, an `own fn`, a resource) moves or is lent with a declared
+/// transfer instead.
 pub(super) fn check_moves(b: &Body, layouts: &mut Layouts<'_, '_>) -> Result<(), Error> {
     for inst in &b.insts {
+        if let Inst::Copy {
+            from,
+            to,
+            transfer: Transfer::Plain,
+            ..
+        } = *inst
+        {
+            for a in [from, to] {
+                let PlaceTy::Declared(t) = b.addresses[a.index()].ty else {
+                    continue;
+                };
+                let owns = layouts.rows()?.get(t.index()).is_some_and(|r| r.drops);
+                refuse(!owns, Kind::OwningCopy, || {
+                    format!("a{}: a plain copy of owning bytes", a.0)
+                })
+                .map_err(Error::Own)?;
+            }
+            continue;
+        }
         let Inst::Move { from, to, .. } = *inst else {
             continue;
         };
@@ -899,27 +921,54 @@ pub(super) fn ptr_args(b: &Body, e: &Edge) -> Vec<(ValueId, ValueId)> {
         .collect()
 }
 
-/// A dest view's anchors (OWN-20) name, ascending, address parameters of a
-/// signature with a `dest`.
+/// A signature's kept borrows (OWN-20), strictly ascending. The borrowed result
+/// (the `dest` view, or after specialization a lone `Borrow` result) keeps
+/// address parameters, and a `Borrow` result keeps at least one. A `mut` address
+/// parameter's place may keep other address parameters.
 pub(super) fn anchors(s: &Signature, specialized: bool) -> Result<(), Refusal> {
+    let borrows = s
+        .results
+        .iter()
+        .filter(|r| matches!(r, Result_::Borrow(_)))
+        .count();
+    let held = s.result_anchors().next().is_some();
+    let lone = specialized && matches!(s.results.as_slice(), [Result_::Borrow(_)]);
     refuse(
-        s.anchors.is_empty()
-            || s.dest.is_some()
-            || specialized && matches!(s.results.as_slice(), [Ty::Ptr(_)]),
+        !held || s.dest.is_some() || lone,
         Kind::AnchorsNoDest,
         || "anchors a result with no dest".into(),
+    )?;
+    refuse(
+        borrows == 0 || lone && s.dest.is_none() && held,
+        Kind::AnchorsNoDest,
+        || "a borrowed result is not the anchored lone result of a specialized signature".into(),
     )?;
     refuse(
         s.anchors.windows(2).all(|w| w[0] < w[1]),
         Kind::AnchorsNotAscending,
         || "anchors are not ascending".into(),
     )?;
-    for &k in &s.anchors {
+    for k in &s.anchors {
+        let from = k.from;
         refuse(
-            matches!(s.params.get(k as usize), Some(Param::Address { .. })),
+            matches!(s.params.get(from as usize), Some(Param::Address { .. })),
             Kind::AnchorNotAddress,
-            || format!("anchor {k} is not an address parameter"),
+            || format!("anchor {from} is not an address parameter"),
         )?;
+        if let Held::Param(into) = k.into {
+            refuse(
+                into != from
+                    && matches!(
+                        s.params.get(into as usize),
+                        Some(Param::Address {
+                            loan: Loan::Mut,
+                            ..
+                        })
+                    ),
+                Kind::AnchorNotAddress,
+                || format!("anchor {from} is kept by {into}, not another mut address parameter"),
+            )?;
+        }
     }
     Ok(())
 }

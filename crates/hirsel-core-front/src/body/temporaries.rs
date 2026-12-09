@@ -258,6 +258,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 to: storage,
                 from,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Move,
             },
             n,
         );
@@ -354,6 +355,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     to: storage,
                     from,
                     len: hirsel_core_ir::CopyLen::Whole,
+                    transfer: Transfer::Move,
                 },
                 n,
             );

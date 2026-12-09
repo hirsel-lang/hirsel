@@ -60,7 +60,7 @@ impl ReturnSlots {
                 .iter()
                 .rposition(|i| !matches!(i, Inst::StorageDead { .. }));
             if let Some(j) = last
-                && let Inst::Copy { to, from, len } = code[j]
+                && let Inst::Copy { to, from, len, .. } = code[j]
                 && b.addresses[to.index()].ty == place
                 && b.addresses[from.index()].ty == place
                 && match len {

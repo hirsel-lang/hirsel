@@ -10,8 +10,8 @@ pub(super) fn ownership_rejects_a_drop_repeated_on_its_failure_edge() {
         format!(
             r#"core v1
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
-sig g0 = (u64, ptr(place t0)) -> (u64)
-sig g1 = (ptr(node t0)) -> ()
+sig g0 = (u64, borrow mut(place t0)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 fn f0 = n0 g0 {{
@@ -45,8 +45,8 @@ pub(super) fn ownership_follows_a_joined_pointer_along_its_edge() {
         format!(
             r#"core v1
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
-sig g0 = (u64, ptr(place t0)) -> (u64)
-sig g1 = (ptr(node t0)) -> ()
+sig g0 = (u64, borrow mut(place t0)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 fn f0 = n0 g0 {{
@@ -67,14 +67,14 @@ b2:
   live s0
   address a0
   address a1
-  copy a0, a1, whole
+  copy a0, a1, whole move
   v3: ptr(place t0) = pointer a0
   jump b4(v3)
 b3:
   live s1
   address a2
   address a1
-  copy a2, a1, whole
+  copy a2, a1, whole move
   v5: ptr(place t0) = pointer a2
   jump b4(v5)
 b4(v4: ptr(place t0)):
@@ -93,9 +93,8 @@ fn f1 = n1 g1 extern
     let twice = format!("{drop}  drop a3 t0\n{again}");
     let err = wf::module(&load("twice", &module("", &twice))).unwrap_err();
     assert!(err.contains("may be dropped already"), "{err}");
-    let write = "  live s0\n  address a0\n  address a1\n  copy a0, a1, whole\n";
-    let after =
-        "  address a0\n  drop a0 t0\n  address a3\n  address a1\n  copy a1, a3, whole\n  jump b5\n";
+    let write = "  live s0\n  address a0\n  address a1\n  copy a0, a1, whole move\n";
+    let after = "  address a0\n  drop a0 t0\n  address a3\n  address a1\n  copy a1, a3, whole move\n  jump b5\n";
     let err = wf::module(&load("after", &module(write, after))).unwrap_err();
     assert!(err.contains("is used where it may be dropped"), "{err}");
 }
@@ -113,7 +112,7 @@ pub(super) fn ownership_rejects_a_view_used_after_its_anchor_is_dropped() {
 item i0 = app@1/main/g
 type t0 = resource "app@1/main/Mark" drop f4 {{ id: u64 }}
 sig g0 = () -> (u64)
-sig g1 = (ptr(node t0)) -> ()
+sig g1 = (borrow mut(node t0)) -> ()
 sig g2 = (u64) -> () dest t0
 sig g3 = (&view t0) -> () dest {mark}
 sig g4 = (&view t0) -> (u64)
@@ -179,7 +178,7 @@ fn f4 = n1 g1 extern
     let pointer = module("t0")
         .replace(
             "sig g3 = (&view t0) -> () dest t0",
-            "sig g3 = (&view t0) -> (ptr(place t0))",
+            "sig g3 = (&view t0) -> (borrow(place t0))",
         )
         .replace(
             "call f2 g3 (&a1, &a2) fail b2\n  v2: ptr(place t0) = pointer a1",
@@ -196,7 +195,10 @@ fn f4 = n1 g1 extern
             pointer.replace("  drop a3 t0 fail b4\n", "")
         };
         let mut native = load("projected loan", &text);
-        native.signatures[3].anchors = vec![0];
+        native.signatures[3].anchors = vec![Kept {
+            into: Held::Result,
+            from: 0,
+        }];
         let checked = wf::specialized_module(&native);
         if drop_owner {
             assert!(
@@ -219,8 +221,8 @@ pub(super) fn ownership_drops_a_joined_place_only_where_the_join_is_bound() {
         format!(
             r#"core v1
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
-sig g0 = (u64, ptr(place t0)) -> (u64)
-sig g1 = (ptr(node t0)) -> ()
+sig g0 = (u64, borrow mut(place t0)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 fn f0 = n0 g0 {{
@@ -239,7 +241,7 @@ b0(v0: u64, v1: ptr(place t0)):
   live s1
   address a2
   address a1
-  copy a2, a1, whole
+  copy a2, a1, whole move
   v5: ptr(place t0) = pointer a2
   live s2
   address a4
@@ -250,7 +252,7 @@ b1:
   live s0
   address a0
   address a1
-  copy a0, a1, whole
+  copy a0, a1, whole move
   v3: ptr(place t0) = pointer a0
   jump b3(v3)
 b2:
@@ -281,7 +283,7 @@ fn f1 = n1 g1 extern
     let double_drop = "drops s1 where it may be dropped already";
     let dangling_read = "*v4 is used where it may be dropped";
     check("  drop a3 t0\n", "", double_drop);
-    check("", "  copy a1, a3, whole\n", dangling_read);
+    check("", "  copy a1, a3, whole move\n", dangling_read);
 }
 
 /// Soundness regressions surfaced by the Lean 4 formalization of `wf::own` (lane 3390):
@@ -294,9 +296,9 @@ pub(super) fn ownership_rejects_entry_backedge_stale_flag_nonstore_flag_and_part
     let head = r#"core v1
 type t0 = resource "p@0/m/R" drop f1 { id: u64 }
 type t1 = own "p@0/m/P" { a: t0, b: t0 }
-sig g0 = (u64, ptr(place t0)) -> (u64)
-sig g1 = (ptr(node t0)) -> ()
-sig g2 = (u64, ptr(place t1)) -> (u64)
+sig g0 = (u64, borrow mut(place t0)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
+sig g2 = (u64, borrow mut(place t1)) -> (u64)
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 "#;
@@ -342,7 +344,7 @@ b0(v0: u64, v1: ptr(place t0)):
   live s0
   address a0
   address a1
-  copy a0, a1, whole
+  copy a0, a1, whole move
   live s1
   address a2
   live s2
@@ -396,7 +398,7 @@ b3:
 
     // 4. Partial write to `s0.0` must not re-begin the dropped parent `s0`.
     let partial_text = format!(
-        "{head}fn f0 = n0 g2 {{\n  slot s0 = t1\n  addr a0 = s0 : t1\n  addr a1 = v1 : t1\n  addr a2 = s0 field 0 : t0\n  addr a3 = s0 field 1 : t0\n  addr a4 = a1 field 0 : t0\nb0(v0: u64, v1: ptr(place t1)):\n  v2: u64 = held_size t1\n  v3: u64 = held_size t0\n  live s0\n  address a0\n  address a1\n  copy a0, a1, whole\n  drop a0 t1\n  address a2\n  address a4\n  copy a2, a4, whole\n  address a3\n  drop a3 t0\n  return v0\n}}\n{tail}"
+        "{head}fn f0 = n0 g2 {{\n  slot s0 = t1\n  addr a0 = s0 : t1\n  addr a1 = v1 : t1\n  addr a2 = s0 field 0 : t0\n  addr a3 = s0 field 1 : t0\n  addr a4 = a1 field 0 : t0\nb0(v0: u64, v1: ptr(place t1)):\n  v2: u64 = held_size t1\n  v3: u64 = held_size t0\n  live s0\n  address a0\n  address a1\n  copy a0, a1, whole move\n  drop a0 t1\n  address a2\n  address a4\n  copy a2, a4, whole move\n  address a3\n  drop a3 t0\n  return v0\n}}\n{tail}"
     );
     let err = wf::module(&load("partial_write", &partial_text)).unwrap_err();
     assert!(err.contains("may be dropped already"), "{err}");
@@ -411,7 +413,7 @@ pub(super) fn ownership_rejects_dead_anchor_and_escaping_local_returns() {
 item i0 = app@1/main/g
 type t0 = resource "app@1/main/Mark" drop f4 { id: u64 }
 sig g0 = () -> (u64)
-sig g1 = (ptr(node t0)) -> ()
+sig g1 = (borrow mut(node t0)) -> ()
 sig g2 = (u64) -> () dest t0
 sig g3 = (&view t0) -> () dest view t0 in (0)
 sig g4 = (&view t0) -> (u64)
@@ -454,7 +456,7 @@ fn f4 = n1 g1 extern
     assert!(err.contains("s1 is used where it may be dropped"), "{err}");
 
     let escape_ptr = r#"core v1
-sig g0 = () -> (ptr(place u64))
+sig g0 = () -> (own(place u64))
 inst n0 = p@0/m/leak [] []
 fn f0 = n0 g0 {
   slot s0 = u64
@@ -476,7 +478,7 @@ type t0 = resource "p@0/m/R" drop f3 { id: u64 }
 sig g0 = () -> () dest t0
 sig g1 = (u64) -> () dest t0
 sig g2 = (&view t0) -> () dest view t0 in (0)
-sig g3 = (ptr(node t0)) -> ()
+sig g3 = (borrow mut(node t0)) -> ()
 inst n0 = p@0/m/leak [] []
 inst n1 = p@0/m/mk [] []
 inst n2 = p@0/m/me [] []
@@ -514,8 +516,8 @@ pub(super) fn wf_module_with_budget_bounds_scratch_and_deadline() {
         "budgeted",
         r#"core v1
 type t0 = resource "p@0/m/R" drop f1 { id: u64 }
-sig g0 = (u64, ptr(place t0)) -> (u64)
-sig g1 = (ptr(node t0)) -> ()
+sig g0 = (u64, borrow mut(place t0)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 fn f0 = n0 g0 {
@@ -527,7 +529,7 @@ b0(v0: u64, v1: ptr(place t0)):
   live s0
   address a0
   address a1
-  copy a0, a1, whole
+  copy a0, a1, whole move
   drop a0 t0
   dead s0
   return v0
@@ -571,7 +573,7 @@ pub(super) fn memmove_requires_plain_operands_and_preserves_plain_sources() {
         format!(
             r#"core v1
 type t0 = {repr} "p@0/m/Row" {{ n: u64 }}
-sig g0 = (ptr(place {to}), ptr(place {from})) -> ()
+sig g0 = (borrow mut(place {to}), borrow mut(place {from})) -> ()
 inst n0 = p@0/m/f [] []
 fn f0 = n0 g0 {{
   addr a0 = v0 : {to}
@@ -600,7 +602,7 @@ pub(super) fn mutable_call_checks_the_places_carried_by_block_parameters() {
         format!(
             r#"core v1
 type t0 = own "p@0/m/Pair" {{ a: u64, b: u64 }}
-sig g0 = (ptr(place t0)) -> ()
+sig g0 = (borrow mut(place t0)) -> ()
 sig g1 = (&mut u64, &view u64) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/observe [] []
@@ -635,7 +637,7 @@ pub(super) fn storage_dead_leaves_a_dropped_place_dropped() {
         format!(
             r#"core v1
 type t0 = own "p@0/m/Empty" {{ }}
-sig g0 = (ptr(place t0), bool) -> ()
+sig g0 = (borrow mut(place t0), bool) -> ()
 inst n0 = p@0/m/f [] []
 fn f0 = n0 g0 {{
   slot s0 = t0
@@ -657,7 +659,7 @@ b2:
 "#
         )
     };
-    let init = "  copy a0, a1, whole\n";
+    let init = "  copy a0, a1, whole move\n";
     wf::module(&load("reuse", &body(init, ""))).unwrap();
     let err = wf::module(&load("dead", &body(init, "  drop a0 t0\n"))).unwrap_err();
     assert!(err.contains("may be dropped already"), "{err}");
@@ -669,7 +671,7 @@ pub(super) fn rewriting_an_anchor_ends_the_view_at_the_write() {
         format!(
             r#"core v1
 type t0 = own "p@0/m/Row" {{ n: u64 }}
-sig g0 = (ptr(place t0)) -> ()
+sig g0 = (borrow mut(place t0)) -> ()
 sig g1 = (&view t0) -> () dest view t0 in (0)
 sig g2 = (&view t0) -> ()
 inst n0 = p@0/m/f [] []
@@ -710,8 +712,8 @@ pub(super) fn a_parameter_that_may_be_a_slot_or_a_heap_pointer_is_a_join() {
         format!(
             r#"core v1
 type t0 = own "p@0/m/Row" {{ n: u64, k: u64 }}
-sig g0 = (ptr(place t0), bool) -> ()
-sig g1 = () -> (ptr(place t0))
+sig g0 = (borrow mut(place t0), bool) -> ()
+sig g1 = () -> (own(place t0))
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/spare [] []
 fn f0 = n0 g0 {{
@@ -727,7 +729,7 @@ b0(v0: ptr(place t0), v1: bool):
   live s0
   address a0
   address a1
-  copy a0, a1, whole
+  copy a0, a1, whole move
   drop a0 t0
   branch v1, b1, b2
 b1:
@@ -748,7 +750,7 @@ fn f1 = n1 g1 extern
     };
     let built = "  store a3, v6\n  store a4, v6\n  drop a2 t0\n";
     wf::module(&load("built", &body("  live s0\n", built))).unwrap();
-    let revived = "  copy a2, a1, whole\n  drop a0 t0\n";
+    let revived = "  copy a2, a1, whole move\n  drop a0 t0\n";
     let err = wf::module(&load("revived", &body("", revived))).unwrap_err();
     assert!(
         err.contains("drops s0 where it may be dropped already"),
@@ -765,9 +767,9 @@ pub(super) fn an_edge_into_the_entry_block_keeps_each_pointer_parameter() {
         format!(
             r#"core v1
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
-sig g0 = (u64, ptr(place t0), ptr(place t0), ptr(place t0)) -> (u64)
-sig g1 = (ptr(node t0)) -> ()
-sig g2 = () -> (ptr(place t0))
+sig g0 = (u64, borrow mut(place t0), borrow mut(place t0), borrow mut(place t0)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
+sig g2 = () -> (own(place t0))
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 inst n2 = p@0/m/spare [] []
@@ -781,7 +783,7 @@ b0(v0: u64, v1: ptr(place t0), v2: ptr(place t0), v3: ptr(place t0)):
   v6: u64 = held_size t0
   address a0
   address a2
-  copy a0, a2, whole
+  copy a0, a2, whole move
   branch v5, b1, b2
 b1:
   drop a0 t0
@@ -815,9 +817,9 @@ pub(super) fn a_join_keeps_its_places_through_pointer_and_through_another_join()
         format!(
             r#"core v1
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
-sig g0 = (u64, ptr(place t0)) -> (u64)
-sig g1 = (ptr(node t0)) -> ()
-sig g2 = () -> (ptr(place t0))
+sig g0 = (u64, borrow mut(place t0)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
+sig g2 = () -> (own(place t0))
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 inst n2 = p@0/m/spare [] []
@@ -836,10 +838,10 @@ b0(v0: u64, v1: ptr(place t0)):
   live s0
   address a0
   address a1
-  copy a0, a1, whole
+  copy a0, a1, whole move
   live s1
   address a2
-  copy a2, a1, whole
+  copy a2, a1, whole move
   drop a2 t0
   branch v2, b1, b2
 b1:
@@ -860,7 +862,7 @@ fn f2 = n2 g2 extern
     };
     let heap = "  v5: ptr(place t0) = call f2 g2 ()\n";
     let remade = "  address a3\n  v9: ptr(place t0) = pointer a3\n";
-    let revive = "  copy a4, a1, whole\n  drop a2 t0\n";
+    let revive = "  copy a4, a1, whole move\n  drop a2 t0\n";
     let laundered = body("v4 : t0", heap, remade, "v9", revive);
     let err = wf::module(&load("laundered", &laundered)).unwrap_err();
     assert!(
@@ -868,7 +870,7 @@ fn f2 = n2 g2 extern
         "{err}"
     );
     let slot = "  v5: ptr(place t0) = pointer a0\n";
-    let forwarded = body("s0 : t0", slot, "", "v4", "  copy a1, a4, whole\n");
+    let forwarded = body("s0 : t0", slot, "", "v4", "  copy a1, a4, whole move\n");
     let err = wf::module(&load("forwarded", &forwarded)).unwrap_err();
     assert!(err.contains("is used where it may be dropped"), "{err}");
 }
@@ -881,8 +883,8 @@ pub(super) fn a_view_reached_through_a_join_ends_with_its_anchor() {
         format!(
             r#"core v1
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
-sig g0 = (u64, ptr(place t0)) -> (u64)
-sig g1 = (ptr(node t0)) -> ()
+sig g0 = (u64, borrow mut(place t0)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
 sig g2 = (&view t0) -> () dest view t0 in (0)
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
@@ -903,13 +905,13 @@ b0(v0: u64, v1: ptr(place t0)):
   live s0
   address a0
   address a1
-  copy a0, a1, whole
+  copy a0, a1, whole move
   live s1
   address a2
   call f2 g2 (&a2, &a0)
   live s2
   address a3
-  copy a3, a1, whole
+  copy a3, a1, whole move
   branch v2, b1, b2
 b1:
   v3: ptr(place t0) = pointer a2
@@ -927,7 +929,7 @@ fn f2 = n2 g2 extern
 "#
         )
     };
-    let read = "  copy a1, a4, whole\n";
+    let read = "  copy a1, a4, whole move\n";
     wf::module(&load("before", &body(read, ""))).unwrap();
     let err = wf::module(&load("after", &body("", read))).unwrap_err();
     assert!(err.contains("is used where it may be dropped"), "{err}");

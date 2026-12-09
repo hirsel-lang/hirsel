@@ -159,7 +159,7 @@ impl Emitter {
                 (_, Rep::None) => {}
                 (_, Rep::Scalar(value)) => params.push(Param::Value(value)),
                 (_, Rep::Place(row)) => match self.module.types[row.index()].carried {
-                    Carried::Value(value) => params.push(Param::Value(value)),
+                    Carried::Value(value) => params.push(carried_param(mode, value)),
                     Carried::Nothing => {}
                     Carried::Address => params.push(Param::Address {
                         place: PlaceTy::Declared(row),
@@ -271,10 +271,7 @@ impl Emitter {
             entry_tys.push(self.decl_ptr(dest));
         }
         for p in &adapter_sig.params {
-            match *p {
-                Param::Value(v) => entry_tys.push(v),
-                Param::Address { place, .. } => entry_tys.push(self.place_ptr(place)),
-            }
+            entry_tys.push(p.word(|place| self.place_ptr(place)));
         }
         let mut entry_params = Vec::with_capacity(entry_tys.len());
         for vty in entry_tys {
@@ -372,7 +369,7 @@ impl Emitter {
             let raw_param = raw_sig.params[raw_param_idx];
             raw_param_idx += 1;
             match (adapter_val, raw_param) {
-                (Some(v), Param::Value(_)) => {
+                (Some(v), Param::Value(_) | Param::Own(_) | Param::Borrow { .. }) => {
                     call_args.push(Arg::Value(v));
                 }
                 (Some(v), Param::Address { place, .. }) => {
@@ -382,7 +379,8 @@ impl Emitter {
                             let addr = make_addr(&mut body, AddressBase::Value(v), place);
                             call_args.push(Arg::Address(addr));
                         }
-                        Param::Value(vty) => {
+                        Param::Value(_) | Param::Own(_) | Param::Borrow { .. } => {
+                            let vty = adapter_param.word(|_| unreachable!("a value parameter"));
                             // `raw` is pre-seal and expects an address to a scalar-carried row.
                             // Spill into a local slot; `scalar_abi::seal` loads and promotes it away.
                             let slot = SlotId(body.slots.len() as u32);
@@ -410,7 +408,7 @@ impl Emitter {
                     let slot_addr = make_addr(&mut body, AddressBase::Slot(slot), place);
                     call_args.push(Arg::Address(slot_addr));
                 }
-                (None, Param::Value(_)) => return None,
+                (None, Param::Value(_) | Param::Own(_) | Param::Borrow { .. }) => return None,
             }
         }
         debug_assert_eq!(raw_param_idx, raw_sig.params.len());
@@ -420,9 +418,9 @@ impl Emitter {
         let call_results_vec: Vec<ValueId> = raw_sig
             .results
             .iter()
-            .map(|&rty| {
+            .map(|r| {
                 let v = ValueId(body.values.len() as u32);
-                body.values.push(rty);
+                body.values.push(r.ty());
                 v
             })
             .collect();
@@ -457,7 +455,8 @@ impl Emitter {
         } else {
             // When `raw` returns a scalar in registers, write it directly into `result_place`.
             if raw_sig.dest.is_none()
-                && let (&[rty], &[rval]) = (raw_sig.results.as_slice(), call_results_vec.as_slice())
+                && let (&[r], &[rval]) = (raw_sig.results.as_slice(), call_results_vec.as_slice())
+                && let rty = r.ty()
                 && adapter_sig.dest.is_some()
             {
                 let dest_addr = make_addr(
@@ -701,6 +700,7 @@ impl Cx<'_, '_, '_> {
                 to: payload_addr,
                 from: rev,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Move,
             },
             n,
         );

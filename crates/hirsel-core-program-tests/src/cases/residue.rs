@@ -35,8 +35,8 @@ pub(super) fn call_args(
         .params
         .iter()
         .map(|p| match p {
-            Param::Value(t) => *t,
             Param::Address { .. } => Ty::Scalar(hirsel_core_layout::Scalar::U64),
+            p => p.value().unwrap(),
         })
         .collect();
     let args: Vec<&str> = args.split(',').filter(|a| !a.is_empty()).collect();

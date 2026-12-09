@@ -1,5 +1,5 @@
-use super::{Debit, Error, Pointee};
-use hirsel_core_layout::{Body, FieldTy as F, Row};
+use super::{Debit, Error, Pointee, RefusalKind, refuse};
+use hirsel_core_layout::{Body, FieldTy as F, Repr, Row};
 
 pub(super) fn field_wf(
     shapes: &[Row],
@@ -9,6 +9,24 @@ pub(super) fn field_wf(
     field: &F,
     budget: &Debit<'_>,
 ) -> Result<(), Error> {
+    if let F::Inline(t)
+    | F::Box(t)
+    | F::Rc(t)
+    | F::Arc(t)
+    | F::Shared(t)
+    | F::RegionRef(t)
+    | F::Link(t) = field
+        && let Some(row) = shapes.get(t.index())
+    {
+        // SCOPE-1: a scoped row's borrows live only in frames, so it sits inline
+        // only in another scoped row and under no holder.
+        refuse(
+            row.repr != Repr::Scoped || scoped && matches!(field, F::Inline(_)),
+            RefusalKind::ScopedEscape,
+            || format!("scoped row `{}` outside a frame", row.name),
+        )
+        .map_err(Error::Own)?;
+    }
     match field {
         F::Inline(t)
         | F::Box(t)
@@ -56,8 +74,8 @@ pub(super) fn field_wf(
                 field_wf(shapes, signatures, pointees, false, row, budget)
             }
         }
-        F::Seq(e)
-        | F::Array(e, _)
+        F::Seq(e) => field_wf(shapes, signatures, pointees, false, e, budget),
+        F::Array(e, _)
         | F::View(e)
         | F::Locator(e)
         | F::FixedSpan(e)

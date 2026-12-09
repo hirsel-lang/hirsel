@@ -282,10 +282,22 @@ impl<'a> Places<'a> {
                     | Inst::Grow {
                         carrier: address, ..
                     }
-                    | Inst::PromoteFrame { carrier: address } => {
+                    | Inst::PromoteFrame { carrier: address }
+                    | Inst::SeqPush {
+                        carrier: address, ..
+                    }
+                    | Inst::SeqTruncate {
+                        carrier: address, ..
+                    } => {
                         written = access(address).map(|a| (a.slot, BOTH));
                     }
-                    Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+                    Inst::SeqPop { carrier: a, to: b } | Inst::Exchange { a, b } => {
+                        if let Some(b) = access(b) {
+                            state[b.slot] = BOTH;
+                        }
+                        written = access(a).map(|a| (a.slot, BOTH));
+                    }
+                    Inst::Copy { to, from, len, .. } | Inst::Move { to, from, len } => {
                         written = access(to).map(|a| {
                             let len_ok = match len {
                                 CopyLen::Whole => true,

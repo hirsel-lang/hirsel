@@ -24,6 +24,9 @@ pub(super) fn map_uses(inst: &Inst, f: &mut impl FnMut(ValueId) -> ValueId) -> I
         | Inst::Step { .. }
         | Inst::StackCheck { .. }
         | Inst::PromoteFrame { .. }
+        | Inst::SeqPush { .. }
+        | Inst::SeqPop { .. }
+        | Inst::Exchange { .. }
         | Inst::Call { .. } => {}
         Inst::Simd { first, second, .. } => {
             *first = f(*first);
@@ -137,7 +140,7 @@ pub(super) fn map_uses(inst: &Inst, f: &mut impl FnMut(ValueId) -> ValueId) -> I
         Inst::Share { node, .. } | Inst::Release { node, .. } | Inst::TryUnwrap { node, .. } => {
             *node = f(*node)
         }
-        Inst::Mark { count, .. } | Inst::Unmark { count, .. } => *count = f(*count),
+        Inst::SeqTruncate { to, .. } => *to = f(*to),
         Inst::Closure { code, env, .. } => {
             *code = f(*code);
             *env = f(*env);

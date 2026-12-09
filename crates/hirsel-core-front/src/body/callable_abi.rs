@@ -13,6 +13,21 @@ pub(crate) fn loan(mode: Mode) -> Loan {
     }
 }
 
+/// The parameter a value carried as `ty` takes under `mode`: a taken pointer's
+/// ownership, a pointer lent for the call, or the scalar or vector itself.
+pub(crate) fn carried_param(mode: Mode, ty: Ty) -> Param {
+    lent_param(loan(mode), ty)
+}
+
+/// [`carried_param`], under the loan a by-address parameter stated.
+pub(crate) fn lent_param(loan: Loan, ty: Ty) -> Param {
+    match (loan, ty) {
+        (Loan::Take, ty) => Param::carried(ty),
+        (loan, Ty::Ptr(pt)) => Param::Borrow { pt, loan },
+        (_, ty) => Param::Value(ty),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct CallableAbi {
     pub(super) signature: SigId,
@@ -364,10 +379,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             entry.push(child.e.decl_ptr(dest));
         }
         for p in &sig.params {
-            match *p {
-                Param::Value(t) => entry.push(t),
-                Param::Address { place, .. } => entry.push(child.e.place_ptr(place)),
-            }
+            entry.push(p.word(|place| child.e.place_ptr(place)));
         }
         let block = child.new_block(&entry);
         child.start(block);
@@ -387,7 +399,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             let param = child.e.module.signatures[signature.index()].params[parameter];
             parameter += 1;
             let value = match param {
-                Param::Value(_) => Some(incoming[k]),
+                Param::Value(_) | Param::Own(_) | Param::Borrow { .. } => Some(incoming[k]),
                 Param::Address { .. } if mode == Mode::Mut => Some(incoming[k]),
                 Param::Address { place, .. } => {
                     let at = child.address(AddressBase::Value(incoming[k]), &[], place, n);
@@ -486,8 +498,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         if let Some(place) = xrep.stored() {
             let at = self.address(AddressBase::Address(input), &[Step::Field(1)], place, n);
             match (xrep, value) {
-                // The caller still owns the input while spawn admits the task.
-                (Rep::Place(id), Some(from)) => self.copy_bytes_to(at, from, id, n),
+                // The caller still owns the input while spawn admits the task,
+                // and forgets it once the task takes it.
+                (Rep::Place(id), Some(from)) => self.copy_bytes_to(at, from, id, Transfer::Move, n),
                 _ => self.install(at, xrep, value, n),
             }
         }
@@ -523,10 +536,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             params.push(child.e.decl_ptr(dest));
         }
         for p in &sig.params {
-            match *p {
-                Param::Value(t) => params.push(t),
-                Param::Address { place, .. } => params.push(child.e.place_ptr(place)),
-            }
+            params.push(p.word(|place| child.e.place_ptr(place)));
         }
         let block = child.new_block(&params);
         child.start(block);
@@ -616,15 +626,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     place,
                     n,
                 ))),
-                Param::Value(_) => args.extend(values[i].map(Arg::Value)),
+                Param::Value(_) | Param::Own(_) | Param::Borrow { .. } => {
+                    args.extend(values[i].map(Arg::Value))
+                }
             }
         }
         let args = PoolRange::push(&mut self.b.pools.args, args);
         let value = self.e.module.signatures[signature.index()]
             .results
             .first()
-            .copied()
-            .map(|ty| self.value(ty));
+            .map(|r| r.ty());
+        let value = value.map(|t| self.value(t));
         let results = PoolRange::push(&mut self.b.pools.values, value);
         let fail = self.fail_to(n);
         let call = CallId(self.b.calls.len() as u32);

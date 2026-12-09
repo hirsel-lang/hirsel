@@ -178,7 +178,7 @@ impl<'a> Forwarding<'a> {
                     address,
                     fail: None,
                 } if self.body.addresses[address.index()].steps.len == 0 => {}
-                Inst::Copy { to, from, len } => {
+                Inst::Copy { to, from, len, .. } => {
                     let (source, target, size) = staged.take()?;
                     let len_ok = match len {
                         CopyLen::Whole => true,

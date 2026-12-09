@@ -41,10 +41,12 @@ mod shape;
 use shape::shape;
 mod job;
 use job::transfer_job;
+mod report;
 mod sites;
 mod spawns;
 use crate::*;
 use hirsel_core_ids::ContentHash;
+pub use report::report;
 use sites::{Calling, Site, sites_of};
 use spawns::Spawn;
 pub(crate) use spawns::spawns;
@@ -525,7 +527,8 @@ fn map_fail(inst: &mut Inst, f: impl Fn(BlockId) -> BlockId) {
         | Inst::Binary { fail, .. }
         | Inst::Simd { fail, .. }
         | Inst::Address { fail, .. }
-        | Inst::Drop { fail, .. } => {
+        | Inst::Drop { fail, .. }
+        | Inst::SeqTruncate { fail, .. } => {
             if let Some(b) = fail {
                 *b = f(*b);
             }
@@ -1521,6 +1524,7 @@ fn build(
                         to,
                         from,
                         len: CopyLen::Whole,
+                        transfer: Transfer::Move,
                     });
                 }
                 let values: Vec<ValueId> = r
@@ -1968,7 +1972,7 @@ pub fn apply(module: &mut Module) -> Applied {
         module,
         Signature::new(
             vec![Param::Value(Ty::Scalar(Scalar::U64))],
-            vec![frame_ptr],
+            vec![Result_::carried(frame_ptr)],
             None,
         ),
     );
@@ -2000,7 +2004,7 @@ pub fn apply(module: &mut Module) -> Applied {
     for (op, old_sig) in leaves {
         if !returnable.contains_key(&(op, old_sig)) {
             let mut sig = module.signatures[old_sig.index()].clone();
-            sig.params.insert(0, Param::Value(u64_place_ptr));
+            sig.params.insert(0, mut_borrow(u64_place_ptr));
             let sig = sig_id(module, sig);
             returnable.insert((op, old_sig), sig);
         }
@@ -2009,7 +2013,7 @@ pub fn apply(module: &mut Module) -> Applied {
     for f in (0..n).filter(|&f| needed[f]) {
         let canonical = &module.functions[f];
         let mut sig = module.signatures[canonical.signature.index()].clone();
-        sig.params.push(Param::Value(frame_ptr));
+        sig.params.push(mut_borrow(frame_ptr));
         let instance = canonical.instance;
         let versioned = canonical.versioned;
         let cold = canonical.cold;
@@ -2071,7 +2075,8 @@ pub fn apply(module: &mut Module) -> Applied {
             id,
             ContentHash::of_parts("hirsel.returnable.transfer.v1", [identity.0.as_slice()]),
         );
-        let fn_ty = Ty::Ptr(module.intern_pointee(Pointee::Function(signature)));
+        let fn_pt = module.intern_pointee(Pointee::Function(signature));
+        let fn_ty = Ty::Ptr(fn_pt);
         let transfer_sig = sig_id(
             module,
             Signature::new(
@@ -2080,10 +2085,13 @@ pub fn apply(module: &mut Module) -> Applied {
                         place: PlaceTy::Declared(x),
                         loan: Loan::Take,
                     },
-                    Param::Value(fn_ty),
+                    Param::Borrow {
+                        pt: fn_pt,
+                        loan: Loan::View,
+                    },
                     Param::Value(Ty::Scalar(Scalar::U8)),
                 ],
-                vec![Ty::Scalar(Scalar::Bool)],
+                vec![Result_::Value(Ty::Scalar(Scalar::Bool))],
                 None,
             ),
         );
@@ -2144,7 +2152,9 @@ pub fn apply(module: &mut Module) -> Applied {
         let old = forms[f].as_ref().unwrap();
         let results = module.signatures[module.functions[f].signature.index()]
             .results
-            .clone();
+            .iter()
+            .map(|r| r.ty())
+            .collect::<Vec<_>>();
         let body = built(
             &mut moved,
             id,
@@ -2163,7 +2173,9 @@ pub fn apply(module: &mut Module) -> Applied {
         let old = forms[g].as_ref().unwrap();
         let results = module.signatures[module.functions[g].signature.index()]
             .results
-            .clone();
+            .iter()
+            .map(|r| r.ty())
+            .collect::<Vec<_>>();
         let body = built(
             &mut moved,
             id,
@@ -2201,7 +2213,11 @@ pub fn apply(module: &mut Module) -> Applied {
                     let id = FuncId((module.functions.len() + root_bodies.len()) as u32);
                     let identity = module.code_identity(form.entry);
                     let callee = module.code_identity(form.callee);
-                    let results = module.signatures[signature.index()].results.clone();
+                    let results: Vec<Ty> = module.signatures[signature.index()]
+                        .results
+                        .iter()
+                        .map(|r| r.ty())
+                        .collect();
                     root_bodies.push((
                         Function {
                             instance,
@@ -2288,63 +2304,13 @@ pub fn apply(module: &mut Module) -> Applied {
     applied
 }
 
-/// A line per function that reaches an owned wait, for `HIRSEL_RETURNABLE_REPORT`.
-pub fn report(module: &Module, applied: &Applied) -> String {
-    let name = |f: FuncId| {
-        module.instances[module.functions[f.index()].instance.index()]
-            .definition
-            .to_string()
+/// A pointer parameter borrowed mutably for the call.
+fn mut_borrow(t: Ty) -> Param {
+    let Ty::Ptr(pt) = t else {
+        unreachable!("a borrowed parameter is a pointer")
     };
-    let mut s = format!(
-        "returnable: {} represented, {} refused, {} roots, {} stackful roots\n",
-        applied.represented.len(),
-        applied.refused.len(),
-        applied.roots,
-        applied.stackful_roots
-    );
-    for &f in &applied.represented {
-        s.push_str(&format!("  represented f{} {}\n", f.0, name(f)));
+    Param::Borrow {
+        pt,
+        loan: Loan::Mut,
     }
-    for &(f, r) in &applied.refused {
-        s.push_str(&format!("  refused f{} {} {r:?}\n", f.0, name(f)));
-    }
-    for &(e, c, why) in &applied.stackful {
-        s.push_str(&format!(
-            "  stackful root f{} {} -> f{} {} {why:?}\n",
-            e.0,
-            name(e),
-            c.0,
-            name(c)
-        ));
-    }
-    for (f, z) in &applied.transfers {
-        s.push_str(&format!(
-            "  transfer root f{} {}: area {} = word 8 + child {} + slots {} of {} + dest {} + demoted {}; job dead {}\n",
-            f.0,
-            name(*f),
-            z.area,
-            z.child,
-            z.slots,
-            z.all_slots,
-            z.dest,
-            z.demoted,
-            z.job_dead
-        ));
-    }
-    for (f, z) in &applied.sizes {
-        s.push_str(&format!(
-            "  area f{} {}: {} = word 8 + child {} + slots {} of {} + dest {} + demoted {}; receives {} returnable, {} stackful\n",
-            f.0,
-            name(*f),
-            z.area,
-            z.child,
-            z.slots,
-            z.all_slots,
-            z.dest,
-            z.demoted,
-            z.receives,
-            z.stackful_receives
-        ));
-    }
-    s
 }

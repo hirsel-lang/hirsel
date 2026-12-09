@@ -76,6 +76,13 @@ impl T {
             T::Ptr => "ptr(place u64)",
         }
     }
+    /// The operand as a signature states it: a pointer is passed owned.
+    fn mode(self) -> &'static str {
+        match self {
+            T::Ptr => "own(place u64)",
+            t => t.core(),
+        }
+    }
     fn c(self) -> &'static str {
         match self {
             T::Bool | T::U8 => "uint8_t",
@@ -490,12 +497,12 @@ uint64_t check_context(HirselCoreContext *ctx, uint64_t site, HirselCoreContext 
                 "({}) -> ({})",
                 params
                     .iter()
-                    .map(|t| t.core())
+                    .map(|t| t.mode())
                     .collect::<Vec<_>>()
                     .join(", "),
                 results
                     .iter()
-                    .map(|t| t.core())
+                    .map(|t| t.mode())
                     .collect::<Vec<_>>()
                     .join(", ")
             ),

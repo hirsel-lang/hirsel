@@ -1,6 +1,6 @@
 //! FFI-3's C declaration and ABI text, derived from the checked headers.
 use hirsel_core_ids::{DefPath, ForeignThread};
-use hirsel_core_ir::{Loan, Module, Param, PlaceTy, Signature};
+use hirsel_core_ir::{Loan, Module, Param, PlaceTy, Result_, Signature};
 use hirsel_core_layout::{Body, Carried, FieldTy, Repr, Scalar, Ty};
 
 #[derive(Clone, Copy)]
@@ -135,7 +135,7 @@ impl<'a> Abi<'a> {
         else {
             return false;
         };
-        if slot.never || params.len() != self.arguments().count() {
+        if slot.never || !slot.anchors.is_empty() || params.len() != self.arguments().count() {
             return false;
         }
         if !params.iter().zip(self.arguments()).all(|(&param, arg)| match arg {
@@ -166,7 +166,7 @@ impl<'a> Abi<'a> {
         }
         match self.result {
             Return::Unit => slot.results.is_empty() && slot.dest.is_none(),
-            Return::Scalar(s) => slot.results == [Ty::Scalar(s)] && slot.dest.is_none(),
+            Return::Scalar(s) => slot.results == [Result_::Value(Ty::Scalar(s))] && slot.dest.is_none(),
             Return::New(kind) => slot.results.is_empty() && slot.dest.is_some_and(|ty| {
                 let shape = &module.types[ty.index()];
                 shape.name.strip_prefix("core@1/core/Option[")

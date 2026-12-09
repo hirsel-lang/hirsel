@@ -393,8 +393,7 @@ fn escaping(
                             })
                         ) && if loans == Loans::Typed {
                             sig.is_some_and(|g| {
-                                g.results.iter().any(|t| matches!(t, Ty::Ptr(_)))
-                                    || g.anchors.contains(&((i - usize::from(dest) + skip) as u32))
+                                g.returns_pointer() || g.result_keeps(i - usize::from(dest) + skip)
                             })
                         } else {
                             anchored

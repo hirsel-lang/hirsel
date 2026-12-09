@@ -165,7 +165,7 @@ pub(in crate::tests) fn aggregate_repeat_pays_for_the_logical_size_of_each_copie
     let source = r#"core v1
 type t0 = own "sample@1/count/Pair" { x: u64, y: u64 }
 type t1 = own "sample@1/count/Pairs" { items: array 513 t0 }
-sig g0 = (ptr(place t1), ptr(place t0)) -> ()
+sig g0 = (borrow mut(place t1), borrow mut(place t0)) -> ()
 sig g1 = (u64, u64, u64) -> ()
 inst n0 = sample@1/count/fill [] []
 fn f0 = n0 g0 {
@@ -188,7 +188,7 @@ b2:
   address a1
   address a2
   v9: u64 = held_size t0
-  copy a1, a2, whole
+  copy a1, a2, whole move
   v10: u64 = wrapping_add v7, v6
   jump b1(v10)
 b3:
@@ -213,7 +213,7 @@ pub(in crate::tests) fn a_dynamic_fill_is_paid_by_a_saturating_charge_on_its_cou
     let source = r#"core v1
 type t0 = own "sample@1/count/Pair" { x: u64, y: u64 }
 type t1 = own "sample@1/count/Pairs" { items: seq t0 }
-sig g0 = (&mut t1, ptr(place t0), u64) -> ()
+sig g0 = (&mut t1, borrow mut(place t0), u64) -> ()
 sig g1 = (u64, u64, u64) -> ()
 inst n0 = sample@1/count/fill [] []
 fn f0 = n0 g0 {
@@ -238,7 +238,7 @@ b2:
   address a0
   address a1
   v10: u64 = held_size t0
-  copy a0, a1, whole
+  copy a0, a1, whole move
   v11: u64 = wrapping_add v8, v7
   jump b1(v11)
 b3:

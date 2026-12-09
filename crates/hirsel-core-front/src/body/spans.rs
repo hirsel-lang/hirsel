@@ -623,6 +623,7 @@ impl Cx<'_, '_, '_> {
                 to: into,
                 from,
                 len: hirsel_core_ir::CopyLen::Bytes(bytes),
+                transfer: Transfer::Plain,
             },
             n,
         );
@@ -633,6 +634,7 @@ impl Cx<'_, '_, '_> {
                 to: blob_field,
                 from: fresh,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Move,
             },
             n,
         );
@@ -919,6 +921,7 @@ impl Cx<'_, '_, '_> {
                 to: dst_blob,
                 from: blob_field,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Move,
             },
             n,
         );

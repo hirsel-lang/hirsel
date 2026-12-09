@@ -488,6 +488,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     to,
                     from,
                     len: hirsel_core_ir::CopyLen::Elements(len),
+                    transfer: Transfer::Move,
                 },
                 n,
             );
@@ -571,6 +572,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     to,
                     from,
                     len: hirsel_core_ir::CopyLen::Elements(len),
+                    transfer: Transfer::Move,
                 },
                 n,
             );

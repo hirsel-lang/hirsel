@@ -239,7 +239,13 @@ pub(super) fn values(inst: &mut Inst, definitions: bool, f: &mut impl FnMut(&mut
             }
             f(bytes)
         }
-        Inst::Share { node, .. } | Inst::Release { node, .. } => f(node),
+        Inst::Share { to, node, .. } => {
+            if definitions {
+                f(to)
+            }
+            f(node)
+        }
+        Inst::Release { node, .. } => f(node),
         Inst::TryUnwrap { result, node, .. } => {
             if definitions {
                 f(result)
@@ -262,8 +268,11 @@ pub(super) fn values(inst: &mut Inst, definitions: bool, f: &mut impl FnMut(&mut
         | Inst::BuiltinUse { .. }
         | Inst::LoopIteration
         | Inst::LimitExit
-        | Inst::Drop { .. } => {}
-        Inst::Mark { count, .. } | Inst::Unmark { count, .. } => f(count),
+        | Inst::Drop { .. }
+        | Inst::SeqPush { .. }
+        | Inst::SeqPop { .. }
+        | Inst::Exchange { .. } => {}
+        Inst::SeqTruncate { to, .. } => f(to),
         Inst::Closure { code, env, .. } => {
             f(code);
             f(env);
@@ -327,13 +336,18 @@ pub(super) fn addresses(inst: &mut Inst, f: &mut impl FnMut(&mut AddressId)) {
         | Inst::Pointer { address, .. }
         | Inst::Case { address, .. }
         | Inst::SetCase { address, .. }
-        | Inst::Mark { address, .. }
-        | Inst::Unmark { address, .. }
         | Inst::Drop { address, .. }
+        | Inst::SeqTruncate {
+            carrier: address, ..
+        }
         | Inst::Grow {
             carrier: address, ..
         } => f(address),
-        Inst::Copy { to, from, .. } | Inst::Move { to, from, .. } => {
+        Inst::Copy { to, from, .. }
+        | Inst::Move { to, from, .. }
+        | Inst::SeqPush { carrier: to, from }
+        | Inst::SeqPop { carrier: from, to }
+        | Inst::Exchange { a: to, b: from } => {
             f(to);
             f(from)
         }

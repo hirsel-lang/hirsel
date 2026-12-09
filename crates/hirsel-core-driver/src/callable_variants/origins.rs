@@ -380,7 +380,7 @@ impl<'a> Origins<'a> {
                         followed.insert(env.index());
                     }
                 }
-                Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+                Inst::Copy { to, from, len, .. } | Inst::Move { to, from, len } => {
                     followed.extend([values + to.index(), values + from.index()]);
                     let place_len = |p: PlaceTy| match p {
                         PlaceTy::Declared(t) => {
@@ -541,7 +541,7 @@ impl<'a> Origins<'a> {
                             && is_user_call
                             && matches!(
                                 param_idx.and_then(|k| sig.params.get(k)),
-                                Some(Param::Value(Ty::Ptr(_)))
+                                Some(Param::Own(_) | Param::Borrow { .. })
                             );
                         if (frozen && (!aliases || is_user_call)) || pointer_arg {
                             followed.insert(match *arg {
@@ -550,10 +550,6 @@ impl<'a> Origins<'a> {
                             });
                         }
                     }
-                }
-                Inst::Mark { .. } | Inst::Unmark { .. } if aliases => {
-                    // These delimit initialized elements without changing their bytes.
-                    followed.extend(extent::operands(body, inst).0);
                 }
                 _ => {}
             }

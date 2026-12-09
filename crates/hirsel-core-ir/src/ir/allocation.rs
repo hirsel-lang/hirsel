@@ -1,4 +1,4 @@
-use super::{AddressId, PlaceTy, TypeId, ValueId};
+use super::{AddressId, Body, Inst, PlaceTy, TypeId, ValueId};
 use hirsel_core_ids::native_import;
 use hirsel_core_layout::{Cleanup, FieldTy, RecipeRow, Row, TypeRef, cleanup_class};
 use std::sync::Arc;
@@ -123,6 +123,21 @@ pub fn sequence_edge(shapes: &[Row], place: PlaceTy) -> Option<&FieldTy> {
             _ => None,
         },
         hirsel_core_layout::Body::Variant(_) => None,
+    }
+}
+
+/// The row a `seq.truncate` drops in place for each element it cuts: its
+/// carrier's element row, or `None` for any other instruction or a word element.
+pub fn cut_row(shapes: &[Row], body: &Body, inst: &Inst) -> Option<TypeId> {
+    let Inst::SeqTruncate { carrier, .. } = *inst else {
+        return None;
+    };
+    match sequence_edge(shapes, body.addresses[carrier.index()].ty)? {
+        FieldTy::Seq(item) => match **item {
+            FieldTy::Inline(t) => Some(TypeId(t.0)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

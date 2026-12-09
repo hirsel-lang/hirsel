@@ -7,8 +7,17 @@ impl<'a> Analysis<'a> {
         self.verify_static_writes(bi, st, inst)?;
         match *inst {
             Inst::Address { address, .. } => self.verify_address(bi, st, address),
-            Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+            Inst::Copy { to, from, len, .. } | Inst::Move { to, from, len } => {
                 self.verify_copy(bi, st, to, from, len)
+            }
+            Inst::SeqPush {
+                carrier: x,
+                from: y,
+            }
+            | Inst::SeqPop { carrier: x, to: y }
+            | Inst::Exchange { a: x, b: y } => {
+                self.check_addr_access(bi, st, x)?;
+                self.check_addr_access(bi, st, y)
             }
             Inst::Store { address, value } => {
                 self.check_addr_access(bi, st, address)?;
@@ -19,8 +28,9 @@ impl<'a> Analysis<'a> {
             | Inst::Drop { address, .. }
             | Inst::Case { address, .. }
             | Inst::SetCase { address, .. }
-            | Inst::Mark { address, .. }
-            | Inst::Unmark { address, .. }
+            | Inst::SeqTruncate {
+                carrier: address, ..
+            }
             | Inst::Closure { to: address, .. }
             | Inst::Grow {
                 carrier: address, ..

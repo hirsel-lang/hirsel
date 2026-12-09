@@ -46,6 +46,7 @@ impl Cx<'_, '_, '_> {
                     to,
                     from,
                     len: hirsel_core_ir::CopyLen::Elements(count),
+                    transfer: Transfer::Move,
                 },
                 n,
             );

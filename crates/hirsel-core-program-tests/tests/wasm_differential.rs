@@ -89,7 +89,7 @@ fn agree(seed: u64, kit: &ComputeKit, reached: &mut Reached) -> Result<(), Strin
             .zip(args)
             .map(|(p, a)| match p {
                 Param::Value(t) => Ok(eval::scalar(*t, a)),
-                Param::Address { .. } => Err(format!("{name} takes a scalar")),
+                _ => Err(format!("{name} takes a scalar")),
             })
             .collect::<Result<Vec<u64>, String>>()?;
         exports.insert(program.identity(f.instance));

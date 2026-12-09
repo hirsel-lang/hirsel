@@ -316,8 +316,6 @@ fn local(body: &Body, constants: &[Option<u64>], inst: &Inst) -> bool {
         | Inst::StorageDead { .. }
         | Inst::BuiltinUse { .. }
         | Inst::LoopIteration
-        | Inst::Mark { .. }
-        | Inst::Unmark { .. }
         | Inst::UpdateMask { .. }
         | Inst::Pointer { .. } => !inst.can_fail(body),
         _ => false,
@@ -357,8 +355,8 @@ b6:
     #[test]
     fn native_calls_require_a_closed_transparent_body() {
         let caller = "core v1
-sig g0 = (ptr(storage seq u8), u64) -> ()
-sig g1 = (ptr(fn g0), u64) -> ()
+sig g0 = (borrow mut(storage seq u8), u64) -> ()
+sig g1 = (borrow mut(fn g0), u64) -> ()
 inst n0 = app@1/scope/main [] []
 inst n1 = app@1/scope/outer [] []
 inst n2 = app@1/scope/inner [] []

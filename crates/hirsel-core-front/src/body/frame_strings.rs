@@ -173,6 +173,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 to: dst,
                 from,
                 len: hirsel_core_ir::CopyLen::Bytes(length),
+                transfer: Transfer::Plain,
             },
             n,
         );

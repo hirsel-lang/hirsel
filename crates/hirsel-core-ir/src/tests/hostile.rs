@@ -463,11 +463,6 @@ const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
         prepend(m, Inst::Prefetch { data, offset });
     }),
     (
-        "mark of a place of another type",
-        KERNEL,
-        |m| first!(m, b, Inst::Mark { ty, .. } => *ty = PlaceTy::Value(BOOL)),
-    ),
-    (
         "drop of a place of another type",
         COUNTED,
         |m| first!(m, b, Inst::Drop { ty, .. } => *ty = TypeId(u32::from(ty.0 == 0))),
@@ -678,12 +673,12 @@ const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
         row(m, 0).carried = Carried::Value(t);
     }),
     (
-        "t2: finalizer signature does not match (ptr) -> ()",
+        "t2: finalizer signature does not match (&mut t2) -> ()",
         KERNEL,
         |m| row(m, 2).finalizer = Some(FuncRef(0)),
     ),
     (
-        "t3: clone body signature does not match (ptr, ptr) -> ()",
+        "t3: clone body signature does not match (&view t3, &mut t3) -> ()",
         KERNEL,
         |m| row(m, 3).clone = Some(FuncRef(1)),
     ),
@@ -691,9 +686,12 @@ const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
         "t0: only core declares a clone body, on an own row",
         KERNEL,
         |m| {
-            let t = ptr(m, Pointee::Place(PlaceTy::Declared(TypeId(0))));
+            let arg = |loan| Param::Address {
+                place: PlaceTy::Declared(TypeId(0)),
+                loan,
+            };
             let mut g = m.signatures[3].clone();
-            g.params = vec![Param::Value(t), Param::Value(t)];
+            g.params = vec![arg(Loan::View), arg(Loan::Mut)];
             m.signatures.push(g);
             let mut f = m.functions[0].clone();
             (f.body, f.signature) = (None, SigId(m.signatures.len() as u32 - 1));
@@ -746,6 +744,34 @@ const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
             to,
             from,
             len: CopyLen::Whole,
+            transfer: Transfer::Plain,
+        };
+    }),
+    (
+        "a1: a closed instruction on a place that is not a sequence carrier",
+        SEQ_OPS,
+        |m| first!(m, b, Inst::SeqPush { carrier, .. } => *carrier = AddressId(1)),
+    ),
+    (
+        "a0: not a place of a0's element type",
+        SEQ_OPS,
+        |m| first!(m, b, Inst::SeqPop { to, .. } => *to = AddressId(0)),
+    ),
+    (
+        "exchange of places of two types (a0 and a2)",
+        SEQ_OPS,
+        |m| first!(m, b, Inst::Exchange { a, .. } => *a = AddressId(0)),
+    ),
+    (
+        "a0: seq.truncate cuts elements that are neither rows nor words",
+        SEQ_NESTED_TRUNCATE,
+        |_| (),
+    ),
+    ("exchange requires fixed-size places", COLUMNS, |m| {
+        let (b, i) = find(m, |_, x| matches!(x, Inst::Carrier { .. }));
+        b.insts[i] = Inst::Exchange {
+            a: AddressId(2),
+            b: AddressId(2),
         };
     }),
     // Refusals that bind what they check, so no `need` makes them.

@@ -803,6 +803,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 to,
                 from,
                 len: hirsel_core_ir::CopyLen::Bytes(len),
+                transfer: Transfer::Plain,
             },
             n,
         );
@@ -1211,6 +1212,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     to: to_seq_blob,
                     from: from_seq_blob,
                     len: hirsel_core_ir::CopyLen::Whole,
+                    transfer: Transfer::Lend,
                 },
                 n,
             );
@@ -1252,6 +1254,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     to: dst_bytes,
                     from: src_bytes,
                     len: hirsel_core_ir::CopyLen::Bytes(size),
+                    transfer: Transfer::Plain,
                 },
                 n,
             );
@@ -1325,6 +1328,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 to: dst_bytes,
                 from: src_bytes,
                 len: hirsel_core_ir::CopyLen::Bytes(bytes),
+                transfer: Transfer::Plain,
             },
             n,
         );
@@ -1492,6 +1496,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 to: dst_blob,
                 from: s_blob,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Move,
             },
             n,
         );
@@ -2112,6 +2117,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 to: dst_blob,
                 from: s_blob,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Move,
             },
             n,
         );
@@ -2521,6 +2527,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 to: dst_seq_blob,
                 from: blob,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Lend,
             },
             n,
         );

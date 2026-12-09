@@ -761,6 +761,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 to,
                 from: source,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer: hirsel_core_ir::Transfer::Move,
             },
             n,
         );

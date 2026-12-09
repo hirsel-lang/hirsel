@@ -224,7 +224,7 @@ pub(crate) fn visit_operands(
         Inst::FrameRefund { storage } => uses.push(a(storage)),
         Inst::Prefetch { data, offset } => uses.extend([v(data), v(offset)]),
         Inst::PromoteFrame { carrier } => uses.push(a(carrier)),
-        Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+        Inst::Copy { to, from, len, .. } | Inst::Move { to, from, len } => {
             uses.extend([a(to), a(from)]);
             if let Some(val) = len.value() {
                 uses.push(v(val));
@@ -267,14 +267,19 @@ pub(crate) fn visit_operands(
             uses.push(v(bytes));
             defs.extend([v(admitted), v(available)]);
         }
-        Inst::Share { node, .. } | Inst::Release { node, .. } => uses.push(v(node)),
+        Inst::Share { to, node, .. } => {
+            uses.push(v(node));
+            defs.push(v(to));
+        }
+        Inst::Release { node, .. } => uses.push(v(node)),
         Inst::TryUnwrap { result, node, .. } => {
             uses.push(v(node));
             defs.push(v(result));
         }
-        Inst::Mark { address, count, .. } | Inst::Unmark { address, count, .. } => {
-            uses.extend([a(address), v(count)])
-        }
+        Inst::SeqPush { carrier, from } => uses.extend([a(carrier), a(from)]),
+        Inst::SeqPop { carrier, to } => uses.extend([a(carrier), a(to)]),
+        Inst::SeqTruncate { carrier, to, .. } => uses.extend([a(carrier), v(to)]),
+        Inst::Exchange { a: x, b: y } => uses.extend([a(x), a(y)]),
         Inst::Closure { to, code, env } => uses.extend([a(to), v(code), v(env)]),
         Inst::Carrier { to, kind } => {
             uses.push(a(to));

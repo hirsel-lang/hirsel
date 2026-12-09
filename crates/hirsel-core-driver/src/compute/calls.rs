@@ -193,7 +193,7 @@ impl Calls {
                 .enumerate()
             {
                 match parameter(signature, i) {
-                    Some(Param::Value(Ty::Ptr(_))) => {
+                    Some(Param::Own(_) | Param::Borrow { .. }) => {
                         self.edge(value(param), Origin::Entry(own, Input::Value(i)));
                     }
                     Some(Param::Address {
@@ -439,7 +439,7 @@ impl Calls {
                         {
                             let param_n = if is_closure && n >= env_idx { n + 1 } else { n };
                             match parameter(sig, param_n) {
-                                Some(Param::Value(Ty::Ptr(_))) => {
+                                Some(Param::Own(_) | Param::Borrow { .. }) => {
                                     let origin = origins
                                         .address_origin(arg)
                                         .map(map_origin)

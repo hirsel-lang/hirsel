@@ -21,12 +21,18 @@ impl Scopes {
     ) -> Option<Self> {
         let function = &module.functions[id.index()];
         let mut addresses = facts.body_roles(module, id, body);
-        // A core slot move can write through a viewed header. Exposure has
-        // erased its marks and may have copied the move into its caller.
+        // A core slot move or a closed instruction can write through a viewed
+        // header, and exposure may have copied it into its caller.
         let viewed = |a: AddressId| addresses[a.index()] == Some(Role::ViewBuffers);
         let moves_view = body.insts.iter().any(|inst| match *inst {
             Inst::Copy { to, from, .. } | Inst::Move { to, from, .. } => viewed(to) || viewed(from),
             Inst::Store { address, .. } => viewed(address),
+            // A closed instruction moves an element and writes its carrier's length.
+            Inst::SeqPush { carrier, from: x } | Inst::SeqPop { carrier, to: x } => {
+                viewed(carrier) || viewed(x)
+            }
+            Inst::Exchange { a, b } => viewed(a) || viewed(b),
+            Inst::SeqTruncate { carrier, .. } => viewed(carrier),
             _ => false,
         });
         if moves_view {

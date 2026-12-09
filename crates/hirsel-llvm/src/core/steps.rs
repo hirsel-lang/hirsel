@@ -53,6 +53,8 @@ pub(super) fn neutral_inst(module: &Module, body: &Body, inst: &Inst, neutral: &
     match *inst {
         Inst::Step { .. } => false,
         Inst::Drop { ty, .. } => inert_drop(module, ty.index(), &mut BTreeSet::new()),
+        Inst::SeqTruncate { .. } => hirsel_core_ir::cut_row(&module.types, body, inst)
+            .is_none_or(|t| inert_drop(module, t.index(), &mut BTreeSet::new())),
         Inst::Call { call } => match body.calls[call.index()].callee {
             Callee::Direct(f) => neutral[f.index()],
             Callee::Runtime(op) => neutral_runtime(op),

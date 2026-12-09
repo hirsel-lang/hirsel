@@ -17,7 +17,7 @@ const ORIGINAL: &str = "core v1
         type t1 = own \"u32\" value u32 { 0: u32 }
         static d0 = align 1 hex 01
         static d1 = align 2 hex 02
-        sig g0 = (ptr(token env)) -> (u64)
+        sig g0 = (borrow view(token env)) -> (u64)
         sig g1 = () -> ()
         inst n0 = app@1/main/ident [t0] []
         inst n1 = app@1/main/clean [] []
@@ -48,7 +48,7 @@ const PERMUTED: &str = "core v1
         static d0 = align 2 hex 02
         static d1 = align 1 hex 01
         sig g0 = () -> ()
-        sig g1 = (ptr(token env)) -> (u64)
+        sig g1 = (borrow view(token env)) -> (u64)
         inst n0 = app@1/main/dead [] []
         inst n1 = app@1/main/clean [] []
         inst n2 = app@1/main/ident [t1] []
@@ -141,8 +141,8 @@ fn row_numbering_ignores_producer_order_and_keeps_failure_targets() {
         "core v1
         type t0 = own \"T\" { f: fn g0 }
         type t1 = own \"Pad\" { x: u64 }
-        sig g0 = (ptr(token env), &view t0) -> () dest t0
-        sig g1 = (ptr(token env)) -> ()
+        sig g0 = (borrow view(token env), &view t0) -> () dest t0
+        sig g1 = (borrow view(token env)) -> ()
         inst n0 = app@1/m/use [t0] []
         fn f0 = n0 g1 {
         b0(v0: ptr(token env)):
@@ -154,8 +154,8 @@ fn row_numbering_ignores_producer_order_and_keeps_failure_targets() {
         "core v1
         type t0 = own \"Pad\" { x: u64 }
         type t1 = own \"T\" { f: fn g1 }
-        sig g0 = (ptr(token env)) -> ()
-        sig g1 = (ptr(token env), &view t1) -> () dest t1
+        sig g0 = (borrow view(token env)) -> ()
+        sig g1 = (borrow view(token env), &view t1) -> () dest t1
         inst n0 = app@1/m/use [t1] []
         fn f0 = n0 g0 {
         b0(v0: ptr(token env)):
@@ -166,8 +166,8 @@ fn row_numbering_ignores_producer_order_and_keeps_failure_targets() {
     let rec_c = checked(
         "core v1
         type t0 = own \"T\" { f: fn g0 }
-        sig g0 = (ptr(token env), &view t0) -> (u64)
-        sig g1 = (ptr(token env)) -> ()
+        sig g0 = (borrow view(token env), &view t0) -> (u64)
+        sig g1 = (borrow view(token env)) -> ()
         inst n0 = app@1/m/use [t0] []
         fn f0 = n0 g1 {
         b0(v0: ptr(token env)):
@@ -337,11 +337,11 @@ fn f0 = n0 g0 {
 ",
     );
     let encoded = encode(&module, FuncId(0));
-    // Literal v9 wire fields and hashes derived independently from PROG-10.
+    // Literal v11 wire fields and hashes derived independently from PROG-10.
     // SHA-256 frames the domain and payload with u64le lengths.
     let body = hex(concat!(
-        "484952424f4459000a00",               // HIRBODY, NUL, u16le version 10
-        "00010001000900000000",               // types, () -> u64 signature, pointees, statics
+        "484952424f4459000b00",               // HIRBODY, NUL, u16le version 11
+        "000100010000090000000000",           // types, () -> (u64) signature, pointees, statics
         "010c61707040312f6d61696e2f66000000", // instance app@1/main/f
         "01000000010100010000",               // one function and block, const v0
         "0700000000000000",                   // u64le 7
@@ -351,7 +351,7 @@ fn f0 = n0 g0 {
     let hash = encoded.hash();
     assert_eq!(
         hash.0.as_slice(),
-        hex("94a21582112f53fcefb8a9fb581108eb3d956e1a6a753e0433bd59c2f2e5b828")
+        hex("ba20ceeef5fca7ca11cdde36df8fcffaba9b461f0973dcfef05923cd11861905")
     );
     let identity = module.identity(module.functions[0].instance);
     let addresses = crate::address::code_groups(
@@ -366,7 +366,7 @@ fn f0 = n0 g0 {
         |group, _| {
             assert_eq!(
                 group.0.as_slice(),
-                hex("3440625f46a8efd2ef61df867c97729a8aff8714f3d1fe4fea6c6a8f8d9fc5b4"),
+                hex("dce328f28d5b220e5b430b067c2d005b1f582d648d62e7bc0c8a32a705083eaa"),
             )
         },
     )
@@ -374,11 +374,11 @@ fn f0 = n0 g0 {
     let address = addresses[&identity];
     assert_eq!(
         address.0.as_slice(),
-        hex("02a85e9eb307aa471d01344e7d74a9a956c281f52aec1f6e5ec2c87bbf477e76")
+        hex("82deee4814afe63f4abe89726f2800dee4236be108fc820829fc08372b7a9ba8")
     );
     assert_eq!(
         crate::code_revision(address).0.as_slice(),
-        hex("b34d667865a6589945b4c5f60c6d77efd510c2c76841a9b0616940ca7b705b0d")
+        hex("ac8358cefc667df115fb6ab43201a5f3ff444740e225eadba377262a732a59fb")
     );
     let widen = Identity::plain(DefPath::core("float.widen"));
     assert_eq!(
@@ -407,8 +407,8 @@ fn explicit_closure_tuples_preserve_published_identity() {
         "07000000000000006661696c757265",           // failure
         "090000000000000054656d702e64726f70",       // Temp.drop
         "00000000000000000000000000000000",         // no dictionaries or type arguments
-        "0100000000000000000000000100000000000000", // one value parameter, ptr p0
-        "00000000000000000000",                     // no results, dest, or never
+        "0100000000000000030000000000000000000000", // one parameter, borrow mut p0
+        "000000000000000000000000000000000000",     // no results, dest, anchors, or never
         "0000",                                     // no clone or codec hooks
         "0000000000000000",                         // zero referenced signatures
         "0100000000000000010000000100000000000000", // one referenced pointee: node t0

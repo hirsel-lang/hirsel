@@ -8,7 +8,7 @@
 //! item i0 = app@1/main/add                ; source items (debug identity)
 //! type t0 = "app@1/geo/Point"             ; declared types, canonical text
 //! static d0 = align 1 hex 6869            ; read-only data
-//! sig g0 = (i32, &view t0) -> (i32) dest t0 ; params: scalar, ptr or &mut/view/take tN
+//! sig g0 = (i32, &view t0) -> (i32) dest t0 ; params: scalar, own/borrow mut/borrow view pointer, or &mut/view/take tN
 //! sig g1 = (u64) -> never                 ; FORM v1: a function whose result is Never
 //! sig g2 = (&view t0) -> () dest view t0 in (0) ; a dest view anchored on params 0… (OWN-20)
 //! inst n0 = app@1/main/add [t0] []        ; instance row: definition, argument rows, dictionaries
@@ -162,6 +162,7 @@ fn fields(fs: &[hirsel_core_layout::Field]) -> String {
 }
 mod shape;
 use shape::shape;
+mod signature;
 
 fn list<T>(items: impl IntoIterator<Item = T>, f: impl Fn(T) -> String) -> String {
     items.into_iter().map(f).collect::<Vec<_>>().join(", ")
@@ -204,20 +205,7 @@ impl Printer {
             }
         }
         for (i, s) in m.signatures.iter().enumerate() {
-            let params = list(&s.params, |p| match p {
-                Param::Value(t) => ty(*t).into(),
-                Param::Address { place: p, loan } => format!("&{} {}", loan_word(*loan), place(*p)),
-            });
-            let results = if s.never {
-                "never".into()
-            } else {
-                format!("({})", list(&s.results, |t| ty(*t).into()))
-            };
-            let dest = match (s.dest, s.anchors.as_slice()) {
-                (None, _) => String::new(),
-                (Some(t), []) => format!(" dest t{}", t.0),
-                (Some(t), k) => format!(" dest view t{} in ({})", t.0, list(k, |k| k.to_string())),
-            };
+            let (params, results, dest) = signature::print(s);
             self.line(&format!("sig g{i} = ({params}) -> {results}{dest}"));
         }
         for (i, pt) in m.pointees.iter().enumerate() {
@@ -584,13 +572,23 @@ impl Printer {
                     }
                     Inst::FrameRefund { storage } => format!("frame_refund a{}", storage.0),
                     Inst::PromoteFrame { carrier } => format!("promote_frame a{}", carrier.0),
-                    Inst::Copy { to, from, len } => {
+                    Inst::Copy {
+                        to,
+                        from,
+                        len,
+                        transfer,
+                    } => {
                         let tail = match len {
                             CopyLen::Whole => "whole".to_string(),
                             CopyLen::Elements(n) => format!("elements {}", v(n)),
                             CopyLen::Bytes(n) => format!("bytes {}", v(n)),
                         };
-                        format!("copy a{}, a{}, {tail}", to.0, from.0)
+                        let transfer = match transfer {
+                            Transfer::Plain => "",
+                            Transfer::Move => " move",
+                            Transfer::Lend => " lend",
+                        };
+                        format!("copy a{}, a{}, {tail}{transfer}", to.0, from.0)
                     }
                     Inst::Move { to, from, len } => {
                         let tail = match len {
@@ -685,38 +683,25 @@ impl Printer {
                         ty,
                         fail: f,
                     } => format!("drop a{} t{}{}", address.0, ty.0, fail(*f)),
-                    Inst::Share { node, kind } => format!("share {} {}", v(node), kind.name()),
+                    Inst::Share { to, node, kind } => {
+                        format!("{} = share {} {}", def(*to), v(node), kind.name())
+                    }
                     Inst::Release { node, kind, ty } => {
                         format!("release {} {} t{}", v(node), kind.name(), ty.0)
                     }
                     Inst::TryUnwrap { result, node, kind } => {
                         format!("{} = try_unwrap {} {}", def(*result), v(node), kind.name())
                     }
-                    Inst::Mark {
-                        address,
-                        count,
-                        live,
-                        ty,
+                    Inst::SeqPush { carrier, from } => {
+                        format!("seq_push a{}, a{}", carrier.0, from.0)
                     }
-                    | Inst::Unmark {
-                        address,
-                        count,
-                        live,
-                        ty,
-                    } => {
-                        format!(
-                            "{} a{}, {}, {} : {}",
-                            if matches!(inst, Inst::Mark { .. }) {
-                                "mark"
-                            } else {
-                                "unmark"
-                            },
-                            address.0,
-                            v(count),
-                            if *live { "live" } else { "empty" },
-                            place(*ty)
-                        )
-                    }
+                    Inst::SeqPop { carrier, to } => format!("seq_pop a{}, a{}", carrier.0, to.0),
+                    Inst::SeqTruncate {
+                        carrier,
+                        to,
+                        fail: f,
+                    } => format!("seq_truncate a{}, {}{}", carrier.0, v(to), fail(*f)),
+                    Inst::Exchange { a, b } => format!("exchange a{}, a{}", a.0, b.0),
                 };
                 self.line(&format!("  {text}{}", anchor(b.inst_anchors[start + k])));
             }
@@ -1314,7 +1299,19 @@ impl BodyParser {
                 return Ok(if overlap {
                     Inst::Move { to, from, len }
                 } else {
-                    Inst::Copy { to, from, len }
+                    let transfer = if l.eat("move") {
+                        Transfer::Move
+                    } else if l.eat("lend") {
+                        Transfer::Lend
+                    } else {
+                        Transfer::Plain
+                    };
+                    Inst::Copy {
+                        to,
+                        from,
+                        len,
+                        transfer,
+                    }
                 });
             }
             Some("prefetch") => {
@@ -1460,33 +1457,29 @@ impl BodyParser {
                 l.next()?;
                 return Ok(Inst::LimitExit);
             }
-            Some(word @ ("mark" | "unmark")) => {
+            Some(op @ ("seq_push" | "seq_pop" | "exchange")) => {
                 l.next()?;
-                let address = AddressId(l.id('a')?);
+                let a = AddressId(l.id('a')?);
                 l.expect(",")?;
-                let count = l.value()?;
+                let b = AddressId(l.id('a')?);
+                return Ok(match op {
+                    "seq_push" => Inst::SeqPush {
+                        carrier: a,
+                        from: b,
+                    },
+                    "seq_pop" => Inst::SeqPop { carrier: a, to: b },
+                    _ => Inst::Exchange { a, b },
+                });
+            }
+            Some("seq_truncate") => {
+                l.next()?;
+                let carrier = AddressId(l.id('a')?);
                 l.expect(",")?;
-                let live = match l.next()? {
-                    "live" => true,
-                    "empty" => false,
-                    other => return Err(format!("`{word}` takes live or empty, not `{other}`")),
-                };
-                l.expect(":")?;
-                let ty = l.place()?;
-                return Ok(if word == "mark" {
-                    Inst::Mark {
-                        address,
-                        count,
-                        live,
-                        ty,
-                    }
-                } else {
-                    Inst::Unmark {
-                        address,
-                        count,
-                        live,
-                        ty,
-                    }
+                let to = l.value()?;
+                return Ok(Inst::SeqTruncate {
+                    carrier,
+                    to,
+                    fail: l.fail()?,
                 });
             }
             Some("drop") => {
@@ -1496,14 +1489,6 @@ impl BodyParser {
                     address,
                     ty: TypeId(l.id('t')?),
                     fail: l.fail()?,
-                });
-            }
-            Some("share") => {
-                l.next()?;
-                let node = l.value()?;
-                return Ok(Inst::Share {
-                    node,
-                    kind: counted(l)?,
                 });
             }
             Some("release") => {
@@ -1631,6 +1616,13 @@ impl BodyParser {
         } else if op == "region_open" {
             one(&defs)?;
             Inst::RegionOpen { result }
+        } else if op == "share" {
+            one(&defs)?;
+            Inst::Share {
+                to: result,
+                node: l.value()?,
+                kind: counted(l)?,
+            }
         } else if op == "try_unwrap" {
             one(&defs)?;
             Inst::TryUnwrap {
@@ -2075,56 +2067,9 @@ impl Parser {
                     let mut l = self.line().unwrap();
                     l.next()?;
                     expect_index(&mut l, 'g', n)?;
-                    let params = l.seq("(", ")", |l| {
-                        if l.eat("&") {
-                            let loan = if l.eat("mut") {
-                                Loan::Mut
-                            } else if l.eat("view") {
-                                Loan::View
-                            } else if l.eat("take") {
-                                Loan::Take
-                            } else {
-                                return Err("expected `mut`, `view` or `take` after `&`".into());
-                            };
-                            Ok(Param::Address {
-                                place: l.place()?,
-                                loan,
-                            })
-                        } else {
-                            Ok(Param::Value(l.ty()?))
-                        }
-                    })?;
-                    l.expect("->")?;
-                    let never = l.eat("never");
-                    let results = if never {
-                        Vec::new()
-                    } else {
-                        l.seq("(", ")", Line::ty)?
-                    };
-                    let (dest, anchors) = if l.eat("dest") {
-                        let view = l.eat("view");
-                        let dest = Some(TypeId(l.id('t')?));
-                        let anchors = if view {
-                            l.expect("in")?;
-                            l.seq("(", ")", |l| {
-                                let k = l.next()?;
-                                k.parse().map_err(|_| format!("bad anchor `{k}`"))
-                            })?
-                        } else {
-                            vec![]
-                        };
-                        (dest, anchors)
-                    } else {
-                        (None, vec![])
-                    };
+                    let sig = l.signature()?;
                     l.end()?;
-                    self.module.signatures.push(Signature {
-                        params,
-                        results,
-                        dest,
-                        anchors,
-                        never,
-                    });
+                    self.module.signatures.push(sig);
                 }
                 "pointee" => {
                     let n = index(self.module.pointees.len());

@@ -1,6 +1,15 @@
 use super::*;
 use hirsel_core_layout::{FieldTy, PtRef, RefVisit, Repr, SigRef, TypeRef};
 
+/// The parameters of function `f`'s signature, when it returns nothing, returns at
+/// all, and keeps no borrow: the shape of a finalizer or clone body.
+pub(super) fn unit_params(m: &Module, f: u32) -> Option<&[Param]> {
+    let f = m.functions.get(f as usize)?;
+    let s = m.signatures.get(f.signature.index())?;
+    let unit = s.dest.is_none() && s.results.is_empty() && s.anchors.is_empty() && !s.never;
+    unit.then_some(s.params.as_slice())
+}
+
 pub(super) fn check_signatures(
     m: &Module,
     scratch: &Debit<'_>,
@@ -152,13 +161,22 @@ pub(super) fn check_signatures(
                     place: PlaceTy::Value(Ty::Ptr(pt)),
                     ..
                 }
-                | Param::Value(Ty::Ptr(pt)) => check_pt(pt)?,
-                Param::Address { .. } | Param::Value(_) => {}
+                | Param::Own(pt)
+                | Param::Borrow { pt, .. } => check_pt(pt)?,
+                Param::Value(t) => need(!matches!(t, Ty::Ptr(_)), || {
+                    format!("g{i}: a pointer parameter states no mode")
+                })
+                .map_err(Error::Invalid)?,
+                Param::Address { .. } => {}
             }
         }
         for &r in &s.results {
-            if let Ty::Ptr(pt) = r {
-                check_pt(pt)?;
+            match r {
+                Result_::Own(pt) | Result_::Borrow(pt) => check_pt(pt)?,
+                Result_::Value(t) => need(!matches!(t, Ty::Ptr(_)), || {
+                    format!("g{i}: a pointer result states no mode")
+                })
+                .map_err(Error::Invalid)?,
             }
         }
         if let Some(t) = s.dest {
@@ -206,7 +224,8 @@ pub(super) fn check_signatures(
             if node < sig_count {
                 let s = &m.signatures[node];
                 for p in &s.params {
-                    if let Param::Value(Ty::Ptr(pt))
+                    if let Param::Own(pt)
+                    | Param::Borrow { pt, .. }
                     | Param::Address {
                         place: PlaceTy::Value(Ty::Ptr(pt)),
                         ..
@@ -216,7 +235,7 @@ pub(super) fn check_signatures(
                     }
                 }
                 for &r in &s.results {
-                    if let Ty::Ptr(pt) = r {
+                    if let Some(pt) = r.pt() {
                         edges.push(sig_count + pt.index());
                     }
                 }

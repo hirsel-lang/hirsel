@@ -72,13 +72,17 @@ impl FastReachState<'_, '_> {
                 self.visit_address(body, *address, bepoch, slots_seen, addrs_seen);
                 self.visit_type(ty.index(), false);
             }
-            Inst::Mark { address, ty, .. } | Inst::Unmark { address, ty, .. } => {
-                self.visit_address(body, *address, bepoch, slots_seen, addrs_seen);
-                match *ty {
-                    PlaceTy::Declared(ty) => self.visit_type(ty.index(), false),
-                    PlaceTy::Value(Ty::Ptr(pt)) => self.visit_pointee(pt.index(), false),
-                    PlaceTy::Value(_) => {}
-                }
+            Inst::SeqPush {
+                carrier: x,
+                from: y,
+            }
+            | Inst::SeqPop { carrier: x, to: y }
+            | Inst::Exchange { a: x, b: y } => {
+                self.visit_address(body, *x, bepoch, slots_seen, addrs_seen);
+                self.visit_address(body, *y, bepoch, slots_seen, addrs_seen);
+            }
+            Inst::SeqTruncate { carrier, .. } => {
+                self.visit_address(body, *carrier, bepoch, slots_seen, addrs_seen);
             }
             Inst::Closure { to, .. } => {
                 self.visit_address(body, *to, bepoch, slots_seen, addrs_seen);

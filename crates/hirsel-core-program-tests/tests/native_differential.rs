@@ -210,7 +210,7 @@ fn contract_agrees(contract: &mut ContractEval, generated: &differential::Progra
         );
         let outcome = match report.outcome {
             Outcome::Returned(values) => serde_json::json!({"kind":"returned", "values":
-                signature.results.iter().zip(values).map(|(&t, x)| eval::observed(t, x)).collect::<Vec<_>>()}),
+                signature.results.iter().zip(values).map(|(&t, x)| eval::observed(t.ty(), x)).collect::<Vec<_>>()}),
             Outcome::Failed(causes) => serde_json::json!({"kind":"failed", "causes":causes}),
             Outcome::Stopped(name) => serde_json::json!({"kind":"stopped", "name":name}),
         };

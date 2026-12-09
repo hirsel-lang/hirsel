@@ -240,6 +240,10 @@ pub(super) fn drop_glue(
                     pending.push((ty.index(), true));
                 }
                 Inst::Drop { ty, .. } => pending.push((ty.index(), false)),
+                // A cut row is dropped in place, as by `Inst::Drop`.
+                Inst::SeqTruncate { .. } => pending.extend(
+                    hirsel_core_ir::cut_row(&module.types, body, inst).map(|t| (t.index(), false)),
+                ),
                 Inst::Release { ty, .. } => pending.push((ty.index(), true)),
                 Inst::Call { call } => {
                     runtime_call_cleanup(body.calls[call.index()].callee, &mut values, &mut pending)

@@ -24,7 +24,10 @@ impl Inst {
                 | Callee::PackExport(_)
                 | Callee::Closure(_) => true,
             }),
-            Inst::Step { .. } | Inst::StackCheck { .. } | Inst::Drop { .. } => true,
+            Inst::Step { .. }
+            | Inst::StackCheck { .. }
+            | Inst::Drop { .. }
+            | Inst::SeqTruncate { .. } => true,
             _ => false,
         }
     }
@@ -38,7 +41,8 @@ impl Inst {
             | Inst::Binary { fail, .. }
             | Inst::Simd { fail, .. }
             | Inst::Address { fail, .. }
-            | Inst::Drop { fail, .. } => fail,
+            | Inst::Drop { fail, .. }
+            | Inst::SeqTruncate { fail, .. } => fail,
             Inst::Call { call } => b.calls.get(call.index()).and_then(|c| c.fail),
             _ => None,
         }

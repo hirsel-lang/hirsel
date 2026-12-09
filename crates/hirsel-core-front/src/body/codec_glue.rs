@@ -173,7 +173,10 @@ impl CodecOp {
             place: scalar_abi::mut_place(&module.types, ty),
             loan: Loan::Mut,
         };
-        let env = Param::Value(Ty::Ptr(env_pt));
+        let env = Param::Borrow {
+            pt: env_pt,
+            loan: Loan::View,
+        };
         let (params, dest) = match self {
             Self::Of => (vec![], Some(codec)),
             Self::Encode => (
@@ -312,10 +315,7 @@ pub fn derive(
         entry_tys.push(d.ptr_ty(Pointee::Place(PlaceTy::Declared(dest))));
     }
     for param in &place.params {
-        match *param {
-            Param::Value(t) => entry_tys.push(t),
-            Param::Address { place, .. } => entry_tys.push(d.ptr_ty(Pointee::Place(place))),
-        }
+        entry_tys.push(param.word(|place| d.ptr_ty(Pointee::Place(place))));
     }
     let mut c = Code::new(&entry_tys);
     let ps = c.body.blocks[0]
@@ -805,6 +805,7 @@ impl Derive<'_> {
                 to,
                 from,
                 len: CopyLen::Whole,
+                transfer: Transfer::Move,
             });
         }
         Self::returns(c);

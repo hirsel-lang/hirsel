@@ -13,8 +13,8 @@ pub(super) fn mutable_call_compares_byte_windows_of_one_record() {
         format!(
             r#"core v1
 type t0 = own "p@0/m/Frame" {{ bytes: array 4096 u8 }}
-sig g0 = (ptr(place t0)) -> ()
-sig g1 = (ptr(place u64), &mut u64) -> ()
+sig g0 = (borrow mut(place t0)) -> ()
+sig g1 = (borrow mut(place u64), &mut u64) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/park [] []
 fn f0 = n0 g0 {{
@@ -59,7 +59,7 @@ pub(super) fn mutable_call_keeps_a_field_inside_its_byte_window() {
             r#"core v1
 type t0 = own "p@0/m/Pair" {{ a: u64, b: u64 }}
 type t1 = own "p@0/m/Frame" {{ bytes: array 4096 u8 }}
-sig g0 = (ptr(place t1)) -> ()
+sig g0 = (borrow mut(place t1)) -> ()
 sig g1 = (&mut u64, &view u64) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/observe [] []
@@ -104,7 +104,7 @@ pub(super) fn mutable_call_follows_byte_windows_through_a_join() {
         format!(
             r#"core v1
 type t0 = own "p@0/m/Frame" {{ bytes: array 4096 u8 }}
-sig g0 = (ptr(place t0)) -> ()
+sig g0 = (borrow mut(place t0)) -> ()
 sig g1 = (&mut u64, &view u64) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/observe [] []
@@ -159,7 +159,7 @@ pub(super) fn a_dangling_view_spoils_only_its_byte_window() {
             r#"core v1
 type t0 = own "p@0/m/Pair" {{ a: u64, b: u64 }}
 type t1 = own "p@0/m/Frame" {{ bytes: array 4096 u8 }}
-sig g0 = (&mut t0, ptr(place t1)) -> ()
+sig g0 = (&mut t0, borrow mut(place t1)) -> ()
 sig g1 = (&view t0) -> () dest view t0 in (0)
 sig g2 = (&mut t0) -> ()
 inst n0 = p@0/m/f [] []
@@ -213,7 +213,7 @@ pub(super) fn mutable_call_tells_fields_of_one_homed_record_apart() {
             r#"core v1
 type t0 = own "p@0/m/Pair" {{ a: u64, b: u64 }}
 type t1 = own "p@0/m/Frame" {{ bytes: array 4096 u8 }}
-sig g0 = (ptr(place t1)) -> ()
+sig g0 = (borrow mut(place t1)) -> ()
 sig g1 = (&mut u64, &mut u64) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/swap [] []
@@ -250,7 +250,7 @@ pub(super) fn replacing_a_frame_view_ends_its_old_borrow() {
             r#"core v1
 type t0 = own "p@0/m/Row" {{ a: u64, b: u64, c: u64 }}
 type t1 = own "p@0/m/Frame" {{ bytes: array 4096 u8 }}
-sig g0 = (&mut t0, &view t0, ptr(place t1)) -> ()
+sig g0 = (&mut t0, &view t0, borrow mut(place t1)) -> ()
 sig g1 = (&view t0) -> () dest view t0 in (0)
 sig g2 = (&mut t0) -> ()
 inst n0 = p@0/m/resume [] []

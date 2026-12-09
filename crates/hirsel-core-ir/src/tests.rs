@@ -7,6 +7,7 @@ mod guard_kill;
 mod hostile;
 mod metering;
 mod own;
+mod own_modes;
 mod own_proof;
 mod own_remade_join;
 mod own_view;
@@ -196,7 +197,7 @@ fn slot_markers_follow_liveness_round_loops_joins_and_failure_edges() {
     ];
     for (case, body, scoped, ends) in cases {
         let text = format!(
-            "core v1\nsig g0 = (i32, i32) -> (i32)\nsig g1 = (i32, &mut i32) -> (i32)\nsig g2 = (ptr(token receiver), &mut i32) -> (bool)\nsig g3 = (i32, i32, ptr(token receiver)) -> (i32)\nsig g4 = (&view i32) -> (ptr(place i32))\ninst n0 = p@0/m/f [] []\n{}}}\nfn f1 = n0 g1 {{\nb0(v0: i32, v1: ptr(place i32)):\n  return v0\n}}\nfn f2 = n0 g4 {{\nb0(v0: ptr(place i32)):\n  return v0\n}}\n",
+            "core v1\nsig g0 = (i32, i32) -> (i32)\nsig g1 = (i32, &mut i32) -> (i32)\nsig g2 = (borrow mut(token receiver), &mut i32) -> (bool)\nsig g3 = (i32, i32, borrow mut(token receiver)) -> (i32)\nsig g4 = (&view i32) -> (own(place i32))\ninst n0 = p@0/m/f [] []\n{}}}\nfn f1 = n0 g1 {{\nb0(v0: i32, v1: ptr(place i32)):\n  return v0\n}}\nfn f2 = n0 g4 {{\nb0(v0: ptr(place i32)):\n  return v0\n}}\n",
             body.replacen("{\n", "{\n  slot s0 = i32\n  addr a0 = s0 : i32\n", 1)
         );
         let m = parse(&text).unwrap_or_else(|e| panic!("{case}: {e:?}"));
@@ -336,7 +337,7 @@ b4:
 
 #[test]
 fn well_formedness_rejects_producer_mistakes() {
-    let head = "core v1\ntype t0 = own \"Chain\" | End { } | Link { next: box t0 }\ntype t1 = own \"Holder\" { root: box t0 }\nsig g0 = (i32, i32) -> (i32)\nsig g1 = (u64) -> (ptr(token sender))\nsig g2 = (u64) -> never\nsig g3 = () -> (ptr(token causes))\nsig g4 = (&mut t0, &mut t0) -> ()\nsig g5 = (ptr(place u64)) -> ()\ninst n0 = p@0/m/f [] []\ninst n1 = p@0/m/stop [] []\ninst n2 = p@0/m/both [] []\ninst n3 = p@0/m/take_u64 [] []\nfn f0 = n0 g0 {\n";
+    let head = "core v1\ntype t0 = own \"Chain\" | End { } | Link { next: box t0 }\ntype t1 = own \"Holder\" { root: box t0 }\nsig g0 = (i32, i32) -> (i32)\nsig g1 = (u64) -> (own(token sender))\nsig g2 = (u64) -> never\nsig g3 = () -> (own(token causes))\nsig g4 = (&mut t0, &mut t0) -> ()\nsig g5 = (borrow mut(place u64)) -> ()\ninst n0 = p@0/m/f [] []\ninst n1 = p@0/m/stop [] []\ninst n2 = p@0/m/both [] []\ninst n3 = p@0/m/take_u64 [] []\nfn f0 = n0 g0 {\n";
     let tail = "fn f1 = n1 g2 extern\nfn f2 = n2 g4 extern\nfn f3 = n3 g5 extern\n";
     // s0 holds a box of a one-word Chain, allocated `size` bytes; `then` runs
     // while it is set.
@@ -352,7 +353,7 @@ fn well_formedness_rejects_producer_mistakes() {
     // field stores and finalizer then write past.
     let resource = |size: u64| {
         format!(
-            "core v1\ntype t0 = resource \"Res\" {{ id: u64 }}\nsig g0 = (u64) -> (ptr(node t0))\ninst n0 = p@0/m/mk [] []\nfn f0 = n0 g0 {{\n  addr a0 = v2 : t0\n  addr a1 = a0 field 0 : u64\nb0(v0: u64):\n  v1: u64 = const 40\n  v4: u64 = const {size}\n  v2: ptr(node t0), v3: u64 = alloc resource t0 grant 0 v4 align 8 charge v1\n  v5: ptr(node t0) = const 0x0\n  v6: bool = ne v2, v5\n  branch v6, b1, b2\nb1:\n  address a0\n  address a1\n  store a1, v0\n  return v2\nb2:\n  raise unwrap\n}}\n"
+            "core v1\ntype t0 = resource \"Res\" {{ id: u64 }}\nsig g0 = (u64) -> (own(node t0))\ninst n0 = p@0/m/mk [] []\nfn f0 = n0 g0 {{\n  addr a0 = v2 : t0\n  addr a1 = a0 field 0 : u64\nb0(v0: u64):\n  v1: u64 = const 40\n  v4: u64 = const {size}\n  v2: ptr(node t0), v3: u64 = alloc resource t0 grant 0 v4 align 8 charge v1\n  v5: ptr(node t0) = const 0x0\n  v6: bool = ne v2, v5\n  branch v6, b1, b2\nb1:\n  address a0\n  address a1\n  store a1, v0\n  return v2\nb2:\n  raise unwrap\n}}\n"
         )
     };
     wf::module(&parse(&resource(8)).unwrap())
@@ -364,7 +365,7 @@ fn well_formedness_rejects_producer_mistakes() {
     // carrier is refused (slice 4), and a bare field step names the whole carrier.
     let carrier_read = "core v1
 type t0 = own \"String\" { bytes: seq u8 }
-sig g0 = (&view t0) -> (ptr(storage seq u8))
+sig g0 = (&view t0) -> (own(storage seq u8))
 inst n0 = p@0/m/s [] []
 fn f0 = n0 g0 {
   addr a0 = v0 field 0 seq data : ptr(storage seq u8)
@@ -418,7 +419,7 @@ b0:
   carrier a0 empty
   carrier a1 empty
   v0: u64 = const 8
-  copy a1, a2, bytes v0
+  copy a1, a2, bytes v0 move
   dead s1
   dead s0
   return
@@ -624,7 +625,7 @@ b0:
         ),
         // Bug (provenance 4): a 4096-byte `bytes` copy into a 1-byte `u8` slot.
         (
-            "slot s0 = u8\nslot s1 = u8\naddr a0 = s0 : u8\naddr a1 = s1 : u8\nb0(v0: i32, v1: i32):\n  live s0\n  live s1\n  address a0\n  address a1\n  v2: u8 = const 1\n  store a1, v2\n  v3: u64 = const 4096\n  copy a0, a1, bytes v3\n  dead s1\n  dead s0\n  return v0\n}\n",
+            "slot s0 = u8\nslot s1 = u8\naddr a0 = s0 : u8\naddr a1 = s1 : u8\nb0(v0: i32, v1: i32):\n  live s0\n  live s1\n  address a0\n  address a1\n  v2: u8 = const 1\n  store a1, v2\n  v3: u64 = const 4096\n  copy a0, a1, bytes v3 move\n  dead s1\n  dead s0\n  return v0\n}\n",
             "copy longer than its place",
         ),
         // Bug (provenance 4): `case_field 1` where the variant is known to be case 0.
@@ -661,7 +662,8 @@ b0:
     let err = wf::module(&parse(dup_sigs).unwrap()).expect_err("duplicate signature rows");
     assert!(err.contains("duplicate signature rows"), "{err}");
     // Bug (provenance 3b): a row names a signature that is not there.
-    let oob_sig = "core v1\ntype t0 = own \"F\" { f: fn g9 }\nsig g0 = (ptr(token env)) -> ()\n";
+    let oob_sig =
+        "core v1\ntype t0 = own \"F\" { f: fn g9 }\nsig g0 = (borrow view(token env)) -> ()\n";
     let err = wf::module(&parse(oob_sig).unwrap()).expect_err("out-of-range signature ref");
     assert!(err.contains("unknown signature"), "{err}");
     // Bug (provenance 3c): duplicate pointee rows.
@@ -669,12 +671,11 @@ b0:
     let err = wf::module(&parse(dup_pts).unwrap()).expect_err("duplicate pointee rows");
     assert!(err.contains("duplicate pointee rows"), "{err}");
     // Bug (provenance 3c): pointee/signature cycle.
-    let pt_cycle = "core v1\nsig g0 = (ptr p0) -> ()\npointee p0 = fn g0\n";
+    let pt_cycle = "core v1\nsig g0 = (borrow mut p0) -> ()\npointee p0 = fn g0\n";
     let err = wf::module(&parse(pt_cycle).unwrap()).expect_err("pointee/signature cycle");
     assert!(err.contains("cycle"), "{err}");
     // Bug (provenance 3c): Static pointee in a signature.
-    let static_sig =
-        "core v1\nstatic d0 = align 1 hex 01\nsig g0 = (ptr p0) -> ()\npointee p0 = static d0\n";
+    let static_sig = "core v1\nstatic d0 = align 1 hex 01\nsig g0 = (borrow mut p0) -> ()\npointee p0 = static d0\n";
     let err = wf::module(&parse(static_sig).unwrap()).expect_err("static pointee in sig");
     assert!(err.contains("static pointee"), "{err}");
     // Bug (provenance 3c): FieldTy::Ptr in a non-scoped row.
@@ -686,8 +687,8 @@ b0:
 type t0 = own \"EnvA\" { x: u64 }
 type t1 = own \"EnvB\" { y: u64 }
 type t2 = own \"Cl\" { f: ownfn g0 }
-sig g0 = (ptr(token env)) -> ()
-sig g1 = (ptr(env t0)) -> ()
+sig g0 = (borrow view(token env)) -> ()
+sig g1 = (borrow view(env t0)) -> ()
 sig g2 = () -> ()
 inst n0 = p@0/m/main [] []
 inst n1 = p@0/m/body [] []
@@ -710,8 +711,8 @@ fn f1 = n1 g1 extern
     let bad_ownfn_place = "core v1
 type t0 = scoped \"EnvS\" { x: u64 }
 type t1 = own \"Cl\" { f: ownfn g0 }
-sig g0 = (ptr(token env)) -> ()
-sig g1 = (ptr(place t0)) -> ()
+sig g0 = (borrow view(token env)) -> ()
+sig g1 = (borrow view(place t0)) -> ()
 sig g2 = () -> ()
 inst n0 = p@0/m/main [] []
 inst n1 = p@0/m/body [] []
@@ -864,29 +865,19 @@ fn coreir_data_crates_depend_only_on_neutral_crates() {
     }
 }
 
-/// Bug: a producer other than core's kernels emits `mark` or gives an own row a
-/// finalizer, so a user type gets cleanup that bypasses its recipe.
+/// Bug: a producer other than core's kernels gives an own row a finalizer, so a
+/// user type gets cleanup that bypasses its recipe.
 #[test]
-fn only_core_marks_slots_and_finalizes_own_rows() {
+fn only_core_finalizes_own_rows() {
     let kernel = include_str!("../samples/kernel.core");
     let m = load("kernel", kernel);
     wf::module(&m).expect("core's kernels are well formed");
     for (edits, why) in [
         (
             &[(
-                "inst n2 = core@1/deque/push_back",
-                "inst n2 = samples@0/deque/push_back",
+                "inst n1 = core@1/deque/Deque.drop",
+                "inst n1 = samples@0/deque/Deque.drop",
             )][..],
-            "only core's slot kernels emit `mark`",
-        ),
-        (
-            &[
-                ("own \"Deque[Res]\" drop f1", "own \"Deque[Res]\" drop f3"),
-                (
-                    "inst n3 = core@1/deque/pop_front",
-                    "inst n3 = samples@0/deque/pop_front",
-                ),
-            ][..],
             "only core declares a finalizer",
         ),
         // An own row's finalizer runs where nothing can resume a failure, so it may
@@ -1085,7 +1076,7 @@ b0(v0: u64):
 fn injected_native_entry_failure_reaches_direct_callers() {
     let mut module = text::parse(
         "core v1
-sig g0 = (ptr(token env)) -> ()
+sig g0 = (borrow view(token env)) -> ()
 inst n0 = store@1/store/teardown_hook [] []
 inst n1 = test@0/status/call_hook [] []
 fn f0 = n0 g0 {
@@ -1122,8 +1113,8 @@ type t3 = own "FinalizedSequence" { items: seq t2 }
 type t4 = own "HeldValue" { handle: held }
 type t5 = own "UnknownClosure" { callback: ownfn g1 }
 type t6 = own "store@1/store/Db" { items: seq u8 }
-sig g0 = (ptr(node t2)) -> ()
-sig g1 = (ptr(token env)) -> ()
+sig g0 = (borrow mut(node t2)) -> ()
+sig g1 = (borrow view(token env)) -> ()
 inst n0 = test@0/status/finalize [] []
 fn f0 = n0 g0 {
 b0(v0: ptr(node t2)):

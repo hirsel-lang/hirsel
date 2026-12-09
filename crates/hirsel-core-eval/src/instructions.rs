@@ -540,7 +540,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 let blk = &mut self.mem[split(slots[slot.index()]).0];
                 blk.bytes.clear();
                 blk.bytes.resize(size, 0);
-                blk.marks.clear();
                 blk.live = true;
             }
             // The record stays in the table until the activation ends, so a
@@ -550,7 +549,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 let blk = &mut self.mem[split(slots[slot.index()]).0];
                 blk.live = false;
                 blk.bytes.clear();
-                blk.marks.clear();
             }
             Inst::UpdateMask {
                 result,
@@ -682,11 +680,9 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         let charge = std::mem::take(&mut slot.charge);
                         let payer = slot.limit.take();
                         let class = slot.class.take();
-                        let marks = std::mem::take(&mut slot.marks);
                         let data = self.try_block(size, payer, charge, None)?;
                         let heap = &mut self.mem[split(data).0];
                         heap.class = class;
-                        heap.marks = marks;
                         self.copy_bytes(old, data, bytes);
                         self.store(at, 8, data);
                     }
@@ -756,12 +752,11 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             }
             Inst::Drop { address, ty, .. } => {
                 let at = places[address.index()].0;
-                self.drop_marked(at, self.held(TypeRef(ty.0)) as usize);
                 if self.clean(t, cleanup::CleanupWork::value(at, TypeRef(ty.0)))? {
                     return Err(Stop::Chained);
                 }
             }
-            Inst::Copy { to, from, len } => {
+            Inst::Copy { to, from, len, .. } => {
                 let bytes = match len {
                     CopyLen::Whole => self.place_size(b.addresses[to.index()].ty),
                     CopyLen::Elements(n) => {
@@ -780,7 +775,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 self.touch(to, places[to.index()].0, n, true);
                 work_tally::bytes(n as u64);
                 let (f, t) = (places[from.index()].0, places[to.index()].0);
-                self.read_marked(f, n);
                 // The whole source is read before the target is written: the
                 // ranges may overlap.
                 self.copy_bytes(f, t, n);
@@ -801,7 +795,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 self.touch(to, places[to.index()].0, n, true);
                 let f = places[from.index()].0;
                 work_tally::bytes(n as u64);
-                self.read_marked(f, n);
                 // Read the whole source first, so an overlapping target sees the old bytes.
                 self.copy_bytes(f, places[to.index()].0, n);
             }
@@ -867,18 +860,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         let nb = split(p).0;
                         self.mem[nb].class =
                             Some(cleanup_class(&self.m.types, &self.recipes, &edge));
-                        // The elements move with their liveness shadow (crate docs, "Slot
-                        // kernels"); what the old block marks past them is still its own.
                         self.copy_bytes(old, p, bytes as usize);
-                        let shadow: Vec<_> = self.mem[ob]
-                            .marks
-                            .range(..bytes as usize)
-                            .map(|(&o, &m)| (o, m))
-                            .collect();
-                        for (o, m) in shadow {
-                            self.mem[ob].marks.remove(&o);
-                            self.mem[nb].marks.insert(o, m);
-                        }
                         // The carrier takes the new block before the old one's refund.
                         self.store(at, 8, p);
                         self.store(at + 16, 8, new_cap);
@@ -887,8 +869,18 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     }
                 }
             }
-            Inst::Share { node, kind } => {
+            Inst::SeqPush { .. } | Inst::SeqPop { .. } | Inst::Exchange { .. } => {
+                self.closed(b, places, inst)
+            }
+            Inst::SeqTruncate { carrier, to, .. } => {
+                let cut = self.truncate(b, vals, places, carrier, to);
+                if self.clean(t, cleanup::CleanupWork::cut(cut))? {
+                    return Err(Stop::Chained);
+                }
+            }
+            Inst::Share { to, node, kind } => {
                 self.share_counted(vals[node.index()], kind);
+                vals[to.index()] = vals[node.index()];
             }
             Inst::Release { node, ty, kind } => {
                 self.kind(vals[node.index()], kind);
@@ -896,28 +888,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     t,
                     cleanup::CleanupWork::release(vals[node.index()], TypeRef(ty.0), false),
                 )?;
-            }
-            Inst::Mark {
-                address,
-                count,
-                live,
-                ty,
-            } => {
-                let size = self.place_size(ty);
-                for k in 0..vals[count.index()] {
-                    self.mark(places[address.index()].0 + k * size, live, size as usize);
-                }
-            }
-            Inst::Unmark {
-                address,
-                count,
-                live,
-                ty,
-            } => {
-                let size = self.place_size(ty);
-                for k in 0..vals[count.index()] {
-                    self.unmark(places[address.index()].0 + k * size, live, size as usize);
-                }
             }
             Inst::TryUnwrap { result, node, kind } => {
                 self.kind(vals[node.index()], kind);

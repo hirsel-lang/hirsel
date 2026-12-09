@@ -62,7 +62,8 @@ impl Return {
         layouts: &CallLayouts,
         has_status: bool,
     ) -> Self {
-        Self::core_record(target, &sig.results, layouts.result(sig), has_status)
+        let results: Vec<Ty> = sig.results.iter().map(|r| r.ty()).collect();
+        Self::core_record(target, &results, layouts.result(sig), has_status)
     }
 
     /// The convention a body's own symbol and its direct callers share: the
@@ -185,6 +186,7 @@ impl Return {
             }
             params.push(match p {
                 Param::Value(t) => self.value_parameter(*t),
+                Param::Own(pt) | Param::Borrow { pt, .. } => self.value_parameter(Ty::Ptr(*pt)),
                 Param::Address { loan, place } if facts => Parameter {
                     // Every `noalias` place, this one and the destination, is
                     // also `nofree`: it is the caller's and outlives the call,

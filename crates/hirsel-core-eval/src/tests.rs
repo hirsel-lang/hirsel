@@ -192,7 +192,7 @@ fn staged_compiler_socket_operations_refuse_in_the_evaluator() {
     let source = r#"core v1
 type t0 = own "Bytes" { data: seq u8 }
 sig g0 = (u64) -> (u64, u8, u32, u64)
-sig g1 = (u64, u64, ptr(place t0), ptr(place t0)) -> (u64, u8, u32, u64)
+sig g1 = (u64, u64, borrow view(place t0), borrow view(place t0)) -> (u64, u8, u32, u64)
 inst n0 = app@1/main/pair [] []
 inst n1 = app@1/main/check [] []
 fn f0 = n0 g0 {
@@ -326,9 +326,11 @@ fn samples_behave_as_derived_by_hand() {
                 .split(',')
                 .filter(|a| !a.trim().is_empty())
                 .zip(&sig.params)
-                .map(|(a, p)| match p {
-                    Param::Value(t) => eval::scalar(*t, a.trim()),
-                    Param::Address { .. } => panic!("by-address arguments are FORM v1"),
+                .map(|(a, p)| {
+                    eval::scalar(
+                        p.word(|_| panic!("by-address arguments are FORM v1")),
+                        a.trim(),
+                    )
                 })
                 .collect();
             if let Some(head) = head.trim().strip_prefix("constant") {
@@ -451,7 +453,7 @@ fn samples_behave_as_derived_by_hand() {
 
 /// A run line's expected outcome: `fail Cause, ...`, `stop Name` (named for the
 /// run's kind by `stop`) or results of `types`.
-fn outcome<S>(types: &[Ty], expected: &str, stop: impl Fn(&str) -> S) -> eval::Outcome<S> {
+fn outcome<S>(types: &[Result_], expected: &str, stop: impl Fn(&str) -> S) -> eval::Outcome<S> {
     match expected.trim() {
         e if e.starts_with("stop") => eval::Outcome::Stopped(stop(e["stop".len()..].trim())),
         e if e.starts_with("fail") => eval::Outcome::Failed(
@@ -464,7 +466,7 @@ fn outcome<S>(types: &[Ty], expected: &str, stop: impl Fn(&str) -> S) -> eval::O
         e => eval::Outcome::Returned(
             e.split(',')
                 .zip(types)
-                .map(|(v, t)| eval::scalar(*t, v.trim()))
+                .map(|(v, t)| eval::scalar(t.ty(), v.trim()))
                 .collect(),
         ),
     }
@@ -549,84 +551,6 @@ fn allocation_overflow_refuses_at_maximum_limit() {
     }
 }
 
-/// Bug: the evaluator lets a slot kernel's mistake through (a double take, a put
-/// that overwrites a live value, a read of a slot already taken, storage freed with
-/// a value still in it), so a kernel that leaks or double-drops passes every run.
-/// Each case is a one-line change to a correct body, with the stop it must cause.
-#[test]
-fn slot_marks_stop_kernel_mistakes() {
-    let head = "core v1\nsig g0 = () -> ()\ninst n0 = core@1/m/k [] []\nfn f0 = n0 g0 {\n  addr a0 = v1 : u64\nb0:\n  v0: u64 = const 8\n  v3: u64 = const 1\n  v1: ptr(storage seq u64), v2: u64 = alloc for seq u64 capacity v3 align 8 charge v0\n  address a0\n";
-    let run = |body: &str| {
-        let m = parse(&format!("{head}{body}  free v1 charge v0\n  return\n}}\n")).unwrap();
-        wf::module(&m).unwrap();
-        std::panic::catch_unwind(|| eval::run(&m, FuncId(0), &[], u64::MAX))
-            .err()
-            .map(|e| {
-                e.downcast::<String>()
-                    .map_or_else(|_| String::new(), |s| *s)
-            })
-    };
-    let ok = "  store a0, v0\n  mark a0, v3, live : u64\n  v4: u64 = read a0\n  mark a0, v3, empty : u64\n";
-    assert_eq!(run(ok), None, "the base case runs");
-    for (body, stop) in [
-        (
-            "  mark a0, v3, live : u64\n  mark a0, v3, empty : u64\n  mark a0, v3, empty : u64\n",
-            "take of the empty slot",
-        ),
-        (
-            "  mark a0, v3, live : u64\n  mark a0, v3, live : u64\n  mark a0, v3, empty : u64\n",
-            "put over the live slot",
-        ),
-        (
-            "  mark a0, v3, live : u64\n  mark a0, v3, empty : u64\n  v4: u64 = read a0\n",
-            "read of the empty slot",
-        ),
-        (
-            "  mark a0, v3, live : u64\n",
-            "free of a block whose slot at +0 is live",
-        ),
-        // A kernel hands a hole back to ordinary storage as a value.
-        (
-            "  mark a0, v3, live : u64\n  mark a0, v3, empty : u64\n  unmark a0, v3, live : u64\n",
-            "unmark live of the empty slot",
-        ),
-        // A kernel hands storage back with a value it claims it took.
-        (
-            "  store a0, v0\n  mark a0, v3, live : u64\n  unmark a0, v3, empty : u64\n",
-            "unmark empty of the live slot",
-        ),
-    ] {
-        let got = run(body).unwrap_or_else(|| panic!("`{stop}` ran to its end"));
-        assert!(got.contains(stop), "expected `{stop}`, got `{got}`");
-    }
-    // Bug: `unmark` leaves the shadow behind, so ordinary use of handed-back storage
-    // stops: a free of a slot handed back live, a read of one handed back empty and
-    // refilled. A slot never marked passes either way.
-    for body in [
-        "  store a0, v0\n  mark a0, v3, live : u64\n  unmark a0, v3, live : u64\n",
-        "  mark a0, v3, live : u64\n  mark a0, v3, empty : u64\n  unmark a0, v3, empty : u64\n  store a0, v0\n  v4: u64 = read a0\n",
-        "  store a0, v0\n  unmark a0, v3, live : u64\n  unmark a0, v3, empty : u64\n",
-    ] {
-        assert_eq!(run(body), None, "{body}");
-    }
-    // Bug: a body outside core's kernels unmarks a slot.
-    let user = head.replace("core@1/m/k", "p@0/m/k");
-    let m = parse(&format!(
-        "{user}  unmark a0, v3, live : u64\n  free v1 charge v0\n  return\n}}\n"
-    ))
-    .unwrap();
-    let err = wf::module(&m).expect_err("a user body unmarks");
-    assert!(err.contains("only core's slot kernels"), "{err}");
-    // Bug: zero-size slots share one address, so shadowing them by address calls
-    // a put into slot 1 a put over slot 0. They have no storage and no shadow.
-    let unit = parse(
-        "core v1\ntype t0 = own \"Unit\" { }\nsig g0 = () -> ()\ninst n0 = core@1/m/k [] []\nfn f0 = n0 g0 {\n  addr a0 = v1 index v3 : t0\n  addr a1 = v1 index v4 : t0\nb0:\n  v0: u64 = const 8\n  v1: ptr(storage seq t0), v2: u64 = alloc for seq t0 capacity v0 align 8 charge v0\n  v3: u64 = const 0\n  v4: u64 = const 1\n  address a0\n  address a1\n  mark a0, v4, live : t0\n  mark a1, v4, live : t0\n  mark a0, v4, empty : t0\n  mark a1, v4, empty : t0\n  free v1 charge v0\n  return\n}\n",
-    )
-    .unwrap();
-    wf::module(&unit).unwrap();
-    eval::run(&unit, FuncId(0), &[], u64::MAX);
-}
-
 /// `grow` replaces a carrier's owned block (crate docs, "Growth"). A list of
 /// u64 with length 1 and capacity 2 (16 bytes, element 42) grows to capacity 4
 /// (32 bytes); the hand-derived results are the element, then the room.
@@ -692,26 +616,9 @@ fn a_grow_moves_its_carrier_or_stops() {
         ),
         // Bug: capacity 0 (empty, or static bytes) owns no storage to replace.
         ("  store a2, v1\n", grow, "", "capacity 0"),
-        // Bug: the liveness shadow stays with the old block, so the moved live
-        // slot reads as empty in the new one and the old one frees a live slot.
-        (
-            "  mark a4, v6, live : u64\n",
-            grow,
-            "  mark a5, v6, empty : u64\n  unmark a5, v6, empty : u64\n  store a5, v8\n",
-            "",
-        ),
     ] {
-        let got = run(&module(pre, grow, post), u64::MAX);
-        if stop.is_empty() {
-            assert_eq!(
-                got,
-                Ok((eval::Outcome::Returned(vec![42, 0]), 0)),
-                "{pre}{post}"
-            );
-        } else {
-            let err = got.expect_err(stop);
-            assert!(err.contains(stop), "expected `{stop}`, got `{err}`");
-        }
+        let err = run(&module(pre, grow, post), u64::MAX).expect_err(stop);
+        assert!(err.contains(stop), "expected `{stop}`, got `{err}`");
     }
     // Bug: a grow of a place that is not a sequence carrier (an element) would
     // read its words as a carrier's.
@@ -787,7 +694,7 @@ fn an_alloc_names_the_edge_that_cleans_it() {
 fn a_frame_slot_ends_with_its_activation() {
     let m = load(
         "frame",
-        "core v1\nsig g0 = () -> (u64)\nsig g1 = () -> (ptr(place u64))\ninst n0 = p@0/m/main [] []\ninst n1 = p@0/m/leak [] []\nfn f0 = n0 g0 {\n  addr a0 = v0 : u64\nb0:\n  v0: ptr(place u64) = call f1 g1 ()\n  address a0\n  v1: u64 = read a0\n  return v1\n}\nfn f1 = n1 g1 {\n  slot s0 = u64\n  addr a0 = s0 : u64\nb0:\n  live s0\n  v0: u64 = const 7\n  address a0\n  store a0, v0\n  v1: ptr(place u64) = pointer a0\n  return v1\n}\n",
+        "core v1\nsig g0 = () -> (u64)\nsig g1 = () -> (own(place u64))\ninst n0 = p@0/m/main [] []\ninst n1 = p@0/m/leak [] []\nfn f0 = n0 g0 {\n  addr a0 = v0 : u64\nb0:\n  v0: ptr(place u64) = call f1 g1 ()\n  address a0\n  v1: u64 = read a0\n  return v1\n}\nfn f1 = n1 g1 {\n  slot s0 = u64\n  addr a0 = s0 : u64\nb0:\n  live s0\n  v0: u64 = const 7\n  address a0\n  store a0, v0\n  v1: ptr(place u64) = pointer a0\n  return v1\n}\n",
     );
     let err = wf::module(&m).expect_err("a frame pointer cannot escape by return");
     assert!(
@@ -872,9 +779,9 @@ core v1
 type t0 = own "In" { n: u64 }
 type t1 = own "Out" { n: u64 }
 sig g0 = (u64) -> (u64)
-sig g1 = (ptr(token env), &take t0) -> () dest t1
-sig g2 = (u64, &take t0, ptr(fn g1), u64) -> (ptr(token task), u64)
-sig g3 = (ptr(token task), &mut t1) -> (u8, ptr(token causes))
+sig g1 = (borrow view(token env), &take t0) -> () dest t1
+sig g2 = (u64, &take t0, borrow view(fn g1), u64) -> (own(token task), u64)
+sig g3 = (borrow view(token task), &mut t1) -> (u8, own(token causes))
 inst n0 = app@1/stack/main [] []
 inst n1 = app@1/stack/worker [] []
 inst n2 = app@1/stack/recurse [] []

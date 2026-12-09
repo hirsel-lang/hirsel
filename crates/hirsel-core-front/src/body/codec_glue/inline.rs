@@ -308,6 +308,7 @@ impl Derive<'_> {
                     to,
                     from,
                     len: CopyLen::Whole,
+                    transfer: Transfer::Move,
                 });
             }
             Ok(())
@@ -329,6 +330,7 @@ impl Derive<'_> {
             to,
             from,
             len: CopyLen::Whole,
+            transfer: Transfer::Move,
         });
     }
 }

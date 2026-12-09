@@ -41,7 +41,10 @@ pub(super) fn program(modules: &[&Module]) -> Program {
 /// stub as a pointer: indirect callables and stored vectors use this memory ABI,
 /// and a `FunctionRef` names the stub.
 pub(super) fn has_stub(signature: &Signature) -> bool {
-    !signature.results.iter().any(|t| matches!(t, Ty::Vector(_)))
+    !signature
+        .results
+        .iter()
+        .any(|r| matches!(r.ty(), Ty::Vector(_)))
         && !signature
             .params
             .iter()

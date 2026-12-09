@@ -232,9 +232,16 @@ fn runtime_probes() -> Module {
                     hirsel_core_ir::RtParam::Address { place, loan } => {
                         Param::Address { place, loan }
                     }
+                    hirsel_core_ir::RtParam::Own(_) => Param::Own(probe_pt),
+                    hirsel_core_ir::RtParam::Borrow { loan, .. } => {
+                        Param::Borrow { pt: probe_pt, loan }
+                    }
                 })
                 .collect(),
-            desc.results.into_iter().map(materialize_ty).collect(),
+            desc.results
+                .into_iter()
+                .map(|t| hirsel_core_ir::Result_::carried(materialize_ty(t)))
+                .collect(),
             None,
         );
         let signature = SigId(module.signatures.len() as u32);
@@ -242,8 +249,8 @@ fn runtime_probes() -> Module {
         let args = sig.params.iter().enumerate().map(|(index, param)| {
             let value = ValueId(body.values.len() as u32);
             match *param {
-                Param::Value(ty) => {
-                    body.values.push(ty);
+                Param::Value(_) | Param::Own(_) | Param::Borrow { .. } => {
+                    body.values.push(param.word(|_| probe_ptr));
                     if index == 2 && matches!(op, RtOp::SpawnUnit { .. }) {
                         body.insts.push(Inst::FunctionRef {
                             result: value,
@@ -274,7 +281,7 @@ fn runtime_probes() -> Module {
             (0..body.values.len() as u32).map(ValueId),
         );
         let first_result = body.values.len() as u32;
-        body.values.extend_from_slice(&sig.results);
+        body.values.extend(sig.results.iter().map(|r| r.ty()));
         let results = PoolRange::push(
             &mut body.pools.values,
             (first_result..body.values.len() as u32).map(ValueId),

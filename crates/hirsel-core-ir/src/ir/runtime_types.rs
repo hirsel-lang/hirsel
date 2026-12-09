@@ -1,12 +1,18 @@
 use super::{
-    HostOp, Loan, Module, Param, PlaceTy, Pointee, Scalar, SigId, Signature, TokenKind, Ty, TypeId,
-    Vector,
+    HostOp, Loan, Module, Param, PlaceTy, Pointee, Result_, Scalar, SigId, Signature, TokenKind,
+    Ty, TypeId, Vector,
 };
 use hirsel_core_layout::{Body as ShapeBody, FieldTy, Handle, Repr, TypeRef};
 mod binding;
 mod carriers;
 mod fails;
+mod rows;
 mod wait;
+use rows::{
+    is_byte_carrier_row, is_cause_row, is_flow_record, is_static_strings_row, latest_arc_target,
+    plain_place_size,
+};
+pub(crate) use rows::{is_plain_field, is_plain_place, is_plain_row};
 pub use wait::Wait;
 
 /// One pointer predicate in a closed [`RtSig`] descriptor (COREIR-POINTER-PROVENANCE §3.10).
@@ -83,10 +89,66 @@ pub enum RtTy {
     Ptr(RtPtr),
 }
 
+/// A runtime operation's operand, stated as a [`Param`] is: a pointer operand says
+/// whether the operation takes its ownership or borrows it for the call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum RtParam {
+    /// A scalar or vector word; never a pointer.
     Value(RtTy),
-    Address { place: PlaceTy, loan: Loan },
+    Address {
+        place: PlaceTy,
+        loan: Loan,
+    },
+    Own(RtPtr),
+    Borrow {
+        ptr: RtPtr,
+        loan: Loan,
+    },
+}
+
+impl RtParam {
+    /// A word operand: a scalar or vector by value, or a pointer borrowed for the
+    /// call, `mut` for an output place and `view` otherwise.
+    pub const fn word(t: RtTy) -> Self {
+        match t {
+            RtTy::Ptr(ptr) => Self::Borrow {
+                ptr,
+                loan: match ptr {
+                    RtPtr::PlainMut(_)
+                    | RtPtr::Place(_)
+                    | RtPtr::ZeroBytesStorage
+                    | RtPtr::OutPackHandle => Loan::Mut,
+                    _ => Loan::View,
+                },
+            },
+            t => Self::Value(t),
+        }
+    }
+    /// A pointer operand the operation writes through.
+    const fn out(t: RtTy) -> Self {
+        match t {
+            RtTy::Ptr(ptr) => Self::Borrow {
+                ptr,
+                loan: Loan::Mut,
+            },
+            _ => panic!("a written operand is a pointer"),
+        }
+    }
+    /// A pointer operand whose ownership the operation takes.
+    const fn own(t: RtTy) -> Self {
+        match t {
+            RtTy::Ptr(ptr) => Self::Own(ptr),
+            _ => panic!("an owned operand is a pointer"),
+        }
+    }
+    /// The word an argument for this operand passes, or `None` for an address.
+    pub const fn value(self) -> Option<RtTy> {
+        match self {
+            Self::Value(t) => Some(t),
+            Self::Own(ptr) | Self::Borrow { ptr, .. } => Some(RtTy::Ptr(ptr)),
+            Self::Address { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -569,7 +631,7 @@ impl RtOp {
     /// `value` is the opened `HostFile`, the bytes read, the lock taken (1) or the
     /// new `Dir`, and `written` the bytes written.
     pub fn descriptor(self) -> RtSig {
-        use RtParam::Value as V;
+        let w = RtParam::word;
         let take = |ty| RtParam::Address {
             place: PlaceTy::Declared(ty),
             loan: Loan::Take,
@@ -604,175 +666,181 @@ impl RtOp {
         let (params, results) = match self {
             RtOp::Spawn { x, r } => (
                 vec![
-                    V(u64_),
+                    w(u64_),
                     take(x),
-                    V(RtTy::Ptr(RtPtr::SpawnFn {
+                    w(RtTy::Ptr(RtPtr::SpawnFn {
                         x,
                         r,
                         with_env: true,
                     })),
-                    V(u64_),
+                    w(u64_),
                 ],
                 vec![task, u64_],
             ),
-            RtOp::Join { r } | RtOp::TryJoin { r } => (vec![V(task), out(r)], vec![u8_, causes]),
-            RtOp::Cancel => (vec![V(task)], vec![]),
-            RtOp::Widen => (vec![V(task), V(u64_)], vec![u64_, u64_]),
-            RtOp::GiveBack => (vec![V(u64_)], vec![u64_, u64_]),
+            RtOp::Join { r } | RtOp::TryJoin { r } => (vec![w(task), out(r)], vec![u8_, causes]),
+            RtOp::Cancel => (vec![w(task)], vec![]),
+            RtOp::Widen => (vec![w(task), w(u64_)], vec![u64_, u64_]),
+            RtOp::GiveBack => (vec![w(u64_)], vec![u64_, u64_]),
             RtOp::CheckCancel => (vec![], vec![]),
-            RtOp::ChannelNew { .. } => (vec![V(u64_)], vec![sender, receiver, u64_]),
-            RtOp::ChannelDepth => (vec![V(receiver)], vec![u64_]),
-            RtOp::ChannelSender => (vec![V(sender)], vec![sender]),
-            RtOp::Send { item } => (vec![V(sender), take(item)], vec![bool_]),
-            RtOp::TrySend { item } => (vec![V(sender), take(item)], vec![u8_]),
-            RtOp::Receive { item } => (vec![V(receiver), out(item)], vec![bool_]),
-            RtOp::ReceiveRec { item } => (vec![V(u64_place), V(receiver), out(item)], vec![bool_]),
+            RtOp::ChannelNew { .. } => (vec![w(u64_)], vec![sender, receiver, u64_]),
+            RtOp::ChannelDepth => (vec![w(receiver)], vec![u64_]),
+            RtOp::ChannelSender => (vec![w(sender)], vec![sender]),
+            RtOp::Send { item } => (vec![w(sender), take(item)], vec![bool_]),
+            RtOp::TrySend { item } => (vec![w(sender), take(item)], vec![u8_]),
+            RtOp::Receive { item } => (vec![w(receiver), out(item)], vec![bool_]),
+            RtOp::ReceiveRec { item } => (vec![w(u64_place), w(receiver), out(item)], vec![bool_]),
             RtOp::ReceiveUntil { item } => (
-                vec![V(receiver), out(item), V(u8_), V(u64_), V(u64_)],
+                vec![w(receiver), out(item), w(u8_), w(u64_), w(u64_)],
                 vec![u8_],
             ),
-            RtOp::TryReceive { item } => (vec![V(receiver), out(item)], vec![u8_]),
+            RtOp::TryReceive { item } => (vec![w(receiver), out(item)], vec![u8_]),
             RtOp::LatestNew { item } => (
-                vec![V(RtTy::Ptr(RtPtr::LatestArcNode(item)))],
+                vec![RtParam::own(RtTy::Ptr(RtPtr::LatestArcNode(item)))],
                 vec![latest, u64_],
             ),
-            RtOp::ConnNew { .. } => (vec![V(u64_), V(u64_)], vec![client, inbox, u64_]),
-            RtOp::ConnClient => (vec![V(client)], vec![client]),
+            RtOp::ConnNew { .. } => (vec![w(u64_), w(u64_)], vec![client, inbox, u64_]),
+            RtOp::ConnClient => (vec![w(client)], vec![client]),
             RtOp::ConnSend { item } | RtOp::ConnTrySend { item } => {
-                (vec![V(client), take(item)], vec![u8_])
+                (vec![w(client), take(item)], vec![u8_])
             }
             RtOp::ConnReceive { item } | RtOp::ConnTryReceive { item } => {
-                (vec![V(inbox), out(item)], vec![u8_, u64_, u64_])
+                (vec![w(inbox), out(item)], vec![u8_, u64_, u64_])
             }
             RtOp::ConnReceiveUntil { item } => (
-                vec![V(inbox), out(item), V(u8_), V(u64_), V(u64_)],
+                vec![w(inbox), out(item), w(u8_), w(u64_), w(u64_)],
                 vec![u8_, u64_, u64_],
             ),
             RtOp::SpawnUnit { x, r } => (
                 vec![
-                    V(u64_),
+                    w(u64_),
                     take(x),
-                    V(RtTy::Ptr(RtPtr::SpawnFn {
+                    w(RtTy::Ptr(RtPtr::SpawnFn {
                         x,
                         r,
                         with_env: true,
                     })),
-                    V(u64_),
+                    w(u64_),
                 ],
                 vec![task, u64_, u64_],
             ),
-            RtOp::LatestHandle => (vec![V(latest)], vec![latest]),
+            RtOp::LatestHandle => (vec![w(latest)], vec![latest]),
             RtOp::LatestRead { item } => {
-                (vec![V(latest)], vec![RtTy::Ptr(RtPtr::LatestArcNode(item))])
+                (vec![w(latest)], vec![RtTy::Ptr(RtPtr::LatestArcNode(item))])
             }
             RtOp::LatestPublish { item } => (
-                vec![V(latest), V(RtTy::Ptr(RtPtr::LatestArcNode(item)))],
+                vec![
+                    w(latest),
+                    RtParam::own(RtTy::Ptr(RtPtr::LatestArcNode(item))),
+                ],
                 vec![],
             ),
             RtOp::SharedNew { item } => (
-                vec![take(item), V(u64_)],
+                vec![take(item), w(u64_)],
                 vec![RtTy::Ptr(RtPtr::SharedNode(item)), u64_],
             ),
             RtOp::SharedShare { item } => (
-                vec![V(RtTy::Ptr(RtPtr::SharedNode(item)))],
+                vec![w(RtTy::Ptr(RtPtr::SharedNode(item)))],
                 vec![RtTy::Ptr(RtPtr::SharedNode(item))],
             ),
-            RtOp::SharedRelease { item } => (vec![V(RtTy::Ptr(RtPtr::SharedNode(item)))], vec![]),
-            RtOp::DestId => (vec![], vec![u64_]),
-            RtOp::CompareBytes => (vec![V(rd), V(u64_), V(rd), V(u64_)], vec![i8_]),
-            RtOp::MapHashBytes | RtOp::MapPlaceBytes | RtOp::MapStrongBytes => {
-                (vec![V(rd), V(u64_)], vec![u64_])
-            }
-            RtOp::MapHashWord | RtOp::MapPlaceWord | RtOp::MapStrongWord => {
-                (vec![V(u64_)], vec![u64_])
-            }
-            RtOp::MapHashStart | RtOp::MapStrongStart => {
-                (vec![V(RtTy::Ptr(RtPtr::PlainMut(32)))], vec![])
-            }
-            RtOp::MapHashAddWord => (vec![V(RtTy::Ptr(RtPtr::PlainMut(32))), V(u64_)], vec![]),
-            RtOp::MapHashAddBytes => (
-                vec![V(RtTy::Ptr(RtPtr::PlainMut(32))), V(rd), V(u64_)],
+            RtOp::SharedRelease { item } => (
+                vec![RtParam::own(RtTy::Ptr(RtPtr::SharedNode(item)))],
                 vec![],
             ),
-            RtOp::MapHashFinish => (vec![V(RtTy::Ptr(RtPtr::PlainMut(32)))], vec![u64_]),
-            RtOp::Xxh3Short => (vec![V(rd), V(u64_)], vec![u64_]),
+            RtOp::DestId => (vec![], vec![u64_]),
+            RtOp::CompareBytes => (vec![w(rd), w(u64_), w(rd), w(u64_)], vec![i8_]),
+            RtOp::MapHashBytes | RtOp::MapPlaceBytes | RtOp::MapStrongBytes => {
+                (vec![w(rd), w(u64_)], vec![u64_])
+            }
+            RtOp::MapHashWord | RtOp::MapPlaceWord | RtOp::MapStrongWord => {
+                (vec![w(u64_)], vec![u64_])
+            }
+            RtOp::MapHashStart | RtOp::MapStrongStart => {
+                (vec![w(RtTy::Ptr(RtPtr::PlainMut(32)))], vec![])
+            }
+            RtOp::MapHashAddWord => (vec![w(RtTy::Ptr(RtPtr::PlainMut(32))), w(u64_)], vec![]),
+            RtOp::MapHashAddBytes => (
+                vec![w(RtTy::Ptr(RtPtr::PlainMut(32))), w(rd), w(u64_)],
+                vec![],
+            ),
+            RtOp::MapHashFinish => (vec![w(RtTy::Ptr(RtPtr::PlainMut(32)))], vec![u64_]),
+            RtOp::Xxh3Short => (vec![w(rd), w(u64_)], vec![u64_]),
             RtOp::Xxh3Stripes => (
-                vec![V(RtTy::Ptr(RtPtr::PlainMut(64))), V(rd), V(rd), V(u64_)],
+                vec![w(RtTy::Ptr(RtPtr::PlainMut(64))), w(rd), w(rd), w(u64_)],
                 vec![],
             ),
             RtOp::Sha1Blocks | RtOp::Sha1Compress => (
-                vec![V(RtTy::Ptr(RtPtr::PlainMut(20))), V(rd), V(u64_)],
+                vec![w(RtTy::Ptr(RtPtr::PlainMut(20))), w(rd), w(u64_)],
                 vec![],
             ),
             RtOp::ZeroBytes => (
                 vec![
-                    V(RtTy::Ptr(RtPtr::ZeroBytesStorage)),
-                    V(RtTy::Ptr(RtPtr::ZeroBytesElement)),
-                    V(u64_),
+                    w(RtTy::Ptr(RtPtr::ZeroBytesStorage)),
+                    w(RtTy::Ptr(RtPtr::ZeroBytesElement)),
+                    w(u64_),
                 ],
                 vec![],
             ),
             RtOp::GlueMark => (vec![], vec![u64_]),
             RtOp::GluePush { frame } => (vec![view(frame)], vec![]),
-            RtOp::GluePop { frame } => (vec![V(u64_), out(frame)], vec![bool_]),
-            RtOp::GlueCut => (vec![V(u64_)], vec![]),
+            RtOp::GluePop { frame } => (vec![w(u64_), out(frame)], vec![bool_]),
+            RtOp::GlueCut => (vec![w(u64_)], vec![]),
             RtOp::Sha256Blocks => (
-                vec![V(RtTy::Ptr(RtPtr::PlainMut(32))), V(rd), V(u64_)],
+                vec![w(RtTy::Ptr(RtPtr::PlainMut(32))), w(rd), w(u64_)],
                 vec![],
             ),
             RtOp::Sha512Blocks => (
-                vec![V(RtTy::Ptr(RtPtr::PlainMut(64))), V(rd), V(u64_)],
+                vec![w(RtTy::Ptr(RtPtr::PlainMut(64))), w(rd), w(u64_)],
                 vec![],
             ),
-            RtOp::Crc32c => (vec![V(u32_), V(rd), V(u64_)], vec![u32_]),
-            RtOp::CtBarrier => (vec![V(u64_)], vec![u64_]),
+            RtOp::Crc32c => (vec![w(u32_), w(rd), w(u64_)], vec![u32_]),
+            RtOp::CtBarrier => (vec![w(u64_)], vec![u64_]),
             RtOp::TryAesRound => {
-                let packet = V(RtTy::Ptr(RtPtr::PlainMut(16)));
-                (vec![packet, packet, V(bool_)], vec![bool_])
+                let packet = w(RtTy::Ptr(RtPtr::PlainMut(16)));
+                (vec![packet, packet, w(bool_)], vec![bool_])
             }
             RtOp::TryClmul => (
-                vec![V(RtTy::Ptr(RtPtr::PlainMut(16))), V(u64_), V(u64_)],
+                vec![w(RtTy::Ptr(RtPtr::PlainMut(16))), w(u64_), w(u64_)],
                 vec![bool_],
             ),
-            RtOp::Crc64Nvme => (vec![V(u64_), V(rd), V(u64_)], vec![u64_]),
-            RtOp::TelemetryEmit => (vec![V(u32_), V(rd), V(u64_)], vec![]),
-            RtOp::TelemetryOpen => (vec![V(u64_)], vec![]),
-            RtOp::TelemetryClose => (vec![V(u64_), V(u32_), V(rd), V(u64_)], vec![]),
-            RtOp::TelemetryAdd => (vec![V(u32_), V(u64_)], vec![]),
+            RtOp::Crc64Nvme => (vec![w(u64_), w(rd), w(u64_)], vec![u64_]),
+            RtOp::TelemetryEmit => (vec![w(u32_), w(rd), w(u64_)], vec![]),
+            RtOp::TelemetryOpen => (vec![w(u64_)], vec![]),
+            RtOp::TelemetryClose => (vec![w(u64_), w(u32_), w(rd), w(u64_)], vec![]),
+            RtOp::TelemetryAdd => (vec![w(u32_), w(u64_)], vec![]),
             RtOp::TelemetryDrain => (
-                vec![V(u64_), V(u64_), V(RtTy::Ptr(RtPtr::PlainMut(0))), V(u64_)],
+                vec![w(u64_), w(u64_), w(RtTy::Ptr(RtPtr::PlainMut(0))), w(u64_)],
                 vec![u64_],
             ),
-            RtOp::TelemetryCell => (vec![V(u64_), V(u64_), V(u64_)], vec![u64_]),
+            RtOp::TelemetryCell => (vec![w(u64_), w(u64_), w(u64_)], vec![u64_]),
             RtOp::Mldsa65Verify => (
-                vec![V(rd), V(u64_), V(rd), V(u64_), V(rd), V(u64_)],
+                vec![w(rd), w(u64_), w(rd), w(u64_), w(rd), w(u64_)],
                 vec![u64_],
             ),
             RtOp::Argon2id => (
                 vec![
-                    V(rd),
-                    V(u64_),
-                    V(rd),
-                    V(u64_),
-                    V(rd),
-                    V(u64_),
-                    V(rd),
-                    V(u64_),
-                    V(u32_),
-                    V(u32_),
-                    V(u32_),
-                    V(u64_),
-                    V(byte_carrier),
+                    w(rd),
+                    w(u64_),
+                    w(rd),
+                    w(u64_),
+                    w(rd),
+                    w(u64_),
+                    w(rd),
+                    w(u64_),
+                    w(u32_),
+                    w(u32_),
+                    w(u32_),
+                    w(u64_),
+                    RtParam::out(byte_carrier),
                 ],
                 vec![u64_, u64_, u8_],
             ),
-            RtOp::CauseNext => (vec![V(causes)], vec![causes]),
-            RtOp::CauseValue => (vec![V(causes)], vec![RtTy::Ptr(RtPtr::CauseRow)]),
-            RtOp::ArgsLen => (vec![V(u64_)], vec![u64_]),
-            RtOp::ArgsGet => (vec![V(u64_), V(u64_)], vec![byte_carrier]),
-            RtOp::InstalledBindings { output } => (vec![out(output), V(u64_)], vec![]),
-            RtOp::AdoptBindings { output } => (vec![out(output), V(u64_), V(u64_)], vec![]),
-            RtOp::ReleaseBindings => (vec![V(u64_)], vec![]),
+            RtOp::CauseNext => (vec![w(causes)], vec![causes]),
+            RtOp::CauseValue => (vec![w(causes)], vec![RtTy::Ptr(RtPtr::CauseRow)]),
+            RtOp::ArgsLen => (vec![w(u64_)], vec![u64_]),
+            RtOp::ArgsGet => (vec![w(u64_), w(u64_)], vec![byte_carrier]),
+            RtOp::InstalledBindings { output } => (vec![out(output), w(u64_)], vec![]),
+            RtOp::AdoptBindings { output } => (vec![out(output), w(u64_), w(u64_)], vec![]),
+            RtOp::ReleaseBindings => (vec![w(u64_)], vec![]),
             RtOp::RunnerQuery {
                 output,
                 declarations,
@@ -780,18 +848,18 @@ impl RtOp {
             } => (
                 vec![
                     out(output),
-                    V(u64_),
-                    V(u64_),
+                    w(u64_),
+                    w(u64_),
                     view(declarations),
                     view(input),
                 ],
                 vec![],
             ),
             RtOp::RunnerCompute { output, input } => {
-                (vec![out(output), V(u64_), V(u64_), view(input)], vec![])
+                (vec![out(output), w(u64_), w(u64_), view(input)], vec![])
             }
             RtOp::RunnerGranted { output, input } => {
-                (vec![out(output), V(u64_), V(u64_), take(input)], vec![])
+                (vec![out(output), w(u64_), w(u64_), take(input)], vec![])
             }
             RtOp::RunnerTransactLocal {
                 output,
@@ -831,8 +899,8 @@ impl RtOp {
             } => (
                 vec![
                     out(output),
-                    V(u64_),
-                    V(u64_),
+                    w(u64_),
+                    w(u64_),
                     out(draft),
                     view(indexes),
                     view(input),
@@ -844,25 +912,25 @@ impl RtOp {
                 (vec![], vec![u64_])
             }
             RtOp::LaunchWord | RtOp::IngressRight | RtOp::SeatRight => {
-                (vec![V(u64_), V(u64_)], vec![u64_])
+                (vec![w(u64_), w(u64_)], vec![u64_])
             }
-            RtOp::SecretShare => (vec![V(u64_)], vec![u64_]),
-            RtOp::FrameRecord => (vec![V(u64_)], vec![byte_storage]),
+            RtOp::SecretShare => (vec![w(u64_)], vec![u64_]),
+            RtOp::FrameRecord => (vec![w(u64_)], vec![byte_storage]),
             RtOp::Transfer { x, r } => (
                 vec![
                     take(x),
-                    V(RtTy::Ptr(RtPtr::SpawnFn {
+                    w(RtTy::Ptr(RtPtr::SpawnFn {
                         x,
                         r,
                         with_env: false,
                     })),
-                    V(u8_),
+                    w(u8_),
                 ],
                 vec![bool_],
             ),
             RtOp::Returnable(wait) => {
                 let row = wait.row().descriptor();
-                let mut params = vec![V(u64_place)];
+                let mut params = vec![w(u64_place)];
                 params.extend(row.params);
                 (params, row.results)
             }
@@ -870,46 +938,46 @@ impl RtOp {
             | RtOp::ServingFields { view: v }
             | RtOp::PrepareFields { view: v }
             | RtOp::ClassInstallFields { view: v } => (vec![out(v)], vec![]),
-            RtOp::DescribeEmit | RtOp::ClassInstallReply => (vec![V(byte_carrier)], vec![bool_]),
+            RtOp::DescribeEmit | RtOp::ClassInstallReply => (vec![w(byte_carrier)], vec![bool_]),
             RtOp::Flow(_) => (
                 vec![
-                    V(flow),
-                    V(RtTy::Ptr(RtPtr::FlowRecord)),
-                    V(RtTy::Ptr(RtPtr::FlowRecord)),
+                    w(flow),
+                    w(RtTy::Ptr(RtPtr::FlowRecord)),
+                    RtParam::out(RtTy::Ptr(RtPtr::FlowRecord)),
                 ],
                 vec![],
             ),
-            RtOp::StepRoom => (vec![V(u64_)], vec![bool_]),
-            RtOp::StepPaid => (vec![V(u64_)], vec![]),
-            RtOp::StepEnter => (vec![V(u64_)], vec![bool_, u64_]),
-            RtOp::StepEnterClamped => (vec![V(u64_)], vec![u64_]),
-            RtOp::WorkSteps => (vec![V(u64_), V(u64_), V(u64_)], vec![]),
+            RtOp::StepRoom => (vec![w(u64_)], vec![bool_]),
+            RtOp::StepPaid => (vec![w(u64_)], vec![]),
+            RtOp::StepEnter => (vec![w(u64_)], vec![bool_, u64_]),
+            RtOp::StepEnterClamped => (vec![w(u64_)], vec![u64_]),
+            RtOp::WorkSteps => (vec![w(u64_), w(u64_), w(u64_)], vec![]),
             RtOp::StepLeave | RtOp::IsolateLeave | RtOp::Closed(_) => (vec![], vec![]),
             RtOp::StepCatch => (vec![], vec![bool_, u64_]),
             RtOp::IsolateEnter => (vec![], vec![bool_, u64_]),
             RtOp::IsolateCatch => (vec![], vec![causes]),
             RtOp::CodeBind => (
-                vec![V(RtTy::Ptr(RtPtr::PackDescriptor))],
+                vec![w(RtTy::Ptr(RtPtr::PackDescriptor))],
                 vec![RtTy::Ptr(RtPtr::PackHandle)],
             ),
             RtOp::CodeShare => (
-                vec![V(RtTy::Ptr(RtPtr::PackHandle))],
+                vec![w(RtTy::Ptr(RtPtr::PackHandle))],
                 vec![RtTy::Ptr(RtPtr::PackHandle)],
             ),
-            RtOp::HeldNew { item } => (vec![take(item), V(rd), V(u64_)], vec![held, u64_]),
-            RtOp::HeldTake { item } => (vec![V(held), V(rd), out(item)], vec![bool_]),
+            RtOp::HeldNew { item } => (vec![take(item), w(rd), w(u64_)], vec![held, u64_]),
+            RtOp::HeldTake { item } => (vec![w(held), w(rd), out(item)], vec![bool_]),
             RtOp::ResourceOrigin { item } => {
-                (vec![V(RtTy::Ptr(RtPtr::ResourceNode(item)))], vec![])
+                (vec![w(RtTy::Ptr(RtPtr::ResourceNode(item)))], vec![])
             }
             RtOp::StaticString => (
-                vec![V(RtTy::Ptr(RtPtr::StaticBytes)), V(u64_)],
+                vec![w(RtTy::Ptr(RtPtr::StaticBytes)), w(u64_)],
                 vec![byte_storage, u64_],
             ),
             RtOp::StaticFrozen => (
                 vec![
-                    V(RtTy::Ptr(RtPtr::StaticBytes)),
-                    V(RtTy::Ptr(RtPtr::Token(TokenKind::NoStorage))),
-                    V(u64_),
+                    w(RtTy::Ptr(RtPtr::StaticBytes)),
+                    w(RtTy::Ptr(RtPtr::Token(TokenKind::NoStorage))),
+                    w(u64_),
                 ],
                 vec![byte_storage, u64_],
             ),
@@ -919,50 +987,51 @@ impl RtOp {
                 output,
             } => {
                 let mut params = vec![view(witness), view(bytes)];
-                params.extend((0..9).map(|_| V(u64_)));
+                params.extend((0..9).map(|_| w(u64_)));
                 params.push(out(output));
                 (params, vec![])
             }
-            RtOp::ReleaseStaticBytes => (vec![V(u64_)], vec![]),
-            RtOp::DropStaticStrings => {
-                (vec![V(RtTy::Ptr(RtPtr::StaticStringsRow)), V(u64_)], vec![])
-            }
-            RtOp::ShareStaticFrozen => (vec![V(u64_)], vec![bool_]),
-            RtOp::ByteCapacity { .. } => (vec![V(u64_)], vec![u64_]),
-            RtOp::CodeSlotNew => (vec![V(u64_)], vec![RtTy::Ptr(RtPtr::PackSlot)]),
+            RtOp::ReleaseStaticBytes => (vec![w(u64_)], vec![]),
+            RtOp::DropStaticStrings => (
+                vec![RtParam::out(RtTy::Ptr(RtPtr::StaticStringsRow)), w(u64_)],
+                vec![],
+            ),
+            RtOp::ShareStaticFrozen => (vec![w(u64_)], vec![bool_]),
+            RtOp::ByteCapacity { .. } => (vec![w(u64_)], vec![u64_]),
+            RtOp::CodeSlotNew => (vec![w(u64_)], vec![RtTy::Ptr(RtPtr::PackSlot)]),
             RtOp::CodeLoad => (
                 vec![
-                    V(u64_),
-                    V(RtTy::Ptr(RtPtr::PlainMut(32))),
-                    V(RtTy::Ptr(RtPtr::PlainMut(32))),
-                    V(RtTy::Ptr(RtPtr::StaticBytes)),
-                    V(u8_),
-                    V(RtTy::Ptr(RtPtr::OutPackHandle)),
-                    V(u64_place),
-                    V(RtTy::Ptr(RtPtr::ByteCarrier)),
+                    w(u64_),
+                    w(RtTy::Ptr(RtPtr::PlainMut(32))),
+                    w(RtTy::Ptr(RtPtr::PlainMut(32))),
+                    w(RtTy::Ptr(RtPtr::StaticBytes)),
+                    w(u8_),
+                    w(RtTy::Ptr(RtPtr::OutPackHandle)),
+                    w(u64_place),
+                    w(RtTy::Ptr(RtPtr::ByteCarrier)),
                 ],
                 vec![u8_],
             ),
             RtOp::CodeActivate => (
                 vec![
-                    V(RtTy::Ptr(RtPtr::PackSlot)),
-                    V(u64_),
-                    V(RtTy::Ptr(RtPtr::PackHandle)),
-                    V(u64_place),
+                    w(RtTy::Ptr(RtPtr::PackSlot)),
+                    w(u64_),
+                    w(RtTy::Ptr(RtPtr::PackHandle)),
+                    w(u64_place),
                 ],
                 vec![u8_],
             ),
             RtOp::CodeDispatchBegin => (
-                vec![V(RtTy::Ptr(RtPtr::PackSlot)), V(u64_place)],
+                vec![w(RtTy::Ptr(RtPtr::PackSlot)), w(u64_place)],
                 vec![RtTy::Ptr(RtPtr::PackEntry)],
             ),
-            RtOp::CodeDispatchEnd => (vec![V(u64_)], vec![]),
+            RtOp::CodeDispatchEnd => (vec![w(u64_)], vec![]),
             RtOp::CodeIdentity => (
-                vec![V(RtTy::Ptr(RtPtr::PackHandle)), V(byte_carrier)],
+                vec![w(RtTy::Ptr(RtPtr::PackHandle)), RtParam::out(byte_carrier)],
                 vec![],
             ),
             RtOp::CodeRevision => (
-                vec![V(RtTy::Ptr(RtPtr::PackHandle)), V(byte_carrier)],
+                vec![w(RtTy::Ptr(RtPtr::PackHandle)), RtParam::out(byte_carrier)],
                 vec![u8_],
             ),
             RtOp::Host(op) => op.operand_descriptor(),
@@ -1007,10 +1076,47 @@ impl RtOp {
                         return false;
                     }
                 }
+                (Param::Own(pt), RtParam::Own(ptr)) => {
+                    if !check_rt_ty(
+                        module,
+                        recipes,
+                        Ty::Ptr(pt),
+                        RtTy::Ptr(ptr),
+                        &mut pack_sig,
+                        &mut zero_scalar,
+                    ) {
+                        return false;
+                    }
+                }
+                (
+                    Param::Borrow { pt, loan },
+                    RtParam::Borrow {
+                        ptr,
+                        loan: expected,
+                    },
+                ) => {
+                    if loan != expected
+                        || !check_rt_ty(
+                            module,
+                            recipes,
+                            Ty::Ptr(pt),
+                            RtTy::Ptr(ptr),
+                            &mut pack_sig,
+                            &mut zero_scalar,
+                        )
+                    {
+                        return false;
+                    }
+                }
                 _ => return false,
             }
         }
         for (&actual, &expected) in sig.results.iter().zip(&desc.results) {
+            let actual = match (actual, expected) {
+                (Result_::Own(pt), RtTy::Ptr(_)) => Ty::Ptr(pt),
+                (Result_::Value(t), RtTy::Scalar(_) | RtTy::Vector(_)) => t,
+                _ => return false,
+            };
             if !check_rt_ty(
                 module,
                 recipes,
@@ -1238,165 +1344,6 @@ fn unify_sig(slot: &mut Option<SigId>, actual: SigId) -> bool {
     }
 }
 
-pub(crate) fn is_plain_field(module: &Module, field: &FieldTy, depth: usize) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    match field {
-        FieldTy::Scalar(_) | FieldTy::Vector(_) => true,
-        FieldTy::Array(inner, _) => is_plain_field(module, inner, depth + 1),
-        FieldTy::Inline(id) => is_plain_row(module, TypeId(id.0), depth + 1),
-        _ => false,
-    }
-}
-
-pub(crate) fn is_plain_row(module: &Module, id: TypeId, depth: usize) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    let Some(shape) = module.types.get(id.index()) else {
-        return false;
-    };
-    if !matches!(shape.repr, Repr::Own | Repr::Region | Repr::Scoped) {
-        return false;
-    }
-    match &shape.body {
-        ShapeBody::Record(fields) => fields
-            .iter()
-            .all(|f| is_plain_field(module, &f.ty, depth + 1)),
-        ShapeBody::Variant(cases) => cases.iter().all(|c| {
-            c.fields
-                .iter()
-                .all(|f| is_plain_field(module, &f.ty, depth + 1))
-        }),
-    }
-}
-
-pub(crate) fn is_plain_place(module: &Module, place: PlaceTy) -> bool {
-    match place {
-        PlaceTy::Value(Ty::Scalar(_) | Ty::Vector(_)) => true,
-        PlaceTy::Value(Ty::Ptr(_)) => false,
-        PlaceTy::Declared(id) => is_plain_row(module, id, 0),
-    }
-}
-
-fn plain_place_size(
-    module: &Module,
-    recipes: &[hirsel_core_layout::RecipeRow],
-    place: PlaceTy,
-) -> Option<u64> {
-    match place {
-        PlaceTy::Value(Ty::Scalar(s)) => Some(s.size()),
-        PlaceTy::Value(Ty::Vector(v)) => Some(v.size()),
-        PlaceTy::Value(Ty::Ptr(_)) => None,
-        PlaceTy::Declared(id) => {
-            if !is_plain_row(module, id, 0) {
-                return None;
-            }
-            match &recipes.get(id.index())?.layout {
-                hirsel_core_layout::Layout::Fixed(f) => Some(f.size),
-                hirsel_core_layout::Layout::Compact(_) => None,
-            }
-        }
-    }
-}
-
-fn is_byte_carrier_row(module: &Module, mut id: TypeId) -> bool {
-    for _ in 0..=module.types.len() {
-        let Some(shape) = module.types.get(id.index()) else {
-            return false;
-        };
-        let ShapeBody::Record(fields) = &shape.body else {
-            return false;
-        };
-        let [f] = fields.as_slice() else {
-            return false;
-        };
-        let mut ty = &f.ty;
-        while let FieldTy::View(inner) = ty {
-            ty = inner;
-        }
-        match ty {
-            FieldTy::Seq(inner) if **inner == FieldTy::Scalar(Scalar::U8) => return true,
-            FieldTy::Text | FieldTy::FrozenBytes => return true,
-            FieldTy::Inline(inner) => id = TypeId(inner.0),
-            _ => return false,
-        }
-    }
-    false
-}
-
-fn is_flow_record(module: &Module, id: TypeId) -> bool {
-    let Some(shape) = module.types.get(id.index()) else {
-        return false;
-    };
-    if shape.repr != Repr::Scoped {
-        return false;
-    }
-    let ShapeBody::Record(fields) = &shape.body else {
-        return false;
-    };
-    fields.iter().all(|f| {
-        matches!(
-            f.ty,
-            FieldTy::Scalar(_) | FieldTy::Handle(Handle::Flow) | FieldTy::Ptr(_)
-        )
-    })
-}
-
-fn is_static_strings_row(module: &Module, id: TypeId, depth: usize) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    if is_byte_carrier_row(module, id) {
-        return true;
-    }
-    let Some(shape) = module.types.get(id.index()) else {
-        return false;
-    };
-    let ShapeBody::Record(fields) = &shape.body else {
-        return false;
-    };
-    !fields.is_empty()
-        && fields
-            .iter()
-            .all(|f| is_static_strings_field(module, &f.ty, depth + 1))
-}
-
-fn is_static_strings_field(module: &Module, field: &FieldTy, depth: usize) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    match field {
-        FieldTy::Seq(inner) if **inner == FieldTy::Scalar(Scalar::U8) => true,
-        FieldTy::Inline(id) => is_static_strings_row(module, TypeId(id.0), depth + 1),
-        FieldTy::Array(inner, _) => is_static_strings_field(module, inner, depth + 1),
-        _ => false,
-    }
-}
-
-fn is_cause_row(module: &Module, id: TypeId) -> bool {
-    let Some(shape) = module.types.get(id.index()) else {
-        return false;
-    };
-    matches!(shape.repr, Repr::Own | Repr::Scoped)
-        && matches!(shape.body, ShapeBody::Variant(_) | ShapeBody::Record(_))
-}
-
-fn latest_arc_target(module: &Module, arc_row: TypeId) -> Option<TypeRef> {
-    let shape = module.types.get(arc_row.index())?;
-    let ShapeBody::Record(fields) = &shape.body else {
-        return None;
-    };
-    match fields.as_slice() {
-        [f] => match f.ty {
-            FieldTy::Arc(inner) => Some(inner),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn check_rt_ty(
     module: &Module,
     recipes: &[hirsel_core_layout::RecipeRow],
@@ -1441,14 +1388,18 @@ fn check_rt_ty(
                     }
                     let (expected_results, expected_dest) = match rr.carried {
                         Carried::Address | Carried::Value(Ty::Vector(_)) => (vec![], Some(r)),
-                        Carried::Value(t) => (vec![t], None),
+                        Carried::Value(t) => (vec![Result_::carried(t)], None),
                         Carried::Nothing => (vec![], None),
                     };
                     if sig.results != expected_results || sig.dest != expected_dest {
                         return false;
                     }
                     let rest = if with_env {
-                        let Some(Param::Value(Ty::Ptr(env_pt))) = sig.params.first() else {
+                        let Some(&Param::Borrow {
+                            pt: env_pt,
+                            loan: Loan::View,
+                        }) = sig.params.first()
+                        else {
                             return false;
                         };
                         if module.pointees.get(env_pt.index())
@@ -1469,7 +1420,7 @@ fn check_rt_ty(
                             place: PlaceTy::Value(t),
                             loan: Loan::Take,
                         }],
-                        Carried::Value(t) => vec![Param::Value(t)],
+                        Carried::Value(t) => vec![Param::carried(t)],
                         Carried::Nothing => vec![],
                     };
                     rest == expected_x.as_slice()

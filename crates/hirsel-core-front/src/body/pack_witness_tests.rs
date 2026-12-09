@@ -105,10 +105,11 @@ fn fixed_recursive_and_export_vectors_match_spec_framing_and_survive_renumbering
         ContentHash::of_parts("hirsel.held-type.v1", [b"()".as_slice(), &c_unit.0, &g])
     };
     // Adapter signature bytes for `fn(take u64)->()`:
-    // params=[Value(U64)] => 01 00 00 09, results=[] => 00, dest=None => 00, never=false => 00.
+    // params=[Value(U64)] => 01 00 00 09, results=[] => 00, dest=None => 00,
+    // anchors=[] => 00, never=false => 00.
     let expected_sig_u64_to_unit = ContentHash::of_parts(
-        "hirsel.code-signature.v3",
-        [&[0x01, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00][..]],
+        "hirsel.code-signature.v4",
+        [&[0x01, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00][..]],
     );
     let expected_api_take = ContentHash::of_parts(
         "hirsel.pack-export.v1",
@@ -168,14 +169,14 @@ fn fixed_recursive_and_export_vectors_match_spec_framing_and_survive_renumbering
         assert_eq!(got_tree, expected_tree);
         assert_eq!(
             got_tree.to_string(),
-            "dcd26fde00913199fdb0828ae31b68eebcff269220d3ef55d724b2f074a62146"
+            "ffdf2ea490c45c3a772a38895617a804bcc5a497f5529ecf8c66e64e8b99aba9"
         );
 
         let got_api_take = e.pack_export_hash(&p, &mut t, api_take.callable).unwrap();
         assert_eq!(got_api_take, expected_api_take);
         assert_eq!(
             got_api_take.to_string(),
-            "153ff93627fb547f6fa1aa0f28d81468da18166f06dd6161607bae7184eee7d1"
+            "608e767865d28482195b6a29854a77ed27addbabb5f187d8bcd6834eeebcbb70"
         );
 
         // Scalar view parameter lowers to Param::Value(u64), and scalar result uses dest.

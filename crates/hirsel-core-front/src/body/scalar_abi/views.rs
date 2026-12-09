@@ -43,6 +43,7 @@ pub(super) fn scalar_copies(module: &Module, recipes: &[RecipeRow], body: &mut B
                     to,
                     from,
                     len: hirsel_core_ir::CopyLen::Whole,
+                    ..
                 } if let Some(t) = place_scalar(module, c.body.addresses[to.index()].ty)
                     && place_scalar(module, c.body.addresses[from.index()].ty) == Some(t) =>
                 {

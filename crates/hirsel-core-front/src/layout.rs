@@ -15,7 +15,9 @@ pub(crate) use views::{view_field, view_row, view_target};
 use crate::Program;
 use crate::decls::{DeclBody, LayoutKinds, Repr, Role};
 use crate::types::*;
-use hirsel_core_ir::{Loan, Param, PlaceTy, Pointee, PtId, SigId, Signature, TokenKind, TypeId};
+use hirsel_core_ir::{
+    Loan, Param, PlaceTy, Pointee, PtId, Result_, SigId, Signature, TokenKind, TypeId,
+};
 use hirsel_core_layout::{
     Body, Carried, Case, Field, FieldTy, FuncRef, Handle, LayoutError, Recipe, RecipeRow, RefMap,
     Repr as LRepr, Row, Scalar, Shape, SigRef, Ty, TypeRef, Vector, compute,
@@ -563,6 +565,13 @@ impl<T: TyRead> Shapes<'_, T> {
                     Repr::Region => unreachable!("region values have a compact or built-in layout"),
                 };
                 let body = self.body(decl, &args, false)?;
+                // SCOPE-1: a scoped row sits inline only in another scoped row, so
+                // Option and Result over one (a region builder too) are scoped.
+                let repr = if repr == LRepr::Own && decl.structural && self.holds_scoped(&body) {
+                    LRepr::Scoped
+                } else {
+                    repr
+                };
                 // A body module names the function row once the emitter has one.
                 let mut hook = |kind, f: Option<u32>| match f {
                     Some(f) if self.module => {
@@ -643,6 +652,17 @@ impl<T: TyRead> Shapes<'_, T> {
             }
             TyKind::Anchored(x, _) | TyKind::View(x) => self.compact_or_shape(x),
             _ => self.shape(ty),
+        }
+    }
+    /// Some field of `body` holds a scoped row inline.
+    fn holds_scoped(&self, body: &Body) -> bool {
+        let scoped = |f: &Field| {
+            matches!(f.ty, FieldTy::Inline(t)
+                if self.shapes.get(t.index()).is_some_and(|row| row.repr == LRepr::Scoped))
+        };
+        match body {
+            Body::Record(fields) => fields.iter().any(scoped),
+            Body::Variant(cases) => cases.iter().flat_map(|c| &c.fields).any(scoped),
         }
     }
     /// A declaration's fields at `args`, each as a compact context when `compact`.

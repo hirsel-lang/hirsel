@@ -427,7 +427,7 @@ set_option maxRecDepth 100000 in
 theorem «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«view».rejected : ¬ Accepted «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«view» :=
   rejected_of_faults (ks := [.useAfterDrop, .danglingView]) (fuel := 40) (by decide +kernel)
 
-/-- `ownership_rejects_a_view_used_after_its_anchor_is_dropped/projected loan`: accepted. -/
+/-- `ownership_rejects_a_view_used_after_its_anchor_is_dropped/projected loan`: accepted. `wf::module` refuses it beside the analysis: g3: a borrowed result is not the anchored lone result of a specialized signature -/
 def «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«projected loan» : Prog where
   slots := 2
   roots := 2
@@ -485,7 +485,7 @@ set_option maxRecDepth 100000 in
 theorem «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«projected loan».accepted : Accepted «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«projected loan» :=
   ⟨«ownership_rejects_a_view_used_after_its_anchor_is_dropped».«projected loan».start, by decide +kernel⟩
 
-/-- `ownership_rejects_a_view_used_after_its_anchor_is_dropped/projected loan_2`: accepted. -/
+/-- `ownership_rejects_a_view_used_after_its_anchor_is_dropped/projected loan_2`: accepted. `wf::module` refuses it beside the analysis: g3: a borrowed result is not the anchored lone result of a specialized signature -/
 def «ownership_rejects_a_view_used_after_its_anchor_is_dropped».«projected loan_2» : Prog where
   slots := 2
   roots := 2

@@ -229,6 +229,7 @@ fn lower_calls(b: &mut Body, signatures: &[Signature], entries: &[Option<Entry>]
                     to,
                     from,
                     len: CopyLen::Whole,
+                    transfer: Transfer::Move,
                 });
                 b.inst_anchors.push(anchors[k]);
             }

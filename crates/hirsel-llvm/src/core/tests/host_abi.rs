@@ -2,7 +2,7 @@ use super::*;
 
 /// One function that calls provider row `op` and returns its results.
 pub(super) fn provider_source(op: HostOp) -> String {
-    use hirsel_core_ir::{PlaceTy, RtOp, RtParam, RtPtr, RtTy, Ty, text};
+    use hirsel_core_ir::{PlaceTy, RtOp, RtPtr, RtTy, Ty, text};
     let sig = RtOp::Host(op).descriptor();
     let ty = |t: RtTy| -> String {
         match t {
@@ -32,12 +32,34 @@ pub(super) fn provider_source(op: HostOp) -> String {
     let params = sig
         .params
         .iter()
-        .map(|p| match p {
-            RtParam::Value(t) => ty(*t),
-            RtParam::Address { .. } => unreachable!("host op takes value params"),
-        })
+        .map(|p| ty(p.value().expect("a host op takes word params")))
         .collect::<Vec<_>>();
     let results = sig.results.iter().map(|&t| ty(t)).collect::<Vec<_>>();
+    // The signature states each pointer's mode as the operation does, and a
+    // returned pointer owned.
+    let modes = sig
+        .params
+        .iter()
+        .zip(&params)
+        .map(|(p, word)| match p {
+            hirsel_core_ir::RtParam::Borrow { loan, .. } => {
+                let loan = match loan {
+                    hirsel_core_ir::Loan::Mut => "mut",
+                    _ => "view",
+                };
+                format!("borrow {loan}{}", &word["ptr".len()..])
+            }
+            hirsel_core_ir::RtParam::Own(_) => format!("own{}", &word["ptr".len()..]),
+            _ => word.clone(),
+        })
+        .collect::<Vec<_>>();
+    let owned = results
+        .iter()
+        .map(|word| match word.strip_prefix("ptr") {
+            Some(pointee) => format!("own{pointee}"),
+            None => word.clone(),
+        })
+        .collect::<Vec<_>>();
     let names = |n: usize| {
         (0..n)
             .map(|i| format!("v{i}"))
@@ -73,8 +95,8 @@ pub(super) fn provider_source(op: HostOp) -> String {
     };
     format!(
         "core v1\ntype t0 = own \"Bytes\" {{ data: seq u8 }}\ntype t1 = own \"Buf\" {{ data: array 64 u8 }}\ntype t2 = own \"BytesList\" {{ items: seq t0 }}\ntype t3 = own \"Secrets\" {{ items: seq secret }}\ntype t4 = scoped \"Flow\" {{ x: u64 }}\ntype t5 = own \"Sockets\" {{ items: seq socket }}\nstatic d0 = align 1 hex 00\nsig g0 = ({}) -> ({})\ninst n0 = tests@0/provider/{} [] []\nfn f0 = n0 g0 {{\nb0({}):\n {}\n {}\n}}\n",
-        params.join(", "),
-        results.join(", "),
+        modes.join(", "),
+        owned.join(", "),
         op.name(),
         typed(&params, 0),
         call,

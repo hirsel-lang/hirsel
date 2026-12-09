@@ -76,12 +76,10 @@ impl FunctionEmitter<'_> {
             let mut operands = vec![ptr(CONTEXT)];
             operands.extend(rec.clone().map(ptr));
             for (p, value) in RtOp::Host(op).descriptor().params.iter().zip(args) {
-                let hirsel_core_ir::RtParam::Value(t) = p else {
-                    unreachable!(
-                        "the host-call descriptor represents every argument as a value parameter"
-                    )
+                let Some(t) = p.value() else {
+                    unreachable!("the host-call descriptor passes every argument as a word")
                 };
-                operands.push(match *t {
+                operands.push(match t {
                     hirsel_core_ir::RtTy::Ptr(_) => ptr(value.clone()),
                     hirsel_core_ir::RtTy::Scalar(Scalar::Bool) => {
                         let flag = self.cast(Cast::Trunc, &Type::I8, value, &Type::I1);

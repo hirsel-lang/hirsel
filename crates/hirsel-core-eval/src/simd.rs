@@ -220,7 +220,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         let mut results = std::mem::take(&mut self.results);
         let mut offset = 0;
         // Internal calls use the same word packing but carry physical NaNs.
-        for &ty in &signature.results {
+        for ty in signature.results.iter().map(|r| r.ty()) {
             let end = offset + word_count(ty);
             if let Ty::Vector(shape) = ty
                 && !shape.is_integer()
@@ -362,7 +362,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
     }
 
     pub(super) fn load_vector(&self, ptr: u64, len: usize) -> [u8; 32] {
-        self.read_marked(ptr, len);
         let mut bytes = [0; 32];
         for (i, chunk) in bytes[..len].chunks_exact_mut(8).enumerate() {
             chunk.copy_from_slice(&self.load(ptr + 8 * i as u64, 8).to_le_bytes());

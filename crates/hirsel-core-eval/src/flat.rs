@@ -403,7 +403,6 @@ impl<'m> Machine<'m, Pure<'m>> {
     fn storage(&mut self, p: u64, size: Option<u64>) {
         let blk = &mut self.mem[split(p).0];
         blk.bytes.clear();
-        blk.marks.clear();
         blk.live = size.is_some();
         if let Some(size) = size {
             blk.bytes.resize(size as usize, 0);
@@ -891,8 +890,10 @@ impl<'m> Machine<'m, Pure<'m>> {
                         let clean = match *inst {
                             Inst::Drop { address, ty, .. } => {
                                 let at = places[address.index()].0;
-                                self.drop_marked(at, self.held(TypeRef(ty.0)) as usize);
                                 Some(Action::Drop(at, TypeRef(ty.0)))
+                            }
+                            Inst::SeqTruncate { carrier, to, .. } => {
+                                Some(Action::Cut(self.truncate(b, vals, places, carrier, to)))
                             }
                             Inst::Release { node, ty, kind } => {
                                 self.kind(vals[node.index()], kind);

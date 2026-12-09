@@ -3,7 +3,7 @@ use super::*;
 fn carrier_reassignment_and_mutable_escape_never_bind_the_old_code_word() {
     let text = r#"core v1
 sig g0 = () -> ()
-sig g1 = (ptr(place ptr(fn g0))) -> ()
+sig g1 = (borrow mut(place ptr(fn g0))) -> ()
 inst n0 = app@1/main/root [] []
 inst n1 = app@1/main/a [] []
 inst n2 = app@1/main/b [] []

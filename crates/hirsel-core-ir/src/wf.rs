@@ -11,6 +11,7 @@ use crate::*;
 
 mod alloc_size;
 mod available;
+mod closed;
 mod columns;
 use columns::field_wf;
 mod constant;
@@ -110,28 +111,31 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
             )?;
         }
         if let Some(f) = t.finalizer {
-            // A finalizer receives the resource block's pointer (FAIL-11) or own row's place pointer.
-            let sig = m
-                .functions
-                .get(f.0 as usize)
-                .and_then(|f| m.signatures.get(f.signature.index()));
-            let want_pt = if t.repr == hirsel_core_layout::Repr::Resource {
-                Pointee::Node(hirsel_core_layout::FieldTy::Inline(TypeRef(i as u32)))
+            // A finalizer borrows the resource block (FAIL-11), or the own row's place,
+            // mutably for the call.
+            let params = signatures::unit_params(m, f.0);
+            let resource = Pointee::Node(hirsel_core_layout::FieldTy::Inline(TypeRef(i as u32)));
+            let place = PlaceTy::Declared(TypeId(i as u32));
+            let sig_ok = if t.repr == hirsel_core_layout::Repr::Resource {
+                matches!(params, Some([Param::Borrow { pt, loan: Loan::Mut }])
+                    if m.pointees.get(pt.index()) == Some(&resource))
             } else {
-                Pointee::Place(PlaceTy::Declared(TypeId(i as u32)))
-            };
-            let sig_ok = sig.is_some_and(|s| {
-                s.dest.is_none()
-                    && s.results.is_empty()
-                    && s.anchors.is_empty()
-                    && !s.never
-                    && matches!(
-                        s.params.as_slice(),
-                        [Param::Value(Ty::Ptr(pt))] if m.pointees.get(pt.index()) == Some(&want_pt)
+                params
+                    == Some(
+                        &[Param::Address {
+                            place,
+                            loan: Loan::Mut,
+                        }][..],
                     )
-            });
+            };
             need(sig_ok, || {
-                format!("t{i}: finalizer signature does not match (ptr) -> ()")
+                if t.repr == hirsel_core_layout::Repr::Resource {
+                    format!(
+                        "t{i}: finalizer signature does not match (borrow mut(node t{i})) -> ()"
+                    )
+                } else {
+                    format!("t{i}: finalizer signature does not match (&mut t{i}) -> ()")
+                }
             })
             .map_err(Error::Invalid)?;
             // An own row's finalizer is a core slot kernel's (crate docs, "Slot kernels").
@@ -166,25 +170,11 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
         }
         if let Some(f) = t.clone {
             // A core own row's clone body: (from, to) -> (); a refusal raises.
-            let sig = m
-                .functions
-                .get(f.0 as usize)
-                .and_then(|f| m.signatures.get(f.signature.index()));
-            let want_pt = Pointee::Place(PlaceTy::Declared(TypeId(i as u32)));
-            let sig_ok = sig.is_some_and(|s| {
-                s.dest.is_none()
-                    && s.results.is_empty()
-                    && s.anchors.is_empty()
-                    && !s.never
-                    && matches!(
-                        s.params.as_slice(),
-                        [Param::Value(Ty::Ptr(p1)), Param::Value(Ty::Ptr(p2))]
-                            if m.pointees.get(p1.index()) == Some(&want_pt)
-                                && m.pointees.get(p2.index()) == Some(&want_pt)
-                    )
-            });
+            let place = PlaceTy::Declared(TypeId(i as u32));
+            let [from, to] = [Loan::View, Loan::Mut].map(|loan| Param::Address { place, loan });
+            let sig_ok = signatures::unit_params(m, f.0) == Some(&[from, to][..]);
             need(sig_ok, || {
-                format!("t{i}: clone body signature does not match (ptr, ptr) -> ()")
+                format!("t{i}: clone body signature does not match (&view t{i}, &mut t{i}) -> ()")
             })
             .map_err(Error::Invalid)?;
             need(
@@ -248,15 +238,6 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
                 &scratch,
             )
             .map_err(|e| e.within(format_args!("f{i}")))?;
-            need(
-                core_fn(m, i as u32)
-                    || !b
-                        .insts
-                        .iter()
-                        .any(|x| matches!(x, Inst::Mark { .. } | Inst::Unmark { .. })),
-                || format!("f{i}: only core's slot kernels emit `mark` and `unmark`"),
-            )
-            .map_err(Error::Invalid)?;
             // SITES.md 6(b): a body that does not inherit its caller's site gets none,
             // so a failure point it anchors in core would report no site where the
             // evaluator's walk found one. Producers anchor such a point in the body's
@@ -717,9 +698,10 @@ fn body_with_layouts(
                     .map(|v| c.ty(*v))
                     .collect::<Result<_, _>>()
                     .map_err(Error::Invalid)?;
-                need(types == sig.results, || {
-                    format!("b{bi}: return differs from the signature")
-                })
+                need(
+                    types.iter().copied().eq(sig.results.iter().map(|r| r.ty())),
+                    || format!("b{bi}: return differs from the signature"),
+                )
                 .map_err(Error::Invalid)?;
             }
         }
@@ -1318,7 +1300,7 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
             c.writes(carrier)?;
             c.place(carrier).map(|_| ())
         }
-        Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+        Inst::Copy { to, from, len, .. } | Inst::Move { to, from, len } => {
             use hirsel_core_layout::FieldTy as F;
             c.writes(to)?;
             let is_move = matches!(inst, Inst::Move { .. });
@@ -1505,26 +1487,10 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
             })?;
             c.is(offset, Ty::Scalar(Scalar::U64))
         }
-        Inst::Mark {
-            address,
-            count,
-            live: _,
-            ty,
-        }
-        | Inst::Unmark {
-            address,
-            count,
-            live: _,
-            ty,
-        } => {
-            c.is(count, Ty::Scalar(Scalar::U64))?;
-            if let PlaceTy::Declared(t) = ty {
-                c.tid(t)?;
-            }
-            need(c.place(address)? == ty, || {
-                "mark of a place of another type".into()
-            })
-        }
+        Inst::SeqPush { .. }
+        | Inst::SeqPop { .. }
+        | Inst::SeqTruncate { .. }
+        | Inst::Exchange { .. } => closed::inst(c, inst),
         Inst::Drop { address, ty, fail } => {
             c.drops(address)?;
             c.tid(ty)?;
@@ -1533,8 +1499,9 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
             })?;
             c.fail(fail, true)
         }
-        Inst::Share { node, kind } => {
+        Inst::Share { to, node, kind } => {
             use hirsel_core_layout::FieldTy as F;
+            c.def(to)?;
             let ok = match (kind, c.ptr_pointee(node)?) {
                 (Counted::Rc, Pointee::Node(F::Rc(_)))
                 | (Counted::Arc, Pointee::Node(F::Arc(_))) => true,
@@ -1542,7 +1509,9 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
             };
             need(ok, || {
                 format!("v{}: share requires matching counted node", node.0)
-            })
+            })?;
+            let node = c.ty(node)?;
+            c.is(to, node)
         }
         Inst::Release { node, kind, ty } => {
             use hirsel_core_layout::FieldTy as F;
@@ -1614,7 +1583,7 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
             )?;
             let g_env_ok = matches!(
                 g.params[0],
-                Param::Value(Ty::Ptr(pt))
+                Param::Borrow { pt, loan: Loan::View }
                     if c.m.pointees.get(pt.index()) == Some(&Pointee::Token(TokenKind::Env))
             );
             need(g_env_ok, || {
@@ -1623,7 +1592,11 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                     g_id.0
                 )
             })?;
-            let Param::Value(Ty::Ptr(f_env_pt)) = f.params[0] else {
+            let Param::Borrow {
+                pt: f_env_pt,
+                loan: Loan::View,
+            } = f.params[0]
+            else {
                 return Err(format!(
                     "g{}: closure code must take an environment pointer first",
                     f_id.0
@@ -1882,7 +1855,7 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                     })?;
                     let env_first = matches!(
                         sig.params.first(),
-                        Some(Param::Value(Ty::Ptr(pt)))
+                        Some(&Param::Borrow { pt, loan: Loan::View })
                             if c.m.pointees.get(pt.index())
                                 == Some(&Pointee::Token(TokenKind::Env))
                     );
@@ -1936,7 +1909,7 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                 .chain(sig.params.iter().skip(skip).copied());
             for (a, p) in args.iter().zip(params) {
                 let ok = match (a, p) {
-                    (Arg::Value(v), Param::Value(t)) => c.ty(*v)? == t,
+                    (Arg::Value(v), p) if p.value().is_some() => Some(c.ty(*v)?) == p.value(),
                     (Arg::Address(a), Param::Address { place, loan }) => {
                         // `own_names::check_call` keeps a `mut` place apart from
                         // every other argument.
@@ -1954,14 +1927,13 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                 c.def(*v)?;
             }
             let types: Vec<Ty> = results.iter().map(|v| c.ty(*v)).collect::<Result<_, _>>()?;
-            need(types == sig.results, || {
-                "call results differ from the signature".into()
-            })
+            need(
+                types.iter().copied().eq(sig.results.iter().map(|r| r.ty())),
+                || "call results differ from the signature".into(),
+            )
         }
     }
 }
-
-pub use crate::without_marks;
 
 /// The blocks `bi`'s terminator continues to.
 fn successors_of_terminator(b: &Body, bi: usize) -> Vec<usize> {

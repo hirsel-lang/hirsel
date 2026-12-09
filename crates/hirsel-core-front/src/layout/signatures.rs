@@ -13,7 +13,10 @@ impl<T: TyRead> Shapes<'_, T> {
             indirect: true,
         };
         let env_pt = self.intern_pointee(Pointee::Token(TokenKind::Env));
-        ir_params.push(Param::Value(Ty::Ptr(env_pt)));
+        ir_params.push(Param::Borrow {
+            pt: env_pt,
+            loan: Loan::View,
+        });
         abi.params.push(false);
         for &(mode, pty) in params {
             let c = self.shape_carried(pty)?;
@@ -35,7 +38,7 @@ impl<T: TyRead> Shapes<'_, T> {
                         place: PlaceTy::Value(t),
                         loan: crate::body::loan(mode),
                     },
-                    Carried::Value(t) => Param::Value(t),
+                    Carried::Value(t) => crate::body::carried_param(mode, t),
                     Carried::Address => Param::Address {
                         place: PlaceTy::Declared(TypeId(self.shape(pty)?.0)),
                         loan: crate::body::loan(mode),
@@ -60,7 +63,7 @@ impl<T: TyRead> Shapes<'_, T> {
                 abi.result = false;
                 (vec![], Some(TypeId(self.shape(result)?.0)))
             }
-            Carried::Value(t) => (vec![t], None),
+            Carried::Value(t) => (vec![Result_::carried(t)], None),
             Carried::Address => (vec![], Some(TypeId(self.shape(result)?.0))),
         };
         let signature = Signature {
@@ -106,11 +109,13 @@ impl<T: TyRead> Shapes<'_, T> {
                             });
                         }
                         (_, Carried::Nothing) => {}
-                        (_, Carried::Value(t)) => params.push(Param::Value(t)),
+                        (_, Carried::Value(t)) => params.push(crate::body::carried_param(mode, t)),
                         (_, Carried::Address) => {
                             let row = TypeId(self.shape(pty)?.0);
                             match self.shapes[row.index()].carried {
-                                Carried::Value(value) => params.push(Param::Value(value)),
+                                Carried::Value(value) => {
+                                    params.push(crate::body::carried_param(mode, value))
+                                }
                                 Carried::Nothing => {}
                                 Carried::Address => params.push(Param::Address {
                                     place: PlaceTy::Declared(row),

@@ -16,10 +16,10 @@ use hirsel_core_ids::DefPath;
 use hirsel_core_ir::{
     AddressBase, AddressId, AddressInfo, AllocKind, AllocPlace, AllocSize, Anchor, Arg, ArithMode,
     ArithOp, BinaryOp, Block, BlockId, Body, CallId, CallSite, Callee, CarrierKind, CompareOp,
-    ConvertMode, Edge, EdgeId, FuncId, Function, Inst, InstanceId, InstanceKey, ItemId,
-    LayoutQuery, Loan, Module, Param, PlaceTy, Pointee, PoolRange, PtId, ReadMode, SeqWord, SigId,
-    Signature, SimdOp, SimdTernaryOp, SlotId, Step, Terminator, TokenKind as IrTokenKind, Ty,
-    TypeId, UnaryOp, ValueId, Vector,
+    ConvertMode, Edge, EdgeId, FuncId, Function, Held, Inst, InstanceId, InstanceKey, ItemId, Kept,
+    LayoutQuery, Loan, Module, Param, PlaceTy, Pointee, PoolRange, PtId, ReadMode, Result_,
+    SeqWord, SigId, Signature, SimdOp, SimdTernaryOp, SlotId, Step, Terminator,
+    TokenKind as IrTokenKind, Transfer, Ty, TypeId, UnaryOp, ValueId, Vector,
 };
 use hirsel_core_layout::{
     Carried, FieldTy, Layout, Recipe, RecipeRow, Repr as LRepr, Scalar, TypeRef,
@@ -38,7 +38,19 @@ mod bytes;
 mod order;
 use order::order_instructions;
 mod callable_abi;
-pub(crate) use callable_abi::loan;
+pub(crate) use callable_abi::{carried_param, lent_param, loan};
+
+/// The parameter runtime operand `p` takes when its word is `actual`: the
+/// operation's own pointer mode, or the scalar or vector itself.
+pub(crate) fn rt_param(p: hirsel_core_ir::RtParam, actual: Ty) -> Param {
+    use hirsel_core_ir::RtParam;
+    match (p, actual) {
+        (RtParam::Address { place, loan }, _) => Param::Address { place, loan },
+        (RtParam::Own(_), Ty::Ptr(pt)) => Param::Own(pt),
+        (RtParam::Borrow { loan, .. }, Ty::Ptr(pt)) => Param::Borrow { pt, loan },
+        (_, actual) => Param::Value(actual),
+    }
+}
 mod calls;
 mod check;
 pub use check::{CoreCheck, Counts};
@@ -490,7 +502,10 @@ impl Emitter {
                 }
                 RtParam::Value(RtTy::Scalar(s)) => params.push(Param::Value(Ty::Scalar(s))),
                 RtParam::Value(RtTy::Vector(v)) => params.push(Param::Value(Ty::Vector(v))),
-                RtParam::Value(RtTy::Ptr(rt_ptr)) => {
+                RtParam::Value(RtTy::Ptr(_)) => {
+                    unreachable!("a runtime pointer operand states its mode")
+                }
+                RtParam::Own(rt_ptr) | RtParam::Borrow { ptr: rt_ptr, .. } => {
                     let actual = arg_tys
                         .get(i)
                         .copied()
@@ -519,15 +534,15 @@ impl Emitter {
                             _ => {}
                         }
                     }
-                    params.push(Param::Value(actual));
+                    params.push(rt_param(*p, actual));
                 }
             }
         }
         let mut results = Vec::with_capacity(desc.results.len());
         for r in &desc.results {
             match *r {
-                RtTy::Scalar(s) => results.push(Ty::Scalar(s)),
-                RtTy::Vector(v) => results.push(Ty::Vector(v)),
+                RtTy::Scalar(s) => results.push(Result_::Value(Ty::Scalar(s))),
+                RtTy::Vector(v) => results.push(Result_::Value(Ty::Vector(v))),
                 RtTy::Ptr(rt_ptr) => {
                     let ty = match rt_ptr {
                         RtPtr::ByteCarrier
@@ -539,7 +554,7 @@ impl Emitter {
                         ),
                         _ => self.default_rt_ptr(rt_ptr, pack_sig),
                     };
-                    results.push(ty);
+                    results.push(Result_::carried(ty));
                 }
             }
         }
@@ -654,7 +669,7 @@ impl Emitter {
             return *func;
         }
         let sig = if p.fns[f].clone_of.is_some() {
-            clone_body_signature(self, row)
+            clone_body_signature(row)
         } else {
             finalizer_signature(self, row)
         };
@@ -830,19 +845,30 @@ impl Emitter {
     }
 }
 
-/// A clone body's: `(ptr(place row) from, ptr(place row) to)`, failing with `Capacity` (MEM-17).
-fn clone_body_signature(e: &mut Emitter, row: TypeId) -> Signature {
-    let p = e.decl_ptr(row);
-    Signature::new(vec![Param::Value(p), Param::Value(p)], vec![], None)
+/// A clone body's: `(&view row from, &mut row to)`, failing with `Capacity` (MEM-17).
+fn clone_body_signature(row: TypeId) -> Signature {
+    let place = PlaceTy::Declared(row);
+    let [from, to] = [Loan::View, Loan::Mut].map(|loan| Param::Address { place, loan });
+    Signature::new(vec![from, to], vec![], None)
 }
 
+/// A finalizer's: a resource's block lent mutably, or an own row's place.
 fn finalizer_signature(e: &mut Emitter, row: TypeId) -> Signature {
-    let p = if e.module.types[row.index()].repr == LRepr::Resource {
-        e.node_ptr(FieldTy::Inline(TypeRef(row.0)))
+    let param = if e.module.types[row.index()].repr == LRepr::Resource {
+        let Ty::Ptr(pt) = e.node_ptr(FieldTy::Inline(TypeRef(row.0))) else {
+            unreachable!("a node pointer")
+        };
+        Param::Borrow {
+            pt,
+            loan: Loan::Mut,
+        }
     } else {
-        e.decl_ptr(row)
+        Param::Address {
+            place: PlaceTy::Declared(row),
+            loan: Loan::Mut,
+        }
     };
-    Signature::new(vec![Param::Value(p)], vec![], None)
+    Signature::new(vec![param], vec![], None)
 }
 
 fn int_of(ty: TyId) -> Option<(bool, u32)> {
@@ -1771,16 +1797,35 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         result
     }
     /// Copy the value of row `id` that `from` points at into place `to` (a move or a
-    /// copy of plain data: the source needs no cleanup afterwards).
+    /// copy of plain data: the source needs no cleanup afterwards). Owning bytes
+    /// copied into a row that owns nothing, such as a scoped view of an `own fn`,
+    /// are lent: their owner keeps them.
     fn copy_to(&mut self, to: AddressId, from: ValueId, id: TypeId, n: NodeId) {
-        if self.e.needs_drop(id) {
+        let transfer = if self.e.needs_drop(id) {
             self.consume(Some(from), n);
-        }
-        self.copy_bytes_to(to, from, id, n);
+            Transfer::Move
+        } else if let Some(Pointee::Place(PlaceTy::Declared(source))) =
+            self.e.pointee_of(self.b.values[from.index()])
+            && self.e.needs_drop(*source)
+        {
+            Transfer::Lend
+        } else {
+            Transfer::Plain
+        };
+        self.copy_bytes_to(to, from, id, transfer, n);
     }
 
-    /// Copy carrier bytes while leaving their owner in place.
-    fn copy_bytes_to(&mut self, to: AddressId, from: ValueId, id: TypeId, n: NodeId) {
+    /// Copy the bytes of row `id` that `from` points at into place `to`, handing
+    /// them over as `transfer` says: a move, or a view that leaves their owner in
+    /// place.
+    fn copy_bytes_to(
+        &mut self,
+        to: AddressId,
+        from: ValueId,
+        id: TypeId,
+        transfer: Transfer,
+        n: NodeId,
+    ) {
         if self.pointer_address(from) == Some(to) {
             return;
         }
@@ -1794,6 +1839,7 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
                 to,
                 from,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer,
             },
             n,
         );
@@ -1821,7 +1867,7 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
                 let value = self.read_bits(at, t, n);
                 self.inst(Inst::Store { address: to, value }, n);
             }
-            Rep::Place(id) if self.live() => self.copy_bytes_to(to, pointer, id, n),
+            Rep::Place(id) if self.live() => self.copy_bytes_to(to, pointer, id, Transfer::Lend, n),
             Rep::None | Rep::Place(_) => {}
         }
         Some(())
@@ -1920,10 +1966,7 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
                     tys.push(self.e.decl_ptr(id));
                 }
                 for p in sig_params {
-                    tys.push(match p {
-                        Param::Value(t) => t,
-                        Param::Address { place, .. } => self.e.place_ptr(place),
-                    });
+                    tys.push(p.word(|place| self.e.place_ptr(place)));
                 }
                 let entry = self.new_block(&tys);
                 self.start(entry);

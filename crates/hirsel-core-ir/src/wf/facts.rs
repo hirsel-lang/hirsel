@@ -517,8 +517,10 @@ fn needs_fact_verify(inst: &Inst) -> bool {
             | Inst::Closure { .. }
             | Inst::Grow { .. }
             | Inst::PromoteFrame { .. }
-            | Inst::Mark { .. }
-            | Inst::Unmark { .. }
+            | Inst::SeqPush { .. }
+            | Inst::SeqPop { .. }
+            | Inst::SeqTruncate { .. }
+            | Inst::Exchange { .. }
             | Inst::Alloc {
                 place: AllocPlace::LentFrame(_),
                 ..

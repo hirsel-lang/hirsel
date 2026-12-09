@@ -96,9 +96,9 @@ fn projected_call_result_keeps_anchor_homed_over_join() {
 type t0 = own "Row" { first: u64, rest: array 511 u64 }
 type t1 = own "Page" { row: t0 }
 type t2 = own "Reply" { n: u64 }
-sig g0 = (ptr(token task), u64) -> (u64)
-sig g1 = (&view t1) -> (ptr(place t0))
-sig g2 = (ptr(token task), &mut t2) -> (u8, ptr(token causes))
+sig g0 = (borrow mut(token task), u64) -> (u64)
+sig g1 = (&view t1) -> (own(place t0))
+sig g2 = (borrow view(token task), &mut t2) -> (u8, own(token causes))
 inst n0 = p@0/m/read [] []
 inst n1 = p@0/m/row [] []
 fn f0 = n0 g0 {
@@ -139,7 +139,7 @@ b0(v0: ptr(place t1)):
 "#;
     let mut module = crate::text::parse(source).unwrap();
     crate::wf::module(&module).unwrap();
-    module.signatures[1].anchors.push(0);
+    lend_result(&mut module.signatures[1]);
     let body = module.functions[0].body.as_ref().unwrap();
     let recipes = hirsel_core_layout::compute(&module.types).unwrap();
     let no = [false; 2];
@@ -172,7 +172,7 @@ b0(v0: ptr(place t1)):
     );
     let value = early
         .replace(
-            "sig g1 = (&view t1) -> (ptr(place t0))",
+            "sig g1 = (&view t1) -> (own(place t0))",
             "sig g1 = (&view t1) -> () dest view t0 in (0)",
         )
         .replace("  slot s1 = t2", "  slot s1 = t2\n  slot s2 = t0")
@@ -194,13 +194,13 @@ b0(v0: ptr(place t1)):
         )
         .replace(
             "  v1: ptr(place t0) = pointer a1\n  return v1",
-            "  address a2\n  v1: u64 = held_size t0\n  copy a2, a1, whole\n  return",
+            "  address a2\n  v1: u64 = held_size t0\n  copy a2, a1, whole move\n  return",
         );
     for (label, source) in [("value", value), ("address", early)] {
         let mut m = crate::text::parse(&source).unwrap();
         crate::wf::module(&m).unwrap();
         if label == "address" {
-            m.signatures[1].anchors.push(0);
+            lend_result(&mut m.signatures[1]);
         }
         let body = m.functions[0].body.as_ref().unwrap();
         let waits = sites::sites_of(body, calls, true);
@@ -228,9 +228,9 @@ fn joined_row_has_two_live_anchor_candidates() {
 type t0 = own "Row" { first: u64, rest: array 511 u64 }
 type t1 = own "Page" { row: t0 }
 type t2 = own "Reply" { n: u64 }
-sig g0 = (ptr(token task), u64, bool) -> (u64)
-sig g1 = (&view t1) -> (ptr(place t0))
-sig g2 = (ptr(token task), &mut t2) -> (u8, ptr(token causes))
+sig g0 = (borrow mut(token task), u64, bool) -> (u64)
+sig g1 = (&view t1) -> (own(place t0))
+sig g2 = (borrow view(token task), &mut t2) -> (u8, own(token causes))
 inst n0 = p@0/m/read [] []
 inst n1 = p@0/m/row [] []
 fn f0 = n0 g0 {
@@ -290,7 +290,7 @@ b0(v0: ptr(place t1)):
     )
     .unwrap();
     crate::wf::module(&module).unwrap();
-    module.signatures[1].anchors.push(0);
+    lend_result(&mut module.signatures[1]);
     let b = module.functions[0].body.as_ref().unwrap();
     let sites: BTreeSet<_> = b
         .insts
@@ -340,10 +340,10 @@ fn child_reads_row_homed_by_its_returnable_caller() {
 type t0 = own "Row" { first: u64, rest: array 511 u64 }
 type t1 = own "Page" { row: t0 }
 type t2 = own "Reply" { n: u64 }
-sig g0 = (ptr(token task), u64) -> (u64)
-sig g1 = (&view t1, ptr(token task)) -> (u64)
-sig g2 = (&view t1) -> (ptr(place t0))
-sig g3 = (ptr(token task), &mut t2) -> (u8, ptr(token causes))
+sig g0 = (borrow mut(token task), u64) -> (u64)
+sig g1 = (&view t1, borrow mut(token task)) -> (u64)
+sig g2 = (&view t1) -> (own(place t0))
+sig g3 = (borrow view(token task), &mut t2) -> (u8, own(token causes))
 inst n0 = p@0/m/parent [] []
 inst n1 = p@0/m/child [] []
 inst n2 = p@0/m/row [] []
@@ -394,7 +394,7 @@ b0(v0: ptr(place t1)):
     .unwrap();
     crate::wf::module(&module).unwrap();
     // The accessor returns Page.row from its sole view formal.
-    module.signatures[2].anchors.push(0);
+    lend_result(&mut module.signatures[2]);
     let recipes = hirsel_core_layout::compute(&module.types).unwrap();
     let transfers = BTreeSet::new();
     let ok = [true, true, false];
@@ -473,9 +473,9 @@ type t0 = own "Row" { a: u64, b: u64, c: u64 }
 type t1 = own "Page" { row: t0 }
 type t2 = own "Reply" { n: u64 }
 static d0 = aggregate t1 [[1, 2, 3]]
-sig g0 = (ptr(token task), ptr(place t1), bool) -> (u64)
-sig g1 = (&view t1) -> (ptr(place t0))
-sig g2 = (ptr(token task), &mut t2) -> (u8, ptr(token causes))
+sig g0 = (borrow mut(token task), borrow mut(place t1), bool) -> (u64)
+sig g1 = (&view t1) -> (own(place t0))
+sig g2 = (borrow view(token task), &mut t2) -> (u8, own(token causes))
 inst n0 = p@0/m/read [] []
 inst n1 = p@0/m/row [] []
 fn f0 = n0 g0 {
@@ -524,7 +524,7 @@ b0(v0: ptr(place t1)):
     ] {
         let mut module = crate::text::parse(source).unwrap();
         crate::wf::module(&module).unwrap();
-        module.signatures[1].anchors.push(0);
+        lend_result(&mut module.signatures[1]);
         let b = module.functions[0].body.as_ref().unwrap();
         let recipes = hirsel_core_layout::compute(&module.types).unwrap();
         let no = [false; 2];
@@ -549,4 +549,17 @@ b0(v0: ptr(place t1)):
             "the selected pointer can name the other arm's row"
         );
     }
+}
+
+/// Makes `s`'s lone pointer result a borrow of its first parameter.
+#[cfg(test)]
+fn lend_result(s: &mut Signature) {
+    let [Result_::Own(pt)] = s.results[..] else {
+        panic!("the lent result is the lone pointer result")
+    };
+    s.results = vec![Result_::Borrow(pt)];
+    s.anchors.push(Kept {
+        into: Held::Result,
+        from: 0,
+    });
 }

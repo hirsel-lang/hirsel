@@ -633,42 +633,6 @@ impl<'a> FastVec<'a> {
         }
     }
 
-    fn signature(&mut self, sig: &Signature) {
-        self.ensure(
-            9 + sig.params.len() * 10
-                + 9
-                + sig.results.len() * 6
-                + 6
-                + 9
-                + sig.anchors.len() * 5
-                + 1,
-        );
-        self.var_u64_u(sig.params.len() as u64);
-        for p in &sig.params {
-            match *p {
-                Param::Value(t) => {
-                    self.u8_u(0);
-                    self.ty_u(t);
-                }
-                Param::Address { place, loan } => {
-                    self.u8_u(1);
-                    self.place_ty_u(place);
-                    self.u8_u(loan as u8);
-                }
-            }
-        }
-        self.var_u64_u(sig.results.len() as u64);
-        for &r in &sig.results {
-            self.ty_u(r);
-        }
-        self.opt_u32_u(sig.dest.map(|d| d.0));
-        self.var_u64_u(sig.anchors.len() as u64);
-        for &a in &sig.anchors {
-            self.var_u32_u(a);
-        }
-        self.bool_u(sig.never);
-    }
-
     fn instance_key(&mut self, k: &InstanceKey) {
         self.def_path(&k.definition);
         self.ensure(9 + k.arguments.len() * 5);
@@ -1025,6 +989,8 @@ impl Drop for FastVec<'_> {
 
 #[path = "compact_encode_inst.rs"]
 mod inst;
+#[path = "compact_encode_sig.rs"]
+mod sig;
 
 #[cfg(test)]
 #[path = "compact_encode_tests.rs"]

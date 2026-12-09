@@ -83,18 +83,30 @@ impl KeyOp {
         let mut params = vec![view(ty)];
         match self {
             Self::NeedsDrop => {
-                return Signature::new(vec![], vec![Ty::Scalar(Scalar::Bool)], None);
+                return Signature::new(
+                    vec![],
+                    vec![Result_::Value(Ty::Scalar(Scalar::Bool))],
+                    None,
+                );
             }
             Self::Class => {
-                return Signature::new(vec![], vec![Ty::Scalar(Scalar::U8)], None);
+                return Signature::new(vec![], vec![Result_::Value(Ty::Scalar(Scalar::U8))], None);
             }
             Self::Dims => {
-                return Signature::new(vec![], vec![Ty::Scalar(Scalar::U64)], None);
+                return Signature::new(vec![], vec![Result_::Value(Ty::Scalar(Scalar::U64))], None);
             }
             Self::Hash | Self::Place | Self::Strong | Self::Dim => {}
             Self::Fold => {
                 let state = hash_state_row(module);
-                params.push(Param::Value(decl_ptr(module, state)));
+                // The hash state is lent mutably for the fold, as the runtime's
+                // hash operations borrow it.
+                let Ty::Ptr(pt) = decl_ptr(module, state) else {
+                    unreachable!("a declared place pointer")
+                };
+                params.push(Param::Borrow {
+                    pt,
+                    loan: Loan::Mut,
+                });
             }
             Self::Equal | Self::CandidateEqual | Self::Order | Self::Ordered(_) => {
                 params.push(view(ty))
@@ -115,13 +127,14 @@ impl KeyOp {
                 return Signature::new(params, vec![], None);
             }
         }
-        let results = match self {
-            Self::Fold => vec![],
-            Self::Equal | Self::CandidateEqual | Self::Ordered(_) => vec![Ty::Scalar(Scalar::Bool)],
-            Self::Order => vec![Ty::Scalar(Scalar::I8)],
-            _ => vec![Ty::Scalar(Scalar::U64)],
+        let result = match self {
+            Self::Fold => None,
+            Self::Equal | Self::CandidateEqual | Self::Ordered(_) => Some(Scalar::Bool),
+            Self::Order => Some(Scalar::I8),
+            _ => Some(Scalar::U64),
         };
-        Signature::new(params, results, None)
+        let results = result.map(|s| Result_::Value(Ty::Scalar(s)));
+        Signature::new(params, results.into_iter().collect(), None)
     }
 }
 
@@ -143,7 +156,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 continue;
             }
             let signature = self.e.source_signature(function);
-            if let Param::Value(word) = self.e.module.signatures[signature.index()].params[i] {
+            let param = self.e.module.signatures[signature.index()].params[i];
+            if !matches!(param, Param::Address { .. }) {
+                let word = param.word(|_| unreachable!("not an address parameter"));
                 // A place-held value carried as its word (FORM #78) is loaded whole.
                 let value = if let Rep::Place(_) = rep {
                     let at = self.address(AddressBase::Value(value?), &[], PlaceTy::Value(word), n);
@@ -164,7 +179,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             self.key_args.push(Arg::Address(at));
         }
         let signature = self.e.source_signature(function);
-        let result = self.value(self.e.module.signatures[signature.index()].results[0]);
+        let result = self.value(self.e.module.signatures[signature.index()].results[0].ty());
         let args = PoolRange::push(&mut self.b.pools.args, self.key_args.iter().copied());
         let results = PoolRange::push(&mut self.b.pools.values, [result]);
         let fail = self.key_fail(op, n);
@@ -761,10 +776,7 @@ impl Derive<'_> {
         let entry_params: Vec<Ty> = place
             .params
             .iter()
-            .map(|p| match *p {
-                Param::Address { place, .. } => ptr_ty(self.module, Pointee::Place(place)),
-                Param::Value(t) => t,
-            })
+            .map(|p| p.word(|place| ptr_ty(self.module, Pointee::Place(place))))
             .collect();
         let old = signature_id(self.module, place);
         self.module.functions[row.index()].signature = old;
@@ -937,7 +949,7 @@ impl Derive<'_> {
         let result = self.module.signatures[signature.index()]
             .results
             .first()
-            .map(|&ty| c.value(ty));
+            .map(|r| c.value(r.ty()));
         let mut passed = [Arg::Value(ValueId(0)); 2];
         let mut count = 0;
         for &arg in args {
@@ -2931,7 +2943,10 @@ mod tests {
             }
             let result = fields.len() * 2;
             let u64_ = Ty::Scalar(Scalar::U64);
-            let g = signature_id(&mut m, Signature::new(vec![], vec![u64_], None));
+            let g = signature_id(
+                &mut m,
+                Signature::new(vec![], vec![Result_::Value(u64_)], None),
+            );
             let (n, f) = (m.instances.len(), m.functions.len());
             let set = case.map_or_else(String::new, |k| format!("set_case a0, {k}\n"));
             let fixture = format!(

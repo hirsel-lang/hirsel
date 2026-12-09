@@ -119,7 +119,7 @@ pub(super) fn publications(
             .iter()
             .rposition(|i| !matches!(i, Inst::StorageDead { .. }))?;
         let publish = block.insts.start as usize + tail;
-        let Inst::Copy { to, from, len } = b.insts[publish] else {
+        let Inst::Copy { to, from, len, .. } = b.insts[publish] else {
             return None;
         };
         let target = &b.addresses[to.index()];
@@ -299,7 +299,7 @@ fn lower_calls(b: &mut Body, signatures: &[Signature], changes: &[Option<SigId>]
                     ty,
                     borrowed,
                 } => {
-                    let ptr_ty = signatures[signature.index()].results[0];
+                    let ptr_ty = signatures[signature.index()].results[0].ty();
                     let out = borrowed.unwrap_or_else(|| pointer(b, ptr_ty));
                     let args = old.args.get(&b.pools.args).unwrap()[1..].to_vec();
                     old.args = PoolRange::push(&mut b.pools.args, args);
@@ -324,6 +324,7 @@ fn lower_calls(b: &mut Body, signatures: &[Signature], changes: &[Option<SigId>]
                                 to: dest,
                                 from,
                                 len: CopyLen::Whole,
+                                transfer: Transfer::Lend,
                             },
                         ]);
                     }
@@ -367,7 +368,7 @@ fn select_signatures(
                 pointees.push(pt);
                 pointees.len() - 1
             });
-            sig.results.push(Ty::Ptr(PtRef(pt_id as u32)));
+            sig.results.push(Result_::Borrow(PtRef(pt_id as u32)));
             let index = signatures
                 .iter()
                 .position(|row| *row == sig)
@@ -401,7 +402,7 @@ fn apply(m: &mut Module, plans: &[Option<Vec<Return>>], imported: &ViewImports) 
         }
         if let Some(body) = &mut function.body {
             if let Some(returns) = &plans[i] {
-                let ptr_ty = m.signatures[function.signature.index()].results[0];
+                let ptr_ty = m.signatures[function.signature.index()].results[0].ty();
                 lower_returns(body, returns, ptr_ty);
             }
             if changes_calls(body, &changes) {
@@ -440,7 +441,7 @@ impl Trial<'_> {
         }
         let mut body = source.clone();
         if let Some(returns) = returns {
-            let ptr_ty = self.signatures[self.changes[i].unwrap().index()].results[0];
+            let ptr_ty = self.signatures[self.changes[i].unwrap().index()].results[0].ty();
             lower_returns(&mut body, returns, ptr_ty);
         }
         if calls {
@@ -518,7 +519,7 @@ fn infer(m: &Module, imported: &ViewImports, trial: Option<&Trial<'_>>) -> Vec<O
                         valid = false;
                         break;
                     };
-                    if !sig.anchors.contains(&(j as u32)) {
+                    if !sig.result_keeps(j) {
                         valid = false;
                         break;
                     }
@@ -699,7 +700,7 @@ fn specialize_views(m: &mut Module, recipes: &[RecipeRow], imported: &ViewImport
     let is_callable_code = |f: &Function| {
         matches!(
             m.signatures[f.signature.index()].params.first(),
-            Some(Param::Value(Ty::Ptr(pt)))
+            Some(Param::Borrow { pt, .. })
                 if matches!(
                     m.pointees.get(pt.index()),
                     Some(Pointee::Env(_) | Pointee::Token(TokenKind::Env))

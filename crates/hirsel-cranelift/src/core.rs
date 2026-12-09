@@ -22,6 +22,7 @@ pub use batch::BatchEmitter;
 use batch::{Isas, REUSED, reused_isas};
 mod calls;
 mod cleanup_plan;
+mod closed;
 
 pub use c::source::CleanupObjects;
 

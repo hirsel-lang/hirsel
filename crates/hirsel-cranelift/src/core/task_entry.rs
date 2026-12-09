@@ -186,20 +186,26 @@ impl Glues {
                     place: c::PlaceTy::Value(t),
                     loan: c::Loan::Take,
                 }],
-                Carried::Value(t) => vec![Param::Value(t)],
+                Carried::Value(t) => vec![Param::carried(t)],
                 Carried::Nothing => vec![],
             };
             let result_value = match rc {
                 Carried::Value(t) if !matches!(t, Ty::Vector(_)) => Some(t),
                 _ => None,
             };
-            let results = result_value.into_iter().collect();
+            let results = result_value.into_iter().map(c::Result_::carried).collect();
             let dest = matches!(rc, Carried::Address | Carried::Value(Ty::Vector(_))).then_some(r);
             let mut sig = c::Signature::new(params, results, dest);
             // A spawned task's code takes an environment first; a root a
             // transfer enters is a function's own, with none.
             if environment {
-                sig.params.insert(0, Param::Value(RAW_PTR));
+                sig.params.insert(
+                    0,
+                    Param::Borrow {
+                        pt: hirsel_core_layout::PtRef(0),
+                        loan: c::Loan::View,
+                    },
+                );
             }
             let job = usize::from(environment);
             let abi = abi::Signature::new(&sig, object, tables.call_layouts, tables.c_abi);

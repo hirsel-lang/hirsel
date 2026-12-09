@@ -135,8 +135,28 @@ impl Own<'_> {
             | Inst::TryUnwrap { .. } => {}
             // A frame slot's charge record, not the value it holds.
             Inst::FrameAdmit { .. } | Inst::FrameActive { .. } | Inst::FrameRefund { .. } => {}
-            // Core's slot-kernel liveness shadow: no run-time effect.
-            Inst::Mark { .. } | Inst::Unmark { .. } => {}
+            // The closed length instructions: `from` is moved into storage and
+            // `to` is filled from it; the carrier's storage changes under any view.
+            Inst::SeqPush { carrier, from } => {
+                out.push(Act::Use(carrier));
+                out.push(Act::Drop(from));
+                out.push(Act::Invalidate(carrier));
+            }
+            Inst::SeqPop { carrier, to } => {
+                out.push(Act::Use(carrier));
+                out.push(Act::Invalidate(carrier));
+                out.push(Act::Write(to));
+            }
+            Inst::SeqTruncate { carrier, .. } => {
+                out.push(Act::Use(carrier));
+                out.push(Act::Invalidate(carrier));
+            }
+            Inst::Exchange { a, b } => {
+                for x in [a, b] {
+                    out.push(Act::Use(x));
+                    out.push(Act::Invalidate(x));
+                }
+            }
             // Markers and budget checks: no place.
             Inst::Step { .. }
             | Inst::StackCheck { .. }

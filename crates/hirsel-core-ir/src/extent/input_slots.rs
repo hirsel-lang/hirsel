@@ -60,7 +60,7 @@ pub(super) fn forward_body(
     for (j, inst) in entry.insts.get(&body.insts)?.iter().enumerate() {
         match *inst {
             Inst::Pointer { result, address } => pointers[result.index()] = Some(address),
-            Inst::Copy { to, from, len } => {
+            Inst::Copy { to, from, len, .. } => {
                 let source = return_slots::whole_base(body, &pointers, from);
                 let (input, parent) = match source {
                     Some(AddressBase::Value(v)) if inputs.contains_key(&v) => (v, None),

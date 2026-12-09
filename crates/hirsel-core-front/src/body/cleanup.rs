@@ -321,6 +321,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 to,
                 from: address,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Move,
             },
             n,
         );
@@ -641,6 +642,49 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         if let Some(storage) = refund {
             self.inst(Inst::FrameRefund { storage }, n);
+        }
+    }
+    /// `seq_truncate` of the carrier at `carrier` to `to` (E5): the cut elements of
+    /// row `elem` are cleaned in ascending order, each as its drop, and a failing
+    /// finalizer takes the drop's failure path once the rest are cleaned (FAIL-12).
+    pub(super) fn emit_truncate(
+        &mut self,
+        carrier: AddressId,
+        to: ValueId,
+        elem: TypeId,
+        n: NodeId,
+    ) {
+        if !self.e.runs_code(elem) {
+            self.inst(
+                Inst::SeqTruncate {
+                    carrier,
+                    to,
+                    fail: None,
+                },
+                n,
+            );
+            return;
+        }
+        self.may_admit_drop(elem, n);
+        if !self.live() {
+            return;
+        }
+        let fail = if self.failing {
+            self.new_block(&[])
+        } else {
+            self.drop_failure(None, n)
+        };
+        self.inst(
+            Inst::SeqTruncate {
+                carrier,
+                to,
+                fail: Some(fail),
+            },
+            n,
+        );
+        if self.failing {
+            self.jump(fail, &[], n);
+            self.start(fail);
         }
     }
     /// The failure block of a drop on a normal edge: the edge's pending result, then

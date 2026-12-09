@@ -6,13 +6,19 @@ use std::fmt::Write as _;
 fn unpack_refuses_repeated_pool_rows_before_allocating_output() {
     const REPEATS: usize = 256;
     const CAP: usize = 128;
-    // A signature has four one-byte tags/counts plus three bytes per pointer parameter.
+    // A signature has five one-byte tags/counts plus three bytes per borrowed parameter.
     // An instance has five one-byte counts, an 11-byte path and a 64-byte dictionary.
-    for (sig_count, inst_count, row_bytes) in [(REPEATS, 0, 100), (0, REPEATS, 80)] {
+    for (sig_count, inst_count, row_bytes) in [(REPEATS, 0, 101), (0, REPEATS, 80)] {
         let pack = PackedClosure {
             types: vec![],
             signatures: vec![Signature::new(
-                vec![Param::Value(Ty::Ptr(PtRef(0))); 32],
+                vec![
+                    Param::Borrow {
+                        pt: PtRef(0),
+                        loan: Loan::View,
+                    };
+                    32
+                ],
                 vec![],
                 None,
             )],
@@ -97,7 +103,7 @@ fn packed_closure_round_trips_cyclic_hooks_and_dedups_shared_type_graph() {
         let src = format!(
             "core v1\n{type_defs}\
              sig g0 = (&view t47) -> ()\n\
-             sig g1 = (ptr(node t1)) -> ()\n\
+             sig g1 = (borrow mut(node t1)) -> ()\n\
              inst n0 = app@1/main/fn_{i} [t47] []\n\
              inst n1 = app@1/main/drop_res [] []\n\
              fn f0 = n0 g0 {{\nb0(v0: ptr(place t47)):\n  return\n}}\n\

@@ -14,7 +14,6 @@ fn block() -> Blk {
         class: None,
         fixed: false,
         private: false,
-        marks: BTreeMap::new(),
     }
 }
 

@@ -95,9 +95,9 @@ pub fn check(
         return Err("floating-point operations are outside the private kernel contract".into());
     }
     if sig.dest.is_some_and(|id| !plain_record(m, id))
-        || sig.results.iter().any(|t| matches!(t, Ty::Ptr(_)))
+        || sig.returns_pointer()
         || sig.params.iter().any(|p| match *p {
-            Param::Value(Ty::Ptr(_)) => true,
+            Param::Value(Ty::Ptr(_)) | Param::Own(_) | Param::Borrow { .. } => true,
             Param::Value(_) => false,
             Param::Address { place, loan } => {
                 if word_storage(m, place) {

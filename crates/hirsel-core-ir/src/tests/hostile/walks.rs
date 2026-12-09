@@ -86,10 +86,22 @@ fn rebase(m: &mut Module, a: usize, s: u32, ty: PlaceTy) {
     b.addresses[a].ty = ty;
 }
 
-/// Adds the signature `(params) -> ()` with `dest` and `anchors`.
-fn anchored(m: &mut Module, params: Vec<Param>, dest: Option<TypeId>, anchors: Vec<u32>) {
-    let mut s = Signature::new(params, vec![], dest);
-    s.anchors = anchors;
+/// Adds the signature `(params) -> (results)` with `dest` and `anchors`, each
+/// anchor `(into, from)` keeping `from` into the result (`None`) or a parameter.
+fn anchored(
+    m: &mut Module,
+    (params, results): (Vec<Param>, Vec<Result_>),
+    dest: Option<TypeId>,
+    anchors: &[(Option<u32>, u32)],
+) {
+    let mut s = Signature::new(params, results, dest);
+    s.anchors = anchors
+        .iter()
+        .map(|&(into, from)| Kept {
+            into: into.map_or(Held::Result, Held::Param),
+            from,
+        })
+        .collect();
     m.signatures.push(s);
 }
 
@@ -385,7 +397,7 @@ pub(super) const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
         "lent frame storage requires a plain element type",
         LENT,
         |m| {
-            let elem = FieldTy::Seq(Box::new(FieldTy::Inline(TypeRef(1))));
+            let elem = FieldTy::Seq(Box::new(FieldTy::Box(TypeRef(0))));
             let ty = ptr(m, Pointee::Storage(elem.clone()));
             body(m).values[2] = ty;
             let edge = std::sync::Arc::new(elem);
@@ -582,14 +594,44 @@ pub(super) const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
     ("read type: a0", PACKET, |m| body(m).values[4] = U64),
     // Anchors.
     ("anchors a result with no dest", COLUMNS, |m| {
-        anchored(m, vec![], None, vec![0])
+        anchored(m, (vec![], vec![]), None, &[(None, 0)])
     }),
+    (
+        "a borrowed result is not the anchored lone result of a specialized signature",
+        COLUMNS,
+        |m| {
+            let pt = PtRef(m.pointees.len() as u32);
+            m.pointees.push(Pointee::Place(PlaceTy::Value(U64)));
+            anchored(m, (vec![], vec![Result_::Borrow(pt)]), None, &[]);
+        },
+    ),
     ("anchors are not ascending", COLUMNS, |m| {
-        anchored(m, vec![], Some(TypeId(0)), vec![1, 0])
+        anchored(
+            m,
+            (vec![], vec![]),
+            Some(TypeId(0)),
+            &[(None, 1), (None, 0)],
+        )
     }),
     ("anchor 0 is not an address parameter", COLUMNS, |m| {
-        anchored(m, vec![Param::Value(U64)], Some(TypeId(0)), vec![0])
+        anchored(
+            m,
+            (vec![Param::Value(U64)], vec![]),
+            Some(TypeId(0)),
+            &[(None, 0)],
+        )
     }),
+    (
+        "anchor 0 is kept by 1, not another mut address parameter",
+        COLUMNS,
+        |m| {
+            let view = Param::Address {
+                place: PlaceTy::Declared(TypeId(0)),
+                loan: Loan::View,
+            };
+            anchored(m, (vec![view, view], vec![]), None, &[(Some(1), 0)]);
+        },
+    ),
     // Storage ranges, descriptor and pack reads.
     (
         "storage element range from v1 not proven within carrier length or capacity",

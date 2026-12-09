@@ -70,6 +70,10 @@ pub enum RefusalKind {
     AnchorsNotAscending,
     /// A signature anchoring a parameter that is not an address.
     AnchorNotAddress,
+    /// A `Plain` copy of a place whose bytes own something (§2.5).
+    OwningCopy,
+    /// An own row reaching a scoped row that holds a borrow (SCOPE-1).
+    ScopedEscape,
 }
 
 /// A refusal of the ownership pass: its kind, the block whose check fails (for the

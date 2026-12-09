@@ -267,8 +267,10 @@ pub fn instruction(
         | Inst::Share { .. }
         | Inst::Release { .. }
         | Inst::TryUnwrap { .. }
-        | Inst::Mark { .. }
-        | Inst::Unmark { .. }
+        | Inst::SeqPush { .. }
+        | Inst::SeqPop { .. }
+        | Inst::SeqTruncate { .. }
+        | Inst::Exchange { .. }
         | Inst::Step { .. }
         | Inst::PromoteFrame { .. }
         | Inst::LayoutConst { .. }

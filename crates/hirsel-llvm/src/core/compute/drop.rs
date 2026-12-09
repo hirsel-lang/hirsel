@@ -60,15 +60,8 @@ impl Plan {
             .filter_map(|f| functions[f.index()].body.as_ref())
         {
             for inst in &body.insts {
-                match *inst {
-                    Inst::Drop { ty, .. } | Inst::Release { ty, .. } => {
-                        plan.visit_type(input, TypeRef(ty.0))?
-                    }
-                    Inst::Alloc {
-                        kind: AllocKind::Environment { ty },
-                        ..
-                    } => plan.visit_type(input, ty)?,
-                    _ => {}
+                if let Some(ty) = super::dropped(input.module, body, inst) {
+                    plan.visit_type(input, ty)?;
                 }
             }
         }

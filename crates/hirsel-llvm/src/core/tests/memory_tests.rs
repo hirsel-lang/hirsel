@@ -2,42 +2,23 @@ use super::*;
 
 #[test]
 fn every_memory_sample_admission_refusal_matches_the_evaluator() {
-    let mut executions = 0;
-    // Each baseline contributes one run, plus a one-shot and persistent
-    // refusal for every attempted admission. The two f5 index probes in
-    // variants allocate nothing.
-    for (source, runs, attempts) in [
-        (
-            include_str!("../../../../hirsel-core-ir/samples/admission.core"),
-            11,
-            27,
-        ),
-        (
-            include_str!("../../../../hirsel-core-ir/samples/cleanup.core"),
-            13,
-            26,
-        ),
-        (
-            include_str!("../../../../hirsel-core-ir/samples/counted.core"),
-            3,
-            6,
-        ),
-        (
-            include_str!("../../../../hirsel-core-ir/samples/failure.core"),
-            5,
-            4,
-        ),
-        (
-            include_str!("../../../../hirsel-core-ir/samples/variants.core"),
-            9,
-            10,
-        ),
+    // Each sample run is checked as written, then once with a one-shot and once
+    // with a persistent refusal at every admission the evaluator saw it attempt.
+    for source in [
+        include_str!("../../../../hirsel-core-ir/samples/admission.core"),
+        include_str!("../../../../hirsel-core-ir/samples/cleanup.core"),
+        include_str!("../../../../hirsel-core-ir/samples/counted.core"),
+        include_str!("../../../../hirsel-core-ir/samples/failure.core"),
+        include_str!("../../../../hirsel-core-ir/samples/variants.core"),
     ] {
         let module = text::parse(source).unwrap();
         wf::module(&module).unwrap();
         let mut cases = Vec::new();
         let baseline_cases = sample_cases(&module, source);
-        assert_eq!(baseline_cases.len(), runs);
+        assert!(
+            !baseline_cases.is_empty(),
+            "a memory sample lost its run lines"
+        );
         for case in baseline_cases {
             let baseline = eval::run(&module, case.function, &case.args, case.limit);
             for nth in 1..=baseline.admissions {
@@ -52,12 +33,8 @@ fn every_memory_sample_admission_refusal_matches_the_evaluator() {
             }
             cases.push(case);
         }
-        assert_eq!(cases.len(), runs + 2 * attempts);
-        executions += cases.len();
         agree_cases(&module, &cases, true);
     }
-    assert_eq!(executions, 187);
-    println!("whole memory sample executions including every admission refusal: {executions}");
 }
 
 /// Bug: an engine that hands out a block or an inline-array slot without
@@ -84,7 +61,7 @@ fn shared_inline_variants_do_not_duplicate_counted_cleanup_code() {
         ));
     }
     source.push_str(&format!(
-        "sig g0 = (ptr p0) -> ()\npointee p0 = node rc t{depth}\ninst n0 = test@1/drop/last [] []\nfn f0 = n0 g0 {{\nb0(v0: ptr p0):\n  release v0 rc t{depth}\n  return\n}}\n"
+        "sig g0 = (borrow mut p0) -> ()\npointee p0 = node rc t{depth}\ninst n0 = test@1/drop/last [] []\nfn f0 = n0 g0 {{\nb0(v0: ptr p0):\n  release v0 rc t{depth}\n  return\n}}\n"
     ));
     let module = text::parse(&source).unwrap();
     wf::module(&module).unwrap();

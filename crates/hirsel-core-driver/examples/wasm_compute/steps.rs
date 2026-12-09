@@ -11,7 +11,7 @@ use hirsel_core_ir::{Identity, text, wf};
 pub(super) fn check(kit: &ComputeKit) -> Result<(), Box<dyn Error>> {
     let source = "core v1
 type t0 = own \"Marker\" { steps: u64 }
-sig g0 = (ptr(place t0), u64) -> (u64)
+sig g0 = (borrow mut(place t0), u64) -> (u64)
 inst n0 = fixture@1/steps/group [] []
 inst n1 = fixture@1/steps/region [] []
 inst n2 = fixture@1/steps/call [] []

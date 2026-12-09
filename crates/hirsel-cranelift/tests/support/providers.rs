@@ -123,7 +123,7 @@ fn execute_runs(module: &c::Module, runs: &[Run], optimize: bool) {
             if sig
                 .params
                 .iter()
-                .any(|p| matches!(p, Param::Value(Ty::Ptr(_))))
+                .any(|p| matches!(p.value(), Some(Ty::Ptr(_))))
             {
                 let cap = if op == HostOp::NextEntries {
                     NEXT_ENTRIES_CAP
@@ -144,7 +144,7 @@ fn execute_runs(module: &c::Module, runs: &[Run], optimize: bool) {
                 _ if sig
                     .params
                     .iter()
-                    .any(|p| matches!(p, Param::Value(Ty::Ptr(_)))) =>
+                    .any(|p| matches!(p.value(), Some(Ty::Ptr(_)))) =>
                 {
                     &["&operand"]
                 }
@@ -194,7 +194,7 @@ fn execute_runs(module: &c::Module, runs: &[Run], optimize: bool) {
             && sig
                 .params
                 .iter()
-                .any(|p| matches!(p, Param::Value(Ty::Ptr(_))))
+                .any(|p| matches!(p.value(), Some(Ty::Ptr(_))))
         {
             let len = match op {
                 HostOp::Random if !failing => 64,
@@ -387,7 +387,7 @@ fn whole_sample_in_dev_and_speed_matches_evaluator() {
 
 #[test]
 fn every_host_row_preserves_c_fields_and_status() {
-    use hirsel_core_ir::{RtParam, RtPtr, RtTy};
+    use hirsel_core_ir::{RtPtr, RtTy};
     let mut source = String::from(
         "core v1\ntype t0 = own \"Bytes\" { data: seq u8 }\ntype t1 = own \"Buf\" { data: array 64 u8 }\ntype t2 = own \"BytesList\" { items: seq t0 }\n",
     );
@@ -449,16 +449,38 @@ fn every_host_row_preserves_c_fields_and_status() {
                 other => unreachable!("unexpected host rt ty: {other:?}"),
             }
         };
-        let params = s
+        let words = s
             .params
             .iter()
-            .map(|p| match p {
-                RtParam::Value(t) => ty(*t),
-                _ => unreachable!(),
+            .map(|p| ty(p.value().expect("a host op takes word params")));
+        let params = words.clone().collect::<Vec<_>>();
+        let results = s.results.iter().map(|&t| ty(t)).collect::<Vec<_>>();
+        // The signature states each pointer's mode: borrowed as the operation
+        // borrows it, and a returned pointer owned.
+        let modes = s
+            .params
+            .iter()
+            .zip(words)
+            .map(|(p, word)| match p {
+                hirsel_core_ir::RtParam::Borrow { loan, .. } => {
+                    let loan = match loan {
+                        hirsel_core_ir::Loan::Mut => "mut",
+                        _ => "view",
+                    };
+                    format!("borrow {loan}{}", &word["ptr".len()..])
+                }
+                hirsel_core_ir::RtParam::Own(_) => format!("own{}", &word["ptr".len()..]),
+                _ => word,
             })
             .collect::<Vec<_>>();
-        let results = s.results.iter().map(|&t| ty(t)).collect::<Vec<_>>();
-        let sig_text = format!("({}) -> ({})", params.join(","), results.join(","));
+        let owned = results
+            .iter()
+            .map(|word| match word.strip_prefix("ptr") {
+                Some(pointee) => format!("own{pointee}"),
+                None => word.clone(),
+            })
+            .collect::<Vec<_>>();
+        let sig_text = format!("({}) -> ({})", modes.join(","), owned.join(","));
         let g = if let Some(&existing) = sigs.get(&sig_text) {
             existing
         } else {

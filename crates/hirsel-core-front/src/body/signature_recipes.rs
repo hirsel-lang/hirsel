@@ -24,7 +24,8 @@ use crate::layout::CarriedShape;
 enum RowDemand {
     Fixed(TyId),
     Row(TyId),
-    Ptr(TyId),
+    /// A pointer passed under the mode, or returned (`Take`).
+    Ptr(TyId, Mode),
     MutPtr(TyId),
 }
 
@@ -38,7 +39,7 @@ impl RowDemand {
         match self {
             Self::Fixed(ty) => e.fixed_row(p, t, ty),
             Self::Row(ty) => e.type_row(p, t, ty).ok_or(UNBUILT),
-            Self::Ptr(_) | Self::MutPtr(_) => unreachable!("pointer demand binds to Ty"),
+            Self::Ptr(..) | Self::MutPtr(_) => unreachable!("pointer demand binds to Ty"),
         }
     }
     fn bind_ptr(
@@ -47,7 +48,7 @@ impl RowDemand {
         p: &Program,
         t: &mut impl TyRead,
     ) -> Result<Ty, &'static str> {
-        let (Self::Ptr(ty) | Self::MutPtr(ty)) = self else {
+        let (Self::Ptr(ty, _) | Self::MutPtr(ty)) = self else {
             unreachable!("row demand binds to TypeId")
         };
         let Carried::Value(v) = e.carried_of(p, t, ty).ok_or(UNBUILT)? else {
@@ -114,15 +115,18 @@ impl SignatureRecipe {
                     ),
                     (_, CarriedShape::Scalar(s)) => (Param::Value(Ty::Scalar(s)), None, false),
                     (_, CarriedShape::Vector(v)) => (Param::Value(Ty::Vector(v)), None, false),
-                    (_, CarriedShape::Pointer) => (
+                    (mode, CarriedShape::Pointer) => (
                         Param::Value(Ty::Scalar(Scalar::U64)),
-                        Some(RowDemand::Ptr(shape)),
+                        Some(RowDemand::Ptr(shape, mode)),
                         false,
                     ),
                     (_, CarriedShape::Nothing) => continue,
                 };
                 if matches!(param, Param::Address { .. }) && fd.anchors.contains(&(i as u32)) {
-                    anchors.push(signature.params.len() as u32);
+                    anchors.push(Kept {
+                        into: Held::Result,
+                        from: signature.params.len() as u32,
+                    });
                 }
                 if let Some(demand) = demand {
                     params.push((signature.params.len(), demand));
@@ -138,10 +142,10 @@ impl SignatureRecipe {
                     result = Some(RowDemand::Fixed(shape));
                     signature.anchors = std::mem::take(&mut anchors);
                 }
-                CarriedShape::Scalar(s) => signature.results.push(Ty::Scalar(s)),
-                CarriedShape::Vector(v) => signature.results.push(Ty::Vector(v)),
+                CarriedShape::Scalar(s) => signature.results.push(Result_::Value(Ty::Scalar(s))),
+                CarriedShape::Vector(v) => signature.results.push(Result_::Value(Ty::Vector(v))),
                 CarriedShape::Pointer => {
-                    result = Some(RowDemand::Ptr(shape));
+                    result = Some(RowDemand::Ptr(shape, Mode::Take));
                 }
                 CarriedShape::Nothing => {}
             }
@@ -171,9 +175,9 @@ impl SignatureRows {
     ) -> Result<(Signature, scalar_abi::SignatureAbi), &'static str> {
         for &(i, demand) in &self.params {
             match demand {
-                RowDemand::Ptr(_) => {
+                RowDemand::Ptr(_, mode) => {
                     let ty = demand.bind_ptr(e, p, t)?;
-                    signature.params[i] = Param::Value(ty);
+                    signature.params[i] = callable_abi::carried_param(mode, ty);
                 }
                 RowDemand::MutPtr(_) => {
                     let ty = demand.bind_ptr(e, p, t)?;
@@ -197,7 +201,9 @@ impl SignatureRows {
         }
         if let Some(demand) = self.result {
             match demand {
-                RowDemand::Ptr(_) => signature.results.push(demand.bind_ptr(e, p, t)?),
+                RowDemand::Ptr(..) => signature
+                    .results
+                    .push(Result_::carried(demand.bind_ptr(e, p, t)?)),
                 _ => signature.dest = Some(demand.bind(e, p, t)?),
             }
         }
@@ -257,7 +263,7 @@ impl Emitter {
             };
             let row = self.type_row(p, t, target_ty).ok_or(UNBUILT)?;
             return Ok((
-                clone_body_signature(self, row),
+                clone_body_signature(row),
                 scalar_abi::SignatureAbi::default(),
             ));
         }

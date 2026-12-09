@@ -193,10 +193,20 @@ pub(super) fn emit(
                         _ => {}
                     }
                 }
-                Inst::Copy { to, from, .. } | Inst::Move { to, from, .. } => {
+                Inst::Copy { to, from, .. }
+                | Inst::Move { to, from, .. }
+                | Inst::SeqPush {
+                    carrier: to, from, ..
+                }
+                | Inst::SeqPop {
+                    carrier: to,
+                    to: from,
+                }
+                | Inst::Exchange { a: to, b: from } => {
                     used(to);
                     used(from);
                 }
+                Inst::SeqTruncate { carrier, .. } => used(carrier),
                 Inst::Call { call } => {
                     let site = &body.calls[call.index()];
                     if let Callee::Closure(addr) = site.callee {
@@ -779,15 +789,12 @@ impl Function<'_, '_, '_> {
                 let v = self.scalar_unary(op, v)?;
                 self.set(result, v);
             }
-            // FORM v1c: a mark is the evaluator's alone; no code. A read hint
-            // has no observable effect, so Cranelift emits nothing for it.
+            // A read hint has no observable effect, so Cranelift emits nothing for it.
             Inst::StorageLive { slot } => self.zero_slot(slot)?,
             Inst::StorageDead { .. }
             | Inst::BuiltinUse { .. }
             | Inst::LoopIteration
-            | Inst::Prefetch { .. }
-            | Inst::Mark { .. }
-            | Inst::Unmark { .. } => {}
+            | Inst::Prefetch { .. } => {}
             Inst::Address { address, fail } => {
                 let v = self.address(address, fail)?;
                 match self.addresses[address.index()] {

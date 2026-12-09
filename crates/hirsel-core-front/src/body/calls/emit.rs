@@ -111,7 +111,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return None;
         }
         let sig = &self.e.module.signatures[signature.index()];
-        let (dest, result_ty) = (sig.dest, sig.results.first().copied());
+        let (dest, result_ty) = (sig.dest, sig.results.first().map(|r| r.ty()));
         // The source signature omits uncarried parameters. With no omissions,
         // it already supplies each argument's carriage in source order.
         let all_carried =
@@ -136,7 +136,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             let place = if all_carried {
                 match self.e.module.signatures[signature.index()].params[i] {
-                    Param::Value(_) => None,
+                    Param::Value(_) | Param::Own(_) | Param::Borrow { .. } => None,
                     Param::Address { place, .. } => Some(place),
                 }
             } else {

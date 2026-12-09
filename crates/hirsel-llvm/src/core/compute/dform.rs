@@ -9,6 +9,7 @@
 //! `hirsel_invocation.status`, both tested after each call.
 
 mod address;
+mod closed;
 mod control;
 #[path = "frame.rs"]
 mod frame;
@@ -68,7 +69,7 @@ pub(super) fn signature(module: &Module, f: FuncId, site: bool) -> FnSig {
     let result = sig
         .results
         .first()
-        .map_or(Type::Void, |&t| wide(t).unwrap_or(ty(t)));
+        .map_or(Type::Void, |r| wide(r.ty()).unwrap_or(ty(r.ty())));
     FnSig::plain(result, params)
 }
 
@@ -479,6 +480,7 @@ impl Dfn<'_, '_> {
         for i in 0..body.addresses.len() {
             self.code.sink.alloca(Local::Address(i), &Type::I64, 8);
         }
+        self.closed_places()?;
         let outs = body
             .calls
             .iter()
@@ -620,8 +622,6 @@ impl Dfn<'_, '_> {
             Inst::StorageDead { .. }
             | Inst::BuiltinUse { .. }
             | Inst::LoopIteration
-            | Inst::Mark { .. }
-            | Inst::Unmark { .. }
             | Inst::Prefetch { .. } => {}
             // A D function's depth is bounded by W2.3; the engine stack holds it.
             Inst::StackCheck { fail } => {
@@ -684,7 +684,7 @@ impl Dfn<'_, '_> {
                 let at = self.reach(&p, wsize(t));
                 self.store(&ty(t), &x, &at, 1);
             }
-            Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+            Inst::Copy { to, from, len, .. } | Inst::Move { to, from, len } => {
                 let to_ty = body.addresses[to.index()].ty;
                 let n = match len {
                     CopyLen::Whole => int(self.place(to_ty)?.0),
@@ -894,11 +894,13 @@ impl Dfn<'_, '_> {
                 let charge = self.typed(charge);
                 self.rt("hirsel_rt_region_trim", &[block, previous, charge]);
             }
-            Inst::Share { node, .. } => {
+            Inst::Share { to, node, .. } => {
                 let n = self.pointer(node);
                 let c = self.load_at(&Type::I64, &n, 8);
                 let c = self.bin(Binary::Add, &Type::I64, &c, &int(1));
                 self.store_at(&Type::I64, &c, &n, 8);
+                let x = self.numeric(node);
+                self.put(to, &x);
             }
             Inst::TryUnwrap { result, node, .. } => {
                 let n = self.pointer(node);
@@ -1191,6 +1193,10 @@ impl Dfn<'_, '_> {
             | Inst::SimdShuffle { .. }
             | Inst::SimdExtract { .. }
             | Inst::PutLanes { .. } => self.packet(inst)?,
+            Inst::SeqPush { .. }
+            | Inst::SeqPop { .. }
+            | Inst::SeqTruncate { .. }
+            | Inst::Exchange { .. } => self.closed(inst)?,
             _ => return refuse(format!("{inst:?}")),
         }
         Ok(())

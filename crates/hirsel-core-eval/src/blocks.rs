@@ -21,9 +21,6 @@ pub(super) struct Blk {
     /// Static data (`static dN`): read, never written or freed.
     pub(super) fixed: bool,
     pub(super) private: bool,
-    /// The liveness shadow of `mark` (crate docs, "Slot kernels"): each marked
-    /// slot's offset, whether it holds a value, and its size.
-    pub(super) marks: BTreeMap<usize, (bool, usize)>,
 }
 // A pointer's upper word is a monotonically assigned block identity, not a
 // storage slot. Only live blocks occupy records. Absence is the tombstone.
@@ -132,7 +129,6 @@ static DEAD_BLOCK: Blk = Blk {
     class: None,
     fixed: false,
     private: false,
-    marks: BTreeMap::new(),
 };
 impl std::ops::Index<usize> for Blocks {
     type Output = Blk;
@@ -172,7 +168,6 @@ impl<'m, H: super::Host<'m>> super::Machine<'m, H> {
             class: None,
             fixed: false,
             private: false,
-            marks: BTreeMap::new(),
         });
         super::ptr(id, 0)
     }

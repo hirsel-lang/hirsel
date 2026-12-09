@@ -383,7 +383,7 @@ fn counted_hot_paths_are_inline_and_last_release_is_cold() {
 fn list_push_without_growth_uses_only_compare_store_and_increment() {
     let module = text::parse(
         r#"core v1
-sig g0 = (ptr(storage seq u64), u64, u64, u64) -> (u64)
+sig g0 = (borrow mut(storage seq u64), u64, u64, u64) -> (u64)
 inst n0 = tests@0/push/main [] []
 inst n1 = tests@0/push/grow [] []
 fn f0 = n0 g0 {
@@ -486,7 +486,7 @@ fn inlined_count_increment_overflow_is_the_runtime_stop() {
             std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").expect("CoreIR native runtime test input"),
         );
     for kind in ["rc", "arc"] {
-        let module = text::parse(&format!("core v1\ntype t0 = own \"N\" {{ x: u64 }}\nsig g0 = (ptr(node {kind} t0)) -> ()\ninst n0 = test@0/count/overflow [] []\nfn f0 = n0 g0 {{\nb0(v0: ptr(node {kind} t0)):\n  share v0 {kind}\n  return\n}}\n")).unwrap();
+        let module = text::parse(&format!("core v1\ntype t0 = own \"N\" {{ x: u64 }}\nsig g0 = (borrow mut(node {kind} t0)) -> ()\ninst n0 = test@0/count/overflow [] []\nfn f0 = n0 g0 {{\nb0(v0: ptr(node {kind} t0)):\n  v1: ptr(node {kind} t0) = share v0 {kind}\n  return\n}}\n")).unwrap();
         wf::module(&module).unwrap();
         fs::write(
             dir.join("core.o"),

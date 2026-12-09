@@ -752,15 +752,17 @@ fn add_call(m: &mut Module, b: &mut Body, op: RtOp, arguments: &[ValueId], retur
             RtParam::Value(RtTy::Scalar(s)) => Param::Value(Ty::Scalar(s)),
             RtParam::Value(RtTy::Vector(v)) => Param::Value(Ty::Vector(v)),
             RtParam::Address { place, loan } => Param::Address { place, loan },
-            RtParam::Value(RtTy::Ptr(_)) => unreachable!("loop residue ops take no pointers"),
+            RtParam::Value(RtTy::Ptr(_)) | RtParam::Own(_) | RtParam::Borrow { .. } => {
+                unreachable!("loop residue ops take no pointers")
+            }
         })
         .collect();
     let results = desc
         .results
         .into_iter()
         .map(|r| match r {
-            RtTy::Scalar(s) => Ty::Scalar(s),
-            RtTy::Vector(v) => Ty::Vector(v),
+            RtTy::Scalar(s) => Result_::Value(Ty::Scalar(s)),
+            RtTy::Vector(v) => Result_::Value(Ty::Vector(v)),
             RtTy::Ptr(_) => unreachable!("loop residue ops return no pointers"),
         })
         .collect();

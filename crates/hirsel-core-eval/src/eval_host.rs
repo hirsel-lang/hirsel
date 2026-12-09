@@ -108,7 +108,7 @@ impl EvalHostCall<'_> {
                 let word = self.args.get(index).copied().unwrap_or(0);
                 (show, 0, EvalArgMemory::Word(word.to_le_bytes()))
             }
-            Param::Value(Ty::Ptr(_)) => (
+            Param::Value(Ty::Ptr(_)) | Param::Own(_) | Param::Borrow { .. } => (
                 Show {
                     nodes: vec![Node::Text("<ptr>".into())],
                     root: 0,

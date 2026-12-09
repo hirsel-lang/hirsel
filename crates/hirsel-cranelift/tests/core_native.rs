@@ -373,34 +373,13 @@ fn every_whole_v1a_sample_matches_evaluator() {
 
 /// Bug: Cranelift skips an own row's core finalizer (FORM v1c) in ordinary or
 /// counted cleanup, or brackets it with a resource's grant switch, so a Deque drops
-/// the wrong slots or leaks; or it emits code for a `mark`, which has no effect.
+/// the wrong slots or leaks.
 #[test]
-fn slot_kernels_match_evaluator_and_marks_emit_nothing() {
+fn slot_kernels_match_evaluator() {
     let source = include_str!("../../hirsel-core-ir/samples/kernel.core");
     let module = text::parse(source).unwrap();
     for optimize in [false, true] {
         execute(&module, &sample_runs(&module, source), optimize);
-        let layouts = hirsel_core_layout::compute(&module.types).unwrap();
-        let emit = |m: &c::Module| {
-            emit_object_with_layouts(
-                m,
-                &layouts,
-                &Options {
-                    target: "x86_64-unknown-linux-gnu",
-                    codegen: hirsel_core_ids::CodegenProfile::native_default(optimize),
-                    debug_lines: false,
-                },
-                hirsel_core_ids::ContentHash([0x90; 32]),
-            )
-            .unwrap()
-            .bytes
-        };
-        let stripped = c::wf::without_marks(std::borrow::Cow::Borrowed(&module)).into_owned();
-        assert_ne!(stripped, module, "the sample has marks");
-        assert!(
-            emit(&module) == emit(&stripped),
-            "a mark changed the object"
-        );
     }
 }
 
@@ -837,9 +816,9 @@ type t0 = resource "R" drop f2 { id: u64 }
 type t1 = own "Resources" { entries: map t0 t0 }
 type t2 = own "Leaf" { value: u64 }
 type t3 = own "CountedMap" { entries: map rc t2 arc t2 }
-sig g0 = (ptr(place t1)) -> ()
-sig g1 = (ptr(node rc t3)) -> ()
-sig g2 = (ptr(node t0)) -> ()
+sig g0 = (borrow mut(place t1)) -> ()
+sig g1 = (borrow mut(node rc t3)) -> ()
+sig g2 = (borrow mut(node t0)) -> ()
 inst n0 = test@0/maps/ordinary [] []
 inst n1 = test@0/maps/counted [] []
 inst n2 = test@0/maps/finalizer [] []
@@ -1010,8 +989,8 @@ int main(void) {{
 fn cancelled_child_inside_isolate_passes_through_and_refunds_cell() {
     let mut source = include_str!("../../hirsel-core-ir/samples/custody.core").to_owned();
     source = source.replace(
-        "sig g13 = (ptr p4) -> (ptr p4)",
-        "sig g13 = (ptr p4) -> (ptr p4)\nsig g14 = () -> (bool, u64)\nsig g15 = () -> ()\nsig g16 = () -> (ptr p4)\nsig g17 = (ptr p3) -> ()",
+        "sig g13 = (borrow mut p4) -> (own p4)",
+        "sig g13 = (borrow mut p4) -> (own p4)\nsig g14 = () -> (bool, u64)\nsig g15 = () -> ()\nsig g16 = () -> (own p4)\nsig g17 = (borrow mut p3) -> ()",
     );
     let child_start = source.find("fn f1 = n1 g1 {").unwrap();
     let child_end = source[child_start..].find("fn f2 = n2 g5 {").unwrap() + child_start;
@@ -1171,7 +1150,7 @@ fn inlined_arc_updates_keep_the_provider_event_order() {
    v6: u64 = const 7
    address a0
    store a0, v6
-   share v2 arc
+   v9: ptr(node arc t0) = share v2 arc
    v7: bool = try_unwrap v2 arc
    release v2 arc t0
    v8: bool = try_unwrap v2 arc
@@ -1229,7 +1208,7 @@ int main(void) {{
 #[test]
 fn inlined_count_increment_overflow_is_the_runtime_stop() {
     for kind in ["rc", "arc"] {
-        let module = text::parse(&format!("core v1\ntype t0 = own \"N\" {{ x: u64 }}\nsig g0 = (ptr(node {kind} t0)) -> ()\ninst n0 = test@0/count/overflow [] []\nfn f0 = n0 g0 {{\nb0(v0: ptr(node {kind} t0)):\n  share v0 {kind}\n  return\n}}\n")).unwrap();
+        let module = text::parse(&format!("core v1\ntype t0 = own \"N\" {{ x: u64 }}\nsig g0 = (borrow mut(node {kind} t0)) -> ()\ninst n0 = test@0/count/overflow [] []\nfn f0 = n0 g0 {{\nb0(v0: ptr(node {kind} t0)):\n  v1: ptr(node {kind} t0) = share v0 {kind}\n  return\n}}\n")).unwrap();
         let scratch = NativeArtifacts::new();
         let layouts = hirsel_core_layout::compute(&module.types).unwrap();
         let object = emit_object_with_layouts(

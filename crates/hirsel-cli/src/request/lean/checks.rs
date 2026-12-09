@@ -21,7 +21,8 @@ pub(super) fn check_body(
     } else {
         for (p, q) in f.params.iter().zip(&sig.params) {
             let loan = match q {
-                IrParam::Value(_) => Mode::View,
+                // A word, or a pointer passed as one.
+                IrParam::Value(_) | IrParam::Own(_) | IrParam::Borrow { .. } => Mode::View,
                 IrParam::Address {
                     loan: Loan::Mut, ..
                 } => Mode::Mut,

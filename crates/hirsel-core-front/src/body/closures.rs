@@ -679,7 +679,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             parameter += 1;
             let place = match param {
                 Param::Address { place, .. } => place,
-                Param::Value(_) => {
+                Param::Value(_) | Param::Own(_) | Param::Borrow { .. } => {
                     scratch.ir_args.push(Arg::Value(scratch.vals[i]?));
                     continue;
                 }
@@ -700,8 +700,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let value = self.e.module.signatures[signature.index()]
             .results
             .first()
-            .copied()
-            .map(|t| self.value(t));
+            .map(|r| r.ty());
+        let value = value.map(|t| self.value(t));
         let results = PoolRange::push(&mut self.b.pools.values, value);
         let fail = match failure {
             CallFailure::Cleanup => self.fail_to(n),
@@ -2658,7 +2658,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             let old_sig = self.e.source_signature(func);
             let mut sig = self.e.module.signatures[old_sig.index()].clone();
             if !sig.params.is_empty() {
-                sig.params[0] = Param::Value(env_ty);
+                let Ty::Ptr(pt) = env_ty else {
+                    unreachable!("an environment pointer")
+                };
+                sig.params[0] = Param::Borrow {
+                    pt,
+                    loan: Loan::View,
+                };
                 let abi = self
                     .e
                     .source_signatures

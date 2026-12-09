@@ -258,7 +258,8 @@ impl<'e> Join<'e> {
                     let mut pts = Vec::new();
                     let s = &self.src.signatures[i];
                     for p in &s.params {
-                        if let Param::Value(Ty::Ptr(pt))
+                        if let Param::Own(pt)
+                        | Param::Borrow { pt, .. }
                         | Param::Address {
                             place: PlaceTy::Value(Ty::Ptr(pt)),
                             ..
@@ -268,7 +269,7 @@ impl<'e> Join<'e> {
                         }
                     }
                     for &r in &s.results {
-                        if let Ty::Ptr(pt) = r {
+                        if let Result_::Own(pt) | Result_::Borrow(pt) = r {
                             pts.push(pt);
                         }
                     }
@@ -278,7 +279,9 @@ impl<'e> Join<'e> {
                     let mut sig = self.src.signatures[i].clone();
                     for p in &mut sig.params {
                         match p {
-                            Param::Value(Ty::Ptr(pt)) => *pt = self.pt_memo[pt.index()].unwrap(),
+                            Param::Own(pt) | Param::Borrow { pt, .. } => {
+                                *pt = self.pt_memo[pt.index()].unwrap()
+                            }
                             Param::Address {
                                 place: PlaceTy::Declared(t),
                                 ..
@@ -291,7 +294,7 @@ impl<'e> Join<'e> {
                         }
                     }
                     for r in &mut sig.results {
-                        if let Ty::Ptr(pt) = r {
+                        if let Result_::Own(pt) | Result_::Borrow(pt) = r {
                             *pt = self.pt_memo[pt.index()].unwrap();
                         }
                     }

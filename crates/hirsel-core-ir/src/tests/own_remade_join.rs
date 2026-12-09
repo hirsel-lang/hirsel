@@ -11,9 +11,9 @@ pub(super) fn a_pointer_remade_from_a_join_keeps_the_joins_state() {
         format!(
             r#"core v1
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
-sig g0 = (u64, ptr(place t0)) -> (u64)
-sig g1 = (ptr(node t0)) -> ()
-sig g2 = () -> (ptr(place t0))
+sig g0 = (u64, borrow mut(place t0)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
+sig g2 = () -> (own(place t0))
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 inst n2 = p@0/m/spare [] []
@@ -30,7 +30,7 @@ b0(v0: u64, v1: ptr(place t0)):
   live s0
   address a0
   address a1
-  copy a0, a1, whole
+  copy a0, a1, whole move
   drop a0 t0
   branch v2, b1, b2
 b1:
@@ -41,7 +41,7 @@ b2:
   jump b3(v5)
 b3(v4: ptr(place t0)):
   address a2
-  copy a2, a1, whole
+  copy a2, a1, whole move
 {mid_drop}  v9: ptr(place t0) = pointer a2
   jump b4(v9)
 b4(v6: ptr(place t0)):
@@ -53,7 +53,7 @@ fn f2 = n2 g2 extern
 "#
         )
     };
-    let live = "  live s0\n  copy a0, a1, whole\n";
+    let live = "  live s0\n  copy a0, a1, whole move\n";
     let drop_once = "  drop a3 t0\n";
     let drop_twice = "  drop a3 t0\n  drop a3 t0\n";
     wf::module(&load("whole_ok", &whole(live, "", drop_once))).unwrap();
@@ -67,12 +67,12 @@ fn f2 = n2 g2 extern
     assert!(err.contains("may be dropped already"), "{err}");
     let err = wf::module(&load(
         "whole_dropped_arm",
-        &whole("", "", "  copy a1, a3, whole\n"),
+        &whole("", "", "  copy a1, a3, whole move\n"),
     ));
     // `b3` writes whole `*v4` via `copy a2, a1, v7`, reviving `*v4`; without that write,
     // dropping or using `*v6` when `s0` stayed dropped on `b1` must fail.
     err.unwrap();
-    let without_write = whole("", "", drop_once).replace("  copy a2, a1, whole\n", "");
+    let without_write = whole("", "", drop_once).replace("  copy a2, a1, whole move\n", "");
     let err = wf::module(&load("whole_undropped_check", &without_write)).unwrap_err();
     assert!(err.contains("may be dropped already"), "{err}");
 
@@ -83,9 +83,9 @@ fn f2 = n2 g2 extern
             r#"core v1
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
 type t1 = own "p@0/m/Pair" {{ a: t0, b: t0 }}
-sig g0 = (u64, ptr(place t1)) -> (u64)
-sig g1 = (ptr(node t0)) -> ()
-sig g2 = () -> (ptr(place t1))
+sig g0 = (u64, borrow mut(place t1)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
+sig g2 = () -> (own(place t1))
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 inst n2 = p@0/m/spare [] []
@@ -104,7 +104,7 @@ b0(v0: u64, v1: ptr(place t1)):
   live s0
   address a0
   address a1
-  copy a0, a1, whole
+  copy a0, a1, whole move
   address a2
   drop a2 t0
   branch v2, b1, b2
@@ -128,7 +128,7 @@ fn f2 = n2 g2 extern
 "#
         )
     };
-    let live_pair = "  live s0\n  copy a0, a1, whole\n";
+    let live_pair = "  live s0\n  copy a0, a1, whole move\n";
     wf::module(&load("field_ok", &field(live_pair, "", "  drop a5 t0\n"))).unwrap();
     let err = wf::module(&load("field_stale", &field("", "", "  drop a5 t0\n"))).unwrap_err();
     assert!(err.contains("may be dropped already"), "{err}");
@@ -160,9 +160,9 @@ pub(super) fn ownership_drops_a_field_handed_on_through_a_second_join_alone() {
             r#"core v1
 type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
 type t1 = own "p@0/m/P" {{ a: t0, b: t0 }}
-sig g0 = (ptr(place t1), bool) -> ()
-sig g1 = (ptr(node t0)) -> ()
-sig g2 = () -> (ptr(place t1))
+sig g0 = (borrow mut(place t1), bool) -> ()
+sig g1 = (borrow mut(node t0)) -> ()
+sig g2 = () -> (own(place t1))
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 inst n2 = p@0/m/spare [] []
@@ -180,7 +180,7 @@ b0(v0: ptr(place t1), v1: bool):
   live s0
   address a0
   address a1
-  copy a0, a1, whole
+  copy a0, a1, whole move
   branch v1, b1, b2
 b1:
   v3: ptr(place t1) = pointer a0
@@ -226,8 +226,8 @@ fn f2 = n2 g2 extern
 type t0 = resource "p@0/m/R" drop f1 { id: u64 }
 type t1 = own "p@0/m/P" { a: t0, b: t0 }
 type t2 = own "p@0/m/Q" { x: t1, y: t1 }
-sig g0 = (ptr(place t2), bool, ptr(place t0)) -> ()
-sig g1 = (ptr(node t0)) -> ()
+sig g0 = (borrow mut(place t2), bool, borrow mut(place t0)) -> ()
+sig g1 = (borrow mut(node t0)) -> ()
 inst n0 = p@0/m/f [] []
 inst n1 = p@0/m/R [] []
 fn f0 = n0 g0 {
@@ -245,7 +245,7 @@ b0(v0: ptr(place t2), v1: bool, v2: ptr(place t0)):
   live s0
   address a0
   address a1
-  copy a0, a1, whole
+  copy a0, a1, whole move
   address a2
   address a3
   address a6
@@ -262,7 +262,7 @@ b3(v5: ptr(place t1)):
   address a5
   drop a3 t0
   v7: u64 = held_size t0
-  copy a5, a6, whole
+  copy a5, a6, whole move
   drop a2 t1
   return
 }

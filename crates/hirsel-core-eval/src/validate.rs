@@ -338,7 +338,7 @@ impl<'m> Embed<'m> for Guest {
             .iter()
             .map(|param| match *param {
                 Param::Address { .. } => at,
-                Param::Value(ty) => m.load(at, bytes_of(ty)),
+                p => m.load(at, bytes_of(p.word(|_| unreachable!("not an address")))),
             })
             .collect()
     }
@@ -449,7 +449,7 @@ impl<'m> Embed<'m> for Invocation<'_, '_> {
             .zip(places)
             .map(|(param, at)| match *param {
                 Param::Address { .. } => at,
-                Param::Value(ty) => m.load(at, bytes_of(ty)),
+                p => m.load(at, bytes_of(p.word(|_| unreachable!("not an address")))),
             })
             .collect()
     }

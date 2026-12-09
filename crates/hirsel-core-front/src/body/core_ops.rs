@@ -460,7 +460,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let mut output = [ValueId(0); N];
         let count = self.e.module.signatures[signature.index()].results.len();
         for (i, value) in output.iter_mut().enumerate().take(count) {
-            *value = self.value(self.e.module.signatures[signature.index()].results[i]);
+            *value = self.value(self.e.module.signatures[signature.index()].results[i].ty());
         }
         let args = PoolRange::push(&mut self.b.pools.args, args.iter().copied());
         let results = PoolRange::push(&mut self.b.pools.values, output[..count].iter().copied());
@@ -1184,8 +1184,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         n: NodeId,
     ) -> Option<ValueId> {
         let node = self.runtime_handle(value, n);
-        self.inst(Inst::Share { node, kind }, n);
-        self.runtime_carrier(result, node, n)
+        let to = self.value(self.b.values[node.index()]);
+        self.inst(Inst::Share { to, node, kind }, n);
+        self.runtime_carrier(result, to, n)
     }
 
     fn runtime_try_unwrap(

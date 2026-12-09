@@ -3,8 +3,8 @@ use super::*;
 pub(super) fn cancelled_child_inside_isolate_fixture(target: Target) {
     let mut source = include_str!("../../../../hirsel-core-ir/samples/custody.core").to_owned();
     source = source.replace(
-        "sig g13 = (ptr p4) -> (ptr p4)",
-        "sig g13 = (ptr p4) -> (ptr p4)\nsig g14 = () -> (bool, u64)\nsig g15 = () -> (ptr p4)\nsig g16 = (ptr p3) -> ()",
+        "sig g13 = (borrow view p4) -> (own p4)",
+        "sig g13 = (borrow view p4) -> (own p4)\nsig g14 = () -> (bool, u64)\nsig g15 = () -> (own p4)\nsig g16 = (borrow view p3) -> ()",
     );
     let child_start = source.find("fn f1 = n1 g1 {").unwrap();
     let child_end = source[child_start..].find("fn f2 = n2 g5 {").unwrap() + child_start;

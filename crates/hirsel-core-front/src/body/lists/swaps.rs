@@ -91,31 +91,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let done = self.new_block(&[]);
         self.list_branch(same, done, exchange, n);
         self.start(exchange);
-        let saved = self.new_slot(place, n);
-        self.inst(
-            Inst::Copy {
-                to: saved,
-                from: a,
-                len: hirsel_core_ir::CopyLen::Whole,
-            },
-            n,
-        );
-        self.inst(
-            Inst::Copy {
-                to: a,
-                from: b,
-                len: hirsel_core_ir::CopyLen::Whole,
-            },
-            n,
-        );
-        self.inst(
-            Inst::Copy {
-                to: b,
-                from: saved,
-                len: hirsel_core_ir::CopyLen::Whole,
-            },
-            n,
-        );
+        self.inst(Inst::Exchange { a, b }, n);
         self.jump(done, &[], n);
         self.start(done);
         Some(())

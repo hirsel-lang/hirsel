@@ -74,11 +74,17 @@ pub(crate) fn convention(
                 };
                 text += &format!("a{loan:?}{place};");
             }
+            Param::Own(_) => text += "o;",
+            Param::Borrow { loan, .. } => text += &format!("b{loan:?};"),
         }
     }
     text.push('r');
     for &r in &s.results {
-        text += &format!("{};", fmt_ty(r));
+        text += &match r {
+            Result_::Value(t) => format!("{};", fmt_ty(t)),
+            Result_::Own(_) => "o;".into(),
+            Result_::Borrow(_) => "b;".into(),
+        };
     }
     ContentHash::of_parts("hirsel.step-convention.v1", [text.as_bytes()])
 }

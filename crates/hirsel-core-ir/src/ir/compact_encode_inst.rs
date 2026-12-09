@@ -279,7 +279,12 @@ impl FastVec<'_> {
                 self.u8_u(23);
                 self.var_u32_u(storage.0);
             }
-            Inst::Copy { to, from, len } => {
+            Inst::Copy {
+                to,
+                from,
+                len,
+                transfer,
+            } => {
                 self.u8_u(24);
                 self.var_u32_u(to.0);
                 self.var_u32_u(from.0);
@@ -294,6 +299,7 @@ impl FastVec<'_> {
                         self.var_u32_u(v.0);
                     }
                 }
+                self.u8_u(*transfer as u8);
             }
             Inst::Grow {
                 result,
@@ -367,8 +373,9 @@ impl FastVec<'_> {
                 self.var_u32_u(ty.0);
                 self.opt_u32_u(fail.map(|b| b.0));
             }
-            Inst::Share { node, kind } => {
+            Inst::Share { to, node, kind } => {
                 self.u8_u(34);
+                self.var_u32_u(to.0);
                 self.var_u32_u(node.0);
                 self.u8_u(*kind as u8);
             }
@@ -384,40 +391,16 @@ impl FastVec<'_> {
                 self.var_u32_u(node.0);
                 self.u8_u(*kind as u8);
             }
-            Inst::Mark {
-                address,
-                count,
-                live,
-                ty,
-            } => {
-                self.u8_u(37);
-                self.var_u32_u(address.0);
-                self.var_u32_u(count.0);
-                self.bool_u(*live);
-                self.place_ty_u(*ty);
-            }
-            Inst::Unmark {
-                address,
-                count,
-                live,
-                ty,
-            } => {
-                self.u8_u(38);
-                self.var_u32_u(address.0);
-                self.var_u32_u(count.0);
-                self.bool_u(*live);
-                self.place_ty_u(*ty);
-            }
             Inst::Step { fail } => {
-                self.u8_u(39);
+                self.u8_u(37);
                 self.opt_u32_u(fail.map(|b| b.0));
             }
             Inst::PromoteFrame { carrier } => {
-                self.u8_u(40);
+                self.u8_u(38);
                 self.var_u32_u(carrier.0);
             }
             Inst::LayoutConst { result, query } => {
-                self.u8_u(41);
+                self.u8_u(39);
                 self.var_u32_u(result.0);
                 match query {
                     LayoutQuery::FieldSize(ft) => {
@@ -441,7 +424,7 @@ impl FastVec<'_> {
                 }
             }
             Inst::CompactWidth { result, word, ty } => {
-                self.u8_u(42);
+                self.u8_u(40);
                 self.var_u32_u(result.0);
                 self.var_u32_u(word.0);
                 self.var_u32_u(ty.0);
@@ -453,7 +436,7 @@ impl FastVec<'_> {
                 second,
                 fail,
             } => {
-                self.u8_u(43);
+                self.u8_u(41);
                 self.var_u32_u(result.0);
                 self.u8_u(*op as u8);
                 self.var_u32_u(first.0);
@@ -467,7 +450,7 @@ impl FastVec<'_> {
                 right,
                 third,
             } => {
-                self.u8_u(44);
+                self.u8_u(42);
                 self.var_u32_u(result.0);
                 self.u8_u(*op as u8);
                 self.var_u32_u(left.0);
@@ -480,7 +463,7 @@ impl FastVec<'_> {
                 right,
                 lanes,
             } => {
-                self.u8_u(45);
+                self.u8_u(43);
                 self.var_u32_u(result.0);
                 self.var_u32_u(left.0);
                 self.var_u32_u(right.0);
@@ -502,24 +485,24 @@ impl FastVec<'_> {
                 operand,
                 index,
             } => {
-                self.u8_u(46);
+                self.u8_u(44);
                 self.var_u32_u(result.0);
                 self.var_u32_u(operand.0);
                 self.u8_u(*index);
             }
             Inst::PutLanes { to, vector, count } => {
-                self.u8_u(47);
+                self.u8_u(45);
                 self.var_u32_u(to.0);
                 self.var_u32_u(vector.0);
                 self.var_u32_u(count.0);
             }
             Inst::BuiltinUse { definition } => {
-                self.u8_u(48);
+                self.u8_u(46);
                 self.def_path(definition);
             }
-            Inst::LoopIteration => self.u8_u(49),
+            Inst::LoopIteration => self.u8_u(47),
             Inst::Move { to, from, len } => {
-                self.u8_u(50);
+                self.u8_u(48);
                 self.var_u32_u(to.0);
                 self.var_u32_u(from.0);
                 match *len {
@@ -535,22 +518,22 @@ impl FastVec<'_> {
                 }
             }
             Inst::Prefetch { data, offset } => {
-                self.u8_u(51);
+                self.u8_u(49);
                 self.var_u32_u(data.0);
                 self.var_u32_u(offset.0);
             }
             Inst::StackCheck { fail } => {
-                self.u8_u(52);
+                self.u8_u(50);
                 self.opt_u32_u(fail.map(|b| b.0));
             }
             Inst::Closure { to, code, env } => {
-                self.u8_u(53);
+                self.u8_u(51);
                 self.var_u32_u(to.0);
                 self.var_u32_u(code.0);
                 self.var_u32_u(env.0);
             }
             Inst::Carrier { to, kind } => {
-                self.u8_u(54);
+                self.u8_u(52);
                 self.var_u32_u(to.0);
                 match *kind {
                     CarrierKind::Empty => self.u8_u(0),
@@ -612,6 +595,27 @@ impl FastVec<'_> {
                         self.var_u32_u(from.0);
                     }
                 }
+            }
+            Inst::SeqPush { carrier, from } => {
+                self.u8_u(53);
+                self.var_u32_u(carrier.0);
+                self.var_u32_u(from.0);
+            }
+            Inst::SeqPop { carrier, to } => {
+                self.u8_u(54);
+                self.var_u32_u(carrier.0);
+                self.var_u32_u(to.0);
+            }
+            Inst::SeqTruncate { carrier, to, fail } => {
+                self.u8_u(55);
+                self.var_u32_u(carrier.0);
+                self.var_u32_u(to.0);
+                self.opt_u32_u(fail.map(|b| b.0));
+            }
+            Inst::Exchange { a, b } => {
+                self.u8_u(56);
+                self.var_u32_u(a.0);
+                self.var_u32_u(b.0);
             }
         }
     }

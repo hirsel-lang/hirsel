@@ -780,7 +780,7 @@ pub(super) fn prepare<'a>(
         let skip = usize::from(matches!(site.callee, Callee::Closure(_)));
         let n_ref = &n;
         let from = || {
-            sig.anchors.iter().flat_map(move |&k| {
+            sig.result_anchors().flat_map(move |k| {
                 let idx = usize::from(sig.dest.is_some()) + (k as usize - skip);
                 let Arg::Address(a) = args[idx] else {
                     unreachable!("checked view anchor")

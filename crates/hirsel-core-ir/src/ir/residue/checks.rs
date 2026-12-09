@@ -339,7 +339,9 @@ pub(super) fn at<E>(
             false,
             format!("all lanes satisfy {op:?} preconditions"),
         )?,
-        Inst::Drop { .. } => row("drop", false, "drop and finalizers cannot raise".into())?,
+        Inst::Drop { .. } | Inst::SeqTruncate { .. } => {
+            row("drop", false, "drop and finalizers cannot raise".into())?
+        }
         _ => {}
     }
     Ok(())

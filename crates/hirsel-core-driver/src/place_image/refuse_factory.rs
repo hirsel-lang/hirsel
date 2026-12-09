@@ -73,12 +73,15 @@ pub(super) fn refuse_factory(module: &mut Module, row: usize, helper: Helper) {
     let op = hirsel_core_ir::RtOp::StaticString;
     let signature = module.intern_signature(hirsel_core_ir::Signature {
         params: vec![
-            hirsel_core_ir::Param::Value(hirsel_core_ir::Ty::Ptr(static_pt)),
+            hirsel_core_ir::Param::Borrow {
+                pt: static_pt,
+                loan: hirsel_core_ir::Loan::View,
+            },
             hirsel_core_ir::Param::Value(hirsel_core_ir::Ty::Scalar(Scalar::U64)),
         ],
         results: vec![
-            hirsel_core_ir::Ty::Ptr(storage_pt),
-            hirsel_core_ir::Ty::Scalar(Scalar::U64),
+            hirsel_core_ir::Result_::Own(storage_pt),
+            hirsel_core_ir::Result_::Value(hirsel_core_ir::Ty::Scalar(Scalar::U64)),
         ],
         dest: None,
         anchors: Vec::new(),

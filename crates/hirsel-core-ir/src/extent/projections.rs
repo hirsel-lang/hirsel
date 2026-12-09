@@ -219,7 +219,7 @@ impl Origins {
                     let c = &b.calls[call.index()];
                     let sig = &signatures[c.signature.index()];
                     if sig.dest.is_some()
-                        || !matches!(sig.results.as_slice(), [Ty::Ptr(_)])
+                        || !matches!(sig.results.as_slice(), [Result_::Borrow(_)])
                         || sig.anchors.is_empty()
                     {
                         continue;

@@ -36,7 +36,7 @@ pub(super) fn pointer_origins(body: &Body, sig: &Signature) -> Box<[Option<Point
                 .map(Some)
                 .chain(sig.params.iter().map(|param| match *param {
                     Param::Address { place, .. } => Some(place),
-                    Param::Value(_) => None,
+                    Param::Value(_) | Param::Own(_) | Param::Borrow { .. } => None,
                 }));
         let entry = body.blocks[0].params.get(&body.pools.values).unwrap();
         for (&value, place) in entry.iter().zip(parameters) {
@@ -1098,7 +1098,7 @@ impl FunctionEmitter<'_> {
             Inst::FrameAdmit { .. } | Inst::FrameActive { .. } | Inst::FrameRefund { .. } => {
                 self.frame(inst);
             }
-            Inst::Copy { to, from, len } => self.copy_places(to, from, len),
+            Inst::Copy { to, from, len, .. } => self.copy_places(to, from, len),
             // No alias scopes: the two places may be the same storage.
             Inst::Move { to, from, len } => {
                 let to_ty = self.body.addresses[to.index()].ty;
@@ -1223,9 +1223,10 @@ impl FunctionEmitter<'_> {
                     self.block(done);
                 }
             }
-            Inst::Share { node, kind } => {
+            Inst::Share { to, node, kind } => {
                 let p = self.numeric(node);
                 self.share_node(&p, kind == Counted::Arc);
+                self.put(to, &p);
             }
             Inst::TryUnwrap { result, node, kind } => {
                 let p = self.numeric(node);
@@ -1237,6 +1238,10 @@ impl FunctionEmitter<'_> {
                 let p = self.numeric(node);
                 self.release_node(&p, TypeRef(ty.0), kind == Counted::Arc)?;
             }
+            Inst::SeqPush { .. }
+            | Inst::SeqPop { .. }
+            | Inst::SeqTruncate { .. }
+            | Inst::Exchange { .. } => self.closed(inst),
             _ => return Err(Error::Unsupported("task operations".into())),
         }
         Ok(())

@@ -8,7 +8,7 @@ use super::*;
 fn loans_stop_producer_aliasing() {
     let module = |main: &str, callee: &str| {
         format!(
-            "core v1\ntype t0 = own \"P\" {{ a: u64 }}\nsig g0 = () -> ()\nsig g1 = (&view t0, &mut t0) -> ()\nsig g2 = (&view t0, ptr(place t0)) -> ()\nsig g3 = (&take t0, &mut t0) -> ()\nsig g4 = (&view t0, &take t0) -> ()\nsig g5 = (&take t0, ptr(place t0)) -> ()\ninst n0 = p@0/m/main [] []\ninst n1 = p@0/m/callee [] []\nfn f0 = n0 g0 {{\n  slot s0 = t0\n  slot s1 = t0\n  addr a0 = s0 : t0\n  addr a1 = s1 : t0\n  addr a2 = s0 field 0 : u64\n  addr a3 = s1 field 0 : u64\nb0:\n  live s0\n  live s1\n  address a0\n  address a1\n  address a2\n  address a3\n  v0: u64 = const 0\n  store a2, v0\n  store a3, v0\n{main}  return\n}}\n{callee}",
+            "core v1\ntype t0 = own \"P\" {{ a: u64 }}\nsig g0 = () -> ()\nsig g1 = (&view t0, &mut t0) -> ()\nsig g2 = (&view t0, borrow mut(place t0)) -> ()\nsig g3 = (&take t0, &mut t0) -> ()\nsig g4 = (&view t0, &take t0) -> ()\nsig g5 = (&take t0, borrow mut(place t0)) -> ()\ninst n0 = p@0/m/main [] []\ninst n1 = p@0/m/callee [] []\nfn f0 = n0 g0 {{\n  slot s0 = t0\n  slot s1 = t0\n  addr a0 = s0 : t0\n  addr a1 = s1 : t0\n  addr a2 = s0 field 0 : u64\n  addr a3 = s1 field 0 : u64\nb0:\n  live s0\n  live s1\n  address a0\n  address a1\n  address a2\n  address a3\n  v0: u64 = const 0\n  store a2, v0\n  store a3, v0\n{main}  return\n}}\n{callee}",
             main = main.replace("v0", "v1")
         )
     };
@@ -169,13 +169,13 @@ fn loans_stop_producer_aliasing() {
         // Bug (provenance 3r): the pointer read out of the box word reaches the
         // payload lent `mut` beside it
         (
-            "sig g1 = (&mut t0, ptr(node box t0)) -> ()\nsig g2 = () -> ()\n",
+            "sig g1 = (&mut t0, borrow mut(node box t0)) -> ()\nsig g2 = () -> ()\n",
             "b0(v0: ptr(place t1)):\n  address a0\n  address a1\n  address a2\n  v1: ptr(node box t0) = read a1\n  call f1 g1 (&a2, v1)\n",
         ),
         // Bug (provenance 3r): one call result, a pointer of no stated origin, lent
         // `mut` twice through two addresses
         (
-            "sig g1 = (&mut t0, &mut t0) -> ()\nsig g2 = () -> (ptr(place t2))\n",
+            "sig g1 = (&mut t0, &mut t0) -> ()\nsig g2 = () -> (own(place t2))\n",
             "  addr a3 = v1 : t2\n  addr a4 = a3 field 0 : t0\n  addr a5 = v1 : t2\n  addr a6 = a5 field 0 : t0\nb0(v0: ptr(place t1)):\n  v1: ptr(place t2) = call f2 g2 ()\n  address a3\n  address a4\n  address a5\n  address a6\n  call f1 g1 (&a4, &a6)\n",
         ),
     ] {

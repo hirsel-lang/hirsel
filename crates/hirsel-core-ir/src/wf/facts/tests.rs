@@ -138,7 +138,7 @@ fn close_lemmas_proves_range_and_reverse_index() {
 fn case_field_of_a_one_case_row_needs_no_case_fact() {
     let module = |row: &str, base: &str| {
         format!(
-            "core v1\ntype t0 = own \"Opts\" {row}\nstatic d0 = aggregate t0 case 0 [64, 1536]\nsig g0 = (ptr(place t0)) -> (u32)\ninst n0 = p@0/m/f [] []\nfn f0 = n0 g0 {{\n  addr a0 = v1 : t0\n  addr a1 = {base} : t0\n  addr a2 = a1 case 0 1 : u32\nb0(v0: ptr(place t0)):\n  v1: ptr(static d0) = static d0\n  address a0\n  v2: ptr(place t0) = pointer a0\n  address a1\n  address a2\n  v3: u32 = read a2\n  return v3\n}}\n"
+            "core v1\ntype t0 = own \"Opts\" {row}\nstatic d0 = aggregate t0 case 0 [64, 1536]\nsig g0 = (borrow mut(place t0)) -> (u32)\ninst n0 = p@0/m/f [] []\nfn f0 = n0 g0 {{\n  addr a0 = v1 : t0\n  addr a1 = {base} : t0\n  addr a2 = a1 case 0 1 : u32\nb0(v0: ptr(place t0)):\n  v1: ptr(static d0) = static d0\n  address a0\n  v2: ptr(place t0) = pointer a0\n  address a1\n  address a2\n  v3: u32 = read a2\n  return v3\n}}\n"
         )
     };
     let one = "| Opts { slots: u32, bytes: u32 }";

@@ -66,14 +66,18 @@ fn transfer_cells(module: &Module, f: FuncId) -> (Vec<u64>, Vec<u64>, u64) {
     let sig = &module.signatures[function.signature.index()];
     let entry = body.blocks[0].params.get(&body.pools.values).unwrap();
     let (params, p) = cells(entry.iter().map(|v| width(body.values[v.index()])));
-    let (results, r) = cells(sig.results.iter().map(|&t| width(t)));
+    let (results, r) = cells(sig.results.iter().map(|r| width(r.ty())));
     (params, results, p.max(r))
 }
 
 /// Whether `inst` runs the drop worklist, which can run finalizers and hooks
-/// and so spend steps: a drop or release of a type that needs one.
-pub(super) fn drops(module: &Module, recipes: &[RecipeRow], inst: &Inst) -> bool {
-    matches!(*inst, Inst::Drop { ty, .. } | Inst::Release { ty, .. } if needs_drop(module, recipes, ty))
+/// and so spend steps: a drop, release or cut of a row that needs one.
+pub(super) fn drops(module: &Module, recipes: &[RecipeRow], body: &Body, inst: &Inst) -> bool {
+    match *inst {
+        Inst::Drop { ty, .. } | Inst::Release { ty, .. } => needs_drop(module, recipes, ty),
+        _ => hirsel_core_ir::cut_row(&module.types, body, inst)
+            .is_some_and(|t| needs_drop(module, recipes, t)),
+    }
 }
 
 /// W8.4: the step-neutral functions, native's fixpoint with Wasm32's entries.
@@ -95,7 +99,7 @@ fn neutral(
                 && f.body.as_ref().is_some_and(|b| {
                     b.insts.iter().all(|inst| {
                         crate::core::steps::neutral_inst(module, b, inst, &neutral)
-                            && !drops(module, recipes, inst)
+                            && !drops(module, recipes, b, inst)
                     })
                 })
             {
@@ -823,9 +827,9 @@ fn site_signature(module: &Module, sig: SigId) -> FnSig {
         params.push(Type::Ptr);
     }
     for p in &sig.params {
-        params.push(match *p {
-            Param::Value(t) => ty(t),
-            Param::Address { .. } => Type::Ptr,
+        params.push(match p.value() {
+            Some(t) => ty(t),
+            None => Type::Ptr,
         });
     }
     params.extend(std::iter::repeat_n(Type::Ptr, out_slots(&sig.results)));
@@ -833,7 +837,7 @@ fn site_signature(module: &Module, sig: SigId) -> FnSig {
     let result = sig
         .results
         .first()
-        .map_or(Type::Void, |&t| wide(t).unwrap_or(ty(t)));
+        .map_or(Type::Void, |r| wide(r.ty()).unwrap_or(ty(r.ty())));
     FnSig::plain(result, params)
 }
 
@@ -851,7 +855,7 @@ pub(super) fn thunk(
     let callee = signature(module, f, site);
     let sig = &module.signatures[module.functions[f.index()].signature.index()];
     let nres = sig.results.len();
-    let high = sig.results.first().and_then(|&t| wide(t));
+    let high = sig.results.first().and_then(|r| wide(r.ty()));
     let (params, results, _) = transfer_cells(module, f);
     let attrs = FnAttrs {
         linkage: plan.linkage(f),
@@ -905,7 +909,7 @@ pub(super) fn thunk(
     let (stop, go) = (Label::plain("stopped"), Label::plain("returned"));
     c.cond(&stopped, stop, go);
     c.block(go);
-    for (k, (&t, &off)) in sig.results.iter().zip(&results).enumerate() {
+    for (k, (t, &off)) in sig.results.iter().map(|r| r.ty()).zip(&results).enumerate() {
         let x = match (k, &high) {
             (0, Some(half)) => c.join_halves(half, first.as_ref().unwrap()),
             (0, None) => first.clone().unwrap(),

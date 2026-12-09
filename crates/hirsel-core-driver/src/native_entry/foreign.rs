@@ -525,7 +525,7 @@ fn slot(
         .collect();
     let (results, dest) = match parsed.result {
         Return::Unit => (vec![], None),
-        Return::Scalar(s) => (vec![Ty::Scalar(s)], None),
+        Return::Scalar(s) => (vec![hirsel_core_ir::Result_::Value(Ty::Scalar(s))], None),
         Return::New(_) => (vec![], Some(TypeId(0))),
     };
     let sig = NativeSignature::foreign(&Signature::new(params, results, dest), object, c_abi);

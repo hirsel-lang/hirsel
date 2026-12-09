@@ -13,8 +13,6 @@ enum Work {
     SettleResource(u64, usize),
     Release(u64, TypeRef, bool),
     Field(u64, FieldTy),
-    /// A list slot is a take before its cleanup (`drop_marked`).
-    Marked(u64, usize),
     Free(u64, Option<u64>, Option<u64>, &'static str),
     /// Row `i` of `length` onward, over `(column, base, stride)`.
     Rows(Vec<(FieldTy, u64, u64)>, u64, u64),
@@ -100,6 +98,15 @@ impl<'m> CleanupWork<'m> {
 
     pub(super) fn release(node: u64, ty: TypeRef, shared: bool) -> Self {
         Self::new(Work::Release(node, ty, shared))
+    }
+
+    /// A `seq_truncate`'s cut elements, in ascending index order.
+    pub(super) fn cut(cut: closed::Cut) -> Self {
+        Self::new(Work::Rows(
+            vec![(cut.element, cut.base, cut.stride)],
+            cut.from,
+            cut.to,
+        ))
     }
 }
 
@@ -245,22 +252,17 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     }
                 }
                 Work::Field(at, ty) => cleanup.failed |= self.clean_field(t, work, at, &ty)?,
-                Work::Marked(at, size) => self.drop_marked(at, size),
                 Work::Free(p, charge, size, what) => self.free_as(p, charge, size, what),
                 Work::Rows(columns, i, length) => {
                     if i == length {
                         continue;
                     }
-                    work.room(1 + 2 * columns.len())?;
+                    work.room(1 + columns.len())?;
                     let row: Vec<_> = columns
                         .iter()
                         .rev()
-                        .flat_map(|(column, base, stride)| {
-                            let at = base + i * stride;
-                            [
-                                Work::Field(at, column.clone()),
-                                Work::Marked(at, *stride as usize),
-                            ]
+                        .map(|(column, base, stride)| {
+                            Work::Field(base + i * stride, column.clone())
                         })
                         .collect();
                     work.items.push(Work::Rows(columns, i + 1, length));
@@ -475,9 +477,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         if capacity != 0 {
             self.edge(block, ty, what);
         }
-        let walk = length != 0
-            && (!hirsel_core_layout::terminal(&self.m.types, &self.recipes, ty)
-                || !self.mem[split(block).0].marks.is_empty());
+        let walk = length != 0 && !hirsel_core_layout::terminal(&self.m.types, &self.recipes, ty);
         work.room(usize::from(capacity != 0) + usize::from(walk))?;
         let strides = match list {
             true => vec![(row.clone(), self.stride(row))],
@@ -501,7 +501,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 what,
             ));
         }
-        // Terminal rows only need a walk when a slot kernel has left marks to check.
         if walk {
             work.items.push(Work::Rows(columns, 0, length));
         }

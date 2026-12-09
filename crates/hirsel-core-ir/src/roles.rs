@@ -6,7 +6,8 @@
 //! elements, OWN-9 keeps every `mut` argument off them), and another role may reach
 //! them only to read. The evaluator stops a run that writes one, or that reads one
 //! where another role wrote. Core slot kernels can move elements behind a fixed
-//! header under an enclosing mutable loan. Their view buffers get no role.
+//! header under an enclosing mutable loan. A core@1 instance's view buffers
+//! get no role.
 //!
 //! The alias claims stop at storage that values only refer to, which two arguments
 //! can share: `Rc` and `Arc` payloads, region and compact storage, maps, queues and
@@ -14,7 +15,7 @@
 
 use crate::{
     AddressBase, AddressId, AllocPlace, Arg, Body, Callee, FuncId, Function, Inst, Loan, Module,
-    Param, PlaceTy, RaiseCause, SlotId, Step, Terminator, TypeId, ValueId,
+    Param, PlaceTy, RaiseCause, Result_, SlotId, Step, Terminator, TypeId, ValueId,
 };
 use hirsel_core_layout::{POINTER, SEQ_CARRIER, Ty};
 
@@ -80,70 +81,6 @@ struct Derive<'a> {
     b: &'a Body,
     defs: Vec<Def>,
     memo: Vec<Memo>,
-}
-
-/// A body's derivation, before any fact about its callees: each value's
-/// definition and each address's location.
-struct Shape<'a> {
-    b: &'a Body,
-    defs: Vec<Def>,
-    locs: Vec<Option<Loc>>,
-}
-
-fn shape<'a>(m: &Module, f: &'a Function) -> Option<Shape<'a>> {
-    Some(body_shape(m, f, f.body.as_ref()?))
-}
-
-fn body_shape<'a>(m: &Module, f: &Function, b: &'a Body) -> Shape<'a> {
-    let sig = &m.signatures[f.signature.index()];
-    let mut defs = vec![Def::Other; b.values.len()];
-    for inst in &b.insts {
-        match *inst {
-            Inst::Const { result, bits } => defs[result.index()] = Def::Const(bits),
-            Inst::Alloc { result, .. } => defs[result.index()] = Def::Fresh,
-            Inst::Grow {
-                result, carrier, ..
-            } => defs[result.index()] = Def::Grown(carrier),
-            Inst::Pointer { result, address } => defs[result.index()] = Def::Pointer(address),
-            Inst::Read {
-                result, address, ..
-            } if matches!(b.values[result.index()], Ty::Ptr(_)) => {
-                defs[result.index()] = Def::Read(address)
-            }
-            _ => {}
-        }
-    }
-    // An entry value is the parameter's pointer only while no edge rebinds it.
-    // (A failure or cleanup block takes no arguments, so only an edge can.)
-    let reentered = b.edges.iter().any(|e| e.target.index() == 0);
-    if !reentered && let Some(entry) = b.blocks.first() {
-        let values = entry.params.get(&b.pools.values).unwrap_or(&[]);
-        let skip = usize::from(sig.dest.is_some());
-        for (i, (p, v)) in sig.params.iter().zip(values.iter().skip(skip)).enumerate() {
-            if let Param::Address {
-                place: PlaceTy::Declared(ty),
-                loan: Loan::Mut | Loan::Take | Loan::View,
-            } = *p
-                && carrier(m, ty)
-            {
-                defs[v.index()] = Def::Root(Root::Param(i as u32));
-            }
-        }
-    }
-    let mut d = Derive {
-        m,
-        b,
-        defs,
-        memo: vec![Memo::Todo; b.addresses.len()],
-    };
-    let locs: Vec<Option<Loc>> = (0..b.addresses.len())
-        .map(|a| d.loc(AddressId(a as u32)))
-        .collect();
-    Shape {
-        b,
-        defs: d.defs,
-        locs,
-    }
 }
 
 /// The version of what [`Facts`] derive (crate docs, "Roles"). A product that
@@ -439,9 +376,13 @@ impl Facts {
                 Some(Param::Address { loan: Loan::View, .. })
             ))
         };
-        // A core slot kernel marks the elements it moves. Its view of a fixed
-        // header can alias storage it fills, including through another view.
-        let slot_kernel = s.b.insts.iter().any(|i| matches!(i, Inst::Mark { .. }));
+        // A core slot kernel moves elements behind a fixed header. Its view of that
+        // header can alias storage it fills, including through another view, so
+        // no core@1 instance claims a role for its view buffers.
+        let slot_kernel = m
+            .instances
+            .get(m.functions[f.index()].instance.index())
+            .is_some_and(|k| k.definition.package_is("core", "1"));
         s.locs
             .iter()
             .map(|l| {
@@ -841,7 +782,7 @@ impl<'a> Seal<'a> {
             // A hint reads nothing and keeps no pointer: the buffer neither escapes
             // nor leaves its carrier.
             Inst::Prefetch { offset, .. } => self.used(offset, Use::Other),
-            Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+            Inst::Copy { to, from, len, .. } | Inst::Move { to, from, len } => {
                 self.whole(to);
                 self.whole(from);
                 if let Some(v) = len.value() {
@@ -878,13 +819,18 @@ impl<'a> Seal<'a> {
             Inst::Drop { address, .. }
             | Inst::Case { address, .. }
             | Inst::SetCase { address, .. } => self.whole(address),
-            Inst::Mark { address, count, .. } | Inst::Unmark { address, count, .. } => {
-                // Marks are state of the place's own bytes: a stand-in would lose them.
-                if let Some((r, false)) = self.reach[address.index()] {
-                    self.expose(r);
-                }
-                self.whole(address);
-                self.used(count, Use::Other);
+            Inst::SeqPush {
+                carrier: x,
+                from: y,
+            }
+            | Inst::SeqPop { carrier: x, to: y }
+            | Inst::Exchange { a: x, b: y } => {
+                self.whole(x);
+                self.whole(y);
+            }
+            Inst::SeqTruncate { carrier, to, .. } => {
+                self.whole(carrier);
+                self.used(to, Use::Other);
             }
             Inst::SimdExtract { operand, .. }
             | Inst::Unary { operand, .. }
@@ -997,3 +943,5 @@ impl<'a> Seal<'a> {
 mod carrier;
 pub use carrier::carrier;
 mod returned;
+mod shape;
+use shape::{Shape, body_shape, shape};

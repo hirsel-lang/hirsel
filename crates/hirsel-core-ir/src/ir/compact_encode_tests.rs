@@ -109,10 +109,28 @@ fn direct_compact_encoding_matches_serde_byte_for_byte() {
                 place: PlaceTy::Declared(TypeId(0)),
                 loan: Loan::Mut,
             },
+            Param::Own(PtRef(1)),
+            Param::Borrow {
+                pt: PtRef(1),
+                loan: Loan::View,
+            },
         ],
-        results: vec![Ty::Ptr(PtRef(0)), Ty::Vector(Vector::U8x16)],
+        results: vec![
+            Result_::Own(PtRef(0)),
+            Result_::Borrow(PtRef(1)),
+            Result_::Value(Ty::Vector(Vector::U8x16)),
+        ],
         dest: Some(TypeId(0)),
-        anchors: vec![0, 300],
+        anchors: vec![
+            Kept {
+                into: Held::Result,
+                from: 0,
+            },
+            Kept {
+                into: Held::Param(1),
+                from: 300,
+            },
+        ],
         never: false,
     });
     module.instances.push(InstanceKey {
@@ -233,11 +251,13 @@ fn direct_compact_encoding_matches_serde_byte_for_byte() {
                 to: AddressId(0),
                 from: AddressId(0),
                 len: CopyLen::Whole,
+                transfer: Transfer::Plain,
             },
             Inst::Copy {
                 to: AddressId(0),
                 from: AddressId(0),
                 len: CopyLen::Elements(ValueId(0)),
+                transfer: Transfer::Plain,
             },
             Inst::Move {
                 to: AddressId(0),

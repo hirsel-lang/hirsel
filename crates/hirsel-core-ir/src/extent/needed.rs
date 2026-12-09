@@ -166,7 +166,7 @@ pub(super) fn anchored_views(b: &Body, signatures: &[Signature], from: &[Vec<u32
         let Some(g) = signatures.get(site.signature.index()) else {
             continue;
         };
-        if g.dest.is_none() && !g.results.iter().any(|t| matches!(t, Ty::Ptr(_))) {
+        if g.dest.is_none() && !g.returns_pointer() {
             continue;
         }
         let args = site.args.get(&b.pools.args).unwrap_or_default();

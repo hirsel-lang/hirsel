@@ -481,7 +481,7 @@ impl Work<'_, '_> {
                                         [to_m.functions[to.function.index()].signature.index()];
                                     let env_is_token = matches!(
                                         to_sig.params.first(),
-                                        Some(hirsel_core_ir::Param::Value(hirsel_core_ir::Ty::Ptr(pt)))
+                                        Some(hirsel_core_ir::Param::Borrow { pt, .. })
                                             if to_m.pointees.get(pt.index())
                                                 == Some(&hirsel_core_ir::Pointee::Token(
                                                     hirsel_core_ir::TokenKind::Env,
@@ -568,9 +568,10 @@ impl Work<'_, '_> {
                 .as_mut()
                 .unwrap();
             if let Callee::Closure(_) = body.calls[i].callee {
-                let Param::Value(env_ty) = sig_row.params[0] else {
-                    unreachable!("closure signature takes env pointer first");
+                let Param::Borrow { pt: env_pt, .. } = sig_row.params[0] else {
+                    unreachable!("closure signature borrows its env pointer first");
                 };
+                let env_ty = hirsel_core_ir::Ty::Ptr(env_pt);
                 let dest = usize::from(sig_row.dest.is_some());
                 let pos = body
                     .insts
@@ -662,8 +663,8 @@ mod tests {
         text::parse(
             r#"core v1
 sig g0 = () -> (u64)
-sig g1 = (ptr(fn g2), u64) -> (u64)
-sig g2 = (ptr(token env), u64) -> (u64)
+sig g1 = (borrow mut(fn g2), u64) -> (u64)
+sig g2 = (borrow view(token env), u64) -> (u64)
 type t0 = own "u64" value u64 { 0: u64 }
 inst n0 = app@1/main/root [] []
 inst n1 = lib@1/main/forward [t0] []

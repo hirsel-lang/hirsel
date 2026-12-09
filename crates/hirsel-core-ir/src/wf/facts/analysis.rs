@@ -835,8 +835,24 @@ impl<'a> Analysis<'a> {
             }
             Inst::Closure { to: address, .. }
             | Inst::PutLanes { to: address, .. }
-            | Inst::PromoteFrame { carrier: address } => {
+            | Inst::PromoteFrame { carrier: address }
+            | Inst::SeqPush {
+                carrier: address, ..
+            } => {
                 self.kill_write(st, address, WriteKind::General);
+            }
+            Inst::SeqPop { carrier: a, to: b } | Inst::Exchange { a, b } => {
+                self.kill_write(st, a, WriteKind::General);
+                self.kill_write(st, b, WriteKind::General);
+            }
+            // The cut elements' finalizers may write any place but a private one.
+            Inst::SeqTruncate { carrier, .. } => {
+                self.kill_write(st, carrier, WriteKind::General);
+                st.mem.cases.retain(|p, _| self.is_private(p));
+                st.mem.case_vals.retain(|_, (p, _)| self.is_private(p));
+                st.mem
+                    .carrier_words
+                    .retain(|(c_pl, _), _| self.is_private(c_pl));
             }
             Inst::Alloc { result, size, .. } => {
                 st.val

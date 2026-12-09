@@ -243,32 +243,10 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             _ => bytes[0] = v as u8,
         }
     }
-    /// A producer's read of `n` bytes at `p` (`read`, or `copy` from `p`) must not
-    /// touch a slot marked empty. Marked slots do not overlap, so walking back from
-    /// the read's end stops at the first slot that ends at or before its start.
-    pub(super) fn read_marked(&self, p: u64, n: usize) {
-        let (b, o) = split(p);
-        let marks = &self.mem[b].marks;
-        if marks.is_empty() {
-            return;
-        }
-        for (&at, &(live, size)) in marks.range(..o + n).rev() {
-            if at + size <= o {
-                break;
-            }
-            assert!(
-                live,
-                "read of the empty slot at +{at}: a slot kernel read a slot it took"
-            );
-        }
-    }
-    /// A typed read of `n <= 8` bytes at `p`: `read_marked`, then `load`.
+    /// A typed read of `n <= 8` bytes at `p`.
     pub(super) fn read_scalar(&self, p: u64, n: usize) -> u64 {
         let (b, o) = split(p);
         let blk = &self.mem[b];
-        if !blk.marks.is_empty() {
-            self.read_marked(p, n);
-        }
         assert!(blk.live, "use of a freed block");
         let bytes = &blk.bytes[o..o + n];
         match n {
@@ -281,57 +259,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 x[..n].copy_from_slice(bytes);
                 u64::from_le_bytes(x)
             }
-        }
-    }
-    /// `mark`: a put (`live`) needs a slot not marked live, a take (`empty`) one not
-    /// marked empty. An unmarked slot may be either (storage a `List` handed over).
-    /// A zero-size slot has no storage to tell it from its neighbours, so it is not
-    /// shadowed.
-    pub(super) fn mark(&mut self, p: u64, live: bool, size: usize) {
-        if size == 0 {
-            return;
-        }
-        let (b, o) = split(p);
-        assert!(self.mem[b].live, "mark of a freed block");
-        let was = self.mem[b].marks.insert(o, (live, size)).map(|m| m.0);
-        match (was, live) {
-            (Some(true), true) => panic!("put over the live slot at +{o}"),
-            (Some(false), false) => panic!("take of the empty slot at +{o}"),
-            _ => {}
-        }
-    }
-    /// The slot at `p` leaves the shadow in the state the kernel claims; a slot never
-    /// marked may be either, so it passes.
-    pub(super) fn unmark(&mut self, p: u64, live: bool, size: usize) {
-        if size == 0 {
-            return;
-        }
-        let (b, o) = split(p);
-        assert!(self.mem[b].live, "unmark of a freed block");
-        match (self.mem[b].marks.remove(&o).map(|m| m.0), live) {
-            (Some(false), true) => {
-                panic!("unmark live of the empty slot at +{o}: a hole handed back as a value")
-            }
-            (Some(true), false) => {
-                panic!("unmark empty of the live slot at +{o}: a value left behind")
-            }
-            _ => {}
-        }
-    }
-    /// A `drop` of a value, or cleanup of a `List` element, at a marked slot is a
-    /// take: the slot must be marked live, and is then marked empty. Cleanup that
-    /// reaches a slot a kernel emptied is the bug this catches.
-    pub(super) fn drop_marked(&mut self, p: u64, size: usize) {
-        if size == 0 {
-            return;
-        }
-        let (b, o) = split(p);
-        if let Some(m) = self.mem[b].marks.get_mut(&o) {
-            assert!(
-                m.0,
-                "drop of the empty slot at +{o}: cleanup reached a slot a kernel took"
-            );
-            m.0 = false;
         }
     }
     /// The block an owning edge cleans: its native prefix was fixed by the class its
@@ -383,15 +310,11 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             "free of a block holding a lent view or take place while its call runs"
         );
         assert!(!self.mem[b].fixed, "a free of static data");
-        if let Some((at, _)) = self.mem[b].marks.iter().find(|(_, m)| m.0) {
-            panic!("free of a block whose slot at +{at} is live: a slot kernel left a value in it");
-        }
         if self.mem[b].lent_size.take().is_some() {
             let slot = &mut self.mem[b];
             let charge = std::mem::take(&mut slot.charge);
             let payer = slot.limit.take().expect("a lent frame allocation's payer");
             slot.class = None;
-            slot.marks.clear();
             self.refund(payer, charge);
             return;
         }

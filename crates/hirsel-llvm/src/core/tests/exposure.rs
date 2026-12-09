@@ -123,14 +123,11 @@ b0(v0: ptr(place t0), v1: ptr(place t0), v2: u64):
   address a2
   address a3
   copy a2, a3, elements v2
-  mark a2, v2, live : u8
   v6: u8 = read a2
   return v6
 }
 "#;
-    let read = source
-        .replace("  copy a2, a3, elements v2", "")
-        .replace("  mark a2, v2, live : u8", "");
+    let read = source.replace("  copy a2, a3, elements v2", "");
     let ordinary = text::parse(&read).unwrap();
     wf::module(&ordinary).unwrap();
     assert!(
@@ -140,13 +137,10 @@ b0(v0: ptr(place t0), v1: ptr(place t0), v2: u64):
     );
     let module = text::parse(source).unwrap();
     wf::module(&module).unwrap();
-    let stripped = wf::without_marks(Cow::Borrowed(&module));
-    for module in [&module, stripped.as_ref()] {
-        let ir = emit_ir_with_facts(module, false, true).unwrap();
-        assert!(
-            ir.contains("llvm.memmove") || ir.contains("llvm.memcpy"),
-            "{ir}"
-        );
-        assert!(!ir.contains("ViewBuffers"), "{ir}");
-    }
+    let ir = emit_ir_with_facts(&module, false, true).unwrap();
+    assert!(
+        ir.contains("llvm.memmove") || ir.contains("llvm.memcpy"),
+        "{ir}"
+    );
+    assert!(!ir.contains("ViewBuffers"), "{ir}");
 }

@@ -25,6 +25,7 @@ mod conn;
 mod convert;
 use convert::convert;
 mod cleanup;
+mod closed;
 mod crc;
 mod data_decode;
 mod descriptors;

@@ -17,7 +17,8 @@ fn fail_operand(inst: &mut Inst) -> Option<&mut Option<BlockId>> {
         | Inst::Binary { fail, .. }
         | Inst::Simd { fail, .. }
         | Inst::Address { fail, .. }
-        | Inst::Drop { fail, .. } => Some(fail),
+        | Inst::Drop { fail, .. }
+        | Inst::SeqTruncate { fail, .. } => Some(fail),
         _ => None,
     }
 }
@@ -238,7 +239,7 @@ impl Site {
                 };
                 (numeric_lower::Output::Place(*to, row), args, target)
             }
-            (None, [Ty::Scalar(s)], [v], args)
+            (None, [Result_::Value(Ty::Scalar(s))], [v], args)
                 if body.values.get(v.index()) == Some(&Ty::Scalar(*s))
                     && !(self.op.optional() || matches!(self.op, Op::ToInt | Op::TotalOrder)) =>
             {

@@ -222,9 +222,9 @@ pub(super) fn sum_to_requires_its_user_loop_charge() {
 #[test]
 pub(super) fn a_clear_consumes_one_successful_copy_precharge() {
     let source = r#"core v1
-sig g0 = (ptr(storage seq u8), u64) -> ()
+sig g0 = (borrow mut(storage seq u8), u64) -> ()
 sig g1 = (u64, u64, u64) -> ()
-sig g2 = (ptr(storage seq u8), ptr(place u8), u64) -> ()
+sig g2 = (borrow mut(storage seq u8), borrow view(place u8), u64) -> ()
 inst n0 = sample@1/count/clear [] []
 fn f0 = n0 g0 {
   slot s0 = u8
@@ -302,9 +302,9 @@ b0(v0: bool):
 pub(super) fn strict_checks_sha_block_bytes_even_in_a_stepped_body() {
     let source = r#"core v1
 type t0 = own "H" { w: array 5 u32 }
-sig g0 = (ptr(place t0), ptr(storage seq u8)) -> ()
+sig g0 = (borrow mut(place t0), borrow mut(storage seq u8)) -> ()
 sig g1 = (u64, u64, u64) -> ()
-sig g2 = (ptr(place t0), ptr(storage seq u8), u64) -> ()
+sig g2 = (borrow mut(place t0), borrow view(storage seq u8), u64) -> ()
 inst n0 = sample@1/count/kernel [] []
 fn f0 = n0 g0 {
 b0(v0: ptr(place t0), v1: ptr(storage seq u8)):
@@ -552,7 +552,7 @@ b8:
 #[test]
 pub(super) fn prepaid_phases_share_one_nonwrapping_cursor() {
     let source = r#"core v1
-sig g0 = (u64, ptr(place u64)) -> ()
+sig g0 = (u64, borrow mut(place u64)) -> ()
 sig g1 = (u64, u64, u64) -> ()
 inst n0 = sample@1/count/phases [] []
 fn f0 = n0 g0 {

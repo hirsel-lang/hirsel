@@ -245,7 +245,7 @@ fn fixed_append_copy_does_not_spill_the_index_through_a_libc_call() {
         }
     }
     let input = text::parse(
-        "core v1\nsig g0 = (ptr(storage seq u8), ptr(storage seq u8), u64) -> (u64)\n\
+        "core v1\nsig g0 = (borrow mut(storage seq u8), borrow mut(storage seq u8), u64) -> (u64)\n\
         inst n0 = test@0/append/copy [] []\nfn f0 = n0 g0 {\n\
         addr a0 = v0 index v2 : u8\naddr a1 = v1 : u8\nb0(v0: ptr(storage seq u8), v1: ptr(storage seq u8), v2: u64):\n\
         v3: u64 = const 88\naddress a0\naddress a1\ncopy a0, a1, bytes v3\n\
@@ -378,9 +378,9 @@ type t1 = own "Pair" { a: t0, b: t0 }
 type t2 = resource "Finalized" drop f10 { items: seq u64 }
 sig g0 = (u64, u64) -> (bool)
 sig g1 = (u64, u64) -> (u64)
-sig g2 = (ptr(fn g0), u64, u64) -> (bool)
+sig g2 = (borrow mut(fn g0), u64, u64) -> (bool)
 sig g3 = () -> ()
-sig g4 = (ptr(pack_entry g3)) -> ()
+sig g4 = (borrow mut(pack_entry g3)) -> ()
 sig g5 = (&take t1, u64) -> (u64)
 sig g6 = (&take t2, u64) -> (u64)
 sig g7 = (&mut t2) -> ()

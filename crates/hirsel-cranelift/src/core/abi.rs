@@ -57,14 +57,14 @@ impl Signature {
         clif.params.push(AbiParam::new(types::I64));
         clif.params.push(AbiParam::new(types::I64));
         for &p in &s.params {
-            match p {
-                Param::Value(t) => {
+            match p.value() {
+                Some(t) => {
                     clif.params.push(c_param(abi, t));
                     if simd::two_halves(t) {
                         clif.params.push(c_param(abi, t));
                     }
                 }
-                Param::Address { .. } => clif.params.push(AbiParam::new(types::I64)),
+                None => clif.params.push(AbiParam::new(types::I64)),
             }
         }
         clif.returns.push(c_param(abi, Ty::Scalar(Scalar::U8)));
@@ -86,8 +86,8 @@ impl Signature {
     pub fn c(object: &ObjectModule, abi: CAbi, params: &[Ty], results: &[Ty]) -> Self {
         let mut signature = Self::build(
             &c::Signature::new(
-                params.iter().copied().map(Param::Value).collect(),
-                results.to_vec(),
+                params.iter().copied().map(Param::carried).collect(),
+                results.iter().copied().map(c::Result_::carried).collect(),
                 None,
             ),
             None,
@@ -125,7 +125,7 @@ impl Signature {
         } else {
             s.results
                 .iter()
-                .copied()
+                .map(|r| r.ty())
                 .flat_map(|t| std::iter::once(t).chain(simd::two_halves(t).then_some(t)))
                 .collect()
         };
@@ -176,14 +176,14 @@ impl Signature {
                 clif.params
                     .extend(record.fields().iter().map(|&(_, t)| AbiParam::new(ty(t))));
             } else {
-                match p {
-                    Param::Value(t) => {
+                match p.value() {
+                    Some(t) => {
                         clif.params.push(AbiParam::new(ty(t)));
                         if simd::two_halves(t) {
                             clif.params.push(AbiParam::new(ty(t)));
                         }
                     }
-                    Param::Address { .. } => clif.params.push(AbiParam::new(types::I64)),
+                    None => clif.params.push(AbiParam::new(types::I64)),
                 }
             }
         }
@@ -493,12 +493,10 @@ pub(super) fn op_signature(op: HostOp) -> Vec<Ty> {
         .descriptor()
         .params
         .into_iter()
-        .map(|p| match p {
-            hirsel_core_ir::RtParam::Value(hirsel_core_ir::RtTy::Scalar(s)) => Ty::Scalar(s),
-            hirsel_core_ir::RtParam::Value(hirsel_core_ir::RtTy::Ptr(_)) => RAW_PTR,
-            _ => {
-                unreachable!("the register-call ABI uses only scalar and pointer value parameters")
-            }
+        .map(|p| match p.value() {
+            Some(hirsel_core_ir::RtTy::Scalar(s)) => Ty::Scalar(s),
+            Some(hirsel_core_ir::RtTy::Ptr(_)) => RAW_PTR,
+            _ => unreachable!("the register-call ABI uses only scalar and pointer word parameters"),
         })
         .collect()
 }

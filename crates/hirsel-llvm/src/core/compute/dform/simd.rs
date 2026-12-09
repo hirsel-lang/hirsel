@@ -23,8 +23,9 @@ pub(super) fn wide(t: Ty) -> Option<Type> {
 
 /// The out slots of a call with `results` (classify::out_slots): one per result
 /// past the first, then one for the high half of a 256-bit first result.
-pub(super) fn out_slots(results: &[Ty]) -> usize {
-    results.len().saturating_sub(1) + usize::from(results.first().and_then(|&t| wide(t)).is_some())
+pub(super) fn out_slots(results: &[hirsel_core_ir::Result_]) -> usize {
+    results.len().saturating_sub(1)
+        + usize::from(results.first().and_then(|r| wide(r.ty())).is_some())
 }
 
 /// W11.3: `llvm.fma` is never emitted; the default per-lane FMA calls

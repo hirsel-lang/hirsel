@@ -7,7 +7,7 @@
 //! whose indirect class is a frame class, or one over a weight cap.
 
 use hirsel_core_ir::{
-    AllocKind, Body, Callee, FuncId, Inst, Module, Param, SigId, Signature, Ty, frame_slot_bytes,
+    AllocKind, Body, Callee, FuncId, Inst, Module, SigId, Signature, Ty, frame_slot_bytes,
 };
 use hirsel_core_layout::{FieldTy, PhysicalLayout, RecipeRow, Repr, Scalar, TypeRef, columns};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -83,15 +83,15 @@ pub fn lower(sig: &Signature, site: bool) -> WasmType {
         params.push(Val::I32);
     }
     for p in &sig.params {
-        match *p {
-            Param::Value(t) => values(t, &mut params),
-            Param::Address { .. } => params.push(Val::I32),
+        match p.value() {
+            Some(t) => values(t, &mut params),
+            None => params.push(Val::I32),
         }
     }
     params.extend(std::iter::repeat_n(Val::I32, out_slots(sig)));
-    let result = sig.results.first().map(|&t| {
+    let result = sig.results.first().map(|r| {
         let mut v = Vec::new();
-        values(t, &mut v);
+        values(r.ty(), &mut v);
         v[0]
     });
     if site {
@@ -103,7 +103,7 @@ pub fn lower(sig: &Signature, site: bool) -> WasmType {
 /// The result slots a caller passes for `sig` (W3.2): one per result after the
 /// first, and one for the second half of a 256-bit first result.
 pub fn out_slots(sig: &Signature) -> usize {
-    let wide = matches!(sig.results.first(), Some(Ty::Vector(v)) if v.size() > 16);
+    let wide = matches!(sig.results.first().map(|r| r.ty()), Some(Ty::Vector(v)) if v.size() > 16);
     sig.results.len().saturating_sub(1) + usize::from(wide)
 }
 
@@ -402,13 +402,8 @@ fn graph(module: &Module, recipes: &[RecipeRow], options: Options) -> Graph {
             }
         }
         for (i, inst) in body.insts.iter().enumerate() {
-            let ty = match *inst {
-                Inst::Drop { ty, .. } | Inst::Release { ty, .. } => TypeRef(ty.0),
-                Inst::Alloc {
-                    kind: AllocKind::Environment { ty },
-                    ..
-                } => ty,
-                _ => continue,
+            let Some(ty) = super::dropped(module, body, inst) else {
+                continue;
             };
             let (mut hooks, own_fn) = walk.walk(ty);
             if own_fn {

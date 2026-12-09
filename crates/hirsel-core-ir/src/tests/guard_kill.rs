@@ -19,7 +19,7 @@ const CORPUS: &[fn()] = &[
     sharing_preserves_conditional_initialization,
     well_formedness_rejects_producer_mistakes,
     instance_identity_separates_closures_and_dictionaries,
-    only_core_marks_slots_and_finalizes_own_rows,
+    only_core_finalizes_own_rows,
     residue_joins_private_inputs_and_keeps_open_entries_unrestricted,
     wf_pointer_root_refuses_cycles_and_charges_depth_budget,
     injected_native_entry_failure_reaches_direct_callers,
@@ -56,6 +56,9 @@ const CORPUS: &[fn()] = &[
     provenance::stores_through_a_maybe_static_carrier_are_refused,
     provenance::length_read_before_a_shortening_store_does_not_bound_the_index,
     provenance::length_read_before_grow_does_not_bound_the_index,
+    own_modes::a_plain_copy_of_owning_bytes_is_refused,
+    own_modes::a_scoped_row_escapes_no_frame,
+    own_modes::a_pointer_parameter_states_its_mode,
 ];
 
 /// Every source of `wf`, by its path under `src/`.
@@ -63,6 +66,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("wf.rs", include_str!("../wf.rs")),
     ("wf/alloc_size.rs", include_str!("../wf/alloc_size.rs")),
     ("wf/available.rs", include_str!("../wf/available.rs")),
+    ("wf/closed.rs", include_str!("../wf/closed.rs")),
     ("wf/columns.rs", include_str!("../wf/columns.rs")),
     ("wf/constant.rs", include_str!("../wf/constant.rs")),
     ("wf/descriptor.rs", include_str!("../wf/descriptor.rs")),

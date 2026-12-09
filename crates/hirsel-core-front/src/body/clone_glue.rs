@@ -138,7 +138,10 @@ impl Derive<'_> {
         if let Some(f) = self.module.types[ty.index()].clone {
             let f = FuncId(f.0);
             let signature = self.module.functions[f.index()].signature;
-            let args = PoolRange::push(&mut c.body.pools.args, [Arg::Value(from), Arg::Value(to)]);
+            let args = PoolRange::push(
+                &mut c.body.pools.args,
+                [Arg::Address(from_at), Arg::Address(to_at)],
+            );
             let results = PoolRange::push(&mut c.body.pools.values, []);
             let call = CallId(c.body.calls.len() as u32);
             c.body.calls.push(CallSite {
@@ -349,10 +352,13 @@ impl Derive<'_> {
             FieldTy::Rc(_) | FieldTy::Arc(_) => {
                 let nty = node_ptr(self.module, field.clone());
                 let node = c.read_at(from, nty);
+                let shared = c.value(nty);
                 c.inst(Inst::Share {
+                    to: shared,
                     node,
                     kind: counted(field),
                 });
+                c.store_at(to, shared);
             }
             FieldTy::Shared(t) => {
                 let nty = node_ptr(self.module, field.clone());
@@ -503,6 +509,7 @@ impl Derive<'_> {
                         to: dst_bytes,
                         from: src_bytes,
                         len: CopyLen::Bytes(len),
+                        transfer: Transfer::Plain,
                     });
                     c.inst(Inst::StorageDead { slot: dst_slot });
                     c.inst(Inst::StorageDead { slot: src_slot });
@@ -537,6 +544,7 @@ impl Derive<'_> {
                         to: dst,
                         from: src,
                         len: CopyLen::Elements(len),
+                        transfer: Transfer::Lend,
                     });
                     if self.owns(item, &mut vec![]) {
                         // A refusal inside drops the elements already copied, then the block.
@@ -603,6 +611,7 @@ impl Derive<'_> {
                         to: target,
                         from: source,
                         len: CopyLen::Elements(len),
+                        transfer: Transfer::Plain,
                     });
                 }
                 c.jump(done, &[]);
@@ -904,11 +913,14 @@ fn ret(c: &mut Code, values: &[ValueId]) {
     let returns = PoolRange::push(&mut c.body.pools.values, values.iter().copied());
     c.end(Terminator::Return(returns));
 }
+/// A clone's copy of a value's bytes: `to` shares what `from` owns until the clone
+/// replaces its owning parts (a region or static block stays shared).
 fn copy_addr(c: &mut Code, to: AddressId, from: AddressId) {
     c.inst(Inst::Copy {
         to,
         from,
         len: CopyLen::Whole,
+        transfer: Transfer::Lend,
     });
 }
 fn alloc_result_ty(module: &mut Module, kind: &AllocKind) -> Ty {

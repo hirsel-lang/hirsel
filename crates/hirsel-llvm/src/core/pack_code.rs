@@ -35,6 +35,7 @@ impl Return {
         for (i, p) in sig.params.iter().enumerate() {
             params.push(match p {
                 Param::Value(t) => self.value_parameter(*t),
+                Param::Own(pt) | Param::Borrow { pt, .. } => self.value_parameter(Ty::Ptr(*pt)),
                 Param::Address { loan, place } if facts => Parameter {
                     // PACK-15 explicitly permits overlapping frozen `view` places at the
                     // same address; only exclusive loans (`mut` / `take`) carry `noalias`.

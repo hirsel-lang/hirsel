@@ -322,7 +322,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 let a = *args.get(*offset)?;
                 *offset += match param {
                     Param::Value(ty) => simd::word_count(ty),
-                    Param::Address { .. } => 1,
+                    Param::Own(_) | Param::Borrow { .. } | Param::Address { .. } => 1,
                 };
                 Some((param, a))
             })
@@ -334,7 +334,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         (b, o, n, loan)
                     })
                 }
-                Param::Value(_) => None,
+                Param::Value(_) | Param::Own(_) | Param::Borrow { .. } => None,
             })
             .collect();
         for (i, &(b, o, n, loan)) in places.iter().enumerate() {

@@ -157,23 +157,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.land(join)
     }
 
-    fn publish_slot(
-        &mut self,
-        header: ValueId,
-        address: AddressId,
-        ty: PlaceTy,
-        n: NodeId,
-    ) -> Option<()> {
+    fn publish_slot(&mut self, header: ValueId, n: NodeId) -> Option<()> {
         let one = self.konst(Ty::Scalar(Scalar::U64), 1, n)?;
-        self.inst(
-            Inst::Mark {
-                address,
-                count: one,
-                ty,
-                live: true,
-            },
-            n,
-        );
         self.slots_count(header, true, one, n)
     }
 
@@ -193,51 +178,30 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             // byte offset. Slots' sole raw field has exactly those same words.
             "slots_new" => Some(self.slots_new(item, vals[0]?, result, n)),
             "slots_empty" => Some(self.empty_list(result, n)),
-            "slots_unmark_spare" | "slots_publish_spare" => {
-                let header = vals[0]?;
-                let (address, ty) = self.slots_at(item, header, vals[1]?, n)?;
-                if name == "slots_publish_spare" {
-                    self.publish_slot(header, address, ty, n)?;
-                } else {
-                    let one = self.konst(Ty::Scalar(Scalar::U64), 1, n)?;
-                    self.inst(
-                        Inst::Unmark {
-                            address,
-                            count: one,
-                            ty,
-                            live: false,
-                        },
-                        n,
-                    );
-                }
+            // Slot liveness is the kernels' own count (slice 7 rewrites them):
+            // these hand-offs emit nothing.
+            "slots_unmark_spare" | "slots_finish_list" => Some(None),
+            "slots_publish_spare" => {
+                self.publish_slot(vals[0]?, n)?;
                 Some(None)
             }
             "slots_put" => {
                 let header = vals[0]?;
                 let index = vals[1]?;
-                let (at, ty) = self.slots_at(item, header, index, n)?;
+                let (at, _) = self.slots_at(item, header, index, n)?;
                 let rep = self.rep_at(item, n)?;
                 self.install(at, rep, vals[2], n);
                 self.consume(vals[2], n);
-                self.publish_slot(header, at, ty, n)?;
+                self.publish_slot(header, n)?;
                 Some(None)
             }
             "slots_take" => {
                 let header = vals[0]?;
                 let index = vals[1]?;
-                let (at, ty) = self.slots_at(item, header, index, n)?;
+                let (at, _) = self.slots_at(item, header, index, n)?;
                 let value = self.read_carried(at, item, n);
                 let saved = self.slot(item, value, n)?;
                 let one = self.konst(Ty::Scalar(Scalar::U64), 1, n)?;
-                self.inst(
-                    Inst::Mark {
-                        address: at,
-                        count: one,
-                        ty,
-                        live: false,
-                    },
-                    n,
-                );
                 self.slots_count(header, false, one, n)?;
                 let value = self.read_carried(saved, item, n);
                 self.temp(result, value);
@@ -255,7 +219,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     (vals[2]?, vals[3]?)
                 };
                 // FORM #90: a move between distinct blocks is a run of `count`
-                // slots, one copy and one mark each way; a shift is one slot.
+                // slots, one copy; a shift is one slot.
                 let count = if name == "slots_shift" {
                     self.konst(Ty::Scalar(Scalar::U64), 1, n)?
                 } else {
@@ -273,8 +237,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     self.start(run);
                     Some(done)
                 };
-                let (source, ty) = self.slots_at(item, source_header, vals[1]?, n)?;
-                let (target, _) = self.slots_at(item, target_header, to, n)?;
+                let (_, ty) = self.slots_at(item, source_header, vals[1]?, n)?;
+                self.slots_at(item, target_header, to, n)?;
                 let src_cap =
                     self.read_sequence_word(source_header, 16, Ty::Scalar(Scalar::U64), n);
                 let dst_cap =
@@ -301,6 +265,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                             to: target_copy,
                             from: source_copy,
                             len: hirsel_core_ir::CopyLen::Elements(count),
+                            transfer: Transfer::Move,
                         },
                         n,
                     );
@@ -322,24 +287,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         }
                     }
                 }
-                self.inst(
-                    Inst::Mark {
-                        address: source,
-                        count,
-                        ty,
-                        live: false,
-                    },
-                    n,
-                );
-                self.inst(
-                    Inst::Mark {
-                        address: target,
-                        count,
-                        ty,
-                        live: true,
-                    },
-                    n,
-                );
                 if let Some(done) = done {
                     self.jump(done, &[], n);
                     self.start(done);
@@ -354,12 +301,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 }
                 Some(None)
             }
-            "slots_finish_list" => {
-                self.slots_finish_list(item, vals[0]?, n)?;
-                Some(None)
-            }
             "slots_forget_ring" => {
-                self.slots_forget_ring(item, vals[0]?, vals[1]?, n)?;
+                // Forgetting the ring's slots leaves it empty.
+                let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
+                self.sequence_word(vals[0]?, 8, Ty::Scalar(Scalar::U64), zero, n);
                 Some(None)
             }
             "slots_free" => {
@@ -368,92 +313,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             _ => None,
         }
-    }
-
-    // Only the core finalizer's no-drop branch may discard live slots. Marks
-    // preserve the evaluator's live-set accounting; native engines erase them.
-    // All indices the sort kernel touched are below its original len. On every
-    // exit it restores that prefix, so no tail shadow survives this handoff.
-    fn slots_finish_list(&mut self, item: TyId, header: ValueId, n: NodeId) -> Option<()> {
-        let count = self.read_sequence_word(header, 8, Ty::Scalar(Scalar::U64), n);
-        let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
-        let nonempty = self.list_compare(CompareOp::Ne, count, zero, n);
-        let unmark = self.new_block(&[]);
-        let done = self.new_block(&[]);
-        self.list_branch(nonempty, unmark, done, n);
-        self.start(unmark);
-        let (address, ty) = self.slots_at(item, header, zero, n)?;
-        self.inst(
-            Inst::Unmark {
-                address,
-                count,
-                live: true,
-                ty,
-            },
-            n,
-        );
-        self.jump(done, &[], n);
-        self.start(done);
-        Some(())
-    }
-
-    fn slots_forget_ring(
-        &mut self,
-        item: TyId,
-        header: ValueId,
-        head: ValueId,
-        n: NodeId,
-    ) -> Option<()> {
-        let count = self.read_sequence_word(header, 8, Ty::Scalar(Scalar::U64), n);
-        let capacity = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
-        let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
-        let one = self.konst(Ty::Scalar(Scalar::U64), 1, n)?;
-        let check = self.new_block(&[Ty::Scalar(Scalar::U64)]);
-        let body = self.new_block(&[]);
-        let done = self.new_block(&[]);
-        self.jump(check, &[zero], n);
-        self.start(check);
-        let index = self.b.blocks[check.index()]
-            .params
-            .get(&self.b.pools.values)
-            .expect("the check block just built holds its parameter")[0];
-        let more = self.value(Ty::Scalar(Scalar::Bool));
-        self.inst(
-            Inst::Compare {
-                result: more,
-                op: CompareOp::Lt,
-                left: index,
-                right: count,
-            },
-            n,
-        );
-        let yes = self.edge(body, &[]);
-        let no = self.edge(done, &[]);
-        self.end(
-            Terminator::Branch {
-                condition: more,
-                yes,
-                no,
-            },
-            Some(n),
-        );
-        self.start(body);
-        let physical = self.ring_slot(head, index, capacity, n);
-        let (address, ty) = self.slots_at(item, header, physical, n)?;
-        self.inst(
-            Inst::Mark {
-                address,
-                count: one,
-                live: false,
-                ty,
-            },
-            n,
-        );
-        let (next, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, index, one, n);
-        self.jump(check, &[next], n);
-        self.start(done);
-        self.sequence_word(header, 8, Ty::Scalar(Scalar::U64), zero, n);
-        Some(())
     }
 
     /// core/core/deque.hirsel's `at`: the slot `i` places past `head` in a ring of `cap`
@@ -558,6 +417,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         to,
                         from: src,
                         len: hirsel_core_ir::CopyLen::Whole,
+                        transfer: Transfer::Move,
                     },
                     n,
                 );

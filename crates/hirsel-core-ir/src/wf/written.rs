@@ -117,9 +117,32 @@ fn touch(m: &Module, b: &Body, i: &Inst) -> Touch {
             let p = read(&mut t, to);
             t.writes.extend(p);
         }
-        Inst::Grow { carrier, .. } => {
+        Inst::Grow { carrier, .. } | Inst::SeqTruncate { carrier, .. } => {
             let p = read(&mut t, carrier);
             t.reads.extend(p.clone());
+            t.writes.extend(p);
+        }
+        // A push reads its source and the carrier and writes the carrier; a pop
+        // writes its destination too. An exchange reads and writes both places.
+        Inst::SeqPush { carrier, from }
+        | Inst::Exchange {
+            a: carrier,
+            b: from,
+        } => {
+            let p = read(&mut t, from);
+            t.reads.extend(bytes(from, p.clone()));
+            if matches!(*i, Inst::Exchange { .. }) {
+                t.writes.extend(p);
+            }
+            let p = read(&mut t, carrier);
+            t.reads.extend(p.clone());
+            t.writes.extend(p);
+        }
+        Inst::SeqPop { carrier, to } => {
+            let p = read(&mut t, carrier);
+            t.reads.extend(p.clone());
+            t.writes.extend(p);
+            let p = read(&mut t, to);
             t.writes.extend(p);
         }
         Inst::Pointer { address, .. } => {

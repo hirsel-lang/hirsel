@@ -192,7 +192,7 @@ fn run(
                     .results
                     .iter()
                     .zip(values)
-                    .map(|(&t, x)| eval::observed(t, x))
+                    .map(|(&t, x)| eval::observed(t.ty(), x))
                     .collect(),
             };
             json!({"kind":"returned", "values":values})

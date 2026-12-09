@@ -350,6 +350,18 @@ impl<'a> Facts<'a> {
                         let place = b.addresses[to.index()].ty;
                         (self.copy_bytes(m, layouts, place, len)?, table::COPY)
                     }
+                    // Each moves one element's (or place's) bytes, as a whole copy does.
+                    Inst::SeqPush { from: to, .. }
+                    | Inst::SeqPop { to, .. }
+                    | Inst::Exchange { a: to, .. }
+                        if checks.copies =>
+                    {
+                        let place = b.addresses[to.index()].ty;
+                        (
+                            self.copy_bytes(m, layouts, place, CopyLen::Whole)?,
+                            table::COPY,
+                        )
+                    }
                     Inst::Alloc {
                         size: AllocSize::Bytes(size),
                         ..

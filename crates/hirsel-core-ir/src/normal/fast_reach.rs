@@ -526,21 +526,15 @@ impl FastReachState<'_, '_> {
         }
         let sig = &self.module.signatures[row];
         for param in &sig.params {
-            match *param {
-                Param::Value(Ty::Ptr(pt)) => self.visit_pointee(pt.index(), metadata),
-                Param::Address {
-                    place: PlaceTy::Declared(ty),
-                    ..
-                } => self.visit_type(ty.index(), metadata),
-                Param::Address {
-                    place: PlaceTy::Value(Ty::Ptr(pt)),
-                    ..
-                } => self.visit_pointee(pt.index(), metadata),
-                _ => {}
+            if let Some(pt) = param.pointee() {
+                self.visit_pointee(pt.index(), metadata);
+            }
+            if let Some(ty) = param.row() {
+                self.visit_type(ty.index(), metadata);
             }
         }
         for &res in &sig.results {
-            if let Ty::Ptr(pt) = res {
+            if let Some(pt) = res.pt() {
                 self.visit_pointee(pt.index(), metadata);
             }
         }
@@ -675,21 +669,15 @@ impl FastReachState<'_, '_> {
                 fn sig(&mut self, sig: SigRef) {
                     let s = &self.module.signatures[sig.index()];
                     for param in &s.params {
-                        match *param {
-                            Param::Value(Ty::Ptr(pt)) => self.pointee(pt),
-                            Param::Address {
-                                place: PlaceTy::Declared(ty),
-                                ..
-                            } => self.ty(TypeRef(ty.0)),
-                            Param::Address {
-                                place: PlaceTy::Value(Ty::Ptr(pt)),
-                                ..
-                            } => self.pointee(pt),
-                            _ => {}
+                        if let Some(pt) = param.pointee() {
+                            self.pointee(pt);
+                        }
+                        if let Some(ty) = param.row() {
+                            self.ty(TypeRef(ty.0));
                         }
                     }
                     for &res in &s.results {
-                        if let Ty::Ptr(pt) = res {
+                        if let Some(pt) = res.pt() {
                             self.pointee(pt);
                         }
                     }

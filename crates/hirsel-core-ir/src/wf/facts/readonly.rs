@@ -67,7 +67,7 @@ impl<'a> Analysis<'a> {
                     st.mem.static_carriers.insert(c, Taint { grown, strict });
                 }
             }
-            Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+            Inst::Copy { to, from, len, .. } | Inst::Move { to, from, len } => {
                 let to_pl = &self.addr_pl[to.index()];
                 let from_pl = &self.addr_pl[from.index()];
                 let from_ty = self.b.addresses[from.index()].ty;
@@ -162,7 +162,13 @@ impl<'a> Analysis<'a> {
             | Inst::Drop { address: a, .. }
             | Inst::Grow { carrier: a, .. }
             | Inst::Carrier { to: a, .. }
-            | Inst::PromoteFrame { carrier: a } => written.push((a, None)),
+            | Inst::PromoteFrame { carrier: a }
+            | Inst::SeqPush { carrier: a, .. }
+            | Inst::SeqTruncate { carrier: a, .. } => written.push((a, None)),
+            Inst::SeqPop { carrier: a, to: b } | Inst::Exchange { a, b } => {
+                written.push((a, None));
+                written.push((b, None));
+            }
             Inst::Call { call } => {
                 let site = &self.b.calls[call.index()];
                 let args = site.args.get(&self.b.pools.args).unwrap_or_default();

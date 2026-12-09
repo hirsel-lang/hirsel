@@ -219,7 +219,7 @@ impl Rename {
                 v(mask);
             }
             Inst::Call { call } => call.0 += self.call,
-            Inst::Copy { to, from, len } | Inst::Move { to, from, len } => {
+            Inst::Copy { to, from, len, .. } | Inst::Move { to, from, len } => {
                 *to = self.a(*to);
                 *from = self.a(*from);
                 match len {
@@ -652,9 +652,7 @@ pub(super) fn module<'m>(
     recipes: &[hirsel_core_layout::RecipeRow],
     preserve_step_trees: bool,
 ) -> Cow<'m, Module> {
-    // Marks have no runtime meaning. Remove them before eligibility, budgets
-    // or block merging can let one change the exposed program.
-    let mut module = hirsel_core_ir::without_marks(module);
+    let mut module = module;
     // Keep a literal entry to isolated recursion visible to the LLVM Step
     // proof, including the entry's private storage initialization. LLVM can
     // still inline the call after the proof has run.

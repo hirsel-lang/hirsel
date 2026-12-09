@@ -60,6 +60,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 to: at,
                 from: rev,
                 len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Move,
             },
             n,
         );

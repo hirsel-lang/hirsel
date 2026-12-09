@@ -77,14 +77,14 @@ pub(super) fn provenance(
         let site = &b.calls[call.index()];
         let sig = &signatures[site.signature.index()];
         if sig.dest.is_some()
-            || !matches!(sig.results.as_slice(), [Ty::Ptr(_)])
+            || !matches!(sig.results.as_slice(), [Result_::Borrow(_)])
             || sig.anchors.is_empty()
         {
             continue;
         }
         let args = site.args.get(&b.pools.args).unwrap();
         let result = site.results.get(&b.pools.values).unwrap()[0];
-        for &i in &sig.anchors {
+        for i in sig.result_anchors() {
             if let Arg::Address(anchor) = args[i as usize] {
                 let children = &mut next[n + anchor.index()];
                 scratch.reserve(children, 1)?;

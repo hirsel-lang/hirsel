@@ -95,6 +95,7 @@ impl Cx<'_, '_, '_> {
                         from,
                         to,
                         len: hirsel_core_ir::CopyLen::Bytes(count),
+                        transfer: Transfer::Plain,
                     },
                     site,
                 );

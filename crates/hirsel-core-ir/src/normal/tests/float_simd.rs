@@ -94,8 +94,8 @@ fn float_simd_normal_form() {
     assert_eq!(
         integer.bytes,
         hex(concat!(
-            "484952424f4459000a00",               // HIRBODY v10
-            "00010100020601020600000000",         // (v4xu32) -> v4xu32, zero pointees/statics
+            "484952424f4459000b00",               // HIRBODY v11
+            "000101000206010002060000000000",     // (v4xu32) -> (v4xu32), zero pointees/statics
             "010c61707040312f6d61696e2f66000000", // app@1/main/f
             "010000010101010001",                 // versioned body, b0(v0), one row
             "29010000010000",                     // v1 = wrapping_add v0, v0
@@ -109,8 +109,8 @@ fn packet_read_uses_the_pointed_to_place() {
     let source = "core v1
 type t0 = resource \"p@0/m/R\" drop f1 { id: u64 }
 type t1 = own \"p@0/m/Wrap\" { b: array 16 u8, r: t0 }
-sig g0 = (ptr(place t1)) -> ()
-sig g1 = (ptr(node t0)) -> ()
+sig g0 = (borrow mut(place t1)) -> ()
+sig g1 = (borrow mut(node t0)) -> ()
 inst n0 = p@0/m/use [] []
 inst n1 = p@0/m/R [] []
 fn f0 = n0 g0 versioned {

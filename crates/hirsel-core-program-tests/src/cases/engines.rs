@@ -178,7 +178,7 @@ pub(super) fn app_functions(
             let f = &test.functions[functions[name].index()];
             if !matches!(
                 test.signatures[f.signature.index()].results.as_slice(),
-                [hirsel_core_ir::Ty::Ptr(_)]
+                [r] if r.pt().is_some()
             ) {
                 let printed = hirsel_core_ir::text::print(module);
                 let marker = format!("fn f{} =", functions[name].0);

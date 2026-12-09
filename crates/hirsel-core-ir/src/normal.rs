@@ -38,11 +38,11 @@ pub(crate) fn closure_hash(
     ContentHash::of_parts(crate::static_data::SCALAR_CLOSURE_DOMAIN, [&out.bytes[..]])
 }
 
-pub const VERSION: u16 = 10;
-pub const BODY_HASH_DOMAIN: &str = "hirsel.code-body.v10";
-pub const ANNEX_HASH_DOMAIN: &str = "hirsel.code-annex.v10";
-const ANNEX_MAGIC: &[u8] = b"HIRANNEX\0\x0a\x00";
-const SIGNATURE_DOMAIN: &str = "hirsel.code-signature.v3";
+pub const VERSION: u16 = 11;
+pub const BODY_HASH_DOMAIN: &str = "hirsel.code-body.v11";
+pub const ANNEX_HASH_DOMAIN: &str = "hirsel.code-annex.v11";
+const ANNEX_MAGIC: &[u8] = b"HIRANNEX\0\x0b\x00";
+const SIGNATURE_DOMAIN: &str = "hirsel.code-signature.v4";
 
 mod plan;
 pub use plan::{FastReach, RetainedReach};
@@ -347,21 +347,15 @@ impl<'m> ModuleOrder<'m> {
                 fn sig(&mut self, sig: SigRef) {
                     let s = &self.module.signatures[sig.index()];
                     for param in &s.params {
-                        match *param {
-                            Param::Value(Ty::Ptr(pt)) => self.pointee(pt),
-                            Param::Address {
-                                place: PlaceTy::Declared(ty),
-                                ..
-                            } => self.ty(TypeRef(ty.0)),
-                            Param::Address {
-                                place: PlaceTy::Value(Ty::Ptr(pt)),
-                                ..
-                            } => self.pointee(pt),
-                            _ => {}
+                        if let Some(pt) = param.pointee() {
+                            self.pointee(pt);
+                        }
+                        if let Some(ty) = param.row() {
+                            self.ty(TypeRef(ty.0));
                         }
                     }
                     for &res in &s.results {
-                        if let Ty::Ptr(pt) = res {
+                        if let Some(pt) = res.pt() {
                             self.pointee(pt);
                         }
                     }
@@ -835,21 +829,15 @@ impl DecodedBody {
                 fn sig(&mut self, sig: SigRef) {
                     let s = &self.module.signatures[sig.index()];
                     for param in &s.params {
-                        match *param {
-                            Param::Value(Ty::Ptr(pt)) => self.pointee(pt),
-                            Param::Address {
-                                place: PlaceTy::Declared(ty),
-                                ..
-                            } => self.ty(TypeRef(ty.0)),
-                            Param::Address {
-                                place: PlaceTy::Value(Ty::Ptr(pt)),
-                                ..
-                            } => self.pointee(pt),
-                            _ => {}
+                        if let Some(pt) = param.pointee() {
+                            self.pointee(pt);
+                        }
+                        if let Some(ty) = param.row() {
+                            self.ty(TypeRef(ty.0));
                         }
                     }
                     for &res in &s.results {
-                        if let Ty::Ptr(pt) = res {
+                        if let Some(pt) = res.pt() {
                             self.pointee(pt);
                         }
                     }

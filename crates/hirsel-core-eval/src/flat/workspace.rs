@@ -24,6 +24,7 @@ pub(super) enum Action<'m> {
     Registers(FuncId, &'m [Source]),
     Finalizer(FuncId, u64),
     Drop(u64, TypeRef),
+    Cut(super::closed::Cut),
     Release(u64, TypeRef, bool),
     Return,
 }
@@ -265,6 +266,11 @@ impl<'m> Machine<'m, Pure<'m>> {
                 Ok(Action::Drop(at, ty)) => {
                     frame.cleaning = true;
                     cleanups.push(cleanup::CleanupWork::value(at, ty).scoped(self.host.scope));
+                    continue;
+                }
+                Ok(Action::Cut(cut)) => {
+                    frame.cleaning = true;
+                    cleanups.push(cleanup::CleanupWork::cut(cut).scoped(self.host.scope));
                     continue;
                 }
                 Ok(Action::Release(node, ty, shared)) => {

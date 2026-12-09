@@ -329,6 +329,7 @@ impl Cx<'_, '_, '_> {
                                 to: s_addr,
                                 from: out_bytes_slot,
                                 len: hirsel_core_ir::CopyLen::Whole,
+                                transfer: Transfer::Move,
                             },
                             n,
                         );
@@ -663,7 +664,8 @@ impl Cx<'_, '_, '_> {
             param_idx += 1;
             let val = scratch.vals[i]?;
             match param {
-                Param::Value(t) => {
+                Param::Value(_) | Param::Own(_) | Param::Borrow { .. } => {
+                    let t = param.word(|_| unreachable!("a value parameter"));
                     if matches!(rep, Rep::Place(_)) {
                         let at = self.address(AddressBase::Value(val), &[], PlaceTy::Value(t), n);
                         scratch.ir_args.push(Arg::Value(self.read_bits(at, t, n)));

@@ -194,21 +194,15 @@ impl ClosureOrder {
         }
         fn visit_signature_refs(v: &mut impl hirsel_core_layout::RefVisit, signature: &Signature) {
             for param in &signature.params {
-                match *param {
-                    Param::Value(Ty::Ptr(pt)) => v.pointee(pt),
-                    Param::Address {
-                        place: PlaceTy::Declared(ty),
-                        ..
-                    } => v.ty(TypeRef(ty.0)),
-                    Param::Address {
-                        place: PlaceTy::Value(Ty::Ptr(pt)),
-                        ..
-                    } => v.pointee(pt),
-                    _ => {}
+                if let Some(pt) = param.pointee() {
+                    v.pointee(pt);
+                }
+                if let Some(ty) = param.row() {
+                    v.ty(TypeRef(ty.0));
                 }
             }
             for &res in &signature.results {
-                if let Ty::Ptr(pt) = res {
+                if let Some(pt) = res.pt() {
                     v.pointee(pt);
                 }
             }
@@ -431,21 +425,15 @@ impl ClosureOrder {
 
 fn remap_signature_closure(signature: &mut Signature, order: &ClosureOrder) {
     for param in &mut signature.params {
-        match param {
-            Param::Value(Ty::Ptr(pt)) => pt.0 = order.pt_number(pt.0),
-            Param::Address {
-                place: PlaceTy::Declared(ty),
-                ..
-            } => ty.0 = order.number(ty.0),
-            Param::Address {
-                place: PlaceTy::Value(Ty::Ptr(pt)),
-                ..
-            } => pt.0 = order.pt_number(pt.0),
-            _ => {}
+        if let Some(pt) = param.pointee_mut() {
+            pt.0 = order.pt_number(pt.0);
+        }
+        if let Some(ty) = param.row_mut() {
+            ty.0 = order.number(ty.0);
         }
     }
     for res in &mut signature.results {
-        if let Ty::Ptr(pt) = res {
+        if let Some(pt) = res.pt_mut() {
             pt.0 = order.pt_number(pt.0);
         }
     }

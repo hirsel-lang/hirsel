@@ -86,7 +86,10 @@ impl Plan {
             params.push(change);
             let mapped = match change {
                 Change::Keep => Some(param),
-                Change::Value(t, _) => Some(Param::Value(t)),
+                Change::Value(t, _) => match param {
+                    Param::Address { loan, .. } => Some(lent_param(loan, t)),
+                    _ => unreachable!("only an address parameter changes to a value"),
+                },
                 Change::Place(t, loan) => Some(Param::Address {
                     place: PlaceTy::Value(t),
                     loan,
@@ -107,7 +110,7 @@ impl Plan {
                 Carried::Value(Ty::Vector(_)) if abi.indirect => Change::Keep,
                 Carried::Value(t) => {
                     sig.dest = None;
-                    sig.results = vec![t];
+                    sig.results = vec![Result_::carried(t)];
                     sig.anchors.clear();
                     Change::Value(t, id)
                 }
@@ -120,15 +123,24 @@ impl Plan {
             },
             None => Change::Keep,
         };
-        if sig.dest.is_some() && !sig.anchors.is_empty() {
-            sig.anchors = sig
-                .anchors
-                .iter()
-                .filter_map(|&k| remap.get(k as usize).copied().flatten())
-                .collect();
-            sig.anchors.sort_unstable();
-            sig.anchors.dedup();
-        }
+        // A kept borrow whose parameter or holder the plan removed is kept by none.
+        let moved = |k: u32| remap.get(k as usize).copied().flatten();
+        sig.anchors = sig
+            .anchors
+            .iter()
+            .filter_map(|&a| {
+                let into = match a.into {
+                    Held::Param(k) => Held::Param(moved(k)?),
+                    Held::Result => Held::Result,
+                };
+                Some(Kept {
+                    into,
+                    from: moved(a.from)?,
+                })
+            })
+            .collect();
+        sig.anchors.sort_unstable();
+        sig.anchors.dedup();
         Self { params, result }
     }
 }
@@ -245,7 +257,11 @@ pub(super) fn rewrite(
             Inst::Drop { ty, .. } => {
                 recipes[ty.index()].drop.is_none() || scalar_place(PlaceTy::Declared(*ty))
             }
-            Inst::Copy { to, from, .. } | Inst::Move { to, from, .. } => {
+            Inst::Copy { to, from, .. }
+            | Inst::Move { to, from, .. }
+            | Inst::Exchange { a: to, b: from }
+            | Inst::SeqPush { carrier: to, from }
+            | Inst::SeqPop { carrier: from, to } => {
                 scalar_place(body.addresses[to.index()].ty)
                     || scalar_place(body.addresses[from.index()].ty)
             }
@@ -307,13 +323,7 @@ pub(super) fn seal<T>(
         {
             continue;
         }
-        let mut rows = sig.params.iter().filter_map(|p| match p {
-            Param::Address {
-                place: PlaceTy::Declared(ty),
-                ..
-            } => Some(*ty),
-            Param::Address { .. } | Param::Value(_) => None,
-        });
+        let mut rows = sig.params.iter().filter_map(|p| p.row());
         if rows.any(|t| rigid.contains_key(&t)) || sig.dest.is_some_and(|t| rigid.contains_key(&t))
         {
             continue;

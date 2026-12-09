@@ -145,7 +145,7 @@ fn exported(input: &Input<'_>, f: FuncId) -> Lower<Shape> {
         // A frame adapter's parameters are the entry cells; it returns the
         // refusal kind.
         if sig.dest.is_some()
-            || sig.results != [Ty::Scalar(Scalar::U32)]
+            || sig.results != [hirsel_core_ir::Result_::Value(Ty::Scalar(Scalar::U32))]
             || sig.params.len() > compute_rt::ENTRY_CELLS.len()
         {
             return Err(Lowering(format!("entry {} is no frame adapter", what())));
@@ -156,7 +156,11 @@ fn exported(input: &Input<'_>, f: FuncId) -> Lower<Shape> {
             place: None,
         });
     }
-    if sig.params.iter().any(|p| !matches!(p, Param::Value(_))) {
+    if sig
+        .params
+        .iter()
+        .any(|p| matches!(p, Param::Address { .. }))
+    {
         return refuse(format!("entry {} takes a place", what()));
     }
     // A result returned in place goes to the closing unit's `entry_place`, as
@@ -176,7 +180,7 @@ fn exported(input: &Input<'_>, f: FuncId) -> Lower<Shape> {
         .params
         .iter()
         .any(|p| matches!(p, Param::Value(Ty::Vector(_))))
-        || sig.results.iter().any(|t| matches!(t, Ty::Vector(_)))
+        || sig.results.iter().any(|r| matches!(r.ty(), Ty::Vector(_)))
     {
         return refuse(format!("entry {} passes a packet", what()));
     }
@@ -599,7 +603,7 @@ fn entry_run(
         }
         let sig = &module.signatures[module.functions[f.index()].signature.index()];
         let words = Value::global("result_words");
-        for (j, &t) in sig.results.iter().enumerate() {
+        for (j, t) in sig.results.iter().map(|r| r.ty()).enumerate() {
             if step {
                 let from = callee_at_cell(&mut c, &callee_at, j as u64);
                 let word = c.load(&Type::I64, &from, 8);
