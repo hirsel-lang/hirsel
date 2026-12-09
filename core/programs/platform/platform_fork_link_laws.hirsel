@@ -1,0 +1,196 @@
+// G-103 "Fork links" laws L5-L7: the Catalog serves a fork transfer's links only on terms
+// it composes from its own rows when the journal helper asks `Next`, never on the launcher's
+// offer, and only the helper's verdict on the served transfer decides it.
+
+fn fork_attempt_of(q: operator.ForkSourceQuery) -> launcher.Attempt {
+    let tag = bytebuf.view_inline(q.attempt, 0, 16)
+    launcher.Attempt(hi: list.word_le(tag, 0), lo: list.word_le(tag, 8))
+}
+
+// Offer one transfer and ask the helper's `Next` for it.
+fn offer_fork(
+    mut r: Rig,
+    transfer: u64,
+    attempt: launcher.Attempt,
+    generation: u64,
+    place: u64,
+    take closure: List[String],
+) -> journal_wire.Answer waits {
+    feed(mut r, [ForkLinkOffered(transfer, attempt, generation, place, take closure)])
+    journal_of(mut r, Next)
+}
+
+// The decisions the Catalog sent the launcher for `transfer` since `from`.
+fn fork_decisions(r: Rig, from: u64, transfer: u64) -> List[Option[String]] {
+    let mut seen: List[Option[String]] = list.new()
+    for i in from .. list.len(r.asked) {
+        if let ForkLinkDecision(t, _, _, reason) = clone(r.asked[i]) {
+            if t == transfer {
+                list.push(mut seen, take reason)
+            }
+        }
+    }
+    seen
+}
+
+fn hub_refusal(
+    mut r: Rig,
+    hub: launcher.Child,
+    ask: u64,
+    job: runner.ForkHandoff,
+    serial: u64,
+) -> Bytes waits {
+    open_place_ask(mut r, hub, ask, begin_fork_frame(job, serial))
+    option.unwrap(open_place_answer(r, hub, ask))
+}
+
+// L5: before the pin, a reader is served only on the Fleet-signed holder's Place in this
+// Catalog generation. A sibling Place or a stale generation gets no `ServeFork`, and the
+// fork ends with one terminal Denied (Hub 130, reason 0x04).
+@test
+fn catalog_serves_a_fork_reader_only_on_the_signed_holder(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let denied: places.ForkRefused = Denied
+    for stale in [false, true] {
+        let (take base, job, serial, issuer, hub, place) = admitted_bucket_fork(c, rnd)
+        let mut r = take base
+        let (q, _) = settle_bucket(mut r, rnd, issuer, place)
+        feed(mut r, [JournalConnected(5u64)])
+        let attempt = fork_attempt_of(q)
+        let gen = r.h.node.incarnation
+        let (g, p) = if stale {
+            (gen + 1, place)
+        } else {
+            (gen, place + 1)
+        }
+        let n = list.len(r.asked)
+        let Idle = offer_fork(mut r, 3, attempt, g, p, ["k"]) else {
+            fail("L5: a fork reader was served off the signed holder")
+        }
+        assert(list.len(fork_decisions(r, n, 3)) == 1)
+        let refused = hub_refusal(mut r, hub, 50, job, serial)
+        assert(
+            refused[0] == 130u8
+                && list.slice(refused, 41, list.len(refused)) == runner.fork_refused_reply(denied),
+        )
+        let Idle = offer_fork(mut r, 4, attempt, gen, place, ["k"]) else {
+            fail("L5: a refused fork was served again")
+        }
+        close_rig(take r)
+    }
+    Ok(())
+}
+
+// L6: after the pin, the plan reads only the pinned parent with Place 0, and the found writes
+// exactly the charged keys under exactly the held number. A found on any other child ends
+// the founder with Denied (Hub 132).
+@test
+fn catalog_serves_a_founder_only_the_charged_keys_on_the_held_child(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let denied: places.ForkRefused = Denied
+    let (take base, job, serial, issuer, hub, place) = admitted_bucket_fork(c, rnd)
+    let mut r = take base
+    let (q, _, pinned) = settle_and_pin_bucket(mut r, rnd, issuer, place)
+    feed(mut r, [JournalConnected(5u64)])
+    let attempt = fork_attempt_of(q)
+    let gen = r.h.node.incarnation
+    let ServeFork(1, plan) = offer_fork(mut r, 1, attempt, gen, 0, ["head"]) else {
+        fail("L6: the founder's plan was not served")
+    }
+    assert(
+        plan.role == Plan(place)
+            && plan.part == ["head"]
+            && plan.last
+            && plan.generation == gen
+            && plan.attempt == q.attempt,
+    )
+    let n = list.len(r.asked)
+    let Done = journal_of(mut r, ForkServed(1)) else {
+        fail("L6: the served verdict was not acknowledged")
+    }
+    assert(fork_decisions(r, n, 1) == [None])
+    let plans = founder_asks(pinned, 0, attempt)
+    assert(list.len(plans) == 1)
+    let keys: List[String] = ["restore-reservation", "head", "p-1"]
+    let planned: runner.BucketFoundation = BucketWriteKeys(clone(keys))
+    let _ = apply(
+        mut r,
+        Got(BucketForkFounded(attempt, gen, 0, founder_reply(plans[0].job, planned))),
+    )
+    // Keyed but not held: no number is charged, so no found is served.
+    let Idle = offer_fork(mut r, 2, attempt, gen, 77, list.new()) else {
+        fail("L6: a found was served before the Fleet held its number")
+    }
+    let refused = hub_refusal(mut r, hub, 51, job, serial)
+    assert(refused[0] == 132u8 && list.slice(refused, 41, list.len(refused)) == plan_bytes(denied))
+    close_rig(take r)
+    // The held number with its charged keys is served, and nothing else.
+    let (take again, _, _, issuer2, _, place2) = admitted_bucket_fork(c, rnd)
+    let mut r2 = take again
+    let (q2, _, pinned2) = settle_and_pin_bucket(mut r2, rnd, issuer2, place2)
+    let attempt2 = fork_attempt_of(q2)
+    let gen2 = r2.h.node.incarnation
+    let plans2 = founder_asks(pinned2, 0, attempt2)
+    let _ = apply(
+        mut r2,
+        Got(BucketForkFounded(attempt2, gen2, 0, founder_reply(plans2[0].job, planned))),
+    )
+    at_mono(mut r2, r2.now.mono_ns + 2u64 * SECOND_NS)
+    let held = pending_fork_reservation(mut r2)
+    let proof = fleet_signed_by_key(rnd, operator.reserved_fork_message(held, ForkHeld))
+    link_send(mut r2, 930, ForkReserveReplyAsk(clone(held), ForkHeld, take proof))
+    feed(mut r2, [JournalConnected(5u64)])
+    let ServeFork(5, found) = offer_fork(mut r2, 5, attempt2, gen2, held.place, list.new()) else {
+        fail("L6: the held found was not served")
+    }
+    assert(found.role == Found(held.place) && found.part == keys && found.last)
+    close_rig(take r2)
+    Ok(())
+}
+
+// L7: the helper's verdict decides only the transfer it was served. A pool or missing-link
+// verdict drops the transfer and records nothing, so the fork is served again; an overlap
+// is terminal (Hub 130, Denied).
+@test
+fn catalog_retries_an_unserved_fork_only_for_a_transient_verdict(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let denied: places.ForkRefused = Denied
+    let (take base, job, serial, issuer, hub, place) = admitted_bucket_fork(c, rnd)
+    let mut r = take base
+    let (q, _) = settle_bucket(mut r, rnd, issuer, place)
+    feed(mut r, [JournalConnected(5u64)])
+    let attempt = fork_attempt_of(q)
+    let gen = r.h.node.incarnation
+    let ServeFork(1, read) = offer_fork(mut r, 1, attempt, gen, place, ["k"]) else {
+        fail("L7: the signed holder's reader was not served")
+    }
+    assert(read.role == Read(place) && read.part == ["k"] && read.last)
+    // A verdict for another transfer decides nothing.
+    let n = list.len(r.asked)
+    let _ = journal_of(mut r, ForkUnserved(9, Overlap))
+    assert(list.len(fork_decisions(r, n, 1)) == 0 && list.len(fork_decisions(r, n, 9)) == 0)
+    let _ = journal_of(mut r, ForkUnserved(1, Pool))
+    assert(list.len(fork_decisions(r, n, 1)) == 1)
+    let ServeFork(2, _) = offer_fork(mut r, 2, attempt, gen, place, ["k"]) else {
+        fail("L7: a pool verdict ended the fork")
+    }
+    let m = list.len(r.asked)
+    let _ = journal_of(mut r, ForkUnserved(2, Overlap))
+    assert(list.len(fork_decisions(r, m, 2)) == 1)
+    let Idle = offer_fork(mut r, 3, attempt, gen, place, ["k"]) else {
+        fail("L7: an overlap verdict was retried")
+    }
+    let refused = hub_refusal(mut r, hub, 52, job, serial)
+    assert(
+        refused[0] == 130u8
+            && list.slice(refused, 41, list.len(refused)) == runner.fork_refused_reply(denied),
+    )
+    close_rig(take r)
+    Ok(())
+}

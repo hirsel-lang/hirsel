@@ -96,7 +96,9 @@ impl<I: super::super::Images> super::super::Launcher<I> {
                 broker: Some(broker),
                 ..
             }) => {
-                if scoped
+                if scoped && self.forks.foreign_custody(&job.tenant) {
+                    unbrokered(&job.job)
+                } else if scoped
                     && self.forks.running.is_none()
                     && self
                         .forks
@@ -104,8 +106,9 @@ impl<I: super::super::Images> super::super::Launcher<I> {
                         .is_ok()
                 {
                     return;
+                } else {
+                    Vec::new()
                 }
-                Vec::new()
             }
             _ if scoped => unbrokered(&job.job),
             _ => Vec::new(),
@@ -133,7 +136,9 @@ impl<I: super::super::Images> super::super::Launcher<I> {
                 broker: Some(broker),
                 ..
             }) => {
-                if scoped
+                if scoped && self.forks.foreign_custody(&job.tenant) {
+                    unbrokered(&job.selection)
+                } else if scoped
                     && self.forks.running.is_none()
                     && self
                         .forks
@@ -141,8 +146,9 @@ impl<I: super::super::Images> super::super::Launcher<I> {
                         .is_ok()
                 {
                     return;
+                } else {
+                    Vec::new()
                 }
-                Vec::new()
             }
             _ if scoped => unbrokered(&job.selection),
             _ => Vec::new(),
@@ -160,6 +166,14 @@ fn remove_founder_scratch(forks: &File, attempt: &Attempt) -> io::Result<()> {
 }
 
 impl DirectoryForks {
+    /// Whether this host's custody is another tenant's (G-103 C8): it can neither verify nor
+    /// sign for the job's tenant, so the fork is terminally Unsupported here. An unreadable
+    /// record is not an answer; the dispatch is retried.
+    fn foreign_custody(&self, tenant: &str) -> bool {
+        crate::operator_cli::store_custody::read_custody_record(&self.state)
+            .is_ok_and(|custody| custody.tenant != tenant)
+    }
+
     fn start_founder(
         &mut self,
         poll: &Readiness,

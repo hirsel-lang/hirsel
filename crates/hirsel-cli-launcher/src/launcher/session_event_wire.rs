@@ -413,6 +413,9 @@ session_wire!(Event, "event tag", w, r;
         => Self::PlacesCancelled(Child::get(r)?, r.u64()?),
     51 => TelemetryTailed(conn, outcome) { w.u64(*conn); outcome.put(w); }
         => Self::TelemetryTailed(r.u64()?, TailOutcome::get(r)?),
+    52 => ForkLinkOffered(transfer, a, g, p, closure) {
+        w.u64(*transfer); a.put(w); w.u64(*g); w.u64(*p); w.strings(closure);
+    } => Self::ForkLinkOffered(r.u64()?, Attempt::get(r)?, r.u64()?, r.u64()?, r.strings()?),
     47 => InstalledHubBindings(child, table) { child.put(w); w.bytes(table); }
         => Self::InstalledHubBindings(Child::get(r)?, super::mode::binding_bytes(r)?),
 );

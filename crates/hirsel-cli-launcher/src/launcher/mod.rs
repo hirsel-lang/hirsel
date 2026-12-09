@@ -689,6 +689,8 @@ impl<I: Images> Launcher<I> {
                 self.journal_decision(transfer, child, reason);
             }
             Request::DevResult(id, child, why) => self.dev_result(id, child, why),
+            // The launcher offers no fork transfer yet, so no decision names one it holds.
+            Request::ForkLinkDecision(..) => (),
         }
     }
 

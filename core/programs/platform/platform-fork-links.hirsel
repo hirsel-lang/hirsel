@@ -1,0 +1,327 @@
+// G-103 "Fork links": the Catalog's side of a fork transfer. The launcher offers one
+// transfer at a time; the journal helper serves its links only on terms this Catalog
+// composes from its own rows (C2, C3) when the helper asks `Next`, never from the offer.
+
+type ForkOffer {
+    transfer: u64,
+    attempt: launcher.Attempt,
+    generation: u64,
+    place: u64,
+    closure: List[String],
+    // The terms' fixed fields once the first part is sent, and the parts not yet sent.
+    serving: Option[journal_wire.ForkTerms],
+    parts: List[List[String]],
+}
+
+// What the rows make of an offer: serve these names under this role; refuse the fork
+// before (false) or after (true) the pin; or drop the transfer and let the dispatch retry.
+type ForkCheck = Serve(journal_wire.ForkRole, List[String], Inline[u8, 16]) | Deny(bool) | Drop
+
+// A `ServeFork` frame's fixed fields encode in under 64 bytes; each name in its length
+// and 4. Every part therefore fits one journal frame.
+const FORK_PART_BYTES: u64 = journal_wire.FRAME_BYTES - 64
+
+fn fork_parts(names: List[String]) -> Option[List[List[String]]] {
+    let mut parts: List[List[String]] = list.new()
+    let mut part: List[String] = list.new()
+    let mut size = 0u64
+    for name in names {
+        let cost = string.byte_len(name) + 4
+        if cost > FORK_PART_BYTES {
+            return None
+        }
+        if size + cost > FORK_PART_BYTES {
+            list.push(mut parts, replace(mut part, list.new()))
+            size = 0
+        }
+        list.push(mut part, string.from(name))
+        size += cost
+    }
+    list.push(mut parts, take part)
+    Some(take parts)
+}
+
+fn fork_in_service(h: Host) -> bool {
+    match view h.journal.fork {
+        Some(offer) => option.is_some(offer.serving),
+        None => false,
+    }
+}
+
+fn fork_offered(
+    mut h: Host,
+    transfer: u64,
+    attempt: launcher.Attempt,
+    generation: u64,
+    place: u64,
+    take closure: List[String],
+    mut out: List[launcher.Request],
+) {
+    if option.is_some(h.journal.fork) || option.is_none(h.journal.connection) {
+        let why = Some("no journal helper takes a fork transfer now")
+        list.push(mut out, ForkLinkDecision(transfer, attempt, generation, take why))
+        return
+    }
+    h
+        .journal
+        .fork = Some(ForkOffer(
+        transfer,
+        attempt,
+        generation,
+        place,
+        closure: take closure,
+        serving: None,
+        parts: list.new(),
+    ))
+}
+
+// C3: the reader's source must be the Fleet-signed holder of a current selection; a
+// founder plan reads the pinned parent; a found writes exactly the charged keys under
+// the held number. A launcher that names anything else gets a terminal Denied.
+fn fork_check(h: Host, offer: ForkOffer) -> Result[ForkCheck, Refused] waits {
+    let tag = attempt_bytes(offer.attempt)
+    let rd = st(store.reader(h.db))?
+    let Some(saved) = st(store.get(rd, store.snapshot(h.db), h.t.bucket_fork_sources, tag))? else {
+        return Ok(Drop)
+    }
+    let pinned = option.is_some(saved.pinned)
+    if offer.generation != h.node.incarnation {
+        return Ok(Deny(pinned))
+    }
+    let reads = list.len(offer.closure) != 0
+    if !pinned {
+        let Some(_) = bucket_selection(h, saved)? else {
+            return Ok(Drop)
+        }
+        let Some((source, _, _, _)) = saved.holder else {
+            return Ok(Drop)
+        }
+        if offer.place != source || !reads {
+            return Ok(Deny(false))
+        }
+        return Ok(Serve(Read(source), clone(offer.closure), saved.query.attempt))
+    }
+    let Some(work) = founder_work(h, tag)? else {
+        return Ok(Drop)
+    }
+    let f = view work.founder
+    if option.is_some(f.founded) || option.is_some(f.failed) {
+        return Ok(Drop)
+    }
+    match view f.keys {
+        None => {
+            if offer.place != 0 || !reads {
+                return Ok(Deny(true))
+            }
+            Ok(Serve(Plan(work.parent), clone(offer.closure), saved.query.attempt))
+        },
+        Some(keys) => {
+            if offer.place == 0
+                || work.held != Some(offer.place)
+                || f.place != offer.place
+                || !charges_all(f.charged, keys)
+                || reads {
+                return Ok(Deny(true))
+            }
+            Ok(Serve(Found(offer.place), clone(keys), saved.query.attempt))
+        },
+    }
+}
+
+// Record a terminal refusal on the fork's current step: the selection before the pin, the
+// founder after it. A step already ended keeps its outcome.
+fn refuse_fork(
+    mut h: Host,
+    tag: Bytes,
+    pinned: bool,
+    why: places.ForkRefused,
+) -> Result[(), Refused] waits {
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let Some(saved) = st(store.get(rd, snap, h.t.bucket_fork_sources, tag))? else {
+        return Ok(())
+    }
+    if !pinned {
+        if option.is_some(saved.pinned) || option.is_some(saved.refusal) {
+            return Ok(())
+        }
+        let mut work = take saved
+        work.refusal = Some(runner.fork_refused_reply(why))
+        let made = store.run(
+            mut h.db,
+            None,
+            (store.copy_env(h.t), clone(tag), take work),
+            fn(mut tx: store.Tx, e: (Tables, Bytes, BucketForkSource)) -> Result[(), Refused] {
+                st(store.put(mut tx, e.0.bucket_fork_sources, e.1, clone(e.2)))
+            },
+        )
+        return decided(mut h, take made)
+    }
+    let Some(founder) = st(store.get(rd, snap, h.t.bucket_founders, tag))? else {
+        return Ok(())
+    }
+    if option.is_some(founder.founded) || option.is_some(founder.failed) {
+        return Ok(())
+    }
+    let mut f = take founder
+    f.failed = Some(clone(why))
+    let made = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), clone(tag), take f, clone(why), string.from(saved.destination)),
+        fn(
+            mut tx: store.Tx,
+            e: (Tables, Bytes, BucketFounder, places.ForkRefused, String),
+        ) -> Result[(), Refused] {
+            st(store.put(mut tx, e.0.bucket_founders, e.1, clone(e.2)))?
+            refuse_bucket_founder(mut tx, e.0, e.1, string.from(e.4), clone(e.3))
+        },
+    )
+    decided(mut h, take made)
+}
+
+// Drop the held transfer, record `refused` when it ends the fork, and tell the launcher to
+// close the transfer's sockets; its empty answer retries any fork that has not ended.
+fn end_fork_transfer(
+    mut h: Host,
+    pinned: bool,
+    refused: Option[places.ForkRefused],
+    take reason: String,
+    mut requests: List[launcher.Request],
+) waits {
+    let Some(take offer) = replace(mut h.journal.fork, None) else {
+        return
+    }
+    if let Some(why) = refused {
+        if let Error(
+            Store(Poisoned(_)),
+        ) = refuse_fork(mut h, attempt_bytes(offer.attempt), pinned, why) {
+            fail_catalog(mut h)
+        }
+    }
+    list.push(
+        mut requests,
+        ForkLinkDecision(offer.transfer, offer.attempt, offer.generation, Some(take reason)),
+    )
+}
+
+// The helper's `Next` with the offer first in line: the first part of its terms, or Idle
+// once the offer is dropped.
+fn serve_fork(mut h: Host, mut requests: List[launcher.Request]) -> journal_wire.Answer waits {
+    let checked = match view h.journal.fork {
+        Some(offer) => fork_check(h, offer),
+        None => return Idle,
+    }
+    let check = match take checked {
+        Ok(take c) => take c,
+        Error(Store(Poisoned(_))) => {
+            fail_catalog(mut h)
+            return Idle
+        },
+        Error(_) => Drop,
+    }
+    match take check {
+        Serve(role, take names, attempt) => {
+            let pinned = match role {
+                Read(_) => false,
+                _ => true,
+            }
+            let Some(take parts) = fork_parts(names) else {
+                end_fork_transfer(mut h, pinned, Some(Unsupported), "fork terms", mut requests)
+                return Idle
+            }
+            let Some(take offer) = replace(mut h.journal.fork, None) else {
+                return Idle
+            }
+            let mut held = take offer
+            let terms = journal_wire.ForkTerms(
+                attempt,
+                generation: held.generation,
+                role,
+                part: list.new(),
+                last: false,
+            )
+            held.serving = Some(take terms)
+            held.parts = take parts
+            let transfer = held.transfer
+            h.journal.fork = Some(take held)
+            next_fork_part(mut h, transfer)
+        },
+        Deny(pinned) => {
+            end_fork_transfer(mut h, pinned, Some(Denied), "fork terms refused", mut requests)
+            Idle
+        },
+        Drop => {
+            end_fork_transfer(mut h, false, None, "fork not current", mut requests)
+            Idle
+        },
+    }
+}
+
+fn next_fork_part(mut h: Host, transfer: u64) -> journal_wire.Answer {
+    let Some(take offer) = replace(mut h.journal.fork, None) else {
+        return Idle
+    }
+    let mut held = take offer
+    let Some(terms) = clone(held.serving) else {
+        h.journal.fork = Some(take held)
+        return Idle
+    }
+    if held.transfer != transfer || list.len(held.parts) == 0 {
+        h.journal.fork = Some(take held)
+        return Idle
+    }
+    let mut next = take terms
+    next.part = list.remove(mut held.parts, 0)
+    next.last = list.len(held.parts) == 0
+    h.journal.fork = Some(take held)
+    ServeFork(transfer, take next)
+}
+
+// The helper's verdict on the transfer it was serving. Only the served transfer's verdict
+// counts, and only once every part has gone.
+fn fork_verdict(
+    mut h: Host,
+    transfer: u64,
+    refused: Option[journal_wire.ForkLinkRefusal],
+    mut requests: List[launcher.Request],
+) waits {
+    let (role, sent) = match view h.journal.fork {
+        Some(offer) if offer.transfer == transfer => match view offer.serving {
+            Some(terms) => (clone(terms.role), list.len(offer.parts) == 0),
+            None => return,
+        },
+        _ => return,
+    }
+    let pinned = match role {
+        Read(_) => false,
+        _ => true,
+    }
+    match refused {
+        None if sent => {
+            let Some(take offer) = replace(mut h.journal.fork, None) else {
+                return
+            }
+            list.push(
+                mut requests,
+                ForkLinkDecision(offer.transfer, offer.attempt, offer.generation, None),
+            )
+        },
+        None => end_fork_transfer(mut h, pinned, Some(Denied), "fork served early", mut requests),
+        Some(Missing) | Some(Pool) => {
+            end_fork_transfer(mut h, pinned, None, "fork links unserved", mut requests)
+        },
+        Some(TooLarge) => {
+            end_fork_transfer(
+                mut h,
+                pinned,
+                Some(Unsupported),
+                "fork terms too large",
+                mut requests,
+            )
+        },
+        Some(
+            _,
+        ) => end_fork_transfer(mut h, pinned, Some(Denied), "fork terms refused", mut requests),
+    }
+}

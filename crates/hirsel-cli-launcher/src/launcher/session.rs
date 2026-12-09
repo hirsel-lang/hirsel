@@ -370,6 +370,9 @@ pub enum Request {
     DrainForkReader(Child, Group, Attempt, u64),
     FoundBucketFork(BucketFounderRequest),
     TailTelemetry(u64, Child, Vec<u8>, u64),
+    /// The Catalog's decision on fork transfer T for (attempt, generation): `None` starts
+    /// the fork worker on its links; `Some` drops every socket of T and answers empty.
+    ForkLinkDecision(u64, Attempt, u64, Option<String>),
 }
 
 /// What the host says of a key under which no Place is live.
@@ -489,6 +492,10 @@ pub enum Event {
     /// The child cancelled the numbered call it sent as `PlacesAsked` request `n`.
     PlacesCancelled(Child, u64),
     TelemetryTailed(u64, TailOutcome),
+    /// Fork transfer T's helper ends went to the journal helper for (attempt, generation,
+    /// Place); the launcher holds the worker's ends. The closure names the assembly's code
+    /// objects, empty for a found.
+    ForkLinkOffered(u64, Attempt, u64, u64, Vec<String>),
 }
 
 /// A certificate row the ingress did not install: its name, the certificate Place snapshot
@@ -640,109 +647,8 @@ pub trait Wire: Sized {
     }
 }
 
-impl Wire for Attempt {
-    fn put(&self, w: &mut Writer) {
-        w.u64(self.hi);
-        w.u64(self.lo);
-    }
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            hi: r.u64()?,
-            lo: r.u64()?,
-        })
-    }
-}
-
-impl Wire for Group {
-    fn put(&self, w: &mut Writer) {
-        w.bytes(self.name.as_bytes());
-        w.u64(self.incarnation);
-    }
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            name: r.string()?,
-            incarnation: r.u64()?,
-        })
-    }
-}
-
-impl Wire for Role {
-    fn put(&self, w: &mut Writer) {
-        match *self {
-            Self::Install(g) => (w.u32(0), w.u64(g)).1,
-            Self::Serving(g) => (w.u32(1), w.u64(g)).1,
-            Self::Describe(a) => (w.u32(2), a.put(w)).1,
-            Self::Preview(a) => (w.u32(3), a.put(w)).1,
-            Self::Prepare(a) => (w.u32(4), a.put(w)).1,
-            Self::StoreControl(g) => (w.u32(5), w.u64(g)).1,
-        }
-    }
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(match r.u32()? {
-            0 => Self::Install(r.u64()?),
-            1 => Self::Serving(r.u64()?),
-            2 => Self::Describe(Attempt::get(r)?),
-            3 => Self::Preview(Attempt::get(r)?),
-            4 => Self::Prepare(Attempt::get(r)?),
-            5 => Self::StoreControl(r.u64()?),
-            _ => return Err(malformed("role tag")),
-        })
-    }
-}
-
-impl Wire for Child {
-    fn put(&self, w: &mut Writer) {
-        self.group.put(w);
-        self.role.put(w);
-    }
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        Ok(Self {
-            group: Group::get(r)?,
-            role: Role::get(r)?,
-        })
-    }
-}
-
-impl Wire for Launch {
-    fn put(&self, w: &mut Writer) {
-        self.group.put(w);
-        w.bytes(&self.assembly);
-        w.strings(&self.args);
-        self.mode.put(w);
-        w.option(&self.recording, |w, recording| w.bytes(&recording.id));
-        w.option(&self.assets, |w, assets| w.bytes(assets));
-        w.option(&self.place, |w, &(place, incarnation)| {
-            w.u64(place);
-            w.u64(incarnation);
-        });
-        w.option(&self.seat, |w, (seat, tenant)| {
-            seat.put(w);
-            w.bytes(tenant.as_bytes());
-        });
-        w.option(&self.memory, |w, &memory| w.u64(memory));
-    }
-    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
-        let group = Group::get(r)?;
-        let assembly = r.bytes()?;
-        let args = r.strings()?;
-        Ok(Self {
-            group,
-            assembly,
-            args,
-            mode: Mode::get(r)?,
-            recording: r.option(|r| {
-                Ok(Recording {
-                    id: r.bytes()?,
-                    capture: None,
-                })
-            })?,
-            assets: r.option(|r| r.bytes())?,
-            place: r.option(|r| Ok((r.u64()?, r.u64()?)))?,
-            seat: r.option(|r| Ok((Seat::get(r)?, r.string()?)))?,
-            memory: r.option(|r| r.u64())?,
-        })
-    }
-}
+#[path = "session_child_wire.rs"]
+mod child_wire;
 
 #[path = "session_calls.rs"]
 mod session_calls;
@@ -970,6 +876,12 @@ session_wire!(Request, "request tag", w, r;
     44 => TailTelemetry(conn, child, cursor, max_bytes) { w.u64(*conn); child.put(w); w.bytes(cursor); w.u64(*max_bytes); }
         => Self::TailTelemetry(r.u64()?, Child::get(r)?, r.bytes()?, r.u64()?),
     40 => ReadHubBindings(child) { child.put(w); } => Self::ReadHubBindings(Child::get(r)?),
+    45 => ForkLinkDecision(transfer, a, g, reason) {
+        w.u64(*transfer);
+        a.put(w);
+        w.u64(*g);
+        w.option(reason, |w, why| w.bytes(why.as_bytes()));
+    } => Self::ForkLinkDecision(r.u64()?, Attempt::get(r)?, r.u64()?, r.option(Reader::string)?),
 );
 
 #[path = "session_event_wire.rs"]
