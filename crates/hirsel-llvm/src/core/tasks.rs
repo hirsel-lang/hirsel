@@ -376,7 +376,7 @@ impl FunctionEmitter<'_> {
                     ],
                 )
             }
-            RtOp::FrameRecord => {
+            RtOp::FrameRecord(_) => {
                 self.native_call(hirsel_core_frame_record, &[P], &[ptr(CONTEXT), u(&args[0])])
             }
             RtOp::CauseNext => self.native_call(hirsel_core_cause_next, &[P], &[p(&args[0])]),

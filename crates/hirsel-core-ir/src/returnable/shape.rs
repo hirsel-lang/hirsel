@@ -68,7 +68,7 @@ pub(super) fn shape(
         Ok(())
     };
     let mut cloned = BTreeMap::new();
-    let mut kept = BTreeMap::new();
+    let mut kept: BTreeMap<usize, Vec<ValueId>> = BTreeMap::new();
     for (&k, set) in &live {
         let Inst::Call { call } = body.insts[k] else {
             unreachable!("a site is a call")
@@ -175,7 +175,7 @@ pub(super) fn shape(
             }
         }
     }
-    let child = sites::child_area(sites.values(), &|g| callees[&g.index()].area);
+    let (child, child_at) = sites::child_area(sites.values(), &|g| callees[&g.index()].area);
     let mut at = round(CHILD + child, ALIGN);
     let mut sizes = Sizes {
         child,
@@ -201,10 +201,33 @@ pub(super) fn shape(
         sizes.all_slots += size;
         placing.push((s, size, align));
     }
+    // Only slots of one type share bytes, so each record place has one type
+    // (row.rs): every type's slots are placed after the previous type's.
     let base = at;
-    for (s, off, end) in crate::extent::place_slots(body, &module.signatures, base, &placing) {
-        slot_at[s] = Some(off);
-        at = at.max(end);
+    let mut kinds: Vec<(PlaceTy, Vec<(usize, u64, u64)>)> = vec![];
+    for p in placing {
+        let t = body.slots[p.0];
+        match kinds.iter_mut().find(|(k, _)| *k == t) {
+            Some((_, group)) => group.push(p),
+            None => kinds.push((t, vec![p])),
+        }
+    }
+    for (_, group) in &kinds {
+        let from = at;
+        let placed = crate::extent::place_slots(body, &module.signatures, from, group);
+        for &(s, off, end) in &placed {
+            // Equal sizes at one alignment either coincide or are apart.
+            if placed
+                .iter()
+                .any(|&(_, o, e)| o != off && o < end && off < e)
+            {
+                return Err(Refusal::SlotLayout);
+            }
+            slot_at[s] = Some(off);
+            // A zero-size place still takes its offset, so the next type's
+            // place starts past it.
+            at = at.max(end.max(off + 1));
+        }
     }
     sizes.slots = at - base;
     let dest = match dest {
@@ -216,13 +239,14 @@ pub(super) fn shape(
             }
             at = round(at, align);
             let off = at;
-            at += size;
+            at += size.max(1);
             sizes.dest = size;
             Some((d, t, off, size))
         }
         None => None,
     };
     at = round(at, 8);
+    let saved_at = at;
     let demoted: Vec<ValueId> = (0..nv)
         .filter(|&v| demote[v])
         .map(|v| ValueId(v as u32))
@@ -231,10 +255,40 @@ pub(super) fn shape(
         *offset = at;
         at += 8;
     }
-    let kept_at = at;
-    let most = kept.values().map(Vec::len).max().unwrap_or(0) as u64;
-    at += 8 * most;
-    sizes.demoted = 8 * (most + saved_addresses.len() as u64);
+    // Only one site's values are in the record at a time, so sites share the
+    // cells of a value type: a site's `j`th value of a type is in that type's
+    // `j`th cell.
+    let mut cells: Vec<(Ty, Vec<u64>)> = vec![];
+    let mut kept_at = BTreeMap::new();
+    for (&k, values) in &kept {
+        let mut used: Vec<(Ty, usize)> = vec![];
+        for &v in values {
+            let t = body.values[v.index()];
+            let j = match used.iter_mut().find(|(u, _)| *u == t) {
+                Some((_, n)) => {
+                    *n += 1;
+                    *n - 1
+                }
+                None => {
+                    used.push((t, 1));
+                    0
+                }
+            };
+            let i = match cells.iter().position(|(c, _)| *c == t) {
+                Some(i) => i,
+                None => {
+                    cells.push((t, vec![]));
+                    cells.len() - 1
+                }
+            };
+            if cells[i].1.len() == j {
+                cells[i].1.push(at);
+                at += round(cell_size(t), 8);
+            }
+            kept_at.insert((k, v), cells[i].1[j]);
+        }
+    }
+    sizes.demoted = at - saved_at;
     sizes.area = round(at, ALIGN);
     let mut result = Shape {
         required: BTreeSet::new(),
@@ -245,6 +299,7 @@ pub(super) fn shape(
         cloned,
         slot_at,
         kept_at,
+        child_at,
         saved_addresses,
         dest,
         area: round(at, ALIGN),
@@ -259,4 +314,13 @@ pub(super) fn shape(
         origins.into_inner(),
     )?;
     Ok(result)
+}
+
+/// The bytes a kept value of type `t` takes in the record.
+pub(super) fn cell_size(t: Ty) -> u64 {
+    match t {
+        Ty::Scalar(s) => s.size(),
+        Ty::Ptr(_) => 8,
+        Ty::Vector(v) => v.size(),
+    }
 }

@@ -133,7 +133,7 @@ fn runtime_probes() -> Module {
         RtOp::ConnTryReceive { item: ITEM },
         RtOp::ConnReceiveUntil { item: ITEM },
         RtOp::SpawnUnit { x: ITEM, r: ITEM },
-        RtOp::FrameRecord,
+        RtOp::FrameRecord(ITEM),
         RtOp::Returnable(Wait::Host(HostOp::RecvBounded)),
         RtOp::Returnable(Wait::Host(HostOp::RecvReady)),
         RtOp::Returnable(Wait::Host(HostOp::SendPair)),

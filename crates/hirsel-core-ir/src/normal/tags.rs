@@ -494,7 +494,7 @@ tags!(RtOp {
     54 => ConnReceive { item },
     55 => ConnTryReceive { item },
     56 => SpawnUnit { x, r },
-    57 => FrameRecord,
+    57 => FrameRecord(part0),
     58 => Returnable(part0),
     59 => ZeroBytes,
     60 => MapPlaceWord,

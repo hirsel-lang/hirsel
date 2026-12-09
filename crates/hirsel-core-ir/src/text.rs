@@ -1862,7 +1862,7 @@ impl BodyParser {
                 {
                     RtOp::Flow(op)
                 }
-                "frame_record" => RtOp::FrameRecord,
+                "frame_record" => RtOp::FrameRecord(tys(1)?[0]),
                 name if let Some(i) = name
                     .strip_prefix("closed_")
                     .and_then(|i| i.parse::<u8>().ok())

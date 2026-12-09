@@ -194,6 +194,12 @@ fn every_front_run_case_survives_the_release_passes() {
                     );
                 }
                 let rewrote = rewritten != split;
+                // The loop versioning after these passes is the next well-formedness
+                // check: a rewrite it rejects stops the release build.
+                if rewrote {
+                    hirsel_core_ir::wf::specialized_module(&rewritten)
+                        .unwrap_or_else(|e| panic!("returnable rewrite is ill-formed: {e}"));
+                }
                 let mine = cases
                     .iter()
                     .zip(&wanted)

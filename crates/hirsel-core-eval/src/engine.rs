@@ -292,7 +292,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             }
             // Only the release lowering of a native program forms these
             // (returnable.rs); the evaluator runs the module before it.
-            RtOp::FrameRecord
+            RtOp::FrameRecord(_)
             | RtOp::Returnable(_)
             | RtOp::ReceiveRec { .. }
             | RtOp::Transfer { .. } => {

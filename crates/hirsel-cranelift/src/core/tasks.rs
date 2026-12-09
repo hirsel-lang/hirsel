@@ -276,7 +276,7 @@ impl Function<'_, '_, '_> {
                 )?[0];
                 1
             }
-            RtOp::FrameRecord => {
+            RtOp::FrameRecord(_) => {
                 outputs[0] = self.c_call(
                     hirsel_core_frame_record,
                     &[P, U],

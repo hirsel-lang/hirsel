@@ -371,7 +371,7 @@ pub(super) fn rt(op: RtOp) -> String {
         RtOp::Closed(i) => format!("rt.closed_{i}"),
         RtOp::LaunchTarget { view } => format!("rt.launch_target[t{}]", view.0),
         RtOp::Host(op) => format!("rt.{}", op.name()),
-        RtOp::FrameRecord => "rt.frame_record".into(),
+        RtOp::FrameRecord(row) => format!("rt.frame_record[t{}]", row.0),
         RtOp::Transfer { x, r } => format!("rt.transfer[t{}, t{}]", x.0, r.0),
         RtOp::Returnable(wait) => match wait {
             Wait::Host(op) => format!("rt.{}_rec", op.name()),

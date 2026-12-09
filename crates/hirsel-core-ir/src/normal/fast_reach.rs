@@ -940,7 +940,7 @@ impl FastReachState<'_, '_> {
             | RtOp::TelemetryCell
             | RtOp::Mldsa65Verify
             | RtOp::Argon2id
-            | RtOp::FrameRecord
+            | RtOp::FrameRecord(_)
             | RtOp::Sha1Compress
             | RtOp::GlueMark
             | RtOp::GlueCut

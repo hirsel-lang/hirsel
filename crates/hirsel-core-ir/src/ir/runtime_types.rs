@@ -439,10 +439,9 @@ pub enum RtOp {
     Mldsa65Verify,
     /// Argon2id v0x13 with block steps and temporary working-memory admission.
     Argon2id,
-    /// The running task's frame record (`crate::returnable`). Takes the area
-    /// size and `u8` flags for network and connection-send state. Allocated
-    /// on first entry, reused on resume, and freed when the root ends.
-    FrameRecord,
+    /// The running task's frame record (`crate::returnable`): a place of the root's frame row, given
+    /// its size. Allocated on first entry, reused on resume, and freed when the root ends.
+    FrameRecord(TypeId),
     /// A wait that may park with the stack given back (`crate::returnable`):
     /// a leading pointer to the caller's child word, then the wrapped row's
     /// operands and results. The word is 1 when the task parked and the
@@ -663,6 +662,7 @@ impl RtOp {
         let byte_storage = RtTy::Ptr(RtPtr::ByteStorage);
         let byte_carrier = RtTy::Ptr(RtPtr::ByteCarrier);
         let u64_place = RtTy::Ptr(RtPtr::Place(PlaceTy::Value(Ty::Scalar(Scalar::U64))));
+        let record = |t| RtTy::Ptr(RtPtr::Place(PlaceTy::Declared(t)));
         let (params, results) = match self {
             RtOp::Spawn { x, r } => (
                 vec![
@@ -917,7 +917,7 @@ impl RtOp {
                 (vec![w(u64_), w(u64_)], vec![u64_])
             }
             RtOp::SecretShare => (vec![w(u64_)], vec![u64_]),
-            RtOp::FrameRecord => (vec![w(u64_)], vec![byte_storage]),
+            RtOp::FrameRecord(t) => (vec![w(u64_)], vec![record(t)]),
             RtOp::Transfer { x, r } => (
                 vec![
                     take(x),
@@ -1241,6 +1241,7 @@ impl RtOp {
             | RtOp::SharedShare { item }
             | RtOp::SharedRelease { item } => rewrite(item),
             RtOp::GluePush { frame } | RtOp::GluePop { frame } => rewrite(frame),
+            RtOp::FrameRecord(row) => rewrite(row),
             RtOp::ByteCapacity { carrier } => rewrite(carrier),
             RtOp::LaunchTarget { view }
             | RtOp::ServingFields { view }
@@ -1306,7 +1307,6 @@ impl RtOp {
             | RtOp::DescribeEmit
             | RtOp::Flow(_)
             | RtOp::Host(_)
-            | RtOp::FrameRecord
             | RtOp::IsolateEnter
             | RtOp::IsolateLeave
             | RtOp::IsolateCatch

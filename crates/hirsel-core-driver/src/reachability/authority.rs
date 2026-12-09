@@ -164,7 +164,7 @@ impl Node {
             | RtOp::Crc64Nvme
             | RtOp::Mldsa65Verify
             | RtOp::Argon2id
-            | RtOp::FrameRecord
+            | RtOp::FrameRecord(_)
             | RtOp::ReceiveRec { .. }
             | RtOp::Transfer { .. }
             | RtOp::Sha1Compress

@@ -161,7 +161,7 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::SeatRight
         | RtOp::LifecycleSession
         | RtOp::StartupScratch
-        | RtOp::FrameRecord
+        | RtOp::FrameRecord(_)
         | RtOp::Returnable(_)
         | RtOp::ReceiveRec { .. }
         | RtOp::Transfer { .. }

@@ -59,15 +59,26 @@ pub(super) fn sites_of(body: &Body, calling: Calling<'_>, receives: bool) -> BTr
     sites
 }
 
-/// A tail transfer gets its own record after this one has returned.
+/// The child area's size and each callee's record offset in it. Each distinct
+/// callee's record has bytes of its own, from `CHILD` in callee order, so a
+/// place of the area has one row ([`super::row`]); a leaf's word is the first
+/// callee record's own word, or the area's only word. A tail transfer gets its
+/// own record after this one has returned.
 pub(super) fn child_area<'a>(
     sites: impl Iterator<Item = &'a Site>,
     callee: &dyn Fn(FuncId) -> u64,
-) -> u64 {
-    sites
+) -> (u64, BTreeMap<FuncId, u64>) {
+    let callees: BTreeSet<FuncId> = sites
         .filter_map(|site| match *site {
-            Site::Callee(g) => Some(callee(g)),
+            Site::Callee(g) => Some(g),
             Site::Leaf(_) | Site::Transfer(_) => None,
         })
-        .fold(8, u64::max)
+        .collect();
+    let mut at = BTreeMap::new();
+    let mut size = 0;
+    for g in callees {
+        at.insert(g, super::CHILD + size);
+        size += callee(g);
+    }
+    (size.max(8), at)
 }

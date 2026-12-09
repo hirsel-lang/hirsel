@@ -89,6 +89,7 @@ pub(super) fn returnable_calls_use_the_partition_type_numbers() {
             RtOp::Returnable(Wait::Host(HostOp::SleepUntil)),
             RtOp::ReceiveRec { item },
             RtOp::Transfer { x: item, r },
+            RtOp::FrameRecord(r),
         ]
     };
     let mut body = Body::default();
