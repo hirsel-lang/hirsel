@@ -197,7 +197,7 @@ pub fn check_link_carriers() -> std::io::Result<()> {
     theirs.write_all(&[&5u64.to_le_bytes()[..], b"hello"].concat())?;
     drop(theirs);
     let mut heard = Vec::new();
-    while let Some(frame) = received(&end) {
+    while let Some(frame) = received(&end)? {
         heard.push(frame);
     }
     assert_eq!(
@@ -254,7 +254,7 @@ pub fn check_link_carriers() -> std::io::Result<()> {
                 ..
             }) => tokens.push(token.claim()[0]),
             link::Accepted::Parked => break completion,
-            _ => panic!("an offer lost its carrier"),
+            _ => return Err(std::io::Error::other("an offer lost its carrier")),
         }
     };
     let kept: Vec<u8> = std::iter::once(0).chain(2..=window as u8).collect();
@@ -329,9 +329,9 @@ pub fn check_link_carriers() -> std::io::Result<()> {
     near.outbound.push(small.clone()).unwrap();
     near.outbound.push(large.clone()).unwrap();
     far_side.outbound.push(large.clone()).unwrap();
-    assert_eq!(received(&far_side), Some(small.clone()));
-    assert_eq!(received(&far_side), Some(large.clone()));
-    assert_eq!(received(&near), Some(large.clone()));
+    assert_eq!(received(&far_side)?, Some(small.clone()));
+    assert_eq!(received(&far_side)?, Some(large.clone()));
+    assert_eq!(received(&near)?, Some(large.clone()));
     check_sealed_records(&large)?;
     Ok(())
 }
@@ -374,14 +374,14 @@ fn check_sealed_records(large: &[u8]) -> std::io::Result<()> {
         if !claimed {
             (&theirs).write_all(&[0; 8])?;
         }
-        assert_eq!(received(&end), None, "a forged record was delivered");
+        assert_eq!(received(&end)?, None, "a forged record was delivered");
         assert_eq!(end.outbound.push(b"x".to_vec()), Err(3));
     }
     Ok(())
 }
 
 /// The next frame on `end`, waiting for it; None once the peer is gone.
-fn received(end: &super::carrier::Endpoint) -> Option<Vec<u8>> {
+fn received(end: &super::carrier::Endpoint) -> std::io::Result<Option<Vec<u8>>> {
     use super::carrier::Taken;
     loop {
         let completion = Completion::new();
@@ -390,12 +390,18 @@ fn received(end: &super::carrier::Endpoint) -> Option<Vec<u8>> {
             token: 0,
         };
         match end.inbound.take(|| parked) {
-            Taken::Frame(frame) => return Some(frame),
-            Taken::Closed => return None,
-            Taken::Busy => panic!("one receiver per end"),
+            Taken::Frame(frame) => return Ok(Some(frame)),
+            Taken::Closed => return Ok(None),
+            Taken::Busy => return Err(std::io::Error::other("one receiver per end")),
             Taken::Parked => {
                 for _ in 0..500 {
-                    if completion.0.lock().unwrap().1.is_some() {
+                    if completion
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .1
+                        .is_some()
+                    {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));

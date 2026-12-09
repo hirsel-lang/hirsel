@@ -586,7 +586,13 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
     assert_eq!(u64::from_le_bytes(acc3[9..17].try_into().unwrap()), 88);
     assert_eq!(acc3[17], 2); // Source::Host
 
-    server.join().unwrap()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit check joins its peer thread and propagates any panic or IO error"
+    )]
+    server
+        .join()
+        .map_err(|_| std::io::Error::other("peer thread panicked"))??;
 
     // Stream closed & offer queue drained -> op 228 returns Gone (3)
     let mut acc_closed = empty_buf();
