@@ -162,6 +162,9 @@ impl CodeStore {
     fn keyed(cas: &Path, name: &str, key: hpack::Key) -> io::Result<Self> {
         let root = cas.join(name);
         let packs = PACKS.get_or(Some(root.clone()), || {
+            // Claimed (or rebuilt) first, so the packs read the capacity the
+            // root records, never the default of a root not yet claimed.
+            drop(crate::store::Store::cas(cas)?);
             Ok::<_, io::Error>(Arc::new(Mutex::new(packs::Packs::new(
                 root.clone(),
                 key,

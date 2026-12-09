@@ -389,6 +389,21 @@ fn cache_commands_cover_every_cache_directory() {
     assert_eq!(usage(&stats["packages"]), (Some(3), Some(150)));
     assert_eq!(usage(&stats["guest-archives"]), (Some(2), Some(300)));
 
+    // `--capacity` records the store's capacity in its root, which every
+    // later opener and `stats` read back.
+    let resize = run(&["cache", "gc", "--capacity", "1048576"]);
+    assert!(resize.status.success(), "{}", stderr(&resize));
+    assert_eq!(
+        fs::read(root.join("FORMAT")).unwrap(),
+        b"hirsel store 2\ncapacity 1048576\n"
+    );
+    let stats = run(&["cache", "stats", "--json"]);
+    let envelope: Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert_eq!(
+        envelope["result"]["store"]["capacity"].as_u64(),
+        Some(1048576)
+    );
+
     // A 200-byte budget: the image goes, the older archive goes and the
     // newer one fits; packages stay whatever their size.
     let before = tree(&packages);

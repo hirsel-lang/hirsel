@@ -1338,8 +1338,8 @@ store records `store_capacity_bytes` from the user configuration of the
 process that creates it (20 GiB unless set); `hirsel cache gc --capacity N`
 records `N` and then collects to it, and is the only way to resize a store.
 A store root whose `FORMAT` names an older store format is rebuilt empty by
-its next open, keeping a Buck2 bootstrap cache; one naming a newer format is
-refused.
+its next open, keeping a Buck2 bootstrap cache; `gc` and `clean` refuse one
+naming a newer format.
 `image_capacity_bytes` is a tighter bound on the images alone, applied
 first, and separately bounds the guest archives (10 GiB unless set).
 `--max-bytes` overrides all of them for this invocation. `gc` collects only
