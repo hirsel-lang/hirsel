@@ -338,3 +338,687 @@ fn idle_client_keeps_its_floor() -> Result[(), String] {
     }
     Ok(())
 }
+
+/// Exact boundary pairs for `floor_idle_ns` (`delay - 1` vs `delay`), including in-flight
+/// call protection and restart of the delay on finish.
+@test
+fn floor_reclaim_delay_boundaries() -> Result[(), String] {
+    let floor = floor_law_item(FLOOR_ITEM_BYTES)
+    let mut book = floor_law_book(
+        CreditAmount(calls: 4u64, byte_count: 4u64 * FLOOR_ITEM_BYTES),
+        FLOOR_ITEM_BYTES,
+        credit_backing(floor, DEFAULT_REPLY_MAX),
+    )
+    // Pool backs 1 floor. h finishes at t = 100, starting the reclaim delay.
+    let Some(h) = floor_law_call(mut book, 1u8, 100u64, 0u64) else {
+        return Error("h was not funded")
+    }
+    floor_law_finish(mut book, h, 100u64, 100u64)
+    let held_share = floor_law_share(book, h)
+
+    // At delay - 1 (t = 100 + FLOOR_LAW_DELAY - 1): h MUST keep its floor, w MUST stay queued.
+    let Some(w) = floor_law_call(mut book, 2u8, 100u64, 100u64 + FLOOR_LAW_DELAY - 1u64) else {
+        return Error("w was not funded")
+    }
+    if !floor_law_holds(book, h) || floor_law_holds(book, w) || book.floor_waiting != 1u64 {
+        return Error("floor reclaimed at delay - 1")
+    }
+
+    // At exact delay (t = 100 + FLOOR_LAW_DELAY): h MUST yield its floor and w MUST be admitted.
+    floor_law_finish(mut book, w, 100u64, 100u64 + FLOOR_LAW_DELAY)
+    if floor_law_holds(book, h)
+        || !floor_law_holds(book, w)
+        || floor_law_share(book, h) != credit_left(held_share, floor) {
+        return Error("floor not reclaimed at exact delay")
+    }
+
+    // In-flight guard at exact delay: w starts a call at t = 2000 and keeps it in flight.
+    let t_start = 2000u64
+    let _ = credit_raises(mut book)
+    if !credit_arrived(mut book, w, floor_law_item(100u64)) {
+        return Error("w second call did not ride floor")
+    }
+    credit_floor_arrived(mut book, w, t_start)
+    // h requests a call at t_start + delay while w's call is still in flight: w MUST keep floor!
+    let _ = credit_raises(mut book)
+    let h_spent = option.unwrap(seat_value(book.peers, h)).window.arrived
+    if credit_window_update(mut book, h, h_spent, floor_law_want(100u64)) == InvalidWindow {
+        return Error("h window update refused")
+    }
+    let _ = credit_raises(mut book)
+    if !floor_law_send(mut book, h, 100u64, t_start + FLOOR_LAW_DELAY) {
+        return Error("h second call failed")
+    }
+    if !floor_law_holds(book, w) || floor_law_holds(book, h) {
+        return Error("in-flight holder lost floor at delay")
+    }
+    // w finishes at t_fin = t_start + delay + 50, restarting its reclaim delay from t_fin.
+    let t_fin = t_start + FLOOR_LAW_DELAY + 50u64
+    floor_law_finish(mut book, w, 100u64, t_fin)
+    if !floor_law_holds(book, w) || floor_law_holds(book, h) {
+        return Error("holder lost floor immediately upon finishing in-flight call")
+    }
+    // At t_fin + delay - 1: w MUST still keep its floor.
+    floor_law_finish(mut book, h, 100u64, t_fin + FLOOR_LAW_DELAY - 1u64)
+    if !floor_law_holds(book, w) || floor_law_holds(book, h) {
+        return Error("holder lost floor at t_fin + delay - 1")
+    }
+    // At exact t_fin + delay: w MUST yield its floor to queued h.
+    credit_floor_finished(mut book, h, t_fin + FLOOR_LAW_DELAY)
+    if floor_law_holds(book, w) || !floor_law_holds(book, h) {
+        return Error("holder did not yield floor at exact t_fin + delay")
+    }
+    Ok(())
+}
+
+/// Exact boundary pairs for `f` vs `f + 1` item size, the 3-way `floor_cap` formula,
+/// and `floor_pool` (`backing - 1` vs `backing`).
+@test
+fn floor_item_cap_and_pool_boundaries() -> Result[(), String] {
+    let f = FLOOR_ITEM_BYTES
+    // 1. Item size f (4096) vs f + 1 (4097) on an idle floor.
+    let mut book = floor_law_book(
+        CreditAmount(calls: 4096u64, byte_count: 786432u64),
+        262132u64,
+        4294967296u64,
+    )
+    let Some(epoch) = floor_law_call(mut book, 1u8, 100u64, 0u64) else {
+        return Error("initial call not funded")
+    }
+    floor_law_finish(mut book, epoch, 100u64, 10u64)
+    if credit_arrived(mut book, epoch, floor_law_item(f + 1u64)) {
+        return Error("item of f + 1 bytes rode floor without Window")
+    }
+    if !credit_arrived(mut book, epoch, floor_law_item(f)) {
+        return Error("item of exact f bytes did not ride floor")
+    }
+
+    // 2. credit_floor_setup: maximum = 0 disables floors; maximum < 4096 sets f = maximum;
+    //    each of the 3 min terms in floor_cap tested at T - 1 vs T.
+    let zero_book = floor_law_book(
+        CreditAmount(calls: 10u64, byte_count: 100000u64),
+        0u64,
+        1000000u64,
+    )
+    if zero_book.floor_cap != 0u64 || zero_book.floor_item != NO_CREDIT {
+        return Error("maximum=0 did not disable floors")
+    }
+    let small_max = floor_law_book(
+        CreditAmount(calls: 10u64, byte_count: 100000u64),
+        f - 1u64,
+        1000000u64,
+    )
+    if small_max.floor_item.byte_count != f - 1u64 {
+        return Error("maximum = f - 1 did not set floor_item.byte_count = f - 1")
+    }
+    // Term 1 dominates (W.calls / 2): calls = 5 -> 2 vs calls = 6 -> 3.
+    let t1_lo = floor_law_book(CreditAmount(calls: 5u64, byte_count: 100u64 * f), f, 1000000u64)
+    let t1_hi = floor_law_book(CreditAmount(calls: 6u64, byte_count: 100u64 * f), f, 1000000u64)
+    if t1_lo.floor_cap != 2u64 || t1_hi.floor_cap != 3u64 {
+        return Error("term 1 floor_cap mismatch: lo=\(t1_lo.floor_cap) hi=\(t1_hi.floor_cap)")
+    }
+    // Term 2 dominates (W.bytes / (2*f)): bytes = 4*f - 1 -> 1 vs bytes = 4*f -> 2.
+    let t2_lo = floor_law_book(
+        CreditAmount(calls: 100u64, byte_count: 4u64 * f - 1u64),
+        f,
+        1000000u64,
+    )
+    let t2_hi = floor_law_book(CreditAmount(calls: 100u64, byte_count: 4u64 * f), f, 1000000u64)
+    if t2_lo.floor_cap != 1u64 || t2_hi.floor_cap != 2u64 {
+        return Error("term 2 floor_cap mismatch: lo=\(t2_lo.floor_cap) hi=\(t2_hi.floor_cap)")
+    }
+    // Term 3 dominates ((W.bytes - max) / f): max = 10*f, bytes = 12*f - 1 -> 1 vs bytes = 12*f -> 2.
+    let max_big = 10u64 * f
+    let t3_lo = floor_law_book(
+        CreditAmount(calls: 100u64, byte_count: max_big + 2u64 * f - 1u64),
+        max_big,
+        1000000u64,
+    )
+    let t3_hi = floor_law_book(
+        CreditAmount(calls: 100u64, byte_count: max_big + 2u64 * f),
+        max_big,
+        1000000u64,
+    )
+    if t3_lo.floor_cap != 1u64 || t3_hi.floor_cap != 2u64 {
+        return Error("term 3 floor_cap mismatch: lo=\(t3_lo.floor_cap) hi=\(t3_hi.floor_cap)")
+    }
+
+    // 3. floor_pool exact boundary: backing - 1 refuses admission; exact backing admits 1.
+    let one_floor_backing = credit_backing(floor_law_item(f), DEFAULT_REPLY_MAX)
+    let mut pool_short = floor_law_book(
+        CreditAmount(calls: 4u64, byte_count: 4u64 * f),
+        f,
+        one_floor_backing - 1u64,
+    )
+    let Some(p1) = floor_law_call(mut pool_short, 1u8, 100u64, 0u64) else {
+        return Error("pool_short call failed")
+    }
+    if floor_law_holds(pool_short, p1)
+        || pool_short.floors != 0u64
+        || pool_short.floor_waiting != 1u64 {
+        return Error("floor_pool = backing - 1 admitted a floor")
+    }
+    let mut pool_exact = floor_law_book(
+        CreditAmount(calls: 4u64, byte_count: 4u64 * f),
+        f,
+        one_floor_backing,
+    )
+    let Some(p2) = floor_law_call(mut pool_exact, 1u8, 100u64, 0u64) else {
+        return Error("pool_exact call failed")
+    }
+    if !floor_law_holds(pool_exact, p2)
+        || pool_exact.floors != 1u64
+        || pool_exact.floor_waiting != 0u64 {
+        return Error("floor_pool = exact backing refused admission")
+    }
+    Ok(())
+}
+
+// Reference model for `PlaceCredit`: naive linear-scan floor, share, and accounting oracle.
+const CREDIT_REF_F: u64 = 64u64
+
+const CREDIT_REF_DELAY: u64 = 10u64
+
+type CreditRefPeer: send {
+    epoch: u64,
+    caller: u8,
+    live: bool,
+    want: WindowWant,
+    granted: CreditAmount,
+    arrived: CreditAmount,
+    returned: CreditAmount,
+    in_flight: List[u64],
+    floor: bool,
+    floor_queued: bool,
+    floor_queue_seq: u64,
+    floor_touch_time: u64,
+    floor_touch_seq: u64,
+}
+
+type CreditRefState: send {
+    peers: List[CreditRefPeer],
+    limit: CreditAmount,
+    floor_item: CreditAmount,
+    floor_cap: u64,
+    floor_pool: u64,
+    floor_now: u64,
+    next_seq: u64,
+}
+
+type CreditRefOp: send {
+    kind: u64, // 0: join, 1: raises, 2: arrive, 3: finish, 4: window_update, 5: leave
+    slot: u64, // caller (for join) or peer index
+    arg1: u64, // want_calls / size / forfeit_mode
+    arg2: u64, // dt_kind / want_bytes
+}
+
+fn credit_ref_floor_count(st: CreditRefState) -> u64 {
+    let mut n = 0u64
+    for p in st.peers {
+        if p.live && p.floor {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn credit_ref_waiting_count(st: CreditRefState) -> u64 {
+    let mut n = 0u64
+    for p in st.peers {
+        if p.live && p.floor_queued {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn credit_ref_caller_floors(st: CreditRefState, caller: u8) -> u64 {
+    let mut n = 0u64
+    for p in st.peers {
+        if p.live && p.floor && p.caller == caller {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn credit_ref_floor_backing(st: CreditRefState) -> u64 {
+    credit_ref_floor_count(st) * credit_backing(st.floor_item, DEFAULT_REPLY_MAX)
+}
+
+fn credit_ref_admit(mut st: CreditRefState) {
+    let one_backing = credit_backing(st.floor_item, DEFAULT_REPLY_MAX)
+    while credit_ref_floor_count(st) < st.floor_cap && credit_ref_waiting_count(st) != 0u64 {
+        let mut chosen: Option[(u64, u64, u64)] = None // (idx, caller_floors, queue_seq)
+        for i in 0u64 .. list.len(st.peers) {
+            let p = st.peers[i]
+            if !p.live || !p.floor_queued {
+                continue
+            }
+            let cf = credit_ref_caller_floors(st, p.caller)
+            let better = match chosen {
+                None => true,
+                Some(
+                    (_, best_cf, best_seq),
+                ) => cf < best_cf || (cf == best_cf && p.floor_queue_seq < best_seq),
+            }
+            if better {
+                chosen = Some((i, cf, p.floor_queue_seq))
+            }
+        }
+        let Some((idx, _, _)) = chosen else {
+            return
+        }
+        if credit_ref_floor_backing(st) + one_backing > st.floor_pool {
+            return
+        }
+        st.next_seq += 1u64
+        st.peers[idx].floor = true
+        st.peers[idx].floor_queued = false
+        st.peers[idx].floor_touch_time = st.floor_now
+        st.peers[idx].floor_touch_seq = st.next_seq
+    }
+}
+
+fn credit_ref_sweep(mut st: CreditRefState) {
+    // Reclaim idle holders in touch order whose touch_time + delay <= floor_now and arrived == returned.
+    // Holders with in-flight calls are skipped without halting older-than-cutoff scan.
+    let mut checked: List[bool] = list.with_capacity(list.len(st.peers))
+    list.fill(mut checked, list.len(st.peers), false)
+    while credit_ref_waiting_count(st) != 0u64 {
+        let mut oldest: Option[(u64, u64, u64)] = None // (idx, touch_time, touch_seq)
+        for i in 0u64 .. list.len(st.peers) {
+            let p = st.peers[i]
+            if !p.live || !p.floor || checked[i] {
+                continue
+            }
+            let earlier = match oldest {
+                None => true,
+                Some(
+                    (_, bt, bs),
+                ) => p.floor_touch_time < bt
+                    || (p.floor_touch_time == bt && p.floor_touch_seq < bs),
+            }
+            if earlier {
+                oldest = Some((i, p.floor_touch_time, p.floor_touch_seq))
+            }
+        }
+        let Some((idx, at, _)) = oldest else {
+            return
+        }
+        if int.saturating_add(at, CREDIT_REF_DELAY) > st.floor_now {
+            return
+        }
+        checked[idx] = true
+        if st.peers[idx].arrived != st.peers[idx].returned {
+            continue
+        }
+        st.peers[idx].floor = false
+        credit_ref_admit(mut st)
+    }
+}
+
+// Compute exact expected share for every live peer via naive two-level max-min + floor.
+fn credit_ref_expected_shares(st: CreditRefState) -> List[(u64, CreditAmount)] {
+    let mut callers: List[u8] = list.new()
+    let mut caller_peers: List[List[u64]] = list.new()
+    let mut wants_calls: List[u64] = list.new()
+    let mut wants_bytes: List[u64] = list.new()
+    for i in 0u64 .. list.len(st.peers) {
+        let p = st.peers[i]
+        if !p.live {
+            continue
+        }
+        let mut found: Option[u64] = None
+        for c in 0u64 .. list.len(callers) {
+            if callers[c] == p.caller {
+                found = Some(c)
+                break
+            }
+        }
+        let at = match found {
+            Some(c) => c,
+            None => {
+                let c = list.len(callers)
+                list.push(mut callers, p.caller)
+                list.push(mut caller_peers, list.new())
+                list.push(mut wants_calls, 0u64)
+                list.push(mut wants_bytes, 0u64)
+                c
+            },
+        }
+        list.push(mut caller_peers[at], i)
+        wants_calls[at] = int.saturating_add(wants_calls[at], int.widen(p.want.calls))
+        wants_bytes[at] = int.saturating_add(wants_bytes[at], p.want.byte_count)
+    }
+    let floors = credit_ref_floor_count(st)
+    let divided = credit_gap(
+        st.limit,
+        CreditAmount(
+            calls: floors * st.floor_item.calls,
+            byte_count: floors * st.floor_item.byte_count,
+        ),
+    )
+    let c_calls = credit_shares(take wants_calls, divided.calls)
+    let c_bytes = credit_shares(take wants_bytes, divided.byte_count)
+    let mut out: List[(u64, CreditAmount)] = list.new()
+    for i in 0u64 .. list.len(caller_peers) {
+        let idxs = clone(caller_peers[i])
+        let mut p_calls: List[u64] = list.new()
+        let mut p_bytes: List[u64] = list.new()
+        for idx in idxs {
+            list.push(mut p_calls, int.widen(st.peers[idx].want.calls))
+            list.push(mut p_bytes, st.peers[idx].want.byte_count)
+        }
+        let sc = credit_shares(take p_calls, c_calls[i])
+        let sb = credit_shares(take p_bytes, c_bytes[i])
+        for j in 0u64 .. list.len(idxs) {
+            let p = st.peers[idxs[j]]
+            let base = CreditAmount(calls: sc[j], byte_count: sb[j])
+            let full = if p.floor {
+                credit_add(base, st.floor_item)
+            } else {
+                base
+            }
+            list.push(mut out, (p.epoch, full))
+        }
+    }
+    take out
+}
+
+fn credit_ref_verify(book: PlaceCredit, st: CreditRefState, step: u64) -> Result[(), String] {
+    let ref_floors = credit_ref_floor_count(st)
+    let ref_waiting = credit_ref_waiting_count(st)
+    let ref_fb = credit_ref_floor_backing(st)
+    if book.floors != ref_floors || book.floors > book.floor_cap {
+        return Error("step \(step): floors mismatch prod=\(book.floors) ref=\(ref_floors)")
+    }
+    if book.floor_waiting != ref_waiting {
+        return Error(
+            "step \(step): floor_waiting mismatch prod=\(book.floor_waiting) ref=\(ref_waiting)",
+        )
+    }
+    if book.floor_backing != ref_fb || book.floor_backing > book.floor_pool {
+        return Error(
+            "step \(step): floor_backing mismatch prod=\(book.floor_backing) ref=\(ref_fb)",
+        )
+    }
+    let mut live_count = 0u64
+    let mut sum_held = NO_CREDIT
+    let mut sum_backing = 0u64
+    for p in st.peers {
+        let out = credit_left(p.granted, p.returned)
+        sum_held = credit_add(sum_held, out)
+        sum_backing += credit_backing(out, DEFAULT_REPLY_MAX)
+        if p.live {
+            live_count += 1u64
+            let Some(prod) = seat_value(book.peers, p.epoch) else {
+                return Error("step \(step): live peer \(p.epoch) missing from book")
+            }
+            if prod.floor != p.floor || prod.floor_queued != p.floor_queued {
+                return Error(
+                    "step \(step): peer \(p.epoch) floor state mismatch prod=(\(prod.floor),\(prod.floor_queued)) ref=(\(p.floor),\(p.floor_queued))",
+                )
+            }
+            if prod.window.granted != p.granted
+                || prod.window.arrived != p.arrived
+                || prod.window.returned != p.returned {
+                return Error("step \(step): peer \(p.epoch) window counters diverged")
+            }
+        }
+    }
+    if book.live_count != live_count {
+        return Error("step \(step): live_count prod=\(book.live_count) ref=\(live_count)")
+    }
+    if book.held != sum_held || !credit_within(book.held, book.limit) {
+        return Error("step \(step): held accounting mismatch")
+    }
+    if book.backing != sum_backing || book.backing > book.backing_max {
+        return Error("step \(step): backing accounting mismatch")
+    }
+    let expected_shares = credit_ref_expected_shares(st)
+    for (epoch, want_share) in expected_shares {
+        let prod = option.unwrap(seat_value(book.peers, epoch))
+        if prod.window.share != want_share {
+            return Error(
+                "step \(step): peer \(epoch) share mismatch prod=(\(prod.window.share.calls),\(prod.window.share.byte_count)) ref=(\(want_share.calls),\(want_share.byte_count))",
+            )
+        }
+    }
+    Ok(())
+}
+
+fn credit_ref_draw_op(mut src: std.prop.Source) -> CreditRefOp {
+    let kind = std.prop.below(mut src, 6u64)
+    let slot = std.prop.below(mut src, 5u64)
+    let arg1 = std.prop.below(mut src, 4u64)
+    let arg2 = std.prop.below(mut src, 5u64)
+    CreditRefOp(kind, slot, arg1, arg2)
+}
+
+fn credit_ref_dt(dt_kind: u64) -> u64 {
+    match dt_kind {
+        0u64 => 0u64,
+        1u64 => 1u64,
+        2u64 => CREDIT_REF_DELAY - 1u64,
+        3u64 => CREDIT_REF_DELAY,
+        _ => CREDIT_REF_DELAY + 2u64,
+    }
+}
+
+fn credit_ref_trial(ops: List[CreditRefOp]) -> Result[(), String] {
+    let limit = CreditAmount(calls: 6u64, byte_count: 6u64 * CREDIT_REF_F)
+    let floor_item = CreditAmount(calls: 1u64, byte_count: CREDIT_REF_F)
+    let floor_pool = 2u64 * credit_backing(floor_item, DEFAULT_REPLY_MAX)
+    let mut book = place_credit(limit, 4294967296u64, 4294967296u64, WIRE_SESSION_CEILING)
+    credit_floor_setup(mut book, CREDIT_REF_F, floor_pool, CREDIT_REF_DELAY)
+    let mut st = CreditRefState(
+        peers: list.new(),
+        limit,
+        floor_item,
+        floor_cap: book.floor_cap,
+        floor_pool,
+        floor_now: 0u64,
+        next_seq: 0u64,
+    )
+    let mut now = 0u64
+
+    for step in 0u64 .. list.len(ops) {
+        let op = ops[step]
+        if op.kind == 0u64 {
+            // Join (cap total peers at 6 so contention stays dense).
+            if list.len(st.peers) < 6u64 {
+                let caller: u8 = int.narrow((op.slot % 3u64) + 1u64)
+                let calls: u32 = int.narrow(1u64 + (op.arg1 % 2u64))
+                let size = 32u64 * (1u64 + (op.arg2 % 2u64))
+                let want = WindowWant(
+                    calls,
+                    byte_count: int.widen(calls) * size,
+                    head_bytes: int.narrow(size),
+                )
+                let epoch = credit_join(
+                    mut book,
+                    floor_law_caller(caller),
+                    want,
+                    one_reply_bound(DEFAULT_REPLY_MAX),
+                )
+                list.push(
+                    mut st.peers,
+                    CreditRefPeer(
+                        epoch,
+                        caller,
+                        live: true,
+                        want,
+                        granted: NO_CREDIT,
+                        arrived: NO_CREDIT,
+                        returned: NO_CREDIT,
+                        in_flight: list.new(),
+                        floor: false,
+                        floor_queued: false,
+                        floor_queue_seq: 0u64,
+                        floor_touch_time: 0u64,
+                        floor_touch_seq: 0u64,
+                    ),
+                )
+            }
+        } else if op.kind == 1u64 {
+            // Raises: sync granted amounts from production raises into reference state.
+            let grants = credit_raises(mut book)
+            for (epoch, grant) in grants {
+                for i in 0u64 .. list.len(st.peers) {
+                    if st.peers[i].epoch == epoch {
+                        st.peers[i]
+                            .granted = CreditAmount(
+                            calls: grant.calls,
+                            byte_count: grant.byte_count,
+                        )
+                        break
+                    }
+                }
+            }
+        } else if op.kind == 2u64 {
+            // Arrive on a live peer if it has enough available credit.
+            if list.len(st.peers) > 0u64 {
+                let idx = op.slot % list.len(st.peers)
+                if st.peers[idx].live {
+                    let size = if op.arg1 == 0u64 {
+                        CREDIT_REF_F
+                    } else {
+                        32u64
+                    }
+                    let item = floor_law_item(size)
+                    let avail = credit_left(st.peers[idx].granted, st.peers[idx].arrived)
+                    if credit_within(item, avail) {
+                        now += credit_ref_dt(op.arg2)
+                        let epoch = st.peers[idx].epoch
+                        if !credit_arrived(mut book, epoch, item) {
+                            return Error("step \(step): prod credit_arrived unexpectedly failed")
+                        }
+                        credit_floor_arrived(mut book, epoch, now)
+                        st.peers[idx].arrived = credit_add(st.peers[idx].arrived, item)
+                        list.push(mut st.peers[idx].in_flight, size)
+                        st.floor_now = order.max(st.floor_now, now)
+                        if st.peers[idx].floor {
+                            st.next_seq += 1u64
+                            st.peers[idx].floor_touch_time = st.floor_now
+                            st.peers[idx].floor_touch_seq = st.next_seq
+                        } else if !st.peers[idx].floor_queued {
+                            st.next_seq += 1u64
+                            st.peers[idx].floor_queued = true
+                            st.peers[idx].floor_queue_seq = st.next_seq
+                            credit_ref_admit(mut st)
+                        }
+                        credit_ref_sweep(mut st)
+                    }
+                }
+            }
+        } else if op.kind == 3u64 {
+            // Finish one in-flight call on a peer (or advance clock via credit_floor_finished).
+            if list.len(st.peers) > 0u64 {
+                let idx = op.slot % list.len(st.peers)
+                now += credit_ref_dt(op.arg2)
+                let epoch = st.peers[idx].epoch
+                if list.len(st.peers[idx].in_flight) > 0u64 {
+                    let size = list.remove(mut st.peers[idx].in_flight, 0u64)
+                    let item = floor_law_item(size)
+                    credit_finished(mut book, epoch, item, DEFAULT_REPLY_MAX)
+                    credit_floor_finished(mut book, epoch, now)
+                    st.peers[idx].returned = credit_add(st.peers[idx].returned, item)
+                    st.floor_now = order.max(st.floor_now, now)
+                    if st.peers[idx].live && st.peers[idx].floor {
+                        st.next_seq += 1u64
+                        st.peers[idx].floor_touch_time = st.floor_now
+                        st.peers[idx].floor_touch_seq = st.next_seq
+                    }
+                    credit_ref_sweep(mut st)
+                } else if st.peers[idx].live {
+                    credit_floor_finished(mut book, epoch, now)
+                    st.floor_now = order.max(st.floor_now, now)
+                    if st.peers[idx].floor {
+                        st.next_seq += 1u64
+                        st.peers[idx].floor_touch_time = st.floor_now
+                        st.peers[idx].floor_touch_seq = st.next_seq
+                    }
+                    credit_ref_sweep(mut st)
+                }
+            }
+        } else if op.kind == 4u64 {
+            // WindowUpdate (idle, new demand, or full forfeit).
+            if list.len(st.peers) > 0u64 {
+                let idx = op.slot % list.len(st.peers)
+                if st.peers[idx].live {
+                    let epoch = st.peers[idx].epoch
+                    let forfeit_all = op.arg1 == 0u64
+                    let spent = if forfeit_all {
+                        st.peers[idx].granted
+                    } else {
+                        st.peers[idx].arrived
+                    }
+                    let want = if forfeit_all || op.arg1 == 1u64 {
+                        wire_idle_want()
+                    } else {
+                        let calls: u32 = int.narrow(1u64 + (op.arg2 % 2u64))
+                        let size = 32u64 * (1u64 + (op.arg1 % 2u64))
+                        WindowWant(
+                            calls,
+                            byte_count: int.widen(calls) * size,
+                            head_bytes: int.narrow(size),
+                        )
+                    }
+                    let res = credit_window_update(mut book, epoch, spent, want)
+                    if res == InvalidWindow {
+                        return Error("step \(step): valid window_update returned InvalidWindow")
+                    }
+                    let unused = credit_left(spent, st.peers[idx].arrived)
+                    st.peers[idx].want = want
+                    st.peers[idx].arrived = spent
+                    st.peers[idx].returned = credit_add(st.peers[idx].returned, unused)
+                    if st.peers[idx].floor
+                        && unused != NO_CREDIT
+                        && !credit_within(
+                            st.floor_item,
+                            credit_left(st.peers[idx].granted, spent),
+                        ) {
+                        st.peers[idx].floor = false
+                        credit_ref_admit(mut st)
+                    }
+                }
+            }
+        } else if list.len(st.peers) > 0u64 {
+            // Leave on a live peer.
+            let idx = op.slot % list.len(st.peers)
+            if st.peers[idx].live {
+                let epoch = st.peers[idx].epoch
+                credit_leave(mut book, epoch)
+                let unused = credit_left(st.peers[idx].granted, st.peers[idx].arrived)
+                st.peers[idx].live = false
+                st.peers[idx].floor = false
+                st.peers[idx].floor_queued = false
+                st.peers[idx].returned = credit_add(st.peers[idx].returned, unused)
+                credit_ref_admit(mut st)
+            }
+        }
+        credit_ref_verify(book, st, step)?
+    }
+    Ok(())
+}
+
+/// Differential reference-model law: verifies exact share, floor admission, idle reclaim,
+/// forfeit release, and accounting equivalence between `PlaceCredit` and a naive linear-scan oracle.
+@test
+fn place_credit_differential_model() -> Result[(), String] {
+    let op_gen = std.prop.make(
+        credit_ref_draw_op,
+        fn(_: CreditRefOp, mut out: String) {
+            string.push(mut out, "op")
+        },
+    )
+    let ops_gen = std.prop.list_of(take op_gen, 1u64, 40u64)
+    let mut cfg = std.prop.config()
+    cfg.seed = 0x30590c2u64
+    cfg.cases = 64u64
+    match std.prop.check(cfg, take ops_gen, credit_ref_trial) {
+        Ok(()) => Ok(()),
+        Error(()) => Error("place_credit_differential_model failed"),
+    }
+}
