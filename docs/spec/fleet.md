@@ -1919,6 +1919,12 @@ The removal consumes P permanently.
   this commit is either in the frozen set or refused. Completeness starts with
   the first catalog declaration, before any grant. Missing provenance keeps final
   erase closed, even for an empty table or a Place that never moved.
+- **The pool pin.** Each request offers a pool: empty, or the 16-byte tag of the
+  helper's custody when the Place's tenant is that custody's. The
+  first committed grant pins the Place to its offer, on the Place row, once. A later
+  request is granted only when the pin is empty or equals its offer, and every grant
+  carries and signs the pin, never the offer. A fork child's pin is its held
+  reservation's pool. A removal row keeps the pin.
 - **The catalog floor.** The owning catalog durably rejects stale assignments
   for P, including on restart or group re-creation. A signed floor update lets
   it suppress stale launches. Fleet can install the tombstone while any genesis

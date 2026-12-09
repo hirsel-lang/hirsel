@@ -131,20 +131,57 @@ fn grant_entry(
     orders: DeliveryTables,
     entry: platform.operator.StreamEntry,
     generation: u64,
-) -> Result[bool, store.Error] {
+    offered: Bytes,
+) -> Result[Option[Bytes], store.Error] {
     if let Some(_) = store.fetch(tx, control.removals, entry.place)? {
-        return Ok(false)
+        return Ok(None)
     }
     if !stream_assigned(tx, control, orders, entry, generation)?
         || !stream_root_matches(tx, orders, entry)? {
-        return Ok(false)
+        return Ok(None)
+    }
+    let Some(pin) = pin_pool(mut tx, control, entry.place, offered)? else {
+        return Ok(None)
     }
     let prior = match store.fetch(tx, orders.streams, clone(entry))? {
         Some(held) => held,
         None => 0u64,
     }
     store.put(mut tx, orders.streams, clone(entry), std.order.max(prior, generation))?
-    Ok(true)
+    Ok(Some(take pin))
+}
+
+/// The pool pin a writer of a `streams` row for `place` gets, inside its transaction
+/// (G-124 v1.3 D-34 rule 3). An unpinned Place row is pinned to `offered`; a pinned one
+/// answers its pin when it is empty or equal to `offered`. A Place held as a fork child
+/// answers its reservation's pool when `offered` equals it. None writes no `streams` row.
+fn pin_pool(
+    mut tx: store.Tx,
+    control: ControlTables,
+    place: u64,
+    offered: Bytes,
+) -> Result[Option[Bytes], store.Error] {
+    if !platform.operator.pool_shape(offered) {
+        return Ok(None)
+    }
+    if let Some(row) = store.fetch(tx, control.places, place)? {
+        let Some(pin) = view row.pool else {
+            let mut pinned = clone(row)
+            pinned.pool = Some(clone(offered))
+            store.put(mut tx, control.places, place, take pinned)?
+            return Ok(Some(clone(offered)))
+        }
+        if list.len(pin) == 0u64 || pin == offered {
+            return Ok(Some(clone(pin)))
+        }
+        return Ok(None)
+    }
+    if let Some(q) = store.fetch(tx, control.fork_holds, place)? {
+        if platform.operator.pool_shape(q.pool) && q.pool == offered {
+            return Ok(Some(clone(q.pool)))
+        }
+    }
+    Ok(None)
 }
 
 /// Record and sign the stream grant catalog `from` asks for. The entry commits in the
@@ -166,6 +203,7 @@ pub fn grant_stream(
         || entry.node != from
         || entry.incarnation == 0
         || request.generation == 0
+        || !platform.operator.pool_shape(request.pool)
         || list.len(request.signature) != 64 {
         return Ok(None)
     }
@@ -179,7 +217,7 @@ pub fn grant_stream(
     }
     if !ed25519.verify(
         key,
-        platform.operator.stream_request_message(entry, request.generation),
+        platform.operator.stream_request_message(entry, request.generation, request.pool),
         request.signature,
     ) {
         return Ok(None)
@@ -192,26 +230,28 @@ pub fn grant_stream(
             store.copy_env(orders),
             (clone(request) : platform.operator.StreamGrant),
         ),
-        fn(mut tx, e) -> Result[bool, store.Error] {
-            grant_entry(mut tx, e.0, e.1, e.2.entry, e.2.generation)
+        fn(mut tx, e) -> Result[Option[Bytes], store.Error] {
+            grant_entry(mut tx, e.0, e.1, e.2.entry, e.2.generation, e.2.pool)
         },
     )
         ?=> |_| Storage
-    let Committed(store.Done(value: granted, ticket: ticket, ..)) = ran else {
+    let Committed(store.Done(value: take granted, ticket: ticket, ..)) = take ran else {
         return Error(Storage)
     }
-    if !granted {
+    let Some(take pin) = take granted else {
         return Ok(None)
     }
     let _ = store.durable(mut db, ticket) ?=> |_| Storage
+    // The grant carries the pin, not the offer (D-34 rule 4).
     let Some(
         take signature,
-    ) = sign_bytes(s, platform.operator.stream_grant_message(entry, request.generation)) else {
+    ) = sign_bytes(s, platform.operator.stream_grant_message(entry, request.generation, pin)) else {
         return Error(Storage)
     }
     Ok(Some(platform.operator.StreamGrant(
         entry: clone(entry),
         generation: request.generation,
+        pool: take pin,
         signature: take signature,
     )))
 }
@@ -593,7 +633,10 @@ pub type Removal: codec + send {
     generation: u64,
     phase: RemovalPhase,
     retirement: Option[store.format.SignedRetirement],
-    retained: Option[RetainedRemoval]
+    retained: Option[RetainedRemoval],
+    // The Place's pool pin, copied from its Place row or its fork reservation (G-124 v1.3
+    // D-34), so a `Retained` Place stays a restore source and S3b GC charges its pool.
+    pool: Option[Bytes]
 }
 
 fn begin_removal(
@@ -674,7 +717,12 @@ pub fn record_removal(
     } else {
         Removed
     }
-    let record = Removal(generation, phase, retirement: None, retained: None)
+    let pool: Option[Bytes] = match (view active, view reservation) {
+        (Some(row), _) => clone(row.pool),
+        (None, Some(q)) => Some(clone(q.pool)),
+        (None, None) => None,
+    }
+    let record = Removal(generation, phase, retirement: None, retained: None, pool: take pool)
     let env = (store.copy_env(control), place, take record)
     let (
         ticket,

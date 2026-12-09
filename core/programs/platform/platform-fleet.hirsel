@@ -58,6 +58,8 @@ type Accepted: send = AcceptedOnly | AcceptedSeat | AcceptedStart(GroupRow, u64,
 // durable before the first admission and never cleared.
 type StreamGrantRow: codec + send {
     generation: u64,
+    // The Place's pin the grant carries (G-124 v1.3 D-34 rule 5): empty or a 16 B tag.
+    pool: Bytes,
     signature: Bytes,
     used: bool
 }
@@ -1044,15 +1046,32 @@ fn drop_stale_due_streams(mut h: Host, take stale: List[(u64, u64)]) waits {
     let _ = decided(mut h, take made)
 }
 
+// The pool this Catalog offers for `place`: its group's tenant decides (D-34 rule 2).
+fn stream_pool_offer(
+    h: Host,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    place: u64,
+) -> Result[Bytes, Refused] waits {
+    let Some(name) = st(store.get(reader, snap, h.t.assignment_places, place))? else {
+        return Ok(list.new())
+    }
+    let Some(g) = st(store.get(reader, snap, h.t.groups, name))? else {
+        return Ok(list.new())
+    }
+    Ok(journal_pool_offer(h, g.tenant))
+}
+
 fn sign_stream_need(
     h: Host,
     take entry: operator.StreamEntry,
     generation: u64,
+    take pool: Bytes,
     cursor: u64,
 ) -> Result[operator.Answer, Refused] {
     let mut public: Bytes = list.with_capacity(32)
     let key = catalog_signing_key(h, mut public)?
-    let message = operator.stream_request_message(entry, generation)
+    let message = operator.stream_request_message(entry, generation, pool)
     let mut signature: Bytes = list.with_capacity(64)
     let width = secret.sign(key, Ed25519, h.random, message, mut signature)
         ?=> |_| Missing("catalog signature")
@@ -1060,7 +1079,12 @@ fn sign_stream_need(
         return Error(Missing("catalog signature"))
     }
     Ok(StreamNeedAnswer(
-        Some(operator.StreamGrant(entry: take entry, generation, signature: take signature)),
+        Some(operator.StreamGrant(
+            entry: take entry,
+            generation,
+            pool: take pool,
+            signature: take signature,
+        )),
         cursor,
     ))
 }
@@ -1104,7 +1128,8 @@ fn stream_need(mut h: Host, after: u64) -> Result[operator.Answer, Refused] wait
         drop_stale_due_streams(mut h, take stale)
     }
     if let Some((take entry, generation)) = take due_found {
-        return sign_stream_need(h, take entry, generation, after)
+        let pool = stream_pool_offer(h, reader, snap, entry.place)?
+        return sign_stream_need(h, take entry, generation, take pool, after)
     }
     let mut scanned = 0u64
     let mut cursor = after
@@ -1126,7 +1151,10 @@ fn stream_need(mut h: Host, after: u64) -> Result[operator.Answer, Refused] wait
     }
     h.scheduler.stream_cursor = cursor
     match take next {
-        Some((take entry, generation)) => sign_stream_need(h, take entry, generation, cursor),
+        Some((take entry, generation)) => {
+            let pool = stream_pool_offer(h, reader, snap, entry.place)?
+            sign_stream_need(h, take entry, generation, take pool, cursor)
+        },
         None => Ok(StreamNeedAnswer(None, cursor)),
     }
 }
@@ -1140,7 +1168,11 @@ fn root_authorized_stream(
     generation: u64,
 ) -> bool {
     row.generation == generation
-        && ed25519.verify(key, operator.stream_grant_message(entry, generation), row.signature)
+        && ed25519.verify(
+            key,
+            operator.stream_grant_message(entry, generation, row.pool),
+            row.signature,
+        )
 }
 
 // Record the controller's signed grant for one of this catalog's stream entries. The row
@@ -1154,9 +1186,10 @@ fn stream_granted(
         || grant.entry.incarnation == 0u64
         || grant.entry.incarnation > h.node.incarnation
         || enrolled(h) != Some(grant.entry.node)
+        || !operator.pool_shape(grant.pool)
         || !fleet_signed(
             h,
-            operator.stream_grant_message(grant.entry, grant.generation),
+            operator.stream_grant_message(grant.entry, grant.generation, grant.pool),
             grant.signature,
         ) {
         return Error(Denied("invalid stream grant"))
@@ -1207,6 +1240,7 @@ fn stream_granted(
                 clone(env.1.entry),
                 StreamGrantRow(
                     generation: env.1.generation,
+                    pool: clone(env.1.pool),
                     signature: clone(env.1.signature),
                     used,
                 ),
