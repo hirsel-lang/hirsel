@@ -1,12 +1,21 @@
-//! ML-DSA-65 (FIPS 204) over libcrux-ml-dsa's portable instantiation.
+//! ML-DSA-65 (FIPS 204) over libcrux-ml-dsa.
 //!
-//! Only the portable instantiation is called, so every CPU takes the same path
-//! (SEM-8). It allocates nothing, which `mldsa65.verify`'s `noalloc` rests on.
-//! `secret` and the client's key-store signer both sign from RFC 9881's seed form
-//! through `seed`, `public` and `sign` here.
+//! Verification dispatches at runtime to AVX2 (x86_64), NEON (aarch64), or the
+//! portable instantiation; every path computes the same FIPS 204 verdict and
+//! allocates nothing, which `mldsa65.verify`'s `noalloc` and SEM-8 rest on.
+//! Set `HIRSEL_MLDSA65=portable` to force the portable path. `secret` and the
+//! client's key-store signer sign from RFC 9881's seed form through `seed`,
+//! `public` and `sign` here.
 
-use libcrux_ml_dsa::ml_dsa_65::{MLDSA65Signature, MLDSA65VerificationKey, portable};
+use libcrux_ml_dsa::ml_dsa_65::{self, MLDSA65Signature, MLDSA65VerificationKey, portable};
+use std::sync::OnceLock;
 use zeroize::Zeroizing;
+
+fn force_portable() -> bool {
+    static PORTABLE: OnceLock<bool> = OnceLock::new();
+    *PORTABLE
+        .get_or_init(|| std::env::var_os("HIRSEL_MLDSA65").is_some_and(|value| value == "portable"))
+}
 
 /// A public key: `ρ` (32 bytes) then `t1` (1920 bytes).
 pub const KEY_LEN: usize = 1952;
@@ -83,13 +92,13 @@ pub fn verify_mldsa65(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     ) else {
         return false;
     };
-    portable::verify(
-        &MLDSA65VerificationKey::new(key),
-        msg,
-        b"",
-        &MLDSA65Signature::new(sig),
-    )
-    .is_ok()
+    let vk = MLDSA65VerificationKey::new(key);
+    let signature = MLDSA65Signature::new(sig);
+    if force_portable() {
+        portable::verify(&vk, msg, b"", &signature).is_ok()
+    } else {
+        ml_dsa_65::verify(&vk, msg, b"", &signature).is_ok()
+    }
 }
 
 #[cfg(test)]

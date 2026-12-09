@@ -84,6 +84,7 @@ extern void hirsel_core_sha1_blocks(uint32_t *, const uint8_t *, uint64_t);
 extern void hirsel_core_sha1_compress(uint32_t *, const uint8_t *, uint64_t);
 extern uint64_t hirsel_core_xxh3_short(const uint8_t *, uint64_t);
 extern void hirsel_core_xxh3_stripes(uint64_t *, const uint8_t *, const uint8_t *, uint64_t);
+extern void hirsel_core_xxh3_blocks(uint64_t *, const uint8_t *, const uint8_t *, uint64_t);
 extern word hirsel_core_packet_import_traffic(word profile, word suite, word use,
     uint8_t *secret, word secret_len, word room, word *schedule_out, word *result);
 extern word hirsel_core_packet_sealer(word schedule, word space, word domain, word floor, word room,

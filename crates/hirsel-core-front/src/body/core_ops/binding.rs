@@ -328,6 +328,7 @@ operations! {
     ("check", "xxh3_short", Lane::Value, "A", "xxh3-stripes", false),
     ("check", "xxh3_short_inline", Lane::Value, "A", "xxh3-stripes", false),
     ("check", "xxh3_stripes", Lane::Value, "A", "xxh3-stripes", false),
+    ("check", "xxh3_blocks", Lane::Value, "A", "xxh3-stripes", false),
     ("check", "xxh3_stripe", Lane::Value, "A", "xxh3-stripes", false),
     ("ct", "require_shape", Lane::Value, "A", "pqc-phase-1a", true),
     ("simd", "native_aes", Lane::Value, "A", "pqc-phase-1a", true),

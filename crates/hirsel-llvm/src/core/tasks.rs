@@ -426,6 +426,11 @@ impl FunctionEmitter<'_> {
                 &[],
                 &[p(&args[0]), p(&args[1]), p(&args[2]), u(&args[3])],
             ),
+            RtOp::Xxh3Blocks => self.native_call(
+                hirsel_core_xxh3_blocks,
+                &[],
+                &[p(&args[0]), p(&args[1]), p(&args[2]), u(&args[3])],
+            ),
             RtOp::Sha1Blocks => self.native_call(
                 hirsel_core_sha1_blocks,
                 &[],

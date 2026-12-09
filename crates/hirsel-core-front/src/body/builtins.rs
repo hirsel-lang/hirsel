@@ -87,6 +87,7 @@ fn builtin_arity(module: &str, name: &str) -> Option<(usize, usize)> {
         ("inline", "copy_within" | "copy_from_slice") => (1, 4),
         ("check", "xxh3_short") => (0, 1),
         ("check", "xxh3_short_inline") => (0, 2),
+        ("check", "xxh3_blocks") => (0, 3),
         ("check", "xxh3_stripe" | "xxh3_stripes") => (0, 4),
         ("simd", "native_aes" | "native_clmul") => (0, 3),
         ("ct", "opaque_word" | "private_buffer" | "require_shape") => (0, 1),
@@ -282,6 +283,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 "xxh3_stripes" => {
                     Some(self.xxh3_stripes(vals[0]?, vals[1]?, vals[2]?, vals[3]?, n))
                 }
+                "xxh3_blocks" => Some(self.xxh3_blocks(vals[0]?, vals[1]?, vals[2]?, n)),
                 "xxh3_stripe" => Some(self.xxh3_stripe(vals[0]?, vals[1]?, vals[2]?, vals[3]?, n)),
                 _ => None,
             };

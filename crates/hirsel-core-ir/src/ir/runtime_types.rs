@@ -342,10 +342,10 @@ pub enum RtOp {
     Sha1Blocks,
     /// Zero a byte span of a list's storage (crate docs, "Zero fill").
     ZeroBytes,
-    /// XXH3-64 over at most 240 bytes with seed zero and the default secret.
+    /// XXH3-64 kernels: short (<= 240 B), stripes (64 B), and blocks (1024 B).
     Xxh3Short,
-    /// Accumulate complete XXH3 stripes in eight words with the given secret.
     Xxh3Stripes,
+    Xxh3Blocks,
     /// Take the lifecycle control stream designated by the Place host.
     LifecycleSession,
     /// Take the scoped export and backup directory from this Place's startup.
@@ -577,12 +577,11 @@ impl RtOp {
     /// | `map_hash_add_bytes` | `state: ptr`, `data: ptr`, `len: u64` | |
     /// | `map_hash_finish` | `state: ptr` | `u64`: keyed hash of the stream |
     /// | `xxh3_short` | `data: ptr`, `len: u64` | `u64`: XXH3-64 (crate docs, "XXH3") |
-    /// | `xxh3_stripes` | `acc: ptr`, `data: ptr`, `secret: ptr`, `count: u64` | (crate docs, "XXH3") |
+    /// | `xxh3_stripes`, `xxh3_blocks` | `acc: ptr`, `data: ptr`, `secret: ptr`, `count: u64` | (crate docs, "XXH3") |
     /// | `sha1_blocks` | state `ptr`, `data: ptr`, `len: u64` | (crate docs, "SHA-1") |
     /// | `sha1_compress` | state `ptr`, `data: ptr`, `blocks: u64` | (crate docs, "SHA-1") |
     /// | `zero_bytes` | `block: ptr`, `at: ptr`, `len: u64` | (crate docs, "Zero fill") |
-    /// | `sha256_blocks` | state `ptr`, `data: ptr`, `blocks: u64` | (crate docs, "SHA-256") |
-    /// | `sha512_blocks` | state `ptr`, `data: ptr`, `blocks: u64` | (crate docs, "SHA-512") |
+    /// | `sha256_blocks`, `sha512_blocks` | state `ptr`, `data: ptr`, `blocks: u64` | (crate docs, "SHA-256", "SHA-512") |
     /// | `crc32`, `crc32c` | `crc: u32`, `data: ptr`, `len: u64` | `u32`: updated IEEE / Castagnoli CRC-32 |
     /// | `crc64nvme` | `crc: u64`, `data: ptr`, `len: u64` | `u64`: updated CRC-64/NVME |
     /// | `telemetry_emit` | `name: u32`, `data: ptr`, `len: u64` | |
@@ -765,7 +764,7 @@ impl RtOp {
             ),
             RtOp::MapHashFinish => (vec![w(RtTy::Ptr(RtPtr::PlainMut(32)))], vec![u64_]),
             RtOp::Xxh3Short => (vec![w(rd), w(u64_)], vec![u64_]),
-            RtOp::Xxh3Stripes => (
+            RtOp::Xxh3Stripes | RtOp::Xxh3Blocks => (
                 vec![w(RtTy::Ptr(RtPtr::PlainMut(64))), w(rd), w(rd), w(u64_)],
                 vec![],
             ),
@@ -1269,6 +1268,7 @@ impl RtOp {
             | RtOp::MapStrongStart
             | RtOp::Xxh3Short
             | RtOp::Xxh3Stripes
+            | RtOp::Xxh3Blocks
             | RtOp::Sha1Blocks
             | RtOp::Sha1Compress
             | RtOp::ZeroBytes

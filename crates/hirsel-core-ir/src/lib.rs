@@ -444,13 +444,11 @@
 //!
 //! # XXH3
 //!
-//! `rt.xxh3_short(data, len)` returns seed-zero XXH3-64 of at most 240 bytes
-//! with the default secret. `rt.xxh3_stripes(acc, data, secret, count)` adds
-//! whole 64-byte stripes to eight `u64` words at `acc`. A stripe uses a 64-byte
-//! window of the secret, starting eight bytes past the preceding stripe's
-//! window. The front end checks both ranges. The row does no block scrambling.
-//! Each call takes one step and admits no bytes, with identical updates on
-//! the portable and SIMD paths (MEM-30, SEM-8).
+//! `rt.xxh3_short(data, len)` returns seed-zero XXH3-64 (<= 240 bytes, default secret).
+//! `rt.xxh3_stripes(acc, data, secret, count)` adds whole 64-byte stripes (secret shifts
+//! by 8 bytes/stripe, no scrambling); `rt.xxh3_blocks(acc, data, secret, count)` adds
+//! `count` 1024-byte blocks (16 stripes + scramble from `secret[128..192]`).
+//! Each call takes one step, admits no bytes, and matches portable/SIMD (MEM-30, SEM-8).
 //!
 //! # SHA-1
 //!

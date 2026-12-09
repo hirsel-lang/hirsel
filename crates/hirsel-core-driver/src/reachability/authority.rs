@@ -152,6 +152,7 @@ impl Node {
             | RtOp::ZeroBytes
             | RtOp::Xxh3Short
             | RtOp::Xxh3Stripes
+            | RtOp::Xxh3Blocks
             | RtOp::FrontSession
             | RtOp::IngressRight
             | RtOp::SeatRight

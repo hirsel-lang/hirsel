@@ -448,6 +448,7 @@ impl<'a> Facts<'a> {
             RtOp::Sha256Blocks => (table::SHA256, 64),
             RtOp::Sha512Blocks => (table::SHA512, 128),
             RtOp::Xxh3Stripes => (table::XXH3, 64),
+            RtOp::Xxh3Blocks => (table::XXH3, 1024),
             RtOp::Xxh3Short => {
                 if matches!(args.last(), Some(Arg::Value(len)) if self.constant(*len).is_some_and(|n| n <= 240))
                 {

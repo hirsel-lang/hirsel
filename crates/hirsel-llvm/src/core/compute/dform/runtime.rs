@@ -293,6 +293,7 @@ impl Dfn<'_, '_> {
                 RtOp::Sha1Compress => "hirsel_rt_sha1_compress",
                 RtOp::Xxh3Short => "hirsel_rt_xxh3_short",
                 RtOp::Xxh3Stripes => "hirsel_rt_xxh3_stripes",
+                RtOp::Xxh3Blocks => "hirsel_rt_xxh3_blocks",
                 RtOp::MapHashWord => "hirsel_rt_map_hash_word",
                 RtOp::MapStrongWord => "hirsel_rt_map_strong_word",
                 RtOp::MapHashBytes => "hirsel_rt_map_hash_bytes",

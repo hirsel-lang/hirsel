@@ -121,24 +121,49 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 };
                 vec![twox_hash::XxHash3_64::oneshot(data)]
             }
-            RtOp::Xxh3Stripes => {
+            RtOp::Xxh3Stripes | RtOp::Xxh3Blocks => {
                 let count = a[3] as usize;
                 if count != 0 {
                     let mut acc = [0u64; 8];
                     for (lane, bytes) in acc.iter_mut().zip(self.get(a[0], 64).as_chunks::<8>().0) {
                         *lane = u64::from_le_bytes(*bytes);
                     }
-                    let data = self.get(a[1], count * 64);
-                    let secret = self.get(a[2], 64 + (count - 1) * 8);
-                    for (i, stripe) in data.as_chunks::<64>().0.iter().enumerate() {
-                        for (j, bytes) in stripe.as_chunks::<8>().0.iter().enumerate() {
-                            let key_at = (i + j) * 8;
-                            let key =
-                                u64::from_le_bytes(secret[key_at..key_at + 8].try_into().unwrap());
-                            let word = u64::from_le_bytes(*bytes);
-                            let keyed = word ^ key;
-                            acc[j ^ 1] = acc[j ^ 1].wrapping_add(word);
-                            acc[j] = acc[j].wrapping_add((keyed & 0xffff_ffff) * (keyed >> 32));
+                    if op == RtOp::Xxh3Stripes {
+                        let data = self.get(a[1], count * 64);
+                        let secret = self.get(a[2], 64 + (count - 1) * 8);
+                        for (i, stripe) in data.as_chunks::<64>().0.iter().enumerate() {
+                            for (j, bytes) in stripe.as_chunks::<8>().0.iter().enumerate() {
+                                let key_at = (i + j) * 8;
+                                let key = u64::from_le_bytes(
+                                    secret[key_at..key_at + 8].try_into().unwrap(),
+                                );
+                                let word = u64::from_le_bytes(*bytes);
+                                let keyed = word ^ key;
+                                acc[j ^ 1] = acc[j ^ 1].wrapping_add(word);
+                                acc[j] = acc[j].wrapping_add((keyed & 0xffff_ffff) * (keyed >> 32));
+                            }
+                        }
+                    } else {
+                        let data = self.get(a[1], count * 1024);
+                        let secret = self.get(a[2], 192);
+                        for block in data.as_chunks::<1024>().0 {
+                            for (i, stripe) in block.as_chunks::<64>().0.iter().enumerate() {
+                                for (j, bytes) in stripe.as_chunks::<8>().0.iter().enumerate() {
+                                    let key_at = (i + j) * 8;
+                                    let key = u64::from_le_bytes(
+                                        secret[key_at..key_at + 8].try_into().unwrap(),
+                                    );
+                                    let word = u64::from_le_bytes(*bytes);
+                                    let keyed = word ^ key;
+                                    acc[j ^ 1] = acc[j ^ 1].wrapping_add(word);
+                                    acc[j] =
+                                        acc[j].wrapping_add((keyed & 0xffff_ffff) * (keyed >> 32));
+                                }
+                            }
+                            for (j, key) in secret[128..].as_chunks::<8>().0.iter().enumerate() {
+                                let x = acc[j] ^ (acc[j] >> 47) ^ u64::from_le_bytes(*key);
+                                acc[j] = x.wrapping_mul(0x9E37_79B1);
+                            }
                         }
                     }
                     let mut encoded = [0; 64];

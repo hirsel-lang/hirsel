@@ -245,6 +245,7 @@ fn check(module: &Module, budget: &Debit<'_>, checks: Checks) -> Result<(), Erro
                             | RtOp::Sha256Blocks
                             | RtOp::Sha512Blocks
                             | RtOp::Xxh3Stripes
+                            | RtOp::Xxh3Blocks
                             | RtOp::Xxh3Short,
                         ) => {}
                         Callee::Runtime(_) if reentrant => connect(node, external)?,

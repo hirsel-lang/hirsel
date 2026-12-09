@@ -54,6 +54,7 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
     (
         "check",
         &[
+            ("xxh3_blocks", 2),
             ("xxh3_short", 1),
             ("xxh3_short_inline", 1),
             ("xxh3_stripe", 1),

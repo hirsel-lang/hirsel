@@ -62,6 +62,7 @@ fn runtime_probes() -> Module {
         RtOp::Sha1Compress,
         RtOp::Xxh3Short,
         RtOp::Xxh3Stripes,
+        RtOp::Xxh3Blocks,
         RtOp::LifecycleSession,
         RtOp::StartupScratch,
         RtOp::InstalledBindings { output: ITEM },

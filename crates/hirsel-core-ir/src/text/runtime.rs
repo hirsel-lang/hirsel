@@ -187,6 +187,7 @@ pub(super) fn crypto(name: &str) -> Option<RtOp> {
         "crc32" => RtOp::Crc32,
         "crc32c" => RtOp::Crc32c,
         "crc64nvme" => RtOp::Crc64Nvme,
+        "xxh3_blocks" => RtOp::Xxh3Blocks,
         _ => return None,
     })
 }
@@ -257,6 +258,7 @@ pub(super) fn rt(op: RtOp) -> String {
         RtOp::MapStrongStart => "rt.map_strong_start".into(),
         RtOp::Xxh3Short => "rt.xxh3_short".into(),
         RtOp::Xxh3Stripes => "rt.xxh3_stripes".into(),
+        RtOp::Xxh3Blocks => "rt.xxh3_blocks".into(),
         RtOp::Sha1Blocks => "rt.sha1_blocks".into(),
         RtOp::Sha1Compress => "rt.sha1_compress".into(),
         RtOp::ZeroBytes => "rt.zero_bytes".into(),

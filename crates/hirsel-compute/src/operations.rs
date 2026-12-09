@@ -66,6 +66,7 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::Sha1Compress
         | RtOp::Xxh3Short
         | RtOp::Xxh3Stripes
+        | RtOp::Xxh3Blocks
         | RtOp::DestId => Ok(Runtime::Plain),
         RtOp::IsolateCatch | RtOp::WorkSteps => Ok(Runtime::MayFail),
         RtOp::MapHashBytes

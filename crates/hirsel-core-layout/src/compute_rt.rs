@@ -193,6 +193,7 @@ pub const ENTRIES: &[Entry] = &[
     entry("hirsel_rt_sha1_compress", &[I32, I32, I64], &[], true),
     entry("hirsel_rt_xxh3_short", &[I32, I64], &[I64], true),
     entry("hirsel_rt_xxh3_stripes", &[I32, I32, I32, I64], &[], true),
+    entry("hirsel_rt_xxh3_blocks", &[I32, I32, I32, I64], &[], true),
     // The packet entries live in their own member, so that only a module that
     // names one links the packet provider. Each returns the value with tag, code
     // and available in `result[0..2]`; the caller tests for a stop, then raises

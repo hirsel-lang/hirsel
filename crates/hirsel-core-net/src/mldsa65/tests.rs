@@ -131,7 +131,18 @@ fn ml6_acvp() {
             .is_ok()
         } else {
             match hex(&test["context"]) {
-                context if context.is_empty() => verify_mldsa65(&pk, &msg, &sig),
+                context if context.is_empty() => {
+                    let got = verify_mldsa65(&pk, &msg, &sig);
+                    let ref_verdict = portable::verify(
+                        &MLDSA65VerificationKey::new(array(&pk)),
+                        &msg,
+                        b"",
+                        &MLDSA65Signature::new(array(&sig)),
+                    )
+                    .is_ok();
+                    assert_eq!(got, ref_verdict, "SIMD/portable mismatch on {id:?}");
+                    got
+                }
                 context => portable::verify(
                     &MLDSA65VerificationKey::new(array(&pk)),
                     &msg,

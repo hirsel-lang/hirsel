@@ -446,6 +446,10 @@ impl Function<'_, '_, '_> {
                 self.c_call(hirsel_core_xxh3_stripes, &[P, P, P, U], &[], &args[..4])?;
                 0
             }
+            RtOp::Xxh3Blocks => {
+                self.c_call(hirsel_core_xxh3_blocks, &[P, P, P, U], &[], &args[..4])?;
+                0
+            }
             RtOp::Sha1Blocks | RtOp::Sha1Compress | RtOp::Sha256Blocks | RtOp::Sha512Blocks => {
                 let symbol = match op {
                     RtOp::Sha1Blocks => hirsel_core_sha1_blocks,

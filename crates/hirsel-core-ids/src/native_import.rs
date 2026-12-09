@@ -422,6 +422,7 @@ macro_rules! native_imports {
             hirsel_core_udp_fill_packets Provider,
             hirsel_core_widen Task,
             hirsel_core_work_steps Metered,
+            hirsel_core_xxh3_blocks Pure,
             hirsel_core_xxh3_short Pure,
             hirsel_core_xxh3_stripes Pure,
             hirsel_core_zero_bytes Pure,

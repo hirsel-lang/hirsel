@@ -332,3 +332,7 @@ word hirsel_rt_xxh3_short(addr bytes, word length) {
 void hirsel_rt_xxh3_stripes(addr state, addr bytes, addr secret, word stripes) {
     hirsel_core_xxh3_stripes((uint64_t *)(uintptr_t)state, guest_bytes(bytes), guest_bytes(secret), stripes);
 }
+
+void hirsel_rt_xxh3_blocks(addr state, addr bytes, addr secret, word blocks) {
+    hirsel_core_xxh3_blocks((uint64_t *)(uintptr_t)state, guest_bytes(bytes), guest_bytes(secret), blocks);
+}

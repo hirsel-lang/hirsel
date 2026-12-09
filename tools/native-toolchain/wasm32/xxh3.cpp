@@ -140,3 +140,14 @@ extern "C" void hirsel_core_xxh3_stripes(uint64_t *acc, const uint8_t *data,
         }
     }
 }
+
+extern "C" void hirsel_core_xxh3_blocks(uint64_t *acc, const uint8_t *data,
+                                       const uint8_t *key, uint64_t count) {
+    for (; count > 0; --count, data += 1024) {
+        hirsel_core_xxh3_stripes(acc, data, key, 16);
+        for (size_t i = 0; i < 8; ++i) {
+            uint64_t x = acc[i] ^ (acc[i] >> 47) ^ load<uint64_t>(key + 128 + 8 * i);
+            acc[i] = x * 0x9E3779B1ULL;
+        }
+    }
+}

@@ -162,6 +162,9 @@ uint64_t hirsel_core_xxh3_short(const uint8_t *data, uint64_t len);
 
 /* Add count 64-byte stripes with secret offsets advancing eight bytes. */
 void hirsel_core_xxh3_stripes(uint64_t *acc, const uint8_t *data, const uint8_t *secret, uint64_t count);
+
+/* Add count 1024-byte blocks (16 stripes plus block scramble each). */
+void hirsel_core_xxh3_blocks(uint64_t *acc, const uint8_t *data, const uint8_t *secret, uint64_t count);
 /* rt.compare_bytes: bytewise order (SEM-7), -1, 0 or 1, a proper prefix first; no
    context or failure status; an empty range is never read. */
 int8_t hirsel_core_compare_bytes(const uint8_t *a, uint64_t a_len, const uint8_t *b,

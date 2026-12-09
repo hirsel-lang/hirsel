@@ -18,6 +18,7 @@ pub(super) fn neutral_runtime(op: RtOp) -> bool {
             | RtOp::MapStrongStart
             | RtOp::Xxh3Short
             | RtOp::Xxh3Stripes
+            | RtOp::Xxh3Blocks
             | RtOp::Sha1Blocks
             | RtOp::Sha1Compress
             | RtOp::ZeroBytes
