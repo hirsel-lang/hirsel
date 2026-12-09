@@ -259,6 +259,106 @@ fn stamped_place_key(place: String) -> Result[places.PlaceKey, places.HubError] 
     Ok(std.codec.decode((std.codec.of() : std.codec.Codec[places.PlaceKey]), raw) ?=> |_| Failed)
 }
 
+// A delegated read stays in its caller's stamped partition `\x29 ‖ caller.place`: the prefix
+// either lies inside it or narrows to it. A template is a 32-byte hash.
+fn delegate_read_scope(
+    caller: HubCaller,
+    prefix: Bytes,
+    template: Option[Bytes],
+) -> Result[(), places.HubError] {
+    if let Some(hash) = view template {
+        if list.len(hash) != 32u64 {
+            return Error(Denied)
+        }
+    }
+    let mut partition: Bytes = b"\x29"
+    list.append(mut partition, string.as_bytes(caller.place))
+    if !std.list.starts_with(partition, prefix) && !std.list.starts_with(prefix, partition) {
+        return Error(Denied)
+    }
+    Ok(())
+}
+
+// The caller's own live row and the target class, both under their fences, read in the
+// snapshot the rows come from. Answers the target's class number.
+fn delegate_read_rows(
+    reader: store.Reader,
+    snap: store.Snapshot,
+    scopes: store.Table[u32, ClassRecord],
+    children: store.Table[String, ChildRecord],
+    caller: HubCaller,
+    target: PlaceClassBound,
+) -> Result[u32, places.HubError] waits {
+    if store.snapshot_identity(snap) != caller.store_id {
+        return Error(Gone)
+    }
+    let source = store.get(reader, snap, scopes, caller.source_number) ?=> |_| Unavailable
+    let live = store.get(reader, snap, children, caller.place) ?=> |_| Unavailable
+    hub_caller_row(caller, source, live)?
+    let n = place_class_number(target.tag)
+    let Some(destination) = store.get(reader, snap, scopes, n) ?=> |_| Unavailable else {
+        return Error(Gone)
+    }
+    if destination.store != caller.store_id || destination.fence != target.fence {
+        return Error(Gone)
+    }
+    Ok(n)
+}
+
+// Whether a delegated read reaches a row, fate aside. `list` returns a reached row that is
+// Live; a link (G-131 §4.1) uses the same predicate.
+fn delegate_row_reached(
+    caller: HubCaller,
+    prefix: Bytes,
+    template: Option[Bytes],
+    target: PlaceClassBound,
+    n: u32,
+    birth: String,
+    row: ChildRecord,
+) -> bool {
+    row.class == n
+        && delegate_key_allowed(caller.place, prefix, row.key)
+        && (option.is_none(template) || row.template == template)
+        && place_key_tag(birth) == Some(clone(target.tag))
+}
+
+// A delegated `0c` link's scope (G-131 §4.1): the birth `delegate_list` would return under
+// the tail's one prefix. A birth unknown or outside that scope is Denied whatever its fate;
+// only one inside it answers Gone when it is not Live.
+fn delegate_link(
+    db: store.Db,
+    table: HubBindings,
+    classes: List[PlaceClassBound],
+    activation: u64,
+    invocation: HubCallSource,
+    ask: LinkAsk,
+    fences: Map[u32, Bytes],
+) -> Result[(), places.HubError] waits {
+    let (take caller, target) = delegate_context(table, classes, activation, invocation, fences)?
+    if list.len(ask.prefixes) != 1u64 {
+        return Error(Denied)
+    }
+    let prefix = view ask.prefixes[0u64]
+    delegate_read_scope(caller, prefix, ask.template)?
+    if ask.base != string.as_bytes(hub_issued_base(target.front_origin, ask.birth)) {
+        return Error(Denied)
+    }
+    let reader = store.reader(db) ?=> |_| Unavailable
+    let snap = store.snapshot(db)
+    let (scopes, children) = place_registry(db) ?=> |_| Unavailable
+    let n = delegate_read_rows(reader, snap, scopes, children, caller, target)?
+    let Some(row) = store.get(reader, snap, children, ask.birth) ?=> |_| Unavailable else {
+        return Error(Denied)
+    }
+    if !delegate_row_reached(caller, prefix, ask.template, target, n, ask.birth, row) {
+        return Error(Denied)
+    }
+    let Live(_) = view row.fate else {
+        return Error(Gone)
+    }
+    Ok(())
+}
+
 fn delegate_list(
     db: store.Db,
     table: HubBindings,
@@ -274,33 +374,11 @@ fn delegate_list(
     let List(after, limit) = view request.op else {
         return Error(Denied)
     }
-    if let Some(hash) = view request.template {
-        if list.len(hash) != 32u64 {
-            return Error(Denied)
-        }
-    }
-    let mut partition: Bytes = b"\x29"
-    list.append(mut partition, string.as_bytes(caller.place))
-    if !std.list.starts_with(partition, request.prefix)
-        && !std.list.starts_with(request.prefix, partition) {
-        return Error(Denied)
-    }
+    delegate_read_scope(caller, request.prefix, request.template)?
     let reader = store.reader(db) ?=> |_| Unavailable
     let snap = store.snapshot(db)
-    if store.snapshot_identity(snap) != caller.store_id {
-        return Error(Gone)
-    }
     let (scopes, children) = place_registry(db) ?=> |_| Unavailable
-    let source = store.get(reader, snap, scopes, caller.source_number) ?=> |_| Unavailable
-    let live = store.get(reader, snap, children, caller.place) ?=> |_| Unavailable
-    hub_caller_row(caller, source, live)?
-    let n = place_class_number(target.tag)
-    let Some(destination) = store.get(reader, snap, scopes, n) ?=> |_| Unavailable else {
-        return Error(Gone)
-    }
-    if destination.store != caller.store_id || destination.fence != target.fence {
-        return Error(Gone)
-    }
+    let n = delegate_read_rows(reader, snap, scopes, children, caller, target)?
     let from: store.Bound[String] = match view after {
         Some(cursor) => Excluded(string.from(places.key_text(cursor))),
         None => Unbounded,
@@ -321,20 +399,16 @@ fn delegate_list(
             break
         }
         examined += 1u64
-        if row.class != n || !delegate_key_allowed(caller.place, request.prefix, row.key) {
+        if !delegate_row_reached(caller, request.prefix, request.template, target, n, birth, row) {
             continue
         }
         let Live(_) = view row.fate else {
             continue
         }
-        if option.is_some(request.template) && row.template != request.template {
-            continue
-        }
-        if place_key_tag(birth) != Some(clone(target.tag)) {
-            continue
-        }
-        let base = "\(target.front_origin)/place/\(birth)/hirsel"
-        let reach = places.Reach(place: stamped_place_key(birth)?, base: take base)
+        let reach = places.Reach(
+            place: stamped_place_key(birth)?,
+            base: hub_issued_base(target.front_origin, birth),
+        )
         let ChildRecord(key: take key, ..) = take row
         let item = places.Child(key: take key, reach: take reach)
         let length = std.codec.encoded_len((std.codec.of() : std.codec.Codec[places.Child]), item)
@@ -429,6 +503,27 @@ fn hub_registry_turn(
     Ok(take reply)
 }
 
+// A delegated `0c` link's scope as the registry turn decides it, before any directory is
+// consulted (G-131 §4.1). Answers the link's status byte when the link is refused.
+fn hub_link_turn(
+    db: store.Db,
+    fields: ServingFields,
+    invocation: HubCallSource,
+    ask: LinkAsk,
+    fences: Map[u32, Bytes],
+) -> Result[(), u8] waits {
+    let Some(table) = view fields.hub_bindings else {
+        return Error(4u8)
+    }
+    if store.identity(db) != invocation.store_id {
+        return Error(3u8)
+    }
+    let activation = activation_version(db) ?=> |_| 5u8
+    delegate_link(db, table, fields.classes, activation, invocation, ask, fences)
+        ?=> |why| hub_link_status(why)
+    Ok(())
+}
+
 fn delegate_reach(
     table: HubBindings,
     classes: List[PlaceClassBound],
@@ -440,7 +535,7 @@ fn delegate_reach(
     }
     Ok(places.Reach(
         place: stamped_place_key(birth)?,
-        base: "\(target.front_origin)/place/\(birth)/hirsel",
+        base: hub_issued_base(target.front_origin, birth),
     ))
 }
 

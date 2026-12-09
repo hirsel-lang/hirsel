@@ -53,6 +53,19 @@ type PlaceAnswer: send =
     | PlaceStopped
     | PlaceUnknown
 
+// Where a `0c` link to a key's holder goes (G-131 §4.1): the holder of this host with its
+// registration, the public route for a holder over a peer link, or a refusal's status byte.
+// A link reaches only a holder, never a reader.
+type PlaceLink: send = LinkLocal(u64) | LinkPublic | LinkRefused(u8)
+
+fn holder_link(entry: PlaceEntry) -> Option[PlaceLink] {
+    match entry.holder {
+        LiveHolder(LocalHolder(registration), _, _) => Some(LinkLocal(registration)),
+        LiveHolder(RemoteHolder(_), _, _) => Some(LinkPublic),
+        NoHolder => None,
+    }
+}
+
 /// What the host says of a key under which no Place is live (docs/spec/launch.md "Place
 /// routes"): no registered Place has it, its Place cannot be woken, or its Place is waking
 /// and registers when it serves.
@@ -64,6 +77,7 @@ type DirectoryOrder: send =
     | AdmitEdge(EdgeQuotaRequest)
     | StopPlace(Bytes, u64, RouteRole)
     | ResolvePlace(Bytes, Option[u64], Sender[PlaceAnswer])
+    | LinkPlace(Bytes, Sender[PlaceLink])
     | HoldPlace(Bytes, u64, store.ReaderHoldRequest)
     | DialCertificates(bool, std.wsock.Dial, std.wsock.Config, u64)
     | FoundPlace(Bytes, PlaceFinding)
@@ -158,12 +172,30 @@ fn local_certs_port(entry: PlaceEntry, holder_only: bool) -> Option[Sender[Front
     }
 }
 
+// The exchanges and links one key with no live registration holds. One ask to the host
+// serves both.
 type PlaceWaiters {
     asked: bool,
     replies: List[(Option[u64], Sender[PlaceAnswer])],
+    links: List[Sender[PlaceLink]],
 }
 
-fn answer_place_waiters(take waiting: PlaceWaiters, stopped: bool) {
+// `asked` is false when the host could not be asked: a link then answers Unavailable,
+// since the key may yet have a holder, and an exchange answers as for a stopped Place.
+fn answer_place_waiters(take waiting: PlaceWaiters, stopped: bool, asked: bool) {
+    for link in waiting.links {
+        // try_send-drop-ok: requester-owned reply; failure means it gave up
+        let _ = channel.try_send(
+            link,
+            LinkRefused(
+                if asked {
+                    3u8
+                } else {
+                    5u8
+                },
+            ),
+        )
+    }
     for (_, reply) in waiting.replies {
         // try_send-drop-ok: requester-owned reply; failure means it gave up
         let _ = channel.try_send(
@@ -183,6 +215,16 @@ fn serve_place_waiters(key: Bytes, entry: PlaceEntry, mut waiting: Map[Bytes, Pl
         return
     }
     let mut kept: List[(Option[u64], Sender[PlaceAnswer])] = list.new()
+    let mut links: List[Sender[PlaceLink]] = list.new()
+    for link in parked.links {
+        match holder_link(entry) {
+            Some(answer) => {
+                // try_send-drop-ok: requester-owned reply; failure means it gave up
+                let _ = channel.try_send(link, answer)
+            },
+            None => list.push(mut links, channel.sender(link)),
+        }
+    }
     for (reader, reply) in parked.replies {
         if let Some(take answer) = live_place(key, entry, reader) {
             // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
@@ -191,8 +233,12 @@ fn serve_place_waiters(key: Bytes, entry: PlaceEntry, mut waiting: Map[Bytes, Pl
             list.push(mut kept, (reader, channel.sender(reply)))
         }
     }
-    if list.len(kept) != 0u64 {
-        map.insert(mut waiting, clone(key), PlaceWaiters(asked: parked.asked, replies: take kept))
+    if list.len(kept) != 0u64 || list.len(links) != 0u64 {
+        map.insert(
+            mut waiting,
+            clone(key),
+            PlaceWaiters(asked: parked.asked, replies: take kept, links: take links),
+        )
     }
 }
 
@@ -367,9 +413,9 @@ fn serve_front_directory(take job: (Receiver[DirectoryOrder], Option[PlaceSeek])
                 }
                 let mut parked = match map.remove(mut waiting, key) {
                     Some(take held) => take held,
-                    None => PlaceWaiters(asked: false, replies: list.new()),
+                    None => PlaceWaiters(asked: false, replies: list.new(), links: list.new()),
                 }
-                if list.len(parked.replies) >= bound.waiters {
+                if list.len(parked.replies) + list.len(parked.links) >= bound.waiters {
                     // Past `host.wake.waiters`: answered at once. A held exchange that gave
                     // up still counts, so the host is still asked when no ask is out, and
                     // its answer releases them.
@@ -381,7 +427,41 @@ fn serve_front_directory(take job: (Receiver[DirectoryOrder], Option[PlaceSeek])
                 if !parked.asked {
                     // A host that cannot be asked cannot wake the Place.
                     if !ask_place_host(seek, key) {
-                        answer_place_waiters(take parked, true)
+                        answer_place_waiters(take parked, true, false)
+                        continue
+                    }
+                    parked.asked = true
+                }
+                map.insert(mut waiting, take key, take parked)
+            },
+            LinkPlace(take key, take reply) => {
+                if let Some(entry) = map.get(places, key) {
+                    if let Some(answer) = holder_link(entry) {
+                        // try_send-drop-ok: requester-owned reply; failure means it gave up
+                        let _ = channel.try_send(reply, answer)
+                        continue
+                    }
+                }
+                // A cold key: the same one ask to the host as an exchange's, and the link is
+                // answered when a holder registers or the host finds none.
+                let Some(bound) = view seek else {
+                    // try_send-drop-ok: requester-owned reply; failure means it gave up
+                    let _ = channel.try_send(reply, LinkRefused(3u8))
+                    continue
+                }
+                let mut parked = match map.remove(mut waiting, key) {
+                    Some(take held) => take held,
+                    None => PlaceWaiters(asked: false, replies: list.new(), links: list.new()),
+                }
+                if list.len(parked.replies) + list.len(parked.links) >= bound.waiters {
+                    // try_send-drop-ok: requester-owned reply; failure means it gave up
+                    let _ = channel.try_send(reply, LinkRefused(10u8))
+                } else {
+                    list.push(mut parked.links, take reply)
+                }
+                if !parked.asked {
+                    if !ask_place_host(seek, key) {
+                        answer_place_waiters(take parked, true, false)
                         continue
                     }
                     parked.asked = true
@@ -393,8 +473,8 @@ fn serve_front_directory(take job: (Receiver[DirectoryOrder], Option[PlaceSeek])
                     continue
                 }
                 match finding {
-                    FoundUnknown => answer_place_waiters(take parked, false),
-                    FoundStopped => answer_place_waiters(take parked, true),
+                    FoundUnknown => answer_place_waiters(take parked, false, true),
+                    FoundStopped => answer_place_waiters(take parked, true, true),
                     // The waiters keep waiting for the registration, and the next miss asks
                     // again, so a wake that fails before the Place serves is not waited on
                     // forever.
@@ -452,6 +532,41 @@ pub fn share_directory(directory: FrontDirectory) -> FrontDirectory {
 /// The host's answer about `key`, which the directory sought.
 pub fn found_front_place(directory: FrontDirectory, take key: Bytes, finding: PlaceFinding) waits {
     let _ = channel.send(directory.orders, FoundPlace(take key, finding))
+}
+
+/// The `PlacesAnswered` body for a `0c` link to `key`'s holder (G-131 §4.1–§4.2): `00 00`
+/// for the public route, `00 01 ‖ registration` for a holder on this host, or one status
+/// byte. A cold key waits for the holder to register until `end_ns` on `clock`, then
+/// answers Deadline (`20`).
+pub fn link_front_place(
+    directory: FrontDirectory,
+    take key: Bytes,
+    clock: Clock,
+    end_ns: u64,
+) -> Bytes waits {
+    if host.mono_ns(clock) >= end_ns {
+        return b"\x14"
+    }
+    let (reply, linking): (Sender[PlaceLink], Receiver[PlaceLink]) = channel.new(1u64)
+    if let Error(_) = channel.send(directory.orders, LinkPlace(take key, take reply)) {
+        return b"\x05"
+    }
+    match channel.receive_until(linking, At(clock, end_ns)) {
+        Ok(LinkLocal(registration)) => {
+            let mut body: Bytes = list.with_capacity(10u64)
+            list.append(mut body, b"\x00\x01")
+            list.put_word_le(mut body, registration)
+            take body
+        },
+        Ok(LinkPublic) => b"\x00\x00",
+        Ok(LinkRefused(status)) => {
+            let mut body: Bytes = list.with_capacity(1u64)
+            list.push(mut body, status)
+            take body
+        },
+        Error(Empty) => b"\x14",
+        Error(Closed) => b"\x05",
+    }
 }
 
 /// A group's routing in `directory`. With no key the group reaches other Places and is
