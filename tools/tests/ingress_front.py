@@ -649,7 +649,8 @@ def edge_feed_follows_catalog(hirsel, host_bin, work, h3_client, downloads, *, f
         '--state', str(state),
         '--operator-listen', str(state / 'operator.sock'),
         '--set', 'host.max_places=4',
-        '--set', 'host.idle_ms=60000',
+        # No Place may park mid-law: each step expects its groups Serving without fresh traffic.
+        '--set', 'host.idle_ms=3600000',
         '--platform-host', str(host_bin),
         '--hirsel-wake-phases',
     ]
@@ -669,7 +670,13 @@ def edge_feed_follows_catalog(hirsel, host_bin, work, h3_client, downloads, *, f
         # Wait until initial empty Routes has opened 443 and unknown name gets unrecognized_name.
         def ingress_rejects_unregistered_name():
             client = s_client(0, '-servername', 'web.test', front=front)
-            out, _ = client.communicate(b'ping\n', 10)
+            try:
+                out, _ = client.communicate(b'ping\n', 10)
+            except subprocess.TimeoutExpired:
+                # 443 sits in the launcher's backlog until the ingress takes its first routes.
+                client.kill()
+                client.communicate()
+                return False
             return b'unrecognized name' in out
 
         until('ingress never rejected unregistered web.test', ingress_rejects_unregistered_name)
@@ -704,8 +711,17 @@ def edge_feed_follows_catalog(hirsel, host_bin, work, h3_client, downloads, *, f
                 )
 
         # A second registration reaches its own Place before being retired.
-        until('web2 did not serve after registration',
-              lambda: status('web2')['health'] == 'Serving', 15)
+        last_web2 = {}
+
+        def web2_serving():
+            last_web2.update(status('web2'))
+            return last_web2['health'] == 'Serving'
+
+        try:
+            until('web2 did not serve after registration', web2_serving, 15)
+        except AssertionError as error:
+            error.add_note(json.dumps(last_web2))
+            raise
         web2_reply, _ = tls_status(front, 'web2.test')
         assert web2_reply['phase'] == 'ready', web2_reply
 
@@ -801,6 +817,8 @@ def edge_feed_follows_catalog(hirsel, host_bin, work, h3_client, downloads, *, f
         print('PASS killed ingress restarted with catalog host stopped and kept its routes', flush=True)
     except Exception as error:
         error.add_note(log.read_text())
+        if wake_log.is_file():
+            error.add_note(wake_log.read_text()[-20000:])
         raise
     finally:
         if catalog_stopped and catalog_pid is not None:
