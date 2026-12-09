@@ -1266,3 +1266,315 @@ fn fleet_stream_clearance_without_row_or_pin(
     }
     Ok(())
 }
+
+// L3 (G-103 §1, STORE-SPEC §12.11.12): the terms of each fork role, written
+// out here from the principal table. A reader or a plan reads any key of
+// `place/<source>/` and only the named keys of `code/objects/`; a founder
+// lists `place/<child>/` and reads and conditionally writes only its planned
+// keys, with no unconditional Put, Complete, Erase or EraseVersion.
+fn fork_law_names(take names: List[String]) -> List[String] {
+    take names
+}
+
+fn fork_law_same_keys(got: List[String], want: List[String]) -> bool {
+    if list.len(got) != list.len(want) {
+        return false
+    }
+    for i in 0 .. list.len(got) {
+        if got[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn fork_law_grant(
+    terms: s3.LinkTerms,
+    root: String,
+    any: s3.LinkOps,
+    named: s3.LinkOps,
+    keys: List[String],
+) -> bool {
+    if list.len(terms.grants) != 1 || terms.pin_ns != 0 {
+        return false
+    }
+    let g = view terms.grants[0]
+    g.root == root && g.any == any && g.named == named && fork_law_same_keys(g.keys, keys)
+}
+
+fn fork_law_refused(
+    role: host_stream.ForkRoleRep,
+    take names: List[String],
+) -> Option[host_stream.ForkLinkRefusalRep] {
+    match host_stream.fork_link_terms("B/", "B/streams/", role, take names) {
+        Ok(_) => None,
+        Error(why) => Some(why),
+    }
+}
+
+@test
+fn bucket_stream_fork_terms() -> Result[(), Error] {
+    let reads = s3.link_ops([S3Fetch, S3FetchRange, S3FetchChanged, S3Head])
+    let listing = s3.link_ops([S3ListObjects, S3ListUploads])
+    let writes = s3
+        .link_ops([
+        S3Fetch,
+        S3FetchRange,
+        S3FetchChanged,
+        S3Head,
+        S3PutConditional,
+        S3PutIf,
+        S3Upload,
+        S3Part,
+        S3CompleteConditional,
+        S3Abort,
+    ])
+    let unfenced = s3.link_ops([S3Put, S3Complete, S3Erase, S3EraseVersion])
+    let code_keys = fork_law_names([string.from("body/aa"), string.from("value/bb")])
+    for role in [host_stream.RepRead(4), host_stream.RepPlan(4)] {
+        let given = fork_law_names([
+            string.from("value/bb"),
+            string.from("body/aa"),
+            string.from("body/aa"),
+        ])
+        let (
+            place,
+            code,
+        ) = match host_stream.fork_link_terms("B/", "B/streams/", role, take given) {
+            Ok(take made) => take made,
+            Error(_) => fail("L3: a reader's or a plan's fork terms were refused"),
+        }
+        if !fork_law_grant(place, "B/place/4/", reads, 0, list.new()) {
+            fail("L3: a reader's place link is not reads of any key of place/<source>/")
+        }
+        let Some(code) = code else {
+            fail("L3: a reader's fork has no code link")
+        }
+        if !fork_law_grant(code, "B/code/objects/", 0, reads, code_keys) {
+            fail("L3: a reader's code link is not reads of the sorted unique named keys")
+        }
+    }
+    let planned = fork_law_names([string.from("p-2"), string.from("head"), string.from("e-1")])
+    let (
+        place,
+        code,
+    ) = match host_stream.fork_link_terms(
+        "B/",
+        "B/streams/",
+        host_stream.RepFound(9),
+        take planned,
+    ) {
+        Ok(take made) => take made,
+        Error(_) => fail("L3: a founder's fork terms were refused"),
+    }
+    let found_keys = fork_law_names([string.from("e-1"), string.from("head"), string.from("p-2")])
+    if !fork_law_grant(place, "B/place/9/", listing, writes, found_keys) {
+        fail("L3: a founder's link is not the child's listings and its planned keys' writes")
+    }
+    if option.is_some(code) {
+        fail("L3: a founder's fork has a code link")
+    }
+    let g = view place.grants[0]
+    if (g.any | g.named) & unfenced != 0 {
+        fail("L3: a founder's link admits an unconditional Put, Complete, Erase or EraseVersion")
+    }
+    // Refusals: a zero Place, non-canonical names and too many names.
+    let mut malformed = 0u64
+    let mut long = string.with_capacity(1025)
+    for _ in 0u64 .. 1025 {
+        string.push_char(mut long, 'a')
+    }
+    let cases: List[
+        (host_stream.ForkRoleRep, List[String]),
+    ] = [
+        (host_stream.RepRead(0), fork_law_names([string.from("x")])),
+        (host_stream.RepFound(3), fork_law_names([string.from("a/../b")])),
+        (host_stream.RepFound(3), fork_law_names([string.from("/x")])),
+        (host_stream.RepFound(3), fork_law_names([string.from("x/")])),
+        (host_stream.RepFound(3), fork_law_names([string.from("")])),
+        (host_stream.RepFound(3), fork_law_names(list.new())),
+        (host_stream.RepPlan(3), fork_law_names([take long])),
+    ]
+    for take (role, names) in take cases {
+        if let Some(host_stream.RepMalformed) = fork_law_refused(role, take names) {
+            malformed += 1
+        }
+    }
+    if malformed != 7 {
+        fail("L3: a zero Place, an empty set or a non-canonical name was not refused Malformed")
+    }
+    // A founder's whole closure: `LINK_KEYS_MAX` names as long as the fork
+    // point's `archive/<64 hex>` keys fit the terms budget; one more does not.
+    let mut closure: List[String] = list.with_capacity(s3.LINK_KEYS_MAX + 1)
+    for i in 0 .. s3.LINK_KEYS_MAX + 1 {
+        let mut name = string.with_capacity(72)
+        string.push(mut name, "archive/")
+        let mut digits = string.with_capacity(20)
+        string.push_u64(mut digits, i)
+        for _ in string.byte_len(digits) .. 64 {
+            string.push_char(mut name, '0')
+        }
+        string.push(mut name, digits)
+        list.push(mut closure, take name)
+    }
+    if let Some(
+        host_stream.RepTooLarge,
+    ) = fork_law_refused(host_stream.RepFound(9), take closure) {} else {
+        fail("L3: more than LINK_KEYS_MAX names were not refused TooLarge")
+    }
+    let mut most: List[String] = list.with_capacity(s3.LINK_KEYS_MAX)
+    for i in 0 .. s3.LINK_KEYS_MAX {
+        let mut name = string.with_capacity(72)
+        string.push(mut name, "archive/")
+        let mut digits = string.with_capacity(20)
+        string.push_u64(mut digits, i)
+        for _ in string.byte_len(digits) .. 64 {
+            string.push_char(mut name, '0')
+        }
+        string.push(mut name, digits)
+        list.push(mut most, take name)
+    }
+    for role in [host_stream.RepFound(9), host_stream.RepRead(9)] {
+        let names = clone(most)
+        if option.is_some(fork_law_refused(role, take names)) {
+            fail("L3: a closure of LINK_KEYS_MAX archive keys does not fit the fork terms")
+        }
+    }
+    Ok(())
+}
+
+fn fork_law_pair(network: Net, clock: Clock) -> (Socket, Socket) waits {
+    let (
+        take listening,
+        address,
+    ) = result.unwrap(host.listen(network, std.net.localhost(0u16), 4u16))
+    let mut listener = take listening
+    let due = core.At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    let client = result.unwrap(host.connect(network, address, due))
+    let (take server, _) = result.unwrap(host.accept(mut listener, due))
+    (take client, take server)
+}
+
+fn fork_law_worker(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    take socket: Socket,
+    prefix: String,
+) -> Result[s3.Client, Error] {
+    let (take input, take output) = net.split(take socket)
+    let facts = s3.LinkFacts(
+        endpoint: string.from("http://s3.test:8080"),
+        aws_region: string.from("us-east-1"),
+        bucket: string.from("bucket"),
+        prefix: string.from(prefix),
+        simulated: true,
+    )
+    match s3.relayed(tasks, c, r, s3.Remote(take input, take output), take facts) {
+        Ok(take client) => Ok(take client),
+        Error(take e) => Error(Remote(take e)),
+    }
+}
+
+fn fork_law_body() -> Bytes {
+    string.into_bytes(string.from("fork"))
+}
+
+// L4 (G-103 §1, STORE-SPEC §12.11.12): a founder's link is refused over a
+// live slot's Place (`Live`) and over the stream root (`Overlap`), and a
+// served one refuses the parent's prefix and an unconditional write without
+// sending them, while its own planned key is written once.
+@test
+fn bucket_stream_fork_found_refusals(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+) -> Result[(), Error] waits {
+    let s = s3.bucket.start(tasks, c, s3.bucket.spec(93))
+    let outcome = stream_fork_found_run(s, tasks, c, r, n)
+    let report = s3.bucket.finish(take s)
+    outcome?
+    let mut created = 0u64
+    for request in report.requests {
+        if string.starts_with(request.key, "place/9/") {
+            fail("L4: a founder's link sent a request under the parent's prefix")
+        }
+        if request.key == "place/8/p-1" {
+            fail("L4: a founder's link sent an unconditional write of a planned key")
+        }
+        if request.key == "place/8/head" && request.method == "PUT" && request.status == 200 {
+            created += 1
+        }
+    }
+    if created != 1 {
+        fail("L4: a founder's conditional write of its planned head was not sent once")
+    }
+    Ok(())
+}
+
+fn stream_fork_found_run(
+    s: s3.bucket.Bucket,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    n: Net,
+) -> Result[(), Error] waits {
+    let mut plan = stream_service_plan(2)
+    plan.prefix = string.from("place/5")
+    let mut service = stream_service_start(s, tasks, c, r, plan)?
+    let live = journal_slot(mut service, "place/7/")?
+    let planned = fork_law_names([string.from("head"), string.from("p-1"), string.from("e-1")])
+    let mut refused = 0u64
+    for (place, want) in [(7u64, 0u64), (5u64, 1u64)] {
+        let (_worker, helper) = fork_law_pair(n, c)
+        let terms = ForkTerms(role: RoleFound(place), names: clone(planned))
+        match (journal_fork_links(mut service, take terms, take helper, None), want) {
+            (Error(ForkLive), 0) => {
+                refused += 1
+            },
+            (Error(ForkOverlap), 1) => {
+                refused += 1
+            },
+            _ => (),
+        }
+    }
+    if refused != 2 {
+        fail("L4: a founder's link over a live slot or the stream root was not refused")
+    }
+    let (worker, helper) = fork_law_pair(n, c)
+    let terms = ForkTerms(role: RoleFound(8), names: clone(planned))
+    match journal_fork_links(mut service, take terms, take helper, None) {
+        Ok(()) => (),
+        Error(_) => fail("L4: a founder's link for a free Place was refused"),
+    }
+    let (_other, spare) = fork_law_pair(n, c)
+    let again = ForkTerms(role: RoleFound(10), names: clone(planned))
+    match journal_fork_links(mut service, take again, take spare, None) {
+        Error(ForkPool) => (),
+        _ => fail("L4: a second fork transfer was served beside the first"),
+    }
+    // One relayed client over `place/` reaches the child's keys and the
+    // parent's alike, so only the link's terms tell them apart.
+    let mut client = fork_law_worker(tasks, c, r, take worker, "place/")?
+    let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
+    let (escaped, _) = s3.store_no_clobber(mut client, "9/head", fork_law_body(), deadline)
+    match escaped {
+        Error(Fatal(Malformed)) => (),
+        _ => fail("L4: a founder's link wrote under the parent's prefix"),
+    }
+    let (plain, _) = s3.store(mut client, "8/p-1", fork_law_body(), deadline)
+    match plain {
+        Error(Fatal(Malformed)) => (),
+        _ => fail("L4: a founder's unconditional write was not refused Malformed"),
+    }
+    let (made, _) = s3.store_no_clobber(mut client, "8/head", fork_law_body(), deadline)
+    match made {
+        Ok(Created(_)) => (),
+        _ => fail("L4: a founder's conditional write of a planned key was refused"),
+    }
+    drop(take client)
+    journal_end_fork_links(mut service)
+    let _ = live
+    close_journal_service(take service)
+}

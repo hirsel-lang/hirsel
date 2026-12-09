@@ -143,6 +143,14 @@ type ServiceControl: send =
         Sender[Result[Client[s3.LinkCall], types.Failure]],
     )
     | EndJanitorLink(Sender[()])
+    | NewForkLinks(
+        ForkRoleRep,
+        List[String],
+        Socket,
+        Option[Socket],
+        Sender[Result[(), ForkLinkRefusalRep]],
+    )
+    | EndForkLinks(Sender[()])
     | JanitorPoll(Sender[List[JanitorAsk]])
     | JanitorStill(JanitorAsk, Sender[bool])
     | MissingPrefixes(Sender[Result[List[types.StoreKey], types.Failure]])
@@ -896,7 +904,9 @@ fn stream_service_size(
         + format.STREAM_INDEX_PROBE
         + 64
         + STREAM_SERVICE_FIXED
-    // Plus one local link for the janitor's standalone close/bind link (§12.11.12).
+    // Plus one local link for the janitor's standalone close/bind link, and
+    // one fork transfer's links and terms (§12.11.12).
+    let fork = int.checked_add(int.checked_mul(FORK_LINKS, link)?, FORK_TERMS_BYTES)?
     let fixed = STREAM_CONNECTION_BASE
         + (slots + 1) * bytes[u32]
         + STREAM_SERVICE_FIXED
@@ -905,10 +915,11 @@ fn stream_service_size(
         + int.widen(max_parked) * bytes[ParkEntry]
         + retiring
         + link
+        + fork
     let buffers = 3 * order.max(batch, reg)
-    // The lane pool's admission task, inbox and server list: one link per slot
-    // plus one for the janitor's standalone link (§12.11.12).
-    let pool = s3.pool_reservation(slots + 1)?
+    // The lane pool's admission task, inbox and server list: one link per slot,
+    // one for the janitor's standalone link and the fork links (§12.11.12).
+    let pool = s3.pool_reservation(slots + 1 + FORK_LINKS)?
     int.checked_add(int.checked_add(buffers + fixed, pool)?, int.checked_mul(slots, per_slot)?)
 }
 
@@ -954,6 +965,7 @@ pub fn stream_service_start(
         requests: take requests,
         pool: take pool_requests,
         link_root: string.from(root),
+        home: string.from(home.prefix),
         links,
         clock: c,
         plan: clone(plan),
@@ -1298,6 +1310,49 @@ pub fn janitor_local_link(
 pub fn end_janitor_link(mut s: ServiceHandle) waits {
     let (reply_send, reply_receive): (Sender[()], Receiver[()]) = channel.new(1)
     if let Error(_) = channel.send(s.control, EndJanitorLink(take reply_send)) {
+        return
+    }
+    if let Error(_) = conn.send(s.bell, STREAM_CONTROL_RING) {
+        return
+    }
+    let _ = channel.receive(reply_receive)
+}
+
+// Serves one fork transfer's links (§12.11.12): the `place` link, and for a
+// reader or a plan the `code` link, with terms the service derives from its
+// home prefix. Every link of the transfer is served, or none.
+pub fn journal_fork_links(
+    mut s: ServiceHandle,
+    role: ForkRoleRep,
+    take names: List[String],
+    take place: Socket,
+    take code: Option[Socket],
+) -> Result[(), ForkLinkRefusalRep] waits {
+    let (
+        reply_send,
+        reply_receive,
+    ): (
+        Sender[Result[(), ForkLinkRefusalRep]],
+        Receiver[Result[(), ForkLinkRefusalRep]],
+    ) = channel.new(1)
+    let ask = NewForkLinks(role, take names, take place, take code, take reply_send)
+    // A stopped service serves no link; the transfer is asked again.
+    if let Error(_) = channel.send(s.control, take ask) {
+        return Error(RepPool)
+    }
+    if let Error(_) = conn.send(s.bell, STREAM_CONTROL_RING) {
+        return Error(RepPool)
+    }
+    match channel.receive(reply_receive) {
+        Ok(take outcome) => take outcome,
+        Error(_) => Error(RepPool),
+    }
+}
+
+// Ends the fork transfer's links, as when the Catalog connection closes.
+pub fn end_fork_links(mut s: ServiceHandle) waits {
+    let (reply_send, reply_receive): (Sender[()], Receiver[()]) = channel.new(1)
+    if let Error(_) = channel.send(s.control, EndForkLinks(take reply_send)) {
         return
     }
     if let Error(_) = conn.send(s.bell, STREAM_CONTROL_RING) {

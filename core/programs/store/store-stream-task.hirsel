@@ -6,6 +6,7 @@ type StreamServiceInput: send {
     requests: s3.Requests,
     pool: s3.Requests,
     link_root: String,
+    home: String,
     links: StreamLinks,
     clock: Clock,
     plan: ServicePlan,
@@ -145,6 +146,10 @@ type StreamService {
     janitor_urgent_synced: bool,
     janitor_ending: bool,
     janitor_end_sent: bool,
+    // The one fork transfer's links (§12.11.12), and the helper's home prefix
+    // their roots are derived from.
+    fork: Option[ForkTransfer],
+    home: String,
     link_root: String,
     links: StreamLinks,
     clock: Clock,
@@ -181,6 +186,7 @@ fn stream_service_task(take input: StreamServiceInput) -> StreamServiceEnd waits
         requests: take requests,
         pool: take pool_requests,
         link_root: take link_root,
+        home: take home,
         links,
         clock,
         plan: take plan,
@@ -199,7 +205,7 @@ fn stream_service_task(take input: StreamServiceInput) -> StreamServiceEnd waits
     let pool = match s3.lane_pool(
         s3.attach(take pool_requests, None),
         tasks,
-        slot_count + 1,
+        slot_count + 1 + FORK_LINKS,
         plan.limits.pool_reserve,
     ) {
         Ok(take made) => take made,
@@ -262,6 +268,8 @@ fn stream_service_task(take input: StreamServiceInput) -> StreamServiceEnd waits
         janitor_urgent_synced: true,
         janitor_ending: false,
         janitor_end_sent: false,
+        fork: None,
+        home: take home,
         link_root: take link_root,
         links,
         clock,
@@ -406,6 +414,19 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, types.Failure] w
                     }
                 }
                 let _ = channel.send(answers, take outcome)
+            },
+            Ok(NewForkLinks(role, take names, take place, take code, take answers)) => {
+                let served = stream_serve_fork(mut s, role, take names, take place, take code)
+                let _ = channel.send(answers, take served)
+            },
+            Ok(EndForkLinks(take answers)) => {
+                if let Some(take running) = replace(mut s.fork, None) {
+                    let mut f = take running
+                    f.ending = true
+                    s.fork = Some(take f)
+                }
+                stream_sync_fork_links(mut s)
+                let _ = channel.send(answers, ())
             },
             Ok(EndJanitorLink(take answers)) => {
                 if option.is_some(s.janitor_link) {
@@ -1283,6 +1304,7 @@ fn stream_sync_janitor_link(mut s: StreamService) {
 
 fn stream_sync_links(mut s: StreamService) {
     stream_sync_janitor_link(mut s)
+    stream_sync_fork_links(mut s)
     for i in 0 .. list.len(s.slots) {
         stream_sync_slot_link(mut s, i)
     }
@@ -1303,5 +1325,294 @@ fn stream_end_slot_link(mut s: StreamService, slot: u64) {
     if option.is_some(s.slots[slot].link) {
         s.slots[slot].ending = true
         stream_sync_slot_link(mut s, slot)
+    }
+}
+
+// Fork links (§12.11.12): one fork transfer per host at a time, with at most
+// `FORK_LINKS` links on ordinary lanes, never the reserve. A transfer's links
+// end at the first of their worker's socket EOF, `FORK_LINK_MS` after the
+// service admits them (its own monotonic clock; never extended), the Catalog
+// connection closing (`end_fork_links`) or the helper restarting.
+pub const FORK_LINKS: u64 = 2
+
+pub const FORK_LINK_MS: u64 = 900000
+
+// A transfer's names and terms, charged to the service's fixed part.
+pub const FORK_TERMS_BYTES: u64 = 1048576
+
+const FORK_NAME_BYTES: u64 = 1024
+
+// Who a fork transfer serves: a point reader or a founder's plan of a source
+// Place, or a founder of a reserved child Place.
+pub type ForkRoleRep: cross = RepRead(u64) | RepPlan(u64) | RepFound(u64)
+
+pub type ForkLinkRefusalRep: cross = RepMalformed | RepOverlap | RepLive | RepTooLarge | RepPool
+
+type ForkTransfer {
+    place: s3.LinkId,
+    code: Option[s3.LinkId],
+    until_ns: u64,
+    ending: bool,
+    place_end_sent: bool,
+    code_end_sent: bool
+}
+
+// A canonical relative name: 1 to 1,024 bytes, no `/` at either end, and no
+// empty, `.` or `..` segment.
+fn fork_name_canonical(name: String) -> bool {
+    let b = string.as_bytes(name)
+    let n = list.len(b)
+    if n == 0 || n > FORK_NAME_BYTES {
+        return false
+    }
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == 47u8 {
+            let len = i - start
+            if len == 0 {
+                return false
+            }
+            if b[start] == 46u8 && (len == 1 || (len == 2 && b[start + 1] == 46u8)) {
+                return false
+            }
+            start = i + 1
+        }
+    }
+    true
+}
+
+fn fork_root(home: String, take tail: String) -> String {
+    let mut root = string.with_capacity(string.byte_len(home) + string.byte_len(tail))
+    string.push(mut root, home)
+    string.push(mut root, tail)
+    take root
+}
+
+fn fork_ops(take ops: List[s3.Operation]) -> s3.LinkOps {
+    s3.link_ops(ops)
+}
+
+// The terms of a fork transfer's links (G-103 §1), every root derived from the
+// helper's `home` prefix: a reader's or a plan's `place` link reads any key of
+// `home place/<source>/` and its `code` link reads only the named keys of
+// `home code/objects/`; a founder's `place` link lists `home place/<child>/`
+// and reads and conditionally writes only its planned keys. Names are sorted
+// by byte and made unique. Refuses a zero Place, an empty, non-canonical or
+// oversized name set, and a root over `stream_root`.
+pub fn fork_link_terms(
+    home: String,
+    stream_root: String,
+    role: ForkRoleRep,
+    take names: List[String],
+) -> Result[(s3.LinkTerms, Option[s3.LinkTerms]), ForkLinkRefusalRep] {
+    let (number, found) = match role {
+        RepRead(n) | RepPlan(n) => (n, false),
+        RepFound(n) => (n, true),
+    }
+    if number == 0 || list.len(names) == 0 {
+        return Error(RepMalformed)
+    }
+    if list.len(names) > s3.LINK_KEYS_MAX {
+        return Error(RepTooLarge)
+    }
+    let mut named_bytes = 0u64
+    for name in names {
+        if !fork_name_canonical(name) {
+            return Error(RepMalformed)
+        }
+        named_bytes += string.byte_len(name)
+    }
+    if named_bytes > FORK_TERMS_BYTES {
+        return Error(RepTooLarge)
+    }
+    let mut sorted = take names
+    list.sort(
+        mut sorted,
+        fn(a: String, b: String) -> Order {
+            list.compare_bytes(string.as_bytes(a), string.as_bytes(b))
+        },
+    )
+    let mut keys: List[String] = list.with_capacity(list.len(sorted))
+    for take name in take sorted {
+        let n = list.len(keys)
+        if n == 0
+            || list.compare_bytes(string.as_bytes(keys[n - 1]), string.as_bytes(name)) != Equal {
+            list.push(mut keys, take name)
+        }
+    }
+    let mut tail = string.from("place/")
+    string.push_u64(mut tail, number)
+    string.push_char(mut tail, '/')
+    let place_root = fork_root(home, take tail)
+    let code_root = fork_root(home, string.from("code/objects/"))
+    if stream_overlaps(place_root, stream_root)
+        || (!found && stream_overlaps(code_root, stream_root)) {
+        return Error(RepOverlap)
+    }
+    let reads = fork_ops([S3Fetch, S3FetchRange, S3FetchChanged, S3Head])
+    let (place_grant, code_grant) = if found {
+        let writes = fork_ops([
+            S3Fetch,
+            S3FetchRange,
+            S3FetchChanged,
+            S3Head,
+            S3PutConditional,
+            S3PutIf,
+            S3Upload,
+            S3Part,
+            S3CompleteConditional,
+            S3Abort,
+        ])
+        let grant = s3.LinkGrant(
+            root: take place_root,
+            any: fork_ops([S3ListObjects, S3ListUploads]),
+            named: writes,
+            keys: take keys,
+        )
+        let no_code: Option[s3.LinkGrant] = None
+        (take grant, take no_code)
+    } else {
+        let place = s3.LinkGrant(root: take place_root, any: reads, named: 0, keys: list.new())
+        let code = s3.LinkGrant(root: take code_root, any: 0, named: reads, keys: take keys)
+        (take place, Some(take code))
+    }
+    // A fork link never pins a lane: its requests ride ordinary lanes.
+    let place_terms = s3.LinkTerms(grants: [take place_grant], pin_ns: 0)
+    let code_terms = match take code_grant {
+        Some(take grant) => Some(s3.LinkTerms(grants: [take grant], pin_ns: 0)),
+        None => None,
+    }
+    let mut charged = s3.link_terms_bytes(place_terms)
+    if let Some(terms) = code_terms {
+        charged = match (charged, s3.link_terms_bytes(terms)) {
+            (Some(a), Some(b)) => int.checked_add(a, b),
+            _ => None,
+        }
+    }
+    match charged {
+        Some(total) if total <= FORK_TERMS_BYTES => Ok((take place_terms, take code_terms)),
+        _ => Error(RepTooLarge),
+    }
+}
+
+// Admits one fork transfer (§12.11.12): every link of it, or none. A Found
+// root over the Place prefix of a live slot is refused `Live`.
+fn stream_serve_fork(
+    mut s: StreamService,
+    role: ForkRoleRep,
+    take names: List[String],
+    take place: Socket,
+    take code: Option[Socket],
+) -> Result[(), ForkLinkRefusalRep] {
+    let found = match role {
+        RepFound(_) => true,
+        _ => false,
+    }
+    if found == option.is_some(code) {
+        return Error(RepMalformed)
+    }
+    stream_sync_links(mut s)
+    if option.is_some(s.fork) {
+        return Error(RepPool)
+    }
+    let (
+        take place_terms,
+        take code_terms,
+    ) = fork_link_terms(s.home, s.link_root, role, take names)?
+    if found {
+        let root = view place_terms.grants[0].root
+        for slot in s.slots {
+            if !stream_slot_unused(slot) && stream_overlaps(slot.link_place, root) {
+                return Error(RepLive)
+            }
+        }
+    }
+    let until_ns = int.saturating_add(
+        host.mono_ns(s.clock),
+        int.saturating_mul(FORK_LINK_MS, 1000000u64),
+    )
+    let (take place_in, take place_out) = (s.links.split)(take place)
+    let first = match (s.links.serve_link_stream)(
+        mut s.pool,
+        take place_terms,
+        take place_in,
+        take place_out,
+    ) {
+        Ok(link) => link,
+        Error(_) => return Error(RepPool),
+    }
+    let mut transfer = ForkTransfer(
+        place: first,
+        code: None,
+        until_ns,
+        ending: false,
+        place_end_sent: false,
+        code_end_sent: false,
+    )
+    let mut served = true
+    if let Some(take socket) = take code {
+        let Some(take terms) = take code_terms else {
+            fail("stream_serve_fork: a code socket without code terms")
+        }
+        let (take code_in, take code_out) = (s.links.split)(take socket)
+        match (s.links.serve_link_stream)(mut s.pool, take terms, take code_in, take code_out) {
+            Ok(link) => {
+                transfer.code = Some(link)
+            },
+            Error(_) => {
+                // The place link ends before the refusal: none is served.
+                transfer.ending = true
+                served = false
+            },
+        }
+    }
+    s.fork = Some(take transfer)
+    stream_sync_fork_links(mut s)
+    if served {
+        Ok(())
+    } else {
+        Error(RepPool)
+    }
+}
+
+// Ends both links of the transfer once either has ended or its time is up, and
+// frees the transfer once neither is open.
+fn stream_sync_fork_links(mut s: StreamService) {
+    let Some(take running) = replace(mut s.fork, None) else {
+        return
+    }
+    let mut f = take running
+    if !f.ending {
+        let code_ended = match f.code {
+            Some(link) => !s3.link_open(mut s.pool, link),
+            None => false,
+        }
+        if host.mono_ns(s.clock) >= f.until_ns || code_ended || !s3.link_open(mut s.pool, f.place) {
+            f.ending = true
+        }
+    }
+    if f.ending {
+        if !f.place_end_sent {
+            f.place_end_sent = s3.end_link(s.pool_control, f.place)
+        }
+        let mut open = !f.place_end_sent || s3.link_open(mut s.pool, f.place)
+        if let Some(link) = f.code {
+            if !f.code_end_sent {
+                f.code_end_sent = s3.end_link(s.pool_control, link)
+            }
+            open = open || !f.code_end_sent || s3.link_open(mut s.pool, link)
+        }
+        if !open {
+            return
+        }
+    }
+    s.fork = Some(take f)
+}
+
+// When the service must wake to end the fork transfer's links.
+fn stream_fork_due(s: StreamService) -> Option[u64] {
+    match s.fork {
+        Some(f) if !f.ending => Some(f.until_ns),
+        _ => None,
     }
 }
