@@ -13,7 +13,9 @@ use rustls::{
     sign::CertifiedKey,
 };
 use std::{
+    borrow::Borrow,
     collections::{HashMap, hash_map::Entry},
+    hash::{Hash, Hasher},
     io::Write,
     sync::{
         Arc, Mutex, OnceLock,
@@ -65,11 +67,60 @@ const MAX_SERVER_ALPN_CONFIGS: usize = 16;
 /// (typical P-256/Ed25519 PKCS#8 is ~64-140 B; RSA-2048 is ~1.2 KiB).
 pub const UNWRAP_CACHE_CAP: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct UnwrapKey {
     kek_designation: u64,
     blob_sha256: [u8; 32],
     uses: Box<str>,
+}
+
+#[derive(Clone, Copy)]
+struct UnwrapKeyRef<'a> {
+    kek_designation: u64,
+    blob_sha256: &'a [u8; 32],
+    uses: &'a str,
+}
+
+trait UnwrapKeyLike {
+    fn as_parts(&self) -> (u64, &[u8; 32], &str);
+}
+
+impl UnwrapKeyLike for UnwrapKey {
+    fn as_parts(&self) -> (u64, &[u8; 32], &str) {
+        (self.kek_designation, &self.blob_sha256, &self.uses)
+    }
+}
+
+impl UnwrapKeyLike for UnwrapKeyRef<'_> {
+    fn as_parts(&self) -> (u64, &[u8; 32], &str) {
+        (self.kek_designation, self.blob_sha256, self.uses)
+    }
+}
+
+impl Hash for UnwrapKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn UnwrapKeyLike + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_parts() == other.as_parts()
+    }
+}
+
+impl Eq for dyn UnwrapKeyLike + '_ {}
+
+impl Hash for dyn UnwrapKeyLike + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn UnwrapKeyLike + 'a> for UnwrapKey {
+    fn borrow(&self) -> &(dyn UnwrapKeyLike + 'a) {
+        self
+    }
 }
 
 struct UnwrapNode {
@@ -184,12 +235,12 @@ impl UnwrapLru {
         blob_sha256: [u8; 32],
         uses: &str,
     ) -> Option<(Arc<SecretBytes>, u64)> {
-        let key = UnwrapKey {
+        let key = UnwrapKeyRef {
             kek_designation,
-            blob_sha256,
-            uses: uses.into(),
+            blob_sha256: &blob_sha256,
+            uses,
         };
-        let &idx = self.by_key.get(&key)?;
+        let &idx = self.by_key.get(&key as &dyn UnwrapKeyLike)?;
         self.move_to_front(idx);
         #[expect(clippy::unwrap_used, reason = "by_key names occupied nodes")]
         let node = self.nodes[idx].as_ref().unwrap();

@@ -330,6 +330,54 @@ impl SplitMix64 {
     }
 }
 
+pub fn check_unwrap_lru_borrowed_lookup_key() {
+    use std::collections::hash_map::DefaultHasher;
+
+    let hash_value = |value: &dyn UnwrapKeyLike| {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    };
+
+    let blob = blob_hash(42);
+    let owned = UnwrapKey {
+        kek_designation: 7,
+        blob_sha256: blob,
+        uses: "tls_serve,sign".into(),
+    };
+    let borrowed = UnwrapKeyRef {
+        kek_designation: 7,
+        blob_sha256: &blob,
+        uses: "tls_serve,sign",
+    };
+    let owned_dyn: &dyn UnwrapKeyLike = owned.borrow();
+    let borrowed_dyn: &dyn UnwrapKeyLike = &borrowed;
+    assert!(owned_dyn == borrowed_dyn);
+    assert_eq!(hash_value(owned_dyn), hash_value(borrowed_dyn));
+
+    let mut owned_hasher = DefaultHasher::new();
+    owned.hash(&mut owned_hasher);
+    assert_eq!(owned_hasher.finish(), hash_value(borrowed_dyn));
+
+    let mut lru = UnwrapLru::new(4);
+    let b1 = secret_bytes(11);
+    let b2 = secret_bytes(22);
+    let _ = lru.insert(7, blob, "tls_serve".into(), b1.clone(), 101);
+    let _ = lru.insert(7, blob, "sign".into(), b2.clone(), 102);
+
+    let (hit1, id1) = lru.get(7, blob, "tls_serve").unwrap();
+    assert!(Arc::ptr_eq(&hit1, &b1));
+    assert_eq!(id1, 101);
+    let (hit2, id2) = lru.get(7, blob, "sign").unwrap();
+    assert!(Arc::ptr_eq(&hit2, &b2));
+    assert_eq!(id2, 102);
+
+    assert!(lru.get(8, blob, "tls_serve").is_none());
+    assert!(lru.get(7, blob_hash(43), "tls_serve").is_none());
+    assert!(lru.get(7, blob, "tls_serve,sign").is_none());
+    assert_lru_structure(&lru);
+}
+
 pub fn check_unwrap_lru_differential_oracle() {
     const USES: [&str; 2] = ["tls_serve", "sign"];
     const MAX_IDS: u64 = 5;

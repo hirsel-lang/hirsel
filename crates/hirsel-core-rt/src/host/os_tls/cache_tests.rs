@@ -21,6 +21,11 @@ fn tls_cache_budget_boundaries() {
 }
 
 #[test]
+fn unwrap_lru_borrowed_lookup_key() {
+    cache_checks::check_unwrap_lru_borrowed_lookup_key();
+}
+
+#[test]
 fn unwrap_lru_differential_oracle() {
     cache_checks::check_unwrap_lru_differential_oracle();
 }
