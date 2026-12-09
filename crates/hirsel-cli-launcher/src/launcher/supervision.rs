@@ -164,6 +164,7 @@ pub(super) struct ChildSupervisor {
     /// `host.places.pack_processes`: the pack host processes held across every pool.
     pub(super) pack_slots: PackSlots,
     dev_workdir: Option<PathBuf>,
+    dev_store: Option<PathBuf>,
     pub(super) dev_trace: Option<crate::dev_telemetry::Session>,
     pub(super) bucket: Option<super::seat::Credentials>,
     pub(super) flight: Option<super::flight::Recorder>,
@@ -236,6 +237,7 @@ impl ChildSupervisor {
             named_packs: Default::default(),
             pack_slots: PackSlots::new(hirsel_config_schema::host_v1::DEFAULT_PLACE_PACK_PROCESSES),
             dev_workdir: None,
+            dev_store: None,
             dev_trace: None,
             bucket: None,
             flight: None,

@@ -9,6 +9,23 @@
 use super::lemmas::{AddDef, Row, SubDef, Term, ValueFacts, upper_const};
 use super::sorted::Set;
 use super::trans::{TransScratch, close_transitivity_bitmatrix};
+use std::cell::RefCell;
+
+#[derive(Default)]
+struct ClosureScratch {
+    eq_snap: Vec<(Term, Term)>,
+    le_snap: Vec<(Term, Term)>,
+    lt_add_lt: Vec<(Term, Term)>,
+    lt_add_le: Vec<(Term, Term)>,
+    lt_from_base: Vec<Term>,
+    ranges: Vec<(Term, Term, Term)>,
+    positive: Vec<(Term, bool)>,
+    trans: TransScratch,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<ClosureScratch> = RefCell::new(ClosureScratch::default());
+}
 
 #[inline(always)]
 fn bit_hit(bits: &[u64; 4], t: Term) -> bool {
@@ -35,13 +52,28 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
         return;
     }
 
-    let mut eq_snap: Vec<(Term, Term)> = Vec::new();
-    let mut le_snap: Vec<(Term, Term)> = Vec::new();
-    let mut lt_add_lt: Vec<(Term, Term)> = Vec::new();
-    let mut lt_add_le: Vec<(Term, Term)> = Vec::new();
-    let mut ranges: Vec<(Term, Term, Term)> = Vec::new();
-    let mut positive: Vec<(Term, bool)> = Vec::new();
-    let mut trans_scratch = TransScratch::default();
+    SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => close_lemmas_with(facts, adds, subs, &mut scratch),
+        Err(_) => close_lemmas_with(facts, adds, subs, &mut ClosureScratch::default()),
+    });
+}
+
+fn close_lemmas_with(
+    facts: &mut ValueFacts,
+    adds: &[AddDef],
+    subs: &[SubDef],
+    scratch: &mut ClosureScratch,
+) {
+    let ClosureScratch {
+        eq_snap,
+        le_snap,
+        lt_add_lt,
+        lt_add_le,
+        lt_from_base,
+        ranges,
+        positive,
+        trans: trans_scratch,
+    } = scratch;
 
     // Fixed depth (3 iterations) keeps closure bounded and deterministic.
     for _ in 0..3 {
@@ -53,7 +85,7 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
             if facts.closed.eq != Some(eq_key) {
                 eq_snap.clear();
                 eq_snap.extend_from_slice(facts.eq.as_slice());
-                for &(a, b) in &eq_snap {
+                for &(a, b) in eq_snap.iter() {
                     match (facts.canon(a), facts.canon(b)) {
                         (Term::Val(v), Term::Const(k)) | (Term::Const(k), Term::Val(v)) => {
                             changed |= facts.consts.insert(v, k) != Some(k);
@@ -100,7 +132,7 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
                 let mut le_has_cval = facts.consts.overlaps(&facts.le.term_val_bits());
                 let mut lt_idx = 0usize;
                 let mut lt_stamp_sync = facts.lt.pairs.stamp();
-                for &(a, b) in &le_snap {
+                for &(a, b) in le_snap.iter() {
                     let (mut ca, mut cb) = if le_has_cval {
                         (facts.canon(a), facts.canon(b))
                     } else {
@@ -122,8 +154,16 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
                     let need_anti = if is_val_const {
                         true
                     } else if a != b {
-                        let pair = if a < b { (a, b) } else { (b, a) };
-                        !facts.eq.contains(&pair)
+                        if ca == a
+                            && cb == b
+                            && matches!((a, b), (Term::Val(_), Term::Val(_)))
+                            && !facts.le.may_contain_pair(&(b, a))
+                        {
+                            false
+                        } else {
+                            let pair = if a < b { (a, b) } else { (b, a) };
+                            !facts.eq.contains(&pair)
+                        }
                     } else {
                         false
                     };
@@ -245,7 +285,7 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
         if !facts.le.is_empty() && facts.le.len() <= 256 {
             let trans_key = [facts.le.pairs.stamp(), facts.lt.pairs.stamp()];
             if facts.closed.trans != Some(trans_key) {
-                if close_transitivity_bitmatrix(facts, &mut trans_scratch) {
+                if close_transitivity_bitmatrix(facts, trans_scratch) {
                     changed = true;
                 }
                 if [facts.le.pairs.stamp(), facts.lt.pairs.stamp()] == trans_key {
@@ -288,7 +328,7 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
                 } else {
                     None
                 };
-                changed |= step_adds(facts, adds, seeded, dirty_adds);
+                changed |= step_adds(facts, adds, seeded, dirty_adds, lt_from_base);
                 facts.closed.always_no_wrap_seeded = Some(adds_id);
                 if [
                     adds_id.0,
@@ -377,7 +417,7 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
                     let neb = facts.closed.ne_dirty_since(nc.0, nc.1)?;
                     Some((lel, ler, or4(or4(ler, or4(ltl, ltr)), neb)))
                 });
-                changed |= step_ranges(facts, &mut ranges, &mut positive, dirty_ranges);
+                changed |= step_ranges(facts, ranges, positive, dirty_ranges);
                 if [facts.range_in.stamp(), facts.consts.stamp()] == ranges_other {
                     facts.closed.ranges_delta = Some((ranges_other, le_cur, lt_cur, ne_cur));
                     if facts.le.pairs.stamp() == ranges_key[2]
@@ -404,9 +444,9 @@ fn step_adds(
     adds: &[AddDef],
     seeded: bool,
     mut dirty_adds: Option<([u64; 4], bool)>,
+    lt_from_base: &mut Vec<Term>,
 ) -> bool {
     let mut changed = false;
-    let mut lt_from_base: Vec<Term> = Vec::new();
     for add in adds {
         let r = Term::Val(add.result);
         let l = facts.canon(add.left);
@@ -451,7 +491,7 @@ fn step_adds(
                     let lt_ins = facts.lt.insert((base, r));
                     let le_ins = facts.le.insert((base, r));
                     let mut r_ins = false;
-                    for &c in &lt_from_base {
+                    for &c in lt_from_base.iter() {
                         r_ins |= facts.le.insert((r, c));
                     }
                     if lt_ins || le_ins || r_ins {

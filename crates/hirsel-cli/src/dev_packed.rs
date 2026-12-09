@@ -164,6 +164,7 @@ impl<'a> Supervisor<'a> {
             self.packed = Some(Packed::start(
                 self.options.compiler,
                 &self.directory.store.join("fleet"),
+                &self.directory.store.join("app"),
                 &self.listener,
                 crate::launcher::place_key(&self.options.name),
                 &self.options.workdir,

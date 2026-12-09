@@ -395,22 +395,22 @@ pub(super) fn spawn_child(
     bucket: Option<&super::seat::Credentials>,
     journal: Option<super::journal::SlotStreams>,
     assets: Option<OwnedFd>,
-    dev: Option<(&Path, &crate::dev_telemetry::Session)>,
+    dev: Option<(&Path, &Path, &crate::dev_telemetry::Session)>,
     #[cfg(test)] stderr: Option<&File>,
 ) -> io::Result<(StartOutcome, PreparedChild)> {
     // An edge child works in the edge's own state; a seated Place works in
     // STATE/places/<P>/<I>/; a describe or preview of a group with no Place binds no grant
     // and holds no Store, so it works in the launch's scratch and creates no group
     // directory; every other child works in its group's directory.
-    // A Place's seatless install or serving start also receives that directory as its
-    // Store, whatever path its first `Dir` names (a seated start's seat backs its Store).
+    // A Place's seatless start receives that directory as its Store; package dev hands `<store>/app`.
     // A program that is not a Place has no Store, and its runtime refuses one.
     let name = &launch.group.name;
-    let dev_workdir = dev.map(|(workdir, _)| workdir);
-    let holds_store = image.place
+    let dev_workdir = dev.map(|(workdir, _, _)| workdir);
+    let dev_store = dev.map(|(_, store, _)| store);
+    let place_store = image.place
         && image.edge.is_none()
-        && launch.seat.is_none()
         && matches!(&launch.mode, Mode::Install(..) | Mode::Serving(..));
+    let holds_store = place_store && launch.seat.is_none();
     let (workdir, shown) = match (&image.edge, launch.place, dev_workdir) {
         (None, Some(_), Some(path)) => (platform::open_cwd(path)?, path.to_owned()),
         (Some(edge), _, _) => {
@@ -534,9 +534,14 @@ pub(super) fn spawn_child(
             params.clone(),
         ));
     }
-    if holds_store {
+    let store_fd = match (place_store, dev_store, holds_store) {
+        (true, Some(path), _) => Some(platform::open_cwd(path)?),
+        (true, None, true) => Some(workdir.try_clone()?),
+        _ => None,
+    };
+    if let Some(store_fd) = store_fd {
         let slot = Application::Store;
-        slots.push((workdir.try_clone()?, slot));
+        slots.push((store_fd, slot));
         command.env(
             hirsel_core_ids::launch::STORE_ENV,
             slot.number().to_string(),
@@ -814,7 +819,7 @@ pub(super) fn spawn_child(
         slots.push((above_launch_slots(source_fd)?, target));
     }
     let serving = matches!(launch.mode, Mode::Serving(..));
-    let telemetry = if let Some((_, session)) = dev.filter(|_| serving) {
+    let telemetry = if let Some((_, _, session)) = dev.filter(|_| serving) {
         let slot = Application::Telemetry;
         crate::dev_telemetry::Reader::attach(session.clone(), &mut command, slot.number())
             .map(|(reader, fd)| {

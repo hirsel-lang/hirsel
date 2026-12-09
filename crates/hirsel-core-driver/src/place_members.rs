@@ -318,6 +318,50 @@ impl Members {
         Ok(facts)
     }
 
+    /// The facts of every unit in `units`, reusing `prior` hits and computing
+    /// unique misses in pack order across `hirsel_guard::in_order` workers.
+    pub(super) fn facts_all(
+        &mut self,
+        prior: Option<&PlaceLink>,
+        units: &BTreeMap<Identity, Unit>,
+    ) -> Result<Vec<Arc<Facts>>, NativeStop> {
+        let mut by_hash: BTreeMap<ContentHash, Arc<Facts>> = BTreeMap::new();
+        let mut misses: Vec<(
+            Option<u32>,
+            ContentHash,
+            &crate::code_admission::AdmittedModule,
+        )> = Vec::new();
+        let mut seen_miss: BTreeSet<ContentHash> = BTreeSet::new();
+        for unit in units.values() {
+            let hash = unit.code.body.hash;
+            if by_hash.contains_key(&hash) || seen_miss.contains(&hash) {
+                continue;
+            }
+            if let Some(hit) = prior.and_then(|p| p.facts.get(&hash)) {
+                by_hash.insert(hash, hit.clone());
+            } else {
+                seen_miss.insert(hash);
+                misses.push((unit.code.pack, hash, &unit.module));
+            }
+        }
+        misses.sort_by_key(|(pack, _, _)| *pack);
+        let computed = hirsel_guard::in_order(misses, |(_, hash, module)| {
+            Ok::<_, NativeStop>((hash, Arc::new(Facts::compute(&module.transient())?)))
+        })?;
+        for (hash, fact) in computed {
+            by_hash.insert(hash, fact);
+        }
+        if self.retain {
+            for (&hash, fact) in &by_hash {
+                self.facts.insert(hash, fact.clone());
+            }
+        }
+        Ok(units
+            .values()
+            .map(|unit| by_hash[&unit.code.body.hash].clone())
+            .collect())
+    }
+
     /// The view contracts of `units`. They are a function of the units that
     /// define a view, so an equal set of those keeps the previous contracts.
     pub(super) fn contracts(
@@ -456,79 +500,72 @@ impl Members {
             source.clear_pack_cache();
             crate::working_sets::release_unused_pages();
         }
-        // A batch shares the cached pack until its final emitter returns.
-        let mut misses = misses.into_iter().peekable();
-        let mut emitted_count = 0;
-        while let Some(first) = misses.next() {
-            let pack = first.4.pack();
-            let mut batch = vec![first];
-            while let Some(next) = misses.next_if(|next| next.4.pack() == pack) {
-                batch.push(next);
-            }
-            let emitted = hirsel_guard::in_order(
-                batch,
-                |(index, key, optimized, identity, pending, imports)| {
-                    let _phase = crate::meter::trace::span("Place unit emit");
-                    let mut required = place_objects::Required::new(&cleanups, optimized);
-                    let (mut module, annex, code) = pending.into_parts()?;
-                    let added = bind_module(&mut module, &annex, Some(&identity.symbol()));
-                    let sites = binding::Bound::of(&annex, Some(added));
-                    drop(annex);
-                    let symbols = module.link_symbols();
-                    let object = hirsel_guard::with_memory_context(
-                        format!("emitting Place member {}", identity.definition),
-                        || {
-                            crate::native::emit_bound(
-                                Cow::Owned(module),
-                                (symbols, &imports),
-                                options,
-                                code.body.hash,
-                                &identity,
-                                &mut required,
-                                None,
-                            )
-                        },
-                    )
-                    .map_err(|message| NativeStop::Emit {
-                        definition: identity.definition.clone(),
-                        message,
-                    })?;
-                    let written = place_objects::write(
-                        store,
-                        key,
-                        &object.bytes,
-                        &required.definitions,
-                        sites.anchored.clone(),
-                    )?;
-                    let large = object.bytes.len() >= 1 << 20;
-                    let member = match written {
-                        Some(bare) => {
-                            drop(object);
-                            PlaceMember::Blob(bare)
-                        }
-                        None => PlaceMember::Loaded(
-                            cleanups
-                                .reads
-                                .decode_backed(object.bytes)
-                                .map_err(NativeStop::Module)?,
-                        ),
-                    };
-                    if large {
-                        crate::working_sets::release_unused_pages();
+        // Emit misses in pack order on one pool so small packs do not serialize
+        // workers behind per-pack barriers; `BodySource` caches one active pack
+        // per worker.
+        let emitted = hirsel_guard::in_order(
+            misses,
+            |(index, key, optimized, identity, pending, imports)| {
+                let _phase = crate::meter::trace::span("Place unit emit");
+                let mut required = place_objects::Required::new(&cleanups, optimized);
+                let (mut module, annex, code) = pending.into_parts()?;
+                let added = bind_module(&mut module, &annex, Some(&identity.symbol()));
+                let sites = binding::Bound::of(&annex, Some(added));
+                drop(annex);
+                let symbols = module.link_symbols();
+                let object = hirsel_guard::with_memory_context(
+                    format!("emitting Place member {}", identity.definition),
+                    || {
+                        crate::native::emit_bound(
+                            Cow::Owned(module),
+                            (symbols, &imports),
+                            options,
+                            code.body.hash,
+                            &identity,
+                            &mut required,
+                            None,
+                        )
+                    },
+                )
+                .map_err(|message| NativeStop::Emit {
+                    definition: identity.definition.clone(),
+                    message,
+                })?;
+                let written = place_objects::write(
+                    store,
+                    key,
+                    &object.bytes,
+                    &required.definitions,
+                    sites.anchored.clone(),
+                )?;
+                let large = object.bytes.len() >= 1 << 20;
+                let member = match written {
+                    Some(bare) => {
+                        drop(object);
+                        PlaceMember::Blob(bare)
                     }
-                    let product = UnitProduct {
-                        annex: code.annex.hash,
-                        member,
-                        sites: Arc::new(sites),
-                        definitions: held_place(required.definitions),
-                    };
-                    Ok::<_, NativeStop>((index, product))
-                },
-            )?;
-            emitted_count += emitted.len();
-            for (index, product) in emitted {
-                placed[index].as_mut().expect("prepared miss").3 = Some(product);
-            }
+                    None => PlaceMember::Loaded(
+                        cleanups
+                            .reads
+                            .decode_backed(object.bytes)
+                            .map_err(NativeStop::Module)?,
+                    ),
+                };
+                if large {
+                    crate::working_sets::release_unused_pages();
+                }
+                let product = UnitProduct {
+                    annex: code.annex.hash,
+                    member,
+                    sites: Arc::new(sites),
+                    definitions: held_place(required.definitions),
+                };
+                Ok::<_, NativeStop>((index, product))
+            },
+        )?;
+        let emitted_count = emitted.len();
+        for (index, product) in emitted {
+            placed[index].as_mut().expect("prepared miss").3 = Some(product);
         }
         drop(cleanups);
         if let Some(source) = published {

@@ -77,10 +77,12 @@ impl Module {
 
     /// Merge equal signature and pointee rows in first-occurrence order and rewrite every
     /// reference in the module's rows, statics, pointees, signatures, functions and bodies.
-    pub fn intern(&mut self) {
+    /// Returns whether any signature or pointee table entry was merged or renumbered.
+    pub fn intern(&mut self) -> bool {
         if self.signatures.len() <= 1 && self.pointees.len() <= 1 {
-            return;
+            return false;
         }
+        let mut any_changed = false;
         loop {
             let mut sig_map: HashMap<Signature, SigId> =
                 HashMap::with_capacity(self.signatures.len());
@@ -125,6 +127,7 @@ impl Module {
             if !changed {
                 break;
             }
+            any_changed = true;
             let mut remap = TableRemap {
                 sigs: &sig_remap,
                 pts: &pt_remap,
@@ -179,5 +182,6 @@ impl Module {
                 }
             }
         }
+        any_changed
     }
 }

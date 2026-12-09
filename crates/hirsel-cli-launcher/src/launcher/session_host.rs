@@ -3,18 +3,58 @@ use super::{
     AwakeWhy, ChildAnswer, ChildFill, ClaimClass, CutoverAnswer, Handed, HostCommand, HostReply,
     InstallRefusal, Origin, PlaceReady, Reader, ResolvedRoom, Wire, Writer, malformed,
 };
-use super::{ChildCall, ClassCountKey, HubCall, HubTicket, OwnerStamp, PinResult};
+use super::{
+    ChildCall, ClassCountKey, CountWant, HubCall, HubTicket, OwnerStamp, PinResult, RegistryCount,
+};
 use std::io;
 
-fn put_counts(w: &mut Writer, counts: &[u32]) {
-    w.len(counts.len());
-    for count in counts {
-        w.u32(*count);
+fn put_count_wants(w: &mut Writer, wants: &[CountWant]) {
+    w.len(wants.len());
+    for want in wants {
+        match *want {
+            CountWant::Children(n) => {
+                w.u32(0);
+                w.u32(n);
+            }
+            CountWant::Vacant => w.u32(1),
+            CountWant::PoolsAtMost(n) => {
+                w.u32(2);
+                w.u32(n);
+            }
+        }
     }
 }
 
-fn get_counts(r: &mut Reader<'_>) -> io::Result<Vec<u32>> {
-    (0..r.count(4)?).map(|_| r.u32()).collect()
+fn get_count_wants(r: &mut Reader<'_>) -> io::Result<Vec<CountWant>> {
+    (0..r.count(4)?)
+        .map(|_| match r.u32()? {
+            0 => Ok(CountWant::Children(r.u32()?)),
+            1 => Ok(CountWant::Vacant),
+            2 => Ok(CountWant::PoolsAtMost(r.u32()?)),
+            _ => Err(malformed("count want tag")),
+        })
+        .collect()
+}
+
+fn put_registry_counts(w: &mut Writer, counts: &[RegistryCount]) {
+    w.len(counts.len());
+    for count in counts {
+        w.u32(count.live);
+        w.u32(count.owed);
+        w.u32(count.pools);
+    }
+}
+
+fn get_registry_counts(r: &mut Reader<'_>) -> io::Result<Vec<RegistryCount>> {
+    (0..r.count(12)?)
+        .map(|_| {
+            Ok(RegistryCount {
+                live: r.u32()?,
+                owed: r.u32()?,
+                pools: r.u32()?,
+            })
+        })
+        .collect()
 }
 
 pub(in crate::launcher) use hirsel_core_ids::launch::exchange::valid_reply as valid_hub_reply;
@@ -335,7 +375,7 @@ impl Wire for HostCommand {
                     w.bytes(&key.tag);
                     w.bytes(&key.fence);
                 }
-                w.option(expected, |w, v| put_counts(w, v));
+                w.option(expected, |w, v| put_count_wants(w, v));
             }
             Self::RegistryCountsRelease(ask) => {
                 w.u32(21);
@@ -460,7 +500,7 @@ impl Wire for HostCommand {
                         })
                     })
                     .collect::<io::Result<_>>()?;
-                Self::RegistryCounts(ask, keys, r.option(get_counts)?)
+                Self::RegistryCounts(ask, keys, r.option(get_count_wants)?)
             }
             21 => Self::RegistryCountsRelease(r.bytes()?),
             22 => Self::HubCall(HubCall::get(r)?),
@@ -734,7 +774,7 @@ impl Wire for HostReply {
                 w.u32(29);
                 w.bytes(ask);
                 w.option(found, |w, (counts, fenced)| {
-                    put_counts(w, counts);
+                    put_registry_counts(w, counts);
                     w.bool(*fenced);
                 });
             }
@@ -883,7 +923,10 @@ impl Wire for HostReply {
                 };
                 Self::ForkSettled(attempt, round, outcome)
             }
-            29 => Self::RegistryCounts(r.bytes()?, r.option(|r| Ok((get_counts(r)?, r.bool()?)))?),
+            29 => Self::RegistryCounts(
+                r.bytes()?,
+                r.option(|r| Ok((get_registry_counts(r)?, r.bool()?)))?,
+            ),
             30 => {
                 let ticket = HubTicket::get(r)?;
                 let reply = r.slice()?;

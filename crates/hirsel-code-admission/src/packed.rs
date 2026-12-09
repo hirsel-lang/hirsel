@@ -187,6 +187,7 @@ pub(super) fn stream_verify_bodies(
         slots[idx] = Some(summary);
     }
 
+    let mut pending_packs = Vec::new();
     for (pack_ref, members) in recipe.packs.iter().zip(by_pack) {
         budget.check().map_err(|e| {
             AdmissionError::from(e).with_limit_context(
@@ -215,6 +216,34 @@ pub(super) fn stream_verify_bodies(
         {
             continue;
         }
+        pending_packs.push((pack_ref, members, table));
+    }
+
+    let remaining = parallel::verify_packs(
+        root,
+        recipe,
+        pending_packs,
+        budget,
+        frames,
+        verify_core,
+        prepared,
+        &mut supports_tag,
+        &mut seen_tags,
+        first_engine_err,
+        first_wf_err,
+        entry_candidate,
+        &mut slots,
+        &mut *load,
+    )?;
+
+    for (pack_ref, members, table) in remaining {
+        budget.check().map_err(|e| {
+            AdmissionError::from(e).with_limit_context(
+                Some(root),
+                Some(ObjectKind::Body),
+                Some(pack_ref.hash),
+            )
+        })?;
         hirsel_meter::trace::count("admission packs decoded", 1);
         hirsel_meter::trace::count("admission pairs decoded", members.len() as u64);
         let chunk_scratch = budget.scratch();

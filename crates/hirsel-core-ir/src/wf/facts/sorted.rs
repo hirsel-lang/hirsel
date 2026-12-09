@@ -46,16 +46,16 @@ pub(super) fn mix64(mut x: u64) -> u64 {
 }
 
 #[inline(always)]
-fn bloom_mask(h: u64) -> u64 {
-    (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
+fn bloom_masks(h: u64) -> (u64, u64) {
+    (1u64 << (h & 63), 1u64 << ((h >> 6) & 63))
 }
 
-/// A set of `T` in ascending order, with an inline 64-bit Bloom filter for
+/// A set of `T` in ascending order, with an inline 128-bit Bloom filter for
 /// fast negative `contains` probes.
 #[derive(Clone, Debug)]
 pub(super) struct Set<T> {
     items: Vec<T>,
-    bloom: u64,
+    bloom: [u64; 2],
     stamp: u64,
 }
 
@@ -63,7 +63,7 @@ impl<T> Default for Set<T> {
     fn default() -> Self {
         Set {
             items: Vec::new(),
-            bloom: 0,
+            bloom: [0; 2],
             stamp: 0,
         }
     }
@@ -78,14 +78,25 @@ impl<T: PartialEq> PartialEq for Set<T> {
 impl<T: Eq> Eq for Set<T> {}
 
 impl<T: Ord + Copy + KeyHash> Set<T> {
+    #[inline(always)]
+    fn bloom_hit(&self, (m0, m1): (u64, u64)) -> bool {
+        (self.bloom[0] & m0) != 0 && (self.bloom[1] & m1) != 0
+    }
+
+    #[inline(always)]
+    fn bloom_set(&mut self, (m0, m1): (u64, u64)) {
+        self.bloom[0] |= m0;
+        self.bloom[1] |= m1;
+    }
+
     #[inline]
     pub(super) fn insert(&mut self, x: T) -> bool {
-        let m = bloom_mask(x.key_hash());
-        if (self.bloom & m) != m {
+        let m = bloom_masks(x.key_hash());
+        if !self.bloom_hit(m) {
             // Definitely not present; still find sorted insertion point.
             let i = self.items.partition_point(|y| *y < x);
             self.items.insert(i, x);
-            self.bloom |= m;
+            self.bloom_set(m);
             self.stamp = fresh();
             return true;
         }
@@ -93,17 +104,25 @@ impl<T: Ord + Copy + KeyHash> Set<T> {
             Ok(_) => false,
             Err(i) => {
                 self.items.insert(i, x);
-                self.bloom |= m;
+                self.bloom_set(m);
                 self.stamp = fresh();
                 true
             }
         }
     }
 
+    /// Insert `x` known not to be present in `self`, skipping the equality
+    /// binary search and bloom probe.
+    #[inline]
+    pub(super) fn insert_disjoint(&mut self, x: T) {
+        let i = self.items.partition_point(|y| *y < x);
+        self.insert_at(i, x);
+    }
+
     #[inline(always)]
     pub(super) fn contains(&self, x: &T) -> bool {
-        let m = bloom_mask(x.key_hash());
-        if (self.bloom & m) != m {
+        let m = bloom_masks(x.key_hash());
+        if !self.bloom_hit(m) {
             return false;
         }
         self.items.binary_search(x).is_ok()
@@ -123,9 +142,11 @@ impl<T: Ord + Copy + KeyHash> Set<T> {
     }
 
     fn rebuild_bloom(&mut self) {
-        let mut b = 0u64;
+        let mut b = [0u64; 2];
         for x in &self.items {
-            b |= bloom_mask(x.key_hash());
+            let (m0, m1) = bloom_masks(x.key_hash());
+            b[0] |= m0;
+            b[1] |= m1;
         }
         self.bloom = b;
     }
@@ -147,7 +168,7 @@ impl<T: Ord + Copy + KeyHash> Set<T> {
         }
         if other.items.is_empty() {
             self.items.clear();
-            self.bloom = 0;
+            self.bloom = [0; 2];
             self.stamp = fresh();
             return true;
         }
@@ -193,7 +214,7 @@ impl<T: Ord + Copy + KeyHash> Set<T> {
         let old_len = self.items.len();
         let add_len = add.len();
         for &x in add {
-            self.bloom |= bloom_mask(x.key_hash());
+            self.bloom_set(bloom_masks(x.key_hash()));
         }
         self.items.reserve(add_len);
         let new_len = old_len + add_len;
@@ -261,7 +282,7 @@ impl<T: Ord + Copy + KeyHash> Set<T> {
         debug_assert!(i == 0 || self.items[i - 1] < x);
         debug_assert!(i == self.items.len() || x < self.items[i]);
         self.items.insert(i, x);
-        self.bloom |= bloom_mask(x.key_hash());
+        self.bloom_set(bloom_masks(x.key_hash()));
         self.stamp = fresh();
     }
 
@@ -612,7 +633,7 @@ impl Rel {
     }
 
     #[inline(always)]
-    fn may_contain_pair(&self, pair: &(Term, Term)) -> bool {
+    pub(super) fn may_contain_pair(&self, pair: &(Term, Term)) -> bool {
         if !Self::has_term_bit(&self.left_bits, pair.0)
             || !Self::has_term_bit(&self.right_bits, pair.1)
         {
@@ -724,13 +745,19 @@ impl Rel {
 
     #[inline]
     pub(super) fn insert(&mut self, (a, b): (Term, Term)) -> bool {
-        let new = self.pairs.insert((a, b));
-        if new {
-            self.flipped.insert((b, a));
-            self.set_pair_bits(&(a, b));
-            self.record_insert(&(a, b));
-        }
-        new
+        let idx = if !self.may_contain_pair(&(a, b)) {
+            self.pairs.as_slice().partition_point(|p| *p < (a, b))
+        } else {
+            match self.pairs.as_slice().binary_search(&(a, b)) {
+                Ok(_) => return false,
+                Err(i) => i,
+            }
+        };
+        self.pairs.insert_at(idx, (a, b));
+        self.flipped.insert_disjoint((b, a));
+        self.set_pair_bits(&(a, b));
+        self.record_insert(&(a, b));
+        true
     }
 
     #[inline(always)]
@@ -838,7 +865,7 @@ impl Rel {
             Ok(_) => false,
             Err(j) => {
                 self.pairs.insert_at(r.span.start + j, (a, c));
-                self.flipped.insert((c, a));
+                self.flipped.insert_disjoint((c, a));
                 self.set_pair_bits(&(a, c));
                 self.record_insert(&(a, c));
                 r.span.end += 1;

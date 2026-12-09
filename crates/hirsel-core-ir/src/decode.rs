@@ -219,22 +219,27 @@ impl<'b> Debit<'b> {
         }
     }
 
-    /// Local admission can distribute body work when only nesting is limited.
-    /// A finite attempt shares its original debit serially so the first refusal
-    /// keeps its exact cumulative usage and deadline.
+    /// Local admission can distribute body work when members, slots and deadline
+    /// are unbounded (live bytes and nesting may still be bounded, with each
+    /// worker's share reserved from the shared budget and serial fallback on
+    /// `DecodeLimit::Bytes`). A finite members/slots/deadline attempt shares its
+    /// original debit serially so the first refusal keeps its exact cumulative
+    /// usage and deadline.
     pub fn local_worker_limits(&self, bytes: usize) -> Option<DecodeLimits> {
         let b = self.budget;
-        (b.limit_bytes == usize::MAX
-            && b.limit_members == usize::MAX
-            && b.limit_slots == usize::MAX
-            && b.deadline.is_none())
-        .then_some(DecodeLimits {
-            bytes,
-            members: b.members.get(),
-            slots: b.slots.get(),
-            depth: b.depth,
-            deadline: None,
-        })
+        (b.limit_members == usize::MAX && b.limit_slots == usize::MAX && b.deadline.is_none())
+            .then_some(DecodeLimits {
+                bytes: bytes.min(b.bytes.get()),
+                members: b.members.get(),
+                slots: b.slots.get(),
+                depth: b.depth,
+                deadline: None,
+            })
+    }
+
+    /// Remaining byte allowance on the shared budget.
+    pub fn remaining_bytes(&self) -> usize {
+        self.budget.bytes.get()
     }
 
     /// Keep `other`'s bytes for as long as this payer.

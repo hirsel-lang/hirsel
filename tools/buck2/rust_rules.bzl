@@ -549,8 +549,6 @@ def _rust_test_impl(ctx):
         # (leaf_timeouts.bzl); a leaf past it is killed with its process tree and exits 124.
         "HIRSEL_TEST_LEAF_SUPERVISOR": cmd_args(ctx.attrs._test_supervisor),
         "HIRSEL_TEST_TIMEOUT_S": str(LEAF_TIMEOUTS_S.get(ctx.label.name, LEAF_TIMEOUT_DEFAULT_S)),
-        # The same effective request as the executor, including focus mode.
-        "HIRSEL_TEST_CPUS": ctx.attrs.request[0],
         # A pool worker's action supervisor can attribute a test run's CPU to
         # these Bazel test variables. They are stable per
         # target and shard, as they are part of the action key.
@@ -582,6 +580,10 @@ def _rust_test_impl(ctx):
         env[name] = cmd_args(file)
     if ctx.attrs.pool:
         env["HIRSEL_TEST_POOL"] = "1"
+        # The same effective request as the executor, including focus mode.
+        # Host-only targets are never measured on the pool and use the launcher's
+        # host CPU fallback (min(nproc, 4)) unless extra_env pins HIRSEL_JOBS.
+        env["HIRSEL_TEST_CPUS"] = ctx.attrs.request[0]
         env["HIRSEL_TEST_REPORTER"] = cmd_args(ctx.attrs._test_reporter)
     env["HIRSEL_TEST_ACTION_ENV"] = " ".join(sorted(env.keys()))
     env["HIRSEL_DEPOT_INPUTS"] = cmd_args(ctx.actions.write_json("depot-inputs.json", inputs))

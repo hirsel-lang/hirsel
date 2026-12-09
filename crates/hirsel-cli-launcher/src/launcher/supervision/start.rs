@@ -384,7 +384,11 @@ impl ChildSupervisor {
                     self.bucket.as_ref(),
                     journal,
                     assets,
-                    self.dev_workdir.as_deref().zip(self.dev_trace.as_ref()),
+                    self.dev_workdir
+                        .as_deref()
+                        .zip(self.dev_store.as_deref())
+                        .zip(self.dev_trace.as_ref())
+                        .map(|((workdir, store), trace)| (workdir, store, trace)),
                     #[cfg(test)]
                     self.stderr.as_ref(),
                 )

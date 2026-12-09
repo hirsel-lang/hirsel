@@ -1,6 +1,6 @@
 use super::{
-    CallExecution, CallScope, ChildCall, ClassCountKey, HostCommand, HostReply, HubCall, HubTicket,
-    OwnerStamp, PinResult, Wire, hex,
+    CallExecution, CallScope, ChildCall, ClassCountKey, CountWant, HostCommand, HostReply, HubCall,
+    HubTicket, OwnerStamp, PinResult, RegistryCount, Wire, hex,
 };
 
 #[test]
@@ -38,9 +38,13 @@ fn hub_lifecycle_literal_frames() {
                     tag: vec![1, 2, 3, 4, 5],
                     fence: vec![6],
                 }],
-                Some(vec![7]),
+                Some(vec![
+                    CountWant::Children(7),
+                    CountWant::Vacant,
+                    CountWant::PoolsAtMost(3),
+                ]),
             ),
-            "1400000000000000010000000500000001020304050100000006010000000100000007000000",
+            "140000000000000001000000050000000102030405010000000601000000030000000000000007000000010000000200000003000000",
         ),
         (
             HostCommand::RegistryCountsRelease(vec![1]),
@@ -59,8 +63,18 @@ fn hub_lifecycle_literal_frames() {
             "1e000000000102030405060708090a0b0c0d0e0f11000000000000000100000018",
         ),
         (
-            HostReply::RegistryCounts(vec![], Some((vec![7], true))),
-            "1d0000000000000001000000010000000700000001",
+            HostReply::RegistryCounts(
+                vec![],
+                Some((
+                    vec![RegistryCount {
+                        live: 7,
+                        owed: 2,
+                        pools: 3,
+                    }],
+                    true,
+                )),
+            ),
+            "1d00000000000000010000000100000007000000020000000300000001",
         ),
     ] {
         let bytes = hex(literal);

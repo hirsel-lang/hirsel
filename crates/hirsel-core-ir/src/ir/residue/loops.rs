@@ -820,12 +820,13 @@ fn install(m: &mut Module, b: &mut Body, entry: usize, p: &Placement, v: Version
     }
 }
 
-fn insert(m: &mut Module, b: &mut Body) {
+fn insert(m: &mut Module, b: &mut Body) -> bool {
     let constants = failure::constants(b);
     let locals = body::isolated_locals(b);
     let membership = headers(b);
     let catalog = Counted::catalog(b, &constants, &locals, &membership);
     let mut covered = BTreeSet::new();
+    let mut changed = false;
     for header in 0..membership.len() {
         let Some(t) = Triangle::find(b, header, &constants, &locals, &membership, &catalog) else {
             continue;
@@ -842,6 +843,7 @@ fn insert(m: &mut Module, b: &mut Body) {
         };
         covered.insert(t.child);
         install(m, b, entry, &p, v);
+        changed = true;
     }
     let mut candidates: Vec<_> = catalog.into_values().collect();
     candidates.sort_by_key(|q| (membership[q.header].len(), q.header));
@@ -868,7 +870,9 @@ fn insert(m: &mut Module, b: &mut Body) {
         if let Some(prefix) = prefix {
             prefix.emit(m, b, &p, granted);
         }
+        changed = true;
     }
+    changed
 }
 
 /// Version counted loops only after call-context specialization has chosen
@@ -879,14 +883,15 @@ pub fn version(m: &mut Module) {
 
 /// [`version`] for a separately emitted unit and its resolved view imports.
 pub fn version_unit(m: &mut Module, imported: &crate::extent::ViewImports) {
-    if m.coverage.is_none() {
-        insert_all(m);
+    let changed = m.coverage.is_none() && insert_all(m);
+    if changed {
+        super::planner::checked("version", || wf::specialized_unit(m, imported));
     }
-    super::planner::checked("version", || wf::specialized_unit(m, imported));
 }
 
-fn insert_all(m: &mut Module) {
-    let recipes = hirsel_core_layout::compute(&m.types).unwrap_or_default();
+fn insert_all(m: &mut Module) -> bool {
+    let mut recipes = None;
+    let mut any_changed = false;
     for i in 0..m.functions.len() {
         if !m.functions[i]
             .body
@@ -898,14 +903,21 @@ fn insert_all(m: &mut Module) {
         let sig_id = m.functions[i].signature;
         let orig = m.functions[i].body.take().unwrap();
         let mut body = orig.clone();
-        insert(m, &mut body);
+        if !insert(m, &mut body) {
+            m.functions[i].body = Some(orig);
+            continue;
+        }
+        let recipes = recipes
+            .get_or_insert_with(|| hirsel_core_layout::compute(&m.types).unwrap_or_default());
         let sig = &m.signatures[sig_id.index()];
-        if wf::facts::check_body_facts(m, sig, &body, &recipes).is_err() {
+        if wf::facts::check_body_facts(m, sig, &body, recipes).is_err() {
             m.functions[i].body = Some(orig);
         } else {
             m.functions[i].body = Some(body);
+            any_changed = true;
         }
     }
+    any_changed
 }
 
 pub(crate) fn has_window(b: &Body) -> bool {

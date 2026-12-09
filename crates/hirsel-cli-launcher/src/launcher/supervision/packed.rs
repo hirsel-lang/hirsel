@@ -110,6 +110,9 @@ pub(super) struct PackConfig {
     memory_limit: u64,
     cwd: PathBuf,
     protected: hirsel_rt_host::os::launcher_paths::LauncherPaths,
+    /// Dev's per-store app directory (`<store>/app`), substituting for a Place's
+    /// first `Dir` grant so a manifest's `Dir(".")` does not cover `<store>/fleet`.
+    dev_store: Option<OwnedFd>,
     /// Dev's working directory, which its Place runs in instead of a group directory.
     dev_workdir: Option<(OwnedFd, PathBuf)>,
     sinks: Option<Sinks>,
@@ -241,6 +244,7 @@ impl PackConfig {
             ),
             cwd,
             protected,
+            dev_store: None,
             dev_workdir: None,
             sinks,
         }
@@ -403,11 +407,11 @@ impl PackHost {
                 groups.path(&launch.group.name)?,
             ),
         };
-        let store = launch
-            .seat
-            .is_none()
-            .then(|| workdir.try_clone())
-            .transpose()?;
+        let store = match &self.config.dev_store {
+            Some(dev) => Some(dev.try_clone()?),
+            None if launch.seat.is_none() => Some(workdir.try_clone()?),
+            None => None,
+        };
         crate::child_env::make_xdg_bases(workdir.as_fd(), &shown)?;
         let (ours, theirs) = UnixStream::pair()?;
         let (front, place) = UnixStream::pair()?;
@@ -565,6 +569,7 @@ impl ChildSupervisor {
         program: PathBuf,
         cwd: PathBuf,
         workdir: &Path,
+        app_dir: &Path,
     ) -> io::Result<()> {
         // Dev sets no `host.max_places`: its pack host keeps a helper's default limit.
         let mut pack = PackConfig::new(
@@ -576,8 +581,10 @@ impl ChildSupervisor {
             self.sinks.clone(),
             self.protected.clone(),
         );
+        pack.dev_store = Some(crate::host::spawn::open_cwd(app_dir)?);
         pack.dev_workdir = Some((crate::host::spawn::open_cwd(workdir)?, workdir.to_owned()));
         self.dev_workdir = Some(workdir.to_owned());
+        self.dev_store = Some(app_dir.to_owned());
         self.pack_config = Some(std::sync::Arc::new(pack));
         Ok(())
     }

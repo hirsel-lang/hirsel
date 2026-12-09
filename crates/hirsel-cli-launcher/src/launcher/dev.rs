@@ -543,6 +543,7 @@ impl Packed {
     pub fn start(
         compiler: hirsel_core_ids::CompilerIdentity,
         state: &Path,
+        app_dir: &Path,
         listener: &TcpListener,
         key: Option<&str>,
         workdir: &Path,
@@ -583,7 +584,7 @@ impl Packed {
             .map_err(|error| io::Error::other(error.to_string()))?;
         launcher
             .supervisor
-            .supervise_dev_pack_host(pack_host, state.clone(), workdir)?;
+            .supervise_dev_pack_host(pack_host, state.clone(), workdir, app_dir)?;
         launcher.supervisor.dev_trace = Some(telemetry);
         launcher.start_package_catalog(compiler, &state, program, listener, key)?;
         let address = listener.local_addr()?.to_string();

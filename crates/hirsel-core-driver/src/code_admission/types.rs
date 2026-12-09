@@ -7,7 +7,7 @@ use hirsel_core_ir::decode::Debit;
 use hirsel_core_ir::normal::PackedClosure;
 use hirsel_core_ir::release_recipe::{BodyRef, ObjectRef};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
 };
@@ -16,7 +16,7 @@ type PackSlot = Mutex<Option<Arc<PackedClosure>>>;
 
 #[derive(Default)]
 struct BodyPackCache {
-    recent: Option<(u32, Arc<PackSlot>)>,
+    recent: VecDeque<(u32, Arc<PackSlot>)>,
     slots: BTreeMap<u32, Weak<PackSlot>>,
     #[cfg(test)]
     loads: Vec<u32>,
@@ -24,10 +24,11 @@ struct BodyPackCache {
 
 impl BodyPackCache {
     fn slot(&mut self, index: u32) -> Arc<PackSlot> {
-        if let Some((cached, slot)) = &self.recent
-            && *cached == index
-        {
-            return Arc::clone(slot);
+        if let Some(pos) = self.recent.iter().position(|(cached, _)| *cached == index) {
+            let entry = self.recent.remove(pos).expect("found cached pack");
+            let slot = Arc::clone(&entry.1);
+            self.recent.push_back(entry);
+            return slot;
         }
         let slot = if let Some(slot) = self.slots.get(&index).and_then(Weak::upgrade) {
             slot
@@ -37,9 +38,13 @@ impl BodyPackCache {
             self.slots.insert(index, Arc::downgrade(&slot));
             slot
         };
-        // The cache keeps one pack. In-flight readers also keep their slots
-        // until they can take the shared result, even after an eviction.
-        self.recent = Some((index, Arc::clone(&slot)));
+        // Keep up to one active pack per worker (capped at 4) so adjacent
+        // workers crossing pack boundaries do not evict each other's pack.
+        let cap = hirsel_guard::jobs().clamp(1, 4);
+        while self.recent.len() >= cap {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((index, Arc::clone(&slot)));
         slot
     }
 }
@@ -203,7 +208,7 @@ impl BodySource {
     }
 
     pub(crate) fn clear_pack_cache(&self) {
-        self.pack_cache.lock().unwrap().recent = None;
+        self.pack_cache.lock().unwrap().recent.clear();
     }
 
     pub(crate) fn release_request_packs(&self) {

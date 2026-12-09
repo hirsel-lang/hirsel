@@ -277,11 +277,13 @@ pub fn specialize_unit(m: &mut Module, imported: &crate::extent::ViewImports) {
     checked("specialize_unit input", || {
         wf::specialized_unit(m, imported)
     });
-    plan(m, None);
-    m.intern();
-    checked("specialize_unit output", || {
-        wf::specialized_unit(m, imported)
-    });
+    let edited = plan(m, None);
+    let interned = m.intern();
+    if edited || interned {
+        checked("specialize_unit output", || {
+            wf::specialized_unit(m, imported)
+        });
+    }
 }
 
 /// Producer law for the residue passes: a well-formed module stays well
@@ -296,7 +298,7 @@ pub(super) fn checked(pass: &str, verify: impl FnOnce() -> Result<(), String>) {
     }
 }
 
-fn plan(m: &mut Module, roots: Option<&[FuncId]>) {
+fn plan(m: &mut Module, roots: Option<&[FuncId]>) -> bool {
     let recipes = hirsel_core_layout::compute(&m.types).unwrap_or_default();
     let mut edits = BTreeMap::<FuncId, BTreeMap<usize, Rewrite>>::new();
     bodies(m, roots, |id, f, returns| {
@@ -312,6 +314,7 @@ fn plan(m: &mut Module, roots: Option<&[FuncId]>) {
         })
     })
     .unwrap_or_else(|never| match never {});
+    let mut changed = false;
     for (id, changes) in edits {
         let sig_id = m.functions[id.index()].signature;
         let orig = m.functions[id.index()].body.as_ref().unwrap().clone();
@@ -320,6 +323,9 @@ fn plan(m: &mut Module, roots: Option<&[FuncId]>) {
         let body = m.functions[id.index()].body.as_ref().unwrap();
         if wf::facts::check_body_facts(m, sig, body, &recipes).is_err() {
             m.functions[id.index()].body = Some(orig);
+        } else {
+            changed = true;
         }
     }
+    changed
 }

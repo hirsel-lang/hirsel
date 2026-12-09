@@ -75,6 +75,8 @@ pub(super) struct ValueFacts {
     pub(super) le: Rel,
     pub(super) eq: Set<(Term, Term)>,
     pub(super) ne: Set<(Term, Term)>,
+    /// 256-bit superset of every `Term` appearing as an endpoint in `ne`.
+    ne_term_bits: [u64; 4],
     pub(super) non_null: BTreeSet<u32>,
     /// Allocated capacity/byte bound of a storage pointer value (`Inst::Alloc` / `StaticString`).
     pub(super) alloc_bound: BTreeMap<u32, Term>,
@@ -261,6 +263,10 @@ impl ValueFacts {
         if a != b && !(matches!(a, Term::Const(_)) && matches!(b, Term::Const(_))) {
             let pair = if a < b { (a, b) } else { (b, a) };
             if self.ne.insert(pair) {
+                let b0 = pair.0.term_bit();
+                let b1 = pair.1.term_bit();
+                self.ne_term_bits[b0 >> 6] |= 1u64 << (b0 & 63);
+                self.ne_term_bits[b1 >> 6] |= 1u64 << (b1 & 63);
                 self.closed.record_ne(pair.0, pair.1);
                 if let Some(ref mut key) = self.closed.all {
                     let unreferenced = |t: Term| match t {
@@ -375,6 +381,23 @@ impl ValueFacts {
         self.has_ne_canon(a, b, self.canon(a), self.canon(b))
     }
 
+    #[inline(always)]
+    fn ne_has_term(&self, t: Term) -> bool {
+        let idx = t.term_bit();
+        (self.ne_term_bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    fn rebuild_ne_term_bits(&mut self) {
+        let mut bits = [0u64; 4];
+        for &(a, b) in self.ne.as_slice() {
+            let b0 = a.term_bit();
+            let b1 = b.term_bit();
+            bits[b0 >> 6] |= 1u64 << (b0 & 63);
+            bits[b1 >> 6] |= 1u64 << (b1 & 63);
+        }
+        self.ne_term_bits = bits;
+    }
+
     /// `has_ne` with `ca` and `cb` the canonical spellings of `a` and `b`.
     #[inline]
     pub(super) fn has_ne_canon(&self, a: Term, b: Term, ca: Term, cb: Term) -> bool {
@@ -382,6 +405,11 @@ impl ValueFacts {
             return x != y;
         }
         if self.ne.is_empty() {
+            return false;
+        }
+        if (!self.ne_has_term(a) && (ca == a || !self.ne_has_term(ca)))
+            || (!self.ne_has_term(b) && (cb == b || !self.ne_has_term(cb)))
+        {
             return false;
         }
         any_probe(a, b, ca, cb, |x, y| {
@@ -726,7 +754,10 @@ impl ValueFacts {
             } || self.le != before_le;
         }
         changed |= self.eq.intersect(&other.eq);
-        changed |= self.ne.intersect(&other.ne);
+        if self.ne.intersect(&other.ne) {
+            self.rebuild_ne_term_bits();
+            changed = true;
+        }
         let before = self.non_null.len();
         self.non_null.retain(|x| other.non_null.contains(x));
         changed |= self.non_null.len() != before;
@@ -748,7 +779,11 @@ impl ValueFacts {
         self.lt.retain(|&(a, b)| a != t && b != t);
         self.le.retain(|&(a, b)| a != t && b != t);
         self.eq.retain(|&(a, b)| a != t && b != t);
+        let ne_before = self.ne.len();
         self.ne.retain(|&(a, b)| a != t && b != t);
+        if self.ne.len() != ne_before {
+            self.rebuild_ne_term_bits();
+        }
         self.non_null.remove(&v);
         self.alloc_bound.remove(&v);
         self.alloc_bound.retain(|_, b| *b != t);

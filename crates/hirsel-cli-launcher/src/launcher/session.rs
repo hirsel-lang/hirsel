@@ -80,6 +80,22 @@ pub struct ClassCountKey {
     pub fence: Vec<u8>,
 }
 
+/// runner's `RegistryCount`, live/owed/partition counts for one class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegistryCount {
+    pub live: u32,
+    pub owed: u32,
+    pub pools: u32,
+}
+
+/// runner's `CountWant`, what a class decision requires before fencing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountWant {
+    Children(u32),
+    Vacant,
+    PoolsAtMost(u32),
+}
+
 /// runner's `HostCommand`, relayed to a serving child's private endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostCommand {
@@ -131,7 +147,7 @@ pub enum HostCommand {
     HorizonTime(u64, HorizonTimeAnswer),
     SettleForFork(u64, u64, [u8; 16], u64),
     CaptureForkDirectory(u64, u64, [u8; 16], u64),
-    RegistryCounts(Vec<u8>, Vec<ClassCountKey>, Option<Vec<u32>>),
+    RegistryCounts(Vec<u8>, Vec<ClassCountKey>, Option<Vec<CountWant>>),
     RegistryCountsRelease(Vec<u8>),
     HubCall(HubCall),
     CallCancel(HubTicket),
@@ -247,7 +263,7 @@ pub enum HostReply {
     HorizonTimeAsk(u64),
     /// Exact Store witness from the holder's completed settle barrier.
     ForkSettled([u8; 16], u64, Result<Vec<u8>, Vec<u8>>),
-    RegistryCounts(Vec<u8>, Option<(Vec<u32>, bool)>),
+    RegistryCounts(Vec<u8>, Option<(Vec<RegistryCount>, bool)>),
     CallAnswer(HubTicket, Vec<u8>),
     MailboxDepth(u64, u64),
     ForkCaptured([u8; 16], u64, u64, u64),

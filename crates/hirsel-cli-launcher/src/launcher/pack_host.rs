@@ -772,8 +772,9 @@ impl Host<'_> {
                         .transpose()?;
                     let has_secret_rights = matches!(&start.launch.mode, Mode::Serving(..))
                         && start.launch.seat.is_some();
-                    // A seat backs the Store itself, so a start with one takes no directory.
-                    if (start.store && has_secret_rights) || has_secret_rights != start.journal {
+                    // A seat backs the Store itself; package dev still supplies its `<store>/app`
+                    // directory so a manifest's `Dir(".")` does not cover `<store>/fleet`.
+                    if has_secret_rights != start.journal {
                         return Err(absent());
                     }
                     let entry_pipe = (has_secret_rights || start.entry_rights)

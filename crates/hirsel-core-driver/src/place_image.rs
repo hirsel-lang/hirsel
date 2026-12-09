@@ -637,19 +637,7 @@ fn assemble_place_closure(
                 })
                 .collect::<Result<_, NativeStop>>()?
         } else {
-            // Each packed chunk is opened once. A hit needs only its body hash,
-            // and a miss holds a decoding just long enough to derive its facts.
-            let mut ordered: Vec<_> = export.units.values().enumerate().collect();
-            ordered.sort_by_key(|(_, unit)| unit.code.pack);
-            let mut slots = vec![None; export.units.len()];
-            for (index, unit) in ordered {
-                let fact = members.facts(retained.as_deref(), unit.code.body.hash, &unit.module)?;
-                slots[index] = Some(fact);
-            }
-            slots
-                .into_iter()
-                .map(|slot| slot.expect("every unit fact computed"))
-                .collect()
+            members.facts_all(retained.as_deref(), &export.units)?
         };
         let contracts = members.contracts(retained.as_deref(), &export.units, &facts)?;
         if let Some(source) = &body_source {
