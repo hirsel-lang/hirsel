@@ -70,9 +70,10 @@ type HostControlRead = StaticFn[
     fn(mut ReadHalf, u64, bool, Clock, u64) -> Option[HostDelivery] waits,
 ]
 
-// Tag 22 has a bounded argument and only the installed scope can be called.
-// Discern the tag before reserving a body; other commands retain their full frame budget.
-fn hub_frame_limit(bindings: Option[HubBindings]) -> u64 {
+// Tags 22 and 27 have a bounded argument and only the installed scope can be called;
+// a 26 pin carries no argument. Discern the tag before reserving a body; other commands
+// retain their full frame budget.
+fn hub_frame_limit(bindings: Option[HubBindings], inbound: Option[ChildIn]) -> u64 {
     let mut metadata = 0u64
     if let Some(table) = view bindings {
         for row in table.rows {
@@ -84,6 +85,23 @@ fn hub_frame_limit(bindings: Option[HubBindings]) -> u64 {
                 ),
             )
         }
+    }
+    if let Some(child) = view inbound {
+        let names = int.saturating_add(
+            int.saturating_add(
+                string.byte_len(child.owner.hub.0),
+                string.byte_len(child.target.group.0),
+            ),
+            int.saturating_add(
+                string.byte_len(child.class.class_name),
+                string.byte_len(child.birth),
+            ),
+        )
+        // Two executions, the scope, slot, catalog, template, row and end words.
+        metadata = std.order.max(
+            metadata,
+            int.saturating_add(int.saturating_add(names, list.len(child.class.fence)), 512u64),
+        )
     }
     // tag + ticket + 6 words + binding + four length fields + 41-byte PlaceKey
     int.saturating_add(metadata, 4u64 + 24u64 + 48u64 + 4u64 + 16u64 + 41u64 + 65536u64)
@@ -115,8 +133,11 @@ fn read_host_frame(
         return None
     }
     let tag: u32 = list.word_le(body, 0u64)
-    let until: Until = if tag == 22u32 || tag == 23u32 {
-        if (tag == 22u32 && size > hub_limit) || (tag == 23u32 && size != 28u64) {
+    let ticketed = tag == 22u32 || tag == 26u32 || tag == 27u32
+    let until: Until = if ticketed || tag == 23u32 || tag == 28u32 {
+        if (ticketed && size > hub_limit)
+            || (tag == 23u32 && size != 28u64)
+            || (tag == 28u32 && size > 64u64) {
             return None
         }
         At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10000u64))
@@ -414,6 +435,7 @@ type HostReader: send {
     maximum: u64,
     tasks: Tasks,
     bindings: Option[HubBindings],
+    inbound: Option[ChildIn],
     lifecycle_stop: bool,
 }
 
@@ -591,6 +613,7 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
         maximum: maximum,
         tasks: tasks,
         bindings: take bindings,
+        inbound: take inbound,
         lifecycle_stop: lifecycle_stop,
     ) = take reader
     let read_next = code.callable(read)
@@ -603,7 +626,7 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
     let mut accepted = false
     let mut replace_front = false
     let mut draining = false
-    let hub_limit = hub_frame_limit(bindings)
+    let hub_limit = hub_frame_limit(bindings, inbound)
     while let Some(take delivery) = read_next(mut input, maximum, replace_front, clock, hub_limit) {
         let request = match take delivery {
             HostFrame(take command) => take command,
@@ -641,7 +664,11 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
             }
             continue
         }
-        if let HostHubCall(ticket, ..) = request {
+        let flight: Option[HubTicket] = match request {
+            HostHubCall(ticket, ..) | HostChildCall(ticket, ..) => Some(ticket),
+            _ => None,
+        }
+        if let Some(ticket) = flight {
             if !fresh_hub_ticket(mut hub, ticket) {
                 continue
             }
@@ -921,10 +948,33 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
                 hub_cancel(hub, ticket);
                 continue
             },
-            // G-122 Cut 1: neither the source-Head pin nor the FromHub dispatch is
-            // installed, so each is refused before any effect.
+            // G-122 Cut 1: the source-Head pin is not installed, so it is refused
+            // before any effect.
             HostPinOwned(ticket, ..) => PlaceOwnedPin(ticket, PinNo(4u8)),
-            HostChildCall(ticket, ..) => PlaceCallAnswer(ticket, b"\x04"),
+            HostChildCall(ticket, take stamp, take target, take template, row, end, take arg) => {
+                let call = OwnerCall(
+                    stamp: take stamp,
+                    target: take target,
+                    template: take template,
+                    row,
+                )
+                if !maybe_owner_call(
+                    mut hub,
+                    inbound,
+                    clock,
+                    tasks,
+                    head,
+                    answer,
+                    take call,
+                    ticket,
+                    lifecycle_cutoff(clock, end),
+                    take arg,
+                    ticket_writer,
+                ) {
+                    break
+                }
+                continue
+            },
             HostFinishOwned(ticket, _) => PlaceOwnedFinished(ticket, false),
             HostRegistryCounts(ask, keys, expected) => {
                 let counted = host_head(
@@ -1007,6 +1057,7 @@ fn start_host_control(
     to_head: Sender[HeadInput],
     life: Sender[LifeEvent],
     bindings: Option[HubBindings],
+    inbound: Option[ChildIn],
     lifecycle_stop: bool,
 ) -> Result[Option[HostControl], StartError] {
     let Some(
@@ -1019,7 +1070,10 @@ fn start_host_control(
     let (
         take writer,
         take ticket_writer,
-    ): (Task[bool], Option[Sender[HubWrite]]) = if option.is_some(bindings) {
+    ): (
+        Task[bool],
+        Option[Sender[HubWrite]],
+    ) = if option.is_some(bindings) || option.is_some(inbound) {
         // At most one ordinary control write and one terminal write per charged Hub flight.
         let (queue, requests): (Sender[HubWrite], Receiver[HubWrite]) = channel.new(33u64)
         let work = HubWriter(
@@ -1064,6 +1118,7 @@ fn start_host_control(
             maximum: n_place,
             tasks: tasks,
             bindings: clone(bindings),
+            inbound: clone(inbound),
             lifecycle_stop: lifecycle_stop,
         ),
         host_reader,
