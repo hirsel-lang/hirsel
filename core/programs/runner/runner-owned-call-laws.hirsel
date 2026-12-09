@@ -314,3 +314,271 @@ fn owner_call_dispatches_only_the_installed_stamp(
     let _ = served?
     Ok(())
 }
+
+fn pin_law_scope(name: String, fence: Bytes) -> CallScope {
+    let bound = scope_for_binding("hub", name, b"")
+    CallScope(class_name: string.from(name), tag: bound.tag, fence: clone(fence), incarnation: 1u64)
+}
+
+fn pin_law_stamp(
+    store: (u64, u64),
+    scope: CallScope,
+    slot: u32,
+    birth: String,
+    catalog: Inline[u8, 16],
+) -> OwnerStamp {
+    OwnerStamp(
+        source: CallExecution(
+            group: ("hub", 1u64),
+            store,
+            gen: 1u64,
+            activation: 3u64,
+            assembly: [1u8; 32],
+        ),
+        class: clone(scope),
+        birth: string.from(birth),
+        slot,
+        catalog,
+    )
+}
+
+fn pin_law_slot(position: u32, scope: CallScope) -> OutSlot {
+    OutSlot(
+        position,
+        parameter: string.from(scope.class_name),
+        class: clone(scope),
+        entry: "cancel",
+        args: b"\x01",
+        result: b"\x01",
+    )
+}
+
+fn pin_law_reply(mut input: ReadHalf, c: Clock) -> HostReply waits {
+    let Some(take reply) = deploy_law_receive(mut input, c) else {
+        fail("no reply")
+    }
+    take reply
+}
+
+fn pin_law_refused(mut input: ReadHalf, c: Clock, ticket: HubTicket) -> u8 waits {
+    let PlaceOwnedPin(answered, PinNo(code)) = pin_law_reply(mut input, c) else {
+        fail("pin was not refused")
+    }
+    assert(answered == ticket)
+    code
+}
+
+fn pin_law_live(mut input: ReadHalf, c: Clock, ticket: HubTicket) waits {
+    let PlaceOwnedPin(answered, PinLive(None)) = pin_law_reply(mut input, c) else {
+        fail("pin was not live")
+    }
+    assert(answered == ticket)
+}
+
+fn pin_law_finished(mut input: ReadHalf, c: Clock, ticket: HubTicket) -> bool waits {
+    let PlaceOwnedFinished(answered, released) = pin_law_reply(mut input, c) else {
+        fail("no finish")
+    }
+    assert(answered == ticket)
+    released
+}
+
+type PinHubPeer: send {
+    control: Socket,
+    life: Receiver[LifeEvent],
+    head: Sender[HeadInput],
+    class: PlaceClassBound,
+    birth: String,
+    stray: String,
+    id: (u64, u64),
+    clock: Clock,
+}
+
+fn pin_hub_drive(take p: PinHubPeer) -> () waits {
+    let PinHubPeer(
+        control: take socket,
+        life: take life,
+        head: take head,
+        class: take class,
+        birth: take birth,
+        stray: take stray,
+        id: id,
+        clock: c,
+    ) = take p
+    let (take from, take to) = net.split(take socket)
+    let mut input = take from
+    let mut output = take to
+    let origin = lifecycle_epoch_word(c) - 1u64
+    let end = int.saturating_add(origin, std.clock.deadline_after_ms(host.mono_ns(c), 10000u64))
+    let session = [9u8; 16]
+    let tenant = pin_law_scope("tenant", b"")
+    let valid = pin_law_stamp(id, tenant, 0u32, birth, [7u8; 16])
+    deploy_law_send(mut output, HostPinOwned((session, 1u64), clone(valid), end))
+    assert(pin_law_refused(mut input, c, (session, 1u64)) == 5u8)
+    deploy_law_send(mut output, HostStoreAccepted)
+    let StoreAccepted(
+        take ack,
+        false,
+    ) = result.unwrap(channel.receive_until(life, At(c, end - origin))) else {
+        fail("acceptance")
+    }
+    result.unwrap(channel.send(ack, ()))
+    // A pin, its release, and a repeated finish of the same ticket.
+    deploy_law_send(mut output, HostPinOwned((session, 2u64), clone(valid), end))
+    pin_law_live(mut input, c, (session, 2u64))
+    deploy_law_send(mut output, HostFinishOwned((session, 2u64), true))
+    assert(pin_law_finished(mut input, c, (session, 2u64)))
+    deploy_law_send(mut output, HostFinishOwned((session, 2u64), true))
+    assert(!pin_law_finished(mut input, c, (session, 2u64)))
+    // Valid authority from the wrong scope, a sibling class's slot (for a live birth and
+    // for one that does not exist alike), another owner Store and another Catalog.
+    let refenced = pin_law_stamp(id, pin_law_scope("tenant", b"x"), 0u32, birth, [7u8; 16])
+    deploy_law_send(mut output, HostPinOwned((session, 3u64), take refenced, end))
+    assert(pin_law_refused(mut input, c, (session, 3u64)) == 4u8)
+    let sibling = pin_law_stamp(id, pin_law_scope("sessions", b""), 1u32, birth, [7u8; 16])
+    deploy_law_send(mut output, HostPinOwned((session, 4u64), take sibling, end))
+    assert(pin_law_refused(mut input, c, (session, 4u64)) == 4u8)
+    let absent = pin_law_stamp(id, pin_law_scope("sessions", b""), 1u32, stray, [7u8; 16])
+    deploy_law_send(mut output, HostPinOwned((session, 10u64), take absent, end))
+    assert(pin_law_refused(mut input, c, (session, 10u64)) == 4u8)
+    let foreign = pin_law_stamp((id.0, id.1 + 1u64), tenant, 0u32, birth, [7u8; 16])
+    deploy_law_send(mut output, HostPinOwned((session, 5u64), take foreign, end))
+    assert(pin_law_refused(mut input, c, (session, 5u64)) == 4u8)
+    let elsewhere = pin_law_stamp(id, tenant, 0u32, birth, [8u8; 16])
+    deploy_law_send(mut output, HostPinOwned((session, 6u64), take elsewhere, end))
+    assert(pin_law_refused(mut input, c, (session, 6u64)) == 4u8)
+    let unknown = pin_law_stamp(id, tenant, 0u32, stray, [7u8; 16])
+    deploy_law_send(mut output, HostPinOwned((session, 7u64), take unknown, end))
+    assert(pin_law_refused(mut input, c, (session, 7u64)) == 3u8)
+    // A remove of a pinned birth closes the pin first and does not commit past it.
+    deploy_law_send(mut output, HostPinOwned((session, 8u64), clone(valid), end))
+    pin_law_live(mut input, c, (session, 8u64))
+    let (
+        removed,
+        removal,
+    ): (
+        Sender[Result[RegistryRemove, store.Error]],
+        Receiver[Result[RegistryRemove, store.Error]],
+    ) = channel.new(1u64)
+    result
+        .unwrap(channel.send(
+        head,
+        PlaceRegistryCommand(box
+            .new(RegistryRemoveOp(take class, b"A", string.from(birth), None, take removed))),
+    ))
+    let PlaceOwnedClosing(closing) = pin_law_reply(mut input, c) else {
+        fail("no closing")
+    }
+    assert(closing == (session, 8u64))
+    assert(result.is_err(channel.try_receive(removal)))
+    deploy_law_send(mut output, HostPinOwned((session, 9u64), clone(valid), end))
+    assert(pin_law_refused(mut input, c, (session, 9u64)) == 3u8)
+    // The closed pin finishes without release; only then does the remove commit.
+    deploy_law_send(mut output, HostFinishOwned((session, 8u64), true))
+    assert(!pin_law_finished(mut input, c, (session, 8u64)))
+    let Ok(
+        RemovedChild(gone, _),
+    ) = result.unwrap(channel.receive_until(removal, At(c, end - origin))) else {
+        fail("remove after release")
+    }
+    assert(gone == birth)
+}
+
+fn pin_hub_supervise(
+    take work: (Tasks, PinHubPeer, Latest[PlaceOrder], Sender[HeadInput]),
+) -> () waits {
+    let (tasks, take peer, take orders, take head) = take work
+    let child = task.spawn(tasks, bytes 4194304u64, take peer, pin_hub_drive)
+    let ran = task.join(take child)
+    raise_order(orders, false, true, true, false)
+    let _ = channel.send(head, HeadWake)
+    if let Error(Failed(causes)) = ran {
+        fail(std.task.causes_text(causes))
+    }
+    assert(result.is_ok(ran))
+}
+
+// The serving Hub's Head pins an exact birth for its own out slot, refuses valid authority
+// from any other scope, class, Store or Catalog, and orders a remove of a pinned birth
+// after its closing notice and the pin's finish.
+@test
+fn hub_head_pins_close_before_a_remove_commits(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+    n: Net,
+) -> Result[(), store.Error] waits {
+    let (take db, take reg, take installed, take birth, _) = hub_law_setup(c, r)?
+    let mut fields = take installed
+    let mut slots: List[OutSlot] = list.new()
+    list.push(mut slots, pin_law_slot(4u32, pin_law_scope("tenant", b"")))
+    list.push(mut slots, pin_law_slot(5u32, pin_law_scope("sessions", b"")))
+    fields.out_slots = take slots
+    let class = clone(fields.classes[0u64])
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(16u64)
+    let (events, life): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(16u64)
+    let (take controller, take peer) = cold_control_pair(n)
+    let funds = result.unwrap(hub_task_funding(fields))
+    let Some(
+        take attached,
+    ) = result
+        .unwrap(start_host_control(
+        Some(LifecycleStartup(
+            stream: take controller,
+            scratch: d,
+            read_control: code.describe(read_control),
+        )),
+        tasks,
+        c,
+        65536u64,
+        65536u64 + funds.reader,
+        to,
+        events,
+        clone(fields.hub_bindings),
+        None,
+        false,
+    )) else {
+        fail("controller startup")
+    }
+    let orders = place_order()
+    let id = store.identity(db)
+    // A well-formed tenant birth that this Hub never made.
+    let stray = place_key_from(class.tag, b"another secret", 0u64, b"Z")
+    let driver = task.spawn(
+        tasks,
+        bytes 8388608u64,
+        (
+            tasks,
+            PinHubPeer(
+                control: take peer,
+                life: take life,
+                head: channel.sender(to),
+                class: take class,
+                birth: take birth,
+                stray: string.from(stray),
+                id: (id.hi, id.lo),
+                clock: c,
+            ),
+            latest.handle(orders),
+            channel.sender(to),
+        ),
+        pin_hub_supervise,
+    )
+    let drain = owned_law_drain(c, tasks, to, take fields)
+    let mut hd = owned_law_head(take db, take reg, r, trace_sink)
+    let mut tables: Option[triggers.Tables] = None
+    let mut cleanup: Option[(SessionId, CloseCause)] = None
+    let served = serve_head(mut hd, take inbox, orders, take drain, mut tables, mut cleanup)
+    let ran = task.join(take driver)
+    let _ = take attached
+    let Head(db: take owned, ..) = take hd
+    store.close(take owned)?
+    if let Error(Failed(causes)) = ran {
+        fail(std.task.causes_text(causes))
+    }
+    assert(result.is_ok(ran))
+    let _ = served?
+    Ok(())
+}

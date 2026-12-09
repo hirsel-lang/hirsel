@@ -1,0 +1,410 @@
+// G-122 §2, §5, §6: the source Hub Head's owner pins. A Catalog pins one birth on this
+// Hub's serialized Head (26 → 35) before it forwards an owner call to the child, and
+// finishes the pin (28 → 37) once the call ends. Pins are bounded and in memory only; a
+// remove or a class decision closes first (36) and never commits past an open pin.
+
+const OWNED_PINS_MAX: u64 = 1024u64
+
+type OwnedPin: send {
+    ticket: HubTicket,
+    stamp: OwnerStamp,
+    class: u32,
+    template: Option[Inline[u8, 32]],
+    answer: Sender[HostOut],
+    closing: bool,
+}
+
+type OwnedPins: send {
+    open: List[OwnedPin],
+    // Births and classes whose open pins were told to close: no new pin until each releases.
+    closing_births: Map[String, ()],
+    closing_classes: Map[u32, ()],
+    // Removes that wait for the last open pin on their birth.
+    waiting: List[(String, PlaceRegistryOp)],
+}
+
+type OwnedPinWork: send {
+    ticket: HubTicket,
+    stamp: OwnerStamp,
+    end_ns: u64,
+    answer: Sender[HostOut],
+}
+
+type OwnedFinishWork: send {
+    ticket: HubTicket,
+    release: bool,
+    answer: Sender[HostOut],
+}
+
+fn owned_pins() -> OwnedPins {
+    OwnedPins(
+        open: list.new(),
+        closing_births: map.new(),
+        closing_classes: map.new(),
+        waiting: list.new(),
+    )
+}
+
+fn scope_tag(scope: CallScope) -> Bytes {
+    let mut tag: Bytes = list.with_capacity(5u64)
+    for i in 0 .. 5u64 {
+        list.push(mut tag, scope.tag[i])
+    }
+    take tag
+}
+
+fn catalog_bytes(catalog: Inline[u8, 16]) -> Bytes {
+    let mut raw: Bytes = list.with_capacity(16u64)
+    for i in 0 .. 16u64 {
+        list.push(mut raw, catalog[i])
+    }
+    take raw
+}
+
+// The birth a stamp names is still this Hub's live child of the stamped class, handed to
+// no other Catalog. The slot, whole scope, the class the birth names, this Store and
+// activation are checked before the registry is read; the handoff Catalog only after a
+// live row is found, so a Denied answer never says whether another class's birth exists.
+fn owned_birth_check(
+    db: store.Db,
+    drain: Option[HeadDrain],
+    closed: bool,
+    fences: Map[u32, Bytes],
+    stamp: OwnerStamp,
+) -> Result[Option[Inline[u8, 32]], u8] waits {
+    let Some(control) = view drain else {
+        return Error(5u8)
+    }
+    if closed {
+        return Error(5u8)
+    }
+    let at: u64 = int.widen(stamp.slot)
+    if at >= list.len(control.fields.out_slots)
+        || control.fields.out_slots[at].class != stamp.class {
+        return Error(4u8)
+    }
+    // A birth names its class: `c`, the base32 of the 5-byte tag, then 20 MAC bytes.
+    let tag = scope_tag(stamp.class)
+    let mut prefix: Bytes = b"c"
+    push_base32lower_bytes(tag, 5u64, mut prefix)
+    let named = string.as_bytes(stamp.birth)
+    if list.len(named) != 41u64 || list.slice(named, 0u64, list.len(prefix)) != prefix {
+        return Error(4u8)
+    }
+    let id = store.identity(db)
+    if stamp.source.store != (id.hi, id.lo) {
+        return Error(4u8)
+    }
+    let Ok(version) = activation_version(db) else {
+        return Error(5u8)
+    }
+    if stamp.source.activation != version {
+        return Error(4u8)
+    }
+    let number = place_class_number(tag)
+    if map.contains(fences, number) {
+        return Error(5u8)
+    }
+    let Ok((class_table, child_table)) = place_registry(db) else {
+        return Error(5u8)
+    }
+    let Ok(names) = store.place_names(db) else {
+        return Error(5u8)
+    }
+    let Ok(owed) = store.place_retirements(db) else {
+        return Error(5u8)
+    }
+    let Ok(reader) = store.reader(db) else {
+        return Error(5u8)
+    }
+    let snap = store.snapshot(db)
+    let Ok(found) = store.get(reader, snap, class_table, number) else {
+        return Error(5u8)
+    }
+    let Some(rec) = view found else {
+        return Error(3u8)
+    }
+    if rec.store != id || rec.fence != stamp.class.fence {
+        return Error(3u8)
+    }
+    let Ok(row) = store.get(reader, snap, child_table, string.from(stamp.birth)) else {
+        return Error(5u8)
+    }
+    let Some(child) = view row else {
+        return Error(3u8)
+    }
+    if child.class != number {
+        return Error(4u8)
+    }
+    let Live(_) = view child.fate else {
+        return Error(3u8)
+    }
+    let Ok(debt) = store.get(reader, snap, owed, string.from(stamp.birth)) else {
+        return Error(5u8)
+    }
+    if option.is_some(debt) {
+        return Error(3u8)
+    }
+    let Ok(named) = store.get(reader, snap, names, (number, clone(child.key))) else {
+        return Error(5u8)
+    }
+    let Some(incarnation) = named else {
+        return Error(3u8)
+    }
+    if place_key_from(tag, rec.secret, incarnation, child.key) != stamp.birth {
+        return Error(3u8)
+    }
+    if let Some(owner) = view child.handed {
+        if owner != catalog_bytes(stamp.catalog) {
+            return Error(4u8)
+        }
+    }
+    match view child.template {
+        None => Ok(None),
+        Some(raw) => {
+            if list.len(raw) != 32u64 {
+                return Error(5u8)
+            }
+            let mut out: Inline[u8, 32] = [0u8; 32]
+            for i in 0 .. 32u64 {
+                out[i] = raw[i]
+            }
+            Ok(Some(out))
+        },
+    }
+}
+
+fn owned_pin_open(pins: OwnedPins, ticket: HubTicket) -> bool {
+    for pin in pins.open {
+        if pin.ticket == ticket {
+            return true
+        }
+    }
+    false
+}
+
+// HostPinOwned (26): answer 35 from the Head itself, so a later 36 for the same ticket is
+// ordered after it. A pin whose answer cannot be queued is not kept.
+fn pin_owned(
+    mut pins: OwnedPins,
+    db: store.Db,
+    drain: Option[HeadDrain],
+    closed: bool,
+    fences: Map[u32, Bytes],
+    take work: OwnedPinWork,
+) waits {
+    let OwnedPinWork(ticket, stamp: take stamp, end_ns, answer: take answer) = take work
+    let mut result: Result[Option[Inline[u8, 32]], u8] = Error(5u8)
+    if let Some(control) = view drain {
+        result = if host.mono_ns(control.clock) >= end_ns {
+            Error(20u8)
+        } else {
+            owned_birth_check(db, drain, closed, fences, stamp)
+        }
+    }
+    if let Ok(_) = view result {
+        let number = place_class_number(scope_tag(stamp.class))
+        if map.contains(pins.closing_births, stamp.birth)
+            || map.contains(pins.closing_classes, number) {
+            result = Error(3u8)
+        } else if owned_pin_open(pins, ticket) {
+            result = Error(4u8)
+        } else if list.len(pins.open) >= OWNED_PINS_MAX {
+            result = Error(10u8)
+        }
+    }
+    match take result {
+        Ok(template) => {
+            // try_send-drop-ok: an unqueued 35 keeps no pin; the Catalog sees no answer.
+            if let Ok(
+                (),
+            ) = channel.try_send(answer, Reply(PlaceOwnedPin(ticket, PinLive(template)))) {
+                list.push(
+                    mut pins.open,
+                    OwnedPin(
+                        ticket,
+                        class: place_class_number(scope_tag(stamp.class)),
+                        stamp: take stamp,
+                        template,
+                        answer: take answer,
+                        closing: false,
+                    ),
+                )
+            }
+        },
+        Error(code) => {
+            // try_send-drop-ok: a refused pin holds nothing.
+            let _ = channel.try_send(answer, Reply(PlaceOwnedPin(ticket, PinNo(code))))
+        },
+    }
+}
+
+// HostFinishOwned (28): the pin closes whatever the answer. Release is consented only when
+// the pin is still open, not closing, and its birth, Store, template and handoff still hold.
+// Returns the removes that waited for this pin.
+fn finish_owned(
+    mut pins: OwnedPins,
+    db: store.Db,
+    drain: Option[HeadDrain],
+    closed: bool,
+    fences: Map[u32, Bytes],
+    take work: OwnedFinishWork,
+) -> List[PlaceRegistryOp] waits {
+    let OwnedFinishWork(ticket, release, answer: take answer) = take work
+    let mut found: Option[u64] = None
+    for i in 0 .. list.len(pins.open) {
+        if pins.open[i].ticket == ticket {
+            found = Some(i)
+        }
+    }
+    let Some(at) = found else {
+        // try_send-drop-ok: an unknown or repeated finish releases nothing.
+        let _ = channel.try_send(answer, Reply(PlaceOwnedFinished(ticket, false)))
+        return list.new()
+    }
+    let pin = list.remove(mut pins.open, at)
+    let mut released = release
+        && !pin.closing
+        && !map.contains(pins.closing_births, pin.stamp.birth)
+        && !map.contains(pins.closing_classes, pin.class)
+    if released {
+        released = match owned_birth_check(db, drain, closed, fences, pin.stamp) {
+            Ok(template) => template == pin.template,
+            Error(_) => false,
+        }
+    }
+    // try_send-drop-ok: a lost 37 leaves the call InDoubt at the Catalog; the pin is closed.
+    let _ = channel.try_send(answer, Reply(PlaceOwnedFinished(ticket, released)))
+    settle_owned(mut pins)
+}
+
+// Clears closing marks that no open pin holds and returns the removes they released.
+fn settle_owned(mut pins: OwnedPins) -> List[PlaceRegistryOp] {
+    let mut births: List[String] = list.new()
+    for (birth, _) in pins.closing_births {
+        let mut held = false
+        for pin in pins.open {
+            if pin.stamp.birth == birth {
+                held = true
+            }
+        }
+        if !held {
+            list.push(mut births, string.from(birth))
+        }
+    }
+    for birth in births {
+        let _ = map.remove(mut pins.closing_births, birth)
+    }
+    let mut classes: List[u32] = list.new()
+    for (number, _) in pins.closing_classes {
+        let mut held = false
+        for pin in pins.open {
+            if pin.class == number {
+                held = true
+            }
+        }
+        if !held {
+            list.push(mut classes, number)
+        }
+    }
+    for number in classes {
+        let _ = map.remove(mut pins.closing_classes, number)
+    }
+    let mut ready: List[PlaceRegistryOp] = list.new()
+    let mut kept: List[(String, PlaceRegistryOp)] = list.new()
+    let waiting = replace(mut pins.waiting, list.new())
+    for take (birth, op) in take waiting {
+        if map.contains(pins.closing_births, birth) {
+            list.push(mut kept, (take birth, take op))
+        } else {
+            list.push(mut ready, take op)
+        }
+    }
+    pins.waiting = take kept
+    take ready
+}
+
+// The lifecycle stream ended: every pin it opened is gone and every waiting remove runs.
+fn drop_owned(mut pins: OwnedPins) -> List[PlaceRegistryOp] {
+    pins.open = list.new()
+    settle_owned(mut pins)
+}
+
+// Sends 36 once to each open pin that `closes` selects.
+fn close_owned(mut pins: OwnedPins, birth: Option[String], class: u32) -> bool {
+    let mut any = false
+    for i in 0 .. list.len(pins.open) {
+        let named = match view birth {
+            Some(b) => pins.open[i].stamp.birth == b,
+            None => true,
+        }
+        if named && pins.open[i].class == class {
+            any = true
+            if !pins.open[i].closing {
+                pins.open[i].closing = true
+                // try_send-drop-ok: the finish rechecks closing, so a lost 36 releases nothing.
+                let _ = channel.try_send(
+                    pins.open[i].answer,
+                    Reply(PlaceOwnedClosing(pins.open[i].ticket)),
+                )
+            }
+        }
+    }
+    any
+}
+
+// Orders registry edits against open pins. A remove of a pinned birth closes it and waits
+// for the last pin; a class count over a pinned class closes the class and is never fenced
+// while a pin is open. Returns the op when it may run now.
+fn gate_owned_registry(mut pins: OwnedPins, take op: PlaceRegistryOp) -> Option[PlaceRegistryOp] {
+    match take op {
+        // A fork's pending remove names a Pending birth, which no pin holds.
+        RegistryRemoveOp(take class, take key, take expected, take pending, take reply) => {
+            if option.is_none(pending)
+                && list.len(class.tag) == 5u64
+                && close_owned(
+                    mut pins,
+                    Some(string.from(expected)),
+                    place_class_number(class.tag),
+                ) {
+                map.insert(mut pins.closing_births, string.from(expected), ())
+                let birth = string.from(expected)
+                list.push(
+                    mut pins.waiting,
+                    (
+                        take birth,
+                        RegistryRemoveOp(
+                            take class,
+                            take key,
+                            take expected,
+                            take pending,
+                            take reply,
+                        ),
+                    ),
+                )
+                return None
+            }
+            Some(RegistryRemoveOp(take class, take key, take expected, take pending, take reply))
+        },
+        RegistryCountsOp(take ask, take classes, take expected, take reply) => {
+            // Only a count that would fence the classes closes them; a plain count reads.
+            let mut pinned = false
+            for class in classes {
+                if option.is_some(expected) && list.len(class.tag) == 5u64 {
+                    let number = place_class_number(class.tag)
+                    if close_owned(mut pins, None, number) {
+                        map.insert(mut pins.closing_classes, number, ())
+                        pinned = true
+                    }
+                }
+            }
+            let decided = if pinned {
+                None
+            } else {
+                take expected
+            }
+            Some(RegistryCountsOp(take ask, take classes, take decided, take reply))
+        },
+        take other => Some(take other),
+    }
+}
