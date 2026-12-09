@@ -92,8 +92,9 @@ export class Subscriptions {
   receiveLive(parts: readonly Part[]): {parts: Part[]} | {code: number} {
     const staged: {part: Part; messages: Messages; room: RoomMember; handle: number}[] = [];
     for (const part of parts) {
-      if (part.sub >= this.nextWire) return {code: 1008};
-      const sub = this.instances.get(part.sub);
+      const wire = part.values[0];
+      if (wire >= this.nextWire) return {code: 1008};
+      const sub = this.instances.get(wire);
       if (!sub) continue;
       const room = this.rooms.get(sub);
       if (!room) return {code: 1008};
@@ -101,7 +102,10 @@ export class Subscriptions {
       catch { return {code: 1007}; }
     }
     for (const {part, room, messages} of staged) room.apply(part, messages);
-    return {parts: staged.map(({part, handle}) => ({...part, sub: handle}))};
+    return {parts: staged.map(({part, handle}): Part =>
+      part.tag === 'Waiting' ? {tag: 'Waiting', values: [handle, part.values[1]]}
+        : part.tag === 'Complete' ? {tag: 'Complete', values: [handle, part.values[1], part.values[2]]}
+        : {tag: 'Delta', values: [handle, part.values[1]]})};
   }
 
   find(id: number): Sub | undefined { return this.instances.get(id); }

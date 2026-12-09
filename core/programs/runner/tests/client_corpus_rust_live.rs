@@ -221,33 +221,39 @@ pub fn room_feature<V: hirsel_client::codec::Wire>(live: &Live, room: &RoomBindi
         }
     }
     fn seat(session: &mut Driver) -> Law<u32> {
-        match parts(session)?.first().map(|part| &part.kind) {
-            Some(PartKind::Complete(Some(me))) => Ok(*me),
+        match parts(session)?.first() {
+            Some(Part::Complete(_, Some(me), _)) => Ok(*me),
             _ => Err("Room join did not return a seat".into()),
+        }
+    }
+    fn update_of(part: &Part) -> Option<&RoomUpdate> {
+        match part {
+            Part::Complete(_, _, update) | Part::Delta(_, update) => Some(update),
+            Part::Waiting(_, _) => None,
         }
     }
     let mut a = join()?;
     let seat_a = seat(&mut a)?;
     let mut b = join()?;
     let seat_b = seat(&mut b)?;
-    let joined: Vec<u32> = parts(&mut a)?.iter().flat_map(|p| p.joined.iter().map(|j| j.0)).collect();
+    let joined: Vec<u32> = parts(&mut a)?.iter().filter_map(update_of).flat_map(|u| u.joined.iter().map(|j| j.0)).collect();
     require(seat_a != seat_b && joined == [seat_b], "Room joined seats")?;
     let mut c = join()?;
     let full = parts(&mut c)?;
     require(
-        full.first().map(|p| &p.kind) == Some(&PartKind::Waiting(RoomFullReason::RoomSeats)),
+        matches!(full.first(), Some(Part::Waiting(_, RoomFullReason::RoomSeats))),
         "Room at capacity",
     )?;
     submit(&mut c, HostCommand::Close)?;
     submit(&mut b, HostCommand::Set(1, Some(codec(room.state.encode(&513))?)))?;
     let set = parts(&mut a)?;
-    let Some((peer, Some(value))) = set.iter().flat_map(|p| p.states.iter()).next() else {
+    let Some((peer, Some(value))) = set.iter().filter_map(update_of).flat_map(|u| u.states.iter()).next() else {
         return Err("Room missing state".into());
     };
     require(*peer == seat_b && codec(room.state.decode(value))? == 513, "Room state")?;
     submit(&mut b, HostCommand::Send(1, Some(seat_a), codec(room.message.encode(&514))?))?;
     let message = parts(&mut a)?;
-    let Some((from, direct, bytes)) = message.iter().flat_map(|p| p.msgs.iter()).next() else {
+    let Some((from, direct, bytes)) = message.iter().filter_map(update_of).flat_map(|u| u.msgs.iter()).next() else {
         return Err("Room missing message".into());
     };
     require(
@@ -255,7 +261,7 @@ pub fn room_feature<V: hirsel_client::codec::Wire>(live: &Live, room: &RoomBindi
         "Room direct message",
     )?;
     submit(&mut b, HostCommand::Unsubscribe(1))?;
-    let left: Vec<u32> = parts(&mut a)?.iter().flat_map(|p| p.left.clone()).collect();
+    let left: Vec<u32> = parts(&mut a)?.iter().filter_map(update_of).flat_map(|u| u.left.clone()).collect();
     require(left == [seat_b], "Room departure")?;
     submit(&mut a, HostCommand::Unsubscribe(1))?;
     submit(&mut a, HostCommand::Close)?;

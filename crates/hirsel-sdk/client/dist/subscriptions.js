@@ -190,9 +190,10 @@ export class Subscriptions {
          */
         const staged = [];
         for (const part of parts) {
-            if (part.sub >= this.nextWire)
+            const wire = part.values[0];
+            if (wire >= this.nextWire)
                 return { code: 1008 };
-            const sub = this.instances.get(part.sub);
+            const sub = this.instances.get(wire);
             if (!sub)
                 continue;
             const room = this.rooms.get(sub);
@@ -207,7 +208,12 @@ export class Subscriptions {
         }
         for (const { part, room, messages } of staged)
             room.apply(part, messages);
-        return { parts: staged.map(({ part, handle }) => ({ ...part, sub: handle })) };
+        return { parts: staged.map((/**
+             * @returns {Part}
+             */
+            ({ part, handle }) => part.tag === 'Waiting' ? { tag: 'Waiting', values: [handle, part.values[1]] }
+                : part.tag === 'Complete' ? { tag: 'Complete', values: [handle, part.values[1], part.values[2]] }
+                    : { tag: 'Delta', values: [handle, part.values[1]] })) };
     }
     /**
      * @param {number} id

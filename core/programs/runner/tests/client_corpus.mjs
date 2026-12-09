@@ -45,9 +45,10 @@ async function roomGrantTransitions({setup,ready,want,caller,bytes,complete,delt
     const socket=h.server.sockets.at(-1);
     const sub=h.server.sent.findLast(f=>f.tag==='Subscribe').values[0];
     const emit=async frame=>{ h.server.emit(socket,frame); await settle(); };
-    const live=({seat,peers,revision})=>emit({tag:'Live',value:[{sub,kind:{tag:'Complete',
-      value:seat === null ? {tag:'None'} : {tag:'Some',value:seat}},incarnation:[1n,0n],revision:BigInt(revision),
-      snapshot:true,joined:peers.map(id=>[id,caller]),states:[],msgs:[],left:[],gap:0,lost:0}]});
+    const live=({seat,peers,revision})=>emit({tag:'Live',value:[{tag:'Complete',values:[sub,
+      seat === null ? {tag:'None'} : {tag:'Some',value:seat},
+      {incarnation:[1n,0n],revision:BigInt(revision),snapshot:true,
+        joined:peers.map(id=>[id,caller]),states:[],msgs:[],left:[],gap:0,lost:0}]}]});
     const snapshot=expected=>({...expected,incarnation:expected.revision === null ? null : '01000000000000000000000000000000'});
     await emit(batch(1n,[complete(sub,[],grantBytes(from))]));
     if (initial) await live(initial);
@@ -66,7 +67,7 @@ async function roomGrantTransitions({setup,ready,want,caller,bytes,complete,delt
   }
 }
 
-async function roomFull({setup,ready,want,bytes,settle,codec}) {
+async function roomFull({setup,ready,want,caller,bytes,settle,codec}) {
   const cases=JSON.parse(await readFile(new URL('./client-room-full.json',import.meta.url),'utf8'));
   const roomWant={...want,recovery:{tag:'None'}};
   const value={decode:raw=>raw,encode:raw=>raw};
@@ -74,24 +75,72 @@ async function roomFull({setup,ready,want,bytes,settle,codec}) {
   const frame={tag:'Ended',values:[sub,{tag:'Refused',value:{tag:'RoomMembershipQuota',value:limit}}]};
   assert.deepEqual(codec.decode(unhex(ended)), frame);
   assert.equal(hex(codec.encode(frame)), ended);
-  for (const {reason,kind} of cases.waiting) {
+  for (const {reason,live} of cases.waiting) {
+    const vector=unhex(live);
+    assert.equal(vector.byteLength, 20, `${reason} 20-byte vector`);
+    const expected={tag:'Live',value:[{tag:'Waiting',values:[0,{tag:reason}]}]};
+    assert.deepEqual(codec.decode(vector), expected, reason);
+    assert.equal(hex(codec.encode(expected)), live, reason);
     const h=await setup(undefined,{wants:[roomWant],kinds:['room']});
     await ready(h);
-    const seen=[];
-    const room=h.client.room(roomWant,bytes(),{onFull:r=>seen.push(r)}, {value:raw=>raw},
+    const seen=[], messages=[], seats=[];
+    const room=h.client.room(roomWant,bytes(),{
+      onFull:r=>seen.push(r),
+      onMessage:(from,msg,direct)=>messages.push([from,msg,direct]),
+      onSeat:(self,prev)=>seats.push([self,prev]),
+    }, {value:raw=>raw},
       {state:value,message:value,peers:2,spokes:0,stateMax:1,messageMax:1});
     await settle();
-    const sub=h.server.sent.findLast(f=>f.tag==='Subscribe').values[0];
-    // Live tag, count and subscription precede PartKind. The waiting Part has a zero head and body.
-    const wire=new Uint8Array(12+8+49);
-    const words=new DataView(wire.buffer);
-    words.setUint32(0,11,true); words.setUint32(4,1,true); words.setUint32(8,sub,true);
-    wire.set(unhex(kind),12);
+    const wireSub=h.server.sent.findLast(f=>f.tag==='Subscribe').values[0];
+    const wire=vector.slice();
+    new DataView(wire.buffer).setUint32(12, wireSub, true);
     h.server.sockets.at(-1).onmessage({data:wire});
     await settle();
     assert.deepEqual(seen,[{tag:reason}],reason);
+    assert.equal(messages.length,0,`${reason} delivers no message`);
     assert.equal(room.full,true,reason);
+    // Trailing 49-byte old roster trailer must refuse decode before any callback fires.
+    const hBad=await setup(undefined,{wants:[roomWant],kinds:['room']});
+    await ready(hBad);
+    const badCallbacks=[];
+    hBad.client.room(roomWant,bytes(),{
+      onFull:r=>badCallbacks.push(['full',r]),
+      onMessage:()=>badCallbacks.push(['msg']),
+      onPeers:()=>badCallbacks.push(['peers']),
+      onSeat:()=>badCallbacks.push(['seat']),
+    }, {value:raw=>raw}, {state:value,message:value,peers:2,spokes:0,stateMax:1,messageMax:1});
+    await settle();
+    const badSub=hBad.server.sent.findLast(f=>f.tag==='Subscribe').values[0];
+    const trailing=new Uint8Array(20+49);
+    trailing.set(vector,0);
+    new DataView(trailing.buffer).setUint32(12, badSub, true);
+    assert.throws(()=>codec.decode(trailing), `${reason} trailing roster bytes`);
+    hBad.server.sockets.at(-1).onmessage({data:trailing});
+    await settle();
+    assert.deepEqual(badCallbacks,[],`${reason} trailing bytes must refuse before callbacks`);
+    assert.equal(hBad.client.state,'Incompatible',`${reason} trailing bytes end Incompatible`);
   }
+  // Complete and subsequent Delta retain both snapshot values and message order.
+  const hOrder=await setup(undefined,{wants:[roomWant],kinds:['room']});
+  await ready(hOrder);
+  const heard=[];
+  const room=hOrder.client.room(roomWant,bytes(),{
+    onMessage:(from,msg,direct)=>heard.push([from,msg[0],direct]),
+  },{value:raw=>raw},{state:value,message:value,peers:2,spokes:0,stateMax:4,messageMax:4});
+  await settle();
+  const wireSub=hOrder.server.sent.findLast(f=>f.tag==='Subscribe').values[0];
+  hOrder.server.emit(hOrder.server.sockets.at(-1),{tag:'Live',value:[{tag:'Complete',values:[wireSub,
+    {tag:'Some',value:2},{incarnation:[1n,0n],revision:3n,snapshot:true,
+      joined:[[1,caller],[2,caller]],states:[[1,{tag:'Some',value:bytes(42)}]],msgs:[],left:[],gap:0,lost:0}]}]});
+  await settle();
+  assert.deepEqual([room.self,room.revision,room.peers().get(1).state[0]],[2,3n,42]);
+  hOrder.server.emit(hOrder.server.sockets.at(-1),{tag:'Live',value:[{tag:'Delta',values:[wireSub,
+    {incarnation:[1n,0n],revision:3n,snapshot:true,joined:[],
+      states:[[1,{tag:'Some',value:bytes(99)}]],
+      msgs:[[1,false,bytes(11)],[1,true,bytes(22)]],left:[],gap:0,lost:0}]}]});
+  await settle();
+  assert.deepEqual([room.revision,room.peers().get(1).state[0]],[3n,99]);
+  assert.deepEqual(heard,[[1,11,false],[1,22,true]]);
 }
 
 async function roomPlayout({setup,ready,want,caller,bytes,settle}) {
@@ -108,18 +157,18 @@ async function roomPlayout({setup,ready,want,caller,bytes,settle}) {
     room.playout({tick:s=>s.tick,rate:test.rate,minDelayUs:test.minDelayUs});
     await settle();
     const sub=h.server.sent.findLast(f=>f.tag==='Subscribe').values[0];
-    const emit=async part=>{
-      h.server.emit(h.server.sockets.at(-1),{tag:'Live',value:[{sub,incarnation:[1n,0n],revision:1n,
-        kind:{tag:'Delta'},snapshot:true,joined:[],states:[],msgs:[],left:[],gap:0,lost:0,...part}]});
+    const update=fields=>({incarnation:[1n,0n],revision:1n,snapshot:true,joined:[],states:[],msgs:[],left:[],gap:0,lost:0,...fields});
+    const emit=async (part)=>{
+      h.server.emit(h.server.sockets.at(-1),{tag:'Live',value:[part]});
       await settle();
     };
-    await emit({kind:{tag:'Complete',value:{tag:'Some',value:1}},joined:[[1,caller]]});
+    await emit({tag:'Complete',values:[sub,{tag:'Some',value:1},update({joined:[[1,caller]]})]});
     let pos=0;
     for (const [now,before,after,fraction,pastUs,stale] of test.samples) {
       while (pos<test.arrivals.length && test.arrivals[pos][1]<=now) {
         const [tick,us]=test.arrivals[pos++];
         arrivalUs=us;
-        await emit({states:[[1,{tag:'Some',value:state.encode({tick,value:255-tick})}]]});
+        await emit({tag:'Delta',values:[sub,update({states:[[1,{tag:'Some',value:state.encode({tick,value:255-tick})}]]})]});
         // Playout observes a replaced state only if it was read; an unread one is never decoded.
         assert.equal(room.peers().get(1).state.tick,tick);
       }
@@ -128,7 +177,7 @@ async function roomPlayout({setup,ready,want,caller,bytes,settle}) {
       expected.push([test.name,{before:{tick:before,value:255-before},after:{tick:after,value:255-after},fraction,pastUs,stale:stale===1}]);
     }
     if (test.leave) {
-      await emit({left:[1]});
+      await emit({tag:'Delta',values:[sub,update({left:[1]})]});
       assert.equal(room.sample(1,arrivalUs),undefined,test.name);
     }
   }
@@ -316,7 +365,7 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
     }
     if(tapped)for(const p of peers.values())projection(p);
   }
-  const out={corpus_room_full:()=>roomFull({setup,ready,want,bytes,settle,codec}),corpus_room_playout:()=>roomPlayout({setup,ready,want,caller,bytes,settle}),corpus_room_grant_transitions:()=>roomGrantTransitions({setup,ready,want,caller,bytes,complete,delta,batch,settle})};
+  const out={corpus_room_full:()=>roomFull({setup,ready,want,caller,bytes,settle,codec}),corpus_room_playout:()=>roomPlayout({setup,ready,want,caller,bytes,settle}),corpus_room_grant_transitions:()=>roomGrantTransitions({setup,ready,want,caller,bytes,complete,delta,batch,settle})};
   out.corpus_close_loss_before_welcome=async()=>{
     const cases=JSON.parse(await readFile(new URL('./client-close-loss.json',import.meta.url),'utf8'));
     for (const {name,transportCode,peerCode} of cases) {
@@ -443,14 +492,13 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
   };
   out.corpus_unknown_room_part=async()=>{
     const p=await peer(true);
-    const part={sub:0, kind:{tag:'Waiting',value:{tag:'RoomSeats'}}, incarnation:[0n,0n], revision:0n,
-      snapshot:false, joined:[], states:[], msgs:[], left:[], gap:0, lost:0};
+    const part={tag:'Waiting',values:[0,{tag:'RoomSeats'}]};
     const frame={tag:'Live',value:[part]}, raw=codec.encode(frame);
     assert.deepEqual(codec.decode(raw),frame);
-    // Live tag, part count and subscription ID precede the u32 variant tag.
+    // Live tag and part count precede the Part u32 variant tag.
     const words=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
-    assert.equal(words.getUint32(12,true),2);
-    words.setUint32(12,3,true);
+    assert.equal(words.getUint32(8,true),0);
+    words.setUint32(8,3,true);
     assert.throws(()=>codec.decode(raw));
     p.socket().onmessage({data:raw});
     await settle();

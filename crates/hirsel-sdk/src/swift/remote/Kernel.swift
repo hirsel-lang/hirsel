@@ -674,71 +674,77 @@ public struct ClientState: Sendable {
     }
 
     private mutating func apply(_ part: Part, _ arrivalUs: UInt64) throws -> Part? {
-        guard let index = try subscription(part.sub) else { return nil }
+        let wire: UInt32
+        switch part {
+        case let .waiting(sub, _), let .complete(sub, _, _), let .delta(sub, _): wire = sub
+        }
+        guard let index = try subscription(wire) else { return nil }
         let sub = subscriptions[index]
         let entry = place.entries[sub.entry]
         guard let validateState = entry.state, let validateMessage = entry.message else {
             throw HirselCodecError.invalidTag
         }
-        var roster: Roster?
-        switch part.kind {
-        case let .complete(seat):
-            roster = Roster(hi: part.incarnation.item0, lo: part.incarnation.item1,
-                            revision: part.revision, seat: seat, members: [])
-        case .waiting:
-            guard part.incarnation.item0 == 0, part.incarnation.item1 == 0,
-                  part.revision == 0, !part.snapshot, part.joined.isEmpty,
-                  part.states.isEmpty, part.msgs.isEmpty, part.left.isEmpty
+        let update: RoomUpdate
+        var current: Roster
+        switch part {
+        case let .waiting(_, reason):
+            subscriptions[index].playback?.tracks.removeAll()
+            subscriptions[index].roster = nil
+            return .waiting(sub.handle, reason)
+        case let .complete(_, seat, body):
+            update = body
+            current = Roster(hi: body.incarnation.item0, lo: body.incarnation.item1,
+                             revision: body.revision, seat: seat, members: [])
+        case let .delta(_, body):
+            guard let prior = sub.roster, prior.hi == body.incarnation.item0,
+                  prior.lo == body.incarnation.item1, body.revision >= prior.revision
             else { throw HirselCodecError.invalidTag }
-            roster = nil
-        case .delta:
-            guard let current = sub.roster, current.hi == part.incarnation.item0,
-                  current.lo == part.incarnation.item1, part.revision >= current.revision
-            else { throw HirselCodecError.invalidTag }
-            roster = current
+            update = body
+            current = prior
         }
-        if let old = sub.roster, old.hi != part.incarnation.item0 || old.lo != part.incarnation.item1 {
+        if let old = sub.roster, old.hi != update.incarnation.item0 || old.lo != update.incarnation.item1 {
             subscriptions[index].playback?.tracks.removeAll()
         }
-        if roster == nil { subscriptions[index].playback?.tracks.removeAll() }
-        if var current = roster {
-            for peer in part.joined {
-                subscriptions[index].playback?.tracks.removeValue(forKey: peer.item0)
-                guard peer.item1.subject.count <= 64, current.members.insert(peer.item0).inserted
-                else { throw HirselCodecError.invalidTag }
-            }
-            for state in part.states {
-                guard current.members.contains(state.item0) else { throw HirselCodecError.invalidTag }
-                if let data = state.item1 {
-                    try validateState(data)
-                    if let tick = try subscriptions[index].playback?.tick(data) {
-                        subscriptions[index].playback?.observe(state.item0, tick: tick, state: data, arrivalUs: arrivalUs)
-                    }
-                } else {
-                    subscriptions[index].playback?.tracks.removeValue(forKey: state.item0)
-                }
-            }
-            for msg in part.msgs { try validateMessage(msg.item2) }
-            for peer in part.left {
-                subscriptions[index].playback?.tracks.removeValue(forKey: peer)
-                current.members.remove(peer)
-                if current.seat == peer { current.seat = nil }
-            }
-            current.revision = part.revision
-            if part.snapshot {
-                current.snapshotRevision = part.revision
-                if let ids = subscriptions[index].playback?.tracks.keys {
-                    for peer in ids where !current.members.contains(peer) {
-                        subscriptions[index].playback?.tracks.removeValue(forKey: peer)
-                    }
-                }
-            }
-            roster = current
+        for peer in update.joined {
+            subscriptions[index].playback?.tracks.removeValue(forKey: peer.item0)
+            guard peer.item1.subject.count <= 64, current.members.insert(peer.item0).inserted
+            else { throw HirselCodecError.invalidTag }
         }
-        subscriptions[index].roster = roster
-        return Part(sub: sub.handle, kind: part.kind, incarnation: part.incarnation, revision: part.revision,
-                    snapshot: part.snapshot, joined: part.joined, states: part.states, msgs: part.msgs,
-                    left: part.left, gap: part.gap, lost: part.lost)
+        for state in update.states {
+            guard current.members.contains(state.item0) else { throw HirselCodecError.invalidTag }
+            if let data = state.item1 {
+                try validateState(data)
+                if let tick = try subscriptions[index].playback?.tick(data) {
+                    subscriptions[index].playback?.observe(state.item0, tick: tick, state: data, arrivalUs: arrivalUs)
+                }
+            } else {
+                subscriptions[index].playback?.tracks.removeValue(forKey: state.item0)
+            }
+        }
+        for msg in update.msgs { try validateMessage(msg.item2) }
+        for peer in update.left {
+            subscriptions[index].playback?.tracks.removeValue(forKey: peer)
+            current.members.remove(peer)
+            if current.seat == peer { current.seat = nil }
+        }
+        current.revision = update.revision
+        if update.snapshot {
+            current.snapshotRevision = update.revision
+            if let ids = subscriptions[index].playback?.tracks.keys {
+                for peer in ids where !current.members.contains(peer) {
+                    subscriptions[index].playback?.tracks.removeValue(forKey: peer)
+                }
+            }
+        }
+        subscriptions[index].roster = current
+        switch part {
+        case .waiting:
+            preconditionFailure("unreachable")
+        case let .complete(_, seat, body):
+            return .complete(sub.handle, seat, body)
+        case let .delta(_, body):
+            return .delta(sub.handle, body)
+        }
     }
 
     private mutating func invalidate(_ effects: inout [StepEffect]) -> [UInt32] {

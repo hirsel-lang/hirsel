@@ -1,8 +1,8 @@
 //! The client contract's types. `hirsel sdk rust-protocol` writes this file.
 
 pub const CLIENT_CONTRACT_DIGEST: Option<&str> =
-    Some("db63e89a50d20e1079d3b54615268f40bcc8965fab03685d1346d3da32607649");
-pub const SUBPROTOCOL: &str = "hirsel.12";
+    Some("8160868d23e63d32103e0e2e796292c7564bcb6a3e35c8a2ba595283cc4670c3");
+pub const SUBPROTOCOL: &str = "hirsel.13";
 
 crate::wire! {
     type RowKeyTable = u32;
@@ -272,26 +272,10 @@ crate::wire! {
 }
 
 crate::wire! {
-    struct Part {
-        sub: u32,
-        kind: PartKind,
-        incarnation: (u64, u64,),
-        revision: u64,
-        snapshot: bool,
-        joined: Vec<(u32, Caller,)>,
-        states: Vec<(u32, Option<Vec<u8>>,)>,
-        msgs: Vec<(u32, bool, Vec<u8>,)>,
-        left: Vec<u32>,
-        gap: u32,
-        lost: u32,
-    }
-}
-
-crate::wire! {
-    enum PartKind {
-        0 => Complete(f0: Option<u32>),
-        1 => Delta,
-        2 => Waiting(f0: RoomFullReason),
+    enum Part {
+        0 => Waiting(f0: u32, f1: RoomFullReason),
+        1 => Complete(f0: u32, f1: Option<u32>, f2: RoomUpdate),
+        2 => Delta(f0: u32, f1: RoomUpdate),
     }
 }
 
@@ -301,6 +285,20 @@ crate::wire! {
         1 => RosterBytes,
         2 => PeerIds,
         3 => AdmissionIds,
+    }
+}
+
+crate::wire! {
+    struct RoomUpdate {
+        incarnation: (u64, u64,),
+        revision: u64,
+        snapshot: bool,
+        joined: Vec<(u32, Caller,)>,
+        states: Vec<(u32, Option<Vec<u8>>,)>,
+        msgs: Vec<(u32, bool, Vec<u8>,)>,
+        left: Vec<u32>,
+        gap: u32,
+        lost: u32,
     }
 }
 

@@ -443,7 +443,10 @@ export class RoomMember {
      * @returns {Messages}
      */
     messages(part) {
-        return part.msgs.map(([from, direct, raw]) => [from, this.codec.message.decode(raw), direct]);
+        if (part.tag === 'Waiting')
+            return [];
+        const update = part.tag === 'Complete' ? part.values[2] : part.values[1];
+        return update.msgs.map(([from, direct, raw]) => [from, this.codec.message.decode(raw), direct]);
     }
     // Joined, then states, then messages, then left (one Part, in order). A Part from
     // another incarnation replaces the roster. A `Complete` Part on the same incarnation
@@ -455,6 +458,24 @@ export class RoomMember {
      * @returns {void}
      */
     apply(part, msgs) {
+        const seatBefore = this.self;
+        if (part.tag === 'Waiting') {
+            this.tracks?.clear();
+            this.full = true;
+            this.self = undefined;
+            if (!this.sub.active)
+                return;
+            const selfChanged = seatBefore !== this.self;
+            if (selfChanged) {
+                this.handlers.onSeat?.(this.self, seatBefore);
+                this.handlers.onPeers?.(this.peers, { incarnation: (/**
+                     * @type {string}
+                     */
+                    (this.incarnation)), revision: this.revision, renewed: false, selfChanged, joined: [], left: [], set: [] });
+            }
+            this.handlers.onFull?.(part.values[1]);
+            return;
+        }
         /**
          * @type {number[]}
          */
@@ -468,35 +489,33 @@ export class RoomMember {
          */
         const left = [];
         let renewed = false;
-        const before = this.revision, seatBefore = this.self;
-        const fullReason = part.kind.tag === 'Waiting' ? part.kind.value : undefined;
-        if (part.kind.tag === 'Complete') {
-            const you = part.kind.value;
+        const before = this.revision;
+        const update = part.tag === 'Complete' ? part.values[2] : part.values[1];
+        if (part.tag === 'Complete') {
+            const you = part.values[1];
             this.self = you.tag === 'Some' ? you.value : undefined;
             this.full = false;
             if (you.tag === 'Some')
                 this.owed = this.stored !== undefined;
         }
-        if (!fullReason) {
-            const incarnation = incarnationHex(part.incarnation);
-            if (incarnation !== this.incarnation) {
-                renewed = true;
-                left.push(...this.peers.keys());
-                this.peers.clear();
-                this.unconfirmed = undefined;
-                this.incarnation = incarnation;
-                this.revision = undefined;
-            }
-            else if (part.kind.tag === 'Complete') {
-                this.unconfirmed = new Set(this.peers.keys());
-                this.revision = undefined;
-            }
+        const incarnation = incarnationHex(update.incarnation);
+        if (incarnation !== this.incarnation) {
+            renewed = true;
+            left.push(...this.peers.keys());
+            this.peers.clear();
+            this.unconfirmed = undefined;
+            this.incarnation = incarnation;
+            this.revision = undefined;
         }
-        if (renewed || fullReason)
+        else if (part.tag === 'Complete') {
+            this.unconfirmed = new Set(this.peers.keys());
+            this.revision = undefined;
+        }
+        if (renewed)
             this.tracks?.clear();
-        const arrivalUs = (this.tracks || this.handlers.onPeerState) && part.states.length
+        const arrivalUs = (this.tracks || this.handlers.onPeerState) && update.states.length
             ? (this.link.clock.monotonicUs?.() ?? Math.floor(performance.now() * 1000)) : 0;
-        for (const [peer, caller] of part.joined) {
+        for (const [peer, caller] of update.joined) {
             // A continued peer is shown again with its current state, so the old one is dropped.
             this.tracks?.delete(peer);
             const known = this.peers.get(peer);
@@ -510,7 +529,7 @@ export class RoomMember {
             (known))).stated)
                 set.add(peer);
         }
-        for (const [peer, raw] of part.states) {
+        for (const [peer, raw] of update.states) {
             const known = this.peers.get(peer);
             if (!known)
                 continue;
@@ -524,34 +543,30 @@ export class RoomMember {
             if (this.sub.active)
                 this.handlers.onPeerState?.(peer, raw.tag === 'Some' ? raw.value : undefined, arrivalUs);
         }
-        if (part.gap > 0 && this.sub.active)
-            this.handlers.onGap?.(part.gap);
+        if (update.gap > 0 && this.sub.active)
+            this.handlers.onGap?.(update.gap);
         for (const [from, message, direct] of msgs) {
             if (!this.sub.active)
                 return;
             this.handlers.onMessage?.(from, message, direct);
         }
-        for (const peer of part.left)
+        for (const peer of update.left)
             if (this.peers.delete(peer)) {
                 left.push(peer);
                 set.delete(peer);
             }
-        if (part.snapshot && !fullReason) {
+        if (update.snapshot) {
             for (const peer of this.unconfirmed ?? []) {
                 this.peers.delete(peer);
                 left.push(peer);
                 set.delete(peer);
             }
             this.unconfirmed = undefined;
-            this.revision = part.revision;
+            this.revision = update.revision;
         }
         for (const peer of left)
             if (!this.peers.has(peer))
                 this.tracks?.delete(peer);
-        if (fullReason) {
-            this.full = true;
-            this.self = undefined;
-        }
         if (!this.sub.active)
             return;
         const selfChanged = seatBefore !== this.self;
@@ -563,10 +578,8 @@ export class RoomMember {
                  */
                 (this.incarnation)), revision: this.revision, renewed, selfChanged, joined, left, set: [...set] });
         }
-        if (part.lost > 0)
-            this.handlers.onLost?.(part.lost);
-        if (fullReason)
-            this.handlers.onFull?.(fullReason);
+        if (update.lost > 0)
+            this.handlers.onLost?.(update.lost);
         this.flush();
     }
     // A lost membership drops its roster. The latest local state can be sent again

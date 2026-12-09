@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the Runner's hirsel.12 byte oracle directly from the wire widths."""
+"""Generate the Runner's hirsel.13 byte oracle directly from the wire widths."""
 import argparse
 import json
 from pathlib import Path
@@ -236,21 +236,32 @@ def vectors():
     frame('send_direct', 'Send(7u32, Some(8u32), b("aabb"))', pack('<II', 10, 7) + optional(u32(8)) + blob(identity),
           'Send tag, sub, Some tag, peer and message blob')
     incarnation = bytes.fromhex('000102030405060708090a0b0c0d0e0f')
-    part = (pack('<II', 7, 0) + optional(u32(8)) + incarnation + pack('<QB', V, 1)
-            + seq([pack('<IB', 9, 2) + blob(subject)])
-            + seq([u32(9) + optional(blob(identity))]) + seq([pack('<IB', 9, 1) + blob(b'\xca\xfe')])
-            + seq([u32(10)]) + pack('<II', 11, 12))
-    part_expr = ('runner.Part(sub: 7u32, kind: Complete(Some(8u32)), '
-                 f'incarnation: (0x0706050403020100u64, 0x0f0e0d0c0b0a0908u64), revision: {HV}, snapshot: true, '
-                 f'joined: one((9u32, {caller})), '
-                 'states: one((9u32, Some(b("aabb")))), msgs: one((9u32, true, b("cafe"))), '
-                 'left: one(10u32), gap: 11u32, lost: 12u32)')
+    update_bytes = (incarnation + pack('<QB', V, 1)
+                    + seq([pack('<IB', 9, 2) + blob(subject)])
+                    + seq([u32(9) + optional(blob(identity))]) + seq([pack('<IB', 9, 1) + blob(b'\xca\xfe')])
+                    + seq([u32(10)]) + pack('<II', 11, 12))
+    update_expr = ('runner.RoomUpdate('
+                   f'incarnation: (0x0706050403020100u64, 0x0f0e0d0c0b0a0908u64), revision: {HV}, snapshot: true, '
+                   f'joined: one((9u32, {caller})), '
+                   'states: one((9u32, Some(b("aabb")))), msgs: one((9u32, true, b("cafe"))), '
+                   'left: one(10u32), gap: 11u32, lost: 12u32)')
+    part = pack('<II', 1, 7) + optional(u32(8)) + update_bytes
+    part_expr = f'Complete(7u32, Some(8u32), {update_expr})'
     frame('live_all_fields', f'Live(one({part_expr}))', u32(11) + seq([part]),
-          'Live tag and one Part, with 16 incarnation bytes, a little-endian u64 revision and a snapshot byte after you', True)
+          'Live tag and one Complete Part: tag 1, sub, you, 16 incarnation bytes, revision, snapshot and lists', True)
+    delta_part = pack('<II', 2, 7) + update_bytes
+    frame('live_delta', f'Live(one(Delta(7u32, {update_expr})))', u32(11) + seq([delta_part]),
+          'Live tag and one Delta Part: tag 2, sub and RoomUpdate', True)
+    for tag, (name, variant) in enumerate([('room_seats', 'RoomSeats'), ('roster_bytes', 'RosterBytes'),
+                                           ('peer_ids', 'PeerIds'), ('admission_ids', 'AdmissionIds')]):
+        waiting = u32(11) + seq([pack('<III', 0, 7, tag)])
+        assert len(waiting) == 20
+        frame('live_waiting_' + name, f'Live(one(Waiting(7u32, {variant})))', waiting,
+              f'20-byte Live with one Waiting Part: tag 0, sub and {variant}', True)
     # Replacing the 16-byte subject with its maximum and removing the two two-byte
     # bodies gives the exact fixed requirement of a Complete carrying both fields.
     max_subject = bytes(range(64))
-    frame_min = (u32(11) + seq([pack('<II', 7, 0) + optional(u32(8)) + incarnation + pack('<QB', V, 1)
+    frame_min = (u32(11) + seq([pack('<II', 1, 7) + optional(u32(8)) + incarnation + pack('<QB', V, 1)
                  + seq([pack('<IB', 9, 2) + blob(max_subject)]) + seq([u32(9) + optional(blob(b''))])
                  + seq([pack('<IB', 9, 1) + blob(b'')]) + seq([u32(10)]) + pack('<II', 11, 12)]))
     assert len(frame_min) == 171
@@ -294,7 +305,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', required=True, type=Path)
     args = parser.parse_args()
-    document = dict(contract='RUNNER-SPEC sections 3 and 16.3, hirsel.12',
+    document = dict(contract='RUNNER-SPEC sections 3 and 16.3, hirsel.13',
                     oracle='Derived from codec.md widths. hex is the payload; wire_bytes includes the unmasked server header.',
                     vectors=vectors())
     (RUNNER / 'frame-vectors.json').write_text(json.dumps(document, indent=2) + '\n')

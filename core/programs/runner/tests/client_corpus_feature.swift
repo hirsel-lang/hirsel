@@ -140,32 +140,38 @@ func roomFeature<V>(_ room: RoomBinding<HirselUnit, V, UInt64, UInt64>,
     }
     func seat(_ session: RemoteSession) async throws -> UInt32 {
         let arrival = try await parts(session)
-        guard case let .complete(me?)? = arrival.first?.kind else {
+        guard case let .complete(_, me?, _)? = arrival.first else {
             throw LawFailure("Room join did not return a seat")
         }
         return me
+    }
+    func updateOf(_ part: Part) -> RoomUpdate? {
+        switch part {
+        case let .complete(_, _, update), let .delta(_, update): return update
+        case .waiting: return nil
+        }
     }
     let a = try await join()
     let seatA = try await seat(a)
     let b = try await join()
     let seatB = try await seat(b)
     let joined = try await parts(a)
-    try require(seatA != seatB && joined.flatMap(\.joined).map(\.item0) == [seatB], "Room joined seats")
+    try require(seatA != seatB && joined.compactMap(updateOf).flatMap(\.joined).map(\.item0) == [seatB], "Room joined seats")
     let c = try await join()
     let full = try await parts(c)
-    try require(full.first?.kind == .waiting(.roomSeats), "Room at capacity")
+    guard case .waiting(_, .roomSeats)? = full.first else { throw LawFailure("Room at capacity") }
     await c.close()
     try await b.submit(.set(1, room.state.encode(513)))
     let set = try await parts(a)
-    guard let state = set.flatMap(\.states).first, let value = state.item1 else { throw LawFailure("Room missing state") }
+    guard let state = set.compactMap(updateOf).flatMap(\.states).first, let value = state.item1 else { throw LawFailure("Room missing state") }
     try require(try state.item0 == seatB && room.state.decode(value) == 513, "Room state")
     try await b.submit(.send(1, seatA, room.message.encode(514)))
     let message = try await parts(a)
-    guard let direct = message.flatMap(\.msgs).first else { throw LawFailure("Room missing message") }
+    guard let direct = message.compactMap(updateOf).flatMap(\.msgs).first else { throw LawFailure("Room missing message") }
     try require(try direct.item0 == seatB && direct.item1 && room.message.decode(direct.item2) == 514, "Room direct message")
     try await b.submit(.unsubscribe(1))
     let left = try await parts(a)
-    try require(left.flatMap(\.left) == [seatB], "Room departure")
+    try require(left.compactMap(updateOf).flatMap(\.left) == [seatB], "Room departure")
     try await a.submit(.unsubscribe(1))
     await a.close()
     await b.close()

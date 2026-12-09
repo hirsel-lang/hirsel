@@ -224,7 +224,11 @@ export function frameCost(frame: Frame): Budget {
   } else if (frame.tag === 'Reset') {
     work = frame.values[3].length + frame.values[4].length;
   } else if (frame.tag === 'Live') {
-    for (const part of frame.value) work += 1 + part.joined.length + part.states.length + part.msgs.length + part.left.length;
+    for (const part of frame.value) {
+      if (part.tag === 'Waiting') { work += 1; continue; }
+      const update = part.tag === 'Complete' ? part.values[2] : part.values[1];
+      work += 1 + update.joined.length + update.states.length + update.msgs.length + update.left.length;
+    }
   }
   return {bytes: BigInt(Frame.encode(frame).byteLength), work: BigInt(work)};
 }

@@ -1,7 +1,8 @@
 use hirsel_wire_bench::Result;
 use hirsel_wire_bench::codec::{
     self, Bad, CallCredit, Caller, Done, Entry, Fault, Frame, Freshness, Group, GroupEvent,
-    LocalDone, LocalItem, Outcome, Part, PartKind, Position, Recovery, Refusal, ReplyOver, Room,
+    LocalDone, LocalItem, Outcome, Part, Position, Recovery, Refusal, ReplyOver, Room,
+    RoomFullReason, RoomUpdate,
     Row, Server, StoreId, StreamId, Want, WindowWant,
 };
 
@@ -367,25 +368,46 @@ fn frame(name: &str) -> Frame {
             let Frame::Live(mut parts) = frame("live_all_fields") else {
                 unreachable!()
             };
-            let part = &mut parts[0];
-            part.joined[0].1.subject = (0..64).collect();
-            part.states[0].1 = Some(Vec::new());
-            part.msgs[0].2.clear();
+            let Part::Complete(_, _, update) = &mut parts[0] else {
+                unreachable!()
+            };
+            update.joined[0].1.subject = (0..64).collect();
+            update.states[0].1 = Some(Vec::new());
+            update.msgs[0].2.clear();
             Frame::Live(parts)
         }
-        "live_all_fields" => Frame::Live(vec![Part {
-            sub: 7,
-            kind: PartKind::Complete(Some(8)),
-            incarnation: (0x0706050403020100, 0x0f0e0d0c0b0a0908),
-            revision: V,
-            snapshot: true,
-            joined: vec![(9, caller())],
-            states: vec![(9, Some(bytes("aabb")))],
-            msgs: vec![(9, true, bytes("cafe"))],
-            left: vec![10],
-            gap: 11,
-            lost: 12,
-        }]),
+        "live_all_fields" => Frame::Live(vec![Part::Complete(
+            7,
+            Some(8),
+            RoomUpdate {
+                incarnation: (0x0706050403020100, 0x0f0e0d0c0b0a0908),
+                revision: V,
+                snapshot: true,
+                joined: vec![(9, caller())],
+                states: vec![(9, Some(bytes("aabb")))],
+                msgs: vec![(9, true, bytes("cafe"))],
+                left: vec![10],
+                gap: 11,
+                lost: 12,
+            },
+        )]),
+        "live_delta" => {
+            let Frame::Live(parts) = frame("live_all_fields") else {
+                unreachable!()
+            };
+            let [Part::Complete(sub, _, update)] = parts.as_slice() else {
+                unreachable!()
+            };
+            Frame::Live(vec![Part::Delta(*sub, update.clone())])
+        }
+        "live_waiting_room_seats" => Frame::Live(vec![Part::Waiting(7, RoomFullReason::RoomSeats)]),
+        "live_waiting_roster_bytes" => {
+            Frame::Live(vec![Part::Waiting(7, RoomFullReason::RosterBytes)])
+        }
+        "live_waiting_peer_ids" => Frame::Live(vec![Part::Waiting(7, RoomFullReason::PeerIds)]),
+        "live_waiting_admission_ids" => {
+            Frame::Live(vec![Part::Waiting(7, RoomFullReason::AdmissionIds)])
+        }
         other => {
             let outcome = match other {
                 "ended_returned" => Outcome::Returned(bytes("0000000001")),
@@ -503,7 +525,7 @@ fn frame_vectors_match_w3a_and_decode_strictly() -> Result<()> {
             );
         }
     }
-    println!("matched {} canonical hirsel.12 vectors", vectors.len());
+    println!("matched {} canonical hirsel.13 vectors", vectors.len());
     assert!(codec::decode(&[255; 16]).is_err());
     assert!(codec::decode(&bytes("0000000000000000ffffffff")).is_err());
     Ok(())

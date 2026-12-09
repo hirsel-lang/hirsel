@@ -191,7 +191,7 @@ extension Peer {
 }
 
 struct RoomFullCase: Decodable {
-    let kind: String
+    let live: String
     let reason: String
 }
 
@@ -208,21 +208,59 @@ func roomFull(_ fixture: RoomFullCases) throws {
     guard try FrameCodec.decode(encoded) == expected, try FrameCodec.encode(expected) == encoded else {
         throw LawFailure("membership quota frame")
     }
+    try require(subprotocolName == "hirsel.13", "Swift kernel must advertise hirsel.13")
     let cases = fixture.waiting
     let (want, place) = roomPlace()
     for test in cases {
+        let vector = Data(hex: test.live)
+        try require(vector.count == 20, "\(test.reason): expected 20-byte Live vector")
+        let decoded = try FrameCodec.decode(vector)
+        try require(try FrameCodec.encode(decoded) == vector, "\(test.reason): round-trip")
+        var trailing = vector
+        trailing.append(Data(repeating: 0, count: 49))
+        do {
+            _ = try FrameCodec.decode(trailing)
+            throw LawFailure("\(test.reason): trailing roster bytes must refuse")
+        } catch is HirselCodecError {}
         var peer = Peer(place: place)
         try peer.open()
         _ = try peer.input(.host(.subscribe(90, want, Data())))
         guard case let .subscribe(wire, _, _, _, _, _)? = peer.sends.last else { throw LawFailure("Subscribe missing") }
-        let part = Part(sub: wire, kind: try PartKindCodec.decode(Data(hex: test.kind)), incarnation: .init(item0: 0, item1: 0),
-                        revision: 0, snapshot: false, joined: [], states: [], msgs: [], left: [], gap: 0, lost: 0)
-        _ = try peer.input(.received(peer.attempt, .live([part])))
+        var liveForWire = vector
+        var le = wire.littleEndian
+        withUnsafeBytes(of: &le) { liveForWire.replaceSubrange(12..<16, with: $0) }
+        _ = try peer.input(.received(peer.attempt, try FrameCodec.decode(liveForWire)))
         guard case let .room(parts) = try peer.page(), parts.count == 1,
-              case let .waiting(reason) = parts[0].kind,
+              case let .waiting(90, reason) = parts[0],
               String(describing: reason) == test.reason.prefix(1).lowercased() + test.reason.dropFirst()
         else { throw LawFailure(test.reason) }
     }
+    // Complete and subsequent Delta retain both snapshot values and message order.
+    var peer = Peer(place: place)
+    try peer.open()
+    _ = try peer.input(.host(.subscribe(90, want, Data())))
+    guard case let .subscribe(wire, _, _, _, _, _)? = peer.sends.last else { throw LawFailure("Subscribe missing") }
+    let caller = Caller(issuer: 2, subject: Data([1]))
+    let completeUpdate = RoomUpdate(incarnation: .init(item0: 1, item1: 0), revision: 3, snapshot: true,
+                                    joined: [.init(item0: 1, item1: caller), .init(item0: 2, item1: caller)],
+                                    states: [.init(item0: 1, item1: Data([42]))], msgs: [], left: [], gap: 0, lost: 0)
+    _ = try peer.input(.received(peer.attempt, .live([.complete(wire, 2, completeUpdate)])))
+    guard case let .room(completeParts) = try peer.page(), completeParts.count == 1,
+          case let .complete(90, 2, gotComplete) = completeParts[0],
+          gotComplete.snapshot, gotComplete.states == [.init(item0: 1, item1: Data([42]))]
+    else { throw LawFailure("Complete snapshot state") }
+    let deltaUpdate = RoomUpdate(incarnation: .init(item0: 1, item1: 0), revision: 3, snapshot: true,
+                                 joined: [], states: [.init(item0: 1, item1: Data([99]))],
+                                 msgs: [.init(item0: 1, item1: false, item2: Data([11])),
+                                        .init(item0: 1, item1: true, item2: Data([22]))],
+                                 left: [], gap: 0, lost: 0)
+    _ = try peer.input(.received(peer.attempt, .live([.delta(wire, deltaUpdate)])))
+    guard case let .room(deltaParts) = try peer.page(), deltaParts.count == 1,
+          case let .delta(90, gotDelta) = deltaParts[0],
+          gotDelta.states == [.init(item0: 1, item1: Data([99]))],
+          gotDelta.msgs == [.init(item0: 1, item1: false, item2: Data([11])),
+                            .init(item0: 1, item1: true, item2: Data([22]))]
+    else { throw LawFailure("Delta state and message order") }
 }
 
 /// RUNNER-SPEC section 4 "Send credit": the Runner closes a session with 1002 for a `Send` it

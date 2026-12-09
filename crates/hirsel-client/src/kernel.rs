@@ -9,9 +9,9 @@ use crate::playout::{RoomPlayback, RoomSample, Tick};
 use crate::protocol::{
     Budget, CallCredit, CallItem, Caller, Capability, CapacityEnd, Completion, DriverRequest,
     EndReason, Entry, Fate, FateOutcome, Frame, Group, HostCommand, IntentPhase, LocalItem, Open,
-    Outcome, Page, Part, PartKind, PendingIntent, Publication, PublishedBatch, PublishedEnd,
-    PublishedGap, PullResult, Recovery, Refusal, StepEffect, StepInput, StepOutput, StoreId,
-    StorePosition, StreamId, Want, WindowWant,
+    Outcome, Page, Part, PendingIntent, Publication, PublishedBatch, PublishedEnd, PublishedGap,
+    PullResult, Recovery, Refusal, StepEffect, StepInput, StepOutput, StoreId, StorePosition,
+    StreamId, Want, WindowWant,
 };
 use std::collections::VecDeque;
 

@@ -1,5 +1,5 @@
 // The Hirsel-side room client (docs/spec/webrtc.md RTC-8, follow-up F1): one runner.room
-// membership on a hirsel.12 session (wire_client), the roster as the relay tells it, and the
+// membership on a hirsel.13 session (wire_client), the roster as the relay tells it, and the
 // RoomIn and RoomOut the signaling adapter reads and writes. The roster follows the SDK's
 // (crates/hirsel-sdk/client/room.ts, docs/spec/sdk.md#rooms), so both clients agree on every Part.
 // One life of a room's roster: the 16 bytes the relay drew, in order.
@@ -163,36 +163,29 @@ fn forget(mut pending: Option[List[u32]], peer: u32) {
     }
 }
 
-// Applies one Part's roster: head, joined, states, left, then the snapshot. A full Part's zero head
-// says nothing about the roster. A Delta Part on the same incarnation whose revision is below one
-// already told is out of order, and nothing of it is applied. A Complete Part starts a new
-// membership's image, which may count a lower revision (a Join regranted Spoke is told only the
-// public seats).
+// Applies one Part's roster: head, joined, states, left, then the snapshot. A Delta Part on the
+// same incarnation whose revision is below one already told is out of order, and nothing of it
+// is applied. A Complete Part starts a new membership's image, which may count a lower revision
+// (a Join regranted Spoke is told only the public seats).
 fn apply_decoded[S: codec](
     mut r: Roster[S],
-    part: runner.Part,
+    complete: bool,
+    update: runner.RoomUpdate,
     states: List[(u32, Option[S])],
 ) -> Result[Change, RoomError] {
     let mut change = Change(renewed: false, joined: list.new(), left: list.new())
-    if let Waiting(_) = part.kind {
-        return Ok(take change)
-    }
-    if r.incarnation != Some(part.incarnation) {
+    if r.incarnation != Some(update.incarnation) {
         change.renewed = true
         for p in r.peers {
             list.push(mut change.left, p.id)
         }
         list.clear(mut r.peers)
         r.unconfirmed = None
-        r.incarnation = Some(part.incarnation)
+        r.incarnation = Some(update.incarnation)
         r.revision = None
     } else {
-        let complete = match part.kind {
-            Complete(_) => true,
-            _ => false
-        }
-        if !complete && part.revision < r.at {
-            return Error(Disorder(r.at, part.revision))
+        if !complete && update.revision < r.at {
+            return Error(Disorder(r.at, update.revision))
         }
         if complete {
             let mut shown: List[u32] = list.with_capacity(list.len(r.peers))
@@ -203,8 +196,8 @@ fn apply_decoded[S: codec](
             r.revision = None
         }
     }
-    r.at = part.revision
-    for (peer, caller) in part.joined {
+    r.at = update.revision
+    for (peer, caller) in update.joined {
         forget(mut r.unconfirmed, peer)
         if let Some(i) = peer_at(r.peers, peer) {
             r.peers[i] = Peer(id: peer, caller: clone(caller), state: None)
@@ -218,13 +211,13 @@ fn apply_decoded[S: codec](
             r.peers[i].state = clone(state)
         }
     }
-    for peer in part.left {
+    for peer in update.left {
         if let Some(i) = peer_at(r.peers, peer) {
             let _ = list.remove(mut r.peers, i)
             list.push(mut change.left, peer)
         }
     }
-    if part.snapshot {
+    if update.snapshot {
         if let Some(gone) = replace(mut r.unconfirmed, None) {
             for peer in gone {
                 if let Some(i) = peer_at(r.peers, peer) {
@@ -233,17 +226,17 @@ fn apply_decoded[S: codec](
                 }
             }
         }
-        r.revision = Some(part.revision)
+        r.revision = Some(update.revision)
     }
     Ok(take change)
 }
 
 fn decode_states[S: codec](
     state: std.codec.Codec[S],
-    part: runner.Part,
+    update: runner.RoomUpdate,
 ) -> Result[List[(u32, Option[S])], RoomError] {
-    let mut states: List[(u32, Option[S])] = list.with_capacity(list.len(part.states))
-    for (peer, raw) in part.states {
+    let mut states: List[(u32, Option[S])] = list.with_capacity(list.len(update.states))
+    for (peer, raw) in update.states {
         let value = match raw {
             Some(bytes_value) => Some(std.codec.decode(state, bytes_value) ?=> |e| Decode(e)),
             None => None,
@@ -256,8 +249,17 @@ fn decode_states[S: codec](
 // Apply roster changes without consuming messages.
 pub fn apply[S: codec](mut r: Roster[S], part: runner.Part) -> Result[Change, RoomError] {
     let state: std.codec.Codec[S] = std.codec.of()
-    let states = decode_states(state, part)?
-    apply_decoded(mut r, part, states)
+    match part {
+        Waiting(_, _) => Ok(Change(renewed: false, joined: list.new(), left: list.new())),
+        Complete(_, _, update) => {
+            let states = decode_states(state, update)?
+            apply_decoded(mut r, true, update, states)
+        },
+        Delta(_, update) => {
+            let states = decode_states(state, update)?
+            apply_decoded(mut r, false, update, states)
+        },
+    }
 }
 
 // Decode the entire Part before changing the roster or exposing any events.
@@ -281,38 +283,46 @@ fn timed_part[S: codec, M: codec](
     mut active: Option[Playback[S]],
     arrival_us: u64,
 ) -> Result[(), RoomError] {
-    if let Waiting(reason) = part.kind {
-        clear_playback(mut active)
-        m.full = true
-        m.you = None
-        list.push(mut into, Full(reason))
-        return Ok(())
+    let (kind, update) = match part {
+        Waiting(_, reason) => {
+            clear_playback(mut active)
+            m.full = true
+            m.you = None
+            list.push(mut into, Full(reason))
+            return Ok(())
+        },
+        Complete(_, you, update) => (runner.Complete(you), update),
+        Delta(_, update) => (runner.Delta, update),
     }
-    let states = decode_states(state, part)?
-    let mut messages: List[RoomIn[S, M]] = list.with_capacity(list.len(part.msgs))
-    for (from, direct, raw) in part.msgs {
+    let complete = match kind {
+        Complete(_) => true,
+        Delta => false,
+    }
+    let states = decode_states(state, update)?
+    let mut messages: List[RoomIn[S, M]] = list.with_capacity(list.len(update.msgs))
+    for (from, direct, raw) in update.msgs {
         let value = std.codec.decode(message, raw) ?=> |e| Decode(e)
         list.push(mut messages, Message(from, direct, take value))
     }
-    let change = apply_decoded(mut m.roster, part, states)?
+    let change = apply_decoded(mut m.roster, complete, update, states)?
     if let Some(mut p) = active {
-        update_playback(mut p, m.roster, part, change, states, arrival_us)
+        update_playback(mut p, m.roster, update, change, states, arrival_us)
     }
-    if let Complete(you) = part.kind {
+    if let Complete(you) = kind {
         m.you = you
         m.full = false
     }
-    if part.gap != 0u32 {
-        list.push(mut into, Gap(part.gap))
+    if update.gap != 0u32 {
+        list.push(mut into, Gap(update.gap))
     }
-    if part.lost != 0u32 {
-        list.push(mut into, Dropped(part.lost))
+    if update.lost != 0u32 {
+        list.push(mut into, Dropped(update.lost))
     }
     list.push(
         mut into,
-        Part(incarnation_of(part.incarnation), part.revision, part.kind, part.snapshot),
+        Part(incarnation_of(update.incarnation), update.revision, kind, update.snapshot),
     )
-    for (peer, caller) in part.joined {
+    for (peer, caller) in update.joined {
         list.push(mut into, Joined(peer, clone(caller)))
     }
     for take (peer, take value) in states {
@@ -322,7 +332,7 @@ fn timed_part[S: codec, M: codec](
     while let Some(take entry) = list.pop(mut messages) {
         list.push(mut into, take entry)
     }
-    for peer in part.left {
+    for peer in update.left {
         list.push(mut into, Left(peer))
     }
     list.push(mut into, PartEnd)
@@ -727,7 +737,7 @@ fn took[S: codec, M: codec](
         },
     }
     for part in parts {
-        if part.sub != ROOM_SUB {
+        if runner.part_sub(part) != ROOM_SUB {
             continue
         }
         let arrival_us = if let Some(_) = room.playback {
@@ -749,7 +759,7 @@ fn took[S: codec, M: codec](
             ended(mut room, mut into)
             return Error(e)
         }
-        if let Complete(Some(_)) = part.kind {
+        if let Complete(_, Some(_), _) = part {
             flush_state(mut room)?
         }
     }

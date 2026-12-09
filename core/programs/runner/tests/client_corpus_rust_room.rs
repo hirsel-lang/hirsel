@@ -3,19 +3,21 @@ use super::*;
 
 pub fn room_image(image: &Json, sub: u32) -> Frame {
     let caller = Caller { issuer: 2, subject: vec![1] };
-    Frame::Live(vec![Part {
+    Frame::Live(vec![Part::Complete(
         sub,
-        kind: PartKind::Complete(image.get("seat").u32()),
-        incarnation: (1, 0),
-        revision: image.get("revision").u64().unwrap(),
-        snapshot: true,
-        joined: image.get("peers").list().iter().map(|p| (p.u32().unwrap(), caller.clone())).collect(),
-        states: Vec::new(),
-        msgs: Vec::new(),
-        left: Vec::new(),
-        gap: 0,
-        lost: 0,
-    }])
+        image.get("seat").u32(),
+        RoomUpdate {
+            incarnation: (1, 0),
+            revision: image.get("revision").u64().unwrap(),
+            snapshot: true,
+            joined: image.get("peers").list().iter().map(|p| (p.u32().unwrap(), caller.clone())).collect(),
+            states: Vec::new(),
+            msgs: Vec::new(),
+            left: Vec::new(),
+            gap: 0,
+            lost: 0,
+        },
+    )])
 }
 
 pub fn assert_roster(
@@ -115,10 +117,8 @@ pub fn room_grant_transitions(file: &Path) -> Law {
     Ok(())
 }
 
-pub fn empty_part(sub: u32, kind: PartKind) -> Part {
-    Part {
-        sub,
-        kind,
+pub fn empty_update() -> RoomUpdate {
+    RoomUpdate {
         incarnation: (0, 0),
         revision: 0,
         snapshot: false,
@@ -137,7 +137,7 @@ pub fn room_send_credit() -> Law {
     let (want, place) = room_place();
     let mut peer = Peer::new(place);
     let wire = room_subscribe(&mut peer, &want)?;
-    peer.received(Frame::Live(vec![empty_part(wire, PartKind::Complete(Some(1)))]))?;
+    peer.received(Frame::Live(vec![Part::Complete(wire, Some(1), empty_update())]))?;
     peer.page()?;
     let sent = |peer: &Peer| -> Vec<Vec<u8>> {
         let sends = peer.sends.iter().filter_map(|frame| match frame {
@@ -174,21 +174,83 @@ pub fn room_full(file: &Path) -> Law {
         codec(decode::<Frame>(&bytes))? == expected && codec(encode(&expected))? == bytes,
         "membership quota frame",
     )?;
+    require(SUBPROTOCOL == "hirsel.13", "Rust kernel must advertise hirsel.13")?;
     for test in cases.get("waiting").list() {
         let reason = test.get("reason").text().unwrap_or("");
+        let vector = unhex(test.get("live").text().unwrap_or(""));
+        require(vector.len() == 20, &format!("{reason}: expected 20-byte Live vector"))?;
+        let decoded = codec(decode::<Frame>(&vector))?;
+        require(codec(encode(&decoded))? == vector, &format!("{reason}: round-trip"))?;
+        let mut trailing = vector.clone();
+        trailing.extend(std::iter::repeat_n(0u8, 49));
+        require(decode::<Frame>(&trailing).is_err(), &format!("{reason}: trailing roster bytes must refuse"))?;
         let mut peer = Peer::new(place.clone());
         let wire = room_subscribe(&mut peer, &want)?;
-        let kind = codec(decode::<PartKind>(&unhex(test.get("kind").text().unwrap_or(""))))?;
-        peer.received(Frame::Live(vec![empty_part(wire, kind)]))?;
+        let mut live_for_wire = vector;
+        live_for_wire[12..16].copy_from_slice(&wire.to_le_bytes());
+        peer.received(codec(decode::<Frame>(&live_for_wire))?)?;
         match peer.page()? {
             Publication::Room(parts) => match parts.as_slice() {
-                [Part { kind: PartKind::Waiting(waiting), .. }] if format!("{waiting:?}") == reason => {}
+                [Part::Waiting(90, waiting)] if format!("{waiting:?}") == reason => {}
                 _ => return Err(reason.to_owned()),
             },
             _ => return Err(reason.to_owned()),
         }
     }
-    Ok(())
+    // Complete and subsequent Delta retain both snapshot values and message order.
+    let mut peer = Peer::new(place);
+    let wire = room_subscribe(&mut peer, &want)?;
+    let caller = Caller { issuer: 2, subject: vec![1] };
+    peer.received(Frame::Live(vec![Part::Complete(
+        wire,
+        Some(2),
+        RoomUpdate {
+            incarnation: (1, 0),
+            revision: 3,
+            snapshot: true,
+            joined: vec![(1, caller.clone()), (2, caller)],
+            states: vec![(1, Some(vec![42]))],
+            msgs: Vec::new(),
+            left: Vec::new(),
+            gap: 0,
+            lost: 0,
+        },
+    )]))?;
+    let Publication::Room(complete_parts) = peer.page()? else {
+        return Err("Complete room part missing".into());
+    };
+    let [Part::Complete(90, Some(2), complete_update)] = complete_parts.as_slice() else {
+        return Err("Complete room part shape".into());
+    };
+    require(
+        complete_update.snapshot && complete_update.states == [(1, Some(vec![42]))],
+        "Complete snapshot state",
+    )?;
+    peer.received(Frame::Live(vec![Part::Delta(
+        wire,
+        RoomUpdate {
+            incarnation: (1, 0),
+            revision: 3,
+            snapshot: true,
+            joined: Vec::new(),
+            states: vec![(1, Some(vec![99]))],
+            msgs: vec![(1, false, vec![11]), (1, true, vec![22])],
+            left: Vec::new(),
+            gap: 0,
+            lost: 0,
+        },
+    )]))?;
+    let Publication::Room(delta_parts) = peer.page()? else {
+        return Err("Delta room part missing".into());
+    };
+    let [Part::Delta(90, delta_update)] = delta_parts.as_slice() else {
+        return Err("Delta room part shape".into());
+    };
+    require(
+        delta_update.states == [(1, Some(vec![99]))]
+            && delta_update.msgs == [(1, false, vec![11]), (1, true, vec![22])],
+        "Delta state and message order",
+    )
 }
 
 pub fn room_playout(file: &Path) -> Law {
@@ -208,13 +270,13 @@ pub fn room_playout(file: &Path) -> Law {
         peer.received(room_image(&initial, wire))?;
         peer.page()?;
         let delta = |tick: Option<u8>, left: Vec<u32>| {
-            let mut part = empty_part(wire, PartKind::Delta);
-            part.incarnation = (1, 0);
-            part.revision = 1;
-            part.snapshot = true;
-            part.states = tick.map(|t| (1, Some(vec![t, 255 - t]))).into_iter().collect();
-            part.left = left;
-            Frame::Live(vec![part])
+            let mut update = empty_update();
+            update.incarnation = (1, 0);
+            update.revision = 1;
+            update.snapshot = true;
+            update.states = tick.map(|t| (1, Some(vec![t, 255 - t]))).into_iter().collect();
+            update.left = left;
+            Frame::Live(vec![Part::Delta(wire, update)])
         };
         let arrivals = test.get("arrivals").list();
         let mut at = 0;

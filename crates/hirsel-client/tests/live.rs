@@ -344,3 +344,257 @@ fn wait_bounds_write_and_read_under_single_deadline() {
         "wait(100ms) overran single deadline (separate write+read timeouts): elapsed={elapsed:?}"
     );
 }
+
+#[test]
+fn waiting_room_part_has_only_subscription_and_reason() {
+    use hirsel_client::bindings::{EntryRole, EntryValidation, PlaceConfiguration};
+    use hirsel_client::codec::{decode, encode};
+    use hirsel_client::kernel::ClientState;
+    use hirsel_client::protocol::{
+        Budget, CallCredit, Caller, Capability, Completion, DriverRequest, Entry, Frame,
+        HostCommand, Open, Part, Publication, PullResult, RoomFullReason, RoomUpdate, StepInput,
+        StoreId, Want,
+    };
+
+    assert_eq!(SUBPROTOCOL, "hirsel.13");
+    // Old contract identity hirsel.12 must fail handshake negotiation.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = Address::parse(&format!("ws://{}/hirsel", listener.local_addr().unwrap())).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        assert!(head.contains("Sec-WebSocket-Protocol: hirsel.13, hirsel\r\n"));
+        let key = head
+            .split("\r\n")
+            .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+            .unwrap();
+        let accept = base64_encode(&sha1(
+            format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+        ));
+        write!(
+            stream,
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: hirsel.12\r\n\r\n"
+        )
+        .unwrap();
+        stream.flush().unwrap();
+    });
+    let err = WebSocket::connect(&addr, None, Instant::now() + Duration::from_secs(5), 65_536)
+        .err()
+        .expect("hirsel.12 response must be refused");
+    assert_eq!(err.code, 1007);
+    server.join().unwrap();
+
+    let open_room = || {
+        let want = Want {
+            identity: vec![1],
+            args_fp: 1,
+            result_fp: 2,
+            recovery: None,
+        };
+        let place = PlaceConfiguration {
+            digest: vec![37, 99],
+            target: "test".into(),
+            allowance: 1_048_576,
+            entries: vec![EntryValidation {
+                want: want.clone(),
+                arguments: |_| Ok(()),
+                result: |_| Ok(()),
+                slots: Vec::new(),
+                role: EntryRole::Room {
+                    state: |_| Ok(()),
+                    message: |_| Ok(()),
+                },
+            }],
+        };
+        let mut state = ClientState::new(place, 1);
+        let mut attempt = 0u64;
+        let mut wire = 0u32;
+        let drive =
+            |state: &mut ClientState, attempt: &mut u64, wire: &mut u32, input: StepInput| {
+                let mut queue = vec![input];
+                while let Some(next) = queue.pop() {
+                    let out = state.step(next);
+                    assert_eq!(out.refusal, None);
+                    for effect in out.effects {
+                        let completion = match effect.request {
+                            DriverRequest::Credential => Completion::Credential(None),
+                            DriverRequest::Connect => {
+                                *attempt = effect.operation;
+                                Completion::Done
+                            }
+                            DriverRequest::Send(Frame::Subscribe(w, ..)) => {
+                                *wire = w;
+                                Completion::Done
+                            }
+                            DriverRequest::Clock => Completion::Time(1_000),
+                            _ => Completion::Done,
+                        };
+                        queue.push(StepInput::Completed(effect.operation, completion));
+                    }
+                }
+            };
+        let budget = Budget {
+            bytes: 1_000_000,
+            work: 10_000,
+        };
+        drive(
+            &mut state,
+            &mut attempt,
+            &mut wire,
+            StepInput::Host(HostCommand::Open(Open {
+                required: vec![Capability::SessionMemory, Capability::Live],
+                hard: budget,
+                reserve: Budget {
+                    bytes: 1024,
+                    work: 32,
+                },
+            })),
+        );
+        let welcome = Frame::Welcome(
+            Caller {
+                issuer: 2,
+                subject: vec![1],
+            },
+            attempt,
+            CallCredit {
+                calls: 100,
+                byte_count: 100_000,
+                share_calls: 16,
+                share_bytes: 10_000,
+            },
+            262_144,
+            0,
+            vec![37, 99],
+            "test".into(),
+            1_048_576,
+            1_000,
+            100_000,
+            StoreId { hi: 0, lo: 0 },
+            0,
+        );
+        let conn = attempt;
+        drive(
+            &mut state,
+            &mut attempt,
+            &mut wire,
+            StepInput::Received(conn, welcome),
+        );
+        drive(
+            &mut state,
+            &mut attempt,
+            &mut wire,
+            StepInput::Received(conn, Frame::Placed(Entry::Ready(0))),
+        );
+        drive(
+            &mut state,
+            &mut attempt,
+            &mut wire,
+            StepInput::Host(HostCommand::Subscribe(90, want, Vec::new())),
+        );
+        assert_ne!(wire, 0);
+        (state, attempt, wire)
+    };
+
+    for (tag, reason) in [
+        (0u32, RoomFullReason::RoomSeats),
+        (1u32, RoomFullReason::RosterBytes),
+        (2u32, RoomFullReason::PeerIds),
+        (3u32, RoomFullReason::AdmissionIds),
+    ] {
+        let mut expected = Vec::with_capacity(20);
+        expected.extend_from_slice(&11u32.to_le_bytes());
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&0u32.to_le_bytes());
+        expected.extend_from_slice(&7u32.to_le_bytes());
+        expected.extend_from_slice(&tag.to_le_bytes());
+        assert_eq!(expected.len(), 20);
+        let frame = Frame::Live(vec![Part::Waiting(7, reason.clone())]);
+        assert_eq!(encode(&frame).unwrap(), expected);
+        assert_eq!(decode::<Frame>(&expected).unwrap(), frame);
+        let mut trailing = expected.clone();
+        trailing.extend(std::iter::repeat_n(0u8, 49));
+        assert!(decode::<Frame>(&trailing).is_err());
+
+        let (mut state, attempt, wire) = open_room();
+        let mut wire_bytes = expected;
+        wire_bytes[12..16].copy_from_slice(&wire.to_le_bytes());
+        state.step(StepInput::Received(
+            attempt,
+            decode::<Frame>(&wire_bytes).unwrap(),
+        ));
+        let pull = state.step(StepInput::Host(HostCommand::Pull(Budget {
+            bytes: 1_000_000,
+            work: 10_000,
+        })));
+        let Some(PullResult::Page(page)) = pull.pull else {
+            panic!("missing Waiting page");
+        };
+        assert_eq!(
+            page.unit,
+            Publication::Room(vec![Part::Waiting(90, reason)])
+        );
+    }
+
+    // Complete and subsequent Delta retain both snapshot values and message order.
+    let (mut state, attempt, wire) = open_room();
+    let caller = Caller {
+        issuer: 2,
+        subject: vec![1],
+    };
+    let complete = RoomUpdate {
+        incarnation: (1, 0),
+        revision: 3,
+        snapshot: true,
+        joined: vec![(1, caller.clone()), (2, caller)],
+        states: vec![(1, Some(vec![42]))],
+        msgs: Vec::new(),
+        left: Vec::new(),
+        gap: 0,
+        lost: 0,
+    };
+    state.step(StepInput::Received(
+        attempt,
+        Frame::Live(vec![Part::Complete(wire, Some(2), complete.clone())]),
+    ));
+    let out = state.step(StepInput::Host(HostCommand::Pull(Budget {
+        bytes: 1_000_000,
+        work: 10_000,
+    })));
+    let Some(PullResult::Page(page)) = out.pull else {
+        panic!("missing Complete page");
+    };
+    assert_eq!(
+        page.unit,
+        Publication::Room(vec![Part::Complete(90, Some(2), complete)])
+    );
+    state.step(StepInput::Host(HostCommand::Release(page.id)));
+    let delta = RoomUpdate {
+        incarnation: (1, 0),
+        revision: 3,
+        snapshot: true,
+        joined: Vec::new(),
+        states: vec![(1, Some(vec![99]))],
+        msgs: vec![(1, false, vec![11]), (1, true, vec![22])],
+        left: Vec::new(),
+        gap: 0,
+        lost: 0,
+    };
+    state.step(StepInput::Received(
+        attempt,
+        Frame::Live(vec![Part::Delta(wire, delta.clone())]),
+    ));
+    let out = state.step(StepInput::Host(HostCommand::Pull(Budget {
+        bytes: 1_000_000,
+        work: 10_000,
+    })));
+    let Some(PullResult::Page(page)) = out.pull else {
+        panic!("missing Delta page");
+    };
+    assert_eq!(page.unit, Publication::Room(vec![Part::Delta(90, delta)]));
+}

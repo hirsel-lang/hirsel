@@ -108,7 +108,12 @@ public struct HandleView<Value: WireValue> {
 
     public var roomParts: [Part] {
         guard case let .room(parts)? = session.publication.unit else { return [] }
-        return parts.filter { $0.sub == handle }
+        return parts.filter {
+            switch $0 {
+            case let .waiting(sub, _), let .complete(sub, _, _), let .delta(sub, _):
+                return sub == handle
+            }
+        }
     }
 
     public func image() throws -> (version: UInt64, value: Value, rows: [UInt16: [Data: Data]])? {

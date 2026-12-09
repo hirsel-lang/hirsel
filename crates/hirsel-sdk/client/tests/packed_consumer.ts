@@ -4,7 +4,7 @@ import {createInterface} from 'node:readline';
 import {Client, type Installation, type Socket, type Storage, type Subscription} from './client/live.js';
 import {MemoryStorage} from './client/memory.js';
 import {NodeStorage} from './client/node.js';
-import {Frame, type Part} from './client/protocol/frame.js';
+import {Frame, type Part, type RoomUpdate} from './client/protocol/frame.js';
 import {signals, type Projection} from './client/signals.js';
 import {reopenItem, watchItem} from './subscription-cache.ts';
 
@@ -380,10 +380,13 @@ const roomSocket = (): Socket => {
   queueMicrotask(() => socket.onopen?.());
   return socket;
 };
-const live = (part: Partial<Part> & {sub: number}): Frame => ({tag: 'Live', value: [{
-  kind: {tag: 'Delta'}, incarnation: [1n, 2n], revision: 1n, snapshot: true,
-  joined: [], states: [], msgs: [], left: [], gap: 0, lost: 0, ...part,
-}]});
+const live = ({sub, seat, ...fields}: Partial<RoomUpdate> & {sub: number; seat?: {tag: 'None'} | {tag: 'Some'; value: number}}): Frame => {
+  const update: RoomUpdate = {
+    incarnation: [1n, 2n], revision: 1n, snapshot: true,
+    joined: [], states: [], msgs: [], left: [], gap: 0, lost: 0, ...fields,
+  };
+  return {tag: 'Live', value: [seat ? {tag: 'Complete', values: [sub, seat, update]} : {tag: 'Delta', values: [sub, update]}]};
+};
 const deliver = async (frame: Frame) => {
   sockets.at(-1)!.onmessage?.({data: Frame.encode(frame)});
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -436,7 +439,7 @@ try {
   if (false) room.set({x: 'left'});
   assert.throws(() => room.send({tag: 'Text', value: 'x'.repeat(64)}), RangeError);
 
-  await deliver(live({sub: first, kind: {tag: 'Complete', value: {tag: 'Some', value: 5}}, joined: [[5, caller]]}));
+  await deliver(live({sub: first, seat: {tag: 'Some', value: 5}, joined: [[5, caller]]}));
   assert.equal(room.self, 5);
   assert.deepEqual(sent.slice(1), [{tag: 'Set', values: [first, {tag: 'Some', value: codec.State2.encode({x: 3, y: 4})}]}]);
 
@@ -475,7 +478,7 @@ try {
   assert.equal(room.peers().size, 0, 'session loss clears the roster');
   const again = sent.slice(before).find(f => f.tag === 'Subscribe') as Extract<Sent, {tag: 'Subscribe'}>;
   assert(again.values[0] > first);
-  await deliver(live({sub: again.values[0], kind: {tag: 'Complete', value: {tag: 'Some', value: 6}}, joined: [[6, caller]]}));
+  await deliver(live({sub: again.values[0], seat: {tag: 'Some', value: 6}, joined: [[6, caller]]}));
   assert.equal(room.self, 6);
   assert.deepEqual(seatEvents, ['none>5', '5>none', 'none>6'], 'rejoining with a new peer id reports the new seat');
   assert.deepEqual(peerSeat, ['renewed:self-changed', 'continued:self-same', 'renewed:self-changed']);
@@ -503,7 +506,7 @@ try {
   const reconnect = async () => { const at = sent.length; sockets.at(-1)!.onclose?.({code: 1006}); return subscribed(at); };
   let id = await subscribed(sent.length - 1);
   const s11 = {tag: 'Some' as const, value: codec.State2.encode({x: 1, y: 1})};
-  await deliver(live({sub: id, kind: {tag: 'Complete', value: {tag: 'Some', value: 1}}, incarnation: a, revision: 2n, joined: [[1, caller]]}));
+  await deliver(live({sub: id, seat: {tag: 'Some', value: 1}, incarnation: a, revision: 2n, joined: [[1, caller]]}));
   await deliver(live({sub: id, incarnation: a, revision: 3n, joined: [[2, other]], states: [[2, s11]]}));
   await deliver(live({sub: id, incarnation: a, revision: 4n, joined: [[3, other]]}));
   await deliver(live({sub: id, incarnation: a, revision: 5n, left: [3]}));
@@ -515,7 +518,7 @@ try {
   changes.length = 0;
   id = await reconnect();
   assert.deepEqual([life.self, life.incarnation, life.revision, roster(life.peers())], [undefined, undefined, undefined, '']);
-  await deliver(live({sub: id, kind: {tag: 'Complete', value: {tag: 'Some', value: 4}}, incarnation: a, revision: 7n, snapshot: false,
+  await deliver(live({sub: id, seat: {tag: 'Some', value: 4}, incarnation: a, revision: 7n, snapshot: false,
     joined: [[2, other], [4, caller]], states: [[2, s11]]}));
   assert.equal(life.revision, undefined, 'an image is partial until its snapshot');
   assert.deepEqual(roster(life.peers()), '2:1,1 4:-');
@@ -528,7 +531,7 @@ try {
   // peer 2 again. The roster is replaced, never merged; revision 3 is two admissions.
   changes.length = 0;
   id = await reconnect();
-  await deliver(live({sub: id, kind: {tag: 'Complete', value: {tag: 'Some', value: 1}}, incarnation: b, revision: 3n,
+  await deliver(live({sub: id, seat: {tag: 'Some', value: 1}, incarnation: b, revision: 3n,
     joined: [[1, caller], [2, caller]]}));
   assert.deepEqual([life.self, life.incarnation, life.revision], [1, bHex, 3n]);
   assert.deepEqual(changes, ['B@3 renewed +1,2 - ~ [1:- 2:-]']);
@@ -542,14 +545,14 @@ try {
   await deliver(live({sub: id, incarnation: b, revision: 5n, left: [3]}));
   await regrant('Spoke', 2n);
   assert.deepEqual(life.value(), {tag: 'Ready', value: {tag: 'Spoke'}});
-  await deliver(live({sub: id, kind: {tag: 'Complete', value: {tag: 'Some', value: 4}}, incarnation: b, revision: 4n,
+  await deliver(live({sub: id, seat: {tag: 'Some', value: 4}, incarnation: b, revision: 4n,
     joined: [[2, caller]]}));
   assert.deepEqual([life.self, life.revision, roster(life.peers())], [4, 4n, '2:-']);
   const spoked = sent.length;
   life.set({x: 9, y: 9});
   assert.equal(sent.length, spoked, 'a Spoke membership never writes Set');
   await regrant('Join', 3n);
-  await deliver(live({sub: id, kind: {tag: 'Complete', value: {tag: 'Some', value: 5}}, incarnation: b, revision: 9n,
+  await deliver(live({sub: id, seat: {tag: 'Some', value: 5}, incarnation: b, revision: 9n,
     joined: [[2, caller], [5, caller]]}));
   assert.equal(life.self, 5);
   assert.deepEqual(sent.at(-1), {tag: 'Set', values: [id, {tag: 'Some', value: codec.State2.encode({x: 9, y: 9})}]});

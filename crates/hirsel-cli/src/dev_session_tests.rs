@@ -2,7 +2,7 @@ use super::session::{self, Current, Release, Releases};
 use hirsel_client::{
     codec::{decode, encode},
     protocol::{
-        CallCredit, Caller, Entry, Fault, Frame, Outcome, Part, PartKind, Recovery, SUBPROTOCOL,
+        CallCredit, Caller, Entry, Fault, Frame, Outcome, Part, Recovery, RoomUpdate, SUBPROTOCOL,
         StoreId, Want, WindowWant,
     },
 };
@@ -196,25 +196,27 @@ fn welcome_frame() -> Frame {
 }
 
 fn room_admission(peer: u32, incarnation: (u64, u64)) -> Frame {
-    Frame::Live(vec![Part {
-        sub: 2,
-        kind: PartKind::Complete(Some(peer)),
-        incarnation,
-        revision: 1,
-        snapshot: true,
-        joined: vec![(
-            peer,
-            Caller {
-                issuer: 1,
-                subject: b"local".to_vec(),
-            },
-        )],
-        states: vec![],
-        msgs: vec![],
-        left: vec![],
-        gap: 0,
-        lost: 0,
-    }])
+    Frame::Live(vec![Part::Complete(
+        2,
+        Some(peer),
+        RoomUpdate {
+            incarnation,
+            revision: 1,
+            snapshot: true,
+            joined: vec![(
+                peer,
+                Caller {
+                    issuer: 1,
+                    subject: b"local".to_vec(),
+                },
+            )],
+            states: vec![],
+            msgs: vec![],
+            left: vec![],
+            gap: 0,
+            lost: 0,
+        },
+    )])
 }
 
 #[test]

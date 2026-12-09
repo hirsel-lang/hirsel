@@ -110,7 +110,7 @@ function outcomeName(fate) {
 }
 function summary(id, unit) {
     if (unit.tag === 'Room')
-        return { id: String(id), unit: unit.tag, handles: unit.value.map(part => part.sub), fates: [] };
+        return { id: String(id), unit: unit.tag, handles: unit.value.map(part => part.values[0]), fates: [] };
     if (unit.tag === 'Latest')
         return { id: String(id), unit: unit.tag, handles: [], fates: [] };
     const fates = unit.value.fates.map(fate => ({ intent: hex(fate.intent), outcome: outcomeName(fate),

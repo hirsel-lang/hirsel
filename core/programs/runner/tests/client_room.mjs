@@ -45,13 +45,13 @@ async function exchange() {
   const counted = {decode: raw => { decodes++; return raw[0]; }};
   const burst = new RoomMember({state: counted, message}, {}, {clock: {monotonicUs: () => 1_000_000}}, {active: true});
   burst.playout({tick: n => n, rate: 30, minDelayUs: 0});
-  const delta = {sub: 0, kind: {tag: 'Delta'}, incarnation: [1n, 2n], revision: 1n, snapshot: false,
+  const base = {incarnation: [1n, 2n], revision: 1n, snapshot: false,
     joined: [], states: [], msgs: [], left: [], gap: 0, lost: 0};
-  const first = {...delta, kind: {tag: 'Complete', value: {tag: 'None'}}, snapshot: true,
-    joined: [[7, {issuer: 0, subject: new Uint8Array()}]]};
+  const first = {tag: 'Complete', values: [0, {tag: 'None'}, {...base, snapshot: true,
+    joined: [[7, {issuer: 0, subject: new Uint8Array()}]]}]};
   burst.apply(first, burst.messages(first));
   for (let tick = 1; tick <= 22; tick++) {
-    const part = {...delta, states: [[7, {tag: 'Some', value: Uint8Array.of(tick)}]]};
+    const part = {tag: 'Delta', values: [0, {...base, states: [[7, {tag: 'Some', value: Uint8Array.of(tick)}]]}]};
     burst.apply(part, burst.messages(part));
   }
   const newest = burst.handle({unsubscribe() {}}).sample(7, 1_000_000);

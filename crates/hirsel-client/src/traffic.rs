@@ -604,7 +604,10 @@ impl ClientState {
 
     /// Checks a Room part against the roster, applies it and renames it to the host's handle.
     pub(super) fn apply_part(&mut self, part: &mut Part, arrival_us: u64) -> Step<bool> {
-        let Some(index) = self.subscription(part.sub)? else {
+        let wire_sub = match part {
+            Part::Waiting(sub, _) | Part::Complete(sub, _, _) | Part::Delta(sub, _) => *sub,
+        };
+        let Some(index) = self.subscription(wire_sub)? else {
             return Ok(false);
         };
         let sub = &mut self.subscriptions[index];
@@ -616,87 +619,85 @@ impl ClientState {
         else {
             return Err(CodecError::InvalidTag);
         };
-        let mut roster = match &part.kind {
-            PartKind::Complete(seat) => Some(Roster {
-                incarnation: part.incarnation,
-                revision: part.revision,
-                snapshot_revision: None,
-                seat: *seat,
-                members: Vec::new(),
-            }),
-            PartKind::Waiting(_) => {
-                if part.incarnation != (0, 0)
-                    || part.revision != 0
-                    || part.snapshot
-                    || !part.joined.is_empty()
-                    || !part.states.is_empty()
-                    || !part.msgs.is_empty()
-                    || !part.left.is_empty()
-                {
-                    return Err(CodecError::InvalidTag);
-                }
-                None
+        let handle = sub.handle;
+        let (wire, update, mut roster) = match part {
+            Part::Waiting(wire, _) => {
+                sub.playback.iter_mut().for_each(|p| p.clear());
+                sub.roster = None;
+                *wire = handle;
+                return Ok(true);
             }
-            PartKind::Delta => Some(
-                sub.roster
+            Part::Complete(wire, seat, update) => {
+                let roster = Roster {
+                    incarnation: update.incarnation,
+                    revision: update.revision,
+                    snapshot_revision: None,
+                    seat: *seat,
+                    members: Vec::new(),
+                };
+                (wire, update, roster)
+            }
+            Part::Delta(wire, update) => {
+                let roster = sub
+                    .roster
                     .clone()
                     .filter(|current| {
-                        current.incarnation == part.incarnation && part.revision >= current.revision
+                        current.incarnation == update.incarnation
+                            && update.revision >= current.revision
                     })
-                    .ok_or(CodecError::InvalidTag)?,
-            ),
+                    .ok_or(CodecError::InvalidTag)?;
+                (wire, update, roster)
+            }
         };
         let mut playback = sub.playback.as_mut();
         let replaced = sub
             .roster
             .as_ref()
-            .is_some_and(|old| old.incarnation != part.incarnation);
-        if replaced || roster.is_none() {
+            .is_some_and(|old| old.incarnation != update.incarnation);
+        if replaced {
             playback.iter_mut().for_each(|p| p.clear());
         }
-        if let Some(current) = &mut roster {
-            for (peer, caller) in &part.joined {
-                playback.iter_mut().for_each(|p| p.remove(*peer));
-                if caller.subject.len() > 64 || current.members.contains(peer) {
-                    return Err(CodecError::InvalidTag);
-                }
-                current.members.push(*peer);
+        for (peer, caller) in &update.joined {
+            playback.iter_mut().for_each(|p| p.remove(*peer));
+            if caller.subject.len() > 64 || roster.members.contains(peer) {
+                return Err(CodecError::InvalidTag);
             }
-            for (peer, state) in &part.states {
-                if !current.members.contains(peer) {
-                    return Err(CodecError::InvalidTag);
-                }
-                match state {
-                    Some(state) => {
-                        validate_state(state)?;
-                        if let Some(playback) = &mut playback {
-                            let tick = (playback.tick)(state).ok_or(CodecError::InvalidScalar)?;
-                            playback.observe(*peer, tick, state, arrival_us);
-                        }
+            roster.members.push(*peer);
+        }
+        for (peer, state) in &update.states {
+            if !roster.members.contains(peer) {
+                return Err(CodecError::InvalidTag);
+            }
+            match state {
+                Some(state) => {
+                    validate_state(state)?;
+                    if let Some(playback) = &mut playback {
+                        let tick = (playback.tick)(state).ok_or(CodecError::InvalidScalar)?;
+                        playback.observe(*peer, tick, state, arrival_us);
                     }
-                    None => playback.iter_mut().for_each(|p| p.remove(*peer)),
                 }
-            }
-            for (_, _, message) in &part.msgs {
-                validate_message(message)?;
-            }
-            for peer in &part.left {
-                playback.iter_mut().for_each(|p| p.remove(*peer));
-                current.members.retain(|member| member != peer);
-                if current.seat == Some(*peer) {
-                    current.seat = None;
-                }
-            }
-            current.revision = part.revision;
-            if part.snapshot {
-                current.snapshot_revision = Some(part.revision);
-                if let Some(playback) = &mut playback {
-                    playback.retain(|peer| current.members.contains(&peer));
-                }
+                None => playback.iter_mut().for_each(|p| p.remove(*peer)),
             }
         }
-        sub.roster = roster;
-        part.sub = sub.handle;
+        for (_, _, message) in &update.msgs {
+            validate_message(message)?;
+        }
+        for peer in &update.left {
+            playback.iter_mut().for_each(|p| p.remove(*peer));
+            roster.members.retain(|member| member != peer);
+            if roster.seat == Some(*peer) {
+                roster.seat = None;
+            }
+        }
+        roster.revision = update.revision;
+        if update.snapshot {
+            roster.snapshot_revision = Some(update.revision);
+            if let Some(playback) = &mut playback {
+                playback.retain(|peer| roster.members.contains(&peer));
+            }
+        }
+        sub.roster = Some(roster);
+        *wire = handle;
         Ok(true)
     }
 

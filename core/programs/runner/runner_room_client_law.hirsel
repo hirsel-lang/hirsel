@@ -58,17 +58,17 @@ fn client_take(
         return Error(code)
     }
     let before = m.roster.revision
-    let image = match part.kind {
-        Complete(_) => true,
-        Delta => m.roster.incarnation != Some(part.incarnation),
-        Waiting(_) => false,
+    let (image, snapshot) = match part {
+        Complete(_, _, update) => (true, update.snapshot),
+        Delta(_, update) => (m.roster.incarnation != Some(update.incarnation), update.snapshot),
+        Waiting(_, _) => (false, false),
     }
     if let Error(
         _,
     ) = room_client.take_part(mut m, std.codec.of_u32(), std.codec.of_u32(), part, mut into) {
         return Error(code + 1u64)
     }
-    if part.snapshot {
+    if snapshot {
         if !client_agrees(relay, m) {
             return Error(code + 2u64)
         }
@@ -181,9 +181,14 @@ fn room_client_follows_relay_roster(trace_sink: Telemetry) -> Result[(), u64] {
         room_seat,
         trace_sink,
     )
-    let image = client_take(mut relay, rounds, mut back, mut m, mut into, 140u64)?
-    if image.kind != Complete(Some(5u32))
-        || !image.snapshot
+    let Complete(
+        _,
+        Some(5u32),
+        image,
+    ) = client_take(mut relay, rounds, mut back, mut m, mut into, 140u64)? else {
+        return Error(3u64)
+    }
+    if !image.snapshot
         || m.you != Some(5u32)
         || m.roster.revision != Some(9u64)
         || m.roster.incarnation != Some((0x0706050403020100u64, 0x0f0e0d0c0b0a0908u64)) {
@@ -242,8 +247,16 @@ fn room_client_follows_relay_roster(trace_sink: Telemetry) -> Result[(), u64] {
         trace_sink,
     )
     list.clear(mut into)
-    let first = client_take(mut relay, rounds, mut narrow, mut m, mut into, 150u64)?
-    let second = client_take(mut relay, rounds, mut narrow, mut m, mut into, 160u64)?
+    let Some(
+        first,
+    ) = room_law_update(client_take(mut relay, rounds, mut narrow, mut m, mut into, 150u64)?) else {
+        return Error(7u64)
+    }
+    let Some(
+        second,
+    ) = room_law_update(client_take(mut relay, rounds, mut narrow, mut m, mut into, 160u64)?) else {
+        return Error(7u64)
+    }
     let fresh = (0x4847464544434241u64, 0x504f4e4d4c4b4a49u64)
     if first.snapshot
         || !second.snapshot
@@ -778,8 +791,11 @@ fn room_sender_burst_loses_nothing(
         match wire_client.next(watcher) {
             Ok(Live(parts)) => {
                 for part in parts {
-                    gap += int.widen(part.gap)
-                    for (from, direct, message) in part.msgs {
+                    let Some(update) = room_law_update(part) else {
+                        continue
+                    }
+                    gap += int.widen(update.gap)
+                    for (from, direct, message) in update.msgs {
                         if from != 1u32 || direct {
                             return Error(7u64)
                         }
@@ -994,11 +1010,14 @@ fn room_credit_is_shared_across_rooms(trace_sink: Telemetry) -> Result[(), u64] 
     let Some(part) = room_law_part(mut relay, rounds, mut receiver, None) else {
         return Error(12u64)
     }
-    if part.gap != 0u32
-        || list.len(part.msgs) != 1u64
-        || part.sub != 8u32
-        || !part.msgs[0u64].1
-        || part.msgs[0u64].2 != b"in B" {
+    let Some(update) = room_law_update(part) else {
+        return Error(13u64)
+    }
+    if update.gap != 0u32
+        || list.len(update.msgs) != 1u64
+        || part_sub(part) != 8u32
+        || !update.msgs[0u64].1
+        || update.msgs[0u64].2 != b"in B" {
         return Error(13u64)
     }
     // Hold a real direct frame across revocation of the last slot.
@@ -1241,10 +1260,12 @@ fn independent_room_sender_progress(trace_sink: Telemetry) -> Result[(), u64] {
         list.push(mut desks, take desk)
     }
     for i in 0 .. 4u64 {
-        let Some(part) = room_law_part(mut relay, rounds, mut desks[i], None) else {
+        let Some(
+            Complete(_, Some(seat), update),
+        ) = room_law_part(mut relay, rounds, mut desks[i], None) else {
             return Error(1u64)
         }
-        if part.kind != Complete(Some(int.narrow(i + 1u64))) || !part.snapshot {
+        if seat != int.narrow(i + 1u64) || !update.snapshot {
             return Error(2u64)
         }
     }
@@ -1300,10 +1321,15 @@ fn independent_room_sender_progress(trace_sink: Telemetry) -> Result[(), u64] {
     let Ok(Live(parts)) = std.codec.decode(formats, filled.data) else {
         return Error(11u64)
     }
-    if list.len(parts) != 1u64
-        || parts[0u64].gap != 0u32
-        || list.len(parts[0u64].msgs) != 1u64
-        || parts[0u64].msgs[0u64] != (3u32, true, b"marker") {
+    if list.len(parts) != 1u64 {
+        return Error(12u64)
+    }
+    let Some(update) = room_law_update(parts[0u64]) else {
+        return Error(12u64)
+    }
+    if update.gap != 0u32
+        || list.len(update.msgs) != 1u64
+        || update.msgs[0u64] != (3u32, true, b"marker") {
         return Error(12u64)
     }
     Ok(())
@@ -1448,9 +1474,275 @@ fn room_wait_reasons(trace_sink: Telemetry) -> Result[(), u64] {
         let Some(part) = room_law_part(mut relay, rounds, mut waiting, None) else {
             return Error(1u64)
         }
-        if part.kind != Waiting(reason) {
+        let Waiting(0u32, got) = part else {
             return Error(2u64)
         }
+        if got != reason {
+            return Error(2u64)
+        }
+    }
+    Ok(())
+}
+
+// Independent 20-byte Live([Waiting(0, reason)]) wire vector for each RoomFullReason.
+fn waiting_live_vector(reason: RoomFullReason) -> Bytes {
+    match reason {
+        RoomSeats =>
+            b"\x0b\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        RosterBytes =>
+            b"\x0b\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00",
+        PeerIds =>
+            b"\x0b\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00",
+        AdmissionIds =>
+            b"\x0b\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00",
+    }
+}
+
+/// bug: a Waiting Room Part can carry trailing roster/message bytes, or the bounded relay sizer
+/// reserves 61 bytes instead of 12, or hirsel.12 still negotiates, or Complete/Delta lose snapshot
+/// values or message order.
+/// oracle: RUNNER-SPEC hirsel.13 (R1.1): Part = Waiting(sub, reason) | Complete(sub, you, update)
+/// | Delta(sub, update). Every one-part Waiting Live frame is 20 bytes, old 49-byte roster trailers
+/// refuse before callbacks, hirsel.12 fails negotiation, and Complete+Delta preserve snapshot values
+/// and message order.
+@test
+fn waiting_room_part_has_only_subscription_and_reason(
+    d: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    network: Net,
+    trace_sink: Telemetry,
+) -> Result[(), u64] waits {
+    let frame_codec: std.codec.Codec[Frame] = std.codec.of()
+    let reasons: Inline[RoomFullReason, 4] = [RoomSeats, RosterBytes, PeerIds, AdmissionIds]
+    for reason in reasons {
+        let expected = waiting_live_vector(reason)
+        if list.len(expected) != 20u64 {
+            return Error(1u64)
+        }
+        // Codec + wire_output_size match the independent 20-byte vector.
+        let mut parts: List[Part] = list.new()
+        list.push(mut parts, Waiting(0u32, reason))
+        let frame: Frame = Live(take parts)
+        if wire_output_size(frame) != 20u64 {
+            return Error(2u64)
+        }
+        let mut encoded: Bytes = list.new()
+        std.codec.encode(frame_codec, mut encoded, frame) ?=> |_| 3u64
+        if encoded != expected {
+            return Error(4u64)
+        }
+        // Trailing 49-byte old roster payload must refuse before any client callback/state mutation.
+        let mut trailing: Bytes = clone(expected)
+        for _ in 0 .. 49u64 {
+            list.push(mut trailing, 0u8)
+        }
+        if result.is_ok(std.codec.decode(frame_codec, trailing)) {
+            return Error(5u64)
+        }
+        // Bounded relay sizer: 19-byte Live buffer refuses Waiting (BufferFull), 20-byte buffer
+        // writes the exact 20-byte vector.
+        let mut relay = room_relay_state(provide.random(0u64), 1048576u64, 2u64)
+        let rounds = latest.new(arc.new(std.http.ReleaseRound(at: 0u64)))
+        let (to, inbox): (Sender[RoomRelayIn], Receiver[RoomRelayIn]) = channel.new(32u64)
+        let (owner, _bells): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(2u64)
+        let peers = if reason == RoomSeats {
+            1u32
+        } else {
+            2u32
+        }
+        let mut seated: Option[RoomOwner] = None
+        match reason {
+            RosterBytes => {
+                relay.room_bytes = 0u64
+            },
+            AdmissionIds => {
+                relay.next_admission = 18446744073709551615u64
+            },
+            _ => {
+                seated = Some(room_law_seed_desk(
+                    mut relay,
+                    rounds,
+                    RoomSession(low: 1u64, high: 0u64),
+                    to,
+                    inbox,
+                    wire_port(channel.sender(owner)),
+                    (peers, 65536u64, Join),
+                    trace_sink,
+                ))
+                if reason == PeerIds {
+                    relay.rooms[0].next_peer = 4294967295u64
+                }
+            },
+        }
+        let mut narrow = room_law_seed_desk(
+            mut relay,
+            rounds,
+            RoomSession(low: 2u64, high: 0u64),
+            to,
+            inbox,
+            wire_port(channel.sender(owner)),
+            (peers, 19u64, Join),
+            trace_sink,
+        )
+        room_desk_flush(mut relay, rounds, narrow.id)
+        room_owner_drain(mut narrow)
+        if option.is_some(room_owner_live(mut narrow)) {
+            return Error(6u64)
+        }
+        let mut exact = room_law_seed_desk(
+            mut relay,
+            rounds,
+            RoomSession(low: 3u64, high: 0u64),
+            to,
+            inbox,
+            wire_port(channel.sender(owner)),
+            (peers, 20u64, Join),
+            trace_sink,
+        )
+        room_desk_flush(mut relay, rounds, exact.id)
+        room_owner_drain(mut exact)
+        let Some(take filled) = room_owner_live(mut exact) else {
+            return Error(7u64)
+        }
+        if filled.data != expected {
+            return Error(8u64)
+        }
+        let Ok(Live(decoded_parts)) = std.codec.decode(frame_codec, filled.data) else {
+            return Error(9u64)
+        }
+        if list.len(decoded_parts) != 1u64 {
+            return Error(10u64)
+        }
+        let mut m: room_client.Member[u32] = room_client.new_member()
+        let mut events: List[room_client.RoomIn[u32, u32]] = list.new()
+        room_client.take_part(
+            mut m,
+            std.codec.of_u32(),
+            std.codec.of_u32(),
+            decoded_parts[0u64],
+            mut events,
+        )
+            ?=> |_| 11u64
+        if !m.full || m.you != None || list.len(events) != 1u64 {
+            return Error(12u64)
+        }
+        let Full(got_reason) = events[0u64] else {
+            return Error(13u64)
+        }
+        if got_reason != reason {
+            return Error(13u64)
+        }
+    }
+    // Old contract identity hirsel.12 must fail negotiation while hirsel.13 succeeds.
+    if !protocol_exchange(
+        d,
+        tasks,
+        clock,
+        random,
+        network,
+        false,
+        b"hirsel.12, hirsel",
+        Revision,
+        false,
+    )
+        || !protocol_exchange(
+            d,
+            tasks,
+            clock,
+            random,
+            network,
+            true,
+            b"hirsel.12",
+            BadRequest,
+            false,
+        )
+        || !protocol_exchange(
+            d,
+            tasks,
+            clock,
+            random,
+            network,
+            false,
+            b"hirsel.13",
+            Current,
+            false,
+        ) {
+        return Error(14u64)
+    }
+    // Complete and subsequent Delta retain both snapshot values and message order.
+    let mut relay = room_relay_state(provide.random(0u64), 1048576u64, 4u64)
+    let rounds = latest.new(arc.new(std.http.ReleaseRound(at: 0u64)))
+    let (to, inbox): (Sender[RoomRelayIn], Receiver[RoomRelayIn]) = channel.new(64u64)
+    let (owner, _bells): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(8u64)
+    let mut sender = room_law_seed_desk(
+        mut relay,
+        rounds,
+        RoomSession(low: 1u64, high: 0u64),
+        to,
+        inbox,
+        wire_port(channel.sender(owner)),
+        (4u32, 65536u64, Join),
+        trace_sink,
+    )
+    let Some(Complete(_, Some(1u32), _)) = room_law_part(mut relay, rounds, mut sender, None) else {
+        return Error(15u64)
+    }
+    room_owner_set(mut sender, 0u32, Some(b"\x2a\x00\x00\x00")) ?=> |_| 16u64
+    room_law_pump(mut relay, rounds, inbox)
+    room_owner_drain(mut sender)
+    let mut watcher = room_law_seed_desk(
+        mut relay,
+        rounds,
+        RoomSession(low: 2u64, high: 0u64),
+        to,
+        inbox,
+        wire_port(channel.sender(owner)),
+        (4u32, 65536u64, Join),
+        trace_sink,
+    )
+    let Some(complete_part) = room_law_part(mut relay, rounds, mut watcher, None) else {
+        return Error(17u64)
+    }
+    let mut m: room_client.Member[u32] = room_client.new_member()
+    let mut events: List[room_client.RoomIn[u32, u32]] = list.new()
+    room_client.take_part(mut m, std.codec.of_u32(), std.codec.of_u32(), complete_part, mut events)
+        ?=> |_| 18u64
+    if m.you != Some(2u32) || m.roster.revision != Some(3u64) || list.len(m.roster.peers) != 2u64 {
+        return Error(19u64)
+    }
+    if m.roster.peers[0u64].state != Some(42u32) {
+        return Error(20u64)
+    }
+    room_owner_set(mut sender, 0u32, Some(b"\x63\x00\x00\x00")) ?=> |_| 21u64
+    room_owner_send(mut sender, Some(0u32), None, b"\x0b\x00\x00\x00") ?=> |_| 22u64
+    room_owner_send(mut sender, Some(0u32), Some(2u32), b"\x16\x00\x00\x00") ?=> |_| 23u64
+    room_law_pump(mut relay, rounds, inbox)
+    let Some(delta_part) = room_law_part(mut relay, rounds, mut watcher, None) else {
+        return Error(24u64)
+    }
+    list.clear(mut events)
+    room_client.take_part(mut m, std.codec.of_u32(), std.codec.of_u32(), delta_part, mut events)
+        ?=> |_| 25u64
+    if m.roster.revision != Some(3u64) || m.roster.peers[0u64].state != Some(99u32) {
+        return Error(26u64)
+    }
+    let mut ordered: List[(u8, u32)] = list.new()
+    for item in events {
+        match item {
+            State(1u32, Some(v)) => list.push(mut ordered, (0u8, v)),
+            Message(1u32, false, v) => list.push(mut ordered, (1u8, v)),
+            Message(1u32, true, v) => list.push(mut ordered, (2u8, v)),
+            _ => (),
+        }
+    }
+    let mut expected_order: List[(u8, u32)] = list.new()
+    for pair in [(0u8, 99u32), (1u8, 11u32), (2u8, 22u32)] {
+        list.push(mut expected_order, pair)
+    }
+    if ordered != expected_order {
+        return Error(27u64)
     }
     Ok(())
 }

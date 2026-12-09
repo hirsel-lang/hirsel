@@ -22,10 +22,10 @@ struct RoomGrantCase: Decodable {
 
         func live(_ sub: UInt32) -> Frame {
             let caller = Caller(issuer: 2, subject: Data([1]))
-            return .live([Part(sub: sub, kind: .complete(seat), incarnation: .init(item0: 1, item1: 0),
-                               revision: revision, snapshot: true,
-                               joined: peers.map { .init(item0: $0, item1: caller) },
-                               states: [], msgs: [], left: [], gap: 0, lost: 0)])
+            return .live([.complete(sub, seat, RoomUpdate(incarnation: .init(item0: 1, item1: 0),
+                                    revision: revision, snapshot: true,
+                                    joined: peers.map { .init(item0: $0, item1: caller) },
+                                    states: [], msgs: [], left: [], gap: 0, lost: 0))])
         }
     }
 
@@ -161,8 +161,10 @@ func roomPlayout(_ cases: [PlayoutCase]) throws {
         _ = try peer.input(.received(peer.attempt, initial.live(wire)))
         _ = try peer.page()
         func delta(_ tick: UInt8?, left: [UInt32]) -> Frame {
-            .live([Part(sub: wire, kind: .delta, incarnation: .init(item0: 1, item1: 0),
-                        revision: 1, snapshot: true, joined: [], states: tick.map { [.init(item0: 1, item1: Data([$0, 255 - $0]))] } ?? [], msgs: [], left: left, gap: 0, lost: 0)])
+            .live([.delta(wire, RoomUpdate(incarnation: .init(item0: 1, item1: 0),
+                          revision: 1, snapshot: true, joined: [],
+                          states: tick.map { [.init(item0: 1, item1: Data([$0, 255 - $0]))] } ?? [],
+                          msgs: [], left: left, gap: 0, lost: 0))])
         }
         try test.replay(arrive: { tick, us in
             _ = try peer.input(.received(peer.attempt, delta(tick, left: [])), arrivalUs: us)

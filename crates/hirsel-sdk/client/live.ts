@@ -42,7 +42,7 @@ function base64url(bytes: Uint8Array): string {
 }
 import type {CallItem, Done, Frame, LocalItem, Refusal, Want} from './protocol/frame.js';
 import type {Outcome} from './outcome.js';
-export type {Done, Entry, Fault, Frame, Group, Part, Refusal, Room, Row as SlotRow, Want} from './protocol/frame.js';
+export type {Done, Entry, Fault, Frame, Group, Part, Refusal, Room, RoomUpdate, Row as SlotRow, Want} from './protocol/frame.js';
 export type {Option, Codec} from './protocol/codec.js';
 export type {Outcome, SubscriptionEnd} from './outcome.js';
 import {buildCallFrame, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, queueWaiter, readInstallation,

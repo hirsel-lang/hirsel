@@ -86,9 +86,7 @@ pub fn entry_validators_follow_the_entry_variant() -> Law {
         Vec::new(),
     ))?;
     peer.page()?;
-    let part = Part {
-        sub: wire,
-        kind: PartKind::Complete(Some(1)),
+    let update = RoomUpdate {
         incarnation: (1, 0),
         revision: 1,
         snapshot: true,
@@ -105,9 +103,9 @@ pub fn entry_validators_follow_the_entry_variant() -> Law {
         gap: 0,
         lost: 0,
     };
-    peer.received(Frame::Live(vec![part.clone()]))?;
+    peer.received(Frame::Live(vec![Part::Complete(wire, Some(1), update.clone())]))?;
     require(
-        peer.page()? == Publication::Room(vec![Part { sub: 90, ..part }]),
+        peer.page()? == Publication::Room(vec![Part::Complete(90, Some(1), update)]),
         "generated Room did not publish valid state and message",
     )?;
     println!("PASS entry_validators_follow_the_entry_variant");

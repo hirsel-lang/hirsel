@@ -156,7 +156,7 @@ function outcomeName(fate: Extract<Publication, {tag: 'Batch'}>['value']['fates'
 }
 
 function summary(id: bigint, unit: Publication): PageSummary {
-  if (unit.tag === 'Room') return {id: String(id), unit: unit.tag, handles: unit.value.map(part => part.sub), fates: []};
+  if (unit.tag === 'Room') return {id: String(id), unit: unit.tag, handles: unit.value.map(part => part.values[0]), fates: []};
   if (unit.tag === 'Latest') return {id: String(id), unit: unit.tag, handles: [], fates: []};
   const fates = unit.value.fates.map(fate => ({intent: hex(fate.intent), outcome: outcomeName(fate),
     ...(fate.outcome.tag === 'Runner' && {deliveryVersion: String(fate.outcome.values[1])})}));
