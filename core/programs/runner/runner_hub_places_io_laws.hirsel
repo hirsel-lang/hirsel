@@ -1,0 +1,143 @@
+// G-122 §3 on the Hub's `Places` stream: an owning Hub's `0a` goes up the launcher stream
+// with only the budget its first byte left, and is answered by its id around management
+// replies. Each call is settled once: by its answer, `Deadline` unwritten, or `InDoubt` at
+// its cutoff or when the launcher stream is lost. A cancel goes up only for a written call.
+
+// The `0a` of crates/hirsel-core-ids/testdata/places-exchanges.tsv with id `id` and
+// timeout `ms`.
+fn io_child(id: u64, ms: u64) -> Bytes {
+    let mut frame: Bytes = list.new()
+    assert(std.hex.decode(
+        mut frame,
+        b"0a08070605040302010300000000000000c409000001636262626262626262626262626262626262626262626262626262626262626262626262626262626202000000000000003412",
+    ))
+    for i in 0u64 .. 8u64 {
+        frame[1u64 + i] = int.narrow((id >> (8u64 * i)) & 255u64)
+    }
+    for i in 0u64 .. 4u64 {
+        frame[17u64 + i] = int.narrow((ms >> (8u64 * i)) & 255u64)
+    }
+    take frame
+}
+
+fn io_timeout(frame: Bytes) -> u64 noalloc {
+    let mut ms = 0u64
+    for i in 0u64 .. 4u64 {
+        let b: u64 = int.widen(frame[17u64 + i])
+        ms = ms | (b << (8u64 * i))
+    }
+    ms
+}
+
+fn io_numbered(op: u8, id: u64) -> Bytes {
+    let mut frame: Bytes = list.with_capacity(9u64)
+    list.push(mut frame, op)
+    list.put_word_le(mut frame, id)
+    take frame
+}
+
+// The forwarded call is the issue byte for byte but for a budget no larger than its own.
+fn io_forwarded(mut from: ReadHalf, id: u64, ms: u64) -> Bytes waits {
+    let Some(take call) = hub_read_u64_frame(mut from) else {
+        fail("the launcher stream closed")
+    }
+    let sent = io_child(id, ms)
+    assert(list.len(call) == list.len(sent))
+    for i in 0u64 .. list.len(call) {
+        if i < 17u64 || i >= 21u64 {
+            assert(call[i] == sent[i])
+        }
+    }
+    let left = io_timeout(call)
+    assert(left > 0u64 && left <= ms)
+    take call
+}
+
+fn io_answer(mut from: ReadHalf) -> Bytes waits {
+    let Some(take answer) = hub_read_u64_frame(mut from) else {
+        fail("the manager stream closed")
+    }
+    take answer
+}
+
+@test
+fn hub_forwards_child_calls_by_id_around_management_replies(
+    c: Clock,
+    tasks: Tasks,
+    n: Net,
+) -> Result[(), ()] waits {
+    let (take manager_client, take manager) = cold_control_pair(n)
+    let (take upstream, take catalog) = cold_control_pair(n)
+    let (turns_to, turns): (Sender[HubPlacesTurn], Receiver[HubPlacesTurn]) = channel.new(1u64)
+    let HubPlacesIo(
+        up: _,
+        tasks: take io,
+    ) = hub_open_places_io(tasks, c, take manager, take upstream, turns_to)
+    let (take mr, take mw) = net.split(take manager_client)
+    let (take cr, take cw) = net.split(take catalog)
+    let mut mr = take mr
+    let mut mw = take mw
+    let mut cr = take cr
+    let mut cw = take cw
+
+    // A call read while a management request waits for its turn is forwarded and answered
+    // first, and the management reply follows.
+    assert(hub_write_u64_frame(mut mw, b"\x03ask"))
+    let Ok(ManagerFrame(ask, answer)) = channel.receive(turns) else {
+        fail("the management request reached no turn")
+    }
+    assert(ask == b"\x03ask")
+    assert(hub_write_u64_frame(mut mw, io_child(1u64, 2500u64)))
+    let _ = io_forwarded(mut cr, 1u64, 2500u64)
+    let mut done = hub_call_answer(1u64, 0u8)
+    list.append(mut done, b"ok")
+    assert(hub_write_u64_frame(mut cw, done))
+    assert(io_answer(mut mr) == done)
+    assert(result.is_ok(channel.send(answer, LocalReply(b"\x00managed"))))
+    assert(io_answer(mut mr) == b"\x00managed")
+
+    // A cancel of a written call goes up. A `09` is denied here and never written, so its
+    // cancel stays local; a `0a` with no budget left is `Deadline` and never written.
+    assert(hub_write_u64_frame(mut mw, io_numbered(11u8, 1u64)))
+    let Some(cancelled) = hub_read_u64_frame(mut cr) else {
+        fail("the launcher stream closed")
+    }
+    assert(cancelled == io_numbered(11u8, 1u64))
+    let mut issue: Bytes = list.new()
+    assert(std.hex.decode(
+        mut issue,
+        b"0908070605040302010300000000000000c409000002000000000000003412",
+    ))
+    for i in 0u64 .. 8u64 {
+        issue[1u64 + i] = if i == 0u64 {
+            2u8
+        } else {
+            0u8
+        }
+    }
+    assert(hub_write_u64_frame(mut mw, issue))
+    assert(io_answer(mut mr) == hub_call_answer(2u64, 4u8))
+    assert(hub_write_u64_frame(mut mw, io_numbered(11u8, 2u64)))
+    assert(hub_write_u64_frame(mut mw, io_child(3u64, 0u64)))
+    assert(io_answer(mut mr) == hub_call_answer(3u64, CALL_DEADLINE))
+
+    // Unanswered, a call is `InDoubt` at the cutoff its first byte set, and its late answer
+    // is dropped. The next frame upstream is that call: neither cancel 2 nor call 3 went up.
+    let start = host.mono_ns(c)
+    assert(hub_write_u64_frame(mut mw, io_child(4u64, 500u64)))
+    let _ = io_forwarded(mut cr, 4u64, 500u64)
+    assert(io_answer(mut mr) == hub_call_answer(4u64, CALL_IN_DOUBT))
+    assert(host.mono_ns(c) - start >= 500000000u64)
+    assert(hub_write_u64_frame(mut cw, hub_call_answer(4u64, 0u8)))
+
+    // A lost launcher stream settles each call in flight `InDoubt` long before its cutoff.
+    let lost = host.mono_ns(c)
+    assert(hub_write_u64_frame(mut mw, io_child(5u64, 10000u64)))
+    let _ = io_forwarded(mut cr, 5u64, 10000u64)
+    drop(take cr)
+    drop(take cw)
+    assert(io_answer(mut mr) == hub_call_answer(5u64, CALL_IN_DOUBT))
+    assert(host.mono_ns(c) - lost < 5000000000u64)
+    hub_close_places_io(take io)
+    Ok(())
+}

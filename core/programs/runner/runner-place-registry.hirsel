@@ -137,7 +137,8 @@ const HUB_PLACES_FRAME_MAX: u64 = 33554432u64
 
 const HUB_PLACES_BYTES: u64 = 524288u64
 
-const HUB_BROKER_BYTES: u64 = 2u64 * HUB_PLACES_BYTES + 32768u64
+// The broker's own turn and its five I/O tasks (`runner-hub-places-io.hirsel`).
+const HUB_BROKER_BYTES: u64 = 5u64 * HUB_PLACES_BYTES + HUB_FORWARD_BYTES + 32768u64
 
 const PLACE_REPLY_OK: u8 = 0u8
 
@@ -1274,7 +1275,7 @@ fn handle_place_registry(
 }
 
 type HubPlacesTurn: send =
-    ManagerFrame(Bytes, Sender[Bytes])
+    ManagerFrame(Bytes, Sender[HubLocalOut])
     | DelegateFrame(Box[HubDelegateTurn])
     | ResumeFork(Box[ForkHandoff])
 
@@ -1282,6 +1283,7 @@ type HubPlacesTask: send {
     tasks: Tasks,
     turns: Receiver[HubPlacesTurn],
     local_to: Sender[HubPlacesTurn],
+    clock: Clock,
     local: Socket,
     upstream: Socket,
     head: Sender[HeadInput],
@@ -1290,6 +1292,7 @@ type HubPlacesTask: send {
 
 fn start_hub_places_task(
     tasks: Tasks,
+    clock: Clock,
     take to_head: Sender[HeadInput],
     classes: List[PlaceClassBound],
     take supplied: Option[(Socket, Socket)],
@@ -1314,6 +1317,7 @@ fn start_hub_places_task(
         tasks: tasks,
         turns: take turns,
         local_to: channel.sender(to),
+        clock,
         local: take local,
         upstream: take upstream,
         head: take to_head,
@@ -1331,14 +1335,13 @@ type RetireExchange = RetireDone | RetireLost | RetireRefused | RetireBroken
 
 fn hub_retire_on_upstream(
     head: Sender[HeadInput],
-    mut up_w: WriteHalf,
-    mut up_r: ReadHalf,
+    up: HubUpstream,
     param: u32,
     place: String,
     handed: Option[Bytes],
 ) -> RetireExchange waits {
     let req = hub_retire_frame(place, handed, param)
-    let Some(reply) = hub_exchange_upstream(mut up_w, mut up_r, req) else {
+    let Some(reply) = hub_exchange_upstream(up, req) else {
         return RetireBroken
     }
     if list.len(reply) != 2u64 || reply[0u64] != PLACE_REPLY_OK {
@@ -1367,20 +1370,18 @@ fn serve_hub_places(take job: HubPlacesTask) -> () waits {
         tasks: tasks,
         turns: take turns,
         local_to: take local_to,
+        clock: clock,
         local: take local,
         upstream: take upstream,
         head: take head,
         classes: classes,
     ) = take job
-    let local_reader = task.spawn(
-        tasks,
-        bytes HUB_PLACES_BYTES,
-        (take local, take local_to),
-        hub_local_frames,
-    )
-    let (take up_r, take up_w) = net.split(take upstream)
-    let mut out_r = take up_r
-    let mut out_w = take up_w
+    let HubPlacesIo(
+        up: take up,
+        tasks: take io,
+    ) = hub_open_places_io(tasks, clock, take local, take upstream, local_to)
+    // Only the manager hand-off holds the turn's local sender, so the turns end with it.
+    let _ = take local_to
     // Start-time re-ask for each outstanding withdrawal (9424 §11.3).
     if let Some(
         Ok(unretired),
@@ -1397,149 +1398,42 @@ fn serve_hub_places(take job: HubPlacesTask) -> () waits {
             let Some(param) = hub_class_slot(classes, number) else {
                 continue
             }
-            if let RetireBroken = hub_retire_on_upstream(
-                head,
-                mut out_w,
-                mut out_r,
-                param,
-                place,
-                handed,
-            ) {
+            if let RetireBroken = hub_retire_on_upstream(head, up, param, place, handed) {
                 break
             }
         }
     }
-    if !replay_hub_forks(head, classes, mut out_w, mut out_r) {
-        let _ = std.task.cancel_join(take local_reader)
+    if !replay_hub_forks(head, classes, up) {
+        hub_close_places_io(take io)
         return
     }
     while let Ok(take turn) = channel.receive(turns) {
         match take turn {
             ManagerFrame(take frame, take answer) => {
-                let result = hub_handle_frame(head, classes, mut out_w, mut out_r, frame)
-                let _ = channel.send(answer, take result)
+                let result = hub_handle_frame(head, classes, up, frame)
+                // try_send-drop-ok: a manager that stops reading loses its reply; the broker
+                // never parks on it.
+                let _ = channel.try_send(answer, LocalReply(take result))
             },
             ResumeFork(take work) => {
-                if !retry_hub_fork(head, classes, box.unbox(take work), mut out_w, mut out_r) {
+                if !retry_hub_fork(head, classes, box.unbox(take work), up) {
                     break
                 }
             },
             DelegateFrame(take ask) => {
-                if !serve_delegated_turn(mut out_w, mut out_r, box.unbox(take ask)) {
+                if !serve_delegated_turn(up, box.unbox(take ask)) {
                     break
                 }
             },
         }
     }
-    let _ = std.task.cancel_join(take local_reader)
-}
-
-fn hub_local_frames(take work: (Socket, Sender[HubPlacesTurn])) -> () waits {
-    let (take local, take to) = take work
-    let (take input, take output) = net.split(take local)
-    let mut in_r = take input
-    let mut in_w = take output
-    let mut last_id = 0u64
-    while let Some(take frame) = hub_read_u64_frame(mut in_r) {
-        if hub_numbered_op(frame) {
-            match hub_numbered(frame, mut last_id) {
-                HubAnswer(take reply) => {
-                    if !hub_write_u64_frame(mut in_w, reply) {
-                        return
-                    }
-                },
-                HubSilent => (),
-                HubClose => return,
-            }
-            continue
-        }
-        let (answer, replies): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
-        if let Error(_) = channel.send(to, ManagerFrame(take frame, take answer)) {
-            return
-        }
-        let Ok(take reply) = channel.receive(replies) else {
-            return
-        }
-        if !hub_write_u64_frame(mut in_w, reply) {
-            return
-        }
-    }
-}
-
-// What a numbered frame on a manager stream comes to. An id that is missing, zero or
-// not larger than every earlier issue's closes the stream, as does a cancel of an id never
-// issued. A cancel has no answer.
-type HubNumbered = HubAnswer(Bytes) | HubSilent | HubClose
-
-fn hub_numbered_op(frame: Bytes) -> bool noalloc {
-    list.len(frame) > 0u64 && (frame[0u64] == 9u8 || frame[0u64] == 10u8 || frame[0u64] == 11u8)
-}
-
-// A manager stream has no called slot, so a `09` is denied. A well-formed `0a` from the
-// owning Hub is Unavailable until its target route is installed.
-fn hub_numbered(frame: Bytes, mut last_id: u64) -> HubNumbered {
-    if list.len(frame) < 9u64 {
-        return HubClose
-    }
-    let id: u64 = list.word_le(frame, 1u64)
-    if id == 0u64 {
-        return HubClose
-    }
-    if frame[0u64] == 11u8 {
-        if list.len(frame) != 9u64 || id > last_id {
-            return HubClose
-        }
-        return HubSilent
-    }
-    if id <= last_id {
-        return HubClose
-    }
-    last_id = id
-    let child = frame[0u64] == 10u8
-    let header = if child {
-        71u64
-    } else {
-        29u64
-    }
-    let status = if list.len(frame) < header {
-        22u8
-    } else if list.word_le(frame, header - 8u64) > 65536u64 {
-        21u8
-    } else if list.len(frame) - header != list.word_le(frame, header - 8u64) {
-        22u8
-    } else if !child {
-        4u8
-    } else if !hub_call_target(frame) {
-        22u8
-    } else {
-        5u8
-    }
-    let mut answer: Bytes = list.with_capacity(10u64)
-    list.push(mut answer, 128u8)
-    list.put_word_le(mut answer, id)
-    list.push(mut answer, status)
-    HubAnswer(take answer)
-}
-
-// A `0a` names its start (0 RunningOnly, 1 Wake) and a 41-byte birth key: `c` and base32.
-fn hub_call_target(frame: Bytes) -> bool noalloc {
-    if frame[21u64] > 1u8 || frame[22u64] != 99u8 {
-        return false
-    }
-    for i in 23u64 .. 63u64 {
-        let b = frame[i]
-        if !((b >= 97u8 && b <= 122u8) || (b >= 50u8 && b <= 55u8)) {
-            return false
-        }
-    }
-    true
+    hub_close_places_io(take io)
 }
 
 fn hub_handle_frame(
     head: Sender[HeadInput],
     classes: List[PlaceClassBound],
-    mut up_w: WriteHalf,
-    mut up_r: ReadHalf,
+    up: HubUpstream,
     frame: Bytes,
 ) -> Bytes waits {
     if list.len(frame) == 0u64 {
@@ -1547,7 +1441,7 @@ fn hub_handle_frame(
     }
     let tag = frame[0u64]
     if tag == 8u8 {
-        return hub_fork_frame(head, frame, classes, mut up_w, mut up_r)
+        return hub_fork_frame(head, frame, classes, up)
     }
     let mut at = 1u64
     if tag == 1u8 {
@@ -1587,7 +1481,7 @@ fn hub_handle_frame(
         }
         // The Catalog holds the class's template authority: it admits the ensure first, and
         // a refusal (`Denied`, `Unpublished`, `Gone`) registers nothing (9443 #10).
-        let Some(take admission) = hub_exchange_upstream(mut up_w, mut up_r, frame) else {
+        let Some(take admission) = hub_exchange_upstream(up, frame) else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
         }
         if admission != hub_place_tag_reply(PLACE_REPLY_OK) {
@@ -1682,14 +1576,7 @@ fn hub_handle_frame(
             // then a retried `remove` repeats the outstanding withdrawal for this birth.
             Some(
                 Ok(RemovedChild(take place, take handed)),
-            ) => match hub_retire_on_upstream(
-                head,
-                mut up_w,
-                mut up_r,
-                bound.param,
-                take place,
-                take handed,
-            ) {
+            ) => match hub_retire_on_upstream(head, up, bound.param, take place, take handed) {
                 RetireDone | RetireLost => hub_place_tag_reply(PLACE_REPLY_OK),
                 RetireRefused | RetireBroken => hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE),
             },
@@ -1799,7 +1686,7 @@ fn hub_handle_frame(
         for template in templates {
             hub_put_bytes(mut relayed, template)
         }
-        return match hub_exchange_upstream(mut up_w, mut up_r, relayed) {
+        return match hub_exchange_upstream(up, relayed) {
             Some(take reply) => take reply,
             None => hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE),
         }
@@ -1877,7 +1764,7 @@ fn hub_handle_frame(
             Some((_, Some(previous))) => hub_put_bytes(mut upstream_req, previous),
             _ => hub_put_bytes(mut upstream_req, b""),
         }
-        let Some(take reply) = hub_exchange_upstream(mut up_w, mut up_r, upstream_req) else {
+        let Some(take reply) = hub_exchange_upstream(up, upstream_req) else {
             return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
         }
         if list.len(reply) == 2u64 && reply[0u64] == PLACE_REPLY_OK && reply[1u64] <= 1u8 {

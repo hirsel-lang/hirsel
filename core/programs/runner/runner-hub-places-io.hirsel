@@ -1,0 +1,473 @@
+// The Hub's Places broker I/O (G-122 §3). The manager stream and the launcher stream each
+// have one reader task and one writer task. Management requests go one at a time, as
+// before. An owning Hub's `0a` call goes upstream as soon as it is read, is answered by its
+// id around management replies, and is held to the cutoff its first byte set: the relay
+// times the forwarded frame again from its own first byte, so the frame carries only the
+// budget left and this side answers `InDoubt` at its own cutoff.
+
+const HUB_ANSWER: u8 = 128u8
+
+const CALL_UNAVAILABLE: u8 = 5u8
+
+const CALL_DEADLINE: u8 = 20u8
+
+const CALL_MALFORMED: u8 = 22u8
+
+const CALL_IN_DOUBT: u8 = 24u8
+
+const CALL_MAX_TIMEOUT_MS: u64 = 10000u64
+
+// An issue's `timeout_ms`, after its opcode, id and slot.
+const CALL_TIMEOUT_AT: u64 = 17u64
+
+const HUB_LOCAL_QUEUE: u64 = 16u64
+
+const HUB_FORWARD_BYTES: u64 = 32768u64
+
+// What goes up the launcher stream. A management ask hears whether its frame was written;
+// a call carries its id, its cutoff and the clock that set it.
+type HubUpOut: send = UpAsk(Bytes, Sender[bool]) | UpCall(Bytes, u64, u64, Clock) | UpCancel(Bytes)
+
+// The broker's end of the launcher stream: asks go out through the writer task, and the
+// reader task hands back each reply that is not a call answer.
+type HubUpstream: send {
+    out: Sender[HubUpOut],
+    replies: Receiver[Bytes]
+}
+
+// What the manager stream's writer task hears. It alone holds the calls in flight, by id
+// and cutoff, so an answer, a refusal and the cutoff settle each call once.
+type HubLocalOut: send =
+    LocalReply(Bytes)
+    | CallOpened(u64, u64)
+    | CallClosed(u64, u8)
+    | CallAnswered(Bytes)
+    | UpstreamLost
+
+// What a numbered frame on a manager stream comes to. An id that is missing, zero or
+// not larger than every earlier issue's closes the stream, as does a cancel of an id never
+// issued. A cancel has no answer.
+type HubNumbered = HubAnswer(Bytes) | HubForward(u64) | HubCancel | HubClose
+
+fn hub_numbered_op(frame: Bytes) -> bool noalloc {
+    list.len(frame) > 0u64 && (frame[0u64] == 9u8 || frame[0u64] == 10u8 || frame[0u64] == 11u8)
+}
+
+// A manager stream has no called slot, so a `09` is denied. A well-formed `0a` from the
+// owning Hub goes to the launcher relay, which checks its slot.
+fn hub_numbered(frame: Bytes, mut last_id: u64) -> HubNumbered {
+    if list.len(frame) < 9u64 {
+        return HubClose
+    }
+    let id: u64 = list.word_le(frame, 1u64)
+    if id == 0u64 {
+        return HubClose
+    }
+    if frame[0u64] == 11u8 {
+        if list.len(frame) != 9u64 || id > last_id {
+            return HubClose
+        }
+        return HubCancel
+    }
+    if id <= last_id {
+        return HubClose
+    }
+    last_id = id
+    let child = frame[0u64] == 10u8
+    let header = if child {
+        71u64
+    } else {
+        29u64
+    }
+    let status = if list.len(frame) < header {
+        CALL_MALFORMED
+    } else if list.word_le(frame, header - 8u64) > 65536u64 {
+        21u8
+    } else if list.len(frame) - header != list.word_le(frame, header - 8u64) {
+        CALL_MALFORMED
+    } else if !child {
+        4u8
+    } else if !hub_call_target(frame) {
+        CALL_MALFORMED
+    } else {
+        return HubForward(id)
+    }
+    HubAnswer(hub_call_answer(id, status))
+}
+
+// A `0a` names its start (0 RunningOnly, 1 Wake) and a 41-byte birth key: `c` and base32.
+fn hub_call_target(frame: Bytes) -> bool noalloc {
+    if frame[21u64] > 1u8 || frame[22u64] != 99u8 {
+        return false
+    }
+    for i in 23u64 .. 63u64 {
+        let b = frame[i]
+        if !((b >= 97u8 && b <= 122u8) || (b >= 50u8 && b <= 55u8)) {
+            return false
+        }
+    }
+    true
+}
+
+fn hub_call_answer(id: u64, status: u8) -> Bytes {
+    let mut answer: Bytes = list.with_capacity(10u64)
+    list.push(mut answer, HUB_ANSWER)
+    list.put_word_le(mut answer, id)
+    list.push(mut answer, status)
+    take answer
+}
+
+// The cutoff an issue read first at `first` keeps: its own timeout, at most ten seconds.
+fn hub_call_cutoff(frame: Bytes, first: u64) -> u64 noalloc {
+    let mut ms = 0u64
+    for i in 0u64 .. 4u64 {
+        let b: u64 = int.widen(frame[CALL_TIMEOUT_AT + i])
+        ms = ms | (b << (8u64 * i))
+    }
+    first + std.order.min(ms, CALL_MAX_TIMEOUT_MS) * 1000000u64
+}
+
+// One manager frame and the monotonic time its first byte was read. A numbered frame must
+// arrive whole within the longest call timeout of its first byte.
+fn hub_read_local_frame(mut input: ReadHalf, clock: Clock) -> Option[(Bytes, u64)] waits {
+    let mut header: Bytes = list.with_capacity(8u64)
+    if !read_exact(mut input, mut header, 1u64, Never) {
+        return None
+    }
+    let first = host.mono_ns(clock)
+    let bound = At(clock, first + CALL_MAX_TIMEOUT_MS * 1000000u64)
+    if !read_exact(mut input, mut header, 8u64, bound) {
+        return None
+    }
+    let size: u64 = list.word_le(header, 0u64)
+    if size == 0u64 || size > HUB_PLACES_FRAME_MAX {
+        return None
+    }
+    let mut body: Bytes = list.with_capacity(size)
+    if !read_exact(mut input, mut body, 1u64, bound) {
+        return None
+    }
+    let until = if hub_numbered_op(body) {
+        bound
+    } else {
+        Never
+    }
+    if !read_exact(mut input, mut body, size, until) {
+        return None
+    }
+    Some((take body, first))
+}
+
+// Writes one ask and waits for its reply, both by `until`. None when the stream is gone or
+// the reply is late; a late reply would answer the next ask, so the caller drops the stream.
+fn hub_exchange_upstream_until(up: HubUpstream, frame: Bytes, until: Until) -> Option[Bytes] waits {
+    let (done, heard): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    if let Error(_) = channel.send(up.out, UpAsk(clone(frame), take done)) {
+        return None
+    }
+    let Ok(true) = channel.receive_until(heard, until) else {
+        return None
+    }
+    match channel.receive_until(up.replies, until) {
+        Ok(take reply) => Some(take reply),
+        Error(_) => None,
+    }
+}
+
+fn hub_exchange_upstream(up: HubUpstream, frame: Bytes) -> Option[Bytes] waits {
+    hub_exchange_upstream_until(up, frame, Never)
+}
+
+// Starts the launcher stream's reader and writer. Call answers go to `local`.
+fn hub_open_upstream(
+    tasks: Tasks,
+    take upstream: Socket,
+    local: Sender[HubLocalOut],
+) -> (HubUpstream, Task[()], Task[()]) {
+    let (take input, take output) = net.split(take upstream)
+    let (out, outbox): (Sender[HubUpOut], Receiver[HubUpOut]) = channel.new(8u64)
+    let (replies_to, replies): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
+    let reader = task.spawn(
+        tasks,
+        bytes HUB_PLACES_BYTES,
+        (take input, take replies_to, channel.sender(local)),
+        hub_upstream_reader,
+    )
+    let writer = task.spawn(
+        tasks,
+        bytes HUB_PLACES_BYTES,
+        (take output, take outbox, channel.sender(local)),
+        hub_upstream_writer,
+    )
+    (HubUpstream(out: take out, replies: take replies), take reader, take writer)
+}
+
+// A call answer is `80‖id‖status…`. No management reply leads with `0x80`: replies lead
+// with a status, and a fork completion with `0x83` or `0x84`. An answer the manager side
+// cannot take now is dropped; its call is settled `InDoubt` at its cutoff.
+fn hub_upstream_reader(take job: (ReadHalf, Sender[Bytes], Sender[HubLocalOut])) -> () waits {
+    let (take input, take replies, take local) = take job
+    let mut from = take input
+    while let Some(take frame) = hub_read_u64_frame(mut from) {
+        if list.len(frame) >= 10u64 && frame[0u64] == HUB_ANSWER {
+            // try_send-drop-ok: a dropped answer leaves its call to settle at its cutoff.
+            let _ = channel.try_send(local, CallAnswered(take frame))
+            continue
+        }
+        if let Error(_) = channel.send(replies, take frame) {
+            break
+        }
+    }
+    // try_send-drop-ok: with the notice dropped, each open call settles at its cutoff.
+    let _ = channel.try_send(local, UpstreamLost)
+}
+
+// The launcher stream's one writer. A call is written with the budget left before its
+// cutoff, or answered `Deadline` without being written; a cancel is written only for a call
+// already written, since the relay closes the stream on a cancel of an id it never saw.
+fn hub_upstream_writer(take job: (WriteHalf, Receiver[HubUpOut], Sender[HubLocalOut])) -> () waits {
+    let (take output, take outbox, take local) = take job
+    let mut to = take output
+    let mut written = 0u64
+    while let Ok(take item) = channel.receive(outbox) {
+        match take item {
+            UpAsk(take frame, take done) => {
+                let sent = hub_write_u64_frame(mut to, frame)
+                // try_send-drop-ok: the asker gave up waiting and holds no turn.
+                let _ = channel.try_send(done, sent)
+                if !sent {
+                    return
+                }
+            },
+            UpCall(take frame, id, cutoff, clock) => {
+                let now = host.mono_ns(clock)
+                let left = if now >= cutoff {
+                    0u64
+                } else {
+                    (cutoff - now) / 1000000u64
+                }
+                if left == 0u64 {
+                    // try_send-drop-ok: the call is past its cutoff and settles `InDoubt`.
+                    let _ = channel.try_send(local, CallClosed(id, CALL_DEADLINE))
+                    continue
+                }
+                let mut call = take frame
+                for i in 0u64 .. 4u64 {
+                    call[CALL_TIMEOUT_AT + i] = int.narrow((left >> (8u64 * i)) & 255u64)
+                }
+                written = id
+                if !hub_write_u64_frame(mut to, call) {
+                    // try_send-drop-ok: the call settles `InDoubt` at its cutoff either way.
+                    let _ = channel.try_send(local, CallClosed(id, CALL_IN_DOUBT))
+                    return
+                }
+            },
+            UpCancel(take frame) => {
+                if list.word_le(frame, 1u64) <= written && !hub_write_u64_frame(mut to, frame) {
+                    return
+                }
+            },
+        }
+    }
+}
+
+// The manager stream's one writer. A call is settled once: by its answer, by a refusal
+// before it was written, or `InDoubt` at its cutoff or when the launcher stream is lost.
+fn hub_local_writer(take job: (WriteHalf, Receiver[HubLocalOut], Clock)) -> () waits {
+    let (take output, take inbox, clock) = take job
+    let mut to = take output
+    let mut open: List[(u64, u64)] = list.new()
+    loop {
+        let mut earliest: Option[u64] = None
+        for (_, end) in open {
+            if option.is_none(earliest) || Some(end) < earliest {
+                earliest = Some(end)
+            }
+        }
+        let until = match earliest {
+            Some(end) => At(clock, end),
+            None => Never,
+        }
+        let item = match channel.receive_until(inbox, until) {
+            Ok(take item) => take item,
+            Error(Empty) => {
+                let now = host.mono_ns(clock)
+                if !hub_settle_calls(mut to, mut open, now) {
+                    return
+                }
+                continue
+            },
+            Error(Closed) => return,
+        }
+        let sent = match take item {
+            LocalReply(take body) => hub_write_u64_frame(mut to, body),
+            CallOpened(id, end) => {
+                list.push(mut open, (id, end))
+                true
+            },
+            CallClosed(id, status) => match hub_take_call(mut open, id) {
+                Some(_) => hub_write_u64_frame(mut to, hub_call_answer(id, status)),
+                None => true,
+            },
+            CallAnswered(take frame) => {
+                let id = list.word_le(frame, 1u64)
+                match hub_take_call(mut open, id) {
+                    Some(end) if host.mono_ns(clock) < end => hub_write_u64_frame(mut to, frame),
+                    Some(_) => hub_write_u64_frame(mut to, hub_call_answer(id, CALL_IN_DOUBT)),
+                    None => true,
+                }
+            },
+            UpstreamLost => hub_settle_calls(mut to, mut open, int.U64_MAX),
+        }
+        if !sent {
+            return
+        }
+    }
+}
+
+fn hub_take_call(mut open: List[(u64, u64)], id: u64) -> Option[u64] {
+    let mut kept: List[(u64, u64)] = list.with_capacity(list.len(open))
+    let mut found: Option[u64] = None
+    for (call, end) in open {
+        if call == id && option.is_none(found) {
+            found = Some(end)
+        } else {
+            list.push(mut kept, (call, end))
+        }
+    }
+    open = take kept
+    found
+}
+
+// Answers `InDoubt` each call whose cutoff is at or before `now`.
+fn hub_settle_calls(mut to: WriteHalf, mut open: List[(u64, u64)], now: u64) -> bool waits {
+    let mut kept: List[(u64, u64)] = list.with_capacity(list.len(open))
+    let mut late: List[u64] = list.new()
+    for (call, end) in open {
+        if end <= now {
+            list.push(mut late, call)
+        } else {
+            list.push(mut kept, (call, end))
+        }
+    }
+    open = take kept
+    for call in late {
+        if !hub_write_u64_frame(mut to, hub_call_answer(call, CALL_IN_DOUBT)) {
+            return false
+        }
+    }
+    true
+}
+
+// The manager stream's reader. It never waits on the broker's turn: management requests go
+// through `asks` one at a time, and numbered frames are answered here or forwarded.
+fn hub_local_reader(
+    take job: (ReadHalf, Sender[HubLocalOut], Sender[HubUpOut], Sender[Bytes], Clock),
+) -> () waits {
+    let (take input, take local, take up, take asks, clock) = take job
+    let mut from = take input
+    let mut last_id = 0u64
+    while let Some((take frame, first)) = hub_read_local_frame(mut from, clock) {
+        if !hub_numbered_op(frame) {
+            if let Error(_) = channel.send(asks, take frame) {
+                return
+            }
+            continue
+        }
+        match hub_numbered(frame, mut last_id) {
+            HubAnswer(take reply) => {
+                if let Error(_) = channel.send(local, LocalReply(take reply)) {
+                    return
+                }
+            },
+            HubForward(id) => {
+                let cutoff = hub_call_cutoff(frame, first)
+                if let Error(_) = channel.send(local, CallOpened(id, cutoff)) {
+                    return
+                }
+                if let Error(_) = channel.send(up, UpCall(take frame, id, cutoff, clock)) {
+                    if let Error(_) = channel.send(local, CallClosed(id, CALL_UNAVAILABLE)) {
+                        return
+                    }
+                }
+            },
+            HubCancel => {
+                let _ = channel.send(up, UpCancel(take frame))
+            },
+            HubClose => return,
+        }
+    }
+}
+
+// Hands each management request to the broker's turn and its reply to the manager
+// stream's writer, so the reader never parks on a broker busy with another turn.
+fn hub_manager_turns(
+    take job: (Receiver[Bytes], Sender[HubPlacesTurn], Sender[HubLocalOut]),
+) -> () waits {
+    let (take asks, take turns, take local) = take job
+    while let Ok(take frame) = channel.receive(asks) {
+        if let Error(_) = channel.send(turns, ManagerFrame(take frame, channel.sender(local))) {
+            return
+        }
+    }
+}
+
+// The broker's five I/O tasks around `serve`: the manager stream's reader, writer and turn
+// hand-off, and the launcher stream's reader and writer.
+type HubPlacesIo {
+    up: HubUpstream,
+    tasks: List[Task[()]]
+}
+
+fn hub_open_places_io(
+    tasks: Tasks,
+    clock: Clock,
+    take local: Socket,
+    take upstream: Socket,
+    turns: Sender[HubPlacesTurn],
+) -> HubPlacesIo {
+    let (take in_r, take in_w) = net.split(take local)
+    let (
+        local_to,
+        local_out,
+    ): (Sender[HubLocalOut], Receiver[HubLocalOut]) = channel.new(HUB_LOCAL_QUEUE)
+    let mut running: List[Task[()]] = list.with_capacity(5u64)
+    list.push(
+        mut running,
+        task.spawn(
+            tasks,
+            bytes HUB_PLACES_BYTES,
+            (take in_w, take local_out, clock),
+            hub_local_writer,
+        ),
+    )
+    let (up, reader, writer) = hub_open_upstream(tasks, take upstream, local_to)
+    list.push(mut running, take reader)
+    list.push(mut running, take writer)
+    let (asks_to, asks): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
+    list.push(
+        mut running,
+        task.spawn(
+            tasks,
+            bytes HUB_FORWARD_BYTES,
+            (take asks, channel.sender(turns), channel.sender(local_to)),
+            hub_manager_turns,
+        ),
+    )
+    list.push(
+        mut running,
+        task.spawn(
+            tasks,
+            bytes HUB_PLACES_BYTES,
+            (take in_r, take local_to, channel.sender(up.out), take asks_to, clock),
+            hub_local_reader,
+        ),
+    )
+    HubPlacesIo(up: take up, tasks: take running)
+}
+
+fn hub_close_places_io(take running: List[Task[()]]) waits {
+    for take running_task in take running {
+        let _ = std.task.cancel_join(take running_task)
+    }
+}
