@@ -5,9 +5,10 @@
 // reset to 0. Main's front loses one frequency per pass. A key evicted from
 // small leaves a ghost, so its next admission goes to main.
 //
-// Pins are batch-scoped: a pin stamps the entry with the current batch, so a
-// second pin in one batch is the same pin, and ending the batch releases every
-// pin at once. A pinned entry keeps its queue place and is never a victim.
+// Pins are counted per entry: each `s3fifo_pin` adds one to the entry's
+// `pin_count` and each `s3fifo_unpin` takes one away, so one reader's release
+// never frees another reader's pin. A pinned entry keeps its queue place and
+// is never a victim.
 type TieredFifo[T: plain]: send {
     queue: List[T],
     head: u64
@@ -48,7 +49,7 @@ type S3Slot: send {
     mark: u64,
     frequency: u8,
     small: bool,
-    pin: u64
+    pin_count: u32
 }
 
 pub type S3Fifo[K: key + plain]: send {
@@ -66,9 +67,8 @@ pub type S3Fifo[K: key + plain]: send {
     used: u64,
     small_bytes: u64,
     small_slots: u64,
-    // The current pin batch, and how many live entries it pins (in all, and
-    // in small), so eviction knows without a scan whether a victim exists.
-    batch: u64,
+    // How many live entries hold at least one pin (in all, and in small), so
+    // eviction knows without a scan whether a victim exists.
     pinned: u64,
     small_pinned: u64
 }
@@ -100,7 +100,6 @@ pub fn s3fifo_new[K: key + plain](
         used: 0,
         small_bytes: 0,
         small_slots: 0,
-        batch: 1,
         pinned: 0,
         small_pinned: 0,
     )
@@ -122,9 +121,8 @@ pub fn s3fifo_ghost_held[K: key + plain](policy: S3Fifo[K], key: K) -> bool {
 }
 
 pub fn s3fifo_pinned[K: key + plain](policy: S3Fifo[K], key: K) -> bool {
-    let batch = policy.batch
     match map.get(policy.slots, key) {
-        Some(slot) => slot.pin == batch,
+        Some(slot) => slot.pin_count != 0,
         None => false,
     }
 }
@@ -142,40 +140,61 @@ pub fn s3fifo_touch[K: key + plain](mut policy: S3Fifo[K], key: K) {
     )
 }
 
-// Pins a held key for the current batch. A second pin in the batch is the same
-// pin. False when the key is not held.
+// Adds one pin to a held key. False when the key is not held, or its count
+// is already at its 2^32 - 1 ceiling.
 pub fn s3fifo_pin[K: key + plain](mut policy: S3Fifo[K], key: K) -> bool {
-    let batch = policy.batch
     let fresh = map.update(
         mut policy.slots,
         key,
-        scoped fn(mut slot: S3Slot) -> Option[bool] {
-            if slot.pin == batch {
-                None
+        scoped fn(mut slot: S3Slot) -> Option[Option[bool]] {
+            if slot.pin_count == 4294967295u32 {
+                return None
+            }
+            slot.pin_count += 1
+            if slot.pin_count == 1u32 {
+                Some(Some(slot.small))
             } else {
-                slot.pin = batch
-                Some(slot.small)
+                Some(None)
             }
         },
     )
     match fresh {
-        Some(Some(small)) => {
+        Some(Some(Some(small))) => {
             policy.pinned += 1
             if small {
                 policy.small_pinned += 1
             }
             true
         },
-        Some(None) => true,
-        None => false,
+        Some(Some(None)) => true,
+        _ => false,
     }
 }
 
-// Ends the current pin batch: every pin it made is released at once.
-pub fn s3fifo_unpin_all[K: key + plain](mut policy: S3Fifo[K]) {
-    policy.batch += 1
-    policy.pinned = 0
-    policy.small_pinned = 0
+// Takes one pin away from a held key; its last pin's release makes it a
+// victim again. A key that is gone or unpinned is left as it is.
+pub fn s3fifo_unpin[K: key + plain](mut policy: S3Fifo[K], key: K) {
+    let released = map.update(
+        mut policy.slots,
+        key,
+        scoped fn(mut slot: S3Slot) -> Option[bool] {
+            if slot.pin_count == 0u32 {
+                return None
+            }
+            slot.pin_count -= 1
+            if slot.pin_count == 0u32 {
+                Some(slot.small)
+            } else {
+                None
+            }
+        },
+    )
+    if let Some(Some(small)) = released {
+        policy.pinned -= 1
+        if small {
+            policy.small_pinned -= 1
+        }
+    }
 }
 
 // Sets the owner's mark on a held key.
@@ -216,7 +235,7 @@ pub fn s3fifo_forget[K: key + plain](mut policy: S3Fifo[K], key: K) -> Option[u6
 
 fn s3fifo_uncharge[K: key + plain](mut policy: S3Fifo[K], slot: S3Slot) {
     policy.used -= slot.size
-    let pinned = slot.pin == policy.batch
+    let pinned = slot.pin_count != 0u32
     if pinned {
         policy.pinned -= 1
     }
@@ -335,7 +354,7 @@ pub fn s3fifo_admit[K: key + plain](
     map.insert(
         mut policy.slots,
         key,
-        S3Slot(size, serial, mark, frequency: 0, small: !ghost, pin: 0),
+        S3Slot(size, serial, mark, frequency: 0, small: !ghost, pin_count: 0),
     )
     Ok(())
 }
@@ -381,8 +400,7 @@ pub fn s3fifo_step[K: key + plain](
         return Ok(Moved)
     }
     let slot = option.unwrap(found)
-    let batch = policy.batch
-    if slot.pin == batch {
+    if slot.pin_count != 0u32 {
         if from_small {
             types.capacity(tiered_fifo_space(mut policy.small))?
             tiered_fifo_remove(mut policy.small)
