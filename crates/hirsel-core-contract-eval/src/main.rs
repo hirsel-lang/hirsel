@@ -13,14 +13,6 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 hirsel_guard::install!();
 
-unsafe extern "C" {
-    /// mimalloc's public API, linked through `hirsel-core-driver`.
-    fn mi_option_set(option: core::ffi::c_int, value: core::ffi::c_long);
-}
-
-/// `mi_option_page_commit_on_demand` (mimalloc v3 `mimalloc.h`).
-const PAGE_COMMIT_ON_DEMAND: core::ffi::c_int = 40;
-
 // This is an explicit test-run budget, shared by every task of one law. It bounds
 // user loops independently of process scheduling or the host's current load.
 const INSTRUCTIONS: u64 = 1_000_000_000;
@@ -309,10 +301,9 @@ fn request(driver: &mut Driver, store: &Path, input: &Value) -> Value {
     }
 }
 fn main() {
-    // Match `hirsel-cli-bin`: keep mimalloc's uncommitted pages out of Linux
-    // RLIMIT_DATA so multi-task evaluator runs fit under the 4 GiB guard.
-    // SAFETY: no other thread exists yet; setting an option does not allocate.
-    unsafe { mi_option_set(PAGE_COMMIT_ON_DEMAND, 1) };
+    // As `hirsel-cli-bin` does, so multi-task evaluator runs fit under the 4
+    // GiB guard.
+    hirsel_core_driver::working_sets::configure_allocator();
     let compiler = hirsel_compiler_id::IDENTITY;
     let args: Vec<_> = std::env::args().skip(1).collect();
     if let [arg] = args.as_slice()

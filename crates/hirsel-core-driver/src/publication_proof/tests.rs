@@ -74,6 +74,7 @@ fn publication_library_evidence_uses_checked_bodies_and_submitted_source_on_cach
             comptime: Default::default(),
             bindings: BTreeMap::new(),
             foreign: BTreeMap::new(),
+            comptime: Default::default(),
             files: BTreeMap::from([(
                 "api.hirsel".into(),
                 Source {

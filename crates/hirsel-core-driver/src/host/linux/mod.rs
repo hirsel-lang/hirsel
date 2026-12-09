@@ -1,3 +1,8 @@
+#[cfg(feature = "mimalloc")]
+mod allocator;
+#[cfg(feature = "mimalloc")]
+pub(crate) use allocator::limit_region;
+
 #[cfg(target_arch = "x86_64")]
 pub const HOST_TARGET: hirsel_core_layout::Target = hirsel_core_layout::Target::X86_64Linux;
 #[cfg(target_arch = "aarch64")]

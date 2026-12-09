@@ -14,6 +14,13 @@ pub use linux::{HOST_TARGET, link_sdk, process_fd_count, process_resident_bytes}
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::current_process_pss;
+#[cfg(all(feature = "mimalloc", target_os = "linux"))]
+pub(crate) use linux::limit_region;
+
+/// Darwin's limit is already one arena, which `hirsel-guard` reserves; a
+/// second would let the process past it.
+#[cfg(all(feature = "mimalloc", target_os = "macos"))]
+pub(crate) fn limit_region() {}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn current_process_pss() -> (Option<u64>, Option<u64>) {
