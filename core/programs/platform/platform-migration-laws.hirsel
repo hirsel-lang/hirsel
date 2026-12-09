@@ -1,0 +1,426 @@
+// Populated Platform `open(Migrate)` verification law (VA-09/16):
+// populates legacy `platform.groups` (with `LegacyRoom` + `routed` secondary index),
+// legacy `platform.class_names` (`u8`), former `platform.class_children`, and companion
+// catalog tables, then runs `platform.open` (`Migrate` + `seal`), verifies all primary rows
+// and secondary index lookups remain intact and accurate, and verifies a second `open`
+// (already migrated) is idempotent.
+
+fn legacy_routed_group(_name: String, row: LegacyGroupRow) -> Result[List[u8], Capacity] {
+    if option.is_none(row.class) && option.is_none(row.retiring) && list.len(row.assembly) != 0u64 {
+        Ok([0u8])
+    } else {
+        Ok(list.new())
+    }
+}
+
+fn legacy_group_row(
+    tenant: String,
+    listen: String,
+    take fronts: List[operator.Front],
+    take assembly: Bytes,
+    activation: u64,
+    incarnation: u64,
+    retiring: Option[Disposition],
+    take class: Option[ClassId],
+    take class_key: Bytes,
+    take class_seed: Bytes,
+    take room: Option[LegacyRoom],
+) -> LegacyGroupRow {
+    LegacyGroupRow(
+        tenant: string.from(tenant),
+        author: Trusted,
+        listen: string.from(listen),
+        fronts: take fronts,
+        memory: None,
+        assembly: take assembly,
+        assets: None,
+        activation,
+        retained: list.new(),
+        recovery: None,
+        store_id: None,
+        store_claim: None,
+        claim_attempt: list.new(),
+        moved: list.new(),
+        incarnation,
+        retiring,
+        args: list.new(),
+        capture_gen: None,
+        record: None,
+        packages: list.new(),
+        source: None,
+        class: take class,
+        class_key: take class_key,
+        class_seed: take class_seed,
+        class_template: None,
+        class_root_limit: 0u64,
+        class_has_seed: false,
+        room: take room,
+        class_binding: list.new(),
+        open_binding: None,
+        desired: list.new(),
+        recipe: list.new(),
+        desired_digest: list.new(),
+        class_called: None,
+    )
+}
+
+fn check_migrated_catalog(h: Host) -> Result[(), ()] waits {
+    let reader = result.unwrap(store.reader(h.db))
+    let snap = store.snapshot(h.db)
+    let alpha = result.unwrap(store.get(reader, snap, h.t.groups, "alpha"))
+    let Some(alpha_row) = alpha else {
+        fail("VA-09/16: migrated group `alpha` missing")
+    }
+    expect(alpha_row.tenant == "acme", "VA-09/16: alpha tenant changed")
+    expect(alpha_row.listen == "127.0.0.1:8081", "VA-09/16: alpha listen changed")
+    expect(alpha_row.activation == 2u64, "VA-09/16: alpha activation changed")
+    expect(alpha_row.incarnation == 1u64, "VA-09/16: alpha incarnation changed")
+    expect(
+        alpha_row.room == Some(Pool(Static("pool-a"))),
+        "VA-09/16: alpha room did not convert to Pool(Static)",
+    )
+    expect(option.is_none(alpha_row.class_called), "VA-09/16: alpha class_called defaulted wrong")
+
+    let Some(beta_row) = result.unwrap(store.get(reader, snap, h.t.groups, "beta")) else {
+        fail("VA-09/16: migrated group `beta` missing")
+    }
+    expect(beta_row.listen == "127.0.0.1:8082", "VA-09/16: beta listen changed")
+    expect(beta_row.incarnation == 2u64, "VA-09/16: beta incarnation changed")
+    expect(beta_row.room == Some(Process), "VA-09/16: beta room did not convert to Process")
+
+    let Some(gamma_row) = result.unwrap(store.get(reader, snap, h.t.groups, "gamma")) else {
+        fail("VA-09/16: migrated group `gamma` missing")
+    }
+    expect(gamma_row.listen == "127.0.0.1:8083", "VA-09/16: gamma listen changed")
+    expect(gamma_row.incarnation == 3u64, "VA-09/16: gamma incarnation changed")
+    expect(option.is_none(gamma_row.room), "VA-09/16: gamma room None did not survive")
+
+    let Some(retiring_row) = result.unwrap(store.get(reader, snap, h.t.groups, "retiring-g")) else {
+        fail("VA-09/16: migrated group `retiring-g` missing")
+    }
+    if let Some(Keep) = retiring_row.retiring {} else {
+        fail("VA-09/16: retiring-g disposition lost")
+    }
+    expect(
+        retiring_row.room == Some(Pool(Static("pool-r"))),
+        "VA-09/16: retiring-g room did not convert",
+    )
+
+    let class_id = ClassId(hub: "alpha", param: "repos")
+    let Some(child_row) = result.unwrap(store.get(reader, snap, h.t.groups, "class-child")) else {
+        fail("VA-09/16: migrated group `class-child` missing")
+    }
+    if let Some(c) = child_row.class {
+        expect(c.hub == "alpha" && c.param == "repos", "VA-09/16: class-child class id lost")
+    } else {
+        fail("VA-09/16: class-child class id lost")
+    }
+    expect(child_row.class_key == b"k1", "VA-09/16: class-child key lost")
+    expect(child_row.class_seed == b"s1", "VA-09/16: class-child seed lost")
+    expect(
+        child_row.room == Some(Pool(Static("pool-c"))),
+        "VA-09/16: class-child room did not convert",
+    )
+
+    let Some(
+        uninstalled_row,
+    ) = result.unwrap(store.get(reader, snap, h.t.groups, "uninstalled")) else {
+        fail("VA-09/16: migrated group `uninstalled` missing")
+    }
+    expect(list.len(uninstalled_row.assembly) == 0u64, "VA-09/16: uninstalled assembly changed")
+    expect(option.is_none(uninstalled_row.room), "VA-09/16: uninstalled room changed")
+
+    // Secondary index `routed_groups` must contain exactly the three routed groups in order.
+    let mut idx = result.unwrap(store.find(reader, snap, h.t.routed_groups, Unbounded, Unbounded))
+    let mut routed_names: List[String] = list.new()
+    let mut routed_rooms: List[Option[runner.ResolvedRoom]] = list.new()
+    while let Some((take name, take row)) = result.unwrap(store.next(reader, mut idx)) {
+        let GroupRow(room: take room, ..) = take row
+        list.push(mut routed_names, take name)
+        list.push(mut routed_rooms, take room)
+    }
+    expect(list.len(routed_names) == 3u64, "VA-09/16: routed_groups secondary index count mismatch")
+    expect(
+        routed_names[0] == "alpha" && routed_names[1] == "beta" && routed_names[2] == "gamma",
+        "VA-09/16: routed_groups secondary index entries wrong",
+    )
+    expect(
+        routed_rooms[0] == Some(Pool(Static("pool-a")))
+            && routed_rooms[1] == Some(Process)
+            && option.is_none(routed_rooms[2]),
+        "VA-09/16: routed_groups secondary index payloads did not carry evolved rooms",
+    )
+
+    // `routing_table` reads through `routed_groups` and must match the exact 3 routed groups.
+    let routes = must(routing_table(h), "VA-09/16: routing_table")
+    expect(list.len(routes) == 3u64, "VA-09/16: routing_table count mismatch")
+    expect(
+        routes[0].group == "alpha"
+            && routes[0].listen == "127.0.0.1:8081"
+            && routes[1].group == "beta"
+            && routes[1].listen == "127.0.0.1:8082"
+            && routes[2].group == "gamma"
+            && routes[2].listen == "127.0.0.1:8083",
+        "VA-09/16: routing_table entries mismatch",
+    )
+
+    // `platform.class_names` evolved `u8` -> `u64` (1u64), and `platform.class_children` was dropped.
+    let issued = result.unwrap(store.get(reader, snap, h.t.class_names, clone(class_id)))
+    expect(issued == Some(1u64), "VA-09/16: class_names did not evolve u8 -> 1u64")
+    expect(
+        !result.unwrap(store.has_table(snap, "platform.class_children")),
+        "VA-09/16: former table platform.class_children survived migration",
+    )
+
+    // Non-evolved tables kept their populated rows intact.
+    expect(
+        result.unwrap(store.get(reader, snap, h.t.name_generations, "alpha")) == Some(1u64),
+        "VA-09/16: name_generations row for alpha lost",
+    )
+    expect(
+        result.unwrap(store.get(reader, snap, h.t.name_generations, "beta")) == Some(2u64),
+        "VA-09/16: name_generations row for beta lost",
+    )
+    let Some(meta) = result.unwrap(store.get(reader, snap, h.t.meta, 0u64)) else {
+        fail("VA-09/16: meta row lost")
+    }
+    expect(
+        meta.next_incarnation == 7u64 && meta.next_attempt == 3u64,
+        "VA-09/16: meta counters changed across migration",
+    )
+    Ok(())
+}
+
+@test
+fn platform_open_migrate_preserves_populated_rows_and_indexes(
+    d: Dir,
+    c: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut dir_name = string.with_capacity(64u64)
+    string.push(mut dir_name, "platform-migrate-")
+    let at = result.unwrap(host.mkdtemp(d, mut dir_name))
+    let opts = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, at, c, rnd, opts))
+
+    // Declare pre-migration tables: LegacyGroupRow + routed index, legacy u8 class_names,
+    // former class_children, plus companion tables.
+    let mut decl = result.unwrap(store.declare(db, Migrate))
+    let legacy_codec: std.codec.Codec[LegacyGroupRow] = std.codec.of()
+    let mut legacy_group_table = result
+        .unwrap(store.declare_table(
+        mut decl,
+        "platform.groups",
+        std.codec.key_string(),
+        legacy_codec,
+    ))
+    let legacy_routed = result
+        .unwrap(store.index(
+        mut decl,
+        mut legacy_group_table,
+        "routed",
+        Many,
+        code.describe(legacy_routed_group),
+        std.codec.key_u8(),
+    ))
+    let legacy_groups = result.unwrap(store.finish(mut decl, take legacy_group_table))
+    let legacy_class_names = result
+        .unwrap(declared(mut decl, "platform.class_names", class_id_key(), std.codec.of_u8()))
+    let legacy_class_children = result
+        .unwrap(declared(
+        mut decl,
+        "platform.class_children",
+        std.codec.key_string(),
+        std.codec.of_u8(),
+    ))
+    let name_gens = result
+        .unwrap(declared(
+        mut decl,
+        "platform.name_generations",
+        std.codec.key_string(),
+        std.codec.of_u64(),
+    ))
+    let meta_codec: std.codec.Codec[Meta] = std.codec.of()
+    let meta_table = result
+        .unwrap(declared(mut decl, "platform.meta", std.codec.key_u64(), meta_codec))
+    let sealed = result.unwrap(store.seal(mut db, take decl))
+    result.unwrap(store.durable(mut db, sealed))
+
+    // Populate rows and verify pre-migration secondary index before closing.
+    let committed = store.run(
+        mut db,
+        None,
+        (
+            store.copy_env(legacy_groups),
+            store.copy_env(legacy_class_names),
+            store.copy_env(legacy_class_children),
+            store.copy_env(name_gens),
+            store.copy_env(meta_table),
+        ),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            let class_id = ClassId(hub: "alpha", param: "repos")
+            let asm: Bytes = [1u8, 2u8, 3u8, 4u8]
+            store.put(
+                mut tx,
+                env.0,
+                "alpha",
+                legacy_group_row(
+                    "acme",
+                    "127.0.0.1:8081",
+                    list.new(),
+                    clone(asm),
+                    2u64,
+                    1u64,
+                    None,
+                    None,
+                    list.new(),
+                    list.new(),
+                    Some(LegacyPool("pool-a")),
+                ),
+            )?
+            store.put(
+                mut tx,
+                env.0,
+                "beta",
+                legacy_group_row(
+                    "acme",
+                    "127.0.0.1:8082",
+                    list.new(),
+                    clone(asm),
+                    1u64,
+                    2u64,
+                    None,
+                    None,
+                    list.new(),
+                    list.new(),
+                    Some(LegacyProcess),
+                ),
+            )?
+            store.put(
+                mut tx,
+                env.0,
+                "gamma",
+                legacy_group_row(
+                    "acme",
+                    "127.0.0.1:8083",
+                    list.new(),
+                    clone(asm),
+                    1u64,
+                    3u64,
+                    None,
+                    None,
+                    list.new(),
+                    list.new(),
+                    None,
+                ),
+            )?
+            store.put(
+                mut tx,
+                env.0,
+                "retiring-g",
+                legacy_group_row(
+                    "acme",
+                    "127.0.0.1:8084",
+                    list.new(),
+                    clone(asm),
+                    1u64,
+                    4u64,
+                    Some(Keep),
+                    None,
+                    list.new(),
+                    list.new(),
+                    Some(LegacyPool("pool-r")),
+                ),
+            )?
+            store.put(
+                mut tx,
+                env.0,
+                "class-child",
+                legacy_group_row(
+                    "acme",
+                    "127.0.0.1:8085",
+                    list.new(),
+                    clone(asm),
+                    1u64,
+                    5u64,
+                    None,
+                    Some(clone(class_id)),
+                    b"k1",
+                    b"s1",
+                    Some(LegacyPool("pool-c")),
+                ),
+            )?
+            store.put(
+                mut tx,
+                env.0,
+                "uninstalled",
+                legacy_group_row(
+                    "acme",
+                    "127.0.0.1:8086",
+                    list.new(),
+                    list.new(),
+                    0u64,
+                    6u64,
+                    None,
+                    None,
+                    list.new(),
+                    list.new(),
+                    None,
+                ),
+            )?
+            store.put(mut tx, env.1, clone(class_id), 1u8)?
+            store.put(mut tx, env.2, "stale-child", 1u8)?
+            store.put(mut tx, env.3, "alpha", 1u64)?
+            store.put(mut tx, env.3, "beta", 2u64)?
+            store.put(
+                mut tx,
+                env.4,
+                0u64,
+                Meta(dirty: 0u64, next_incarnation: 7u64, next_attempt: 3u64),
+            )?
+            Ok(())
+        },
+    )
+    let Ok(Committed(done)) = committed else {
+        fail("VA-09/16: pre-migration seed commit failed")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+
+    // Confirm pre-migration secondary index has the 3 routed groups before upgrade.
+    let pre_reader = result.unwrap(store.reader(db))
+    let pre_snap = store.snapshot(db)
+    let mut pre_idx = result
+        .unwrap(store.find(pre_reader, pre_snap, legacy_routed, Unbounded, Unbounded))
+    let mut pre_count = 0u64
+    while let Some(_) = result.unwrap(store.next(pre_reader, mut pre_idx)) {
+        pre_count += 1u64
+    }
+    expect(pre_count == 3u64, "VA-09/16: pre-migration routed index count mismatch")
+    let _ = result.unwrap(store.close(take db))
+
+    // Reopen through `platform.open` (`store.declare(db, Migrate)` + `declare_tables` + `store.seal`).
+    let reopened_db = result.unwrap(store.open(tasks, at, c, rnd, opts))
+    let (
+        take h1,
+        _,
+    ) = must(
+        open(take reopened_db, rnd, settings(Some(4u64), Some(1000u64))),
+        "VA-09/16: platform.open(Migrate) failed on populated legacy catalog",
+    )
+    check_migrated_catalog(h1)?
+
+    // Close and reopen a second time to verify migrated rows and indexes survive restart cleanly.
+    let _ = result.unwrap(store.close(close(take h1)))
+    let restarted_db = result.unwrap(store.open(tasks, at, c, rnd, opts))
+    let (
+        take h2,
+        _,
+    ) = must(
+        open(take restarted_db, rnd, settings(Some(4u64), Some(1000u64))),
+        "VA-09/16: second platform.open(Migrate) failed after migration",
+    )
+    check_migrated_catalog(h2)?
+    let _ = result.unwrap(store.close(close(take h2)))
+    Ok(())
+}
