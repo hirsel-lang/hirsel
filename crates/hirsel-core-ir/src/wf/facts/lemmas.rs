@@ -1,27 +1,46 @@
 //! Value facts (inequalities, non-null, range proofs) and the closed lemma closure
 //! (COREIR-POINTER-PROVENANCE §4.1).
 
+use super::sorted::{Map, Set};
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Term {
     Val(u32),
     Const(u64),
 }
 
-/// The least and greatest terms: every `Val` orders before every `Const`.
 impl Term {
-    const FIRST: Term = Term::Val(0);
-    const LAST: Term = Term::Const(u64::MAX);
+    /// One integer ordered as the derived order would be: every `Val` before
+    /// every `Const`, each by its number. The closure compares terms in every
+    /// probe, and one integer compares in a step.
+    fn key(self) -> u128 {
+        match self {
+            Term::Val(v) => u128::from(v),
+            Term::Const(k) => 1 << 64 | u128::from(k),
+        }
+    }
+}
+
+impl Ord for Term {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl PartialOrd for Term {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// A relation over terms, held in both directions so the pairs with a given
 /// left or right term are one range of a set.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Rel {
-    pairs: BTreeSet<(Term, Term)>,
+    pairs: Set<(Term, Term)>,
     /// Each pair, right term first.
-    flipped: BTreeSet<(Term, Term)>,
+    flipped: Set<(Term, Term)>,
 }
 
 impl PartialEq for Rel {
@@ -49,39 +68,65 @@ impl Rel {
         self.pairs.len()
     }
 
-    pub(super) fn iter(&self) -> std::collections::btree_set::Iter<'_, (Term, Term)> {
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, (Term, Term)> {
         self.pairs.iter()
     }
 
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&(Term, Term)) -> bool) {
-        let flipped = &mut self.flipped;
-        self.pairs.retain(|&(a, b)| {
-            let kept = keep(&(a, b));
-            if !kept {
-                flipped.remove(&(b, a));
+    pub(super) fn retain(&mut self, keep: impl FnMut(&(Term, Term)) -> bool) {
+        let before = self.pairs.len();
+        self.pairs.retain(keep);
+        if self.pairs.len() != before {
+            let pairs = &self.pairs;
+            self.flipped.retain(|&(b, a)| pairs.contains(&(a, b)));
+        }
+    }
+
+    /// `insert((a, c))`, searching only the pairs leaving `a`. `row` remembers
+    /// where they lie while this relation is unchanged but for its own inserts
+    /// into that row, so a run of inserts from one `a` finds the row once.
+    fn insert_from(&mut self, row: &mut Option<Row>, a: Term, c: Term) -> bool {
+        let r = match row {
+            Some(r) if r.from == a && r.stamp == self.pairs.stamp() => r,
+            _ => row.insert(Row {
+                from: a,
+                span: self.pairs.span(&a, |(x, _)| x),
+                stamp: self.pairs.stamp(),
+            }),
+        };
+        let pairs = &self.pairs.as_slice()[r.span.clone()];
+        match pairs.binary_search_by(|&(_, x)| x.cmp(&c)) {
+            Ok(_) => false,
+            Err(j) => {
+                self.pairs.insert_at(r.span.start + j, (a, c));
+                self.flipped.insert((c, a));
+                r.span.end += 1;
+                r.stamp = self.pairs.stamp();
+                true
             }
-            kept
-        });
+        }
     }
 
     /// Each `b` with `(a, b)` held, in order.
     pub(super) fn right_of(&self, a: Term) -> impl Iterator<Item = Term> + '_ {
-        self.pairs
-            .range((a, Term::FIRST)..=(a, Term::LAST))
-            .map(|&(_, b)| b)
+        self.pairs.run(&a, |(x, _)| x).iter().map(|&(_, b)| b)
     }
 
     /// Each `a` with `(a, b)` held, in order.
     pub(super) fn left_of(&self, b: Term) -> impl Iterator<Item = Term> + '_ {
-        self.flipped
-            .range((b, Term::FIRST)..=(b, Term::LAST))
-            .map(|&(_, a)| a)
+        self.flipped.run(&b, |(x, _)| x).iter().map(|&(_, a)| a)
     }
+}
+
+/// Where the pairs leaving `from` lie in a `Rel`, as of its stamp `stamp`.
+struct Row {
+    from: Term,
+    span: std::ops::Range<usize>,
+    stamp: u64,
 }
 
 impl<'a> IntoIterator for &'a Rel {
     type Item = &'a (Term, Term);
-    type IntoIter = std::collections::btree_set::Iter<'a, (Term, Term)>;
+    type IntoIter = std::slice::Iter<'a, (Term, Term)>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.pairs.iter()
@@ -140,21 +185,56 @@ pub(super) struct SubDef {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ValueFacts {
     pub(super) contradiction: bool,
-    pub(super) consts: BTreeMap<u32, u64>,
+    pub(super) consts: Map<u32, u64>,
     pub(super) lt: Rel,
     pub(super) le: Rel,
-    pub(super) eq: BTreeSet<(Term, Term)>,
-    pub(super) ne: BTreeSet<(Term, Term)>,
+    pub(super) eq: Set<(Term, Term)>,
+    pub(super) ne: Set<(Term, Term)>,
     pub(super) non_null: BTreeSet<u32>,
     /// Allocated capacity/byte bound of a storage pointer value (`Inst::Alloc` / `StaticString`).
     pub(super) alloc_bound: BTreeMap<u32, Term>,
     /// `(result, left, right)` where `result = left + right` did not wrap in `u64`.
-    pub(super) no_wrap_add: BTreeSet<(u32, Term, Term)>,
+    pub(super) no_wrap_add: Set<(u32, Term, Term)>,
     /// `(start, len, bound)` meaning `start + len <= bound` without `u64` wrap.
-    pub(super) range_in: BTreeSet<(Term, Term, Term)>,
+    pub(super) range_in: Set<(Term, Term, Term)>,
+    /// Where `close_lemmas` last stopped at a fixpoint.
+    closed: Closed,
 }
 
+/// The stamps of the facts `close_lemmas` reads, and the lemmas it closed
+/// under, when it last stopped because a round added nothing. While they are
+/// unchanged another round would add nothing again, so the closure returns at
+/// once. It is a cache of work, not a fact: it never makes two fact sets
+/// unequal.
+#[derive(Clone, Debug, Default)]
+struct Closed(Option<[u64; 11]>);
+
+impl PartialEq for Closed {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Closed {}
+
 impl ValueFacts {
+    /// What a closure of these facts under `adds` and `subs` depends on.
+    fn closure_key(&self, adds: &[AddDef], subs: &[SubDef]) -> [u64; 11] {
+        [
+            self.consts.stamp(),
+            self.lt.pairs.stamp(),
+            self.le.pairs.stamp(),
+            self.eq.stamp(),
+            self.ne.stamp(),
+            self.no_wrap_add.stamp(),
+            self.range_in.stamp(),
+            adds.as_ptr() as u64,
+            adds.len() as u64,
+            subs.as_ptr() as u64,
+            subs.len() as u64,
+        ]
+    }
+
     pub(super) fn canon(&self, t: Term) -> Term {
         match t {
             Term::Val(v) => self.consts.get(&v).map_or(t, |&k| Term::Const(k)),
@@ -600,12 +680,15 @@ impl ValueFacts {
 /// Closed lemma closure over `u64` arithmetic identities (COREIR-POINTER-PROVENANCE §4.1).
 /// Every lemma here is verified independently by `tests::lemma_oracle_all_u8_triples`.
 pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubDef]) {
+    let key = facts.closure_key(adds, subs);
+    if facts.closed.0 == Some(key) {
+        return;
+    }
     // Fixed depth (3 iterations) keeps closure bounded and deterministic.
     for _ in 0..3 {
         let mut changed = false;
 
         // 1. Mirror constant-known values into relations and infer Lt/Eq from Le+Ne/Le+Le.
-        let consts_snap: Vec<(u32, u64)> = facts.consts.iter().map(|(&v, &k)| (v, k)).collect();
         let eq_snap: Vec<(Term, Term)> = facts.eq.iter().copied().collect();
         for (a, b) in eq_snap {
             match (facts.canon(a), facts.canon(b)) {
@@ -670,24 +753,27 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
             // Both snapshots are sorted, so the pairs leaving `b` are one run.
             let le_all: Vec<(Term, Term)> = facts.le.iter().copied().collect();
             let lt_all: Vec<(Term, Term)> = facts.lt.iter().copied().collect();
+            // Every pair derived from `(a, b)` leaves `a`, and the snapshots
+            // visit each `a` in one run, so each insert searches `a`'s row.
+            let (mut le_row, mut lt_row) = (None, None);
             for &(a, b) in &le_all {
                 for &(_, c) in leaving(&le_all, b) {
                     if a != c && !(matches!(a, Term::Const(_)) && matches!(c, Term::Const(_))) {
-                        changed |= facts.le.insert((a, c));
+                        changed |= facts.le.insert_from(&mut le_row, a, c);
                     }
                 }
                 for &(_, c) in leaving(&lt_all, b) {
                     if a != c && !(matches!(a, Term::Const(_)) && matches!(c, Term::Const(_))) {
-                        changed |= facts.lt.insert((a, c));
-                        changed |= facts.le.insert((a, c));
+                        changed |= facts.lt.insert_from(&mut lt_row, a, c);
+                        changed |= facts.le.insert_from(&mut le_row, a, c);
                     }
                 }
             }
             for &(a, b) in &lt_all {
                 for &(_, c) in leaving(&le_all, b) {
                     if a != c && !(matches!(a, Term::Const(_)) && matches!(c, Term::Const(_))) {
-                        changed |= facts.lt.insert((a, c));
-                        changed |= facts.le.insert((a, c));
+                        changed |= facts.lt.insert_from(&mut lt_row, a, c);
+                        changed |= facts.le.insert_from(&mut le_row, a, c);
                     }
                 }
             }
@@ -786,6 +872,9 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
 
         // 5. RangeIn consequences: RangeIn(a, k, n) => Le(a, n), Le(k, n), and k >= 1 => Lt(a, n).
         let ranges: Vec<(Term, Term, Term)> = facts.range_in.iter().copied().collect();
+        // Whether each length `k` is positive, while the facts it reads hold.
+        let mut positive: Vec<(Term, bool)> = Vec::new();
+        let mut positive_at = None;
         for (a, k, n) in ranges {
             if a != n && !(matches!(a, Term::Const(_)) && matches!(n, Term::Const(_))) {
                 changed |= facts.le.insert((a, n));
@@ -793,39 +882,46 @@ pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubD
             if k != n && !(matches!(k, Term::Const(_)) && matches!(n, Term::Const(_))) {
                 changed |= facts.le.insert((k, n));
             }
-            let pos = facts.has_ne(k, Term::Const(0))
-                || facts.proves_lt(Term::Const(0), k)
-                || facts.proves_le(Term::Const(1), k);
+            let at = [
+                facts.consts.stamp(),
+                facts.le.pairs.stamp(),
+                facts.lt.pairs.stamp(),
+                facts.ne.stamp(),
+            ];
+            if positive_at != Some(at) {
+                positive.clear();
+                positive_at = Some(at);
+            }
+            let pos = match positive.iter().find(|&&(x, _)| x == k) {
+                Some(&(_, pos)) => pos,
+                None => {
+                    let pos = facts.has_ne(k, Term::Const(0))
+                        || facts.proves_lt(Term::Const(0), k)
+                        || facts.proves_le(Term::Const(1), k);
+                    positive.push((k, pos));
+                    pos
+                }
+            };
             if pos && a != n && !(matches!(a, Term::Const(_)) && matches!(n, Term::Const(_))) {
                 changed |= facts.lt.insert((a, n));
                 changed |= facts.le.insert((a, n));
             }
             // Monotonicity in bound: RangeIn(a, k, n) && Le(n, m) => RangeIn(a, k, m)
-            let uppers: Vec<Term> = facts.le.right_of(n).filter(|&m| m != n).collect();
-            for m in uppers {
+            for m in facts.le.right_of(n).filter(|&m| m != n) {
                 if facts.range_in.len() <= 256 {
                     changed |= facts.range_in.insert((a, k, m));
                 }
             }
             // Monotonicity in length: RangeIn(a, k, n) && Le(k2, k) => RangeIn(a, k2, n)
-            let lowers: Vec<Term> = facts.le.left_of(k).filter(|&k2| k2 != k).collect();
-            for k2 in lowers {
+            for k2 in facts.le.left_of(k).filter(|&k2| k2 != k) {
                 if facts.range_in.len() <= 256 {
                     changed |= facts.range_in.insert((a, k2, n));
                 }
             }
         }
 
-        // Propagate constant upper bounds for Val(v) == Const(k).
-        for (v, k) in consts_snap {
-            let tv = Term::Val(v);
-            let tc = Term::Const(k);
-            // If v == k and k < c for any existing constant bound c, nothing extra needed since
-            // proves_lt / proves_le consult canon().
-            let _ = (tv, tc);
-        }
-
         if !changed {
+            facts.closed = Closed(Some(facts.closure_key(adds, subs)));
             break;
         }
     }

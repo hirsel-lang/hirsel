@@ -18,6 +18,7 @@ mod check;
 mod helpers;
 mod lemmas;
 mod readonly;
+mod sorted;
 #[cfg(test)]
 mod tests;
 
