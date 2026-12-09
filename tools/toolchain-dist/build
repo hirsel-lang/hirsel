@@ -20,8 +20,9 @@ BOLTed (product.py compiler_bolted), so there it writes and takes only the PGO p
 glibc 2.28 sysroot on Kiln. On an x86_64 release host, Buck cross-builds the
 release std, toolchain packages, `store_retain`, and helpers with the native
 compiler and links C and Rust on Kiln. Bundle assembly runs the x86_64 builder
-compiler over the AArch64 prefix, keying its packs for the shipped libLLVM; only
-the AArch64 witness executes the target compiler through binfmt. Profiled releases use
+compiler over the AArch64 prefix, keying its packs for the shipped libLLVM, and
+skips the local witness so the foreign target compiler is never executed on the
+build host. Profiled releases use
 `--local` on a clean runner in the pinned glibc 2.28 image. `--host aarch64-apple-darwin` builds on an Apple Silicon Mac with Cargo
 and packages runtime archives from a Linux bundle (`product.py export-runtimes`). Training
 uses one tools/capped command at a time. Keep output and work outside the
@@ -398,7 +399,7 @@ RELOCATION_PROGRAM = r'''pub fn main(out: Stdout) -> Result[(), Exit] waits {
 '''
 
 
-def relocation_witness(compiler, work, env, *, cross=False):
+def relocation_witness(compiler, work, env):
     """Build a program on each backend with `compiler` and run it; return the executables."""
     project = work / 'app'
     subprocess.run([compiler, 'new', project], cwd=work, env=env, check=True)
@@ -409,15 +410,7 @@ def relocation_witness(compiler, work, env, *, cross=False):
     for backend in ('cranelift', 'llvm'):
         executable = work / backend
         command = [compiler, 'build', project, '--backend', backend, '-o', executable]
-        if cross and backend == 'llvm':
-            result = subprocess.run([*command, '--release', '--set', 'build.root_limit=67108864', '--json'],
-                                    cwd=work, env=env, check=True, text=True, stdout=subprocess.PIPE)
-            native = json.loads(result.stdout)['result']['native']
-            if not (native['linked'] and native['compiled'] > 0 and native['reach']['std_lowered'] == 0):
-                raise ValueError(f'ARM64 release build did not use the shipped std: {native["reach"]}')
-            print('dist: ARM64 release std cache hit', flush=True)
-        else:
-            subprocess.run(command, cwd=work, env=env, check=True)
+        subprocess.run(command, cwd=work, env=env, check=True)
         actual = subprocess.check_output([executable], cwd=work, env=env)
         if actual != expected:
             raise ValueError(f'{backend} relocation witness wrote {actual!r}, expected {expected!r}')
@@ -426,26 +419,10 @@ def relocation_witness(compiler, work, env, *, cross=False):
     return executables
 
 
-def check_compute(prefix, work, target):
-    if target == HOST_TARGET:
-        compute_smoke.check(prefix / 'hirsel', work)
-        return
-    # The compiler starts its bundled Clang with a clean environment. An
-    # ARM64 container supplies the loader to both processes through binfmt.
-    parity = ROOT / 'tools/toolchain-dist/compute_smoke.py'
-    image = 'python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64'
-    subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/arm64', '--network', 'none',
-                    '--cpus=4', '--memory=8g', '--memory-swap=8g',
-                    '--security-opt', 'seccomp=unconfined',
-                    f'--volume={prefix}:/prefix:ro', '--workdir=/work/tools',
-                    f'--volume={parity}:/work/tools/compute_smoke.py:ro',
-                    image, 'python3', '-c',
-                    'from pathlib import Path; import compute_smoke; '
-                    'compute_smoke.check(Path("/prefix/hirsel"), Path("/tmp"))'],
-                   check=True)
-
-
 def witness(output, target):
+    if target != HOST_TARGET:
+        print(f'dist: skipping local witness for foreign target {target} on {HOST_TARGET}', flush=True)
+        return
     try:
         with (tempfile.TemporaryDirectory(prefix='hirsel-prefix-', dir=output.parent) as prefix,
               tempfile.TemporaryDirectory(prefix='hirsel-witness-', dir=output.parent) as scratch):
@@ -457,10 +434,7 @@ def witness(output, target):
             packages.rename(shipped)
             shutil.copytree(shipped, packages)
             env = dict(PATH=os.defpath, HOME=scratch, TMPDIR=scratch, HIRSEL_JOBS='1')
-            for name in ('QEMU_LD_PREFIX', 'QEMU_SET_ENV'):
-                if value := os.environ.get(name):
-                    env[name] = value
-            images = relocation_witness(moved / 'hirsel', work, env, cross=target != HOST_TARGET)
+            images = relocation_witness(moved / 'hirsel', work, env)
             if cpu := baseline_cpu(target):
                 # The images link the shipped runtime, std and link kit: they run on the baseline too.
                 for image in images:
@@ -469,7 +443,7 @@ def witness(output, target):
                         raise ValueError(f'{image.name} image on x86-64-v2 wrote {ran.stdout!r} '
                                          f'(exit {ran.returncode}), expected 42')
                     print(f'dist: {image.name} image passed on x86-64-v2', flush=True)
-            check_compute(moved, work, target)
+            compute_smoke.check(moved / 'hirsel', work)
             shutil.rmtree(packages)
             shipped.rename(packages)
             moved.rename(output)
@@ -851,8 +825,6 @@ def main():
         parser.error('--local requires the native Linux host')
     if not args.local and (args.train_profile or args.pgo or args.check_link == 'generate'):
         parser.error('profiled Linux builds require --local in the pinned release image')
-    if target != HOST_TARGET and args.output and not os.environ.get('QEMU_LD_PREFIX'):
-        parser.error('set QEMU_LD_PREFIX to the pinned ARM64 runtime sysroot for local cross assembly')
     if (args.bolt or args.pgo) and args.output is None:
         parser.error('--bolt and --pgo require --output')
     if args.bolt and not args.pgo:

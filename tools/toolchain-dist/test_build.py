@@ -5,8 +5,11 @@ import hashlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -89,6 +92,113 @@ class BuildRecordTest(unittest.TestCase):
                 packed = json.dumps({'platform/release.hpack': sha256(pack)}, separators=(',', ':')).encode()
                 self.assertEqual(record['core_packages_sha256'], hashlib.sha256(packed).hexdigest())
                 self.assertEqual(record.get('docs_manifest_sha256'), sha256(docs) if signed_docs else None)
+
+    def test_witness_skips_foreign_target_without_executing_compiler(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / 'dist'
+            output.mkdir()
+            (output / 'hirsel').write_bytes(b'aarch64 elf')
+            with (patch.object(build, 'relocation_witness', side_effect=AssertionError('must not run')),
+                  patch.object(build.compute_smoke, 'check', side_effect=AssertionError('must not run')),
+                  patch.object(build.subprocess, 'run', side_effect=AssertionError('must not run')),
+                  patch.object(build.subprocess, 'check_output', side_effect=AssertionError('must not run'))):
+                build.witness(output, 'aarch64-unknown-linux-gnu')
+            self.assertEqual((output / 'hirsel').read_bytes(), b'aarch64 elf')
+
+    def test_witness_runs_on_native_target(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / 'dist'
+            (output / 'core-packages').mkdir(parents=True)
+            (output / 'hirsel').write_bytes(b'native elf')
+            seen = []
+
+            def fake_relocation(compiler, work, env):
+                self.assertEqual(compiler.name, 'hirsel')
+                self.assertNotIn('QEMU_LD_PREFIX', env)
+                seen.append(('relocation', compiler.exists(), work.exists()))
+                return []
+
+            def fake_compute(compiler, work):
+                self.assertEqual(compiler.name, 'hirsel')
+                seen.append(('compute', compiler.exists(), work.exists()))
+
+            with (patch.object(build, 'relocation_witness', side_effect=fake_relocation),
+                  patch.object(build, 'baseline_cpu', return_value=None),
+                  patch.object(build.compute_smoke, 'check', side_effect=fake_compute)):
+                build.witness(output, build.HOST_TARGET)
+
+            self.assertEqual(seen, [('relocation', True, True), ('compute', True, True)])
+            self.assertTrue((output / 'hirsel').is_file())
+            self.assertTrue((output / 'core-packages').is_dir())
+
+    def test_main_cross_build_succeeds_without_qemu_ld_prefix_and_skips_local_witness(self):
+        hosts = {
+            'x86_64-unknown-linux-gnu': {'platform': 'Linux-x86_64'},
+            'aarch64-unknown-linux-gnu': {'platform': 'Linux-aarch64'},
+        }
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / 'dist-arm64'
+            builder_bin = Path(raw) / 'host-hirsel'
+            builder_bin.write_bytes(b'host')
+            env = {k: v for k, v in os.environ.items() if k not in ('QEMU_LD_PREFIX', 'QEMU_SET_ENV')}
+            env['RELEASE_TAG'] = 'v0.0.0-local'
+            manifest_calls = []
+
+            def fake_build(mode, out, options, work, *, linux_only=False):
+                out.mkdir(parents=True)
+                (out / 'hirsel').write_bytes(b'aarch64 elf')
+
+            def fake_manifest(out, release_tag, mode, fdata, **kwargs):
+                manifest_calls.append((out, release_tag, mode, fdata, kwargs))
+
+            argv = ['build', '--linux-target', 'aarch64-unknown-linux-gnu', '--linux-only', '--output', str(output)]
+            with (patch.dict(sys.modules, {'darwin_host': SimpleNamespace(TARGET='aarch64-apple-darwin')}),
+                  patch.dict(build.PRODUCT, {'hosts': hosts}),
+                  patch.dict(os.environ, env, clear=True),
+                  patch.object(sys, 'argv', argv),
+                  patch.object(build.subprocess, 'run') as mock_run,
+                  patch.object(build, 'build', side_effect=fake_build),
+                  patch.object(build, 'builder_compiler', return_value=builder_bin) as mock_builder,
+                  patch.object(build, 'manifest', side_effect=fake_manifest),
+                  patch.object(build, 'relocation_witness', side_effect=AssertionError('must not run')),
+                  patch.object(build.compute_smoke, 'check', side_effect=AssertionError('must not run'))):
+                build.main()
+
+            mock_run.assert_called_once()
+            self.assertEqual(mock_run.call_args.args[0], ['python3', 'tools/buck2/prepare.py'])
+            mock_builder.assert_called_once()
+            self.assertEqual(len(manifest_calls), 1)
+            out, tag, mode, fdata, kwargs = manifest_calls[0]
+            self.assertEqual((out, tag, mode, fdata), (output.resolve(), 'v0.0.0-local', 'off', None))
+            self.assertEqual(kwargs['target'], 'aarch64-unknown-linux-gnu')
+            self.assertEqual(kwargs['builder'], builder_bin)
+            self.assertTrue(kwargs['linux_only'])
+
+    def test_main_native_build_runs_witness(self):
+        hosts = {
+            'x86_64-unknown-linux-gnu': {'platform': 'Linux-x86_64'},
+            'aarch64-unknown-linux-gnu': {'platform': 'Linux-aarch64'},
+        }
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / 'dist-x86_64'
+            env = {k: v for k, v in os.environ.items() if k not in ('QEMU_LD_PREFIX', 'QEMU_SET_ENV')}
+            env['RELEASE_TAG'] = 'v0.0.0-local'
+            argv = ['build', '--linux-target', build.HOST_TARGET, '--linux-only', '--output', str(output)]
+            with (patch.dict(sys.modules, {'darwin_host': SimpleNamespace(TARGET='aarch64-apple-darwin')}),
+                  patch.dict(build.PRODUCT, {'hosts': hosts}),
+                  patch.dict(os.environ, env, clear=True),
+                  patch.object(sys, 'argv', argv),
+                  patch.object(build.subprocess, 'run'),
+                  patch.object(build, 'build'),
+                  patch.object(build, 'builder_compiler', side_effect=AssertionError('native uses output/hirsel')),
+                  patch.object(build, 'manifest') as mock_manifest,
+                  patch.object(build, 'witness') as mock_witness):
+                build.main()
+
+            mock_manifest.assert_called_once()
+            self.assertEqual(mock_manifest.call_args.kwargs['target'], build.HOST_TARGET)
+            self.assertIsNone(mock_manifest.call_args.kwargs['builder'])
+            mock_witness.assert_called_once_with(output.resolve(), build.HOST_TARGET)
 
 
 if __name__ == '__main__':
