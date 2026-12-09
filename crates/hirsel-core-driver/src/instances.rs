@@ -51,7 +51,7 @@ impl Units {
     /// The units joined, each decoded for the join alone and gone once its
     /// bodies are taken: the consumer of a compact walk holds the joined
     /// program and one unit, never a decoding of every unit beside it.
-    pub(crate) fn joined(&self, entry: &Identity) -> io::Result<(Module, FuncId)> {
+    pub fn joined(&self, entry: &Identity) -> io::Result<(Module, FuncId)> {
         let mut join = hirsel_core_materialize::Join::new(entry);
         for identity in &self.reached {
             let body = self.instances.get(identity);
@@ -59,6 +59,10 @@ impl Units {
                 .map_err(io::Error::other)?;
         }
         join.finish().map_err(io::Error::other)
+    }
+    #[cfg(any(test, feature = "native-test-fixtures"))]
+    pub(crate) fn has_decoded_modules(&self) -> bool {
+        self.instances.has_decoded_modules()
     }
     /// The entry's revision, computed before any link remaps its units.
     pub fn revision(&self, root: &Identity) -> Option<ContentHash> {

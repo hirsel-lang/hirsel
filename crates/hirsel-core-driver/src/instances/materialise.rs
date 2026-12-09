@@ -88,6 +88,13 @@ pub(crate) struct Materialised {
     pub(super) values: Bindings,
 }
 impl Materialised {
+    #[cfg(test)]
+    pub(crate) fn has_decoded_module(&self) -> bool {
+        self.module
+            .as_deref()
+            .is_some_and(MaterializedModule::is_decoded)
+    }
+
     /// This instance with a decoding cache of its own: the copy a request
     /// shares between its walks keeps its compact recipe and never a decoding.
     pub(super) fn unshared(&self) -> Self {

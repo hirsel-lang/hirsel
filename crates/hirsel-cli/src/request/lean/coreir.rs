@@ -36,8 +36,8 @@ pub(super) fn link(
             hirsel_core_driver::native::DEFAULT_INSTANCE_LIMIT,
         )
         .map_err(|error| error.to_string())?;
-    let units = units.modules().map_err(|error| error.to_string())?;
-    let (module, _) = hirsel_core_materialize::join(&units, first)?;
+    let (module, _) = units.joined(first).map_err(|error| error.to_string())?;
+    drop(units);
     let functions: BTreeMap<_, _> = module
         .functions
         .iter()

@@ -59,6 +59,15 @@ impl CheckProduct {
                 return Err(stop(&format_args!("not granted: `{}`", parameter.name)));
             }
         }
+        struct ReleasePages;
+        impl Drop for ReleasePages {
+            fn drop(&mut self) {
+                crate::working_sets::release_unused_pages();
+            }
+        }
+        // Return freed pages after the joined module and evaluator machine drop
+        // so consecutive eval runs or resident requests do not stack heap pages.
+        let _release_on_exit = ReleasePages;
         let root = Identity::plain(test.clone());
         let units = self
             .units([root.clone()], options.instance_limit)
@@ -72,11 +81,15 @@ impl CheckProduct {
         if let Some(revision) = units.revision(&root) {
             revisions.insert(root.digest(), revision);
         }
-        let modules = units.modules().map_err(|e| stop(&e))?;
-        let (module, function) =
-            hirsel_core_materialize::join(&modules, &root).map_err(|e| stop(&e))?;
+        // Decode one unit at a time into the join and drop the unit table before
+        // well-formedness checking and evaluation so all unit modules are never
+        // retained beside the joined module under RLIMIT_DATA.
+        let (module, function) = units.joined(&root).map_err(|e| stop(&e))?;
+        drop(units);
+        crate::working_sets::release_unused_pages();
         hirsel_core_ir::wf::module(&module)
             .map_err(|e| stop(&format_args!("not well formed: {e}")))?;
+        crate::working_sets::release_unused_pages();
         let (abi, _) =
             crate::native::bound_entry_abi(decl, test, &module, function).map_err(|e| stop(&e))?;
         let Layout::Fixed(layout) = &abi.recipe.layout else {
@@ -283,4 +296,119 @@ fn unescape_debug_string(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::native::{Link, NativeOptions};
+    use crate::{CheckRequest, Driver, Meter, tests::request, working_sets};
+    use hirsel_core_ids::{CompilerIdentity, ContentHash, DefPath};
+    use hirsel_core_ir::Identity;
+
+    #[test]
+    fn units_joined_keeps_recipes_undecoded_and_matches_eager_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "\
+type Pair { a: u64, b: u64 }
+fn add_one(x: u64) -> u64 { x + 1u64 }
+fn wrap[T](take x: T) -> T { x }
+fn check_sum() -> u64 {
+    let p = wrap(Pair(a: add_one(20u64), b: add_one(20u64)))
+    p.a + p.b
+}
+";
+        let product = Driver::new(hirsel_compiler_id::IDENTITY)
+            .check(request(source, dir.path()), &mut Meter::new(false))
+            .unwrap();
+        assert!(product.accepted(), "{:?}", product.diagnostics);
+        let root = Identity::plain(DefPath::from_full("app@1/main/check_sum").unwrap());
+        let units = product.units([root.clone()], 4096).unwrap();
+        let (streamed, streamed_fn) = units.joined(&root).unwrap();
+        assert!(
+            !units.has_decoded_modules(),
+            "streaming join must decode each unit transiently without populating unit caches"
+        );
+        let eager_modules = units.modules().unwrap();
+        assert!(
+            units.has_decoded_modules(),
+            "control: units.modules() populates unit decoding caches"
+        );
+        let (eager, eager_fn) = hirsel_core_materialize::join(&eager_modules, &root).unwrap();
+        assert_eq!(streamed_fn, eager_fn);
+        assert_eq!(streamed, eager);
+        hirsel_core_ir::wf::module(&streamed).unwrap();
+    }
+
+    #[test]
+    fn evaluate_test_passes_without_retaining_decoded_units() {
+        if hirsel_test_platform::process::run_isolated(std::thread::current().name().unwrap()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let libraries = dir.path().join("libraries");
+        std::fs::create_dir_all(libraries.join("core")).unwrap();
+        std::fs::create_dir_all(libraries.join("std")).unwrap();
+        std::fs::write(
+            libraries.join("core/core.hirsel"),
+            "pub type Result[T, E] = Ok(T) | Error(E)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            libraries.join("std/hirsel.hcfg"),
+            r#"pkg_v1.Package(name: "std", version: "1.0.0", charge: ChargeV1, sources: [("probe.hirsel", "probe")], dependencies: [])"#,
+        )
+        .unwrap();
+        std::fs::write(
+            libraries.join("std/probe.hirsel"),
+            "pub fn zero() -> u64 { 0u64 }\n",
+        )
+        .unwrap();
+        let source = "\
+fn bump(x: u64) -> u64 { x + 1u64 }
+@test
+fn passes() -> Result[(), ()] {
+    if bump(41u64) == 42u64 { Ok(()) } else { Error(()) }
+}
+@test
+fn fails() -> Result[(), ()] {
+    Error(())
+}
+";
+        let mut req = CheckRequest::libraries(&libraries, &dir.path().join("store")).unwrap();
+        let mut app = hirsel_driver_fixtures::request_inputs(source, dir.path())
+            .packages
+            .remove(0);
+        app.dependencies = vec![crate::package("core")];
+        req.inputs.packages.push(app);
+        let options = NativeOptions::development(
+            CompilerIdentity::new(ContentHash([0; 32])),
+            crate::host::HOST_TARGET.triple().to_owned(),
+            std::path::PathBuf::new(),
+            Link::Driver(std::path::PathBuf::new()),
+            dir.path().join("entry.o"),
+            dir.path().join("cas"),
+        );
+        working_sets::serve(|| {
+            let product = Driver::new(hirsel_compiler_id::IDENTITY)
+                .check(req, &mut Meter::new(false))
+                .unwrap();
+            assert!(product.accepted(), "{:?}", product.diagnostics);
+            let pass_path = DefPath::from_full("app@1/main/passes").unwrap();
+            let fail_path = DefPath::from_full("app@1/main/fails").unwrap();
+            let pass = product.evaluate_test(&pass_path, &options, None).unwrap();
+            assert_eq!(pass.status, 0);
+            let fail = product.evaluate_test(&fail_path, &options, None).unwrap();
+            assert_eq!(fail.status, 1);
+        });
+        let mut decoded = 0usize;
+        working_sets::MATERIALISED.each(|made| {
+            if made.has_decoded_module() {
+                decoded += 1;
+            }
+        });
+        assert_eq!(
+            decoded, 0,
+            "evaluate_test must not retain decoded unit modules in resident MATERIALISED"
+        );
+    }
 }

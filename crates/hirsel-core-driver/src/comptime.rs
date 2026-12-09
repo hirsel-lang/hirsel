@@ -288,8 +288,7 @@ fn run(units: &Units, root: &Identity, policy: ComptimeEnvelope) -> Run {
             message,
         }))
     };
-    let modules = units.modules().map_err(|e| tool(e.to_string()))?;
-    let (module, entry) = hirsel_core_materialize::join(&modules, root).map_err(tool)?;
+    let (module, entry) = units.joined(root).map_err(|e| tool(e.to_string()))?;
     let pure = hirsel_core_eval::PureModule::new(&module);
     crate::meter::count(crate::meter::Count::ConstantRuns, 1);
     let mut run = hirsel_core_eval::run_pure(

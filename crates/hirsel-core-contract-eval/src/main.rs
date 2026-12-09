@@ -71,11 +71,12 @@ fn evaluate(
         .collect();
     // A law entry need not be described by any other reached function.
     revisions.insert(root.digest(), revision);
-    let joined = hirsel_core_materialize::join(&units.modules().map_err(|e| e.to_string())?, &root);
+    let joined = units.joined(&root);
     drop(units);
+    hirsel_core_driver::working_sets::release_unused_pages();
     let (module, function) = match joined {
         Ok(joined) => joined,
-        Err(error) => return Ok(json!({"error":error, "revision":revision})),
+        Err(error) => return Ok(json!({"error":error.to_string(), "revision":revision})),
     };
     if let Err(error) = hirsel_core_ir::wf::module(&module) {
         return Ok(json!({"error":format!("not well formed: {error}"), "revision":revision}));
