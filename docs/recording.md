@@ -1843,7 +1843,15 @@ includes per-stream blocks, terminal flags on stream grants, SCRAM frames
 ([SCRAM-SHA-256](spec/tls.md#tls-6-scram-sha-256)), canonical `Secret` grant policies
 ([secrets](spec/tls.md#tls-5-secrets)), `SEND_SECRET` designation lists, `Cred` grant and
 fetch frames ([credential grants](spec/tls.md#tls-7-credential-grants)), and the 32-byte
-build digest at the end of launch metadata. Immediately before the digest, a little-endian
+build digest at the end of launch metadata. The launch metadata starts with a flags byte:
+1 describe, 2 managed, 4 wake, 8 explicit `n_place`, 16 witness, 32 caller birth. With the
+other bits clear, the low three bits are 0, 1, 2, 4 or 6; 16 requires 4 and 32 requires 2.
+A managed launch then holds the length-prefixed `Metadata::serving_fields()` bytes, the
+only place its digest, target, `n_place`, idle time and witness appear; replay decodes
+them with `Metadata::from_serving_fields` and requires the wake, explicit and witness bits
+to match them. An unmanaged launch holds the digest, target, `n_place` and, when flagged,
+the idle time and witness version. Bit 32 adds the 41-byte calling PlaceKey, checked with
+`exchange::valid_birth`. Immediately before the digest, a little-endian
 `u64` records the effective contained Wasm stack allowance in bytes. Root and helper replays
 use this value when they create their engine. A replay refuses tapes written by earlier
 formats. The format is not part of the language and a replay reads only tapes its own build
@@ -1884,7 +1892,32 @@ prefix through the launch arguments to find and verify the pin.
   read-only.
 - The `GRANT` frame of an `Args` grant holds the argument vector as `bytes`. Every other
   kind's frame holds nothing after its kind, and a kind no tape grants (`Foreign`,
-  `Compiler`, `Loader`, `Places`, `Seed`, `Telemetry`, `TelemetrySource`) is `Corrupt`.
+  `Compiler`, `Loader`, `Telemetry`, `TelemetrySource`) is `Corrupt`.
+- The `GRANT` frame of a `Places`, `Hub` or `ChildCall` grant (a call slot) holds the exact
+  canonical `launcher.Binding` the provider verified at start: `kind`, `slot`, `param`,
+  `values`, `policy` and `hub`, in the platform's value codec. It is a carrier like the
+  `Exec` snapshot: the total length, the first chunk, then `DATA` frames. A binding that
+  does not decode, carries trailing bytes, or names a kind other than the frame's is
+  `Corrupt`. Replay rebuilds the designation from it and the entry's compiled
+  requirement flags (`called_places`, `manager_places`, `bound_hub`, `bound_child_call`).
+  A call slot never crosses a unit, so a unit snapshot that carries one, or a `Seed`, is
+  `Corrupt`.
+- A `Seed` grant's frame holds nothing. Its three parts (seed bytes, application key,
+  PlaceKey text) reach the guest only through `SEED_READ` deliveries, whose payload is the
+  part's bytes. Like a `CRED_FETCH` answer, the payload is protected input.
+- `PLACES_CALL`, `HUB_CALL` and `CHILD_CALL` are ordinary per-call issues and deliveries,
+  with the grant as object and the call's `exchange::Message::Issue` tail (`slot`,
+  `timeout_ms`, target and argument, never `exchange_id`) as canonical arguments. The
+  delivery's `value` is 0 and its payload is the answer: `00` followed by the reply, or one
+  status byte. `HUB_CALL` and `CHILD_CALL` answers must pass `exchange::valid_reply`;
+  a `PLACES_CALL` answer with a nonzero status carries no further bytes. `PLACE_LINK_OPEN`
+  answers `00` followed by the link ordinal and stamped peer, or one refusal byte;
+  `PLACE_LINK_SEND` answers one status byte and its arguments are the frame's digest;
+  `PLACE_LINK_RECV` answers `00` followed by the full frame. A failed delivery carries no
+  payload. Answers longer than one chunk continue in `DATA` frames.
+- Recording and replay of call-slot and `Seed` grants are unavailable until their
+  providers record through the tape; until then a recording run that requires one stops
+  before `main`.
 - The `GRANT` frame of an `Exec` grant holds the total profile snapshot length, then its
   first payload chunk. `DATA` frames carry the remaining bytes.
 - An `Env` grant record holds the pattern list and the sorted name and value pairs. Values
