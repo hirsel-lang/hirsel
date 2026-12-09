@@ -5,9 +5,12 @@
 //! `PlacesCancelled`. A Hub's requests name its `Places` parameters; a class child's one
 //! management request is for its own seed.
 //!
-//! A `0c` asks the host for a same-host link to a Place. On a local holder the relay
-//! mints the carrier: a Tier 0 token when the holder shares the caller's process, else a
-//! Tier 1 socket pair. It offers the holder its end (`81`) before it answers the caller.
+//! A `0c` asks the host for a same-host link to a Place in two steps (G-131 §4.1). The
+//! host's Hub admits it with a bare `00`, or refuses with one status byte. The ingress's
+//! Front directory then answers from its key, the target's birth. On a local holder the
+//! relay mints the carrier: a Tier 0 token when the holder shares the caller's process,
+//! else a Tier 1 socket pair. It offers the holder its end (`81`) before it answers the
+//! caller.
 use super::super::Conn;
 use super::super::session::{Child, Event};
 use super::{ChildNotice, ChildSupervisor, WatchTarget};
@@ -35,25 +38,42 @@ const MALFORMED: u8 = 22;
 
 const IN_DOUBT: u8 = 24;
 
-/// One numbered call the host has not answered: its id, its cutoff, and whether it is a
-/// `0c`, whose answers never say `InDoubt` because an open has no effect.
+/// One numbered call not yet answered: its id, its cutoff, and for a `0c` its step. An
+/// open's answers never say `InDoubt` because an open has no effect.
 struct Flight {
     id: NonZeroU64,
     end: u64,
-    link: bool,
+    link: Option<LinkStep>,
 }
 
-/// The host's answer to a `0c` on a local holder: mint a carrier for this registration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkStep {
+    /// The host's Hub decides scope; the target's birth keys the directory step.
+    Scope([u8; 41]),
+    /// The ingress's directory answers under this Link ticket.
+    Directory(u64),
+}
+
+/// A `0c` the Hub admitted: the ingress's directory answers request `n` for `birth`
+/// until `end`.
+pub(super) struct Scoped {
+    n: u64,
+    end: u64,
+    birth: [u8; 41],
+}
+
+/// The directory's answer to a `0c` on a local holder: mint a carrier for this
+/// registration.
 pub(super) struct LocalLink {
     id: NonZeroU64,
     registration: u64,
 }
 
-/// The host's answer to a `0c`: `00 00` Public, `00 01 ‖ registration` local, or one
+/// The directory's answer to a `0c`: `00 00` Public, `00 01 ‖ registration` local, or one
 /// status byte.
-fn hub_link_reply(reply: &[u8]) -> Option<Result<u64, &[u8]>> {
+fn directory_reply(reply: &[u8]) -> Option<Result<u64, &[u8]>> {
     match reply {
-        [0, 0] | [3 | 4 | 5 | 10 | 20] => Some(Err(reply)),
+        [0, 0] | [3 | 5 | 10 | 20] => Some(Err(reply)),
         [0, 1, registration @ ..] => Some(Ok(u64::from_le_bytes(registration.try_into().ok()?))),
         _ => None,
     }
@@ -165,7 +185,7 @@ impl PlacesStream {
             if let Some((&asked, flight)) = self.flights.iter().find(|(_, f)| f.id == id) {
                 // A cancelled open mints nothing: it hears `Deadline` now, and the host's
                 // late answer is stale.
-                if flight.link {
+                if flight.link.is_some() {
                     self.flights.remove(&asked);
                     self.answer(id, &[DEADLINE]);
                 }
@@ -239,7 +259,7 @@ impl PlacesStream {
             Flight {
                 id,
                 end,
-                link: false,
+                link: None,
             },
         );
         notices.push(ChildNotice::Event(Event::PlacesAsked(
@@ -310,7 +330,7 @@ impl PlacesStream {
             Flight {
                 id,
                 end,
-                link: true,
+                link: Some(LinkStep::Scope(*birth)),
             },
         );
         notices.push(ChildNotice::Event(Event::PlacesAsked(
@@ -450,25 +470,33 @@ impl PlacesStream {
     }
 
     /// The host's reply to request `n`. A reply to any other request is stale and dropped.
-    /// A `0c` answered with a local holder is returned for the supervisor to mint.
+    /// A `0c` the Hub admitted (`00`) is returned for the supervisor to order the
+    /// directory step; any other answer outside the Hub's statuses is `Unavailable`.
     fn answered(
         &mut self,
         child: &Child,
         n: u64,
         reply: &[u8],
         notices: &mut Vec<ChildNotice>,
-    ) -> Option<LocalLink> {
-        let late = |end| hirsel_rt_kernel::tasks::clock::monotonic_ns() >= end;
+    ) -> Option<Scoped> {
         if self.asked == Some(n) {
             self.asked = None;
             self.reply(reply);
         } else if let Some(Flight { id, end, link }) = self.flights.remove(&n) {
-            if link {
-                match hub_link_reply(reply) {
+            if let Some(step) = link {
+                let LinkStep::Scope(birth) = step else {
+                    // The directory step holds the open: a second host answer is stale.
+                    self.flights.insert(n, Flight { id, end, link });
+                    return None;
+                };
+                match reply {
                     _ if late(end) => self.answer(id, &[DEADLINE]),
-                    None => self.answer(id, &[UNAVAILABLE]),
-                    Some(Err(answer)) => self.answer(id, answer),
-                    Some(Ok(registration)) => return Some(LocalLink { id, registration }),
+                    [0] => {
+                        self.flights.insert(n, Flight { id, end, link });
+                        return Some(Scoped { n, end, birth });
+                    }
+                    [3 | 4 | 5 | 10 | 20] => self.answer(id, reply),
+                    _ => self.answer(id, &[UNAVAILABLE]),
                 }
             } else if late(end) || !super::super::session::valid_hub_reply(reply) {
                 self.answer(id, &[IN_DOUBT]);
@@ -477,6 +505,54 @@ impl PlacesStream {
             }
         } else {
             return None;
+        }
+        self.read(child, notices);
+        None
+    }
+
+    /// The directory step of the admitted `0c` request `n` runs under the ingress's
+    /// `ticket`; without one (no ready ingress) it is `Unavailable`.
+    fn direct(
+        &mut self,
+        child: &Child,
+        n: u64,
+        ticket: Option<u64>,
+        notices: &mut Vec<ChildNotice>,
+    ) {
+        let Some(flight) = self.flights.get_mut(&n) else {
+            return;
+        };
+        match ticket {
+            Some(ticket) => flight.link = Some(LinkStep::Directory(ticket)),
+            None => {
+                let id = flight.id;
+                self.flights.remove(&n);
+                self.answer(id, &[UNAVAILABLE]);
+                self.read(child, notices);
+            }
+        }
+    }
+
+    /// The directory's answer under `ticket` to `0c` request `n`. One for an open that
+    /// was cancelled, expired or replaced is stale. A local holder is returned for the
+    /// supervisor to mint; an answer outside the directory's is `Unavailable`.
+    fn linked(
+        &mut self,
+        child: &Child,
+        n: u64,
+        ticket: u64,
+        reply: &[u8],
+        notices: &mut Vec<ChildNotice>,
+    ) -> Option<LocalLink> {
+        if self.flights.get(&n)?.link != Some(LinkStep::Directory(ticket)) {
+            return None;
+        }
+        let Flight { id, end, .. } = self.flights.remove(&n)?;
+        match directory_reply(reply) {
+            _ if late(end) => self.answer(id, &[DEADLINE]),
+            None => self.answer(id, &[UNAVAILABLE]),
+            Some(Err(answer)) => self.answer(id, answer),
+            Some(Ok(registration)) => return Some(LocalLink { id, registration }),
         }
         self.read(child, notices);
         None
@@ -493,7 +569,8 @@ impl PlacesStream {
             .collect();
         for n in late {
             if let Some(f) = self.flights.remove(&n) {
-                self.answer(f.id, &[if f.link { DEADLINE } else { IN_DOUBT }]);
+                let status = if f.link.is_some() { DEADLINE } else { IN_DOUBT };
+                self.answer(f.id, &[status]);
             }
         }
         if self
@@ -508,14 +585,21 @@ impl PlacesStream {
     }
 
     /// A new session: the host will not answer what it had. The management request hears
-    /// `Unavailable` and may be asked again; each call hears `InDoubt`. A frame still
-    /// arriving is relayed to the new host.
+    /// `Unavailable` and may be asked again; each call hears `InDoubt`, and an open the
+    /// Hub has not admitted `Unavailable`. An open in its directory step keeps waiting on
+    /// the ingress. A frame still arriving is relayed to the new host.
     fn abandon(&mut self) {
         if self.asked.take().is_some() {
             self.reply(&[UNAVAILABLE]);
         }
-        for (_, f) in std::mem::take(&mut self.flights) {
-            self.answer(f.id, &[if f.link { UNAVAILABLE } else { IN_DOUBT }]);
+        for (n, f) in std::mem::take(&mut self.flights) {
+            match f.link {
+                Some(LinkStep::Directory(_)) => {
+                    self.flights.insert(n, f);
+                }
+                Some(LinkStep::Scope(_)) => self.answer(f.id, &[UNAVAILABLE]),
+                None => self.answer(f.id, &[IN_DOUBT]),
+            }
         }
         self.conn.flush();
         self.conn.paused = !self.conn.output.is_empty();
@@ -537,6 +621,10 @@ impl PlacesStream {
             .extend_from_slice(&(body.len() as u64).to_le_bytes());
         self.conn.output.extend_from_slice(body);
     }
+}
+
+fn late(end: u64) -> bool {
+    hirsel_rt_kernel::tasks::clock::monotonic_ns() >= end
 }
 
 /// The carrier minted for a caller's `0c`, its holder already offered the other end; or
@@ -684,15 +772,42 @@ impl ChildSupervisor {
             return;
         };
         let previous = stream.deadline();
-        let local = stream.answered(child, n, reply, notices);
+        let scoped = stream.answered(child, n, reply, notices);
         let _ = stream.conn.watch();
         let next = stream.deadline();
         self.update_places_deadline(child, previous, next);
-        if let Some(local) = local {
-            let minted = self.mint_link(child, local.registration);
+        if let Some(Scoped { n, end, birth }) = scoped {
+            let ticket = self.fronts.link(child, n, end, &birth);
             if let Some(stream) = self.places_of(child) {
+                stream.direct(child, n, ticket, notices);
+                let _ = stream.conn.watch();
+            }
+        }
+    }
+
+    /// The ingress's Linked answer under `ticket`. One whose caller is gone is dropped.
+    pub(super) fn place_linked(
+        &mut self,
+        ticket: u64,
+        reply: &[u8],
+        notices: &mut Vec<ChildNotice>,
+    ) {
+        let Some((child, n)) = self.fronts.unlink(ticket) else {
+            return;
+        };
+        let Some(stream) = self.places_of(&child) else {
+            return;
+        };
+        let previous = stream.deadline();
+        let local = stream.linked(&child, n, ticket, reply, notices);
+        let _ = stream.conn.watch();
+        let next = stream.deadline();
+        self.update_places_deadline(&child, previous, next);
+        if let Some(local) = local {
+            let minted = self.mint_link(&child, local.registration);
+            if let Some(stream) = self.places_of(&child) {
                 stream.answer_link(&local, minted);
-                stream.read(child, notices);
+                stream.read(&child, notices);
                 let _ = stream.conn.watch();
             }
         }

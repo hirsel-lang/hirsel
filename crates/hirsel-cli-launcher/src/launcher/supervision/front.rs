@@ -38,6 +38,8 @@ pub(super) struct Fronts {
     accepting: FxHashMap<Group, Accepting>,
     /// The certificate rows the running ingress last reported refused, for a host's `Hello`.
     refused: Vec<EdgeRefused>,
+    /// Each Link order the ingress has not answered: the caller and its `places` request.
+    links: FxHashMap<u64, (Child, u64)>,
 }
 
 use super::control::Input;
@@ -50,6 +52,19 @@ impl Fronts {
             .values()
             .find(|a| a.transfer == transfer && !a.withdrawing)
             .map(|a| &a.child)
+    }
+
+    /// Order the ingress to answer `caller`'s `0c` request `n` from its directory, the
+    /// Hub having admitted it. None when no ready ingress takes the order.
+    pub(super) fn link(&mut self, caller: &Child, n: u64, end: u64, key: &[u8]) -> Option<u64> {
+        let ticket = self.ingress.as_mut()?.link(end, key)?;
+        self.links.insert(ticket, (caller.clone(), n));
+        Some(ticket)
+    }
+
+    /// The caller and request a Link order's answer is for, once.
+    pub(super) fn unlink(&mut self, ticket: u64) -> Option<(Child, u64)> {
+        self.links.remove(&ticket)
     }
 }
 
@@ -290,7 +305,20 @@ impl ChildSupervisor {
         };
         let was_ready = ingress.ready();
         let mut notices = Vec::new();
-        if ingress.turn(poll, events, &mut notices)? {
+        let lost = ingress.turn(poll, events, &mut notices)?;
+        notices.retain(|notice| match notice {
+            Notice::Linked(ticket, answer) => {
+                self.place_linked(*ticket, answer, out);
+                false
+            }
+            _ => true,
+        });
+        if lost {
+            // A lost ingress answers none of its Link orders: each caller hears Unavailable.
+            let tickets: Vec<u64> = self.fronts.links.keys().copied().collect();
+            for ticket in tickets {
+                self.place_linked(ticket, &[5], out);
+            }
             self.fronts.accepting.clear();
             // A new ingress proves every row again and reports its own refusals.
             if !std::mem::take(&mut self.fronts.refused).is_empty() {
@@ -313,10 +341,10 @@ impl ChildSupervisor {
             }
             return Ok(());
         }
-        let ready = ingress.ready();
+        let ready = self.fronts.ingress.as_ref().is_some_and(Ingress::ready);
         for notice in notices {
             let (transfer, finished, capacity) = match notice {
-                Notice::Attached(_) => continue,
+                Notice::Attached(_) | Notice::Linked(..) => continue,
                 Notice::Sought(key) => {
                     out.push(ChildNotice::Event(Event::PlaceSought(key)));
                     continue;

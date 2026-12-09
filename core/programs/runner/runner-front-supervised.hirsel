@@ -80,7 +80,10 @@ pub fn fleet_link_socket() -> Option[UdpSocket] {
 // reachable by key. The ingress asks Sought(0, key) about a key under which no Place is live,
 // and the launcher relays the host's Found(finding, key): 1 no Place is registered under the
 // key, 2 the Place cannot be woken, 3 the Place is waking. Routes carries the whole edge
-// routing table and takes no acknowledgement.
+// routing table and takes no acknowledgement. Link(ticket, end_ns, key) asks the directory
+// for a same-host link to `key`'s holder once the Hub has admitted it (G-131 §4.1.3), and
+// the ingress answers Linked(ticket, answer) with `link_front_place`'s answer: `00 00`
+// Public, `00 01 ‖ registration` local, or one status byte.
 const INGRESS_FRAME: u64 = 256u64
 
 // How long the edge drains live connections once the launcher's session ends (Stop(D)).
@@ -98,6 +101,8 @@ const INGRESS_FOUND: u8 = 3u8
 
 const INGRESS_ROUTES: u8 = 4u8
 
+const INGRESS_LINK: u8 = 5u8
+
 const INGRESS_ATTACHED: u8 = 1u8
 
 const INGRESS_REFUSED: u8 = 2u8
@@ -114,6 +119,8 @@ const INGRESS_FRONT_CAPACITY: u8 = 6u8
 // row its snapshot version, name and reason (docs/spec/certs.md CERT-5).
 const INGRESS_ROWS_REFUSED: u8 = 7u8
 
+const INGRESS_LINKED: u8 = 8u8
+
 type IngressEvent: send =
     IngressOrder(Bytes)
     | IngressLost
@@ -123,6 +130,7 @@ type IngressEvent: send =
     | IngressSought(Bytes)
     | IngressRowsReady
     | IngressRowsRefused(List[EdgeRowRefused])
+    | IngressLinked(u64, Bytes)
 
 /// The text the host's status shows for a refused row's reason.
 pub fn edge_refusal_text(reason: std.rotate.Kept) -> String {
@@ -168,6 +176,38 @@ fn place_finding(answer: u64) -> Option[PlaceFinding] noalloc {
     } else {
         None
     }
+}
+
+type IngressLink: send {
+    ticket: u64,
+    key: Bytes,
+    end_ns: u64,
+    directory: FrontDirectory,
+    clock: Clock,
+    events: Sender[IngressEvent],
+}
+
+// One link waits off the order loop: a cold key parks until a Found order that the loop
+// itself must read.
+fn run_ingress_link(take job: IngressLink) waits {
+    let IngressLink(
+        ticket,
+        key: take key,
+        end_ns,
+        directory: take directory,
+        clock,
+        events: take events,
+    ) = take job
+    let answer = link_front_place(directory, take key, clock, end_ns)
+    let _ = channel.send(events, IngressLinked(ticket, take answer))
+}
+
+fn ingress_linked(mut output: WriteHalf, ticket: u64, answer: Bytes) -> bool waits {
+    let mut body: Bytes = list.with_capacity(9u64 + list.len(answer))
+    std.codec.put_u8(mut body, INGRESS_LINKED)
+    std.codec.put_u64(mut body, ticket)
+    list.append(mut body, answer)
+    send_frame(mut output, body, INGRESS_FRAME, Never)
 }
 
 fn read_ingress_orders(take job: (ReadHalf, Sender[IngressEvent])) waits {
@@ -877,6 +917,7 @@ fn supervise_ingress_loop(
     let (names_changed, names_inbox): (Sender[()], Receiver[()]) = channel.new(1u64)
     let mut rows_ready = true
     let mut feed_tasks: List[Task[()]] = list.new()
+    let mut links: Map[u64, Task[()]] = map.new()
     let config = std.wsock.defaults(std.http_origin.native_origin())
     if project_names {
         let (
@@ -1192,6 +1233,15 @@ fn supervise_ingress_loop(
                 }
                 continue
             },
+            IngressLinked(ticket, take answer) => {
+                if let Some(take linking) = map.remove(mut links, ticket) {
+                    let _ = task.join(take linking)
+                }
+                if !ingress_linked(mut output, ticket, answer) {
+                    break
+                }
+                continue
+            },
             IngressSought(take key) => {
                 let mut body: Bytes = list.with_capacity(9u64 + list.len(key))
                 std.codec.put_u8(mut body, INGRESS_SOUGHT)
@@ -1259,6 +1309,25 @@ fn supervise_ingress_loop(
                     let key: Bytes = clone(list.slice(order, at, list.len(order)))
                     found_front_place(directory, take key, finding)
                     continue
+                } else if wanted == INGRESS_LINK {
+                    let Ok(end_ns) = std.codec.take_u64(order, mut at) else {
+                        break
+                    }
+                    let job = IngressLink(
+                        ticket: named,
+                        key: clone(list.slice(order, at, list.len(order))),
+                        end_ns,
+                        directory: share_directory(directory),
+                        clock,
+                        events: channel.sender(to),
+                    )
+                    match task.try_spawn(tasks, bytes 65536u64, take job, run_ingress_link) {
+                        Ok(take linking) => map.insert(mut links, named, take linking),
+                        Error(_) => if !ingress_linked(mut output, named, b"\x05") {
+                            break
+                        },
+                    }
+                    continue
                 } else if wanted == INGRESS_ROUTES {
                     let table: Bytes = clone(list.slice(order, at, list.len(order)))
                     let Some(
@@ -1297,6 +1366,9 @@ fn supervise_ingress_loop(
     }
     while let Some(take running) = list.pop(mut feed_tasks) {
         let _ = task.cancel_join(take running)
+    }
+    for take (_, take linking) in take links {
+        let _ = task.cancel_join(take linking)
     }
     // The launcher's session is over: one Stop(D) drains both edge acceptors. HTTP/1.1
     // replies carry `Connection: close` and h2 connections get the two-phase GOAWAY until

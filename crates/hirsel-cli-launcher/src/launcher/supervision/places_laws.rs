@@ -401,10 +401,11 @@ fn heard_with_rights(
 }
 
 /// A `0c` reaches the host only on a parameter the child holds toward the Hub, as the
-/// `0c` packet under its cutoff. An open has no effect, so its refusals are `Deadline` and
-/// `Unavailable`, never `InDoubt`, and a cancelled or late open mints nothing. A local
-/// holder hears its `81` before the caller its `80`: a Tier 1 pair puts one socket on each,
-/// and a Tier 0 token is the same on both.
+/// `0c` packet under its cutoff. The Hub admits it with `00`, and the ingress's directory
+/// answers for the open's birth under its Link ticket (G-131 §4.1). An open has no effect,
+/// so its refusals are `Deadline` and `Unavailable`, never `InDoubt`, and a cancelled or
+/// late open mints nothing. A local holder hears its `81` before the caller its `80`: a
+/// Tier 1 pair puts one socket on each, and a Tier 0 token is the same on both.
 #[test]
 fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
     use super::{ChildNotice, Conn, Event, Minted, PlacesStream};
@@ -498,43 +499,102 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
         packet,
         [&[exchange::LINK][..], &end.to_le_bytes(), &open[8 + 13..]].concat()
     );
+    // The Hub admits it, and the directory step is keyed by the relayed birth.
+    let admit = |relay: &mut PlacesStream, n: u64, ticket: Option<u64>| {
+        let scoped = relay.answered(&child, n, &[0], &mut Vec::new()).unwrap();
+        assert_eq!(scoped.n, n);
+        relay.direct(&child, n, ticket, &mut Vec::new());
+        scoped
+    };
+    let scoped = admit(&mut relay, n, Some(1));
+    assert_eq!((&scoped.birth[..], scoped.end), (&packet[9..50], end));
+    // A stale ticket is dropped; the directory's own ticket answers.
     assert!(
         relay
-            .answered(&child, n, &[0, 0], &mut Vec::new())
+            .linked(&child, n, 2, &[0, 0], &mut Vec::new())
+            .is_none()
+    );
+    assert!(
+        relay
+            .linked(&child, n, 1, &[0, 0], &mut Vec::new())
             .is_none()
     );
     assert_eq!(heard(&mut client), fixture("LinkPublic"));
     // A parameter the child holds no grant on never reaches the host.
     assert!(ask(&mut relay, &mut client, &link(fixture_id + 1, 9)).is_none());
     assert_eq!(heard(&mut client), answer(fixture_id + 1, &[4]));
-    // A host answer outside the link table, or a call's `InDoubt`, is `Unavailable`.
-    for (k, reply, status) in [(2, &[0, 1][..], 5), (3, &[24], 5), (4, &[20], 20)] {
+    // A host answer outside the Hub's scope table, a call's `InDoubt`, or a holder only
+    // the directory can name, is `Unavailable`.
+    let hub_answers: [(u64, &[u8], u8); 5] = [
+        (2, &[0, 1], 5),
+        (3, &[24], 5),
+        (4, &[20], 20),
+        (5, &[0, 0], 5),
+        (6, &[4], 4),
+    ];
+    for (k, reply, status) in hub_answers {
         let (n, _) = ask(&mut relay, &mut client, &link(fixture_id + k, 3)).unwrap();
         assert!(relay.answered(&child, n, reply, &mut Vec::new()).is_none());
         assert_eq!(heard(&mut client), answer(fixture_id + k, &[status]));
     }
+    // No ready ingress takes the directory step: `Unavailable`. The directory's Gone is
+    // the caller's, and an answer outside its table is `Unavailable`.
+    let (n, _) = ask(&mut relay, &mut client, &link(fixture_id + 7, 3)).unwrap();
+    admit(&mut relay, n, None);
+    assert_eq!(heard(&mut client), answer(fixture_id + 7, &[5]));
+    for (k, reply, status) in [(8, &[3][..], 3), (9, &[4], 5), (10, &[0, 1, 7], 5)] {
+        let (n, _) = ask(&mut relay, &mut client, &link(fixture_id + k, 3)).unwrap();
+        admit(&mut relay, n, Some(k));
+        assert!(relay.linked(&child, n, k, reply, &mut Vec::new()).is_none());
+        assert_eq!(heard(&mut client), answer(fixture_id + k, &[status]));
+    }
     // A cancelled open hears `Deadline` at once; the host's later local answer mints nothing.
-    let (cancelled, _) = ask(&mut relay, &mut client, &link(fixture_id + 5, 3)).unwrap();
+    let (cancelled, _) = ask(&mut relay, &mut client, &link(fixture_id + 11, 3)).unwrap();
     let cancel = Exchange {
-        id: NonZeroU64::new(fixture_id + 5).unwrap(),
+        id: NonZeroU64::new(fixture_id + 11).unwrap(),
         message: Message::Cancel,
     };
     client.write_all(&cancel.encode().unwrap()).unwrap();
     relay.read(&child, &mut notices);
-    assert_eq!(heard(&mut client), answer(fixture_id + 5, &[20]));
+    assert_eq!(heard(&mut client), answer(fixture_id + 11, &[20]));
     let local = [&[0, 1][..], &7u64.to_le_bytes()].concat();
     assert!(
         relay
-            .answered(&child, cancelled, &local, &mut Vec::new())
+            .answered(&child, cancelled, &[0], &mut Vec::new())
             .is_none()
     );
-    // A late open hears `Deadline`, and one the host abandoned `Unavailable`.
-    let (_, _) = ask(&mut relay, &mut client, &link(fixture_id + 6, 3)).unwrap();
+    // One cancelled in its directory step hears `Deadline` too, and its late Linked
+    // mints nothing.
+    let (cancelled, _) = ask(&mut relay, &mut client, &link(fixture_id + 12, 3)).unwrap();
+    admit(&mut relay, cancelled, Some(12));
+    let cancel = Exchange {
+        id: NonZeroU64::new(fixture_id + 12).unwrap(),
+        message: Message::Cancel,
+    };
+    client.write_all(&cancel.encode().unwrap()).unwrap();
+    relay.read(&child, &mut notices);
+    assert_eq!(heard(&mut client), answer(fixture_id + 12, &[20]));
+    assert!(
+        relay
+            .linked(&child, cancelled, 12, &local, &mut Vec::new())
+            .is_none()
+    );
+    // A late open hears `Deadline`. A new host session leaves the Hub's undecided open
+    // `Unavailable`, while an admitted one still hears the directory.
+    let (_, _) = ask(&mut relay, &mut client, &link(fixture_id + 13, 3)).unwrap();
     relay.expire(u64::MAX);
-    assert_eq!(heard(&mut client), answer(fixture_id + 6, &[20]));
-    let (_, _) = ask(&mut relay, &mut client, &link(fixture_id + 7, 3)).unwrap();
+    assert_eq!(heard(&mut client), answer(fixture_id + 13, &[20]));
+    let (directed, _) = ask(&mut relay, &mut client, &link(fixture_id + 14, 3)).unwrap();
+    admit(&mut relay, directed, Some(14));
+    let (_, _) = ask(&mut relay, &mut client, &link(fixture_id + 15, 3)).unwrap();
     relay.abandon();
-    assert_eq!(heard(&mut client), answer(fixture_id + 7, &[5]));
+    assert_eq!(heard(&mut client), answer(fixture_id + 15, &[5]));
+    assert!(
+        relay
+            .linked(&child, directed, 14, &[3], &mut Vec::new())
+            .is_none()
+    );
+    assert_eq!(heard(&mut client), answer(fixture_id + 14, &[3]));
     // A local holder in another process: its `81` carries one socket and is written before
     // the caller's `80`, which carries the other end.
     let (holder_client, mut holder) = stream(hirsel_launch::PlacesService {
@@ -542,8 +602,11 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
         called: Vec::new(),
         seed: false,
     });
-    let (n, _) = ask(&mut relay, &mut client, &link(fixture_id + 8, 3)).unwrap();
-    let local = relay.answered(&child, n, &local, &mut Vec::new()).unwrap();
+    let (n, _) = ask(&mut relay, &mut client, &link(fixture_id + 16, 3)).unwrap();
+    admit(&mut relay, n, Some(16));
+    let local = relay
+        .linked(&child, n, 16, &local, &mut Vec::new())
+        .unwrap();
     let minted = holder.offer_link(7, false, LinkSource::Hub);
     client.set_nonblocking(true).unwrap();
     assert!(
@@ -566,7 +629,10 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
     let (reply, mut ours) = heard_with_rights(&client);
     assert_eq!(
         reply,
-        answer(fixture_id + 8, &[&[0, 2][..], &7u64.to_le_bytes()].concat())
+        answer(
+            fixture_id + 16,
+            &[&[0, 2][..], &7u64.to_le_bytes()].concat()
+        )
     );
     let (mut theirs, mut ours) = (
         UnixStream::from(theirs.pop().unwrap()),
@@ -577,11 +643,13 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
     theirs.read_exact(&mut got).unwrap();
     assert_eq!(&got, b"hi", "the two ends are one pair");
     // The same process: one token on both, and no socket.
-    let (n, _) = ask(&mut relay, &mut client, &link(fixture_id + 9, 3)).unwrap();
+    let (n, _) = ask(&mut relay, &mut client, &link(fixture_id + 17, 3)).unwrap();
+    admit(&mut relay, n, Some(17));
     let local = relay
-        .answered(
+        .linked(
             &child,
             n,
+            17,
             &[&[0, 1][..], &7u64.to_le_bytes()].concat(),
             &mut Vec::new(),
         )
@@ -609,7 +677,7 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
     assert_eq!(
         reply,
         answer(
-            fixture_id + 9,
+            fixture_id + 17,
             &[&[0, 1][..], &7u64.to_le_bytes(), &token].concat()
         )
     );

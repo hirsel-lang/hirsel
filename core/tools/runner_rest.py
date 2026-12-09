@@ -195,7 +195,7 @@ R1_CRASH_LAWS = {
 # `--part front-<name>` runs one file. FRONT_GROUPS (file, group, engine) sets laws apart on one
 # engine: `--part front-<name>-<group>` runs the group, and `--part front-<name>` leaves it out on
 # that engine, so an evaluator known red names one cause and a slow law gets its own leaf.
-FRONT_FILES = ('h2', 'h3', 'route', 'edge', 'fairness', 'row', 'h3-early')
+FRONT_FILES = ('h2', 'h3', 'route', 'edge', 'fairness', 'row', 'h3-early', 'link')
 FRONT_ENGINES = ('evaluator', 'cranelift')
 # The capability types the evaluator models for a test (hirsel-core-driver test_eval.rs
 # MODEL_GRANTS, docs/spec/cli.md "Test engines"). A law that takes another never runs on the

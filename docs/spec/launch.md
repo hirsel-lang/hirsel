@@ -3103,6 +3103,16 @@ Every call frame starts with `u64le(body length)`. Within the body, `id` and
 | `80 ‖ id ‖ 00 ‖ 00`, `‖ 00 ‖ 01 ‖ registration ‖ token:16`, `‖ 00 ‖ 02 ‖ registration` | Answer to `0c` only: Public, Tier 0, or Tier 1 with exactly one descriptor; else one of `3 4 5 10 20` |
 | `81 ‖ offer ‖ kind ‖ carrier ‖ registration ‖ source ‖ [token:16]` | Launcher → holder: an inbound link (kind `00` Wire, `01` Lifecycle; carrier `01` Tier 0 with token, `02` Tier 1 with one descriptor; source `00` Hub, `01 ‖ birth:41`, `02` host); never answered |
 
+The launcher answers a `0c` in two steps. It first relays `0c ‖ end_ns ‖ birth ‖ field(base) ‖
+designation` to the host as `PlacesAsked`. The Hub's scope check answers `00` when the
+link is admitted, or one of `3 4 5 10 20`. Any other answer, including `00 00` or
+`00 01`, is `5`, because only the Front directory names a holder. On `00` the launcher
+orders the ingress `Link(5, ticket, end_ns, birth)` (see "Ingress rights"), and the
+directory's `Linked` answer becomes the caller's `80`. The launcher mints a carrier for a
+local holder first. With no ready ingress, or when the ingress is lost before it answers,
+the caller hears `5`. A cancel or the cutoff still answers `20` at once, and a later
+answer is stale.
+
 IDs start at 1 on each attachment, advance in issue order, and never repeat or
 wrap. Replies may arrive out of order; a cancellation or timeout on one ID cannot
 complete another. Source, target and byte credits survive possible dispatch until
@@ -3923,7 +3933,13 @@ launcher's copy of the listener keeps the backlog. The ingress asks `Sought(5, 0
 about a key under which no Place is live, and the launcher relays it to the catalog host
 as `PlaceSought(key)`. The host answers `PlaceFound(key, finding)`, which the launcher
 orders as `Found(3, finding, key)`: 1 no Place is registered under the key, 2 the host
-does not wake the Place, 3 the host is waking it.
+does not wake the Place, 3 the host is waking it. For a `0c` the Hub admitted, the launcher orders
+`Link(5, ticket, end_ns, key)`. Its key is the target's birth, and its ticket is never
+reused on an ingress. The ingress answers `Linked(8, ticket, answer)` off its order
+loop, so a cold key's wait never holds up the `Found` that ends it. The answer is `00 00`
+for the public route, `00 01 ‖ u64le(transfer)` for the holder attached under that
+transfer, or one status byte: `3` the host found no Place, `5` the host could not be
+asked or the directory stopped, `10` too many waiters on the key, `20` the cutoff passed first.
 
 The launcher attaches a group's selected serving child once that child's Store is
 accepted, and never before the ingress has answered its challenge. It starts every

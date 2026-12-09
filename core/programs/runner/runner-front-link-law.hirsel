@@ -1,0 +1,126 @@
+// Laws for the launcher's Link order on the supervised ingress (G-131 §4.1.3).
+
+fn link_law_order(kind: u8, word: u64, end_ns: Option[u64], key: Bytes) -> Bytes {
+    let mut order: Bytes = list.new()
+    std.codec.put_u8(mut order, kind)
+    std.codec.put_u64(mut order, word)
+    if let Some(end) = end_ns {
+        std.codec.put_u64(mut order, end)
+    }
+    list.append(mut order, key)
+    take order
+}
+
+/// bug: the ingress answers a Link order on its order loop, so a cold key's wait blocks the
+/// Found order that would end it, or a Linked notice loses its ticket or drifts from the
+/// launcher's reader (`ingress.rs` `LINKED`).
+/// oracle: hand-written bytes of G131-HC6 §4.1.3 and the launcher ↔ ingress records:
+/// Link `05 ‖ ticket ‖ end_ns ‖ key`, Sought `05 ‖ 0 ‖ key`, Found `03 ‖ finding ‖ key`,
+/// Linked `08 ‖ ticket ‖ answer`; a local holder answers `00 01 ‖ u64le(origin)`, a key the
+/// host finds unknown `03`, a passed cutoff `14`.
+@test
+fn ingress_link_orders_answer_by_ticket_off_the_order_loop(
+    n: Net,
+    clock: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (seek, asked) = law_seek(4u64)
+    let (take directory, take dir_task) = result.unwrap(front_directory(tasks, Some(take seek)))
+    let (port, _inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(1u64)
+    register_front_place(front_routing(directory, 7u64, Some(b"held"), HolderRoute), port)
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0u16), 4u16))
+    let mut l = take listener
+    let client = result.unwrap(host.connect(n, addr, Never))
+    let (take server, _) = result.unwrap(host.accept(mut l, Never))
+    let (take ctrl_r0, take ctrl_w0) = net.split(take client)
+    let mut ctrl_r = take ctrl_r0
+    let mut ctrl_w = take ctrl_w0
+    let (to, from): (Sender[IngressEvent], Receiver[IngressEvent]) = channel.new(64u64)
+    let seeking = task.spawn(
+        tasks,
+        bytes 65536u64,
+        (take asked, channel.sender(to)),
+        forward_ingress_seeks,
+    )
+    let (take e, _) = edge_law_setup(r)
+    let supervisor = task.spawn(
+        tasks,
+        bytes 33554432u64,
+        SupervisedEdgeLawJob(
+            session: take server,
+            directory: share_directory(directory),
+            to: take to,
+            from: take from,
+            https_listener: None,
+            http_listener: None,
+            quic_socket: None,
+            certs: edge_certificates(e),
+            limits: EdgeLimits(connections_max: 8u64, handshakes_max: 4u64),
+            planned: None,
+            tasks,
+            clock,
+            n,
+            r,
+        ),
+        run_supervised_edge_law,
+    )
+    let end = host.mono_ns(clock) + 5000000000u64
+    let mut wanted: List[(Bytes, Bytes)] = list.new()
+    // A cold key asks the host, and its link parks while the loop answers a live holder.
+    list.push(
+        mut wanted,
+        (
+            link_law_order(5u8, 1u64, Some(end), b"cold"),
+            b"\x05\x00\x00\x00\x00\x00\x00\x00\x00cold",
+        ),
+    )
+    list.push(
+        mut wanted,
+        (
+            link_law_order(5u8, 2u64, Some(end), b"held"),
+            b"\x08\x02\x00\x00\x00\x00\x00\x00\x00\x00\x01\x07\x00\x00\x00\x00\x00\x00\x00",
+        ),
+    )
+    // The host's Found for the cold key ends the parked link under its own ticket.
+    list.push(
+        mut wanted,
+        (link_law_order(3u8, 1u64, None, b"cold"), b"\x08\x01\x00\x00\x00\x00\x00\x00\x00\x03"),
+    )
+    list.push(
+        mut wanted,
+        (
+            link_law_order(5u8, 3u64, Some(0u64), b"held"),
+            b"\x08\x03\x00\x00\x00\x00\x00\x00\x00\x14",
+        ),
+    )
+    let mut failed: Option[String] = None
+    for (order, notice) in wanted {
+        if !send_frame(mut ctrl_w, order, INGRESS_ORDER_MAX, Never) {
+            failed = Some(string.from("the ingress stopped reading orders"))
+            break
+        }
+        match read_frame(mut ctrl_r, INGRESS_FRAME, At(clock, end)) {
+            Some(got) if got == notice => {},
+            Some(got) => {
+                failed = Some(
+                    "order \(order[0u64]) ticket \(order[1u64]) heard \(list.len(got)) bytes, first \(got[0u64]) last \(got[list.len(got) - 1u64])",
+                )
+                break
+            },
+            None => {
+                failed = Some("order \(order[0u64]) ticket \(order[1u64]) heard nothing")
+                break
+            },
+        }
+    }
+    let _ = take ctrl_w
+    let _ = task.join(take supervisor)
+    let _ = task.cancel_join(take seeking)
+    let _ = take directory
+    let _ = task.cancel_join(take dir_task)
+    match take failed {
+        Some(take why) => Error(take why),
+        None => Ok(()),
+    }
+}

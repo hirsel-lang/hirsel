@@ -34,6 +34,7 @@ const ATTACH: u8 = 1;
 const WITHDRAW: u8 = 2;
 const FOUND: u8 = 3;
 const ROUTES: u8 = 4;
+const LINK: u8 = 5;
 /// The longest delay before a lost ingress is started again.
 const RESTART_MAX: Duration = Duration::from_secs(8);
 
@@ -49,6 +50,9 @@ pub(super) enum Notice {
     Sought(String),
     /// The ingress's whole refused certificate row set, after it changed.
     RowsRefused(Vec<EdgeRefused>),
+    /// The Front directory's answer to the Link order under this ticket: `00 00` Public,
+    /// `00 01 ‖ registration` local, or one status byte.
+    Linked(u64, Vec<u8>),
 }
 
 /// The rows of a refused-set frame after its count: each row's snapshot version, then its
@@ -116,6 +120,7 @@ pub(crate) struct Ingress {
     /// The latest edge routing table from the catalog host and its monotonic serial.
     routes: Option<(u64, Vec<u8>)>,
     next_routes_serial: u64,
+    next_link: u64,
 }
 
 fn wrap_error(step: impl std::fmt::Display, error: io::Error) -> io::Error {
@@ -297,6 +302,7 @@ impl Ingress {
             next_transfer: 1,
             routes: None,
             next_routes_serial: 1,
+            next_link: 1,
         }
     }
 
@@ -537,6 +543,22 @@ impl Ingress {
         }
     }
 
+    /// Order `Link(5, ticket, end_ns, key)`: the directory's answer for a same-host link to
+    /// `key`'s holder, which a cold key waits for until `end_ns`. Returns the ticket its
+    /// Linked notice names, or None when no confirmed ingress takes orders.
+    pub(super) fn link(&mut self, end_ns: u64, key: &[u8]) -> Option<u64> {
+        let running = self.running.as_mut().filter(|r| r.confirmed)?;
+        let ticket = self.next_link;
+        self.next_link += 1;
+        let mut order = Vec::with_capacity(17 + key.len());
+        order.push(LINK);
+        order.extend_from_slice(&ticket.to_le_bytes());
+        order.extend_from_slice(&end_ns.to_le_bytes());
+        order.extend_from_slice(key);
+        running.order(&order);
+        Some(ticket)
+    }
+
     /// Keep the catalog's latest edge routing table under a raised serial and order
     /// `Routes(4, serial, table)` to a running ingress.
     pub(super) fn set_routes(&mut self, table: Vec<u8>) {
@@ -611,6 +633,9 @@ impl Ingress {
                         Ok(key) => notices.push(Notice::Sought(key.to_owned())),
                         Err(_) => set_lost("invalid UTF-8 in Sought frame from ingress".into()),
                     },
+                    (Some(8), Some(ticket), false) => {
+                        notices.push(Notice::Linked(ticket, rest.to_vec()))
+                    }
                     (Some(7), Some(count), _) => match refused_rows(count, rest) {
                         Some(rows) => notices.push(Notice::RowsRefused(rows)),
                         None => set_lost("invalid refused rows frame from ingress".into()),
