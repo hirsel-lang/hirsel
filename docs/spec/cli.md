@@ -1311,7 +1311,7 @@ stored bytes and entries by kind and origin per generation; and the count
 and allocated bytes of the package images (`images`), library products
 (`products`) and slab hosts (`slab`). Under `packages` and
 `guest-archives` it reports each directory's files and bytes.
-`hirsel cache gc [--max-bytes N]` rotates the pack generations
+`hirsel cache gc [--max-bytes N | --capacity N]` rotates the pack generations
 synchronously, evicts package images until they fit their own capacity,
 then evicts package images, library products and slab hosts together until
 the whole store fits its capacity, and evicts guest archives until they fit
@@ -1329,9 +1329,17 @@ It never evicts an entry a running Hirsel process has open; an evicted
 image or product is checked, and an evicted slab host or archive linked or
 assembled, again when next used. It collects no fetched package, which a
 lockfile may pin.
-`store_capacity_bytes` in the user configuration bounds the whole store,
-packs, link slots and running processes' scratch included, which `gc` does
-not evict; the packs' generations also rotate within it.
+The store's capacity bounds the whole store, packs, link slots and running
+processes' scratch included, which `gc` does not evict; the packs'
+generations also rotate within it. The store root records its capacity in
+its `FORMAT`, and every process opening the store, commits' trim-on-write
+included, obeys that record whatever its own configuration says. A new
+store records `store_capacity_bytes` from the user configuration of the
+process that creates it (20 GiB unless set); `hirsel cache gc --capacity N`
+records `N` and then collects to it, and is the only way to resize a store.
+A store root whose `FORMAT` names an older store format is rebuilt empty by
+its next open, keeping a Buck2 bootstrap cache; one naming a newer format is
+refused.
 `image_capacity_bytes` is a tighter bound on the images alone, applied
 first, and separately bounds the guest archives (10 GiB unless set).
 `--max-bytes` overrides all of them for this invocation. `gc` collects only

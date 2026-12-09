@@ -166,7 +166,7 @@ fn opt_goal_cache_info_canonicalizes_the_wasm32_alias() {
     );
 }
 
-const FORMAT: &[u8] = b"hirsel store 1\n";
+const FORMAT: &[u8] = b"hirsel store 2\ncapacity 21474836480\n";
 
 /// A store in the cache layout with one pack per generation.
 fn store(root: &Path, generations: &[u64]) {
@@ -214,7 +214,11 @@ fn cache_commands_leave_a_hostile_store_directory_untouched() {
     // untouched.
     for (label, bytes) in [
         ("format-no-newline", &FORMAT[..FORMAT.len() - 1]),
-        ("format-other-revision", &b"hirsel store 2\n"[..]),
+        (
+            "format-newer-revision",
+            &b"hirsel store 3\ncapacity 1\n"[..],
+        ),
+        ("format-no-capacity", &b"hirsel store 2\n"[..]),
         ("format-garbage", &b"not a store\n"[..]),
     ] {
         for command in ["clean", "gc"] {

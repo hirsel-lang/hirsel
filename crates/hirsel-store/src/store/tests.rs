@@ -458,9 +458,10 @@ fn an_empty_format_re_claims_the_store() {
         let finished = opened.is_ok();
         drop(opened);
         drop(Store::cas(&root).unwrap());
-        assert_eq!(
-            fs::read(root.join("FORMAT")).unwrap(),
-            b"hirsel store 1\n",
+        assert!(
+            fs::read(root.join("FORMAT"))
+                .unwrap()
+                .starts_with(b"hirsel store 2\ncapacity "),
             "an open killed after {n} steps"
         );
         assert!(
@@ -679,7 +680,11 @@ fn gc_sheds_dead_root_names_of_a_claimed_store_and_never_a_live_one() {
 fn gc_and_clean_refuse_an_unclaimed_root_with_a_stray_and_change_nothing() {
     use super::collect;
     use std::fs;
-    for format in [None, Some(&b"hirsel store 2\n"[..])] {
+    for format in [
+        None,
+        Some(&b"hirsel store 1\n"[..]),
+        Some(&b"hirsel store 3\ncapacity 1\n"[..]),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("store");
         fs::create_dir_all(root.join("packs")).unwrap();
@@ -697,6 +702,12 @@ fn gc_and_clean_refuse_an_unclaimed_root_with_a_stray_and_change_nothing() {
         assert!(collect::clean(&root).is_err());
         assert_eq!(listing(), before);
     }
+}
+
+/// A new content store at `root` recording `cap` as its capacity.
+fn capped(root: &std::path::Path, cap: u64) -> Store {
+    Store::cas(root).unwrap().set_capacity(cap).unwrap();
+    Store::cas(root).unwrap()
 }
 
 fn walkdir(path: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -719,10 +730,10 @@ fn store_enforces_its_capacity_on_write_without_explicit_gc() {
     use super::collect;
     const CAP: u64 = 240 << 10;
     const ENTRY: usize = 40 << 10;
-    collect::with_test_capacity(CAP, || {
+    {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("store");
-        let store = Store::cas(&root).unwrap();
+        let store = capped(&root, CAP);
         for n in 1u8..=8 {
             let path = match n % 3 {
                 0 => root.join("images").join(gc_key(n)),
@@ -741,7 +752,7 @@ fn store_enforces_its_capacity_on_write_without_explicit_gc() {
             "store grew to {} bytes past cap {CAP}",
             stats.allocated_bytes
         );
-    });
+    }
 }
 
 /// Law (store-cap-on-write): a store that already holds more than its cap
@@ -754,10 +765,10 @@ fn trim_on_write_counts_bytes_committed_before_the_counter_existed() {
     use super::collect;
     const CAP: u64 = 160 << 10;
     const ENTRY: usize = 40 << 10;
-    collect::with_test_capacity(CAP, || {
+    {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("store");
-        drop(Store::cas(&root).unwrap());
+        drop(capped(&root, CAP));
         for n in 1u8..=6 {
             gc_entry(
                 &root.join("products").join(gc_key(n)),
@@ -772,7 +783,7 @@ fn trim_on_write_counts_bytes_committed_before_the_counter_existed() {
         assert!(trigger.exists());
         let after = collect::stats(&root).unwrap().allocated_bytes;
         assert!(after <= CAP, "store stayed at {after} bytes past cap {CAP}");
-    });
+    }
 }
 
 /// A Buck2 bootstrap cache placed inside the compiler root owns its sealed
@@ -784,10 +795,10 @@ fn trim_on_write_preserves_the_bootstrap_cache_and_reclaims_compiler_bytes() {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     const CAP: u64 = 240 << 10;
-    collect::with_test_capacity(CAP, || {
+    {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("store");
-        let store = Store::cas(&root).unwrap();
+        let store = capped(&root, CAP);
         let bootstrap = root.join("v1");
         for name in ["entries", "locks", "refs", "tmp", "sync-receipts"] {
             fs::create_dir_all(bootstrap.join(name)).unwrap();
@@ -827,7 +838,7 @@ fn trim_on_write_preserves_the_bootstrap_cache_and_reclaims_compiler_bytes() {
             Store::cas(&root).unwrap().get(key).unwrap().unwrap(),
             b"published compiler record"
         );
-    });
+    }
 }
 
 /// Law (store-cap-on-write): a trim-on-write that finds the gc lock held
@@ -839,10 +850,10 @@ fn trim_on_write_skips_without_blocking_when_gc_lock_is_held() {
     use super::collect;
     const CAP: u64 = 160 << 10;
     const ENTRY: usize = 40 << 10;
-    collect::with_test_capacity(CAP, || {
+    {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("store");
-        drop(Store::cas(&root).unwrap());
+        drop(capped(&root, CAP));
         let held_gc = collect::lock_gc(&root).unwrap();
         let mut paths = Vec::new();
         for n in 1u8..=6 {
@@ -863,7 +874,7 @@ fn trim_on_write_skips_without_blocking_when_gc_lock_is_held() {
         collect::commit_entry(&trigger).unwrap();
         assert!(trigger.exists());
         assert!(collect::stats(&root).unwrap().allocated_bytes <= CAP);
-    });
+    }
 }
 
 /// Law (store-cap-on-write): the default store capacity is strictly larger

@@ -21,32 +21,27 @@ mod passes;
 #[path = "collect_reports.rs"]
 mod reports;
 pub use reports::{TestReport, gc_test_reports};
+#[path = "collect_format.rs"]
+mod format;
 #[path = "collect_trim.rs"]
 mod trim;
+pub use format::capacity;
+use format::{
+    FORMAT_BOUND, FORMAT_VERSION, configured_capacity, format_version, parse_format, publish_format,
+};
 pub use passes::Passes;
 pub use trim::usage;
-#[cfg(test)]
-pub(crate) use trim::with_test_capacity;
 use trim::{allocated, bytes};
 pub use trim::{commit_entry, hold_slab_dir, lock_gc, pack_capacity, record_bytes, sweep_slab};
 
 /// Link slots (`native_debug::detached::slots`): linked images, which are
 /// not entries of the store.
 pub const LINKS: &str = "links";
-/// Default whole-store capacity when `store_capacity_bytes` is unset: twice
-/// the pack capacity (`20 GiB`), so packs (`10 GiB`) leave room for package
-/// images, library products and slab hosts.
+/// Default whole-store capacity a new store records when the user
+/// configuration sets no `store_capacity_bytes`: twice the pack capacity
+/// (`20 GiB`), so packs (`10 GiB`) leave room for package images, library
+/// products and slab hosts.
 pub const DEFAULT_CAPACITY: u64 = packs::CAPACITY * 2;
-pub fn capacity() -> io::Result<u64> {
-    #[cfg(test)]
-    if let Some(cap) = trim::test_capacity() {
-        return Ok(cap);
-    }
-    Ok(hirsel_config_schema::user_config::load()
-        .map_err(io::Error::other)?
-        .and_then(|c| c.store_capacity_bytes)
-        .unwrap_or(DEFAULT_CAPACITY))
-}
 /// The bytes of package images (and, outside the store, of guest archives)
 /// `gc` keeps when the user configuration sets no `image_capacity_bytes`. An
 /// evicted image costs only a later check.
@@ -116,7 +111,7 @@ pub struct Stats {
 }
 
 pub fn stats(root: &Path) -> io::Result<Stats> {
-    let capacity = capacity()?;
+    let capacity = capacity(root)?;
     let trash_bytes = bytes(&beside(root, TRASH)?)?;
     let image_capacity = image_capacity()?;
     let allocated_bytes = allocated(root)?;
@@ -195,7 +190,7 @@ fn gc_locked(root: &Path, capacity: u64, images: u64) -> io::Result<Collected> {
     let _open = hold(root)?;
     // Looked at again under `hold`: a `clean` may have retired the root.
     let dead = match owned(root)? {
-        Owned::Claimed => shed(root)?,
+        Owned::Claimed(_) => shed(root)?,
         _ => Usage::default(),
     };
     let out = |path: &Path| evict(root, path);
@@ -211,7 +206,7 @@ fn gc_locked(root: &Path, capacity: u64, images: u64) -> io::Result<Collected> {
     let rest = total.saturating_sub(held);
     let evicted = lru(evictable, capacity.saturating_sub(rest), out)?;
     freed += evicted;
-    if matches!(owned(root)?, Owned::Claimed) {
+    if matches!(owned(root)?, Owned::Claimed(_)) {
         trim::set_size(root, total.saturating_sub(evicted))?;
     }
     let passes = Passes::default();
@@ -534,8 +529,6 @@ const ENTRIES: &[&str] = &[
     reports::DIRECTORY,
 ];
 
-const FORMAT: &[u8] = b"hirsel store 1\n";
-
 /// The store's identity lock, beside its root: `clean` renames the root, so
 /// the lock cannot live inside it. The file is never removed.
 const LOCK: &str = "lock";
@@ -573,11 +566,14 @@ fn identity(path: &Path) -> io::Result<fs::File> {
 }
 
 /// Claim the root of `store` when it is claimable (`Owned::Claimable`):
-/// discard replaceable entries except `tmp`, then write `FORMAT`. That is
-/// what a store root is before its first open finishes, whether the open is
-/// running or was killed, and what a crash leaves when it loses or empties
-/// `FORMAT`; an explicit `--store` naming a directory of the user's own
-/// files is never claimed, so `clean` never retires it.
+/// discard replaceable entries except `tmp` and a Buck2 bootstrap cache,
+/// then write `FORMAT`, recording the configured capacity
+/// (`configured_capacity`). That is what a store root is before its first
+/// open finishes, whether the open is running or was killed, what a crash
+/// leaves when it loses or empties `FORMAT`, and what a root of an older
+/// store format is: its next open rebuilds it. An explicit `--store` naming
+/// a directory of the user's own files is never claimed, so `clean` never
+/// retires it.
 ///
 /// `FORMAT` is a cache claim, not a durable name: nothing reader-trusted
 /// rests on it surviving a crash, since a lost or empty one re-claims the
@@ -606,42 +602,33 @@ pub(super) fn claim(store: &Store) -> io::Result<()> {
         if name == "FORMAT" || name == super::TMP || name == reports::DIRECTORY {
             continue;
         }
+        let path = root.join(name);
+        if trim::bootstrap_cache(&path)? {
+            continue;
+        }
         #[cfg(test)]
         step()?;
-        unlink(&root.join(name))?;
+        unlink(&path)?;
     }
-    // Staged in a locked scratch directory, which a later open sweeps if
-    // this one is killed: the root never holds a name outside `ENTRIES`.
-    // `rename` (`renameat`) replaces a torn `FORMAT` and needs no `linkat`
-    // syscall, which confined `check_library` workers lack.
-    let scratch = store.scratch()?;
-    let staged = scratch.path().join("FORMAT");
-    fs::write(&staged, FORMAT)?;
-    #[cfg(test)]
-    step()?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a cache claim: a lost or torn FORMAT re-claims the store, so a reader trusts nothing it publishes after a crash"
-    )]
-    fs::rename(&staged, root.join("FORMAT"))?;
-    Ok(())
+    publish_format(store, configured_capacity()?)
 }
 
 /// What a directory is to the store that names it.
 enum Owned {
     Absent,
-    /// A store root: `FORMAT` holds the store format. `shed` removes dead
-    /// names outside `ENTRIES`.
-    Claimed,
-    /// Nothing but store entries, and `FORMAT` is absent or an empty
-    /// regular file: an open killed before publishing `FORMAT`, or an
-    /// un-synced write whose data block a crash lost, which the next open
-    /// claims (`claim`).
+    /// A store root: `FORMAT` holds the store format and the capacity the
+    /// root records. `shed` removes dead names outside `ENTRIES`.
+    Claimed(u64),
+    /// Nothing but store entries (and a Buck2 bootstrap cache), and
+    /// `FORMAT` is absent, an empty regular file, or a regular file naming
+    /// an older store format: an open killed before publishing `FORMAT`, an
+    /// un-synced write whose data block a crash lost, or a store of an older
+    /// format, which the next open claims (`claim`), rebuilding it.
     Claimable,
     /// Not a store root, and why: not a directory, a symlink, a `FORMAT`
-    /// that is not a regular file or holds non-empty bytes other than the
-    /// current store format, or, without the current `FORMAT`, an entry
-    /// that is not a store entry.
+    /// that is not a regular file or holds non-empty bytes that are no
+    /// store format, or, without the current `FORMAT`, an entry that is not
+    /// a store entry.
     Foreign(String),
 }
 
@@ -651,7 +638,7 @@ impl Owned {
     fn ours(self, root: &Path, verb: &str) -> io::Result<bool> {
         match self {
             Owned::Absent => Ok(false),
-            Owned::Claimed | Owned::Claimable => Ok(true),
+            Owned::Claimed(_) | Owned::Claimable => Ok(true),
             Owned::Foreign(why) => Err(io::Error::other(format!(
                 "refusing to {verb} {}: {why}",
                 root.display()
@@ -686,36 +673,43 @@ fn owned(root: &Path) -> io::Result<Owned> {
     };
     // The current `FORMAT` proves the root ours whatever else it holds;
     // without it, one stray name refuses (a mistyped `--store`).
-    if held.as_deref() == Some(FORMAT) {
-        return Ok(Owned::Claimed);
+    if let Some(capacity) = held.as_deref().and_then(parse_format) {
+        return Ok(Owned::Claimed(capacity));
     }
     let mut names = fs::read_dir(root)?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<io::Result<Vec<_>>>()?;
     names.sort();
-    if let Some(stray) = names
-        .iter()
-        .find(|name| !name.to_str().is_some_and(|name| ENTRIES.contains(&name)))
-    {
+    let mut stray = None;
+    for name in &names {
+        if !name.to_str().is_some_and(|name| ENTRIES.contains(&name))
+            && !trim::bootstrap_cache(&root.join(name))?
+        {
+            stray = Some(name);
+            break;
+        }
+    }
+    if let Some(stray) = stray {
         return refuse(format!(
             "{} is not a compiler store entry",
             root.join(stray).display()
         ));
     }
     match held {
-        // Absent (open killed before writing `FORMAT`) or empty (un-synced
-        // write lost its data block on crash).
-        Some(held) if held.is_empty() => Ok(Owned::Claimable),
+        // Absent (open killed before writing `FORMAT`), empty (un-synced
+        // write lost its data block on crash), or another store format.
+        Some(held)
+            if held.is_empty()
+                || format_version(&held).is_some_and(|(version, _)| version < FORMAT_VERSION) =>
+        {
+            Ok(Owned::Claimable)
+        }
         _ => refuse(format!(
             "{} is not a regular file holding the compiler store format",
             format.display()
         )),
     }
 }
-
-/// How much of `FORMAT` the store reads: one byte past `FORMAT` suffices to
-/// tell an exact match from any longer file.
-const FORMAT_BOUND: u64 = FORMAT.len() as u64 + 1;
 
 /// Remove the compiler store at `root`, only when `root` is a store: a
 /// directory, not a symlink, whose `FORMAT` is a regular file holding the

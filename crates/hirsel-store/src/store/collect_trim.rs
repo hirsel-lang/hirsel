@@ -4,12 +4,12 @@
 //! each commit that adds bytes (packs, package images, library products, slab
 //! hosts) adds its allocated size to `<root>/bytes` under a short exclusive
 //! flock; the first commit into a store whose counter was never written seeds
-//! it from a full walk. When the counter passes `capacity()`, the committer try-locks
-//! `<root>.gc.lock` without waiting and runs `gc_locked` down to 90% of
+//! it from a full walk. When the counter passes the capacity the root's
+//! `FORMAT` records, the committer try-locks `<root>.gc.lock` without waiting and runs `gc_locked` down to 90% of
 //! capacity; `gc_locked`'s full walk resets `<root>/bytes` to the true
 //! allocated size on disk. If `<root>.gc.lock` is held, the committer skips
 //! the trim and returns immediately.
-use super::{Owned, Usage, beside, capacity, gc_locked, identity, image_capacity, owned};
+use super::{Owned, Usage, beside, gc_locked, identity, image_capacity, owned};
 use super::{RECEIVED, temporary};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -165,14 +165,16 @@ fn try_lock_gc(root: &Path) -> io::Result<Option<fs::File>> {
 }
 
 /// Add `added` committed bytes to the claimed store at `root`, and trim down
-/// to 90% of `capacity()` if the counter passes it and no collection is
-/// already running.
+/// to 90% of the capacity the root records if the counter passes it and no
+/// collection is already running.
 pub fn record_bytes(root: &Path, added: u64) -> io::Result<()> {
-    if added == 0 || !matches!(owned(root)?, Owned::Claimed) {
+    if added == 0 {
         return Ok(());
     }
+    let Owned::Claimed(cap) = owned(root)? else {
+        return Ok(());
+    };
     let total = add_size(root, added)?;
-    let cap = capacity()?;
     if total <= cap {
         return Ok(());
     }
@@ -275,26 +277,4 @@ pub fn sweep_slab(root: &Path) -> io::Result<u64> {
         }
     }
     Ok(freed)
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_CAPACITY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) fn test_capacity() -> Option<u64> {
-    TEST_CAPACITY.get()
-}
-
-#[cfg(test)]
-pub(crate) fn with_test_capacity<T>(cap: u64, f: impl FnOnce() -> T) -> T {
-    struct Reset(Option<u64>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_CAPACITY.set(self.0);
-        }
-    }
-    let _reset = Reset(TEST_CAPACITY.replace(Some(cap)));
-    f()
 }

@@ -152,7 +152,9 @@ fn info(cap: Capabilities, options: Vec<CacheOption>) -> Result<serde_json::Valu
     result["export_key"] = serde_json::to_value(key.map(|key| format!("{prefix}{key}")))?;
     result["restore_prefix"] = prefix.into();
     result["store"] = serde_json::to_value(hirsel_config_schema::user_config::compiler_store()?)?;
-    result["capacity"] = hirsel_store::collect::capacity()?.into();
+    result["capacity"] =
+        hirsel_store::collect::capacity(&hirsel_config_schema::user_config::compiler_store()?)?
+            .into();
     result["cache_key"] = serde_json::to_value(key)?;
     Ok(result)
 }
@@ -177,9 +179,11 @@ pub(crate) fn run(
             if request
                 .options
                 .iter()
-                .any(|o| matches!(o, CacheOption::GcMaxBytes(_)))
+                .any(|o| matches!(o, CacheOption::GcMaxBytes(_) | CacheOption::GcCapacity(_)))
             {
-                return Err("--test-reports cannot be combined with --max-bytes".into());
+                return Err(
+                    "--test-reports cannot be combined with --max-bytes or --capacity".into(),
+                );
             }
             let default;
             let root = match test_cache {
@@ -218,6 +222,20 @@ pub(crate) fn run(
             _ => None,
         })
         .transpose()?;
+    let resize = request
+        .options
+        .iter()
+        .find_map(|o| match o {
+            CacheOption::GcCapacity(value) => Some(value.parse::<u64>()),
+            _ => None,
+        })
+        .transpose()?;
+    if resize.is_some() && max.is_some() {
+        return Err("--capacity cannot be combined with --max-bytes".into());
+    }
+    if let Some(capacity) = resize {
+        hirsel_store::Store::cas(&root)?.set_capacity(capacity)?;
+    }
     match request.command.name {
         "cache stats" => {
             let mut stats = serde_json::Map::new();
@@ -245,7 +263,7 @@ pub(crate) fn run(
                 freed += match class {
                     CacheDir::Store => {
                         let store =
-                            collect::gc(&root, max.unwrap_or(collect::capacity()?), images)?;
+                            collect::gc(&root, max.unwrap_or(collect::capacity(&root)?), images)?;
                         if store.dead.entries > 0 {
                             println!(
                                 "{} dead store root entries removed ({} bytes)",

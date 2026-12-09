@@ -72,6 +72,7 @@ flags! {
     MaxBytes ["--max-bytes"] "N" => "Bound the complete transfer in bytes.";
     GcTestReports ["--test-reports"] => "Release finished debug reports; skip active invocations. Use --test-cache DIR for a private cache.";
     GcMaxBytes ["--max-bytes"] "N" => "Bound the whole store, its images, and the guest archives at N bytes for this run.";
+    GcCapacity ["--capacity"] "N" => "Record N bytes as the store's capacity, which every process opening the store obeys, then collect to it.";
     VerdictDomain ["--domain"] "DOMAIN" => "Verify domain (host:<triple>:<compiler> or tool:<name>-v<N>).";
     VerdictKey ["--key"] "HEX" => "64-hex-digit verdict key before domain and epoch folding.";
     VerdictConfig ["--config"] "HEX" => "64-hex-digit comparable configuration digest (defaults to --key on put).";

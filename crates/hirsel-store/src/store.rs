@@ -338,7 +338,9 @@ impl Shared {
                 Trust::Cache => packs::Packs::new(
                     self.root.clone(),
                     hpack::Key::user()?,
-                    collect::pack_capacity(collect::capacity()?),
+                    collect::pack_capacity(collect::capacity(
+                        self.root.parent().unwrap_or(&self.root),
+                    )?),
                 ),
                 Trust::Product => packs::Packs::product(self.root.clone()),
             }),

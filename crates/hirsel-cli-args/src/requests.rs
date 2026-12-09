@@ -207,6 +207,7 @@ pub enum AuditOption {
 pub enum CacheOption {
     MaxBytes(String),
     GcMaxBytes(String),
+    GcCapacity(String),
     GcTestReports,
     OlderThan(String),
     WorkingDirectory(String),

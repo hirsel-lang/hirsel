@@ -165,7 +165,7 @@ impl CodeStore {
             Ok::<_, io::Error>(Arc::new(Mutex::new(packs::Packs::new(
                 root.clone(),
                 key,
-                crate::store::collect::pack_capacity(crate::store::collect::capacity()?),
+                crate::store::collect::pack_capacity(crate::store::collect::capacity(cas)?),
             ))))
         })?;
         // Another process may have committed, merged or flipped since the
