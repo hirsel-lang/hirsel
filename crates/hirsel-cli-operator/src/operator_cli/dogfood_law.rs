@@ -949,7 +949,7 @@ fn pinned_and_published_classes_lower_the_same_valued_ceiling() {
         assert!(
             preview
                 .to_string()
-                .contains("share memory, side channels, and seed bytes")
+                .contains("every class that runs in pool `shared` share a PID")
         );
     }
 }

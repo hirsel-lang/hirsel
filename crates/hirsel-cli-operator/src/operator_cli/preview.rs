@@ -32,9 +32,17 @@ pub(super) fn class_json(
     let process_owned = class.ceiling.iter().any(|grant| grant.owns_process());
     let owner = if tenant.is_empty() { app } else { tenant };
     let process = process_owned || matches!(class.room, Some(ClassRoom::Process));
+    const SHARED: &str = "share a PID, memory and seed exposure, side channels and crash fate";
+    let mut warnings = Vec::new();
+    if process_owned {
+        warnings.push("HOST: this code can act as this host's operator".to_owned());
+    }
     let room = if process {
         json!("Process")
     } else if let Some(ClassRoom::ScopedPool(max_pools)) = class.room {
+        warnings.push(format!(
+            "Births in the same partition {SHARED}; different partitions do not share a pack host"
+        ));
         json!({"scoped_pool": {"max_pools": max_pools}})
     } else {
         let name = match &class.room {
@@ -42,15 +50,11 @@ pub(super) fn class_json(
             _ if matches!(class.code, Code::Published(..)) => format!("{owner}/{}", class.param),
             _ => owner.to_owned(),
         };
+        warnings.push(format!(
+            "Births of every class that runs in pool `{name}` {SHARED}"
+        ));
         json!({"pool": name})
     };
-    let mut warnings = Vec::new();
-    if process_owned {
-        warnings.push("HOST: this code can act as this host's operator");
-    }
-    if !process {
-        warnings.push("Pool neighbours share memory, side channels, and seed bytes");
-    }
     if class.ceiling.iter().any(|grant| {
         matches!(grant.kind, GrantKind::Secret | GrantKind::Cred)
             && grant
@@ -58,7 +62,7 @@ pub(super) fn class_json(
                 .get(1)
                 .is_some_and(|policy| policy.contains("tls_send("))
     }) {
-        warnings.push("tls_send: the peer can echo secret bytes back to this code");
+        warnings.push("tls_send: the peer can echo secret bytes back to this code".to_owned());
     }
     let mut calls = Vec::new();
     for grant in &class.ceiling {

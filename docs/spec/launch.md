@@ -2844,10 +2844,13 @@ template's bindings. An assignment can only narrow those bindings.
 Preview shows the maximum authority. Net rules print their actual IP ranges, ports
 and public-address restriction where present. DNS and TLS rules do not bind the
 application protocol or HTTP origin on a socket. A Secret with `tls_send` lets the
-peer return the secret bytes to the child. Pool neighbours share memory, side
-channels, and seed bytes. Process-owning grants (Foreign, Exec, Stdin, Env, Compiler,
-Loader and unrouted UDP or Unix sockets) force `Room::Process` and cause preview to
-refuse an explicit `Room::Pool(name)`. Preview reports the host enclosure warning.
+peer return the secret bytes to the child. Births of every class in one named pool,
+or in one partition of a `ScopedPool` class, share a PID, memory and seed exposure, side
+channels and crash fate; preview names the pool, the partition bound and the host's
+`host.places.pack_processes` pack hosts, shared by every pool. Process-owning grants
+(Foreign, Exec, Stdin, Env, Compiler, Loader and unrouted UDP or Unix sockets) force
+`Room::Process` and cause preview to refuse an explicit `Room::Pool(name)` or
+`Room::ScopedPool`. Preview reports the host enclosure warning.
 
 ```text
 HOST: this code can act as this host's operator

@@ -68,7 +68,12 @@ pub(super) fn configure_host(
     );
     args.extend([OsString::from(bounds.state), OsString::from(bounds.target)]);
     args.extend(
-        [policy.evolve_pause_rows, policy.evolve_rounds].map(|n| OsString::from(n.to_string())),
+        [
+            policy.evolve_pause_rows,
+            policy.evolve_rounds,
+            policy.place_pack_processes,
+        ]
+        .map(|n| OsString::from(n.to_string())),
     );
 }
 
