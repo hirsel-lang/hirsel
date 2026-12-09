@@ -19,18 +19,32 @@ struct Dev {
     active: Value,
     serving: Value,
     resources: Option<Resources>,
+    /// Whether the compiler prints `hirsel-build-work` and
+    /// `hirsel-request-phases`, fixed by the first attempt. A release
+    /// compiler built without `-c hirsel.dev_diagnostics=true` ignores
+    /// `HIRSEL_TRACE_REQUEST_PHASES` and prints neither.
+    traced: Option<bool>,
 }
 
 struct Attempt {
     elapsed: Duration,
     receipt: Value,
+    /// `null` when the compiler is untraced.
     work: Value,
     phases: Vec<Value>,
+    traced: bool,
     client: Value,
     resources: Option<Value>,
 }
 
 impl Dev {
+    fn require_trace(&self, mode: &str) {
+        assert!(
+            self.traced == Some(true),
+            "{mode} needs the compiler's request trace; build it with -c hirsel.dev_diagnostics=true"
+        );
+    }
+
     fn record(&mut self) -> (u64, Value) {
         loop {
             let mut line = String::new();
@@ -166,7 +180,12 @@ impl Dev {
             assert_eq!(ready["result"]["active"], self.active, "{ready}");
         }
 
-        if expected == "Unchanged" {
+        let traced = *self
+            .traced
+            .get_or_insert(!work.is_empty() || !phases.is_empty());
+        if !traced {
+            assert!(work.is_empty() && phases.is_empty(), "{notes}");
+        } else if expected == "Unchanged" {
             assert!(
                 work.iter().all(|(name, value)| {
                     name == "code_objects_read" && value.as_array().is_some_and(Vec::is_empty)
@@ -179,7 +198,7 @@ impl Dev {
                 assert!(work["native"]["linked"].is_boolean(), "{notes}");
             }
         }
-        if let Some(resources) = &resources {
+        if traced && let Some(resources) = &resources {
             let linked = work
                 .get("native")
                 .and_then(|native| native["linked"].as_bool())
@@ -193,8 +212,13 @@ impl Dev {
         Attempt {
             elapsed: Duration::from_nanos(end - start),
             receipt: receipt.clone(),
-            work: Value::Object(work),
+            work: if traced {
+                Value::Object(work)
+            } else {
+                Value::Null
+            },
             phases,
+            traced,
             client: json!({"start_ns": start, "building_ns": building, "terminal_ns": end}),
             resources,
         }
@@ -282,6 +306,7 @@ fn sample(run: &mut Run, path: &'static str, attempt: Attempt) {
         "receipt": attempt.receipt,
         "work": attempt.work,
         "phases": attempt.phases,
+        "traced": attempt.traced,
         "client": attempt.client,
     });
     if let Some(resources) = attempt.resources {
@@ -398,6 +423,7 @@ pub(super) fn measure(run: &mut Run, two_saves: bool, candidate: Option<bool>, s
         active: Value::Null,
         serving: Value::Null,
         resources,
+        traced: None,
     };
     let initial = dev.attempt(run, start, "Activated");
     if serving {
@@ -406,6 +432,7 @@ pub(super) fn measure(run: &mut Run, two_saves: bool, candidate: Option<bool>, s
         return;
     }
     if let Some(source_libraries) = candidate {
+        dev.require_trace("--checked-candidate without --serving");
         let mut text = fs::read_to_string(&dev.source).unwrap();
         // Keep the query and transact bodies independently warm. Each save
         // changes just one body's checked input, and creates a fresh local.
@@ -479,6 +506,7 @@ pub(super) fn measure(run: &mut Run, two_saves: bool, candidate: Option<bool>, s
         dev.finish();
         return;
     }
+    dev.require_trace("the dev activation paths");
     let original = release(0);
     if two_saves {
         assert_eq!(initial.work["native"]["linked"], true, "{}", initial.work);
@@ -665,8 +693,18 @@ fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathB
             assert_eq!(fs::metadata(&lock).unwrap().ino(), inode);
             assert!(!probe.project.join("LOCK").exists());
             dev.check_packed();
-            assert_eq!(attempt.work["parse_misses"], 1, "{}", attempt.work);
-            assert_eq!(attempt.work["body_checks"], 1, "{}", attempt.work);
+            if attempt.traced {
+                assert_eq!(attempt.work["parse_misses"], 1, "{}", attempt.work);
+                assert_eq!(attempt.work["body_checks"], 1, "{}", attempt.work);
+                assert_eq!(
+                    attempt.work["library_selection"],
+                    if source_libraries {
+                        "source checked: explicit library source"
+                    } else {
+                        "image used: package images"
+                    }
+                );
+            }
             for trace in &attempt.phases {
                 let events = trace["events"].as_array().unwrap();
                 assert!(
@@ -676,14 +714,6 @@ fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathB
                     "{trace}"
                 );
             }
-            assert_eq!(
-                attempt.work["library_selection"],
-                if source_libraries {
-                    "source checked: explicit library source"
-                } else {
-                    "image used: package images"
-                }
-            );
             if write {
                 let query = probe.call(run, &["main/notes"]).unwrap();
                 let id = revision.to_string();
@@ -695,13 +725,31 @@ fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathB
                     1
                 );
             }
-            let launcher = attempt
-                .phases
-                .iter()
-                .find(|trace| trace["pid"] == supervisor)
-                .expect("the dev launcher reported phases");
-            let published = phase_ns(launcher, "resident published", "mark");
-            if revision > 1 {
+            let launcher = attempt.traced.then(|| {
+                let launcher = attempt
+                    .phases
+                    .iter()
+                    .find(|trace| trace["pid"] == supervisor)
+                    .expect("the dev launcher reported phases");
+                (launcher, phase_ns(launcher, "resident published", "mark"))
+            });
+            if revision == 1 {
+                continue;
+            }
+            let saved = attempt.client["start_ns"].as_u64().unwrap();
+            let done = attempt.client["terminal_ns"].as_u64().unwrap().max(replied);
+            let (serving, total) = if write {
+                ("transact_serving", "transact_total")
+            } else {
+                ("query_serving", "query_total")
+            };
+            let mut details = json!({"receipt":attempt.receipt, "work":attempt.work,
+                "phases":attempt.phases, "traced":attempt.traced, "client":attempt.client,
+                "reply_ns":replied, "probe_started_ns":probe_started,
+                "pid":dev.serving["pid"], "listener":listener, "store_lock_inode":inode});
+            // Untraced, the serving interval has no admission mark, so only
+            // the client-timed total is sampled.
+            if let Some((launcher, published)) = launcher {
                 let admitted = phase_ns(launcher, "assemble/admit", "end");
                 let activated = phase_ns(launcher, "activate", "end");
                 let compiler = attempt
@@ -710,28 +758,18 @@ fn serve_edits(run: &mut Run, mut dev: Dev, source_libraries: bool, store: PathB
                     .find(|trace| trace["pid"] != supervisor)
                     .expect("the dev compiler reported phases");
                 let checked = phase_ns(compiler, "checked candidate", "mark");
-                let saved = attempt.client["start_ns"].as_u64().unwrap();
-                let terminal = attempt.client["terminal_ns"].as_u64().unwrap();
-                let done = terminal.max(replied);
                 assert!(saved <= checked && checked <= admitted);
                 assert!(admitted <= published && published <= activated && activated <= done);
-                let (serving, total) = if write {
-                    ("transact_serving", "transact_total")
-                } else {
-                    ("query_serving", "query_total")
-                };
-                let details = json!({"receipt":attempt.receipt, "work":attempt.work,
-                    "phases":attempt.phases, "client":attempt.client, "reply_ns":replied,
-                    "probe_started_ns":probe_started,
-                    "pid":dev.serving["pid"], "listener":listener, "store_lock_inode":inode,
-                    "checked_ns":checked, "admitted_ns":admitted, "activated_ns":activated});
+                details["checked_ns"] = json!(checked);
+                details["admitted_ns"] = json!(admitted);
+                details["activated_ns"] = json!(activated);
                 run.sample(
                     serving,
                     Duration::from_nanos(done - admitted),
                     details.clone(),
                 );
-                run.sample(total, Duration::from_nanos(done - saved), details);
             }
+            run.sample(total, Duration::from_nanos(done - saved), details);
         }
     }
     dev.finish();
