@@ -24,6 +24,8 @@ type PendingCall: send {
     end_ns: u64,
     local_end: u64,
     arg: Bytes,
+    // A `0c` link: the argument is the relay packet and the Hub answers its scope.
+    link: bool,
     charged: u64,
     refreshed: bool,
     stage: CallStage,
@@ -350,6 +352,21 @@ fn group_has_hub_workers(h: Host, name: String) -> bool noalloc {
 // Every serving launch installs the default source window; no setting changes it.
 const HUB_SOURCE_WINDOW: u64 = 8u64
 
+// Whether request `n` of a serving source is new; one at or below its last is a replay.
+fn hub_request_fresh(h: Host, child: launcher.Child, n: u64) -> Result[bool, u8] {
+    let Serving(gen) = child.role else {
+        return Error(4u8)
+    }
+    if let Some(v) = map.get(h.vol, child.group.name) {
+        if let Some((g, high)) = v.last_hub_request {
+            if gen == g && n <= high {
+                return Ok(false)
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn issue_hub_call(
     mut h: Host,
     child: launcher.Child,
@@ -358,15 +375,8 @@ fn issue_hub_call(
     packet: Bytes,
     mut out: List[launcher.Request],
 ) -> Result[(), u8] waits {
-    let Serving(gen) = child.role else {
-        return Error(4u8)
-    }
-    if let Some(v) = map.get(h.vol, child.group.name) {
-        if let Some((g, high)) = v.last_hub_request {
-            if gen == g && n <= high {
-                return Ok(())
-            }
-        }
+    if !hub_request_fresh(h, child, n)? {
+        return Ok(())
     }
     let mut at = 1u64
     let position = place_word(packet, mut at) ?=> |_| 22u8
@@ -377,6 +387,60 @@ fn issue_hub_call(
     }
     if arg.end - arg.start > 65536u64 {
         return Error(21u8)
+    }
+    let call = HubAsk(position, end_ns, arg: clone(field_bytes(packet, arg)), link: false)
+    admit_hub_call(mut h, child, n, parameter, list.len(packet), take call, mut out)
+}
+
+// A `0c` link to a Place (G-131 §4.1): `0c ‖ end_ns ‖ birth[41] ‖ field(base) ‖ tail`, the
+// tail's first word naming the delegated slot. The target Hub decides its scope as a call
+// on that slot whose argument is the whole packet, and answers a bare `00` or one of
+// `{3, 4, 5, 10, 20}`.
+fn issue_hub_link(
+    mut h: Host,
+    child: launcher.Child,
+    n: u64,
+    parameter: String,
+    packet: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[(), u8] waits {
+    if !hub_request_fresh(h, child, n)? {
+        return Ok(())
+    }
+    let mut at = 1u64
+    let end_ns = place_word(packet, mut at) ?=> |_| 5u8
+    if list.len(packet) - at < 41u64 {
+        return Error(5u8)
+    }
+    at += 41u64
+    let _ = place_field(packet, mut at) ?=> |_| 5u8
+    let position = place_word(packet, mut at) ?=> |_| 5u8
+    if list.len(packet) > 65536u64 {
+        return Error(5u8)
+    }
+    let call = HubAsk(position, end_ns, arg: clone(packet), link: true)
+    admit_hub_call(mut h, child, n, parameter, list.len(packet), take call, mut out)
+}
+
+type HubAsk {
+    position: u64,
+    end_ns: u64,
+    arg: Bytes,
+    link: bool,
+}
+
+fn admit_hub_call(
+    mut h: Host,
+    child: launcher.Child,
+    n: u64,
+    parameter: String,
+    packet_len: u64,
+    take ask: HubAsk,
+    mut out: List[launcher.Request],
+) -> Result[(), u8] waits {
+    let HubAsk(position, end_ns, arg: take arg, link) = take ask
+    let Serving(gen) = child.role else {
+        return Error(4u8)
     }
     let Some(origin) = h.calls.origin else {
         return Error(5u8)
@@ -392,6 +456,11 @@ fn issue_hub_call(
         return Error(22u8)
     }
     let grant = current_call_grant(h, child, parameter, position)?
+    if link {
+        let DelegatedPlaces(_) = view grant.target else {
+            return Error(4u8)
+        }
+    }
     let mut v = vol_read(h, child.group.name)
     v.last_hub_request = Some((gen, n))
     vol_put(mut h, child.group.name, take v)
@@ -410,7 +479,7 @@ fn issue_hub_call(
     // in the target's command, the largest reply at the target and on the relay, the plan
     // copy, and the ticket, index and envelope words. Encoding copies end within one serial
     // Catalog turn, so they are not per flight. A cancellation retains this credit.
-    let charge = 2u64 * list.len(packet) + 2u64 * 65537u64 + list.len(plan_bytes(grant)) + 1024u64
+    let charge = 2u64 * packet_len + 2u64 * 65537u64 + list.len(plan_bytes(grant)) + 1024u64
     if count >= 32u64 || calls_in_flight(h) >= 1024u64 || charge > 268435456u64 - h.calls.bytes {
         return Error(10u8)
     }
@@ -427,7 +496,8 @@ fn issue_hub_call(
             grant: take grant,
             end_ns,
             local_end: deadline,
-            arg: clone(field_bytes(packet, arg)),
+            arg: take arg,
+            link,
             charged: charge,
             refreshed: false,
             stage: Waiting,
@@ -749,7 +819,8 @@ fn installed_hub_bindings(
                 mut out,
                 Command(
                     clone(child),
-                    HostHubCall(
+                    hub_command(
+                        sending.link,
                         ticket,
                         string.from(sending.child.group.name),
                         sending.child.group.incarnation,
@@ -767,6 +838,55 @@ fn installed_hub_bindings(
             )
         }
         map.insert(mut h.calls.pending, id, take sending)
+    }
+}
+
+// The command that carries a dispatched call: a `0c` link's scope, or an ordinary call.
+fn hub_command(
+    link: bool,
+    ticket: runner.HubTicket,
+    take birth: String,
+    incarnation: u64,
+    gen: u64,
+    take class_name: String,
+    take fence: Bytes,
+    hi: u64,
+    lo: u64,
+    activation: u64,
+    binding: u32,
+    end_ns: u64,
+    take arg: Bytes,
+) -> runner.HostCommand {
+    if link {
+        HostHubLink(
+            ticket,
+            take birth,
+            incarnation,
+            gen,
+            take class_name,
+            take fence,
+            hi,
+            lo,
+            activation,
+            binding,
+            end_ns,
+            take arg,
+        )
+    } else {
+        HostHubCall(
+            ticket,
+            take birth,
+            incarnation,
+            gen,
+            take class_name,
+            take fence,
+            hi,
+            lo,
+            activation,
+            binding,
+            end_ns,
+            take arg,
+        )
     }
 }
 
