@@ -1,6 +1,6 @@
 //! Tickets outlive their Catalog attachment while a Hub execution can still finish work.
 //! Both packed and process endpoints report an answer or a confirmed execution exit.
-use super::session::{Child, Event, HostCommand, HostReply, HubCall, HubTicket, Role};
+use super::session::{Child, Event, HostCommand, HostReply, HubTicket, Role};
 use super::{Images, Launcher};
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -14,6 +14,41 @@ struct Flight {
     target: Child,
     bytes: usize,
     cancelled: bool,
+}
+
+/// What the ledger charges for one ticketed call: a Hub's 09 call (22) or an owning Hub's
+/// call into its class child (27).
+pub(super) struct Ask {
+    ticket: HubTicket,
+    arg: usize,
+    end_ns: u64,
+    /// The frame's bytes other than the argument.
+    frame: usize,
+}
+
+impl Ask {
+    pub(super) fn of(command: &HostCommand) -> Option<Self> {
+        match command {
+            HostCommand::HubCall(call) => Some(Self {
+                ticket: call.ticket,
+                arg: call.arg.len(),
+                end_ns: call.end_ns,
+                frame: 128 + call.source_fence.len() + call.source_class.len() + call.caller.len(),
+            }),
+            HostCommand::ChildCall(call) => Some(Self {
+                ticket: call.ticket,
+                arg: call.arg.len(),
+                end_ns: call.end_ns,
+                frame: 320
+                    + call.stamp.source.group.0.len()
+                    + call.stamp.class.class_name.len()
+                    + call.stamp.class.fence.len()
+                    + call.stamp.birth.len()
+                    + call.target.group.0.len(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 enum Admission {
@@ -44,7 +79,7 @@ impl HubCalls {
         true
     }
 
-    fn reserve(&mut self, target: &Child, call: &HubCall) -> Admission {
+    fn reserve(&mut self, target: &Child, call: &Ask) -> Admission {
         if self.detached
             || self.previous_session == Some(call.ticket.session)
             || self.last.is_some_and(|last| {
@@ -58,7 +93,7 @@ impl HubCalls {
         if !matches!(target.role, Role::Serving(_)) {
             return Admission::Refuse(4);
         }
-        if call.arg.len() > 65536 {
+        if call.arg > 65536 {
             return Admission::Refuse(21);
         }
         match hirsel_rt_kernel::host::clock::monotonic_ns() {
@@ -66,12 +101,7 @@ impl HubCalls {
             None => return Admission::Refuse(5),
             _ => (),
         }
-        let length = 128
-            + call.arg.len()
-            + call.source_fence.len()
-            + call.source_class.len()
-            + call.caller.len()
-            + target.group.name.len();
+        let length = call.frame + call.arg + target.group.name.len();
         let bytes = 3 * length + 3 * (MAX_REPLY + target.group.name.len() + 64);
         if self.flights.len() >= HOST_CALLS
             || bytes > HOST_BYTES - self.bytes
@@ -108,8 +138,8 @@ impl<I: Images> Launcher<I> {
         self.emit(Event::InstalledHubBindings(child, table));
     }
 
-    pub(super) fn forward_hub(&mut self, child: Child, command: &HostCommand, call: &HubCall) {
-        let refusal = match self.hub_calls.reserve(&child, call) {
+    pub(super) fn forward_hub(&mut self, child: Child, command: &HostCommand, call: Ask) {
+        let refusal = match self.hub_calls.reserve(&child, &call) {
             Admission::Ignore => return,
             Admission::Refuse(tag) => tag,
             Admission::Forward if self.supervisor.send_command(&child, command) => return,

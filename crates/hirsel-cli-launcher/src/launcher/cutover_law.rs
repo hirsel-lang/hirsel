@@ -142,6 +142,100 @@ fn missing_hub_endpoint_refuses_only_the_unforwarded_ticket() {
     );
 }
 
+/// G-122 owned calls: the owner pin (26), the call into the class child (27), its cancel and
+/// the pin's finish (28) reach the child in order, and the child's 35, 36, 30 and 37 reach
+/// the host. A 27 the endpoint can no longer take answers Unavailable on its own ticket.
+#[test]
+fn owned_child_call_lifecycle_is_forwarded() {
+    let target = serving(1);
+    let ticket = |sequence| HubTicket {
+        session: [9; 16],
+        sequence,
+    };
+    let execution = |name: &str| CallExecution {
+        group: (name.into(), 1),
+        store: (2, 3),
+        generation: 1,
+        activation: 4,
+        assembly: [5; 32],
+    };
+    let stamp = OwnerStamp {
+        source: execution("hub"),
+        class: CallScope {
+            class_name: "repos".into(),
+            tag: [1, 2, 3, 4, 5],
+            fence: b"f".to_vec(),
+            incarnation: 1,
+        },
+        birth: format!("c{}", "b".repeat(40)),
+        slot: 0,
+        catalog: [6; 16],
+    };
+    let call = |sequence| {
+        HostCommand::ChildCall(ChildCall {
+            ticket: ticket(sequence),
+            stamp: stamp.clone(),
+            target: execution("g"),
+            template: None,
+            row: 1,
+            end_ns: u64::MAX,
+            arg: b"ab".to_vec(),
+        })
+    };
+    let pin = ticket(1);
+    let commands = [
+        HostCommand::PinOwned(pin, stamp.clone(), u64::MAX),
+        call(2),
+        HostCommand::CallCancel(ticket(2)),
+        HostCommand::FinishOwned(pin, false),
+    ];
+    let mut frames = Vec::new();
+    for command in &commands {
+        session::write_frame(&mut frames, command).unwrap();
+    }
+    let replies = [
+        HostReply::OwnedPin(pin, PinResult::Live(None)),
+        HostReply::OwnedClosing(pin),
+        HostReply::CallAnswer(ticket(2), vec![24]),
+        HostReply::OwnedFinished(pin, false),
+    ];
+    let mut reply = Vec::new();
+    for answer in &replies {
+        session::write_frame(&mut reply, answer).unwrap();
+    }
+    let octal: String = reply.iter().map(|b| format!("\\{b:03o}")).collect();
+    let script = format!(
+        "head -c {} <&4 > received\nprintf '{octal}' >&4",
+        frames.len()
+    );
+    let mut rig = rig(&[&script]);
+    rig.bind();
+    rig.ask(launch(0, Mode::Serving(1, serve(1, None))));
+    let mut events = Vec::new();
+    for command in commands {
+        events.extend(rig.ask(Request::Command(target.clone(), command)));
+    }
+    if !ended(&events, &target) {
+        events.extend(rig.until(|events| ended(events, &target)));
+    }
+    assert_eq!(fs::read(rig.work().join("received")).unwrap(), frames);
+    let placed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Placed(c, r) if *c == target => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placed, replies);
+    assert_eq!(
+        rig.ask(Request::Command(target.clone(), call(3))),
+        [Event::Placed(
+            target,
+            HostReply::CallAnswer(ticket(3), vec![5])
+        )]
+    );
+}
+
 #[test]
 fn unavailable_fork_holder_preserves_each_attempt() {
     let mut rig = rig(&[]);

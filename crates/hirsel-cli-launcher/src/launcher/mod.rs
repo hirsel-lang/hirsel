@@ -780,15 +780,13 @@ impl<I: Images> Launcher<I> {
             self.emit(Event::Placed(child, reply));
             return;
         }
-        match command {
-            HostCommand::HubCall(call) => return self.forward_hub(child, command, call),
-            HostCommand::CallCancel(ticket) => return self.cancel_hub(&child, *ticket),
-            // G-122 Cut 1: no host ledger admits a ChildCall yet, so refuse before dispatch.
-            HostCommand::ChildCall(call) => {
-                let refusal = HostReply::CallAnswer(call.ticket, vec![4]);
-                return self.emit(Event::Placed(child, refusal));
-            }
-            _ => (),
+        // A Hub's 09 call and an owning Hub's 27 share one ticket ledger, so each answer,
+        // cancel and exit reaches the call it belongs to.
+        if let Some(ask) = hub_calls::Ask::of(command) {
+            return self.forward_hub(child, command, ask);
+        }
+        if let HostCommand::CallCancel(ticket) = command {
+            return self.cancel_hub(&child, *ticket);
         }
         let cutover = matches!(command, HostCommand::Cutover(..));
         if cutover && !self.route_cut(&child, command) {
