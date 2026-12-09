@@ -1,0 +1,743 @@
+// S3-FIFO boundary-pair laws and deterministic trace differential oracles
+// for both RAM `TieredCache` and NVMe `PackCacheIndex` (STORE-SPEC §13.2,
+// SOSP '23 Algorithm 1: move-to-main threshold = 2 hits / `frequency > 1`,
+// frequency reset to 0 on small->main promotion, bounded ghost list).
+
+type S3Model {
+    small: List[u64],
+    main: List[u64],
+    ghosts: List[(u64, u64)],
+    ghost_serials: Map[u64, u64],
+    ghost_next: u64,
+    ghost_limit: u64,
+    freq: Map[u64, u8],
+    sizes: Map[u64, u64],
+    pinned: List[u64],
+    used: u64,
+    small_bytes: u64,
+    overlap_bytes: u64,
+    capacity: u64,
+    small_limit: u64
+}
+
+fn s3_model_new(capacity: u64, small_limit: u64, ghost_limit: u64) -> S3Model {
+    S3Model(
+        small: list.new(),
+        main: list.new(),
+        ghosts: list.new(),
+        ghost_serials: map.new(),
+        ghost_next: 1,
+        ghost_limit: ghost_limit,
+        freq: map.new(),
+        sizes: map.new(),
+        pinned: list.new(),
+        used: 0,
+        small_bytes: 0,
+        overlap_bytes: 0,
+        capacity: capacity,
+        small_limit: small_limit,
+    )
+}
+
+fn s3_list_pop_front[T: plain](mut q: List[T]) -> T {
+    let head = q[0]
+    let rest = list.len(q) - 1
+    if rest != 0 {
+        list.copy_within(mut q, 1, 0, rest)
+    }
+    list.truncate(mut q, rest)
+    head
+}
+
+fn s3_model_ghost(mut m: S3Model, key: u64) {
+    if m.ghost_limit == 0 {
+        return
+    }
+    if list.len(m.ghosts) == m.ghost_limit {
+        let (old_key, earlier) = s3_list_pop_front(mut m.ghosts)
+        let current = match map.get(m.ghost_serials, old_key) {
+            Some(mark) => mark == earlier,
+            None => false,
+        }
+        if current {
+            let _ = map.remove(mut m.ghost_serials, old_key)
+        }
+    }
+    let serial = m.ghost_next
+    m.ghost_next += 1
+    map.insert(mut m.ghost_serials, key, serial)
+    list.push(mut m.ghosts, (key, serial))
+}
+
+fn s3_model_touch(mut m: S3Model, key: u64) {
+    let _ = map.update(
+        mut m.freq,
+        key,
+        fn(mut f: u8) {
+            if f < 3 {
+                f += 1
+            }
+        },
+    )
+}
+
+// One canonical S3-FIFO step (SOSP '23 Algorithm 1). When `skip_pinned` is true
+// (NVMe), pinned keys stay in their queue; when false (RAM), evicted keys in
+// `pinned` move to `overlap_bytes`. Returns (progressed, evicted_one).
+fn s3_model_step(mut m: S3Model, skip_pinned: bool) -> (bool, bool) {
+    let has_small = list.len(m.small) != 0
+    let has_main = list.len(m.main) != 0
+    if !has_small && !has_main {
+        return (false, false)
+    }
+    let from_small = has_small && (m.small_bytes > m.small_limit || !has_main)
+    let key = if from_small {
+        s3_list_pop_front(mut m.small)
+    } else {
+        s3_list_pop_front(mut m.main)
+    }
+    let size = match map.get(m.sizes, key) {
+        Some(v) => clone(v),
+        None => 0u64,
+    }
+    let f = match map.get(m.freq, key) {
+        Some(v) => clone(v),
+        None => 0u8,
+    }
+    let is_pinned = list.contains(m.pinned, key)
+    if skip_pinned && is_pinned {
+        if from_small {
+            list.push(mut m.small, key)
+        } else {
+            list.push(mut m.main, key)
+        }
+        return (true, false)
+    }
+    if (from_small && f > 1) || (!from_small && f != 0) {
+        if from_small {
+            m.small_bytes -= size
+            map.insert(mut m.freq, key, 0u8)
+        } else {
+            map.insert(mut m.freq, key, f - 1u8)
+        }
+        list.push(mut m.main, key)
+        return (true, false)
+    }
+    let _ = map.remove(mut m.freq, key)
+    let _ = map.remove(mut m.sizes, key)
+    m.used -= size
+    if from_small {
+        m.small_bytes -= size
+        s3_model_ghost(mut m, key)
+    }
+    if !skip_pinned && is_pinned {
+        m.overlap_bytes += size
+    }
+    (true, true)
+}
+
+fn s3_model_ram_admit(mut m: S3Model, key: u64, size: u64) {
+    if map.contains(m.sizes, key) {
+        return
+    }
+    let limit = 4 * (list.len(m.small) + list.len(m.main)) + 1
+    let mut left = limit
+    while left != 0 limit limit {
+        left -= 1
+        let available = m.capacity - m.overlap_bytes - m.used
+        if available >= size {
+            break
+        }
+        let (progressed, _) = s3_model_step(mut m, false)
+        if !progressed {
+            break
+        }
+    }
+    if m.capacity - m.overlap_bytes - m.used < size {
+        return
+    }
+    if map.contains(m.ghost_serials, key) {
+        let _ = map.remove(mut m.ghost_serials, key)
+        list.push(mut m.main, key)
+    } else {
+        m.small_bytes += size
+        list.push(mut m.small, key)
+    }
+    m.used += size
+    map.insert(mut m.sizes, key, size)
+    map.insert(mut m.freq, key, 0u8)
+}
+
+fn s3_model_nvme_evict(mut m: S3Model) -> bool {
+    let rounds = 4 * (list.len(m.small) + list.len(m.main)) + 1
+    let mut left = rounds
+    while left != 0 limit rounds {
+        left -= 1
+        let (progressed, evicted) = s3_model_step(mut m, true)
+        if evicted {
+            return true
+        }
+        if !progressed {
+            return false
+        }
+    }
+    false
+}
+
+fn s3_model_nvme_admit(mut m: S3Model, key: u64, size: u64) -> bool {
+    if map.contains(m.sizes, key) {
+        return true
+    }
+    if size > m.capacity {
+        return false
+    }
+    let available = m.capacity - size
+    let files = map.len(m.sizes) + 1
+    while m.used > available limit files {
+        if !s3_model_nvme_evict(mut m) {
+            return false
+        }
+    }
+    if map.contains(m.ghost_serials, key) {
+        let _ = map.remove(mut m.ghost_serials, key)
+        list.push(mut m.main, key)
+    } else {
+        m.small_bytes += size
+        list.push(mut m.small, key)
+    }
+    m.used += size
+    map.insert(mut m.sizes, key, size)
+    map.insert(mut m.freq, key, 0u8)
+    true
+}
+
+fn s3_lcg(seed: u64) -> u64 {
+    let a = seed ^ (seed << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+fn s3_ram_key(stamp: u64) -> pager.TieredCacheKey {
+    pager.tiered_cache_key(format.tiered_frame_id(l70_cache_target(stamp)))
+}
+
+fn s3_nvme_key(id: u64) -> pager.PackCacheKey {
+    let item = pages.HistoryRef(seq: id + 1, epoch: 1, len: 65536, digest: id + 100)
+    pager.pack_cache_key(item, 0, item.len)
+}
+
+fn s3_ram_assert_eq(
+    cache: pager.TieredCache,
+    model: S3Model,
+    keys: u64,
+    step: u64,
+) -> Result[(), Error] {
+    if cache.cached_bytes != model.used
+        || cache.small_bytes != model.small_bytes
+        || cache.overlap_bytes != model.overlap_bytes
+        || pager.tiered_fifo_len(cache.small) != list.len(model.small)
+        || pager.tiered_fifo_len(cache.main) != list.len(model.main) {
+        fail("S3-FIFO RAM oracle mismatch at step \(step)")
+    }
+    for k in 0u64 .. keys {
+        let rk = s3_ram_key(k + 1)
+        if map.contains(cache.entries, rk) != map.contains(model.sizes, k) {
+            fail("S3-FIFO RAM resident mismatch for key \(k) at step \(step)")
+        }
+        if map.contains(cache.ghost_numbers, rk) != map.contains(model.ghost_serials, k) {
+            fail("S3-FIFO RAM ghost mismatch for key \(k) at step \(step)")
+        }
+    }
+    Ok(())
+}
+
+fn s3_nvme_assert_eq(
+    index: pager.PackCacheIndex,
+    model: S3Model,
+    keys: u64,
+    step: u64,
+) -> Result[(), Error] {
+    if pager.pack_cache_used(index) != model.used
+        || index.small_bytes != model.small_bytes
+        || pager.tiered_fifo_len(index.small) != list.len(model.small)
+        || pager.tiered_fifo_len(index.main) != list.len(model.main) {
+        fail("S3-FIFO NVMe oracle mismatch at step \(step)")
+    }
+    for k in 0u64 .. keys {
+        let nk = s3_nvme_key(k)
+        let resident = pager.pack_cache_bytes(index, nk) != None
+        if resident != map.contains(model.sizes, k) {
+            fail("S3-FIFO NVMe resident mismatch for key \(k) at step \(step)")
+        }
+        if map.contains(index.ghost_numbers, nk) != map.contains(model.ghost_serials, k) {
+            fail("S3-FIFO NVMe ghost mismatch for key \(k) at step \(step)")
+        }
+    }
+    Ok(())
+}
+
+// Exact S3-FIFO boundary pairs on RAM `TieredCache`:
+// 1. 0 hits (1 read) -> evicted to ghost
+// 2. 1 hit (2 reads, freq == 1) -> evicted to ghost (below move-to-main threshold 2)
+// 3. 2 hits (3 reads, freq == 2) -> promoted to main with frequency reset to 0
+// 4. promoted entry with 0 main hits -> evicted on first main pass
+// 5. promoted entry with 1 main hit -> survives one pass then evicts
+// 6. ghost_limit is bounded (not runaway shared / 24)
+@test
+fn test_s3fifo_ram_boundaries() -> Result[(), Error] {
+    let unit = pager.tiered_frame_charge(l70_cache_frame(1))
+    let shared = 10 * unit
+    let k1 = s3_ram_key(1)
+    let k2 = s3_ram_key(2)
+
+    // Bounded ghost_limit at 256 MiB (must not allow millions of uncharged ghosts).
+    {
+        let big = pager.new_tiered_cache(268435456)
+        if big.ghost_limit == 0 || big.ghost_limit > 4096 {
+            fail("RAM boundary 6: ghost_limit at 256 MiB must be bounded (got \(big.ghost_limit))")
+        }
+    }
+
+    // 0 hits -> evicted to ghost.
+    {
+        let mut cache = pager.new_tiered_cache(shared)
+        pager.tiered_cache_admit(mut cache, l70_cache_frame(1))
+        pager.tiered_cache_admit(mut cache, l70_cache_frame(2))
+        let _ = failure_result_from_rep(types.capacity(pager.tiered_cache_evict(mut cache)))?
+        if map.contains(cache.entries, k1)
+            || !map.contains(cache.ghost_numbers, k1)
+            || !map.contains(cache.entries, k2)
+            || pager.tiered_fifo_len(cache.small) != 1
+            || pager.tiered_fifo_len(cache.main) != 0 {
+            fail("RAM boundary 1: 0-hit entry must evict to ghost")
+        }
+    }
+
+    // 1 hit (freq == 1) -> evicted to ghost (threshold is > 1).
+    {
+        let mut cache = pager.new_tiered_cache(shared)
+        pager.tiered_cache_admit(mut cache, l70_cache_frame(1))
+        let _ = failure_result_from_rep(pager.tiered_cache_lookup(
+            mut cache,
+            "p-7",
+            l70_cache_target(1),
+        ))?
+        pager.tiered_cache_admit(mut cache, l70_cache_frame(2))
+        let _ = failure_result_from_rep(types.capacity(pager.tiered_cache_evict(mut cache)))?
+        if map.contains(cache.entries, k1)
+            || !map.contains(cache.ghost_numbers, k1)
+            || pager.tiered_fifo_len(cache.small) != 1
+            || pager.tiered_fifo_len(cache.main) != 0 {
+            fail("RAM boundary 2: 1-hit entry (freq == 1) must evict to ghost")
+        }
+    }
+
+    // 2 hits (freq == 2) -> promoted to main;
+    // then 0 main hits -> evicted on first main pass (frequency reset to 0 on promote).
+    {
+        let mut cache = pager.new_tiered_cache(shared)
+        pager.tiered_cache_admit(mut cache, l70_cache_frame(1))
+        for _ in 0u64 .. 2 {
+            let Some(
+                _,
+            ) = failure_result_from_rep(pager.tiered_cache_lookup(
+                mut cache,
+                "p-7",
+                l70_cache_target(1),
+            ))? else {
+                fail("RAM boundary 3: expected hit on frame 1")
+            }
+        }
+        pager.tiered_cache_admit(mut cache, l70_cache_frame(2))
+        let _ = failure_result_from_rep(types.capacity(pager.tiered_cache_evict(mut cache)))?
+        if !map.contains(cache.entries, k1)
+            || map.contains(cache.ghost_numbers, k1)
+            || pager.tiered_fifo_len(cache.main) != 1
+            || pager.tiered_fifo_len(cache.small) != 1
+            || cache.small_bytes != unit {
+            fail("RAM boundary 3: 2-hit entry must promote from small to main")
+        }
+        // First main pass with 0 main hits must evict k1 immediately.
+        let _ = failure_result_from_rep(types.capacity(pager.tiered_cache_evict(mut cache)))?
+        if map.contains(cache.entries, k1)
+            || map.contains(cache.ghost_numbers, k1)
+            || pager.tiered_fifo_len(cache.main) != 0
+            || cache.cached_bytes != unit {
+            fail("RAM boundary 4: promoted entry with 0 main hits must evict on first main pass")
+        }
+    }
+
+    // Promoted entry with 1 main hit -> survives one pass then evicts.
+    {
+        let mut cache = pager.new_tiered_cache(shared)
+        pager.tiered_cache_admit(mut cache, l70_cache_frame(1))
+        for _ in 0u64 .. 2 {
+            let _ = failure_result_from_rep(pager.tiered_cache_lookup(
+                mut cache,
+                "p-7",
+                l70_cache_target(1),
+            ))?
+        }
+        pager.tiered_cache_admit(mut cache, l70_cache_frame(2))
+        let _ = failure_result_from_rep(types.capacity(pager.tiered_cache_evict(mut cache)))?
+        let Some(
+            _,
+        ) = failure_result_from_rep(pager.tiered_cache_lookup(
+            mut cache,
+            "p-7",
+            l70_cache_target(1),
+        ))? else {
+            fail("RAM boundary 5: expected hit on promoted frame 1")
+        }
+        let _ = failure_result_from_rep(types.capacity(pager.tiered_cache_evict(mut cache)))?
+        if !map.contains(cache.entries, k1)
+            || pager.tiered_fifo_len(cache.main) != 1
+            || cache.cached_bytes != 2 * unit {
+            fail("RAM boundary 5: promoted entry with 1 main hit must survive one main pass")
+        }
+        let _ = failure_result_from_rep(types.capacity(pager.tiered_cache_evict(mut cache)))?
+        if map.contains(cache.entries, k1)
+            || pager.tiered_fifo_len(cache.main) != 0
+            || cache.cached_bytes != unit {
+            fail("RAM boundary 5: promoted entry must evict on second main pass")
+        }
+    }
+    Ok(())
+}
+
+// Exact S3-FIFO boundary pairs on NVMe `PackCacheIndex`:
+// 1. 0 hits -> evicted to ghost
+// 2. 1 hit (freq == 1) -> evicted to ghost (below move-to-main threshold 2)
+// 3. 2 hits (freq == 2) -> promoted to main with frequency reset to 0
+// 4. promoted entry with 0 main hits -> evicted on first main pass before peer
+// 5. promoted entry with 1 main hit -> survives one pass then evicts
+@test
+fn test_s3fifo_nvme_boundaries(d: Dir) -> Result[(), Error] waits {
+    let unit = 1000u64
+    let capacity = 10 * unit
+    let k1 = s3_nvme_key(1)
+    let k2 = s3_nvme_key(2)
+    let k3 = s3_nvme_key(3)
+
+    // 0 hits -> evicted to ghost.
+    {
+        let mut index = pager
+            .pack_cache_index(pager.ObjectsCache(
+            dir: disk_test_directory(d),
+            capacity_bytes: capacity,
+            warmup_budget_bytes: 0,
+        ))
+        failure_result_from_rep(pager.pack_cache_published(mut index, k1, unit))?
+        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
+        let evicted = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        if !evicted
+            || pager.pack_cache_bytes(index, k1) != None
+            || !map.contains(index.ghost_numbers, k1)
+            || pager.pack_cache_bytes(index, k2) != Some(unit)
+            || pager.tiered_fifo_len(index.small) != 1
+            || pager.tiered_fifo_len(index.main) != 0 {
+            fail("NVMe boundary 1: 0-hit entry must evict to ghost")
+        }
+    }
+
+    // 1 hit (freq == 1) -> evicted to ghost.
+    {
+        let mut index = pager
+            .pack_cache_index(pager.ObjectsCache(
+            dir: disk_test_directory(d),
+            capacity_bytes: capacity,
+            warmup_budget_bytes: 0,
+        ))
+        failure_result_from_rep(pager.pack_cache_published(mut index, k1, unit))?
+        pager.pack_cache_touch(mut index, k1)
+        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
+        let evicted = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        if !evicted
+            || pager.pack_cache_bytes(index, k1) != None
+            || !map.contains(index.ghost_numbers, k1)
+            || pager.pack_cache_bytes(index, k2) != Some(unit)
+            || pager.tiered_fifo_len(index.small) != 1
+            || pager.tiered_fifo_len(index.main) != 0 {
+            fail("NVMe boundary 2: 1-hit entry (freq == 1) must evict to ghost")
+        }
+    }
+
+    // 2 hits (freq == 2) -> promoted to main;
+    // then 0 main hits -> evicted on first main pass before a ghost-admitted peer.
+    {
+        let mut index = pager
+            .pack_cache_index(pager.ObjectsCache(
+            dir: disk_test_directory(d),
+            capacity_bytes: capacity,
+            warmup_budget_bytes: 0,
+        ))
+        failure_result_from_rep(pager.pack_cache_published(mut index, k1, unit))?
+        pager.pack_cache_touch(mut index, k1)
+        pager.pack_cache_touch(mut index, k1)
+        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
+        failure_result_from_rep(pager.pack_cache_published(mut index, k3, unit))?
+        let evicted = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        if !evicted
+            || pager.pack_cache_bytes(index, k1) != Some(unit)
+            || map.contains(index.ghost_numbers, k1)
+            || pager.pack_cache_bytes(index, k2) != None
+            || !map.contains(index.ghost_numbers, k2)
+            || pager.tiered_fifo_len(index.main) != 1
+            || pager.tiered_fifo_len(index.small) != 1 {
+            fail("NVMe boundary 3: 2-hit entry must promote from small to main")
+        }
+        // Re-admit ghost k2 into main behind k1: main = [k1, k2], small = [k3].
+        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
+        let evicted_main = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        if !evicted_main
+            || pager.pack_cache_bytes(index, k1) != None
+            || map.contains(index.ghost_numbers, k1)
+            || pager.pack_cache_bytes(index, k2) != Some(unit)
+            || pager.tiered_fifo_len(index.main) != 1 {
+            fail("NVMe boundary 4: promoted entry with 0 main hits must evict on first main pass")
+        }
+    }
+
+    // Promoted entry with 1 main hit -> survives one pass (peer k2 evicts first), then evicts.
+    {
+        let mut index = pager
+            .pack_cache_index(pager.ObjectsCache(
+            dir: disk_test_directory(d),
+            capacity_bytes: capacity,
+            warmup_budget_bytes: 0,
+        ))
+        failure_result_from_rep(pager.pack_cache_published(mut index, k1, unit))?
+        pager.pack_cache_touch(mut index, k1)
+        pager.pack_cache_touch(mut index, k1)
+        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
+        failure_result_from_rep(pager.pack_cache_published(mut index, k3, unit))?
+        let _ = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        failure_result_from_rep(pager.pack_cache_published(mut index, k2, unit))?
+        pager.pack_cache_touch(mut index, k1)
+        let first = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        if !first
+            || pager.pack_cache_bytes(index, k1) != Some(unit)
+            || pager.pack_cache_bytes(index, k2) != None
+            || pager.tiered_fifo_len(index.main) != 1 {
+            fail("NVMe boundary 5: promoted entry with 1 main hit must survive one main pass")
+        }
+        let second = failure_result_from_rep(pager.pack_cache_evict(mut index))?
+        if !second
+            || pager.pack_cache_bytes(index, k1) != None
+            || pager.tiered_fifo_len(index.main) != 0 {
+            fail("NVMe boundary 5: promoted entry must evict on second main pass")
+        }
+    }
+    Ok(())
+}
+
+// Deterministic trace differential oracle for RAM `TieredCache` (250 seeded ops):
+// mixes 1-hit scans, 2-hit promotions, hot hits, ghost re-admissions, overlap
+// pins, and tight byte-budget evictions against the canonical S3-FIFO model.
+@test
+fn test_s3fifo_ram_differential_oracle() -> Result[(), Error] {
+    let unit = pager.tiered_frame_charge(l70_cache_frame(1))
+    let shared = 8 * unit
+    let keys = 24u64
+    let mut cache = pager.new_tiered_cache(shared)
+    let expected_ghost_limit = shared / 4096
+    if cache.ghost_limit != expected_ghost_limit {
+        fail("S3-FIFO RAM oracle: unexpected ghost_limit \(cache.ghost_limit)")
+    }
+    let mut model = s3_model_new(shared, shared / 10, expected_ghost_limit)
+    let mut held_pins: List[Arc[format.TieredFrame]] = list.new()
+    let mut seed = 0x53334649464f0001u64
+
+    for step in 0u64 .. 250 {
+        seed = s3_lcg(seed)
+        let action = (seed >> 32) % 10
+        seed = s3_lcg(seed)
+        let raw_k = (seed >> 32) % keys
+        if action < 2 {
+            // 1-hit scan key from cold band [12..24).
+            let k = 12 + (raw_k % 12)
+            pager.tiered_cache_admit(mut cache, l70_cache_frame(k + 1))
+            s3_model_ram_admit(mut model, k, unit)
+        } else if action < 5 {
+            // Promotion candidate from warm band [0..12): admit + 2 hits.
+            let k = raw_k % 12
+            if !map.contains(cache.entries, s3_ram_key(k + 1)) {
+                pager.tiered_cache_admit(mut cache, l70_cache_frame(k + 1))
+                s3_model_ram_admit(mut model, k, unit)
+            }
+            for _ in 0u64 .. 2 {
+                let _ = failure_result_from_rep(pager.tiered_cache_lookup(
+                    mut cache,
+                    "p-7",
+                    l70_cache_target(k + 1),
+                ))?
+                s3_model_touch(mut model, k)
+            }
+        } else if action < 7 {
+            // Single lookup on warm band (tests freq == 1 in small and main hits).
+            let k = raw_k % 12
+            let _ = failure_result_from_rep(pager.tiered_cache_lookup(
+                mut cache,
+                "p-7",
+                l70_cache_target(k + 1),
+            ))?
+            s3_model_touch(mut model, k)
+        } else if action == 7 {
+            // Re-admit a ghost key if one exists, otherwise admit raw_k.
+            let mut target_k = raw_k
+            for probe in 0u64 .. keys {
+                if map.contains(model.ghost_serials, probe) {
+                    target_k = probe
+                    break
+                }
+            }
+            pager.tiered_cache_admit(mut cache, l70_cache_frame(target_k + 1))
+            s3_model_ram_admit(mut model, target_k, unit)
+        } else if action == 8 {
+            // Pin a resident frame via Arc share (overlap on eviction) when < 2 pins held.
+            if list.len(held_pins) < 2 {
+                let k = raw_k % 12
+                let found = failure_result_from_rep(pager.tiered_cache_lookup(
+                    mut cache,
+                    "p-7",
+                    l70_cache_target(k + 1),
+                ))?
+                s3_model_touch(mut model, k)
+                if let Some(take frame) = found {
+                    list.push(mut held_pins, take frame)
+                    if !list.contains(model.pinned, k) {
+                        list.push(mut model.pinned, k)
+                    }
+                }
+            } else {
+                list.clear(mut held_pins)
+                pager.tiered_cache_refresh_overlap(mut cache)
+                list.clear(mut model.pinned)
+                model.overlap_bytes = 0
+            }
+        } else {
+            // Release all overlap pins.
+            list.clear(mut held_pins)
+            pager.tiered_cache_refresh_overlap(mut cache)
+            list.clear(mut model.pinned)
+            model.overlap_bytes = 0
+        }
+        s3_ram_assert_eq(cache, model, keys, step)?
+    }
+    list.clear(mut held_pins)
+    pager.tiered_cache_refresh_overlap(mut cache)
+    Ok(())
+}
+
+// Deterministic trace differential oracle for NVMe `PackCacheIndex` (250 seeded ops):
+// mixes 1-hit scans, 2-hit promotions, hot hits, ghost re-admissions, pins, and
+// variable-size byte-budget evictions against the canonical S3-FIFO model.
+@test
+fn test_s3fifo_nvme_differential_oracle(d: Dir) -> Result[(), Error] waits {
+    let unit = 1000u64
+    let capacity = 10 * unit
+    let keys = 24u64
+    let mut index = pager
+        .pack_cache_index(pager.ObjectsCache(
+        dir: disk_test_directory(d),
+        capacity_bytes: capacity,
+        warmup_budget_bytes: 0,
+    ))
+    let mut model = s3_model_new(capacity, capacity / 10, 4096)
+    let mut seed = 0x53334649464f0002u64
+
+    for step in 0u64 .. 250 {
+        seed = s3_lcg(seed)
+        let action = (seed >> 32) % 10
+        seed = s3_lcg(seed)
+        let raw_k = (seed >> 32) % keys
+        let size = if (raw_k % 3) == 0 {
+            2 * unit
+        } else {
+            unit
+        }
+        if action < 2 {
+            // 1-hit scan from cold band [12..24).
+            let k = 12 + (raw_k % 12)
+            let nk = s3_nvme_key(k)
+            if pager.pack_cache_bytes(index, nk) == None {
+                let fit = failure_result_from_rep(pager.pack_cache_make_room(mut index, size, 0))?
+                if fit {
+                    failure_result_from_rep(pager.pack_cache_published(mut index, nk, size))?
+                }
+                let model_fit = s3_model_nvme_admit(mut model, k, size)
+                if fit != model_fit {
+                    fail("S3-FIFO NVMe fit mismatch at step \(step)")
+                }
+            }
+        } else if action < 5 {
+            // Promotion candidate from warm band [0..12): publish + 2 touches.
+            let k = raw_k % 12
+            let nk = s3_nvme_key(k)
+            if pager.pack_cache_bytes(index, nk) == None {
+                let fit = failure_result_from_rep(pager.pack_cache_make_room(mut index, size, 0))?
+                if fit {
+                    failure_result_from_rep(pager.pack_cache_published(mut index, nk, size))?
+                }
+                let model_fit = s3_model_nvme_admit(mut model, k, size)
+                if fit != model_fit {
+                    fail("S3-FIFO NVMe fit mismatch at step \(step)")
+                }
+            }
+            pager.pack_cache_touch(mut index, nk)
+            pager.pack_cache_touch(mut index, nk)
+            s3_model_touch(mut model, k)
+            s3_model_touch(mut model, k)
+        } else if action < 7 {
+            // Single touch on warm band.
+            let k = raw_k % 12
+            pager.pack_cache_touch(mut index, s3_nvme_key(k))
+            s3_model_touch(mut model, k)
+        } else if action == 7 {
+            // Re-admit a ghost key if present.
+            let mut target_k = raw_k
+            for probe in 0u64 .. keys {
+                if map.contains(model.ghost_serials, probe) {
+                    target_k = probe
+                    break
+                }
+            }
+            let nk = s3_nvme_key(target_k)
+            let gsize = if (target_k % 3) == 0 {
+                2 * unit
+            } else {
+                unit
+            }
+            if pager.pack_cache_bytes(index, nk) == None {
+                let fit = failure_result_from_rep(pager.pack_cache_make_room(mut index, gsize, 0))?
+                if fit {
+                    failure_result_from_rep(pager.pack_cache_published(mut index, nk, gsize))?
+                }
+                let model_fit = s3_model_nvme_admit(mut model, target_k, gsize)
+                if fit != model_fit {
+                    fail("S3-FIFO NVMe ghost fit mismatch at step \(step)")
+                }
+            }
+        } else if action == 8 {
+            // Pin a resident key (keep at most 2 pins so evictions still make progress).
+            if list.len(model.pinned) < 2 {
+                let k = raw_k % 12
+                let nk = s3_nvme_key(k)
+                if pager.pack_cache_bytes(index, nk) != None {
+                    pager.pack_cache_pin(mut index, nk)
+                    if !list.contains(model.pinned, k) {
+                        list.push(mut model.pinned, k)
+                    }
+                }
+            } else {
+                pager.pack_cache_unpin_all(mut index)
+                list.clear(mut model.pinned)
+            }
+        } else {
+            pager.pack_cache_unpin_all(mut index)
+            list.clear(mut model.pinned)
+        }
+        s3_nvme_assert_eq(index, model, keys, step)?
+    }
+    Ok(())
+}
