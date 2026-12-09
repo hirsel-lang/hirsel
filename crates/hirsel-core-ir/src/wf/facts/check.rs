@@ -269,7 +269,7 @@ impl<'a> Analysis<'a> {
         if st.val.canon(val) == Term::Const(0) {
             return Ok(());
         }
-        let c_pl = carrier_prefix(&self.addr_pl[address.index()]);
+        let c_pl = carrier_prefix(&self.exact_pl[address.index()]);
         let ok = self
             .carrier_bounds(st, &c_pl)
             .any(|bound| st.val.proves_le(val, bound));
@@ -371,7 +371,7 @@ impl<'a> Analysis<'a> {
                         )
                     });
                 }
-                let from_pl = &self.addr_pl[from.index()];
+                let from_pl = &self.exact_pl[from.index()];
                 let ok = st
                     .mem
                     .carrier_words
@@ -628,8 +628,8 @@ impl<'a> Analysis<'a> {
                 steps: Vec::new(),
                 cut: false,
             },
-            AddressBase::Address(x) => self.case_pl[x.index()].clone(),
-            AddressBase::Value(v) => base_value_pl(self.b, self.ats, v, &self.case_pl),
+            AddressBase::Address(x) => self.exact_pl[x.index()].clone(),
+            AddressBase::Value(v) => base_value_pl(self.b, self.ats, v, &self.exact_pl),
         };
         let counted_start = match info.base {
             AddressBase::Address(x) => self.ats[x.index()].counted.len(),

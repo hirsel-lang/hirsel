@@ -23,38 +23,37 @@ impl Analysis<'_> {
         ranged: bool,
     ) {
         let w_pl = &self.addr_pl[written.index()];
-        let w_priv = self.is_private(w_pl);
-        let w_direct = self.is_direct_slot_or_param(w_pl);
         let w_ty = self.b.addresses[written.index()].ty;
 
-        // Kill `cases` and `case_vals`, keyed by exact elements.
-        let w_case = if ranged {
+        // Kill must-facts (`cases`, `case_vals`, `carrier_words`, `pending_grow`),
+        // keyed by exact elements unless the write spans a range of elements/bytes.
+        let w_exact = if ranged {
             w_pl
         } else {
-            &self.case_pl[written.index()]
+            &self.exact_pl[written.index()]
         };
-        let (wc_priv, wc_direct) = (
-            self.is_private(w_case),
-            self.is_direct_slot_or_param(w_case),
+        let (we_priv, we_direct) = (
+            self.is_private(w_exact),
+            self.is_direct_slot_or_param(w_exact),
         );
         let kills_variant = |p: &Pl, var_ty: TypeId| -> bool {
-            if w_case.root == p.root {
-                if !overlap(w_case, p) {
+            if w_exact.root == p.root {
+                if !overlap(w_exact, p) {
                     return false;
                 }
                 // Clause 1: a write strictly below `p` (into a `CaseField` of `p`) does not kill `Case(p, k)`.
-                if is_strictly_below_variant(w_case, p) {
+                if is_strictly_below_variant(w_exact, p) {
                     return false;
                 }
                 return true;
             }
-            if overlap(w_case, p) {
+            if overlap(w_exact, p) {
                 return true;
             }
             // Clause 3: different root. Distinct direct local slots and entry
             // address parameters do not share memory, nor does any private slot
             // share memory with a different root.
-            if wc_priv || self.is_private(p) || (wc_direct && self.is_direct_slot_or_param(p)) {
+            if we_priv || self.is_private(p) || (we_direct && self.is_direct_slot_or_param(p)) {
                 return false;
             }
             match write_kind {
@@ -88,19 +87,20 @@ impl Analysis<'_> {
             if inside_carrier_storage(c_pl) {
                 return false;
             }
-            if w_pl.root == c_pl.root {
-                if !overlap(w_pl, c_pl) {
+            if w_exact.root == c_pl.root {
+                if !overlap(w_exact, c_pl) {
                     return false;
                 }
-                if is_strictly_below_carrier(w_pl, c_pl, word) {
+                if is_strictly_below_carrier(w_exact, c_pl, word) {
                     return false;
                 }
                 return true;
             }
-            if overlap(w_pl, c_pl) {
+            if overlap(w_exact, c_pl) {
                 return true;
             }
-            if w_priv || self.is_private(c_pl) || (w_direct && self.is_direct_slot_or_param(c_pl)) {
+            if we_priv || self.is_private(c_pl) || (we_direct && self.is_direct_slot_or_param(c_pl))
+            {
                 return false;
             }
             match write_kind {

@@ -115,17 +115,23 @@ impl MemFacts {
         changed
     }
 
-    fn forget_val(&mut self, v: u32) {
-        self.case_vals.remove(&v);
-        self.pending_grow.remove(&v);
+    fn forget_val(&mut self, slots_len: usize, v: u32) {
+        self.cases
+            .retain(|pl, _| !pl_mentions_val(pl, slots_len, v));
+        self.case_vals
+            .retain(|&cv, (pl, _)| cv != v && !pl_mentions_val(pl, slots_len, v));
         let tv = Term::Val(v);
-        self.pending_grow.retain(|_, (_, cap)| *cap != tv);
+        self.pending_grow
+            .retain(|&gv, (pl, cap)| gv != v && *cap != tv && !pl_mentions_val(pl, slots_len, v));
         for o in self.static_carriers.values_mut() {
             if o.grown == Some(v) {
                 o.grown = None;
             }
         }
-        self.carrier_words.retain(|_, vs| {
+        self.carrier_words.retain(|(pl, _), vs| {
+            if pl_mentions_val(pl, slots_len, v) {
+                return false;
+            }
             vs.remove(&tv);
             !vs.is_empty()
         });
@@ -135,7 +141,7 @@ impl MemFacts {
         });
     }
 
-    fn project_params(&mut self, pairs: &[(u32, u32)]) {
+    fn project_params(&mut self, slots_len: usize, vals_len: usize, pairs: &[(u32, u32)]) {
         if pairs.is_empty() {
             return;
         }
@@ -146,22 +152,71 @@ impl MemFacts {
             .collect();
         let snap = self.clone();
         for &p in &old_p {
-            self.forget_val(p);
+            self.forget_val(slots_len, p);
+        }
+        for (k, &val) in &snap.cases {
+            if let Some((k2, true)) = pl_map_params(k, slots_len, vals_len, pairs, &old_p) {
+                self.cases.insert(k2, val);
+            }
+        }
+        for (&v, (k, ty)) in &snap.case_vals {
+            let mapped_k = pl_map_params(k, slots_len, vals_len, pairs, &old_p);
+            if !old_p.contains(&v)
+                && !self.case_vals.contains_key(&v)
+                && let Some((k2, _)) = &mapped_k
+            {
+                self.case_vals.insert(v, (k2.clone(), *ty));
+            }
+            for &(a, p) in pairs {
+                if a == v
+                    && a != p
+                    && let Some((k2, _)) = &mapped_k
+                {
+                    self.case_vals.insert(p, (k2.clone(), *ty));
+                }
+            }
+        }
+        for ((k, cw), vs) in &snap.carrier_words {
+            let mut mapped_terms = BTreeSet::new();
+            for &t in vs {
+                match t {
+                    Term::Const(_) => {
+                        mapped_terms.insert(t);
+                    }
+                    Term::Val(x) => {
+                        if !old_p.contains(&x) {
+                            mapped_terms.insert(t);
+                        }
+                        for &(a, p) in pairs {
+                            if a == x && a != p {
+                                mapped_terms.insert(Term::Val(p));
+                            }
+                        }
+                    }
+                }
+            }
+            if !pl_mentions_any(k, slots_len, &old_p) {
+                for &(a, p) in pairs {
+                    if a != p && vs.contains(&Term::Val(a)) {
+                        self.carrier_words
+                            .entry((k.clone(), *cw))
+                            .or_default()
+                            .insert(Term::Val(p));
+                    }
+                }
+            }
+            if !mapped_terms.is_empty()
+                && let Some((k2, true)) = pl_map_params(k, slots_len, vals_len, pairs, &old_p)
+            {
+                self.carrier_words
+                    .entry((k2, *cw))
+                    .or_default()
+                    .extend(mapped_terms);
+            }
         }
         for &(a, p) in pairs {
             if a == p {
                 continue;
-            }
-            if let Some(cv) = snap.case_vals.get(&a) {
-                self.case_vals.insert(p, cv.clone());
-            }
-            for (k, vs) in &snap.carrier_words {
-                if vs.contains(&Term::Val(a)) {
-                    self.carrier_words
-                        .entry(k.clone())
-                        .or_default()
-                        .insert(Term::Val(p));
-                }
             }
             for (&s, vs) in &snap.slot_u64 {
                 if vs.contains(&Term::Val(a)) {
@@ -170,6 +225,63 @@ impl MemFacts {
             }
         }
     }
+}
+
+fn pl_mentions_val(pl: &Pl, slots_len: usize, v: u32) -> bool {
+    pl.root == slots_len + v as usize || pl.steps.iter().any(|&(k, x, _)| k == 8 && x == v)
+}
+
+fn pl_mentions_any(pl: &Pl, slots_len: usize, vals: &BTreeSet<u32>) -> bool {
+    (pl.root >= slots_len && vals.contains(&((pl.root - slots_len) as u32)))
+        || pl
+            .steps
+            .iter()
+            .any(|&(k, x, _)| k == 8 && vals.contains(&x))
+}
+
+fn pl_map_params(
+    pl: &Pl,
+    slots_len: usize,
+    vals_len: usize,
+    pairs: &[(u32, u32)],
+    old_p: &BTreeSet<u32>,
+) -> Option<(Pl, bool)> {
+    let map_val = |v: u32| -> Option<(u32, bool)> {
+        if let Some(&(_, p)) = pairs.iter().find(|&&(a, _)| a == v) {
+            Some((p, p != v))
+        } else if old_p.contains(&v) {
+            None
+        } else {
+            Some((v, false))
+        }
+    };
+    let mut changed = false;
+    let root = if pl.root >= slots_len && pl.root < slots_len + vals_len {
+        let v = (pl.root - slots_len) as u32;
+        let (nv, ch) = map_val(v)?;
+        changed |= ch;
+        slots_len + nv as usize
+    } else {
+        pl.root
+    };
+    let mut steps = Vec::with_capacity(pl.steps.len());
+    for &(k, a, b) in &pl.steps {
+        if k == 8 {
+            let (nv, ch) = map_val(a)?;
+            changed |= ch;
+            steps.push((8, nv, b));
+        } else {
+            steps.push((k, a, b));
+        }
+    }
+    Some((
+        Pl {
+            root,
+            steps,
+            cut: pl.cut,
+        },
+        changed,
+    ))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -496,7 +608,7 @@ fn apply_edge_params(b: &Body, edge: &Edge, st: &mut State) {
     let args = edge.args.get(&b.pools.values).unwrap_or_default();
     let pairs: Vec<(u32, u32)> = args.iter().zip(params).map(|(a, p)| (a.0, p.0)).collect();
     st.val.project_params(&pairs);
-    st.mem.project_params(&pairs);
+    st.mem.project_params(b.slots.len(), b.values.len(), &pairs);
 }
 
 fn needs_fact_verify(inst: &Inst) -> bool {

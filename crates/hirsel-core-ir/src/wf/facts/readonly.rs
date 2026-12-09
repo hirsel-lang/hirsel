@@ -10,6 +10,27 @@
 
 use super::*;
 
+/// Project an exact must-fact `Pl` (with `(8, v, 0)` / `(9, lo, hi)` index steps)
+/// back to the coarse `Pl` form that `static_carriers` stores.
+fn coarsen_pl(pl: &Pl) -> Pl {
+    let mut out = Pl {
+        root: pl.root,
+        steps: Vec::new(),
+        cut: false,
+    };
+    for &(k, a, b) in &pl.steps {
+        match k {
+            6 | 7 => enter(&mut out, a),
+            8 | 9 => out.cut = true,
+            _ if out.cut => {}
+            _ if out.steps.len() >= DEEP => out.cut = true,
+            _ => out.steps.push((k, a, b)),
+        }
+    }
+    out.cut |= pl.cut;
+    out
+}
+
 /// The storage of carrier `c` may be the storage of static carrier `t` or lie
 /// inside it: `c` is `t` or reached through `t`'s storage, or `c` is cut and may
 /// stand for `t`.
@@ -215,10 +236,11 @@ impl<'a> Analysis<'a> {
                     | StorageAccess::Byte { carrier, .. } => carrier,
                     StorageAccess::DirectMapGroups => return false,
                 };
+                let coarse = coarsen_pl(carrier);
                 st.mem.static_carriers.iter().any(|(t, taint)| {
                     // A carrier inside static storage has unknown words.
-                    let strict = taint.strict || t != carrier;
-                    may_reach(t, carrier) && (strict || !self.within_capacity(st, s, range))
+                    let strict = taint.strict || t != &coarse || coarse.cut;
+                    may_reach(t, &coarse) && (strict || !self.within_capacity(st, s, range))
                 })
             });
             need(!hit, || {

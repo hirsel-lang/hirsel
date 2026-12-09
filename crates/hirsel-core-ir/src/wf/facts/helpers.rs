@@ -37,7 +37,8 @@ pub(super) fn compute_addr_storage(
     m: &Module,
     b: &Body,
     ats: &[Walked],
-    addr_pl: &[Pl],
+    exact_pl: &[Pl],
+    init_consts: &[Option<u64>],
     recipes: &[RecipeRow],
     scratch: &Debit<'_>,
 ) -> Result<Vec<AddrStorage>, Error> {
@@ -73,8 +74,8 @@ pub(super) fn compute_addr_storage(
                 steps: Vec::new(),
                 cut: false,
             },
-            AddressBase::Address(x) => addr_pl[x.index()].clone(),
-            AddressBase::Value(v) => base_value_pl(b, ats, v, addr_pl),
+            AddressBase::Address(x) => exact_pl[x.index()].clone(),
+            AddressBase::Value(v) => base_value_pl(b, ats, v, exact_pl),
         };
         let counted_start = match info.base {
             AddressBase::Address(x) => ats[x.index()].counted.len(),
@@ -119,7 +120,7 @@ pub(super) fn compute_addr_storage(
                             ));
                     at = field_step_at(m, cur_at, f);
                     if !transparent {
-                        step(&mut pl, s);
+                        exact_step(&mut pl, s, Some(init_consts));
                     }
                 }
                 Step::CaseField { case, field: f } => {
@@ -130,19 +131,19 @@ pub(super) fn compute_addr_storage(
                         at = Some(places::field_at(m, &field.ty));
                     }
                     cur_carrier = None;
-                    step(&mut pl, s);
+                    exact_step(&mut pl, s, Some(init_consts));
                 }
                 Step::Element(_) => {
                     if let At::Array(e, _) = cur_at {
                         at = Some(places::field_at(m, &e));
                     }
                     cur_carrier = None;
-                    step(&mut pl, s);
+                    exact_step(&mut pl, s, Some(init_consts));
                 }
                 Step::Seq(_) => {
                     at = Some(places::stated(m, info.ty));
                     cur_carrier = None;
-                    step(&mut pl, s);
+                    exact_step(&mut pl, s, Some(init_consts));
                 }
                 Step::Index(idx) => {
                     let push_acc = |acc: StorageAccess, st_acc: &mut AddrStorage| {
@@ -203,7 +204,7 @@ pub(super) fn compute_addr_storage(
                         }
                     }
                     cur_carrier = None;
-                    step(&mut pl, s);
+                    exact_step(&mut pl, s, Some(init_consts));
                 }
                 Step::Byte(off) => {
                     let push_acc = |acc: StorageAccess, st_acc: &mut AddrStorage| {
@@ -235,7 +236,7 @@ pub(super) fn compute_addr_storage(
                     }
                     at = Some(places::stated(m, info.ty));
                     cur_carrier = None;
-                    step(&mut pl, s);
+                    exact_step(&mut pl, s, Some(init_consts));
                 }
             }
         }
@@ -336,7 +337,6 @@ pub(super) fn build_pl(
         },
     };
     let mut at = None;
-    let mut derefs = ats[a.index()].counted.iter().copied();
     for (loaded, chunk) in chunks {
         let info = &b.addresses[chunk.index()];
         let steps = info.steps.get(&b.pools.steps).unwrap_or_default();
@@ -356,6 +356,16 @@ pub(super) fn build_pl(
         } else {
             at = base_at(info.base);
         }
+        let cstart = match info.base {
+            AddressBase::Address(x) => ats[x.index()].counted.len(),
+            _ => 0,
+        };
+        let mut derefs = ats[chunk.index()]
+            .counted
+            .get(cstart..)
+            .unwrap_or_default()
+            .iter()
+            .copied();
         for s in steps {
             let cur_at = at.take();
             if *s == Step::Deref {

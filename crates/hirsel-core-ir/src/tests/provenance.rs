@@ -381,3 +381,278 @@ b2:
         "not proven below carrier length or capacity",
     );
 }
+
+/// Soundness (091f5737): `rows[i]` and `rows[k]` are distinct indexed places and
+/// must not share a length fact in `wf/facts`. Checking `0 < rows[i].len` must
+/// prove `rows[i][0]` (directly or through a pointer to `rows[i]`), and refuse
+/// `rows[k][0]` for an unknown or different row index `k`.
+#[test]
+pub(super) fn nested_carrier_length_fact_does_not_cross_row_indices() {
+    let body = "core v1
+type t0 = own \"List\" { items: seq u64 }
+type t1 = own \"Rows\" { items: seq t0 }
+sig g0 = (&view t1, u64, u64) -> (u64)
+inst n0 = p@0/m/rows [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v1 field 0 seq len : u64
+  addr a2 = v0 field 0 deref index ROW_IDX field 0 deref index v6 : u64
+b0(v0: ptr(place t1), v1: u64, v2: u64):
+  address a0
+  v3: u64 = read a0
+  v4: bool = lt v1, v3
+  branch v4, b1, b4
+b1:
+  v5: bool = lt v2, v3
+  branch v5, b2, b4
+b2:
+  v6: u64 = const 0
+  address a1
+  v7: u64 = read a1
+  v8: bool = lt v6, v7
+  branch v8, b3, b4
+b3:
+  address a2
+  v9: u64 = read a2
+  return v9
+b4:
+  v10: u64 = const 0
+  return v10
+}
+";
+    accepted(&body.replace("ROW_IDX", "v1"));
+    refused(
+        &body.replace("ROW_IDX", "v2"),
+        "not proven below carrier length or capacity",
+    );
+
+    let via_ptr = "core v1
+type t0 = own \"List\" { items: seq u64 }
+type t1 = own \"Rows\" { items: seq t0 }
+sig g0 = (&view t1, u64) -> (u64)
+inst n0 = p@0/m/rows_ptr [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v1 : t0
+  addr a2 = v4 field 0 seq len : u64
+  addr a3 = v4 field 0 deref index v5 : u64
+b0(v0: ptr(place t1), v1: u64):
+  address a0
+  v2: u64 = read a0
+  v3: bool = lt v1, v2
+  branch v3, b1, b3
+b1:
+  address a1
+  v4: ptr(place t0) = pointer a1
+  v5: u64 = const 0
+  address a2
+  v6: u64 = read a2
+  v7: bool = lt v5, v6
+  branch v7, b2, b3
+b2:
+  address a3
+  v8: u64 = read a3
+  return v8
+b3:
+  v9: u64 = const 0
+  return v9
+}
+";
+    accepted(via_ptr);
+
+    let const_rows = "core v1
+type t0 = own \"List\" { items: seq u64 }
+type t1 = own \"Rows\" { items: seq t0 }
+sig g0 = (&view t1) -> (u64)
+inst n0 = p@0/m/const_rows [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v1 field 0 seq len : u64
+  addr a2 = v0 field 0 deref index ROW_IDX field 0 deref index v1 : u64
+b0(v0: ptr(place t1)):
+  v1: u64 = const 0
+  v2: u64 = const 1
+  address a0
+  v3: u64 = read a0
+  v4: bool = lt v2, v3
+  branch v4, b1, b3
+b1:
+  address a1
+  v5: u64 = read a1
+  v6: bool = lt v1, v5
+  branch v6, b2, b3
+b2:
+  address a2
+  v7: u64 = read a2
+  return v7
+b3:
+  return v1
+}
+";
+    accepted(&const_rows.replace("ROW_IDX", "v1"));
+    refused(
+        &const_rows.replace("ROW_IDX", "v2"),
+        "not proven below carrier length or capacity",
+    );
+}
+
+/// Soundness: sibling carrier fields behind one indexed row (`rows[i].xs` vs
+/// `rows[i].ys`) must not collapse onto one key after `Step::Index`.
+#[test]
+pub(super) fn indexed_record_sibling_carriers_do_not_share_length_facts() {
+    let body = "core v1
+type t0 = own \"List\" { items: seq u64 }
+type t1 = own \"Pair\" { xs: t0, ys: t0 }
+type t2 = own \"Rows\" { items: seq t1 }
+sig g0 = (&view t2, u64) -> (u64)
+inst n0 = p@0/m/pair [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v1 field 0 field 0 seq len : u64
+  addr a2 = v0 field 0 deref index v1 field READ_FIELD field 0 deref index v4 : u64
+b0(v0: ptr(place t2), v1: u64):
+  address a0
+  v2: u64 = read a0
+  v3: bool = lt v1, v2
+  branch v3, b1, b3
+b1:
+  v4: u64 = const 0
+  address a1
+  v5: u64 = read a1
+  v6: bool = lt v4, v5
+  branch v6, b2, b3
+b2:
+  address a2
+  v7: u64 = read a2
+  return v7
+b3:
+  v8: u64 = const 0
+  return v8
+}
+";
+    accepted(&body.replace("READ_FIELD", "0"));
+    refused(
+        &body.replace("READ_FIELD", "1"),
+        "not proven below carrier length or capacity",
+    );
+}
+
+/// Soundness: rebinding a loop block parameter `v_i` on a backedge must forget
+/// must-facts keyed on `rows[v_i]` (both carrier length and active variant case).
+#[test]
+pub(super) fn loop_rebound_row_index_forgets_element_must_facts() {
+    let hostile_len = "core v1
+type t0 = own \"List\" { items: seq u64 }
+type t1 = own \"Rows\" { items: seq t0 }
+sig g0 = (&view t1, u64) -> (u64)
+inst n0 = p@0/m/loop_rows [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v1 field 0 seq len : u64
+  addr a2 = v0 field 0 deref index v7 field 0 deref index v2 : u64
+b0(v0: ptr(place t1), v1: u64):
+  v2: u64 = const 0
+  address a0
+  v3: u64 = read a0
+  v4: bool = lt v1, v3
+  branch v4, b1, b4
+b1:
+  address a1
+  v5: u64 = read a1
+  v6: bool = lt v2, v5
+  branch v6, b2(v1), b4
+b2(v7: u64):
+  step
+  address a2
+  v8: u64 = read a2
+  v9: u64 = const 1
+  v10: u64 = add v7, v9 fail b5
+  v11: bool = lt v10, v3
+  branch v11, b2(v10), b3
+b3:
+  return v8
+b4:
+  return v2
+b5:
+  propagate
+}
+";
+    refused(hostile_len, "not proven below carrier length or capacity");
+
+    let control_len = "core v1
+type t0 = own \"List\" { items: seq u64 }
+type t1 = own \"Rows\" { items: seq t0 }
+sig g0 = (&view t1, u64) -> (u64)
+inst n0 = p@0/m/loop_rows_ok [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v5 field 0 seq len : u64
+  addr a2 = v0 field 0 deref index v5 field 0 deref index v2 : u64
+b0(v0: ptr(place t1), v1: u64):
+  v2: u64 = const 0
+  address a0
+  v3: u64 = read a0
+  v4: bool = lt v1, v3
+  branch v4, b1(v1), b4
+b1(v5: u64):
+  step
+  address a1
+  v6: u64 = read a1
+  v7: bool = lt v2, v6
+  branch v7, b2, b4
+b2:
+  address a2
+  v8: u64 = read a2
+  v9: u64 = const 1
+  v10: u64 = add v5, v9 fail b5
+  v11: bool = lt v10, v3
+  branch v11, b1(v10), b3
+b3:
+  return v8
+b4:
+  return v2
+b5:
+  propagate
+}
+";
+    accepted(control_len);
+
+    let hostile_case = "core v1
+type t0 = own \"Opt\" | None { } | Some { val: u64 }
+type t1 = own \"Rows\" { items: seq t0 }
+sig g0 = (&view t1, u64) -> (u64)
+inst n0 = p@0/m/loop_opt [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v1 : t0
+  addr a2 = v0 field 0 deref index v8 case 1 0 : u64
+b0(v0: ptr(place t1), v1: u64):
+  v2: u64 = const 0
+  address a0
+  v3: u64 = read a0
+  v4: bool = lt v1, v3
+  branch v4, b1, b4
+b1:
+  address a1
+  v5: u32 = case a1
+  v6: u32 = const 1
+  v7: bool = eq v5, v6
+  branch v7, b2(v1), b4
+b2(v8: u64):
+  step
+  address a2
+  v9: u64 = read a2
+  v10: u64 = const 1
+  v11: u64 = add v8, v10 fail b5
+  v12: bool = lt v11, v3
+  branch v12, b2(v11), b3
+b3:
+  return v9
+b4:
+  return v2
+b5:
+  propagate
+}
+";
+    refused(hostile_case, "case_field 1 where the case is not known");
+}
