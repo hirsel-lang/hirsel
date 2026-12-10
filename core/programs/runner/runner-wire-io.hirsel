@@ -227,6 +227,7 @@ pub fn reply_room(tx: store.Tx) -> u64 noalloc {
 pub type ServiceInput: send =
     WAttach(Ip, WirePort, PublisherPost, Option[Bytes])
     | WClient(Frame, u64)
+    | WCheck(Frame, u64, Deque[CreditParts])
     | WRunner(Notice)
     | WGrantedDone(Tick, Outcome)
     | WPrepared(Box[ServicePlan])
@@ -250,7 +251,7 @@ pub type Service[C: send]: send {
     step: fn(mut C, mut WireWork, take ServiceInput) -> Result[Option[Frame], u16],
     ready: fn(C) -> bool,
     finish: fn(mut C) -> Option[PubIn],
-    check: fn(C, Frame) -> Option[u16],
+    check: fn(C, Frame, Deque[CreditParts]) -> Option[u16],
     retirement: Option[WireRetirement],
     // The publisher inputs the subscriptions owe, in order; the row sends them.
     flush_subscriptions: fn(mut C, mut WireWork) -> List[PubIn]
@@ -472,6 +473,7 @@ type WireStepChannel[C: send] {
 // What a Place's sessions share in its session task: the §3.1 ledger and the sessions it
 // tells of a grant, and the Registry's allocator.
 type WireShared[C: send] {
+    front_activation: Option[u64],
     steps: Option[WireStepChannel[C]],
     limits: Arc[WireLoopLimits],
     ledger: PlaceCredit,
@@ -797,6 +799,7 @@ fn wire_preflight(
 // claim that backed it.
 fn wire_message(
     payload: Bytes,
+    trailer: Bytes,
     at: u64,
     clock: Clock,
     epoch: u64,
@@ -820,7 +823,12 @@ fn wire_message(
                 let Call(calls, local) = view frame else {
                     fail("charged payload is not a Call")
                 }
+                let mut offset = 0u64
                 for item in calls {
+                    let Some(digest) = store.read_request_digest(trailer, offset) else {
+                        return Error(Protocol(1007u16))
+                    }
+                    offset += 32u64
                     deque.push_back(
                         mut parts,
                         credit_parts(
@@ -829,6 +837,7 @@ fn wire_message(
                             sequence,
                             CALL_ITEM_HEADER_BYTES + list.len(item.arg) + trace_payload(item.trace),
                             credit_price_slot(mut ledger, epoch, item.slot),
+                            Some(digest),
                         ),
                     )
                     sequence += 1u64
@@ -844,6 +853,7 @@ fn wire_message(
                                 + list.len(item.arg)
                                 + trace_payload(item.trace),
                             credit_price_slot(mut ledger, epoch, item.slot),
+                            None,
                         ),
                     )
                     sequence += 1u64
@@ -889,10 +899,13 @@ fn wire_message_scratch(
 // Ok(Some(Fragment)) is a Window message the ledger took.
 fn shared_message[C: send](
     mut shared: WireShared[C],
-    payload: Bytes,
+    message: Bytes,
+    end: u64,
     at: u64,
     epoch: u64,
 ) -> Result[Option[WirePacket], std.wsock.Error] {
+    let payload = list.slice(message, 0u64, end)
+    let trailer = list.slice(message, end, list.len(message))
     let parsed = match wire_message_scratch(
         payload,
         epoch,
@@ -904,6 +917,7 @@ fn shared_message[C: send](
             take scratch,
         ) => wire_message(
             payload,
+            trailer,
             at,
             shared.clock,
             epoch,
@@ -1343,6 +1357,7 @@ fn wire_shared[C: send](
         service_bytes: wire_service_job_bytes(c),
     ))
     Ok(WireShared(
+        front_activation: None,
         steps: Some(WireStepChannel(to: take step_to, from: take step_from)),
         limits: take limits,
         ledger: place_credit(initial, 0u64, backing, session_backing),
@@ -1430,7 +1445,7 @@ fn wire_front_cause(cause: FrontCause) -> CloseCause noalloc {
     match cause {
         Lost => PeerLost,
         PeerClose(_) => Clean,
-        Violation(_) => Protocol,
+        Violation(_) | TableUnavailable(_) => Protocol,
         Slow => TimedOut,
         BindingExpired => AuthExpired,
         BindingRevoked => Revoked,
@@ -1474,4 +1489,23 @@ fn wire_close_payload(code: u16) -> Bytes {
     list.push(mut b, high)
     list.push(mut b, low)
     b
+}
+
+// The service's check of a frame in its own isolate, with the frame back; None when the
+// check failed and took the service.
+fn wire_owner_check[C: send](
+    mut st: WireRow[C],
+    take f: Frame,
+    at: u64,
+    take parts: Deque[CreditParts],
+) -> Option[(Option[u16], Frame, Deque[CreditParts])] {
+    if option.is_none(st.service) {
+        return Some((None, take f, take parts))
+    }
+    match wire_owner_job(mut st, Some(WCheck(take f, at, take parts)), true, false, None) {
+        Some(
+            WireJobDone(checked, left: Some(WCheck(take back, _, take carriers)), ..),
+        ) => Some((checked, take back, take carriers)),
+        _ => None,
+    }
 }

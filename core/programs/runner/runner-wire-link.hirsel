@@ -22,6 +22,7 @@ type LinkOut: send =
     | LinkGate(u64, FrontRelease)
     | LinkRead(u64)
     | LinkBound(u64, u64)
+    | LinkSlots(DigestIngress)
     | LinkGuard(Option[bool])
     | LinkClose
 
@@ -153,7 +154,7 @@ fn front_row_port(session: u64, output: Sender[Bytes], generation: u64) -> RowPo
 type LinkEvent: send = LinkWritten | LinkProbe | LinkMessage(Bytes) | LinkEnded(Option[u16])
 
 // The writer's hand-off to its reader: read grants and the cumulative call grant.
-type LinkGrant: send = GrantRead(u64) | GrantBound(u64, u64)
+type LinkGrant: send = GrantRead(u64) | GrantBound(u64, u64) | GrantSlots(DigestIngress)
 
 // Hirsel gap: a task cannot wait on a Latest and a channel together, so a writer holding
 // a unit behind the release watermark rereads the watermark at this period.
@@ -263,6 +264,9 @@ fn link_writer(
             }
         }
         match take got {
+            Ok(LinkSlots(take mode)) => {
+                let _ = channel.send(grants, GrantSlots(take mode))
+            },
             Ok(LinkRead(n)) => {
                 let _ = channel.send(grants, GrantRead(n))
             },
@@ -293,10 +297,14 @@ type LinkCredit {
     spent: CreditAmount,
     stated: bool,
     hello: bool,
+    digest: DigestIngress,
 }
 
 fn link_credit_take(mut credit: LinkCredit, mut reads: u64, take grant: LinkGrant) {
-    match grant {
+    match take grant {
+        GrantSlots(take mode) => {
+            credit.digest = take mode
+        },
         GrantRead(n) => {
             reads += n
         },
@@ -320,6 +328,9 @@ fn link_precheck(mut credit: LinkCredit, payload: Bytes) -> u16 {
     }
     let tag: u32 = list.word_le(payload, 0u64)
     if tag == 0u32 {
+        if !wire_hello_count_ok(payload) {
+            return 1008u16
+        }
         credit.hello = true
     }
     if tag == 1u32 {
@@ -364,12 +375,10 @@ fn link_reader(
         spent: CreditAmount(calls: 0u64, byte_count: 0u64),
         stated: false,
         hello: false,
+        digest: AwaitSlots,
     )
     let mut reads = 0u64
     loop {
-        while let Ok(take grant) = channel.try_receive(grants) {
-            link_credit_take(mut credit, mut reads, take grant)
-        }
         while reads == 0u64 {
             let Ok(take grant) = channel.receive(grants) else {
                 return
@@ -379,6 +388,10 @@ fn link_reader(
         let Some(take payload) = recv() else {
             let _ = report(LinkEnded(None))
             return
+        }
+        // A renewal or grant may have arrived while the reader waited on its peer.
+        while let Ok(take grant) = channel.try_receive(grants) {
+            link_credit_take(mut credit, mut reads, take grant)
         }
         reads -= 1u64
         let call = list.len(payload) >= 4u64 && list.word_le(payload, 0u64) == 1u32
@@ -393,7 +406,14 @@ fn link_reader(
             let _ = report(LinkEnded(Some(code)))
             return
         }
-        if !report(LinkMessage(take payload)) {
+        let mut frame = take payload
+        if call {
+            if let Error(code) = append_call_digests(mut frame, credit.digest) {
+                let _ = report(LinkEnded(Some(code)))
+                return
+            }
+        }
+        if !report(LinkMessage(take frame)) {
             return
         }
     }

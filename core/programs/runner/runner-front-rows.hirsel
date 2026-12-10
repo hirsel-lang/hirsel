@@ -9,6 +9,44 @@ type FrontDeadline {
     session: u64,
 }
 
+type RowState: key = Live | Echoing | Dismissed
+
+// One framed session. The Front decodes its WebSocket frames, checks each message
+// against the grant the Place issued, and hands whole messages on as the Place
+// credits them. An Echoing row has the peer's Close: it still writes the units the
+// Place owes, and the Place's Close is the echo. A Dismissed row is ending and only
+// waits for the peer or its writer. Each row reports exactly one Closed: `told` when
+// it already has, else when it goes, with `cause` if the wait learned one. An Echoing
+// row that goes before the Place's Close reports Gone as well. A told row still reads
+// and discards the peer's input, so the socket is drained to the peer's end (`ended`)
+// before it closes.
+type FrontRow {
+    connection: u64,
+    decoder: std.websocket.Decoder,
+    maximum: u64,
+    close_ms: u64,
+    granted: CreditAmount,
+    spent: CreditAmount,
+    credit: u64,
+    backlog: Deque[(u8, Bytes)],
+    uncovered: u64,
+    scratch: bool,
+    shared: bool,
+    shared_key: u64,
+    assembly_ns: u64,
+    timer: Option[u64],
+    state: RowState,
+    told: bool,
+    // The peer's end of input has arrived.
+    ended: bool,
+    cause: Option[FrontCause],
+    // Until the Place states a grant, a Call waits in the backlog unjudged (kind 0).
+    stated: bool,
+    // A Call before the session's Hello is refused when it arrives.
+    hello: bool,
+    digest: DigestIngress,
+}
+
 fn front_row_deadline(group: FrontGroup, row: FrontRow) -> Option[u64] noalloc {
     match row.timer {
         Some(i) => Some(group.deadlines[i].at),
@@ -112,6 +150,7 @@ fn front_dismiss(
     last: bool,
     out: Sender[FrontIn],
 ) -> Option[bool] {
+    front_drop_slots(mut group, mut row)
     if row.state == Live {
         front_set_deadline(mut group, session, mut row, None)
         row.state = Dismissed
@@ -166,6 +205,7 @@ fn front_echoing(
     if row.state != Live {
         return Some(true)
     }
+    front_drop_slots(mut group, mut row)
     row.state = Echoing
     row.told = true
     row.backlog = deque.new()
@@ -216,7 +256,7 @@ fn front_row_flush(
     session: u64,
     mut row: FrontRow,
     out: Sender[FrontIn],
-) -> bool {
+) -> Option[bool] {
     while row.credit > 0u64 {
         let Some((kind, take payload)) = deque.pop_front(mut row.backlog) else {
             break
@@ -226,24 +266,38 @@ fn front_row_flush(
             break
         }
         row.credit -= 1u64
-        let size = list.len(payload)
+        let mut message = take payload
+        if kind == 1u8 {
+            if let Error(why) = append_call_digests(mut message, row.digest) {
+                return front_dismiss(
+                    mut group,
+                    session,
+                    mut row,
+                    Violation(why),
+                    Some(why),
+                    false,
+                    out,
+                )
+            }
+        }
+        let size = list.len(message)
         if kind != 1u8 {
             row.uncovered -= size + FRONT_ITEM_BYTES
         }
         if kind > 2u8 {
-            if !front_send(mut group, out, Control(session, kind, take payload)) {
-                return false
+            if !front_send(mut group, out, Control(session, kind, take message)) {
+                return None
             }
             continue
         }
         let most = group.limits.frame - 64u64
         if list.len(group.batch) + size + 24u64 * (list.len(group.spans) + 1u64) > most {
             if !front_flush(mut group, out) {
-                return false
+                return None
             }
         }
         list.push(mut group.spans, (session, size))
-        list.append(mut group.batch, payload)
+        list.append(mut group.batch, message)
     }
     if deque.len(row.backlog) == 0u64 {
         row.backlog = deque.new()
@@ -252,7 +306,7 @@ fn front_row_flush(
             group.scratch_left += row.maximum
         }
     }
-    true
+    Some(true)
 }
 
 // A Window states the peer's cumulative spend. What it gives up beyond the calls
@@ -391,6 +445,17 @@ fn front_row_decode(
                 } else {
                     let tag: u32 = list.word_le(payload, 0u64)
                     if tag == 0u32 {
+                        if !wire_hello_count_ok(payload) {
+                            return front_dismiss(
+                                mut group,
+                                session,
+                                mut row,
+                                Violation(1008u16),
+                                Some(1008u16),
+                                false,
+                                out,
+                            )
+                        }
                         row.hello = true
                     }
                     if tag == 1u32 && !row.hello {
@@ -446,8 +511,9 @@ fn front_row_decode(
                 out,
             )
         }
-        if !front_row_flush(mut group, session, mut row, out) {
-            return None
+        let flushed = front_row_flush(mut group, session, mut row, out)
+        if flushed != Some(true) {
+            return flushed
         }
     }
     Some(true)
@@ -747,7 +813,15 @@ fn front_framed(
         || session == 0u64
         || session > group.last_session
         || maximum < 125u64
-        || maximum > group.limits.frame - 128u64 {
+        || int.saturating_add(
+            maximum,
+            128u64
+                + order.min(
+                    CALL_DIGEST_BYTES_MAX,
+                    32u64 * ((maximum - CALL_FRAME_HEADER_BYTES) / CALL_ITEM_HEADER_BYTES),
+                ),
+        )
+            > group.limits.frame {
         return false
     }
     let Some(id) = front_connection_of(group, session) else {
@@ -781,6 +855,7 @@ fn front_framed(
             cause: None,
             stated: false,
             hello: false,
+            digest: AwaitSlots,
         )),
     )
     if map.contains(group.h1_readers, id) {
@@ -848,11 +923,7 @@ fn front_bound(
     let kept = if refused {
         front_dismiss(mut group, session, mut row, Violation(1008u16), Some(1008u16), false, out)
     } else if row.state == Live {
-        if front_row_flush(mut group, session, mut row, out) {
-            Some(true)
-        } else {
-            None
-        }
+        front_row_flush(mut group, session, mut row, out)
     } else {
         Some(true)
     }
@@ -864,19 +935,29 @@ fn front_bound(
     }
 }
 
-fn front_row_credit(mut group: FrontGroup, session: u64, grant: u64, out: Sender[FrontIn]) -> bool {
+fn front_row_credit(
+    mut group: FrontGroup,
+    session: u64,
+    grant: u64,
+    out: Sender[FrontIn],
+) -> bool waits {
     let Some(take held) = map.remove(mut group.rows, session) else {
         return true
     }
     let mut row = box.unbox(take held)
+    let id = row.connection
     let delivered = if row.state == Live {
         row.credit = int.saturating_add(row.credit, grant)
         front_row_flush(mut group, session, mut row, out)
     } else {
-        true
+        Some(true)
     }
     map.insert(mut group.rows, session, box.new(take row))
-    delivered
+    match delivered {
+        None => false,
+        Some(true) => true,
+        Some(false) => finish_front_client(mut group, id, out),
+    }
 }
 
 // Close(session, code) with a code: send the Close frame and wait for the peer's
@@ -1130,6 +1211,8 @@ fn new_front_group(
         relayed_probes: map.new(),
         sessions: map.new(),
         rows: map.new(),
+        digest_table: None,
+        digest_build: None,
         local_inputs: map.new(),
         shared: take shared,
         piece: list.with_capacity(std.wsock.RECEIVE_LOAN_BYTES),

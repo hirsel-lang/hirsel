@@ -886,8 +886,11 @@ pub type CallInfo { id: CallId, at: u64, seed: u64, trace: Option[std.telemetry.
 ### 1.8 Call streams
 
 ```hirsel signatures store/store
-pub opaque type RequestDigest: key + shareable + send   // 32 bytes; made only by request_digest or read from a streams value; compared with == (AH1)
+pub opaque type RequestDigest: key + shareable + send   // 32 bytes, compared with == (AH1)
 pub fn request_digest(key: Bytes, args: Bytes) -> RequestDigest
+pub fn request_digest_range(key: Bytes, frame: Bytes, lo: u64, hi: u64) -> RequestDigest
+pub fn append_request_digest(mut out: Bytes, d: RequestDigest)
+pub fn read_request_digest(raw: Bytes, offset: u64) -> Option[RequestDigest]
 pub type Admission = Admitted(Completion) | Duplicate(Stored) | Rejected(u64)
                    | RequestMismatch | HistoryUnavailable | StreamFuture(u64) | StreamOverloaded
 pub type StreamId: codec + key + shareable + send { t: u64, n: u64 }

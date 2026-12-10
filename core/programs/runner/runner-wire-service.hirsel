@@ -369,7 +369,7 @@ type WireMark: send {
 
 fn wire_split_credit(mut work: WireWork) -> (Option[CreditPart], Option[CreditPart]) {
     let Some(
-        CreditParts(owner: take owner, head: take head),
+        CreditParts(owner: take owner, head: take head, ..),
     ) = replace(mut work.state.requests.active_credit, None) else {
         return (None, None)
     }
@@ -398,6 +398,7 @@ type WireOutput: send {
 }
 
 type WirePending: send {
+    digest: store.RequestDigest,
     stream: StreamId,
     p: u64,
     wire_slot: u32,
@@ -1060,8 +1061,8 @@ fn wire_read_latest(take job: WireLatest) -> () waits {
 pub type CallRun: send = Computed(Outcome) | Launched | Durable | Uncallable
 
 pub type ServicePlan: send =
-    ReplySlots(List[u64])
-    | Rebound
+    ReplySlots(List[u64], DigestSlots)
+    | Rebound(Option[DigestSlots])
     | PlanRefusal(StreamId, u64, Refusal)
     | PlannedCall(Send, StreamId, Bytes, CallRun, u64)
     | PlannedCalls(Deque[ServicePlan], bool)
@@ -1081,6 +1082,7 @@ fn wire_plan_call[G: send, H: shareable + inert + send](
     take pending: WirePending,
 ) -> Result[ServicePlan, u16] {
     let WirePending(
+        digest,
         stream: stream,
         p: p,
         wire_slot: wire_slot,
@@ -1115,6 +1117,7 @@ fn wire_plan_call[G: send, H: shareable + inert + send](
         s.origin.frame_max,
     )
     let want = CallWant(
+        digest,
         key: take key,
         stream: stream,
         p: p,
@@ -1155,8 +1158,8 @@ fn wire_apply_plan[G: send](
     take plan: ServicePlan,
 ) -> Result[(), u16] {
     let (take sent, stream, take reply, take run, dispatch_ns) = match take plan {
-        ReplySlots(_) => return Ok(()),
-        Rebound => return Ok(()),
+        ReplySlots(..) => return Ok(()),
+        Rebound(_) => return Ok(()),
         PlanRefusal(
             stream,
             p,
@@ -1558,11 +1561,15 @@ fn wire_finish_owed[G: send](
 fn wire_service_allocate[G: send, H: shareable + inert + send](
     mut s: WireSession[G],
     r: Registry[G, H],
+    keys: WireKeyCatalog,
     take allocation: ServiceAllocation,
 ) -> Result[ServicePlan, u16] {
     match take allocation {
-        AcceptHello(take caller) => Ok(ReplySlots(wire_accept_hello(mut s, r, take caller)?)),
-        RebindSession(_) => Ok(Rebound),
+        AcceptHello(take caller) => {
+            let bounds = wire_accept_hello(mut s, r, take caller)?
+            Ok(ReplySlots(take bounds, option.unwrap(wire_digest_slots(s, keys))))
+        },
+        RebindSession(_) => Ok(Rebound(wire_digest_slots(s, keys))),
         PlanCall => {
             let queued = replace(mut s.calls.pending, list.new())
             let mut plans: Deque[ServicePlan] = deque.new()
@@ -2018,7 +2025,7 @@ fn wire_owned_input[G: send](
                 work.state.writes.pong = Some(nonce)
             },
             Hello(take wanted, want, bookmark) => {
-                if !valid_window_want(want) {
+                if list.len(wanted) > WIRE_WANTS_MAX || !valid_window_want(want) {
                     return Error(1008u16)
                 }
                 let prior = replace(mut s.seat.handshake, AwaitHello(None))
@@ -2038,7 +2045,15 @@ fn wire_owned_input[G: send](
                 if let Open(..) = s.seat.handshake {} else {
                     return Error(1008u16)
                 }
+                let mut index = 0u64
                 for take item in calls {
+                    let Some(parts) = deque.get(work.state.requests.call_credits, index) else {
+                        return Error(1007u16)
+                    }
+                    let Some(digest) = parts.digest else {
+                        return Error(1007u16)
+                    }
+                    index += 1u64
                     let CallItem(
                         stream,
                         p,
@@ -2050,6 +2065,7 @@ fn wire_owned_input[G: send](
                     list.push(
                         mut s.calls.pending,
                         StreamCall(WirePending(
+                            digest,
                             stream,
                             p,
                             wire_slot,
@@ -2230,9 +2246,10 @@ fn wire_allocator_at[G: send, H: shareable + inert + send](
     if has_event_entries(r) {
         return allocate_event_wire(take r, n_place, generation, take launch)
     }
+    let keys = wire_key_catalog(r)
     fn(mut s: WireSession[G], take allocation: ServiceAllocation) -> Result[ServicePlan, u16] {
         wire_bind_generation(mut s, r, allocation, n_place, generation, launch)?
-        wire_service_allocate(mut s, r, take allocation)
+        wire_service_allocate(mut s, r, keys, take allocation)
     }
 }
 
@@ -2243,40 +2260,4 @@ resource type WireJoinLease: send {
 } drop(lease) {
     latest.publish(lease.register, arc.share(lease.retired))
     let _ = try_input(lease.publisher, Drained)
-}
-
-// A second digest at a live position closes before preparing another call. Otherwise
-// a head answer could reach the writer while that conflicting send is being prepared.
-fn wire_check_live[G: send](s: WireSession[G], f: Frame) -> Option[u16] {
-    if let Call(calls, _) = f {
-        let Open(caller, entries) = view s.seat.handshake else {
-            return None
-        }
-        for item in calls {
-            let index: u64 = int.widen(item.slot)
-            if index >= list.len(entries) {
-                continue
-            }
-            let key = entries[index].0
-            if let Neither = entries[index].1 {
-                continue
-            }
-            let named: Bytes = wire_stream(caller, item.stream)
-            let position = slot_key(named, item.p)
-            let prior: Option[store.RequestDigest] = match map.get(s.calls.held, position) {
-                Some(h) => if h.forwarded || list.len(h.owed) != 0u64 {
-                    Some(h.digest)
-                } else {
-                    None
-                },
-                _ => None
-            }
-            if let Some(digest) = prior {
-                if digest != store.request_digest(key, item.arg) {
-                    return Some(1008u16)
-                }
-            }
-        }
-    }
-    None
 }

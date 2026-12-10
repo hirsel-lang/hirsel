@@ -194,12 +194,6 @@ fn forward_front_admissions(
     let _ = channel.send(out, AcceptEnded)
 }
 
-fn take_front_traffic(take frame: Box[FrontIn], taken: Sender[()]) -> FrontIn {
-    let traffic = box.unbox(take frame)
-    let _ = channel.try_send(taken, ()) // try_send-drop-ok: one ack per payload in flight
-    take traffic
-}
-
 type ServeTransport {
     listener: PlaceFront,
     config: WireConfig,
@@ -286,6 +280,7 @@ type ServeRowOp =
     | RemoveOwner(u64)
     | MeasureStatus
     | RegenerateRows
+    | RetryTable(u64)
     | FrontHolds
     | FrontGrant(Box[HttpGrantWatch])
     | FrontOpened
@@ -324,13 +319,6 @@ fn serve_row_count(take reply: ServeRowReply) -> u64 {
     count
 }
 
-fn serve_row_flag(take reply: ServeRowReply) -> bool {
-    let RowFlag(value) = take reply else {
-        fail("runner: unexpected row op reply")
-    }
-    value
-}
-
 fn serve_row_measured(take reply: ServeRowReply) -> (u64, bool) {
     let RowMeasured(count, quiet) = take reply else {
         fail("runner: unexpected row op reply")
@@ -350,15 +338,6 @@ fn serve_row_removed(take reply: ServeRowReply) -> Option[(Option[u64], Option[W
         fail("runner: unexpected row op reply")
     }
     take removed
-}
-
-fn serve_row_regenerated(
-    take reply: ServeRowReply,
-) -> Option[(u64, Map[u64, ()], Option[SiteResponder])] {
-    let RowRegenerated(take switched) = take reply else {
-        fail("runner: unexpected row op reply")
-    }
-    take switched
 }
 
 fn step_ready_row[C: send, S: send](
@@ -1283,7 +1262,15 @@ fn serve_rows_loop(
                 }
                 let Some(
                     (take started, take out),
-                ) = start_link_tasks(tasks, take opening, control.released, time, to, id) else {
+                ) = start_link_tasks(
+                    tasks,
+                    take opening,
+                    control.released,
+                    time,
+                    to,
+                    id,
+                    config.socket.max_frame,
+                ) else {
                     let _ = step_ops(
                         front_fence,
                         DropPreparedService,
@@ -1801,9 +1788,20 @@ fn serve_rows[C: send, S: send](
                 }
                 Ok(RowMeasured(list.len(owners.rows), quiet))
             },
+            RetryTable(activation) => {
+                if shared.front_activation == Some(activation) {
+                    shared.front_activation = None
+                }
+                Ok(RowDone)
+            },
             RegenerateRows => if let Some(
                 (generation, retired, respond),
             ) = shared_regenerate(mut shared, regenerated) {
+                if option.is_some(replace(mut shared.front_activation, None))
+                    && !queue_front_output(front_fence.responses, DigestExpire) {
+                    let lost: std.wsock.Error = Network(Reset)
+                    return Error(lost)
+                }
                 let mut holding: Map[u64, ()] = map.new()
                 if front_holds(PublishFront) {
                     map.insert(mut holding, APP_HTTP_HOLDER, ())

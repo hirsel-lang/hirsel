@@ -1,0 +1,339 @@
+// The Front link owns these bytes. A slot names the length word of its entry key.
+const WIRE_WANTS_MAX: u64 = 64u64
+
+const CALL_DIGEST_BYTES_MAX: u64 = 8192u64
+
+const NO_DIGEST_KEY: u64 = 18446744073709551615u64
+
+fn wire_hello_count_ok(payload: Bytes) -> bool noalloc {
+    if list.len(payload) < 8u64 {
+        return false
+    }
+    let count: u32 = list.word_le(payload, 4u64)
+    int.widen(count) <= WIRE_WANTS_MAX
+}
+
+type WireKeyCatalog: send {
+    data: Arc[Bytes],
+    offsets: Map[Bytes, u64],
+}
+
+fn wire_key_catalog[G: send, H: shareable + inert + send](r: Registry[G, H]) -> WireKeyCatalog {
+    let mut keys: Bytes = list.new()
+    let mut offsets: Map[Bytes, u64] = map.new()
+    for row in r.t.rows {
+        wire_catalog_key(mut keys, mut offsets, row.key)
+    }
+    for (key, _) in r.t.gone {
+        if !map.contains(offsets, key) {
+            wire_catalog_key(mut keys, mut offsets, key)
+        }
+    }
+    WireKeyCatalog(data: arc.new(take keys), offsets: take offsets)
+}
+
+fn wire_catalog_key(mut keys: Bytes, mut offsets: Map[Bytes, u64], key: Bytes) {
+    map.insert(mut offsets, clone(key), list.len(keys))
+    std.codec.put_u64(mut keys, list.len(key))
+    list.append(mut keys, key)
+}
+
+type DigestSlots: send {
+    activation: u64,
+    keys: Arc[Bytes],
+    offsets: List[u64],
+}
+
+fn wire_digest_slots[G: send](s: WireSession[G], catalog: WireKeyCatalog) -> Option[DigestSlots] {
+    let mut offsets: List[u64] = list.new()
+    match view s.seat.handshake {
+        Placing(entries: entries, ..) | Open(entries: entries, ..) => {
+            offsets = list.with_capacity(list.len(entries))
+            for entry in entries {
+                let key: View[Bytes] = entry.0
+                let offset: u64 = match map.get(catalog.offsets, key) {
+                    Some(at) => clone(at),
+                    None => NO_DIGEST_KEY,
+                }
+                list.push(mut offsets, offset)
+            }
+        },
+        _ => return None,
+    }
+    Some(DigestSlots(
+        activation: s.seat.place_generation,
+        keys: arc.share(catalog.data),
+        offsets: take offsets,
+    ))
+}
+
+type DigestIngress: send = AwaitSlots | ForwardOnly | BoundSlots(Box[DigestSlots])
+
+// The original message stays intact while the ranged hash reads each argument.
+// An out-of-range slot has no key and always receives the item-level NoEntry.
+fn append_call_digests(mut payload: Bytes, mode: DigestIngress) -> Result[(), u16] {
+    let bound = match view mode {
+        ForwardOnly => return Ok(()),
+        AwaitSlots => return Error(1008u16),
+        BoundSlots(bound) => view bound,
+    }
+    if list.len(payload) < CALL_FRAME_HEADER_BYTES {
+        return Error(1007u16)
+    }
+    let count: u32 = list.word_le(payload, 4u64)
+    if count > CALLS_MAX {
+        return Error(1008u16)
+    }
+    let mut next = 8u64
+    let size = list.len(payload)
+    list.reserve(mut payload, int.widen(count) * 32u64)
+    for _ in 0u32 .. count {
+        let (slot, lo, hi) = wire_call_item(list.slice(payload, 0u64, size), mut next)?
+        let index: u64 = int.widen(slot)
+        if index >= list.len(bound.offsets) {
+            for _ in 0u64 .. 32u64 {
+                list.push(mut payload, 0u8)
+            }
+            continue
+        }
+        let offset = bound.offsets[index]
+        let keys: View[Bytes] = bound.keys
+        if offset == NO_DIGEST_KEY || offset > list.len(keys) || list.len(keys) - offset < 8u64 {
+            return Error(1008u16)
+        }
+        let length: u64 = list.word_le(keys, offset)
+        let start = offset + 8u64
+        if length > list.len(keys) - start {
+            return Error(1008u16)
+        }
+        let key = list.slice(keys, start, start + length)
+        let digest = store.request_digest_range(key, payload, lo, hi)
+        store.append_request_digest(mut payload, digest)
+    }
+    Ok(())
+}
+
+fn wire_message_end(message: Bytes) -> Result[u64, u16] noalloc {
+    let size = list.len(message)
+    if size < 4u64 || list.word_le(message, 0u64) != 1u32 {
+        return Ok(size)
+    }
+    if size < CALL_FRAME_HEADER_BYTES {
+        return Error(1007u16)
+    }
+    let count: u32 = list.word_le(message, 4u64)
+    let trailer = int.widen(count) * 32u64
+    if count > CALLS_MAX || size - CALL_FRAME_HEADER_BYTES < trailer {
+        return Error(1007u16)
+    }
+    Ok(size - trailer)
+}
+
+fn wire_publish_digest_slots[C: send](
+    port: RowPort,
+    mut shared: WireShared[C],
+    take binding: DigestSlots,
+) -> bool waits {
+    match port {
+        Linked(
+            link,
+        ) => result.is_ok(channel.try_send(link.out, LinkSlots(BoundSlots(box.new(take binding))))),
+        Fronted(front) => {
+            let DigestSlots(activation, keys: take keys, offsets: take offsets) = take binding
+            if shared.front_activation != Some(activation) {
+                let size = list.len(keys)
+                let mut offset = 0u64
+                loop {
+                    let end = offset + order.min(size - offset, shared.frame_max)
+                    let piece: Bytes = clone(list.slice(keys, offset, end))
+                    if !queue_front_output(
+                        front.output,
+                        DigestTable(activation, size, offset, take piece),
+                    ) {
+                        return false
+                    }
+                    if end == size {
+                        break
+                    }
+                    offset = end
+                }
+                shared.front_activation = Some(activation)
+            }
+            queue_front_output(front.output, DigestBind(front.session, activation, take offsets))
+        },
+    }
+}
+
+fn front_table_charge(size: u64) -> u64 {
+    int.saturating_add(event_bytes_charge(size), option.unwrap(charge.shared(bytes[Bytes])))
+}
+
+fn front_drop_table(mut group: FrontGroup, take keys: Arc[Bytes]) {
+    if let Ok(take last) = arc.try_unwrap(take keys) {
+        group.scratch_left += front_table_charge(list.len(last))
+    }
+}
+
+fn front_drop_slots(mut group: FrontGroup, mut row: FrontRow) {
+    if let BoundSlots(take held) = replace(mut row.digest, AwaitSlots) {
+        let DigestSlots(keys: take keys, ..) = box.unbox(take held)
+        front_drop_table(mut group, take keys)
+    }
+}
+
+fn front_expire_table(mut group: FrontGroup) {
+    if let Some((_, take keys)) = replace(mut group.digest_table, None) {
+        front_drop_table(mut group, take keys)
+    }
+    if let Some((_, size, _)) = replace(mut group.digest_build, None) {
+        group.scratch_left += front_table_charge(size)
+    }
+}
+
+fn front_table_piece(mut group: FrontGroup, id: u64, size: u64, offset: u64, piece: Bytes) -> bool {
+    if let Some((current, _)) = group.digest_table {
+        if current == id {
+            return true
+        }
+    }
+    if offset > size || list.len(piece) > size - offset {
+        return false
+    }
+    if offset == 0u64 {
+        front_expire_table(mut group)
+        // The fixed group scratch is shared with large receive loans. Reserve
+        // the complete backing before accepting the first chunk.
+        if size > group.scratch_left {
+            return true
+        }
+        let charge = front_table_charge(size)
+        if charge > group.scratch_left {
+            return true
+        }
+        let room: Result[Bytes, Capacity] = bound bytes charge {
+            list.with_capacity(size)
+        }
+        let Ok(take data) = take room else {
+            return true
+        }
+        group.scratch_left -= charge
+        group.digest_build = Some((id, size, take data))
+    }
+    let Some((current, total, take data)) = replace(mut group.digest_build, None) else {
+        return true
+    }
+    if current != id || total != size || list.len(data) != offset {
+        return false
+    }
+    let mut keys = take data
+    list.append(mut keys, piece)
+    if list.len(keys) == size {
+        let made = bound bytes option.unwrap(charge.shared(bytes[Bytes])) {
+            arc.new(take keys)
+        }
+        if let Ok(take table) = take made {
+            group.digest_table = Some((id, take table))
+        } else {
+            group.scratch_left += front_table_charge(size)
+        }
+    } else {
+        group.digest_build = Some((current, total, take keys))
+    }
+    true
+}
+
+fn front_bind_table(
+    mut group: FrontGroup,
+    session: u64,
+    activation: u64,
+    take offsets: List[u64],
+    out: Sender[FrontIn],
+) -> bool waits {
+    let Some(take held) = map.remove(mut group.rows, session) else {
+        return true
+    }
+    let mut row = box.unbox(take held)
+    if row.state != Live {
+        map.insert(mut group.rows, session, box.new(take row))
+        return true
+    }
+    front_drop_slots(mut group, mut row)
+    let mut bound = false
+    if let Some((id, keys)) = group.digest_table {
+        if id == activation && list.len(offsets) <= WIRE_WANTS_MAX {
+            row
+                .digest = BoundSlots(box
+                .new(DigestSlots(activation, keys: arc.share(keys), offsets: take offsets)))
+            bound = true
+        }
+    }
+    let id = row.connection
+    let keep = if bound {
+        Some(true)
+    } else {
+        front_dismiss(
+            mut group,
+            session,
+            mut row,
+            TableUnavailable(activation),
+            Some(1008u16),
+            false,
+            out,
+        )
+    }
+    map.insert(mut group.rows, session, box.new(take row))
+    match keep {
+        None => false,
+        Some(true) => true,
+        Some(false) => finish_front_client(mut group, id, out),
+    }
+}
+
+fn front_forward_row(mut group: FrontGroup, session: u64) -> bool {
+    if let Some(take held) = map.remove(mut group.rows, session) {
+        let mut row = box.unbox(take held)
+        front_drop_slots(mut group, mut row)
+        row.digest = ForwardOnly
+        map.insert(mut group.rows, session, box.new(take row))
+    }
+    true
+}
+
+// A second digest at a live position closes before preparing another call. Otherwise
+// a head answer could reach the writer while that conflicting send is being prepared.
+fn wire_check_live[G: send](s: WireSession[G], f: Frame, parts: Deque[CreditParts]) -> Option[u16] {
+    if let Call(calls, _) = f {
+        let Open(caller, entries) = view s.seat.handshake else {
+            return None
+        }
+        for i in 0 .. list.len(calls) {
+            let item = view calls[i]
+            let index: u64 = int.widen(item.slot)
+            if index >= list.len(entries) {
+                continue
+            }
+            if let Neither = entries[index].1 {
+                continue
+            }
+            let named: Bytes = wire_stream(caller, item.stream)
+            let position = slot_key(named, item.p)
+            let prior: Option[store.RequestDigest] = match map.get(s.calls.held, position) {
+                Some(h) => if h.forwarded || list.len(h.owed) != 0u64 {
+                    Some(h.digest)
+                } else {
+                    None
+                },
+                _ => None
+            }
+            if let Some(digest) = prior {
+                let Some(carrier) = deque.get(parts, i) else {
+                    return Some(1007u16)
+                }
+                if carrier.digest != Some(digest) {
+                    return Some(1008u16)
+                }
+            }
+        }
+    }
+    None
+}
