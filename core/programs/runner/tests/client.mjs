@@ -288,6 +288,27 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.equal(h.time.now(),at);
     assert.equal(h.server.calls.length,1);
   };
+  tests.idle_credit_survives_until_share_withdrawal=async()=>{
+    const h=await setup();
+    await ready(h);
+    const socket=h.server.sockets[0];
+    h.server.pauseCredit=true;
+    const credit=(share_calls,share_bytes)=>{
+      socket.credit={calls:2n,byte_count:4096n,share_calls,share_bytes};
+      h.server.emit(socket,{tag:'Credit',values:[socket.epoch,socket.credit]});
+    };
+    credit(2,4096n);await settle();
+    const windows=()=>h.server.sent.filter(frame=>frame.tag==='Window');
+    assert.deepEqual(windows(),[],'an idle holder keeps its advertised credit');
+    const answer=h.client.call(want,bytes(7),x=>x);await settle();
+    assert.deepEqual(h.server.calls.map(x=>x.frame.arg),[bytes(7)]);
+    const {stream,p}=h.server.calls[0].frame;
+    h.server.answer(socket,stream,p,returned(7));
+    assert.deepEqual(await answer,returned(7));await settle();
+    credit(0,0n);await settle();
+    assert.deepEqual(windows().at(-1).values,[socket.epoch,{calls:0,byte_count:0n,head_bytes:0},2n,4096n]);
+    h.server.check();
+  };
   tests.credit_fenced=async()=>{
     const h=await setup(undefined,{prepare:server=>{server.windowCalls=1;}});
     await ready(h);

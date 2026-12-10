@@ -139,8 +139,10 @@ export class SendWindow {
     request(want) {
         const changed = want.calls !== this.want?.calls || want.byte_count !== this.want?.byte_count || want.head_bytes !== this.want?.head_bytes;
         const room = this.available();
-        const keepCalls = BigInt(Math.min(want.calls, this.grant.share_calls));
-        const keepBytes = want.byte_count < this.grant.share_bytes ? want.byte_count : this.grant.share_bytes;
+        // Keep the advertised idle floor and any partial grant for the waiting head.
+        const keepCalls = BigInt(Math.max(want.head_bytes ? 1 : 0, this.grant.share_calls));
+        const head = BigInt(want.head_bytes);
+        const keepBytes = head > this.grant.share_bytes ? head : this.grant.share_bytes;
         const calls = room.calls > keepCalls ? room.calls - keepCalls : 0n;
         const bytes = room.bytes > keepBytes ? room.bytes - keepBytes : 0n;
         if (!changed && calls === 0n && bytes === 0n)
