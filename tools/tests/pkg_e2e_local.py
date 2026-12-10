@@ -272,13 +272,14 @@ def set_version(path, version):
 
 def flow(hirsel, work, registry):
     alice = User(hirsel, work, "alice", registry)
-    planned_scope = alice.run("A2 enroll --dry-run", "registry", "enroll", "--self-certified", "--dry-run")
-    enrolled = alice.run("A2 enroll", "registry", "enroll", "--self-certified", "--json")["result"]
+    enroll = ("registry", "enroll", "--self-certified", "--generate-owner")
+    planned_scope = alice.run("A2 enroll --dry-run", *enroll, "--dry-run")
+    enrolled = alice.run("A2 enroll", *enroll, "--yes", "--json")["result"]
     scope = enrolled["scope"]["name"]
     require(re.fullmatch(r"k\.hirsel\.ai/[a-z2-7]{26}", scope), f"enrolled scope is not self-certified: {scope}")
-    # A self-certified scope is named by a key each enroll makes, so the plan names another scope.
-    require(re.search(rf"^enroll k\.hirsel\.ai/[a-z2-7]{{26}} on {re.escape(registry['url'])}$", planned_scope, re.M),
-            f"the human enroll plan does not name a self-certified scope on the registry:\n{planned_scope}")
+    # A self-certified scope is named by the owner key the enroll generates, so the dry run names none.
+    require(re.search(rf"^plan a self-certified scope on {re.escape(registry['url'])}$", planned_scope, re.M),
+            f"the human enroll plan does not plan a self-certified scope on the registry:\n{planned_scope}")
     alpha, beta = f"{scope}/alpha", f"{scope}/beta"
 
     # A1 and A2 on alpha.
