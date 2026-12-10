@@ -177,6 +177,11 @@ fn package_dev_store_diff_last_and_out_of_window_refusal() {
         serde_json::from_slice(&std::fs::read(fixture.law.path("dump/manifest.json")).unwrap())
             .unwrap();
     assert_eq!(export["result"], manifest);
+    let rows = fs::read_to_string(fixture.law.path("dump/part-0000.jsonl")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&rows).unwrap(),
+        serde_json::json!({"key": "20", "value": "200"}),
+    );
     dev.stop();
 
     // 2. Out-of-window boundary: with a small pinned timeline budget, drive enough commits to

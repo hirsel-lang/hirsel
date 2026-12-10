@@ -1,4 +1,7 @@
-use crate::operator_cli::{store_process, store_served::read_record};
+use crate::operator_cli::{
+    store_process,
+    store_served::{RECORD_DATA, RECORD_FILE, read_record},
+};
 use hirsel_core_ids::hex;
 use serde::Deserialize;
 use std::{
@@ -10,8 +13,6 @@ use std::{
 
 type Error = Box<dyn std::error::Error>;
 
-const FILE: u8 = 2;
-const DATA: u8 = 3;
 const MANIFEST: &str = "manifest.json";
 
 #[derive(Default)]
@@ -151,7 +152,7 @@ impl Sink {
 
     pub(super) fn record(&mut self, tag: u8, body: &[u8]) -> Result<(), Error> {
         match tag {
-            FILE => {
+            RECORD_FILE => {
                 let name = std::str::from_utf8(body)?;
                 if self.manifest || (name != MANIFEST && !data_name(name, &self.export.format)) {
                     return Err("invalid Store export filename".into());
@@ -162,7 +163,7 @@ impl Sink {
                 )?));
                 self.manifest = name == MANIFEST;
             }
-            DATA => self
+            RECORD_DATA => self
                 .file
                 .as_mut()
                 .ok_or("Store export data without a file")?
@@ -370,14 +371,16 @@ mod tests {
         )
         .unwrap();
         let mut sink = Sink::new(export).unwrap();
-        assert!(sink.record(DATA, b"orphan").is_err());
-        assert!(sink.record(FILE, b"../escape.jsonl").is_err());
-        assert!(sink.record(FILE, b"part-0000.csv").is_err());
-        sink.record(FILE, b"part-0000.jsonl").unwrap();
-        sink.record(DATA, b"{\"key\":\"1\",\"value\":1}\n").unwrap();
-        sink.record(FILE, b"manifest.json").unwrap();
-        sink.record(DATA, b"{\"schema_version\":1}\n").unwrap();
-        assert!(sink.record(FILE, b"part-0001.jsonl").is_err());
+        assert!(sink.record(RECORD_DATA, b"orphan").is_err());
+        assert!(sink.record(RECORD_FILE, b"../escape.jsonl").is_err());
+        assert!(sink.record(RECORD_FILE, b"part-0000.csv").is_err());
+        sink.record(RECORD_FILE, b"part-0000.jsonl").unwrap();
+        sink.record(RECORD_DATA, b"{\"key\":\"1\",\"value\":1}\n")
+            .unwrap();
+        sink.record(RECORD_FILE, b"manifest.json").unwrap();
+        sink.record(RECORD_DATA, b"{\"schema_version\":1}\n")
+            .unwrap();
+        assert!(sink.record(RECORD_FILE, b"part-0001.jsonl").is_err());
         assert_eq!(sink.finish(0).unwrap(), 0);
         assert!(out.join("part-0000.jsonl").is_file());
         assert!(out.join("manifest.json").is_file());
@@ -408,8 +411,8 @@ mod tests {
         )
         .unwrap();
         let mut failed_sink = Sink::new(failed).unwrap();
-        failed_sink.record(FILE, b"part-0000.jsonl").unwrap();
-        failed_sink.record(DATA, b"partial").unwrap();
+        failed_sink.record(RECORD_FILE, b"part-0000.jsonl").unwrap();
+        failed_sink.record(RECORD_DATA, b"partial").unwrap();
         assert_eq!(failed_sink.finish(1).unwrap(), 1);
         assert!(!failed_out.exists());
         let left: Vec<_> = fs::read_dir(dir.path())

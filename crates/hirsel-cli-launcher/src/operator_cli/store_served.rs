@@ -24,8 +24,12 @@ const UNAVAILABLE: i32 = 75;
 const RECORD_TEXT: u8 = 0;
 /// A record holding one request frame's body.
 const RECORD_ASK: u8 = 1;
+/// A record naming the next export file.
+pub(super) const RECORD_FILE: u8 = 2;
+/// A record carrying a chunk of export file data.
+pub(super) const RECORD_DATA: u8 = 3;
 /// A record holding one request frame's body for a two-boundary diff's base (`from`) snapshot.
-const RECORD_ASK_FROM: u8 = 2;
+const RECORD_ASK_FROM: u8 = 4;
 
 /// Where the host is: a state directory on this machine, or a pinned context.
 enum Host {
