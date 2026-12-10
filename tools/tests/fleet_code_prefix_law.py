@@ -1,7 +1,7 @@
 """Law 8c (9431 CP): release_is_recorded_only_over_a_complete_closure.
 
 On an enrolled Fleet bucket host, denying PUT under `fleet/code/` causes a packed deploy
-(both initial and upgrade), a source deploy (`--source`), and a fixed class template to fail
+(both initial and upgrade), a source deploy (`--source`), and a stack with a pinned class to fail
 `CodeMissing` (`store`) without recording a release or writing a recipe key. Lifting the denial
 records each release and passes the independent emitted-code-store walk.
 """
@@ -540,7 +540,7 @@ def law_8c_code_prefix_record(hirsel, work):
         verify_code_closure(objects.objects, code_src, recipe_src)
         assert not objects.denied, objects.denied
 
-        # 3. Class template (Hub + fixed Class template): denied -> CodeMissing, no recipes; lifted -> walk both.
+        # 3. Hub and pinned class: denied -> CodeMissing, no recipes; lifted -> walk both.
         stack_manifest = work / "cp-stack.hcfg"
         stack_manifest.write_text(f"""pkg_v1.Stack(
     members: [
@@ -563,7 +563,7 @@ def law_8c_code_prefix_record(hirsel, work):
                 deploy: Some(Deploy(
                     places: [Class(
                         param: "items",
-                        template: Some("cp_item"),
+                        code: Pinned("cp_item"),
                         children: 2,
                         memory_bytes: Some(268435456),
                         retire: Keep,
