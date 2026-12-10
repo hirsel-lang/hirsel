@@ -8,22 +8,26 @@ type Error = Box<dyn std::error::Error>;
 pub struct CurrentStore {
     pub id: StoreId,
     pub binding: [u8; 32],
-    pub n_place: u64,
+    pub n_place: Option<u64>,
     pub claimed: bool,
 }
 
 impl CurrentStore {
     pub fn read(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.is_empty() {
+            return Err("the Store reported no activation evidence".into());
+        }
         let mut r = Reader::new(bytes);
         let id = (r.word()?, r.word()?);
         let binding = r
             .bytes()?
             .try_into()
             .map_err(|_| "store reply has no release identity")?;
-        if r.count()? != 1 {
-            return Err("store reply has no registration allowance".into());
-        }
-        let n_place = r.word()?;
+        let n_place = match r.count()? {
+            0 => None,
+            1 => Some(r.word()?),
+            _ => return Err("invalid Store registration allowance".into()),
+        };
         let _ = r.bytes()?; // Prepared release witness.
         if r.byte()? > 1 {
             return Err("invalid store witness".into());
@@ -96,7 +100,7 @@ impl PlaceReady {
             return Ok(None);
         }
         let read = CurrentStore::read(&self.read)?;
-        if read.id != id || read.n_place != n_place {
+        if read.id != id || read.n_place != Some(n_place) {
             return Err(
                 "Store read disagrees with the opened identity or registration allowance".into(),
             );

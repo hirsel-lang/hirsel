@@ -197,3 +197,44 @@ fn pre_a1_runner_child_is_refused_before_serving() {
     assert!(HostReply::decode(&hex("1b000000090000000000000000000000")).is_err());
     assert!(HostReply::decode(&hex("1c000000")).is_err());
 }
+
+#[test]
+fn current_store_refusal_vector() {
+    use super::super::super::store_open::CurrentStore;
+
+    // PlaceCurrent(7, PlaceRead): Store (11, 12), a 32-byte binding, no
+    // described allowance, no prepared witness, and a claim at epoch 4.
+    let bytes = hex(concat!(
+        "01000000",
+        "0700000000000000",
+        "71000000",
+        "0b00000000000000",
+        "0c00000000000000",
+        "20000000",
+        "abababababababababababababababababababababababababababababababab",
+        "00000000",
+        "00000000",
+        "00",
+        "01000000",
+        "0400000000000000",
+        "10000000",
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "10000000",
+        "0102030405060708090a0b0c0d0e0f10",
+    ));
+    let reply = HostReply::decode(&bytes).unwrap();
+    assert_eq!(reply.encode(), bytes);
+    let HostReply::Current(7, read) = reply else {
+        panic!("expected a refusal for activation 7");
+    };
+    let current = CurrentStore::read(&read).unwrap();
+    assert_eq!(current.id, (11, 12));
+    assert_eq!(current.binding, [0xab; 32]);
+    assert_eq!(current.n_place, None);
+    assert!(current.claimed);
+    assert_eq!(
+        CurrentStore::read(&[]).err().unwrap().to_string(),
+        "the Store reported no activation evidence",
+    );
+    assert!(CurrentStore::read(&read[..read.len() - 1]).is_err());
+}
