@@ -506,11 +506,23 @@ def distribution_gates(out, call, Raw, reads, slots):
                                script="tools/tests/deploy_e2e_golden_path.py", host=True,
                                data=golden_fixtures,
                                files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
-    for name, backing in [("directory-place-fork", "directory"), ("local-bucket-place-fork", "local_bucket")]:
+    for name, backing, recorded in [
+        ("directory-place-fork", "directory", False),
+        ("local-bucket-place-fork", "local_bucket", False),
+        ("fleet-bucket-place-fork", "fleet_bucket", False),
+        ("local-bucket-place-fork-recorded", "local_bucket", True),
+    ]:
+        extra_env = {"HIRSEL_TEST_OPERATOR_ROOT": "1", "HIRSEL_FORK_BACKING": backing}
+        if recorded:
+            extra_env["HIRSEL_FORK_RECORDED"] = "1"
+        data = ["tools/tests/deploy_e2e_golden_path.py", *golden_fixtures]
+        if backing in ("local_bucket", "fleet_bucket"):
+            data.extend(["core/tools/operator_fixture.py", "tools/tests/fleet_deploy_delivery.py",
+                         "tools/tests/store_object_server.py"])
         out.append("\n" + call("hirsel_script_test", name=name,
                                 script="tools/tests/place_fork.py", host=True,
-                                extra_env={"HIRSEL_TEST_OPERATOR_ROOT": "1", "HIRSEL_FORK_BACKING": backing},
-                                data=["tools/tests/deploy_e2e_golden_path.py", *golden_fixtures],
+                                extra_env=extra_env,
+                                data=data,
                                 files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
     out.append("\n" + call("hirsel_script_test", name="check-installer", script="//tools/toolchain-dist:check-installer",
                             # The installer's transport is the host's curl; the pool has none.

@@ -132,25 +132,6 @@ pub fn run(
             .parse::<std::net::SocketAddr>()
             .map_err(|_| format!("{}: expects IP:PORT", settings::FLEET_LISTEN))?;
     }
-    let external_bucket = service
-        && !joined
-        && (crate::operator_cli::control_bucket::Bootstrap::read(&state_arg)?.is_some()
-            || crate::operator_cli::control_bucket::configured()?.is_some());
-    let installed_bucket = enrollment.is_some() || external_bucket;
-    let configured_bucket = settings::merge(
-        settings::BUCKET_CRED,
-        settings.take(settings::BUCKET_CRED),
-        file.as_mut()
-            .and_then(|host| host.bucket.take())
-            .map(|bucket| bucket.cred),
-    )?;
-    let bucket = if bootstrap_spec.is_some() {
-        super::seat::Credentials::resolve(configured_bucket, installed_bucket, &state_arg)?
-    } else if configured_bucket.is_some() || installed_bucket {
-        return Err("host.bucket requires --operator-listen or LISTEN_FDS".into());
-    } else {
-        None
-    };
     let controller_listen = if service {
         settings::merge(
             "host.control_listen",
@@ -175,6 +156,25 @@ pub fn run(
             );
         }
     }
+    let external_bucket = (service || (development && controller_listen.is_some()))
+        && !joined
+        && (crate::operator_cli::control_bucket::Bootstrap::read(&state_arg)?.is_some()
+            || crate::operator_cli::control_bucket::configured()?.is_some());
+    let installed_bucket = enrollment.is_some() || external_bucket;
+    let configured_bucket = settings::merge(
+        settings::BUCKET_CRED,
+        settings.take(settings::BUCKET_CRED),
+        file.as_mut()
+            .and_then(|host| host.bucket.take())
+            .map(|bucket| bucket.cred),
+    )?;
+    let bucket = if bootstrap_spec.is_some() {
+        super::seat::Credentials::resolve(configured_bucket, installed_bucket, &state_arg)?
+    } else if configured_bucket.is_some() || installed_bucket {
+        return Err("host.bucket requires --operator-listen or LISTEN_FDS".into());
+    } else {
+        None
+    };
     let single_box = (service || (development && controller_listen.is_some()))
         && !joined
         && !external_controller;
