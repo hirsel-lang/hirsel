@@ -16,3 +16,19 @@ Allocated bytes come from V8's cumulative JS heap allocation counter. GC
 counts and durations come from Node performance entries. The throughput
 ceiling includes the peer and excludes network and backend work. The runner
 prints three independent rounds and their medians for each workload.
+
+## Real WebSocket
+
+Prepare the keynote2 Place and client workload with the hirsel-benchmarks
+store-bench build recipe (revision `0dd02ac`). Use the SDK under test to run
+`hirsel sdk ts "$STORE_BENCH_BUILD/bin/hirsel-keynote2" -o "$STORE_BENCH_BUILD/keynote2-sdk/main"`.
+Use a dedicated STORE_BENCH_DATA directory matching the Place's directory grant.
+On the measurement host, run
+
+    python3 bench/sdk-ts/websocket.py /path/to/store-bench/tools/keynote2_diag.py --out /path/to/results
+
+The keynote2 driver starts a fresh Place each round. Its 32 clients in one Node
+process call `null_transfer` with matched MemoryStorage, first with one call and
+then with 40 calls outstanding per client. Each cell warms up for 10 seconds
+and measures for 60. The script prints median client CPU and throughput over
+three rounds and keeps the original per-cell results.
