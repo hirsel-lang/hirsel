@@ -31,7 +31,13 @@ pub(super) fn shape(
         }
     }
     let nv = body.values.len();
-    let (prologue, _) = prologue_plan(body);
+    let (prologue, pointers) = prologue_plan(body);
+    // What a resume reads from the prologue; only those pointers move there.
+    let read = std::cell::RefCell::new(vec![false; nv]);
+    let at_entry = |v: ValueId| {
+        read.borrow_mut()[v.index()] = true;
+        prologue[v.index()]
+    };
     let wanted: BTreeSet<usize> = sites.keys().copied().collect();
     let live = live_after(body, &wanted);
     let job_dead = job::job_dead(body, dest.map(|d| d.0), &live);
@@ -59,7 +65,7 @@ pub(super) fn shape(
                 return Err(Refusal::LiveAddress);
             }
             let (values, base) = address_values(body, x);
-            if values.iter().any(|v| !prologue[v.index()]) {
+            if values.iter().any(|&v| !at_entry(v)) {
                 return Err(Refusal::LiveAddress);
             }
             chain.push(x);
@@ -82,7 +88,7 @@ pub(super) fn shape(
         let mut keep = BTreeSet::new();
         for name in (0..nv + body.addresses.len()).filter(|&n| has(set, n)) {
             if name < nv {
-                if !prologue[name] {
+                if !at_entry(ValueId(name as u32)) {
                     demote[name] = true;
                     keep.insert(name);
                 }
@@ -116,14 +122,14 @@ pub(super) fn shape(
         let mut fresh = vec![];
         let site = &body.calls[call.index()];
         if let Callee::Indirect(v) = site.callee
-            && !prologue[v.index()]
+            && !at_entry(v)
         {
             demote[v.index()] = true;
             keep.insert(v.index());
         }
         for arg in site.args.get(&body.pools.args).unwrap_or_default() {
             match *arg {
-                Arg::Value(v) if !prologue[v.index()] => {
+                Arg::Value(v) if !at_entry(v) => {
                     demote[v.index()] = true;
                     keep.insert(v.index());
                 }
@@ -141,7 +147,7 @@ pub(super) fn shape(
                         }
                         let (values, base) = address_values(body, x);
                         for v in values {
-                            if !prologue[v.index()] {
+                            if !at_entry(v) {
                                 demote[v.index()] = true;
                                 keep.insert(v.index());
                             }
@@ -297,6 +303,7 @@ pub(super) fn shape(
     sizes.area = round(at, ALIGN);
     let mut result = Shape {
         required: BTreeSet::new(),
+        prologue: resumed_pointers(body, &pointers, read.into_inner()),
         sites,
         demoted,
         kept,
@@ -329,4 +336,30 @@ pub(super) fn cell_size(t: Ty) -> u64 {
         Ty::Ptr(_) => 8,
         Ty::Vector(v) => v.size(),
     }
+}
+
+/// The pointer instructions of `pointers` (in prologue-plan order) whose results
+/// a resume reads (`read`), with the pointers their places are based on. Every
+/// other pointer is taken where the body takes it: taken in the prologue it would
+/// borrow a slot before the slot's `live` and before the writes the body made
+/// first, a borrow of a place that may since have died.
+fn resumed_pointers(body: &Body, pointers: &[usize], mut read: Vec<bool>) -> Vec<usize> {
+    // A pointer's bases come before it in the plan, so one backward pass closes the set.
+    for &k in pointers.iter().rev() {
+        let Inst::Pointer { result, address } = body.insts[k] else {
+            unreachable!("the prologue plan records indices of pointer instructions")
+        };
+        if read[result.index()] {
+            for a in chain(body, address) {
+                for v in address_values(body, a).0 {
+                    read[v.index()] = true;
+                }
+            }
+        }
+    }
+    pointers
+        .iter()
+        .copied()
+        .filter(|&k| matches!(body.insts[k], Inst::Pointer { result, .. } if read[result.index()]))
+        .collect()
 }

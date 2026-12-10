@@ -379,10 +379,8 @@ fn forwarded(body: &Body) -> Body {
     b
 }
 
-/// The values a variant computes in its prologue, so that every resume has
-/// them: parameters, constants, and pointers into its record or parameters
-/// whose addresses cannot fail. Also the pointer instructions to compute
-/// there, in an order that defines each operand first.
+/// The values a variant can compute in its prologue (parameters, constants, and pointers into
+/// its record or parameters whose addresses cannot fail) and those pointers, operands first.
 fn prologue_plan(body: &Body) -> (Vec<bool>, Vec<usize>) {
     let mut prologue = vec![false; body.values.len()];
     for p in params(body, 0) {
@@ -511,6 +509,8 @@ fn derefs(b: &Body, a: AddressId) -> bool {
 #[derive(Clone, Debug)]
 struct Shape {
     required: BTreeSet<projected::Borrow>,
+    /// The prologue's pointer instructions, operands first ([`shape::resumed_pointers`]).
+    prologue: Vec<usize>,
     sites: BTreeMap<usize, Site>,
     /// Values kept in the record across a site.
     demoted: Vec<ValueId>,

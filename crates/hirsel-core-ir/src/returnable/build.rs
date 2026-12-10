@@ -354,8 +354,7 @@ pub(super) fn build(
         let from = b.address(AddressBase::Value(home), &[], PlaceTy::Declared(t));
         (to, from)
     });
-    let (_, pointers) = prologue_plan(old);
-    for &k in &pointers {
+    for &k in &s.prologue {
         let Inst::Pointer { address, .. } = old.insts[k] else {
             unreachable!("the prologue plan records indices of pointer instructions here")
         };
@@ -367,7 +366,7 @@ pub(super) fn build(
         }
         b.emit(old.insts[k].clone());
     }
-    let skip: BTreeSet<usize> = pointers.into_iter().collect();
+    let skip: BTreeSet<usize> = s.prologue.iter().copied().collect();
     // A demoted value lives in a frame slot of its own, which the engine can
     // keep in a register; its place in the record is written only by a park.
     let mut homes = Vec::with_capacity(s.demoted.len());
