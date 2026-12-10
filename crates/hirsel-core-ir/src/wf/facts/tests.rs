@@ -722,3 +722,74 @@ fn optimized_closure_matches_reference_exact() {
         }
     }
 }
+
+thread_local! {
+    pub(super) static TRANS_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Every successful guard adds one distinct edge. Only the first edge feeds
+/// the final index proof. Revisiting every earlier edge per guard is quadratic.
+#[test]
+fn transitivity_work_scales_with_new_guards() {
+    use std::fmt::Write;
+
+    for n in [16, 32, 64] {
+        let arguments = vec!["u64"; 2 * n].join(", ");
+        let parameters = (0..2 * n)
+            .map(|i| format!("v{i}: u64"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reject = n + 1;
+        let access = n + 2;
+        let mut guards = format!(
+            "core v1\n\
+             type t0 = own \"Words\" {{ cells: array 4 u64 }}\n\
+             sig g0 = ({arguments}) -> (u64)\n\
+             inst n0 = p@0/m/f [] []\n\
+             fn f0 = n0 g0 {{\n  slot s0 = t0\n  addr a0 = s0 field 0 index v0 : u64\n\
+             b0({parameters}):\n"
+        );
+        for i in 0..n {
+            let comparison = 2 * n + i;
+            writeln!(
+                guards,
+                "  v{comparison}: bool = le v{}, v{}",
+                2 * i,
+                2 * i + 1
+            )
+            .unwrap();
+            writeln!(
+                guards,
+                "  branch v{comparison}, b{}, b{reject}\nb{}:",
+                i + 1,
+                i + 1
+            )
+            .unwrap();
+        }
+        let bound = 3 * n;
+        let condition = bound + 1;
+        for op in ["lt", "le"] {
+            let source = format!(
+                "{guards}  v{bound}: u64 = const 4\n  v{condition}: bool = {op} v1, v{bound}\n  \
+                 branch v{condition}, b{access}, b{reject}\n\
+                 b{reject}:\n  return v1\nb{access}:\n  live s0\n  address a0\n  dead s0\n  return v0\n}}\n"
+            );
+            let module = crate::text::parse(&source).unwrap();
+            TRANS_EDGES.set(0);
+            let result = crate::wf::module(&module);
+            if op == "lt" {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    format!("f0: b{access}: a0: index v0 not proven below inline array length 4")
+                );
+            }
+            let visits = TRANS_EDGES.get();
+            assert!(
+                visits > 0 && visits <= 12 * n,
+                "{n} guards ({op}): {visits} edge visits"
+            );
+        }
+    }
+}

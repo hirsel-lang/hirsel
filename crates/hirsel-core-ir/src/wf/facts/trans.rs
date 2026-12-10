@@ -1,7 +1,7 @@
 //! Transitivity over `facts.le` and `facts.lt`: the closure's exact
-//! single-round bit-matrix join, and a search for one goal past its cap.
+//! single-round join, and a search for one goal past its cap.
 
-use super::lemmas::{Term, ValueFacts};
+use super::lemmas::{Rel, Term, ValueFacts};
 use std::collections::BTreeSet;
 
 /// Reusable scratch storage for bit-matrix transitivity across closure rounds.
@@ -42,12 +42,57 @@ impl ValueFacts {
     }
 }
 
+/// A previous round has already joined every pair of its input edges. If
+/// neither relation shrank, only paths through a new edge can add a fact.
+pub(super) fn close_transitivity(facts: &mut ValueFacts, s: &mut TransScratch) -> bool {
+    if let Some((le, lt)) = facts.closed.trans
+        && let (Some(new_le), Some(new_lt)) =
+            (facts.le.inserted_since(le), facts.lt.inserted_since(lt))
+    {
+        s.add_le.clear();
+        s.add_lt.clear();
+        for (a, b) in new_le {
+            join_edge(&facts.le, a, b, &mut s.add_le);
+            join_edge(&facts.lt, a, b, &mut s.add_lt);
+        }
+        for (a, b) in new_lt {
+            join_edge(&facts.le, a, b, &mut s.add_lt);
+        }
+        s.add_le.extend_from_slice(&s.add_lt);
+        let prepare = |pairs: &mut Vec<(Term, Term)>, relation: &Rel| {
+            pairs.sort_unstable();
+            pairs.dedup();
+            pairs.retain(|&(a, b)| {
+                a != b
+                    && !matches!((a, b), (Term::Const(_), Term::Const(_)))
+                    && !relation.contains(&(a, b))
+            });
+        };
+        prepare(&mut s.add_le, &facts.le);
+        prepare(&mut s.add_lt, &facts.lt);
+    } else {
+        return close_transitivity_bitmatrix(facts, s);
+    }
+    merge_consequences(facts, s)
+}
+
+fn join_edge(rel: &Rel, a: Term, b: Term, out: &mut Vec<(Term, Term)>) {
+    let incoming = rel.left_slice(a);
+    let outgoing = rel.right_slice(b);
+    #[cfg(test)]
+    super::tests::TRANS_EDGES.update(|n| n + 1 + incoming.len() + outgoing.len());
+    out.extend(incoming.iter().map(|&(_, x)| (x, b)));
+    out.extend(outgoing.iter().map(|&(_, y)| (a, y)));
+}
+
 /// Exact single-round transitivity over `facts.le` and `facts.lt`:
 /// - `Le(a, b) && Le(b, c) => Le(a, c)`
 /// - `Le(a, b) && Lt(b, c) => Lt(a, c) && Le(a, c)`
 /// - `Lt(a, b) && Le(b, c) => Lt(a, c) && Le(a, c)`
 /// excluding `a == c` and `(Const, Const)`.
-pub(super) fn close_transitivity_bitmatrix(facts: &mut ValueFacts, s: &mut TransScratch) -> bool {
+fn close_transitivity_bitmatrix(facts: &mut ValueFacts, s: &mut TransScratch) -> bool {
+    #[cfg(test)]
+    super::tests::TRANS_EDGES.update(|n| n + facts.le.len());
     let le_slice = facts.le.as_slice();
     let fl_slice = facts.le.flipped_slice();
     let lt_slice = facts.lt.as_slice();
@@ -166,6 +211,10 @@ pub(super) fn close_transitivity_bitmatrix(facts: &mut ValueFacts, s: &mut Trans
         _ => join_trans_words(s, n, words, first_const),
     }
 
+    merge_consequences(facts, s)
+}
+
+fn merge_consequences(facts: &mut ValueFacts, s: &TransScratch) -> bool {
     let mut changed = false;
     if !s.add_lt.is_empty() {
         facts.lt.merge_disjoint_sorted(&s.add_lt);

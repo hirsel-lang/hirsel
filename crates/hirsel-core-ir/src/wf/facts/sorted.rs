@@ -1,7 +1,6 @@
 //! Ordered sets and constant maps held as sorted vectors with inline bit
-//! filters. The closure probes and copies its facts far more often than it
-//! adds one, so a flat copy per edge state beats a tree's nodes, while small
-//! inline bitmasks reject negative lookups before touching the backing vector.
+//! filters. Branch states and closure snapshots share their sorted sets until
+//! a write. Inline bitmasks reject negative lookups before touching a vector.
 //! They iterate in ascending order, as `BTreeSet` and `BTreeMap` do.
 //!
 //! Each collection carries a stamp that every change replaces with a value
@@ -10,6 +9,7 @@
 //! its per-step and full fixpoint caches on these stamps.
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Stamps handed out by one thread before it takes another block.
@@ -54,7 +54,7 @@ fn bloom_masks(h: u64) -> (u64, u64) {
 /// fast negative `contains` probes.
 #[derive(Clone, Debug)]
 pub(super) struct Set<T> {
-    items: Vec<T>,
+    items: Rc<Vec<T>>,
     bloom: [u64; 2],
     stamp: u64,
 }
@@ -62,7 +62,7 @@ pub(super) struct Set<T> {
 impl<T> Default for Set<T> {
     fn default() -> Self {
         Set {
-            items: Vec::new(),
+            items: Rc::default(),
             bloom: [0; 2],
             stamp: 0,
         }
@@ -95,7 +95,7 @@ impl<T: Ord + Copy + KeyHash> Set<T> {
         if !self.bloom_hit(m) {
             // Definitely not present; still find sorted insertion point.
             let i = self.items.partition_point(|y| *y < x);
-            self.items.insert(i, x);
+            Rc::make_mut(&mut self.items).insert(i, x);
             self.bloom_set(m);
             self.stamp = fresh();
             return true;
@@ -103,7 +103,7 @@ impl<T: Ord + Copy + KeyHash> Set<T> {
         match self.items.binary_search(&x) {
             Ok(_) => false,
             Err(i) => {
-                self.items.insert(i, x);
+                Rc::make_mut(&mut self.items).insert(i, x);
                 self.bloom_set(m);
                 self.stamp = fresh();
                 true
@@ -143,7 +143,7 @@ impl<T: Ord + Copy + KeyHash> Set<T> {
 
     fn rebuild_bloom(&mut self) {
         let mut b = [0u64; 2];
-        for x in &self.items {
+        for x in self.items.iter() {
             let (m0, m1) = bloom_masks(x.key_hash());
             b[0] |= m0;
             b[1] |= m1;
@@ -151,52 +151,43 @@ impl<T: Ord + Copy + KeyHash> Set<T> {
         self.bloom = b;
     }
 
-    pub(super) fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
-        let before = self.items.len();
-        self.items.retain(keep);
-        if self.items.len() != before {
-            self.rebuild_bloom();
-            self.stamp = fresh();
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let Some(first) = self.items.iter().position(|x| !keep(x)) else {
+            return;
+        };
+        let items = Rc::make_mut(&mut self.items);
+        let mut write = first;
+        for read in first + 1..items.len() {
+            if keep(&items[read]) {
+                items[write] = items[read];
+                write += 1;
+            }
         }
+        items.truncate(write);
+        self.rebuild_bloom();
+        self.stamp = fresh();
     }
 
-    /// Intersect `self` with `other` in O(|self| + |other|) using a sorted
-    /// two-pointer merge. Returns `true` if any element was removed.
+    /// Intersect two sorted sets, detaching shared storage only at the first removal.
     pub(super) fn intersect(&mut self, other: &Self) -> bool {
         if self.stamp == other.stamp || self.items.is_empty() {
             return false;
         }
-        if other.items.is_empty() {
-            self.items.clear();
-            self.bloom = [0; 2];
-            self.stamp = fresh();
-            return true;
-        }
-        let other_slice = other.items.as_slice();
-        let mut w = 0usize;
-        let mut j = 0usize;
-        for r in 0..self.items.len() {
-            let x = self.items[r];
-            while j < other_slice.len() && other_slice[j] < x {
-                j += 1;
+        let stamp = self.stamp;
+        let mut rest = other.as_slice();
+        self.retain(|x| {
+            while let Some((y, tail)) = rest.split_first() {
+                if y > x {
+                    return false;
+                }
+                rest = tail;
+                if x == y {
+                    return true;
+                }
             }
-            if j == other_slice.len() {
-                break;
-            }
-            if other_slice[j] == x {
-                self.items[w] = x;
-                w += 1;
-                j += 1;
-            }
-        }
-        if w != self.items.len() {
-            self.items.truncate(w);
-            self.rebuild_bloom();
-            self.stamp = fresh();
-            true
-        } else {
             false
-        }
+        });
+        self.stamp != stamp
     }
 
     /// Merge a strictly ascending, deduplicated slice of elements not already
@@ -216,28 +207,29 @@ impl<T: Ord + Copy + KeyHash> Set<T> {
         for &x in add {
             self.bloom_set(bloom_masks(x.key_hash()));
         }
-        self.items.reserve(add_len);
+        let items = Rc::make_mut(&mut self.items);
+        items.reserve(add_len);
         let new_len = old_len + add_len;
         // Extend with dummy copies (T: Copy) so we can merge backwards in-place
         // without an extra allocation.
-        self.items.resize(new_len, add[0]);
+        items.resize(new_len, add[0]);
         let mut i = old_len;
         let mut j = add_len;
         let mut w = new_len;
         while i > 0 && j > 0 {
             w -= 1;
-            if self.items[i - 1] > add[j - 1] {
+            if items[i - 1] > add[j - 1] {
                 i -= 1;
-                self.items[w] = self.items[i];
+                items[w] = items[i];
             } else {
                 j -= 1;
-                self.items[w] = add[j];
+                items[w] = add[j];
             }
         }
         while j > 0 {
             w -= 1;
             j -= 1;
-            self.items[w] = add[j];
+            items[w] = add[j];
         }
         self.stamp = fresh();
     }
@@ -281,7 +273,7 @@ impl<T: Ord + Copy + KeyHash> Set<T> {
     pub(super) fn insert_at(&mut self, i: usize, x: T) {
         debug_assert!(i == 0 || self.items[i - 1] < x);
         debug_assert!(i == self.items.len() || x < self.items[i]);
-        self.items.insert(i, x);
+        Rc::make_mut(&mut self.items).insert(i, x);
         self.bloom_set(bloom_masks(x.key_hash()));
         self.stamp = fresh();
     }
@@ -586,6 +578,9 @@ pub(super) struct Rel {
     insert_count: u32,
     /// Ring buffer of `(a.term_bit(), b.term_bit())` for the last 16 inserts.
     recent: [(u8, u8); 16],
+    /// Insertion ranks for the bounded transitivity join. Ranks past the
+    /// transitivity cap are never read: any shrink resets the cursor.
+    recent_ranks: [u8; 16],
 }
 
 impl PartialEq for Rel {
@@ -705,7 +700,8 @@ impl Rel {
     }
 
     #[inline(always)]
-    fn record_insert(&mut self, pair: &(Term, Term)) {
+    fn record_insert(&mut self, pair: &(Term, Term), rank: usize) {
+        self.recent_ranks[self.insert_count as usize & 15] = rank.min(255) as u8;
         self.recent[(self.insert_count as usize) & 15] =
             (pair.0.term_bit() as u8, pair.1.term_bit() as u8);
         self.insert_count = self.insert_count.wrapping_add(1);
@@ -714,6 +710,26 @@ impl Rel {
     #[inline(always)]
     pub(super) fn delta_cursor(&self) -> (u32, u32) {
         (self.reset_gen, self.insert_count)
+    }
+
+    /// Index the new edges of a snapshot directly. Later sorted insertions
+    /// at or below an edge move it one position to the right.
+    pub(super) fn inserted_since(
+        &self,
+        (epoch, count): (u32, u32),
+    ) -> Option<impl Iterator<Item = (Term, Term)> + '_> {
+        let added = self.insert_count.wrapping_sub(count);
+        if self.reset_gen != epoch || added > 16 || self.len() > 256 {
+            return None;
+        }
+        let rank = move |i| usize::from(self.recent_ranks[count.wrapping_add(i) as usize & 15]);
+        Some((0..added).map(move |i| {
+            let mut at = rank(i);
+            for j in i + 1..added {
+                at += usize::from(rank(j) <= at);
+            }
+            self.as_slice()[at]
+        }))
     }
 
     /// Return `(dirty_left_bits, dirty_right_bits)` for all pairs inserted
@@ -756,7 +772,7 @@ impl Rel {
         self.pairs.insert_at(idx, (a, b));
         self.flipped.insert_disjoint((b, a));
         self.set_pair_bits(&(a, b));
-        self.record_insert(&(a, b));
+        self.record_insert(&(a, b), idx);
         true
     }
 
@@ -834,7 +850,7 @@ impl Rel {
         }
         if add.len() <= 16 {
             for p in add {
-                self.record_insert(p);
+                self.record_insert(p, self.pairs.as_slice().binary_search(p).unwrap());
             }
         } else {
             self.reset_gen = self.reset_gen.wrapping_add(1);
@@ -867,7 +883,7 @@ impl Rel {
                 self.pairs.insert_at(r.span.start + j, (a, c));
                 self.flipped.insert_disjoint((c, a));
                 self.set_pair_bits(&(a, c));
-                self.record_insert(&(a, c));
+                self.record_insert(&(a, c), r.span.start + j);
                 r.span.end += 1;
                 r.stamp = self.pairs.stamp();
                 true

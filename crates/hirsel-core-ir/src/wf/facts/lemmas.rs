@@ -88,26 +88,24 @@ pub(super) struct ValueFacts {
     pub(super) closed: ClosedSteps,
 }
 
-/// Stamps at which `close_lemmas` (or an individual step of it) last ran to a
-/// fixpoint for its own inputs, with no subsequent fact removals. It is a
-/// cache of work, not a fact: it never makes two fact sets unequal, and every
-/// removal (`intersect` when changed, `forget_val`) clears it completely.
+/// Inputs already processed by each closure step. Removing facts invalidates
+/// their certificates. A meet can retain consequences established on both paths.
+/// These caches do not participate in fact-set equality.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ClosedSteps {
     pub(super) all: Option<[u64; 11]>,
     pub(super) eq: Option<[u64; 2]>,
     pub(super) le: Option<[u64; 4]>,
     pub(super) lt: Option<[u64; 2]>,
-    pub(super) trans: Option<[u64; 2]>,
+    pub(super) trans: Option<((u32, u32), (u32, u32))>,
     pub(super) adds: Option<[u64; 6]>,
     pub(super) subs: Option<[u64; 6]>,
     pub(super) ranges: Option<[u64; 5]>,
     /// `(adds_ptr, adds_len)` for which all `always_no_wrap` base facts
     /// `(left, right, r)`, `(left, r)`, `(right, r)` have already been seeded.
     pub(super) always_no_wrap_seeded: Option<(u64, u64)>,
-    /// `range_in` stamp at which `RangeIn(a, k, n) => Le(a, n), Le(k, n)`
-    /// have already been inserted into `le`.
-    pub(super) range_le_done: Option<u64>,
+    /// Ranges whose two non-strict bounds have already been inserted into `le`.
+    pub(super) range_le: Option<Set<(Term, Term, Term)>>,
     /// Ring buffer of `(a.term_bit(), b.term_bit())` for recent `ne` inserts
     /// so `add_lt` / `add_ne` branches keep incremental delta filtering active.
     pub(super) ne_gen: u32,
@@ -166,9 +164,7 @@ impl PartialEq for ClosedSteps {
 impl Eq for ClosedSteps {}
 
 impl ValueFacts {
-    /// What a closure of these facts under `adds` and `subs` depends on.
-    #[inline]
-    pub(super) fn closure_key(&self, adds: &[AddDef], subs: &[SubDef]) -> [u64; 11] {
+    pub(super) fn fact_stamps(&self) -> [u64; 7] {
         [
             self.consts.stamp(),
             self.lt.pairs.stamp(),
@@ -177,10 +173,6 @@ impl ValueFacts {
             self.ne.stamp(),
             self.no_wrap_add.stamp(),
             self.range_in.stamp(),
-            adds.as_ptr() as u64,
-            adds.len() as u64,
-            subs.as_ptr() as u64,
-            subs.len() as u64,
         ]
     }
 
@@ -681,6 +673,14 @@ impl ValueFacts {
     }
 
     pub(super) fn intersect(&mut self, other: &Self) -> bool {
+        let previous_stamps = self.fact_stamps();
+        let range_bounds = |v: &Self| {
+            v.closed
+                .range_le
+                .as_ref()
+                .is_some_and(|r| r.stamp() == v.range_in.stamp())
+        };
+        let both_have_bounds = range_bounds(self) && range_bounds(other);
         let mut changed = false;
         if self.contradiction && !other.contradiction {
             self.contradiction = false;
@@ -767,14 +767,24 @@ impl ValueFacts {
         changed |= self.alloc_bound.len() != before;
         changed |= self.no_wrap_add.intersect(&other.no_wrap_add);
         changed |= self.range_in.intersect(&other.range_in);
-        if changed {
-            self.closed = ClosedSteps::default();
+        if changed && previous_stamps != self.fact_stamps() {
+            // Any unconditional seed present on both paths survives their meet.
+            let seeds = self
+                .closed
+                .always_no_wrap_seeded
+                .filter(|seed| Some(*seed) == other.closed.always_no_wrap_seeded);
+            self.closed = ClosedSteps {
+                always_no_wrap_seeded: seeds,
+                range_le: both_have_bounds.then(|| self.range_in.clone()),
+                ..ClosedSteps::default()
+            };
         }
         changed
     }
 
     pub(super) fn forget_val(&mut self, v: u32) {
         let t = Term::Val(v);
+        let previous_stamps = self.fact_stamps();
         self.consts.remove(&v);
         self.lt.retain(|&(a, b)| a != t && b != t);
         self.le.retain(|&(a, b)| a != t && b != t);
@@ -791,7 +801,9 @@ impl ValueFacts {
             .retain(|&(r, a, b)| r != v && a != t && b != t);
         self.range_in
             .retain(|&(s, l, b)| s != t && l != t && b != t);
-        self.closed = ClosedSteps::default();
+        if self.fact_stamps() != previous_stamps {
+            self.closed = ClosedSteps::default();
+        }
     }
 
     pub(super) fn project_params(&mut self, pairs: &[(u32, u32)]) {

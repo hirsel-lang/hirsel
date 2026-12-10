@@ -8,17 +8,14 @@
 
 use super::lemmas::{AddDef, Row, SubDef, Term, ValueFacts, upper_const};
 use super::sorted::Set;
-use super::trans::{TransScratch, close_transitivity_bitmatrix};
+use super::trans::{TransScratch, close_transitivity};
 use std::cell::RefCell;
 
 #[derive(Default)]
 struct ClosureScratch {
-    eq_snap: Vec<(Term, Term)>,
-    le_snap: Vec<(Term, Term)>,
     lt_add_lt: Vec<(Term, Term)>,
     lt_add_le: Vec<(Term, Term)>,
     lt_from_base: Vec<Term>,
-    ranges: Vec<(Term, Term, Term)>,
     positive: Vec<(Term, bool)>,
     trans: TransScratch,
 }
@@ -44,10 +41,24 @@ fn or4(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
     [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
 }
 
+/// What a closure of these facts under `adds` and `subs` depends on.
+#[inline]
+fn closure_key(facts: &ValueFacts, adds: &[AddDef], subs: &[SubDef]) -> [u64; 11] {
+    let mut key = [0; 11];
+    key[..7].copy_from_slice(&facts.fact_stamps());
+    key[7..].copy_from_slice(&[
+        adds.as_ptr() as u64,
+        adds.len() as u64,
+        subs.as_ptr() as u64,
+        subs.len() as u64,
+    ]);
+    key
+}
+
 /// Closed lemma closure over `u64` arithmetic identities (COREIR-POINTER-PROVENANCE §4.1).
 /// Every lemma here is verified independently by `tests::lemma_oracle_all_u8_triples`.
 pub(super) fn close_lemmas(facts: &mut ValueFacts, adds: &[AddDef], subs: &[SubDef]) {
-    let key = facts.closure_key(adds, subs);
+    let key = closure_key(facts, adds, subs);
     if facts.closed.all == Some(key) {
         return;
     }
@@ -65,12 +76,9 @@ fn close_lemmas_with(
     scratch: &mut ClosureScratch,
 ) {
     let ClosureScratch {
-        eq_snap,
-        le_snap,
         lt_add_lt,
         lt_add_le,
         lt_from_base,
-        ranges,
         positive,
         trans: trans_scratch,
     } = scratch;
@@ -83,9 +91,7 @@ fn close_lemmas_with(
         if !facts.eq.is_empty() {
             let eq_key = [facts.eq.stamp(), facts.consts.stamp()];
             if facts.closed.eq != Some(eq_key) {
-                eq_snap.clear();
-                eq_snap.extend_from_slice(facts.eq.as_slice());
-                for &(a, b) in eq_snap.iter() {
+                for &(a, b) in &facts.eq {
                     match (facts.canon(a), facts.canon(b)) {
                         (Term::Val(v), Term::Const(k)) | (Term::Const(k), Term::Val(v)) => {
                             changed |= facts.consts.insert(v, k) != Some(k);
@@ -127,8 +133,7 @@ fn close_lemmas_with(
                     let neb = facts.closed.ne_dirty_since(nc.0, nc.1)?;
                     Some(or4(or4(or4(lel, ler), or4(ltl, ltr)), neb))
                 });
-                le_snap.clear();
-                le_snap.extend_from_slice(facts.le.as_slice());
+                let le_snap = facts.le.pairs.clone();
                 let mut le_has_cval = facts.consts.overlaps(&facts.le.term_val_bits());
                 let mut lt_idx = 0usize;
                 let mut lt_stamp_sync = facts.lt.pairs.stamp();
@@ -279,18 +284,14 @@ fn close_lemmas_with(
             }
         }
 
-        // 2. Transitivity over Le / Lt via bit-matrix joins (capped to avoid
+        // 2. Transitivity over Le / Lt (capped to avoid
         // blowup on large bodies). After Step 1c, every pair in `lt` is in `le`,
         // so all terms of `lt` are a subset of the terms of `le`.
         if !facts.le.is_empty() && facts.le.len() <= 256 {
-            let trans_key = [facts.le.pairs.stamp(), facts.lt.pairs.stamp()];
-            if facts.closed.trans != Some(trans_key) {
-                if close_transitivity_bitmatrix(facts, trans_scratch) {
-                    changed = true;
-                }
-                if [facts.le.pairs.stamp(), facts.lt.pairs.stamp()] == trans_key {
-                    facts.closed.trans = Some(trans_key);
-                }
+            let input = (facts.le.delta_cursor(), facts.lt.delta_cursor());
+            if facts.closed.trans != Some(input) {
+                changed |= close_transitivity(facts, trans_scratch);
+                facts.closed.trans = Some(input);
             }
         }
 
@@ -417,7 +418,7 @@ fn close_lemmas_with(
                     let neb = facts.closed.ne_dirty_since(nc.0, nc.1)?;
                     Some((lel, ler, or4(or4(ler, or4(ltl, ltr)), neb)))
                 });
-                changed |= step_ranges(facts, ranges, positive, dirty_ranges);
+                changed |= step_ranges(facts, positive, dirty_ranges);
                 if [facts.range_in.stamp(), facts.consts.stamp()] == ranges_other {
                     facts.closed.ranges_delta = Some((ranges_other, le_cur, lt_cur, ne_cur));
                     if facts.le.pairs.stamp() == ranges_key[2]
@@ -432,7 +433,7 @@ fn close_lemmas_with(
 
         if !changed {
             facts.closed.val_mask = facts.referenced_val_mask(adds, subs);
-            facts.closed.all = Some(facts.closure_key(adds, subs));
+            facts.closed.all = Some(closure_key(facts, adds, subs));
             break;
         }
     }
@@ -666,15 +667,15 @@ fn step_subs(
 /// Step 5: `RangeIn` consequences and capped bound/length monotonicity.
 fn step_ranges(
     facts: &mut ValueFacts,
-    ranges: &mut Vec<(Term, Term, Term)>,
     positive: &mut Vec<(Term, bool)>,
     mut dirty: Option<([u64; 4], [u64; 4], [u64; 4])>,
 ) -> bool {
     let mut changed = false;
     let range_stamp = facts.range_in.stamp();
-    let le_done = dirty.is_some() || facts.closed.range_le_done == Some(range_stamp);
-    ranges.clear();
-    ranges.extend_from_slice(facts.range_in.as_slice());
+    let previous = facts.closed.range_le.take();
+    let all_bounds = dirty.is_some() || previous.as_ref().is_some_and(|r| r.stamp() == range_stamp);
+    let mut known = previous.as_ref().map_or(&[][..], Set::as_slice);
+    let ranges = facts.range_in.clone();
     positive.clear();
     let mut positive_at = None;
     let mut le_row: Option<Row> = None;
@@ -682,7 +683,15 @@ fn step_ranges(
     let mut ak_cache: Option<(Term, Term, std::ops::Range<usize>, u64)> = None;
     let mut a_cache: Option<(Term, std::ops::Range<usize>, u64)> = None;
 
-    for &(a, k, n) in ranges.iter() {
+    for &range @ (a, k, n) in &ranges {
+        // Both snapshots are sorted. A surviving range already supplied its
+        // bounds before this round, even when other ranges have been added.
+        let le_done = all_bounds || {
+            while known.first().is_some_and(|r| *r < range) {
+                known = &known[1..];
+            }
+            known.first() == Some(&range)
+        };
         let (check_pos, check_bound, check_len) = match &dirty {
             Some((le_dl, le_dr, pos_dr)) => {
                 let k_pos = bit_hit(pos_dr, k) || {
@@ -829,9 +838,7 @@ fn step_ranges(
             }
         }
     }
-    if facts.range_in.stamp() == range_stamp {
-        facts.closed.range_le_done = Some(range_stamp);
-    }
+    facts.closed.range_le = Some(ranges);
     changed
 }
 
