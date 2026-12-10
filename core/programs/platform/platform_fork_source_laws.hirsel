@@ -304,6 +304,49 @@ fn catalog_relays_only_the_current_holder_settlement_refusal(
 
 // Drive the source query to a settled holder and pin `point`; returns the query.
 // Settle the source and return the point reads the Catalog then asks for.
+@test
+fn catalog_refuses_to_stage_from_the_wrong_room(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let (take base, handoff, _, _, hub, _) = admitted_bucket_fork(c, rnd)
+    let mut r = take base
+    let parent_room: runner.ResolvedRoom = Pool(Static("another-room"))
+    assert(parent_room != handoff.grant.room)
+    let wrote = store.run(
+        mut r.h.db,
+        None,
+        (store.copy_env(r.h.t.groups), store.copy_env(parent_room)),
+        fn(
+            mut tx: store.Tx,
+            e: (store.Table[String, GroupRow], runner.ResolvedRoom),
+        ) -> Result[(), Refused] {
+            let Some(take source) = st(store.fetch(tx, e.0, PLACE_R1))? else {
+                return Error(Unknown)
+            }
+            let mut row = take source
+            row.room = Some(clone(e.1))
+            st(store.put(mut tx, e.0, PLACE_R1, take row))
+        },
+    )
+    must(decided(mut r.h, take wrote), "fixture parent Room")
+    let ask = runner.CutResolveAsk(
+        source: Some(PLACE_R1),
+        parent_key: b"r-1",
+        at: Version(3),
+        mode: Promotable(10000, 4096),
+        room: Some(take parent_room),
+    )
+    let version = catalog_version(r)
+    open_place_ask(mut r, hub, 51, resolve_cut_frame(handoff.grant, ask))
+    assert(open_place_answer(r, hub, 51) == Some(b"\x04"))
+    assert(catalog_version(r) == version)
+    let n = list.len(r.got)
+    link_send(mut r, 944, CutPinNeedAsk(None))
+    let CutPinNeedAnswer(None, None) = view r.got[n].answer else {
+        fail("Catalog relayed an unexpected cut pin request")
+    }
+    close_rig(take r)
+    Ok(())
+}
+
 fn settle_bucket(
     mut r: Rig,
     rnd: Random,
@@ -396,6 +439,118 @@ fn settle_and_pin_bucket_at(
         }
     }
     (clone(q), take point, take pinned)
+}
+
+@test
+fn catalog_promotable_cut_waits_for_a_signed_pin(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let (take base, handoff, _, issuer, hub, place) = admitted_bucket_fork(c, rnd)
+    let mut r = take base
+    set_resolve_workers(mut r, handoff.grant.tenant, 3)
+    let (fork, point, _) = settle_and_pin_bucket(mut r, rnd, issuer, place)
+    let mut ask = runner.CutResolveAsk(
+        source: Some(PLACE_R1),
+        parent_key: b"r-1",
+        at: Version(3),
+        mode: Promotable(r.now.wall_ms + 10000, 4096),
+        room: Some(clone(handoff.grant.room)),
+    )
+    let pinned = resolve_cut_frame(handoff.grant, ask)
+    open_place_ask(mut r, hub, 51, clone(pinned))
+    assert(open_place_answer(r, hub, 51) == Some(b"\x0a"))
+    let staged = finish_test_resolve(mut r, rnd, issuer, place, fork.attempt, point)
+    let stage = pending_test_cut_pin(mut r)
+    let Stage(terms) = view stage else {
+        fail("Promotable did not produce a signed Stage")
+    }
+    assert(terms.source.attempt == staged.attempt && terms.point == point)
+    open_place_ask(mut r, hub, 52, clone(pinned))
+    assert(open_place_answer(r, hub, 52) == Some(b"\x0a"))
+    let waiting: operator.CutPinState = Pending
+    let signed = fleet_signed_by_key(rnd, operator.cut_pin_reply_message(stage, waiting))
+    link_send(mut r, 944, CutPinReplyAsk(clone(stage), waiting, take signed))
+    open_place_ask(mut r, hub, 53, clone(pinned))
+    assert(open_place_answer(r, hub, 53) == Some(b"\x0a"))
+    let answer: operator.CutPinState = Pinned(1, terms.until_ms, clone(point))
+    let packet = operator.cut_pin_reply_message(stage, answer)
+    let mut public: Bytes = list.with_capacity(32)
+    let other = must(catalog_signing_key(r.h, mut public), "other signing authority")
+    let mut wrong: Bytes = list.with_capacity(64)
+    let _ = result.unwrap(secret.sign(other, Ed25519, rnd, packet, mut wrong))
+    link_send(mut r, 945, CutPinReplyAsk(clone(stage), clone(answer), take wrong))
+    open_place_ask(mut r, hub, 54, clone(pinned))
+    assert(open_place_answer(r, hub, 54) == Some(b"\x0a"))
+
+    ask.mode = EvaluateOnly
+    let transient = resolve_cut_frame(handoff.grant, ask)
+    open_place_ask(mut r, hub, 55, clone(transient))
+    assert(open_place_answer(r, hub, 55) == Some(b"\x0a"))
+    let evaluated = finish_test_resolve(mut r, rnd, issuer, place, fork.attempt, point)
+    assert(evaluated.attempt != staged.attempt)
+    let mut expected = b"\x00"
+    list.append(mut expected, harness_cut())
+    open_place_ask(mut r, hub, 56, clone(transient))
+    assert(open_place_answer(r, hub, 56) == Some(clone(expected)))
+    let signed = fleet_signed_by_key(rnd, packet)
+    link_send(mut r, 946, CutPinReplyAsk(clone(stage), take answer, take signed))
+    open_place_ask(mut r, hub, 57, clone(pinned))
+    assert(open_place_answer(r, hub, 57) == Some(clone(expected)))
+    let n = list.len(r.got)
+    link_send(mut r, 947, CutPinNeedAsk(None))
+    let CutPinNeedAnswer(None, None) = view r.got[n].answer else {
+        fail("Catalog relayed an unexpected cut pin request")
+    }
+    // A vanished parent relays the same scope. The three Fleet answers must
+    // settle the Catalog's pending Find before another resolve can run.
+    r.h.journal.custody = Some((string.from(handoff.grant.tenant), [4u8; 16]))
+    let cut = result.unwrap(places.cut_id_of_bytes(harness_cut()))
+    ask.source = None
+    ask.room = None
+    ask.at = Cut(cut)
+    let miss = resolve_cut_frame(handoff.grant, ask)
+    let outcomes: List[
+        (operator.CutPinState, Bytes),
+    ] = [
+        (Pinned(1, terms.until_ms, clone(point)), take expected),
+        (Lapsed, b"\x15"),
+        (Absent, b"\x0d"),
+    ]
+    for i in 0u64 .. list.len(outcomes) {
+        let (state, expected) = view outcomes[i]
+        open_place_ask(mut r, hub, 60 + 2 * i, clone(miss))
+        assert(open_place_answer(r, hub, 60 + 2 * i) == Some(b"\x0a"))
+        let pending = pending_test_cut_pin(mut r)
+        let Find(find) = view pending else {
+            fail("resolve of a vanished parent did not send a Find")
+        }
+        assert(find.cut == cut && find.scope == terms.scope && find.tenant == ([4u8; 16]))
+        let sig = fleet_signed_by_key(rnd, operator.cut_pin_reply_message(pending, state))
+        link_send(mut r, 948, CutPinReplyAsk(clone(pending), clone(state), take sig))
+        open_place_ask(mut r, hub, 61 + 2 * i, clone(miss))
+        assert(open_place_answer(r, hub, 61 + 2 * i) == Some(clone(expected)))
+    }
+    close_rig(take r)
+    Ok(())
+}
+
+fn pending_test_cut_pin(mut r: Rig) -> operator.CutPinQuery waits {
+    let mut cursor: Option[Bytes] = None
+    for _ in 0u64 .. 4u64 {
+        let n = list.len(r.got)
+        link_send(mut r, 1000 + n, CutPinNeedAsk(clone(cursor)))
+        let CutPinNeedAnswer(work, after) = view r.got[n].answer else {
+            fail("no cut pin need answer")
+        }
+        if let Some((query, sig)) = view work {
+            assert(ed25519.verify(
+                must(catalog_public_key(r.h), "Catalog key"),
+                operator.cut_pin_message(query),
+                sig,
+            ))
+            return clone(query)
+        }
+        cursor = clone(after)
+    }
+    fail("no signed Stage from the pending resolve")
 }
 
 @test
@@ -985,15 +1140,70 @@ fn exercise_bucket_finish(c: Clock, rnd: Random, scenario: FinishCase) -> Result
     // same Bucket planners with no child, and answers the cut this fork's receipt names.
     assert(places.cut_id_bytes(receipt.cut) == harness_cut())
     widen_fork_workers(mut r, handoff.grant.tenant)
-    let ask = runner.CutResolveAsk(source: PLACE_R1, parent_key: b"r-1", at: Version(3))
+    let ask = runner.CutResolveAsk(
+        source: Some(PLACE_R1),
+        parent_key: b"r-1",
+        at: Version(3),
+        mode: EvaluateOnly,
+        room: None,
+    )
     let resolve = resolve_cut_frame(handoff.grant, ask)
     open_place_ask(mut r, hub, 45, clone(resolve))
     assert(open_place_answer(r, hub, 45) == Some(b"\x0a"))
-    let first = resolve_query(mut r, q.attempt)
+    let current = finish_test_resolve(mut r, rnd, issuer, place, q.attempt, point)
+    let nonce = bytebuf.view_inline(current.attempt, 0, 16)
+    // Its asker does not come back. The selection's end hands the point reader to the
+    // reaper, and once it drains, the worker and capture charge admit the next resolve
+    // on this class beside the undrained fork.
+    let mut freed = false
+    for _ in 0u64 .. 6 {
+        let from = list.len(r.asked)
+        at_mono(mut r, r.now.mono_ns + 2u64 * SECOND_NS)
+        for i in from .. list.len(r.asked) {
+            if let DrainForkReader(child, dst, a, g) = clone(r.asked[i]) {
+                if attempt_bytes(a) == nonce {
+                    let _ = apply(mut r, Got(ForkReaped(clone(child), clone(dst), a, g)))
+                    freed = true
+                }
+            }
+        }
+        if freed {
+            break
+        }
+    }
+    expect(freed, "an abandoned resolve kept its point reader and its charge")
+    let next = runner.CutResolveAsk(
+        source: Some(PLACE_R1),
+        parent_key: b"r-1",
+        at: Version(2),
+        mode: EvaluateOnly,
+        room: None,
+    )
+    open_place_ask(mut r, hub, 47, resolve_cut_frame(handoff.grant, next))
+    assert(open_place_answer(r, hub, 47) == Some(b"\x0a"))
+    let admitted = resolve_query(mut r, q.attempt)
+    assert(admitted.attempt != current.attempt)
+    let mut resolved: Bytes = b"\x00"
+    list.append(mut resolved, harness_cut())
+    open_place_ask(mut r, hub, 46, take resolve)
+    assert(open_place_answer(r, hub, 46) == Some(take resolved))
+    close_rig(take r)
+    Ok(())
+}
+
+fn finish_test_resolve(
+    mut r: Rig,
+    rnd: Random,
+    issuer: launcher.Child,
+    place: u64,
+    fork: Inline[u8, 16],
+    point: store.RestorePoint,
+) -> operator.ForkSourceQuery waits {
+    let first = resolve_query(mut r, fork)
     let state: operator.ForkSourceState = ForkHolder(place, first.node, first.incarnation, 1)
     let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(first, state))
     link_send(mut r, 940, ForkSourceObservedAsk(clone(first), clone(state), take proof))
-    let current = resolve_query(mut r, q.attempt)
+    let current = resolve_query(mut r, fork)
     let nonce = bytebuf.view_inline(current.attempt, 0, 16)
     let mut head: Bytes = list.with_capacity(152)
     list.put_word_le(mut head, current.expected.hi)
@@ -1017,46 +1227,17 @@ fn exercise_bucket_finish(c: Clock, rnd: Random, scenario: FinishCase) -> Result
             let Ok(select) = std.codec.decode(co, raw) else {
                 fail("the resolve's point read carried no selection")
             }
-            let Version(3) = select.at else {
-                fail("the resolve read a point at a version it was not asked")
+            let Version(version) = select.at else {
+                fail("resolve dispatched another selector")
             }
+            assert(version == point.version)
             let mut answer = digest_of(raw)
             let outcome: runner.BucketForkSelectionResult = BucketPoint(clone(point))
             list.append(mut answer, plan_bytes(outcome))
             let _ = apply(mut r, Got(ForkPointRead(a, gen, take answer)))
         }
     }
-    // Its asker does not come back. The selection's end hands the point reader to the
-    // reaper, and once it drains, the worker and capture charge admit the next resolve
-    // on this class beside the undrained fork.
-    let mut freed = false
-    for _ in 0u64 .. 6 {
-        let from = list.len(r.asked)
-        at_mono(mut r, r.now.mono_ns + 2u64 * SECOND_NS)
-        for i in from .. list.len(r.asked) {
-            if let DrainForkReader(child, dst, a, g) = clone(r.asked[i]) {
-                if attempt_bytes(a) == nonce {
-                    let _ = apply(mut r, Got(ForkReaped(clone(child), clone(dst), a, g)))
-                    freed = true
-                }
-            }
-        }
-        if freed {
-            break
-        }
-    }
-    expect(freed, "an abandoned resolve kept its point reader and its charge")
-    let next = runner.CutResolveAsk(source: PLACE_R1, parent_key: b"r-1", at: Version(2))
-    open_place_ask(mut r, hub, 47, resolve_cut_frame(handoff.grant, next))
-    assert(open_place_answer(r, hub, 47) == Some(b"\x0a"))
-    let admitted = resolve_query(mut r, q.attempt)
-    assert(admitted.attempt != current.attempt)
-    let mut resolved: Bytes = b"\x00"
-    list.append(mut resolved, harness_cut())
-    open_place_ask(mut r, hub, 46, take resolve)
-    assert(open_place_answer(r, hub, 46) == Some(take resolved))
-    close_rig(take r)
-    Ok(())
+    clone(current)
 }
 
 // G-124 D-2 and D-3 written out by hand for the harness point: Store (1, 2), branch 0,
@@ -1082,15 +1263,19 @@ fn harness_cut() -> Bytes {
 
 // A second fork worker and job capture, so a resolve can run beside an undrained fork.
 fn widen_fork_workers(mut r: Rig, tenant: String) waits {
+    set_resolve_workers(mut r, tenant, 2)
+}
+
+fn set_resolve_workers(mut r: Rig, tenant: String, workers: u64) waits {
     let limits = operator.QuotaLimits(
         groups: 8,
         live: 8,
         template_bytes: None,
         deploy_rate: None,
         fork: Some(operator.ForkBudget(
-            capture_bytes: 8192,
+            capture_bytes: workers * 4096,
             reseal_bytes: 4096,
-            workers: 2,
+            workers,
             job_capture_bytes: 4096,
             job_reseal_bytes: 4096,
         )),

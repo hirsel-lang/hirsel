@@ -18,6 +18,16 @@ impl Wire for bool {
     }
 }
 
+impl Wire for u8 {
+    fn put(&self, w: &mut Writer) {
+        w.0.push(*self);
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        r.u8()
+    }
+}
+
 impl Wire for u32 {
     fn put(&self, w: &mut Writer) {
         w.u32(*self);

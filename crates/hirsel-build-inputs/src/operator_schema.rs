@@ -1,21 +1,53 @@
 //! Emit Rust bindings for the operator types that Hirsel's value codec derives.
 use hirsel_core_syntax::{NodeId, NodeKind, ParseMode, Symbols, SyntaxFile, parse};
-use std::fmt::Write;
+use std::{fmt::Write, fs, path::Path};
 
-pub fn generate(operator_source: &str, edge_policy_source: &str) -> String {
+const OPERATOR_TYPES: &[(&str, ParseMode, &[&str])] = &[
+    (
+        "core/programs/platform/operator.hirsel",
+        ParseMode::Source,
+        &[],
+    ),
+    (
+        "core/programs/platform/operator-cut-pin.hirsel",
+        ParseMode::Source,
+        &[],
+    ),
+    (
+        "core/core/places.hirsel",
+        ParseMode::Signatures,
+        &["CutBoundary", "CutId"],
+    ),
+    (
+        "core/programs/store/restore-plan.hirsel",
+        ParseMode::Source,
+        &["RestoreToken", "RestorePoint"],
+    ),
+];
+const EDGE_POLICY: &str = "core/programs/runner/edge-policy-schema.hirsel";
+
+pub fn generate(repository: &Path) -> String {
+    let source = |file: &str| {
+        let path = repository.join(file);
+        println!("cargo:rerun-if-changed={}", path.display());
+        fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read operator schema {}: {error}", path.display()))
+    };
     let mut out = String::new();
-    generate_types(&mut out, "operator", operator_source);
+    for &(file, mode, names) in OPERATOR_TYPES {
+        generate_types(&mut out, file, &source(file), mode, names);
+    }
     generate_external_wire(
         &mut out,
-        "edge-policy-schema.hirsel",
-        edge_policy_source,
+        EDGE_POLICY,
+        &source(EDGE_POLICY),
         "hirsel_config_schema::pkg_v1",
     );
     out
 }
 
-fn generate_types(out: &mut String, label: &str, source: &str) {
-    let parsed = parse(source, ParseMode::Source, &mut Symbols::default());
+fn generate_types(out: &mut String, label: &str, source: &str, mode: ParseMode, names: &[&str]) {
+    let parsed = parse(source, mode, &mut Symbols::default());
     assert!(
         parsed.diagnostics.is_empty() && parsed.resource_refusal.is_none(),
         "cannot parse {label} schema: {:?}",
@@ -35,6 +67,9 @@ fn generate_types(out: &mut String, label: &str, source: &str) {
             continue;
         }
         let name = schema.name(item.root);
+        if !names.is_empty() && !names.contains(&name) {
+            continue;
+        }
         for &node in children {
             match schema.kind(node) {
                 NodeKind::Fields => schema.record(out, name, node),
@@ -144,6 +179,9 @@ impl<'a> Schema<'a> {
                 match text {
                     "StoreId" | "store.StoreId" => "CatalogStore".into(),
                     "store.Claim" => "StoreClaim".into(),
+                    "store.RestorePoint" => "RestorePoint".into(),
+                    "places.CutBoundary" => "CutBoundary".into(),
+                    "places.CutId" => "CutId".into(),
                     "Bytes" => "Vec<u8>".into(),
                     "launcher.Attempt" => "Attempt".into(),
                     "launcher.Group" => "Group".into(),

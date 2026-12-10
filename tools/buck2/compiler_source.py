@@ -21,8 +21,14 @@ except ModuleNotFoundError:
 
 SOURCE = "crates/hirsel-build-inputs/src/compiler_source.rs"
 LISTS = "crates/hirsel-build-inputs/src/compiler_source.toml"
-OPERATOR = "core/programs/platform/operator.hirsel"
-EDGE_POLICY = "core/programs/runner/edge-policy-schema.hirsel"
+# The sources read by hirsel_build_inputs::operator_schema::generate.
+OPERATOR_WIRE = [
+    "core/programs/platform/operator.hirsel",
+    "core/programs/platform/operator-cut-pin.hirsel",
+    "core/core/places.hirsel",
+    "core/programs/store/restore-plan.hirsel",
+    "core/programs/runner/edge-policy-schema.hirsel",
+]
 PRODUCT = "tools/toolchain-dist/product.hcfg"
 TOOLCHAIN_MANIFEST = "core/programs/toolchain-packages.hcfg"
 
@@ -79,7 +85,7 @@ def identity_inputs(reads, root: pathlib.Path, start: str, nodes: dict, packages
     """The source closure, with explicit filegroups at nested Buck boundaries."""
     pins, extra, skipped = lists(reads, root)
     roots = closure(root, start, nodes, packages, members) + extra
-    globs = [OPERATOR, EDGE_POLICY] + [path for path in pins if path != PRODUCT] + [f"{r}/**" for r in roots]
+    globs = OPERATOR_WIRE + [path for path in pins if path != PRODUCT] + [f"{r}/**" for r in roots]
     exclude = [f"{r}/{skip}/**" for r in roots for skip in skipped]
     paths = {
         PRODUCT: "//tools/toolchain-dist:product.hcfg",

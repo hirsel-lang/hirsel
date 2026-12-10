@@ -94,19 +94,25 @@ pub fn cut_pin_find(
     db: store.Db,
     tenant: Bytes,
     id: places.CutId,
+    scope: Inline[u8, 32],
     now_ms: u64,
 ) -> Result[platform.operator.CutPinState, MoveError] waits {
     if list.len(tenant) != CUT_TAG_BYTES {
         return Ok(Absent)
     }
-    let (row, lapse) = cut_pin_rows(c, db, (clone(tenant), cut_key_of(id)))?
+    let (row, lapse) = cut_pin_rows(c, db, (clone(tenant), store.cut_key_of(id)))?
     if let Some(pin) = row {
-        if pin.state == Pinned && store.restore_point_cut(pin.point) == Some(id) {
+        if pin.state == Pinned
+            && now_ms < pin.until_ms
+            && pin.scope == scope
+            && store.restore_point_cut(pin.point) == Some(id) {
             return Ok(Pinned(pin.generation, pin.until_ms, clone(pin.point)))
         }
     }
     if let Some(gone) = lapse {
-        if gone.cut == id && now_ms < int.saturating_add(gone.lapsed_ms, MAX_PIN_MS) {
+        if gone.cut == id
+            && gone.scope == scope
+            && now_ms < int.saturating_add(gone.lapsed_ms, MAX_PIN_MS) {
             return Ok(Lapsed)
         }
     }
@@ -121,11 +127,15 @@ pub fn cut_pin_held(
     db: store.Db,
     tenant: Bytes,
     id: places.CutId,
+    scope: Inline[u8, 32],
     until_ms: u64,
 ) -> Result[Option[platform.operator.CutPinState], MoveError] waits {
-    let (row, _) = cut_pin_rows(c, db, (clone(tenant), cut_key_of(id)))?
+    let (row, _) = cut_pin_rows(c, db, (clone(tenant), store.cut_key_of(id)))?
     let Some(pin) = row else {
         return Ok(None)
+    }
+    if pin.scope != scope {
+        return Ok(Some(Refused(Missing)))
     }
     if pin.state == Staging || store.restore_point_cut(pin.point) != Some(id) {
         return Ok(Some(Pending))
@@ -231,6 +241,8 @@ pub fn cut_stage_begin(
     point: store.RestorePoint,
     request: Inline[u8, 16],
     place: u64,
+    scope: Inline[u8, 32],
+    resident: u64,
     budget_bytes: u64,
     until_ms: u64,
     now_ms: u64,
@@ -262,6 +274,8 @@ pub fn cut_stage_begin(
         point,
         request,
         place,
+        scope,
+        resident,
         budget_bytes,
         until_ms,
         now_ms,
@@ -291,52 +305,95 @@ pub fn cut_outcome_take(
     Some(why)
 }
 
-/// Fleet's answer to a Stage of `point` from the parent Place `place`, whose pack pool is
-/// `tenant`, under the request `nonce` (ruling 1.6, top to bottom): the refusal a copy for
-/// this nonce ended with, then the row already at the cut's key, then a new stage, which
-/// answers `Pending` or refuses at once. The caller has already run the parent's
-/// eligibility check, and `until_ms` and `now_ms` are on Fleet's clock.
+/// Answer a Stage after its parent has passed eligibility.
 pub fn cut_pin_answer(
     mut c: Control,
     mut db: store.Db,
-    fleet: Bytes,
     tenant: Bytes,
-    point: store.RestorePoint,
-    nonce: Inline[u8, 16],
+    stage: platform.operator.CutStage,
     place: u64,
-    budget_bytes: u64,
-    until_ms: u64,
     now_ms: u64,
 ) -> platform.operator.CutPinState waits {
-    if let Some(why) = cut_outcome_take(mut c, nonce) {
-        return Refused(why)
-    }
     if list.len(tenant) != CUT_TAG_BYTES {
         return Refused(Unsupported)
     }
-    let Some(id) = store.restore_point_cut(point) else {
+    let Some(id) = store.restore_point_cut(stage.point) else {
         return Refused(Damaged)
     }
-    match cut_pin_held(c, db, clone(tenant), id, until_ms) {
-        Ok(Some(take held)) => return take held,
-        Ok(None) => (),
+    let nonce = stage.source.attempt
+    match cut_pin_held(c, db, tenant, id, stage.scope, stage.until_ms) {
+        Ok(Some(Refused(Missing))) => return Refused(Missing),
         Error(_) => return Refused(Storage),
+        Ok(take held) => {
+            if let Some(why) = cut_outcome_take(mut c, nonce) {
+                return Refused(why)
+            }
+            if let Some(take state) = take held {
+                return take state
+            }
+        },
     }
     match cut_stage_begin(
         mut c,
         mut db,
-        fleet,
+        stage.source.fleet,
         tenant,
-        point,
+        stage.point,
         nonce,
         place,
-        budget_bytes,
-        until_ms,
+        stage.scope,
+        stage.resident,
+        stage.budget_bytes,
+        stage.until_ms,
         now_ms,
     ) {
         Ok(_) => Pending,
         Error(why) => Refused(cut_pin_refusal(why)),
     }
+}
+
+/// Read the staged names with controller authority, then recheck the pin generation.
+pub fn cut_pin_open(
+    mut c: Control,
+    db: store.Db,
+    query: platform.operator.CutFind,
+    now_ms: u64,
+) -> Result[platform.operator.CutPinState, MoveError] waits {
+    let found = cut_pin_find(c, db, query.tenant, query.cut, query.scope, now_ms)?
+    let Pinned(generation, _, _) = view found else {
+        return Ok(take found)
+    }
+    let key = store.cut_key_of(query.cut)
+    let at = CutGeneration(tenant: clone(query.tenant), key: clone(key), generation)
+    let Some(take client) = cut_dir_client(mut c, query.fleet, at) else {
+        return Error(Storage)
+    }
+    let mut listing = take client
+    let listed = cut_list(mut listing, "")
+    return_turn_client(mut c, take listing)
+    let listed = listed ?=> |_| Storage
+    let (row, _) = cut_pin_rows(c, db, (clone(query.tenant), take key))?
+    let Some(pin) = row else {
+        return Ok(Absent)
+    }
+    if pin.state != Pinned
+        || pin.generation != generation
+        || pin.scope != query.scope
+        || now_ms >= pin.until_ms {
+        return Ok(Absent)
+    }
+    let mut names: List[String] = list.with_capacity(map.len(listed))
+    for (name, _) in listed {
+        list.push(mut names, string.from(name))
+    }
+    list.sort_ordered(mut names)
+    Ok(Opened(platform.operator.CutOpened(
+        generation,
+        until_ms: pin.until_ms,
+        point: clone(pin.point),
+        resident: pin.resident,
+        names: take names,
+    )))
 }
 
 // Remember why the copy for `nonce` ended; past `CUT_LAPSE_MAX` entries the oldest goes. A
@@ -460,5 +517,138 @@ pub fn cut_stage_pump(
             cut_outcome_put(mut c, flight.request, cut_pin_refusal(why))
         },
     }
+    Ok(())
+}
+
+pub fn cut_pin_relay_reply(
+    reply: Wire,
+    node: u64,
+    incarnation: u64,
+) -> Option[platform.operator.Ask] {
+    let CutPinReply(query, state, sig) = reply else {
+        return None
+    }
+    let (_, target, generation) = platform.operator.cut_pin_route(query)
+    if target != node || generation != incarnation {
+        return None
+    }
+    Some(CutPinReplyAsk(clone(query), clone(state), clone(sig)))
+}
+
+fn signed_cut_pin(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    from: u64,
+    incarnation: u64,
+    query: platform.operator.CutPinQuery,
+    signature: Bytes,
+    now_ms: u64,
+) -> Result[Option[(platform.operator.CutPinState, Bytes)], MoveError] waits {
+    let (fleet, node, generation) = platform.operator.cut_pin_route(query)
+    if node != from || generation != incarnation || fleet != d.signer.public {
+        return Ok(None)
+    }
+    let Some(key) = fork_relay_key(c, d, db, hub, from, incarnation, signature)? else {
+        return Ok(None)
+    }
+    if !ed25519.verify(key, platform.operator.cut_pin_message(query), signature) {
+        return Ok(None)
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    if store.get(reader, snap, c.tables.revoked_buckets, from) ?=> |_| Storage != None {
+        return Ok(None)
+    }
+    let state: platform.operator.CutPinState = match view query {
+        Stage(stage) => {
+            let eligible = fork_source_eligible(c, db, hub, stage.source)?
+            match eligible {
+                None => return Ok(None),
+                Some(ForkHolder(place, ..)) => {
+                    let Some(
+                        parent,
+                    ) = store.get(reader, snap, c.tables.places, place) ?=> |_| Storage else {
+                        return Ok(None)
+                    }
+                    if stage.point.token.parent != stage.source.expected
+                        || stage.point.branch != 0
+                        || stage.point.token.capture_attempt != ([0u8; 16]) {
+                        Refused(Damaged)
+                    } else {
+                        let tenant = option.unwrap_or(clone(parent.pool), b"")
+                        cut_pin_answer(mut c, mut db, tenant, stage, place, now_ms)
+                    }
+                },
+                Some(ForkSourceBusy) | Some(ForkSourceUnavailable) => Pending,
+                Some(ForkSourceMissing) | Some(ForkNoHistory) => Refused(Missing),
+            }
+        },
+        Find(q) => cut_pin_find(c, db, q.tenant, q.cut, q.scope, now_ms)?,
+        Open(q) => cut_pin_open(mut c, db, q, now_ms)?,
+    }
+    let signed = sign_bytes(d.signer, platform.operator.cut_pin_reply_message(query, state))
+        ?=> |_| Storage
+    Ok(Some((take state, take signed)))
+}
+
+pub fn founder_cut_pin_pump(
+    mut c: Control,
+    mut d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    clock: Clock,
+) -> Result[(), MoveError] waits {
+    let Some(net) = d.local_catalog_net else {
+        return Ok(())
+    }
+    let Some((incarnation, _)) = c.founder else {
+        return Ok(())
+    }
+    let now = host.mono_ns(clock)
+    if now - d.cut_pin_asked_ns < ASSIGN_RESEND_NS {
+        return Ok(())
+    }
+    d.cut_pin_asked_ns = now
+    let Some(
+        CutPinNeedAnswer(work, after),
+    ) = platform.operator.exchange(
+        net,
+        "fleet",
+        "operator.sock",
+        CutPinNeedAsk(clone(d.cut_pin_cursor)),
+        REGISTRATION_FRAME,
+        At(clock, std.clock.deadline_after_ms(now, HEAD_OP_MS)),
+    ) else {
+        return Ok(())
+    }
+    d.cut_pin_cursor = take after
+    let Some((take query, take sig)) = take work else {
+        return Ok(())
+    }
+    let Some(
+        (take state, take signed),
+    ) = signed_cut_pin(
+        mut c,
+        d,
+        mut db,
+        hub,
+        host_links.local_node(hub),
+        incarnation,
+        query,
+        sig,
+        host.wall_ms(clock),
+    )? else {
+        return Ok(())
+    }
+    let _ = platform.operator.exchange(
+        net,
+        "fleet",
+        "operator.sock",
+        CutPinReplyAsk(take query, take state, take signed),
+        REGISTRATION_FRAME,
+        At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HEAD_OP_MS)),
+    )
     Ok(())
 }

@@ -1,0 +1,346 @@
+const CUT_FINDS_MAX: u64 = 16
+
+type CutFindWork {
+    query: operator.CutFind,
+    answer: Option[operator.CutPinState]
+}
+
+fn resolved_cut(cut: places.CutId) -> Bytes {
+    let mut answer: Bytes = b"\x00"
+    list.append(mut answer, places.cut_id_bytes(cut))
+    take answer
+}
+
+fn resolve_cut_miss(
+    mut h: Host,
+    tenant: String,
+    at: places.ForkAt,
+    scope: Inline[u8, 32],
+    mode: places.CutMode,
+) -> Bytes {
+    let Cut(id) = at else {
+        return b"\x0d"
+    }
+    cut_miss(mut h, tenant, id, scope, mode)
+}
+
+// A stored SourceMissing stays visible while the Find is outstanding. A retry
+// must consume the Find's answer before it can start a fresh point selection.
+fn answer_cut_miss(
+    mut h: Host,
+    name: String,
+    tenant: String,
+    at: places.ForkAt,
+    scope: Inline[u8, 32],
+    mode: places.CutMode,
+) -> Bytes waits {
+    let Cut(id) = at else {
+        return b"\x0d"
+    }
+    let answer = cut_miss(mut h, tenant, id, scope, mode)
+    if answer == b"\x0a" {
+        return take answer
+    }
+    let done = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t.cut_resolves), resolve_key(name)),
+        fn(mut tx: store.Tx, e: (store.Table[Bytes, CutResolve], Bytes)) -> Result[(), Refused] {
+            if let Some(row) = st(store.fetch(tx, e.0, e.1))? {
+                if row.answer == Some(b"\x0d") {
+                    let _ = st(store.delete(mut tx, e.0, e.1))?
+                }
+            }
+            Ok(())
+        },
+    )
+    if let Error(_) = decided(mut h, take done) {
+        return place_unavailable()
+    }
+    take answer
+}
+
+fn cut_miss(
+    mut h: Host,
+    tenant: String,
+    id: places.CutId,
+    scope: Inline[u8, 32],
+    mode: places.CutMode,
+) -> Bytes {
+    let Some(node) = enrolled(h) else {
+        return b"\x0d"
+    }
+    let Some(seed) = pinned_seed(h) else {
+        return b"\x0d"
+    }
+    if option.is_none(h.journal.custody) {
+        return b"\x0a"
+    }
+    let tag = journal_pool_offer(h, tenant)
+    if list.len(tag) == 0 {
+        return b"\x0d"
+    }
+    let waiting = std.list.position(
+        h.cut_finds,
+        scoped fn(row: CutFindWork) -> bool {
+            row.query.tenant == tag && row.query.cut == id && row.query.scope == scope
+        },
+    )
+    if let Some(i) = waiting {
+        if option.is_none(h.cut_finds[i].answer) {
+            return b"\x0a"
+        }
+        let row = std.list.remove(mut h.cut_finds, i)
+        return match row.answer {
+            Some(Pinned(_, until, _)) => match mode {
+                Promotable(end, _) if end > until => b"\x0f\x01",
+                _ => resolved_cut(id),
+            },
+            Some(Lapsed) => b"\x15",
+            _ => b"\x0d",
+        }
+    }
+    if list.len(h.cut_finds) >= CUT_FINDS_MAX {
+        let Some(oldest) = std.list.position(
+            h.cut_finds,
+            fn(row: CutFindWork) -> bool {
+                option.is_some(row.answer)
+            },
+        ) else {
+            return b"\x0a"
+        }
+        let _ = std.list.remove(mut h.cut_finds, oldest)
+    }
+    let mut raw: Bytes = list.with_capacity(16)
+    host.random(h.random, mut raw)
+    let mut nonce: Inline[u8, 16] = [0u8; 16]
+    for i in 0u64 .. 16 {
+        nonce[i] = raw[i]
+    }
+    let query = operator.CutFind(
+        fleet: clone(seed.fleet_key),
+        node,
+        incarnation: h.node.incarnation,
+        tenant: take tag,
+        cut: id,
+        scope,
+        nonce,
+    )
+    list.push(mut h.cut_finds, CutFindWork(query: take query, answer: None))
+    b"\x0a"
+}
+
+fn settle_bucket_resolve(
+    mut tx: store.Tx,
+    t: Tables,
+    nonce: Bytes,
+    work: BucketForkSource,
+    cut: places.CutId,
+    point: store.RestorePoint,
+) -> Result[(), Refused] {
+    let Some(take open) = st(store.fetch(tx, t.cut_resolves, nonce))? else {
+        return Ok(())
+    }
+    if option.is_some(open.pin) || option.is_some(open.answer) {
+        return Ok(())
+    }
+    let Promotable(until_ms, budget_bytes) = open.mode else {
+        return settle_cut_resolve(mut tx, t, work.destination, resolved_cut(cut))
+    }
+    let Some(source) = st(store.fetch(tx, t.groups, work.query.group))? else {
+        return settle_cut_resolve(mut tx, t, work.destination, b"\x0d")
+    }
+    let scope = runner.cut_scope(open.job.handoff.grant, open.job.handoff.intent.parent_key)
+    let resident = place_planned_bytes(source)
+    let query = operator.CutStage(
+        source: clone(work.query),
+        point: clone(point),
+        until_ms,
+        budget_bytes,
+        scope,
+        resident,
+    )
+    release_resolve_charges(mut tx, t, open.job)?
+    let mut parked = take open
+    parked.pin = Some(Stage(take query))
+    st(store.put(mut tx, t.cut_resolves, clone(nonce), take parked))
+}
+
+fn cut_pin_cursor(kind: u8, key: Bytes) -> Bytes {
+    let mut cursor: Bytes = list.with_capacity(17)
+    list.push(mut cursor, kind)
+    list.extend(mut cursor, key)
+    take cursor
+}
+
+fn cut_pin_sign(
+    h: Host,
+    query: operator.CutPinQuery,
+    cursor: Bytes,
+) -> Result[operator.Answer, Refused] {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = catalog_signing_key(h, mut public)?
+    let sig = catalog_class_signature(h, key, operator.cut_pin_message(query))?
+    Ok(CutPinNeedAnswer(Some((clone(query), take sig)), Some(clone(cursor))))
+}
+
+fn cut_pin_need(h: Host, after: Option[Bytes]) -> Result[operator.Answer, Refused] waits {
+    let Some(node) = enrolled(h) else {
+        return Ok(CutPinNeedAnswer(None, None))
+    }
+    let Some(seed) = pinned_seed(h) else {
+        return Ok(CutPinNeedAnswer(None, None))
+    }
+    let cursor = option.unwrap_or(clone(after), b"")
+    if list.len(cursor) != 17 || cursor[0] != b'f' {
+        let lower: store.Bound[Bytes] = if list.len(cursor) == 17 && cursor[0] == b's' {
+            Excluded(clone(list.slice(cursor, 1, 17)))
+        } else {
+            Unbounded
+        }
+        let rd = st(store.reader(h.db))?
+        let mut rows = st(store.scan(
+            rd,
+            store.snapshot(h.db),
+            h.t.cut_resolves,
+            take lower,
+            Unbounded,
+        ))?
+        // Walk the durable range to the next Stage, skipping completed resolves.
+        while let Some((tag, row)) = st(store.next(rd, mut rows))? forever {
+            if let Some(Stage(stage)) = view row.pin {
+                if stage.source.fleet == seed.fleet_key && stage.source.node == node {
+                    let mut current = clone(stage)
+                    current.source.incarnation = h.node.incarnation
+                    return cut_pin_sign(h, Stage(take current), cut_pin_cursor(b's', tag))
+                }
+            }
+        }
+    }
+    let mut ready = list.len(cursor) != 17 || cursor[0] != b'f'
+    for work in h.cut_finds {
+        let nonce = bytebuf.view_inline(work.query.nonce, 0, 16)
+        if ready && option.is_none(work.answer) {
+            return cut_pin_sign(h, Find(clone(work.query)), cut_pin_cursor(b'f', nonce))
+        }
+        if !ready && nonce == list.slice(cursor, 1, 17) {
+            ready = true
+        }
+    }
+    Ok(CutPinNeedAnswer(None, None))
+}
+
+fn cut_pin_observed(
+    mut h: Host,
+    query: operator.CutPinQuery,
+    state: operator.CutPinState,
+    sig: Bytes,
+) -> Result[operator.Answer, Refused] waits {
+    let ack: operator.Answer = CutPinRecordedAnswer
+    let Some(seed) = pinned_seed(h) else {
+        return Ok(take ack)
+    }
+    let (fleet, node, incarnation) = operator.cut_pin_route(query)
+    if fleet != seed.fleet_key
+        || enrolled(h) != Some(node)
+        || incarnation != h.node.incarnation
+        || !ed25519.verify(seed.fleet_key, operator.cut_pin_reply_message(query, state), sig) {
+        return Ok(take ack)
+    }
+    match view query {
+        Stage(stage) => {
+            match view state {
+                Pinned(..) | Refused(_) => (),
+                _ => return Ok(take ack),
+            }
+            let done = store.run(
+                mut h.db,
+                None,
+                (store.copy_env(h.t), store.copy_env(stage), store.copy_env(state)),
+                observe_cut_stage,
+            )
+            decided(mut h, take done)?
+        },
+        Find(find) => {
+            let valid = match view state {
+                Pinned(
+                    generation,
+                    _,
+                    point,
+                ) => generation != 0 && store.restore_point_cut(point) == Some(find.cut),
+                Lapsed | Absent => true,
+                _ => false,
+            }
+            if valid {
+                let found = std.list.position(
+                    h.cut_finds,
+                    scoped fn(row: CutFindWork) -> bool {
+                        row.query == find
+                    },
+                )
+                if let Some(i) = found {
+                    if option.is_none(h.cut_finds[i].answer) {
+                        h.cut_finds[i].answer = Some(clone(state))
+                    }
+                }
+            }
+        },
+        Open(_) => (),
+    }
+    Ok(take ack)
+}
+
+fn observe_cut_stage(
+    mut tx: store.Tx,
+    e: (Tables, operator.CutStage, operator.CutPinState),
+) -> Result[(), Refused] {
+    let (t, stage, state) = view e
+    let nonce = bytebuf.view_inline(stage.source.attempt, 0, 16)
+    let Some(take row) = st(store.fetch(tx, t.cut_resolves, nonce))? else {
+        return Ok(())
+    }
+    {
+        let Some(Stage(saved)) = view row.pin else {
+            return Ok(())
+        }
+        let mut current = clone(saved)
+        current.source.incarnation = stage.source.incarnation
+        if current != stage {
+            return Ok(())
+        }
+    }
+    let Some(id) = store.restore_point_cut(stage.point) else {
+        return Ok(())
+    }
+    let answer = match view state {
+        Pinned(
+            generation,
+            until,
+            point,
+        ) if generation != 0
+            && until >= stage.until_ms
+            && store.restore_point_cut(point) == Some(id) => resolved_cut(id),
+        Refused(Storage) => {
+            let _ = st(store.delete(mut tx, t.cut_resolves, nonce))?
+            return Ok(())
+        },
+        Refused(Missing) => {
+            if let Cut(_) = row.job.handoff.intent.at {
+                b"\x0d"
+            } else {
+                let _ = st(store.delete(mut tx, t.cut_resolves, nonce))?
+                return Ok(())
+            }
+        },
+        Refused(Past) => b"\x0f\x00",
+        Refused(Future) => b"\x0f\x01",
+        Refused(Budget) => b"\x16",
+        Refused(Damaged) => b"\x11",
+        Refused(Unsupported) => b"\x12",
+        _ => return Ok(()),
+    }
+    let mut updated = take row
+    updated.pin = None
+    updated.answer = Some(take answer)
+    st(store.put(mut tx, t.cut_resolves, nonce, take updated))
+}

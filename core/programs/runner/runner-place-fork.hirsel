@@ -57,6 +57,29 @@ pub type ForkGrant: codec + key + send {
     room: ResolvedRoom,
 }
 
+pub type CutScope: codec + send {
+    hub_store: store.StoreId,
+    class_tag: Bytes,
+    fence: Bytes,
+    template: Option[Bytes],
+    room: ResolvedRoom,
+    parent_key: Bytes
+}
+
+pub fn cut_scope(grant: ForkGrant, parent_key: Bytes) -> Inline[u8, 32] {
+    let scope = CutScope(
+        hub_store: grant.hub_store,
+        class_tag: clone(grant.class_tag),
+        fence: clone(grant.fence),
+        template: clone(grant.template),
+        room: clone(grant.room),
+        parent_key: clone(parent_key),
+    )
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut raw, scope))
+    store.code_content_hash("hirsel.cut.scope", raw)
+}
+
 // The withdrawal serial is sampled before the Hub reads its registry. A retirement
 // acknowledged by the Catalog fences every handoff in flight under the old serial.
 pub type ForkApproval: codec + send {
@@ -298,16 +321,19 @@ fn hub_resolve_cut_request(frame: Bytes) -> Option[HubResolveCutRequest] {
 // The Catalog's half of a resolve: the parent's PlaceKey, its application key, and the
 // selector. The Catalog runs the fork planners against that Place with no child.
 pub type CutResolveAsk: codec + send {
-    source: String,
+    source: Option[String],
     parent_key: Bytes,
     at: places.ForkAt,
+    mode: places.CutMode,
+    room: Option[ResolvedRoom]
 }
+
+type HubCutSource: send = CutSourceFound(String, ResolvedRoom) | CutSourceAbsent | CutSourceRefused
 
 // The Hub admits a resolve as it admits a fork of the same parent, maps the parent key
 // to its PlaceKey, and relays the resolve to the Catalog (private frame 0x82), which
-// answers `Busy` until its no-child selection ends. `Promotable` pins arrive with the
-// Fleet's cut staging and are refused `Unsupported` until then. The Hub never answers a
-// cut from its own rows: the only `CutId` it returns is the Catalog's, checked for shape.
+// answers `Busy` until its no-child selection ends. The Hub refuses `Promotable` until
+// pinned-cut forks are enabled. It returns only the Catalog's shape-checked `CutId`.
 fn hub_resolve_cut_frame(
     head: Sender[HeadInput],
     frame: Bytes,
@@ -344,7 +370,7 @@ fn hub_resolve_cut_frame(
     let looked = host_head(
         head,
         scoped fn(
-            take done: Sender[Result[Option[String], store.Error]],
+            take done: Sender[Result[HubCutSource, store.Error]],
         ) -> Result[HeadInput, Capacity] {
             Ok(PlaceRegistryCommand(box
                 .new(RegistryCutSourceOp(
@@ -356,12 +382,22 @@ fn hub_resolve_cut_frame(
             ))))
         },
     )
-    let source = match take looked {
-        Some(Ok(Some(take place))) => take place,
-        Some(Ok(None)) => return fork_refused_reply(SourceMissing),
+    let (source, room) = match take looked {
+        Some(Ok(CutSourceFound(take name, take room))) => (Some(take name), Some(take room)),
+        Some(Ok(CutSourceAbsent)) => match request.at {
+            Cut(_) => (None, None),
+            _ => return fork_refused_reply(SourceMissing),
+        },
+        Some(Ok(CutSourceRefused)) => return fork_refused_reply(SourceMissing),
         _ => return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE),
     }
-    let ask = CutResolveAsk(source, parent_key: clone(request.source), at: clone(request.at))
+    let ask = CutResolveAsk(
+        source: take source,
+        parent_key: clone(request.source),
+        at: clone(request.at),
+        mode: clone(request.mode),
+        room: take room,
+    )
     let mut body: Bytes = list.new()
     if let Error(_) = std.codec.encode(std.codec.of(), mut body, ask) {
         return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
@@ -411,47 +447,46 @@ fn hub_cut_answer(take answer: Bytes) -> Bytes {
     hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
 }
 
-// The parent's PlaceKey when `parent` names a live birth of `class` that the handle's
-// partition reaches and whose template is `template`. Read-only: a resolve never
-// reserves a Hub row.
+// A live parent yields its PlaceKey and Room. A missing or retired parent can relay a
+// Cut(id) lookup once the class, Room and template checks on any present row pass.
 fn hub_cut_source(
     db: store.Db,
     class: PlaceClassBound,
     parent: Bytes,
     template: Option[Bytes],
     partition: Option[Partition],
-) -> Result[Option[String], store.Error] waits {
+) -> Result[HubCutSource, store.Error] waits {
     let (classes, kids) = place_registry(db)?
     let names = store.place_names(db)?
     let rd = store.reader(db)?
     let snap = store.snapshot(db)
     let number = place_class_number(class.tag)
     let Some(record) = store.get(rd, snap, classes, number)? else {
-        return Ok(None)
+        return Ok(CutSourceRefused)
     }
     if record.store != store.identity(db) || record.fence != class.fence {
-        return Ok(None)
+        return Ok(CutSourceRefused)
+    }
+    let want = narrowed_room(class, store.identity(db), partition)
+    if let ScopedPool(..) = view class.room {
+        if option.is_none(want) {
+            return Ok(CutSourceRefused)
+        }
     }
     let Some(birth) = store.get(rd, snap, names, (number, clone(parent)))? else {
-        return Ok(None)
+        return Ok(CutSourceAbsent)
     }
     let src = place_key_from(class.tag, record.secret, birth, parent)
     let Some(row) = store.get(rd, snap, kids, src)? else {
-        return Ok(None)
-    }
-    let want = narrowed_room(class, store.identity(db), partition)
-    let Live(_) = view row.fate else {
-        return Ok(None)
+        return Ok(CutSourceAbsent)
     }
     if row.class != number || row.template != template || !room_reachable(want, row.room) {
-        return Ok(None)
+        return Ok(CutSourceRefused)
     }
-    if let ScopedPool(..) = view class.room {
-        if option.is_none(want) {
-            return Ok(None)
-        }
+    let Live(_) = view row.fate else {
+        return Ok(CutSourceAbsent)
     }
-    Ok(Some(take src))
+    Ok(CutSourceFound(take src, clone(row.room)))
 }
 
 // Selector 3's 101-byte `CutId` (G-124 §1.1 D-2). A body that is short or names a

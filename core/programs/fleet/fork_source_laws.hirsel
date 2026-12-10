@@ -194,3 +194,215 @@ fn fleet_fork_source_requires_the_current_class_seat(
     assert(held_count(cl) == 2 && stored_generations(cl, KID_A_PLACE) == (1u64, 1u64))
     move_done(take cl)
 }
+
+@test
+fn fleet_signed_cut_stage_checks_the_horizon_floor(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let key = want_key(mut cl, random)
+    let ck = cut_law_signer(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let fleet = unhex(FLEET_PUBLIC)
+    let tenant = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
+    let mut want = signed_want(key, random, "kid-a", KID_A, KID_A_PLACE)
+    want.pool = clone(tenant)
+    want
+        .signature = result
+        .unwrap(cut_law_sign(key, random, platform.operator.place_want_message(want)))
+    send_want(mut cl, want)
+    await_grants(mut cl, clock, random, KID_A_PLACE, 1)
+    register_fork_child(mut cl, clock, random, key, "kid-a", KID_A_PLACE)
+    let at = place_bucket(network, cl.port, cl.key, KID_A_PLACE)
+    let pool = result
+        .unwrap(store.pack_pool_root(
+        result
+            .unwrap(store.pack_pool_base(
+            fleet_bucket(network, cl.port, cl.key).bucket.prefix,
+            fleet,
+        )),
+        tenant,
+    ))
+    let client = result.unwrap(live.place_client(at, tasks, clock, random))
+    let mut writer = cut_law_parent(take client, clock, random, tasks, ck, pool)
+    let mut schema = result.unwrap(store.declare(writer, Migrate))
+    let table = result
+        .unwrap(store.declare_table(mut schema, "items", std.codec.key_u64(), std.codec.of_u64()))
+    let items = result.unwrap(store.finish(mut schema, take table))
+    let _ = result.unwrap(store.seal(mut writer, take schema))
+    cut_law_put(mut writer, items, 1)
+    let ticket = result.unwrap(store.checkpoint(mut writer))
+    result.unwrap(store.durable(mut writer, ticket))
+    cut_law_put(mut writer, items, 2)
+    let mut source: store.RestoreSource = Place(store.PlaceSource(
+        place: result.unwrap(live.place_client(at, tasks, clock, random)),
+        code: result.unwrap(live.place_client(at, tasks, clock, random)),
+        pool: Some(clone(pool)),
+        checkpoint: cut_law_verify(ck),
+        op_ms: 30000,
+    ))
+    let Mounted(
+        take old_mount,
+    ) = result
+        .unwrap(store.open_place_mount(
+        mut source,
+        Version(0, store.version(store.snapshot(writer))),
+    )) else {
+        fail("the original cut did not mount")
+    }
+    let old = clone(store.place_mount_point(old_mount))
+    drop(take old_mount)
+    let old_id = option.unwrap(store.restore_point_cut(old))
+    let mut observer = result.unwrap(live.place_client(at, tasks, clock, random))
+    let mut old_meta: List[store.CutObject] = list.new()
+    let mut walk = store.cut_walk(old_id, clone(pool), 1u64 << 22, 32)
+    while let Some(
+        take object,
+    ) = result
+        .unwrap(store.cut_walk_next(
+        mut walk,
+        mut observer,
+        s3.deadline_after_ms(observer, 30000),
+    )) limit 32 {
+        list.push(mut old_meta, take object)
+    }
+    let signer = cut_law_signer(b"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    for (item, day) in [(3u64, 0u64), (4u64, 1u64), (5u64, 4u64), (6u64, 5u64)] {
+        let when = store.format.HorizonTime(
+            fleet: clone(signer.pubkey),
+            scope: b"place/cut-stage",
+            revision: 1,
+            retired: false,
+            time_ms: 1700000000000 + day * 86400000,
+        )
+        let signature = result
+            .unwrap(cut_law_sign(signer.key, random, store.format.horizon_time_message(when)))
+        let offer = store.horizon_offer(
+            clone(signer.pubkey),
+            b"place/cut-stage",
+            list.new(),
+            Some(store.format.SignedHorizonTime(time: take when, signature: take signature)),
+            store.horizon_ticket(writer),
+            None,
+        )
+        let Staged = result.unwrap(store.offer_horizon(writer, take offer)) else {
+            fail("fixture rejected its signed HORIZON time")
+        }
+        cut_law_put(mut writer, items, item)
+        let ticket = result.unwrap(store.checkpoint(mut writer))
+        result.unwrap(store.durable(mut writer, ticket))
+    }
+    let version = store.version(store.snapshot(writer))
+    result.unwrap(store.close(take writer))
+    // Old objects may remain after the retention floor advances. Keep that state for
+    // this law even when the writer's asynchronous reclaimer ran during the fixture.
+    for object in old_meta {
+        if option.is_none(law_fetch(mut observer, object.name)) {
+            law_store(mut observer, object.name, clone(object.raw))
+        }
+    }
+    let MountRefused(
+        BelowFloor(_),
+    ) = result.unwrap(store.open_place_mount(mut source, Boundary(clone(old.token)))) else {
+        fail("fixture did not advance the HORIZON floor beyond the old cut")
+    }
+    let Mounted(
+        take retained_mount,
+    ) = result.unwrap(store.open_place_mount(mut source, Version(0, version))) else {
+        fail("the retained cut did not mount")
+    }
+    let retained = clone(store.place_mount_point(retained_mount))
+    drop(take retained_mount)
+    drop(take source)
+    drop(take observer)
+    let start = host.mono_ns(clock)
+    while live.route(cl.control, cl.db, KID_A_PLACE) != Some((1u64, 1u64)) {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "controller did not observe the source head")
+    }
+
+    let until_ms = host.wall_ms(clock) + 60000
+    let mut stale = cut_law_stage_request(old, 1u8, until_ms, 1u64 << 22)
+    stale
+        .source = platform.operator.ForkSourceQuery(
+        fleet: clone(fleet),
+        node: 1,
+        incarnation: 6,
+        group: "kid-a",
+        group_incarnation: 1,
+        allocation_attempt: 0,
+        scope: class_scope(),
+        expected: old.token.parent,
+        attempt: [1u8; 16],
+        job_generation: 1,
+        round: 1,
+    )
+    let mut fresh = clone(stale)
+    fresh.point = clone(retained)
+    fresh.source.attempt = [2u8; 16]
+    fresh.resident = 1024
+    let mut impostor = clone(fresh)
+    impostor.source.attempt = [3u8; 16]
+    let wrong = cut_law_signer(b"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    send_cut_stage(mut cl, random, wrong.key, impostor)
+    assert(ask_cut_stage(mut cl, clock, random, key, stale) == Refused(Missing))
+    let reader = result.unwrap(store.reader(cl.db))
+    let stale_row = result
+        .unwrap(store.get(
+        reader,
+        store.snapshot(cl.db),
+        cl.control.tables.cut_pins,
+        (clone(tenant), store.cut_key_of(old_id)),
+    ))
+    assert(option.is_none(stale_row))
+    assert(ask_cut_stage(mut cl, clock, random, key, fresh) == Pending)
+    let _ = result.unwrap(live.cut_stage_pump(mut cl.control, fleet, mut cl.db, clock))
+    let Pinned(generation, until, found) = ask_cut_stage(mut cl, clock, random, key, fresh) else {
+        fail("retained cut did not pin through the carrier")
+    }
+    assert(generation != 0 && until == until_ms && found == retained)
+    for wire in cl.wires1 {
+        if let CutPinReply(Stage(query), _, _) = wire {
+            assert(query.source.attempt != impostor.source.attempt)
+        }
+    }
+    move_done(take cl)
+}
+
+fn send_cut_stage(mut cl: MoveCluster, r: Random, key: Secret, stage: platform.operator.CutStage) {
+    let query: platform.operator.CutPinQuery = Stage(clone(stage))
+    let sig = result.unwrap(cut_law_sign(key, r, platform.operator.cut_pin_message(query)))
+    live.send_stream(mut cl.b.hub, 0, CutPinAsk(take query, take sig))
+}
+
+fn ask_cut_stage(
+    mut cl: MoveCluster,
+    c: Clock,
+    r: Random,
+    key: Secret,
+    stage: platform.operator.CutStage,
+) -> platform.operator.CutPinState waits {
+    let first = list.len(cl.wires1)
+    let start = host.mono_ns(c)
+    send_cut_stage(mut cl, r, key, stage)
+    loop {
+        move_step(mut cl, c, r)
+        for i in first .. list.len(cl.wires1) {
+            if let Some(
+                CutPinReplyAsk(Stage(echo), state, signature),
+            ) = live.cut_pin_relay_reply(cl.wires1[i], 1, 6) {
+                if echo == stage
+                    && ed25519.verify(
+                        unhex(FLEET_PUBLIC),
+                        platform.operator.cut_pin_reply_message(Stage(clone(echo)), state),
+                        signature,
+                    ) {
+                    return clone(state)
+                }
+            }
+        }
+        check_time(c, start, "no signed cut pin answer for this exact Stage")
+    }
+}
