@@ -1,0 +1,493 @@
+fn covers_frame(request: pager.TieredBucketGet, target: pager.TieredPagerTarget) -> bool {
+    if target.object != Some(request.pack_ref) {
+        return false
+    }
+    let id = format.tiered_frame_id(target.edge)
+    return request.window.lo <= id.offset && id.offset + 16 + id.wire <= request.window.hi
+}
+
+// Decode against each waiter's own edge. A rejected edge does not publish an
+// error for any other waiter. An identical verified edge can share its frame.
+fn deliver_window(
+    mut rounds: List[PagerRound],
+    mut retries: CacheRetries,
+    mut cache: pager.TieredCache,
+    mut slab: Option[pager.PackCacheIndex],
+    request: pager.TieredBucketGet,
+    path: String,
+    take raw: Result[Bytes, types.Failure],
+    cached: bool,
+    decoded: Map[u64, u64],
+    now: u64,
+) waits {
+    let mut verified: Map[format.TieredFrameId, Arc[format.TieredFrame]] = map.new()
+    let mut keys: Option[List[pager.PackCacheKey]] = None
+    for i in 0 .. list.len(rounds) {
+        if now >= rounds[i].deadline {
+            continue
+        }
+        for j in 0 .. list.len(rounds[i].slots) {
+            let FramePending(target, _) = view rounds[i].slots[j] else {
+                continue
+            }
+            if !covers_frame(request, target) {
+                continue
+            }
+            let id = format.tiered_frame_id(target.edge)
+            let budget = option.unwrap_or(option.copied(map.get(decoded, id.offset)), 0u64)
+            if budget < 16 + id.logical {
+                continue
+            }
+            let delivered = match raw {
+                Error(problem) => Error(clone(problem)),
+                Ok(body) => match map.get(verified, id) {
+                    Some(frame) => Ok(arc.share(frame)),
+                    None => manifest.read_tiered_frame(
+                        path,
+                        request.pack_ref.writer,
+                        target.edge,
+                        body,
+                        request.window.lo,
+                        target.next_stamp,
+                        mut cache.zstd,
+                    ),
+                },
+            }
+            if let Ok(frame) = view delivered {
+                if let Ok(()) = map.try_reserve(mut verified, 1) {
+                    map.insert(mut verified, id, arc.share(frame))
+                }
+                if !pager.admit_pack_frame(mut cache, Some(request.pack_ref), frame) {
+                    park_cache_write(
+                        mut retries,
+                        CacheFrame(request.pack_ref, arc.share(frame)),
+                        pager.tiered_frame_charge(frame),
+                        now,
+                    )
+                }
+                if let Some(mut index) = slab {
+                    if option.is_none(keys) {
+                        if let Ok(body) = raw {
+                            keys = Some(
+                                if cached {
+                                    pager.pack_cache_window_keys(request)
+                                } else {
+                                    tiered_window_cache_store(mut index, request, body)
+                                },
+                            )
+                        }
+                    }
+                    if let Some(tiles) = view keys {
+                        if let Error(
+                            take problem,
+                        ) = pager.pack_cache_pin_tiles(mut index, mut rounds[i].pins, tiles) {
+                            rounds[i].slots[j] = FrameReady(Error(take problem))
+                            continue
+                        }
+                    }
+                }
+            } else if cached {
+                // A failed slab check gets an authoritative bucket read.
+                if let Some(mut index) = slab {
+                    history.tiered_window_cache_discard(mut index, request)
+                }
+                continue
+            }
+            rounds[i].slots[j] = FrameReady(take delivered)
+        }
+    }
+    if !cached && option.is_some(keys) {
+        if let Some(index) = view slab {
+            if slab_pinned(index, request) {
+                if let Ok(take body) = take raw {
+                    let width = list.len(body)
+                    park_cache_write(mut retries, CacheTiles(request, take body), width, now)
+                }
+            }
+        }
+    }
+}
+
+fn range_result(
+    request: pager.TieredBucketGet,
+    path: String,
+    take done: s3.RangeDone,
+) -> Result[Bytes, types.Failure] {
+    let s3.RangeDone(result: take status, buffer: take body, ..) = take done
+    match take status {
+        Ok(
+            meta,
+        ) if meta.size == request.pack_ref.len
+            && list.len(body) == request.window.hi - request.window.lo => Ok(take body),
+        Ok(_) => Error(format.disk_fault(path, request.window.lo, Truncated)),
+        Error(
+            NotFound,
+        ) => Error(pager.history_missing_object(path, pages.pack_history_ref(request.pack_ref))),
+        Error(take problem) => Error(Remote(take problem)),
+    }
+}
+
+// Keep a refused lane submission and its byte reservation intact until a lane
+// releases or the short retry timer fires. Each batch owns just one ticket.
+fn pager_transfer(
+    opener: s3.Opener,
+    bell: Sender[()],
+    key: String,
+    lo: u64,
+    hi: u64,
+    capacity: u64,
+    deadline: u64,
+) -> Result[PagerTransfer, types.Failure] {
+    manifest.disk_allocation(
+        scoped fn() -> Result[PagerTransfer, types.Failure] {
+            let batch = s3.range_batch(opener, 1, channel.sender(bell))
+            let range = s3.GetRange(
+                key: clone(key),
+                lo,
+                hi,
+                buffer: list.with_capacity(capacity),
+                deadline,
+            )
+            Ok(PagerTransfer(batch: take batch, queued: Some(take range), deadline))
+        },
+    )
+}
+
+fn poll_transfer(
+    opener: s3.Opener,
+    mut transfer: PagerTransfer,
+) -> Option[Result[s3.RangeDone, types.Failure]] {
+    if let Some(take range) = replace(mut transfer.queued, None) {
+        if s3.opener_deadline_ms(opener, 0) >= transfer.deadline {
+            return Some(Error(Remote(Retriable(Deadline))))
+        }
+        match s3.submit_range(opener, mut transfer.batch, take range) {
+            Ok(_) => (),
+            Error((Retriable(Lanes), take returned)) => {
+                transfer.queued = Some(take returned)
+                return None
+            },
+            Error((take problem, _)) => return Some(Error(Remote(take problem))),
+        }
+    }
+    Some(Ok(s3.try_take_range(mut transfer.batch)?))
+}
+
+// The pack opener supplies the shared lane rotation. The opener passed to
+// submit_range supplies the bucket prefix for this particular request.
+fn collect_transfer(
+    mut slot: Option[PagerTransfer],
+    rotation: s3.Opener,
+    opener: s3.Opener,
+    bell: Sender[()],
+    key: String,
+    lo: u64,
+    hi: u64,
+    capacity: u64,
+    deadline: u64,
+) -> Result[Option[s3.RangeDone], types.Failure] {
+    if option.is_none(slot) {
+        slot = Some(pager_transfer(rotation, bell, key, lo, hi, capacity, deadline)?)
+    }
+    let done = match slot {
+        Some(mut transfer) => poll_transfer(opener, mut transfer),
+        None => fail("missing range transfer"),
+    }
+    let Some(take result) = take done else {
+        return Ok(None)
+    }
+    slot = None
+    Ok(Some((take result)?))
+}
+
+fn poll_flight(
+    reach: pager.PackReach,
+    mut flight: PagerFlight,
+) -> Option[Result[Bytes, types.Failure]] {
+    match poll_transfer(reach.opener, mut flight.transfer)? {
+        Ok(take done) => Some(range_result(flight.request, flight.path, take done)),
+        Error(take problem) => Some(Error(take problem)),
+    }
+}
+
+fn waiting_for_window(rounds: List[PagerRound], request: pager.TieredBucketGet, now: u64) -> bool {
+    for round in rounds {
+        if now >= round.deadline {
+            continue
+        }
+        for slot in round.slots {
+            if let FramePending(target, _) = slot {
+                if covers_frame(request, target) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn poll_flights(
+    mut engine: BucketPager,
+    mut input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+) waits {
+    if let PagerObjects(reach, _, mut slab) = input {
+        let mut i = list.len(engine.flights)
+        while i != 0 limit pager.TIERED_GET_STREAMS {
+            i -= 1
+            if option.is_some(engine.flights[i].transfer.queued)
+                && !waiting_for_window(
+                    engine.rounds,
+                    engine.flights[i].request,
+                    host.mono_ns(engine.clock),
+                ) {
+                let _ = list.swap_remove(mut engine.flights, i)
+                continue
+            }
+            if let Some(take raw) = poll_flight(reach, mut engine.flights[i]) {
+                let flight = list.swap_remove(mut engine.flights, i)
+                deliver_window(
+                    mut engine.rounds,
+                    mut engine.retries,
+                    mut cache,
+                    mut slab,
+                    flight.request,
+                    flight.path,
+                    take raw,
+                    false,
+                    flight.decoded,
+                    host.mono_ns(engine.clock),
+                )
+            }
+        }
+    }
+}
+
+// Seven ordinary streams share their byte allowance. The eighth is reserved
+// for a window wider than two tiles. A jumbo never drains the ordinary budget.
+fn flight_room(engine: BucketPager, width: u64, charge: u64, replacing: Option[u64]) -> bool {
+    let unit = pager.TIERED_WARM_GET_MAX
+    let mut normal = if engine.warm_bytes == 0 {
+        0u64
+    } else {
+        1u64
+    }
+    let mut charged = engine.warm_bytes + engine.retries.bytes
+    let mut jumbo = engine.metadata_bytes > unit || engine.retries.jumbo
+    if engine.metadata_bytes != 0 && engine.metadata_bytes <= unit {
+        normal += 1
+        charged += engine.metadata_bytes
+    }
+    for i in 0 .. list.len(engine.flights) {
+        if replacing == Some(i) {
+            continue
+        }
+        let flight = view engine.flights[i]
+        let n = flight.request.window.hi - flight.request.window.lo
+        if n > unit || flight.charge > (pager.TIERED_GET_STREAMS - 1) * unit {
+            jumbo = true
+        } else {
+            charged += flight.charge
+            normal += 1
+        }
+    }
+    if width > unit || charge > (pager.TIERED_GET_STREAMS - 1) * unit {
+        return !jumbo
+    }
+    normal < pager.TIERED_GET_STREAMS - 1
+        && charged + charge <= (pager.TIERED_GET_STREAMS - 1) * unit
+}
+
+// A coalesced window retains one raw buffer and a decoded copy for each
+// distinct physical frame. Divergent edges at an offset share the GET.
+fn window_charge(
+    rounds: List[PagerRound],
+    request: pager.TieredBucketGet,
+) -> Result[(u64, Map[u64, u64]), types.Failure] {
+    let mut decoded: Map[u64, u64] = map.new()
+    let mut total = request.window.hi - request.window.lo
+    for round in rounds {
+        for slot in round.slots {
+            let FramePending(target, _) = slot else {
+                continue
+            }
+            if covers_frame(request, target) {
+                let frame = format.tiered_frame_id(target.edge)
+                let previous = option.unwrap_or(option.copied(map.get(decoded, frame.offset)), 0u64)
+                let cost = 16 + frame.logical
+                if previous < cost {
+                    types.capacity(map.try_reserve(mut decoded, 1))?
+                    map.insert(mut decoded, frame.offset, cost)
+                    total += cost - previous
+                }
+            }
+        }
+    }
+    Ok((total, take decoded))
+}
+
+type Admission = Admitted | Busy
+
+fn begin_flight(
+    mut engine: BucketPager,
+    mut input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    i: u64,
+    j: u64,
+) -> Result[Admission, types.Failure] waits {
+    if let PagerObjects(reach, op_ms, mut slab) = input {
+        let FramePending(target, window) = view engine.rounds[i].slots[j] else {
+            return Ok(Busy)
+        }
+        let id = format.tiered_frame_id(target.edge)
+        for k in 0 .. list.len(engine.flights) {
+            if !covers_frame(engine.flights[k].request, target) {
+                continue
+            }
+            let previous = option.unwrap_or(
+                option.copied(map.get(engine.flights[k].decoded, id.offset)),
+                0u64,
+            )
+            let cost = 16 + id.logical
+            if previous >= cost {
+                return Ok(Busy)
+            }
+            let expanded = engine.flights[k].charge + cost - previous
+            let extent = engine.flights[k].request.window
+            if flight_room(engine, extent.hi - extent.lo, expanded, Some(k)) {
+                types.capacity(map.try_reserve(mut engine.flights[k].decoded, 1))?
+                map.insert(mut engine.flights[k].decoded, id.offset, cost)
+                engine.flights[k].charge = expanded
+            }
+            return Ok(Busy)
+        }
+        let extent = clone(window)
+        let pack = option.unwrap(target.object)
+        let path = pager.reach_key(reach, pack)?
+        let request = pager.TieredBucketGet(
+            pack_ref: pack,
+            window: extent,
+            deadline: s3.opener_deadline_ms(reach.opener, op_ms),
+        )
+        let (charge, take decoded) = window_charge(engine.rounds, request)?
+        let local = match slab {
+            Some(mut index) => history.tiered_window_cached(mut index, request),
+            None => None,
+        }
+        if let Some(take body) = take local {
+            let raw: Result[Bytes, types.Failure] = Ok(take body)
+            deliver_window(
+                mut engine.rounds,
+                mut engine.retries,
+                mut cache,
+                mut slab,
+                request,
+                path,
+                take raw,
+                true,
+                decoded,
+                host.mono_ns(engine.clock),
+            )
+            if let FrameReady(_) = view engine.rounds[i].slots[j] {
+                return Ok(Admitted)
+            }
+        }
+        let width = extent.hi - extent.lo
+        if engine.draining || !flight_room(engine, width, charge, None) {
+            return Ok(Busy)
+        }
+        types.capacity(list.try_reserve(mut engine.flights, 1))?
+        let transfer = pager_transfer(
+            reach.opener,
+            engine.rounds[i].bell,
+            path,
+            extent.lo,
+            extent.hi,
+            width,
+            request.deadline,
+        )?
+        list.push(
+            mut engine.flights,
+            PagerFlight(
+                transfer: take transfer,
+                charge,
+                decoded: take decoded,
+                request,
+                path: take path,
+            ),
+        )
+        Ok(Admitted)
+    } else {
+        fail("object pager")
+    }
+}
+
+fn drive_bucket_pager(
+    mut engine: BucketPager,
+    mut input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    notify: Sender[()],
+) -> Until waits {
+    poll_flights(mut engine, mut input, mut cache)
+    if list.len(engine.flights) == 0 {
+        engine.draining = false
+    }
+    let now = host.mono_ns(engine.clock)
+    let mut next = 18446744073709551615u64
+    let mut i = 0u64
+    let count = list.len(engine.rounds)
+    while i < list.len(engine.rounds) limit count {
+        let ready = list.position(
+            engine.rounds[i].slots,
+            fn(slot: RoundSlot) -> bool {
+                match slot {
+                    FrameReady(_) => false,
+                    FramePending(..) => true,
+                }
+            },
+        )
+        if now >= engine.rounds[i].deadline || option.is_none(ready) {
+            if advance_round(mut input, mut cache, mut engine.rounds[i], now) {
+                let ended = list.remove(mut engine.rounds, i)
+                ring_writer(ended.writer, notify)
+                continue
+            }
+            next = now
+        }
+        next = order.min(next, engine.rounds[i].deadline)
+        for j in 0 .. list.len(engine.rounds[i].slots) {
+            match begin_flight(mut engine, mut input, mut cache, i, j) {
+                Ok(Admitted) => {
+                    next = now
+                },
+                Ok(Busy) => (),
+                Error(Full(Allocation(_))) if list.len(engine.flights) != 0 => {
+                    engine.draining = true
+                },
+                Error(take problem) => {
+                    engine.rounds[i].slots[j] = FrameReady(Error(take problem))
+                    next = now
+                },
+            }
+        }
+        i += 1
+    }
+    for flight in engine.flights {
+        next = order.min(next, flight.request.deadline)
+        if option.is_some(flight.transfer.queued) {
+            next = order.min(next, std.clock.deadline_after_ms(now, 1))
+        }
+    }
+    let retry_count = list.len(engine.retries.items)
+    next = order.min(next, retry_cache_writes(mut engine.retries, mut input, mut cache, now))
+    if list.len(engine.retries.items) < retry_count && list.len(engine.rounds) != 0 {
+        next = now
+    }
+    if next == 18446744073709551615u64
+        && list.len(engine.rounds) == 0
+        && list.len(engine.flights) == 0 {
+        Never
+    } else {
+        At(engine.clock, next)
+    }
+}

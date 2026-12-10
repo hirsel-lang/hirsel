@@ -1,0 +1,339 @@
+// A round retains its logical delivery slots while other demands run. The S3
+// flight carries only the authorized object and byte extent.
+type RoundSlot = FrameReady(FrameRead) | FramePending(pager.TieredPagerTarget, pager.TieredRange)
+
+type PagerAnswer =
+    SingleFrame(Sender[FrameRead])
+    | PointFrames(
+        pager.TieredPointDemand,
+        PointWalk,
+        Sender[Result[pager.TieredPointDelivery, types.Failure]],
+    )
+
+type PagerRound {
+    answer: PagerAnswer,
+    slots: List[RoundSlot],
+    pins: pager.BatchPins,
+    deadline: u64,
+    faults: u64,
+    bell: Sender[()],
+    writer: bool,
+}
+
+type PagerTransfer {
+    batch: s3.RangeBatch,
+    queued: Option[s3.GetRange],
+    deadline: u64,
+}
+
+type PagerFlight {
+    transfer: PagerTransfer,
+    charge: u64,
+    decoded: Map[u64, u64],
+    request: pager.TieredBucketGet,
+    path: String,
+}
+
+type BucketPager {
+    rounds: List[PagerRound],
+    flights: List[PagerFlight],
+    retries: CacheRetries,
+    clock: Clock,
+    limit: u64,
+    warm_bytes: u64,
+    metadata: List[PagerMetadata],
+    metadata_bytes: u64,
+    draining: bool,
+}
+
+fn pending_target(
+    input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    target: pager.TieredPagerTarget,
+) -> Result[RoundSlot, types.Failure] {
+    let (take path, _) = history.checked_tiered_pager_target(input, target)?
+    if let Some(
+        take frame,
+    ) = pager.lookup_pack_frame(mut cache, target.object, path, target.edge)? {
+        return Ok(FrameReady(Ok(take frame)))
+    }
+    let item = option.unwrap(target.object)
+    pager.tiered_warm_note(mut cache, item, target.inventory.class)
+    let extent = pager.tiered_bucket_range(path, target.edge, item.len)?
+    Ok(FramePending(clone(target), extent))
+}
+
+fn round_slot(
+    input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    target: pager.TieredPagerTarget,
+) -> RoundSlot {
+    match pending_target(input, mut cache, target) {
+        Ok(take slot) => take slot,
+        Error(take problem) => FrameReady(Error(take problem)),
+    }
+}
+
+// Build the same static coalesced windows as direct reads. Paths retain their
+// individual edges even when several of them name the same physical frame.
+fn point_round(
+    input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    demand: pager.TieredPointDemand,
+    edges: List[format.TieredTarget],
+) -> Result[List[RoundSlot], types.Failure] {
+    let mut slots: List[RoundSlot] = list.new()
+    let mut misses: List[pager.TieredBucketTarget] = list.new()
+    types.capacity(list.try_reserve(mut slots, list.len(edges)))?
+    types.capacity(list.try_reserve(mut misses, list.len(edges)))?
+    for edge in edges {
+        let slot = match pager.tiered_pager_demand_target(demand, edge) {
+            Ok(target) => round_slot(input, mut cache, target),
+            Error(take problem) => FrameReady(Error(take problem)),
+        }
+        if let FramePending(target, _) = view slot {
+            list.push(
+                mut misses,
+                pager.TieredBucketTarget(
+                    slot: list.len(slots),
+                    pack: option.unwrap(target.object),
+                    edge: clone(edge),
+                ),
+            )
+        }
+        list.push(mut slots, take slot)
+    }
+    if list.len(misses) > 1 {
+        let PagerObjects(reach, ..) = view input else {
+            fail("object round needs pack reach")
+        }
+        list.sort(
+            mut misses,
+            fn(a: pager.TieredBucketTarget, b: pager.TieredBucketTarget) -> Order {
+                order.compare((a.pack.seq, a.slot), (b.pack.seq, b.slot))
+            },
+        )
+        let batch = manifest.disk_allocation(
+            scoped fn() -> Result[pager.TieredBucketBatch, types.Failure] {
+                history.plan_bucket_batch(reach, misses, demand.deadline)
+            },
+        )?
+        for i in 0 .. list.len(batch.requests) {
+            for member in batch.members[i] {
+                if let FramePending(_, mut window) = slots[misses[member].slot] {
+                    window = batch.requests[i].window
+                }
+            }
+        }
+    }
+    Ok(take slots)
+}
+
+fn send_point_answer(
+    answer: Sender[Result[pager.TieredPointDelivery, types.Failure]],
+    take result: Result[pager.TieredPointDelivery, types.Failure],
+) {
+    // try_send-drop-ok: a detached caller dropped its private reply channel
+    let _ = channel.try_send(answer, take result)
+}
+
+fn send_frame_answer(answer: Sender[FrameRead], take read: FrameRead) {
+    // try_send-drop-ok: a detached caller dropped its private reply channel
+    let _ = channel.try_send(answer, take read)
+}
+
+fn start_point_round(
+    input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    demand: pager.TieredPointDemand,
+) -> Result[(PointWalk, List[RoundSlot]), types.Failure] {
+    let mut walk = point_walk(demand)?
+    let edges = point_path_edges(mut walk)?
+    let slots = point_round(input, mut cache, demand, edges)?
+    Ok((take walk, take slots))
+}
+
+fn receive_bucket_read(
+    mut engine: BucketPager,
+    input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    take command: pager.TieredPagerMessage,
+    take bell: Sender[()],
+    writer: bool,
+    notify: Sender[()],
+) {
+    let loaded = cache.loads
+    let room = types.capacity(list.try_reserve(mut engine.rounds, 1))
+    let (take answer, take slots, deadline) = match take command {
+        PagerRead(target, take reply) => {
+            if let Error(take problem) = take room {
+                send_frame_answer(reply, Error(take problem))
+                ring_writer(writer, notify)
+                return
+            }
+            let mut slots: List[RoundSlot] = list.new()
+            if let Error(problem) = list.try_reserve(mut slots, 1) {
+                send_frame_answer(reply, Error(Full(Allocation(problem))))
+                ring_writer(writer, notify)
+                return
+            }
+            list.push(mut slots, round_slot(input, mut cache, target))
+            (SingleFrame(take reply), take slots, target.deadline)
+        },
+        PagerPoint(take demand, take reply) => {
+            let deadline = demand.deadline
+            let prepared = match take room {
+                Error(take problem) => Error(take problem),
+                Ok(()) => start_point_round(input, mut cache, demand),
+            }
+            match take prepared {
+                Ok(
+                    (take walk, take slots),
+                ) => (PointFrames(take demand, take walk, take reply), take slots, deadline),
+                Error(take problem) => {
+                    send_point_answer(reply, Error(take problem))
+                    ring_writer(writer, notify)
+                    return
+                },
+            }
+        },
+        _ => fail("expected frame demand"),
+    }
+    let due = if deadline == 0 {
+        18446744073709551615u64
+    } else {
+        deadline
+    }
+    let at = if writer {
+        0u64
+    } else {
+        list.len(engine.rounds)
+    }
+    list.insert(
+        mut engine.rounds,
+        at,
+        PagerRound(
+            answer: take answer,
+            slots: take slots,
+            pins: map.new(),
+            deadline: due,
+            faults: cache.loads - loaded,
+            bell: take bell,
+            writer,
+        ),
+    )
+}
+
+fn ring_writer(writer: bool, notify: Sender[()]) {
+    if writer {
+        // wake-only: a pending notice already covers this delivery
+        let _ = channel.try_send(notify, ())
+    }
+}
+
+fn release_round_pins(mut input: pager.TieredPagerInput, mut round: PagerRound) {
+    if let PagerObjects(_, _, Some(mut index)) = input {
+        pager.pack_cache_release_tiles(mut index, round.pins)
+        round.pins = map.new()
+    }
+}
+
+fn complete_point_round(
+    input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    demand: pager.TieredPointDemand,
+    mut walk: PointWalk,
+    take read: List[FrameRead],
+    faults: u64,
+) -> Result[PointProgress, types.Failure] {
+    if list.len(walk.walking) == 0 {
+        return Ok(Delivered(point_finish(mut walk, demand, take read, faults)?))
+    }
+    point_follow(mut walk, demand, take read)?
+    if list.len(walk.walking) != 0 {
+        let edges = point_path_edges(mut walk)?
+        return Ok(More(point_round(input, mut cache, demand, edges)?))
+    }
+    let edges = point_value_edges(mut walk, demand)?
+    if list.len(edges) == 0 {
+        return Ok(Delivered(point_finish(mut walk, demand, list.new(), faults)?))
+    }
+    match point_round(input, mut cache, demand, edges) {
+        Ok(take slots) => Ok(More(take slots)),
+        Error(take problem) => {
+            if list.len(walk.later) == 0 {
+                return Error(take problem)
+            }
+            walk.later = list.new()
+            Ok(More(point_round(input, mut cache, demand, walk.wanted)?))
+        },
+    }
+}
+
+type PointProgress = More(List[RoundSlot]) | Delivered(pager.TieredPointDelivery)
+
+fn collect_round(mut round: PagerRound) -> Result[List[FrameRead], types.Failure] {
+    let mut read: List[FrameRead] = list.new()
+    types.capacity(list.try_reserve(mut read, list.len(round.slots)))?
+    for take slot in replace(mut round.slots, list.new()) {
+        let FrameReady(take result) = take slot else {
+            fail("unfinished round")
+        }
+        list.push(mut read, take result)
+    }
+    Ok(take read)
+}
+
+// A completed round either replies or installs the next descent/value round.
+fn advance_round(
+    mut input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    mut round: PagerRound,
+    now: u64,
+) -> bool waits {
+    let expired = now >= round.deadline
+    release_round_pins(mut input, mut round)
+    let loaded = cache.loads
+    let result: Result[List[FrameRead], types.Failure] = if expired {
+        Error(Remote(Retriable(Deadline)))
+    } else {
+        collect_round(mut round)
+    }
+    match round.answer {
+        SingleFrame(reply) => {
+            let delivered = match take result {
+                Error(take problem) => Error(take problem),
+                Ok(take batch) => {
+                    let mut read = take batch
+                    option.unwrap(list.pop(mut read))
+                },
+            }
+            send_frame_answer(reply, take delivered)
+        },
+        PointFrames(demand, mut walk, reply) => {
+            let progress = match take result {
+                Error(take problem) => Error(take problem),
+                Ok(
+                    take read,
+                ) => complete_point_round(
+                    input,
+                    mut cache,
+                    demand,
+                    mut walk,
+                    take read,
+                    round.faults,
+                ),
+            }
+            match take progress {
+                Ok(More(take slots)) => {
+                    round.slots = take slots
+                    round.faults += cache.loads - loaded
+                    return false
+                },
+                Ok(Delivered(take result)) => send_point_answer(reply, Ok(take result)),
+                Error(take problem) => send_point_answer(reply, Error(take problem)),
+            }
+        },
+    }
+    true
+}

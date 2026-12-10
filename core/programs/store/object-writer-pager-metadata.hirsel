@@ -1,0 +1,275 @@
+// Metadata uses one ordinary transfer at a time. A slow checkpoint witness or
+// pack index must still let the pager poll frame transfers and answer RAM hits.
+type MetadataRequest =
+    IndexRead(pager.TieredIndexRequest, Sender[Result[Arc[Bytes], types.Failure]])
+    | WitnessRead(
+        pages.BucketObservations,
+        Option[history.HistoryHead],
+        Sender[Result[(), types.Failure]],
+    )
+
+type PagerMetadata {
+    request: MetadataRequest,
+    transfer: Option[PagerTransfer],
+    deadline: u64,
+    bell: Sender[()],
+    writer: bool,
+}
+
+fn pager_writer_busy(engine: BucketPager) -> bool {
+    if list.len(engine.rounds) != 0 && engine.rounds[0].writer {
+        return true
+    }
+    for read in engine.metadata {
+        if read.writer {
+            return true
+        }
+    }
+    false
+}
+
+fn fail_metadata(request: MetadataRequest, take failure: types.Failure) {
+    match request {
+        IndexRead(_, answer) => {
+            // try_send-drop-ok: caller dropped its private reply channel
+            let _ = channel.try_send(answer, Error(take failure))
+        },
+        WitnessRead(_, _, answer) => {
+            // try_send-drop-ok: caller dropped its private reply channel
+            let _ = channel.try_send(answer, Error(take failure))
+        },
+    }
+}
+
+fn enqueue_metadata(
+    mut engine: BucketPager,
+    take command: pager.TieredPagerMessage,
+    take bell: Sender[()],
+    writer: bool,
+    notify: Sender[()],
+) {
+    let (take request, deadline) = match take command {
+        PagerIndex(take read, take answer) => {
+            let at = read.deadline
+            (IndexRead(take read, take answer), at)
+        },
+        PagerWitness(
+            take observed,
+            take answer,
+        ) => (WitnessRead(take observed, None, take answer), 0u64),
+        _ => fail("expected pager metadata"),
+    }
+    if let Error(problem) = list.try_reserve(mut engine.metadata, 1) {
+        fail_metadata(request, Full(Allocation(problem)))
+        ring_writer(writer, notify)
+        return
+    }
+    let at = if writer && list.len(engine.metadata) != 0 {
+        1u64
+    } else {
+        list.len(engine.metadata)
+    }
+    list.insert(
+        mut engine.metadata,
+        at,
+        PagerMetadata(request: take request, transfer: None, deadline, bell: take bell, writer),
+    )
+}
+
+fn advance_metadata(
+    mut read: PagerMetadata,
+    mut input: pager.TieredPagerInput,
+    place: Option[s3.Opener],
+    owner: types.StoreKey,
+    mut held_bytes: u64,
+) -> Result[bool, types.Failure] waits {
+    if let PagerObjects(reach, op_ms, mut slab) = input {
+        if read.deadline == 0 {
+            read.deadline = s3.opener_deadline_ms(reach.opener, op_ms)
+        }
+        match read.request {
+            IndexRead(request, answer) => {
+                let path = manifest.paged_pack_path(request.pack)?
+                let width = index_width(path, request)?
+                let window = index_window(path, request, width, read.deadline)?
+                let key = pager.reach_key(reach, window.pack_ref)?
+                if option.is_none(read.transfer) {
+                    if let Some(mut local) = slab {
+                        if let Some(take raw) = history.tiered_window_cached(mut local, window) {
+                            if let Ok(
+                                end,
+                            ) = pager.checked_tiered_index(
+                                path,
+                                window.pack_ref.writer,
+                                request.pack,
+                                request.offset,
+                                width,
+                                raw,
+                            ) {
+                                let result = finish_index_frame(take raw, end)
+                                // try_send-drop-ok: caller dropped its private reply channel
+                                let _ = channel.try_send(answer, take result)
+                                return Ok(true)
+                            }
+                            history.tiered_window_cache_discard(mut local, window)
+                        }
+                    }
+                }
+                held_bytes = width
+                let received = collect_transfer(
+                    mut read.transfer,
+                    reach.opener,
+                    reach.opener,
+                    read.bell,
+                    key,
+                    request.offset,
+                    request.offset + width,
+                    width,
+                    read.deadline,
+                )?
+                let Some(take done) = take received else {
+                    return Ok(false)
+                }
+                let raw = range_result(window, key, take done)?
+                let end = pager.checked_tiered_index(
+                    path,
+                    window.pack_ref.writer,
+                    request.pack,
+                    request.offset,
+                    width,
+                    raw,
+                )?
+                if let Some(mut local) = slab {
+                    let _ = tiered_window_cache_store(mut local, window, raw)
+                }
+                let result = finish_index_frame(take raw, end)
+                // try_send-drop-ok: caller dropped its private reply channel
+                let _ = channel.try_send(answer, take result)
+                Ok(true)
+            },
+            WitnessRead(observed, mut head, answer) => {
+                let Some(opener) = view place else {
+                    return Error(Foreign)
+                }
+                let (take name, capacity) = match head {
+                    Some(
+                        current,
+                    ) => (
+                        history.history_read_key("e-", current.checkpoint)?,
+                        current.checkpoint.len,
+                    ),
+                    None => (string.from("head"), history.HISTORY_HEAD_ROOM),
+                }
+                held_bytes = capacity
+                let received = collect_transfer(
+                    mut read.transfer,
+                    reach.opener,
+                    opener,
+                    read.bell,
+                    name,
+                    0,
+                    18446744073709551615u64,
+                    capacity,
+                    read.deadline,
+                )?
+                let Some(
+                    s3.RangeDone(result: take status, buffer: take body, ..),
+                ) = take received else {
+                    return Ok(false)
+                }
+                let loaded = history.checked_witness_bytes(name, take status, take body)
+                if let Some(current) = head {
+                    let raw = match take loaded {
+                        Error(Remote(NotFound)) => {
+                            head = None
+                            return Ok(false)
+                        },
+                        Error(take problem) => return Error(take problem),
+                        Ok(take raw) => take raw,
+                    }
+                    let mark = history.retained_mark(name, current, raw)?
+                    let result = history.publish_checkpoint(observed.missing, take mark)
+                    // try_send-drop-ok: caller dropped its private reply channel
+                    let _ = channel.try_send(answer, take result)
+                    return Ok(true)
+                }
+                head = Some(history.retained_head(owner, observed, (take loaded)?)?)
+                Ok(false)
+            },
+        }
+    } else {
+        fail("metadata requires object input")
+    }
+}
+
+fn drive_metadata(
+    mut engine: BucketPager,
+    mut input: pager.TieredPagerInput,
+    place: Option[s3.Opener],
+    owner: types.StoreKey,
+    notify: Sender[()],
+) -> Option[u64] waits {
+    if list.len(engine.metadata) == 0 {
+        return None
+    }
+    let now = host.mono_ns(engine.clock)
+    if engine.metadata_bytes == 0 {
+        let needed = match view engine.metadata[0].request {
+            IndexRead(
+                request,
+                _,
+            ) => order.min(
+                format.PACK_INDEX_LIMIT + 16,
+                int.saturating_sub(request.listed.inventory.payload_bytes, request.offset),
+            ),
+            WitnessRead(_, Some(head), _) => head.checkpoint.len,
+            WitnessRead(_, None, _) => history.HISTORY_HEAD_ROOM,
+        }
+        let due = engine.metadata[0].deadline
+        if !flight_room(engine, needed, needed, None) && (due == 0 || due > now) {
+            return if due == 0 {
+                None
+            } else {
+                Some(due)
+            }
+        }
+        if due != 0 && due <= now {
+            let expired = list.remove(mut engine.metadata, 0)
+            fail_metadata(expired.request, Remote(Retriable(Deadline)))
+            ring_writer(expired.writer, notify)
+            return Some(now)
+        }
+    }
+    let result = advance_metadata(
+        mut engine.metadata[0],
+        mut input,
+        place,
+        owner,
+        mut engine.metadata_bytes,
+    )
+    let ended = match take result {
+        Error(take failure) => {
+            fail_metadata(engine.metadata[0].request, take failure)
+            true
+        },
+        Ok(done) => done,
+    }
+    if ended {
+        let read = list.remove(mut engine.metadata, 0)
+        ring_writer(read.writer, notify)
+        engine.metadata_bytes = 0
+        return Some(now)
+    }
+    match view engine.metadata[0].transfer {
+        None => {
+            engine.metadata_bytes = 0
+            Some(now)
+        },
+        Some(
+            transfer,
+        ) if option.is_some(
+            transfer.queued,
+        ) => Some(order.min(transfer.deadline, std.clock.deadline_after_ms(now, 1))),
+        Some(transfer) => Some(transfer.deadline),
+    }
+}

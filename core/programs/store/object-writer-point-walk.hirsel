@@ -1,0 +1,329 @@
+type FrameRead = Result[Arc[format.TieredFrame], types.Failure]
+
+type PointWalk {
+    found: List[List[Arc[format.TieredFrame]]],
+    failed: List[Option[(format.TieredTarget, types.Failure)]],
+    walking: List[pager.TieredDescent],
+    siblings: List[FrameRead],
+    named: List[format.TieredTarget],
+    queued: List[format.TieredTarget],
+    slots: List[u64],
+    distinct: u64,
+    wanted: List[format.TieredTarget],
+    wanted_path: List[u64],
+    later: List[format.TieredTarget]
+}
+
+// Descends every key path of the demand together, one frame of each path per
+// round, so the frames a round needs are read as one batch (one GET window
+// per pack on a Bucket) and a frame several paths share is read once. The
+// delivery names each path's frames in path order, then the siblings. Its
+// failure is the first failed path's, so the attempt that demands that edge
+// again is the one that meets the failure.
+fn point_walk(demand: pager.TieredPointDemand) -> Result[PointWalk, types.Failure] {
+    let width = 1 + list.len(demand.paths)
+    let mut found: List[List[Arc[format.TieredFrame]]] = list.new()
+    let mut failed: List[Option[(format.TieredTarget, types.Failure)]] = list.new()
+    let mut walking: List[pager.TieredDescent] = list.new()
+    types.capacity(list.try_reserve(mut found, width))?
+    types.capacity(list.try_reserve(mut failed, width))?
+    types.capacity(list.try_reserve(mut walking, width))?
+    for path in 0 .. width {
+        list.push(mut found, list.new())
+        list.push(mut failed, None)
+        let edge: format.TieredTarget = if path == 0 {
+            clone(demand.target)
+        } else {
+            clone(demand.paths[path - 1].target)
+        }
+        list.push(mut walking, pager.TieredDescent(path: path, edge: take edge, level: None))
+    }
+    // The scan's read-ahead: the attempt's siblings join the first round;
+    // siblings the descent names at the leaf's parent join the leaf's round.
+    Ok(PointWalk(
+        found: take found,
+        failed: take failed,
+        walking: take walking,
+        siblings: list.new(),
+        named: clone(demand.siblings),
+        queued: clone(demand.siblings),
+        slots: list.new(),
+        distinct: 0,
+        wanted: list.new(),
+        wanted_path: list.new(),
+        later: list.new(),
+    ))
+}
+
+fn point_path_edges(mut walk: PointWalk) -> Result[List[format.TieredTarget], types.Failure] {
+    // This round's distinct edges, then the siblings walk.queued for it.
+    let mut edges: List[format.TieredTarget] = list.new()
+    let mut slot_of: Map[format.TieredFrameId, u64] = map.new()
+    let mut slots: List[u64] = list.new()
+    types.capacity(list.try_reserve(mut slots, list.len(walk.walking)))?
+    for descent in walk.walking {
+        let id = format.tiered_frame_id(descent.edge)
+        let known: Option[u64] = match map.get(slot_of, id) {
+            Some(slot) => Some(slot),
+            None => None,
+        }
+        let slot = list.len(edges)
+        match known {
+            Some(seen) => list.push(mut slots, seen),
+            None => {
+                types.capacity(list.try_reserve(mut edges, 1))?
+                types.capacity(map.try_reserve(mut slot_of, 1))?
+                list.push(mut edges, clone(descent.edge))
+                map.insert(mut slot_of, id, slot)
+                list.push(mut slots, slot)
+            },
+        }
+    }
+    let distinct = list.len(edges)
+    types.capacity(list.try_reserve(mut edges, list.len(walk.queued)))?
+    for take sibling in replace(mut walk.queued, list.new()) {
+        list.push(mut edges, take sibling)
+    }
+    walk.distinct = distinct
+    walk.slots = take slots
+    Ok(take edges)
+}
+
+fn point_follow(
+    mut walk: PointWalk,
+    demand: pager.TieredPointDemand,
+    take batch: List[FrameRead],
+) -> Result[(), types.Failure] {
+    let mut read: List[Result[Arc[format.TieredFrame], types.Failure]] = list.new()
+    types.capacity(list.try_reserve(mut read, walk.distinct))?
+    for take item in take batch {
+        if list.len(read) < walk.distinct {
+            list.push(mut read, take item)
+        } else {
+            types.capacity(list.try_reserve(mut walk.siblings, 1))?
+            list.push(mut walk.siblings, take item)
+        }
+    }
+    let mut deeper: List[pager.TieredDescent] = list.new()
+    let mut at = 0u64
+    for take descent in replace(mut walk.walking, list.new()) {
+        let pager.TieredDescent(path: path, edge: take edge, level: depth) = take descent
+        let slot = walk.slots[at]
+        at += 1
+        let frame = match view read[slot] {
+            Ok(frame) => arc.share(frame),
+            Error(problem) => {
+                walk.failed[path] = Some((take edge, clone(problem)))
+                continue
+            },
+        }
+        let following = pager.tiered_point_continuation(
+            frame,
+            pager.tiered_demand_key(demand, path),
+            demand.direction,
+            depth,
+        )
+        if path == 0 {
+            let ahead = pager.tiered_descent_ahead(
+                frame,
+                demand.key,
+                demand.direction,
+                demand.ahead,
+            )
+            if list.len(ahead) != 0 {
+                walk.named = clone(ahead)
+                walk.queued = take ahead
+            }
+        }
+        types.capacity(list.try_reserve(mut walk.found[path], 1))?
+        list.push(mut walk.found[path], take frame)
+        match take following {
+            Ok(Some((take child, height))) => {
+                types.capacity(list.try_reserve(mut deeper, 1))?
+                list.push(
+                    mut deeper,
+                    pager.TieredDescent(path: path, edge: take child, level: Some(height)),
+                )
+            },
+            Ok(None) => (),
+            Error(take problem) => {
+                walk.failed[path] = Some((take edge, take problem))
+            },
+        }
+    }
+    walk.walking = take deeper
+    Ok(())
+}
+
+fn point_value_edges(
+    mut walk: PointWalk,
+    demand: pager.TieredPointDemand,
+) -> Result[List[format.TieredTarget], types.Failure] {
+    // The values round (§13.3 "Values"). The BLOB a path's read goes on to
+    // read joins that path's frames. A forward scan's later values, from its
+    // key on in its leaf and then in the sibling leaves, follow the walk.siblings
+    // in scan order while they fit in the demand's room. One batch reads both.
+    let mut wanted: List[format.TieredTarget] = list.new()
+    let mut wanted_path: List[u64] = list.new()
+    let mut later: List[format.TieredTarget] = list.new()
+    let mut room = demand.room
+    let mut fitting = true
+    for path in 0 .. list.len(walk.found) {
+        if let Some(_) = walk.failed[path] {
+            continue
+        }
+        let values = pager.tiered_demand_values(demand, path)
+        if let ValuesNone = values {
+            continue
+        }
+        let depth = list.len(walk.found[path])
+        if depth == 0 {
+            continue
+        }
+        let Some(page) = pager.tiered_delivered_leaf(walk.found[path][depth - 1]) else {
+            continue
+        }
+        let (
+            slot,
+            hit,
+        ) = page_layout.search(page_layout.image_of(page), pager.tiered_demand_key(demand, path))
+        let read_now = match values {
+            ValuesAt => hit,
+            _ => slot < page_layout.count(page_layout.image_of(page)),
+        }
+        if read_now {
+            if let Some(take value) = pager.tiered_cold_value(page, slot) {
+                types.capacity(list.try_reserve(mut wanted, 1))?
+                types.capacity(list.try_reserve(mut wanted_path, 1))?
+                list.push(mut wanted, take value)
+                list.push(mut wanted_path, path)
+            }
+        }
+        if let ValuesFrom = values {
+            if fitting {
+                fitting = pager.tiered_later_values(
+                    page,
+                    slot + 1,
+                    pager.tiered_ahead_end(demand.ahead),
+                    mut room,
+                    mut later,
+                )?
+            }
+            for sibling in walk.siblings {
+                if !fitting {
+                    break
+                }
+                let Ok(frame) = view sibling else {
+                    break
+                }
+                let Some(leaf) = pager.tiered_delivered_leaf(frame) else {
+                    break
+                }
+                fitting = pager.tiered_later_values(
+                    leaf,
+                    0,
+                    pager.tiered_ahead_end(demand.ahead),
+                    mut room,
+                    mut later,
+                )?
+            }
+        }
+    }
+    let mut edges: List[format.TieredTarget] = clone(wanted)
+    types.capacity(list.try_reserve(mut edges, list.len(later)))?
+    for value in later {
+        list.push(mut edges, clone(value))
+    }
+    walk.wanted = take wanted
+    walk.wanted_path = take wanted_path
+    walk.later = take later
+    Ok(take edges)
+}
+
+fn point_finish(
+    mut walk: PointWalk,
+    demand: pager.TieredPointDemand,
+    take read: List[FrameRead],
+    faults: u64,
+) -> Result[pager.TieredPointDelivery, types.Failure] {
+    let width = list.len(walk.found)
+    let lead = list.len(walk.wanted)
+    let mut later_read: List[Result[Arc[format.TieredFrame], types.Failure]] = list.new()
+    let mut at = 0u64
+    for take item in take read {
+        if at < lead {
+            let path = walk.wanted_path[at]
+            match take item {
+                Ok(take frame) => {
+                    types.capacity(list.try_reserve(mut walk.found[path], 1))?
+                    list.push(mut walk.found[path], take frame)
+                },
+                Error(take problem) => {
+                    walk.failed[path] = Some((clone(walk.wanted[at]), take problem))
+                },
+            }
+        } else {
+            types.capacity(list.try_reserve(mut later_read, 1))?
+            list.push(mut later_read, take item)
+        }
+        at += 1
+    }
+    let mut frames: List[Arc[format.TieredFrame]] = list.new()
+    let mut failure: Option[(format.TieredTarget, types.Failure)] = None
+    for path in 0 .. width {
+        types.capacity(list.try_reserve(mut frames, list.len(walk.found[path])))?
+        for frame in walk.found[path] {
+            list.push(mut frames, arc.share(frame))
+        }
+        if let None = failure {
+            failure = replace(mut walk.failed[path], None)
+        }
+    }
+    let lead = list.len(frames)
+    if let None = failure {
+        let mut slot = 0u64
+        for take sibling in replace(mut walk.siblings, list.new()) {
+            match take sibling {
+                Ok(take frame) => {
+                    types.capacity(list.try_reserve(mut frames, 1))?
+                    list.push(mut frames, take frame)
+                },
+                Error(take problem) => {
+                    failure = Some((clone(walk.named[slot]), take problem))
+                    break
+                },
+            }
+            slot += 1
+        }
+    }
+    if let None = failure {
+        let mut slot = 0u64
+        for take value in take later_read {
+            match take value {
+                Ok(take frame) => {
+                    types.capacity(list.try_reserve(mut frames, 1))?
+                    list.push(mut frames, take frame)
+                },
+                Error(take problem) => {
+                    failure = Some((clone(walk.later[slot]), take problem))
+                    break
+                },
+            }
+            slot += 1
+        }
+    }
+    // A delivery with more than one path's frames leads with its path frames
+    // (`held`); a lone path's frames are installed in order, as they always were.
+    let held = if list.len(demand.paths) != 0 || list.len(frames) > lead {
+        lead
+    } else {
+        0u64
+    }
+    Ok(pager.TieredPointDelivery(
+        frames: take frames,
+        held: held,
+        failure: take failure,
+        grant: clone(demand.grant),
+        faults: faults,
+    ))
+}

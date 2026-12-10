@@ -36,7 +36,7 @@ pub fn start_tiered_pager_link(
         take wake,
     ) = manifest.disk_allocation(
         scoped fn() -> Result[
-            (pager.PagerPort, Receiver[pager.TieredPagerMessage], Receiver[()]),
+            (pager.PagerPort, Receiver[pager.PagerCommand], Receiver[()]),
             types.Failure,
         ] {
             Ok(pager.pager_channel(funding.queue_slots))
@@ -47,7 +47,7 @@ pub fn start_tiered_pager_link(
         take writer_slot,
     ) = manifest.disk_allocation(
         scoped fn() -> Result[
-            (Sender[pager.TieredPagerMessage], Receiver[pager.TieredPagerMessage]),
+            (Sender[pager.PagerCommand], Receiver[pager.PagerCommand]),
             types.Failure,
         ] {
             Ok(channel.new(1))
@@ -69,9 +69,11 @@ pub fn start_tiered_pager_link(
         locate: take locate,
         inbox: take incoming,
         wake: take wake,
+        warm_bell: channel.sender(requests.bell),
         writer: take writer_slot,
         notices: take notify,
         shared_bytes: shared,
+        queue_slots: funding.queue_slots,
     )
     // Frame ownership can leave the pager on delivery. Its allocations
     // still draw on this task's reservation, including the writer's
@@ -98,14 +100,18 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
         locate: take locate,
         inbox: take incoming,
         wake: take wake,
+        warm_bell: take warm_bell,
         writer: take writer,
         notices: take notify,
         shared_bytes: shared,
+        queue_slots: slots,
     ) = take launch
     let mut place: Option[s3.Opener] = None
+    let mut clock: Option[Clock] = None
     let mut input: pager.TieredPagerInput = match take authority {
         PagerDirectory(d) => PagerLocal(d),
-        PagerBucket(take at_place, take packs, op_ms, cache) => {
+        PagerBucket(take at_place, take packs, time, op_ms, cache) => {
+            clock = Some(time)
             place = Some(take at_place)
             PagerObjects(
                 pager.PackReach(opener: take packs, home: take home, own: owner),
@@ -115,40 +121,171 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
         },
     }
     let mut private_cache = pager.new_tiered_cache(shared)
-    let mut warm = tiered_warm_run(input, take place, take locate)
+    let mut warm = tiered_warm_run(input, take place, take locate, take warm_bell)
     if warm.active {
         pager.tiered_warm_enable(mut private_cache)
     }
-    // Unbounded: the tiered pager task's service loop.
+    let mut engine: Option[BucketPager] = match clock {
+        Some(
+            time,
+        ) => Some(BucketPager(
+            rounds: list.new(),
+            flights: list.new(),
+            retries: CacheRetries(items: list.new(), bytes: 0, jumbo: false),
+            clock: time,
+            warm_bytes: 0,
+            metadata: list.new(),
+            metadata_bytes: 0,
+            draining: false,
+            limit: order.max(1, slots),
+        )),
+        None => None,
+    }
+    // Unbounded: serves until the last port closes and accepted reads finish.
     loop forever {
-        // The writer takes the next turn ahead of the shared inbox (§13.3a).
-        if let Ok(take command) = channel.try_receive(writer) {
-            tiered_pager_handle(mut input, mut private_cache, mut warm, owner, opened, take command)
-            // wake-only: a pending wake already wakes the receiver
-            let _ = channel.try_send(notify, ())
-            continue
+        let writer_busy = match view engine {
+            Some(active) => pager_writer_busy(active),
+            None => false,
         }
-        match channel.try_receive(incoming) {
-            Ok(
-                take command,
-            ) => tiered_pager_handle(
+        let priority = if writer_busy {
+            None
+        } else {
+            match channel.try_receive(writer) {
+                Ok(take envelope) => Some(take envelope),
+                _ => None,
+            }
+        }
+        if let Some((take command, take bell)) = take priority {
+            handle_pager_command(
+                mut engine,
                 mut input,
                 mut private_cache,
                 mut warm,
                 owner,
                 opened,
                 take command,
-            ),
-            Error(Closed) => break,
-            Error(Empty) => {
-                if warm.active {
-                    tiered_warm_step(mut input, mut private_cache, mut warm)
-                } else if let Error(_) = channel.receive(wake) {
-                    break
+                take bell,
+                true,
+                notify,
+            )
+        }
+        let mut warm_due: Option[u64] = None
+        if warm.in_flight_bytes != 0 {
+            warm_due = tiered_warm_step(mut input, mut private_cache, mut warm)
+        }
+        if let Some(mut active) = engine {
+            active.warm_bytes = warm.in_flight_bytes
+        }
+        let mut until: Until = match engine {
+            Some(
+                mut active,
+            ) => drive_bucket_pager(mut active, mut input, mut private_cache, notify),
+            None => Never,
+        }
+        if let Some(mut active) = engine {
+            let metadata_due = drive_metadata(mut active, mut input, warm.place, owner, notify)
+            for timer in [warm_due, metadata_due] {
+                if let Some(due) = timer {
+                    until = match until {
+                        Never => At(active.clock, due),
+                        At(_, other) => At(active.clock, order.min(other, due)),
+                    }
                 }
+            }
+        }
+        let full = match view engine {
+            Some(active) => {
+                let total = list.len(active.rounds) + list.len(active.metadata)
+                total >= active.limit && !(total == active.limit && pager_writer_busy(active))
             },
+            None => false,
+        }
+        if !full {
+            match channel.try_receive(incoming) {
+                Ok((take command, take bell)) => {
+                    handle_pager_command(
+                        mut engine,
+                        mut input,
+                        mut private_cache,
+                        mut warm,
+                        owner,
+                        opened,
+                        take command,
+                        take bell,
+                        false,
+                        notify,
+                    )
+                    continue
+                },
+                Error(Closed) => {
+                    if let Never = until {
+                        break
+                    }
+                },
+                Error(Empty) => (),
+            }
+        }
+        if warm.active {
+            if let Never = until {
+                let next = tiered_warm_step(mut input, mut private_cache, mut warm)
+                if let Some(at) = next {
+                    let Some(time) = clock else {
+                        fail("object clock")
+                    }
+                    until = At(time, at)
+                } else {
+                    continue
+                }
+            }
+        }
+        if let Error(Closed) = channel.receive_until(wake, until) {
+            break
         }
     }
+}
+
+fn handle_pager_command(
+    mut engine: Option[BucketPager],
+    mut input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    mut warm: TieredWarmRun,
+    owner: types.StoreKey,
+    opened: u64,
+    take message: pager.TieredPagerMessage,
+    take bell: Sender[()],
+    writer: bool,
+    notify: Sender[()],
+) waits {
+    if let Some(mut active) = engine {
+        let meta = match view message {
+            PagerIndex(..) => true,
+            PagerWitness(..) => true,
+            _ => false,
+        }
+        if meta {
+            enqueue_metadata(mut active, take message, take bell, writer, notify)
+            return
+        }
+        let read = match view message {
+            PagerRead(..) => true,
+            PagerPoint(..) => true,
+            _ => false,
+        }
+        if read {
+            receive_bucket_read(
+                mut active,
+                input,
+                mut cache,
+                take message,
+                take bell,
+                writer,
+                notify,
+            )
+            return
+        }
+    }
+    tiered_pager_handle(mut input, mut cache, mut warm, owner, opened, take message)
+    ring_writer(writer, notify)
 }
 
 fn tiered_pager_handle(
@@ -178,21 +315,15 @@ fn tiered_pager_handle(
             let _ = channel.try_send(answer, take reserved)
         },
         PagerIndex(request, answer) => {
-            let delivered = read_tiered_index_frame(mut input, owner, request)
+            let PagerLocal(dir) = view input else {
+                fail("object index uses range batches")
+            }
+            let delivered = read_local_index_frame(dir, owner, request)
             let _ = channel.send(answer, take delivered)
         },
-        PagerWitness(observed, answer) => {
-            let result = match input {
-                PagerObjects(_, op_ms, _) => match warm.place {
-                    Some(
-                        at_place,
-                    ) => history.refresh_missing_capture(at_place, op_ms, owner, observed),
-                    None => Error(Foreign),
-                },
-                PagerLocal(..) => Error(Foreign),
-            }
-            // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
-            let _ = channel.try_send(answer, take result)
+        PagerWitness(_, answer) => {
+            // try_send-drop-ok: requester-owned reply; failure means it gave up
+            let _ = channel.try_send(answer, Error(Foreign))
         },
         PagerFill(item, take wire) => {
             if let PagerObjects(_, _, mut cache) = input {
@@ -229,240 +360,6 @@ fn tiered_pager_handle(
     }
 }
 
-// One open's warm-up (§13.2 "Warm hints"): the hint's rows, the next row,
-// what is left of the budget, and who waits for the end.
-type TieredWarmRun {
-    // The Place-prefix opener: the warm hint and the capture witness read there.
-    place: Option[s3.Opener],
-    // The open's LOCATE inventory, held until the hint is resolved (D-37).
-    locate: Option[Arc[pages.TieredReadInventory]],
-    active: bool,
-    asked: bool,
-    rows: List[pager.WarmPack],
-    next: u64,
-    left: u64,
-    report: pager.Warmup,
-    waiters: List[Sender[pager.Warmup]]
-}
-
-// Only a Bucket pager with an NVMe tier, a budget and the open's LOCATE
-// inventory warms up: a hint row is followed only where LOCATE names it.
-fn tiered_warm_run(
-    input: pager.TieredPagerInput,
-    take place: Option[s3.Opener],
-    take locate: Option[Arc[pages.TieredReadInventory]],
-) -> TieredWarmRun {
-    let budget = match input {
-        PagerObjects(
-            _,
-            _,
-            Some(index),
-        ) => order.min(index.cache.warmup_budget_bytes, index.cache.capacity_bytes),
-        _ => 0u64,
-    }
-    let active = budget != 0 && option.is_some(locate)
-    TieredWarmRun(
-        place: take place,
-        locate: take locate,
-        active: active,
-        asked: false,
-        rows: list.new(),
-        next: 0,
-        left: budget,
-        report: pager.Warmup(packs: 0, requested: 0, skipped: 0),
-        waiters: list.new(),
-    )
-}
-
-fn tiered_warm_end(mut warm: TieredWarmRun) {
-    warm.active = false
-    warm.locate = None
-    warm.rows = list.new()
-    for take waiter in replace(mut warm.waiters, list.new()) {
-        // try_send-drop-ok: each waiter is await_warmup's fresh cap-1 reply; failure means it gave up
-        let _ = channel.try_send(waiter, warm.report)
-    }
-}
-
-// The first step reads the hint. Each later step takes one row and, when its
-// pack fits the budget and the slab and is not held whole, fetches its tiles
-// into the NVMe tier. Every failure drops the row or ends the warm-up and is reported
-// nowhere else.
-fn tiered_warm_step(
-    mut input: pager.TieredPagerInput,
-    mut private_cache: pager.TieredCache,
-    mut warm: TieredWarmRun,
-) waits {
-    match input {
-        PagerObjects(reach, op_ms, mut cache) => {
-            let deadline = s3.opener_deadline_ms(reach.opener, op_ms)
-            if !warm.asked {
-                warm.asked = true
-                let hint = match warm.place {
-                    Some(at_place) => tiered_warm_hint(at_place, deadline),
-                    None => Ok(None),
-                }
-                // The inventory is released before the first fetch.
-                let locate = replace(mut warm.locate, None)
-                match take hint {
-                    Ok(Some(take candidates)) => {
-                        let resolved = match locate {
-                            Some(inventory) => pager.tiered_warm_resolve(inventory, candidates),
-                            None => Ok(list.new()),
-                        }
-                        match take resolved {
-                            Ok(take rows) => {
-                                for row in rows {
-                                    pager.tiered_warm_seed(mut private_cache, row)
-                                }
-                                warm.rows = take rows
-                            },
-                            Error(_) => {
-                                pager.tiered_warm_mute(mut private_cache)
-                                tiered_warm_end(mut warm)
-                            },
-                        }
-                    },
-                    Ok(None) => tiered_warm_end(mut warm),
-                    Error(()) => {
-                        pager.tiered_warm_mute(mut private_cache)
-                        tiered_warm_end(mut warm)
-                    },
-                }
-                return
-            }
-            if warm.next >= list.len(warm.rows) {
-                tiered_warm_end(mut warm)
-                return
-            }
-            let item = warm.rows[warm.next].item
-            warm.next += 1
-            match cache {
-                None => {
-                    warm.report.skipped += 1
-                },
-                Some(mut local) => {
-                    let named = pages.pack_history_ref(item)
-                    if item.len == 0
-                        || item.len > warm.left
-                        || !pager.pack_cache_fits(local, named)
-                        || pager.pack_cache_holds_pack(local, named) {
-                        warm.report.skipped += 1
-                        return
-                    }
-                    warm.left -= item.len
-                    warm.report.requested += item.len
-                    match tiered_warm_pack(reach, mut local, item, deadline) {
-                        Ok(true) => {
-                            warm.report.packs += 1
-                        },
-                        // A pack that arrived and failed its digest keeps its charge.
-                        Ok(false) => {
-                            warm.report.skipped += 1
-                        },
-                        // Nothing was kept for this row: its bytes go back.
-                        Error(()) => {
-                            warm.left += item.len
-                            warm.report.requested -= item.len
-                            warm.report.skipped += 1
-                        },
-                    }
-                },
-            }
-        },
-        _ => tiered_warm_end(mut warm),
-    }
-}
-
-// Fetches a warm pack into the slab in tile-aligned GETs of at most two tiles:
-// tile 0 alone when the pack has an odd tile count, then pairs, so every GET
-// stays within TIERED_WARM_GET_MAX. Tiles already held are read from the slab for
-// the digest. Ok(false): the pack failed its digest and its tiles are dropped.
-fn tiered_warm_pack(
-    reach: pager.PackReach,
-    mut index: pager.PackCacheIndex,
-    pack: pages.PackRef,
-    deadline: u64,
-) -> Result[bool, ()] waits {
-    let item = pages.pack_history_ref(pack)
-    let count = pager.tiered_tile_count(item.len)
-    let Ok(
-        take buffer,
-    ) = manifest.disk_read_buffer(order.min(item.len, pager.TIERED_WARM_GET_MAX)) else {
-        return Error(())
-    }
-    let mut held = take buffer
-    let mut check = std.check.start()
-    let mut k = 0u64
-    while k < count limit count {
-        let span = if k == 0 && count % 2 == 1 {
-            1u64
-        } else {
-            2u64
-        }
-        let lo = pager.tiered_tile(item.len, k).lo
-        let hi = pager.tiered_tile(item.len, k + span - 1).hi
-        if pager.pack_cache_read_into(mut index, item, lo, hi, mut held) {
-            std.check.add(mut check, held, 0, list.len(held))
-        } else {
-            let fetched = history.read_tiered_bucket_window(
-                reach,
-                pack,
-                pager.TieredRange(lo: lo, hi: hi),
-                deadline,
-            )
-            let Ok(take raw) = take fetched else {
-                pager.pack_cache_discard_pack(mut index, item)
-                return Error(())
-            }
-            std.check.add(mut check, raw, 0, list.len(raw))
-            let _ = pager.pack_cache_write_range(mut index, item, lo, raw)
-        }
-        k += span
-    }
-    if std.check.finish(check) == item.digest {
-        return Ok(true)
-    }
-    pager.pack_cache_discard_pack(mut index, item)
-    Ok(false)
-}
-
-// Ok(None): no hint, or one that does not decode. Error: the read failed
-// without saying whether a hint exists.
-fn tiered_warm_hint(
-    client: s3.Opener,
-    deadline: u64,
-) -> Result[Option[List[pager.WarmCandidate]], ()] waits {
-    let prepared = manifest.disk_allocation(
-        fn() -> Result[s3.GetRange, types.Failure] {
-            Ok(s3.GetRange(
-                key: string.from(pager.WARM_KEY),
-                lo: 0,
-                hi: pager.WARM_HINT_BYTES,
-                buffer: list.with_capacity(pager.WARM_HINT_BYTES),
-                deadline,
-            ))
-        },
-    )
-    let Ok(take range) = take prepared else {
-        return Error(())
-    }
-    let (take status, take body) = s3.read_range(client, take range)
-    match take status {
-        Ok(meta) if meta.size == pager.WARM_HINT_BYTES => Ok(pager.tiered_warm_decode(body)),
-        Ok(_) => Ok(None),
-        Error(NotFound) => Ok(None),
-        Error(Fatal(_)) => Ok(None),
-        Error(_) => Error(()),
-    }
-}
-
-// Descends every key path of the demand together, one frame of each path per
-// round, so the frames a round needs are read as one batch (one GET window
-// per pack on a Bucket) and a frame several paths share is read once. The
-// delivery names each path's frames in path order, then the siblings. Its
-// failure is the first failed path's, so the attempt that demands that edge
-// again is the one that meets the failure.
 pub fn tiered_pager_point(
     mut input: pager.TieredPagerInput,
     mut private_cache: pager.TieredCache,
@@ -470,298 +367,29 @@ pub fn tiered_pager_point(
     demand: pager.TieredPointDemand,
 ) -> Result[pager.TieredPointDelivery, types.Failure] waits {
     let loaded = private_cache.loads
-    let width = 1 + list.len(demand.paths)
-    let mut found: List[List[Arc[format.TieredFrame]]] = list.new()
-    let mut failed: List[Option[(format.TieredTarget, types.Failure)]] = list.new()
-    let mut walking: List[pager.TieredDescent] = list.new()
-    types.capacity(list.try_reserve(mut found, width))?
-    types.capacity(list.try_reserve(mut failed, width))?
-    types.capacity(list.try_reserve(mut walking, width))?
-    for path in 0 .. width {
-        list.push(mut found, list.new())
-        list.push(mut failed, None)
-        let edge: format.TieredTarget = if path == 0 {
-            clone(demand.target)
-        } else {
-            clone(demand.paths[path - 1].target)
-        }
-        list.push(mut walking, pager.TieredDescent(path: path, edge: take edge, level: None))
+    let mut walk = point_walk(demand)?
+    // Unbounded: every path advances one level per round.
+    while list.len(walk.walking) != 0 forever {
+        let edges = point_path_edges(mut walk)?
+        let read = tiered_pager_read_edges(mut input, mut private_cache, owner, demand, edges)?
+        point_follow(mut walk, demand, take read)?
     }
-    // The scan's read-ahead: the attempt's siblings join the first round;
-    // siblings the descent names at the leaf's parent join the leaf's round.
-    let mut siblings: List[Result[Arc[format.TieredFrame], types.Failure]] = list.new()
-    let mut named: List[format.TieredTarget] = clone(demand.siblings)
-    let mut queued: List[format.TieredTarget] = clone(demand.siblings)
-    // Unbounded: descends one page level per pass.
-    while list.len(walking) != 0 forever {
-        // This round's distinct edges, then the siblings queued for it.
-        let mut edges: List[format.TieredTarget] = list.new()
-        let mut slot_of: Map[format.TieredFrameId, u64] = map.new()
-        let mut slots: List[u64] = list.new()
-        types.capacity(list.try_reserve(mut slots, list.len(walking)))?
-        for descent in walking {
-            let id = format.tiered_frame_id(descent.edge)
-            let known: Option[u64] = match map.get(slot_of, id) {
-                Some(slot) => Some(slot),
-                None => None,
-            }
-            let slot = list.len(edges)
-            match known {
-                Some(seen) => list.push(mut slots, seen),
-                None => {
-                    types.capacity(list.try_reserve(mut edges, 1))?
-                    types.capacity(map.try_reserve(mut slot_of, 1))?
-                    list.push(mut edges, clone(descent.edge))
-                    map.insert(mut slot_of, id, slot)
-                    list.push(mut slots, slot)
-                },
-            }
-        }
-        let distinct = list.len(edges)
-        types.capacity(list.try_reserve(mut edges, list.len(queued)))?
-        for take sibling in take queued {
-            list.push(mut edges, take sibling)
-        }
-        queued = list.new()
-        let mut read: List[Result[Arc[format.TieredFrame], types.Failure]] = list.new()
-        types.capacity(list.try_reserve(mut read, distinct))?
-        for take item in tiered_pager_read_edges(
-            mut input,
-            mut private_cache,
-            owner,
-            demand,
-            edges,
-        )? {
-            if list.len(read) < distinct {
-                list.push(mut read, take item)
-            } else {
-                types.capacity(list.try_reserve(mut siblings, 1))?
-                list.push(mut siblings, take item)
-            }
-        }
-        let mut deeper: List[pager.TieredDescent] = list.new()
-        let mut at = 0u64
-        for take descent in take walking {
-            let pager.TieredDescent(path: path, edge: take edge, level: depth) = take descent
-            let slot = slots[at]
-            at += 1
-            let frame = match view read[slot] {
-                Ok(frame) => arc.share(frame),
-                Error(problem) => {
-                    failed[path] = Some((take edge, clone(problem)))
-                    continue
-                },
-            }
-            let following = pager.tiered_point_continuation(
-                frame,
-                pager.tiered_demand_key(demand, path),
-                demand.direction,
-                depth,
-            )
-            if path == 0 {
-                let ahead = pager.tiered_descent_ahead(
-                    frame,
-                    demand.key,
-                    demand.direction,
-                    demand.ahead,
-                )
-                if list.len(ahead) != 0 {
-                    named = clone(ahead)
-                    queued = take ahead
-                }
-            }
-            types.capacity(list.try_reserve(mut found[path], 1))?
-            list.push(mut found[path], take frame)
-            match take following {
-                Ok(Some((take child, height))) => {
-                    types.capacity(list.try_reserve(mut deeper, 1))?
-                    list.push(
-                        mut deeper,
-                        pager.TieredDescent(path: path, edge: take child, level: Some(height)),
-                    )
-                },
-                Ok(None) => (),
-                Error(take problem) => {
-                    failed[path] = Some((take edge, take problem))
-                },
-            }
-        }
-        walking = take deeper
-    }
-    // The values round (§13.3 "Values"). The BLOB a path's read goes on to
-    // read joins that path's frames. A forward scan's later values, from its
-    // key on in its leaf and then in the sibling leaves, follow the siblings
-    // in scan order while they fit in the demand's room. One batch reads both.
-    let mut wanted: List[format.TieredTarget] = list.new()
-    let mut wanted_path: List[u64] = list.new()
-    let mut later: List[format.TieredTarget] = list.new()
-    let mut room = demand.room
-    let mut fitting = true
-    for path in 0 .. width {
-        if let Some(_) = failed[path] {
-            continue
-        }
-        let values = pager.tiered_demand_values(demand, path)
-        if let ValuesNone = values {
-            continue
-        }
-        let depth = list.len(found[path])
-        if depth == 0 {
-            continue
-        }
-        let Some(page) = pager.tiered_delivered_leaf(found[path][depth - 1]) else {
-            continue
-        }
-        let (
-            slot,
-            hit,
-        ) = page_layout.search(page_layout.image_of(page), pager.tiered_demand_key(demand, path))
-        let read_now = match values {
-            ValuesAt => hit,
-            _ => slot < page_layout.count(page_layout.image_of(page)),
-        }
-        if read_now {
-            if let Some(take value) = pager.tiered_cold_value(page, slot) {
-                types.capacity(list.try_reserve(mut wanted, 1))?
-                types.capacity(list.try_reserve(mut wanted_path, 1))?
-                list.push(mut wanted, take value)
-                list.push(mut wanted_path, path)
-            }
-        }
-        if let ValuesFrom = values {
-            if fitting {
-                fitting = pager.tiered_later_values(
-                    page,
-                    slot + 1,
-                    pager.tiered_ahead_end(demand.ahead),
-                    mut room,
-                    mut later,
-                )?
-            }
-            for sibling in siblings {
-                if !fitting {
-                    break
-                }
-                let Ok(frame) = view sibling else {
-                    break
-                }
-                let Some(leaf) = pager.tiered_delivered_leaf(frame) else {
-                    break
-                }
-                fitting = pager.tiered_later_values(
-                    leaf,
-                    0,
-                    pager.tiered_ahead_end(demand.ahead),
-                    mut room,
-                    mut later,
-                )?
-            }
-        }
-    }
-    let mut later_read: List[Result[Arc[format.TieredFrame], types.Failure]] = list.new()
-    if list.len(wanted) != 0 || list.len(later) != 0 {
-        let lead = list.len(wanted)
-        let mut edges: List[format.TieredTarget] = clone(wanted)
-        types.capacity(list.try_reserve(mut edges, list.len(later)))?
-        for value in later {
-            list.push(mut edges, clone(value))
-        }
-        // The later values are a prefetch: a batch they make fail is read
-        // again without them.
-        let read = match tiered_pager_read_edges(
-            mut input,
-            mut private_cache,
-            owner,
-            demand,
-            edges,
-        ) {
-            Ok(take read) => take read,
+    let edges = point_value_edges(mut walk, demand)?
+    let read = if list.len(edges) == 0 {
+        list.new()
+    } else {
+        match tiered_pager_read_edges(mut input, mut private_cache, owner, demand, edges) {
+            Ok(take ready) => take ready,
             Error(take problem) => {
-                if list.len(later) == 0 {
+                if list.len(walk.later) == 0 {
                     return Error(take problem)
                 }
-                later = list.new()
-                tiered_pager_read_edges(mut input, mut private_cache, owner, demand, wanted)?
+                walk.later = list.new()
+                tiered_pager_read_edges(mut input, mut private_cache, owner, demand, walk.wanted)?
             },
         }
-        let mut at = 0u64
-        for take item in take read {
-            if at < lead {
-                let path = wanted_path[at]
-                match take item {
-                    Ok(take frame) => {
-                        types.capacity(list.try_reserve(mut found[path], 1))?
-                        list.push(mut found[path], take frame)
-                    },
-                    Error(take problem) => {
-                        failed[path] = Some((clone(wanted[at]), take problem))
-                    },
-                }
-            } else {
-                types.capacity(list.try_reserve(mut later_read, 1))?
-                list.push(mut later_read, take item)
-            }
-            at += 1
-        }
     }
-    let mut frames: List[Arc[format.TieredFrame]] = list.new()
-    let mut failure: Option[(format.TieredTarget, types.Failure)] = None
-    for path in 0 .. width {
-        types.capacity(list.try_reserve(mut frames, list.len(found[path])))?
-        for frame in found[path] {
-            list.push(mut frames, arc.share(frame))
-        }
-        if let None = failure {
-            failure = replace(mut failed[path], None)
-        }
-    }
-    let lead = list.len(frames)
-    if let None = failure {
-        let mut slot = 0u64
-        for take sibling in take siblings {
-            match take sibling {
-                Ok(take frame) => {
-                    types.capacity(list.try_reserve(mut frames, 1))?
-                    list.push(mut frames, take frame)
-                },
-                Error(take problem) => {
-                    failure = Some((clone(named[slot]), take problem))
-                    break
-                },
-            }
-            slot += 1
-        }
-    }
-    if let None = failure {
-        let mut slot = 0u64
-        for take value in take later_read {
-            match take value {
-                Ok(take frame) => {
-                    types.capacity(list.try_reserve(mut frames, 1))?
-                    list.push(mut frames, take frame)
-                },
-                Error(take problem) => {
-                    failure = Some((clone(later[slot]), take problem))
-                    break
-                },
-            }
-            slot += 1
-        }
-    }
-    // A delivery with more than one path's frames leads with its path frames
-    // (`held`); a lone path's frames are installed in order, as they always were.
-    let held = if list.len(demand.paths) != 0 || list.len(frames) > lead {
-        lead
-    } else {
-        0u64
-    }
-    Ok(pager.TieredPointDelivery(
-        frames: take frames,
-        held: held,
-        failure: take failure,
-        grant: clone(demand.grant),
-        faults: private_cache.loads - loaded,
-    ))
+    point_finish(mut walk, demand, take read, private_cache.loads - loaded)
 }
 
 fn tiered_pager_point_frame(
@@ -794,7 +422,9 @@ fn tiered_pager_frame_with_pack(
     last: bool,
 ) -> Result[Arc[format.TieredFrame], types.Failure] waits {
     let (take path, expected) = history.checked_tiered_pager_target(input, demand)?
-    if let Some(take found) = pager.tiered_cache_lookup(mut private_cache, path, demand.edge)? {
+    if let Some(
+        take found,
+    ) = pager.lookup_pack_frame(mut private_cache, demand.object, path, demand.edge)? {
         return Ok(take found)
     }
     let page = match input {
@@ -842,7 +472,7 @@ fn tiered_pager_frame_with_pack(
             take checked_frame
         },
     }
-    pager.tiered_cache_admit(mut private_cache, page)
+    let _ = pager.admit_pack_frame(mut private_cache, demand.object, page)
     Ok(take page)
 }
 

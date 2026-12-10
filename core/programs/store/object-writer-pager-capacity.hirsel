@@ -1,0 +1,105 @@
+// Verified demand results can be delivered pin-only. Park their optional cache
+// writes separately so a fully pinned cache never holds the reader's reply.
+type CacheWrite =
+    CacheFrame(pages.PackRef, Arc[format.TieredFrame])
+    | CacheTiles(pager.TieredBucketGet, Bytes)
+
+type PendingWrite {
+    value: CacheWrite,
+    charge: u64,
+    until: u64,
+}
+
+type CacheRetries {
+    items: List[PendingWrite],
+    bytes: u64,
+    jumbo: bool,
+}
+
+fn park_cache_write(mut retries: CacheRetries, take write: CacheWrite, charge: u64, now: u64) {
+    let jumbo = charge > pager.TIERED_WARM_GET_MAX
+    if list.len(retries.items) >= pager.TIERED_GET_STREAMS
+        || (jumbo && retries.jumbo)
+        || (!jumbo && charge > pager.TIERED_WARM_GET_MAX - retries.bytes) {
+        return
+    }
+    for pending in retries.items {
+        match (view write, view pending.value) {
+            (CacheFrame(a, x), CacheFrame(b, y)) if a == b && x.identity == y.identity => return,
+            (
+                CacheTiles(a, _),
+                CacheTiles(b, _),
+            ) if a.pack_ref == b.pack_ref && a.window == b.window => return,
+            _ => (),
+        }
+    }
+    if let Ok(()) = list.try_reserve(mut retries.items, 1) {
+        list.push(
+            mut retries.items,
+            PendingWrite(value: take write, charge, until: std.clock.deadline_after_ms(now, 30)),
+        )
+        if jumbo {
+            retries.jumbo = true
+        } else {
+            retries.bytes += charge
+        }
+    }
+}
+
+fn slab_pinned(index: pager.PackCacheIndex, request: pager.TieredBucketGet) -> bool {
+    if index.slots == 0 || index.policy.pinned != index.slots {
+        return false
+    }
+    // Only whole tiles in the reply can be installed.
+    let first = (request.window.lo + pager.TIERED_GET_MIN - 1) / pager.TIERED_GET_MIN
+    let count = pager.tiered_tile_count(request.pack_ref.len)
+    for k in first .. count {
+        if pager.tiered_tile(request.pack_ref.len, k).hi > request.window.hi {
+            break
+        }
+        let key = pager.pack_cache_tile_key(pages.pack_history_ref(request.pack_ref), k)
+        if !map.contains(index.policy.slots, key) {
+            return true
+        }
+    }
+    false
+}
+
+fn retry_cache_writes(
+    mut retries: CacheRetries,
+    mut input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    now: u64,
+) -> u64 waits {
+    let mut next = 18446744073709551615u64
+    let mut i = list.len(retries.items)
+    while i != 0 limit pager.TIERED_GET_STREAMS {
+        i -= 1
+        let admitted = match view retries.items[i].value {
+            CacheFrame(pack, frame) => pager.admit_pack_frame(mut cache, Some(pack), frame),
+            CacheTiles(request, raw) => match input {
+                PagerObjects(_, _, Some(mut index)) => {
+                    let _ = tiered_window_cache_store(mut index, request, raw)
+                    !slab_pinned(index, request)
+                },
+                _ => true,
+            },
+        }
+        if admitted || now >= retries.items[i].until {
+            let removed = list.swap_remove(mut retries.items, i)
+            if removed.charge > pager.TIERED_WARM_GET_MAX {
+                retries.jumbo = false
+            } else {
+                retries.bytes -= removed.charge
+            }
+        } else {
+            // Batch releases and commands run this immediately. External Arc
+            // holders may also drop their last share without sending a command.
+            next = order.min(
+                next,
+                order.min(retries.items[i].until, std.clock.deadline_after_ms(now, 1)),
+            )
+        }
+    }
+    next
+}

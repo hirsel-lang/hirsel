@@ -9,7 +9,7 @@ pub type TieredReaderGrant: shareable + send {
 pub type TieredCache: send {
     // The cached frames; their charges and S3-FIFO state are in `policy`,
     // whose `used` is the cached bytes.
-    entries: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    entries: Map[TieredCacheKey, (Option[pages.PackRef], Arc[format.TieredFrame])],
     policy: S3Fifo[TieredCacheKey],
     overlap: List[Option[Arc[format.TieredFrame]]],
     reader_grants: List[Option[Arc[TieredReaderGrant]]],
@@ -348,26 +348,31 @@ pub fn tiered_cache_lookup(
     path: String,
     target: format.TieredTarget,
 ) -> Result[Option[Arc[format.TieredFrame]], types.Failure] {
+    lookup_pack_frame(mut pager_cache, None, path, target)
+}
+
+pub fn lookup_pack_frame(
+    mut pager_cache: TieredCache,
+    object: Option[pages.PackRef],
+    path: String,
+    target: format.TieredTarget,
+) -> Result[Option[Arc[format.TieredFrame]], types.Failure] {
     let key = tiered_cache_key(format.tiered_frame_id(target))
-    let found = map.update(
-        mut pager_cache.entries,
-        key,
-        scoped fn(
-            mut cached: Arc[format.TieredFrame],
-        ) -> Result[Arc[format.TieredFrame], types.Failure] {
+    let found = match map.get(pager_cache.entries, key) {
+        Some((pack, cached)) if pack == object => {
             format.verify_tiered_edge(path, target, cached.identity)?
-            Ok(arc.share(cached))
+            Some(arc.share(cached))
         },
-    )
+        _ => None,
+    }
     match take found {
-        Some(Ok(take retained)) => {
+        Some(take retained) => {
             s3fifo_touch(mut pager_cache.policy, key)
             if pager_cache.warm_on {
                 tiered_warm_hit(mut pager_cache, key.0)
             }
             Ok(Some(take retained))
         },
-        Some(Error(take problem)) => Error(take problem),
         None => {
             pager_cache.loads += 1
             Ok(None)
@@ -424,7 +429,7 @@ pub fn tiered_cache_evict(mut pager_cache: TieredCache) -> Result[bool, types.Fa
     match step {
         Moved => Ok(true),
         Ended(Evicted(key, charge, _)) => {
-            let retired = option.unwrap(map.remove(mut pager_cache.entries, key))
+            let (_, take retired) = option.unwrap(map.remove(mut pager_cache.entries, key))
             match arc.try_unwrap(take retired) {
                 Ok(_) => (),
                 Error(take shared_frame) => {
@@ -461,22 +466,36 @@ fn tiered_cache_room(
 }
 
 pub fn tiered_cache_admit(mut pager_cache: TieredCache, frame: Arc[format.TieredFrame]) waits {
+    let _ = admit_pack_frame(mut pager_cache, None, frame)
+}
+
+// False only when temporarily held frames or Reader grants prevent admission.
+pub fn admit_pack_frame(
+    mut pager_cache: TieredCache,
+    object: Option[pages.PackRef],
+    frame: Arc[format.TieredFrame],
+) -> bool waits {
     let key = tiered_cache_key(frame.identity)
     if map.contains(pager_cache.entries, key) {
-        return
+        return true
     }
     let charge = tiered_frame_charge(frame)
     match tiered_cache_room(mut pager_cache, charge, true) {
         Ok(available) if available >= charge => (),
-        _ => return,
+        Ok(
+            _,
+        ) => return charge > pager_cache.shared_bytes
+            || (pager_cache.overlap_bytes == 0 && pager_cache.reader_reserved == 0),
+        Error(_) => return true,
     }
     if let Error(_) = map.try_reserve(mut pager_cache.entries, 1) {
-        return
+        return true
     }
     if let Error(_) = s3fifo_admit(mut pager_cache.policy, key, charge, 0) {
-        return
+        return true
     }
-    map.insert(mut pager_cache.entries, key, arc.share(frame))
+    map.insert(mut pager_cache.entries, key, (object, arc.share(frame)))
+    true
 }
 
 // STORE-SPEC §13.4: the least pin_bytes a Reader may ask for on a Tiered open.

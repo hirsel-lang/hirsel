@@ -1,7 +1,7 @@
 pub type TieredPagerSource: send =
     PagerDirectory(Dir)
     // The Place-prefix opener (the warm hint), the pack-home opener, op_ms, the NVMe tier.
-    | PagerBucket(s3.Opener, s3.Opener, u64, Option[ObjectsCache])
+    | PagerBucket(s3.Opener, s3.Opener, Clock, u64, Option[ObjectsCache])
 
 pub type TieredPagerInput = PagerLocal(Dir) | PagerObjects(PackReach, u64, Option[PackCacheIndex])
 
@@ -83,8 +83,10 @@ pub type TieredPagerMessage: send =
 
 // A producer publishes its command before waking the pager. Both inboxes
 // share one cap-1 doorbell, so a full bell already covers this command.
+pub type PagerCommand: send = (TieredPagerMessage, Sender[()])
+
 pub type PagerPort: send {
-    inbox: Sender[TieredPagerMessage],
+    inbox: Sender[PagerCommand],
     bell: Sender[()]
 }
 
@@ -92,11 +94,8 @@ pub fn share_port(port: PagerPort) -> PagerPort noalloc {
     PagerPort(inbox: channel.sender(port.inbox), bell: channel.sender(port.bell))
 }
 
-pub fn pager_channel(slots: u64) -> (PagerPort, Receiver[TieredPagerMessage], Receiver[()]) {
-    let (
-        inbox,
-        commands,
-    ): (Sender[TieredPagerMessage], Receiver[TieredPagerMessage]) = channel.new(slots)
+pub fn pager_channel(slots: u64) -> (PagerPort, Receiver[PagerCommand], Receiver[()]) {
+    let (inbox, commands): (Sender[PagerCommand], Receiver[PagerCommand]) = channel.new(slots)
     let (bell, wake): (Sender[()], Receiver[()]) = channel.new(1)
     (PagerPort(inbox: take inbox, bell: take bell), take commands, take wake)
 }
@@ -105,7 +104,11 @@ pub fn send_pager(
     port: PagerPort,
     take message: TieredPagerMessage,
 ) -> Result[(), Closed[TieredPagerMessage]] waits noalloc {
-    channel.send(port.inbox, take message)?
+    if let Error(
+        Closed((take returned, _)),
+    ) = channel.send(port.inbox, (take message, channel.sender(port.bell))) {
+        return Error(Closed(take returned))
+    }
     // wake-only: a pending wake already wakes the receiver
     let _ = channel.try_send(port.bell, ())
     Ok(())
@@ -115,7 +118,11 @@ pub fn try_send_pager(
     port: PagerPort,
     take message: TieredPagerMessage,
 ) -> Result[(), SendError[TieredPagerMessage]] noalloc {
-    channel.try_send(port.inbox, take message)?
+    match channel.try_send(port.inbox, (take message, channel.sender(port.bell))) {
+        Ok(()) => (),
+        Error(Full((take returned, _))) => return Error(Full(take returned)),
+        Error(Closed((take returned, _))) => return Error(Closed(take returned)),
+    }
     // wake-only: a pending wake already wakes the receiver
     let _ = channel.try_send(port.bell, ())
     Ok(())
@@ -130,12 +137,14 @@ pub type TieredPagerStart: send {
     // The open's LOCATE inventory: the warm-up follows only the hint rows it
     // names (D-37). None: no warm-up and no hint request.
     locate: Option[Arc[pages.TieredReadInventory]],
-    inbox: Receiver[TieredPagerMessage],
+    inbox: Receiver[PagerCommand],
     wake: Receiver[()],
+    warm_bell: Sender[()],
     // The one-slot writer channel and the coalescing park notice (§13.3a).
-    writer: Receiver[TieredPagerMessage],
+    writer: Receiver[PagerCommand],
     notices: Sender[()],
-    shared_bytes: u64
+    shared_bytes: u64,
+    queue_slots: u64
 }
 
 // What the Db task keeps of a started pager: the shared inbox, the writer
@@ -163,7 +172,7 @@ pub fn pager_floor(cache_capacity: u64) -> u64 {
     int.saturating_add(
         TIERED_GET_STREAMS * 2 * TIERED_GET_MIN
             + manifest.zstd1_decoder_bytes()
-            + option.unwrap(s3.range_batch_bytes(TIERED_GET_STREAMS)),
+            + TIERED_GET_STREAMS * option.unwrap(s3.range_batch_bytes(1)),
         tile_index_bytes(cache_capacity),
     )
 }
@@ -178,10 +187,7 @@ pub fn pager_task_grant(funding: TieredPagerFunding) -> Option[u64] {
 }
 
 pub fn queue_charge(slots: u64) -> Option[u64] {
-    int.checked_add(
-        charge.channel(bytes[TieredPagerMessage], slots)?,
-        charge.channel(bytes[()], 1)?,
-    )
+    int.checked_add(charge.channel(bytes[PagerCommand], slots)?, charge.channel(bytes[()], 1)?)
 }
 
 pub fn pager_reader_grant(

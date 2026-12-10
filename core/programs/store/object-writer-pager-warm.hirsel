@@ -1,0 +1,291 @@
+// One open's warm-up (§13.2 "Warm hints"): the hint's rows, the next row,
+// what is left of the budget, and who waits for the end.
+type TieredWarmRun {
+    // The Place-prefix opener: the warm hint and the capture witness read there.
+    place: Option[s3.Opener],
+    // The open's LOCATE inventory, held until the hint is resolved (D-37).
+    locate: Option[Arc[pages.TieredReadInventory]],
+    active: bool,
+    asked: bool,
+    bell: Option[Sender[()]],
+    transfer: Option[PagerTransfer],
+    pack: Option[WarmPackRead],
+    in_flight_bytes: u64,
+    rows: List[pager.WarmPack],
+    next: u64,
+    left: u64,
+    report: pager.Warmup,
+    waiters: List[Sender[pager.Warmup]]
+}
+
+// Only a Bucket pager with an NVMe tier, a budget and the open's LOCATE
+// inventory warms up: a hint row is followed only where LOCATE names it.
+fn tiered_warm_run(
+    input: pager.TieredPagerInput,
+    take place: Option[s3.Opener],
+    take locate: Option[Arc[pages.TieredReadInventory]],
+    take bell: Sender[()],
+) -> TieredWarmRun {
+    let budget = match input {
+        PagerObjects(
+            _,
+            _,
+            Some(index),
+        ) => order.min(index.cache.warmup_budget_bytes, index.cache.capacity_bytes),
+        _ => 0u64,
+    }
+    let active = budget != 0 && option.is_some(locate)
+    TieredWarmRun(
+        place: take place,
+        locate: take locate,
+        active: active,
+        asked: false,
+        bell: if active {
+            Some(take bell)
+        } else {
+            None
+        },
+        transfer: None,
+        pack: None,
+        in_flight_bytes: 0,
+        rows: list.new(),
+        next: 0,
+        left: budget,
+        report: pager.Warmup(packs: 0, requested: 0, skipped: 0),
+        waiters: list.new(),
+    )
+}
+
+fn tiered_warm_end(mut warm: TieredWarmRun) {
+    warm.bell = None
+    warm.active = false
+    warm.locate = None
+    warm.rows = list.new()
+    for take waiter in replace(mut warm.waiters, list.new()) {
+        // try_send-drop-ok: each waiter is await_warmup's fresh cap-1 reply; failure means it gave up
+        let _ = channel.try_send(waiter, warm.report)
+    }
+}
+
+type WarmPackRead {
+    item: pages.PackRef,
+    tile: u64,
+    digest: std.check.Xxh3,
+    deadline: u64,
+}
+
+// Drive at most one range per turn, so frame requests can run during warm-up.
+fn warm_next_wake(warm: TieredWarmRun, now: u64) -> Option[u64] {
+    let Some(transfer) = view warm.transfer else {
+        return None
+    }
+    Some(
+        if option.is_some(transfer.queued) {
+            order.min(transfer.deadline, std.clock.deadline_after_ms(now, 1))
+        } else {
+            transfer.deadline
+        },
+    )
+}
+
+fn warm_hint_result(
+    take done: Result[s3.RangeDone, types.Failure],
+) -> Result[Option[List[pager.WarmCandidate]], ()] {
+    let Ok(s3.RangeDone(result: take status, buffer: take body, ..)) = take done else {
+        return Error(())
+    }
+    match take status {
+        Ok(meta) if meta.size == pager.WARM_HINT_BYTES => Ok(pager.tiered_warm_decode(body)),
+        Ok(_) => Ok(None),
+        Error(NotFound) => Ok(None),
+        Error(TooLarge) => Ok(None),
+        Error(Fatal(_)) => Ok(None),
+        Error(_) => Error(()),
+    }
+}
+
+fn accept_warm_hint(
+    mut warm: TieredWarmRun,
+    mut private_cache: pager.TieredCache,
+    take hint: Result[Option[List[pager.WarmCandidate]], ()],
+) {
+    // The inventory is released before the first fetch.
+    let locate = replace(mut warm.locate, None)
+    match take hint {
+        Ok(Some(take candidates)) => {
+            let resolved = match locate {
+                Some(inventory) => pager.tiered_warm_resolve(inventory, candidates),
+                None => Ok(list.new()),
+            }
+            match take resolved {
+                Ok(take rows) => {
+                    for row in rows {
+                        pager.tiered_warm_seed(mut private_cache, row)
+                    }
+                    warm.rows = take rows
+                },
+                Error(_) => {
+                    pager.tiered_warm_mute(mut private_cache)
+                    tiered_warm_end(mut warm)
+                },
+            }
+        },
+        Ok(None) => tiered_warm_end(mut warm),
+        Error(()) => {
+            pager.tiered_warm_mute(mut private_cache)
+            tiered_warm_end(mut warm)
+        },
+    }
+
+}
+
+fn tiered_warm_step(
+    mut input: pager.TieredPagerInput,
+    mut cache: pager.TieredCache,
+    mut warm: TieredWarmRun,
+) -> Option[u64] waits {
+    if let PagerObjects(reach, op_ms, Some(mut local)) = input {
+        let deadline = s3.opener_deadline_ms(reach.opener, op_ms)
+        if !warm.asked {
+            let done = match (view warm.place, view warm.bell) {
+                (
+                    Some(place),
+                    Some(bell),
+                ) => collect_transfer(
+                    mut warm.transfer,
+                    reach.opener,
+                    place,
+                    bell,
+                    pager.WARM_KEY,
+                    0,
+                    18446744073709551615u64,
+                    pager.WARM_HINT_BYTES,
+                    deadline,
+                ),
+                _ => fail("warm hint opener and doorbell"),
+            }
+            let status = match take done {
+                Ok(Some(take finished)) => Ok(take finished),
+                Error(take problem) => Error(take problem),
+                Ok(None) => {
+                    warm.in_flight_bytes = pager.WARM_HINT_BYTES
+                    return warm_next_wake(warm, s3.opener_deadline_ms(reach.opener, 0))
+                },
+            }
+            warm.in_flight_bytes = 0
+            warm.asked = true
+            accept_warm_hint(mut warm, mut cache, warm_hint_result(take status))
+            return None
+        }
+        if option.is_none(warm.pack) {
+            if warm.next >= list.len(warm.rows) {
+                tiered_warm_end(mut warm)
+                return None
+            }
+            let item = warm.rows[warm.next].item
+            warm.next += 1
+            let named = pages.pack_history_ref(item)
+            if item.len == 0
+                || item.len > warm.left
+                || !pager.pack_cache_fits(local, named)
+                || pager.pack_cache_holds_pack(local, named) {
+                warm.report.skipped += 1
+                return None
+            }
+            warm.left -= item.len
+            warm.report.requested += item.len
+            warm.pack = Some(WarmPackRead(item, tile: 0, digest: std.check.start(), deadline))
+        }
+        let Some(take progress) = replace(mut warm.pack, None) else {
+            fail("missing warm pack")
+        }
+        let mut pack = take progress
+        let item = pages.pack_history_ref(pack.item)
+        let count = pager.tiered_tile_count(item.len)
+        let span = if pack.tile == 0 && count % 2 == 1 {
+            1u64
+        } else {
+            2u64
+        }
+        let window = pager.TieredRange(
+            lo: pager.tiered_tile(item.len, pack.tile).lo,
+            hi: pager.tiered_tile(item.len, pack.tile + span - 1).hi,
+        )
+        let request = pager.TieredBucketGet(pack_ref: pack.item, window, deadline: pack.deadline)
+        let cached = if option.is_none(warm.transfer) {
+            history.tiered_window_cached(mut local, request)
+        } else {
+            None
+        }
+        let result = match take cached {
+            Some(take raw) => Ok(take raw),
+            None => match pager.reach_key(reach, pack.item) {
+                Error(take problem) => Error(take problem),
+                Ok(take key) => {
+                    let done = match warm.bell {
+                        Some(
+                            bell,
+                        ) => collect_transfer(
+                            mut warm.transfer,
+                            reach.opener,
+                            reach.opener,
+                            bell,
+                            key,
+                            window.lo,
+                            window.hi,
+                            window.hi - window.lo,
+                            pack.deadline,
+                        ),
+                        None => fail("warm pack doorbell"),
+                    }
+                    let status = match take done {
+                        Ok(Some(take finished)) => Ok(take finished),
+                        Error(take problem) => Error(take problem),
+                        Ok(None) => {
+                            warm.in_flight_bytes = window.hi - window.lo
+                            warm.pack = Some(take pack)
+                            return warm_next_wake(warm, s3.opener_deadline_ms(reach.opener, 0))
+                        },
+                    }
+                    warm.in_flight_bytes = 0
+                    match take status {
+                        Error(take problem) => Error(take problem),
+                        Ok(take response) => match range_result(request, key, take response) {
+                            Ok(take raw) => {
+                                let _ = pager.pack_cache_write_range(
+                                    mut local,
+                                    item,
+                                    window.lo,
+                                    raw,
+                                )
+                                Ok(take raw)
+                            },
+                            Error(take problem) => Error(take problem),
+                        },
+                    }
+                },
+            },
+        }
+        let Ok(take raw) = take result else {
+            pager.pack_cache_discard_pack(mut local, item)
+            warm.left += item.len
+            warm.report.requested -= item.len
+            warm.report.skipped += 1
+            return None
+        }
+        std.check.add(mut pack.digest, raw, 0, list.len(raw))
+        pack.tile += span
+        if pack.tile < count {
+            warm.pack = Some(take pack)
+        } else if std.check.finish(pack.digest) == item.digest {
+            warm.report.packs += 1
+        } else {
+            pager.pack_cache_discard_pack(mut local, item)
+            warm.report.skipped += 1
+        }
+        None
+    } else {
+        tiered_warm_end(mut warm)
+        None
+    }
+}

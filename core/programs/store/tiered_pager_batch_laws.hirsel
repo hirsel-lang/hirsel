@@ -11,6 +11,28 @@ fn l84_write_blob_pack(
     frame_count: u64,
     value_bytes: u64,
 ) -> Result[(pages.HistoryRef, pages.PagePack, List[format.TieredTarget]), Error] waits {
+    let (
+        take raw,
+        pack,
+        take written,
+    ) = l84_blob_pack(owner, pack_seq, first, frame_count, value_bytes)?
+    let object_ref = history.history_new_ref(pack_seq, 1, raw)
+    let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
+    let (
+        take stored,
+        _,
+    ) = s3.store(mut client, history.history_key("p-", object_ref), take raw, deadline)
+    let _ = stored ?=> |problem| Remote(problem)
+    Ok((object_ref, pack, take written))
+}
+
+fn l84_blob_pack(
+    owner: StoreId,
+    pack_seq: u64,
+    first: u64,
+    frame_count: u64,
+    value_bytes: u64,
+) -> Result[(Bytes, pages.PagePack, List[format.TieredTarget]), Error] {
     let mut draft = failure_result_from_rep(pager.begin_tiered_pack(
         store_key_to_rep(owner),
         pack_seq,
@@ -52,14 +74,7 @@ fn l84_write_blob_pack(
         list.push(mut written, TieredBlob(reference))
     }
     let (take raw, pack) = failure_result_from_rep(pager.finish_tiered_pack(take draft))?
-    let object_ref = history.history_new_ref(pack_seq, 1, raw)
-    let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
-    let (
-        take stored,
-        _,
-    ) = s3.store(mut client, history.history_key("p-", object_ref), take raw, deadline)
-    let _ = stored ?=> |problem| Remote(problem)
-    Ok((object_ref, pack, take written))
+    Ok((take raw, pack, take written))
 }
 
 fn l84_bucket_pager_batch(
@@ -743,5 +758,512 @@ fn test_batch_pin_survives_tile_replacement(d: Dir) -> Result[(), Error] waits {
     }
     pager.pack_cache_release_tiles(mut index, second)
     assert(pager.pack_cache_write_tile(mut index, other, 0, raw, 0))
+    Ok(())
+}
+
+fn doorbell_read(
+    port: pager.PagerPort,
+    item: pages.HistoryRef,
+    pack: pages.PagePack,
+    edge: format.TieredTarget,
+    deadline: u64,
+) -> Receiver[Result[Arc[format.TieredFrame], types.Failure]] waits {
+    let (
+        answer,
+        received,
+    ): (
+        Sender[Result[Arc[format.TieredFrame], types.Failure]],
+        Receiver[Result[Arc[format.TieredFrame], types.Failure]],
+    ) = channel.new(1)
+    let target = pager.TieredPagerTarget(
+        edge: clone(edge),
+        inventory: pack,
+        object: Some(pages.own_pack_ref(types.StoreKey(hi: 1, lo: 2), item)),
+        direction: TieredPoint,
+        next_stamp: 50,
+        deadline,
+    )
+    result.unwrap(pager.send_pager(port, PagerRead(take target, take answer)))
+    take received
+}
+
+@test
+fn test_doorbell_independent_frame_waiters(c: Clock, tasks: Tasks) -> Result[(), Error] waits {
+    let owner = StoreId(hi: 1, lo: 2)
+    let slow_key = {
+        let (take raw, _, _) = l84_blob_pack(owner, 8, 41, 1, 262145)?
+        history.history_key("p-", history.history_new_ref(8, 1, raw))
+    }
+    let mut spec = s3.bucket.spec(30631)
+    list.push(
+        mut spec.holds,
+        s3.sim.Hold(
+            method: "GET",
+            key: clone(slow_key),
+            from: 1,
+            count: 1,
+            until: Requested("PUT", "release", 1),
+            then: Apply,
+        ),
+    )
+    let model = s3.bucket.start(tasks, c, take spec)
+    {
+        let mut client = bucket_law_client_lanes(model, tasks, "s3.test", 802, true, 4)?
+        let (slow, slab, take jumbo) = l84_write_blob_pack(mut client, owner, 8, 41, 1, 262145)?
+        let (fast, pack, take small) = l84_write_blob_pack(mut client, owner, 9, 42, 2, 1025)?
+        let funding = pager.TieredPagerFunding(
+            queue_slots: 16,
+            cache_bytes: 1048576,
+            writer_pin_bytes: 0,
+            pager_task_bytes: 8388608,
+            cut_pins: false,
+        )
+        let (
+            take port,
+            take worker,
+        ) = failure_result_from_rep(object_writer.start_tiered_pager(
+            tasks,
+            store_key_to_rep(owner),
+            1,
+            PagerBucket(s3.opener(client), s3.opener(client), model.time, BUCKET_LAW_OP_MS, None),
+            Own,
+            None,
+            funding,
+        ))?
+        let prime = doorbell_read(port, fast, pack, small[0], 0)
+        assert(result.unwrap(result.unwrap(channel.receive(prime))).identity.stamp == 42)
+        let short = doorbell_read(port, slow, slab, jumbo[0], s3.deadline_after_ms(client, 1000))
+        let abandoned = doorbell_read(port, slow, slab, jumbo[0], 0)
+        drop(take abandoned)
+        let TieredBlob(refptr) = view jumbo[0] else {
+            fail("expected jumbo BLOB")
+        }
+        let mut wrong = clone(refptr)
+        wrong.checksum ^= 1u64
+        let bad = doorbell_read(port, slow, slab, TieredBlob(wrong), 0)
+        let good = doorbell_read(port, slow, slab, jumbo[0], 0)
+        let warm = doorbell_read(port, fast, pack, small[0], 0)
+        let cold = doorbell_read(port, fast, pack, small[1], 0)
+        let until: Until = At(model.time, s3.deadline_after_ms(client, 500))
+        let hit = channel.receive_until(warm, until)
+        let independent = channel.receive_until(cold, until)
+        let expired = channel.receive_until(
+            short,
+            At(model.time, s3.deadline_after_ms(client, 1500)),
+        )
+        if let Error(Empty) = channel.try_receive(good) {
+            ()
+        } else {
+            fail("held flight completed before release")
+        }
+        let (
+            take released,
+            _,
+        ) = s3.store(
+            mut client,
+            "release",
+            list.new(),
+            s3.deadline_after_ms(client, BUCKET_LAW_OP_MS),
+        )
+        let _ = released ?=> |problem| Remote(problem)
+        let accepted = result.unwrap(channel.receive(good))
+        let rejected = result.unwrap(channel.receive(bad))
+        drop(take port)
+        result.unwrap(task.join(take worker))
+        if let Ok(Ok(frame)) = hit {
+            assert(frame.identity.stamp == 42)
+        } else {
+            fail("RAM hit queued behind a held GET")
+        }
+        if let Ok(Ok(frame)) = independent {
+            assert(frame.identity.stamp == 43)
+        } else {
+            fail("later cold GET hidden by held ticket")
+        }
+        assert(matches_deadline(expired))
+        if let Error(Corrupt(types.FaultRep(why: Checksum, ..))) = rejected {
+            ()
+        } else {
+            fail("wrong edge accepted")
+        }
+        assert(result.unwrap(take accepted).identity.stamp == 41)
+    }
+    let report = s3.bucket.finish(take model)
+    let mut count = 0u64
+    for request in report.requests {
+        if request.method == "GET" && request.key == slow_key {
+            count += 1
+        }
+    }
+    assert(count == 1)
+    Ok(())
+}
+
+fn matches_deadline(
+    value: Result[Result[Arc[format.TieredFrame], types.Failure], ReceiveError],
+) -> bool {
+    match value {
+        Ok(Error(Remote(Retriable(Deadline)))) => true,
+        _ => false,
+    }
+}
+
+@test
+fn test_doorbell_retries_ram_admission_after_pin_release(
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    for size in [1025u64, 262145u64] {
+        retry_pinned_blob(c, tasks, size)?
+    }
+    Ok(())
+}
+
+fn retry_pinned_blob(c: Clock, tasks: Tasks, size: u64) -> Result[(), Error] waits {
+    let model = s3.bucket.start(tasks, c, s3.bucket.spec(30632))
+    let owner = StoreId(hi: 1, lo: 2)
+    {
+        let mut client = bucket_law_client_lanes(model, tasks, "s3.test", 802, true, 2)?
+        let (item, pack, take blobs) = l84_write_blob_pack(mut client, owner, 9, 41, 2, size)?
+        let funding = pager.TieredPagerFunding(
+            queue_slots: 4,
+            cache_bytes: 24 + size,
+            writer_pin_bytes: 0,
+            pager_task_bytes: 8388608,
+            cut_pins: false,
+        )
+        let (
+            take port,
+            take worker,
+        ) = failure_result_from_rep(object_writer.start_tiered_pager(
+            tasks,
+            store_key_to_rep(owner),
+            1,
+            PagerBucket(s3.opener(client), s3.opener(client), model.time, BUCKET_LAW_OP_MS, None),
+            Own,
+            None,
+            funding,
+        ))?
+        let first = result
+            .unwrap(result.unwrap(channel.receive(doorbell_read(port, item, pack, blobs[0], 0))))
+        let next = result
+            .unwrap(result.unwrap(channel.receive(doorbell_read(port, item, pack, blobs[1], 0))))
+        assert(first.identity.stamp == 41 && next.identity.stamp == 42)
+        drop(take first)
+        let again = result
+            .unwrap(result.unwrap(channel.receive(doorbell_read(port, item, pack, blobs[1], 0))))
+        assert(again.identity.stamp == 42)
+        drop(take port)
+        result.unwrap(task.join(take worker))
+    }
+    let report = s3.bucket.finish(take model)
+    if report.attempts != 3 {
+        fail("released RAM pin did not admit the waiting frame: extra GET")
+    }
+    Ok(())
+}
+
+@test
+fn test_doorbell_retries_slab_write_on_batch_release(
+    c: Clock,
+    tasks: Tasks,
+    d: Dir,
+) -> Result[(), Error] waits {
+    let owner = StoreId(hi: 1, lo: 2)
+    let id = store_key_to_rep(owner)
+    let held_key = {
+        let (take raw, _, _) = l84_blob_pack(owner, 8, 41, 1, 1025)?
+        history.history_key("p-", history.history_new_ref(8, 1, raw))
+    }
+    let mut spec = s3.bucket.spec(30633)
+    list.push(
+        mut spec.holds,
+        s3.sim.Hold(
+            method: "GET",
+            key: clone(held_key),
+            from: 1,
+            count: 1,
+            until: Requested("PUT", "release", 1),
+            then: Apply,
+        ),
+    )
+    let model = s3.bucket.start(tasks, c, take spec)
+    let other_key = {
+        let mut client = bucket_law_client_lanes(model, tasks, "s3.test", 802, true, 4)?
+        let mut marker = bucket_law_client_lanes(model, tasks, "s3.test", 804, true, 2)?
+        let (held, held_pack, take slow) = l84_write_blob_pack(mut client, owner, 8, 41, 1, 1025)?
+        let (item, pack, take blobs) = l84_write_blob_pack(mut client, owner, 9, 42, 1, 1025)?
+        let (
+            other,
+            other_pack,
+            take next,
+        ) = l84_write_blob_pack(mut client, owner, 10, 43, 1, 1025)?
+        let funding = pager.TieredPagerFunding(
+            queue_slots: 8,
+            cache_bytes: 0,
+            writer_pin_bytes: 0,
+            pager_task_bytes: 8388608,
+            cut_pins: false,
+        )
+        let cache = pager.ObjectsCache(
+            dir: disk_test_directory(d),
+            capacity_bytes: pager.PACK_CACHE_SLOT_STRIDE,
+            warmup_budget_bytes: 0,
+        )
+        let (
+            take port,
+            take worker,
+        ) = failure_result_from_rep(object_writer.start_tiered_pager(
+            tasks,
+            id,
+            1,
+            PagerBucket(
+                s3.opener(client),
+                s3.opener(client),
+                model.time,
+                BUCKET_LAW_OP_MS,
+                Some(cache),
+            ),
+            Own,
+            None,
+            funding,
+        ))?
+        let prime = doorbell_read(port, item, pack, blobs[0], 0)
+        assert(result.unwrap(result.unwrap(channel.receive(prime))).identity.stamp == 42)
+        let mut ids = 0u64
+        let blank: std.omap.OMap[u64, pages.TieredPagerPack] = std.omap.new()
+        let (
+            take one,
+            _,
+        ) = std.omap.insert(
+            mut ids,
+            blank,
+            item.seq,
+            pages.TieredPagerPack(inventory: pack, object: Some(pages.own_pack_ref(id, item))),
+        )
+        let (
+            take packs,
+            _,
+        ) = std.omap.insert(
+            mut ids,
+            one,
+            held.seq,
+            pages.TieredPagerPack(inventory: held_pack, object: Some(pages.own_pack_ref(id, held))),
+        )
+        let TieredBlob(refptr) = view slow[0] else {
+            fail("expected BLOB")
+        }
+        let mut wrong = clone(refptr)
+        wrong.checksum ^= 1u64
+        let mut siblings: List[format.TieredTarget] = list.new()
+        list.push(mut siblings, TieredBlob(wrong))
+        let demand = pager.TieredPointDemand(
+            target: clone(blobs[0]),
+            key: list.new(),
+            values: ValuesNone,
+            room: 0,
+            direction: TieredPoint,
+            paths: list.new(),
+            siblings: take siblings,
+            ahead: NoAhead,
+            packs: take packs,
+            next_stamp: 50,
+            deadline: 0,
+            grant: None,
+        )
+        let (
+            answer,
+            received,
+        ): (
+            Sender[Result[pager.TieredPointDelivery, types.Failure]],
+            Receiver[Result[pager.TieredPointDelivery, types.Failure]],
+        ) = channel.new(1)
+        result.unwrap(pager.send_pager(port, PagerPoint(take demand, take answer)))
+        let concurrent = doorbell_read(port, other, other_pack, next[0], 0)
+        assert(result.unwrap(result.unwrap(channel.receive(concurrent))).identity.stamp == 43)
+        if let Error(Empty) = channel.try_receive(received) {
+            ()
+        } else {
+            fail("batch released before marker")
+        }
+        let (
+            take released,
+            _,
+        ) = s3.store(
+            mut marker,
+            "release",
+            list.new(),
+            s3.deadline_after_ms(marker, BUCKET_LAW_OP_MS),
+        )
+        let _ = released ?=> |problem| Remote(problem)
+        let delivery = result.unwrap(result.unwrap(channel.receive(received)))
+        if let Some((_, Corrupt(types.FaultRep(why: Checksum, ..)))) = delivery.failure {
+            ()
+        } else {
+            fail("held edge must fail its checksum")
+        }
+        let again = doorbell_read(port, other, other_pack, next[0], 0)
+        assert(result.unwrap(result.unwrap(channel.receive(again))).identity.stamp == 43)
+        drop(take port)
+        result.unwrap(task.join(take worker))
+        history.history_key("p-", other)
+    }
+    let report = s3.bucket.finish(take model)
+    let mut gets = 0u64
+    for request in report.requests {
+        if request.method == "GET" && request.key == other_key {
+            gets += 1
+        }
+    }
+    if gets != 1 {
+        fail("waiting slab write missed its pin release")
+    }
+    Ok(())
+}
+
+@test
+fn test_doorbell_serves_reads_during_warmup_and_index(
+    c: Clock,
+    tasks: Tasks,
+    d: Dir,
+) -> Result[(), Error] waits {
+    let owner = StoreId(hi: 1, lo: 2)
+    let id = store_key_to_rep(owner)
+    let index_key = {
+        let (take raw, _, _) = l84_blob_pack(owner, 8, 41, 1, 1025)?
+        history.history_key("p-", history.history_new_ref(8, 1, raw))
+    }
+    let mut spec = s3.bucket.spec(30634)
+    for (
+        key,
+        marker,
+    ) in [
+        (string.from(pager.WARM_KEY), string.from("warm-started")),
+        (clone(index_key), string.from("index-started")),
+    ] {
+        list.push(
+            mut spec.holds,
+            s3.sim.Hold(
+                method: "GET",
+                key: clone(key),
+                from: 1,
+                count: 1,
+                until: Requested("PUT", "release", 1),
+                then: Apply,
+            ),
+        )
+        list.push(
+            mut spec.holds,
+            s3.sim.Hold(
+                method: "PUT",
+                key: clone(marker),
+                from: 1,
+                count: 1,
+                until: Requested("GET", clone(key), 1),
+                then: Apply,
+            ),
+        )
+    }
+    let model = s3.bucket.start(tasks, c, take spec)
+    {
+        let mut client = bucket_law_client_lanes(model, tasks, "s3.test", 802, true, 6)?
+        let mut marker = bucket_law_client_lanes(model, tasks, "s3.test", 804, true, 2)?
+        let (indexed, inventory, _) = l84_write_blob_pack(mut client, owner, 8, 41, 1, 1025)?
+        let (item, pack, take blobs) = l84_write_blob_pack(mut client, owner, 9, 42, 1, 1025)?
+        let cache = pager.ObjectsCache(
+            dir: disk_test_directory(d),
+            capacity_bytes: pager.PACK_CACHE_SLOT_STRIDE,
+            warmup_budget_bytes: pager.TIERED_GET_MIN,
+        )
+        let locate = arc
+            .new(pages.TieredReadInventory(
+            checkpoint: None,
+            directory: None,
+            packs: std.omap.new(),
+            generation: 1,
+            next_stamp: 50,
+        ))
+        let funding = pager.TieredPagerFunding(
+            queue_slots: 8,
+            cache_bytes: 4096,
+            writer_pin_bytes: 0,
+            pager_task_bytes: 8388608,
+            cut_pins: false,
+        )
+        let (
+            take port,
+            take worker,
+        ) = failure_result_from_rep(object_writer.start_tiered_pager(
+            tasks,
+            id,
+            1,
+            PagerBucket(
+                s3.opener(client),
+                s3.opener(client),
+                model.time,
+                BUCKET_LAW_OP_MS,
+                Some(cache),
+            ),
+            Own,
+            Some(take locate),
+            funding,
+        ))?
+        let (
+            take began,
+            _,
+        ) = s3.store(mut marker, "warm-started", list.new(), s3.deadline_after_ms(marker, 500))
+        let _ = began ?=> |problem| Remote(problem)
+        let prime = doorbell_read(port, item, pack, blobs[0], 0)
+        let cold = channel.receive_until(prime, At(model.time, s3.deadline_after_ms(marker, 500)))
+        let (
+            answer,
+            received,
+        ): (
+            Sender[Result[Arc[Bytes], types.Failure]],
+            Receiver[Result[Arc[Bytes], types.Failure]],
+        ) = channel.new(1)
+        let request = pager.TieredIndexRequest(
+            pack: indexed.seq,
+            offset: inventory.index,
+            listed: pages.TieredPagerPack(inventory, object: Some(pages.own_pack_ref(id, indexed))),
+            deadline: 0,
+        )
+        result.unwrap(pager.send_pager(port, PagerIndex(take request, take answer)))
+        let (
+            take started,
+            _,
+        ) = s3.store(mut marker, "index-started", list.new(), s3.deadline_after_ms(marker, 500))
+        let hit = doorbell_read(port, item, pack, blobs[0], 0)
+        let hot = channel.receive_until(hit, At(model.time, s3.deadline_after_ms(marker, 500)))
+        let (
+            take released,
+            _,
+        ) = s3.store(
+            mut marker,
+            "release",
+            list.new(),
+            s3.deadline_after_ms(marker, BUCKET_LAW_OP_MS),
+        )
+        let _ = released ?=> |problem| Remote(problem)
+        let _ = started ?=> |problem| Remote(problem)
+        if let Ok(Ok(frame)) = cold {
+            assert(frame.identity.stamp == 42)
+        } else {
+            fail("warm hint blocked frame read")
+        }
+        if let Ok(Ok(frame)) = hot {
+            assert(frame.identity.stamp == 42)
+        } else {
+            fail("pack index blocked RAM hit")
+        }
+        let indexed_bytes = result.unwrap(result.unwrap(channel.receive(received)))
+        let raw = result.unwrap(arc.try_unwrap(take indexed_bytes))
+        assert(list.len(raw) > 16)
+        let kind: u16 = list.word_le(raw, 0)
+        assert(kind == manifest.PACK_INDEX_KIND)
+        drop(take port)
+        result.unwrap(task.join(take worker))
+    }
+    let _ = s3.bucket.finish(take model)
     Ok(())
 }
