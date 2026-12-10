@@ -1,11 +1,13 @@
+import { Fifo } from './fifo.js';
 import { type FindWant } from './bindings.js';
 import { Frame, type StorePosition, type StreamId, type Want, type WindowWant } from './protocol/frame.js';
-import type { Budget, Capability, Completion, DriverRequest, IntentPhase, Open, PendingIntent, Publication, RecoveryIdentity, Scope, StepEffect, StepInput, StepOutput, StreamState } from './protocol/step.js';
+import type { Budget, Capability, Completion, DriverRequest, EndReason, IntentPhase, Open, PendingIntent, Publication, RecoveryIdentity, Scope, StepEffect, StepInput, StepOutput, StreamState } from './protocol/step.js';
 import { type Action, type Event, type Phase, type StepContext } from './state.js';
 export { Frame } from './protocol/frame.js';
 export { Fate, HostCommand, Publication, PullResult, StepEffect, StepInput, StepOutput, clientContractDigest } from './protocol/step.js';
 export type { Budget, Capability, Completion, DriverRequest, EndReason, Open, PendingIntent, StoreRequest } from './protocol/step.js';
 interface Head {
+    slotIndex?: number;
     readonly unit: Publication;
     readonly cost: Budget;
 }
@@ -13,40 +15,52 @@ interface Operation {
     readonly request: DriverRequest;
     readonly epoch: number;
 }
+type IntentKey = bigint | string;
+declare class PendingTable {
+    private readonly slots;
+    private readonly rows;
+    private readonly keys;
+    get size(): number;
+    snapshot(): PendingIntent[];
+    get(key: IntentKey): PendingIntent | undefined;
+    add(key: IntentKey, row: PendingIntent): void;
+    remove(key: IntentKey): PendingIntent | undefined;
+    clear(): void;
+}
 export interface KernelState {
     readonly bindings: StepContext;
     readonly identity: Pick<Scope, 'place' | 'history'>;
     readonly capabilities: readonly Capability['tag'][];
-    readonly phase: Phase;
-    readonly positionDomain?: Omit<StorePosition, 'version'>;
-    readonly bookmark?: StorePosition;
-    readonly queue: readonly Head[];
-    readonly held: ReadonlyMap<bigint, Budget>;
-    readonly charged: Budget;
-    readonly page: bigint;
-    readonly operation: bigint;
-    readonly operations: ReadonlyMap<bigint, Operation>;
-    readonly attempt?: bigint;
-    readonly lease?: bigint;
-    readonly scope?: Scope;
-    readonly streams: readonly StreamState[];
-    readonly open?: Open;
-    readonly ended: boolean;
-    readonly order: bigint;
+    phase: Phase;
+    positionDomain?: Omit<StorePosition, 'version'>;
+    bookmark?: StorePosition;
+    readonly queue: Fifo<Head>;
+    readonly held: Map<bigint, Budget>;
+    charged: Budget;
+    page: bigint;
+    operation: bigint;
+    readonly operations: Map<bigint, Operation>;
+    attempt?: bigint;
+    lease?: bigint;
+    scope?: Scope;
+    streams: readonly StreamState[];
+    open?: Open;
+    ended: boolean;
+    order: bigint;
     readonly wants: Want[];
     readonly findWant: FindWant;
-    readonly demand: WindowWant;
-    readonly handles: ReadonlyMap<number, {
+    demand: WindowWant;
+    readonly handles: Map<number, {
         id?: number;
         slot: number;
         args: Uint8Array;
     }>;
-    readonly nextWire: number;
-    readonly pending: ReadonlyMap<bigint | string, PendingIntent>;
-    readonly pendingBytes: bigint;
-    readonly stored: Budget;
+    nextWire: number;
+    readonly pending: PendingTable;
+    pendingBytes: bigint;
+    stored: Budget;
     readonly bounds: Budget;
-    readonly latest?: StreamId;
+    latest?: StreamId;
 }
 export declare const defaultQueueBounds: Budget;
 export declare function initialState(bindings: StepContext, capabilities: readonly Capability['tag'][], wants?: Want[], identity?: Pick<Scope, 'place' | 'history'>, bounds?: Budget): KernelState;
@@ -110,5 +124,6 @@ export declare function pendingIntents(state: KernelState, includeArguments: boo
     entry: Want;
     phase: IntentPhase;
 })[];
-/** Pure transition. Operations and held pages belong to one session. */
+export declare function openRefusal(capabilities: KernelState['capabilities'], { required, hard, reserve }: Open): EndReason | undefined;
+/** Advance the owned session in place. Effects and publications outlive the step. */
 export declare function step(state: KernelState, input: KernelEvent): Transition;

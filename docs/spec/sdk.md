@@ -802,7 +802,9 @@ const api = bind(client);
 Use `client/memory.js` for session-memory recovery or
 `client/node.js` for Node crash-durable recovery. Node clients sharing a state
 directory must share a PID namespace. `client/kernel.js` exports the client
-step and its codecs. `client/live.js` adds transport and clock drivers.
+step and its codecs. Each call to `step` takes ownership of its session state and
+updates that state in place. Use a fresh initial state for an independent replay.
+`client/live.js` adds transport and clock drivers.
 
 The optional `credential` source on `Client.open` and `openPlace` supplies opaque
 bytes for each Hello, including reconnects. A durable device can return the same

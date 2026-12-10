@@ -6,7 +6,6 @@ export declare class MemoryStorage implements Storage {
     private readonly images;
     private index;
     lock(name: string, wait: boolean): Promise<Lease | null>;
-    private lease;
     read(): Promise<Installation | null>;
     write(state: Installation): Promise<void>;
     patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>;

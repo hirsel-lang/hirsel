@@ -5,7 +5,7 @@ import {maxU64, randomGeneration, type Caller, type Installation,
 import {Subscriptions} from './subscriptions.js';
 import {Snapshots} from './snapshots.js';
 import {eventCallback} from './event.js';
-import {PublicationDriver, intentBytes} from './publication-driver.js';
+import {PublicationDriver} from './publication-driver.js';
 import {credential, type Event, type Phase} from './state.js';
 import {step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
 import type {Completion as DriverCompletion, DriverRequest, StepEffect} from './protocol/step.js';
@@ -23,6 +23,7 @@ import type {Outcome} from './outcome.js';
 // queue, the kernel step, storage writes under the installation lock, and timers. `Client` in
 // live.ts adds the session's behaviour.
 // The checked JavaScript build has no abstract members, so `Client` overrides these bodies.
+const completed = Promise.resolve();
 function absent(): never { throw new Error('Session member not provided'); }
 
 export abstract class Session {
@@ -40,7 +41,7 @@ export abstract class Session {
   protected readonly streams = new Map<string, Lane>();
   protected readonly httpPending = new HttpWaiters();
   protected nextLane = 0;
-  protected kernel: KernelState;
+  protected readonly kernel: KernelState;
   protected get phase(): Phase { return this.kernel.phase; }
   protected socket?: Socket;
   protected probe?: import('./round-trip.js').LinkProbe;
@@ -106,7 +107,7 @@ export abstract class Session {
       work => this.enqueue(work));
     this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller,
       sub => bindingFor(sub.want)?.kind === 'query');
-    this.kernel = {...opened, identity: {place: new TextEncoder().encode(options.url), history: intentBytes(state.installation)}};
+    this.kernel = opened;
     this.subscriptions = this.makeSubscriptions();
     this.publications = new PublicationDriver(this.subscriptions, {
       phase: () => this.phase, state: () => this.kernel,
@@ -145,6 +146,7 @@ export abstract class Session {
   get roundTrip(): import('./round-trip.js').RoundTrip | undefined { return this.probe?.estimate; }
   protected enqueue(fn: () => Promise<void>): Promise<void> {
     this.inbox.seal();
+    this.queues.sealSubmissions();
     const next = this.work.then(fn);
     this.work = next.catch(error => error instanceof ClientError ? undefined : this.unavailable(error));
     return next;
@@ -200,13 +202,14 @@ export abstract class Session {
   }
   /** Every kernel input passes through here. The Tap build overrides it; this build has no other seam. */
   protected reduce(input: KernelEvent): Transition {
-    const result = step(this.kernel, input);
-    this.kernel = result.state;
-    return result;
+    return step(this.kernel, input);
+  }
+  protected advance(input: KernelEvent): Promise<void> | undefined {
+    const {state, actions} = this.reduce(input);
+    if (actions.length) return this.effects(state.phase, actions);
   }
   protected apply(input: KernelEvent): Promise<void> {
-    const {state, actions} = this.reduce(input);
-    return this.effects(state.phase, actions);
+    return this.advance(input) ?? completed;
   }
   protected run(event: Event): Promise<void> {
     return this.apply({tag: 'Phase', event});

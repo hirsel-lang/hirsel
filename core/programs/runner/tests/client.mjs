@@ -537,6 +537,15 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
   // out of its queue's order when the run is cut at a storage write or a Send and the installation
   // is reopened. Oracle: the model queues for the order, and the Ledger's stream rows for once.
   tests.queue_exactly_once_in_order=async()=>{
+    const offline=await setup(new Memory(),{prepare:server=>{server.welcome=false;}});
+    const commits=[];
+    offline.storage.afterWrite=state=>commits.push(Object.values(state.queue).map(row=>row.args[0]));
+    const burst=[11,12,13].map(n=>offline.client.call(want,bytes(n),x=>x));
+    for(const answer of burst)void answer.catch(()=>{});
+    await Promise.all(burst.map(answer=>answer.stored));
+    assert.deepEqual(commits,[[11,12,13]],'adjacent submissions commit every argument under one queue lease');
+    assert.deepEqual(offline.server.calls,[]);
+    await offline.client.close();
     const model={default:[1,2,3],x:[4,5]};
     const run=async cut=>{
       const store=new Ledger(),applied=[],storage=new Memory();
@@ -603,6 +612,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const b=h.client.call(want,bytes(8),x=>x,{queue:'b'}),c=h.client.call(want,bytes(9),x=>x,{queue:'c'});
     await settle();
     const sent=()=>h.server.calls.map(({frame:{stream,p,arg}})=>[streamKey(stream),p,arg[0]]);
+    const before=h.client.pending('arguments');
     const [ka,kb]=sent().map(([k])=>k);
     assert.notEqual(ka,kb);
     assert.deepEqual(sent(),[[ka,0n,7],[kb,0n,8]],'the third call waits for a unit');
@@ -611,6 +621,9 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     h.server.answer(h.server.sockets[0],h.server.calls[1].frame.stream,0n,returned(80));await settle();
     assert.deepEqual(await b,returned(80));
     assert.deepEqual(sent(),[[ka,0n,7],[kb,0n,8],[kb,1n,9]]);
+    const snapshot=rows=>rows.map(row=>[row.arguments[0], row.phase.tag]);
+    assert.deepEqual(snapshot(before),[[7,'Sent'],[8,'Sent'],[9,'Queued']]);
+    assert.deepEqual(snapshot(h.client.pending('arguments')),[[7,'Sent'],[9,'Sent']]);
     const d=h.client.call(compute,bytes(10),x=>x);const closed=assert.rejects(d,{code:'Closed'});await settle();
     assert.equal(h.server.calls.length,3);
     await h.time.advance(10);

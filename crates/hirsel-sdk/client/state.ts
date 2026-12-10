@@ -8,7 +8,7 @@ interface Epoch { readonly epoch: number }
 interface Dormant extends Epoch { backoff: number; credential?: Credential }
 type Attempt = {tag: 'Idle' | 'Preparing' | 'WebSocket' | 'Retry'} | {tag: 'Http'; p: bigint};
 // One lane per leased stream. A successor waits for settlement of its predecessor (STORE §1.8 S7).
-interface Lane { readonly attempt: Attempt; readonly backoff: number }
+interface Lane { attempt: Attempt; backoff: number }
 type Stopped = 'Fenced' | 'StorageUnavailable' | 'Closed';
 type OpenRefusal = {tag: 'Behind'; applied: StorePosition} | {tag: 'BookmarkReset'};
 type Reconnectable = (Dormant & ({tag: 'Backoff' | 'Incompatible' | 'ConnectDenied'} | OpenRefusal)) |
@@ -17,7 +17,7 @@ type LostCall = 'LocallyUnknown';
 type Connection =
   | (Dormant & {tag: 'Opening' | 'AwaitWelcome' | 'Binding'})
   | (Dormant & {tag: 'Placing'; remaining: number; welcomedAt: number})
-  | (Dormant & {tag: 'Ready'; welcomedAt: number; version: bigint; attempts: Readonly<Record<number, readonly (Lane | undefined)[]>>});
+  | (Dormant & {tag: 'Ready'; welcomedAt: number; version: bigint; attempts: Map<number, Lane>});
 type Loss = ({tag: 'ConnectDenied'} | {tag: 'BindingRevoked'} | {tag: 'Transient'} | {tag: 'Incompatible'; code: number} |
   {tag: 'CredentialLost'}) & {closeCode?: number};
 
@@ -158,14 +158,13 @@ const connected = (phase: Phase): phase is Connection =>
 
 function ready(phase: Dormant, welcomedAt: number): Transition {
   const {epoch, backoff, credential} = phase;
-  return change({tag: 'Ready', epoch, backoff, credential, welcomedAt, version: 0n, attempts: {}},
+  return change({tag: 'Ready', epoch, backoff, credential, welcomedAt, version: 0n, attempts: new Map()},
     {tag: 'State', state: 'Ready'}, {tag: 'BecomeReady', welcomedAt}, {tag: 'ContinueFrame'});
 }
 
 const idleLane: Lane = {attempt: {tag: 'Idle'}, backoff: initialBackoff};
-const pageSize = 32;
 export const laneAttempt = (phase: Extract<Phase, {tag: 'Ready'}>, id: number): Lane =>
-  phase.attempts[Math.floor(id / pageSize)]?.[id % pageSize] ?? idleLane;
+  phase.attempts.get(id) ?? idleLane;
 const owes = (attempt: Attempt) => attempt.tag === 'Preparing' || attempt.tag === 'WebSocket' || attempt.tag === 'Http';
 // Whether the place owes this lane's send an Outcome, so its answer comes by the deadline it was sent.
 export const ownsHttp = (phase: Phase, id: number, p: bigint): boolean => {
@@ -177,17 +176,10 @@ export const laneOwed = (phase: Phase, id: number): boolean => phase.tag === 'Re
 
 function setAttempt(phase: Extract<Phase, {tag: 'Ready'}>, id: number, attempt: Attempt, backoff: number,
   ...actions: Action[]): Transition {
-  return updateLane(phase, id, {attempt, backoff}, actions);
-}
-
-function updateLane(phase: Extract<Phase, {tag: 'Ready'}>, id: number, value: Lane | undefined, actions: Action[]): Transition {
-  const index = Math.floor(id / pageSize);
-  const page = phase.attempts[index]?.slice() ?? [];
-  page[id % pageSize] = value;
-  const attempts = {...phase.attempts};
-  if (value || page.some(Boolean)) attempts[index] = page;
-  else delete attempts[index];
-  return change({...phase, attempts}, ...actions);
+  const lane = phase.attempts.get(id);
+  if (lane) { lane.attempt = attempt; lane.backoff = backoff; }
+  else phase.attempts.set(id, {attempt, backoff});
+  return {phase, actions};
 }
 
 export function transition(phase: Phase, event: Event, ctx: StepContext): Transition {
@@ -240,7 +232,7 @@ export function transition(phase: Phase, event: Event, ctx: StepContext): Transi
       break;
     case 'StableElapsed':
       if (phase.tag === 'Ready' && event.at - phase.welcomedAt >= stableMs)
-        return change({...phase, backoff: initialBackoff});
+        phase.backoff = initialBackoff;
       break;
     case 'Transient':
     case 'Incompatible':
@@ -311,7 +303,7 @@ export function transition(phase: Phase, event: Event, ctx: StepContext): Transi
       }
       break;
     case 'PublishedVersion':
-      if (phase.tag === 'Ready') return change({...phase, version: event.version});
+      if (phase.tag === 'Ready') phase.version = event.version;
       break;
     case 'PrepareCall':
       if (phase.tag === 'Ready') {
@@ -329,7 +321,8 @@ export function transition(phase: Phase, event: Event, ctx: StepContext): Transi
       break;
     case 'CallFinished':
       if (phase.tag === 'Ready') {
-        return updateLane(phase, event.lane, undefined, [{tag: 'SendPending'}]);
+        phase.attempts.delete(event.lane);
+        return change(phase, {tag: 'SendPending'});
       }
       break;
     case 'RetryCall':

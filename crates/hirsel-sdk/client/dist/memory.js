@@ -2,10 +2,59 @@ import { copyWant } from './bindings.js';
 /**
  * @import {Installation, InstallationScope, ImageIndex, Lease, QueueEdits, Storage, StreamEdits} from './persistence.js'
  */
-import { admitImage, applyQueue, matchesRecords, matchesScope, RECOVERY_VERSION } from './persistence.js';
+import { admitImage, matchesRecords, matchesScope, RECOVERY_VERSION } from './persistence.js';
 /**
  * @typedef {{ held: boolean; queue: Array<() => void> }} LockCell
  */
+/**
+ * @implements {Lease}
+ */
+class MemoryLease {
+    locks;
+    name;
+    cell;
+    /**
+     * @type {(() => void) | undefined}
+     */
+    end;
+    /**
+     * @type {(Promise<void>) | undefined}
+     */
+    loss;
+    released = false;
+    /**
+     * @param {Map<string, LockCell>} locks
+     * @param {string} name
+     * @param {LockCell} cell
+     */
+    constructor(locks, name, cell) {
+        this.locks = locks;
+        this.name = name;
+        this.cell = cell;
+    }
+    /**
+     * @returns {Promise<void>}
+     */
+    get lost() {
+        return this.loss ??= this.released ? Promise.resolve() : new Promise(resolve => { this.end = resolve; });
+    }
+    /**
+     * @returns {Promise<void>}
+     */
+    async release() {
+        if (this.released)
+            return;
+        this.released = true;
+        this.end?.();
+        const next = this.cell.queue.shift();
+        if (next)
+            next();
+        else {
+            this.cell.held = false;
+            this.locks.delete(this.name);
+        }
+    }
+}
 /**
  * @implements {Storage}
  */
@@ -39,46 +88,11 @@ export class MemoryStorage {
             this.locks.set(name, cell);
         if (!cell.held) {
             cell.held = true;
-            return this.lease(name, cell);
+            return new MemoryLease(this.locks, name, cell);
         }
         if (!wait)
             return null;
-        return new Promise(resolve => cell.queue.push(() => resolve(this.lease(name, cell))));
-    }
-    /**
-     * @param {string} name
-     * @param {LockCell} cell
-     * @returns {Lease}
-     */
-    lease(name, cell) {
-        /**
-         * @type {(() => void) | undefined}
-         */
-        let end;
-        /**
-         * @type {Promise<void> | undefined}
-         */
-        let lost;
-        let released = false;
-        return {
-            get lost() { return lost ??= released ? Promise.resolve() : (/**
-             * @type {Promise<void>}
-             */
-            (new Promise(resolve => { end = resolve; }))); },
-            release: async () => {
-                if (released)
-                    return;
-                released = true;
-                end?.();
-                const next = cell.queue.shift();
-                if (next)
-                    next();
-                else {
-                    cell.held = false;
-                    this.locks.delete(name);
-                }
-            },
-        };
+        return new Promise(resolve => cell.queue.push(() => resolve(new MemoryLease(this.locks, name, cell))));
     }
     /**
      * @returns {Promise<Installation | null>}
@@ -104,21 +118,29 @@ export class MemoryStorage {
         if (!state || !matchesScope(state, scope) || !matchesRecords(state, streams))
             return false;
         // Prepare the owned queue values before changing the committed installation.
+        const keys = Object.keys(queue);
+        // Prepare the owned queue values before changing the committed installation.
         /**
-         * @type {Record<string, QueueEdits[string]>}
+         * @type {Array<QueueEdits[string]>}
          */
-        const writes = Object.create(null);
-        for (const key of Object.keys(queue)) {
+        const writes = [];
+        for (const key of keys) {
             const row = queue[key];
-            writes[key] = row === null ? null : { ...row, want: copyWant(row.want), args: new Uint8Array(row.args),
+            writes.push(row === null ? null : { ...row, want: copyWant(row.want), args: new Uint8Array(row.args),
                 caller: row.caller && { ...row.caller, subject: new Uint8Array(row.caller.subject) },
-                ...(row.retained && { retained: structuredClone(row.retained) }) };
+                ...(row.retained && { retained: structuredClone(row.retained) }) });
         }
         for (const name of Object.keys(streams)) {
             const record = streams[name];
             state.streams[name] = { ...record, ...(record.pending && { pending: { ...record.pending } }) };
         }
-        applyQueue(state.queue, writes);
+        for (let i = 0; i < keys.length; i++) {
+            const row = writes[i];
+            if (row === null)
+                delete state.queue[keys[i]];
+            else
+                state.queue[keys[i]] = row;
+        }
         return true;
     }
     /**

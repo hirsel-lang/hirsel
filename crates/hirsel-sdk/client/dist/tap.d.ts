@@ -122,7 +122,8 @@ export declare class Tap {
     private readonly handles;
     private readonly listeners;
     private next;
-    private prior?;
+    private kernel?;
+    private priorPhase?;
     private state;
     private closeCode?;
     /** @internal */

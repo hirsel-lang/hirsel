@@ -30,7 +30,10 @@ import { callBytes, callHeader, callItemBytes, callsMax, localItemBytes } from '
  */
 import { intentBytes } from './publication-driver.js';
 /**
- * @import {RecoveryIdentity, Scope} from './protocol/step.js'
+ * @import {PendingCall} from './publication.js'
+ */
+/**
+ * @import {PendingIntent, RecoveryIdentity, Scope} from './protocol/step.js'
  */
 /**
  * @import {Phase} from './state.js'
@@ -48,6 +51,133 @@ import { laneAttempt } from './state.js';
 /**
  * @typedef {Waiter & { want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest; slotIndex?: number; alarmAt?: number; alarmIndex?: number; queue?: string; failed?: (bytes: Uint8Array) => boolean }} QueuedCall
  */
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function domainError(value) {
+    return value !== null && typeof value === 'object' && 'tag' in value && value.tag === 'Error';
+}
+// A retained answer keeps only its decoded value.
+/**
+ * @template R
+ * @param {{value?: R}} decoded
+ * @returns {() => boolean}
+ */
+function domainStatus(decoded) { return () => domainError(decoded.value); }
+// The validation pass and the completion read the same decoded value. The
+// bytes remain owned by this call through validation and publication.
+/**
+ * @template R
+ * @implements {QueuedCall}
+ */
+export class TypedCall {
+    intent;
+    binding;
+    http;
+    decode;
+    /**
+     * @type {Want}
+     */
+    want;
+    /**
+     * @type {Uint8Array}
+     */
+    args;
+    /**
+     * @type {bigint}
+     */
+    order;
+    /**
+     * @type {PendingCall<Outcome<R>>}
+     */
+    answer;
+    /**
+     * @type {(outcome: Outcome<R>) => void}
+     */
+    accept = (/**
+     * @type {(outcome: Outcome<R>) => void}
+     */
+    ((/**
+     * @type {unknown}
+     */
+    (undefined))));
+    /**
+     * @type {(error: unknown) => void}
+     */
+    reject = (/**
+     * @type {(error: unknown) => void}
+     */
+    ((/**
+     * @type {unknown}
+     */
+    (undefined))));
+    /**
+     * @type {(Uint8Array) | undefined}
+     */
+    bytes;
+    /**
+     * @type {{value?: R}}
+     */
+    decoded = {};
+    /**
+     * @param {bigint} intent
+     * @param {PendingIntent} row
+     * @param {Binding | undefined} binding
+     * @param {HttpRequest | undefined} http
+     * @param {(bytes: Uint8Array) => R} decode
+     */
+    constructor(intent, row, binding, http, decode) {
+        this.intent = intent;
+        this.binding = binding;
+        this.http = http;
+        this.decode = decode;
+        this.want = row.entry;
+        this.args = row.arguments;
+        this.order = row.order;
+        this.answer = Object.assign((/**
+         * @type {Promise<Outcome<R>>}
+         */
+        (new Promise((ok, fail) => { this.accept = ok; this.reject = fail; }))), { intent, domainError: domainStatus(this.decoded) });
+    }
+    /**
+     * @param {Uint8Array} bytes
+     * @returns {R}
+     */
+    read(bytes) {
+        if (this.bytes !== bytes) {
+            this.decoded.value = this.decode(bytes);
+            this.bytes = bytes;
+        }
+        return (/**
+         * @type {NonNullable<R>}
+         */
+        (this.decoded.value));
+    }
+    /**
+     * @param {Uint8Array} bytes
+     * @returns {void}
+     */
+    validate(bytes) { if (!this.http)
+        this.read(bytes); }
+    /**
+     * @param {Uint8Array} bytes
+     * @returns {boolean}
+     */
+    failed(bytes) { return domainError(this.read(bytes)); }
+    /**
+     * @param {Outcome<Uint8Array>} outcome
+     * @returns {void}
+     */
+    resolve(outcome) {
+        try {
+            this.accept(outcome.tag === 'Returned' ? { tag: 'Returned', value: this.read(outcome.value) } : outcome);
+        }
+        catch (error) {
+            this.reject(error);
+        }
+    }
+}
 /**
  * @typedef {{ readonly id: number; stream: string; record: StreamRecord; lease: Lease; call?: Waiter; binding?: Binding; abort?: AbortController; retry?: unknown; remintOnWelcome?: boolean; connectDenied?: boolean }} Lane
  */
@@ -299,7 +429,7 @@ export function watchWaiter(clock, deadlines, call, signal, deadlineMs, drop) {
         deadlines.remove(call);
         signal?.removeEventListener('abort', cancel);
     };
-    call.resolve = outcome => { done(); resolve(outcome); };
+    call.resolve = outcome => { done(); resolve.call(call, outcome); };
     call.reject = error => { done(); reject(error); };
     signal?.addEventListener('abort', cancel, { once: true });
     if (deadlineMs !== undefined) {

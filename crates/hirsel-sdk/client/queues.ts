@@ -73,6 +73,7 @@ export class Queues {
   private readonly held = new Set<Queue>();
   private readonly byKey = new Map<string, Item>();
   private readonly byIntent = new Map<bigint, Item>();
+  private submitting?: {queue: Queue; items: Item[]; receipt: Promise<void>};
   readonly deadlines: Deadlines;
 
   constructor(private readonly host: Host) {
@@ -104,22 +105,42 @@ export class Queues {
       const abort = () => { void this.host.enqueue(() => this.withdraw(item, signal.reason)).catch(silent); };
       signal.addEventListener('abort', abort, {once: true});
       const {resolve, reject} = call;
-      call.resolve = outcome => { signal.removeEventListener('abort', abort); resolve(outcome); };
+      call.resolve = outcome => { signal.removeEventListener('abort', abort); resolve.call(call, outcome); };
       call.reject = error => { signal.removeEventListener('abort', abort); reject(error); };
     }
-    const stored = this.host.enqueue(async () => {
-      if (item.withdrawn) return;
+    if (this.submitting?.queue === queue) {
+      this.submitting.items.push(item);
+      return this.submitting.receipt;
+    }
+    const items = [item];
+    const receipt = this.host.enqueue(() => this.store(queue, items));
+    this.submitting = {queue, items, receipt};
+    return receipt;
+  }
+
+  // A queued host operation is an ordering boundary between submission writes.
+  sealSubmissions(): void { this.submitting = undefined; }
+
+  private async store(queue: Queue, items: Item[]): Promise<void> {
+    if (this.submitting?.items === items) this.sealSubmissions();
+    if (items.every(item => item.withdrawn)) return;
+    try {
       const committed = await this.host.locked(async () => {
         queue.lease ??= await this.lease(queue);
-        return this.host.patch({}, {[item.key]: item.record});
+        const writes: Record<string, Stored> = {};
+        for (const item of items) if (!item.withdrawn) writes[item.key] = item.record;
+        return this.host.patch({}, writes);
       });
       if (!committed) throw new ClientError('Fenced');
-      item.durable = true;
-      this.schedule(item);
+      for (const item of items) if (!item.withdrawn) {
+        item.durable = true;
+        this.schedule(item);
+      }
       this.host.pump();
-    });
-    stored.catch(error => { if (!item.durable) this.detach(item, error); });
-    return stored;
+    } catch (error) {
+      for (const item of items) if (!item.durable) this.detach(item, error);
+      throw error;
+    }
   }
 
   private async lease(queue: Queue): Promise<Lease> {

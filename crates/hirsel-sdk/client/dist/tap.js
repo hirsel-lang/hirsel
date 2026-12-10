@@ -144,7 +144,8 @@ export class Tap {
     handles = new Map();
     listeners = new Set();
     next = 0;
-    prior;
+    kernel;
+    priorPhase;
     state = 'Connecting';
     closeCode;
     /** @internal */
@@ -161,13 +162,14 @@ export class Tap {
     }
     /** @internal Called by the tapped client after each kernel step. It never changes the result. */
     record(input, result) {
-        const sequence = this.next++, at = this.clock.now(), prior = this.prior;
-        this.prior = result.state;
+        const sequence = this.next++, at = this.clock.now(), prior = this.priorPhase;
+        this.kernel = result.state;
+        this.priorPhase = result.state.phase;
         const entry = { sequence, at, input: label(input), effects: result.effects.map(({ operation, request }) => `${operation}:${request.tag}${request.tag === 'Send' ? '.' + request.value.tag : request.tag === 'Storage' ? '.' + request.value.tag : ''}`) };
         const about = detail(input);
         if (about)
             entry.detail = about;
-        if (prior?.phase.tag !== result.state.phase.tag)
+        if (prior?.tag !== result.state.phase.tag)
             entry.phase = result.state.phase.tag;
         if (result.refusal.tag === 'Some')
             entry.refusal = result.refusal.value.tag;
@@ -316,7 +318,7 @@ export class Tap {
         }
         else if (state === 'Incompatible') {
             const code = input.tag === 'Phase' && input.event.tag === 'Incompatible' ? input.event.code
-                : prior?.phase.tag === 'Losing' && prior.phase.loss.tag === 'Incompatible' ? prior.phase.loss.code : 1008;
+                : prior?.tag === 'Losing' && prior.loss.tag === 'Incompatible' ? prior.loss.code : 1008;
             this.note(sequence, 'Incompatible', code === 1009 ? 'Stored reply exceeds the server message limit (1009)'
                 : `Incompatible (${code}); reload bindings or reconnect explicitly`);
         }
@@ -326,7 +328,7 @@ export class Tap {
     }
     /** A copy of the recording as plain JSON values. */
     recording() {
-        const { place, history } = this.prior?.identity ?? {}, principal = this.prior?.scope?.principal;
+        const { place, history } = this.kernel?.identity ?? {}, principal = this.kernel?.scope?.principal;
         return structuredClone({
             format: recordingFormat,
             build: { package: 'Hirsel SDK', contract: clientContractDigest, subprotocol },

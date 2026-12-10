@@ -82,6 +82,8 @@ export declare class Client extends Session implements EventTransport {
     private refuseWindow;
     private pump;
     protected schedulePump(): void;
+    private readonly enqueuePump;
+    private readonly runPump;
     private dispatch;
     private addLane;
     private prepareLanes;

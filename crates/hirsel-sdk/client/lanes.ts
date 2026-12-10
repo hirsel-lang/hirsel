@@ -8,7 +8,8 @@ import {callBytes, callHeader, callItemBytes, callsMax, localItemBytes, type Sen
 import type {CallItem, Done, Frame, LocalDone, LocalItem, Want, WindowWant} from './protocol/frame.js';
 import type {Outcome} from './outcome.js';
 import {intentBytes} from './publication-driver.js';
-import type {RecoveryIdentity, Scope} from './protocol/step.js';
+import type {PendingCall} from './publication.js';
+import type {PendingIntent, RecoveryIdentity, Scope} from './protocol/step.js';
 import {laneAttempt, type Phase} from './state.js';
 
 // A caller waiting on one call. `deadlineAt` (client clock) bounds this call alone.
@@ -24,6 +25,45 @@ export interface QueuedCall extends Waiter {
   slotIndex?: number; alarmAt?: number; alarmIndex?: number;
   queue?: string; failed?: (bytes: Uint8Array) => boolean;
 }
+function domainError(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && 'tag' in value && value.tag === 'Error';
+}
+
+// A retained answer keeps only its decoded value.
+function domainStatus<R>(decoded: {value?: R}): () => boolean { return () => domainError(decoded.value); }
+
+// The validation pass and the completion read the same decoded value. The
+// bytes remain owned by this call through validation and publication.
+export class TypedCall<R> implements QueuedCall {
+  readonly want: Want;
+  readonly args: Uint8Array;
+  readonly order: bigint;
+  readonly answer: PendingCall<Outcome<R>>;
+  private accept!: (outcome: Outcome<R>) => void;
+  reject!: (error: unknown) => void;
+  private bytes?: Uint8Array;
+  private readonly decoded: {value?: R} = {};
+
+  constructor(readonly intent: bigint, row: PendingIntent, readonly binding: Binding | undefined,
+    readonly http: HttpRequest | undefined, private readonly decode: (bytes: Uint8Array) => R) {
+    this.want = row.entry;
+    this.args = row.arguments;
+    this.order = row.order;
+    this.answer = Object.assign(new Promise<Outcome<R>>((ok, fail) => { this.accept = ok; this.reject = fail; }),
+      {intent, domainError: domainStatus(this.decoded)});
+  }
+  private read(bytes: Uint8Array): R {
+    if (this.bytes !== bytes) { this.decoded.value = this.decode(bytes); this.bytes = bytes; }
+    return this.decoded.value!;
+  }
+  validate(bytes: Uint8Array): void { if (!this.http) this.read(bytes); }
+  failed(bytes: Uint8Array): boolean { return domainError(this.read(bytes)); }
+  resolve(outcome: Outcome<Uint8Array>): void {
+    try { this.accept(outcome.tag === 'Returned' ? {tag: 'Returned', value: this.read(outcome.value)} : outcome); }
+    catch (error) { this.reject(error); }
+  }
+}
+
 // One leased store stream. A stream passes a position only after its reply is stored (STORE-SPEC
 // §1.8 S7), so a lane carries one call at a time and calls multiplex over the session as lanes.
 export interface Lane {
@@ -161,7 +201,7 @@ export function watchWaiter(clock: Clock, deadlines: Deadlines, call: QueuedCall
     deadlines.remove(call);
     signal?.removeEventListener('abort', cancel);
   };
-  call.resolve = outcome => { done(); resolve(outcome); };
+  call.resolve = outcome => { done(); resolve.call(call, outcome); };
   call.reject = error => { done(); reject(error); };
   signal?.addEventListener('abort', cancel, {once: true});
   if (deadlineMs !== undefined) {

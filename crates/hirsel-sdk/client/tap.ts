@@ -190,7 +190,8 @@ export class Tap {
   private readonly handles = new Map<number, string>();
   private readonly listeners = new Set<(diagnostic: Diagnostic) => void>();
   private next = 0;
-  private prior?: KernelState;
+  private kernel?: KernelState;
+  private priorPhase?: KernelState['phase'];
   private state: State = 'Connecting';
   private closeCode?: number;
 
@@ -205,13 +206,14 @@ export class Tap {
 
   /** @internal Called by the tapped client after each kernel step. It never changes the result. */
   record(input: KernelEvent, result: Transition): void {
-    const sequence = this.next++, at = this.clock.now(), prior = this.prior;
-    this.prior = result.state;
+    const sequence = this.next++, at = this.clock.now(), prior = this.priorPhase;
+    this.kernel = result.state;
+    this.priorPhase = result.state.phase;
     const entry: Entry = {sequence, at, input: label(input), effects: result.effects.map(({operation, request}) =>
       `${operation}:${request.tag}${request.tag === 'Send' ? '.' + request.value.tag : request.tag === 'Storage' ? '.' + request.value.tag : ''}`)};
     const about = detail(input);
     if (about) entry.detail = about;
-    if (prior?.phase.tag !== result.state.phase.tag) entry.phase = result.state.phase.tag;
+    if (prior?.tag !== result.state.phase.tag) entry.phase = result.state.phase.tag;
     if (result.refusal.tag === 'Some') entry.refusal = result.refusal.value.tag;
     const accepted = result.refusal.tag === 'None';
     const edits: ((projection: Projection) => void)[] = [];
@@ -322,7 +324,7 @@ export class Tap {
       this.note(sequence, 'IdentityMismatch', 'launch identity mismatch');
   }
 
-  private diagnoseState(sequence: number, state: State, input: KernelEvent, prior: KernelState | undefined, result: Transition): void {
+  private diagnoseState(sequence: number, state: State, input: KernelEvent, prior: KernelState['phase'] | undefined, result: Transition): void {
     const cause = detail(input)?.cause ?? label(input);
     if (state === 'Unbound') {
       this.note(sequence, 'Unbound', result.state.bindings.hasCredentialSource
@@ -334,7 +336,7 @@ export class Tap {
       this.note(sequence, 'CredentialNeeded', `CredentialNeeded: the place refused the session credential (${cause}); refreshing once`);
     } else if (state === 'Incompatible') {
       const code = input.tag === 'Phase' && input.event.tag === 'Incompatible' ? input.event.code
-        : prior?.phase.tag === 'Losing' && prior.phase.loss.tag === 'Incompatible' ? prior.phase.loss.code : 1008;
+        : prior?.tag === 'Losing' && prior.loss.tag === 'Incompatible' ? prior.loss.code : 1008;
       this.note(sequence, 'Incompatible', code === 1009 ? 'Stored reply exceeds the server message limit (1009)'
         : `Incompatible (${code}); reload bindings or reconnect explicitly`);
     } else if (input.tag === 'Phase' && input.event.tag === 'Stop' && input.event.cause !== undefined) {
@@ -344,7 +346,7 @@ export class Tap {
 
   /** A copy of the recording as plain JSON values. */
   recording(): Recording {
-    const {place, history} = this.prior?.identity ?? {}, principal = this.prior?.scope?.principal;
+    const {place, history} = this.kernel?.identity ?? {}, principal = this.kernel?.scope?.principal;
     return structuredClone({
       format: recordingFormat,
       build: {package: 'Hirsel SDK', contract: clientContractDigest, subprotocol},

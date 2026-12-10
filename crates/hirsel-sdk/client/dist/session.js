@@ -13,7 +13,7 @@ import { maxU64, randomGeneration } from './persistence.js';
 import { Subscriptions } from './subscriptions.js';
 import { Snapshots } from './snapshots.js';
 import { eventCallback } from './event.js';
-import { PublicationDriver, intentBytes } from './publication-driver.js';
+import { PublicationDriver } from './publication-driver.js';
 /**
  * @import {Event, Phase} from './state.js'
  */
@@ -47,6 +47,7 @@ import { credentialUsable, HttpAuthority } from './delivery.js';
 // queue, the kernel step, storage writes under the installation lock, and timers. `Client` in
 // live.ts adds the session's behaviour.
 // The checked JavaScript build has no abstract members, so `Client` overrides these bodies.
+const completed = Promise.resolve();
 /**
  * @returns {never}
  */
@@ -268,7 +269,7 @@ export class Session {
             leaseLost: () => this.apply({ tag: 'LeaseLost', value: this.kernel.lease ?? 0n }) });
         this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined, (cause, retried) => this.run({ tag: retried ? 'Unbound' : 'CredentialLost', cause }), work => this.enqueue(work));
         this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller, sub => bindingFor(sub.want)?.kind === 'query');
-        this.kernel = { ...opened, identity: { place: new TextEncoder().encode(options.url), history: intentBytes(state.installation) } };
+        this.kernel = opened;
         this.subscriptions = this.makeSubscriptions();
         this.publications = new PublicationDriver(this.subscriptions, {
             phase: () => this.phase, state: () => this.kernel,
@@ -334,6 +335,7 @@ export class Session {
      */
     enqueue(fn) {
         this.inbox.seal();
+        this.queues.sealSubmissions();
         const next = this.work.then(fn);
         this.work = next.catch(error => error instanceof ClientError ? undefined : this.unavailable(error));
         return next;
@@ -434,17 +436,23 @@ export class Session {
      * @returns {Transition}
      */
     reduce(input) {
-        const result = step(this.kernel, input);
-        this.kernel = result.state;
-        return result;
+        return step(this.kernel, input);
+    }
+    /**
+     * @param {KernelEvent} input
+     * @returns {Promise<void> | undefined}
+     */
+    advance(input) {
+        const { state, actions } = this.reduce(input);
+        if (actions.length)
+            return this.effects(state.phase, actions);
     }
     /**
      * @param {KernelEvent} input
      * @returns {Promise<void>}
      */
     apply(input) {
-        const { state, actions } = this.reduce(input);
-        return this.effects(state.phase, actions);
+        return this.advance(input) ?? completed;
     }
     /**
      * @param {Event} event

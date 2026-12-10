@@ -12,7 +12,7 @@ function stringBytes(value) {
   return bytes;
 }
 class Reader {
-  constructor(bytes) {
+  reset(bytes) {
     if (!(bytes instanceof Uint8Array)) throw new TypeError('expected Uint8Array');
     this.bytes = bytes; this.at = 0; this.inverted = false;
     this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -432,7 +432,9 @@ function writeNode(t, defs, value, w, key) {
     return;
   }
   if (op === 16 || op === 17) {
-    const names = op === 16 ? ['None','Some'] : ['Ok','Error'], tag = names.indexOf(value?.tag);
+    const name = value?.tag;
+    const tag = op === 16 ? (name === 'None' ? 0 : name === 'Some' ? 1 : -1)
+      : (name === 'Ok' ? 0 : name === 'Error' ? 1 : -1);
     if (tag < 0) throw new TypeError('unknown tag'); w.count(tag);
     if (op === 17 || tag === 1) write(t[op === 16 ? 1 : tag + 1],defs,value.value,w,key); return;
   }
@@ -444,18 +446,27 @@ function writeNode(t, defs, value, w, key) {
   }
   if (op === 18) {
     if (!Array.isArray(value) || value.length !== t[1].length) throw new TypeError('tuple arity');
-    t[1].forEach((part,i) => write(part,defs,value[i],w,key)); return;
+    for (let i = 0; i < t[1].length; i++) write(t[1][i],defs,value[i],w,key);
+    return;
   }
   const d = defs[t[1]];
   if (d.kind === 2) { write(d.body,defs,value,w,key); return; }
   if (d.kind === 0) { for (const field of d.body) if (!field.removed) write(field.type,defs,value[field.name],w,key); return; }
   const name = value?.tag;
-  const tag = d.body.findIndex(v => !v.removed && v.name === name);
-  if (tag < 0) throw new TypeError('unknown variant'); w.count(tag);
-  const fields = d.body[tag].fields;
-  const values = fields.length === 1 ? [value.value] : fields.length === 0 ? [] : value.values;
-  if (!Array.isArray(values) || values.length !== fields.length) throw new TypeError('variant arity');
-  fields.forEach((part,i) => write(part,defs,values[i],w,key));
+  for (let tag = 0; tag < d.body.length; tag++) {
+    const variant = d.body[tag];
+    if (variant.removed || variant.name !== name) continue;
+    w.count(tag);
+    const fields = variant.fields;
+    if (fields.length === 1) write(fields[0],defs,value.value,w,key);
+    else if (fields.length > 1) {
+      const values = value.values;
+      if (!Array.isArray(values) || values.length !== fields.length) throw new TypeError('variant arity');
+      for (let i = 0; i < fields.length; i++) write(fields[i],defs,values[i],w,key);
+    }
+    return;
+  }
+  throw new TypeError('unknown variant');
 }
 // One scratch writer per emitted module. A getter can reenter any codec, so a
 // writer belongs exclusively to the outer encode until it returns or throws.
@@ -472,23 +483,30 @@ function encodeValue(root, definitions, value, key) {
     if (w.bytes.length <= 65536) spareWriter = w;
   }
 }
+let spareReader;
+function decodeValue(bytes, read, remaining, maxDepth) {
+  const r = spareReader ?? new Reader();
+  spareReader = undefined;
+  try {
+    r.reset(bytes);
+    r.remaining = remaining; r.maxDepth = maxDepth; r.depth = 0;
+    const value = read(r); r.done(); return value;
+  } finally {
+    r.bytes = r.view = undefined;
+    spareReader = r;
+  }
+}
 export function makeCodec(root, definitions = [], key = false) {
   const read = compileReader(root, definitions, key);
   return Object.freeze({
     encode(value) { return encodeValue(root, definitions, value, key); },
-    decode(bytes) { const r = new Reader(bytes); const value = read(r); r.done(); return value; }
+    decode(bytes) { return decodeValue(bytes, read); }
   });
 }
 // A borrowing decoder returns byte fields as views into its input.
 export function boundedDecoder({root, definitions}, {maxNodes, maxDepth}, borrow = false) {
   const read = compileReader(root, definitions, false, true, borrow);
-  return bytes => {
-    const r = new Reader(bytes);
-    Object.assign(r, {remaining:maxNodes, depth:0, maxDepth});
-    const value = read(r);
-    r.done();
-    return value;
-  };
+  return bytes => decodeValue(bytes, read, maxNodes, maxDepth);
 }
 export function planValue(root, definitions, value, limits) {
   return planArguments([{root, definitions}], [value], limits);

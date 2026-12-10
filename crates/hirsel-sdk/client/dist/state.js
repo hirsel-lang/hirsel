@@ -20,7 +20,7 @@
  * @typedef {{tag: 'Idle' | 'Preparing' | 'WebSocket' | 'Retry'} | {tag: 'Http'; p: bigint}} Attempt
  */
 /**
- * @typedef {{ readonly attempt: Attempt; readonly backoff: number }} Lane
+ * @typedef {{ attempt: Attempt; backoff: number }} Lane
  */
 /**
  * @typedef {'Fenced' | 'StorageUnavailable' | 'Closed'} Stopped
@@ -38,7 +38,7 @@
 /**
  * @typedef {| (Dormant & {tag: 'Opening' | 'AwaitWelcome' | 'Binding'})
   | (Dormant & {tag: 'Placing'; remaining: number; welcomedAt: number})
-  | (Dormant & {tag: 'Ready'; welcomedAt: number; version: bigint; attempts: Readonly<Record<number, readonly (Lane | undefined)[]>>})} Connection
+  | (Dormant & {tag: 'Ready'; welcomedAt: number; version: bigint; attempts: Map<number, Lane>})} Connection
  */
 /**
  * @typedef {({tag: 'ConnectDenied'} | {tag: 'BindingRevoked'} | {tag: 'Transient'} | {tag: 'Incompatible'; code: number} |
@@ -220,19 +220,18 @@ const connected = (/**
  */
 function ready(phase, welcomedAt) {
     const { epoch, backoff, credential } = phase;
-    return change({ tag: 'Ready', epoch, backoff, credential, welcomedAt, version: 0n, attempts: {} }, { tag: 'State', state: 'Ready' }, { tag: 'BecomeReady', welcomedAt }, { tag: 'ContinueFrame' });
+    return change({ tag: 'Ready', epoch, backoff, credential, welcomedAt, version: 0n, attempts: new Map() }, { tag: 'State', state: 'Ready' }, { tag: 'BecomeReady', welcomedAt }, { tag: 'ContinueFrame' });
 }
 /**
  * @type {Lane}
  */
 const idleLane = { attempt: { tag: 'Idle' }, backoff: initialBackoff };
-const pageSize = 32;
 export const laneAttempt = (/**
  * @param {Extract<Phase, {tag: 'Ready'}>} phase
  * @param {number} id
  * @returns {Lane}
  */
-(phase, id) => phase.attempts[Math.floor(id / pageSize)]?.[id % pageSize] ?? idleLane);
+(phase, id) => phase.attempts.get(id) ?? idleLane);
 const owes = (/**
  * @param {Attempt} attempt
  */
@@ -265,25 +264,14 @@ export const laneOwed = (/**
  * @returns {Transition}
  */
 function setAttempt(phase, id, attempt, backoff, ...actions) {
-    return updateLane(phase, id, { attempt, backoff }, actions);
-}
-/**
- * @param {Extract<Phase, {tag: 'Ready'}>} phase
- * @param {number} id
- * @param {Lane | undefined} value
- * @param {Action[]} actions
- * @returns {Transition}
- */
-function updateLane(phase, id, value, actions) {
-    const index = Math.floor(id / pageSize);
-    const page = phase.attempts[index]?.slice() ?? [];
-    page[id % pageSize] = value;
-    const attempts = { ...phase.attempts };
-    if (value || page.some(Boolean))
-        attempts[index] = page;
+    const lane = phase.attempts.get(id);
+    if (lane) {
+        lane.attempt = attempt;
+        lane.backoff = backoff;
+    }
     else
-        delete attempts[index];
-    return change({ ...phase, attempts }, ...actions);
+        phase.attempts.set(id, { attempt, backoff });
+    return { phase, actions };
 }
 /**
  * @param {Phase} phase
@@ -344,7 +332,7 @@ export function transition(phase, event, ctx) {
             break;
         case 'StableElapsed':
             if (phase.tag === 'Ready' && event.at - phase.welcomedAt >= stableMs)
-                return change({ ...phase, backoff: initialBackoff });
+                phase.backoff = initialBackoff;
             break;
         case 'Transient':
         case 'Incompatible':
@@ -423,7 +411,7 @@ export function transition(phase, event, ctx) {
             break;
         case 'PublishedVersion':
             if (phase.tag === 'Ready')
-                return change({ ...phase, version: event.version });
+                phase.version = event.version;
             break;
         case 'PrepareCall':
             if (phase.tag === 'Ready') {
@@ -443,7 +431,8 @@ export function transition(phase, event, ctx) {
             break;
         case 'CallFinished':
             if (phase.tag === 'Ready') {
-                return updateLane(phase, event.lane, undefined, [{ tag: 'SendPending' }]);
+                phase.attempts.delete(event.lane);
+                return change(phase, { tag: 'SendPending' });
             }
             break;
         case 'RetryCall':

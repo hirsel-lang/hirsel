@@ -106,6 +106,10 @@ export class Queues {
      */
     (new Map()));
     /**
+     * @type {({queue: Queue; items: Item[]; receipt: Promise<void>}) | undefined}
+     */
+    submitting;
+    /**
      * @type {Deadlines}
      */
     deadlines;
@@ -164,25 +168,60 @@ export class Queues {
             const abort = () => { void this.host.enqueue(() => this.withdraw(item, signal.reason)).catch(silent); };
             signal.addEventListener('abort', abort, { once: true });
             const { resolve, reject } = call;
-            call.resolve = outcome => { signal.removeEventListener('abort', abort); resolve(outcome); };
+            call.resolve = outcome => { signal.removeEventListener('abort', abort); resolve.call(call, outcome); };
             call.reject = error => { signal.removeEventListener('abort', abort); reject(error); };
         }
-        const stored = this.host.enqueue(async () => {
-            if (item.withdrawn)
-                return;
+        if (this.submitting?.queue === queue) {
+            this.submitting.items.push(item);
+            return this.submitting.receipt;
+        }
+        const items = [item];
+        const receipt = this.host.enqueue(() => this.store(queue, items));
+        this.submitting = { queue, items, receipt };
+        return receipt;
+    }
+    // A queued host operation is an ordering boundary between submission writes.
+    /**
+     * @returns {void}
+     */
+    sealSubmissions() { this.submitting = undefined; }
+    /**
+     * @param {Queue} queue
+     * @param {Item[]} items
+     * @returns {Promise<void>}
+     */
+    async store(queue, items) {
+        if (this.submitting?.items === items)
+            this.sealSubmissions();
+        if (items.every(item => item.withdrawn))
+            return;
+        try {
             const committed = await this.host.locked(async () => {
                 queue.lease ??= await this.lease(queue);
-                return this.host.patch({}, { [item.key]: item.record });
+                /**
+                 * @type {Record<string, Stored>}
+                 */
+                const writes = {};
+                for (const item of items)
+                    if (!item.withdrawn)
+                        writes[item.key] = item.record;
+                return this.host.patch({}, writes);
             });
             if (!committed)
                 throw new ClientError('Fenced');
-            item.durable = true;
-            this.schedule(item);
+            for (const item of items)
+                if (!item.withdrawn) {
+                    item.durable = true;
+                    this.schedule(item);
+                }
             this.host.pump();
-        });
-        stored.catch(error => { if (!item.durable)
-            this.detach(item, error); });
-        return stored;
+        }
+        catch (error) {
+            for (const item of items)
+                if (!item.durable)
+                    this.detach(item, error);
+            throw error;
+        }
     }
     /**
      * @param {Queue} queue

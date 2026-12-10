@@ -23,8 +23,8 @@ type Attempt = {
     p: bigint;
 };
 interface Lane {
-    readonly attempt: Attempt;
-    readonly backoff: number;
+    attempt: Attempt;
+    backoff: number;
 }
 type Stopped = 'Fenced' | 'StorageUnavailable' | 'Closed';
 type OpenRefusal = {
@@ -50,7 +50,7 @@ type Connection = (Dormant & {
     tag: 'Ready';
     welcomedAt: number;
     version: bigint;
-    attempts: Readonly<Record<number, readonly (Lane | undefined)[]>>;
+    attempts: Map<number, Lane>;
 });
 type Loss = ({
     tag: 'ConnectDenied';

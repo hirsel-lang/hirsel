@@ -22,7 +22,7 @@ export type {LiveRoom, PeerId, RoomCodec, RoomFullReason, RoomHandlers, RoomPeer
 export {RoomPlayouts} from './room.js';
 export type {Access, CallOptions, Change, Frozen, RowChange, Subscription, SubscriptionCodec, SubscriptionControl} from './image.js';
 import {canReconnect, credential, current, laneOwed, ownsHttp, stableMs, type Phase} from './state.js';
-import {Frame as protocolFrame, initialState, pendingIntents, step, type SessionAction} from './kernel.js';
+import {Frame as protocolFrame, initialState, pendingIntents, openRefusal, type SessionAction} from './kernel.js';
 import type {IntentPhase, Open, PendingIntent} from './protocol/step.js';
 import {callHeader, CallWriter, SendWindow} from './credit.js';
 import {LinkProbe} from './round-trip.js';
@@ -46,13 +46,22 @@ export type {Done, Entry, Fault, Frame, Group, Part, Refusal, Room, RoomUpdate, 
 export type {Option, Codec} from './protocol/codec.js';
 export type {Outcome, SubscriptionEnd} from './outcome.js';
 import {buildCallFrame, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation,
-  recoverLanes, rejectLaneCall, settledRecord, storedAnswers, takeCalls, takeRecovery, type Binding, type Completion, type Lane, type QueuedCall, type Waiter} from './lanes.js';
+  recoverLanes, rejectLaneCall, settledRecord, storedAnswers, takeCalls, takeRecovery, TypedCall, type Binding, type Completion, type Lane, type QueuedCall, type Waiter} from './lanes.js';
 import {Session} from './session.js';
 import {credentialUsable, httpVerdict, recordHttpRefusal, sendHttp, type HttpAttempt, type HttpReply} from './delivery.js';
 export type {HttpReply} from './delivery.js';
 const futureSlackMs = 300000n;
 const gone: Outcome<Uint8Array> = {tag: 'Failed', value: {tag: 'Gone'}};
-const isError = (value: unknown) => value !== null && typeof value === 'object' && 'tag' in value && value.tag === 'Error';
+const noError = () => false;
+const ignore = () => {};
+const emptyBytes = new Uint8Array();
+const textEncoder = new TextEncoder();
+const httpDecoder = new TextDecoder();
+const readHttp = (bytes: Uint8Array) => JSON.parse(httpDecoder.decode(bytes)) as HttpReply;
+
+function refused<R>(intent: bigint, error: unknown): PendingCall<Outcome<R>> {
+  return Object.assign(Promise.reject<Outcome<R>>(error), {intent, domainError: noError});
+}
 
 export class Client extends Session implements EventTransport {
   private readonly callWriter = new CallWriter();
@@ -79,14 +88,14 @@ export class Client extends Session implements EventTransport {
         wants.push(copyWant(want)); kinds.push('transact');
       }
       const kernel = initialState({wants: wants.length, hasCredentialSource: options.credential !== undefined},
-        ['SessionMemory', 'Live', ...(options.storage.durability === 'crash' ? ['CrashDurable' as const] : [])], wants, undefined,
+        ['SessionMemory', 'Live', ...(options.storage.durability === 'crash' ? ['CrashDurable' as const] : [])], wants,
+        {place: textEncoder.encode(options.url), history: intentBytes(state.installation)},
         {bytes: BigInt(settings.queueBytes), work: BigInt(settings.queueIntents)});
       const bindingFor = indexBindings(kernel.findWant, kinds);
-      const refusal = step(kernel, {tag: 'Host', value: {tag: 'Open', value: config}}).refusal;
-      if (refusal.tag === 'Some') throw new ClientError(refusal.value.tag);
+      const refusal = openRefusal(kernel.capabilities, config);
+      if (refusal) throw new ClientError(refusal.tag);
       const {lanes, lost} = await loadLanes(options, bindingFor, leased, state, reset);
       const client = new this(options, state, wants, bindingFor, lanes, settings, kernel);
-      // The refusal check above ran the same pure step. This one is the session's first input.
       const opened = client.reduce({tag: 'Host', value: {tag: 'Open', value: config}});
       const {fates, changed} = await client.restore(state, leased);
       if (changed) await options.storage.write(state);
@@ -405,49 +414,36 @@ export class Client extends Session implements EventTransport {
 
   callHttp(want: Want, request: HttpRequest): Promise<Outcome<HttpReply>> & {readonly intent?: bigint} {
     if (!this.options.http || !validHttpRequest(request)) return Promise.reject(new ClientError('InvalidHttpRequest'));
-    return this.queueCall(want, new Uint8Array(), bytes => JSON.parse(new TextDecoder().decode(bytes)) as HttpReply,
+    return this.queueCall(want, emptyBytes, readHttp,
       undefined, {...request});
   }
   private queueCall<R>(want: Want, args: Uint8Array, decode: (bytes: Uint8Array) => R, options?: CallOptions,
     http?: HttpRequest): PendingCall<Outcome<R>> {
     const {signal, queue: key = ''} = options ?? {};
     const intent = this.intentPrefix | ++this.nextIntent;
-    const refuse = (error: unknown) => Object.assign(Promise.reject<Outcome<R>>(error), {intent, domainError: () => false});
     const binding = http ? undefined : this.bindingFor(want);
     // A transact call is a stored intent: it is accepted with or without a transport.
     const stored = binding?.kind === 'transact';
-    if (stored && options?.queue !== undefined && (typeof key !== 'string' || key === '' || new TextEncoder().encode(key).length > 64))
+    if (stored && options?.queue !== undefined && (typeof key !== 'string' || key === '' || textEncoder.encode(key).length > 64))
       throw new RangeError('SDK call option queue must be a string of 1 through 64 UTF-8 bytes');
-    if (signal?.aborted) return refuse(signal.reason);
+    if (signal?.aborted) return refused<R>(intent, signal.reason);
     if (stored ? this.state === 'Closed' || this.state === 'Fenced' || this.state === 'StorageUnavailable' : !credentialUsable(this.state))
-      return refuse(connectionError(this.phase, this.state));
-    if (!http && !binding) return refuse(new ClientError('UnknownWant'));
+      return refused<R>(intent, connectionError(this.phase, this.state));
+    if (!http && !binding) return refused<R>(intent, new ClientError('UnknownWant'));
     const deadlineMs = options?.deadlineMs ?? (stored || this.state === 'Ready' ? undefined : this.settings.deadlineMs);
     if (deadlineMs !== undefined && (!Number.isSafeInteger(deadlineMs) || deadlineMs < 0 || deadlineMs > 4294967295))
-      return refuse(new ClientError('InvalidDeadline'));
+      return refused<R>(intent, new ClientError('InvalidDeadline'));
     const entry = binding ? this.wants[binding.slot] : want;
     const wire = stored ? deadlineMs : deadlineMs ?? this.settings.deadlineMs;
     const host = this.reduce({tag: 'Host', value: {tag: 'Call', values: [intentBytes(intent), entry, args,
-      wire === undefined ? {tag: 'None'} : {tag: 'Some', value: wire}, stored ? intentBytes(this.queues.token(key)) : new Uint8Array()]}});
+      wire === undefined ? {tag: 'None'} : {tag: 'Some', value: wire}, stored ? intentBytes(this.queues.token(key)) : emptyBytes]}});
     if (host.refusal.tag === 'Some') {
       const code = host.refusal.value.tag === 'Capacity' ? 'CallQueueFull' : host.refusal.value.tag;
-      return refuse(new ClientError(code));
+      return refused<R>(intent, new ClientError(code));
     }
-    let complete!: (outcome: Outcome<R>) => void, reject!: (error: unknown) => void;
-    let decodedBytes: Uint8Array | undefined, value: R;
-    const answer = Object.assign(new Promise<Outcome<R>>((ok, fail) => { complete = ok; reject = fail; }),
-      {intent, domainError: () => isError(value)});
-    const read = (bytes: Uint8Array): R => {
-      if (decodedBytes !== bytes) { value = decode(bytes); decodedBytes = bytes; }
-      return value;
-    };
     const admitted = host.state.pending.get(intent)!;
-    const call: QueuedCall = {want: admitted.entry, args: admitted.arguments, binding, http, intent, order: admitted.order,
-      validate: http ? undefined : read, failed: stored ? bytes => isError(read(bytes)) : undefined,
-      resolve: outcome => {
-        try { complete(outcome.tag === 'Returned' ? {tag: 'Returned', value: read(outcome.value)} : outcome); }
-        catch (error) { reject(error); }
-      }, reject};
+    const call = new TypedCall(intent, admitted, binding, http, decode);
+    const answer = call.answer;
     this.inbox.seal();
     if (stored) {
       const receipt = this.queues.submit(call, key, host.state.order, deadlineMs, signal);
@@ -574,10 +570,10 @@ export class Client extends Session implements EventTransport {
   protected schedulePump(): void {
     if (this.pumpQueued) return;
     this.pumpQueued = true;
-    afterTurn(() => {
-      void this.enqueue(() => { this.pumpQueued = false; return this.pump(); }).catch(() => {});
-    });
+    afterTurn(this.enqueuePump);
   }
+  private readonly enqueuePump = () => { void this.enqueue(this.runPump).catch(ignore); };
+  private readonly runPump = () => { this.pumpQueued = false; return this.pump(); };
   private async dispatch(take: readonly QueuedCall[], free: readonly (Lane | undefined)[], state?: Installation): Promise<Lane[] | undefined> {
     if (this.phase.tag !== 'Ready') return;
     for (const call of take) this.calls.delete(call);
@@ -634,7 +630,8 @@ export class Client extends Session implements EventTransport {
       }
       if (!current(this.phase, {epoch})) return;
       if (!lane.record.pending) continue;
-      await this.run({tag: 'PrepareCall', epoch, lane: lane.id});
+      const prepare = this.advance({tag: 'Phase', event: {tag: 'PrepareCall', epoch, lane: lane.id}});
+      if (prepare) await prepare;
       let record = lane.record;
       if (state && refresh(lane)) {
         const id = mintStream(now);
@@ -658,7 +655,8 @@ export class Client extends Session implements EventTransport {
       // Each send carries its own call's remaining time, so the place refuses or abandons it alone.
       const until = lane.call?.deadlineAt ?? this.queues.deadlineAt(lane.call);
       const left = until === undefined ? wire : Math.ceil(until - this.clock.now());
-      await this.run({tag: 'SendCall', epoch, lane: lane.id, delivery});
+      const send = this.advance({tag: 'Phase', event: {tag: 'SendCall', epoch, lane: lane.id, delivery}});
+      if (send) await send;
       if (!current(this.phase, {epoch})) continue;
       if (pending.http) this.startHttp(lane, pending.http, id, pending.p, record.caller!, epoch);
       else calls.push({stream: id, p: pending.p, slot: pending.slot,

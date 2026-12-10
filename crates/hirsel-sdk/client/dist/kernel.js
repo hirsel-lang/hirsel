@@ -1,3 +1,4 @@
+import { Fifo } from './fifo.js';
 /**
  * @import {FindWant} from './bindings.js'
  */
@@ -50,13 +51,86 @@ const valid = (/**
  */
 (budget) => budget.bytes >= 0n && budget.bytes <= maxU64 && budget.work >= 0n && budget.work <= maxU64);
 /**
- * @typedef {{ readonly unit: Publication; readonly cost: Budget }} Head
+ * @typedef {{ slotIndex?: number; readonly unit: Publication; readonly cost: Budget }} Head
  */
 /**
  * @typedef {{ readonly request: DriverRequest; readonly epoch: number }} Operation
  */
 /**
- * @typedef {{ readonly bindings: StepContext; readonly identity: Pick<Scope, 'place' | 'history'>; readonly capabilities: readonly Capability['tag'][]; readonly phase: Phase; readonly positionDomain?: Omit<StorePosition, 'version'>; readonly bookmark?: StorePosition; readonly queue: readonly Head[]; readonly held: ReadonlyMap<bigint, Budget>; readonly charged: Budget; readonly page: bigint; readonly operation: bigint; readonly operations: ReadonlyMap<bigint, Operation>; readonly attempt?: bigint; readonly lease?: bigint; readonly scope?: Scope; readonly streams: readonly StreamState[]; readonly open?: Open; readonly ended: boolean; readonly order: bigint; readonly wants: Want[]; readonly findWant: FindWant; readonly demand: WindowWant; readonly handles: ReadonlyMap<number, {id?: number; slot: number; args: Uint8Array}>; readonly nextWire: number; readonly pending: ReadonlyMap<bigint | string, PendingIntent>; readonly pendingBytes: bigint; readonly stored: Budget; readonly bounds: Budget; readonly latest?: StreamId }} KernelState
+ * @typedef {bigint | string} IntentKey
+ */
+// Protocol identities can be restored in any order. Keep live rows dense when a
+// middle intent settles and keep the external identity independent of its slot.
+class PendingTable {
+    slots = (/**
+     * @type {Map<IntentKey, number>}
+     */
+    (new Map()));
+    /**
+     * @type {PendingIntent[]}
+     */
+    rows = [];
+    /**
+     * @type {IntentKey[]}
+     */
+    keys = [];
+    /**
+     * @returns {number}
+     */
+    get size() { return this.rows.length; }
+    /**
+     * @returns {PendingIntent[]}
+     */
+    snapshot() { return Array.from(this.slots.values(), slot => this.rows[slot]); }
+    /**
+     * @param {IntentKey} key
+     * @returns {PendingIntent | undefined}
+     */
+    get(key) {
+        const slot = this.slots.get(key);
+        return slot === undefined ? undefined : this.rows[slot];
+    }
+    /**
+     * @param {IntentKey} key
+     * @param {PendingIntent} row
+     * @returns {void}
+     */
+    add(key, row) {
+        this.slots.set(key, this.rows.length);
+        this.rows.push(row);
+        this.keys.push(key);
+    }
+    /**
+     * @param {IntentKey} key
+     * @returns {PendingIntent | undefined}
+     */
+    remove(key) {
+        const slot = this.slots.get(key);
+        if (slot === undefined)
+            return;
+        const row = this.rows[slot], last = (/**
+         * @type {PendingIntent}
+         */
+        (this.rows.pop()));
+        const lastKey = (/**
+         * @type {IntentKey}
+         */
+        (this.keys.pop()));
+        this.slots.delete(key);
+        if (slot < this.rows.length) {
+            this.rows[slot] = last;
+            this.keys[slot] = lastKey;
+            this.slots.set(lastKey, slot);
+        }
+        return row;
+    }
+    /**
+     * @returns {void}
+     */
+    clear() { this.rows.length = this.keys.length = 0; this.slots.clear(); }
+}
+/**
+ * @typedef {{ readonly bindings: StepContext; readonly identity: Pick<Scope, 'place' | 'history'>; readonly capabilities: readonly Capability['tag'][]; phase: Phase; positionDomain?: Omit<StorePosition, 'version'>; bookmark?: StorePosition; readonly queue: Fifo<Head>; readonly held: Map<bigint, Budget>; charged: Budget; page: bigint; operation: bigint; readonly operations: Map<bigint, Operation>; attempt?: bigint; lease?: bigint; scope?: Scope; streams: readonly StreamState[]; open?: Open; ended: boolean; order: bigint; readonly wants: Want[]; readonly findWant: FindWant; demand: WindowWant; readonly handles: Map<number, {id?: number; slot: number; args: Uint8Array}>; nextWire: number; readonly pending: PendingTable; pendingBytes: bigint; stored: Budget; readonly bounds: Budget; latest?: StreamId }} KernelState
  */
 /**
  * @type {Budget}
@@ -71,10 +145,13 @@ export const defaultQueueBounds = { bytes: 8388608n, work: 1024n };
  * @returns {KernelState}
  */
 export function initialState(bindings, capabilities, wants = [], identity = { place: new Uint8Array(), history: new Uint8Array() }, bounds = defaultQueueBounds) {
-    return { bindings, identity, capabilities, phase: initialPhase, queue: [], held: new Map(), charged: zero,
+    return { bindings, identity, capabilities, phase: initialPhase, queue: (/**
+         * @type {Fifo<Head>}
+         */
+        (new Fifo())), held: new Map(), charged: zero,
         page: 0n, operation: 0n, operations: new Map(), ended: false,
         order: 0n, wants, findWant: indexWants(wants), demand: { calls: 0, byte_count: 0n, head_bytes: 0 },
-        handles: new Map(), nextWire: 0, pending: new Map(), pendingBytes: 0n, stored: zero, bounds, streams: [] };
+        handles: new Map(), nextWire: 0, pending: new PendingTable(), pendingBytes: 0n, stored: zero, bounds, streams: [] };
 }
 /**
  * @typedef {| StepInput
@@ -115,12 +192,16 @@ function result(state, actions = [], effects = [], pull = none, refusal = none, 
  */
 function advance(state, event) {
     const { phase, actions } = transition(state.phase, event, state.bindings);
-    const operations = phase.epoch === state.phase.epoch ? state.operations : new Map();
-    const attempt = phase.epoch === state.phase.epoch ? state.attempt : undefined;
-    const positionDomain = phase.epoch === state.phase.epoch ? state.positionDomain : undefined;
-    const bookmark = event.tag === 'PublishedVersion' && event.epoch === phase.epoch &&
-        phase.tag === 'Ready' && positionDomain ? { ...positionDomain, version: event.version } : state.bookmark;
-    state = { ...state, phase, operations, attempt, positionDomain, bookmark };
+    if (phase.epoch !== state.phase.epoch) {
+        state.operations.clear();
+        state.attempt = undefined;
+        state.positionDomain = undefined;
+    }
+    state.phase = phase;
+    if (event.tag === 'PublishedVersion' && event.epoch === phase.epoch && phase.tag === 'Ready' && state.positionDomain)
+        state.bookmark = { ...state.positionDomain, version: event.version };
+    if (!actions.length)
+        return result(state);
     /**
      * @type {StepEffect[]}
      */
@@ -142,14 +223,14 @@ function advance(state, event) {
                 request = { tag: 'Hangup' };
                 break;
             case 'ClearSubscriptions':
-                state = retireInstances(state);
+                retireInstances(state);
                 break;
             case 'RefreshCredential':
                 request = { tag: 'Credential' };
                 break;
             case 'BindWelcome': {
                 const [, , , , , , , , , , store, branch] = action.frame.values;
-                state = { ...state, positionDomain: { store, branch } };
+                state.positionDomain = { store, branch };
                 request = { tag: 'Storage', value: { tag: 'Acquire', value: { ...state.identity, principal: action.frame.values[0] } } };
                 break;
             }
@@ -163,7 +244,6 @@ function advance(state, event) {
             request = { tag: 'Send', value: { tag: 'Latest', value: state.latest } };
         if (request) {
             const next = issue(state, request);
-            state = next.state;
             effects.push(...next.effects);
             planned.push({ ...action, effect: next.effects[0] });
         }
@@ -181,11 +261,13 @@ function advance(state, event) {
 function issue(state, request) {
     if (state.operation === maxU64)
         throw new RangeError('Driver operation IDs exhausted');
-    const operation = state.operation + 1n, operations = new Map(state.operations);
-    const epoch = state.phase.epoch;
-    operations.set(operation, { request, epoch });
-    const attempt = request.tag === 'Connect' ? operation : request.tag === 'Hangup' ? undefined : state.attempt;
-    return result({ ...state, operation, operations, attempt }, [], [{ operation, request }]);
+    const operation = ++state.operation;
+    state.operations.set(operation, { request, epoch: state.phase.epoch });
+    if (request.tag === 'Connect')
+        state.attempt = operation;
+    if (request.tag === 'Hangup')
+        state.attempt = undefined;
+    return result(state, [], [{ operation, request }]);
 }
 /**
  * @param {KernelState} state
@@ -209,21 +291,23 @@ function finish(state, operation, completed) {
         !(request.tag === 'Storage' && request.value.tag === 'Acquire') &&
         completed.tag !== 'Done' && completed.tag !== 'Fenced' && completed.tag !== 'Failed')
         return result(state);
-    const operations = new Map(state.operations);
-    operations.delete(operation);
-    state = { ...state, operations };
+    state.operations.delete(operation);
     if (request.tag === 'Storage') {
         if (request.value.tag === 'Acquire' && completed.tag === 'Acquired') {
-            state = { ...state, lease: completed.values[0], scope: request.value.value, streams: completed.values[1].streams };
+            state.lease = completed.values[0];
+            state.scope = request.value.value;
+            state.streams = completed.values[1].streams;
         }
         else if (completed.tag === 'Done') {
             const storage = request.value;
             if (storage.tag === 'Persist' && storage.value.lease === state.lease)
-                state = { ...state, streams: storage.value.streams };
+                state.streams = storage.value.streams;
             if (storage.tag === 'Settle' && storage.values[0].lease === state.lease)
-                state = { ...state, streams: storage.values[0].streams };
-            if (storage.tag === 'Release' && storage.value === state.lease)
-                state = { ...state, lease: undefined, streams: [] };
+                state.streams = storage.values[0].streams;
+            if (storage.tag === 'Release' && storage.value === state.lease) {
+                state.lease = undefined;
+                state.streams = [];
+            }
         }
     }
     if (request.tag === 'Storage' && request.value.tag === 'Acquire' && state.phase.tag === 'Binding') {
@@ -343,7 +427,7 @@ const isStored = (/**
  * @param {boolean} includeArguments
  */
 export function pendingIntents(state, includeArguments) {
-    const intents = [...state.pending.values()].sort((a, b) => a.order < b.order ? -1 : a.order === b.order ? 0 : 1);
+    const intents = state.pending.snapshot().sort((a, b) => a.order < b.order ? -1 : a.order === b.order ? 0 : 1);
     return intents.map(({ arguments: bytes, ...record }) => {
         const safe = { intent: record.intent.slice(), queue: record.queue.slice(), order: record.order,
             entry: copyWant(record.entry), phase: structuredClone(record.phase) };
@@ -359,47 +443,45 @@ export function pendingIntents(state, includeArguments) {
  */
 function enqueueIntent(state, intent, bounded) {
     const key = intentKey(intent.intent);
-    if (!state.open || state.ended || state.pending.has(key))
+    if (!state.open || state.ended || state.pending.get(key))
         return result(state, [], [], none, some({ tag: 'Malformed' }));
     const order = intent.order > state.order ? intent.order : state.order;
-    const pending = new Map(state.pending).set(key, intent);
     if (isStored(intent)) {
         const stored = add(state.stored, { bytes: BigInt(intent.arguments.byteLength), work: 1n });
         if (bounded && !fits(stored, state.bounds)) {
             return result(state, [], [], none, some({ tag: 'Capacity', value: { required: stored, hard: state.bounds, owed: [] } }));
         }
-        return result({ ...state, order, pending, stored });
+        state.stored = stored;
     }
-    const { hard, reserve } = state.open;
-    const bytes = state.pendingBytes + intentBytes(intent), count = BigInt(pending.size) - state.stored.work;
-    if (bounded && (bytes > hard.bytes - reserve.bytes || count > hard.work - reserve.work)) {
-        /**
-         * @type {EndReason}
-         */
-        const reason = { tag: 'Capacity', value: { required: { bytes, work: count }, hard, owed: [] } };
-        return result(state, [], [], none, some(reason));
+    else {
+        const { hard, reserve } = state.open;
+        const bytes = state.pendingBytes + intentBytes(intent), count = BigInt(state.pending.size + 1) - state.stored.work;
+        if (bounded && (bytes > hard.bytes - reserve.bytes || count > hard.work - reserve.work)) {
+            /**
+             * @type {EndReason}
+             */
+            const reason = { tag: 'Capacity', value: { required: { bytes, work: count }, hard, owed: [] } };
+            return result(state, [], [], none, some(reason));
+        }
+        state.pendingBytes = bytes;
     }
-    return result({ ...state, order, pending, pendingBytes: bytes });
+    state.order = order;
+    state.pending.add(key, intent);
+    return result(state);
 }
 /**
  * @param {KernelState} state
- * @param {Iterable<bigint | string>} keys
- * @returns {KernelState}
+ * @param {IntentKey} key
+ * @returns {void}
  */
-function forget(state, keys) {
-    const pending = new Map(state.pending);
-    let { pendingBytes, stored } = state;
-    for (const key of keys) {
-        const intent = pending.get(key);
-        if (!intent)
-            continue;
-        pending.delete(key);
-        if (isStored(intent))
-            stored = subtract(stored, { bytes: BigInt(intent.arguments.byteLength), work: 1n });
-        else
-            pendingBytes -= intentBytes(intent);
-    }
-    return { ...state, pending, pendingBytes, stored };
+function forget(state, key) {
+    const intent = state.pending.remove(key);
+    if (!intent)
+        return;
+    if (isStored(intent))
+        state.stored = subtract(state.stored, { bytes: BigInt(intent.arguments.byteLength), work: 1n });
+    else
+        state.pendingBytes -= intentBytes(intent);
 }
 /**
  * @param {KernelState} state
@@ -419,7 +501,10 @@ function capacityEnd(state, required, owed) {
      * @type {Head}
      */
     const end = { unit: { tag: 'Ended', value: { reason, fates: [] } }, cost: reserve };
-    return result({ ...state, ended: true, queue: [...state.queue, end], charged: add(state.charged, reserve) }, [], [], none, some(reason));
+    state.ended = true;
+    state.queue.add(end);
+    state.charged = add(state.charged, reserve);
+    return result(state, [], [], none, some(reason));
 }
 // `Room` and `Latest` units carry no Fate.
 const fatesOf = (/**
@@ -442,8 +527,11 @@ function offer(state, { unit, frame, owed }) {
     const charged = add(state.charged, cost);
     if (!fits(charged, capacity))
         return result(state, [], [], some({ tag: 'NeedBudget', value: cost }));
-    return result({ ...state, queue: [...state.queue, { unit, cost }], charged,
-        latest: unit.tag === 'Latest' ? undefined : state.latest });
+    state.queue.add({ unit, cost });
+    state.charged = charged;
+    if (unit.tag === 'Latest')
+        state.latest = undefined;
+    return result(state);
 }
 /**
  * @param {KernelState} state
@@ -451,31 +539,30 @@ function offer(state, { unit, frame, owed }) {
  * @returns {Transition}
  */
 function pull(state, budget) {
-    const [head, ...queue] = state.queue;
+    const head = state.queue.first;
     if (!head)
         return result(state, [], [], some({ tag: 'Empty' }));
     if (!fits(head.cost, budget))
         return result(state, [], [], some({ tag: 'NeedBudget', value: head.cost }));
     if (state.page === maxU64)
         throw new RangeError('Page IDs exhausted');
-    const id = state.page + 1n, held = new Map(state.held).set(id, head.cost);
-    // The publication of a Fate retires its intent, or leaves it `Retained` (CLIENT-SPEC §6).
-    const settled = fatesOf(head.unit).map(fate => intentKey(fate.intent))
-        .filter(key => state.pending.get(key)?.phase.tag !== 'Retained');
-    return result({ ...forget(state, settled), page: id, queue, held }, [], [], some({ tag: 'Page', value: { id, unit: head.unit } }));
+    const id = ++state.page;
+    state.queue.delete(head);
+    state.held.set(id, head.cost);
+    for (const fate of fatesOf(head.unit)) {
+        const key = intentKey(fate.intent);
+        if (state.pending.get(key)?.phase.tag !== 'Retained')
+            forget(state, key);
+    }
+    return result(state, [], [], some({ tag: 'Page', value: { id, unit: head.unit } }));
 }
 /**
  * @param {KernelState} state
- * @returns {KernelState}
+ * @returns {void}
  */
 function retireInstances(state) {
-    const handles = (/**
-     * @type {Map<number, { slot: number; args: Uint8Array; }>}
-     */
-    (new Map()));
-    for (const [handle, { slot, args }] of state.handles)
-        handles.set(handle, { slot, args });
-    return { ...state, handles };
+    for (const handle of state.handles.values())
+        handle.id = undefined;
 }
 /**
  * @param {KernelState} state
@@ -490,16 +577,32 @@ function subscribe(state, handle, want, args) {
         return result(state, [], [], none, some({ tag: 'Malformed' }));
     if (prior?.id !== undefined)
         return result(state);
-    const handles = new Map(state.handles);
     const record = prior ?? { slot, args: args.slice() };
-    if (state.phase.tag !== 'Ready')
-        return result({ ...state, handles: handles.set(handle, record) });
+    if (state.phase.tag !== 'Ready') {
+        state.handles.set(handle, record);
+        return result(state);
+    }
     if (state.nextWire > 0xffffffff)
         return result(state, [], [], none, some({ tag: 'Malformed' }));
-    const wire = state.nextWire;
-    return issue({ ...state, handles: handles.set(handle, { ...record, id: wire }), nextWire: wire + 1 }, { tag: 'Send', value: { tag: 'Subscribe', values: [wire, slot, record.args, none, none, none] } });
+    const wire = state.nextWire++;
+    state.handles.set(handle, { ...record, id: wire });
+    return issue(state, { tag: 'Send', value: { tag: 'Subscribe', values: [wire, slot, record.args, none, none, none] } });
 }
-/** Pure transition. Operations and held pages belong to one session. */
+/**
+ * @param {KernelState['capabilities']} capabilities
+ * @param {Open} arg1
+ * @returns {EndReason | undefined}
+ */
+export function openRefusal(capabilities, { required, hard, reserve }) {
+    const missing = required.find(({ tag }) => !capabilities.includes(tag));
+    if (missing)
+        return { tag: 'CapabilityUnavailable', value: missing };
+    if (!valid(hard) || !valid(reserve) || !fits(reserve, hard) ||
+        reserve.work === 0n || hard.work === reserve.work || hard.bytes <= reserve.bytes) {
+        return { tag: 'Malformed' };
+    }
+}
+/** Advance the owned session in place. Effects and publications outlive the step. */
 /**
  * @param {KernelState} state
  * @param {KernelEvent} input
@@ -509,21 +612,33 @@ export function step(state, input) {
     switch (input.tag) {
         case 'Phase': return advance(state, input.event);
         case 'Request': return issue(state, input.request);
-        case 'Demand': return result({ ...state, demand: input.value });
-        case 'RetireInstances': return result(retireInstances(state));
+        case 'Demand':
+            state.demand = input.value;
+            return result(state);
+        case 'RetireInstances':
+            retireInstances(state);
+            return result(state);
         case 'Offer': return offer(state, input);
         case 'Overflow': return capacityEnd(state, input.required, input.owed);
         case 'Restore': return enqueueIntent(state, input.intent, false);
-        case 'Forget': return result(input.intents ? forget(state, input.intents)
-            : { ...state, pending: new Map(), pendingBytes: 0n, stored: zero });
-        case 'IntentPhases': {
-            const pending = new Map(state.pending);
-            for (const { intent, phase } of input.updates) {
-                const prior = pending.get(intent);
-                if (prior)
-                    pending.set(intent, { ...prior, phase });
+        case 'Forget': {
+            if (input.intents)
+                for (const key of input.intents)
+                    forget(state, key);
+            else {
+                state.pending.clear();
+                state.pendingBytes = 0n;
+                state.stored = zero;
             }
-            return result({ ...state, pending });
+            return result(state);
+        }
+        case 'IntentPhases': {
+            for (const { intent, phase } of input.updates) {
+                const row = state.pending.get(intent);
+                if (row)
+                    row.phase = phase;
+            }
+            return result(state);
         }
         case 'Completed': return finish(state, ...input.values);
         case 'LeaseLost':
@@ -542,17 +657,13 @@ export function step(state, input) {
             const command = input.value;
             switch (command.tag) {
                 case 'Open': {
-                    const { required, hard, reserve } = command.value;
                     if (state.open)
                         return result(state);
-                    const missing = required.find(({ tag }) => !state.capabilities.includes(tag));
-                    if (missing)
-                        return result(state, [], [], none, some({ tag: 'CapabilityUnavailable', value: missing }));
-                    if (!valid(hard) || !valid(reserve) || !fits(reserve, hard) ||
-                        reserve.work === 0n || hard.work === reserve.work || hard.bytes <= reserve.bytes) {
-                        return result(state, [], [], none, some({ tag: 'Malformed' }));
-                    }
-                    return advance({ ...state, open: command.value }, { tag: 'Start' });
+                    const refusal = openRefusal(state.capabilities, command.value);
+                    if (refusal)
+                        return result(state, [], [], none, some(refusal));
+                    state.open = command.value;
+                    return advance(state, { tag: 'Start' });
                 }
                 case 'Call': {
                     const [intent, entry, args, , queue] = command.values;
@@ -565,24 +676,25 @@ export function step(state, input) {
                 }
                 case 'Acknowledge': {
                     const key = intentKey(command.value);
-                    return state.pending.get(key)?.phase.tag === 'Retained' ? result(forget(state, [key]))
-                        : result(state, [], [], none, some({ tag: 'Malformed' }));
+                    if (state.pending.get(key)?.phase.tag !== 'Retained')
+                        return result(state, [], [], none, some({ tag: 'Malformed' }));
+                    forget(state, key);
+                    return result(state);
                 }
                 case 'Latest': {
                     // One ask is outstanding at a time, as the Runner allows one per session.
                     if (state.latest)
                         return result(state, [], [], none, some({ tag: 'Malformed' }));
-                    const next = { ...state, latest: command.value };
-                    return state.phase.tag === 'Ready' ? issue(next, { tag: 'Send', value: { tag: 'Latest', value: command.value } })
-                        : result(next);
+                    state.latest = command.value;
+                    return state.phase.tag === 'Ready' ? issue(state, { tag: 'Send', value: { tag: 'Latest', value: command.value } })
+                        : result(state);
                 }
                 case 'Subscribe': return subscribe(state, ...command.values);
                 case 'Unsubscribe': {
-                    const prior = state.handles.get(command.value), handles = new Map(state.handles);
-                    handles.delete(command.value);
-                    const next = { ...state, handles };
-                    return prior?.id === undefined || state.phase.tag !== 'Ready' ? result(next)
-                        : issue(next, { tag: 'Send', value: { tag: 'Unsubscribe', value: prior.id } });
+                    const prior = state.handles.get(command.value);
+                    state.handles.delete(command.value);
+                    return prior?.id === undefined || state.phase.tag !== 'Ready' ? result(state)
+                        : issue(state, { tag: 'Send', value: { tag: 'Unsubscribe', value: prior.id } });
                 }
                 case 'Set':
                 case 'Send': {
@@ -602,9 +714,9 @@ export function step(state, input) {
                     const cost = state.held.get(command.value);
                     if (!cost)
                         return result(state);
-                    const held = new Map(state.held);
-                    held.delete(command.value);
-                    return result({ ...state, held, charged: subtract(state.charged, cost) });
+                    state.held.delete(command.value);
+                    state.charged = subtract(state.charged, cost);
+                    return result(state);
                 }
             }
         }

@@ -33,7 +33,7 @@ export declare abstract class Session {
     protected readonly streams: Map<string, Lane>;
     protected readonly httpPending: HttpWaiters;
     protected nextLane: number;
-    protected kernel: KernelState;
+    protected readonly kernel: KernelState;
     protected get phase(): Phase;
     protected socket?: Socket;
     protected probe?: import('./round-trip.js').LinkProbe;
@@ -81,6 +81,7 @@ export declare abstract class Session {
     protected installationLock<T>(fn: () => Promise<T>): Promise<T>;
     /** Every kernel input passes through here. The Tap build overrides it; this build has no other seam. */
     protected reduce(input: KernelEvent): Transition;
+    protected advance(input: KernelEvent): Promise<void> | undefined;
     protected apply(input: KernelEvent): Promise<void>;
     protected run(event: Event): Promise<void>;
     protected effect(request: DriverRequest): StepEffect;

@@ -64,10 +64,13 @@ export declare class Queues {
     private readonly held;
     private readonly byKey;
     private readonly byIntent;
+    private submitting?;
     readonly deadlines: Deadlines;
     constructor(host: Host);
     token(key: string): bigint;
     submit(call: QueuedCall, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void>;
+    sealSubmissions(): void;
+    private store;
     private lease;
     private watch;
     adopt(state: Installation, leased: ReadonlySet<string>): Promise<Adopted>;

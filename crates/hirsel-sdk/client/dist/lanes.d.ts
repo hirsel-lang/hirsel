@@ -7,7 +7,8 @@ import { type HttpRequest, type Installation, type Lease, type Pending, type Sto
 import { type SendWindow } from './credit.js';
 import type { CallItem, Done, Frame, LocalDone, LocalItem, Want, WindowWant } from './protocol/frame.js';
 import type { Outcome } from './outcome.js';
-import type { RecoveryIdentity, Scope } from './protocol/step.js';
+import type { PendingCall } from './publication.js';
+import type { PendingIntent, RecoveryIdentity, Scope } from './protocol/step.js';
 import { type Phase } from './state.js';
 export interface Waiter {
     resolve: (outcome: Outcome<Uint8Array>) => void;
@@ -32,6 +33,25 @@ export interface QueuedCall extends Waiter {
     alarmIndex?: number;
     queue?: string;
     failed?: (bytes: Uint8Array) => boolean;
+}
+export declare class TypedCall<R> implements QueuedCall {
+    readonly intent: bigint;
+    readonly binding: Binding | undefined;
+    readonly http: HttpRequest | undefined;
+    private readonly decode;
+    readonly want: Want;
+    readonly args: Uint8Array;
+    readonly order: bigint;
+    readonly answer: PendingCall<Outcome<R>>;
+    private accept;
+    reject: (error: unknown) => void;
+    private bytes?;
+    private readonly decoded;
+    constructor(intent: bigint, row: PendingIntent, binding: Binding | undefined, http: HttpRequest | undefined, decode: (bytes: Uint8Array) => R);
+    private read;
+    validate(bytes: Uint8Array): void;
+    failed(bytes: Uint8Array): boolean;
+    resolve(outcome: Outcome<Uint8Array>): void;
 }
 export interface Lane {
     readonly id: number;
