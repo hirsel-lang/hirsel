@@ -2713,7 +2713,7 @@ Within each run the frames fill packs in emission order. A frame that would take
 - **The lease.** At step 2 the writer takes the set of leased packs and, when an export lease is live (§3.5a), the lease's segment interval [first, ∞) (catch-up copies the journal written after the lease, so the lease keeps every segment from its first).
 - **Segments removed.** The covered interval is [min(d, old `first_live`), new `first_live`). The removal plan takes that interval minus [a, b], as at most two ranges, each a pair of u64s, and removes both `j-<seq>` and `j-<seq>.end` for every seq in a range. A seq in [a, b] keeps both.
 - **Packs removed.** The plan also removes the retired seqs that no lease holds. These are the cut's removals, the carried set included; the carried set lives in the writer's memory, never in the MANIFEST.
-- **`prev_first`.** `prev_first` is min(d, old `first_live`). A reopen removes the deferred segments after a crash.
+- **`prev_first`.** `prev_first` is min(d, old `first_live`). On writable reopen, AP21 removes obsolete journal names below the mirrored MANIFEST's `first_live`, including names deferred across older cuts.
 - **After step 6:**
   - d becomes the lowest kept seq of the covered interval, or none when no seq was kept;
   - the carried set becomes the retired seqs the plan skipped.

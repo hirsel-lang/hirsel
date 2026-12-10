@@ -1,0 +1,127 @@
+fn retirement_put(mut db: Db, rows: Table[u64, u64], key: u64) -> Result[(), Error] waits {
+    let written = run(
+        mut db,
+        None,
+        (copy_env(rows), copy_env(key)),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, env.1, env.1 + 100)
+        },
+    )?
+    let Committed(done) = written else {
+        fail("journal retirement fixture refused a row")
+    }
+    durable(mut db, done.ticket)
+}
+
+fn retirement_fixture(mut db: Db, d: Dir) -> Result[(Table[u64, u64], u64, u64), Error] waits {
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let oldest = file_seq(db)
+    let pack_bytes = disk_state(db).options.pack_bytes
+    let limit = cut_output_bytes(pack_bytes, db.limits)
+    for key in 0u64 .. 4 {
+        retirement_put(mut db, rows, key)?
+        // Stop each tended cut after Install, before any Remove quantum.
+        let flight = pin_cut(mut db, NoHolderChange, None, pack_bytes, limit)?
+        db.tend.flight = Some(take flight)
+        let mut emitted: Option[Map[u64, page_layout.LocatedFrame]] = None
+        if let None = finish_cut_flight(mut db, seal_page_manifest_file, mut emitted)? {
+            fail("journal retirement fixture failed to install a cut")
+        }
+    }
+    // This row is in the protected journal suffix, above the checkpoint.
+    retirement_put(mut db, rows, 4)?
+    let (_, installed) = read_page_manifest_file(d)?
+    if oldest + 4 != installed.first_live || oldest + 3 != installed.prev_first {
+        fail("journal retirement fixture did not advance beyond the old removal span")
+    }
+    retirement_check_files(d, oldest, installed.first_live + 1, true)?
+    Ok((rows, oldest, installed.first_live))
+}
+
+fn retirement_check_files(d: Dir, start: u64, stop: u64, present: bool) -> Result[(), Error] waits {
+    for seq in start .. stop {
+        for suffix in ["", ".end"] {
+            let path = failure_result_from_rep(manifest.journal_path(seq, suffix))?
+            match host.stat(d, path) {
+                Ok(_) if present => (),
+                Error(NotFound) if !present => (),
+                Ok(_) => fail("retired journal file survived reopen: \(path)"),
+                Error(NotFound) => fail("protected journal file was removed: \(path)"),
+                Error(e) => return Error(Io(e)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn retirement_check_reopen(
+    db: Db,
+    d: Dir,
+    rows: Table[u64, u64],
+    floor: u64,
+) -> Result[(), Error] waits {
+    let head = snapshot(db)
+    let reading = reader(db)?
+    for key in 0u64 .. 5 {
+        if get(reading, head, rows, key)? != Some(key + 100) {
+            fail("journal retirement changed the recovered rows")
+        }
+    }
+    retirement_check_files(d, floor, floor + 1, true)?
+    retirement_check_files(d, 1, floor, false)
+}
+
+@test
+fn journal_retirement_close_reopen(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = journal_crash_options()
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let (rows, _, floor) = retirement_fixture(mut db, dir)?
+    close(take db)?
+    let untouched = ["j-01", "j-1.end.tmp", "j-18446744073709551616", "j-18446744073709551615.end"]
+    for path in untouched {
+        failure_result_from_rep(manifest.disk_write_synced(dir, path, list.new()))?
+    }
+    options.create = false
+    let reopened = open_funded(tasks, dir, c, r, options)?
+    for path in untouched {
+        let _ = host.stat(dir, path) ?=> Io
+    }
+    retirement_check_reopen(reopened, dir, rows, floor)?
+    close(take reopened)
+}
+
+@test
+fn journal_retirement_crash_reopen(c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let room = 8388608u64
+    let (root, server) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(30637), room)
+    let dir = csim_publication_set_up(root, "store")?
+    let mut options = journal_crash_options()
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let (rows, oldest, floor) = retirement_fixture(mut db, dir)?
+    // W2 can persist one unlink of a pair and leave the other. Exercise both
+    // shapes plus whole pairs outside the last manifest's removal span.
+    let segment = failure_result_from_rep(manifest.journal_path(oldest, ""))?
+    let end = failure_result_from_rep(manifest.journal_path(oldest + 1, ".end"))?
+    host.remove(dir, segment) ?=> Io
+    host.remove(dir, end) ?=> Io
+    host.sync_dir(dir) ?=> Io
+    drop(take db)
+    let mut image = sim_disk_unmount(take root, take server)
+    let mut cut = std.sim.world.plan(30638)
+    std.sim.fs.crash(mut image, mut cut)
+    let (after, restarted) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(30639), room)
+    let dir = host.open_dir(after, "store") ?=> Io
+    options.create = false
+    let reopened = open_funded(tasks, dir, c, r, options)?
+    retirement_check_reopen(reopened, dir, rows, floor)?
+    close(take reopened)?
+    let _ = sim_disk_unmount(take after, take restarted)
+    Ok(())
+}

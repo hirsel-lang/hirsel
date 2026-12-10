@@ -1397,18 +1397,26 @@ pub type ValidatedPageManifest {
     allow_tiered: bool
 }
 
-fn parse_pack_filename(raw: Bytes, from: u64, end: u64) -> Option[(u64, bool)] {
+fn parse_cleanup_filename(raw: Bytes, from: u64, end: u64) -> Option[(bool, u64, bool)] {
     let total = end - from
-    // Minimum canonical pack filename is "p-1" (3 bytes).
-    if total < 3 || raw[from] != 112u8 || raw[from + 1] != 45u8 {
+    if total < 3 || raw[from + 1] != 45u8 {
         return None
     }
-    let temporary = total >= 7
+    let journal = match raw[from] {
+        106u8 => true, // j-
+        112u8 => false, // p-
+        _ => return None,
+    }
+    let suffixed = total >= 7
         && raw[end - 4] == 46u8
-        && raw[end - 3] == 116u8
-        && raw[end - 2] == 109u8
-        && raw[end - 1] == 112u8
-    let digits_end = if temporary {
+        && (
+            if journal {
+                raw[end - 3] == 101u8 && raw[end - 2] == 110u8 && raw[end - 1] == 100u8 // end
+            } else {
+                raw[end - 3] == 116u8 && raw[end - 2] == 109u8 && raw[end - 1] == 112u8 // tmp
+            }
+        )
+    let digits_end = if suffixed {
         end - 4
     } else {
         end
@@ -1417,7 +1425,7 @@ fn parse_pack_filename(raw: Bytes, from: u64, end: u64) -> Option[(u64, bool)] {
     if digits_end <= digits_start || digits_end - digits_start > 20 {
         return None
     }
-    // Canonical u64 >= 1: first digit is '1'..'9' (no leading zeros, no p-0).
+    // Canonical u64 >= 1: first digit is '1'..'9'.
     let first = raw[digits_start]
     if first < 49u8 || first > 57u8 {
         return None
@@ -1437,7 +1445,7 @@ fn parse_pack_filename(raw: Bytes, from: u64, end: u64) -> Option[(u64, bool)] {
         }
         seq = advanced
     }
-    Some((seq, temporary))
+    Some((journal, seq, suffixed))
 }
 
 pub fn cleanup_dead_packs_keeping(
@@ -1446,21 +1454,22 @@ pub fn cleanup_dead_packs_keeping(
     extra_protected: Option[View[Map[u64, ()]]],
     mut name: String,
 ) -> Result[(), types.Failure] waits {
-    let _ = cleanup_dead_packs_keeping_counted(d, inventory, extra_protected, mut name)?
+    let _ = cleanup_directory_files_counted(d, inventory, extra_protected, 1, mut name)?
     Ok(())
 }
 
-pub fn cleanup_dead_packs_keeping_counted(
+pub fn cleanup_directory_files_counted(
     d: Dir,
     inventory: Map[u64, pages.PagePack],
     extra_protected: Option[View[Map[u64, ()]]],
+    journal_floor: u64,
     mut name: String,
 ) -> Result[u64, types.Failure] waits {
     let (
         take buf_init,
         take batch_init,
     ) = disk_allocation(
-        fn() -> Result[(Bytes, List[(u64, bool)]), types.Failure] {
+        fn() -> Result[(Bytes, List[(bool, u64, bool)]), types.Failure] {
             Ok((list.with_capacity(host.ENTRY_RECORD_BYTES), list.with_capacity(64)))
         },
     )?
@@ -1490,17 +1499,21 @@ pub fn cleanup_dead_packs_keeping_counted(
                 if kind == 1u8 || kind == 2u8 {
                     continue
                 }
-                if let Some((seq, temporary)) = parse_pack_filename(buf, from, offset) {
-                    let protected = !temporary
-                        && (
-                            map.contains(inventory, seq)
-                                || match extra_protected {
-                                    Some(held) => map.contains(held, seq),
-                                    None => false,
-                                }
-                        )
+                if let Some((journal, seq, suffixed)) = parse_cleanup_filename(buf, from, offset) {
+                    let protected = if journal {
+                        seq >= journal_floor
+                    } else {
+                        !suffixed
+                            && (
+                                map.contains(inventory, seq)
+                                    || match extra_protected {
+                                        Some(held) => map.contains(held, seq),
+                                        None => false,
+                                    }
+                            )
+                    }
                     if !protected {
-                        list.push(mut batch, (seq, temporary))
+                        list.push(mut batch, (journal, seq, suffixed))
                         if list.len(batch) == 64 {
                             full = true
                             break
@@ -1516,21 +1529,20 @@ pub fn cleanup_dead_packs_keeping_counted(
         if list.len(batch) == 0 {
             break
         }
-        list.sort(
-            mut batch,
-            fn(a: (u64, bool), b: (u64, bool)) -> Order {
-                match order.compare(a.0, b.0) {
-                    Equal => order.compare(a.1, b.1),
-                    other => other,
-                }
-            },
-        )
+        list.sort_ordered(mut batch)
         let mut removed_any = false
-        for (seq, temporary) in batch {
+        for (journal, seq, suffixed) in batch {
             string.truncate(mut name, 0)
-            string.push(mut name, "p-\(seq)")
-            if temporary {
-                string.push(mut name, ".tmp")
+            if journal {
+                string.push(mut name, "j-\(seq)")
+                if suffixed {
+                    string.push(mut name, ".end")
+                }
+            } else {
+                string.push(mut name, "p-\(seq)")
+                if suffixed {
+                    string.push(mut name, ".tmp")
+                }
             }
             if disk_remove_optional(d, name)? {
                 removed_any = true
