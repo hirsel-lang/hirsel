@@ -72,10 +72,17 @@ impl Dfn<'_, '_> {
                     && needs_drop(self.module(), self.input.recipes, t)
                 {
                     if self.plan.classes.hook_drops.contains(&(self.f, self.at)) {
-                        return refuse("a seq.truncate of rows whose drop can reach a hook");
+                        let element = crate::core::compute::drop::cut_element(
+                            self.module(),
+                            &self.plan.classes,
+                            t,
+                        );
+                        let data = self.data(&at);
+                        self.hook_cut(element, data, (to, old), t, fail);
+                    } else {
+                        let stride = self.seq_stride(carrier);
+                        self.cut(&at, &to, &old, stride, t, fail);
                     }
-                    let stride = self.seq_stride(carrier);
-                    self.cut(&at, &to, &old, stride, t, fail);
                 }
             }
             Inst::Exchange { a, b } => {

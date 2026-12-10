@@ -25,12 +25,15 @@ const FRAME: Local = Local::Named("frame");
 pub(in crate::core::compute) const ENTRY_STRIDE: u64 = (compute_rt::FRAME_HEADER
     + compute_rt::FRAME_CELL * compute_rt::ENTRY_CELLS.len() as u64)
     .next_multiple_of(compute_rt::FRAME_ALIGN);
-/// The drop step's transfer: its header and the first item's three cells.
-const DROP_TRANSFER: u64 = compute_rt::FRAME_HEADER + 3 * compute_rt::FRAME_CELL;
-const DROP_CELLS: [u64; 3] = [
-    compute_rt::FRAME_HEADER,
-    compute_rt::FRAME_HEADER + compute_rt::FRAME_CELL,
-    compute_rt::FRAME_HEADER + 2 * compute_rt::FRAME_CELL,
+/// The drop step's transfer: its header and the first item's cells.
+const DROP_TRANSFER: u64 =
+    compute_rt::FRAME_HEADER + compute_rt::DROP_FRAME_CELLS * compute_rt::FRAME_CELL;
+const DROP_CELLS: [u64; compute_rt::DROP_FRAME_CELLS as usize] = [
+    compute_rt::FRAME_HEADER + compute_rt::DROP_FRAME_KIND * compute_rt::FRAME_CELL,
+    compute_rt::FRAME_HEADER + compute_rt::DROP_FRAME_AUX * compute_rt::FRAME_CELL,
+    compute_rt::FRAME_HEADER + compute_rt::DROP_FRAME_AT * compute_rt::FRAME_CELL,
+    compute_rt::FRAME_HEADER + compute_rt::DROP_FRAME_INDEX * compute_rt::FRAME_CELL,
+    compute_rt::FRAME_HEADER + compute_rt::DROP_FRAME_LIMIT * compute_rt::FRAME_CELL,
 ];
 
 /// The bytes a value of type `t` takes in a frame (W4.1): a word, or a
@@ -248,7 +251,9 @@ impl Dfn<'_, '_> {
                     _ => false,
                 }
             }
-            Inst::Drop { .. } | Inst::Release { .. } => classes.hook_drops.contains(&(self.f, i)),
+            Inst::Drop { .. } | Inst::Release { .. } | Inst::SeqTruncate { .. } => {
+                classes.hook_drops.contains(&(self.f, i))
+            }
             _ => false,
         }
     }
@@ -714,6 +719,52 @@ impl Dfn<'_, '_> {
     /// W6.2: a drop or release whose type can reach a hook runs in the drop
     /// step, whose return resumes here with the hooks' failure merged.
     pub(super) fn hook_drop(&mut self, inst: &Inst) {
+        match *inst {
+            Inst::Drop { address, ty, fail } => {
+                let at = self.addr(address);
+                self.drop_step("TYPED", u64::from(ty.0), at, (int(0), int(0)));
+                if !self.input.failures.drop_is_mechanical(ty) {
+                    self.failed_test(fail);
+                }
+            }
+            Inst::Release { node, ty, .. } => {
+                let at = self.pointer(node);
+                self.drop_step("RELEASE_NODE", u64::from(ty.0), at, (int(0), int(0)));
+            }
+            _ => unreachable!(
+                "the dispatcher selected only a frame-storage or frame-charge instruction"
+            ),
+        }
+    }
+
+    /// W6.2: a `seq.truncate` whose rows can reach a hook cuts elements
+    /// `[to, old)` of the data at `data` in the drop step, as one range item of
+    /// drop function `element` (ascending, FAIL-12); the step's return resumes
+    /// here with every element's failure merged. A cut of nothing transfers
+    /// nothing, since a range item's limit is never 0.
+    pub(super) fn hook_cut(
+        &mut self,
+        element: u64,
+        data: Value,
+        (to, old): (Value, Value),
+        t: TypeId,
+        fail: Option<BlockId>,
+    ) {
+        let more = self.cmp(Predicate::Ult, &Type::I64, &to, &old);
+        let (cut, done) = (self.label("hook_cut"), self.label("hook_cut_done"));
+        self.cond(&more, cut, done);
+        self.block(cut);
+        self.drop_step("TYPED", element, data, (to, old));
+        if !self.input.failures.drop_is_mechanical(t) {
+            self.failed_test(fail);
+        }
+        self.br(done);
+        self.block(done);
+    }
+
+    /// Transfers to the drop step with its first item (`kind`, `aux`, `at`,
+    /// `index`, `limit`).
+    fn drop_step(&mut self, kind: &str, aux: u64, at: Value, (index, limit): (Value, Value)) {
         let step = "hirsel_rt_drop_step";
         self.code
             .unit
@@ -721,38 +772,18 @@ impl Dfn<'_, '_> {
             .entry(step.to_owned())
             .or_insert_with(|| rt_signature(step));
         let resume = self.cast(Cast::PtrToInt, &Type::Ptr, &Value::global(step), &Type::I32);
-        let kind = |name: &str| {
-            compute_rt::DROP_KINDS
-                .iter()
-                .position(|k| *k == name)
-                .unwrap() as u64
-        };
-        match *inst {
-            Inst::Drop { address, ty, fail } => {
-                let at = self.addr(address);
-                let words = [
-                    (int(kind("TYPED")), Type::I64),
-                    (int(ty.0), Type::I64),
-                    (at, Type::I64),
-                ];
-                self.transfer(&resume, &words, &DROP_CELLS);
-                if !self.input.failures.drop_is_mechanical(ty) {
-                    self.failed_test(fail);
-                }
-            }
-            Inst::Release { node, ty, .. } => {
-                let at = self.pointer(node);
-                let words = [
-                    (int(kind("RELEASE_NODE")), Type::I64),
-                    (int(ty.0), Type::I64),
-                    (at, Type::I64),
-                ];
-                self.transfer(&resume, &words, &DROP_CELLS);
-            }
-            _ => unreachable!(
-                "the dispatcher selected only a frame-storage or frame-charge instruction"
-            ),
-        }
+        let kind = compute_rt::DROP_KINDS
+            .iter()
+            .position(|k| *k == kind)
+            .unwrap() as u64;
+        let words = [
+            (int(kind), Type::I64),
+            (int(aux), Type::I64),
+            (at, Type::I64),
+            (index, Type::I64),
+            (limit, Type::I64),
+        ];
+        self.transfer(&resume, &words, &DROP_CELLS);
     }
 
     /// FAIL-17 in a step function: a frame past the stack limit is refused with

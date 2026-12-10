@@ -339,16 +339,20 @@ pub const DROP_KINDS: &[&str] = &[
     "PACKET_GRANT",
 ];
 
-/// The drop step's frame (W6.2): the header, then the first item as three cells
-/// the caller writes, then the runtime's own state and the inline items. A hook's
-/// frame follows at `DROP_FRAME_STRIDE` with its argument in cell 0.
+/// The drop step's frame (W6.2): the header, then the first item as five cells
+/// the caller writes (a range's `index` and `limit` last, both 0 for one value),
+/// then the runtime's own state and the inline items. A hook's frame follows at
+/// `DROP_FRAME_STRIDE` with its argument in cell 0.
 pub const DROP_FRAME_KIND: u64 = 0;
 pub const DROP_FRAME_AUX: u64 = 1;
 pub const DROP_FRAME_AT: u64 = 2;
+pub const DROP_FRAME_INDEX: u64 = 3;
+pub const DROP_FRAME_LIMIT: u64 = 4;
+pub const DROP_FRAME_CELLS: u64 = 5;
 pub const DROP_ITEM_BYTES: u64 = 32;
 pub const DROP_INLINE_ITEMS: u64 = 16;
 pub const DROP_FRAME_BYTES: u64 =
-    FRAME_HEADER + 3 * FRAME_CELL + 24 + DROP_INLINE_ITEMS * DROP_ITEM_BYTES;
+    FRAME_HEADER + DROP_FRAME_CELLS * FRAME_CELL + 24 + DROP_INLINE_ITEMS * DROP_ITEM_BYTES;
 pub const DROP_FRAME_STRIDE: u64 = DROP_FRAME_BYTES.next_multiple_of(FRAME_ALIGN);
 /// An `own fn` carrier: the code word, then the environment's address.
 pub const OWN_FN_ENV: u64 = crate::PhysicalLayout::Wasm32.pointer_bytes();
@@ -387,6 +391,9 @@ pub fn layout() -> Vec<(String, u64)> {
         ("DROP_FRAME_KIND", DROP_FRAME_KIND),
         ("DROP_FRAME_AUX", DROP_FRAME_AUX),
         ("DROP_FRAME_AT", DROP_FRAME_AT),
+        ("DROP_FRAME_INDEX", DROP_FRAME_INDEX),
+        ("DROP_FRAME_LIMIT", DROP_FRAME_LIMIT),
+        ("DROP_FRAME_CELLS", DROP_FRAME_CELLS),
         ("DROP_ITEM_BYTES", DROP_ITEM_BYTES),
         ("DROP_INLINE_ITEMS", DROP_INLINE_ITEMS),
         ("DROP_FRAME_BYTES", DROP_FRAME_BYTES),

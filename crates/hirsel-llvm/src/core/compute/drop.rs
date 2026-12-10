@@ -51,9 +51,41 @@ struct Plan {
     finalized: Vec<TypeRef>,
 }
 
+/// The rows of every `seq.truncate` that can reach a hook, in `hook_drops`
+/// order: each cuts as one range item of an element drop function (W6.2), and
+/// these lead the element numbers, so a partition names one from the
+/// classification alone.
+fn cut_rows(module: &Module, classes: &classify::Classification) -> Vec<FieldTy> {
+    let mut rows = Vec::new();
+    for &(f, i) in &classes.hook_drops {
+        let body = module.functions[f.index()].body.as_ref().unwrap();
+        if let Some(t) = hirsel_core_ir::cut_row(&body.insts[i]) {
+            intern(&mut rows, &FieldTy::Inline(TypeRef(t.0)));
+        }
+    }
+    rows
+}
+
+/// The number of the element drop function a hook-reaching cut of rows `t`
+/// runs over its range.
+pub(super) fn cut_element(module: &Module, classes: &classify::Classification, t: TypeId) -> u64 {
+    let row = FieldTy::Inline(TypeRef(t.0));
+    let k = cut_rows(module, classes)
+        .iter()
+        .position(|e| *e == row)
+        .expect("a hook-reaching cut is in hook_drops");
+    module.types.len() as u64 + k as u64
+}
+
 impl Plan {
     fn of(input: &Input<'_>, classes: &classify::Classification) -> Lower<Self> {
-        let mut plan = Self::default();
+        let mut plan = Self {
+            elements: cut_rows(input.module, classes),
+            ..Self::default()
+        };
+        for row in plan.elements.clone() {
+            plan.visit_field(input, &row)?;
+        }
         let functions = &input.module.functions;
         for body in super::live(input, classes)
             .iter()

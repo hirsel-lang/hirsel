@@ -14,7 +14,7 @@ _Static_assert(sizeof(DropItem) == HIRSEL_DROP_ITEM_BYTES, "drop item");
 
 typedef struct {
     FrameHeader header;
-    word cells[3];
+    word cells[HIRSEL_DROP_FRAME_CELLS];
     uint32_t failed, len, cap, items;
     uint32_t argument, pad;
     DropItem inline_items[HIRSEL_DROP_INLINE_ITEMS];
@@ -54,12 +54,12 @@ void hirsel_rt_drop_hook(uint32_t frame, uint32_t argument, uint32_t resource) {
     finalizer_begin(argument);
 }
 
-static void drop_open(DropFrame *d, uint32_t kind, uint32_t aux, uint32_t at) {
+static void drop_open(DropFrame *d, uint32_t kind, uint32_t aux, uint32_t at, word index, word limit) {
     d->failed = 0;
     d->items = 0;
     d->len = 0;
     d->cap = HIRSEL_DROP_INLINE_ITEMS;
-    hirsel_rt_drop_push((uint32_t)(uintptr_t)d, kind, aux, at, 0, 0);
+    hirsel_rt_drop_push((uint32_t)(uintptr_t)d, kind, aux, at, index, limit);
 }
 
 static void drop_push(DropFrame *d, uint32_t kind, uint32_t aux, addr at, word index, word limit) {
@@ -168,7 +168,7 @@ static void drop_close(DropFrame *d) {
 static void drop_now(uint32_t kind, uint32_t aux, uint32_t at, uint64_t site) {
     DropFrame d;
     d.header = (FrameHeader){.caller_site = site};
-    drop_open(&d, kind, aux, at);
+    drop_open(&d, kind, aux, at, 0, 0);
     if (drop_run(&d)) invocation.status = HIRSEL_STATUS_ENGINE;
     drop_close(&d);
 }
@@ -194,7 +194,8 @@ void hirsel_rt_drop_step(uint64_t frame) {
             return;
         }
         drop_open(d, (uint32_t)d->cells[HIRSEL_DROP_FRAME_KIND], (uint32_t)d->cells[HIRSEL_DROP_FRAME_AUX],
-                  (uint32_t)d->cells[HIRSEL_DROP_FRAME_AT]);
+                  (uint32_t)d->cells[HIRSEL_DROP_FRAME_AT], d->cells[HIRSEL_DROP_FRAME_INDEX],
+                  d->cells[HIRSEL_DROP_FRAME_LIMIT]);
     } else {
         d->failed |= invocation.failed;
         invocation.failed = 0;
