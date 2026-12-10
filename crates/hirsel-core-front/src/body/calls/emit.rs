@@ -2,6 +2,17 @@ use super::*;
 use templates::dispatch::{ORDERED_SORT_INTEGER, STABLE_SORT_OWNING};
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
+    /// A bare place passed for an unmarked parameter: its address, or its word
+    /// where the signature carries the value as a pointer word (a `Writer`'s frame).
+    pub(super) fn viewed_place(&mut self, at: At, n: NodeId) -> Option<ValueId> {
+        let shape = crate::layout::carried_shape(&self.p.decls, &self.t, self.bare(at.ty));
+        if matches!(shape, Some(crate::layout::CarriedShape::Pointer)) {
+            self.emit_place(at, n)
+        } else {
+            self.place_ptr(at, n)
+        }
+    }
+
     pub(in crate::body) fn emit_call(
         &mut self,
         f: usize,

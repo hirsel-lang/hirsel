@@ -1,6 +1,16 @@
 use super::*;
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
+    /// A writer argument carries the frame pointer directly or borrows its slot.
+    pub(super) fn read_writer(&mut self, place: ValueId, n: NodeId) -> ValueId {
+        let frame_ty = self.writer_frame_ptr();
+        if self.b.values[place.index()] == frame_ty {
+            return place;
+        }
+        let at = self.address(AddressBase::Value(place), &[], PlaceTy::Value(frame_ty), n);
+        self.read_bits(at, frame_ty, n)
+    }
+
     /// `emit(f)` is a nested writer form, not a call with a missing writer operand.
     pub(super) fn emit_callback(&self, a: NodeId) -> Option<(usize, NodeId, NodeId)> {
         if self.kind(a) != NodeKind::Call {

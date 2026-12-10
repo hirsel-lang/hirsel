@@ -77,7 +77,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let row = self.writer_state_type(words);
         self.e.decl_ptr(row)
     }
-    fn writer_frame_ptr(&mut self) -> Ty {
+    pub(super) fn writer_frame_ptr(&mut self) -> Ty {
         let row = self.writer_frame_type();
         self.e.decl_ptr(row)
     }
@@ -1074,16 +1074,16 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     );
                     return None;
                 }
-                let frame = self.read_writer(vals[0]?, n)?;
+                let frame = self.read_writer(vals[0]?, n);
                 let fty = subst(&mut self.t, g.params[1].ty, tys);
                 self.append(frame, tys[1], fty, vals[1]?, result, n)
             }
             ("writer", "scalar") => {
-                let frame = self.read_writer(vals[0]?, n)?;
+                let frame = self.read_writer(vals[0]?, n);
                 self.writer_scalar(frame, vals[1]?, result, n)
             }
             ("writer", "push") => {
-                let frame = self.read_writer(vals[0]?, n)?;
+                let frame = self.read_writer(vals[0]?, n);
                 let (to, eid) = self.build_result(result, n)?;
                 let state_ty = self.writer_state_ptr(5);
                 let state = self.frame_word(frame, 0, state_ty, n);
@@ -1118,7 +1118,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 } else {
                     None
                 };
-                let frame = self.read_writer(vals[0]?, n)?;
+                let frame = self.read_writer(vals[0]?, n);
                 self.completed(frame, tys[1], index, result, n)
             }
             ("text", "len") => {
@@ -1368,13 +1368,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             hirsel_core_layout::Width::U32 => 4,
             hirsel_core_layout::Width::U64 => 8,
         })
-    }
-
-    /// The frame a `mut` or viewed writer argument's place holds.
-    fn read_writer(&mut self, place: ValueId, n: NodeId) -> Option<ValueId> {
-        let frame_ty = self.writer_frame_ptr();
-        let at = self.address(AddressBase::Value(place), &[], PlaceTy::Value(frame_ty), n);
-        Some(self.read_bits(at, frame_ty, n))
     }
 
     #[allow(clippy::too_many_arguments)]

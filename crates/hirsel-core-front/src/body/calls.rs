@@ -866,7 +866,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 } else {
                     // A bare place for an unmarked parameter is a view for the call.
                     self.use_place(at, Use::View(Hold::CallView(call, i as u32)), e);
-                    *val = self.place_ptr(at, e);
+                    *val = self.viewed_place(at, e);
                 }
                 let t = match self.t.kind(ty) {
                     TyKind::View(x)
