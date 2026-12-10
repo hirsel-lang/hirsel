@@ -495,6 +495,13 @@ impl Directory {
     pub(super) fn save(&self, locator: &Locator) -> Result<(), Error> {
         let bytes = serde_json::to_vec(&(&self.store, id(&self.store_dir)?, locator))?;
         check_state_size(bytes.len() as u64)?;
+        #[cfg(hirsel_fault_laws)]
+        hirsel_pkg::fs::atomic_write_dev_state(
+            &self.root.join("state.json"),
+            &bytes,
+            hirsel_cli_launcher::fault::before_state_rename,
+        )?;
+        #[cfg(not(hirsel_fault_laws))]
         hirsel_pkg::fs::atomic_write(&self.root.join("state.json"), &bytes)?;
         Ok(())
     }

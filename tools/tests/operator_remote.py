@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise login, deployment receipts and lifecycle conformance through the launcher."""
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path("core/tools").resolve()))
 from scratch_xdg import scratch_xdg
@@ -32,7 +34,7 @@ def running(args, log, cwd, env):
             process.wait(timeout=15)
 
 
-def law(driver, root):
+def law(driver, root, fault_runtime=None):
     state = root / "host"
     state.mkdir(mode=0o700)
     app = root / "source"
@@ -55,12 +57,14 @@ def law(driver, root):
     local = dict(os.environ, XDG_CONFIG_HOME=str(root / "local"), **scratch_xdg(root / "ops-cache", root / "ops"))
     remote = dict(local, XDG_CONFIG_HOME=str(root / "remote"))
     unaffiliated = dict(local, XDG_CONFIG_HOME=str(root / "unaffiliated"))
-    def run(env, *args, exit_code=0, input=None, timeout=30):
+    def run(env, *args, exit_code=0, input=None, timeout=30, error=None):
         proc = subprocess.run([driver, *args], env=env, cwd=root, text=True,
                               capture_output=True, timeout=timeout, input=input)
         codes = exit_code if isinstance(exit_code, tuple) else (exit_code,)
         assert (proc.returncode in codes if exit_code is not None else proc.returncode != 0), (
             args[0], proc.returncode, proc.stderr, proc.stdout)
+        if error is not None:
+            assert error in proc.stderr, (args, proc.stderr)
         return json.loads(proc.stdout) if "--json" in args else proc.stdout.strip()
 
     def decide(env, receipt, verdict, exit_code):
@@ -160,7 +164,7 @@ def law(driver, root):
         assert invalid["result"]["class"] == "invalid_input", invalid
         assert invalid["result"]["detail"] == f"admission exchange: Hash({body.name})", invalid
 
-        lifecycle(root, local, remote, run, host)
+        lifecycle(root, local, remote, run, host, fault_runtime)
         keys = run(local, "host", "operators", "--json")["result"]["keys"]
         fingerprint, = keys
         assert len(fingerprint) == 64 and len(bytes.fromhex(fingerprint)) == 32
@@ -171,7 +175,7 @@ def law(driver, root):
         assert denied["error"]["code"] == "denied", denied
 
 
-def lifecycle(root, local, remote, run, host):
+def lifecycle(root, local, remote, run, host, fault_runtime):
     name = "ledger"
     app = root / name
     fixture = Path(__file__).resolve().parent / "fixtures/operator-lifecycle"
@@ -181,6 +185,12 @@ def lifecycle(root, local, remote, run, host):
     source = app / "main.hirsel"
     source.write_text((fixture / "place.hirsel").read_text())
     run(local, "lock", app)
+    if fault_runtime is not None:
+        image = root / "local-law-client"
+        # `build` links the archive into a standalone executable; `run` starts a development slab.
+        run(local, "build", app, "--backend", "cranelift", "--runtime", fault_runtime,
+            "--debug-lines", "on", "--output", image, timeout=300)
+        assert has_fault_hooks(image), "local --runtime did not select the law archive"
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{reservation.getsockname()[1]}"
@@ -324,6 +334,25 @@ def lifecycle(root, local, remote, run, host):
 
     stale = plan(1, *deploy(1))
     apply(0, plan(0, *deploy(1)))
+    if fault_runtime is not None:
+        key = bytes.fromhex(recipes[1].removeprefix("sha256:"))
+        assemblies = [p.read_bytes() for p in (root / "host/objects/assemblies").iterdir()
+                      if not p.name.startswith(".tmp")]
+        record, = (body for body in assemblies if len(body) == 145 and body[:32] == key)
+        assert record[-1] == 0, "the ledger's Stdin grant selects a dedicated executable"
+        digest = record[64:96].hex()
+        images = root / "host/objects/images"
+        image, = (p for p in images.iterdir() if p.name.removeprefix("sha256:") == digest)
+        assert sha256(image.read_bytes()).hexdigest() == digest
+        assert not has_fault_hooks(image), "hosted deploy selected a law runtime"
+        try:
+            urlopen(Request(origin + "/hirsel/fault-controller", data=b"HFL1"), timeout=5).close()
+        except HTTPError as refused:
+            assert refused.code == 404, refused
+        else:
+            raise AssertionError("the public Place accepted a private controller request")
+        run(local, "call", "--url", f"ws://{address}/hirsel", "--", "main/hirsel_fault_controller",
+            exit_code=None, error="the Place has no entry `main/hirsel_fault_controller`")
     apply(1, stale, stale=True)
     write(1)
     upgrade = plan(2, *deploy(2))
@@ -344,7 +373,13 @@ def lifecycle(root, local, remote, run, host):
     print(f"operator lifecycle: {len(trace)} checked observations", flush=True)
 
 
+def has_fault_hooks(image):
+    symbols = subprocess.check_output(["readelf", "--wide", "--symbols", image], text=True)
+    return any("hirsel_test_platform" in row and "fault" in row for row in symbols.splitlines())
+
+
 if __name__ == "__main__":
     driver = (Path(os.environ["HIRSEL_TOOLCHAIN_BUNDLE"]) / "hirsel").resolve()
     with tempfile.TemporaryDirectory(dir=os.environ.get("HIRSEL_OPERATOR_TEST_ROOT")) as work:
-        law(driver, Path(work).resolve())
+        runtime = os.environ.get("HIRSEL_DEV_FAULT_RUNTIME")
+        law(driver, Path(work).resolve(), Path(runtime).resolve() if runtime else None)

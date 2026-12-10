@@ -337,6 +337,220 @@ fn assemble_release(
 
 #[test]
 fn s1_launcher_single_executor_and_assembly_cache_law() {
+    launcher_assembly(None);
+}
+
+#[test]
+#[cfg(hirsel_fault_laws)]
+fn hosted_assembly_keeps_the_hosts_runtime() {
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(std::env::var_os("HIRSEL_DEV_FAULT_RUNTIME").unwrap())
+        .canonicalize()
+        .unwrap();
+    launcher_assembly(Some(&runtime));
+}
+
+#[cfg(hirsel_fault_laws)]
+fn check_release_boundary(
+    install: &Path,
+    app: &Path,
+    records: &Records,
+    record: &AssemblyRecord,
+    law_runtime: &Path,
+) {
+    use hirsel_core_driver::{
+        host::HOST_TARGET,
+        installation::{Flavour, Installed},
+        test_fixtures::check_static_pie,
+    };
+    use hirsel_test_platform::fault::{
+        Action, Controller, INSTALL_FLAG, InstallScope, Plan, Point,
+    };
+    use object::{Object, ObjectSymbol, elf};
+
+    let target = HOST_TARGET.triple();
+    let installed = Installed::at(install).unwrap().unwrap();
+    let release_runtime =
+        crate::toolchain::installed_runtime(&installed, target, Flavour::PLAIN).unwrap();
+    let link = crate::toolchain::installed_link(&installed, target).unwrap();
+    let identity = |runtime| {
+        hirsel_core_driver::test_fixtures::link_closure_identity(&link, target, runtime).unwrap()
+    };
+    assert_eq!(record.link_closure, identity(&release_runtime));
+    assert_ne!(record.link_closure, identity(law_runtime));
+
+    let law = app.join("law-client");
+    let release = records.image_path(record.digest);
+    let machine = match HOST_TARGET.arch() {
+        hirsel_core_layout::Arch::X86_64 => elf::EM_X86_64,
+        hirsel_core_layout::Arch::Aarch64 => elf::EM_AARCH64,
+    };
+    for (image, expected) in [(law, true), (release.clone(), false)] {
+        match HOST_TARGET.os() {
+            hirsel_core_layout::Os::Linux => check_static_pie(&image, machine, false),
+            hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => {}
+        }
+        let bytes = fs::read(image).unwrap();
+        let elf = object::File::parse(&*bytes).unwrap();
+        assert_eq!(
+            elf.symbols().any(|symbol| symbol
+                .name()
+                .is_ok_and(|name| name.contains("hirsel_test_platform") && name.contains("fault"))),
+            expected
+        );
+    }
+
+    let mut command = Command::new(release);
+    command.arg(format!("{INSTALL_FLAG}1")).current_dir(app);
+    let (controller, child) = Controller::probe_release_installer(
+        Plan {
+            invocation: 1,
+            point: Point::InstallBeforeClaim,
+            action: Action::Exit,
+            occurrence: 1,
+        },
+        InstallScope {
+            image: record.digest.0,
+            store: (1, 2),
+            attempt: 1,
+        },
+        Duration::from_secs(30),
+        command,
+    )
+    .unwrap();
+    let status = child.wait_with_output().unwrap().status;
+    assert_eq!(status.code(), Some(42), "{status}");
+    controller.refused().unwrap();
+}
+
+#[cfg(hirsel_fault_laws)]
+fn check_registered_archive_substitution(
+    install: &Path,
+    app: &Path,
+    code: &Path,
+    root: ContentHash,
+    replacement: &Path,
+) {
+    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+    use hirsel_core_driver::host::HOST_TARGET;
+    use hirsel_core_driver::installation::{Flavour, Installed};
+    use std::os::unix::fs::symlink;
+
+    let prefix = app.join("substituted");
+    fs::create_dir(&prefix).unwrap();
+    let registration = hirsel_pkg::installed::REGISTRATION;
+    fs::copy(install.join(registration), prefix.join(registration)).unwrap();
+    fs::copy(install.join("hirsel"), prefix.join("hirsel")).unwrap();
+    for path in ["lib", "core-packages", "link", "libexec"] {
+        if install.join(path).exists() {
+            symlink(install.join(path), prefix.join(path)).unwrap();
+        }
+    }
+    let target = HOST_TARGET.triple();
+    let runtime_at = |prefix| {
+        Installed::at(prefix)
+            .unwrap()
+            .unwrap()
+            .runtime(target, Flavour::PLAIN)
+            .unwrap()
+    };
+    let archive = runtime_at(&prefix);
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    fs::copy(runtime_at(install), &archive).unwrap();
+    let registered = ContentHash::of_bytes(&fs::read(&archive).unwrap());
+    let actual = ContentHash::of_bytes(&fs::read(replacement).unwrap());
+    assert_ne!(registered, actual);
+    let incoming = archive.with_extension("replacement");
+    fs::copy(replacement, &incoming).unwrap();
+    fs::rename(incoming, &archive).unwrap();
+
+    let mut recipe = Vec::new();
+    CodeStore::new(code.to_owned())
+        .open(ObjectKind::Recipe, root)
+        .unwrap()
+        .read_to_end(&mut recipe)
+        .unwrap();
+    let state = super::private_dir(prefix.join("state")).unwrap();
+    let (mut session, _launcher) =
+        start_launcher(Command::new(prefix.join("hirsel")).current_dir(app), &state);
+    let group = super::laws::group();
+    let bound = exchange(
+        &mut session,
+        Request::Bind(group.clone(), "127.0.0.1:0".into()),
+    );
+    assert!(matches!(bound, Event::Bound(owner, _) if owner == group));
+    let store_entries = || {
+        let mut entries = std::collections::BTreeMap::new();
+        let mut directories = vec![state.clone()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                let metadata = entry.metadata().unwrap();
+                if metadata.is_dir() {
+                    directories.push(entry.path());
+                }
+                entries.insert(entry.path(), (metadata.len(), metadata.modified().unwrap()));
+            }
+        }
+        entries
+    };
+    let before = store_entries();
+    let attempt = super::laws::attempt(1);
+    let event = exchange(
+        &mut session,
+        Request::Admit(
+            group,
+            attempt,
+            Input::Attested(root.0.to_vec(), recipe),
+            Approvals::default(),
+            super::admit::fixture_deadline_ms(),
+        ),
+    );
+    let expected = format!(
+        "installed runtime archive {} digest mismatch: registered {registered}, found {actual}",
+        archive.display()
+    );
+    assert!(
+        matches!(&event, Event::AdmissionFailed(owner, super::session::Failure::Denied(reason))
+        if *owner == attempt && reason == &expected),
+        "{event:?}"
+    );
+    assert_eq!(store_entries(), before);
+}
+
+fn start_launcher(command: &mut Command, state: &Path) -> (UnixStream, LauncherProcess) {
+    let control = state.join("control.sock");
+    let mut launcher = LauncherProcess(
+        command
+            .args(["dev", "launcher", "--state"])
+            .arg(state)
+            .arg("--control")
+            .arg(&control)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let session = loop {
+        match UnixStream::connect(&control) {
+            Ok(stream) => break stream,
+            Err(error) => {
+                assert!(launcher.0.try_wait().unwrap().is_none(), "{error}");
+                assert!(
+                    Instant::now() < deadline,
+                    "launcher control socket: {error}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    session
+        .set_read_timeout(Some(Duration::from_secs(240)))
+        .unwrap();
+    (session, launcher)
+}
+
+fn launcher_assembly(fault_runtime: Option<&Path>) {
     use hirsel_core_driver::native::recipe_build::parse_root;
     use object::Object;
 
@@ -362,6 +576,9 @@ fn s1_launcher_single_executor_and_assembly_cache_law() {
             false,
         ),
     ] {
+        if packed && fault_runtime.is_some() {
+            continue;
+        }
         let app = dir.path().join(name);
         fs::create_dir(&app).unwrap();
         let state = super::private_dir(app.join("state")).unwrap();
@@ -376,6 +593,11 @@ fn s1_launcher_single_executor_and_assembly_cache_law() {
             (manifest.to_owned(), main.to_owned())
         };
         fs::write(app.join("hirsel.hcfg"), &manifest).unwrap();
+        let main = if fault_runtime.is_some() {
+            "pub fn main() -> Result[(), Exit] { Error(Exit(status: 42u8)) }\n".to_owned()
+        } else {
+            main
+        };
         fs::write(app.join("main.hirsel"), &main).unwrap();
         let command = || {
             let mut command = Command::new(install.join("hirsel"));
@@ -392,6 +614,29 @@ fn s1_launcher_single_executor_and_assembly_cache_law() {
             .output()
             .unwrap();
         assert!(locked.status.success(), "{locked:?}");
+        if let Some(runtime) = fault_runtime {
+            // An explicit override remains an operator choice even at a path
+            // that looks like a registered runtime with a different digest.
+            let override_path = app
+                .join("runtime")
+                .join(hirsel_core_driver::host::HOST_TARGET.triple())
+                .join(ContentHash::default().to_string())
+                .join("libhirsel_core_rt.a");
+            fs::create_dir_all(override_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(runtime, &override_path).unwrap();
+            // `build` with line tables links the explicit archive through the ordinary
+            // static-PIE recipe; `run` would start a development slab on the store's
+            // host, and a plain development build would load its code as atoms.
+            let built = command()
+                .args(["build", ".", "--backend", "cranelift", "--runtime"])
+                .arg(override_path)
+                .args(["--debug-lines", "on", "--output", "law-client"])
+                .output()
+                .unwrap();
+            assert!(built.status.success(), "{built:?}");
+            let local = Command::new(app.join("law-client")).output().unwrap();
+            assert_eq!(local.status.code(), Some(42), "{local:?}");
+        }
         // Build only the recipe. The launcher owns native assembly on both attempts.
         let built = command()
             .args([
@@ -416,33 +661,7 @@ fn s1_launcher_single_executor_and_assembly_cache_law() {
         );
         let root = parse_root(std::str::from_utf8(&built.stdout).unwrap().trim()).unwrap();
 
-        let control = state.join("control.sock");
-        let mut launcher = LauncherProcess(
-            command()
-                .args(["dev", "launcher", "--state"])
-                .arg(&state)
-                .arg("--control")
-                .arg(&control)
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut session = loop {
-            match UnixStream::connect(&control) {
-                Ok(stream) => break stream,
-                Err(error) => {
-                    assert!(launcher.0.try_wait().unwrap().is_none(), "{error}");
-                    assert!(
-                        Instant::now() < deadline,
-                        "launcher control socket: {error}"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        };
-        session
-            .set_read_timeout(Some(Duration::from_secs(240)))
-            .unwrap();
+        let (mut session, _launcher) = start_launcher(&mut command(), &state);
         let group = super::laws::group();
         let bound = exchange(
             &mut session,
@@ -529,6 +748,18 @@ fn s1_launcher_single_executor_and_assembly_cache_law() {
         assert_eq!(count_entries(&objects.join("assemblies")), 1);
         assert_eq!(count_entries(&objects.join("modules")), usize::from(packed));
         assert_eq!(count_entries(&objects.join("images")), usize::from(!packed));
+
+        #[cfg(hirsel_fault_laws)]
+        if let Some(runtime) = fault_runtime {
+            check_release_boundary(&install, &app, &records, &cold, runtime);
+            check_registered_archive_substitution(
+                &install,
+                &app,
+                &state.join("code"),
+                root,
+                runtime,
+            );
+        }
 
         if packed {
             let module =

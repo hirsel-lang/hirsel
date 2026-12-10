@@ -19,11 +19,15 @@ mod archive_tools;
 mod capture;
 mod install_recipe;
 mod kit_identity;
+mod registered;
+pub(crate) use registered::check as check_registered;
 pub(crate) mod system;
 pub(crate) use archive_tools::{tool_digest, tool_dir};
 pub(crate) use capture::LinkEditor;
 pub(crate) use install_recipe::install_recipe;
+#[cfg(test)]
 use install_recipe::installed_toolchain;
+use install_recipe::installed_toolchain_checked;
 use kit_identity::INSTALLED_RECIPE_SCHEMA;
 pub(crate) use kit_identity::{INPUT_MARKER, INSTALLED_LINKER, link_closure, runtime_identity};
 pub(crate) use system::SystemInputs;
@@ -200,6 +204,14 @@ fn toolchain_key(target: &str, key: &str) -> io::Result<ContentHash> {
 /// One host file's content under its own record: the stat rule decides
 /// whether the bytes are read again.
 fn recorded(path: &Path, store: &Store) -> io::Result<RecipeFile> {
+    recorded_input(path, store, None)
+}
+
+fn recorded_input(
+    path: &Path,
+    store: &Store,
+    expected: Option<ContentHash>,
+) -> io::Result<RecipeFile> {
     let key = ContentHash::of_parts(
         "hirsel.host-tool-revision.v2",
         [crate::encode(&path)?.as_slice()],
@@ -213,6 +225,7 @@ fn recorded(path: &Path, store: &Store) -> io::Result<RecipeFile> {
         .and_then(|bytes| serde_json::from_slice::<RecipeFile>(&bytes).ok())
         .filter(|record| record.path == path);
     let seen = observe(path, previous.as_ref())?;
+    registered::require(path, expected, seen.content)?;
     if previous.as_ref() != Some(&seen) {
         let hash = store.put(&serde_json::to_vec(&seen).map_err(io::Error::other)?)?;
         store.select(&selection, hash)?;
@@ -339,9 +352,29 @@ pub struct Toolchain {
 /// each file once: the recipe's files are recorded here as the recipe saw
 /// them, and the link uses this recipe rather than observing them again.
 pub fn toolchain(link: &Link, target: &str, runtime: &Path) -> io::Result<(Toolchain, LinkRecipe)> {
+    toolchain_for_runtime(link, target, runtime, None)
+}
+
+pub(crate) fn native_toolchain(
+    options: &crate::NativeOptions,
+) -> io::Result<(Toolchain, LinkRecipe)> {
+    toolchain_for_runtime(
+        &options.link,
+        &options.target,
+        &options.runtime,
+        options.registered_runtime_digest,
+    )
+}
+
+pub(crate) fn toolchain_for_runtime(
+    link: &Link,
+    target: &str,
+    runtime: &Path,
+    expected: Option<ContentHash>,
+) -> io::Result<(Toolchain, LinkRecipe)> {
     match link {
-        Link::Driver(cc) => driver_toolchain(cc, target, runtime),
-        Link::Installed(recipe) => installed_toolchain(recipe, target, runtime),
+        Link::Driver(cc) => driver_toolchain_checked(cc, target, runtime, expected),
+        Link::Installed(recipe) => installed_toolchain_checked(recipe, target, runtime, expected),
     }
 }
 
@@ -377,10 +410,20 @@ pub(crate) fn module_toolchain(target: &str) -> (Toolchain, LinkRecipe) {
     )
 }
 
+#[cfg(test)]
 fn driver_toolchain(
     cc: &Path,
     target: &str,
     runtime: &Path,
+) -> io::Result<(Toolchain, LinkRecipe)> {
+    driver_toolchain_checked(cc, target, runtime, None)
+}
+
+fn driver_toolchain_checked(
+    cc: &Path,
+    target: &str,
+    runtime: &Path,
+    expected: Option<ContentHash>,
 ) -> io::Result<(Toolchain, LinkRecipe)> {
     let (recipe, key, environment) = capture::keyed_link_recipe(cc, target, false, &search())?;
     let store = recipes()?;
@@ -410,6 +453,7 @@ fn driver_toolchain(
         .find(|file| file.path == runtime)
         .expect("the runtime archive is a recorded toolchain input")
         .content;
+    registered::require(runtime, expected, archive)?;
     // The runtime archive is this request's input, wherever its build put it,
     // and the C driver and libLLVM reach the link only through what they
     // run: their bytes are their identity. The recipe's identity holds what

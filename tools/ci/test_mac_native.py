@@ -20,7 +20,17 @@ import os
 import sys
 
 args = sys.argv[1:]
-if args == ["--list"] and os.getcwd().endswith("hirsel-check-tests"):
+binary = os.path.basename(sys.argv[0])
+if args == ["--list"] and binary == "fault-cli":
+    for case in FAULT_CASES:
+        print(f"{case}: test")
+    print()
+    print(f"{len(FAULT_CASES)} tests, 0 benchmarks")
+elif args == ["--list"] and binary in ("launcher", "operator", "package"):
+    print(f"{binary}_case: test\\n\\n1 test, 0 benchmarks")
+elif args == ["--list", "--ignored"] and binary in ("launcher", "operator", "package"):
+    print("0 tests, 0 benchmarks")
+elif args == ["--list"] and os.getcwd().endswith("hirsel-check-tests"):
     print(f"{os.path.basename(sys.argv[0])}_case: test\\n\\n1 test, 0 benchmarks")
 elif args == ["--list"] and os.path.basename(sys.argv[0]) == "native":
     print("native_case: test\\n\\n1 test, 0 benchmarks")
@@ -43,7 +53,13 @@ elif args == ["--list", "--ignored"]:
 else:
     flag, case, threads = args
     assert flag == "--exact" and threads == "--test-threads=1"
-    assert case in ("first", "second", "cli_case", "grammar_case", "runner_case", "command_case", "record_case", "native_case", "check_case", "link_case", "a_link_id_is_not_the_compiler")
+    if binary == "fault-cli":
+        assert case in FAULT_CASES
+        assert os.path.isfile(os.environ["HIRSEL_DEV_FAULT_RUNTIME"])
+        assert os.path.isdir(os.environ["HIRSEL_DEV_FAULT_CACHE"])
+        assert os.path.isdir(os.environ["HIRSEL_PLACE_FAULT_INSTALL"])
+    else:
+        assert case in ("first", "second", "cli_case", "grammar_case", "runner_case", "command_case", "record_case", "native_case", "check_case", "link_case", "launcher_case", "operator_case", "package_case", "a_link_id_is_not_the_compiler")
     assert os.environ["HIRSEL_JOBS"] == "1"
     assert os.path.isfile(os.environ["HIRSEL_CORE_RT_SCRIPTED_ARCHIVE"])
     assert os.path.isfile(os.environ["HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE"])
@@ -59,16 +75,21 @@ class NativeDriverTest(unittest.TestCase):
     def setUp(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.harness = work / "libtest"
-        self.harness.write_text(f"#!{sys.executable}\n{HARNESS}")
+        self.harness.write_text(f"#!{sys.executable}\nFAULT_CASES = {sorted(mac_native.FAULT_DEV_CASES)!r}\n{HARNESS}")
         self.harness.chmod(0o755)
         self.binaries = work / "binaries"
         self.binaries.mkdir()
-        for name in ("harness", "cli", "grammar", "runner", "command", "record", "native", "check", "link", "compiler_identity"):
+        for name in ("harness", "cli", "launcher", "operator", "package", "grammar", "runner", "command",
+                     "record", "native", "check", "link", "compiler_identity", "fault-cli"):
             (self.binaries / name).symlink_to(self.harness)
-        for name in ("scripted_record", "store-retain"):
+        for name in ("scripted_record", "store-retain", "fault-runtime.a"):
             (self.binaries / name).touch()
         for helper in ("platform-host", "supervisor"):
             (self.binaries / helper).mkdir()
+        for helper in ("supervisor", "store_desk", "local_bucket", "fleet_control", "fleet_janitor"):
+            path = self.binaries / helper
+            path.mkdir(exist_ok=True)
+            (path / helper).touch()
         self.inputs = work / "inputs"
         self.inputs.mkdir()
         (self.inputs / "kit").mkdir()
@@ -78,7 +99,12 @@ class NativeDriverTest(unittest.TestCase):
             (self.inputs / f"{archive}.a").touch()
         self.output = self.enterContext(redirect_stdout(StringIO()))
         self.enterContext(patch.object(mac_native, "seed_dev_cache"))
+        self.enterContext(patch.object(mac_native, "place_test_install", side_effect=self.install))
         self.enterContext(patch.object(mac_native.shutil, "which", return_value=sys.executable))
+
+    @staticmethod
+    def install(_compiler, _inputs, install, _env, _pack_host):
+        (install / "libexec/hirsel").mkdir(parents=True)
 
     def test_runs_all_default_cases_with_explicit_exclusions(self):
         self.assertFalse(mac_native.run_driver(self.binaries, self.inputs))
@@ -86,7 +112,7 @@ class NativeDriverTest(unittest.TestCase):
         self.assertIn("PASS first\n", summary)
         self.assertIn("PASS second\n", summary)
         self.assertIn("PASS a_link_id_is_not_the_compiler\n", summary)
-        self.assertIn("10/10 default driver tests passed (shard 1/1, inventory 10).", summary)
+        self.assertIn("17/17 default driver tests passed (shard 1/1, inventory 17).", summary)
         self.assertIn("1 explicitly ignored driver tests\nopt_in\n", summary)
         self.assertIn("launcher::laws::cgroup_lifecycle (Linux cgroups)", summary)
 
@@ -94,7 +120,7 @@ class NativeDriverTest(unittest.TestCase):
         with patch.dict(os.environ, SKIP_CASE="first"):
             self.assertTrue(mac_native.run_driver(self.binaries, self.inputs))
         self.assertIn("FAIL first (exit 0)", self.output.getvalue())
-        self.assertIn("9/10 default driver tests passed (shard 1/1, inventory 10).", self.output.getvalue())
+        self.assertIn("16/17 default driver tests passed (shard 1/1, inventory 17).", self.output.getvalue())
 
     def test_cli_summary_does_not_count_as_a_libtest_summary(self):
         with patch.dict(os.environ, CLI_SUMMARY_CASE="first"):
@@ -126,7 +152,9 @@ class NativeDriverTest(unittest.TestCase):
         for shard in range(2):
             self.assertFalse(mac_native.run_driver(self.binaries, self.inputs, shard=shard, shards=2))
         summary = self.output.getvalue()
-        for case in ("first", "second", "cli_case", "grammar_case", "runner_case", "command_case", "record_case", "native_case", "check_case", "link_case", "a_link_id_is_not_the_compiler"):
+        for case in ("first", "second", "cli_case", "grammar_case", "runner_case", "command_case", "record_case",
+                     "native_case", "check_case", "link_case", "launcher_case", "operator_case", "package_case",
+                     "a_link_id_is_not_the_compiler", *mac_native.FAULT_DEV_CASES):
             self.assertEqual(summary.count(f"PASS {case}\n"), 1)
 
     def test_absent_scripted_record_runtime_fails_before_running_tests(self):

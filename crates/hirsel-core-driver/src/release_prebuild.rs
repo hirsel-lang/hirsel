@@ -38,8 +38,7 @@ impl CheckProduct {
             .ok_or_else(|| {
                 NativeStop::Entry(format!("unsupported prebuild target {}", options.target))
             })?;
-        let (tools, _) =
-            crate::tool_inputs::toolchain(&options.link, &options.target, &options.runtime)?;
+        let (tools, _) = crate::tool_inputs::native_toolchain(options)?;
         let emitter = emitter(options, tools.runtime, &target)?;
         let mut compiled = 0;
         for (identity, unit) in &units {

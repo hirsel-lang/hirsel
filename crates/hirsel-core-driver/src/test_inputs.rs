@@ -227,6 +227,7 @@ pub fn test_options(options: &NativeOptions) -> impl Serialize + '_ {
         capture: _,
         output_kind: _,
         runtime: _,
+        registered_runtime_digest: _,
         link: _,
         observed: _,
         // The test runner builds every test with it set.
@@ -264,7 +265,7 @@ pub fn test_launch_inputs_without_reach(
         None if options.output_kind == crate::OutputKind::Module => {
             crate::tool_inputs::module_toolchain(&options.target)
         }
-        None => crate::tool_inputs::toolchain(&options.link, &options.target, &options.runtime)?,
+        None => crate::tool_inputs::native_toolchain(options)?,
     };
     let bytes = crate::native::environment(options, toolchain.runtime)?;
     let environment = ContentHash::of_parts("hirsel.core-environment.v1", [bytes.as_slice()]);

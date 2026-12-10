@@ -105,8 +105,7 @@ impl CheckProduct {
         let native_link = if modules.is_empty() || options.runtime.as_os_str().is_empty() {
             None
         } else {
-            let (tools, link) =
-                crate::tool_inputs::toolchain(&options.link, target, &options.runtime)?;
+            let (tools, link) = crate::tool_inputs::native_toolchain(options)?;
             Some((
                 tools.runtime,
                 link,

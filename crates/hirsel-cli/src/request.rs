@@ -381,37 +381,45 @@ fn run_compiler_request(
     let (store, request_store) = environment::store(command, store, install_root.as_deref())?;
     test_cache.dir.get_or_insert_with(|| store.clone());
     let code_store = CodeStore::for_request(command, emit_recipe, code_store, &store)?;
-    let select_link = |cc| toolchain::link(cc, installed.as_ref(), &target);
-    let select_runtime = || {
-        toolchain::runtime(
-            runtime.as_deref(),
-            &target,
-            flavour,
-            charge_observation,
-            test_sweep,
-            explicit_runtime,
-            true,
-        )
-    };
-    let platform = || {
-        installed
+    let native_options = |output, store, needs_runtime| -> std::io::Result<NativeOptions> {
+        let (archive, link) = if needs_runtime {
+            let archive = toolchain::runtime(
+                runtime.as_deref(),
+                &target,
+                flavour,
+                charge_observation,
+                test_sweep,
+                explicit_runtime,
+                true,
+            )?;
+            (archive, toolchain::link(cc, installed.as_ref(), &target)?)
+        } else {
+            (PathBuf::new(), Link::Driver(PathBuf::new()))
+        };
+        let mut options =
+            NativeOptions::development(compiler, target.clone(), archive, link, output, store);
+        if needs_runtime
+            && !explicit_runtime
+            && let Some(installed) = &installed
+        {
+            options.registered_runtime_digest =
+                installed.registered_runtime_digest(&target, flavour)?;
+        }
+        options.platform = installed
             .as_ref()
             .map(|kit| kit.platform_pack(compiler, &target))
-            .transpose()
-            .map(Option::flatten)
+            .transpose()?
+            .flatten();
+        Ok(options)
     };
     if let Some(publication) = stored_recipe {
         let root = publication.root();
         let recipe = publication.recipe();
-        let mut options = NativeOptions::development(
-            compiler,
-            target.clone(),
-            select_runtime()?,
-            select_link(cc)?,
+        let mut options = native_options(
             output_path.unwrap_or_else(|| output::default_path(output_kind)),
             store.clone(),
-        );
-        options.platform = platform()?;
+            true,
+        )?;
         options.output_kind = output_kind;
         options.require_entry_grants = output_kind == OutputKind::Executable;
         options.standalone = standalone;
@@ -621,20 +629,11 @@ fn run_compiler_request(
                 || output::default_path(output_kind),
                 |scratch| scratch.path().join("program"),
             );
-            let (link, archive) = if test_schedule.no_rt(test_command, emit_recipe, output_kind) {
-                (Link::Driver(PathBuf::new()), PathBuf::new())
-            } else {
-                (select_link(cc)?, select_runtime()?)
-            };
-            let mut options = NativeOptions::development(
-                compiler,
-                target.clone(),
-                archive,
-                link,
+            let mut options = native_options(
                 output_path.unwrap_or(default_output),
                 request.store.clone(),
-            );
-            options.platform = platform()?;
+                !test_schedule.no_rt(test_command, emit_recipe, output_kind),
+            )?;
             options.output_kind = output_kind;
             options.require_entry_grants =
                 recipe_command && !emit_recipe && output_kind == OutputKind::Executable;

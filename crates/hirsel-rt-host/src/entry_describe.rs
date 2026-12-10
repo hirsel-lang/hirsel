@@ -12,6 +12,18 @@ pub(super) unsafe extern "C" fn describe_output(
             return false;
         };
         let (fd, bytes) = (out.as_raw_fd(), bytes(View { data, len }));
+        #[cfg(hirsel_fault_laws)]
+        if let Some(fault) = &process.fault_install
+            && off_slot(HostCall::PeerWait, || {
+                fault.report(
+                    hirsel_test_platform::fault::Point::InstallClosedBeforeReply,
+                    bytes,
+                )
+            })
+            .is_err()
+        {
+            return false;
+        }
         off_slot(HostCall::System, || crate::os::write_all(fd, bytes)).error == IoError::OK
     }
 }

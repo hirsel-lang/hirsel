@@ -155,6 +155,8 @@ pub struct OsProcess {
     pub config: Config,
     _launch: Box<Metadata>,
     describe_out: Option<OwnedFd>,
+    #[cfg(hirsel_fault_laws)]
+    fault_install: Option<hirsel_test_platform::fault::Installer>,
     host: Option<(std::sync::Arc<ServingStartup>, InstallServing)>,
 }
 
@@ -315,6 +317,8 @@ impl OsProcess {
                 stdout,
                 stderr,
                 describe_out,
+                #[cfg(hirsel_fault_laws)]
+                fault_install,
                 compiler: compiler_launch,
                 places,
                 workdir,
@@ -630,6 +634,8 @@ impl OsProcess {
                 config,
                 _launch: launch,
                 describe_out,
+                #[cfg(hirsel_fault_laws)]
+                fault_install,
                 host,
             });
             process.bind_parameters(requirements, unread, describe_mode)?;

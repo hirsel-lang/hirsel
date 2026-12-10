@@ -148,7 +148,7 @@ pub(crate) fn native_inputs(
         None if options.output_kind == OutputKind::Module => {
             crate::tool_inputs::module_toolchain(&options.target)
         }
-        None => crate::tool_inputs::toolchain(&options.link, &options.target, &options.runtime)?,
+        None => crate::tool_inputs::native_toolchain(options)?,
     };
     let library = (product.image.as_ref())
         .map(|i| {

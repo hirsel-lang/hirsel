@@ -2,42 +2,61 @@
 //! record under a throwaway root. `fault-worker qualify ROOT GRANTS CATALOG
 //! ASSETS -- ARGV`, or `HIRSEL_QUALIFICATION_DIR` with the launcher's own
 //! arguments, runs the launcher, or the installer worker after `--as-worker`,
-//! under the harness's release authority. `HIRSEL_FAULT=<kill-before|
-//! kill-after|fail>:<barrier>[:<errno>]` adds a fault at one named barrier:
-//! `kill-*` SIGKILLs this process; `fail` makes that step fail with `errno`
-//! (`ENOSPC`, `EXDEV`, `EIO` or `EACCES`).
+//! under the harness's release authority. Fault plans arrive on the private
+//! controller socket, when the harness starts the worker with that descriptor.
+#[cfg(hirsel_fault_laws)]
 use hirsel_distribution::{Barrier, Hooks};
-use rustix::io::Errno;
+#[cfg(hirsel_fault_laws)]
+use hirsel_test_platform::fault::{Armed, CONTROLLER_FLAG, Point, Role};
+#[cfg(hirsel_fault_laws)]
 use std::io;
+#[cfg(hirsel_fault_laws)]
+use std::sync::Mutex;
 
-struct Fault {
-    when: String,
-    barrier: Barrier,
-    errno: Errno,
-}
+#[cfg(hirsel_fault_laws)]
+struct Fault(Mutex<Armed>);
 
+#[cfg(hirsel_fault_laws)]
 impl Hooks for Fault {
     fn before(&self, barrier: Barrier) -> io::Result<()> {
-        if barrier != self.barrier {
-            return Ok(());
-        }
-        match self.when.as_str() {
-            "kill-before" => kill(),
-            "fail" => Err(io::Error::from_raw_os_error(self.errno.raw_os_error())),
-            _ => Ok(()),
-        }
+        self.0.lock().unwrap().hit(match barrier {
+            Barrier::Extract => Point::ExtractBefore,
+            Barrier::Publish => Point::PublishBefore,
+            Barrier::Commit => Point::CommitBefore,
+        })
     }
 
     fn after(&self, barrier: Barrier) {
-        if barrier == self.barrier && self.when == "kill-after" {
-            kill();
-        }
+        self.0
+            .lock()
+            .unwrap()
+            .hit(match barrier {
+                Barrier::Extract => Point::ExtractAfter,
+                Barrier::Publish => Point::PublishAfter,
+                Barrier::Commit => Point::CommitAfter,
+            })
+            .unwrap();
     }
 }
 
-fn kill() -> ! {
-    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
-    unreachable!("SIGKILL is not deliverable to itself")
+#[cfg(hirsel_fault_laws)]
+fn arm(args: &[std::ffi::OsString]) -> io::Result<(Option<Fault>, &[std::ffi::OsString])> {
+    let [flag, fd, invocation @ ..] = args else {
+        return Ok((None, args));
+    };
+    if flag != CONTROLLER_FLAG {
+        return Ok((None, args));
+    }
+    let fd = fd.to_str().and_then(|fd| fd.parse().ok()).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid controller descriptor")
+    })?;
+    // SAFETY: this test program adopts the designated inherited descriptor once,
+    // before it can open any qualification inputs or start another program.
+    let socket = unsafe { hirsel_test_platform::fault::inherit(fd) }?;
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+    socket.set_write_timeout(Some(std::time::Duration::from_secs(120)))?;
+    let armed = Armed::receive(socket, |role| role == Role::Distribution)?;
+    Ok((Some(Fault(Mutex::new(armed))), invocation))
 }
 
 hirsel_guard::install!();
@@ -48,6 +67,8 @@ use qualification::Fixture;
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(hirsel_fault_laws)]
+    let (fault, args) = arm(&args).unwrap();
     if args.first().is_some_and(|verb| verb == "candidate") {
         return finish(qualification::candidate(&args[1..]));
     }
@@ -58,31 +79,14 @@ fn main() {
             .expect("usage: fault-worker qualify ROOT GRANTS CATALOG ASSETS -- ARGV | candidate DIR TAG PAYLOAD");
         Ok(Fixture::directory(
             std::path::Path::new(&directory),
-            args.clone(),
+            args.to_vec(),
         ))
     };
-    let Ok(spec) = std::env::var("HIRSEL_FAULT") else {
-        return finish(fixture.and_then(|fixture| fixture.run(&())));
-    };
-    let mut parts = spec.split(':');
-    let when = parts.next().unwrap_or_default().to_owned();
-    let name = parts.next().unwrap_or_default();
-    let barrier = *Barrier::ALL
-        .iter()
-        .find(|barrier| barrier.name() == name)
-        .expect("HIRSEL_FAULT names a barrier");
-    let errno = match parts.next().unwrap_or("EIO") {
-        "ENOSPC" => Errno::NOSPC,
-        "EXDEV" => Errno::XDEV,
-        "EACCES" => Errno::ACCESS,
-        _ => Errno::IO,
-    };
-    let fault = Fault {
-        when,
-        barrier,
-        errno,
-    };
-    finish(fixture.and_then(|fixture| fixture.run(&fault)));
+    #[cfg(hirsel_fault_laws)]
+    if let Some(fault) = fault {
+        return finish(fixture.and_then(|fixture| fixture.run(&fault)));
+    }
+    finish(fixture.and_then(|fixture| fixture.run(&())));
 }
 
 fn finish(result: hirsel_distribution::Result<i32>) {

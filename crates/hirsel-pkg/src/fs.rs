@@ -16,12 +16,27 @@ use std::{
 /// file and on the directory, the durability point the runtime's Darwin seam
 /// (`hirsel-core-rt` `host/darwin/sync.rs`) uses.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_write_with(path, |file| file.write_all(bytes))
+    atomic_write_with(
+        path,
+        |file| file.write_all(bytes),
+        #[cfg(hirsel_fault_laws)]
+        None,
+    )
+}
+
+#[cfg(hirsel_fault_laws)]
+pub fn atomic_write_dev_state(
+    path: &Path,
+    bytes: &[u8],
+    before_rename: fn() -> io::Result<()>,
+) -> io::Result<()> {
+    atomic_write_with(path, |file| file.write_all(bytes), Some(before_rename))
 }
 
 pub(crate) fn atomic_write_with(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
+    #[cfg(hirsel_fault_laws)] before_dev_rename: Option<fn() -> io::Result<()>>,
 ) -> io::Result<()> {
     let parent = path
         .parent()
@@ -30,11 +45,14 @@ pub(crate) fn atomic_write_with(
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     write(file.as_file_mut())?;
     file.as_file().sync_all()?;
-    // A libc rename, not tempfile's raw syscall, so the dev law faults can cut here.
     let temp = file.into_temp_path();
+    #[cfg(hirsel_fault_laws)]
+    if let Some(before_rename) = before_dev_rename {
+        before_rename()?;
+    }
     #[expect(
         clippy::disallowed_methods,
-        reason = "durable publish by hand through libc rename so dev law faults can cut it: synced above, parent synced below"
+        reason = "the staged file is synced above and the parent directory is synced below"
     )]
     fs::rename(&temp, path)?;
     temp.keep()?;

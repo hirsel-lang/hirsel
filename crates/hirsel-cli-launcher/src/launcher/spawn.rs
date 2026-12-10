@@ -735,23 +735,17 @@ pub(super) fn spawn_child(
                     Application::Control,
                 ));
             }
-            let selection = match kind {
-                InstallKind::Genesis => 0,
-                InstallKind::Standalone(activation) => *activation,
-                InstallKind::Class {
-                    activation,
-                    store: (hi, lo),
-                    binding,
-                    ..
-                } => {
-                    command.arg(format!("--hirsel-store-id={hi:016x}{lo:016x}"));
-                    command.arg(format!(
-                        "--hirsel-install-predecessor={}",
-                        hex::encode(binding)
-                    ));
-                    *activation
-                }
-            };
+            let selection = layout::install_fields(&mut command, kind);
+            let class_install = matches!(kind, InstallKind::Class { .. });
+            install_target = Some(if class_install { 0 } else { selection.max(1) });
+            // A class install can refuse a mismatched 32-byte predecessor.
+            answer = Some((tempfile::tempfile()?, if class_install { 44 } else { 16 }));
+            #[cfg(hirsel_fault_laws)]
+            if dev_workdir.is_some()
+                && let Some((out, _)) = &answer
+            {
+                layout::fault_install(&mut command, &mut slots, launch, image.digest, out)?;
+            }
             command.args(&image.prefix).arg(&n_place);
             if dev_workdir.is_some() && matches!(kind, InstallKind::Class { .. }) {
                 launch_arguments(&mut command, "--hirsel-dev-install", &launch.args);
@@ -763,10 +757,6 @@ pub(super) fn spawn_child(
                 );
             }
             command.env("HIRSEL_HOST_PID", host_pid.to_string());
-            let class_install = matches!(kind, InstallKind::Class { .. });
-            install_target = Some(if class_install { 0 } else { selection.max(1) });
-            // A class install can refuse a mismatched 32-byte predecessor.
-            answer = Some((tempfile::tempfile()?, if class_install { 44 } else { 16 }));
         }
     }
     if !rights.is_empty() {

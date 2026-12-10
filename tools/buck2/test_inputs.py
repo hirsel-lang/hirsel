@@ -2,6 +2,12 @@
 
 REVIEWED_HTTP1 = {"HIRSEL_REVIEWED_HTTP1": "//tools/decoder-fuzz:http1"}
 
+FAULT_LAW_FILES = {
+    "HIRSEL_PLACE_FAULT_INSTALL": "//:place-fault-install",
+    "HIRSEL_DEV_FAULT_CACHE": "//:dev-fault-cache",
+    "HIRSEL_DEV_FAULT_RUNTIME": "//:core-driver-fault-runtime-pic",
+}
+
 TEST_NATIVE_FILES = {
     "HIRSEL_LINK_TEST_AARCH64_RUNTIME": "//:hirsel-core-rt-archives[aarch64]",
     "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
@@ -85,7 +91,7 @@ TEST_FILES_ENV = {
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
         "HIRSEL_LINK_KIT": "//tools/buck2/native-toolchain:kit",
     },
-    "hirsel-cli-unittest": {
+    "hirsel-cli-unittest": FAULT_LAW_FILES | {
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
         "HIRSEL_DEV_TEST_CACHE": "//:dev-fixture-cache",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
@@ -101,6 +107,7 @@ TEST_FILES_ENV = {
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
     },
     "hirsel-cli-launcher-unittest": {
+        "HIRSEL_DEV_FAULT_RUNTIME": "//:core-driver-fault-runtime-pic",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
         "HIRSEL_DEV_TEST_CACHE": "//:dev-fixture-cache",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",

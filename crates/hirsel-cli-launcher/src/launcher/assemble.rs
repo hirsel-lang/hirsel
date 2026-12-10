@@ -117,13 +117,6 @@ pub(super) fn assemble<'a>(
     let (verified, lease) = admitted.into_parts();
     let root = verified.root();
     let recipe_bytes = verified.recipe_bytes().len() as u64;
-    {
-        let _publishing = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
-        within_deadline()?;
-        lease
-            .publish(&ad.code, verified.recipe_bytes())
-            .map_err(|e| unassembled(&e))?;
-    }
     let launch_target = verified.recipe().launch.target.clone();
     let launch_backend = verified.recipe().launch.backend;
     let launch_allowance = verified.recipe().launch.n_place;
@@ -148,6 +141,9 @@ pub(super) fn assemble<'a>(
         staging.path().join("image"),
         hirsel_store::collect::user().map_err(|e| unassembled(&e))?,
     );
+    native.registered_runtime_digest = installed
+        .registered_runtime_digest(&launch_target, flavour)
+        .map_err(|e| unassembled(&e))?;
     native.platform = installed
         .platform_pack(ad.identity, &launch_target)
         .map_err(|e| unassembled(&e))?;
@@ -157,6 +153,18 @@ pub(super) fn assemble<'a>(
     native.recording = recording;
 
     let wants_packed = executor == ServingExecutor::Packed;
+    // The recipe is published only for an installation whose runtime is the
+    // registered one; the link holds the archive to the same digest again.
+    installed
+        .check_registered_runtime(&launch_target, flavour)
+        .map_err(|e| unassembled(&e))?;
+    {
+        let _publishing = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
+        within_deadline()?;
+        lease
+            .publish(&ad.code, verified.recipe_bytes())
+            .map_err(|e| unassembled(&e))?;
+    }
     let describe_hub = |image: &Path, packed, digest, decoded_bytes| {
         hub.as_ref()
             .map(|hub| {

@@ -279,6 +279,8 @@ fn launch_dev(law: &PackageLaw, mut command: Command) -> Dev {
             .unwrap(),
         output,
         error,
+        #[cfg(hirsel_fault_laws)]
+        controller: None,
     }
 }
 
@@ -452,8 +454,17 @@ fn dev_serves_new_mapped_asset_after_edit() {
 }
 
 pub(super) fn fixture_command(fixture: &super::Fixture, verb: &str) -> Command {
+    fixture_command_with_prefix(fixture, verb, &[])
+}
+
+pub(super) fn fixture_command_with_prefix(
+    fixture: &super::Fixture,
+    verb: &str,
+    prefix: &[&str],
+) -> Command {
     let mut command = Command::new(&fixture.compiler);
     command
+        .args(prefix)
         .args([
             verb,
             "runner",

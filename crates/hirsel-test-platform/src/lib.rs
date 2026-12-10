@@ -1,5 +1,8 @@
 //! Host checks and loopback peers used by the native fixture tests.
 
+#[cfg(hirsel_fault_laws)]
+pub mod fault;
+
 pub mod imds;
 #[path = "host/loopback.rs"]
 pub mod loopback;

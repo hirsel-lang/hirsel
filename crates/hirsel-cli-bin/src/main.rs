@@ -63,6 +63,15 @@ fn main() {
         }
     };
     let compiler = hirsel_compiler_id::IDENTITY;
+    #[cfg(hirsel_fault_laws)]
+    let args = {
+        let mut args = args;
+        if let Err(error) = hirsel_cli::arm_dev_faults(&mut args) {
+            eprintln!("hirsel: {error}");
+            std::process::exit(2);
+        }
+        args
+    };
     if let Some((command, args)) = args.split_first()
         && command == "--core-request-cost"
     {

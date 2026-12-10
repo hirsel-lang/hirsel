@@ -78,6 +78,11 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                            runtime="//:core-driver-runtime-pic", packages=":place-starter-packages",
                            pack_host="//:hirsel-cli-bin-hirsel-pack-host",
                            visibility=["PUBLIC"]))
+    out.append("\n" + call("configured_alias", name="hirsel-cli-fault-laws", actual="//:hirsel-cli-bin-hirsel",
+                           platform="//tools/buck2:checked-fault-laws"))
+    out.append("\n" + call("hirsel_place_test_install", name="place-fault-install", hirsel="//:hirsel-cli-fault-laws",
+                           runtime="//:core-driver-fault-runtime-pic", packages=":place-starter-packages",
+                           pack_host="//:hirsel-cli-bin-hirsel-pack-host", visibility=["PUBLIC"]))
 
     out.append("\n" + call(
         "genrule", name="prepared-install-fixture", out="install", remote=True,
@@ -302,6 +307,8 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
     out.append("\n" + call("hirsel_pic_staticlib", name="core-native-runtime-fixture-pic", library=":core-llvm-runtime-fixture"))
     out.append("\n" + native_host(call, Raw, "hirsel-core-rt", [], fixture_deps))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-runtime-pic", library=":hirsel-core-rt-native-host"))
+    out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-fault-runtime-pic",
+                           library=":hirsel-core-rt-native-host", fault_laws=True))
     out.append("\n" + native_host(call, Raw, "hirsel-core-rt-record", ["record"], fixture_deps))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-record-runtime-pic", library=":hirsel-core-rt-record-native-host"))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-observed-runtime-pic", library=":hirsel-core-rt-standalone-observed-native-host"))

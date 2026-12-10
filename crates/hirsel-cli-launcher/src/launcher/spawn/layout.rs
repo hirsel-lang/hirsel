@@ -12,12 +12,12 @@ pub(crate) trait Destination: Copy {
 }
 
 macro_rules! layout {
-    ($role:ident { $($name:ident = $fd:expr),* $(,)? }) => {
+    ($role:ident { $($(#[$attr:meta])* $name:ident = $fd:expr),* $(,)? }) => {
         #[derive(Clone, Copy)]
         #[repr(i32)]
         pub enum $role {
             Stdin = 0, Stdout = 1, Stderr = 2,
-            $($name = $fd,)*
+            $($(#[$attr])* $name = $fd,)*
         }
 
         impl Destination for $role {
@@ -32,6 +32,7 @@ layout!(Application {
     Image = 6, Front = FRONT_SESSION_FD, Places = FIRST_INHERITED_FD,
     EdgeRights = FIRST_INHERITED_FD + 1, JournalData = 10, JournalControl = 11, Assets = 12, Store = 13,
     JournalObject = 14, Retention = RETENTION_FD, HubBindings = HUB_BINDINGS_FD,
+    #[cfg(hirsel_fault_laws)] FaultInstaller = hirsel_test_platform::fault::INSTALL_FD,
 });
 layout!(Ingress {
     Rights = ingress::RIGHTS_FD, Control = ingress::CONTROL_FD,
@@ -66,6 +67,60 @@ layout!(BucketFounder {
 layout!(Eraser { Resolver = resolver::SLOT, Secrets = 5 });
 layout!(Publisher { Resolver = resolver::SLOT, Secrets = 5, Code = FIRST_INHERITED_FD });
 layout!(Telemetry { Rights = ingress::RIGHTS_FD, Control = ingress::CONTROL_FD, Secrets = 5 });
+
+pub(super) fn install_fields(
+    command: &mut Command,
+    kind: &crate::launcher::session::InstallKind,
+) -> u64 {
+    use crate::launcher::session::InstallKind;
+    match kind {
+        InstallKind::Genesis => 0,
+        InstallKind::Standalone(activation) => *activation,
+        InstallKind::Class {
+            activation,
+            store: (hi, lo),
+            binding,
+            ..
+        } => {
+            command.arg(format!("--hirsel-store-id={hi:016x}{lo:016x}"));
+            command.arg(format!(
+                "--hirsel-install-predecessor={}",
+                hirsel_core_ids::hex::encode(binding)
+            ));
+            *activation
+        }
+    }
+}
+
+#[cfg(hirsel_fault_laws)]
+pub(super) fn fault_install(
+    command: &mut Command,
+    slots: &mut Vec<(OwnedFd, Application)>,
+    launch: &crate::launcher::session::Launch,
+    image: [u8; 32],
+    answer: &std::fs::File,
+) -> io::Result<()> {
+    use crate::launcher::session::{InstallKind, Mode};
+    use hirsel_test_platform::fault::{INSTALL_FLAG, InstallScope};
+
+    if let Mode::Install(attempt, InstallKind::Class { store, .. }, _) = &launch.mode
+        && let Some(subject) = crate::fault::installer(
+            InstallScope {
+                image,
+                store: *store,
+                attempt: *attempt,
+            },
+            answer,
+        )?
+    {
+        command.arg(format!("{INSTALL_FLAG}{attempt}"));
+        slots.push((
+            crate::launcher::above_launch_slots(subject.as_raw_fd())?,
+            Application::FaultInstaller,
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 impl Destination for RawFd {

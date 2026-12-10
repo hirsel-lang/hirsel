@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -141,8 +143,9 @@ def signed_launcher_law(root, target, launcher, fault, worker, versions):
         projects[version], digests[version] = project, digest
 
     qualification = [fault, "qualify", public, embedded, catalog, assets, "--"]
-    def command(args, code=0, cwd=root, input=None, **env):
-        done = subprocess.run(args,cwd=cwd,env={**environment, **env},input=input,capture_output=True,text=True,timeout=120)
+    def command(args, code=0, cwd=root, input=None, pass_fds=(), **env):
+        done = subprocess.run(args,cwd=cwd,env={**environment, **env},input=input,capture_output=True,text=True,timeout=120,
+                              pass_fds=pass_fds)
         assert done.returncode == code, (args,done.returncode,done.stdout,done.stderr)
         return done
     def run(*args, **kwargs):
@@ -356,8 +359,20 @@ cat "$VALIDATION_ASSETS/$VALIDATION_WORKER"
     refusal = run("toolchain","default",B,code=1)
     assert "integrity_failure" in refusal.stderr and (prefix / ".install/default.json").read_bytes() == old
     bad.write_bytes(good)
-    for barrier in ("extract","publish"):
-        run("toolchain","default",B,code=-signal.SIGKILL,HIRSEL_FAULT=f"kill-after:{barrier}")
+    for invocation, (barrier, point) in enumerate((("extract", 5), ("publish", 7)), start=1):
+        # HFL1, invocation, point, Kill, first occurrence.
+        plan = struct.pack("<4sQBBH", b"HFL1", invocation, point, 3, 1)
+        controller, subject = socket.socketpair()
+        with controller, subject:
+            controller.sendall(plan)
+            fd = subject.fileno()
+            command([fault, "--hirsel-fault-controller", str(fd), *qualification[1:],
+                     "--as-launcher", installed, "toolchain", "default", B],
+                    code=-signal.SIGKILL, pass_fds=(fd,))
+            subject.close()
+            with controller.makefile("rb") as receipts:
+                # Acknowledgement, Reached, Distribution, then the consumed rule.
+                assert receipts.read() == bytes((0, 1, 3)) + plan, barrier
         assert (prefix / ".install/default.json").read_bytes() == old
     upgrade(B,(),"upgraded")
     upgrade(A,(),"downgraded")

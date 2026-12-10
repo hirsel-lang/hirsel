@@ -63,22 +63,27 @@ impl PackageArchive {
         byte_limit: usize,
         package_limit: usize,
     ) -> io::Result<()> {
-        crate::fs::atomic_write_with(output, |staged| {
-            let limit = byte_limit.min(ARCHIVE_LIMIT);
-            let mut source = archive_file(path, limit)
-                .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?
-                .take(limit as u64 + 1);
-            if io::copy(&mut source, staged)? > limit as u64 {
-                return Err(io::Error::other(format!(
-                    "{}: over the limit of {limit} bytes",
-                    path.display()
-                )));
-            }
-            staged.rewind()?;
-            Self::read_bounded(BufReader::new(staged), false, limit, package_limit)
-                .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
-            Ok(())
-        })
+        crate::fs::atomic_write_with(
+            output,
+            |staged| {
+                let limit = byte_limit.min(ARCHIVE_LIMIT);
+                let mut source = archive_file(path, limit)
+                    .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?
+                    .take(limit as u64 + 1);
+                if io::copy(&mut source, staged)? > limit as u64 {
+                    return Err(io::Error::other(format!(
+                        "{}: over the limit of {limit} bytes",
+                        path.display()
+                    )));
+                }
+                staged.rewind()?;
+                Self::read_bounded(BufReader::new(staged), false, limit, package_limit)
+                    .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
+                Ok(())
+            },
+            #[cfg(hirsel_fault_laws)]
+            None,
+        )
     }
 
     /// The archive `pack` writes: the closure, then the head's docs entry when it has one.

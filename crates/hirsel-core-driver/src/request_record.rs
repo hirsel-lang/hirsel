@@ -74,7 +74,7 @@ impl Request {
                 let observed = if options.output_kind == OutputKind::Module || no_link {
                     crate::tool_inputs::module_toolchain(&options.target)
                 } else {
-                    crate::tool_inputs::toolchain(&options.link, &options.target, &options.runtime)?
+                    crate::tool_inputs::native_toolchain(options)?
                 };
                 options.observed = Some(Arc::new(observed));
                 Some((
@@ -130,6 +130,7 @@ pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         // The runtime archive and the link enter by the toolchain's
         // identities, which name their bytes.
         runtime: _,
+        registered_runtime_digest: _,
         link: _,
         // The output is rendered per request.
         output: _,

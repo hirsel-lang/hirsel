@@ -50,6 +50,8 @@ pub(crate) struct Scope<'a> {
     pub(crate) stderr: Option<OwnedFd>,
     /// Where a describe, install or dry run writes its record.
     pub(crate) describe_out: Option<OwnedFd>,
+    #[cfg(hirsel_fault_laws)]
+    pub(crate) fault_install: Option<hirsel_test_platform::fault::Installer>,
     /// The compiler worker, its settings and its assignments.
     pub(crate) compiler: Option<(PathBuf, Option<&'a Path>, Vec<&'a str>)>,
     /// The platform host's `places` stream (`HIRSEL_PLACES`).
@@ -134,6 +136,8 @@ impl OsProcess {
                 move_envelope,
                 dev_store,
                 dev_install,
+                #[cfg(hirsel_fault_laws)]
+                fault_install,
                 install_predecessor,
                 idle_ms,
                 store_id,
@@ -260,6 +264,28 @@ impl OsProcess {
             if dev_install && !seat.as_ref().is_some_and(|seat| seat.has_journal()) {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
             }
+            #[cfg(hirsel_fault_laws)]
+            let fault_install = if let Some(attempt) = fault_install {
+                use hirsel_test_platform::fault::{
+                    self, INSTALL_FD, InstallScope, Installer, Point,
+                };
+                let expected = || io::Error::from_raw_os_error(libc::EINVAL);
+                let (image, store) = (digest.ok_or_else(expected)?, store_id.ok_or_else(expected)?);
+                // The startup words designate a separate slot. The connected peer
+                // must prove custody of the same launch before it can stop the child.
+                let fault = Installer::receive(
+                    fault::inherit(INSTALL_FD)?,
+                    InstallScope {
+                        image,
+                        store,
+                        attempt,
+                    },
+                )?;
+                fault.report(Point::InstallBeforeClaim, &[])?;
+                Some(fault)
+            } else {
+                None
+            };
             let receive_launch = net_ops
                 .map(|ops| ops.receive_launch)
                 .or_else(|| ops.cred_ops.as_ref().map(|ops| ops.receive_launch))
@@ -350,6 +376,8 @@ impl OsProcess {
                     stdout,
                     stderr,
                     describe_out,
+                    #[cfg(hirsel_fault_laws)]
+                    fault_install,
                     compiler: compiler_worker
                         .map(|worker| (worker, compiler_settings, compiler_assignments)),
                     places,

@@ -218,6 +218,22 @@ fn link_driver(path: &Path) -> io::Result<Link> {
         })
 }
 
+/// Before any recipe is admitted, hold this launcher's registered host
+/// runtime archive to the digest its registration recorded.
+pub(crate) fn check_registered_runtime(recording: bool) -> io::Result<()> {
+    let executable = hirsel_host_tools::compiler_executable()?;
+    let Some(installed) = Installed::discover(&executable)? else {
+        return Ok(());
+    };
+    installed.check_registered_runtime(
+        hirsel_core_driver::host::HOST_TARGET.triple(),
+        Flavour {
+            record: recording,
+            ..Flavour::PLAIN
+        },
+    )
+}
+
 pub fn installed_runtime(
     installed: &Installed,
     target: &str,

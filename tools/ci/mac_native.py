@@ -84,6 +84,10 @@ MULTI_BUILD_DEV_CASES = {
         "package_dev_releases_held_runs",
     )
 }
+FAULT_DEV_CASES = {
+    case for case in MULTI_BUILD_DEV_CASES
+    if "recovers_" in case or case.endswith("::package_dev_releases_held_runs")
+}
 # The place_starter laws copy the installation place_test_install makes once
 # per shard, so these budgets hold each law's own exercise only.
 PLACE_STARTER = "native::tests::dev_laws::place_starter::"
@@ -290,8 +294,19 @@ def build_driver(destination, inputs):
                 check=True, env=helper_env,
             )
 
+    fault_env = dict(env, RUSTFLAGS=f"{env.get('RUSTFLAGS', '')} --cfg hirsel_fault_laws")
+    fault_cli = cargo_executable(["cargo", "test", *cli, "--lib", "--no-run"], fault_env, test=True)
+    fault_compiler = cargo_executable(["cargo", "build", *cli_bin, "--bin", "hirsel"], fault_env, test=False)
+    subprocess.run(
+        ["cargo", "rustc", "--locked", "--profile", "checked", "-p", "hirsel-core-rt", "--lib",
+         "--features", "standalone", "--crate-type", "staticlib"], check=True, env=fault_env,
+    )
+    for name, file in (("fault-cli", fault_cli), ("fault-compiler", fault_compiler),
+                       ("fault-runtime.a", Path(fault_compiler).parent / "libhirsel_core_rt.a")):
+        shutil.copy2(file, destination / name)
 
-def seed_dev_cache(compiler, cache, env):
+
+def seed_dev_cache(compiler, cache, env, *, dedicated=False):
     testdata = ROOT / "crates/hirsel-cli/src/testdata"
     with tempfile.TemporaryDirectory(prefix="hirsel-ci-dev-") as directory:
         work = Path(directory)
@@ -300,8 +315,10 @@ def seed_dev_cache(compiler, cache, env):
         dev = work / "runner/.hirsel-dev"
         (dev / "stores/1/app").mkdir(parents=True)
         source = (testdata / "dev_place.hirsel").read_text()
-        for release, backend in ((0, "cranelift"), (1, "cranelift"), (2, "cranelift"),
-                                 (3, "cranelift"), (2, "llvm")):
+        net = "Net=Listen 127.0.0.1/32 0-65535"
+        if dedicated:
+            net += ";UdpBind 127.0.0.1/32 32000-32000"
+        for release, backend in [(i, "cranelift") for i in range(4)] + [(4, "cranelift") if dedicated else (2, "llvm")]:
             (work / "runner/dev_place.hirsel").write_text(source.replace(
                 "DEV_FIXTURE_RELEASE: u64 = 0u64", f"DEV_FIXTURE_RELEASE: u64 = {release}u64",
             ))
@@ -312,7 +329,7 @@ def seed_dev_cache(compiler, cache, env):
                  "--set", "build.root_limit=1610612736", "--set", "place.n_place=8388608",
                  "--grant", "Clock", "--grant", "Random", "--grant", "Telemetry",
                  "--grant", "Tasks", "--grant", "Process", "--grant", "Stderr",
-                 "--grant", "Net=Listen 127.0.0.1/32 0-65535", "--output", work / "place"],
+                 "--grant", net, "--output", work / "place"],
                 check=True, cwd=work, env=dict(env, XDG_CACHE_HOME=str(cache),
                                                XDG_STATE_HOME=str(Path(cache) / "state")),
             )
@@ -418,11 +435,15 @@ def run_driver(source, inputs, shard=0, shards=1):
         "check": checks,
         "link": checks,
     }
-    all_cases = sorted(
+    ordinary_cases = [
         (case, source / harness, cwd)
         for harness, cwd in harnesses.items()
         for case in driver_cases(source / harness, env, cwd=cwd)
-    )
+    ]
+    fault_cases = set(driver_cases(source / "fault-cli", env, cwd=CLI_DIR))
+    if missing := FAULT_DEV_CASES - fault_cases:
+        raise SystemExit(f"Fault dev laws missing from the Mac harness: {sorted(missing)}")
+    all_cases = sorted(ordinary_cases + [(case, source / "fault-cli", CLI_DIR) for case in FAULT_DEV_CASES])
     cases = all_cases[shard::shards]
     if not cases:
         raise SystemExit(f"Empty shard {shard} of {shards} for {len(all_cases)} driver cases")
@@ -447,6 +468,19 @@ def run_driver(source, inputs, shard=0, shards=1):
             libexec = install / "libexec/hirsel"
             for helper in ("supervisor", "store_desk", "local_bucket", "fleet_control", "fleet_janitor"):
                 shutil.copy2(source / helper / helper, libexec / helper)
+        if any(case in FAULT_DEV_CASES for case, _, _ in cases):
+            fault_runtime = str((source / "fault-runtime.a").resolve(strict=True))
+            fault_cache = Path(cache) / "fault-cache"
+            fault_cache.mkdir()
+            fault_install = Path(cache) / "fault-install"
+            law_compiler = source / "fault-compiler"
+            law_env = dict(env, HIRSEL_CORE_RT_ARCHIVE=fault_runtime)
+            seed_dev_cache(law_compiler, fault_cache, law_env, dedicated=True)
+            place_test_install(law_compiler, inputs, fault_install, law_env, source / "pack_host")
+            for helper in ("supervisor", "store_desk", "local_bucket", "fleet_control", "fleet_janitor"):
+                shutil.copy2(install / "libexec/hirsel" / helper, fault_install / "libexec/hirsel" / helper)
+            env.update(HIRSEL_DEV_FAULT_CACHE=str(fault_cache), HIRSEL_PLACE_FAULT_INSTALL=str(fault_install),
+                       HIRSEL_DEV_FAULT_RUNTIME=fault_runtime)
         failures = 0
         # Some tests launch the driver or mutate process state. Give each
         # case its own harness and keep APFS contention below the host CPU count.

@@ -44,6 +44,13 @@ def _product_rule(product, category, **kwargs):
 def _product_env(ctx):
     return {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": str(ctx.attrs.product_jobs), "HIRSEL_NO_RESIDENT": "1"}
 
+def _check_release_inputs(ctx):
+    if ctx.attrs.fault_inputs:
+        fail("release package includes hirsel_fault_laws: {}".format([dep.label for dep in ctx.attrs.fault_inputs]))
+
+def _fault_inputs(labels):
+    return 'attrfilter(labels, hirsel_fault_laws, deps(set({})))'.format(" ".join([label for label in labels if label]))
+
 def _core_image_impl(ctx):
     sources = ctx.actions.symlinked_dir("sources", {f.short_path: f for f in ctx.attrs.srcs})
     image = ctx.actions.declare_output("core-image", dir = True)
@@ -160,6 +167,9 @@ def _dev_fixture_cache_impl(ctx):
     })
     testdata = ctx.actions.symlinked_dir("testdata", {src.basename: src for src in ctx.attrs.testdata})
     cache = ctx.actions.declare_output("cache", dir = True)
+    net = "Net=Listen 127.0.0.1/32 0-65535"
+    if ctx.attrs.dedicated:
+        net += ";UdpBind 127.0.0.1/32 32000-32000"
     script = ctx.actions.write("seed.sh", [
         "set -eu",
         SCRATCH_SH,
@@ -174,13 +184,13 @@ def _dev_fixture_cache_impl(ctx):
         '  XDG_CACHE_HOME="$cache" XDG_STATE_HOME="$cache/state" "$compiler" build "$work/workspace/runner" --store "$dev/compiler" --dir "$dev/stores/1/app"'
         + ' --backend "$2" --source-core --source-std --runtime "$runtime" --libraries "$work/workspace/libraries"'
         + ' --set build.root_limit=1610612736 --set place.n_place=8388608'
-        + ' --grant Clock --grant Random --grant Telemetry --grant Tasks --grant Process --grant Stderr --grant "Net=Listen 127.0.0.1/32 0-65535"'
+        + ' --grant Clock --grant Random --grant Telemetry --grant Tasks --grant Process --grant Stderr --grant "' + net + '"'
         + ' --output "$work/place" > /dev/null',
         '}',
         # Each release the laws install (Fixture::release), and the release
         # persistence_and_fencing reopens with --backend llvm.
-        'for release in 0 1 2 3; do build $release cranelift; done',
-        'build 2 llvm',
+        'for release in {}; do build $release cranelift; done'.format("0 1 2 3 4" if ctx.attrs.dedicated else "0 1 2 3"),
+        ': ' if ctx.attrs.dedicated else 'build 2 llvm',
         'mv "$dev/compiler" "$cache/compiler"',
     ])
     llvm = ctx.attrs._llvm[DefaultInfo].default_outputs[0]
@@ -199,6 +209,7 @@ _dev_fixture_cache = rule(
         "product_jobs": attrs.int(),
         "hirsel": attrs.dep(),
         "runtime": attrs.dep(),
+        "dedicated": attrs.bool(default = False),
         "libraries": attrs.list(attrs.source()),
         "testdata": attrs.list(attrs.source()),
         "_llvm": attrs.dep(default = "root//tools/buck2/native-toolchain:llvm"),
@@ -206,7 +217,7 @@ _dev_fixture_cache = rule(
     },
 )
 
-def hirsel_dev_fixture_cache(name, hirsel, runtime):
+def hirsel_dev_fixture_cache(name, hirsel, runtime, dedicated = False):
     libraries = native.glob(["core/core/**", "core/std/**"])
     for package in ["claim_rule", "runner", "store"]:
         libraries += native.glob(["core/programs/{}/*.hirsel".format(package)]) + ["core/programs/{}/hirsel.hcfg".format(package)]
@@ -214,7 +225,7 @@ def hirsel_dev_fixture_cache(name, hirsel, runtime):
     libraries += native.glob(["core/programs/runner/observe/*.hirsel"])
     testdata = ["crates/hirsel-cli/src/testdata/" + file for file in ["dev_fixture.sh", "dev_place.hirsel"]]
     _product_rule(_dev_fixture_cache, "dev_fixture_cache", name = name, hirsel = hirsel, runtime = runtime,
-                  libraries = libraries, testdata = testdata, visibility = ["PUBLIC"])
+                  dedicated = dedicated, libraries = libraries, testdata = testdata, visibility = ["PUBLIC"])
 
 def _place_test_install_impl(ctx):
     # The installation the place_starter laws copy: the test compiler, its std
@@ -354,6 +365,7 @@ def hirsel_std_release(hirsel, **kwargs):
                   consumer_llvm = _arm_cross_value("toolchains//:engine-llvm"), **kwargs)
 
 def _toolchain_base_impl(ctx):
+    _check_release_inputs(ctx)
     # The installation before its packages and helpers, as one archive: the
     # compiler as `hirsel` with RPATH $ORIGIN/lib, libLLVM and the libraries it
     # loads, ld.lld and the link kit, the runtime archive for each target, and the core and std
@@ -438,11 +450,15 @@ _toolchain_base = rule(
         "std_release": attrs.dict(attrs.string(), attrs.dep(), sorted = False),
         "link_kit": attrs.dep(),
         "compute_kit": attrs.option(attrs.dep(), default = None),
+        "fault_inputs": attrs.query(),
         "_llvm_libraries": attrs.dep(default = "toolchains//:llvm-libraries"),
     } | DIST_COMPILER_ATTRS,
 )
 
-def hirsel_toolchain_base(**kwargs):
+def hirsel_toolchain_base(fault_test = False, **kwargs):
+    if fault_test:
+        if read_root_config("hirsel", "fault_packaging_test", "false") != "true":
+            return
     _product_rule(
         _toolchain_base,
         "toolchain_base",
@@ -450,6 +466,9 @@ def hirsel_toolchain_base(**kwargs):
         host_llvm_libraries = _arm_cross_option("toolchains//:llvm-libraries"),
         consumer_llvm = _arm_cross_value("toolchains//:engine-llvm"),
         link_kit = DIST_LINK_KIT,
+        fault_inputs = _fault_inputs([kwargs.get(name) for name in ["hirsel", "exec_helpers", "embed_runtime", "foreign_kit", "compute_kit"]] +
+                                     kwargs["runtimes"].values() + kwargs["std_release"].values() +
+                                     ["root//tools/buck2/native-toolchain:kit"]),
         **kwargs
     )
 
@@ -506,6 +525,7 @@ def hirsel_toolchain_helpers(base, toolchain_packages, **kwargs):
                   target = _arm_cross_value("aarch64-unknown-linux-gnu"), **kwargs)
 
 def _toolchain_bundle_impl(ctx):
+    _check_release_inputs(ctx)
     # The self-contained installation the driver discovers beside itself: its
     # base, the toolchain package archives and the package images the installed
     # compiler checks from them, the helpers in libexec/hirsel (with the
@@ -581,6 +601,7 @@ _toolchain_bundle = rule(
         "prof_helper": attrs.dep(),
         "toolchain_packages": attrs.one_of(attrs.configured_dep(), attrs.dep()),
         "_clang": attrs.dep(default = "toolchains//:clang"),
+        "fault_inputs": attrs.query(),
     },
 )
 
@@ -590,6 +611,8 @@ def hirsel_toolchain_bundle(toolchain_packages, **kwargs):
         host_hirsel = _arm_cross_option("//:hirsel-cli-bin-hirsel"),
         host_llvm_libraries = _arm_cross_option("toolchains//:llvm-libraries"),
         toolchain_packages = _arm_cross_dep(toolchain_packages),
+        fault_inputs = _fault_inputs([kwargs[name] for name in ["base", "helpers", "pack_host", "retain_helper", "prof_helper"]] +
+                                     [toolchain_packages]),
         commit = commit,
         **kwargs
     )

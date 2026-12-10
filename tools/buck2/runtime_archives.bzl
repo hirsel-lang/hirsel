@@ -80,12 +80,12 @@ _pic_staticlib = rule(
     },
 )
 
-def hirsel_pic_staticlib(name, library):
+def hirsel_pic_staticlib(name, library, fault_laws = False):
     configured = name + "-panic-abort"
     native.configured_alias(
         name = configured,
         actual = library,
-        platform = "root//tools/buck2:checked-panic-abort",
+        platform = "root//tools/buck2:checked-fault-laws-panic-abort" if fault_laws else "root//tools/buck2:checked-panic-abort",
     )
     _pic_staticlib(name = name, library = ":" + configured, visibility = ["PUBLIC"])
 

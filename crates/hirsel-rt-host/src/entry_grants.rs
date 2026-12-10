@@ -382,6 +382,8 @@ fn empty_scope(launch: Box<Metadata>) -> Scope<'static> {
         stdout: None,
         stderr: None,
         describe_out: None,
+        #[cfg(hirsel_fault_laws)]
+        fault_install: None,
         compiler: None,
         places: None,
         workdir: None,

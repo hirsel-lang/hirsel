@@ -192,6 +192,7 @@ fn module_options(
         replay: None,
         debug_lines: true,
         runtime: PathBuf::new(),
+        registered_runtime_digest: None,
         link: super::super::Link::Driver(PathBuf::new()),
         cas: PathBuf::new(),
         platform: None,

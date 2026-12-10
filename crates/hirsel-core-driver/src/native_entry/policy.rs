@@ -47,6 +47,7 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
         output_kind: _,
         // The toolchain image and link recipe name these.
         runtime: _,
+        registered_runtime_digest: _,
         link: _,
         observed: _,
         // The start plan carries these, and the executable key hashes the

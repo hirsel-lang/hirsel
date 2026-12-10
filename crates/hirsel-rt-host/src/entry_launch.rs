@@ -186,6 +186,8 @@ pub(super) struct LaunchOptions<'a> {
     pub(super) move_envelope: Vec<u8>,
     pub(super) dev_store: bool,
     pub(super) dev_install: bool,
+    #[cfg(hirsel_fault_laws)]
+    pub(super) fault_install: Option<u64>,
     pub(super) install_predecessor: Option<[u8; 32]>,
     pub(super) idle_ms: Option<u64>,
     pub(super) store_id: Option<(u64, u64)>,
@@ -292,6 +294,8 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
     let mut move_envelope = None;
     let mut dev_store = false;
     let mut dev_install = false;
+    #[cfg(hirsel_fault_laws)]
+    let mut fault_install = None;
     let mut install_predecessor = None;
     let mut idle_ms = None;
     let mut store_id = None;
@@ -320,6 +324,21 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
     let mut compiler_assignments = Vec::new();
     let mut exec_approvals = Vec::new();
     for argument in argv {
+        #[cfg(hirsel_fault_laws)]
+        if let Some(attempt) =
+            argument.strip_prefix(hirsel_test_platform::fault::INSTALL_FLAG.as_bytes())
+        {
+            let attempt = std::str::from_utf8(attempt)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| *value != 0)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            if fault_install.replace(attempt).is_some() {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+            }
+            prefix += 1;
+            continue;
+        }
         if let Some(assignment) = argument.strip_prefix(b"--hirsel-set=") {
             let text = std::str::from_utf8(assignment).map_err(io::Error::other)?;
             let (key, value) = text
@@ -577,6 +596,8 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
         move_envelope: move_envelope.unwrap_or_default(),
         dev_store,
         dev_install,
+        #[cfg(hirsel_fault_laws)]
+        fault_install,
         install_predecessor,
         idle_ms,
         store_id,
@@ -656,6 +677,10 @@ impl LaunchOptions<'_> {
     /// `--hirsel-prepare` launch.
     #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub(super) fn check(&self, preparing: bool, directories: usize) -> Result<(), StartupError> {
+        #[cfg(hirsel_fault_laws)]
+        if self.fault_install.is_some() && !self.dev_install {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+        }
         let installing = self.installing();
         if (self.wake && (self.describe_mode || preparing || installing))
             || (installing && (self.describe_mode || preparing))

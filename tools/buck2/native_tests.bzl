@@ -32,6 +32,9 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
         files_env["HIRSEL_PLACE_TEST_NODE"] = "//tools/buck2:sdk-node[bin/node]"
         files_env["HIRSEL_PLACE_TEST_INSTALL"] = "//:place-test-install"
         files_env["HIRSEL_PLACE_TEST_HOST"] = "//:toolchain-helpers[platform_main]"
+        files_env["HIRSEL_PLACE_FAULT_INSTALL"] = "//:place-fault-install"
+        files_env["HIRSEL_DEV_FAULT_CACHE"] = "//:dev-fault-cache"
+        files_env["HIRSEL_DEV_FAULT_RUNTIME"] = "//:core-driver-fault-runtime-pic"
     if delegated_cgroup:
         files_env = {"HIRSEL_TEST_SUPERVISOR": "//:toolchain-helpers[supervisor]"}
     if owner == "hirsel-cli":

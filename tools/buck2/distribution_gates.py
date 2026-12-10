@@ -351,6 +351,16 @@ def distribution_gates(out, call, Raw, reads, slots):
                                 exec_helpers="//:hirsel-exec-helpers" + scope,
                                 std_release={target: std_release[target] for target in choices},
                                 **({"foreign_kit": "//:darwin-foreign-kit"} if is_dist else {"compute_kit": compute_kit})))
+    # tools/buck2/fault_packaging.py analyses these: a law compiler, then a law runtime archive, in a release package.
+    host_runtimes = {flag: archive + "-host" for flag, archive in runtimes.items()}
+    for case, hirsel, law_runtimes in (
+        ("cli", "//:hirsel-cli-fault-laws", {}),
+        ("runtime", "//:hirsel-cli-bin-hirsel", {next(iter(host_runtimes)): "//:core-driver-fault-runtime-pic"}),
+    ):
+        out.append("\n" + call("hirsel_toolchain_base", name=f"hirsel-toolchain-fault-refusal-{case}", hirsel=hirsel,
+                                runtimes={**host_runtimes, **law_runtimes},
+                                exec_helpers="//:hirsel-exec-helpers-host", std_release={host: std_release[host]},
+                                fault_test=True))
     for name in ("hirsel-toolchain", "hirsel-toolchain-dist", "hirsel-toolchain-linux-dist"):
         helpers = "toolchain-helpers" if name == "hirsel-toolchain" else f"{name}-helpers"
         out.append("\n" + call("hirsel_toolchain_helpers", name=helpers, base=f"//:{name}-base",
@@ -418,7 +428,8 @@ def distribution_gates(out, call, Raw, reads, slots):
                             host=True, data=[f"{lifecycle}/hirsel.hcfg", f"{lifecycle}/main.hirsel",
                                              f"{lifecycle}/place.hcfg", f"{lifecycle}/place.hirsel"],
                             files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain",
-                                       "HIRSEL_OPERATOR_RELEASES": ":operator-remote-releases"}))
+                                       "HIRSEL_OPERATOR_RELEASES": ":operator-remote-releases",
+                                       "HIRSEL_DEV_FAULT_RUNTIME": "//:core-driver-fault-runtime-pic"}))
     # The installed Store helpers open Directory grants with openat2.
     out.append("\n" + call("hirsel_script_test", name="store-restore-directory", script="tools/tests/store_restore.py", host=True,
                             data=Raw('glob(["core/programs/store/corpus/format-25/directory/*"]) + ["core/tools/operator_fixture.py"]'),

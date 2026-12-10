@@ -1,5 +1,7 @@
 use super::PackageLaw;
 use crate::launcher::store_open::StoreId;
+#[cfg(hirsel_fault_laws)]
+use hirsel_test_platform::fault::{Action, CONTROLLER_FLAG, Controller, InstallScope, Plan, Point};
 use serde_json::Value;
 use std::{
     fs::{self, File},
@@ -42,8 +44,8 @@ struct Fixture {
     law: PackageLaw,
     compiler: PathBuf,
     runtime: PathBuf,
+    external_store: Option<PathBuf>,
     allowance: String,
-    cc: PathBuf,
     trace_commit: bool,
     dev_args: &'static [&'static str],
 }
@@ -51,16 +53,34 @@ struct Fixture {
 impl Fixture {
     /// A loopback UDP bind grant selects the dedicated executor for install laws.
     fn dedicated() -> Self {
+        Self::new().with_dedicated_grant()
+    }
+
+    fn with_dedicated_grant(self) -> Self {
         Self {
             dev_args: &[
                 "--grant",
                 "Net=Listen 127.0.0.1/32 0-65535;UdpBind 127.0.0.1/32 32000-32000",
             ],
-            ..Self::new()
+            ..self
         }
     }
 
     fn new() -> Self {
+        Self::from_artifacts("HIRSEL_PLACE_TEST_INSTALL", "HIRSEL_DEV_TEST_CACHE", None)
+    }
+
+    #[cfg(hirsel_fault_laws)]
+    fn fault_law() -> Self {
+        Self::from_artifacts(
+            "HIRSEL_PLACE_FAULT_INSTALL",
+            "HIRSEL_DEV_FAULT_CACHE",
+            Some("HIRSEL_DEV_FAULT_RUNTIME"),
+        )
+        .with_dedicated_grant()
+    }
+
+    fn from_artifacts(install: &str, cache: &str, runtime: Option<&str>) -> Self {
         let law = PackageLaw::new();
         let options = super::native_options(
             hirsel_compiler_id::IDENTITY,
@@ -76,7 +96,7 @@ impl Fixture {
                 .arg(&testdata)
                 .arg(law.dir.path()),
         );
-        let seed = place_starter::input("HIRSEL_DEV_TEST_CACHE");
+        let seed = place_starter::input(cache);
         let copy = match hirsel_core_driver::host::HOST_TARGET.os() {
             hirsel_core_layout::Os::Linux => {
                 "cp -R --reflink=auto \"$1\"/. \"$2\" && chmod -R u+w \"$2\""
@@ -102,15 +122,15 @@ impl Fixture {
         let dev = crate::launcher::private_dir(law.path("runner/.hirsel-dev")).unwrap();
         fs::rename(law.path("cache/compiler"), dev.join("compiler")).unwrap();
         fs::create_dir(law.path("run")).unwrap();
-        let super::Link::Driver(cc) = options.link else {
-            unreachable!()
-        };
         let fixture = Self {
             law,
-            compiler: place_starter::install_path().join("hirsel"),
-            runtime: options.runtime.canonicalize().unwrap(),
+            compiler: place_starter::input(install).join("hirsel"),
+            runtime: runtime.map_or_else(
+                || options.runtime.canonicalize().unwrap(),
+                place_starter::input,
+            ),
             allowance: ALLOWANCE.to_string(),
-            cc,
+            external_store: None,
             trace_commit: false,
             dev_args: &[],
         };
@@ -129,62 +149,75 @@ impl Fixture {
     }
 
     fn dev(&self, label: &str, args: &[&str]) -> Dev {
-        self.launch(label, args, None)
+        self.launch(
+            label,
+            args,
+            #[cfg(hirsel_fault_laws)]
+            None,
+        )
     }
 
-    fn fault(&self, label: &str, mode: &str) -> (Dev, PathBuf) {
-        let marker = self.law.path(&format!("{label}.cut"));
-        (self.launch(label, &[], Some((mode, &marker))), marker)
+    #[cfg(hirsel_fault_laws)]
+    fn fault(&self, label: &str, point: Point, action: Action) -> Dev {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static INVOCATION: AtomicU64 = AtomicU64::new(1);
+        self.launch(
+            label,
+            &[],
+            Some(Plan {
+                invocation: INVOCATION.fetch_add(1, Ordering::Relaxed),
+                point,
+                action,
+                occurrence: 1,
+            }),
+        )
     }
 
-    fn prepare_faults(&self) {
-        self.law.write(
-            "fault.c",
-            include_str!("../../testdata/dev_install_fault.c"),
-        );
-        let output = Command::new(&self.cc)
-            .args(["-shared", "-fPIC", "-o"])
-            .arg(self.law.path("fault.so"))
-            .arg(self.law.path("fault.c"))
-            .arg("-ldl")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    fn launch(&self, label: &str, args: &[&str], fault: Option<(&str, &Path)>) -> Dev {
+    fn launch(
+        &self,
+        label: &str,
+        args: &[&str],
+        #[cfg(hirsel_fault_laws)] fault: Option<Plan>,
+    ) -> Dev {
         let output = self.law.path(&format!("{label}.stdout"));
         let error = self.law.path(&format!("{label}.stderr"));
-        let mut command = place_starter::fixture_command(self, "dev");
-        command
-            .arg("--platform-host")
-            .arg(place_starter::platform_host())
-            .args(self.dev_args)
-            .args(args)
-            .env("XDG_RUNTIME_DIR", self.law.path("run"))
-            .stdout(File::create(&output).unwrap())
-            .stderr(File::create(&error).unwrap());
-        if self.trace_commit {
-            command.env("HIRSEL_TRACE_BUILD_COMMIT", "1");
-        }
-        if let Some((mode, marker)) = fault {
-            let preload = match hirsel_core_driver::host::HOST_TARGET.object_format() {
-                hirsel_core_layout::ObjectFormat::Elf => "LD_PRELOAD",
-                hirsel_core_layout::ObjectFormat::MachO => "DYLD_INSERT_LIBRARIES",
-            };
+        let command = |prefix: &[&str]| {
+            let mut command = place_starter::fixture_command_with_prefix(self, "dev", prefix);
+            if let Some(store) = &self.external_store {
+                command.arg("--store").arg(store);
+            }
             command
-                .env(preload, self.law.path("fault.so"))
-                .env("LAW_DEV_FAULT", mode)
-                .env("LAW_DEV_MARKER", marker);
+                .arg("--platform-host")
+                .arg(place_starter::platform_host())
+                .args(self.dev_args)
+                .args(args)
+                .env("XDG_RUNTIME_DIR", self.law.path("run"))
+                .stdout(File::create(&output).unwrap())
+                .stderr(File::create(&error).unwrap());
+            if self.trace_commit {
+                command.env("HIRSEL_TRACE_BUILD_COMMIT", "1");
+            }
+            command
+        };
+        #[cfg(hirsel_fault_laws)]
+        if let Some(plan) = fault {
+            let (controller, child) = Controller::spawn(plan, Duration::from_secs(300), |fd| {
+                command(&[CONTROLLER_FLAG, &fd.to_string()])
+            })
+            .unwrap();
+            return Dev {
+                child,
+                output,
+                error,
+                controller: Some(controller),
+            };
         }
         Dev {
-            child: command.spawn().unwrap(),
+            child: command(&[]).spawn().unwrap(),
             output,
             error,
+            #[cfg(hirsel_fault_laws)]
+            controller: None,
         }
     }
 
@@ -199,10 +232,26 @@ impl Fixture {
             .path(&format!("runner/.hirsel-dev/gen/{generation}/place"))
     }
 
-    fn store(&self) -> PathBuf {
-        self.law.path("runner/.hirsel-dev/stores/1")
+    #[cfg(hirsel_fault_laws)]
+    fn check_install_image(&self, cut: InstallScope, reference: &Value) {
+        use hirsel_core_ids::sha256::Sha256Writer;
+        let mut digest = Sha256Writer::default();
+        std::io::copy(
+            &mut File::open(self.executable(reference)).unwrap(),
+            &mut digest,
+        )
+        .unwrap();
+        assert_eq!(cut.image, digest.finish());
+        assert_ne!(cut.attempt, 0);
     }
 
+    fn store(&self) -> PathBuf {
+        self.external_store
+            .clone()
+            .unwrap_or_else(|| self.law.path("runner/.hirsel-dev/stores/1"))
+    }
+
+    #[cfg(hirsel_fault_laws)]
     fn wait_unlocked(&self) {
         let deadline = Instant::now() + Duration::from_secs(5);
         let lock = File::open(self.store()).unwrap();
@@ -292,6 +341,8 @@ struct Dev {
     child: Child,
     output: PathBuf,
     error: PathBuf,
+    #[cfg(hirsel_fault_laws)]
+    controller: Option<Controller>,
 }
 
 impl Dev {
@@ -323,19 +374,23 @@ impl Dev {
         children
     }
 
-    fn interrupt_at(mut self, marker: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(300);
-        while !marker.exists() {
-            assert!(
-                self.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                "waiting for {}: {}",
-                marker.display(),
-                self.log()
-            );
-            std::thread::sleep(Duration::from_millis(30));
-        }
+    #[cfg(hirsel_fault_laws)]
+    fn receipt(&self) -> Option<InstallScope> {
+        self.controller
+            .as_ref()
+            .unwrap()
+            .receipt()
+            .unwrap_or_else(|error| {
+                panic!("waiting for fault receipt: {error}\n{}", self.log());
+            })
+    }
+
+    #[cfg(hirsel_fault_laws)]
+    fn interrupt_at(mut self) -> Option<InstallScope> {
+        let receipt = self.receipt();
         self.child.kill().unwrap();
         self.child.wait().unwrap();
+        receipt
     }
 
     fn stop(mut self) -> String {
@@ -403,10 +458,15 @@ fn activate_release_two(fixture: &Fixture, old_ref: &Value, id: StoreId) -> (Val
     (new_ref, new_image, version)
 }
 
-fn restore_predecessor(fixture: &Fixture, old_ref: &Value, id: StoreId, activation: u64) -> u64 {
+fn restore_predecessor(
+    fixture: &Fixture,
+    outside: Fixture,
+    old_ref: &Value,
+    id: StoreId,
+    activation: u64,
+) -> u64 {
     // A second dev workspace installs OLD through the Catalog with the same Store selected.
     // The first workspace still holds its own saved locator for NEW.
-    let outside = Fixture::dedicated();
     let store = fixture.store();
     let mut dev = outside.dev("outside-writer", &["--store", store.to_str().unwrap()]);
     dev.wait_for(PUBLIC);
@@ -431,11 +491,47 @@ fn restore_predecessor(fixture: &Fixture, old_ref: &Value, id: StoreId, activati
 }
 
 #[test]
+#[cfg(hirsel_fault_laws)]
+fn release_cli_refuses_the_private_controller() {
+    let law = PackageLaw::new();
+    let store = law.path("unopened");
+    let executable = place_starter::install_path().join("hirsel");
+    let (controller, child) = Controller::spawn(
+        Plan {
+            invocation: 1,
+            point: Point::DevStateBeforeRename,
+            action: Action::Hold,
+            occurrence: 1,
+        },
+        Duration::from_secs(30),
+        |fd| {
+            let mut command = Command::new(executable);
+            command
+                .args([CONTROLLER_FLAG, &fd.to_string(), "dev", "--store"])
+                .arg(&store)
+                .current_dir(law.dir.path())
+                .env("XDG_CACHE_HOME", law.path("cache"))
+                .stderr(std::process::Stdio::piped());
+            command
+        },
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(CONTROLLER_FLAG),
+        "{output:?}"
+    );
+    controller.refused().unwrap();
+    assert!(!store.exists());
+}
+
+#[test]
+#[cfg(hirsel_fault_laws)]
 fn package_dev_s1_recovers_before_state_publication_and_after_refused_edits() {
-    let fixture = Fixture::dedicated();
-    fixture.prepare_faults();
-    let (before_state, cut) = fixture.fault("before-state", "hold-state");
-    before_state.interrupt_at(&cut);
+    let fixture = Fixture::fault_law();
+    let before_state = fixture.fault("before-state", Point::DevStateBeforeRename, Action::Hold);
+    assert_eq!(before_state.interrupt_at(), None);
     fixture.wait_unlocked();
     assert!(!fixture.law.path("runner/.hirsel-dev/state.json").exists());
 
@@ -464,23 +560,25 @@ fn package_dev_s1_recovers_before_state_publication_and_after_refused_edits() {
 }
 
 #[test]
+#[cfg(hirsel_fault_laws)]
 fn package_dev_s1_recovers_before_store_install() {
-    let fixture = Fixture::dedicated();
-    fixture.prepare_faults();
+    let fixture = Fixture::fault_law();
     let (old_ref, id) = seed_old(&fixture);
 
     fixture.release(2);
-    let (before_cut, cut) = fixture.fault("before-cut", "hold-before");
-    before_cut.interrupt_at(&cut);
+    let before_cut = fixture.fault("before-cut", Point::InstallBeforeClaim, Action::Hold);
+    let receipt = before_cut.interrupt_at().unwrap();
+    assert_eq!(receipt.store, id);
     fixture.wait_unlocked();
+    fixture.check_install_image(receipt, &fixture.state()[2]["pending"]["new"]);
     let mut recovered = fixture.dev("before-recovered", &[]);
     recovered.wait_for("OLD reopened");
     assert_eq!(fixture.probe(&recovered, 1, 271828), id);
     assert!(!recovered.stop().contains("installed activation"));
 
-    let (mut lost_before, cut) = fixture.fault("lost-before", "exit-before");
+    let mut lost_before = fixture.fault("lost-before", Point::InstallBeforeClaim, Action::Exit);
     lost_before.wait_for("OLD reopened");
-    assert!(cut.exists());
+    assert_eq!(lost_before.receipt().unwrap().store, id);
     assert_eq!(fixture.probe(&lost_before, 1, 271828), id);
     assert!(!lost_before.stop().contains("installed activation"));
     activate_release_two(&fixture, &old_ref, id);
@@ -525,7 +623,7 @@ fn package_dev_s1_persistence_and_fencing() {
     assert_eq!(logged_version(&backend), version);
     assert!(!backend.contains("installed activation"));
 
-    let outside = restore_predecessor(&fixture, &old_ref, id, version);
+    let outside = restore_predecessor(&fixture, Fixture::dedicated(), &old_ref, id, version);
     let mut recovered = fixture.dev("outside-recovered", &[]);
     recovered.wait_for(PUBLIC);
     let new_version = logged_version(&recovered.log());
@@ -535,12 +633,13 @@ fn package_dev_s1_persistence_and_fencing() {
 }
 
 #[test]
+#[cfg(hirsel_fault_laws)]
 fn package_dev_s1_recovers_after_store_install() {
-    let fixture = Fixture::dedicated();
-    fixture.prepare_faults();
+    let mut fixture = Fixture::fault_law();
+    fixture.external_store = Some(fixture.law.path("external-store"));
     let (old_ref, id) = seed_old(&fixture);
     let (new_ref, _, version) = activate_release_two(&fixture, &old_ref, id);
-    let outside = restore_predecessor(&fixture, &old_ref, id, version);
+    let outside = restore_predecessor(&fixture, Fixture::fault_law(), &old_ref, id, version);
 
     let lock = File::open(fixture.store()).unwrap();
     // SAFETY: acquire a writer lock on the test's own store for the held case.
@@ -553,11 +652,13 @@ fn package_dev_s1_recovers_after_store_install() {
     assert!(held.log().contains("already supervising store"));
     drop(lock);
 
-    let (after_cut, cut) = fixture.fault("after-cut", "hold-after");
-    after_cut.interrupt_at(&cut);
+    let after_cut = fixture.fault("after-cut", Point::InstallClosedBeforeReply, Action::Hold);
+    let receipt = after_cut.interrupt_at().unwrap();
+    assert_eq!(receipt.store, id);
     fixture.wait_unlocked();
     let pending = fixture.state()[2]["pending"].clone();
     assert!(pending["installed"].is_null());
+    fixture.check_install_image(receipt, &pending["new"]);
     let mut recovered = fixture.dev("after-recovered", &[]);
     recovered.wait_for(PUBLIC);
     let after_ref = fixture.state()[2]["active"].clone();
@@ -569,10 +670,12 @@ fn package_dev_s1_recovers_after_store_install() {
 
     // Release 4 keeps the schema and distinguishes its read from release 2.
     fixture.release(4);
-    let (mut lost_after, cut) = fixture.fault("lost-after", "exit-after");
+    let mut lost_after = fixture.fault("lost-after", Point::InstallClosedBeforeReply, Action::Exit);
     lost_after.wait_for(PUBLIC);
-    assert!(cut.exists());
+    let receipt = lost_after.receipt().unwrap();
+    assert_eq!(receipt.store, id);
     let lost_ref = fixture.state()[2]["active"].clone();
+    fixture.check_install_image(receipt, &lost_ref);
     assert_ne!(lost_ref["identity"], after_ref["identity"]);
     let lost_version = logged_version(&lost_after.log());
     assert!(lost_version > after_version);
@@ -716,9 +819,9 @@ fn package_dev_s1_store_ownership() {
 // identity digest as its stamp, `cancel` false, and its attempt and due time
 // unchanged; NEW's head then runs attempt n + 1 on NEW's code, once.
 #[test]
+#[cfg(hirsel_fault_laws)]
 fn package_dev_releases_held_runs() {
-    let fixture = Fixture::dedicated();
-    fixture.prepare_faults();
+    let fixture = Fixture::fault_law();
     let mut old = fixture.dev("old", &[]);
     old.wait_for(PUBLIC);
     diff_law::dev_call_entry(
@@ -727,26 +830,27 @@ fn package_dev_releases_held_runs() {
         "runner/dev_fixture_seed_held",
         &[],
     );
+    let id = loopback_law::store_id(&fixture.store());
     old.stop();
 
     // A hot redeploy: the loop serves OLD, then the source changes under it.
-    let (mut live, cut) = fixture.fault("held-live", "hold-after");
+    let mut live = fixture.fault("held-live", Point::InstallClosedBeforeReply, Action::Hold);
     live.wait_for(PUBLIC);
     fixture.release(2);
-    let deadline = Instant::now() + Duration::from_secs(300);
-    while !cut.exists() {
-        let log = live.log();
-        assert!(
-            !log.contains("migration refused") && Instant::now() < deadline,
-            "the held run's install did not commit:\n{log}"
-        );
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    live.interrupt_at(&cut);
+    let receipt = live.receipt().unwrap();
+    let log = live.log();
+    assert!(
+        !log.contains("migration refused"),
+        "the held run's install did not commit:\n{log}"
+    );
+    assert_eq!(receipt.store, id);
+    live.child.kill().unwrap();
+    live.child.wait().unwrap();
     fixture.wait_unlocked();
 
     // The install committed and NEW's head has not started: read the settled row.
     let new_ref = fixture.state()[2]["pending"]["new"].clone();
+    fixture.check_install_image(receipt, &new_ref);
     let identity: Vec<u8> = serde_json::from_value(new_ref["identity"].clone()).unwrap();
     let identity = hirsel_core_ids::hex::encode(&identity);
     let held = |dev: &Dev| {
@@ -763,6 +867,7 @@ fn package_dev_releases_held_runs() {
     // the row the install committed before another attempt can change it.
     let mut inspect = fixture.dev("held-inspect", &["--", "inspect-held"]);
     inspect.wait_for(PUBLIC);
+    assert_eq!(loopback_law::store_id(&fixture.store()), id);
     assert_eq!(
         held(&inspect),
         "waiting=true parked=false cancel=false stamped=true attempt=1 due=7"

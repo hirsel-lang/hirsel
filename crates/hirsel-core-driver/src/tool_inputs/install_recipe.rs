@@ -122,10 +122,20 @@ pub(crate) fn install_recipe(
 
 /// Hash the installed argv, resolved bundle files, and runtime. Resolve
 /// relative paths only for the link so the key survives relocation.
+#[cfg(test)]
 pub(super) fn installed_toolchain(
     path: &Path,
     target: &str,
     runtime: &Path,
+) -> io::Result<(Toolchain, LinkRecipe)> {
+    installed_toolchain_checked(path, target, runtime, None)
+}
+
+pub(super) fn installed_toolchain_checked(
+    path: &Path,
+    target: &str,
+    runtime: &Path,
+    expected: Option<ContentHash>,
 ) -> io::Result<(Toolchain, LinkRecipe)> {
     let refused = |what: String| {
         io::Error::other(format!(
@@ -208,7 +218,7 @@ pub(super) fn installed_toolchain(
         .iter()
         .map(|(name, file)| (name, &file.content))
         .collect::<Vec<_>>();
-    let archive = recorded(runtime, &host_tools)?;
+    let archive = recorded_input(runtime, &host_tools, expected)?;
     let toolchain = Toolchain {
         image: ContentHash::of_parts(
             "hirsel.installed-toolchain-image.v3",

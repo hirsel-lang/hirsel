@@ -298,6 +298,14 @@ impl Worker {
                 let mut green = None;
                 let mut recovered = None;
                 let mut hub = None;
+                // A recovered release keeps its own retained closure; every new
+                // admission answers for the installation before its recipe is read.
+                if !matches!(local, Some((Local::Recovered(_), _)))
+                    && let Err(why) =
+                        crate::toolchain::check_registered_runtime(approvals.recording)
+                {
+                    return tell(Note::Failed(id, attempt, Failure::Denied(why.to_string())));
+                }
                 let publication = match local {
                     None => None,
                     Some((Local::Recovered(plan), ours)) => {

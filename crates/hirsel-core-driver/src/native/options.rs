@@ -154,6 +154,8 @@ pub struct NativeOptions {
     pub debug_lines: bool,
     pub target: String,
     pub runtime: PathBuf,
+    /// Required content digest when `runtime` came from the installation.
+    pub registered_runtime_digest: Option<ContentHash>,
     pub link: Link,
     pub cas: PathBuf,
     pub output: PathBuf,
@@ -327,6 +329,7 @@ impl NativeOptions {
             debug_lines: false,
             target,
             runtime,
+            registered_runtime_digest: None,
             link,
             cas,
             output,

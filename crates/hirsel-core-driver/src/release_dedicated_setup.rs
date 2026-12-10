@@ -29,7 +29,7 @@ pub(super) fn dedicated_setup(
         })?;
     let (tools, link) = match &options.observed {
         Some(observed) => observed.as_ref().clone(),
-        None => crate::tool_inputs::toolchain(&options.link, &options.target, &options.runtime)?,
+        None => crate::tool_inputs::native_toolchain(&options)?,
     };
     let system = link_archives.system_libraries();
     if is_place && options.output_kind == OutputKind::Executable {

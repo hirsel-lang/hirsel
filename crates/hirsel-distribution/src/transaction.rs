@@ -23,18 +23,6 @@ pub enum Barrier {
     Commit,
 }
 
-impl Barrier {
-    pub const ALL: [Self; 3] = [Self::Extract, Self::Publish, Self::Commit];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Extract => "extract",
-            Self::Publish => "publish",
-            Self::Commit => "commit",
-        }
-    }
-}
-
 /// Observation points of one writer. `before` failing stands for the
 /// step's own operation failing with that error.
 pub trait Hooks {

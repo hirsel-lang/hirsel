@@ -121,6 +121,46 @@ impl Installed {
             .get(&(flavour, target.to_owned()))
             .map(|path| self.root.join(path))
     }
+
+    /// Refuse a registered runtime archive whose bytes no longer have the
+    /// digest its registration recorded.
+    pub fn check_registered_runtime(&self, target: &str, flavour: Flavour) -> io::Result<()> {
+        if let Some(path) = self.runtime(target, flavour)
+            && let Some(digest) = self.registered_runtime_digest(target, flavour)?
+        {
+            crate::tool_inputs::check_registered(&path, digest)?;
+        }
+        Ok(())
+    }
+
+    /// The digest named by the selected runtime's registration path.
+    pub fn registered_runtime_digest(
+        &self,
+        target: &str,
+        flavour: Flavour,
+    ) -> io::Result<Option<ContentHash>> {
+        let Some(path) = self
+            .registration
+            .runtimes
+            .get(&(flavour, target.to_owned()))
+        else {
+            return Ok(None);
+        };
+        path.parent()
+            .and_then(Path::file_name)
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(hirsel_core_ids::hex::decode_lower_32)
+            .map(|digest| Some(ContentHash(digest)))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "installed runtime archive {} has no registered digest",
+                        self.root.join(path).display()
+                    ),
+                )
+            })
+    }
     /// The link recipe this installation provides for `target`. Every
     /// installed runtime's target has one, whatever host the compiler runs on.
     pub fn link(&self, target: &str) -> Option<PathBuf> {

@@ -186,18 +186,20 @@ pub(crate) fn require_installed_p3(
     let missing = || audit.refused("the launcher has no qualified installed link closure");
     let executable = hirsel_host_tools::compiler_executable()?;
     let installed = Installed::discover(&executable)?.ok_or_else(missing)?;
+    let flavour = Flavour {
+        record: recording,
+        ..Flavour::PLAIN
+    };
     let runtime = installed
-        .runtime(
-            &audit.target,
-            Flavour {
-                record: recording,
-                ..Flavour::PLAIN
-            },
-        )
+        .runtime(&audit.target, flavour)
         .ok_or_else(missing)?;
     let link = installed.link(&audit.target).ok_or_else(missing)?;
-    let (tools, recipe) =
-        crate::tool_inputs::toolchain(&crate::Link::Installed(link), &audit.target, &runtime)?;
+    let (tools, recipe) = crate::tool_inputs::toolchain_for_runtime(
+        &crate::Link::Installed(link),
+        &audit.target,
+        &runtime,
+        installed.registered_runtime_digest(&audit.target, flavour)?,
+    )?;
     audit.require_p3(compiler, link_closure(recipe.identity, tools.runtime))
 }
 

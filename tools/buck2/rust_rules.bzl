@@ -197,7 +197,18 @@ def _codegen_flags(name):
         "DEFAULT": _dev_codegen(name),
     })
 
+_FAULT_CFG = "root//tools/buck2:fault_laws_enabled"
+_DISTRIBUTION_FAULT_WORKER = "hirsel-distribution-example-fault-worker"
+_FAULT_PROTOCOL = "hirsel-test-platform-fault-protocol"
+_FAULT_PACKAGES = ["hirsel-cli", "hirsel-cli-bin", "hirsel-cli-launcher", "hirsel-pkg", "hirsel-rt-host", "hirsel-test-platform"]
+
 def _flags(manifest_dir, extra = [], host_code = False, target = None):
+    if target in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:
+        extra = extra + ["--check-cfg=cfg(hirsel_fault_laws)", "--cfg=hirsel_fault_laws"]
+    elif manifest_dir.rsplit("/", 1)[-1] in _FAULT_PACKAGES:
+        extra = extra + ["--check-cfg=cfg(hirsel_fault_laws)"] + select({
+            _FAULT_CFG: ["--cfg=hirsel_fault_laws"], "DEFAULT": [],
+        })
     if manifest_dir in ["crates/hirsel-llvm", "crates/hirsel-llvm-lazy"]:
         extra = extra + ["--check-cfg=cfg(hirsel_lazy_core)"]
     if manifest_dir == "crates/hirsel-llvm-lazy":
@@ -236,6 +247,10 @@ RUNTIME_CLIPPY_DENY = ["hirsel_core_rt", "hirsel_rt_contained", "hirsel_rt_host"
 RUNTIME_CLIPPY_LINTS = ["-Dclippy::" + lint for lint in ["disallowed_methods", "expect_used", "missing_safety_doc", "panic", "unreachable", "unwrap_used"]]
 
 def _rust(rule, name, **attrs):
+    if name in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:
+        attrs["labels"] = attrs.get("labels", []) + ["hirsel_fault_laws"]
+    elif attrs.get("crate_root", "").split("/")[1:2] in [[package] for package in _FAULT_PACKAGES]:
+        attrs["labels"] = attrs.get("labels", []) + select({_FAULT_CFG: ["hirsel_fault_laws"], "DEFAULT": []})
     if attrs.get("crate_root", "").startswith("crates/hirsel-distribution/"):
         trust = ["tools/toolchain-dist/release-trust/" + file for file in ["keys.json", "root.pub"]]
         attrs["srcs"] = selects.apply(attrs["srcs"], lambda paths: [p for p in paths if p not in trust])
@@ -295,6 +310,8 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
         srcs = selects.apply(features, lambda enabled: runtime_srcs if "standalone" in enabled else [
             path for path in runtime_srcs if path != "crates/hirsel-core-rt/src/standalone_allocator.rs"
         ])
+    if package_name in ["hirsel-cli-launcher", "hirsel-rt-host"]:
+        deps = deps + select({_FAULT_CFG: ["//:hirsel-test-platform"], "DEFAULT": []})
     _rust(
         native.rust_library,
         name = name,
@@ -314,6 +331,8 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
     )
 
 def hirsel_binary(name, bin_name, crate, crate_root, srcs, features, deps, manifest_dir, package_name, version, edition, build_script = None):
+    if name == _DISTRIBUTION_FAULT_WORKER:
+        deps = deps + ["//:" + _FAULT_PROTOCOL]
     link_flags = DIST_COMPILER_LINK_FLAGS if name == "hirsel-cli-bin-hirsel" else []
     rpath = [] if package_name == "hirsel-distribution" or bin_name == "hirsel-pack-host" else LLVM_RPATH
     env = selects.apply(
@@ -371,7 +390,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
     _rust(
         native.rust_binary,
         name = harness,
-        incoming_transition = "root//tools/buck2:test_tool_transition",
+        incoming_transition = "root//tools/buck2:fault_law_test_transition" if name in ["hirsel-cli-unittest", "hirsel-cli-launcher-unittest"] else "root//tools/buck2:test_tool_transition",
         crate = crate,
         crate_root = crate_root,
         srcs = srcs,

@@ -262,12 +262,18 @@ OBSERVE_DRIVE_GROUPS = (
 
 
 def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emit_distribution_gates, emit_runner_gates) -> None:
+    emit(out, "hirsel_library", name="hirsel-test-platform-fault-protocol", crate="hirsel_test_platform",
+         crate_root="crates/hirsel-test-platform/src/lib.rs", srcs=Raw('glob(["crates/hirsel-test-platform/src/**/*.rs"])'),
+         features=[], deps=["//third-party:libc"], manifest_dir="crates/hirsel-test-platform",
+         package_name="hirsel-test-platform", version="0.2.0-pre", edition="2024")
     emit(out, "hirsel_test", name="hirsel-test-tool-profile", crate="test_tool_profile",
          crate_root="tools/tests/test_tool_profile.rs", srcs=["tools/tests/test_tool_profile.rs"],
          features=[], deps=[], manifest_dir=".", package_name="test-tool-profile",
          version="0.1.0", edition="2024")
     emit(out, "hirsel_dev_fixture_cache", name="dev-fixture-cache", hirsel="//:hirsel-cli-bin-hirsel",
          runtime="//:core-driver-runtime-pic")
+    emit(out, "hirsel_dev_fixture_cache", name="dev-fault-cache", hirsel="//:hirsel-cli-fault-laws",
+         runtime="//:core-driver-fault-runtime-pic", dedicated=True)
     emit_distribution_gates()
     # The evaluator laws run as 8 shards (gate_evaluator.SHARDS); the compiler-worker laws stay one leaf.
     evaluator_leaves = [(f"core-evaluator-{shard}", ["--shard", f"{shard}/8"]) for shard in range(1, 9)]

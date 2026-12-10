@@ -29,5 +29,7 @@ pub mod toolchain;
 hirsel_guard::install!();
 #[cfg(test)]
 use hirsel_test_platform::openat2_required;
+#[cfg(hirsel_fault_laws)]
+pub mod fault;
 #[cfg(test)]
 mod sealed_laws;

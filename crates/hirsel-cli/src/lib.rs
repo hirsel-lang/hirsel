@@ -14,6 +14,8 @@ mod definition_path;
 mod discovery_http;
 pub mod docs;
 pub(crate) mod eval;
+#[cfg(hirsel_fault_laws)]
+pub use hirsel_cli_launcher::fault::arm_dev as arm_dev_faults;
 mod front_cli;
 mod host;
 mod info;
