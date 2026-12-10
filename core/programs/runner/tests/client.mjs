@@ -339,6 +339,30 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.deepEqual(windows,[1,0]);
     h.server.check();
   };
+  tests.named_queue_refills_share_the_advertised_window=async()=>{
+    const h=await setup(undefined,{prepare:server=>{
+      server.pauseCredit=true;
+      const refill=socket=>{
+        socket.credit={calls:socket.spentCalls+1n,byte_count:socket.spentBytes+4096n,share_calls:1,share_bytes:4096n};
+        server.emit(socket,{tag:'Credit',values:[socket.epoch,socket.credit]});
+      };
+      server.onHello=refill;
+      server.onCall=(item,socket)=>{
+        refill(socket);
+        server.answer(socket,item.stream,item.p,returned(item.arg[0]));
+      };
+    }});
+    await ready(h);
+    for(let i=1;i<=8;i++)
+      assert.deepEqual(await h.client.call(want,bytes(i),x=>x,{queue:'transfers'}),returned(i));
+    await settle();
+    // One serial call per Call frame. The first call advertises one outstanding
+    // item; each same-turn replacement needs the same share until the last reply.
+    const calls=h.server.sent.filter(frame=>frame.tag==='Call');
+    assert.deepEqual(calls.map(frame=>frame.values[0].map(item=>item.arg[0])),[[1],[2],[3],[4],[5],[6],[7],[8]]);
+    assert.deepEqual(h.server.sent.filter(frame=>frame.tag==='Window').map(frame=>frame.values[1].calls),[1,0]);
+    h.server.check();
+  };
   tests.pipelined_credit_updates_share_one_call_frame=async()=>{
     const compute={...want,recovery:{tag:'None'}};
     const h=await setup(new Memory(),{wants:[compute],kinds:['compute'],prepare:server=>{server.windowCalls=2;}});

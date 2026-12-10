@@ -149,7 +149,8 @@ export class SendWindow {
      * @returns {void}
      */
     flush(depth, clock, pump) {
-        if (depth <= 1)
+        // Send a lone head now. After settlement, let the caller refill before advertising idle.
+        if (depth === 1)
             pump();
         else if (this.smallCallFrame && depth >= pipelineBatch)
             clock.set(pump, 1);
