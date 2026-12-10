@@ -46,6 +46,9 @@ enum Output {
 enum Carrier {
     Descriptor,
     Closure,
+    /// A plain code word loaded from sequence or node storage, which no
+    /// local place tracks. Only `fnref` and descriptors make code words.
+    Code,
 }
 
 struct Indirect {
@@ -293,10 +296,12 @@ impl Calls {
                     Inst::FunctionRef { result, function } => {
                         let code = module.code_identity(function);
                         let sig = hirsel_core_ir::normal::signature(module, function);
-                        self.constructors
-                            .entry((Carrier::Closure, sig))
-                            .or_default()
-                            .insert(code);
+                        for carrier in [Carrier::Closure, Carrier::Code] {
+                            self.constructors
+                                .entry((carrier, sig))
+                                .or_default()
+                                .insert(code);
+                        }
                         self.edge(value(result), Origin::Code(code));
                     }
                     Inst::Closure { to, code, .. } => {
@@ -325,11 +330,14 @@ impl Calls {
                             .entry(code)
                             .or_default()
                             .insert(Origin::Unknown);
-                        // A plain callable extracted from a descriptor may be lifted into a closure.
-                        self.constructors
-                            .entry((Carrier::Closure, sig))
-                            .or_default()
-                            .insert(code);
+                        // A plain callable extracted from a descriptor may be lifted
+                        // into a closure or stored as a plain code word.
+                        for carrier in [Carrier::Closure, Carrier::Code] {
+                            self.constructors
+                                .entry((carrier, sig))
+                                .or_default()
+                                .insert(code);
+                        }
                     }
                     Inst::Pointer { result, .. } | Inst::Read { result, .. }
                         if matches!(body.values[result.index()], Ty::Ptr(_)) =>
@@ -345,6 +353,11 @@ impl Calls {
                                 mode: ReadMode::DescriptorCode,
                                 ..
                             } => Some(Carrier::Descriptor),
+                            Inst::Read { address, .. }
+                                if storage_code(module, body, result, address) =>
+                            {
+                                Some(Carrier::Code)
+                            }
                             _ => None,
                         };
                         if let Some(carrier) = carrier {
@@ -788,6 +801,41 @@ impl Calls {
         }
         let closed = !unknown && !leaves.is_empty();
         (leaves, closed)
+    }
+}
+
+/// Whether a read loads a plain code word from behind a dereference: sequence
+/// or node storage, whose element writes no local place records.
+fn storage_code(
+    module: &Module,
+    body: &hirsel_core_ir::Body,
+    result: ValueId,
+    mut address: hirsel_core_ir::AddressId,
+) -> bool {
+    let Ty::Ptr(p) = body.values[result.index()] else {
+        return false;
+    };
+    if !matches!(
+        module.pointees[p.index()],
+        hirsel_core_ir::Pointee::Function(_)
+    ) {
+        return false;
+    }
+    loop {
+        let info = &body.addresses[address.index()];
+        if info
+            .steps
+            .get(&body.pools.steps)
+            .unwrap()
+            .iter()
+            .any(|step| matches!(step, hirsel_core_ir::Step::Deref))
+        {
+            return true;
+        }
+        match info.base {
+            hirsel_core_ir::AddressBase::Address(base) => address = base,
+            _ => return false,
+        }
     }
 }
 

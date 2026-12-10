@@ -95,11 +95,6 @@ pub fn changed_capture() -> u64 {
     change()
     chosen()
 }
-pub fn indirect() -> u64 {
-    let mut fs: List[fn() -> u64] = list.with_capacity(1)
-    list.push(mut fs, one)
-    (fs[0])()
-}
 pub fn callback() -> u64 { invoke(ambient) }
 pub opaque type Checked: codec via u64(to: wire, from: read_checked) { n: u64 }
 fn wire(x: Checked) -> View[u64] in x { view x.n }
@@ -487,7 +482,6 @@ fn only_selected_closed_compute_roots_are_admitted() {
         ("blocking", "synchronous"),
         ("internal", "public function"),
         ("carries", "capability"),
-        ("indirect", "indirect"),
         ("callback", "runtime.root_limit"),
         ("decoded", "runtime.root_limit"),
         ("cleaned", "runtime.root_limit"),
