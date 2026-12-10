@@ -28,7 +28,7 @@ pub fn share_direct_pages(source: DirectPages) -> DirectPages {
 }
 
 pub type TieredPageSource {
-    pager: Option[Sender[TieredPagerMessage]],
+    pager: Option[PagerPort],
     direct: Option[DirectPages],
     packs: std.omap.OMap[u64, pages.TieredPagerPack],
     next_stamp: u64,
@@ -68,8 +68,6 @@ pub type TieredPointDelivery: send {
     faults: u64
 }
 
-// PagerKick only wakes a pager blocked on its inbox so that it looks at the
-// writer slot (§13.3a); it carries nothing.
 // PagerWarm asks for the warm hint body, and PagerWarmup is answered once
 // this open's warm-up has ended (§13.2 "Warm hints"). PagerFill hands the
 // pager a pack the cut just uploaded, for its slab (§13.2 "NVMe tier").
@@ -79,10 +77,49 @@ pub type TieredPagerMessage: send =
     | PagerReserve(u64, Sender[Result[Arc[TieredReaderGrant], types.Failure]])
     | PagerIndex(TieredIndexRequest, Sender[Result[Arc[Bytes], types.Failure]])
     | PagerWitness(pages.BucketObservations, Sender[Result[(), types.Failure]])
-    | PagerKick
     | PagerWarm(Sender[Option[Bytes]])
     | PagerWarmup(Sender[Warmup])
     | PagerFill(pages.HistoryRef, Bytes)
+
+// A producer publishes its command before waking the pager. Both inboxes
+// share one cap-1 doorbell, so a full bell already covers this command.
+pub type PagerPort: send {
+    inbox: Sender[TieredPagerMessage],
+    bell: Sender[()]
+}
+
+pub fn share_port(port: PagerPort) -> PagerPort noalloc {
+    PagerPort(inbox: channel.sender(port.inbox), bell: channel.sender(port.bell))
+}
+
+pub fn pager_channel(slots: u64) -> (PagerPort, Receiver[TieredPagerMessage], Receiver[()]) {
+    let (
+        inbox,
+        commands,
+    ): (Sender[TieredPagerMessage], Receiver[TieredPagerMessage]) = channel.new(slots)
+    let (bell, wake): (Sender[()], Receiver[()]) = channel.new(1)
+    (PagerPort(inbox: take inbox, bell: take bell), take commands, take wake)
+}
+
+pub fn send_pager(
+    port: PagerPort,
+    take message: TieredPagerMessage,
+) -> Result[(), Closed[TieredPagerMessage]] waits noalloc {
+    channel.send(port.inbox, take message)?
+    // wake-only: a pending wake already wakes the receiver
+    let _ = channel.try_send(port.bell, ())
+    Ok(())
+}
+
+pub fn try_send_pager(
+    port: PagerPort,
+    take message: TieredPagerMessage,
+) -> Result[(), SendError[TieredPagerMessage]] noalloc {
+    channel.try_send(port.inbox, take message)?
+    // wake-only: a pending wake already wakes the receiver
+    let _ = channel.try_send(port.bell, ())
+    Ok(())
+}
 
 pub type TieredPagerStart: send {
     store: types.StoreKey,
@@ -94,6 +131,7 @@ pub type TieredPagerStart: send {
     // names (D-37). None: no warm-up and no hint request.
     locate: Option[Arc[pages.TieredReadInventory]],
     inbox: Receiver[TieredPagerMessage],
+    wake: Receiver[()],
     // The one-slot writer channel and the coalescing park notice (§13.3a).
     writer: Receiver[TieredPagerMessage],
     notices: Sender[()],
@@ -103,8 +141,8 @@ pub type TieredPagerStart: send {
 // What the Db task keeps of a started pager: the shared inbox, the writer
 // slot, the park notices and the task (§13.3a).
 pub type TieredPagerLink {
-    requests: Sender[TieredPagerMessage],
-    writer: Sender[TieredPagerMessage],
+    requests: PagerPort,
+    writer: PagerPort,
     notices: Receiver[()],
     worker: Task[()]
 }
@@ -118,12 +156,14 @@ pub type TieredPagerFunding: send {
 }
 
 // STORE-SPEC §13.8 "Pager floor": the least `pager_task_bytes` an open funds.
-// It covers TIERED_GET_STREAMS tile GETs of two tiles each, the one serial
+// It covers TIERED_GET_STREAMS tile GETs of two tiles each, their S3 reply slots, the one serial
 // Zstd1 decode slot and the slab index for an objects cache of
 // `cache_capacity` bytes (0 without one).
 pub fn pager_floor(cache_capacity: u64) -> u64 {
     int.saturating_add(
-        TIERED_GET_STREAMS * 2 * TIERED_GET_MIN + manifest.zstd1_decoder_bytes(),
+        TIERED_GET_STREAMS * 2 * TIERED_GET_MIN
+            + manifest.zstd1_decoder_bytes()
+            + option.unwrap(s3.range_batch_bytes(TIERED_GET_STREAMS)),
         tile_index_bytes(cache_capacity),
     )
 }
@@ -138,11 +178,14 @@ pub fn pager_task_grant(funding: TieredPagerFunding) -> Option[u64] {
 }
 
 pub fn queue_charge(slots: u64) -> Option[u64] {
-    charge.channel(bytes[TieredPagerMessage], slots)
+    int.checked_add(
+        charge.channel(bytes[TieredPagerMessage], slots)?,
+        charge.channel(bytes[()], 1)?,
+    )
 }
 
 pub fn pager_reader_grant(
-    requests: Sender[TieredPagerMessage],
+    requests: PagerPort,
     pin_bytes: u64,
 ) -> Result[Arc[TieredReaderGrant], types.Failure] waits {
     check_reader_pin_bytes(pin_bytes)?
@@ -160,12 +203,12 @@ pub fn pager_reader_grant(
             Ok(channel.new(1))
         },
     )?
-    channel.send(requests, PagerReserve(pin_bytes, take answer)) ?=> |_| Io(Closed)
+    send_pager(requests, PagerReserve(pin_bytes, take answer)) ?=> |_| Io(Closed)
     channel.receive(granted) ?=> |_| Io(Closed)
 }
 
 pub fn tiered_point_delivery(
-    requests: Sender[TieredPagerMessage],
+    requests: PagerPort,
     take demand: TieredPointDemand,
 ) -> Result[TieredPointDelivery, types.Failure] waits {
     let (
@@ -182,7 +225,7 @@ pub fn tiered_point_delivery(
             Ok(channel.new(1))
         },
     )?
-    channel.send(requests, PagerPoint(take demand, take answer)) ?=> |_| Io(Closed)
+    send_pager(requests, PagerPoint(take demand, take answer)) ?=> |_| Io(Closed)
     channel.receive(delivered) ?=> |_| Io(Closed)
 }
 
@@ -387,9 +430,9 @@ fn tiered_pager_target(
     ))
 }
 
-pub fn share_page_requests(source: TieredPageSource) -> Option[Sender[TieredPagerMessage]] {
+pub fn share_page_requests(source: TieredPageSource) -> Option[PagerPort] {
     match source.pager {
-        Some(requests) => Some(channel.sender(requests)),
+        Some(requests) => Some(share_port(requests)),
         None => None,
     }
 }

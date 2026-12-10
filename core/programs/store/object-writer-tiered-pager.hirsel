@@ -6,7 +6,7 @@ pub fn start_tiered_pager(
     home: pager.PackHome,
     take locate: Option[Arc[pages.TieredReadInventory]],
     funding: pager.TieredPagerFunding,
-) -> Result[(Sender[pager.TieredPagerMessage], Task[()]), types.Failure] {
+) -> Result[(pager.PagerPort, Task[()]), types.Failure] {
     let pager.TieredPagerLink(
         requests: take requests,
         worker: take worker,
@@ -33,12 +33,13 @@ pub fn start_tiered_pager_link(
     let (
         take requests,
         take incoming,
+        take wake,
     ) = manifest.disk_allocation(
         scoped fn() -> Result[
-            (Sender[pager.TieredPagerMessage], Receiver[pager.TieredPagerMessage]),
+            (pager.PagerPort, Receiver[pager.TieredPagerMessage], Receiver[()]),
             types.Failure,
         ] {
-            Ok(channel.new(funding.queue_slots))
+            Ok(pager.pager_channel(funding.queue_slots))
         },
     )?
     let (
@@ -67,6 +68,7 @@ pub fn start_tiered_pager_link(
         home: clone(home),
         locate: take locate,
         inbox: take incoming,
+        wake: take wake,
         writer: take writer_slot,
         notices: take notify,
         shared_bytes: shared,
@@ -78,8 +80,8 @@ pub fn start_tiered_pager_link(
         Ok(
             take worker,
         ) => Ok(pager.TieredPagerLink(
+            writer: pager.PagerPort(inbox: take writer, bell: channel.sender(requests.bell)),
             requests: take requests,
-            writer: take writer,
             notices: take notices,
             worker: take worker,
         )),
@@ -95,6 +97,7 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
         home: take home,
         locate: take locate,
         inbox: take incoming,
+        wake: take wake,
         writer: take writer,
         notices: take notify,
         shared_bytes: shared,
@@ -118,33 +121,14 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
     }
     // Unbounded: the tiered pager task's service loop.
     loop forever {
-        // The writer slot is looked at before every blocking receive, so a
-        // dropped kick loses no demand (§13.3a).
+        // The writer takes the next turn ahead of the shared inbox (§13.3a).
         if let Ok(take command) = channel.try_receive(writer) {
             tiered_pager_handle(mut input, mut private_cache, mut warm, owner, opened, take command)
             // wake-only: a pending wake already wakes the receiver
             let _ = channel.try_send(notify, ())
             continue
         }
-        // A warm-up step runs only while no demand waits (§13.2).
-        if warm.active {
-            match channel.try_receive(incoming) {
-                Ok(
-                    take command,
-                ) => tiered_pager_handle(
-                    mut input,
-                    mut private_cache,
-                    mut warm,
-                    owner,
-                    opened,
-                    take command,
-                ),
-                Error(Empty) => tiered_warm_step(mut input, mut private_cache, mut warm),
-                Error(Closed) => break,
-            }
-            continue
-        }
-        match channel.receive(incoming) {
+        match channel.try_receive(incoming) {
             Ok(
                 take command,
             ) => tiered_pager_handle(
@@ -155,7 +139,14 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
                 opened,
                 take command,
             ),
-            Error(_) => break,
+            Error(Closed) => break,
+            Error(Empty) => {
+                if warm.active {
+                    tiered_warm_step(mut input, mut private_cache, mut warm)
+                } else if let Error(_) = channel.receive(wake) {
+                    break
+                }
+            },
         }
     }
 }
@@ -203,7 +194,6 @@ fn tiered_pager_handle(
             // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
             let _ = channel.try_send(answer, take result)
         },
-        PagerKick => (),
         PagerFill(item, take wire) => {
             if let PagerObjects(_, _, mut cache) = input {
                 if let Some(mut local) = cache {
