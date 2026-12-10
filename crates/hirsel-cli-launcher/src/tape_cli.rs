@@ -55,7 +55,9 @@ pub(crate) fn checked_header(path: &Path) -> Result<Header, ReadError<io::Error>
     Blocks::open(|buf| read(&mut file, buf)).map(|(_, header)| header)
 }
 
-pub(crate) fn run_route(path: &Path) -> io::Result<([u8; 16], Vec<u8>)> {
+pub(crate) fn run_route(
+    path: &Path,
+) -> io::Result<([u8; 16], Option<hirsel_core_ids::ContentHash>)> {
     let mut file = File::open(path)?;
     format::run_route(|buf| read(&mut file, buf)).map_err(replay_header_error)
 }

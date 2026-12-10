@@ -292,7 +292,7 @@ pub fn replay(invocation: Request<CompilerOption>) -> Result<i32, Error> {
         let tape = tape.canonicalize().map_err(|e| Failure::input("tape", e))?;
         let state =
             state.ok_or_else(|| Failure::input("state", "select the host's state directory"))?;
-        let (tape_id, launch) = crate::tape_cli::run_route(&tape).map_err(|e| {
+        let (tape_id, digest) = crate::tape_cli::run_route(&tape).map_err(|e| {
             Failure::negative(
                 hirsel_cli_output::RefusalCode::TapeUnreadable,
                 &e.to_string(),
@@ -327,7 +327,7 @@ pub fn replay(invocation: Request<CompilerOption>) -> Result<i32, Error> {
                     Failure::io(e)
                 }
             })?;
-        let image = match pinned_image(&state, &objects, assembly, &launch) {
+        let image = match pinned_image(&state, &objects, assembly, digest) {
             Ok(Some(file)) => file,
             Ok(None) => return Err(Failure::input("image", "the pinned recipe refuses replay")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(gone()),
@@ -393,7 +393,7 @@ fn pinned_image(
     state: &Path,
     objects: &crate::launcher::objects::Records,
     pinned: ContentHash,
-    launch: &[u8],
+    digest: Option<ContentHash>,
 ) -> io::Result<Option<std::fs::File>> {
     let assembly = objects.assembly(pinned)?;
     if !assembly.recording {
@@ -404,7 +404,7 @@ fn pinned_image(
         eprintln!("replay: refused: {reason}");
         return Ok(None);
     }
-    check_pin_digest(launch_digest(launch), assembly.digest)?;
+    check_pin_digest(digest, assembly.digest)?;
     objects.open_image(assembly.digest).map(Some)
 }
 
@@ -417,12 +417,4 @@ fn check_pin_digest(recorded: Option<ContentHash>, pinned: ContentHash) -> io::R
             "recording image differs from its pin",
         ))
     }
-}
-
-fn launch_digest(snapshot: &[u8]) -> Option<ContentHash> {
-    let mut cursor = hirsel_tape_format::Cursor::new(snapshot);
-    for _ in 0..cursor.varint().ok()? {
-        cursor.bytes().ok()?;
-    }
-    Some(ContentHash(cursor.bytes().ok()?.try_into().ok()?))
 }

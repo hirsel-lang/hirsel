@@ -452,7 +452,7 @@ fn recorded(
             objects.for_image(digest).map_err(unavailable)?.identity
         }
     };
-    let image = pinned_image(&state, &objects, assembly, &header.arg)
+    let image = pinned_image(&state, &objects, assembly, digest)
         .map_err(unavailable)?
         .ok_or_else(|| {
             Failure::negative(

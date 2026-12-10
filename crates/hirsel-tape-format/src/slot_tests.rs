@@ -191,6 +191,37 @@ fn launch_snapshot_bytes_and_the_managed_round_trip() {
     assert!(write_launch(&mut Vec::new(), &birth(&upper), true, &build).is_err());
 }
 
+#[test]
+fn run_route_reads_the_recorded_executable_for_both_launch_forms() {
+    use crate::{Chooser, Grants, Header, TapeKind, block, run_route};
+    use hirsel_core_ids::ContentHash;
+    use std::io::Read;
+
+    let tape_id = [3; 16];
+    let plain = Metadata::embedded(Some([8; 32]), "x86_64-unknown-linux-gnu", 3, false);
+    for (launch, managed, digest) in [(plain, false, [8; 32]), (managed(), true, [7; 32])] {
+        let mut arg = vec![1, 3, b'a', b'r', b'g'];
+        write_launch(&mut arg, &launch, managed, &[9; 32]).unwrap();
+        let header = Header {
+            kind: TapeKind::Run(Grants::default()),
+            tape_id,
+            identity: b"app@1/main/serve".to_vec(),
+            revision: [4; 32],
+            charge_policy: 0,
+            limit: 65_536,
+            bound: 0,
+            chooser: Chooser::Fifo,
+            arg,
+        };
+        let bytes = block(&tape_id, 0, 0, &header.encode(header.revision).unwrap());
+        let mut input = bytes.as_slice();
+        assert_eq!(
+            run_route(|buf| input.read(buf)).unwrap(),
+            (tape_id, Some(ContentHash(digest))),
+        );
+    }
+}
+
 /// Every flag set outside the contract, a flag the serving fields contradict,
 /// and an invalid birth are Corrupt.
 #[test]

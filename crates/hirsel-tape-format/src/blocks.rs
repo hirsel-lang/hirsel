@@ -3,6 +3,7 @@ use super::{
     BLOCK_CHECK, BLOCK_HEAD, Corrupt, Cursor, END, FORMAT, GrantKind, MAGIC, MAX_LEN, TRUNCATED,
     put_bytes, put_varint, xxh3,
 };
+use hirsel_core_ids::ContentHash;
 use hirsel_core_net::{
     EnvPatterns, EnvSnapshot, GrantRule, ResolveRule, Rule, RuleRow, TlsRule, TlsTrust,
     UnixDirection, UnixRule,
@@ -720,12 +721,12 @@ pub(super) fn header_block<E>(
     Ok(bytes)
 }
 
-/// The fixed prefix of block 0 used to choose a pinned executable. The image
-/// validates the full header and frames with its own runtime before replay.
+/// Reads the tape ID and launch digest from block 0 to choose a pinned
+/// executable. The image validates the full header and frames before replay.
 pub fn run_route<E>(
     mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
-) -> Result<([u8; 16], Vec<u8>), ReadError<E>> {
-    fn route(payload: &[u8]) -> Result<([u8; 16], Vec<u8>), Corrupt> {
+) -> Result<([u8; 16], Option<ContentHash>), ReadError<E>> {
+    fn route(payload: &[u8]) -> Result<([u8; 16], Option<ContentHash>), Corrupt> {
         let mut c = Cursor::new(payload);
         c.take(2)?; // Runtime-owned format version.
         if c.u8()? != RUN {
@@ -733,8 +734,10 @@ pub fn run_route<E>(
         }
         let tape_id = c.fixed()?;
         c.bytes()?; // Identity.
-        c.take(32 + 4 + 8 + 8 + 1)?; // Revision, charge policy, limits, chooser.
-        Ok((tape_id, c.bytes()?.to_vec()))
+        let revision = c.fixed()?;
+        c.take(4 + 8 + 8 + 1)?; // Charge policy, limits, chooser.
+        let (launch, _, _) = crate::launch::read_launch(c.bytes()?, revision)?;
+        Ok((tape_id, launch.digest().try_into().ok().map(ContentHash)))
     }
 
     let bytes = header_block(&mut read, Some(FORMAT))?;
