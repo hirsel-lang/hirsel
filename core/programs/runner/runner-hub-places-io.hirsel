@@ -17,8 +17,15 @@ const CALL_IN_DOUBT: u8 = 24u8
 
 const CALL_MAX_TIMEOUT_MS: u64 = 10000u64
 
-// An issue's `timeout_ms`, after its opcode, id and slot.
+// An issue's `timeout_ms`, after its opcode, id and slot; a `0c` link open's, after its
+// opcode and id.
 const CALL_TIMEOUT_AT: u64 = 17u64
+
+const LINK_TIMEOUT_AT: u64 = 9u64
+
+// `0c ‖ id ‖ timeout_ms u32 ‖ birth[41] ‖ base_len`, then the base and the designation tail,
+// which opens with its u64 param.
+const LINK_HEADER: u64 = 62u64
 
 const HUB_LOCAL_QUEUE: u64 = 16u64
 
@@ -39,7 +46,7 @@ type HubUpstream: send {
 // and cutoff, so an answer, a refusal and the cutoff settle each call once.
 type HubLocalOut: send =
     LocalReply(Bytes)
-    | CallOpened(u64, u64)
+    | CallOpened(u64, u64, bool)
     | CallClosed(u64, u8)
     | CallAnswered(Bytes)
     | UpstreamLost
@@ -50,11 +57,20 @@ type HubLocalOut: send =
 type HubNumbered = HubAnswer(Bytes) | HubForward(u64) | HubCancel | HubClose
 
 fn hub_numbered_op(frame: Bytes) -> bool noalloc {
-    list.len(frame) > 0u64 && (frame[0u64] == 9u8 || frame[0u64] == 10u8 || frame[0u64] == 11u8)
+    list.len(frame) > 0u64
+        && (frame[0u64] == 9u8 || frame[0u64] == 10u8 || frame[0u64] == 11u8 || frame[0u64] == LINK)
 }
 
-// A manager stream has no called slot, so a `09` is denied. A well-formed `0a` from the
-// owning Hub goes to the launcher relay, which checks its slot.
+fn hub_timeout_at(frame: Bytes) -> u64 noalloc {
+    if frame[0u64] == LINK {
+        LINK_TIMEOUT_AT
+    } else {
+        CALL_TIMEOUT_AT
+    }
+}
+
+// A manager stream has no called slot, so a `09` is denied. A well-formed `0a` or `0c`
+// from the owning Hub goes to the launcher relay, which checks its slot.
 fn hub_numbered(frame: Bytes, mut last_id: u64) -> HubNumbered {
     if list.len(frame) < 9u64 {
         return HubClose
@@ -73,6 +89,9 @@ fn hub_numbered(frame: Bytes, mut last_id: u64) -> HubNumbered {
         return HubClose
     }
     last_id = id
+    if frame[0u64] == LINK {
+        return hub_link(frame, id)
+    }
     let child = frame[0u64] == 10u8
     let header = if child {
         71u64
@@ -88,6 +107,21 @@ fn hub_numbered(frame: Bytes, mut last_id: u64) -> HubNumbered {
     } else if !child {
         4u8
     } else if !hub_call_target(frame) {
+        CALL_MALFORMED
+    } else {
+        return HubForward(id)
+    }
+    HubAnswer(hub_call_answer(id, status))
+}
+
+// A `0c` carries a birth key, a base of at most `MAX_ARGUMENT` with its tail, and a tail
+// that holds at least its param; the launcher checks the rest.
+fn hub_link(frame: Bytes, id: u64) -> HubNumbered {
+    let status = if list.len(frame) < LINK_HEADER || !hub_birth_at(frame, 13u64) {
+        CALL_MALFORMED
+    } else if list.len(frame) - LINK_HEADER > 65536u64 {
+        21u8
+    } else if list.word_le(frame, LINK_HEADER - 8u64) + 8u64 > list.len(frame) - LINK_HEADER {
         CALL_MALFORMED
     } else {
         return HubForward(id)
@@ -112,7 +146,7 @@ fn hub_call_answer(id: u64, status: u8) -> Bytes {
 fn hub_call_cutoff(frame: Bytes, first: u64) -> u64 noalloc {
     let mut ms = 0u64
     for i in 0u64 .. 4u64 {
-        let b: u64 = int.widen(frame[CALL_TIMEOUT_AT + i])
+        let b: u64 = int.widen(frame[hub_timeout_at(frame) + i])
         ms = ms | (b << (8u64 * i))
     }
     first + std.order.min(ms, CALL_MAX_TIMEOUT_MS) * 1000000u64
@@ -243,13 +277,20 @@ fn hub_upstream_writer(take job: (WriteHalf, Receiver[HubUpOut], Sender[HubLocal
                     continue
                 }
                 let mut call = take frame
+                let at = hub_timeout_at(call)
                 for i in 0u64 .. 4u64 {
-                    call[CALL_TIMEOUT_AT + i] = int.narrow((left >> (8u64 * i)) & 255u64)
+                    call[at + i] = int.narrow((left >> (8u64 * i)) & 255u64)
                 }
                 written = id
+                // A link open that may have left has no effect: it is `Unavailable`.
+                let lost = if call[0u64] == LINK {
+                    CALL_UNAVAILABLE
+                } else {
+                    CALL_IN_DOUBT
+                }
                 if !hub_write_u64_frame(mut to, call) {
-                    // try_send-drop-ok: the call settles `InDoubt` at its cutoff either way.
-                    let _ = channel.try_send(local, CallClosed(id, CALL_IN_DOUBT))
+                    // try_send-drop-ok: the call settles at its cutoff either way.
+                    let _ = channel.try_send(local, CallClosed(id, lost))
                     return
                 }
             },
@@ -264,13 +305,16 @@ fn hub_upstream_writer(take job: (WriteHalf, Receiver[HubUpOut], Sender[HubLocal
 
 // The manager stream's one writer. A call is settled once: by its answer, by a refusal
 // before it was written, or `InDoubt` at its cutoff or when the launcher stream is lost.
+// A link open's answer passes through as its bytes, Tier 0 and Tier 1 alike: a Tier 1
+// carrier reaches the app through rt-host's carrier table, not through this relay. Past its
+// cutoff it is `Deadline`, since an open has no effect.
 fn hub_local_writer(take job: (WriteHalf, Receiver[HubLocalOut], Clock)) -> () waits {
     let (take output, take inbox, clock) = take job
     let mut to = take output
-    let mut open: List[(u64, u64)] = list.new()
+    let mut open: List[(u64, u64, bool)] = list.new()
     loop {
         let mut earliest: Option[u64] = None
-        for (_, end) in open {
+        for (_, end, _) in open {
             if option.is_none(earliest) || Some(end) < earliest {
                 earliest = Some(end)
             }
@@ -292,8 +336,8 @@ fn hub_local_writer(take job: (WriteHalf, Receiver[HubLocalOut], Clock)) -> () w
         }
         let sent = match take item {
             LocalReply(take body) => hub_write_u64_frame(mut to, body),
-            CallOpened(id, end) => {
-                list.push(mut open, (id, end))
+            CallOpened(id, end, link) => {
+                list.push(mut open, (id, end, link))
                 true
             },
             CallClosed(id, status) => match hub_take_call(mut open, id) {
@@ -303,7 +347,12 @@ fn hub_local_writer(take job: (WriteHalf, Receiver[HubLocalOut], Clock)) -> () w
             CallAnswered(take frame) => {
                 let id = list.word_le(frame, 1u64)
                 match hub_take_call(mut open, id) {
-                    Some(end) if host.mono_ns(clock) < end => hub_write_u64_frame(mut to, frame),
+                    Some((end, true)) if host.mono_ns(clock) >= end => {
+                        hub_write_u64_frame(mut to, hub_call_answer(id, CALL_DEADLINE))
+                    },
+                    Some(
+                        (end, _),
+                    ) if host.mono_ns(clock) < end => hub_write_u64_frame(mut to, frame),
                     Some(_) => hub_write_u64_frame(mut to, hub_call_answer(id, CALL_IN_DOUBT)),
                     None => true,
                 }
@@ -316,34 +365,43 @@ fn hub_local_writer(take job: (WriteHalf, Receiver[HubLocalOut], Clock)) -> () w
     }
 }
 
-fn hub_take_call(mut open: List[(u64, u64)], id: u64) -> Option[u64] {
-    let mut kept: List[(u64, u64)] = list.with_capacity(list.len(open))
-    let mut found: Option[u64] = None
-    for (call, end) in open {
+fn hub_take_call(mut open: List[(u64, u64, bool)], id: u64) -> Option[(u64, bool)] {
+    let mut kept: List[(u64, u64, bool)] = list.with_capacity(list.len(open))
+    let mut found: Option[(u64, bool)] = None
+    for (call, end, link) in open {
         if call == id && option.is_none(found) {
-            found = Some(end)
+            found = Some((end, link))
         } else {
-            list.push(mut kept, (call, end))
+            list.push(mut kept, (call, end, link))
         }
     }
     open = take kept
     found
 }
 
-// Answers `InDoubt` each call whose cutoff is at or before `now`.
-fn hub_settle_calls(mut to: WriteHalf, mut open: List[(u64, u64)], now: u64) -> bool waits {
-    let mut kept: List[(u64, u64)] = list.with_capacity(list.len(open))
-    let mut late: List[u64] = list.new()
-    for (call, end) in open {
+// Answers `InDoubt` each call whose cutoff is at or before `now`. A link open has no
+// effect, so it is `Deadline` at its cutoff and `Unavailable` when the launcher stream is
+// lost.
+fn hub_settle_calls(mut to: WriteHalf, mut open: List[(u64, u64, bool)], now: u64) -> bool waits {
+    let mut kept: List[(u64, u64, bool)] = list.with_capacity(list.len(open))
+    let mut late: List[(u64, u8)] = list.new()
+    for (call, end, link) in open {
         if end <= now {
-            list.push(mut late, call)
+            let status = if !link {
+                CALL_IN_DOUBT
+            } else if now == int.U64_MAX {
+                CALL_UNAVAILABLE
+            } else {
+                CALL_DEADLINE
+            }
+            list.push(mut late, (call, status))
         } else {
-            list.push(mut kept, (call, end))
+            list.push(mut kept, (call, end, link))
         }
     }
     open = take kept
-    for call in late {
-        if !hub_write_u64_frame(mut to, hub_call_answer(call, CALL_IN_DOUBT)) {
+    for (call, status) in late {
+        if !hub_write_u64_frame(mut to, hub_call_answer(call, status)) {
             return false
         }
     }
@@ -373,7 +431,7 @@ fn hub_local_reader(
             },
             HubForward(id) => {
                 let cutoff = hub_call_cutoff(frame, first)
-                if let Error(_) = channel.send(local, CallOpened(id, cutoff)) {
+                if let Error(_) = channel.send(local, CallOpened(id, cutoff, frame[0u64] == LINK)) {
                     return
                 }
                 if let Error(_) = channel.send(up, UpCall(take frame, id, cutoff, clock)) {
