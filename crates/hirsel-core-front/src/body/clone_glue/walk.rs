@@ -191,8 +191,8 @@ impl Derive<'_> {
         Ok(())
     }
 
-    /// The node of member `u` from `a` into `b`: its bytes, then its own parts. Every
-    /// path ends in `dispatch` or in a member's start.
+    /// The node of member `u` from `a` into `b`. Every path ends in `dispatch`
+    /// or in a member's start.
     fn clone_node(
         &mut self,
         c: &mut Code,
@@ -201,9 +201,6 @@ impl Derive<'_> {
         a: ValueId,
         b: ValueId,
     ) -> Result<(), &'static str> {
-        let fa = c.address(a, PlaceTy::Declared(u));
-        let fb = c.address(b, PlaceTy::Declared(u));
-        copy_addr(c, fb, fa);
         match self.module.types[u.index()].body.clone() {
             ShapeBody::Record(fs) => {
                 let fields = fs.into_iter().map(|f| f.ty).collect::<Vec<_>>();
@@ -278,6 +275,28 @@ impl Derive<'_> {
         mut a: ValueId,
         mut b: ValueId,
     ) -> Result<(), &'static str> {
+        let initial_sources = fields
+            .iter()
+            .enumerate()
+            .map(|(j, field)| self.field_place(c, u, case, a, j as u32, field))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(case) = case {
+            let address = c.address(b, PlaceTy::Declared(u));
+            c.inst(Inst::SetCase { address, case });
+        }
+        for (j, (field, from)) in fields
+            .iter()
+            .zip(initial_sources.iter().copied())
+            .enumerate()
+        {
+            // These recursive fields initialize their own destination. Copying a
+            // source carrier here would lend its storage to the destination walk.
+            if matches!(field, FieldTy::Inline(_) | FieldTy::Seq(_)) && self.descends(m, field) {
+                continue;
+            }
+            let to = self.field_place(c, u, case, b, j as u32, field)?;
+            copy_addr(c, to, from);
+        }
         let owned: Vec<(u32, FieldTy)> = fields
             .iter()
             .enumerate()
@@ -316,7 +335,11 @@ impl Derive<'_> {
             }
             let mut srcs = Vec::with_capacity(end - idx);
             for (j, field) in &owned[idx..end] {
-                let x = self.field_place(c, u, case, a, *j, field)?;
+                let x = if idx == 0 {
+                    initial_sources[*j as usize]
+                } else {
+                    self.field_place(c, u, case, a, *j, field)?
+                };
                 srcs.push((*j, field, x));
             }
             if let Some(k) = case {
