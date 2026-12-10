@@ -147,6 +147,21 @@ impl Analyses {
         }
     }
 
+    /// In a unit lowered in partitions, keep an always-inline body over
+    /// [`inlining::PARTITION_ALWAYS_LIMIT`] instructions out of line.
+    #[cfg(hirsel_lazy_core)]
+    pub(super) fn bound_partition_inlining(&mut self, module: &Module) {
+        for (inline, f) in self.inline.iter_mut().zip(&module.functions) {
+            if *inline == Some(Inline::Always)
+                && f.body
+                    .as_ref()
+                    .is_some_and(|body| body.insts.len() > inlining::PARTITION_ALWAYS_LIMIT)
+            {
+                *inline = Some(Inline::Default);
+            }
+        }
+    }
+
     pub(super) fn body_abi(
         &self,
         module: &Module,

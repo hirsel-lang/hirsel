@@ -359,7 +359,7 @@ impl Projection {
             .map(|&(_, function, identity, spawn)| (function, identity, spawn))
             .collect();
         hash_fixed(
-            "hirsel.release-partition-input.v1",
+            "hirsel.release-partition-input.v2",
             &(
                 (
                     framed,

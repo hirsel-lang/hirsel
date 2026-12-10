@@ -66,9 +66,12 @@ pub(super) fn with_prepared<R, E>(
     let debug_items = number_sites.then(|| std::sync::Arc::<[_]>::from(module.items.clone()));
     let mut module = prepare(Cow::Owned(module), &recipes, source, provided);
     let facts = facts_enabled();
-    let analyses = Analyses::new(&module, &recipes, source, provided, facts, observe_charge);
+    let mut analyses = Analyses::new(&module, &recipes, source, provided, facts, observe_charge);
     let plan = partition
         .and_then(|(own, bound)| partitions(&module, &analyses.items.function_symbols, own, bound));
+    if plan.is_some() {
+        analyses.bound_partition_inlining(&module);
+    }
     let bodies = bodies::Bodies::seal(module.to_mut(), scratch()?)?;
     let printed = hirsel_core_ids::dev_diag::DevDiag::LlvmPrintedOracle.get();
     let count = plan.as_ref().map_or(1, Vec::len);

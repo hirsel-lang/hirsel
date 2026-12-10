@@ -39,6 +39,7 @@
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Passes/StandardInstrumentations.h>
+#include <llvm/Transforms/IPO/AlwaysInliner.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/Inliner.h>
 #include <llvm/Analysis/AssumptionCache.h>
@@ -1147,8 +1148,10 @@ namespace {
 // (`core::emit_release_unit`): its bodies take the large pipeline, and the
 // bodies it shares with the unit's other partitions stay hidden globals.
 constexpr StringLiteral PartitionMark = "hirsel.partition";
-// Preserve call boundaries. Even always-inline helpers can expand this much
-// IR past the memory budget. Std calls use the side's objects. Forward whole
+// Keep every other call boundary: the inliner would expand this much IR past
+// the memory budget. Only the always-inline helpers the emitter admits for a
+// partition (`inlining::PARTITION_ALWAYS_LIMIT`) are copied into callers,
+// before these passes. Std calls use the side's objects. Forward whole
 // aggregate copies, then discard their dead writes and unused allocas.
 constexpr StringLiteral LargeFunctionPasses =
     "sroa<modify-cfg>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,memcpyopt,dse,dce";
@@ -1235,10 +1238,17 @@ extern "C" LLVMBool hirsel_llvm_release_partition(LLVMModuleRef module) {
 extern "C" LLVMErrorRef hirsel_llvm_optimize_release_partition(
     LLVMModuleRef module, LLVMTargetMachineRef machine, hirsel_llvm::SourceRemark report, void *receiver) {
     using namespace hirsel_llvm;
+    limit_recursive_entry_inlining(*unwrap(module));
     ReleasePipeline release(module, machine);
     ModulePassManager pipeline;
+    // As the full pipeline does, specialize the home group, inline the
+    // always-inline helpers and share their entry frame checks.
+    pipeline.addPass(GlobalDCEPass());
+    pipeline.addPass(createModuleToFunctionPassAdaptor(MapHomeGroupPass()));
+    pipeline.addPass(AlwaysInlinerPass());
+    pipeline.addPass(createModuleToFunctionPassAdaptor(SharedFrameCheckPass()));
     if (auto error = release.builder.parsePassPipeline(pipeline,
-            ("globaldce,function<eager-inv>(" + LargeFunctionPasses + "),globaldce").str()))
+            ("function<eager-inv>(" + LargeFunctionPasses + "),globaldce").str()))
         return wrap(std::move(error));
     runRelease(release, pipeline, *unwrap(module), report, receiver, LargePartition);
 

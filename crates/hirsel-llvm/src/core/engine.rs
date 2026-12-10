@@ -14,7 +14,8 @@ pub fn facts_enabled() -> bool {
 
 /// The size, in Core instructions, above which a release unit is lowered and
 /// optimised in partitions (`emit_release_unit`), each of about this many,
-/// with the large pipeline, which keeps call boundaries. A Core instruction
+/// with the large pipeline, which keeps call boundaries apart from small
+/// always-inline helpers (`inlining::PARTITION_ALWAYS_LIMIT`). A Core instruction
 /// lowers to 3.4 to 3.9 LLVM instructions (notes' 16 partitions), so a unit
 /// within the bound holds under about a million LLVM instructions, the most
 /// the full pipeline optimises in one module within the memory budget: its
