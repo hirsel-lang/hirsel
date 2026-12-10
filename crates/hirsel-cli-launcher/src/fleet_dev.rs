@@ -206,6 +206,17 @@ impl FleetDevCredentials {
                         delete_version: false,
                         inspect: false,
                     },
+                    // The custody's pack pool (G-124 v1.3 D-30): a Pool Place reads its
+                    // packs and creates new ones; no Store deletes a pooled pack.
+                    RoleGrant {
+                        bucket: bucket.to_owned(),
+                        prefix: "packs/".to_owned(),
+                        read: true,
+                        write: true,
+                        delete: false,
+                        delete_version: false,
+                        inspect: false,
+                    },
                 ],
             },
             restore: RoleCredential {
@@ -225,6 +236,15 @@ impl FleetDevCredentials {
                     RoleGrant {
                         bucket: bucket.to_owned(),
                         prefix: "code/".to_owned(),
+                        read: true,
+                        write: false,
+                        delete: false,
+                        delete_version: false,
+                        inspect: false,
+                    },
+                    RoleGrant {
+                        bucket: bucket.to_owned(),
+                        prefix: "packs/".to_owned(),
                         read: true,
                         write: false,
                         delete: false,
