@@ -225,8 +225,6 @@ fn sized(m: &Module, recipes: &[RecipeRow], kind: &AllocKind) -> Result<Sized, S
                     align(TypeId(t.0))?.max(8),
                 ))
             })()),
-            // The engine returns a tag, not a block.
-            FieldTy::FrozenBytes => Sized::Bytes,
             ref edge => {
                 return Err(format!(
                     "allocation edge {edge:?} is not an own block's edge"

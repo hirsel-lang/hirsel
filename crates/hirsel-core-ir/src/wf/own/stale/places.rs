@@ -68,7 +68,8 @@ pub(super) struct Sources<'a> {
 
 impl Sources<'_> {
     /// The places `o` may be, into `out`; `shared` when `o` was loaded out of a
-    /// scoped word in a `view` parameter's place. A holder word's payload is not:
+    /// scoped word in a `view` parameter's place or a `lend` copy of one. A
+    /// holder word's payload is not:
     /// the view freezes the handle's own bytes, not what its box words own.
     pub(super) fn resolve(&self, o: &Pl, depth: u8, out: &mut Vec<Pl>, shared: &mut bool) {
         if !out.contains(o) {
@@ -89,17 +90,21 @@ impl Sources<'_> {
             return;
         };
         let words = &self.l.addrs[w as usize];
-        *shared |= words.iter().any(|p| {
-            p.root
-                .checked_sub(self.slots)
-                .is_some_and(|r| self.view.get(r).copied().unwrap_or(false))
-        });
         let mut sink = Vec::new();
         for p in words {
             if depth > 0 {
                 self.resolve(p, depth - 1, &mut sink, shared);
+            } else if !sink.contains(p) {
+                sink.push(p.clone());
             }
         }
+        // The word lies in a `view` parameter's place, directly or as a `lend`
+        // copy of it.
+        *shared |= sink.iter().any(|p| {
+            p.root
+                .checked_sub(self.slots)
+                .is_some_and(|r| self.view.get(r).copied().unwrap_or(false))
+        });
         if depth == 0 {
             return;
         }

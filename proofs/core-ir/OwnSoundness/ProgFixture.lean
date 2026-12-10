@@ -6070,8 +6070,8 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `a_lent_copy_of_a_given_up_box_is_stale/freed_source`: refused by a check the model does not have: b0: a3: reads a word that may hold a stale borrow
 * `a_walk_through_a_borrow_to_a_dropped_field_is_refused/dropped_field`: refused by a check the model does not have: b0: a3: reaches through a borrow a place that may be dropped
 * `mutable_call_compares_byte_windows_of_one_record/apart`: names byte windows; the model's places overlap by prefix only
-* `mutable_call_compares_byte_windows_of_one_record/shared`: refused before the analysis has tables: a2: a mut place overlaps argument 0
-* `mutable_call_compares_byte_windows_of_one_record/shared_2`: refused before the analysis has tables: a2: a mut place overlaps argument 0
+* `mutable_call_compares_byte_windows_of_one_record/shared`: refused before the analysis has tables: v2: a mut place overlaps argument 1
+* `mutable_call_compares_byte_windows_of_one_record/shared_2`: refused before the analysis has tables: v2: a mut place overlaps argument 1
 * `mutable_call_keeps_a_field_inside_its_byte_window/apart`: names byte windows; the model's places overlap by prefix only
 * `mutable_call_keeps_a_field_inside_its_byte_window/apart_2`: names byte windows; the model's places overlap by prefix only
 * `mutable_call_keeps_a_field_inside_its_byte_window/shared`: refused before the analysis has tables: a4: a mut place overlaps argument 1

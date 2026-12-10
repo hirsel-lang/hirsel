@@ -1016,8 +1016,8 @@
 //!
 //! wf refuses a body that writes or drops its own `view` parameter's place,
 //! writes its own `take` parameter's place (store, copy to, set case, lending it
-//! `mut` or as a destination), or lends a `mut` place or destination that may
-//! share bytes with what another argument names. A `view` or `take` freezes the
+//! `mut` or as a destination), or lends a `mut` place, `mut` borrow or destination
+//! that may share bytes with what another argument names. A `view` or `take` freezes the
 //! parameter's own bytes: the place of its row, reached through no `deref`. A
 //! write behind a `deref`, directly or through a pointer read from the place, is
 //! not a write of it (Logs).
@@ -1030,11 +1030,15 @@
 //! part at two different fields or cases, or at two constant `byte` windows that
 //! do not meet; a run-time step stands for any part of the place before it. Two
 //! places behind counted pointers to one node type may be one place, whatever
-//! their roots. Otherwise distinct roots share nothing. That is a fact for two
-//! slots. For a pointer whose origin the body does not state (a pointer
-//! parameter, a call's result, a pointer read from a word that is no holder word)
-//! it is the producer's word, which the checker proved for a program built from
-//! source and which the verifier does not yet check.
+//! their roots. Otherwise distinct roots share nothing. A pointer parameter, an
+//! `alloc` or runtime result and an unanchored call's result are roots of their
+//! own: the caller's loans, or a fresh block, keep them apart. A call's anchored
+//! result may point anywhere in its anchor arguments' places. A pointer read from
+//! a word that is no holder word reaches what the body stores in any word that
+//! word's place may share bytes with (directly, through a `copy`, or as a call's
+//! anchored `dest` view or `mut` argument), and the word's place and its `deref`.
+//! Two words of one parameter's place are taken to point apart, which the caller
+//! does not yet prove.
 //!
 //! The test evaluator checks the rest on every call: a `mut` place or
 //! the destination overlaps no other argument's place, and no write touches a

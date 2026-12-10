@@ -996,8 +996,15 @@ impl RtOp {
             RtOp::CodeLoad => (
                 vec![
                     w(u64_),
-                    w(RtTy::Ptr(RtPtr::PlainMut(32))),
-                    w(RtTy::Ptr(RtPtr::PlainMut(32))),
+                    // The key and entry id are read only.
+                    RtParam::Borrow {
+                        ptr: RtPtr::PlainMut(32),
+                        loan: Loan::View,
+                    },
+                    RtParam::Borrow {
+                        ptr: RtPtr::PlainMut(32),
+                        loan: Loan::View,
+                    },
                     w(RtTy::Ptr(RtPtr::StaticBytes)),
                     w(u8_),
                     w(RtTy::Ptr(RtPtr::OutPackHandle)),

@@ -1203,22 +1203,10 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                 || "stable storage is exactly the storage allocated in a region".into(),
             )?;
             if let Some(edge) = edge {
-                if matches!(edge, F::FrozenBytes) {
-                    need(
-                        matches!(place, AllocPlace::Current) && overflow.is_none(),
-                        || "static bytes admit a fixed charge against the current payer".into(),
-                    )?;
-                }
                 need(
                     matches!(
                         edge,
-                        F::Box(_)
-                            | F::Rc(_)
-                            | F::Arc(_)
-                            | F::Seq(_)
-                            | F::Columns(_)
-                            | F::Map(..)
-                            | F::FrozenBytes
+                        F::Box(_) | F::Rc(_) | F::Arc(_) | F::Seq(_) | F::Columns(_) | F::Map(..)
                     ),
                     || format!("allocation edge {edge:?} is not an own block's edge"),
                 )?;
@@ -1234,9 +1222,7 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                     || format!("environment row {ty:?} is not an own record"),
                 )?;
             }
-            let want_pt = if place == AllocPlace::ConstantCharge
-                || matches!(edge, Some(F::FrozenBytes))
-            {
+            let want_pt = if place == AllocPlace::ConstantCharge {
                 Pointee::Token(TokenKind::NoStorage)
             } else {
                 match kind {

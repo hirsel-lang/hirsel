@@ -2,6 +2,10 @@ use super::*;
 use super::{Refusal, RefusalKind as Kind, refuse};
 use crate::decode::Debit;
 
+mod origins;
+pub(super) use origins::check_call;
+use origins::origins;
+
 /// Steps by kind: `(0, field, 0)`, `(1, case, field)`, `(2, width, 0)`, the byte
 /// windows `(3, start, end)`, exactly bytes `start..end` of the place before it,
 /// and `(4, start, end)`, some part of them, and `(5, type, 0)`, the type an exact
@@ -272,6 +276,9 @@ pub(super) struct Names {
     pub(super) addrs: Vec<Vec<Pl>>,
     pub(super) derefs: Vec<Vec<Pl>>,
     pub(super) vals: Vec<Vec<Pl>>,
+    /// The loan view's origins ([`loans`]): per value, what a pointer that is a
+    /// root of its own may point at. Empty in the other views.
+    pub(super) origins: Vec<Vec<Pl>>,
 }
 
 impl Names {
@@ -401,6 +408,7 @@ fn spread(
                 addrs,
                 derefs,
                 vals,
+                origins: Vec::new(),
             });
         }
     }
@@ -583,7 +591,8 @@ fn holders(m: &Module, b: &Body, scratch: &Debit<'_>) -> Result<Holders, Error> 
 /// `deref`, a block parameter what its edges give it. Every other pointer (an entry
 /// parameter, a call's result, a pointer read from a word that is no holder word,
 /// an `alloc` or runtime result) is a root of its own, by value; a null constant
-/// names nothing.
+/// names nothing. Two of those roots have origins ([`origins`]): what a pointer
+/// read from a word, or a call's anchored result, may point at.
 pub(super) fn loans(
     m: &Module,
     b: &Body,
@@ -629,7 +638,9 @@ pub(super) fn loans(
             edges.push((a.index(), p.index()));
         }
     }
-    spread(b, vals, true, &edges, &spans, Some(&holders), scratch)
+    let mut n = spread(b, vals, true, &edges, &spans, Some(&holders), scratch)?;
+    n.origins = origins(m, b, &n, scratch)?;
+    Ok(n)
 }
 
 /// Each address's [`Span`]; none when no address has a constant `byte` step.
@@ -800,67 +811,6 @@ pub(super) fn local_owned_slots(
         }
     }
     Ok(owned)
-}
-
-/// Refuse a call whose `mut` argument's place, or its destination, may share bytes
-/// with what any other argument names in the loan view `n` ([`loans`]).
-pub(super) fn check_call(
-    m: &Module,
-    b: &Body,
-    site: &CallSite,
-    n: &Names,
-    scratch: &Debit<'_>,
-) -> Result<(), Error> {
-    let sig = &m.signatures[site.signature.index()];
-    let args = site.args.get(&b.pools.args).unwrap_or_default();
-    let dest = usize::from(sig.dest.is_some());
-    let skip = usize::from(matches!(site.callee, Callee::Closure(_)));
-    for (i, arg) in args.iter().enumerate() {
-        let Arg::Address(a) = *arg else { continue };
-        if i >= dest
-            && !matches!(
-                sig.params[i - dest + skip],
-                Param::Address {
-                    loan: Loan::Mut,
-                    ..
-                }
-            )
-        {
-            continue;
-        }
-        for (j, other) in args.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            let places = match *other {
-                Arg::Address(b) => &n.addrs[b.index()],
-                Arg::Value(v) => &n.vals[v.index()],
-            };
-            for p in &n.addrs[a.index()] {
-                scratch.check()?;
-                refuse(
-                    !places.iter().any(|q| overlap(p, q)),
-                    Kind::MutOverlapsArgument,
-                    || format!("a{}: a mut place overlaps argument {j}", a.0),
-                )
-                .map_err(Error::Own)?;
-            }
-        }
-        if let Callee::Closure(closure_addr) = site.callee {
-            for p in &n.addrs[a.index()] {
-                scratch.check()?;
-                let apart = !n.addrs[closure_addr.index()].iter().any(|q| overlap(p, q));
-                refuse(apart, Kind::MutOverlapsCallee, || {
-                    format!(
-                        "a{}: a mut place overlaps closure callee a{}",
-                        a.0, closure_addr.0
-                    )
-                })
-                .map_err(Error::Own)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// FORM #112 is memmove of plain bytes, including overlapping ranges. A `Plain`

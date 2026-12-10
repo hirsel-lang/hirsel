@@ -367,16 +367,6 @@ const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
         COUNTED,
         |m| first!(m, b, Inst::Alloc { place, .. } => *place = AllocPlace::LentFrame(AddressId(0))),
     ),
-    (
-        "static bytes admit a fixed charge against the current payer",
-        COUNTED,
-        |m| {
-            first!(m, b, Inst::Alloc { kind, overflow, .. } => {
-                *kind = AllocKind::Own { edge: std::sync::Arc::new(FieldTy::FrozenBytes) };
-                *overflow = Some(fresh(b, BOOL));
-            })
-        },
-    ),
     ("is not an own block's edge", COUNTED, |m| {
         first!(m, b, Inst::Alloc { kind, .. } => {
             *kind = AllocKind::Own { edge: std::sync::Arc::new(FieldTy::Scalar(Scalar::U64)) }

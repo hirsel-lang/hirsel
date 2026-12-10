@@ -67,24 +67,30 @@ fn loans_stop_producer_aliasing() {
     // a take lent from a place another argument views: nothing writes it
     let reader = "fn f1 = n1 g4 {\n  addr a0 = v0 : t0\n  addr a1 = a0 field 0 : u64\n  addr a2 = v1 : t0\n  addr a3 = a2 field 0 : u64\nb0(v0: ptr(place t0), v1: ptr(place t0)):\n  address a0\n  address a1\n  address a2\n  address a3\n  v2: u64 = read a1\n  v3: u64 = read a3\n  return\n}\n";
     assert_eq!(run(&module("  call f1 g4 (&a0, &a0)\n", reader)), Ok(2));
-    let poked = run(&module(
-        "  v0: ptr(place t0) = pointer a0\n  call f1 g2 (&a0, v0)\n",
-        &poke,
-    ))
-    .unwrap_err();
-    assert!(
-        poked.contains("into a lent view or take place"),
-        "got `{poked}`"
-    );
-    let taken = run(&module(
-        "  v0: ptr(place t0) = pointer a0\n  call f1 g5 (&a0, v0)\n",
-        &write("g5", "v1"),
-    ))
-    .unwrap_err();
-    assert!(
-        taken.contains("into a lent view or take place"),
-        "got `{taken}`"
-    );
+    // A `borrow mut` beside a `view` of its place: wf refuses it as it does a
+    // `mut` place, and the evaluator faults the callee's write when wf is bypassed.
+    for (call, callee) in [
+        (
+            "  v0: ptr(place t0) = pointer a0\n  call f1 g2 (&a0, v0)\n",
+            poke.clone(),
+        ),
+        (
+            "  v0: ptr(place t0) = pointer a0\n  call f1 g5 (&a0, v0)\n",
+            write("g5", "v1"),
+        ),
+    ] {
+        let text = module(call, &callee);
+        let err = wf_err(&text);
+        assert!(
+            err.contains("a mut place overlaps argument 0"),
+            "got `{err}`"
+        );
+        let lent = eval_only(&text).unwrap_err();
+        assert!(
+            lent.contains("into a lent view or take place"),
+            "got `{lent}`"
+        );
+    }
     // A value place (`&mut u64`, #88: a `mut` scalar or Region parameter) is lent
     // as any by-address place: its size comes from the place type, so the loan is
     // checked; the callee's write is the caller's (5 becomes 7).
@@ -182,6 +188,64 @@ fn loans_stop_producer_aliasing() {
         let err = wf_err(&lend(sigs, body));
         assert!(err.contains("a mut place overlaps argument"), "got `{err}`");
     }
+    // Bug (COREIR-OWNERSHIP §3.6): each pointer below had no stated origin, so a
+    // `mut` loan beside it was admitted though both reach one place; under `noalias`
+    // the callee's write and read are reordered. Each twin reaches other bytes.
+    let admitted =
+        |text: &str| wf::module(&parse(text).unwrap()).map_err(|e| format!("{e}\n{text}"));
+    // (a) a block stored into a holder word, borrowed `mut` back out of the word
+    // beside a `view` of the holder
+    let boxed = |loan: &str| {
+        format!(
+            "core v1\ntype t0 = own \"P\" {{ x: u64 }}\ntype t1 = own \"Holder\" {{ b: box t0 }}\npointee p0 = node box t0\npointee p1 = place t0\nsig g0 = () -> ()\nsig g1 = (&view t1, borrow {loan}(place t0)) -> ()\ninst n0 = p@0/m/main [] []\ninst n1 = p@0/m/callee [] []\nfn f0 = n0 g0 {{\n  slot s0 = t1\n  addr a0 = s0 : t1\n  addr a1 = s0 field 0 : ptr p0\n  addr a2 = v2 field 0 : u64\n  addr a3 = v6 : t0\nb0:\n  live s0\n  address a0\n  address a1\n  v0: u64 = const 8\n  v1: u64 = const 16\n  v2: ptr p0, v3: u64 = alloc for box t0 v0 align 8 charge v1\n  v4: ptr p0 = const 0x0\n  v5: bool = ne v2, v4\n  branch v5, b1, b2\nb1:\n  address a2\n  store a2, v0\n  store a1, v2\n  v6: ptr p0 = read a1\n  address a3\n  v7: ptr p1 = pointer a3\n  call f1 g1 (&a0, v7)\n  drop a0 t1\n  dead s0\n  return\nb2:\n  dead s0\n  return\n}}\nfn f1 = n1 g1 extern\n"
+        )
+    };
+    let err = wf_err(&boxed("mut"));
+    assert!(
+        err.contains("a mut place overlaps argument 0"),
+        "got `{err}`"
+    );
+    admitted(&boxed("view")).unwrap();
+    // (b) a borrow a call returns anchored on its argument, lent `mut` beside that
+    // argument (a lone anchored `borrow` result is a specialized signature's)
+    let returned = |anchor: &str| {
+        let text = format!(
+            "core v1\ntype t0 = own \"P\" {{ x: u64 }}\npointee p0 = place t0\nsig g0 = (&mut t0) -> ()\nsig g1 = (&view t0) -> (borrow(place t0)) in (0)\nsig g2 = (&view t0, borrow mut(place t0)) -> ()\ninst n0 = p@0/m/main [] []\ninst n1 = p@0/m/field [] []\ninst n2 = p@0/m/callee [] []\nfn f0 = n0 g0 {{\n  slot s0 = t0\n  addr a0 = v0 : t0\n  addr a1 = s0 : t0\n  addr a2 = s0 field 0 : u64\nb0(v0: ptr(place t0)):\n  live s0\n  address a0\n  address a1\n  address a2\n  v1: u64 = const 0\n  store a2, v1\n  v2: ptr p0 = call f1 g1 (&{anchor})\n  call f2 g2 (&a0, v2)\n  dead s0\n  return\n}}\nfn f1 = n1 g1 {{\nb0(v0: ptr(place t0)):\n  return v0\n}}\nfn f2 = n2 g2 extern\n"
+        );
+        wf::specialized_module(&parse(&text).unwrap())
+    };
+    let err = returned("a0").unwrap_err();
+    assert!(
+        err.contains("a mut place overlaps argument 0"),
+        "got `{err}`"
+    );
+    returned("a1").unwrap();
+    // (c) a pointer read back out of a scoped frame word, lent beside the `mut`
+    // place it was taken from
+    let scoped = |target: &str| {
+        format!(
+            "core v1\ntype t0 = own \"P\" {{ x: u64 }}\ntype t1 = scoped \"View\" {{ p: ptr p0 }}\npointee p0 = place u64\nsig g0 = (&mut t0) -> ()\nsig g1 = (&mut t0, borrow view(place u64)) -> ()\ninst n0 = p@0/m/main [] []\ninst n1 = p@0/m/callee [] []\nfn f0 = n0 g0 {{\n  slot s0 = t1\n  slot s1 = t0\n  addr a0 = v0 : t0\n  addr a1 = v0 field 0 : u64\n  addr a2 = s0 field 0 : ptr p0\n  addr a3 = s1 field 0 : u64\nb0(v0: ptr(place t0)):\n  live s0\n  live s1\n  address a0\n  address a1\n  address a2\n  address a3\n  v1: u64 = const 0\n  store a3, v1\n  v2: ptr p0 = pointer {target}\n  store a2, v2\n  v3: ptr p0 = read a2\n  call f1 g1 (&a0, v3)\n  dead s1\n  dead s0\n  return\n}}\nfn f1 = n1 g1 extern\n"
+        )
+    };
+    let err = wf_err(&scoped("a1"));
+    assert!(
+        err.contains("a mut place overlaps argument 1"),
+        "got `{err}`"
+    );
+    admitted(&scoped("a3")).unwrap();
+    // (d) a write through a `lend` copy of a `view` parameter's carrier: the
+    // caller's buffer, which its role claims nothing writes
+    let lent = |access: &str| {
+        format!(
+            "core v1\ntype t0 = own \"List\" {{ items: seq u64 }}\nsig g0 = (&view t0, u64) -> ()\ninst n0 = p@0/m/main [] []\nfn f0 = n0 g0 {{\n  slot s0 = t0\n  addr a0 = v0 : t0\n  addr a1 = s0 : t0\n  addr a2 = s0 field 0 seq len : u64\n  addr a3 = s0 field 0 deref index v1 : u64\nb0(v0: ptr(place t0), v1: u64):\n  live s0\n  address a0\n  address a1\n  copy a1, a0, whole lend\n  address a2\n  v2: u64 = read a2\n  v3: bool = lt v1, v2\n  branch v3, b1, b2\nb1:\n  address a3\n{access}  dead s0\n  return\nb2:\n  dead s0\n  return\n}}\n"
+        )
+    };
+    let err = wf_err(&lent("  store a3, v1\n"));
+    assert!(
+        err.contains("writes through a borrow of a view parameter"),
+        "got `{err}`"
+    );
+    admitted(&lent("  v4: u64 = read a3\n")).unwrap();
 }
 /// Storage roles (crate docs, "Roles"): the evaluator stops a run whose accesses
 /// break a role's claim, and the derivation claims nothing a valid body breaks.

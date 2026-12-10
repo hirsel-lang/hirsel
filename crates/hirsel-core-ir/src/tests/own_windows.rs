@@ -40,7 +40,7 @@ fn f1 = n1 g1 extern
     for at in [12, 4] {
         let err = wf::module(&load("shared", &body(at))).unwrap_err();
         assert!(
-            err.contains("a2: a mut place overlaps argument 0"),
+            err.contains("v2: a mut place overlaps argument 1"),
             "{at}: {err}"
         );
     }

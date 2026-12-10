@@ -555,7 +555,27 @@ impl Stale {
                 }
             }
             if written[a] {
-                x.shared = modes.base[a].is_some_and(|v| shared[v.index()]);
+                // A walk through a `deref` of a slot that holds a `lend` copy of a
+                // `view` parameter's place writes what the view reaches (spec
+                // §3.4, A4). Writing the slot itself is not one. A `mut`
+                // parameter filled by such a copy is not checked here: clone glue
+                // fills one and re-points its storage before it writes.
+                let mut lent = Vec::new();
+                for p in l.addrs[a]
+                    .iter()
+                    .filter(|p| p.root < slots && p.steps.iter().any(|&(k, ..)| matches!(k, 6 | 7)))
+                {
+                    let mut sink = false;
+                    ctx.resolve(p, 1, &mut lent, &mut sink);
+                }
+                x.shared = modes.base[a].is_some_and(|v| shared[v.index()])
+                    || lent.iter().any(|p| {
+                        p.steps.iter().any(|&(k, ..)| matches!(k, 6 | 7))
+                            && p.root.checked_sub(slots).is_some_and(|r| {
+                                ctx.view.get(r).copied().unwrap_or(false)
+                                    && !l.addrs[a].iter().any(|q| q.root == p.root)
+                            })
+                    });
             }
             let y = at.entry(a).or_default();
             y.full.extend(x.full);

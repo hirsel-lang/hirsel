@@ -5,8 +5,9 @@
 //! its static steps, as [`place_of`] cuts them. Every address and pointer value
 //! names the places it may point at: a `pointer` the places of its address, a
 //! block parameter the union of what its incoming edges carry (a fixpoint). A
-//! pointer from anywhere else (an `alloc`, a load, a call's result) names nothing
-//! this pass checks.
+//! pointer from anywhere else (an `alloc`, a load, a call's result) owns no slot
+//! place, so the drop flow tracks none through it. The loan view (`loans`) names
+//! one for every pointer, origins included, for loans and stale borrows.
 //!
 //! A pointer block parameter whose edges carry more than one place is a join: it
 //! gets a root of its own, the place it points at on the path taken. Each edge sets

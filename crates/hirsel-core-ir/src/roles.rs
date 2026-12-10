@@ -15,7 +15,7 @@
 
 use crate::{
     AddressBase, AddressId, AllocPlace, Arg, Body, Callee, FuncId, Function, Inst, Loan, Module,
-    Param, PlaceTy, RaiseCause, Result_, SlotId, Step, Terminator, TypeId, ValueId,
+    Param, PlaceTy, RaiseCause, Result_, SlotId, Step, Terminator, Transfer, TypeId, ValueId,
 };
 use hirsel_core_layout::{POINTER, SEQ_CARRIER, Ty};
 
@@ -383,10 +383,47 @@ impl Facts {
             .instances
             .get(m.functions[f.index()].instance.index())
             .is_some_and(|k| k.definition.package_is("core", "1"));
+        // A slot a `lend` copy fills reaches its source's buffer, so its buffer
+        // takes the source's role; a slot lent from two sources, or from part of
+        // a carrier, claims none.
+        let mut lent: Vec<(Root, Option<Root>)> = Vec::new();
+        for inst in &body.insts {
+            if let Inst::Copy {
+                to,
+                from,
+                transfer: Transfer::Lend,
+                ..
+            } = *inst
+                && let Some(Loc::Carrier(t, o)) = s.locs[to.index()]
+            {
+                let src = match s.locs[from.index()] {
+                    Some(Loc::Carrier(r, 0)) if o == 0 => Some(r),
+                    _ => None,
+                };
+                match lent.iter_mut().find(|(r, _)| *r == t) {
+                    Some((_, x)) if *x != src => *x = None,
+                    Some(_) => {}
+                    None => lent.push((t, src)),
+                }
+            }
+        }
+        let source = |mut r: Root| {
+            for _ in 0..=lent.len() {
+                match lent.iter().find(|(t, _)| *t == r) {
+                    Some(&(_, x)) => r = x?,
+                    None => return Some(r),
+                }
+            }
+            None
+        };
         s.locs
             .iter()
             .map(|l| {
                 l.and_then(|l| match l {
+                    Loc::Buffer(root) => Some(Loc::Buffer(source(root)?)),
+                    l => Some(l),
+                })
+                .and_then(|l| match l {
                     Loc::Carrier(root, _) if viewed(root) => None,
                     Loc::Buffer(root) if slot_kernel && viewed(root) => None,
                     l => Some(l),
