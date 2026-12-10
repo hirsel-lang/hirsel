@@ -273,7 +273,7 @@ fn test_fork_inside_settled_stream_group(
     let mut spec = s3.bucket.spec(304933)
     spec.cut = Some(bucket_law_wire_cut(0xffffffffffffffffu64, false))
     let sim = s3.bucket.start(tasks, c, take spec)
-    let answer = check_bucket_fork_independence(d, c, r, tasks, sim, true)
+    let answer = check_bucket_fork_independence(d, c, r, tasks, sim, true, None)
     let _ = s3.bucket.finish(take sim)
     answer
 }
@@ -286,7 +286,23 @@ fn test_fork_standalone_bucket_independence(
     tasks: Tasks,
 ) -> Result[(), DeployError] waits {
     let sim = s3.bucket.start(tasks, c, s3.bucket.spec(304934))
-    let answer = check_bucket_fork_independence(d, c, r, tasks, sim, false)
+    let answer = check_bucket_fork_independence(d, c, r, tasks, sim, false, None)
+    let _ = s3.bucket.finish(take sim)
+    answer
+}
+
+// G-124 v1.3 §5.2 ruling (1): a founder given a pool root writes the child's packs
+// under that root, records it as the child's home, and plans exactly those keys.
+@test
+fn test_fork_pool_bucket_founds_at_pool_root(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), DeployError] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(304936))
+    let root = string.from("packs/00112233445566778899aabbccddeeff/")
+    let answer = check_bucket_fork_independence(d, c, r, tasks, sim, false, Some(take root))
     let _ = s3.bucket.finish(take sim)
     answer
 }
@@ -344,6 +360,7 @@ fn check_bucket_fork_independence(
     tasks: Tasks,
     sim: s3.bucket.Bucket,
     streamed_parent: bool,
+    pool: Option[String],
 ) -> Result[(), DeployError] waits {
     let ck = b6_rfc8032_test1()
     let fleet = b6_rfc8032_test2()
@@ -478,10 +495,10 @@ fn check_bucket_fork_independence(
         b6_restore_opening(),
         plan,
         budget,
-        None,
+        clone(pool),
         plain_restore_release,
     )?
-    let FounderKeys(place: take keys, ..) = take keys
+    let FounderKeys(place: take keys, pool: take pool_keys) = take keys
     let mut observer = deploy_result(stream_service_client(sim, tasks, 31, "child/", "us-east-1"))?
     let mut entries: List[s3.Entry] = list.with_capacity(32)
     let due = s3.deadline_after_ms(observer, DF_OP_MS)
@@ -499,6 +516,7 @@ fn check_bucket_fork_independence(
         b6_restore_opening(),
         plan,
         ForkRestoreBytes(capture: 0, reseal: budget.reseal),
+        clone(pool),
         DF_OP_MS,
         plain_restore_release,
     )?
@@ -509,9 +527,15 @@ fn check_bucket_fork_independence(
     for entry in entries {
         let mut name = string.with_capacity(1024)
         s3.push_key(mut name, entry.key)
+        if string.starts_with(name, "p-") && option.is_some(pool) {
+            fail("a Pool founder wrote a pack under the child's Place")
+        }
         assert(std.list.contains(keys, name))
     }
     drop(take observer)
+    if option.is_none(pool) && list.len(pool_keys) != 0 {
+        fail("an Own founder planned pool keys")
+    }
     let observer = deploy_result(stream_service_client(sim, tasks, 32, "child/", "us-east-1"))?
     let (
         pair,
@@ -528,13 +552,40 @@ fn check_bucket_fork_independence(
         },
     )?
     if row != Some(b"at point")
-        || pair != deploy_result(verify_restored_bucket(mut destination, receipt, DF_OP_MS))? {
+        || pair
+            != deploy_result(verify_restored_bucket(
+                mut destination,
+                receipt,
+                clone(pool),
+                DF_OP_MS,
+            ))? {
         fail("unclaimed child readback did not recover its selected row and exact predecessor")
     }
     let (
         genesis,
         _,
+        home,
     ) = option.unwrap(deploy_result(read_restore_bucket_head(mut destination, DF_OP_MS))?)
+    if let Some(at) = view pool {
+        let Pool(recorded) = home else {
+            fail("a Pool child recorded an Own pack home")
+        }
+        if recorded != at {
+            fail("a Pool child recorded another pool root")
+        }
+        // The child refuses verification as an Own child.
+        let Error(Foreign) = verify_restored_bucket(mut destination, receipt, None, DF_OP_MS) else {
+            fail("a Pool child verified as an Own child")
+        }
+        drop(take destination)
+        check_pool_founder_packs(sim, tasks, at, pool_keys)?
+        deploy_result(close(take parent))?
+        drop(take journal)
+        return Ok(())
+    }
+    let Own = home else {
+        fail("an Own child recorded a pool home")
+    }
     let genesis_key = history.history_key("e-", genesis.entry)
     drop(take destination)
     let mut child = deploy_result(b6_open_place(
@@ -617,6 +668,41 @@ fn check_bucket_fork_independence(
     }
     check_restore_fork_side(cold, cold_rows)?
     deploy_result(close(take cold))
+}
+
+// Every pack lives under the pool root at `<writer_hex32>/p-…`, and the
+// founder planned exactly the keys it wrote there.
+fn check_pool_founder_packs(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    root: String,
+    planned: List[String],
+) -> Result[(), DeployError] waits {
+    let mut packs = deploy_result(stream_service_client(
+        sim,
+        tasks,
+        33,
+        string.from(root),
+        "us-east-1",
+    ))?
+    let mut entries: List[s3.Entry] = list.with_capacity(32)
+    let due = s3.deadline_after_ms(packs, DF_OP_MS)
+    let page = s3.list(mut packs, mut entries, "", "", 32, due) ?=> |e| Store(Remote(e))
+    if page.truncated || list.len(entries) == 0 || list.len(entries) != list.len(planned) {
+        fail("the pool root does not hold exactly the planned pool keys")
+    }
+    for entry in entries {
+        let mut name = string.with_capacity(1024)
+        s3.push_key(mut name, entry.key)
+        let raw = string.as_bytes(name)
+        if list.len(raw) != 93 || raw[32u64] != 47u8 || raw[33u64] != 112u8 {
+            fail("a pool pack is not named <writer_hex32>/p-<seq>-<epoch>-<digest>")
+        }
+        if !std.list.contains(planned, name) {
+            fail("the founder wrote an unplanned pool key")
+        }
+    }
+    Ok(())
 }
 
 fn check_restore_fork_side(child: Db, rows: Table[u64, Bytes]) -> Result[(), DeployError] waits {
@@ -834,7 +920,7 @@ type AttachVerifyJob: send {
 fn run_verify_restored_bucket_job(take job: AttachVerifyJob) -> Result[Claim, Error] waits {
     let AttachVerifyJob(endpoint, clock, tasks, receipt) = take job
     let mut dst = stream_endpoint_client(endpoint, clock, tasks, 41, "child/", "us-east-1")?
-    verify_restored_bucket(mut dst, receipt, DF_OP_MS)
+    verify_restored_bucket(mut dst, receipt, None, DF_OP_MS)
 }
 
 type AttachRecoverJob: send {
@@ -870,6 +956,7 @@ fn run_recover_restored_bucket_job(
         b6_restore_opening(),
         plan,
         ForkRestoreBytes(capture: 268435456, reseal: 268435456),
+        None,
         DF_OP_MS,
         plain_restore_release,
     )
@@ -939,11 +1026,12 @@ fn test_bucket_restore_rejects_attached_genesis(
         b6_restore_opening(),
         plan,
         budget,
+        None,
         DF_OP_MS,
         plain_restore_release,
     )?
-    let _ = deploy_result(verify_restored_bucket(mut dst1, receipt, DF_OP_MS))?
-    let (head1, _) = option.unwrap(deploy_result(read_restore_bucket_head(mut dst1, DF_OP_MS))?)
+    let _ = deploy_result(verify_restored_bucket(mut dst1, receipt, None, DF_OP_MS))?
+    let (head1, _, _) = option.unwrap(deploy_result(read_restore_bucket_head(mut dst1, DF_OP_MS))?)
     let (
         mark1,
         _,
@@ -987,13 +1075,14 @@ fn test_bucket_restore_rejects_attached_genesis(
         b6_restore_opening(),
         plan,
         budget,
+        None,
         DF_OP_MS,
         plain_restore_release,
     ) {
         Error(Store(Exists(_))) => (),
         _ => fail("found_bucket_restore accepted an epoch-1 genesis carrying ATTACH"),
     }
-    match verify_restored_bucket(mut dst1, receipt, DF_OP_MS) {
+    match verify_restored_bucket(mut dst1, receipt, None, DF_OP_MS) {
         Error(Exists(_)) => (),
         _ => fail("verify_restored_bucket accepted an epoch-1 genesis carrying ATTACH"),
     }
@@ -1145,13 +1234,14 @@ fn test_bucket_restore_verifies_cold_pin_packs(
         restore_opts,
         plan,
         budget,
+        None,
         DF_OP_MS,
         plain_restore_release,
     )?
-    let _ = deploy_result(verify_restored_bucket(mut dst, receipt, DF_OP_MS))?
+    let _ = deploy_result(verify_restored_bucket(mut dst, receipt, None, DF_OP_MS))?
 
     // Identify child class-3 and class-4 packs reachable only through the Cold pin.
-    let (head, _) = option.unwrap(deploy_result(read_restore_bucket_head(mut dst, DF_OP_MS))?)
+    let (head, _, _) = option.unwrap(deploy_result(read_restore_bucket_head(mut dst, DF_OP_MS))?)
     let (
         mark,
         entry,
@@ -1231,12 +1321,13 @@ fn test_bucket_restore_verifies_cold_pin_packs(
             restore_opts,
             plan,
             budget,
+            None,
             DF_OP_MS,
             plain_restore_release,
         ) {
             fail("found_bucket_restore returned Restored with a missing Cold-pinned pack")
         }
-        if let Ok(_) = verify_restored_bucket(mut dst, receipt, DF_OP_MS) {
+        if let Ok(_) = verify_restored_bucket(mut dst, receipt, None, DF_OP_MS) {
             fail("verify_restored_bucket returned Claim with a missing Cold-pinned pack")
         }
         let (put_back, _) = s3.store(mut dst, pkey, take saved, s3.deadline_after_ms(dst, DF_OP_MS))
@@ -1256,13 +1347,14 @@ fn test_bucket_restore_verifies_cold_pin_packs(
         restore_opts,
         plan,
         budget,
+        None,
         DF_OP_MS,
         plain_restore_release,
     )?
     if recovered.child != plan.child {
         fail("destination-only recovery returned wrong child")
     }
-    let _ = deploy_result(verify_restored_bucket(mut dst, recovered, DF_OP_MS))?
+    let _ = deploy_result(verify_restored_bucket(mut dst, recovered, None, DF_OP_MS))?
     drop(take dst)
     let _ = s3.bucket.finish(take sim)
     Ok(())

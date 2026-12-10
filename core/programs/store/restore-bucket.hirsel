@@ -176,10 +176,11 @@ fn reserve_bucket_child(
     Ok((id, saved, resuming))
 }
 
+/// The head, its attach, and the recorded AUTHORITY `pack_home`.
 fn read_restore_bucket_head(
     mut dst: s3.Client,
     op_ms: u64,
-) -> Result[Option[(history.HistoryHead, Option[format.Attach])], Error] waits {
+) -> Result[Option[(history.HistoryHead, Option[format.Attach], pager.PackHome)], Error] waits {
     let mut body = failure_result_from_rep(manifest.disk_read_buffer(history.HISTORY_HEAD_ROOM))?
     let fetching = s3.deadline_after_ms(dst, op_ms)
     match history.history_fetch_head(mut dst, mut body, fetching) {
@@ -193,7 +194,7 @@ fn read_restore_bucket_head(
         take attach,
     ) = failure_result_from_rep(history.history_decode_head_attach(body))?
     failure_result_from_rep(history.history_check_namespace(capture, dst))?
-    Ok(Some((capture.head, take attach)))
+    Ok(Some((capture.head, take attach, clone(capture.config.home))))
 }
 
 fn admit_restore_read(_bytes: u64) -> Result[(), types.Failure] {
@@ -230,7 +231,7 @@ fn restore_bucket_published(
     exact_retry: bool,
     op_ms: u64,
 ) -> Result[Option[(StoreId, manifest.RestoreOrigin)], Error] waits {
-    let Some((head, _)) = read_restore_bucket_head(mut dst, op_ms)? else {
+    let Some((head, _, _)) = read_restore_bucket_head(mut dst, op_ms)? else {
         return Ok(None)
     }
     let (_, _, take m) = read_restore_bucket_checkpoint(mut dst, head, op_ms, admit_restore_read)?
@@ -243,31 +244,55 @@ fn restore_bucket_published(
     Ok(Some((store_key_from_rep(head.store), saved)))
 }
 
+/// The pack home a fork child is founded at: its custody's pool root, or `Own`.
+pub fn fork_pack_home(take pool: Option[String]) -> pager.PackHome {
+    match pool {
+        Some(take root) => Pool(take root),
+        None => Own,
+    }
+}
+
 // Verify the published successor without taking a writer claim. Enrollment must use this
 // exact predecessor in its first claim CAS, which closes the race with a concurrent opener.
+// `pool` is the pool root the child was founded at; its recorded home must match.
 pub fn verify_restored_bucket(
     mut dst: s3.Client,
     receipt: Restored,
+    take pool: Option[String],
     op_ms: u64,
 ) -> Result[Claim, Error] waits {
     if s3.bucket_config(dst).prefix == "" {
         return Error(Missing("destination prefix"))
     }
-    let Some((head, attach)) = read_restore_bucket_head(mut dst, op_ms)? else {
+    let Some((head, attach, home)) = read_restore_bucket_head(mut dst, op_ms)? else {
         return Error(NotFound)
     }
-    verify_restored_bucket_head(mut dst, head, attach, receipt, op_ms, admit_restore_read)
+    verify_restored_bucket_head(
+        mut dst,
+        head,
+        attach,
+        home,
+        fork_pack_home(take pool),
+        receipt,
+        op_ms,
+        admit_restore_read,
+    )
 }
 
 fn verify_restored_bucket_head(
     mut dst: s3.Client,
     head: history.HistoryHead,
     attach: Option[format.Attach],
+    home: pager.PackHome,
+    expected: pager.PackHome,
     receipt: Restored,
     op_ms: u64,
     charge: scoped fn(u64) -> Result[(), types.Failure],
 ) -> Result[Claim, Error] waits {
-    let _ = read_fork_foundation(mut dst, head, attach, receipt, op_ms, charge)?
+    if home != expected {
+        return Error(Foreign)
+    }
+    let _ = read_fork_foundation(mut dst, head, attach, home, receipt, op_ms, charge)?
     confirm_fork_predecessor(mut dst, head, op_ms, charge)
 }
 
@@ -275,6 +300,7 @@ fn read_fork_foundation(
     mut dst: s3.Client,
     head: history.HistoryHead,
     attach: Option[format.Attach],
+    home: pager.PackHome,
     receipt: Restored,
     op_ms: u64,
     charge: scoped fn(u64) -> Result[(), types.Failure],
@@ -328,7 +354,7 @@ fn read_fork_foundation(
         || m.first_live != 1 {
         return Error(Foreign)
     }
-    restore_read_bucket_graph(mut dst, head, mark, entry, take m, op_ms, charge)
+    restore_read_bucket_graph(mut dst, head, mark, entry, take m, home, op_ms, charge)
 }
 
 fn confirm_fork_predecessor(
@@ -338,7 +364,7 @@ fn confirm_fork_predecessor(
     charge: scoped fn(u64) -> Result[(), types.Failure],
 ) -> Result[Claim, Error] waits {
     failure_result_from_rep(charge(restore_head_workspace()))?
-    let Some((now, now_attach)) = read_restore_bucket_head(mut dst, op_ms)? else {
+    let Some((now, now_attach, _)) = read_restore_bucket_head(mut dst, op_ms)? else {
         return Error(Undecided)
     }
     if fork_observation(now) != fork_observation(head)
@@ -356,6 +382,7 @@ fn restore_read_bucket_graph(
     mark: history.HistoryMark,
     entry: Bytes,
     take m: manifest.PageManifest,
+    home: pager.PackHome,
     op_ms: u64,
     charge: scoped fn(u64) -> Result[(), types.Failure],
 ) -> Result[(history.HistoryLocator, manifest.ValidatedPageManifest), Error] waits {
@@ -366,7 +393,7 @@ fn restore_read_bucket_graph(
         mark,
         entry,
         EachRequest(op_ms),
-        Own,
+        clone(home),
         charge,
     ))?
     for (_, pack) in history.locator_rows(locator) {
@@ -489,6 +516,7 @@ fn restore_emit_bucket(
     origin: manifest.RestoreOrigin,
     release: RestoreRelease,
     level_name: String,
+    home: pager.PackHome,
     r: Random,
     op_ms: u64,
     resuming: bool,
@@ -525,21 +553,32 @@ fn restore_emit_bucket(
     let width = RESTORE_IO_LANES
     let mut checks: List[RestoreUploadCheck] = list.with_capacity(width)
     // A relayed client lists no pending uploads; a linked founder's abandoned upload
-    // is never completed, and its pack is written again.
-    let mut pending = if fenced && resuming && !s3.linked(dst) {
+    // is never completed, and its pack is written again. A Pool founder lists no
+    // pack uploads (D-24).
+    let pooled = pager.pack_home_pooled(home)
+    let mut pending = if fenced && resuming && !s3.linked(dst) && !pooled {
         restore_pending_pack_upload(mut dst, op_ms)?
     } else {
         None
     }
     for seq in packs {
-        let check = restore_upload_pack(mut dst, d, id, seq, op_ms, resuming, fenced, mut pending)?
+        let check = pager.at_pack_home(
+            mut dst,
+            home,
+            scoped fn(mut at: s3.Client) -> Result[RestoreUploadCheck, Error] waits {
+                restore_upload_pack(mut at, d, id, seq, home, op_ms, resuming, fenced, mut pending)
+            },
+        )?
         let item = check.reference
-        failure_result_from_rep(charge(RESTORE_HELD_NAME))?
-        restore_hold(mut held, failure_result_from_rep(history.history_read_key("p-", item))?)?
+        // Pool packs live under the pool root, outside the Place the key check lists.
+        if !pooled {
+            failure_result_from_rep(charge(RESTORE_HELD_NAME))?
+            restore_hold(mut held, failure_result_from_rep(history.history_read_key("p-", item))?)?
+        }
         list.push(mut refs, pages.own_pack_ref(id, item))
         list.push(mut checks, take check)
         if list.len(checks) == width {
-            restore_verify_pack_batch(mut dst, d, checks, op_ms)?
+            restore_verify_packs_at_home(mut dst, d, id, home, checks, op_ms)?
             list.clear(mut checks)
         }
     }
@@ -547,16 +586,20 @@ fn restore_emit_bucket(
         return Error(Undecided)
     }
     if list.len(checks) != 0 {
-        restore_verify_pack_batch(mut dst, d, checks, op_ms)?
+        restore_verify_packs_at_home(mut dst, d, id, home, checks, op_ms)?
     }
     let locating = s3.deadline_after_ms(dst, op_ms)
-    let root = failure_result_from_rep(history.history_make_locator(
+    let inherited = history.empty_history_locator(clone(home))
+    let mut located = history.empty_history_locator(clone(home))
+    let root = failure_result_from_rep(history.history_make_locator_reusing(
         mut dst,
         id,
         1,
         1,
         1,
         take refs,
+        inherited,
+        mut located,
         mut workspace,
         locating,
     ))?
@@ -608,7 +651,16 @@ fn restore_emit_bucket(
     let (
         take located,
         _,
-    ) = restore_read_bucket_graph(mut dst, head, mark, entry, take checked, op_ms, charge)?
+    ) = restore_read_bucket_graph(
+        mut dst,
+        head,
+        mark,
+        entry,
+        take checked,
+        clone(home),
+        op_ms,
+        charge,
+    )?
     for chunk in history.locator_chunks(located) {
         failure_result_from_rep(charge(RESTORE_HELD_NAME))?
         restore_hold(mut held, failure_result_from_rep(history.history_read_key("l-", chunk))?)?
@@ -634,7 +686,11 @@ fn restore_emit_bucket(
         },
         Error(take e) => return Error(take e),
     }
-    let config = history.object_history_config(s3.bucket_config(dst), Own, string.from(level_name))
+    let config = history.object_history_config(
+        s3.bucket_config(dst),
+        clone(home),
+        string.from(level_name),
+    )
     let metadata = failure_result_from_rep(history.history_config_bytes(config))?
     failure_result_from_rep(history.history_encode_register_head(
         mut workspace.body,
@@ -674,6 +730,23 @@ fn restore_emit_bucket(
             None => Error(Undecided),
         },
     }
+}
+
+fn restore_verify_packs_at_home(
+    mut dst: s3.Client,
+    d: Dir,
+    id: types.StoreKey,
+    home: pager.PackHome,
+    checks: List[RestoreUploadCheck],
+    op_ms: u64,
+) -> Result[(), Error] waits {
+    pager.at_pack_home(
+        mut dst,
+        home,
+        scoped fn(mut at: s3.Client) -> Result[(), Error] waits {
+            restore_verify_pack_batch(mut at, d, id, home, checks, op_ms)
+        },
+    )
 }
 
 fn restore_genesis_manifest(mut m: manifest.PageManifest) {
