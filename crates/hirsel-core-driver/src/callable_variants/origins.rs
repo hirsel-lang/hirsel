@@ -147,6 +147,7 @@ pub(crate) struct Origins<'a> {
     cases: BTreeMap<Root, BTreeSet<(u64, TypeId, u32)>>,
     environments: Vec<(FuncId, Option<ValueOrigin>)>,
     shapes: &'a [Row],
+    pointees: &'a [Pointee],
     recipes: &'a [RecipeRow],
     defs: Vec<Def>,
     /// Immutable callable entry values: plain code, or a carrier's pointer.
@@ -270,6 +271,7 @@ impl<'a> Origins<'a> {
             cases: BTreeMap::new(),
             environments: vec![],
             shapes: &module.types,
+            pointees: &module.pointees,
             recipes,
             defs,
             callables,
@@ -791,12 +793,19 @@ impl<'a> Origins<'a> {
                                     offset: Some(0),
                                     case_field: false,
                                 },
-                                info.steps
-                                    .get(&self.body.pools.steps)
-                                    .unwrap()
-                                    .is_empty()
-                                    .then(|| declared(info.ty))
-                                    .flatten(),
+                                // Every pointer states its pointee, so steps
+                                // from a raw base project through that place.
+                                if info.steps.get(&self.body.pools.steps).unwrap().is_empty() {
+                                    declared(info.ty)
+                                } else {
+                                    match self.body.values[v.index()] {
+                                        Ty::Ptr(p) => match self.pointees[p.index()] {
+                                            Pointee::Place(place) => declared(place),
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    }
+                                },
                             )
                         })
                     }),
