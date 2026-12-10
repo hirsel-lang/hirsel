@@ -3,7 +3,13 @@
 SECRET_NAME = "golden_api_key"
 
 
-def render_stack_manifest(hub_recipe, hub_version, sidecar_recipe, sidecar_version, item_recipe, item_version, session_recipe, *, allow_fork=False):
+def render_stack_manifest(hub_recipe, hub_version, sidecar_recipe, sidecar_version, item_recipe, item_version, session_recipe, *, allow_fork=False, item_origin=None):
+    front_names = ["hub.golden.test"]
+    origin_field = ""
+    if item_origin is not None:
+        front_names.append(item_origin)
+        origin_field = f'\n                        origin: Some(Suffix("{item_origin}")),'
+    front_names = ", ".join(f'"{name}"' for name in front_names)
     return f"""pkg_v1.Stack(
     members: [
         ("hub", StackMember(
@@ -33,14 +39,14 @@ def render_stack_manifest(hub_recipe, hub_version, sidecar_recipe, sidecar_versi
                     Secret(parameter: "api_key", source: Sealed("{SECRET_NAME}"), policy: "mac"),
                 ]))),
                 deploy: Some(Deploy(
-                    serve: Some([Http(["hub.golden.test"])]),
+                    serve: Some([Http([{front_names}])]),
                     memory_bytes: Some(536870912),
                     places: [Class(
                         param: "items",
                         code: Pinned("item_worker"),
                         fork: Some({str(allow_fork).lower()}),
                         children: 4,
-                        memory_bytes: Some(268435456),
+                        memory_bytes: Some(268435456),{origin_field}
                         retire: Keep,
                     ), Class(
                         param: "process_items", code: Pinned("item_worker"), children: 4,
