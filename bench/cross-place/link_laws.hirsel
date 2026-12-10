@@ -1,0 +1,186 @@
+fn check_carrier(worker: Worker, which: LinkLaw) -> Result[(), String] waits {
+    let reading = runner.client.unrecovered_entry(code.describe(read))
+    let keys: List[Bytes] = [runner.client.entry_key(reading)]
+    match which {
+        IdleFloor => {
+            let mut client = open(worker, Near, keys)
+            if !runner.client.over_link(client) {
+                return Error("the floor control opened a public session")
+            }
+            match runner.client.call(mut client, reading, 0u64, DEADLINE_MS) {
+                Ok(runner.client.Replied(answer: Returned(Ok(_)), ..)) => (),
+                _ => return Error("the floor control did not return its first call"),
+            }
+            // The first call admits the connection for one floor. The refill precedes its reply.
+            let w = runner.client.client_window(client)
+            runner.client.close(take client)
+            let calls = w.grant.calls - w.spent_calls
+            let bytes_left = w.grant.byte_count - w.spent_bytes
+            if calls != 1u64
+                || bytes_left != 4096u64
+                || w.grant.share_calls != 1u32
+                || w.grant.share_bytes != 4096u64 {
+                return Error(
+                    "idle floor: unused=\(calls)/\(bytes_left), share=\(w.grant.share_calls)/\(w.grant.share_bytes)",
+                )
+            }
+        },
+        MidCallClose(control) => return check_in_flight(worker, control, which),
+        HeldRelease(control) => return check_in_flight(worker, control, which),
+        Draining(control) => return check_in_flight(worker, control, which),
+        Admission => {
+            let mut seated: List[runner.client.Client] = list.new()
+            for _i in 0u64 .. 4u64 {
+                let client = open(worker, Near, keys)
+                if !runner.client.over_link(client) {
+                    return Error("a session inside the four-slot limit opened on Public")
+                }
+                list.push(mut seated, take client)
+            }
+            let reach = match result.unwrap(places.ensure(worker.near, b"callee", list.new())) {
+                Created(take reach) => take reach,
+                Exists(take reach) => take reach,
+            }
+            let Ok(Linked(take surplus)) = places.wire(worker.near, worker.net, reach) else {
+                return Error("the excess link did not mint")
+            }
+            match places.recv(surplus) {
+                Error(Gone) => (),
+                _ => return Error("the full holder did not close the excess link without a frame"),
+            }
+            for take client in take seated {
+                runner.client.close(take client)
+            }
+        },
+    }
+    Ok(())
+}
+
+// The controller pauses this fixture's dedicated holder while it still owns the
+// connection, then ends that holder once the recovered call has spent its credit.
+fn rendezvous(
+    mut input: ReadHalf,
+    mut output: WriteHalf,
+    phase: Bytes,
+    until: Until,
+) -> Result[(), String] waits {
+    let Ok(1u64) = host.send_pair(mut output, phase, b"", until) else {
+        return Error("the holder controller did not take the phase")
+    }
+    let mut ack: Bytes = list.new()
+    let Ok(true) = std.net.read_exact(mut input, mut ack, 1u64, until) else {
+        return Error("the holder controller closed before acknowledging the phase")
+    }
+    if ack != phase {
+        return Error("the holder controller did not finish the phase")
+    }
+    Ok(())
+}
+
+fn check_in_flight(worker: Worker, port: u16, which: LinkLaw) -> Result[(), String] waits {
+    let read_entry = runner.client.unrecovered_entry(code.describe(read))
+    let write_entry = runner.client.transact_entry(code.describe(write))
+    let keys: List[
+        Bytes,
+    ] = [runner.client.entry_key(read_entry), runner.client.entry_key(write_entry)]
+    let mut c = open_as(worker, Apart, keys, runner.credential.fixed(clone(b"real-link-law")))
+    if !runner.client.over_link(c) || runner.client.bound_caller(c).issuer != 2u8 {
+        return Error("the recovered-call fixture needs its named Caller over a Tier 1 link")
+    }
+    // Warm one floor so start sends the recovered item even while the holder is paused.
+    let value = match runner.client.call(mut c, read_entry, 0u64, DEADLINE_MS) {
+        Ok(runner.client.Replied(answer: Returned(Ok(value)), ..)) => value,
+        _ => return Error("the holder did not return its starting value"),
+    }
+    let until = At(worker.clock, std.clock.deadline_after_ms(host.mono_ns(worker.clock), 30000u64))
+    let sock = host.connect(worker.net, std.net.localhost(port), until)
+        ?=> |_| "no holder controller"
+    let (take reader, take writer) = std.net.split(take sock)
+    let mut input = take reader
+    let mut output = take writer
+    rendezvous(mut input, mut output, b"P", until)?
+    let before = runner.client.client_window(c)
+    runner.client.start(mut c, 0u64, write_entry, value + 1u64, DEADLINE_MS, 17u64)
+        ?=> |_| "the recovered call did not start"
+    if runner.client.client_window(c).spent_calls != before.spent_calls + 1u64 {
+        return Error("the recovered call had not spent its send credit")
+    }
+    rendezvous(mut input, mut output, b"K", until)?
+    let closing = match which {
+        MidCallClose(_) => true,
+        _ => false
+    }
+    if !closing {
+        // K is acknowledged only after the journal write is waiting at the gate.
+        let observe_until = std.clock.deadline_after_ms(host.mono_ns(worker.clock), 150u64)
+        while host.mono_ns(worker.clock) < observe_until {
+            if let Some(_) = runner.client.finished(mut c) {
+                return Error("the recovered call finished while its journal write was held")
+            }
+            std.clock.sleep_ns(worker.clock, 1000000u64)
+        }
+        rendezvous(mut input, mut output, b"R", until)?
+    }
+    let cutoff = std.clock.deadline_after_ms(host.mono_ns(worker.clock), int.widen(DEADLINE_MS))
+    loop {
+        if let Some(take done) = runner.client.finished(mut c) {
+            if runner.client.finished_tag(done) != 17u64 {
+                return Error("the lost reply belonged to another call")
+            }
+            if !closing {
+                let Ok(
+                    runner.client.Replied(answer: Returned(Ok(got)), ..),
+                ) = runner.client.outcome_of(write_entry, take done) else {
+                    return Error("the holder lost its owed reply after the release")
+                }
+                if got != value + 1u64 {
+                    return Error("the held write returned the wrong value")
+                }
+                if let Draining(_) = which {
+                    while runner.client.over_link(c) {
+                        if let Some(_) = runner.client.finished(mut c) {
+                            return Error("the drained holder sent an extra outcome")
+                        }
+                        if host.mono_ns(worker.clock) >= cutoff {
+                            return Error("the drained holder kept its link open")
+                        }
+                        std.clock.sleep_ns(worker.clock, 1000000u64)
+                    }
+                }
+                runner.client.close(take c)
+                return Ok(())
+            }
+            let Error(
+                Unsettled(take pending),
+            ) = runner.client.outcome_of(write_entry, take done) else {
+                return Error("closing the holder did not return Unsettled for the sent call")
+            }
+            // Wake the same birth before re-resolving its original route.
+            let Ok(Exists(_)) = places.ensure(worker.apart, b"callee", list.new()) else {
+                return Error("the lost holder's birth could not be reactivated")
+            }
+            runner.client.reopen(mut c, 5000u64) ?=> |_| "the lost session did not reopen"
+            if !runner.client.over_link(c) {
+                return Error("the reopened session fell to Public")
+            }
+            match runner.client.settle(mut c, write_entry, take pending, DEADLINE_MS) {
+                Ok(
+                    runner.client.Replied(answer: Returned(Ok(got)), ..),
+                ) if got == value + 1u64 => (),
+                _ => return Error("the pending write did not settle to one"),
+            }
+            match runner.client.call(mut c, read_entry, 0u64, DEADLINE_MS) {
+                Ok(
+                    runner.client.Replied(answer: Returned(Ok(got)), ..),
+                ) if got == value + 1u64 => (),
+                _ => return Error("the reopened holder did not contain exactly one write"),
+            }
+            runner.client.close(take c)
+            return Ok(())
+        }
+        if host.mono_ns(worker.clock) >= cutoff {
+            return Error("the lost call did not finish")
+        }
+        std.clock.sleep_ns(worker.clock, 1000000u64)
+    }
+}

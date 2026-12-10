@@ -2,17 +2,21 @@
 link and the public route."""
 
 import argparse
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from hashlib import file_digest
 import json
 import math
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).absolute().parent
 ROOT = HERE.parents[1]
@@ -30,10 +34,10 @@ SAMPLES = 128
 N_PLACE = 1048576
 BUILD_LIMIT = 2147483648
 NETWORK = "Net=Listen 127.0.0.0/8 0-65535;Connect 127.0.0.0/8 1024-65535"
-SOURCES = ("hirsel.hcfg", "place.hirsel", "probe.hirsel", "workload.hirsel")
+SOURCES = ("hirsel.hcfg", "place.hirsel", "probe.hirsel", "workload.hirsel", "link_laws.hirsel")
 # The carrier each arm's launcher must mint for the caller's one link; the public arm mints none.
 MINTED = {"tier0": "Tier 0", "tier1": "Tier 1", "public": None}
-MINT = re.compile(r"^hirsel host: link to registration \d+: (Tier [01])$")
+MINT = re.compile(r"^hirsel host: link to registration (\d+): (Tier [01])$")
 METHOD = {
     "version": 2, "warmup": WARMUP, "samples": SAMPLES,
     "placement": "Hub caller; callee a class child, packed beside it (tier0, public) or in its own process (tier1)",
@@ -53,7 +57,7 @@ def write_json(path, value):
     path.write_bytes(wire.canonical(value) + b"\n")
 
 
-def prepare(toolchain, kit):
+def prepare(toolchain, kit, *, laws=False):
     """Build the release probe and both recipes with the staged release toolchain."""
     kit.mkdir()
     prefix = kit / "toolchain"
@@ -75,10 +79,15 @@ def prepare(toolchain, kit):
                   "--grant", "Clock", "--grant", "Random", "--grant", "Tasks"]
         place = [*common, "--backend", METHOD["place_backend"], "--emit", "recipe", "--code-store", code,
                  "--set", f"place.n_place={N_PLACE}", "--dir", "."]
+        callee = "law_callee" if laws else "callee"
+        law_grants = []
+        if laws:
+            law_grants = ["--grant", "Net=Listen 127.0.0.1/32 0-65535", "--grant", "Process",
+                          "--grant", "Stderr", "--grant", "Telemetry"]
         recipes = {
             "caller": [*place, "--entry", "local/cross_place@1/place/caller", "--grant", NETWORK,
                        "--grant", "Telemetry", "--grant", "Process", "--grant", "Stderr"],
-            "callee": [*place, "--entry", "local/cross_place@1/place/callee"],
+            "callee": [*place, "--entry", f"local/cross_place@1/place/{callee}", *law_grants],
         }
         for name, command in recipes.items():
             recipes[name] = subprocess.check_output(command, cwd=work, env=env, text=True).strip()
@@ -107,14 +116,17 @@ def inputs(kit, locked):
     return {row: (digest((row, METHOD)), None) for row in ROWS}
 
 
-def stack(recipes):
+def stack(recipes, *, laws=False):
     """The Hub caller and the callee Template its two classes pin: `near` births share the
     caller's tenant pool, `apart` births run in their own process."""
     package = ('name: "local/cross_place", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, '
-               'sources: [("place.hirsel", "place"), ("probe.hirsel", "probe"), ("workload.hirsel", "workload")], '
+               'sources: [("place.hirsel", "place"), ("probe.hirsel", "probe"), ("workload.hirsel", "workload"), ("link_laws.hirsel", "workload")], '
                'dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])), '
                '("store", Toolchain(package: "store", major: 1, authority: [])), '
                '("runner", Toolchain(package: "runner", major: 1, authority: []))]')
+    grants = 'Dir("."), Clock, Random, Tasks'
+    if laws:
+        grants += ', Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)), Process, Stderr, Telemetry'
     classes = ", ".join(
         f'Class(param: "{param}", code: Pinned("callee"), children: 1, retire: Keep{room})'
         for param, room in (("near", ""), ("apart", ", room: Some(Process)")))
@@ -123,11 +135,11 @@ def stack(recipes):
             f'trusted: Some(true), package: Package({package}, program: Some(Program()), '
             f'deploy: Some(Deploy(places: [{classes}], tenant: Some("{TENANT}"), trusted: Some(true)))))),\n'
             f'("callee", StackMember(role: Template, recipe: Some("{recipes["callee"]}"), '
-            f'package: Package({package}, program: Some(Program(grants: Some([Dir("."), Clock, Random, Tasks]))), '
+            f'package: Package({package}, program: Some(Program(grants: Some([{grants}]))), '
             f'deploy: Some(Deploy(places: []))))),\n])\n')
 
 
-def deploy(hirsel, state, work, env, recipes, code):
+def deploy(hirsel, state, work, env, recipes, code, *, laws=False):
     """Deploy the Stack and wait for the caller to serve; returns its Wire port."""
     from operator_fixture import pin_host
     from tools.tests.fleet_deploy_delivery import address, until
@@ -135,7 +147,7 @@ def deploy(hirsel, state, work, env, recipes, code):
     pin = work / "context.hcfg"
     pin_host(state, pin)
     manifest = work / "stack.hcfg"
-    manifest.write_text(stack(recipes))
+    manifest.write_text(stack(recipes, laws=laws))
     addr = address()
     command = [hirsel, "deploy", manifest, "--code-store", code, "--context", pin,
                "--set", f"deploy.listen.caller={addr}", "--wait", "--json"]
@@ -177,10 +189,15 @@ def placement(host, arm):
 
 def minted(log):
     """The carriers the launcher minted, in order."""
-    return [m.group(1) for line in log.splitlines() if (m := MINT.match(line))]
+    return [tier for _, tier in opens(log)]
 
 
-def session(kit, output, arm, warmup, samples, env, disk_root, place_cpu, activity):
+def opens(log):
+    return [match.groups() for line in log.splitlines() if (match := MINT.fullmatch(line))]
+
+
+@contextmanager
+def deployment(kit, output, env, disk_root, place_cpu=None, *, gate_writes=False, laws=False):
     from tools.tests.fleet_deploy_delivery import process
 
     filesystem = subprocess.check_output(["stat", "-f", "-c", "%T", disk_root], text=True).strip()
@@ -190,6 +207,10 @@ def session(kit, output, arm, warmup, samples, env, disk_root, place_cpu, activi
         work = Path(scratch)
         state = work / "host"
         state.mkdir(mode=0o700)
+        gate = None
+        if gate_writes:
+            from journal_gate import gated_groups
+            gate = stack.enter_context(gated_groups(work, state / "groups"))
         env = env | {"XDG_CONFIG_HOME": str(work / "config"), "HIRSEL_NO_RESIDENT": "1"}
         hirsel = kit / "toolchain/hirsel"
         recipes = wire.decode((kit / "recipes.json").read_bytes())
@@ -201,14 +222,18 @@ def session(kit, output, arm, warmup, samples, env, disk_root, place_cpu, activi
         if place_cpu is not None:
             command = ["taskset", "-c", str(place_cpu), *command]
         host = stack.enter_context(process(command, env, state / "operator.sock", stderr=log))
-        port = deploy(hirsel, state, work, env, recipes, kit / "code")
+        port = deploy(hirsel, state, work, env, recipes, kit / "code", laws=laws)
+        yield host, port, work, env, gate
+
+
+def session(kit, output, arm, warmup, samples, env, disk_root, place_cpu, activity):
+    with deployment(kit, output, env, disk_root, place_cpu) as (host, port, work, env, _gate):
         with (output / "stdout").open("wb") as out, (output / "stderr").open("wb") as err:
             with activity(arm) if activity else nullcontext():
                 subprocess.run([kit / "probe", str(port), arm, str(warmup), str(samples)], cwd=work, env=env,
                                stdout=out, stderr=err, timeout=120, check=True)
         packed, own = placement(host, arm)
-        log.flush()
-        carriers = minted(log_path.read_text(errors="replace"))
+        carriers = minted((output / "launcher.log").read_text(errors="replace"))
         expected = [] if MINTED[arm] is None else [MINTED[arm]]
         wire.require(carriers == expected, f"{arm} minted {carriers}, expected {expected}")
         metrics = parse((output / "stdout").read_text(), samples, warmup)
@@ -278,19 +303,131 @@ def observe(kit, output, env, *, disk_root=Path("/var/tmp"), warmup=WARMUP, samp
     return rows
 
 
+def in_flight(kit, host, port, work, env, case, gate):
+    from tools.tests.fleet_deploy_delivery import process, until
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(30)
+        control_port = listener.getsockname()[1]
+        cmd = [kit / "probe", str(port), case, str(control_port)]
+        with process(cmd, env, cwd=work) as probe, listener.accept()[0] as peer:
+            peer.settimeout(15)
+            wire.require(peer.recv(1) == b"P", "the named Tier 1 session did not warm")
+            _, (holder,) = placement(host, "tier1")
+            holder = int(holder)
+            fd = os.pidfd_open(holder)
+            paused = False
+
+            def tell(sig):
+                comm = subprocess.check_output(["ps", "-o", "comm=", "-p", str(holder)], text=True).strip()
+                argv = Path(f"/proc/{holder}/cmdline").read_bytes().split(b"\0")
+                wire.require(comm and comm not in {"systemd", "dbus-daemon", "sshd", "tmux", "t3",
+                                                   "orca-ide", "claude", "codex"}
+                             and b"--hirsel-wake" in argv and str(holder) in placement(host, "tier1")[1],
+                             "the selected pid is not this deployment's dedicated holder")
+                signal.pidfd_send_signal(fd, sig)
+
+            try:
+                if case == "mid-call-close":
+                    tell(signal.SIGSTOP)
+                    paused = True
+                    until("holder did not stop", lambda: "State:\tT" in Path(f"/proc/{holder}/status").read_text())
+                else:
+                    gate.arm(holder)
+                peer.sendall(b"P")
+                wire.require(peer.recv(1) == b"K", "the caller did not spend the recovered item's credit")
+                if case == "mid-call-close":
+                    tell(signal.SIGKILL)
+                    paused = False
+                    peer.sendall(b"K")
+                else:
+                    gate.wait()
+                    try:
+                        if case == "drain":
+                            # The launcher's SuspendServing sends SIGTERM to this same process.
+                            began = time.monotonic()
+                            tell(signal.SIGTERM)
+                        peer.sendall(b"K")
+                        wire.require(peer.recv(1) == b"R", "the caller saw an outcome during the hold")
+                    finally:
+                        gate.release()
+                    peer.sendall(b"R")
+                    if case == "drain":
+                        # cfg.stop.grace_ms is 2000. Watch the original pidfd, even after reaping.
+                        remaining = began + 2 - time.monotonic()
+                        wire.require(remaining > 0 and select.select([fd], [], [], remaining)[0],
+                                     "the draining holder did not exit before its grace expired")
+                wire.require(probe.wait(timeout=45) == 0, f"{case} failed at the caller")
+            finally:
+                if paused:
+                    tell(signal.SIGCONT)
+                os.close(fd)
+
+
+def check_deployed_links(kit, output, cases, disk_root, *, gate_writes):
+    errors = []
+    with deployment(kit, output, os.environ.copy(), disk_root, laws=True,
+                    gate_writes=gate_writes) as (host, port, work, env, gate):
+        log = output / "launcher.log"
+        for case in cases:
+            before = len(opens(log.read_text()))
+            try:
+                if case in ("mid-call-close", "held-release", "drain"):
+                    in_flight(kit, host, port, work, env, case, gate)
+                else:
+                    subprocess.run([kit / "probe", str(port), case], cwd=work, env=env, check=True, timeout=120)
+                opened = opens(log.read_text())[before:]
+                expected = {"idle-floor": ["Tier 0"], "admission": ["Tier 0"] * 5,
+                            "held-release": ["Tier 1"], "drain": ["Tier 1"],
+                            "mid-call-close": ["Tier 1"] * 2}[case]
+                wire.require([tier for _, tier in opened] == expected, f"{case} minted {opened}")
+                if case == "mid-call-close":
+                    wire.require(opened[0][0] != opened[1][0], "reopen reused the ended registration")
+                print(f"{case} passed", flush=True)
+            except (AssertionError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as err:
+                print(f"{case} failed: {err}", file=sys.stderr, flush=True)
+                errors.append(case)
+    return errors
+
+
+def check_links(kit, output, cases, disk_root):
+    # A crash must reopen its real Directory. The private journal filesystem is
+    # only part of the cases that need to hold a write across the release fence.
+    held = {"held-release", "drain"}
+    output.mkdir()
+    errors = []
+    for group, gated in (("disk", False), ("held", True)):
+        selected = [case for case in cases if (case in held) == gated]
+        if selected:
+            errors.extend(check_deployed_links(kit, output / group, selected, disk_root, gate_writes=gated))
+    if errors:
+        raise RuntimeError(f"real-link laws failed: {', '.join(errors)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     build = sub.add_parser("prepare")
     build.add_argument("toolchain", type=Path)
     build.add_argument("kit", type=Path)
+    build.add_argument("--laws", action="store_true", help="bind a named Caller on the law holder")
     smoke = sub.add_parser("smoke")
     smoke.add_argument("kit", type=Path)
     smoke.add_argument("output", type=Path)
     smoke.add_argument("--disk-root", type=Path, default=Path("/var/tmp"))
+    check = sub.add_parser("laws")
+    check.add_argument("kit", type=Path)
+    check.add_argument("output", type=Path)
+    check.add_argument("cases", nargs="+", choices=("idle-floor", "admission", "held-release", "drain", "mid-call-close"))
+    check.add_argument("--disk-root", type=Path, default=Path("/var/tmp"))
     args = parser.parse_args()
+    if args.action == "laws":
+        check_links(args.kit.resolve(), args.output.resolve(), args.cases, args.disk_root)
+        return 0
     if args.action == "prepare":
-        prepare(args.toolchain.resolve(), args.kit.resolve())
+        prepare(args.toolchain.resolve(), args.kit.resolve(), laws=args.laws)
         return 0
     results = observe(args.kit.resolve(), args.output.resolve(), os.environ.copy(),
                       disk_root=args.disk_root, warmup=2, samples=3)

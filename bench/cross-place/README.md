@@ -47,3 +47,23 @@ local loopback sockets and a disk-backed temporary directory.
 The rows follow the same A/A admission and A/B receipt rules as the existing
 nightly workloads. The first HEAD with the new kit uses the existing rebase
 path if the previous baseline lacks that kit.
+
+## Real-link laws
+
+Build the law kit from the release toolchain, then run the cases. The crash case uses the ordinary Directory filesystem.
+
+```sh
+export HIRSEL_CACHE_DIR="${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel/store}"
+export HIRSEL_JOBS=2 HIRSEL_MEMORY_LIMIT=8G
+tools/capped python3 bench/cross-place/cross_place_bench.py prepare TOOLCHAIN LAW_KIT --laws
+tools/capped python3 bench/cross-place/cross_place_bench.py \
+    laws LAW_KIT OUTPUT idle-floor admission held-release drain mid-call-close
+```
+
+The law holder binds a named caller for recovery. The fence and drain cases
+use Linux FUSE, `fuse-overlayfs`, `fusermount3`, and a C compiler to hold one
+write to the holder's active Directory journal. The caller checks for an early
+reply while that write is held. During drain, the holder must send the reply,
+close the link and exit within its two-second grace period. The mid-call close
+case checks the replacement link in the launcher log and reads back the cell
+after settling the pending write.
