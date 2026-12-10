@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use gimli::{AttributeValue, EndianArcSlice, LittleEndian, UnitOffset, UnitRef};
@@ -10,7 +11,7 @@ pub(crate) use crate::capture::SymbolSource;
 use crate::compact::CompactUnwind;
 use crate::profile::Result;
 use crate::record::Mapping;
-use crate::unwind::UnwindInfo;
+use crate::unwind::{Registers, Stack, Step, UnwindInfo};
 
 type Reader = EndianArcSlice<LittleEndian>;
 
@@ -30,7 +31,8 @@ pub(crate) fn local_symbols(image: &[u8]) -> SymbolSource {
 pub(crate) struct Image {
     pub(crate) build_id: Option<String>,
     pub(crate) digest: String,
-    pub(crate) unwind: UnwindInfo,
+    unwind: UnwindInfo,
+    iplt: Vec<Range<u64>>,
     pub(crate) main: bool,
     /// A Mach-O image's `LC_MAIN` entry, which dyld calls.
     entry: Option<u64>,
@@ -96,7 +98,13 @@ fn text_symbols(file: &object::File<'_>, detached: bool) -> Vec<Symbol> {
     let macho = file.format() == object::BinaryFormat::MachO;
     let mut symbols = Vec::new();
     for symbol in file.symbols().chain(file.dynamic_symbols()) {
+        // object classifies GNU IFUNC as text but excludes it from is_definition.
+        let ifunc = matches!(
+            symbol.flags(),
+            object::SymbolFlags::Elf { st_info, .. } if st_info.0 & 15 == object::elf::STT_GNU_IFUNC.0
+        ) && symbol.section_index().is_some();
         let linked = symbol.is_definition()
+            || ifunc
             || (detached && symbol.section() == object::SymbolSection::Absolute);
         if !linked || symbol.kind() != object::SymbolKind::Text {
             continue;
@@ -143,6 +151,63 @@ fn text_symbols(file: &object::File<'_>, detached: bool) -> Vec<Symbol> {
         }
     }
     symbols
+}
+
+/// LLD's x86-64 static IFUNC stubs start with an indirect JMP through the
+/// relocated GOT slot. Only that instruction is covered: it leaves the
+/// return address at RSP and preserves RBP.
+fn iplt_jumps(file: &object::File<'_>) -> Vec<(Range<u64>, u64)> {
+    if file.format() != object::BinaryFormat::Elf
+        || file.architecture() != object::Architecture::X86_64
+    {
+        return Vec::new();
+    }
+    let Some(section) = file.section_by_name(".iplt") else {
+        return Vec::new();
+    };
+    let (Ok(bytes), Some(relocations)) = (section.data(), file.dynamic_relocations()) else {
+        return Vec::new();
+    };
+    let resolvers: BTreeMap<_, _> = relocations
+        .filter_map(|(slot, relocation)| {
+            let object::RelocationFlags::Elf {
+                r_type: object::elf::R_X86_64_IRELATIVE,
+            } = relocation.flags()
+            else {
+                return None;
+            };
+            Some((slot, u64::try_from(relocation.addend()).ok()?))
+        })
+        .collect();
+    bytes
+        .chunks_exact(16)
+        .enumerate()
+        .filter_map(|(index, bytes)| {
+            let [
+                0xff,
+                0x25,
+                displacement @ ..,
+                0x68,
+                _,
+                _,
+                _,
+                _,
+                0xe9,
+                _,
+                _,
+                _,
+                _,
+            ] = bytes
+            else {
+                return None;
+            };
+            let start = section.address().checked_add((index * 16) as u64)?;
+            let end = start.checked_add(6)?;
+            let slot =
+                end.checked_add_signed(i32::from_le_bytes(displacement.try_into().ok()?).into())?;
+            Some((start..end, *resolvers.get(&slot)?))
+        })
+        .collect()
 }
 
 impl Image {
@@ -232,6 +297,26 @@ impl Image {
             symbols.extend(text_symbols(debug, true));
             symbols.sort_by_key(|symbol| (symbol.start, symbol.end));
         }
+        let jumps = iplt_jumps(file);
+        let stubs: Vec<_> = jumps
+            .iter()
+            .filter_map(|(jump, resolver)| {
+                let index = symbols.partition_point(|symbol| symbol.start <= *resolver);
+                let symbol = symbols[..index]
+                    .last()
+                    .filter(|symbol| symbol.start == *resolver)?;
+                Some(Symbol {
+                    name: format!("{}@iplt", symbol.name),
+                    start: jump.start,
+                    end: jump.end,
+                    definition: None,
+                })
+            })
+            .collect();
+        if !stubs.is_empty() {
+            symbols.extend(stubs);
+            symbols.sort_by_key(|symbol| (symbol.start, symbol.end));
+        }
         let dwarf = debug_file
             .map(|debug| {
                 let dwarf = gimli::Dwarf::load(|id| -> object::Result<Reader> {
@@ -280,6 +365,7 @@ impl Image {
                 .map(|uuid| hirsel_core_ids::hex::encode(uuid))),
             digest: hirsel_core_ids::hex::encode(&Sha256::digest(bytes)),
             unwind,
+            iplt: jumps.into_iter().map(|(range, _)| range).collect(),
             main,
             entry,
             dwarf,
@@ -297,6 +383,7 @@ impl Image {
             build_id: None,
             digest: hirsel_core_ids::hex::encode(&Sha256::digest(script)),
             unwind: UnwindInfo::new(None, None, None, 0, 0),
+            iplt: Vec::new(),
             main: false,
             entry: None,
             remarks: Vec::new(),
@@ -379,6 +466,33 @@ impl Image {
 
     pub(crate) fn physical_name(&self, address: u64) -> Option<&str> {
         self.symbol(address).map(|s| s.name.as_str())
+    }
+
+    pub(crate) fn unwind_step(
+        &self,
+        address: u64,
+        context: &mut gimli::UnwindContext<usize>,
+        registers: &Registers,
+        stack: &Stack<'_>,
+    ) -> Step {
+        let step = self.unwind.step(address, context, registers, stack);
+        if !matches!(step, Step::MissingCfi | Step::FramePointerFallback(_))
+            || !self.iplt.iter().any(|jump| jump.contains(&address))
+        {
+            return step;
+        }
+        let Some(pc) = stack.word(registers.sp) else {
+            return Step::Truncated;
+        };
+        let Some(sp) = registers.sp.checked_add(8).filter(|_| pc != 0) else {
+            return Step::EvalError;
+        };
+        Step::Caller(Registers {
+            pc,
+            sp,
+            link: Some(pc),
+            ..*registers
+        })
     }
 
     pub(crate) fn frames(&self, address: u64) -> Result<Vec<Symbolized>> {
@@ -633,6 +747,34 @@ pub(crate) fn fiber_boundary(name: &str) -> bool {
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_ifunc_jump_names_the_resolver_and_unwinds_to_the_call() {
+        let elf = include_bytes!("../testdata/iplt.elf");
+        let image = Image::parse(elf, SymbolSource::SymtabOnly, true).unwrap();
+        let pc = 0x12e0;
+        let caller = 0x12c5u64;
+        let registers = Registers::new(pc, 0x8000, 0x9000, pc);
+        let word = caller.to_le_bytes();
+        let stack = Stack {
+            base: registers.sp,
+            bytes: &word,
+        };
+        let mut context = gimli::UnwindContext::new();
+
+        assert_eq!(
+            image.frames(pc).unwrap()[0].function.as_ref().unwrap().name,
+            "pick@iplt"
+        );
+        let Step::Caller(next) = image.unwind_step(pc, &mut context, &registers, &stack) else {
+            panic!("the indirect jump keeps the caller's return address at RSP");
+        };
+        assert_eq!((next.pc, next.sp, next.fp), (caller, 0x8008, Some(0x9000)));
+        assert!(matches!(
+            image.unwind_step(pc + 6, &mut context, &registers, &stack),
+            Step::MissingCfi
+        ));
+    }
 
     #[test]
     fn detached_debug_names_linked_native_code_without_source_rows() {

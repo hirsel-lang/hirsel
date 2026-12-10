@@ -178,7 +178,10 @@ walk. On Mach-O, a step out of the main image's `LC_MAIN` entry function to
 an address with no image file ends the walk with a `host` root and `ok`:
 dyld calls the entry from the shared cache, which has no file to unwind.
 Missing CFI may permit frame-pointer recovery, but the sample retains
-`missing_cfi` and a `failed` root. Expression rules for the return address
+`missing_cfi` and a `failed` root. An x86-64 ELF `.iplt` jump through an
+IFUNC relocation leaves the return address at RSP. The unwinder uses that
+rule for the jump instruction and names it after the resolver when its
+symbol is available. Expression rules for the return address
 or frame pointer, and CFA rules that require uncaptured registers, such as
 a stack-probe scratch register, produce `eval_error` with a `failed` root.
 Rules for other registers do not affect the walk, except that AArch64's

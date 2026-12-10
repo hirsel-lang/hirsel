@@ -10,6 +10,34 @@
   section contains no glibc code. The saved paired capture sampled
   `0x18891d` in `__memcmp_avx2_movbe` and `0x189024` in
   `__memmove_avx_unaligned_erms`, which aliases `__memcpy_avx_unaligned_erms`.
+- `iplt.elf` is an x86-64 static PIE linked with LLD. The call at `0x12c0`
+  enters the GOT jump at `0x12e0`. The GOT relocation names the `pick` IFUNC
+  resolver. To regenerate, assemble the following input with `cc -c iplt.s`
+  and link with `ld.lld -static -pie --build-id --entry=_start -o iplt.elf iplt.o`.
+
+  ```asm
+  .text
+  .globl _start
+  .type _start,@function
+  _start:
+      call pick
+      mov %eax,%edi
+      mov $60,%eax
+      syscall
+  .size _start,.-_start
+  .type pick,@gnu_indirect_function
+  pick:
+      lea run(%rip),%rax
+      ret
+  .size pick,.-pick
+  .type run,@function
+  run:
+      xor %eax,%eax
+      ret
+  .size run,.-run
+  .section .note.GNU-stack,"",@progbits
+  ```
+
 - `host-guest.elf` is a stripped x86-64 ELF and `host-guest.debug` is its
   GNU build-ID-matched sidecar. The two functions are fixture code with distinct
   source names. The host PC `0x401000` maps to `fixture-host.c:7` and the guest

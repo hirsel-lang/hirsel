@@ -609,7 +609,7 @@ impl<'a> Import<'a> {
             }
             let physical_name = image.physical_name(address);
             host |= image.main && physical_name.is_some_and(image::host_fiber_invocation);
-            match image.unwind.step(address, &mut self.context, &regs, &stack) {
+            match image.unwind_step(address, &mut self.context, &regs, &stack) {
                 // dyld calls a Mach-O entry from the shared cache, which has
                 // no image file to unwind: the entry is the thread's root.
                 Step::Caller(caller)
