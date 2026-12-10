@@ -87,14 +87,21 @@ fn recorded(_provider: *const Provider) -> bool {
     false
 }
 
-/// The `ws`/`wss` endpoint of a base: whether it is secure, its host and its port. A
-/// userinfo, query, fragment, whitespace or empty host leaves none.
+/// The endpoint of a `ws`/`wss` base, or of an `http`/`https` origin base read as
+/// `ws`/`wss`: whether it is secure, its host and its port. A userinfo, query, fragment,
+/// whitespace or empty host leaves none.
 fn endpoint(base: &[u8]) -> Option<(bool, &str, u16)> {
     let text = std::str::from_utf8(base).ok()?;
-    let (secure, rest) = if let Some(rest) = text.strip_prefix("wss://") {
+    let (secure, rest) = if let Some(rest) = text
+        .strip_prefix("wss://")
+        .or_else(|| text.strip_prefix("https://"))
+    {
         (true, rest)
     } else {
-        (false, text.strip_prefix("ws://")?)
+        let rest = text
+            .strip_prefix("ws://")
+            .or_else(|| text.strip_prefix("http://"))?;
+        (false, rest)
     };
     if rest
         .bytes()
@@ -551,8 +558,17 @@ pub(super) fn check_endpoints() {
         (b"ws://h/p?q", None),
         (b"ws://h:0/p", None),
         (b"ws://h:/p", None),
-        (b"http://h/p", None),
+        (b"http://h/place/x/hirsel", Some((false, "h", 80))),
+        (
+            b"http://127.0.0.1:7301/place/x/hirsel",
+            Some((false, "127.0.0.1", 7301)),
+        ),
+        (b"https://h/place/x/hirsel", Some((true, "h", 443))),
+        (b"https://[::1]:8443/p", Some((true, "::1", 8443))),
+        (b"http://u@h/p", None),
+        (b"ftp://h/p", None),
         (b"ws:///p", None),
+        (b"http:///p", None),
     ] {
         assert_eq!(
             endpoint(base),

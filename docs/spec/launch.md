@@ -3047,7 +3047,10 @@ retiring or removed one. It reads one committed catalog state and wakes no child
 #### Front route
 
 A class child has no listener and no SNI name. Its public ingress is the Front's Place
-route, `/place/<PlaceKey>/hirsel*`, and `Reach.base` is that URL. `Reach` is data: no
+route, `/place/<PlaceKey>/hirsel*`, and `Reach.base` is that URL under the Hub's
+origin: `https://<name>` for its first named HTTP Front, else `http://<host>:<port>`
+for its concrete listener (an unspecified address read as loopback), else none for an
+unbound `:0` Hub. A caller dials an `http(s)` base as `ws(s)`. `Reach` is data: no
 code branches on its shape. The route exists from the commit that creates the child and
 ends at the commit that marks it retiring. The Place route meets three requirements for
 a class child:
