@@ -1,4 +1,4 @@
-import {setHttpContentType} from '../client/delivery.js';
+import {resolvePlaceHttpUrl, setHttpContentType} from '../client/delivery.js';
 import {formContentType} from '../client/persistence.js';
 
 /** @import {Client, HttpRequest, HttpReply, Want} from '../client/live.js' */
@@ -300,6 +300,7 @@ export function makeHttpBinding(binding) {
         if (outcome.value.position !== undefined) bookmark.advance([], outcome.value.position);
         return readResult(binding, outcome.value);
       }
+      const url = resolvePlaceHttpUrl(options.url, request.path);
       const headers = new Headers();
       if (options.credential !== undefined) headers.set('Authorization', options.credential);
       setHttpContentType(headers, request);
@@ -307,7 +308,7 @@ export function makeHttpBinding(binding) {
       const sent = binding.query ? bookmark.sent() : [];
       if (sent.length !== 0) headers.set('Hirsel-Freshness', 'at-least=' + sent.join(','));
       const fetcher = options.fetch ?? globalThis.fetch;
-      const response = await fetcher(new URL(request.path, options.url), {
+      const response = await fetcher(url, {
         method: binding.method, headers, body: request.body, redirect: 'error',
       });
       const position = response.headers.get('Hirsel-Position') ?? undefined;

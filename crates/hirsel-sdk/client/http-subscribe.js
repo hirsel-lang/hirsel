@@ -7,7 +7,7 @@
 /** @import {HttpOptions, WireBatch, SseBinding, SseCodecs, End, SseOptions, SseSubscription, Bookmark} from './http-subscribe.js' */
 /** @typedef {End | {tag: 'Expired'; cause: string} | {tag: 'Lost' | 'Eof' | 'Reset' | 'Unavailable'}} StreamResult */
 import {defaultClock} from './browser.js';
-import {subjectLengthError} from './delivery.js';
+import {resolvePlaceHttpUrl, subjectLengthError} from './delivery.js';
 import {commitImage, foldGroups, freezeDecoded, invalidation, stageImageValue, subscriptionHandle} from './image.js';
 import {eventCallback} from './event.js';
 
@@ -194,7 +194,7 @@ export function subscribeHttp(client, options, binding, request, codecs, bookmar
   async function run() {
     const clock = options.clock ?? defaultClock;
     const fetcher = options.fetch ?? globalThis.fetch;
-    const url = new URL(request.path, options.url);
+    const url = resolvePlaceHttpUrl(options.url, request.path);
     let retry = 1000, backoff = retry, retried = false;
     const delay = async () => {
       const wait = clock.random() * backoff;

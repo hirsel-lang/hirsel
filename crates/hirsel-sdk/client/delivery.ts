@@ -6,6 +6,41 @@ import type {Refusal} from './protocol/frame.js';
 export interface HttpReply { status: number; body: string; applicationError: boolean; committed: boolean; replayed: boolean; position?: string }
 export interface HttpAttempt extends HttpReply { refusal?: string; at?: bigint; retention?: bigint }
 export interface HttpOptions { url: string; fetch?: typeof fetch }
+
+export function placeHttpPrefix(place: URL): string {
+  if (place.pathname === '/place' || place.pathname.startsWith('/place/')) {
+    const key = /^\/place\/([a-zA-Z0-9._~-]{1,128})(?:\/|$)/.exec(place.pathname)?.[1];
+    if (!key) throw new ClientError('InvalidPlaceOrigin');
+    return `/place/${key}/`;
+  }
+  return '/';
+}
+
+export function assertPlaceHttpDestination(place: URL, destination: URL): void {
+  const prefix = placeHttpPrefix(place);
+  if (destination.origin !== place.origin || destination.protocol !== place.protocol ||
+      destination.username || destination.password || /%2f|%5c/i.test(destination.pathname) ||
+      !destination.pathname.startsWith(prefix) || placeHttpPrefix(destination) !== prefix) {
+    throw new ClientError('InvalidPlaceOrigin');
+  }
+}
+
+export function resolvePlaceHttpUrl(endpoint: string, path: string): URL {
+  const [pathname] = path.split(/[?#]/, 1);
+  // WHATWG URL shortens the path for `..`, `.%2e`, `%2e.` and `%2e%2e` segments.
+  if (path !== path.trim() || /[\u0000-\u001f#]/.test(path) || /^[a-z][a-z0-9+.-]*:/i.test(path) ||
+      pathname.startsWith('//') || /\\|%2f|%5c|(?:^|\/)(?:\.|%2e){2}(?:\/|$)/i.test(pathname)) {
+    throw new ClientError('InvalidHttpPath');
+  }
+  let place;
+  try { place = new URL(endpoint); } catch { throw new ClientError('InvalidPlaceOrigin'); }
+  if (place.protocol !== 'https:' && place.protocol !== 'http:') throw new ClientError('InvalidPlaceOrigin');
+  const prefix = placeHttpPrefix(place);
+  const destination = new URL(prefix === '/' ? path : prefix + path.replace(/^\//, ''), place);
+  assertPlaceHttpDestination(place, destination);
+  return destination;
+}
+
 export const authorization = (credential: Uint8Array | undefined) =>
   credential && Array.from(credential, b => String.fromCharCode(b)).join('');
 
@@ -16,6 +51,7 @@ export function setHttpContentType(headers: Headers, request: HttpRequest): void
 // One delivery of a pending HTTP operation under its idempotency key.
 export async function sendHttp(options: HttpOptions, credential: Uint8Array | undefined, request: HttpRequest,
   id: StreamId, p: bigint, caller: Caller, signal: AbortSignal): Promise<HttpAttempt> {
+  const url = resolvePlaceHttpUrl(options.url, request.path);
   const headers = new Headers();
   const auth = authorization(credential);
   if (auth !== undefined) headers.set('Authorization', auth);
@@ -24,7 +60,7 @@ export async function sendHttp(options: HttpOptions, credential: Uint8Array | un
   headers.set('Idempotency-Key', key);
   headers.set('Hirsel-Expected-Caller', btoa(String.fromCharCode(caller.issuer, caller.subject.length, ...caller.subject)));
   const send = options.fetch ?? globalThis.fetch;
-  const result = await send(new URL(request.path, options.url), {
+  const result = await send(url, {
     method: 'POST', headers, body: request.body, redirect: 'error', signal,
   });
   const marker = /^([a-z_]+);key=(.+)$/.exec(result.headers.get('Hirsel-Refused') ?? '');

@@ -4,6 +4,7 @@ import {bind, want} from './entries.js';
 import {openPlace} from './place.js';
 
 const url = new URL('https://place.test/');
+const placePath = '/place/selected/hirsel';
 globalThis.location = url;
 const membership = {};
 const calls = [];
@@ -60,18 +61,20 @@ const fetchPlace = async (input, init) => {
   return new Response(null, {status: 204});
 };
 Client.open = async ({url, credential, http: endpoint}) => {
-  assert.equal(url, 'wss://place.test/hirsel');
+  assert.equal(url, 'wss://place.test/place/selected/hirsel');
   http = endpoint;
   assert.equal(credential, auth);
   return connection;
 };
-const httpOptions = {url: 'https://place.test/hirsel', fetch: fetchPlace};
-const place = await openPlace('/hirsel', {
+const httpOptions = {url: 'https://place.test/place/selected/hirsel', fetch: fetchPlace};
+const place = await openPlace(placePath, {
   credential: auth,
   http: httpOptions,
 });
 await http.fetch(http.url);
 await assert.rejects(http.fetch('https://other.test/hirsel'), {code: 'InvalidPlaceOrigin'});
+await assert.rejects(http.fetch('https://place.test/hirsel'), {code: 'InvalidPlaceOrigin'});
+await assert.rejects(http.fetch('https://place.test/place/selected-other/hirsel'), {code: 'InvalidPlaceOrigin'});
 
 assert.equal(place.room.modules.berths.entries.admit(17n), membership);
 await place.whenOpen();
@@ -125,7 +128,7 @@ Client.open = async ({credential, http: endpoint}) => {
   http = endpoint;
   return connection;
 };
-const anonymous = await openPlace('/hirsel', {credential: 'anonymous', http: httpOptions});
+const anonymous = await openPlace(placePath, {credential: 'anonymous', http: httpOptions});
 try {
   await http.fetch(http.url);
   await assert.rejects(http.fetch(http.url, {headers: {Authorization: 'Bearer example'}}),
@@ -143,4 +146,6 @@ Client.open = async () => assert.fail('an invalid endpoint must be rejected befo
 await assert.rejects(openPlace('/hirsel', {credential: auth, url: 'wss://other.test/hirsel'}),
   {code: 'InvalidPlaceOrigin'});
 await assert.rejects(openPlace('/hirsel', {credential: auth, http: {url: 'https://other.test/hirsel'}}),
+  {code: 'InvalidPlaceOrigin'});
+await assert.rejects(openPlace(placePath, {credential: auth, http: {url: 'https://place.test/place/other/hirsel'}}),
   {code: 'InvalidPlaceOrigin'});

@@ -18,6 +18,58 @@ import { decimalU64, streamHex } from './persistence.js';
 /**
  * @typedef {{ url: string; fetch?: typeof fetch }} HttpOptions
  */
+/**
+ * @param {URL} place
+ * @returns {string}
+ */
+export function placeHttpPrefix(place) {
+    if (place.pathname === '/place' || place.pathname.startsWith('/place/')) {
+        const key = /^\/place\/([a-zA-Z0-9._~-]{1,128})(?:\/|$)/.exec(place.pathname)?.[1];
+        if (!key)
+            throw new ClientError('InvalidPlaceOrigin');
+        return `/place/${key}/`;
+    }
+    return '/';
+}
+/**
+ * @param {URL} place
+ * @param {URL} destination
+ * @returns {void}
+ */
+export function assertPlaceHttpDestination(place, destination) {
+    const prefix = placeHttpPrefix(place);
+    if (destination.origin !== place.origin || destination.protocol !== place.protocol ||
+        destination.username || destination.password || /%2f|%5c/i.test(destination.pathname) ||
+        !destination.pathname.startsWith(prefix) || placeHttpPrefix(destination) !== prefix) {
+        throw new ClientError('InvalidPlaceOrigin');
+    }
+}
+/**
+ * @param {string} endpoint
+ * @param {string} path
+ * @returns {URL}
+ */
+export function resolvePlaceHttpUrl(endpoint, path) {
+    const [pathname] = path.split(/[?#]/, 1);
+    // WHATWG URL shortens the path for `..`, `.%2e`, `%2e.` and `%2e%2e` segments.
+    if (path !== path.trim() || /[\u0000-\u001f#]/.test(path) || /^[a-z][a-z0-9+.-]*:/i.test(path) ||
+        pathname.startsWith('//') || /\\|%2f|%5c|(?:^|\/)(?:\.|%2e){2}(?:\/|$)/i.test(pathname)) {
+        throw new ClientError('InvalidHttpPath');
+    }
+    let place;
+    try {
+        place = new URL(endpoint);
+    }
+    catch {
+        throw new ClientError('InvalidPlaceOrigin');
+    }
+    if (place.protocol !== 'https:' && place.protocol !== 'http:')
+        throw new ClientError('InvalidPlaceOrigin');
+    const prefix = placeHttpPrefix(place);
+    const destination = new URL(prefix === '/' ? path : prefix + path.replace(/^\//, ''), place);
+    assertPlaceHttpDestination(place, destination);
+    return destination;
+}
 export const authorization = (/**
  * @param {Uint8Array | undefined} credential
  */
@@ -43,6 +95,7 @@ export function setHttpContentType(headers, request) {
  * @returns {Promise<HttpAttempt>}
  */
 export async function sendHttp(options, credential, request, id, p, caller, signal) {
+    const url = resolvePlaceHttpUrl(options.url, request.path);
     const headers = new Headers();
     const auth = authorization(credential);
     if (auth !== undefined)
@@ -52,7 +105,7 @@ export async function sendHttp(options, credential, request, id, p, caller, sign
     headers.set('Idempotency-Key', key);
     headers.set('Hirsel-Expected-Caller', btoa(String.fromCharCode(caller.issuer, caller.subject.length, ...caller.subject)));
     const send = options.fetch ?? globalThis.fetch;
-    const result = await send(new URL(request.path, options.url), {
+    const result = await send(url, {
         method: 'POST', headers, body: request.body, redirect: 'error', signal,
     });
     const marker = /^([a-z_]+);key=(.+)$/.exec(result.headers.get('Hirsel-Refused') ?? '');

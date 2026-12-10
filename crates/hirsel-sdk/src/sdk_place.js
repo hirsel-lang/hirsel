@@ -1,4 +1,5 @@
 import {BrowserStorage} from '../client/durable-browser.js';
+import {assertPlaceHttpDestination, placeHttpPrefix} from '../client/delivery.js';
 import {Client, ClientError} from '../client/live.js';
 import {bind, identity, kind, stub, want} from './entries.js';
 
@@ -53,7 +54,8 @@ export async function openPlace(path, options = {}) {
   const socketEndpoint = new URL(socketUrl);
   const httpUrl = new URL(httpOptions.url);
   if (socketEndpoint.protocol !== socket.protocol || httpUrl.protocol !== url.protocol ||
-      !allowed(socketEndpoint, socket.origin) || !allowed(httpUrl, url.origin))
+      !allowed(socketEndpoint, socket.origin) || !allowed(httpUrl, url.origin) ||
+      placeHttpPrefix(httpUrl) !== placeHttpPrefix(url))
     throw new ClientError('InvalidPlaceOrigin');
   const installation = socketEndpoint.href === socket.href && httpUrl.href === url.href
     ? url.href : JSON.stringify([socketEndpoint.href, httpUrl.href]);
@@ -64,7 +66,7 @@ export async function openPlace(path, options = {}) {
   /** @type {typeof fetch} */
   const send = async (input, init) => {
     const request = new Request(input, init);
-    if (new URL(request.url).origin !== url.origin) throw new ClientError('InvalidPlaceOrigin');
+    assertPlaceHttpDestination(url, new URL(request.url));
     const headers = new Headers(request.headers);
     if (credential) {
       if (!client) throw new ClientError('CredentialNeeded');

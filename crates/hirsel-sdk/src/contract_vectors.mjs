@@ -127,6 +127,60 @@ await sendHttp({url: endpoint, fetch: async (_url, init) => {
 }}, undefined, reopenedRequest, id, 0n, caller, new AbortController().signal);
 pendingRequest.contentType = 'text/plain';
 assert.throws(() => decodeState(encodeState(installation)), CorruptState);
+
+// Every HTTP transport confines generated routes to the selected Place before sending credentials.
+const {makeHttpBinding} = await import('../place-http/http.js');
+const {subscribeHttp} = await import('../client/http-subscribe.js');
+const {ClientError} = await import('../client/live.js');
+const routes = [
+  ['/items', 'https://example.test/place/selected/items'],
+  ['items', 'https://example.test/place/selected/items'],
+  ['/items?q=%2F', 'https://example.test/place/selected/items?q=%2F'],
+  ['../sibling/items'],
+  ['/../../items'],
+  ['/%2e%2E/sibling/items'],
+  ['/items/../other'],
+  ['/items%2fother'],
+  ['//evil.example/x'],
+  ['https://other.example/x'],
+  ['https://['],
+];
+const token = 'Bearer synthetic';
+const routeRequests = [];
+const routeOptions = {
+  url: 'https://example.test/place/selected/hirsel',
+  credential: token,
+  async fetch(url, init) {
+    routeRequests.push([url.href, init.headers.get('Authorization')]);
+    return new Response(null, {status: 403});
+  },
+};
+const routeSignal = new AbortController().signal;
+const routeClient = {
+  httpSubscribe(...args) { return subscribeHttp(this, ...args); },
+  async httpSubscribeCredential() { return {authorization: token, signal: routeSignal}; },
+};
+const routeBookmark = {sent: () => [], advance() {}};
+const bindingFor = (mode, path) => makeHttpBinding({mode, path, method: 'GET', fields: [],
+  args: [[0], []], query: false, projections: [], okStatus: 200});
+const transports = {
+  HTTP: path => bindingFor('read', path).call(undefined, routeOptions, routeBookmark, undefined),
+  stream: path => sendHttp(routeOptions, new TextEncoder().encode(token), {path}, id, 0n, caller, routeSignal),
+  SSE: path => bindingFor('subscribe', path).call(routeClient, routeOptions, routeBookmark, undefined).done,
+};
+for (const [transport, call] of Object.entries(transports)) {
+  for (const [path, expected] of routes) {
+    const label = `${transport} ${path}`;
+    routeRequests.length = 0;
+    if (expected !== undefined) {
+      await call(path);
+      assert.deepEqual(routeRequests, [[expected, token]], label);
+    } else {
+      await assert.rejects(() => call(path), error => error instanceof ClientError && error.code === 'InvalidHttpPath', label);
+      assert.deepEqual(routeRequests, [], label);
+    }
+  }
+}
 pendingRequest.contentType = formMedia;
 delete pendingRequest.body;
 assert.throws(() => decodeState(encodeState(installation)), CorruptState);

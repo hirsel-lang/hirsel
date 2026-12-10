@@ -18,6 +18,9 @@ export interface HttpOptions {
     url: string;
     fetch?: typeof fetch;
 }
+export declare function placeHttpPrefix(place: URL): string;
+export declare function assertPlaceHttpDestination(place: URL, destination: URL): void;
+export declare function resolvePlaceHttpUrl(endpoint: string, path: string): URL;
 export declare const authorization: (credential: Uint8Array | undefined) => string | undefined;
 export declare function setHttpContentType(headers: Headers, request: HttpRequest): void;
 export declare function sendHttp(options: HttpOptions, credential: Uint8Array | undefined, request: HttpRequest, id: StreamId, p: bigint, caller: Caller, signal: AbortSignal): Promise<HttpAttempt>;
