@@ -779,6 +779,9 @@ impl<'a> Import<'a> {
     }
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+mod plt_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -38,6 +38,25 @@
   .section .note.GNU-stack,"",@progbits
   ```
 
+- `plt.elf` is an x86-64 LLD PIE with a `memmove` jump-slot relocation.
+  The jump at `0x13d0` preserves the return address `0x13b1` at RSP.
+  `_start` has an explicit CFI root. Assemble with `cc -c plt.s` and link with
+  `ld.lld -pie -z now --build-id --dynamic-linker=/lib64/ld-linux-x86-64.so.2 --entry=_start -o plt.elf plt.o /usr/lib/x86_64-linux-gnu/libc.so.6`.
+
+  ```asm
+  .text
+  .globl _start
+  .type _start,@function
+  _start:
+      .cfi_startproc
+      .cfi_undefined %rip
+      call memmove@PLT
+      ud2
+      .cfi_endproc
+  .size _start,.-_start
+  .section .note.GNU-stack,"",@progbits
+  ```
+
 - `host-guest.elf` is a stripped x86-64 ELF and `host-guest.debug` is its
   GNU build-ID-matched sidecar. The two functions are fixture code with distinct
   source names. The host PC `0x401000` maps to `fixture-host.c:7` and the guest

@@ -14,6 +14,8 @@ use crate::profile::Result;
 use crate::record::Mapping;
 use crate::unwind::{Registers, Stack, Step, UnwindInfo};
 
+mod linkage;
+
 type Reader = EndianArcSlice<LittleEndian>;
 
 pub(crate) fn local_symbols(image: &[u8]) -> SymbolSource {
@@ -33,7 +35,7 @@ pub(crate) struct Image {
     pub(crate) build_id: Option<String>,
     pub(crate) digest: String,
     pub(crate) unwind: UnwindInfo,
-    iplt: Vec<Range<u64>>,
+    linkage_jumps: Vec<Range<u64>>,
     popped_fp_epilogues: Vec<u64>,
     pub(crate) main: bool,
     /// A Mach-O image's `LC_MAIN` entry, which dyld calls.
@@ -156,63 +158,6 @@ fn text_symbols(file: &object::File<'_>, detached: bool) -> Vec<Symbol> {
     symbols
 }
 
-/// LLD's x86-64 static IFUNC stubs start with an indirect JMP through the
-/// relocated GOT slot. Only that instruction is covered: it leaves the
-/// return address at RSP and preserves RBP.
-fn iplt_jumps(file: &object::File<'_>) -> Vec<(Range<u64>, u64)> {
-    if file.format() != object::BinaryFormat::Elf
-        || file.architecture() != object::Architecture::X86_64
-    {
-        return Vec::new();
-    }
-    let Some(section) = file.section_by_name(".iplt") else {
-        return Vec::new();
-    };
-    let (Ok(bytes), Some(relocations)) = (section.data(), file.dynamic_relocations()) else {
-        return Vec::new();
-    };
-    let resolvers: BTreeMap<_, _> = relocations
-        .filter_map(|(slot, relocation)| {
-            let object::RelocationFlags::Elf {
-                r_type: object::elf::R_X86_64_IRELATIVE,
-            } = relocation.flags()
-            else {
-                return None;
-            };
-            Some((slot, u64::try_from(relocation.addend()).ok()?))
-        })
-        .collect();
-    bytes
-        .chunks_exact(16)
-        .enumerate()
-        .filter_map(|(index, bytes)| {
-            let [
-                0xff,
-                0x25,
-                displacement @ ..,
-                0x68,
-                _,
-                _,
-                _,
-                _,
-                0xe9,
-                _,
-                _,
-                _,
-                _,
-            ] = bytes
-            else {
-                return None;
-            };
-            let start = section.address().checked_add((index * 16) as u64)?;
-            let end = start.checked_add(6)?;
-            let slot =
-                end.checked_add_signed(i32::from_le_bytes(displacement.try_into().ok()?).into())?;
-            Some((start..end, *resolvers.get(&slot)?))
-        })
-        .collect()
-}
-
 impl Image {
     pub(crate) fn parse(bytes: &[u8], source: SymbolSource, main: bool) -> Result<Self> {
         let file = object::File::parse(bytes)?;
@@ -325,24 +270,16 @@ impl Image {
             symbols.extend(text_symbols(debug, true));
             symbols.sort_by_key(|symbol| (symbol.start, symbol.end));
         }
-        let jumps = iplt_jumps(file);
-        let stubs: Vec<_> = jumps
-            .iter()
-            .filter_map(|(jump, resolver)| {
-                let index = symbols.partition_point(|symbol| symbol.start <= *resolver);
-                let symbol = symbols[..index]
-                    .last()
-                    .filter(|symbol| symbol.start == *resolver)?;
-                Some(Symbol {
-                    name: format!("{}@iplt", symbol.name),
-                    start: jump.start,
-                    end: jump.end,
-                    definition: None,
-                })
+        let jumps = linkage::jumps(file, &symbols);
+        symbols.extend(jumps.iter().filter_map(|(range, name)| {
+            Some(Symbol {
+                name: name.clone()?,
+                start: range.start,
+                end: range.end,
+                definition: None,
             })
-            .collect();
-        if !stubs.is_empty() {
-            symbols.extend(stubs);
+        }));
+        if !jumps.is_empty() {
             symbols.sort_by_key(|symbol| (symbol.start, symbol.end));
         }
         let dwarf = debug_file
@@ -390,7 +327,7 @@ impl Image {
                 .map(|uuid| hirsel_core_ids::hex::encode(uuid))),
             digest: hirsel_core_ids::hex::encode(&Sha256::digest(bytes)),
             unwind,
-            iplt: jumps.into_iter().map(|(range, _)| range).collect(),
+            linkage_jumps: jumps.into_iter().map(|(range, _)| range).collect(),
             popped_fp_epilogues,
             main,
             entry,
@@ -410,7 +347,7 @@ impl Image {
             build_id: None,
             digest: hirsel_core_ids::hex::encode(&Sha256::digest(script)),
             unwind: UnwindInfo::new(None, None, None, 0, 0),
-            iplt: Vec::new(),
+            linkage_jumps: Vec::new(),
             popped_fp_epilogues: Vec::new(),
             main: false,
             entry: None,
@@ -510,7 +447,10 @@ impl Image {
             .unwind
             .step(address, context, registers, stack, popped_fp);
         if !matches!(step, Step::MissingCfi | Step::FramePointerFallback(_))
-            || !self.iplt.iter().any(|jump| jump.contains(&address))
+            || !self
+                .linkage_jumps
+                .iter()
+                .any(|jump| jump.contains(&address))
         {
             return step;
         }
@@ -864,6 +804,25 @@ mod tests {
             image.unwind_step(pc + 6, &mut context, &registers, &stack, true),
             Step::MissingCfi
         ));
+    }
+
+    #[test]
+    fn plt_lazy_binding_instructions_do_not_use_the_jump_rule() {
+        let elf = include_bytes!("../testdata/plt.elf");
+        let image = Image::parse(elf, SymbolSource::SymtabOnly, true).unwrap();
+        let word = 0x13b1u64.to_le_bytes();
+        let stack = Stack {
+            base: 0x8000,
+            bytes: &word,
+        };
+        let mut context = gimli::UnwindContext::new();
+        for pc in [0x13c0, 0x13c6, 0x13d6, 0x13db] {
+            let registers = Registers::new(pc, stack.base, 0, pc);
+            assert!(matches!(
+                image.unwind_step(pc, &mut context, &registers, &stack, true),
+                Step::MissingCfi
+            ));
+        }
     }
 
     #[test]
