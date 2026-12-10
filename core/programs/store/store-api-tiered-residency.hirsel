@@ -1,6 +1,8 @@
 pub const READER_PIN_MIN: u64 = pager.READER_PIN_MIN
 
-pub type Residency: send = Memory | Tiered
+// A Tiered collection's policy carries `compress` (§13.8): false keeps its
+// frames Raw from the next re-encode on; nothing is rewritten in place.
+pub type Residency: send = Memory | Tiered(compress: bool)
 
 // §13.8 "Residency changes": a schema commit on main, published by its own
 // cut. Tables, Logs and indexes (D7, §13.10a; aggregates are indexes); a
@@ -11,7 +13,7 @@ pub fn set_residency(mut db: Db, id: u32, r: Residency) -> Result[(), Error] wai
     }
     healthy(db)?
     let Some(
-        page_descriptor.CollectionDescriptor(kind, residency, ..),
+        page_descriptor.CollectionDescriptor(kind, residency, compress: held, ..),
     ) = pages.collection_by_id(
         pages.holder_heads(db.holders)[0u64].roots.collections.root,
         id,
@@ -26,7 +28,7 @@ pub fn set_residency(mut db: Db, id: u32, r: Residency) -> Result[(), Error] wai
         BlobsCollection => (),
     }
     match r {
-        Tiered if residency == ResidentTiered => return Ok(()),
+        Tiered(compress) if residency == ResidentTiered && compress == held => return Ok(()),
         Memory if residency == ResidentMemory => return Ok(()),
         _ => (),
     }
@@ -36,7 +38,10 @@ pub fn set_residency(mut db: Db, id: u32, r: Residency) -> Result[(), Error] wai
         },
     )?
     match r {
-        Tiered => residency_to_tiered(mut db, id, take key),
+        Tiered(
+            compress,
+        ) if residency == ResidentTiered => compress_policy(mut db, id, take key, compress),
+        Tiered(compress) => residency_to_tiered(mut db, id, take key, compress),
         Memory => residency_to_memory(mut db, id, take key),
     }
 }
@@ -214,7 +219,12 @@ fn stop_residency_pager(mut db: Db) waits {
     }
 }
 
-fn residency_to_tiered(mut db: Db, id: u32, take key: Bytes) -> Result[(), Error] waits {
+fn residency_to_tiered(
+    mut db: Db,
+    id: u32,
+    take key: Bytes,
+    compress: bool,
+) -> Result[(), Error] waits {
     let started = if pager.has_requests(db.pager) {
         false
     } else {
@@ -222,7 +232,7 @@ fn residency_to_tiered(mut db: Db, id: u32, take key: Bytes) -> Result[(), Error
         start_residency_pager(mut db)?
         true
     }
-    let changed = publish_tiered_residency(mut db, id, take key)
+    let changed = publish_tiered_residency(mut db, id, take key, compress)
     if let Error(_) = changed {
         if started {
             if let Ok(()) = object_writer_healthy(db) {
@@ -237,7 +247,12 @@ fn residency_to_tiered(mut db: Db, id: u32, take key: Bytes) -> Result[(), Error
 // The cut's T2 emits it with fresh stamps (§13.6a T2 "Re-stamping"), so no
 // stamp is reached in classes 0 and 3. Followers see the head's pre-change
 // roots: the same rows, and no Hot Tiered page that carries a Memory stamp.
-fn publish_tiered_residency(mut db: Db, id: u32, take key: Bytes) -> Result[(), Error] waits {
+fn publish_tiered_residency(
+    mut db: Db,
+    id: u32,
+    take key: Bytes,
+    compress: bool,
+) -> Result[(), Error] waits {
     let SchemaPlan(
         schema: catalog.SchemaPlan(roots: take roots, next_node: ids, ..),
         ..,
@@ -250,6 +265,7 @@ fn publish_tiered_residency(mut db: Db, id: u32, take key: Bytes) -> Result[(), 
         }
         let mut record = failure_result_from_rep(types.copied(before))?
         page_descriptor.set_collection_residency(mut record, ResidentTiered)
+        page_descriptor.set_collection_compress(mut record, compress)
         (arc.share(here), take record)
     }
     let first = failure_result_from_rep(catalog.stamp_after(ids))?
@@ -285,7 +301,48 @@ fn publish_tiered_residency(mut db: Db, id: u32, take key: Bytes) -> Result[(), 
     changed.collections = take tree
     let head = pages.holder_heads(db.holders)[0u64].head + 1
     let replacement = ProposedMain(
-        residency: ToTiered(id),
+        residency: ToTiered(id, compress),
+        roots: take changed,
+        head: head,
+        at: pages.holder_heads(db.holders)[0u64].at,
+        tables: catalog.next_table_id(db.schema),
+        activation: None,
+        activation_horizon: None,
+        drop_pin: None,
+        superseded: list.new(),
+        chunk_freed: None,
+        step_rows: list.new(),
+        step_drift: true,
+    )
+    let publication = directory_residency_event(db, head, draw - 1)?
+    pages.set_next_node(mut db.holders, draw - 1)
+    let _ = cut_install(mut db, ReplaceMain(take replacement, None))?
+    publish(take publication)
+    Ok(())
+}
+
+// §13.8 Tiered -> Tiered with the other `compress`: a schema commit that
+// rewrites only the descriptor's byte 54. Frames already written keep their
+// encoding until compaction re-encodes them under the new policy.
+fn compress_policy(
+    mut db: Db,
+    id: u32,
+    take key: Bytes,
+    compress: bool,
+) -> Result[(), Error] waits {
+    let SchemaPlan(
+        schema: catalog.SchemaPlan(roots: take roots, next_node: ids, ..),
+        ..,
+    ) = schema_plan(db)
+    let mut changed = take roots
+    let mut tree = pages.share_page_tree(changed.collections)
+    let mut draw = failure_result_from_rep(catalog.stamp_after(ids))?
+    failure_result_from_rep(pages
+        .page_result(page_layout.set_tiered_compress(mut tree.root, key, compress, mut draw)))?
+    changed.collections = take tree
+    let head = pages.holder_heads(db.holders)[0u64].head + 1
+    let replacement = ProposedMain(
+        residency: SetCompress(id, compress),
         roots: take changed,
         head: head,
         at: pages.holder_heads(db.holders)[0u64].at,

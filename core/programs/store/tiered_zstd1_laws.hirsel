@@ -246,3 +246,255 @@ fn test_zstd1_page_under_raw_floor_decodes() -> Result[(), Error] {
     }
     Ok(())
 }
+
+// A-L6 (§13.1 "Compress once", §13.8): compression is invisible. Two stores
+// load the same compressible rows, one table Tiered with compress on and one
+// with it off. Reads, read sets, versions, body steps, the row account and
+// every frame's logical length agree; only the wire differs, smaller when on
+// and equal when off. The opt-out: turning compress off rewrites no frame,
+// and the next re-encode, a cut's or compaction's, writes Raw.
+const AL6_ROWS: u64 = 96
+
+fn al6_value(key: u64, edit: u8) -> Bytes {
+    let mut value: Bytes = list.with_capacity(600)
+    list.put_word_le(mut value, key)
+    list.fill(mut value, 592, edit)
+    take value
+}
+
+fn al6_put(mut db: Db, rows: Table[u64, Bytes], end: u64, edit: u8) -> Result[(), Error] waits {
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(16777216),
+        copy_env((clone(rows), end, edit)),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], u64, u8)) -> Result[(), Error] {
+            for key in 0 .. env.1 {
+                put(mut tx, env.0, key, al6_value(key, env.2))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("A-L6: the puts commit")
+    }
+    Ok(())
+}
+
+fn al6_store(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    compress: bool,
+) -> Result[(Db, Table[u64, Bytes], Dir), Error] waits {
+    let mut plan = l70_open_options(200135528u64)?
+    // Only the law's own checkpoints cut, and a half-dead pack compacts.
+    plan.checkpoint_bytes = 1048576
+    plan.compact_permille = 900
+    plan.probe_budget = 65536
+    let home = disk_test_directory(d)
+    let mut db = open_funded(tasks, home, c, r, l70_source_plan(plan, AL6_ROWS * 1200))?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    al6_put(mut db, rows, AL6_ROWS, 0u8)?
+    set_residency(mut db, rows.id, Tiered(compress: compress))?
+    let _ = checkpoint(mut db)?
+    Ok((take db, rows, home))
+}
+
+fn al6_look(
+    db: Db,
+    rows: Table[u64, Bytes],
+    steps: Option[u64],
+) -> Result[Looked[Result[bool, Error]], Error] waits {
+    look(
+        reader(db)?,
+        snapshot(db),
+        steps,
+        copy_env(rows),
+        fn(tx: Tx, t: Table[u64, Bytes]) -> Result[bool, Error] {
+            for key in 0u64 .. AL6_ROWS {
+                if fetch(tx, t, key)? != Some(al6_value(key, 0u8)) {
+                    return Ok(false)
+                }
+            }
+            Ok(true)
+        },
+    )
+}
+
+// The fewest body steps a look over every row needs.
+fn al6_steps(db: Db, rows: Table[u64, Bytes]) -> Result[u64, Error] waits {
+    let mut low = 0u64
+    let mut high = 16777216u64
+    while low < high limit int.saturating_sub(high, low) {
+        let mid = low + (high - low) / 2
+        match al6_look(db, rows, Some(mid))? {
+            Seen(_) => {
+                high = mid
+            },
+            Stopped(_, _) => {
+                low = mid + 1
+            },
+            _ => fail("A-L6: a bounded look reads every row or runs out of steps"),
+        }
+    }
+    Ok(low)
+}
+
+// The logical and wire bytes of the frames a Cold tree reaches, read from its packs.
+fn al6_walk(
+    home: Dir,
+    db: Db,
+    ptr: page_layout.PagePtr,
+    mut logical: u64,
+    mut wire: u64,
+) -> Result[(), Error] waits {
+    let len: u64 = int.widen(ptr.len)
+    let width: u64 = int.widen(ptr.wire)
+    logical += len
+    wire += width
+    let path = failure_result_from_rep(manifest.paged_pack_path(ptr.pack))?
+    let raw = failure_result_from_rep(manifest.disk_read_file(home, path, 4194304))?
+    let mut zstd = manifest.zstd_slot()
+    let frame = failure_result_from_rep(manifest.read_tiered_frame(
+        path,
+        store_key_to_rep(db.store),
+        TieredPage(ptr),
+        raw,
+        0,
+        failure_result_from_rep(catalog.stamp_after(pages.holder_next_node(db.holders)))?,
+        mut zstd,
+    ))?
+    let page = manifest.fold_page(frame)
+    for slot in 0u64 .. page_layout.count(page_layout.image_of(page)) {
+        if let Some(ColdPage(child)) = page_layout.child_slot(page, slot) {
+            al6_walk(home, db, child, mut logical, mut wire)?
+        }
+    }
+    Ok(())
+}
+
+fn al6_frames(home: Dir, db: Db, id: u32) -> Result[(u64, u64), Error] waits {
+    let mut logical = 0u64
+    let mut wire = 0u64
+    al6_walk(home, db, captured_cold_root(snapshot(db), id)?, mut logical, mut wire)?
+    Ok((logical, wire))
+}
+
+fn al6_zstd1_left(home: Dir, db: Db, id: u32) -> Result[bool, Error] waits {
+    let (logical, wire) = al6_frames(home, db, id)?
+    Ok(wire != logical)
+}
+
+// The table's descriptor: rows, row charge and compress policy.
+fn al6_descriptor(db: Db, id: u32) -> Result[(u64, u64, bool), Error] {
+    let Some(
+        found,
+    ) = pages.collection_by_key(
+        pages.holder_heads(db.holders)[0u64].roots.collections,
+        failure_result_from_rep(catalog.prefix(id))?,
+    ) else {
+        fail("A-L6: the table is in main's collection map")
+    }
+    Ok((found.rows, found.row_bytes, found.compress))
+}
+
+// What a body and the account see of the table, and its frames' logical
+// and wire bytes.
+type Al6View {
+    version: u64,
+    reads: List[Read],
+    steps: u64,
+    descriptor: (u64, u64, bool),
+    account: (u64, u64),
+    frames: (u64, u64)
+}
+
+fn al6_view(home: Dir, db: Db, rows: Table[u64, Bytes]) -> Result[Al6View, Error] waits {
+    let Seen(
+        Seen(value: Ok(true), version: at, reads: take seen),
+    ) = al6_look(db, rows, Some(16777216))? else {
+        fail("A-L6: a look reads every row")
+    }
+    Ok(Al6View(
+        version: at,
+        reads: take seen,
+        steps: al6_steps(db, rows)?,
+        descriptor: al6_descriptor(db, rows.id)?,
+        account: (db.accounting.tiered, db.accounting.resident),
+        frames: al6_frames(home, db, rows.id)?,
+    ))
+}
+
+@test
+fn test_al6_compression_is_invisible(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    // One funded store at a time: the Raw twin first.
+    let (take raw_db, plain, raw_home) = al6_store(d, c, r, tasks, false)?
+    let raw = al6_view(raw_home, raw_db, plain)?
+    close(take raw_db)?
+    let (take opened, rows, on_home) = al6_store(d, c, r, tasks, true)?
+    let mut on = take opened
+    let zstd1 = al6_view(on_home, on, rows)?
+    let (_, charge, _) = raw.descriptor
+    let (packed, logical) = (zstd1.frames, raw.frames)
+    if zstd1.version != raw.version
+        || !equal_reads(zstd1.reads, raw.reads)
+        || zstd1.steps != raw.steps
+        || raw.descriptor != (AL6_ROWS, charge, false)
+        || zstd1.descriptor != (AL6_ROWS, charge, true)
+        || zstd1.account != raw.account
+        || packed.0 != logical.0 {
+        fail("A-L6: a compressed table reads, steps or charges unlike its Raw twin")
+    }
+    if packed.1 >= packed.0 || logical.1 != logical.0 {
+        fail(
+            "A-L6: compress on writes Zstd1 (\(packed.1) of \(packed.0)), off writes Raw (\(logical.1))",
+        )
+    }
+    // The opt-out commits the policy alone: every frame keeps its encoding.
+    set_residency(mut on, rows.id, Tiered(compress: false))?
+    let (_, _, still) = al6_descriptor(on, rows.id)?
+    if still || al6_frames(on_home, on, rows.id)? != packed {
+        fail("A-L6: turning compress off records the policy and rewrites no frame")
+    }
+    // Half the rows change: their leaves re-emit Raw at the cut, and the
+    // policy outlives the commit that rebuilt the descriptor.
+    al6_put(mut on, rows, AL6_ROWS / 2, 1u8)?
+    let _ = checkpoint(mut on)?
+    let (_, _, kept) = al6_descriptor(on, rows.id)?
+    if kept {
+        fail("A-L6: a commit to an opted-out table turns compress back on")
+    }
+    // Compaction moves the rest out of the half-dead pack, Raw. Each round
+    // rewrites row 0 so a cut runs and selects it.
+    let mut cuts = 0u64
+    // Unbounded: cuts until compaction has moved every old frame.
+    while al6_zstd1_left(on_home, on, rows.id)? forever {
+        if cuts == 32 {
+            fail("A-L6: compaction re-encodes an opted-out table Raw")
+        }
+        al6_put(mut on, rows, 1, 1u8)?
+        let _ = checkpoint(mut on)?
+        cuts += 1
+    }
+    let read_handle = reader(on)?
+    for key in 0u64 .. AL6_ROWS {
+        let edit: u8 = if key < AL6_ROWS / 2 {
+            1
+        } else {
+            0
+        }
+        if get(read_handle, snapshot(on), rows, key)? != Some(al6_value(key, edit)) {
+            fail("A-L6: every row reads its last write after the Raw re-encode")
+        }
+    }
+    drop(take read_handle)
+    close(take on)
+}
