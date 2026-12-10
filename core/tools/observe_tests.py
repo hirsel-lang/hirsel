@@ -147,7 +147,7 @@ def traced_calls(files, work):
     (observed, take caller)''', '''    let _ = finish(take cn, 1000u64)
     (observed, take caller)''')
     text = replace(text, '''    // The minted offset is 40. Each call independently returns offset + input.
-    for p in 0u64 .. 2u64 {
+    for p in 0 .. 2u64 {
         wire_client.send_call(wire, wire.stream, p, 0u32, 10000u32, u64_arg(p + 1u64))
         let returned = match wire_client.next(wire) {
             Ok(Batch(_, _, _, _, done, _)) if list.len(done) == 1u64 && done[0u64].p == p => match done[0u64].outcome {
