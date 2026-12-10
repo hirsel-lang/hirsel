@@ -23,7 +23,9 @@ CLI_OPERATOR_ROOT_TEST_CASES = [
     "native::tests::exec_test_and_deploy_require_the_exact_profile_approval",
 ]
 
-OPERATOR_ROOT_TEST_CASES = OPERATOR_COMMAND_ROOT_TEST_CASES + LAUNCHER_OPERATOR_ROOT_TEST_CASES
+OPERATOR_ROOT_TEST_CASES = (
+    OPERATOR_COMMAND_ROOT_TEST_CASES + LAUNCHER_OPERATOR_ROOT_TEST_CASES + CLI_OPERATOR_ROOT_TEST_CASES
+)
 
 # The profiler exercises perf_event_open on a child of the test process.
 HOST_TEST_BINARIES = ["hirsel-prof-unittest"]
