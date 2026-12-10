@@ -141,7 +141,7 @@ counterexample. Its standalone `Gen.show` prints `<generated>`.
 pub type Config {
     seed: u64, cases: u64, max_choices: u64, max_rejects: u64, max_shrinks: u64,
     gen_steps: u64, case_steps: u64, case_bytes: u64, edge_cases: u64,
-    sim_seed: Option[u64], replay: Option[String]
+    sim_seed: Option[u64], replay: Option[String], observe_shrinks: bool
 }
 pub fn config() -> Config
 pub fn replay(take c: Config, text: String) -> Config
@@ -177,6 +177,7 @@ pub fn world_seed(sim: u64, index: u64) -> u64
 | `edge_cases` | 4 |
 | `sim_seed` | None |
 | `replay` | None |
+| `observe_shrinks` | false |
 
 Case i draws from `std.rand.new(seed, i)`, so any case can be run alone. A first
 `word` in case 2 of seed 1 returns 0xc4f5a58656eef510.
@@ -444,6 +445,18 @@ and `check_tasks_corpus`, and reports a strength row (`held`, `truncated`, `vacu
 `AllOutcome`, `Outcome` or any report line.
 
 ## Report and replay
+
+Set `observe_shrinks` to append observed witnesses to the failure report.
+The shrinker keeps the first tape that fits for each distinct secondary
+failure class it encounters, up to four classes and 1,024 bytes of choice
+values in total. The report says `shrink witness limit reached` if either
+limit causes an omission. Witnesses include the failure fingerprint and
+a replay token for the original case index.
+
+The diagnostic uses the same law evaluations as the primary shrink.
+Replay an observed witness separately and compare its failure class and
+site with the report to confirm it. The runner's corpus stores only the
+primary counterexample.
 
 The report is one line, raised as `fail` from `std.prop`. So the site the runtime
 prints is in `core/std/prop.hirsel`, and the test name comes from the runner's label.
