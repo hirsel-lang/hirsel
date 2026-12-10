@@ -260,6 +260,12 @@ pub fn describe(command: &CommandSpec) -> serde_json::Value {
                 false,
             ),
             ReadContract::RegistryKeygen => ("file", "local", "ML-DSA-65 owner key written", false),
+            ReadContract::Discovery => (
+                "installation_or_registry",
+                "local",
+                "library discovery answered",
+                false,
+            ),
             ReadContract::DocsRead => (
                 "installation",
                 "local",

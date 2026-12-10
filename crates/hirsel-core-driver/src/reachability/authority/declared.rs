@@ -413,7 +413,11 @@ pub(super) fn collect(
         if def.kind == DefinitionKind::Constant {
             source.constants.insert(path.clone());
         }
-        if path.0.package.name_is("core") || path.0.package.name_is("std") {
+        if (path.0.package.name_is("core") || path.0.package.name_is("std"))
+            && !cards
+                .as_ref()
+                .is_some_and(|cards| cards.contains_key(&path.0.package))
+        {
             continue;
         }
         if let Some(owner) = path.0.name.strip_suffix("$codec") {
@@ -546,7 +550,11 @@ fn collect_packages(
     let mut solved = Vec::new();
     let mut closure = BTreeSet::from([crate::package("core"), crate::package("std")]);
     for bound in &inputs.packages {
-        if bound.namespace.is_none() {
+        if bound.namespace.is_none()
+            && !cards
+                .as_ref()
+                .is_some_and(|cards| cards.contains_key(&bound.package))
+        {
             continue;
         }
         if let Some(facts) = imaged.and_then(|imaged| imaged.get(&bound.package)) {

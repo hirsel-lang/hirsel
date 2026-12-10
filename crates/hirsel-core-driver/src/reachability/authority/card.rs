@@ -166,11 +166,12 @@ pub(crate) fn carried(
     program: &Program<'_>,
     inputs: &CorpusManifest,
     test_sources: &BTreeSet<SourceId>,
+    include_toolchain: bool,
 ) -> Cards {
     let mut cards: Cards = inputs
         .packages
         .iter()
-        .filter(|p| p.namespace.is_some() && !p.toolchain)
+        .filter(|p| include_toolchain || (p.namespace.is_some() && !p.toolchain))
         .map(|p| (p.package.clone(), Card::default()))
         .collect();
     let public: BTreeSet<_> = program

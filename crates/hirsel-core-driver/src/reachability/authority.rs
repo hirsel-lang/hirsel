@@ -511,7 +511,9 @@ pub(crate) fn collect(
     tests: impl Iterator<Item = SourceId>,
     cache: Option<(&crate::Store, ContentHash)>,
 ) -> io::Result<Facts> {
-    if !inputs.packages.iter().any(|p| p.namespace.is_some()) {
+    if cards.as_ref().is_none_or(|cards| cards.is_empty())
+        && !inputs.packages.iter().any(|p| p.namespace.is_some())
+    {
         return Ok(Facts::new());
     }
     let test_sources = test_sources(product, tests)?;

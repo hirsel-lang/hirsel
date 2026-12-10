@@ -618,6 +618,32 @@ pub enum ExplainOption {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchOption {
+    DiscoveryLocal,
+    DiscoveryRegistry,
+    DiscoverySymbol,
+    DiscoveryCode,
+    DiscoveryPure,
+    DiscoveryKind(String),
+    DiscoveryAllow(String),
+    DiscoveryScope(String),
+    DiscoveryLimit(String),
+    DiscoveryOrigin(String),
+    Json,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InfoOption {
+    Interface,
+    InfoModule(String),
+    InfoAuthority,
+    InfoDeps,
+    InfoSource(String),
+    DiscoveryOrigin(String),
+    Json,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocsOption {
     DocsLimit(String),
     DocsSection(String),

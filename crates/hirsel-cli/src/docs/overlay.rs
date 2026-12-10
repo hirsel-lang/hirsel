@@ -13,6 +13,7 @@ use hirsel_core_driver::diagnostics::interface::{doc_comment, signature};
 use hirsel_core_resolve::DefinitionKind;
 use hirsel_core_syntax::{NodeKind, ParseMode, Symbols, parse};
 use hirsel_pkg::package_content::Root;
+use hirsel_pkg::package_files::{open_directory, walk};
 use hirsel_pkg::package_lock::{self, RowKind, Rows};
 use hirsel_pkg::package_manifest::{Dependency, Manifest};
 use hirsel_pkg::package_store::{Entry, Transport};
@@ -102,15 +103,34 @@ pub struct OverlaidDoc {
     pub origin: DocOrigin,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct LockedDependency {
+    pub origin: DocOrigin,
+    pub description: Option<String>,
+    pub dependencies: Vec<String>,
+    pub store: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DependencyOverlay {
     pub items: Vec<OverlaidDoc>,
     pub warnings: Vec<OverlayWarning>,
+    pub(crate) locked: bool,
+    pub(crate) dependencies: BTreeMap<String, LockedDependency>,
+    pub(crate) source: Option<String>,
 }
 
 /// Discover the nearest enclosing package + workspace lock from `start_dir` and extract
 /// public declarations for direct locally locked dependencies without writing or networking.
 pub fn load_overlay(start_dir: &Path, package_store_override: Option<&Path>) -> DependencyOverlay {
+    load_dependencies(start_dir, package_store_override, None)
+}
+
+pub(crate) fn load_dependencies(
+    start_dir: &Path,
+    package_store_override: Option<&Path>,
+    selected: Option<(&str, Option<&str>)>,
+) -> DependencyOverlay {
     let mut overlay = DependencyOverlay::default();
     let Some(discovered) = discover_manifests(start_dir, &mut overlay.warnings) else {
         return overlay;
@@ -178,6 +198,7 @@ pub fn load_overlay(start_dir: &Path, package_store_override: Option<&Path>) -> 
         }
     };
 
+    overlay.locked = true;
     let primary_store = PackageSources::with_transport(
         package_store_override.map(Path::to_owned),
         Transport::offline(),
@@ -186,11 +207,18 @@ pub fn load_overlay(start_dir: &Path, package_store_override: Option<&Path>) -> 
     let vendor_dir = discovered.workspace_dir.join("vendor");
     let vendor_store = vendor_dir
         .is_dir()
-        .then(|| PackageSources::with_transport(Some(vendor_dir), Transport::offline()).ok())
+        .then(|| {
+            PackageSources::with_transport(Some(vendor_dir.clone()), Transport::offline()).ok()
+        })
         .flatten();
 
     let mut files_seen = 0usize;
+    let mut truncated = false;
     for (alias, dep) in direct {
+        if selected.is_some_and(|(target, _)| alias != target) {
+            continue;
+        }
+        let source_path = selected.and_then(|(_, path)| path);
         let dep_id = match &dep {
             Dependency::Published(id, _, _, _) | Dependency::Member(id, _, _) => id,
             Dependency::Toolchain(_) | Dependency::Inherited => continue,
@@ -209,7 +237,7 @@ pub fn load_overlay(start_dir: &Path, package_store_override: Option<&Path>) -> 
         match &row.kind {
             RowKind::Toolchain => continue,
             RowKind::Published { version, root, .. } => {
-                let Some(lib) =
+                let Some((lib, from_vendor)) =
                     read_locked_published(*root, primary_store.as_ref(), vendor_store.as_ref())
                 else {
                     overlay.warnings.push(OverlayWarning {
@@ -227,9 +255,29 @@ pub fn load_overlay(start_dir: &Path, package_store_override: Option<&Path>) -> 
                     root: Some(root.to_string()),
                     trust: "untrusted_third_party",
                 };
+                overlay.dependencies.insert(
+                    alias.clone(),
+                    LockedDependency {
+                        origin: origin.clone(),
+                        description: None,
+                        dependencies: lib
+                            .content
+                            .bindings
+                            .values()
+                            .map(|(id, _)| id.to_string())
+                            .collect(),
+                        store: from_vendor.then(|| vendor_dir.clone()),
+                    },
+                );
+                overlay.source = source_path
+                    .and_then(|path| lib.content.files.get(path))
+                    .filter(|file| file.bytes.len() <= MAX_SOURCE_BYTES as usize)
+                    .and_then(|source| std::str::from_utf8(&source.bytes).ok())
+                    .map(str::to_owned);
                 let mut sources: Vec<(Vec<String>, String, String)> = Vec::new();
                 for (rel_path, source) in &lib.content.files {
                     if files_seen >= MAX_OVERLAY_FILES {
+                        truncated = true;
                         break;
                     }
                     files_seen += 1;
@@ -282,9 +330,24 @@ pub fn load_overlay(start_dir: &Path, package_store_override: Option<&Path>) -> 
                     root: None,
                     trust: "untrusted_third_party",
                 };
+                overlay.dependencies.insert(
+                    alias.clone(),
+                    LockedDependency {
+                        origin: origin.clone(),
+                        description: member_pkg.description,
+                        dependencies: member_pkg.dependencies.keys().cloned().collect(),
+                        store: vendor_store.as_ref().map(|_| vendor_dir.clone()),
+                    },
+                );
+                if let Some(path) =
+                    source_path.filter(|path| member_pkg.sources.contains_key(*path))
+                {
+                    overlay.source = locked_source(&discovered.workspace_dir, dir, path);
+                }
                 let mut sources = Vec::new();
                 for (rel_file, module_path) in &member_pkg.sources {
                     if files_seen >= MAX_OVERLAY_FILES {
+                        truncated = true;
                         break;
                     }
                     files_seen += 1;
@@ -302,20 +365,36 @@ pub fn load_overlay(start_dir: &Path, package_store_override: Option<&Path>) -> 
         }
     }
 
+    if truncated {
+        overlay.warnings.push(OverlayWarning {
+            field: Some("hirsel.lock".into()),
+            message: format!("dependency overlay reached its {MAX_OVERLAY_FILES}-file limit"),
+        });
+    }
     overlay
+}
+
+fn locked_source(workspace: &Path, member: &str, path: &str) -> Option<String> {
+    let workspace = open_directory(workspace).ok()?;
+    let member = walk(&workspace, Path::new(member)).ok()?.directory().ok()?;
+    let (bytes, _) = walk(&member, Path::new(path))
+        .ok()?
+        .read_vec(MAX_SOURCE_BYTES as usize)
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 fn read_locked_published(
     root: Root,
     primary: Option<&PackageSources>,
     vendor: Option<&PackageSources>,
-) -> Option<hirsel_pkg::package_content::Library> {
-    for store in [vendor, primary].into_iter().flatten() {
-        if let Ok(Entry::Present(lib)) = store.cache.read(root) {
-            return Some(lib);
-        }
-    }
-    None
+) -> Option<(hirsel_pkg::package_content::Library, bool)> {
+    [(vendor, true), (primary, false)]
+        .into_iter()
+        .find_map(|(store, from_vendor)| match store?.cache.read(root).ok()? {
+            Entry::Present(lib) => Some((lib, from_vendor)),
+            _ => None,
+        })
 }
 
 struct DiscoveredManifests {
@@ -404,6 +483,7 @@ fn extract_package_overlay(
         } else {
             module_path.join("/")
         };
+        by_module.entry(mod_name.clone()).or_default();
         let parsed = parse(text, ParseMode::Source, &mut symbols);
         for item in parsed.syntax.items() {
             let root = item.tree.node(item.root);

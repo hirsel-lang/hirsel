@@ -111,6 +111,7 @@ refusal_codes! {
     InvalidName => "invalid_name",
     UnsupportedEnvelopeVersion => "unsupported_envelope_version",
     Unavailable => "unavailable",
+    Network => "network",
     ObjectStoreUnavailable => "object_store_unavailable",
     Busy => "busy",
     Conflict => "conflict",

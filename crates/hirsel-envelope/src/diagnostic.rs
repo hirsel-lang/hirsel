@@ -441,6 +441,7 @@ impl Diagnostic {
             | RefusalCode::RegistryTrust
             | RefusalCode::LifecycleDenied => DiagnosticKind::Authority,
             RefusalCode::Unavailable
+            | RefusalCode::Network
             | RefusalCode::ObjectStoreUnavailable
             | RefusalCode::Busy
             | RefusalCode::Held

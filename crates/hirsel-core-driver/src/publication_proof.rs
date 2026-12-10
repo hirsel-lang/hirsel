@@ -99,7 +99,7 @@ impl Driver {
                 request,
                 meter,
                 None,
-                true,
+                crate::AuthorityReport::Packages,
                 &[],
                 None,
                 crate::checked::CheckReuse::Publication(&mut proven),

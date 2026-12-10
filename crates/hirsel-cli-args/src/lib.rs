@@ -637,6 +637,17 @@ commands! {
         Fmt(FmtOption), Many: FmtCheck, FmtStdin, FmtData, Signatures, HELP;
     "explain", "explain RULE|MODULE|debug-lines|primer|first-day|cookbook [--shape SHAPE] | explain --list [--json]", "Explain specification rules, find library declarations, and read guides offline.";
         [ExplainRead] Explain(ExplainOption), One: ListRules, ExplainShape as Once, HELP, Json;
+    "search", "search QUERY [--local|--offline|--registry] [--symbol|--code] [--pure] [--authority KIND] [--allow KIND,...] [--scope PREFIX] [--limit N] [--registry-origin URL] [--json]", "Find libraries and public symbols in the toolchain, locked deps, and the package registry.";
+        [Discovery] Search(SearchOption), One:
+            DiscoveryLocal as Once, DiscoveryRegistry as Once, DiscoverySymbol as Once, DiscoveryCode as Once,
+            DiscoveryPure as Once, DiscoveryKind as Once, DiscoveryAllow as Once, DiscoveryScope as Once,
+            DiscoveryLimit as Once, DiscoveryOrigin as Once, Json as Once, HELP;
+        exits Finite [Trust, Missing];
+    "info", "info TARGET [--interface] [--module MODULE] [--authority] [--deps] [--source PATH] [--registry-origin URL] [--json]", "Read a built-in module, locked dependency, or registry package card.";
+        [Discovery] Info(InfoOption), One:
+            Interface as Once, InfoModule as Once, InfoAuthority as Once, InfoDeps as Once,
+            InfoSource as Once, DiscoveryOrigin as Once, Json as Once, HELP;
+        exits Finite [Trust, Missing];
     "docs", "docs <search|show|dump>", "Search, view, and export signed offline documentation and symbol indexes.";
         Simple(NoOption), Namespace: HELP;
     "docs search", "docs search QUERY [--section SECTION] [--limit N] [--package-store DIR] [--json]", "Search verified offline documentation and locally locked direct dependency declarations.";

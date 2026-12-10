@@ -11,10 +11,13 @@ pub mod cli_tools;
 mod coverage;
 mod data_check;
 mod definition_path;
+mod discovery_http;
 pub mod docs;
 pub(crate) mod eval;
 mod front_cli;
 mod host;
+mod info;
+mod search;
 pub use hirsel_cli_launcher::{describe, incident, owner_publications};
 pub(crate) use hirsel_cli_launcher::{
     fleet_dev, launch_settings, launcher, operator, secret_cli, sizing, tape_cli, toolchain,

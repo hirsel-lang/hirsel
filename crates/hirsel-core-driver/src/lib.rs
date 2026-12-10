@@ -16,7 +16,7 @@ pub mod test_fixtures;
 #[cfg(feature = "native-test-fixtures")]
 #[doc(hidden)]
 pub mod testing;
-use checked::{Checked, RejectedCheck};
+use checked::{AuthorityReport, Checked, RejectedCheck};
 pub mod diagnostics;
 mod entry_show;
 pub mod exec_launch;
@@ -192,7 +192,7 @@ impl Driver {
         mut request: CheckRequest,
         meter: &mut Meter,
         record: Option<&request_record::Request>,
-        report_authority: bool,
+        report_authority: AuthorityReport,
         pack: &[ExportSelection],
         mut compute: Option<&mut compute::Selection<'_>>,
         reuse: checked::CheckReuse<'_, '_>,
@@ -591,14 +591,18 @@ impl Driver {
                 &p,
                 request.entry.as_ref(),
             )?;
-            if report_authority {
+            if report_authority != AuthorityReport::None {
                 let test_sources = modules
                     .iter()
                     .zip(&sources)
                     .filter_map(|(m, s)| s.5.then_some(m.source))
                     .collect();
-                result.authority_cards =
-                    reachability::authority::carried(&p, &resolution_inputs, &test_sources);
+                result.authority_cards = reachability::authority::carried(
+                    &p,
+                    &resolution_inputs,
+                    &test_sources,
+                    report_authority == AuthorityReport::LibraryDocs,
+                );
             }
             result.collect_foreign_headers(&p);
             #[cfg(any(test, feature = "native-test-fixtures"))]

@@ -2498,6 +2498,40 @@ file against `hirsel.lock` and installs it at an absent or empty `STORE`; it exi
 missing file, 65 for an archive it refuses and 2 for other errors, and a refusal leaves
 `STORE` unchanged. Give each job its own `STORE`, and save under the key the export printed.
 
+## Finding libraries
+
+`hirsel search QUERY [--local|--offline|--registry] [--symbol|--code] [--pure] [--authority KIND] [--allow KIND,...] [--scope PREFIX] [--limit N] [--registry-origin URL] [--json]`
+searches the signed toolchain catalog and cached direct dependencies in `hirsel.lock`, then
+makes one request to the package directory at `https://pkg.hirsel.ai`. The output puts local
+modules first and includes public exports, authority, and the command to install a registry
+package. A locally matched identity takes precedence over a duplicate registry package.
+
+- `--local` and `--offline` are aliases for a search that makes no network requests.
+  `--registry` searches the package directory only. `--code` implies `--registry`.
+- `--symbol` searches public names and signatures. `--code` searches verified registry
+  source lines. `--limit` defaults to 10 results per source and accepts 1 through 100.
+- `--pure` requires a checked pure authority verdict. `--authority KIND` requires the
+  named reached kind. `--allow KIND,...` sets a ceiling on reached kinds.
+  `--scope PREFIX` restricts the package scope. The registry applies filters before
+  limiting the results.
+- The JSON v2 read envelope reports `result.query`, `result.mode`, `result.sources`,
+  `result.local`, and `result.registry`. `sources.registry.status` is `ok`, `skipped`,
+  or `unavailable`. If the directory is unreachable, the default search preserves local
+  results, adds a warning to `diagnostics`, and exits 0. Registry-only searches exit 75.
+  Locked declarations without compiler-verified authority are marked `unknown`.
+
+`hirsel info TARGET [--interface] [--module MODULE] [--authority] [--deps] [--source PATH] [--registry-origin URL] [--json]`
+reads a card for `core`, `std`, a qualified module such as `std.json`, a shipped toolchain
+package, a locked dependency alias, or a registry identity such as `hirsel.ai/postgres@1`.
+Append `/VERSION` (for example `/1.0.2`) to select an exact registry release.
+Local targets are always offline. Registry targets make one request.
+
+`--interface` prints the available checked exports, `--module MODULE` restricts the module,
+and `--authority` and `--deps` select details for display. In JSON, the card includes the
+available interface, authority, and dependency metadata. Local cards have `install: null`.
+The registry may return an interface cursor for a large package. Use `--source PATH` on
+its own to read one package-relative source file.
+
 ## Adding a dependency
 
 `hirsel add SOURCE [--as ALIAS] [--allow KIND,...] [--root sha256:HEX] [--workspace] [--plan] [--package-store DIR] [--libraries ROOT] [--json]`<!-- doc-ref: planned -->

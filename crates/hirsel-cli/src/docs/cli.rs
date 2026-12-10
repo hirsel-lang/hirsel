@@ -234,7 +234,11 @@ pub(crate) fn execute_search(
     })
 }
 
-fn score_record(rec: &IndexRecord, q_lower: &str, terms: &[&str]) -> Option<(u32, Option<String>)> {
+pub(crate) fn score_record(
+    rec: &IndexRecord,
+    q_lower: &str,
+    terms: &[&str],
+) -> Option<(u32, Option<String>)> {
     let id_lower = rec.id.to_ascii_lowercase();
     let title_lower = rec.title.to_ascii_lowercase();
     let summary_lower = rec.summary.to_ascii_lowercase();
@@ -559,7 +563,7 @@ pub(crate) fn build_error_envelope(
     env.inner
 }
 
-fn attach_overlay_warnings(env: &mut Envelope, warnings: &[OverlayWarning]) {
+pub(crate) fn attach_overlay_warnings(env: &mut Envelope, warnings: &[OverlayWarning]) {
     for warn in warnings {
         let mut diag = Diagnostic::warning(
             DiagnosticKind::Runtime,

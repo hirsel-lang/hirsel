@@ -481,7 +481,7 @@ impl Driver {
                 request,
                 meter,
                 None,
-                false,
+                crate::AuthorityReport::None,
                 &[],
                 Some(&mut selection),
                 crate::checked::CheckReuse::Ordinary,
@@ -523,8 +523,13 @@ impl Selection<'_> {
         if !product.accepted() {
             return Ok(product);
         }
-        let product =
-            crate::checked::finish_authority(product, inputs, false, tests.clone(), None)?;
+        let product = crate::checked::finish_authority(
+            product,
+            inputs,
+            crate::AuthorityReport::None,
+            tests.clone(),
+            None,
+        )?;
         let mut tests: BTreeSet<_> = tests.collect();
         if let Some(image) = &product.image {
             tests.extend(&image.directory()?.test_sources);

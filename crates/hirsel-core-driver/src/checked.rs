@@ -269,7 +269,7 @@ impl Driver {
                 request,
                 meter,
                 None,
-                false,
+                AuthorityReport::None,
                 exports,
                 None,
                 CheckReuse::Ordinary,
@@ -321,21 +321,53 @@ impl Driver {
     ) -> io::Result<Checked> {
         if meter.enabled() {
             hirsel_core_ids::published::catch_io(|| {
-                self.check_inner::<true>(request, meter, record, false, &[], None, reuse)
+                self.check_inner::<true>(
+                    request,
+                    meter,
+                    record,
+                    AuthorityReport::None,
+                    &[],
+                    None,
+                    reuse,
+                )
             })
         } else {
             hirsel_core_ids::published::catch_io(|| {
-                self.check_inner::<false>(request, meter, record, false, &[], None, reuse)
+                self.check_inner::<false>(
+                    request,
+                    meter,
+                    record,
+                    AuthorityReport::None,
+                    &[],
+                    None,
+                    reuse,
+                )
             })
         }
     }
     pub fn check_for_authority(&mut self, request: CheckRequest) -> io::Result<Arc<CheckProduct>> {
+        self.check_authority(request, AuthorityReport::Packages)
+    }
+
+    /// Check the toolchain libraries for the signed documentation index.
+    pub fn check_for_library_docs(
+        &mut self,
+        request: CheckRequest,
+    ) -> io::Result<Arc<CheckProduct>> {
+        self.check_authority(request, AuthorityReport::LibraryDocs)
+    }
+
+    fn check_authority(
+        &mut self,
+        request: CheckRequest,
+        report: AuthorityReport,
+    ) -> io::Result<Arc<CheckProduct>> {
         hirsel_core_ids::published::catch_io(|| {
             self.check_inner::<false>(
                 request,
                 &mut Meter::new(false),
                 None,
-                true,
+                report,
                 &[],
                 None,
                 CheckReuse::Ordinary,
@@ -355,7 +387,7 @@ impl Driver {
                 request,
                 &mut Meter::new(false),
                 None,
-                true,
+                AuthorityReport::Packages,
                 &[],
                 None,
                 CheckReuse::Editor(cache, editor),
@@ -436,10 +468,17 @@ pub(super) fn capture(
     Ok((sources, bytes_total))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthorityReport {
+    None,
+    Packages,
+    LibraryDocs,
+}
+
 pub(super) fn finish_authority(
     mut result: CheckProduct,
     resolution_inputs: &CorpusManifest,
-    report_authority: bool,
+    report_authority: AuthorityReport,
     tests: impl Iterator<Item = hirsel_core_resolve::SourceId>,
     cache: Option<(&crate::Store, ContentHash)>,
 ) -> io::Result<CheckProduct> {
@@ -447,7 +486,7 @@ pub(super) fn finish_authority(
     match reachability::authority::collect(
         &result,
         resolution_inputs,
-        report_authority.then_some(&mut cards),
+        (report_authority != AuthorityReport::None).then_some(&mut cards),
         tests,
         cache,
     ) {
@@ -456,7 +495,7 @@ pub(super) fn finish_authority(
     }
     result.authority_cards = cards;
     if let Err(error) = reachability::authority::enforce(&result.authority, resolution_inputs) {
-        if !report_authority {
+        if report_authority == AuthorityReport::None {
             return Err(RejectedCheck::with_product(result, error));
         }
         result.authority_refusal = Some(error.to_string());

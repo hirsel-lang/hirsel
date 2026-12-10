@@ -6,6 +6,7 @@
 //! section + search index as a bounded zstd frame, and signs `manifest.v1` when a signing
 //! key is supplied (or writes `manifest.payload.json` for offline signing via `hirsel-release`).
 
+use super::library::PackageFacts;
 use super::{
     ALLOWLISTED_GUIDES, DOCS_CORPUS_SCHEMA, DocDocument, DocKind, DocsIndex, DocsSectionData,
     IndexRecord, ZSTD_LEVEL, extract_keywords, parse_headings, store, summarize_markdown,
@@ -13,7 +14,7 @@ use super::{
 };
 use hirsel_config_schema::install_layout;
 use hirsel_core_driver::diagnostics::interface::{Interface, unfiltered_interface};
-use hirsel_core_driver::{CheckRequest, Driver, Meter, package};
+use hirsel_core_driver::{CheckProduct, CheckRequest, Driver, package};
 use hirsel_core_ids::CompilerIdentity;
 use hirsel_distribution::{
     Digest, Tag,
@@ -26,6 +27,7 @@ use hirsel_pkg::installed::InstalledPackages;
 use hirsel_pkg::package_content::PackageArchive;
 use hirsel_pkg::package_dir::PackageDir;
 use ring::signature::Ed25519KeyPair;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::{self, File};
@@ -131,11 +133,13 @@ pub fn produce(
     let guides_docs = collect_guides(&options.source_root, &mut index_records)?;
     let specs_docs = collect_specs(&options.source_root, &mut index_records)?;
     let rules_docs = collect_rules(&options.tag, &mut index_records);
-    let symbols_docs = collect_symbols(
+    let mut libraries = BTreeMap::new();
+    let (symbols_docs, mut interfaces) = collect_symbols(
         compiler,
         &options.prefix,
         &options.source_root,
         &mut index_records,
+        &mut libraries,
     )?;
 
     let section_inputs = [
@@ -150,6 +154,7 @@ pub fn produce(
         release: options.tag.canonical().to_owned(),
         commit: options.commit.clone(),
         records: index_records,
+        libraries,
     };
     let index_raw = serde_json::to_vec(&index_doc)?;
     let index_zst = hirsel_zstd::encode(&index_raw, ZSTD_LEVEL)?;
@@ -170,6 +175,11 @@ pub fn produce(
             schema: DOCS_CORPUS_SCHEMA,
             section: id.to_owned(),
             documents,
+            interfaces: if id == "symbols" {
+                std::mem::take(&mut interfaces)
+            } else {
+                BTreeMap::new()
+            },
         };
         let raw = serde_json::to_vec(&payload)?;
         let zst = hirsel_zstd::encode(&raw, ZSTD_LEVEL)?;
@@ -499,27 +509,44 @@ fn collect_rules(tag: &Tag, index: &mut Vec<IndexRecord>) -> Vec<DocDocument> {
     docs
 }
 
+type SymbolSection = (Vec<DocDocument>, BTreeMap<String, Value>);
+
 fn collect_symbols(
     compiler: CompilerIdentity,
     prefix: &Path,
     source_root: &Path,
     index: &mut Vec<IndexRecord>,
-) -> Result<Vec<DocDocument>, Box<dyn Error>> {
+    facts: &mut BTreeMap<String, PackageFacts>,
+) -> Result<SymbolSection, Box<dyn Error>> {
     let scratch = tempfile::tempdir()?;
     let store_path = scratch.path().join("store");
     let lib_root = source_root.join("core");
     let libraries = lib_root.is_dir().then_some(lib_root.as_path());
 
     let mut driver = Driver::new(compiler);
-    let mut meter = Meter::new(false);
     let mut docs = Vec::new();
+    let mut interfaces = BTreeMap::new();
 
     // 1. Checked core@1 and std@1 interfaces.
     let lib_req = CheckRequest::library_request(libraries, &store_path)?;
-    let lib_product = driver.check(lib_req, &mut meter)?;
+    let lib_product = driver.check_for_library_docs(lib_req)?;
     for pkg_name in ["core", "std"] {
         let iface = unfiltered_interface(&lib_product, package(pkg_name))?;
-        emit_interface(&iface, index, &mut docs);
+        let dependencies = if pkg_name == "std" {
+            vec!["core@1".into()]
+        } else {
+            vec![]
+        };
+        let version = format!("{}.0.0", iface.package.version);
+        let key = record_interface(
+            &lib_product,
+            &iface,
+            version,
+            dependencies,
+            facts,
+            &mut interfaces,
+        )?;
+        emit_interface(&iface, &key, &interfaces[&key], index, &mut docs);
     }
 
     // 2. Checked toolchain packages shipped in <prefix>/core-packages/*.hpkg
@@ -540,25 +567,57 @@ fn collect_symbols(
             app.package.toolchain = true;
             let pkg_id = app.package.package.clone();
             let req = CheckRequest::from_app(app, libraries, &store_path)?;
-            if let Ok(product) = driver.check(req, &mut meter) {
+            if let Ok(product) = driver.check_for_library_docs(req) {
                 let iface = unfiltered_interface(&product, pkg_id)?;
-                emit_interface(&iface, index, &mut docs);
+                let content = &archive.entries[&archive.head].content;
+                let dependencies = content
+                    .bindings
+                    .values()
+                    .map(|(id, _)| id.to_string())
+                    .collect();
+                let key = record_interface(
+                    &product,
+                    &iface,
+                    content.version.to_string(),
+                    dependencies,
+                    facts,
+                    &mut interfaces,
+                )?;
+                emit_interface(&iface, &key, &interfaces[&key], index, &mut docs);
             }
         }
     }
 
-    Ok(docs)
+    Ok((docs, interfaces))
+}
+
+fn record_interface(
+    product: &CheckProduct,
+    interface: &Interface<'_>,
+    version: String,
+    dependencies: Vec<String>,
+    facts: &mut BTreeMap<String, PackageFacts>,
+    interfaces: &mut BTreeMap<String, Value>,
+) -> serde_json::Result<String> {
+    let package = &interface.package;
+    let key = format!("{}@{}", package.name, package.version);
+    let card = product.authority_cards().get(package);
+    facts.insert(
+        key.clone(),
+        PackageFacts::checked(version, card, dependencies),
+    );
+    interfaces.insert(key.clone(), serde_json::to_value(interface)?);
+    Ok(key)
 }
 
 fn emit_interface(
     iface: &Interface<'_>,
+    pkg_label: &str,
+    checked: &Value,
     index: &mut Vec<IndexRecord>,
     docs: &mut Vec<DocDocument>,
 ) {
-    let pkg_label = format!("{}@{}", iface.package.name, iface.package.version);
-    let mut per_module: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-    for module in &iface.modules {
+    for (number, module) in iface.modules.iter().enumerate() {
         let mod_path = if module.path.is_empty() {
             iface.package.name.clone()
         } else {
@@ -571,6 +630,11 @@ fn emit_interface(
             mod_md.push_str("\n_Extends `core`._\n");
         }
         mod_md.push('\n');
+        let module_doc = checked["modules"][number]["doc"].as_str();
+        if let Some(doc) = module_doc {
+            mod_md.push_str(doc);
+            mod_md.push_str("\n\n");
+        }
 
         for item in &module.items {
             let sym_id = format!("symbol/{}", item.definition);
@@ -603,9 +667,9 @@ fn emit_interface(
                 kind: DocKind::Symbol,
                 title: item.definition.clone(),
                 summary,
-                source_path: pkg_label.clone(),
+                source_path: pkg_label.to_owned(),
                 dump_path: sym_dump.clone(),
-                package: Some(pkg_label.clone()),
+                package: Some(pkg_label.to_owned()),
                 signature: Some(item.signature.to_owned()),
                 headings: Vec::new(),
                 keywords: kw,
@@ -614,7 +678,7 @@ fn emit_interface(
                 id: sym_id,
                 title: item.definition.clone(),
                 kind: DocKind::Symbol,
-                source_path: pkg_label.clone(),
+                source_path: pkg_label.to_owned(),
                 dump_path: sym_dump,
                 text: sym_md,
                 headings: Vec::new(),
@@ -630,31 +694,36 @@ fn emit_interface(
                 mod_md.push('\n');
             }
             mod_md.push('\n');
-            per_module
-                .entry(mod_id.clone())
-                .or_default()
-                .push(item.name.clone());
         }
 
         let headings = parse_headings(&mod_md);
-        let member_names = per_module
-            .get(&mod_id)
-            .map(|v| v.join(" "))
-            .unwrap_or_default();
-        let summary = format!(
-            "{} public declaration(s) in {pkg_label}/{mod_path}",
-            module.items.len()
-        );
-        let kw = extract_keywords(&[&pkg_label, &mod_path, &member_names], 32);
+        let member_names = module
+            .items
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let summary = module_doc
+            .and_then(|doc| doc.lines().find(|line| !line.trim().is_empty()))
+            .map_or_else(
+                || {
+                    format!(
+                        "{} public declaration(s) in {pkg_label}/{mod_path}",
+                        module.items.len()
+                    )
+                },
+                |line| truncate_chars(line, 220),
+            );
+        let kw = extract_keywords(&[pkg_label, &mod_path, &member_names, &summary], 32);
         index.push(IndexRecord {
             id: mod_id.clone(),
             section: "symbols".into(),
             kind: DocKind::Module,
             title: format!("{pkg_label}/{mod_path}"),
             summary,
-            source_path: pkg_label.clone(),
+            source_path: pkg_label.to_owned(),
             dump_path: mod_dump.clone(),
-            package: Some(pkg_label.clone()),
+            package: Some(pkg_label.to_owned()),
             signature: None,
             headings: headings.clone(),
             keywords: kw,
@@ -663,7 +732,7 @@ fn emit_interface(
             id: mod_id,
             title: format!("{pkg_label}/{mod_path}"),
             kind: DocKind::Module,
-            source_path: pkg_label.clone(),
+            source_path: pkg_label.to_owned(),
             dump_path: mod_dump,
             text: mod_md,
             headings,

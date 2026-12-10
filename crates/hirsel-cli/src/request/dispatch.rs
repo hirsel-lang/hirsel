@@ -23,31 +23,14 @@ pub(crate) use watch::resident_scratch as watch_resident_scratch;
 #[path = "workspace.rs"]
 mod workspace;
 use envelope::{error_to_envelope, structured_execution};
+use internal::compiler_worker;
 use launch::dev::compiler;
 
 #[path = "../check_library.rs"]
 mod check_library;
 #[path = "../compile_module.rs"]
 mod compile_module;
-use hirsel_pkg::read_source;
 use hirsel_pkg_registry::package_sources::PackageSources;
-
-fn compiler_worker(compiler: hirsel_core_ids::CompilerIdentity, args: &[String]) -> Option<i32> {
-    let [arg] = args else { return None };
-    match arg.as_str() {
-        compiler::WORKER => Some(compiler::run_worker(compiler)),
-        hirsel_compiler::grant::module::WORKER => Some(compile_module::run_worker(compiler)),
-        hirsel_compiler::grant::module::EVALUATE_WORKER => {
-            Some(compile_module::run_evaluate_worker(compiler))
-        }
-        check_library::WORKER_ARG => Some(check_library::run_worker(compiler)),
-        hirsel_compiler::read_source::WORKER_ARG => Some(read_source::run_worker()),
-        hirsel_compiler::PUBLICATION_WORKER => {
-            Some(hirsel_core_driver::native::recipe_build::run_publication_worker(compiler))
-        }
-        _ => None,
-    }
-}
 
 pub(super) fn run(
     compiler: hirsel_core_ids::CompilerIdentity,
@@ -485,6 +468,8 @@ pub(super) fn run(
             )?;
             conclude(Outcome::Exit(0))
         }
+        Invocation::Search(request) => conclude(Outcome::Exit(crate::search::run(request))),
+        Invocation::Info(request) => conclude(Outcome::Exit(crate::info::run(compiler, request))),
         Invocation::Docs(request) => conclude(Outcome::Exit(crate::docs::cli::run(request))),
         Invocation::ConfigExport(request) => {
             let path = request.positional.ok_or("config export requires FILE")?;

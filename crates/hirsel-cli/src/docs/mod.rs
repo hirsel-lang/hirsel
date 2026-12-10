@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(crate) mod cli;
+pub(crate) mod library;
 pub(crate) mod overlay;
 pub(crate) mod produce;
 pub(crate) mod store;
@@ -188,6 +189,8 @@ pub struct DocsIndex {
     pub release: String,
     pub commit: String,
     pub records: Vec<IndexRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) libraries: BTreeMap<String, library::PackageFacts>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -207,6 +210,8 @@ pub struct DocsSectionData {
     pub schema: u8,
     pub section: String,
     pub documents: Vec<DocDocument>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) interfaces: BTreeMap<String, serde_json::Value>,
 }
 
 /// Produce a stable GitHub-style heading anchor slug.

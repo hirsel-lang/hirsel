@@ -36,6 +36,7 @@ pub(crate) enum ReadContract {
     RegistryRead,
     RegistrySubmit,
     RegistryKeygen,
+    Discovery,
     DocsRead,
     DocsDump,
     ConfigExport,
@@ -201,6 +202,8 @@ pub enum Invocation {
     New(Request<NewOption>),
     Fmt(Request<FmtOption>),
     Explain(Request<ExplainOption>),
+    Search(Request<SearchOption>),
+    Info(Request<InfoOption>),
     Docs(Request<DocsOption>),
     Eval(Request<EvalOption>),
 }
