@@ -12,8 +12,18 @@ pub fn prepare_bucket_fork(
     budget: ForkRestoreBytes,
     pool: Option[String],
     verify: fn(Db) -> Result[RestoreRelease, Error] waits,
-) -> Result[FounderKeys, DeployError] waits {
+) -> Result[FounderPlan, DeployError] waits {
     let receipt = fork_restore_receipt(plan)?
+    let cut = if let Some(Cut(_)) = view input {
+        true
+    } else {
+        false
+    }
+    let workspace = if cut {
+        request.share
+    } else {
+        budget.reseal
+    }
     let foundation = stage_bucket_fork(
         tasks,
         take input,
@@ -23,14 +33,16 @@ pub fn prepare_bucket_fork(
         request,
         plan,
         budget,
+        pool,
+        workspace,
         verify,
     )?
-    let room = Some(cell.new(budget.reseal))
+    let room = Some(cell.new(workspace))
     restore_debit(room, restore_scratch_size(foundation, room)?)?
     fork_work(
         tasks,
         cell.get(option.unwrap(take room)),
-        (foundation, receipt, clone(pool)),
+        (foundation, receipt, clone(pool), cut, budget.capture, workspace),
         bucket_founder_keys,
     )
 }
@@ -44,6 +56,8 @@ fn stage_bucket_fork(
     request: Opening,
     plan: ForkRestorePlan,
     budget: ForkRestoreBytes,
+    pool: Option[String],
+    workspace: u64,
     verify: fn(Db) -> Result[RestoreRelease, Error] waits,
 ) -> Result[Dir, DeployError] waits {
     let receipt = fork_restore_receipt(plan)?
@@ -51,10 +65,13 @@ fn stage_bucket_fork(
     let origin = restore_origin_for(plan.point, plan.attempt)
     let ready = restore_work_name(origin)?
     let staged = bucket_restore_work_name(ready)
-    let room = Some(cell.new(budget.reseal))
+    let room = Some(cell.new(workspace))
     restore_debit(room, restore_request_workspace())?
     restore_debit(room, restore_cleanup_room())?
     remove_restore_stage(scratch, staged, true, true)?
+    if let Some(Cut(_)) = view input {
+        remove_restore_stage(scratch, ready, false, true)?
+    }
     let d = match host.open_dir(scratch, ready) {
         Ok(foundation) => foundation,
         Error(NotFound) => {
@@ -63,7 +80,7 @@ fn stage_bucket_fork(
             }
             let mut source = take selected
             match source {
-                StampedBackup(_) => (),
+                Cut(_) | StampedBackup(_) => (),
                 Place(mut ps) => {
                     restore_require_client_prefix(mut ps.place)?
                     restore_require_client_prefix(mut ps.code)?
@@ -73,35 +90,61 @@ fn stage_bucket_fork(
             scratch_result(failure_result_from_rep(manifest.disk_io(host.mkdir(scratch, staged))))?
             let work = scratch_result(failure_result_from_rep(manifest
                 .disk_io(host.open_dir(scratch, staged))))?
-            let admission = Some(ForkAdmission(child: plan.child, budget, verify))
-            let staging_bytes = restore_admit_source(source, admission, room)?
-            let stamp = restore_stage_bounded(mut source, work, plan.point, staging_bytes)?
-            let (opening, bytes_staged) = staged_restore_plan_bounded(options, work, room)?
-            restore_fold_checked(
-                tasks,
-                work,
-                c,
-                r,
-                opening,
-                plan.point,
-                stamp,
-                bytes_staged,
-                admission,
-                room,
-            )?
-            scratch_result(failure_result_from_rep(manifest
-                .disk_io(host.mkdir(work, "foundation"))))?
-            let foundation = scratch_result(failure_result_from_rep(manifest
-                .disk_io(host.open_dir(work, "foundation"))))?
-            restore_write_foundation_bounded(
-                tasks,
-                work,
-                foundation,
-                plan.child,
-                plan.point,
-                origin,
-                room,
-            )?
+            let foundation = if let Cut(mut cut) = source {
+                let foundation = scratch_foundation_dir(work)?
+                let mut left = cell.get(option.unwrap(take room))
+                stage_cut_foundation(
+                    tasks,
+                    mut cut,
+                    foundation,
+                    c,
+                    request,
+                    plan,
+                    pool,
+                    budget.capture,
+                    mut left,
+                    verify,
+                )?
+                foundation
+            } else {
+                let admission = Some(ForkAdmission(child: plan.child, budget, verify))
+                let staging_bytes = restore_admit_source(source, admission, room)?
+                let stamp = restore_stage_bounded(mut source, work, plan.point, staging_bytes)?
+                let (opening, bytes_staged) = staged_restore_plan_bounded(options, work, room)?
+                restore_fold_checked(
+                    tasks,
+                    work,
+                    c,
+                    r,
+                    opening,
+                    plan.point,
+                    stamp,
+                    bytes_staged,
+                    admission,
+                    room,
+                )?
+                let foundation = scratch_foundation_dir(work)?
+                restore_write_foundation_bounded(
+                    tasks,
+                    work,
+                    foundation,
+                    plan.child,
+                    plan.point,
+                    origin,
+                    room,
+                )?
+                verify_directory_foundation(
+                    tasks,
+                    foundation,
+                    c,
+                    options,
+                    receipt,
+                    verify,
+                    Some(cell.new(workspace)),
+                )?
+                write_resealed_locator(foundation, receipt.child)?
+                foundation
+            }
             let path = "\(staged)/foundation"
             scratch_result(failure_result_from_rep(manifest
                 .disk_io(host.rename_dir(scratch, path, ready))))?
@@ -112,19 +155,75 @@ fn stage_bucket_fork(
         Error(problem) => return Error(Scratch(Io(problem))),
     }
     scratch_result(failure_result_from_rep(manifest.disk_io(host.sync_dir(scratch))))?
-    // Capture and fold have drained. Charge the surviving files alongside
-    // the inventory worker, whose allocation grant bounds variable-length keys.
-    let inventory_room = Some(cell.new(budget.reseal))
-    verify_directory_foundation(tasks, d, c, options, receipt, verify, inventory_room)?
     Ok(d)
+}
+
+fn scratch_foundation_dir(work: Dir) -> Result[Dir, DeployError] waits {
+    scratch_result(failure_result_from_rep(manifest.disk_io(host.mkdir(work, "foundation"))))?
+    scratch_result(failure_result_from_rep(manifest.disk_io(host.open_dir(work, "foundation"))))
+}
+
+fn write_resealed_locator(d: Dir, child: StoreId) -> Result[(), DeployError] waits {
+    let (writer, take record) = deploy_result(read_page_manifest_file(d))?
+    if writer != child {
+        return Error(Store(Foreign))
+    }
+    let id = store_key_to_rep(child)
+    let packs = deploy_result(failure_result_from_rep(manifest.validate_manifest_packs(
+        d,
+        id,
+        "MANIFEST",
+        record,
+    )))?
+    let mut rows: List[pages.PackRef] = list.with_capacity(list.len(packs))
+    for seq in packs {
+        let path = deploy_result(failure_result_from_rep(manifest.paged_pack_path(seq)))?
+        let mut file = scratch_result(failure_result_from_rep(manifest
+            .disk_io(host.open(d, path, Read))))?
+        let check = deploy_result(restore_pack_reference(mut file, path, id, seq))?
+        scratch_result(failure_result_from_rep(manifest.disk_io(host.close(take file))))?
+        list.push(mut rows, pages.own_pack_ref(id, check.reference))
+    }
+    list.sort(
+        mut rows,
+        fn(a: pages.PackRef, b: pages.PackRef) -> Order {
+            order.compare(a.seq, b.seq)
+        },
+    )
+    let mut raw: Bytes = list.with_capacity(list.len(rows) * history.LOCATE_PACK_ROW)
+    history.history_encode_packs(mut raw, rows)
+    scratch_result(failure_result_from_rep(manifest.disk_write_synced(d, "LOCATE", raw)))
+}
+
+fn read_foundation_locator(
+    d: Dir,
+    id: types.StoreKey,
+    home: pager.PackHome,
+    limit: u64,
+) -> Result[List[pages.PackRef], Error] waits {
+    let raw = failure_result_from_rep(manifest.disk_read_file(d, "LOCATE", limit))?
+    if list.len(raw) % history.LOCATE_PACK_ROW != 0 {
+        return Error(Foreign)
+    }
+    let mut rows: List[pages.PackRef] = list.with_capacity(list.len(raw) / history.LOCATE_PACK_ROW)
+    let mut last = 0u64
+    for i in 0 .. list.len(raw) / history.LOCATE_PACK_ROW {
+        let row = history.history_locate_pack(raw, i * history.LOCATE_PACK_ROW)
+        if row.seq <= last || !history.history_pack_row_valid(row, id, 1, home) {
+            return Error(Foreign)
+        }
+        last = row.seq
+        list.push(mut rows, row)
+    }
+    Ok(take rows)
 }
 
 // The founder's write keys for a child whose packs live at `pool`'s root, or in its own
 // Place when `pool` is None (G-124 v1.3 §5.2 ruling (2)).
 fn bucket_founder_keys(
-    take job: (Dir, Restored, Option[String]),
-) -> Result[FounderKeys, DeployError] waits {
-    let (d, receipt, take pool) = job
+    take job: (Dir, Restored, Option[String], bool, u64, u64),
+) -> Result[FounderPlan, DeployError] waits {
+    let (d, receipt, take pool, cut, capture_limit, workspace) = job
     let home = fork_pack_home(take pool)
     let pooled = pager.pack_home_pooled(home)
     let (owner, take record) = deploy_result(read_page_manifest_file(d))?
@@ -133,34 +232,38 @@ fn bucket_founder_keys(
         return Error(Store(Foreign))
     }
     let id = store_key_to_rep(owner)
-    let packs = deploy_result(failure_result_from_rep(manifest.validate_manifest_packs(
-        d,
-        id,
-        "MANIFEST",
-        record,
-    )))?
+    let refs = deploy_result(read_foundation_locator(d, id, home, workspace))?
     let mut keys: List[String] = [string.from(RESTORE_RESERVATION), string.from("head")]
     let mut pool_keys: List[String] = list.new()
-    let mut refs: List[pages.PackRef] = list.with_capacity(list.len(packs))
-    for seq in packs {
-        let path = deploy_result(failure_result_from_rep(manifest.paged_pack_path(seq)))?
-        let mut file = deploy_result(failure_result_from_rep(manifest
-            .disk_io(host.open(d, path, Read))))?
-        let pack = deploy_result(restore_pack_reference(mut file, path, id, seq))?
-        deploy_result(failure_result_from_rep(manifest.disk_io(host.close(take file))))?
+    let mut files: List[CutFile] = list.new()
+    let mut captured = 0u64
+    for pack in refs {
+        if pack.writer != id {
+            continue
+        }
         let name = deploy_result(failure_result_from_rep(pager.own_pack_key(
             home,
             id,
-            pack.reference,
+            pages.pack_history_ref(pack),
         )))?
+        if cut {
+            if !pooled || pack.len > capture_limit - captured {
+                return Error(ForkPhysicalBytes)
+            }
+            captured += pack.len
+            let ref = pages.pack_history_ref(pack)
+            let path = deploy_result(failure_result_from_rep(manifest.paged_pack_path(pack.seq)))?
+            let digest = deploy_result(cut_file_digest(d, path, ref))?
+            list.push(mut files, CutFile(key: clone(name), ref, digest, pool: true))
+        }
         if pooled {
             list.push(mut pool_keys, take name)
         } else {
             list.push(mut keys, take name)
         }
-        list.push(mut refs, pages.own_pack_ref(id, pack.reference))
     }
     let mut buffers = deploy_result(failure_result_from_rep(history.history_buffers(65536)))?
+    let rows = cut_rows_digest(refs)
     let empty = history.empty_history_locator(clone(home))
     let mut located = history.empty_history_locator(clone(home))
     let root = deploy_result(failure_result_from_rep(history.history_build_locator(
@@ -174,9 +277,13 @@ fn bucket_founder_keys(
         mut buffers,
         scoped fn(
             name: String,
-            mut _packet: Bytes,
+            mut packet: Bytes,
             mut _compare: Bytes,
         ) -> Result[(), types.Failure] waits {
+            if cut {
+                let item = history.history_new_ref(1, 1, packet)
+                save_cut_metadata(d, name, item, packet, mut files)?
+            }
             list.push(mut keys, string.from(name))
             Ok(())
         },
@@ -199,5 +306,33 @@ fn bucket_founder_keys(
     )
     let base = deploy_result(restore_genesis_mark(id, mref, release, root, mut buffers))?
     list.push(mut keys, history.history_key("e-", base))
-    Ok(FounderKeys(place: take keys, pool: take pool_keys))
+    let output = if cut {
+        let mname = history.history_key("m-", mref)
+        let ename = history.history_key("e-", base)
+        scratch_result(failure_result_from_rep(save_cut_metadata(d, mname, mref, raw, mut files)))?
+        scratch_result(failure_result_from_rep(save_cut_metadata(
+            d,
+            ename,
+            base,
+            buffers.packet,
+            mut files,
+        )))?
+        let contents = deploy_result(cut_file_list(take files))?
+        scratch_result(failure_result_from_rep(manifest.disk_write_synced(d, "FILES", contents)))?
+        scratch_result(failure_result_from_rep(manifest.disk_io(host.sync_dir(d))))?
+        Some(CutOutput(
+            plan: fork_plan_digest(ForkRestorePlan(
+                point: receipt.point,
+                child: receipt.child,
+                attempt: receipt.attempt,
+            )),
+            mark: base,
+            rows,
+            files: std.sha256.hash(contents),
+            capture: captured,
+        ))
+    } else {
+        None
+    }
+    Ok(FounderPlan(keys: FounderKeys(place: take keys, pool: take pool_keys), cut: take output))
 }

@@ -741,7 +741,7 @@ fn reap_directory_birth(discard: bool, same_birth: bool) {
         assert_eq!(
             done,
             [Event::ForkReaped(
-                source.clone(),
+                Some(source.clone()),
                 target.clone(),
                 attempt,
                 2
@@ -813,7 +813,7 @@ fn exited_holder_without_a_capture_receipt_releases_its_export() {
             HostReply::ForkRefused(nonce, vec![16])
         )]
     );
-    let reaped = Event::ForkReaped(holder.clone(), target.clone(), attempt, 2);
+    let reaped = Event::ForkReaped(Some(holder.clone()), target.clone(), attempt, 2);
     let events = rig.ask(Request::ReapFork(
         holder, target, attempt, 2, 7, 8, false, false,
     ));

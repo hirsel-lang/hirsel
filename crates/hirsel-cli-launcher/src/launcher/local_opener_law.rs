@@ -103,8 +103,8 @@ fn bucket_reader_charge_waits_for_the_worker_lease() {
         },
         role: Role::Serving(1),
     };
-    let drain = Request::DrainForkReader(reader.clone(), target.clone(), nonce, 4);
-    let response = Event::ForkReaped(reader, target, nonce, 4);
+    let drain = Request::DrainForkReader(Some(reader.clone()), target.clone(), nonce, 4);
+    let response = Event::ForkReaped(Some(reader), target, nonce, 4);
     let state = rig.dir.path().join("state");
     let (_, lease) = super::fork_job::worker_lease(&state).unwrap();
     // A previous launcher's helper retains the same open-file description.

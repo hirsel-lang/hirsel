@@ -7,6 +7,7 @@ fn reserve_fork(
     incarnation: u64,
     q: platform.operator.ForkReservation,
     signature: Bytes,
+    clock: Clock,
 ) -> Result[Option[Wire], MoveError] waits {
     if !host_links.can_configure(hub)
         || q.node != from
@@ -24,6 +25,11 @@ fn reserve_fork(
         || q.stream.0 != store.host_stream.stream_root_dir(q.stream.0)
         || !platform.operator.pool_shape(q.pool) {
         return Ok(None)
+    }
+    if let Some(cut) = view q.cut {
+        if list.len(q.pool) != CUT_TAG_BYTES || cut.generation == 0 {
+            return Ok(None)
+        }
     }
     let Some(
         HorizonClassScope(name, hub_inc, param, class_inc),
@@ -66,7 +72,7 @@ fn reserve_fork(
     } else if let Some(
         old,
     ) = store.get(reader, snap, c.tables.fork_holds, q.place) ?=> |_| Storage {
-        if old == q {
+        if old.reservation == q {
             ForkHeld
         } else {
             renew_fork_hold(mut c, d, mut db, old, q)?
@@ -86,30 +92,92 @@ fn reserve_fork(
                 let tables = store.copy_env(c.tables)
                 let (
                     ticket,
-                    _,
+                    answer,
                 ) = commit_place(
                     mut c,
                     mut db,
                     q.place,
-                    ReserveFork(clone(q)),
-                    (take tables, HostRequest(node: from, request: clone(q.request)), q.place),
-                    fn(mut tx, e) -> Result[(), store.Error] {
-                        store.put(mut tx, e.0.host_requested, e.2, clone(e.1))?
-                        let held = match store.fetch(tx, e.0.host_request_counts, e.1.node)? {
-                            Some(n) => n,
-                            None => 0u64,
-                        }
-                        store.put(mut tx, e.0.host_request_counts, e.1.node, held + 1)
-                    },
+                    ForkLedger,
+                    (
+                        take tables,
+                        HostRequest(node: from, request: clone(q.request)),
+                        clone(q),
+                        wall_now_opt(clock),
+                    ),
+                    write_fork_hold,
                 )?
                 store.durable(mut db, ticket) ?=> |_| Storage
-                ForkHeld
+                let Some(result) = answer else {
+                    return Ok(None)
+                }
+                result
             },
         }
     }
     let proof = sign_bytes(d.signer, platform.operator.reserved_fork_message(q, decision))
         ?=> |_| Storage
     Ok(Some(Reserved(clone(q), decision, take proof)))
+}
+
+// A malformed signed request receives no receipt. A well-formed request whose
+// pin lapsed receives a signed lapse. Both decisions precede any ledger write.
+fn write_fork_hold(
+    mut tx: store.Tx,
+    e: (ControlTables, HostRequest, platform.operator.ForkReservation, Option[u64]),
+) -> Result[Option[platform.operator.ForkReserveResult], store.Error] {
+    let (t, host_request, q, observed) = view e
+    let evidence = match view q.cut {
+        None => LiveParent,
+        Some(cut) => {
+            let Some(wall) = observed else {
+                return Ok(None)
+            }
+            let now = order.max(wall, store.info(mut tx).at)
+            let key = (clone(q.pool), store.cut_key_of(cut.cut))
+            let Some(pin) = store.fetch(tx, t.cut_pins, key)? else {
+                return Ok(Some(ForkCutLapsed))
+            }
+            if pin.state != Pinned
+                || pin.generation != cut.generation
+                || pin.scope != cut.scope
+                || pin.until_ms <= now
+                || store.restore_point_cut(pin.point) != Some(cut.cut) {
+                return Ok(Some(ForkCutLapsed))
+            }
+            let plan = store.ForkRestorePlan(
+                point: clone(pin.point),
+                child: q.child,
+                attempt: q.attempt,
+            )
+            if plan.point.binding != q.binding
+                || store.fork_plan_digest(plan) != q.plan
+                || q.child == plan.point.token.parent {
+                return Ok(None)
+            }
+            let Some(take previous) = store.fetch(tx, t.cut_index_refs, cut.generation)? else {
+                return Error(store.Missing("cut locator index"))
+            }
+            let mut owners = take previous
+            if owners.refs == 0 || owners.tenant != q.pool {
+                return Error(store.Missing("cut locator index reference"))
+            }
+            owners
+                .refs = int.checked_add(owners.refs, 1u64)
+                ?=> |_| store.Missing("cut index references exhausted")
+            store.put(mut tx, t.cut_index_refs, cut.generation, take owners)?
+            PinnedBase(clone(pin.index))
+        },
+    }
+    store.put(
+        mut tx,
+        t.fork_holds,
+        q.place,
+        ForkHold(reservation: clone(q), evidence: take evidence, inspected: None),
+    )?
+    store.put(mut tx, t.host_requested, q.place, clone(host_request))?
+    let count = option.unwrap_or(store.fetch(tx, t.host_request_counts, q.node)?, 0u64)
+    store.put(mut tx, t.host_request_counts, q.node, count + 1)?
+    Ok(Some(ForkHeld))
 }
 
 // A Catalog reopen advances the authenticated link incarnation. The new
@@ -131,16 +199,22 @@ fn renew_fork_hold(
     mut c: Control,
     d: Deliveries,
     mut db: store.Db,
-    old: platform.operator.ForkReservation,
+    previous: ForkHold,
     next: platform.operator.ForkReservation,
 ) -> Result[platform.operator.ForkReserveResult, MoveError] waits {
+    let old = view previous.reservation
     if !renewed_fork(old, next) {
         return Ok(ForkReserveRefused(Taken))
     }
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
     let saved = store.get(reader, snap, c.tables.fork_orders, old.place) ?=> |_| Storage
-    let order: Option[(platform.operator.ForkFinish, Bytes)] = match saved {
+    let mut held = ForkHold(
+        reservation: clone(next),
+        evidence: clone(previous.evidence),
+        inspected: None,
+    )
+    let order: Option[(platform.operator.ForkFinish, Bytes)] = match view saved {
         None => None,
         Some((body, _)) => {
             if body.reservation != old || !(stream_history_complete(snap) ?=> |_| Storage) {
@@ -148,6 +222,32 @@ fn renew_fork_hold(
             }
             let mut renewed = clone(body)
             renewed.reservation = clone(next)
+            if let PinnedBase(index) = view previous.evidence {
+                let Some((observed, checked)) = view previous.inspected else {
+                    return Error(Storage)
+                }
+                let old_digest = std
+                    .sha256
+                    .hash(platform.operator.inspected_fork_message(
+                    observed,
+                    Checked(clone(checked)),
+                ))
+                if checked.base_index != cut_index_identity(index)
+                    || observed.reservation != old
+                    || body.inspection != Some(old_digest) {
+                    return Error(Storage)
+                }
+                let mut rebound = clone(observed)
+                rebound.reservation = clone(next)
+                renewed
+                    .inspection = Some(std
+                    .sha256
+                    .hash(platform.operator.inspected_fork_message(
+                    rebound,
+                    Checked(clone(checked)),
+                )))
+                held.inspected = Some((take rebound, clone(checked)))
+            }
             let proof = sign_bytes(d.signer, platform.operator.restored_fork_order_message(renewed))
                 ?=> |_| Storage
             Some((take renewed, take proof))
@@ -156,9 +256,10 @@ fn renew_fork_hold(
     let env = (
         store.copy_env(c.tables),
         store.copy_env(d.tables),
-        store.copy_env(old),
-        store.copy_env(next),
-        store.copy_env(order),
+        store.copy_env(previous),
+        take held,
+        take order,
+        take saved,
     )
     let (
         ticket,
@@ -170,8 +271,10 @@ fn renew_fork_hold(
         ForkLedger,
         env,
         fn(mut tx, e) -> Result[bool, store.Error] {
-            let n = view e.3
+            let n = view e.3.reservation
             if store.fetch(tx, e.0.fork_holds, n.place)? != Some(clone(e.2))
+                || store.fetch(tx, e.0.fork_orders, n.place)? != e.5
+                || option.is_some(store.fetch(tx, e.0.revoked_buckets, n.node)?)
                 || option.is_some(store.fetch(tx, e.0.removals, n.place)?) {
                 return Ok(false)
             }
@@ -184,7 +287,7 @@ fn renew_fork_hold(
                 store.put(mut tx, e.1.streams, take entry, n.generation)?
                 store.put(mut tx, e.0.fork_orders, n.place, (clone(body), clone(proof)))?
             }
-            store.put(mut tx, e.0.fork_holds, n.place, clone(n))?
+            store.put(mut tx, e.0.fork_holds, n.place, clone(e.3))?
             Ok(true)
         },
     )?
@@ -237,7 +340,9 @@ fn abort_fork(
         return Ok(None)
     }
     match store.get(reader, snap, c.tables.fork_holds, q.place) ?=> |_| Storage {
-        Some(prior) if prior != q && !renewed_fork(q, prior) => return Ok(None),
+        Some(
+            prior,
+        ) if prior.reservation != q && !renewed_fork(q, prior.reservation) => return Ok(None),
         Some(_) => (),
         None => {
             let Some(
@@ -278,7 +383,7 @@ fn charge_fork(mut c: Control, node: u64, seated: bool, up: bool) {
 }
 
 type ForkLedgerTables = (
-    store.Table[u64, platform.operator.ForkReservation],
+    store.Table[u64, ForkHold],
     store.Table[u64, (platform.operator.ForkFinish, Bytes)],
 )
 
@@ -290,13 +395,18 @@ fn fork_charge(
     let Some(q) = store.fetch(tx, t.0, place)? else {
         return Ok(None)
     }
-    Ok(Some((q.node, option.is_some(store.fetch(tx, t.1, place)?))))
+    Ok(Some((q.reservation.node, option.is_some(store.fetch(tx, t.1, place)?))))
 }
 
 pub fn fork_number_reply(reply: Wire) -> Option[platform.operator.Ask] {
     match view reply {
         Reserved(q, answer, sig) => Some(ForkReserveReplyAsk(clone(q), clone(answer), clone(sig))),
         Aborted(q, generation, sig) => Some(ForkAbortReplyAsk(clone(q), generation, clone(sig))),
+        ForkInspected(
+            body,
+            state,
+            proof,
+        ) => Some(ForkInspectionReplyAsk(clone(body), clone(state), clone(proof))),
         RestoredForkOrder(body, proof) => Some(ForkFinishReplyAsk(clone(body), None, clone(proof))),
         ForkFinishRefused(
             body,
@@ -334,12 +444,19 @@ fn founder_fork_number(
     }
     let node = host_links.local_node(hub)
     let reply = match take next {
-        ReserveNumber(q, sig) => reserve_fork(mut c, d, mut db, hub, node, incarnation, q, sig)?,
+        ReserveNumber(
+            q,
+            sig,
+        ) => reserve_fork(mut c, d, mut db, hub, node, incarnation, q, sig, clock)?,
         WithdrawNumber(
             q,
             proof,
             sig,
         ) => abort_fork(mut c, mut d, mut db, hub, node, incarnation, q, proof, sig)?,
+        InspectNumber(
+            body,
+            sig,
+        ) => inspect_fork(mut c, d, mut db, hub, node, incarnation, body, sig, clock)?,
         FinishNumber(
             body,
             sig,

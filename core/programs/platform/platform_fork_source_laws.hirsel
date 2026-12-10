@@ -65,7 +65,7 @@ fn admitted_bucket_fork_with(
             at: Latest,
             seed_digest: digest_of(b"seed"),
             requested_template: None,
-            source: PLACE_R1,
+            source: Some(PLACE_R1),
             attempt: runner.fork_attempt(dest),
         ),
     )
@@ -180,7 +180,18 @@ fn catalog_settles_only_the_seat_resolved_for_its_fork(
     let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(current, state))
     send(mut r, 904, ForkSourceObservedAsk(clone(current), clone(state), take proof))
     let mut reads = 0u64
+    let mut reading = false
     for i in after .. list.len(r.asked) {
+        if let Command(child, HostSettleForFork(hi, lo, attempt, round)) = view r.asked[i] {
+            assert(
+                child == issuer
+                    && hi == current.expected.hi
+                    && lo == current.expected.lo
+                    && attempt == tag
+                    && round == current.round,
+            )
+            reading = true
+        }
         if let ReadForkPoint(
             src,
             dst,
@@ -223,6 +234,7 @@ fn catalog_settles_only_the_seat_resolved_for_its_fork(
             reads += 1
         }
     }
+    expect(reading, "the current point reader lost its holder to idle parking")
     assert(reads == 1 && !has_group(r, dest))
     let retried = next_fork_query(mut r)
     assert(retried.round > current.round && retried.job_generation == current.job_generation)
@@ -446,7 +458,8 @@ fn settle_and_pin_bucket_at(
 fn catalog_promotable_cut_waits_for_a_signed_pin(c: Clock, rnd: Random) -> Result[(), ()] waits {
     let (take base, handoff, _, issuer, hub, place) = admitted_bucket_fork(c, rnd)
     let mut r = take base
-    set_resolve_workers(mut r, handoff.grant.tenant, 3)
+    // The original fork and both resolve readers still own their scratch charges.
+    set_resolve_workers(mut r, handoff.grant.tenant, 4)
     let (fork, point, _) = settle_and_pin_bucket(mut r, rnd, issuer, place)
     let mut ask = runner.CutResolveAsk(
         source: Some(PLACE_R1),
@@ -529,8 +542,291 @@ fn catalog_promotable_cut_waits_for_a_signed_pin(c: Clock, rnd: Random) -> Resul
         open_place_ask(mut r, hub, 61 + 2 * i, clone(miss))
         assert(open_place_answer(r, hub, 61 + 2 * i) == Some(clone(expected)))
     }
+    let mut child = clone(handoff)
+    child.key = b"r-3"
+    child.birth = 3
+    child
+        .destination = runner.place_key_from(
+        repos_tag(),
+        fixed_test_secret(),
+        child.birth,
+        child.key,
+    )
+    child.intent.attempt = runner.fork_attempt(child.destination)
+    child.intent.at = Cut(cut)
+    child.intent.source = None
+    open_place_ask(mut r, hub, 75, begin_fork_frame(child, 0))
+    assert(open_place_answer(r, hub, 75) == Some(b"\x0a"))
+    let rd = result.unwrap(store.reader(r.h.db))
+    let Some(
+        source,
+    ) = result
+        .unwrap(store.get(
+        rd,
+        store.snapshot(r.h.db),
+        r.h.t.bucket_fork_sources,
+        bytebuf.view_inline(child.intent.attempt, 0, 16),
+    )) else {
+        fail("fork did not durably queue its Open")
+    }
+    let CutAsked(_) = view source.origin else {
+        fail("fork did not choose its pin first")
+    }
+    let opened = pending_test_cut_pin(mut r)
+    let Open(find) = view opened else {
+        fail("retired-parent fork did not request Open")
+    }
+    assert(find.scope == terms.scope && find.cut == cut && find.nonce == child.intent.attempt)
+    let reply: operator.CutPinState = Opened(operator.CutOpened(
+        generation: 1,
+        until_ms: terms.until_ms,
+        point: clone(point),
+        resident: terms.resident,
+        names: ["e-00000000000000000001-0000000000000005"],
+    ))
+    let sig = fleet_signed_by_key(rnd, operator.cut_pin_reply_message(opened, reply))
+    link_send(mut r, 949, CutPinReplyAsk(clone(opened), take reply, take sig))
+    let mut after: Option[Bytes] = None
+    let mut reserved: Option[operator.ForkReservation] = None
+    for _ in 0u64 .. 3 {
+        let n = list.len(r.got)
+        link_send(mut r, 950, ForkSeatNeedAsk(clone(after)))
+        let ForkSeatNeedAnswer(work, cursor) = view r.got[n].answer else {
+            fail("fork number reply")
+        }
+        if let Some(ReserveNumber(q, proof)) = view work {
+            if q.attempt == child.intent.attempt {
+                assert(ed25519.verify(
+                    must(catalog_public_key(r.h), "Catalog key"),
+                    operator.reserve_fork_message(q),
+                    proof,
+                ))
+                reserved = Some(clone(q))
+                break
+            }
+        }
+        after = clone(cursor)
+        if option.is_none(after) {
+            break
+        }
+    }
+    let Some(q) = reserved else {
+        fail("opened cut did not reserve a number")
+    }
+    assert(q.cut == Some(operator.ForkCut(cut, generation: 1, scope: find.scope)))
+    let sig = fleet_signed_by_key(rnd, operator.reserved_fork_message(q, ForkCutLapsed))
+    link_send(mut r, 951, ForkReserveReplyAsk(clone(q), ForkCutLapsed, take sig))
+    open_place_ask(mut r, hub, 76, begin_fork_frame(child, 0))
+    let expired: places.ForkRefused = CutExpired
+    assert(
+        open_place_answer(r, hub, 76) == Some(fork_disposition(child, 0, 132, plan_bytes(expired))),
+    )
+    let rd = result.unwrap(store.reader(r.h.db))
+    assert(option
+        .is_none(result
+        .unwrap(store.get(
+        rd,
+        store.snapshot(r.h.db),
+        r.h.t.fork_numbers,
+        bytebuf.view_inline(q.attempt, 0, 16),
+    ))))
     close_rig(take r)
     Ok(())
+}
+
+// A signed Open decides which source the Catalog can read. A staged source
+// uses the same dispatch with a live parent and after the parent has retired.
+@test
+fn catalog_cut_fork_chooses_only_the_source_open_authorized(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    for parent in [false, true] {
+        for open in [true, false] {
+            check_cut_fork_source(c, rnd, parent, open, true)
+        }
+    }
+    check_cut_fork_source(c, rnd, false, false, false)
+    Ok(())
+}
+
+fn check_cut_fork_source(c: Clock, rnd: Random, parent: bool, pinned: bool, lapsed: bool) waits {
+    let (take base, handoff, _, issuer, hub, place) = admitted_bucket_fork(c, rnd)
+    let mut r = take base
+    let (_, point, _) = settle_and_pin_bucket(mut r, rnd, issuer, place)
+    let limits = operator.QuotaLimits(
+        groups: 8,
+        live: 8,
+        template_bytes: None,
+        deploy_rate: None,
+        fork: Some(operator.ForkBudget(
+            capture_bytes: 8192,
+            reseal_bytes: 8192,
+            workers: 2,
+            job_capture_bytes: 4096,
+            job_reseal_bytes: 4096,
+        )),
+    )
+    let quota = pinned_quota(r, QuotaSetAsk(string.from(handoff.grant.tenant), limits))
+    let QuotaAnswer(..) = observe_answer(mut r, quota) else {
+        fail("source-law quota")
+    }
+    r.h.journal.custody = Some((string.from(handoff.grant.tenant), [4u8; 16]))
+    let mut child = clone(handoff)
+    child.key = b"r-3"
+    child.birth = 3
+    child
+        .destination = runner.place_key_from(
+        repos_tag(),
+        fixed_test_secret(),
+        child.birth,
+        child.key,
+    )
+    child.intent.attempt = runner.fork_attempt(child.destination)
+    child.intent.at = Cut(option.unwrap(store.restore_point_cut(point)))
+    if !parent {
+        child.intent.source = None
+    }
+    let before = list.len(r.asked)
+    open_place_ask(mut r, hub, 75, begin_fork_frame(child, 0))
+    assert(open_place_answer(r, hub, 75) == Some(b"\x0a"))
+    let opened = pending_test_cut_pin(mut r)
+    let Open(find) = view opened else {
+        fail("parent selection preceded Open")
+    }
+    assert(find.nonce == child.intent.attempt)
+    let state: operator.CutPinState = if pinned {
+        Opened(operator.CutOpened(
+            generation: 1,
+            until_ms: r.now.wall_ms + 10000,
+            point: clone(point),
+            resident: 1048576,
+            names: ["e-00000000000000000001-0000000000000005"],
+        ))
+    } else if lapsed {
+        Lapsed
+    } else {
+        Absent
+    }
+    let sig = fleet_signed_by_key(rnd, operator.cut_pin_reply_message(opened, state))
+    link_send(mut r, 949, CutPinReplyAsk(clone(opened), take state, take sig))
+    let tag = bytebuf.view_inline(find.nonce, 0, 16)
+    if pinned {
+        assert(list.len(point_reads(r.asked, before)) == 0)
+        for _ in 0u64 .. 3 {
+            at_mono(mut r, r.now.mono_ns + SECOND_NS)
+        }
+        let mut plan: Option[(launcher.Attempt, Bytes)] = None
+        for i in before .. list.len(r.asked) {
+            if let FoundCutFork(_, a, _, dest, _, _, _, raw, _, root) = view r.asked[i] {
+                assert(attempt_bytes(a) == tag && dest == 0 && string.ends_with(root, "/1/"))
+                plan = Some((a, clone(raw)))
+            }
+        }
+        let Some((a, raw)) = plan else {
+            fail("opened cut was never planned")
+        }
+        if !parent {
+            check_published_cut_drain(mut r, rnd, a, raw, handoff.grant.tenant)
+        }
+    } else if parent {
+        let q = next_fork_query(mut r)
+        assert(q.attempt == find.nonce && q.group == PLACE_R1)
+    } else {
+        open_place_ask(mut r, hub, 76, begin_fork_frame(child, 0))
+        let reason = if lapsed {
+            b"\x15"
+        } else {
+            b"\x0d"
+        }
+        assert(open_place_answer(r, hub, 76) == Some(fork_disposition(child, 0, 130, reason)))
+    }
+    close_rig(take r)
+}
+
+fn cut_seat_work(mut r: Rig, tag: Bytes) -> Option[operator.ForkNumberRequest] waits {
+    let mut after: Option[Bytes] = None
+    for _ in 0u64 .. 3 {
+        let n = list.len(r.got)
+        link_send(mut r, 1000 + n, ForkSeatNeedAsk(clone(after)))
+        let ForkSeatNeedAnswer(work, cursor) = view r.got[n].answer else {
+            fail("fork number reply")
+        }
+        if cursor == Some(clone(tag)) {
+            return clone(work)
+        }
+        after = clone(cursor)
+        if option.is_none(after) {
+            break
+        }
+    }
+    None
+}
+
+fn check_published_cut_drain(
+    mut r: Rig,
+    rnd: Random,
+    attempt: launcher.Attempt,
+    raw: Bytes,
+    tenant: String,
+) waits {
+    let tag = attempt_bytes(attempt)
+    let gen = r.h.node.incarnation
+    let co: std.codec.Codec[runner.BucketFounderJob] = std.codec.of()
+    let job = result.unwrap(std.codec.decode(co, raw))
+    let proof = store.CutOutput(
+        plan: store.fork_plan_digest(job.plan),
+        mark: store.pages.HistoryRef(seq: 1, epoch: 1, len: 256, digest: 23),
+        rows: [23; 32],
+        files: [41; 32],
+        capture: 0,
+    )
+    let keys = store.FounderKeys(place: ["restore-reservation", "head"], pool: list.new())
+    let _ = apply(
+        mut r,
+        Got(BucketForkFounded(
+            attempt,
+            gen,
+            0,
+            founder_reply(raw, CutWriteKeys(take keys, clone(proof))),
+        )),
+    )
+    let Some(ReserveNumber(q, _)) = cut_seat_work(mut r, tag) else {
+        fail("cut number")
+    }
+    connect_journal(mut r)
+    r.h.journal.custody = Some((string.from(tenant), [4u8; 16]))
+    let n = list.len(r.asked)
+    let signed = fleet_signed_by_key(rnd, operator.reserved_fork_message(q, ForkHeld))
+    link_send(mut r, 956, ForkReserveReplyAsk(clone(q), ForkHeld, take signed))
+    let claim = store.Claim(epoch: 1, holder: b"0123456789abcdef")
+    let mut reply: Option[Bytes] = None
+    for i in n .. list.len(r.asked) {
+        if let FoundCutFork(_, a, _, dest, _, _, _, found, _, _) = view r.asked[i] {
+            if a == attempt && dest == q.place {
+                reply = Some(founder_reply(found, CutPublished(clone(claim))))
+            }
+        }
+    }
+    let Some(take published) = reply else {
+        fail("no Found on held cut")
+    }
+    let _ = apply(mut r, Got(BucketForkFounded(attempt, gen, q.place, take published)))
+    assert(option.is_none(cut_seat_work(mut r, tag)))
+    let DrainFork(which, place) = journal_of(mut r, Next) else {
+        fail("published Found link never drained")
+    }
+    assert(which == tag && place == q.place)
+    let _ = journal_of(mut r, ForkDrained(clone(tag), place, true))
+    let Some(InspectNumber(check, signature)) = cut_seat_work(mut r, tag) else {
+        fail("no inspection after drain")
+    }
+    assert(check.reservation == q && check.output == proof && check.predecessor == claim)
+    assert(ed25519.verify(
+        must(catalog_public_key(r.h), "Catalog key"),
+        operator.inspect_fork_message(check),
+        signature,
+    ))
 }
 
 fn pending_test_cut_pin(mut r: Rig) -> operator.CutPinQuery waits {
@@ -648,7 +944,7 @@ fn catalog_reconciles_the_pinned_bucket_number(c: Clock, rnd: Random) -> Result[
         let start = list.len(restarted.asked)
         at_mono(mut restarted, restarted.now.mono_ns + SECOND_NS)
         for i in start .. list.len(restarted.asked) {
-            if let DrainForkReader(child, dst, a, g) = restarted.asked[i] {
+            if let DrainForkReader(Some(child), dst, a, g) = restarted.asked[i] {
                 assert(
                     child == issuer
                         && dst == target
@@ -671,7 +967,10 @@ fn catalog_reconciles_the_pinned_bucket_number(c: Clock, rnd: Random) -> Result[
         (clone(issuer), restarted.h.node.incarnation, 0u64),
         (clone(issuer), restarted.h.node.incarnation, 0u64),
     ] {
-        let _ = apply(mut restarted, Got(ForkReaped(clone(peer), clone(target), attempt, gen)))
+        let _ = apply(
+            mut restarted,
+            Got(ForkReaped(Some(clone(peer)), clone(target), attempt, gen)),
+        )
         let QuotaAnswer(
             _,
             _,
@@ -849,7 +1148,7 @@ fn catalog_charges_founder_keys_before_the_grant(c: Clock, rnd: Random) -> Resul
         at_mono(mut again, again.now.mono_ns + 2u64 * SECOND_NS)
     }
     for i in z .. list.len(again.asked) {
-        if let DrainForkReader(child, dst, a, g) = clone(again.asked[i]) {
+        if let DrainForkReader(Some(child), dst, a, g) = clone(again.asked[i]) {
             assert(child == issuer && dst.name == handoff.destination && a == attempt && g == gen)
             drained = true
         }
@@ -863,15 +1162,18 @@ fn catalog_charges_founder_keys_before_the_grant(c: Clock, rnd: Random) -> Resul
 fn catalog_wakes_the_parked_local_fork_holder(c: Clock, rnd: Random) -> Result[(), ()] waits {
     let (take base, handoff, _, _, _, place) = admitted_bucket_fork(c, rnd)
     let mut r = take base
-    idle_stop(mut r, handoff.intent.source, None)
-    let before = launches(r, handoff.intent.source)
+    let Some(name) = view handoff.intent.source else {
+        fail("missing test parent")
+    }
+    idle_stop(mut r, name, None)
+    let before = launches(r, name)
     let query = next_fork_query(mut r)
     let holder: operator.ForkSourceState = ForkHolder(place, query.node, query.incarnation, 1)
     let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(query, holder))
     link_send(mut r, 910, ForkSourceObservedAsk(clone(query), clone(holder), take proof))
-    assert(launches(r, handoff.intent.source) == before + 1)
-    answer_opened(mut r, handoff.intent.source, 1)
-    let awake = last(r, handoff.intent.source)
+    assert(launches(r, name) == before + 1)
+    answer_opened(mut r, name, 1)
+    let awake = last(r, name)
     let again = next_fork_query(mut r)
     let proof = fleet_signed_by_key(rnd, operator.fork_source_reply_message(again, holder))
     let start = list.len(r.asked)
@@ -992,7 +1294,7 @@ fn catalog_ends_a_bucket_fork_the_host_cannot_broker(
     }
     let mut drained = false
     for i in m2 .. list.len(r2.asked) {
-        if let DrainForkReader(child, _, a, _) = clone(r2.asked[i]) {
+        if let DrainForkReader(Some(child), _, a, _) = clone(r2.asked[i]) {
             assert(child == issuer2 && a == attempt2)
             drained = true
         }
@@ -1052,6 +1354,7 @@ fn exercise_bucket_finish(c: Clock, rnd: Random, scenario: FinishCase) -> Result
         place,
     ) = admitted_bucket_fork_with(c, rnd, Some((clone(identity), take built)))
     let mut r = take base
+    let source_group = option.unwrap(clone(handoff.intent.source))
     let dest = view handoff.destination
     let (q, point, pinned) = settle_and_pin_bucket_at(mut r, rnd, issuer, place, binding)
     let tag = bytebuf.view_inline(q.attempt, 0, 16)
@@ -1065,10 +1368,36 @@ fn exercise_bucket_finish(c: Clock, rnd: Random, scenario: FinishCase) -> Result
         place: clone(keys),
         pool: list.new(),
     ))
+    if let FleetConflicts = scenario {
+        // The authorized Plan worker can return after its source parks.
+        idle_stop(mut r, source_group, None)
+    } else {
+        // Lose the first dispatch before its links are served, then park the source.
+        // The signed holder can wake and Plan the same pinned point again.
+        idle_stop(mut r, source_group, None)
+        let query = next_fork_query(mut r)
+        let state: operator.ForkSourceState = ForkHolder(place, query.node, query.incarnation, 2)
+        let sig = fleet_signed_by_key(rnd, operator.fork_source_reply_message(query, state))
+        link_send(mut r, 910, ForkSourceObservedAsk(clone(query), clone(state), take sig))
+        answer_opened(mut r, source_group, 1)
+        let awake = last(r, source_group)
+        let again = next_fork_query(mut r)
+        let sig = fleet_signed_by_key(rnd, operator.fork_source_reply_message(again, state))
+        let start = list.len(r.asked)
+        link_send(mut r, 911, ForkSourceObservedAsk(clone(again), clone(state), take sig))
+        let mut replanned = false
+        for i in start .. list.len(r.asked) {
+            if let FoundBucketFork(holder, _, a, _, parent, 0, _, _, _, raw, _) = view r.asked[i] {
+                assert(holder == awake && a == attempt && parent == place && raw == job)
+                replanned = true
+            }
+        }
+        assert(replanned && list.len(point_reads(r.asked, start)) == 0)
+    }
     let _ = apply(mut r, Got(BucketForkFounded(attempt, gen, 0, founder_reply(job, planned))))
     if let FleetOrders = scenario {
         // The authorized plan has returned its keys. Found writes only to the held child.
-        idle_stop(mut r, handoff.intent.source, None)
+        idle_stop(mut r, source_group, None)
     }
     let held = pending_fork_reservation(mut r)
     let proof = fleet_signed_by_key(rnd, operator.reserved_fork_message(held, ForkHeld))
@@ -1126,7 +1455,7 @@ fn exercise_bucket_finish(c: Clock, rnd: Random, scenario: FinishCase) -> Result
         }
         let mut drained = false
         for i in n .. list.len(r.asked) {
-            if let DrainForkReader(child, dst, a, _) = clone(r.asked[i]) {
+            if let DrainForkReader(Some(child), dst, a, _) = clone(r.asked[i]) {
                 assert(child == issuer && dst.name == dest && a == attempt)
                 drained = true
             }
@@ -1215,7 +1544,7 @@ fn exercise_bucket_finish(c: Clock, rnd: Random, scenario: FinishCase) -> Result
     }
     let mut drained = false
     for i in n .. list.len(r.asked) {
-        if let DrainForkReader(child, dst, a, _) = clone(r.asked[i]) {
+        if let DrainForkReader(Some(child), dst, a, _) = clone(r.asked[i]) {
             assert(child == issuer && dst.name == dest && a == attempt)
             drained = true
         }
@@ -1237,9 +1566,9 @@ fn exercise_bucket_finish(c: Clock, rnd: Random, scenario: FinishCase) -> Result
         mode: EvaluateOnly,
         room: None,
     )
-    op_wake(mut r, handoff.intent.source)
-    answer_opened(mut r, handoff.intent.source, 1)
-    let reader = last(r, handoff.intent.source)
+    op_wake(mut r, source_group)
+    answer_opened(mut r, source_group, 1)
+    let reader = last(r, source_group)
     let resolve = resolve_cut_frame(handoff.grant, ask)
     open_place_ask(mut r, hub, 45, clone(resolve))
     assert(open_place_answer(r, hub, 45) == Some(b"\x0a"))
@@ -1253,9 +1582,9 @@ fn exercise_bucket_finish(c: Clock, rnd: Random, scenario: FinishCase) -> Result
         let from = list.len(r.asked)
         at_mono(mut r, r.now.mono_ns + 2u64 * SECOND_NS)
         for i in from .. list.len(r.asked) {
-            if let DrainForkReader(child, dst, a, g) = clone(r.asked[i]) {
+            if let DrainForkReader(Some(child), dst, a, g) = clone(r.asked[i]) {
                 if attempt_bytes(a) == nonce {
-                    let _ = apply(mut r, Got(ForkReaped(clone(child), clone(dst), a, g)))
+                    let _ = apply(mut r, Got(ForkReaped(Some(clone(child)), clone(dst), a, g)))
                     freed = true
                 }
             }

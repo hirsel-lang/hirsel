@@ -10,12 +10,14 @@ pub const CUT_LAPSE_MAX: u64 = 64
 /// Delete the row at `at` and refund its `budget_bytes` to its tenant's charge.
 pub fn cut_pin_drop(
     mut tx: store.Tx,
-    pins: store.Table[(Bytes, Bytes), CutPin],
-    charges: store.Table[Bytes, u64],
+    tables: ControlTables,
+    generation: u64,
     at: (Bytes, Bytes),
     budget_bytes: u64,
 ) -> Result[(), store.Error] {
-    let _ = store.delete(mut tx, pins, at)?
+    release_cut_index(mut tx, tables.cut_index_refs, generation)?
+    let charges = view tables.cut_charges
+    let _ = store.delete(mut tx, tables.cut_pins, at)?
     let charged = option.unwrap_or(store.fetch(tx, charges, at.0)?, 0u64)
     let left = int.saturating_sub(charged, budget_bytes)
     if left == 0 {
@@ -173,26 +175,15 @@ pub fn cut_pin_abandon(
     let ran = store.run(
         mut db,
         None,
-        (
-            (store.copy_env(c.tables.cut_pins), store.copy_env(c.tables.cut_charges)),
-            (clone(staged.tenant), clone(staged.key)),
-            staged.generation,
-        ),
-        fn(
-            mut tx: store.Tx,
-            e: (
-                (store.Table[(Bytes, Bytes), CutPin], store.Table[Bytes, u64]),
-                (Bytes, Bytes),
-                u64,
-            ),
-        ) -> Result[bool, store.Error] {
-            let Some(row) = store.fetch(tx, e.0.0, e.1)? else {
+        (store.copy_env(c.tables), (clone(staged.tenant), clone(staged.key)), staged.generation),
+        fn(mut tx: store.Tx, e: (ControlTables, (Bytes, Bytes), u64)) -> Result[bool, store.Error] {
+            let Some(row) = store.fetch(tx, e.0.cut_pins, e.1)? else {
                 return Ok(false)
             }
             if row.generation != e.2 || row.state != Staging {
                 return Ok(false)
             }
-            cut_pin_drop(mut tx, e.0.0, e.0.1, clone(e.1), row.budget_bytes)?
+            cut_pin_drop(mut tx, e.0, e.2, clone(e.1), row.budget_bytes)?
             Ok(true)
         },
     )
@@ -216,6 +207,8 @@ pub type CutCopy {
     place: u64,
     request: Inline[u8, 16],
     walk: store.CutWalk,
+    directory: Bytes,
+    rows: u64,
     names: List[String]
 }
 
@@ -289,6 +282,8 @@ pub fn cut_stage_begin(
             staged: clone(staged),
             place,
             request,
+            directory: list.new(),
+            rows: 0,
             walk: store.cut_walk(id, take pool, budget_bytes, CUT_STAGE_MAX_OBJECTS),
             names: list.new(),
         ),
@@ -423,6 +418,7 @@ fn cut_outcome_put(mut c: Control, nonce: Inline[u8, 16], why: platform.operator
 // generation's directory. False once the chain is read.
 fn cut_copy_step(
     mut c: Control,
+    mut db: store.Db,
     mut flight: CutCopy,
     fleet: Bytes,
 ) -> Result[bool, CutRefusal] waits {
@@ -436,8 +432,12 @@ fn cut_copy_step(
         s3.deadline_after_ms(client, HEAD_OP_MS),
     )
     return_turn_client(mut c, take client)
-    let Some(store.CutObject(name, raw)) = next ?=> cut_copy_refusal else {
+    let Some(store.CutObject(name, raw, leaf)) = next ?=> cut_copy_refusal else {
         return Ok(false)
+    }
+    if let Some((start, end)) = leaf {
+        let rows = list.slice(raw, start, end)
+        flight.rows += append_cut_leaf(c, mut db, flight.staged, mut flight.directory, rows)?
     }
     let Some(take held) = cut_dir_client(mut c, fleet, flight.staged) else {
         return Error(CutStorage)
@@ -487,7 +487,7 @@ pub fn cut_stage_pump(
     let mut steps = 0u64
     while steps < CUT_STAGE_STEP_OBJECTS limit CUT_STAGE_STEP_OBJECTS {
         steps += 1
-        match cut_copy_step(mut c, mut flight, fleet) {
+        match cut_copy_step(mut c, mut db, mut flight, fleet) {
             Ok(true) => (),
             Ok(false) => {
                 ended = Some(cut_pin_flip(
@@ -496,6 +496,8 @@ pub fn cut_stage_pump(
                     fleet,
                     flight.staged,
                     flight.names,
+                    flight.directory,
+                    flight.rows,
                     host.wall_ms(clock),
                 ))
                 break

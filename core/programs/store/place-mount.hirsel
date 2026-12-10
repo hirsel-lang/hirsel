@@ -11,9 +11,7 @@
 /// An open read-only mount of a Bucket Place at one resolved retained boundary.
 pub opaque type PlaceMount: send {
     point: RestorePoint,
-    opener: s3.Opener,
-    // The source's admitted pack home (§5.3).
-    home: pager.PackHome,
+    openers: pager.PackOpeners,
     op_ms: u64,
     serving: bool,
     base: pages.HistoryRef,
@@ -87,7 +85,7 @@ pub fn place_mount_reader(mount: PlaceMount, pin_bytes: u64) -> Result[Reader, E
     let input = read.ReaderInput(store: id, opened: 0, pin_bytes)
     let witness: Option[read.PlaceMountWitness] = if mount.serving {
         Some(read.PlaceMountWitness(
-            opener: s3.share_opener(mount.opener),
+            opener: s3.share_opener(mount.openers.place),
             op_ms: mount.op_ms,
             store: id,
             base: mount.base,
@@ -99,8 +97,8 @@ pub fn place_mount_reader(mount: PlaceMount, pin_bytes: u64) -> Result[Reader, E
         failure_result_from_rep(read.open_direct_object_reader(
             input,
             pager.PackReach(
-                opener: s3.share_opener(mount.opener),
-                home: clone(mount.home),
+                opener: s3.share_opener(mount.openers.packs),
+                home: clone(mount.openers.home),
                 own: id,
             ),
             mount.op_ms,
@@ -174,8 +172,7 @@ fn boundary_is_before(a: places.CutBoundary, b: places.CutBoundary) -> bool {
 
 fn capture_mounted_branch(
     point: RestorePoint,
-    opener: s3.Opener,
-    home: pager.PackHome,
+    openers: pager.PackOpeners,
     op_ms: u64,
     serving: bool,
     base: pages.HistoryRef,
@@ -196,8 +193,7 @@ fn capture_mounted_branch(
     let bases = failure_result_from_rep(manifest.capture_tail_bases(replay.state.pins))?
     Ok(PlaceMount(
         point,
-        opener: s3.share_opener(opener),
-        home: clone(home),
+        openers: pager.share_pack_openers(openers),
         op_ms,
         serving,
         base,
@@ -214,7 +210,7 @@ fn open_place_base_replay(
     plan: PlaceBasePlan,
     direct_floor: u64,
     op_ms: u64,
-) -> Result[pager.JournalReplay, PlaceMissingError] waits {
+) -> Result[(pager.JournalReplay, history.HistoryLocator), PlaceMissingError] waits {
     let locator = history.history_locator_at(
         mut place,
         plan.head.store,
@@ -250,14 +246,15 @@ fn open_place_base_replay(
         ?=> place_from_failure
     replay.immutable = true
     replay.next_node = order.max(replay.next_node, direct_floor)
-    Ok(take replay)
+    Ok((take replay, take locator))
 }
 
 fn place_mount_apply_entry_targets(
     domain: core.Cell[u64],
+    materialize_direct: bool,
     mut place: s3.Client,
-    opener: s3.Opener,
-    home: pager.PackHome,
+    openers: pager.PackOpeners,
+    locator: history.HistoryLocator,
     op_ms: u64,
     serving: bool,
     base: pages.HistoryRef,
@@ -289,8 +286,7 @@ fn place_mount_apply_entry_targets(
             early_out = Some(
                 capture_mounted_branch(
                     early_point,
-                    opener,
-                    home,
+                    openers,
                     op_ms,
                     serving,
                     base,
@@ -309,8 +305,7 @@ fn place_mount_apply_entry_targets(
                 late_out = Some(
                     capture_mounted_branch(
                         lp,
-                        opener,
-                        home,
+                        openers,
                         op_ms,
                         serving,
                         base,
@@ -344,9 +339,10 @@ fn place_mount_apply_entry_targets(
                 },
             )
                 ?=> place_from_error
-            let secured = capture_object_event(
+            let mut secured = capture_object_event(
                 mut place,
                 "",
+                Some(view locator),
                 store_key_to_rep(id),
                 raw[29],
                 unit.epoch,
@@ -356,6 +352,9 @@ fn place_mount_apply_entry_targets(
                 mut replay,
             )
                 ?=> place_from_error
+            if materialize_direct {
+                materialize_cut_direct(key, mut secured, replay) ?=> place_from_error
+            }
             journal_apply(key, mut replay, take secured) ?=> place_from_error
             replay.uncovered = int.saturating_add(replay.uncovered, current.end - at)
             frames += 1
@@ -375,8 +374,7 @@ fn place_mount_apply_entry_targets(
             early_out = Some(
                 capture_mounted_branch(
                     early_point,
-                    opener,
-                    home,
+                    openers,
                     op_ms,
                     serving,
                     base,
@@ -395,8 +393,7 @@ fn place_mount_apply_entry_targets(
                 late_out = Some(
                     capture_mounted_branch(
                         lp,
-                        opener,
-                        home,
+                        openers,
                         op_ms,
                         serving,
                         base,
@@ -429,8 +426,7 @@ fn load_place_mount_replay(
     serving: bool,
     op_ms: u64,
 ) -> Result[(PlaceMount, Option[PlaceMount]), PlaceMissingError] waits {
-    let opener = s3.opener(place)
-    let home = clone(first_plan.home)
+    let openers = pager.pack_openers(mut place, clone(first_plan.home))
     let id = first_plan.store
     let base = first_plan.base.entry
     let base_manifest_digest = first_plan.base_manifest.manifest_body_digest
@@ -453,15 +449,18 @@ fn load_place_mount_replay(
     let mut floor = 0u64
     // Unbounded: restarts only when `capture_object_event` discovers a higher direct stamp.
     loop forever {
-        let mut replay = open_place_base_replay(mut place, first_plan, floor, op_ms)?
+        let (
+            take initial,
+            take locator,
+        ) = open_place_base_replay(mut place, first_plan, floor, op_ms)?
+        let mut replay = take initial
         let mut early_out: Option[PlaceMount] = None
         let mut late_out: Option[PlaceMount] = None
         if early_point.token.boundary.frame_end == 0 {
             early_out = Some(
                 capture_mounted_branch(
                     early_point,
-                    opener,
-                    home,
+                    openers,
                     op_ms,
                     serving,
                     base,
@@ -476,8 +475,7 @@ fn load_place_mount_replay(
                 late_out = Some(
                     capture_mounted_branch(
                         lp,
-                        opener,
-                        home,
+                        openers,
                         op_ms,
                         serving,
                         base,
@@ -497,9 +495,10 @@ fn load_place_mount_replay(
             }
             match place_mount_apply_entry_targets(
                 domain,
+                false,
                 mut place,
-                opener,
-                home,
+                openers,
+                locator,
                 op_ms,
                 serving,
                 base,
@@ -803,7 +802,7 @@ pub fn open_place_mount(
     match source {
         Place(mut ps) => open_serving_place_mount(mut ps, target),
         RetiredPlace(mut rps) => open_retired_place_mount(mut rps, target),
-        StampedBackup(_) => Error(Store(Unsupported(1))),
+        Cut(_) | StampedBackup(_) => Error(Store(Unsupported(1))),
         Backup(_, _, _) => Error(Store(Unsupported(1))),
     }
 }
@@ -818,7 +817,7 @@ pub fn open_place_mount_pair(
     match source {
         Place(mut ps) => open_serving_place_mount_pair(mut ps, from, to),
         RetiredPlace(mut rps) => open_retired_place_mount_pair(mut rps, from, to),
-        StampedBackup(_) => Error(Store(Unsupported(1))),
+        Cut(_) | StampedBackup(_) => Error(Store(Unsupported(1))),
         Backup(_, _, _) => Error(Store(Unsupported(1))),
     }
 }

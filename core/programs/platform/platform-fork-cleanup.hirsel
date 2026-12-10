@@ -1,10 +1,13 @@
 // Scratch remains charged until the launcher drains the issuer and founder.
 // A withdrawn, pinned Directory birth also carries the class retirement decision.
+type CleanupIssuer: codec + key + send =
+    Directory(launcher.Child, store.StoreId)
+    | Bucket(Option[launcher.Child])
+
 type ForkCleanup: codec + send {
     tenant: String,
-    source: launcher.Child,
+    issuer: CleanupIssuer,
     target: launcher.Group,
-    expected: store.StoreId,
     capture: u64,
     reseal: u64,
     fenced: bool,
@@ -20,9 +23,8 @@ fn queue_fork_cleanup(
 ) -> Result[(), Refused] {
     let debt = ForkCleanup(
         tenant: string.from(work.tenant),
-        source: clone(work.source),
+        issuer: Directory(clone(work.source), work.expected),
         target: clone(work.target),
-        expected: work.expected,
         capture: work.capture,
         reseal: work.reseal,
         fenced: false,
@@ -31,6 +33,40 @@ fn queue_fork_cleanup(
     st(store.put(mut tx, t.fork_cleanup, tag, take debt))?
     let _ = st(store.delete(mut tx, t.directory_forks, tag))?
     Ok(())
+}
+
+// A cut plan can own scratch even when its parent is gone. Keep its charge
+// until the launcher has excluded every worker and removed this attempt.
+fn queue_bucket_cleanup(
+    mut tx: store.Tx,
+    t: Tables,
+    tag: Bytes,
+    job: ForkJob,
+) -> Result[bool, Refused] {
+    let reader = st(store.fetch(tx, t.bucket_readers, tag))?
+    if option.is_none(reader) {
+        let Some(source) = st(store.fetch(tx, t.bucket_fork_sources, tag))? else {
+            return Ok(false)
+        }
+        let CutOpened(..) = view source.origin else {
+            return Ok(false)
+        }
+    }
+    st(store.put(
+        mut tx,
+        t.fork_cleanup,
+        tag,
+        ForkCleanup(
+            tenant: string.from(job.handoff.grant.tenant),
+            issuer: Bucket(take reader),
+            target: group_of(job.handoff.destination, job.incarnation),
+            capture: job.capture_bytes,
+            reseal: job.reseal_bytes,
+            fenced: true,
+            discard_destination: false,
+        ),
+    ))?
+    Ok(true)
 }
 
 // The terminal receipt belongs to the handoff. Cleanup proceeds even if the
@@ -59,22 +95,28 @@ fn refuse_directory_fork(
 
 fn fork_cleanup_request(work: ForkCleanup, tag: Bytes, generation: u64) -> launcher.Request {
     let a = launcher.Attempt(hi: list.word_le(tag, 0), lo: list.word_le(tag, 8))
-    ReapFork(
-        clone(work.source),
-        clone(work.target),
-        a,
-        generation,
-        work.expected.hi,
-        work.expected.lo,
-        work.fenced,
-        work.discard_destination,
-    )
+    match view work.issuer {
+        Directory(
+            holder,
+            expected,
+        ) => ReapFork(
+            clone(holder),
+            clone(work.target),
+            a,
+            generation,
+            expected.hi,
+            expected.lo,
+            work.fenced,
+            work.discard_destination,
+        ),
+        Bucket(holder) => DrainForkReader(clone(holder), clone(work.target), a, generation),
+    }
 }
 
 fn next_fork_cleanup(
     h: Host,
     after: Option[Bytes],
-) -> Result[Option[(Bytes, ForkCleanup, bool)], Refused] waits {
+) -> Result[Option[(Bytes, ForkCleanup)], Refused] waits {
     let reader = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
     let first: store.Bound[Bytes] = match after {
@@ -85,8 +127,7 @@ fn next_fork_cleanup(
     let Some((tag, work)) = st(store.next(reader, mut scan))? else {
         return Ok(None)
     }
-    let bucket = option.is_some(st(store.get(reader, snap, h.t.bucket_readers, tag))?)
-    Ok(Some((take tag, take work, bucket)))
+    Ok(Some((take tag, take work)))
 }
 
 // One outstanding attempt is enough to fill the launcher's Directory worker.
@@ -96,16 +137,8 @@ fn schedule_fork_cleanup(mut h: Host, mut out: List[launcher.Request]) waits {
         return
     }
     match next_fork_cleanup(h, h.scheduler.fork_after) {
-        Ok(Some((take tag, work, bucket))) => {
-            if bucket {
-                let a = launcher.Attempt(hi: list.word_le(tag, 0), lo: list.word_le(tag, 8))
-                list.push(
-                    mut out,
-                    DrainForkReader(clone(work.source), clone(work.target), a, h.node.incarnation),
-                )
-            } else {
-                list.push(mut out, fork_cleanup_request(work, tag, h.node.incarnation))
-            }
+        Ok(Some((take tag, work))) => {
+            list.push(mut out, fork_cleanup_request(work, tag, h.node.incarnation))
             h.scheduler.fork_after = Some(take tag)
         },
         Ok(None) => {
@@ -134,9 +167,7 @@ fn capture_fenced(
             let Some(take found) = st(store.fetch(tx, e.0.fork_cleanup, e.2))? else {
                 return Ok(None)
             }
-            if found.source != e.1
-                || found.expected != e.3
-                || option.is_some(st(store.fetch(tx, e.0.bucket_readers, e.2))?) {
+            if found.issuer != Directory(clone(e.1), e.3) {
                 return Ok(None)
             }
             let mut work = take found
@@ -154,7 +185,7 @@ fn capture_fenced(
 
 fn fork_reaped(
     mut h: Host,
-    source: launcher.Child,
+    source: Option[launcher.Child],
     target: launcher.Group,
     attempt: launcher.Attempt,
     generation: u64,
@@ -176,7 +207,11 @@ fn fork_reaped(
             let Some(work) = st(store.fetch(tx, t.fork_cleanup, e.3))? else {
                 return Ok(())
             }
-            if work.source != e.1 || work.target != e.2 {
+            let holder = match view work.issuer {
+                Directory(child, _) => Some(clone(child)),
+                Bucket(reader) => clone(reader),
+            }
+            if holder != e.1 || work.target != e.2 {
                 return Ok(())
             }
             let mut u = usage_of(tx, t, work.tenant)?

@@ -1,0 +1,283 @@
+fn stage_cut_foundation(
+    tasks: Tasks,
+    mut source: CutSource,
+    d: Dir,
+    clock: Clock,
+    opening: Opening,
+    plan: ForkRestorePlan,
+    pool: Option[String],
+    capture: u64,
+    mut room: u64,
+    verify: fn(Db) -> Result[RestoreRelease, Error] waits,
+) -> Result[(), DeployError] waits {
+    let point = plan.point
+    let CutReplay(
+        base,
+        loaded: take loaded,
+        locator: take locator,
+        replay: take replay,
+        next_pack,
+    ) = replay_staged_cut(mut source, point, pool, mut room)?
+    let opts = deploy_result(restore_plan(
+        SelectedOpening(clone(opening)),
+        point.token.parent,
+        loaded.manifest,
+    ))?
+    let (
+        take prepared,
+        _,
+        grant,
+    ) = deploy_result(prepare_recovered_object_state(
+        clock,
+        plan.child,
+        opts,
+        replay,
+        loaded.manifest.deferred_frees.stamp != 0,
+    ))?
+    let mut db = take prepared
+    catalog.restore_fence(mut db.schema, loaded.manifest.fence)
+    let home = history.locator_home(locator)
+    let openers = pager.pack_openers(mut source.staged, clone(home))
+    let owner = store_key_to_rep(point.token.parent)
+    let worker = if let Some(funding) = grant {
+        let link = deploy_result(failure_result_from_rep(object_writer.start_tiered_pager_link(
+            tasks,
+            owner,
+            base.epoch,
+            PagerBucket(
+                s3.share_opener(openers.place),
+                s3.share_opener(openers.packs),
+                source.op_ms,
+                None,
+            ),
+            clone(home),
+            clone(pages.holder_heads(db.holders)[0u64].roots.collections.paging),
+            funding,
+        )))?
+        Some(attach_tiered_pager(mut db, take link))
+    } else {
+        None
+    }
+    let release = verify(db)
+    pager.close_requests(mut db.pager)
+    if let Some(take running) = take worker {
+        let _ = task.join(take running)
+    }
+    let observed = deploy_result(take release)?
+    deploy_result(require_restore_release(
+        point,
+        observed.activation,
+        observed.binding,
+        observed.generation,
+    ))?
+    let origin = restore_origin_for(point, plan.attempt)
+    let child = store_key_to_rep(plan.child)
+    let direct: pager.DirectPages = DirectObjectPages(
+        pager.PackReach(opener: s3.share_opener(openers.packs), home: clone(home), own: owner),
+        source.op_ms,
+    )
+    let (take raw_manifest, take rows) = if point.token.boundary.frame_end == 0 {
+        let mut m = clone(loaded.manifest)
+        restore_genesis_manifest(mut m)
+        m.horizon = None
+        m.checkpoint_sig = None
+        m.sweep = manifest.SweepCursor(position: 0, epoch: 0, digest: 0)
+        m.origin = Some(origin)
+        m.next_pack = next_pack
+        let mut rows: List[
+            pages.PackRef,
+        ] = list.with_capacity(map.len(history.locator_rows(locator)))
+        for (_, row) in history.locator_rows(locator) {
+            list.push(mut rows, clone(row))
+        }
+        list.sort(
+            mut rows,
+            fn(a: pages.PackRef, b: pages.PackRef) -> Order {
+                order.compare(a.seq, b.seq)
+            },
+        )
+        let raw = deploy_result(failure_result_from_rep(manifest.disk_page_manifest_bytes(
+            child,
+            m,
+        )))?
+        (take raw, take rows)
+    } else {
+        write_cut_suffix(
+            db,
+            d,
+            direct,
+            child,
+            origin,
+            take loaded,
+            locator,
+            replay,
+            next_pack,
+            opts.pack_bytes,
+            capture,
+            room,
+        )?
+    }
+    restore_spend(mut room, list.len(raw_manifest))?
+    scratch_result(failure_result_from_rep(manifest.publish_page_manifest_bytes(d, raw_manifest)))?
+    restore_spend(mut room, list.len(rows) * history.LOCATE_PACK_ROW)?
+    let mut raw: Bytes = list.with_capacity(list.len(rows) * history.LOCATE_PACK_ROW)
+    history.history_encode_packs(mut raw, rows)
+    scratch_result(failure_result_from_rep(manifest.disk_write_synced(d, "LOCATE", raw)))
+}
+
+fn write_cut_suffix(
+    db: Db,
+    d: Dir,
+    direct: pager.DirectPages,
+    child: types.StoreKey,
+    origin: manifest.RestoreOrigin,
+    take loaded: manifest.LoadedPageStore,
+    locator: history.HistoryLocator,
+    replay: pager.JournalReplay,
+    first_pack: u64,
+    cap: u64,
+    capture: u64,
+    room: u64,
+) -> Result[(Bytes, List[pages.PackRef]), DeployError] waits {
+    let manifest.LoadedPageStore(
+        manifest: take image,
+        lists: take lists,
+        locations: take locations,
+        ..,
+    ) = take loaded
+    let installed = manifest.recovered_pack_disk(
+        image,
+        take locations,
+        take lists,
+        manifest.located_owners(image),
+        clone(replay.forked),
+    )
+    let mut input = cut_input(db, NoHolderChange)
+    input.origin = Some(origin)
+    let manifest.CutParticipants(
+        holders: take before,
+        roots: take initial,
+        branches: take branches,
+        heads,
+        ..,
+    ) = deploy_result(failure_result_from_rep(manifest.cut_participants(input)))?
+    let mut roots = take initial
+    let mut stamp = deploy_result(failure_result_from_rep(catalog.stamp_after(replay.next_node)))?
+    let owners = deploy_result(failure_result_from_rep(pager.fold_owners(
+        branches,
+        heads,
+        replay.forked,
+    )))?
+    let mut seen: Map[(u32, u64, u64), ()] = map.new()
+    let mut queue = manifest.no_cut_queue()
+    deploy_result(failure_result_from_rep(pager.queue_live_dropped(
+        replay.deferred_frees,
+        mut seen,
+        mut queue.added,
+    )))?
+    let folded = deploy_result(failure_result_from_rep(pager.fold_cut_roots(
+        scoped fn(tree: pages.PageTree) -> Result[pager.TieredPageSource, types.Failure] {
+            pager.direct_page_source(direct, tree)
+        },
+        mut roots,
+        branches,
+        owners,
+        None,
+        mut stamp,
+        mut seen,
+        mut queue.added,
+        mut queue.folded,
+    )))?
+    let resident = deploy_result(failure_result_from_rep(pager.resident_chunks(roots, installed)))?
+    let journal_holders = deploy_result(failure_result_from_rep(pager.journal_chunk_holders(
+        resident,
+        installed,
+        branches,
+    )))?
+    let staging = deploy_result(start_tiered_planner(
+        installed,
+        take roots,
+        None,
+        stamp,
+        first_pack,
+        cap,
+        folded,
+        false,
+        take queue,
+        pager.no_tiered_compaction(),
+        take journal_holders,
+        take resident,
+        map.new(),
+    ))?
+    let mut staged = deploy_result(finish_tiered_plan(installed, take staging))?
+    let held = deploy_result(failure_result_from_rep(pager.sealed_cut_holders(
+        take before,
+        staged,
+    )))?
+    let mut base = deploy_result(cut_page_base(installed, held, staged))?
+    let lineage = deploy_result(settle_planned_lineage(
+        installed,
+        input,
+        list.new(),
+        branches,
+        mut staged,
+        mut base.locations,
+    ))?
+    stamp = staged.stamp_end
+    let layout = deploy_result(plan_page_cut(
+        base,
+        held,
+        manifest.pack_lists(installed),
+        staged.queue,
+        lineage,
+        None,
+        staged.next_pack,
+        cap,
+        map.new(),
+        None,
+        map.new(),
+        mut stamp,
+    ))?
+    let mut available = capture
+    for pack in staged.packs {
+        restore_spend(mut available, pack.pack.payload_bytes)?
+    }
+    if !admit_pack_run(mut available, layout.blobs)
+        || !admit_pack_run(mut available, layout.data_pages)
+        || !admit_pack_run(mut available, layout.lists.run_packs) {
+        return Error(ForkPhysicalBytes)
+    }
+    let mut buffers = deploy_result(failure_result_from_rep(manifest.cut_output_buffers(
+        layout,
+        order.max(manifest.cut_manifest_size(input), pager.tiered_output_width(staged.packs)),
+        room,
+    )))?
+    let (
+        take final_layout,
+        take rows,
+    ) = scratch_result(failure_result_from_rep(object_writer.scratch_page_cut(
+        d,
+        child,
+        take layout,
+        staged.packs,
+        locator,
+        mut buffers,
+    )))?
+    let tiered_bytes = deploy_result(failure_result_from_rep(pager.cut_tiered_account(
+        staged.roots,
+    )))?
+    deploy_result(failure_result_from_rep(manifest.fill_cut_manifest(
+        mut buffers.out,
+        input,
+        staged.roots,
+        1,
+        1,
+        1,
+        final_layout,
+        stamp,
+        base.account,
+        tiered_bytes,
+        manifest.seal_page_manifest_file,
+    )))?
+    Ok((replace(mut buffers.out, list.new()), take rows))
+}

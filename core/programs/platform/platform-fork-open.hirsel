@@ -1,0 +1,149 @@
+// The durable result of Open selects the staged generation or the parent exactly once.
+fn opened_cut_names(names: List[String]) -> bool {
+    if list.len(names) == 0 || list.len(names) > 4096 {
+        return false
+    }
+    for i in 0 .. list.len(names) {
+        let name = view names[i]
+        if (i != 0 && names[i - 1] >= name)
+            || string.contains(name, "/")
+            || !(
+                string.starts_with(name, "e-")
+                    || string.starts_with(name, "m-")
+                    || string.starts_with(name, "l-")
+            ) {
+            return false
+        }
+    }
+    true
+}
+
+fn observe_cut_open(
+    mut tx: store.Tx,
+    e: (Tables, operator.CutFind, operator.CutPinState, Option[store.StoreId]),
+) -> Result[(), Refused] {
+    let (t, find, state, child) = view e
+    let tag = bytebuf.view_inline(find.nonce, 0, 16)
+    let Some(take work) = st(store.fetch(tx, t.bucket_fork_sources, tag))? else {
+        return Ok(())
+    }
+    let mut row = take work
+    {
+        let CutAsked(saved) = view row.origin else {
+            return Ok(())
+        }
+        let mut expected = clone(saved)
+        expected.incarnation = find.incarnation
+        if expected != find {
+            return Ok(())
+        }
+    }
+    let Some(job) = st(store.fetch(tx, t.fork_jobs, row.destination))? else {
+        return Ok(())
+    }
+    let reason = match view state {
+        Opened(o) => {
+            let line = st(store.fetch(tx, t.classes, row.class))? ?=> |_| Retiring
+            let point = view o.point
+            if o.generation == 0 || !opened_cut_names(o.names) {
+                b"\x11"
+            } else if store.restore_point_cut(point) != Some(find.cut)
+                || point.token.capture_attempt != ([0u8; 16])
+                || point.branch != 0
+                || point.token.boundary.source_kind != store.format.RESTORE_SOURCE_PLACE {
+                b"\x14"
+            } else if point.activation == 0 {
+                b"\x0e"
+            } else if let Error(
+                why,
+            ) = approved_fork_point(line, job.handoff.grant.template, point) {
+                match take why {
+                    Denied => b"\x0d",
+                    take exact => runner.fork_refused_reply(take exact),
+                }
+            } else {
+                let Some(id) = child else {
+                    return Error(Unknown)
+                }
+                row.origin = CutOpened(clone(find), clone(o))
+                row
+                    .pinned = Some(store.ForkRestorePlan(
+                    point: clone(point),
+                    child: id,
+                    attempt: find.nonce,
+                ))
+                st(store.put(mut tx, t.bucket_fork_sources, tag, take row))?
+                st(store.put(mut tx, t.bucket_founders, tag, opened_founder()))?
+                return Ok(())
+            }
+        },
+        Lapsed | Absent => {
+            let lapsed = state == Lapsed
+            row.origin = ParentPending(clone(find), lapsed)
+            st(store.put(mut tx, t.bucket_fork_sources, tag, clone(row)))?
+            return settle_cut_parent(mut tx, t, tag, row, job, find, lapsed)
+        },
+        Refused(Missing) => b"\x0d",
+        Refused(Past) => b"\x0f\x00",
+        Refused(Future) => b"\x0f\x01",
+        Refused(Budget) => b"\x16",
+        Refused(Damaged) => b"\x11",
+        Refused(Unsupported) => b"\x12",
+        Refused(Storage) | Pending | Pinned(..) => return Ok(()),
+    }
+    row.refusal = Some(take reason)
+    save_bucket_source(mut tx, t, tag, row)
+}
+
+// Once Fleet has answered, lack of capacity can delay a reseal. A retry stays
+// on the selected parent path even if a new pin appears in the meantime.
+fn settle_cut_parent(
+    mut tx: store.Tx,
+    t: Tables,
+    tag: Bytes,
+    row: BucketForkSource,
+    job: ForkJob,
+    find: operator.CutFind,
+    lapsed: bool,
+) -> Result[(), Refused] {
+    let mut active = clone(job)
+    let identity = fork_parent_identity(tx, t, row.class, job.handoff)
+    let reason = match identity {
+        Ok(parent) => {
+            let tenant = view job.handoff.grant.tenant
+            let limits = quota_of(tx, t, tenant)? ?=> |_| Busy(0u64)
+            let budget = limits.fork ?=> |_| Busy(0u64)
+            let mut u = usage_of(tx, t, tenant)?
+            if u.fork_reseal_bytes > budget.reseal_bytes
+                || budget.job_reseal_bytes > budget.reseal_bytes - u.fork_reseal_bytes {
+                return Ok(())
+            }
+            active.source = Some(parent)
+            active.reseal_bytes = budget.job_reseal_bytes
+            match queue_fork_source(mut tx, t, row.class, active, find.node, find.fleet, lapsed) {
+                Ok(()) => {
+                    u.fork_reseal_bytes += budget.job_reseal_bytes
+                    st(store.put(mut tx, t.usage, tenant, take u))?
+                    return st(store.put(mut tx, t.fork_jobs, row.destination, take active))
+                },
+                Error(Unknown) => if lapsed {
+                    b"\x15"
+                } else {
+                    b"\x0d"
+                },
+                Error(Missing(_)) => b"\x0e",
+                Error(take why) => return Error(take why),
+            }
+        },
+        Error(Unknown) => if lapsed {
+            b"\x15"
+        } else {
+            b"\x0d"
+        },
+        Error(Missing(_)) => b"\x0e",
+        Error(take why) => return Error(take why),
+    }
+    let mut failed = clone(row)
+    failed.refusal = Some(take reason)
+    save_bucket_source(mut tx, t, tag, failed)
+}

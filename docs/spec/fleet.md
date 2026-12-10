@@ -546,8 +546,10 @@ window:
 An external Fleet starts on its bucket. Before starting the founder, set
 [`fleet.bucket.*`](../operator-settings.md#fleet-bucket-endpoint) and install the
 `fleet_control_write` and `fleet_bucket` credentials in the host's sealed vault.
-Give the controller its own S3 principal for `PREFIX/control/*`. Limit the worker writer
-to `PREFIX/place/*` and to reading and creating objects under `PREFIX/code/*` (FLT-6).
+Give the controller its own S3 principal for `PREFIX/control/*`. The worker writes under `PREFIX/place/*`, and reads and creates objects under
+`PREFIX/code/*` and `PREFIX/packs/<fleet_tag>/*` (FLT-6). On `PREFIX/cuts/<fleet_tag>/*`
+its sole permission is `s3:GetObject`. The journal helper uses it to read staged objects
+for a cut plan. The worker has no Put, Delete or List permission under this prefix.
 The controller's pack-pool GC also needs `PREFIX/packs/<fleet_tag>/*` and
 `PREFIX/cuts/<fleet_tag>/*` for listing, deleting and aborting uploads, and its cut stager
 reads and creates objects under `PREFIX/cuts/<fleet_tag>/*`: it copies a pinned cut there byte
@@ -1050,8 +1052,9 @@ post-send stall.
 
   | Principal | Link grants (roots computed by the helper) | Never |
   |---|---|---|
-  | Point reader and founder plan (`place == 0`) | `place` link, `B place/<Psrc>/`: any key → `Fetch`, `FetchRange`, `FetchChanged`, `Head`. `code` link, `B code/objects/`: the assembly closure's named keys only → the same four | Listing, any write, delete, `EraseVersion`, other Places, the stream root, scratch, `fleet@1`, `certs@1` |
-  | Founder found (`place == Pchild`) | `B place/<Pchild>/`: any key → `ListObjects`, `ListUploads`; the planned keys → `Fetch`, `FetchRange`, `FetchChanged`, `Head`, `PutConditional`, `PutIf`, `Upload`, `Part`, `CompleteConditional`, `Abort` | Unconditional `Put` or `Complete`, `Erase`, `EraseVersion`, the parent, code, the stream root, any other Place |
+  | Point reader and live-parent founder plan | `place` link, `B place/<Psrc>/`: any key → `Fetch`, `FetchRange`, `FetchChanged`, `Head`. On the custody pool root, any key → the same four. `code` link, `B code/objects/`: the assembly closure's named keys only → the same four | Listing, any write, delete, `EraseVersion`, other Places, the stream root, scratch, `fleet@1`, `certs@1` |
+  | Pinned-cut plan (`CutPlan`, `place == 0`) | `place` link, `B cuts/<fleet_tag>/<own tenant_tag>/<cut_key>/<generation>/`: named staged leaves only → `Fetch`, `FetchRange`, `FetchChanged`, `Head`; custody pool root: any key → the same four. `code` link: named assembly closure → the same four | Any write, delete or list, including `S3ListUploads`; parent Place, other cuts, generations or tenants |
+  | Founder found (`place == Pchild`) | `B place/<Pchild>/`: any key → `ListObjects`, `ListUploads`; the planned keys → `Fetch`, `FetchRange`, `FetchChanged`, `Head`, `PutConditional`, `PutIf`, `Upload`, `Part`, `CompleteConditional`, `Abort`. On the custody pool root, only the planned pack keys admit reads and create-only writes | Unconditional `Put` or `Complete`, `Erase`, `EraseVersion`, the parent, code, the stream root, any other Place |
 
   A worker launch carries the bucket coordinates and its fork links in set 3 and never
   `SEAT_CRED`, `SEAT_CRED_MATERIAL`, `BUCKET_READER` or `Net`; a launch carrying both a
@@ -1722,7 +1725,7 @@ lookup even when a genesis CLAIM batch outlives the first child's PlaceOpened.
 
 **Fork links.** A class fork's point reader and Bucket founder reach the bucket through
 the same helper, on `journal_fork_links` (STORE-SPEC §12.11.12). The sequence is:
-1. The Catalog dispatches `ReadForkPoint` or `FoundBucketFork`.
+1. The Catalog dispatches `ReadForkPoint`, `FoundBucketFork` or `FoundCutFork`.
 2. The launcher answers `ForkLinkOffered(transfer, attempt, generation, place, closure)`.
    It makes one socket pair per link (`place`, plus `code` for a read or plan), passes the
    helper ends under a fresh transfer number on the descriptor-transfer channel and holds
@@ -1731,6 +1734,10 @@ the same helper, on `journal_fork_links` (STORE-SPEC §12.11.12). The sequence i
    found.
 3. The helper asks `Next`. The Catalog answers `ServeFork(transfer, terms)` with the role
    and its names in parts of at most one frame each, acknowledged by `ForkPart`.
+   For `CutPlan`, every part carries the same pool root and cut-generation root. The
+   Catalog derives the latter from its Fleet seed, custody tag, cut key and signed
+   generation. It supplies the staged names from the signed `Opened` reply. The helper
+   checks the exact directory layout and its own custody tag before serving either link (C2).
 4. The helper answers `ForkServed` or `ForkUnserved(reason)`.
 5. The Catalog sends `ForkLinkDecision(transfer, attempt, generation, refusal)`. `None`
    starts the worker with the coordinates and its links alone; any other decision closes
@@ -2220,7 +2227,26 @@ Fleet time is one monotonic clock for the whole Fleet, dating `HORIZON` records 
 
 Every Fleet Bucket Place has an immutable **scope** fixed on its Place row at Placement and carried unchanged across moves: `Group(group, incarnation)` for a root group's own Place, or `Class(hub group, hub incarnation, class, class incarnation)` for a class child. A root group with `pitr_days` may declare Place classes because each class has its own scope and a restore reads one Place. A Directory group never has a horizon and refuses `pitr_days`; a standalone Directory Store, opened by an operator or tool outside the Fleet, is likewise outside the horizon protocol.
 
-A class fork resolves a live source through its creating Catalog. The Catalog signs the Fleet key, link node and incarnation, child group and birth, allocation attempt, class scope, expected StoreId, restore attempt and job generation. The controller derives the Place number from the original allocation and checks its requesting node, signed class seat, current registration, removal state, immutable scope and observed StoreId in one snapshot. A matching live source returns the settled holder node, its incarnation and the observed head epoch. An open move or unsettled holder makes the lookup retryable. Every authenticated reply binds the full query in a separate Fleet signing domain. This reply locates the holder for the settle barrier. The worker reads it only over a `Read` fork link (FLT-10 "Fork links"). A retired Place remains readable only through operator restore.
+A class fork resolves a live source through its creating Catalog. The Catalog signs the Fleet key, link node and incarnation, child group and birth, allocation attempt, class scope, expected StoreId, restore attempt and job generation. The controller derives the Place number from the original allocation and checks its requesting node, signed class seat, current registration, removal state, immutable scope and observed StoreId in one snapshot. A matching live source returns the settled holder node, its incarnation and the observed head epoch. An open move or unsettled holder makes the lookup retryable. Every authenticated reply binds the full query in a separate Fleet signing domain. This reply locates the holder for the settle barrier. The worker reads it only over a `Read` fork link (FLT-10 "Fork links"). A fork naming a cut first asks Fleet to open its scoped pin. A live pin supplies the
+staged generation even after the parent retires. If the pin has lapsed or is absent,
+an eligible live parent supplies the ordinary fork point. With no eligible parent,
+a lapsed pin returns `CutExpired` (0x15) and an absent pin returns `SourceMissing`
+(0x0d). A different Room partition or template cannot open the pin.
+
+At Stage, Fleet records the canonical base LOCATE rows in generation-scoped chunks.
+A directory under SHA-256 authenticates each chunk by its final sequence, row count
+and digest. Reserve verifies the live pin and acquires its index reference in the
+transaction that installs the hold. A lapse at reservation returns `ForkCutLapsed`
+and withdraws the candidate number. A hold keeps the index through renewal and seating.
+Retained removal releases it. GC collects the index after its last pin or hold.
+
+Once Found publishes and its write link drains, Fleet inspects the child's published
+head, retained base rows and own objects. It runs the Store graph and Cold-edge checks
+and Runner reads the release and Describe from the same snapshot. Aggregate byte,
+request, work and elapsed-time limits admit this inspection. Fleet persists the result
+against the reservation, plan, index and exact genesis. Signed finish verifies that
+receipt, rechecks the head, own objects and retained rows, and reads zero inherited
+packs. Replaying a committed finish returns the recorded order after first claim.
 
 - **The table.** `fleet.horizon_revisions[(scope, revision)] = { days, committed_at_ms, request, signature }` in the control Store holds every decided revision for a scope, kept while any Place of that scope is not yet `Removed`. `fleet.horizon_requests[(scope, request)] = n` records each deploy request's outcome, a decision or a no-op, as the revision prefix `1..=n` it returned.
 - **The decision (obligation 1).** The deploy transaction that records a release compares the subject's `pitr_days` with the scope's newest revision. Equal days decide nothing; different days, or a first `pitr_days`, decide revision `newest + 1` (dropping `pitr_days` decides `days = 0`). Replay of the same `request` returns the prefix it returned first byte-equal, whatever was decided after it, so revisions for a scope are consecutive from 1. `committed_at_ms` `C` is `max(now, reserved_ms)`; if the controller's synchronized clock is unavailable, the decision is refused `TimeUnavailable`. The controller signs `HorizonPolicy { request, fleet, scope, revision, days, committed_at_ms }` under the Fleet assignment key in the same turn and answers `TimeUnavailable` for that scope on `HorizonTimes` until `now >= C` (obligation 2).

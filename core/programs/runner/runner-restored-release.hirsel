@@ -13,7 +13,7 @@ pub fn restored_release(db: store.Db) -> Result[store.RestoreRelease, store.Erro
     Ok(take release)
 }
 
-fn read_restored_release(
+pub fn read_restored_release(
     rd: store.Reader,
     snap: store.Snapshot,
 ) -> Result[(store.RestoreRelease, Bytes), store.Error] waits {
@@ -425,10 +425,14 @@ pub fn select_bucket_fork(
 // The Catalog's half of a Bucket founder dispatch. The launcher puts the source
 // checkpoint identity and the parent and code prefixes before it, and checks that
 // the attempt and generation in the first 24 bytes name its job.
+pub type FounderSource: codec + key + send = FromParent | FromCut(String)
+
 pub type BucketFounderJob: codec + send {
     attempt: Inline[u8, 16],
     generation: u64,
     plan: store.ForkRestorePlan,
+    source: FounderSource,
+    output: Option[store.CutOutput],
     resident: u64,
     capture: u64,
     reseal: u64,
@@ -444,6 +448,8 @@ pub type BucketFoundation: codec + send =
     | BucketFounded(store.Claim, Bytes)
     | BucketFoundationRefused(places.ForkRefused)
     | BucketWriteKeys(store.FounderKeys)
+    | CutWriteKeys(store.FounderKeys, store.CutOutput)
+    | CutPublished(store.Claim)
 
 fn bucket_founder_refusal(take error: store.DeployError) -> places.ForkRefused {
     match take error {
@@ -468,6 +474,11 @@ pub fn plan_bucket_founder(
     if let Error(take why) = require_fork_activation(plan.point) {
         return BucketFoundationRefused(bucket_founder_refusal(take why))
     }
+    let staged = if let Cut(_) = view source {
+        true
+    } else {
+        false
+    }
     match store.prepare_bucket_fork(
         tasks,
         Some(take source),
@@ -480,7 +491,48 @@ pub fn plan_bucket_founder(
         pool,
         verified_fork_release,
     ) {
-        Ok(take keys) => BucketWriteKeys(take keys),
+        Ok(store.FounderPlan(keys: take keys, cut: take output)) => match take output {
+            Some(take proof) => CutWriteKeys(take keys, take proof),
+            None => BucketWriteKeys(take keys),
+        },
+        Error(Expired) if staged => BucketFoundationRefused(CutExpired),
+        Error(ImportMalformed) if staged => BucketFoundationRefused(Damaged),
+        Error(take why) => BucketFoundationRefused(bucket_founder_refusal(take why)),
+    }
+}
+
+pub fn run_cut_founder(
+    tasks: Tasks,
+    mut dst: s3.Client,
+    names: store.RestoreNamespaces,
+    scratch: Dir,
+    clock: Clock,
+    random: Random,
+    opening: store.Opening,
+    job: BucketFounderJob,
+    op_ms: u64,
+) -> BucketFoundation waits {
+    let Some(output) = job.output else {
+        return BucketFoundationRefused(Denied)
+    }
+    if output.capture > job.capture || job.reseal != 0 {
+        return BucketFoundationRefused(Denied)
+    }
+    match store.found_cut_bucket(
+        tasks,
+        mut dst,
+        names,
+        scratch,
+        clock,
+        random,
+        opening,
+        job.plan,
+        output,
+        job.pool,
+        op_ms,
+    ) {
+        Ok(take pair) => CutPublished(take pair),
+        Error(Store(NotFound)) => ReadPinnedSource,
         Error(take why) => BucketFoundationRefused(bucket_founder_refusal(take why)),
     }
 }

@@ -242,3 +242,344 @@ fn test_cut_walk_reaches_the_pool_packs_of_its_cut(
     let _ = bucket_law_finish(take sim)
     Ok(())
 }
+
+/// A suffix DirectPut lives at the pack's writer-qualified pool key. Replay
+/// reads the selected GROUP even after a later transaction changes the table.
+@test
+fn test_pooled_cut_replays_direct_blob_at_its_home(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), DeployError] waits {
+    let fleet = b6_rfc8032_test2()
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(305178))
+    let base = deploy_result(pack_pool_base("", clone(fleet.pubkey)))?
+    let tag = deploy_result(pack_pool_tag(b6_checkpoint_verify(b6_rfc8032_test1())))?
+    let root = deploy_result(pack_pool_root(base, tag))?
+    let policies: List[
+        format.SignedHorizonPolicy,
+    ] = [b6_sign_policy(fleet, r, B6_SCOPE, 1, 2, B6_T0)]
+    let mut db = deploy_result(pool_place_open(sim, tasks, r, 10, "pA/", root, take policies))?
+    let mut schema = deploy_result(declare(db, Migrate))?
+    let files = deploy_result(declare_blobs(
+        mut schema,
+        "direct",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 4096, max: 8192),
+    ))?
+    let _ = deploy_result(seal(mut db, take schema))?
+    deploy_result(b6_offer_time(db, fleet, r, B6_T0 + B6_HOUR_MS))?
+    let upload = deploy_result(blob_law_begin(mut db, files))?
+    deploy_result(bucket_law_checkpoint(mut db))?
+    let mut at_base = deploy_result(pool_place_source(sim, tasks, 13, "pA/", Some(clone(root))))?
+    let Mounted(base_mount) = open_place_mount(mut at_base, Latest)? else {
+        fail("missing checkpoint")
+    }
+    let base_point = place_mount_point(base_mount)
+    assert(base_point.token.boundary.frame_end == 0)
+    drop(take base_mount)
+    drop(take at_base)
+    let value = deploy_result(blob_law_append(mut db, files, upload, 0, 2, 4096))?
+    let v = version(snapshot(db))
+    let _ = deploy_result(blob_law_attach(mut db, files, 11, upload))?
+    deploy_result(bucket_law_checkpoint(mut db))?
+    let mut source = deploy_result(pool_place_source(sim, tasks, 12, "pA/", Some(clone(root))))?
+    let Mounted(take mount) = open_place_mount(mut source, Version(0, v))? else {
+        fail("pooled DirectPut did not mount")
+    }
+    let rd = deploy_result(place_mount_reader(mount, READER_PIN_MIN))?
+    deploy_result(blob_law_reads(
+        rd,
+        place_mount_snapshot(mount),
+        files,
+        value,
+        blob_law_widths(2, 4096, 0),
+    ))?
+    let point = place_mount_point(mount)
+    drop(take rd)
+    drop(take mount)
+    deploy_result(close(take db))?
+    let Place(PlaceSource(place: take original, code: take code, ..)) = take source else {
+        fail("expected Place")
+    }
+    let id = option.unwrap(restore_point_cut(point))
+    let mut origin = take original
+    let mut staged = deploy_result(stream_service_client(sim, tasks, 14, "staged/", "us-east-1"))?
+    let mut walk = cut_walk(id, clone(root), 1u64 << 24, 4096)
+    loop limit 4097 {
+        let Some(
+            CutObject(name: take key, raw: take raw, ..),
+        ) = cut_walk_next(mut walk, mut origin, s3.deadline_after_ms(origin, DF_OP_MS))
+            ?=> |_| Store(Foreign) else {
+            break
+        }
+        let (
+            stored,
+            _,
+        ) = s3.store(mut staged, key, take raw, s3.deadline_after_ms(staged, DF_OP_MS))
+        let _ = stored ?=> |e| Store(Remote(e))
+    }
+    erase_law_bucket_prefix(mut origin)?
+    drop(take origin)
+    let mut cut = CutSource(
+        staged: take staged,
+        code: take code,
+        pool: clone(root),
+        checkpoint: b6_checkpoint_verify(b6_rfc8032_test1()),
+        op_ms: DF_OP_MS,
+    )
+    let mut room = 1u64 << 28
+    let base_plan = ForkRestorePlan(
+        point: clone(base_point),
+        child: deploy_result(fork_restore_identity(r, base_point.token.parent))?,
+        attempt: [19; 16],
+    )
+    check_checkpoint_inventory(d, tasks, c, r, sim, mut cut, base_plan, root, room)?
+    let folded = replay_staged_cut(mut cut, point, Some(clone(root)), mut room)?
+    assert(folded.replay.state.tips[0u64].head == v)
+    let openers = pager.pack_openers(mut cut.staged, Pool(clone(root)))
+    let target = deploy_result(capture_mounted_branch(
+        point,
+        openers,
+        DF_OP_MS,
+        false,
+        folded.base,
+        point.base_manifest_digest,
+        folded.replay,
+    ))?
+    let verified = deploy_result(place_mount_reader(target, READER_PIN_MIN))?
+    deploy_result(blob_law_reads(
+        verified,
+        place_mount_snapshot(target),
+        files,
+        value,
+        blob_law_widths(2, 4096, 0),
+    ))?
+    drop(take verified)
+    drop(take target)
+    drop(take folded)
+    let child = deploy_result(fork_restore_identity(r, point.token.parent))?
+    let plan = ForkRestorePlan(point, child, attempt: [23; 16])
+    let mut overrun_room = room
+    let Error(
+        ForkPhysicalBytes,
+    ) = stage_cut_foundation(
+        tasks,
+        mut cut,
+        disk_test_directory(d),
+        c,
+        b6_restore_opening(),
+        plan,
+        Some(clone(root)),
+        0,
+        mut overrun_room,
+        plain_restore_release,
+    ) else {
+        fail("a suffix with new pack bytes exceeded zero capture")
+    }
+    let output = disk_test_directory(d)
+    stage_cut_foundation(
+        tasks,
+        mut cut,
+        output,
+        c,
+        b6_restore_opening(),
+        plan,
+        Some(clone(root)),
+        1u64 << 24,
+        mut room,
+        plain_restore_release,
+    )?
+    let (writer, image) = deploy_result(read_page_manifest_file(output))?
+    assert(writer == child && image.branches[0u64].version == v)
+    let raw = deploy_result(failure_result_from_rep(manifest.disk_read_file(
+        output,
+        "LOCATE",
+        room,
+    )))?
+    let mut own = 0u64
+    let mut own_bytes = 0u64
+    for n in 0 .. list.len(raw) / history.LOCATE_PACK_ROW {
+        let row = history.history_locate_pack(raw, n * history.LOCATE_PACK_ROW)
+        if row.writer == store_key_to_rep(child) {
+            own += 1
+            own_bytes += row.len
+            let local = deploy_result(failure_result_from_rep(manifest.paged_pack_path(row.seq)))?
+            let pack = deploy_result(failure_result_from_rep(manifest.disk_read_file(
+                output,
+                local,
+                row.len,
+            )))?
+            assert(std.check.xxh3(pack, 0, list.len(pack)) == row.digest)
+        }
+        assert(row.seq < image.next_pack)
+    }
+    assert(own >= 2)
+    let scratch = disk_test_directory(d)
+    let planned = prepare_bucket_fork(
+        tasks,
+        Some(Cut(take cut)),
+        scratch,
+        c,
+        r,
+        b6_restore_opening(),
+        plan,
+        ForkRestoreBytes(capture: 1u64 << 24, reseal: 0),
+        Some(clone(root)),
+        plain_restore_release,
+    )?
+    let Some(proof) = planned.cut else {
+        fail("missing cut plan")
+    }
+    assert(proof.capture == own_bytes && list.len(planned.keys.pool) == own)
+    let mut dst = deploy_result(stream_service_client(sim, tasks, 17, "child/", "us-east-1"))?
+    let names = RestoreNamespaces(source_place: None, host_stream: None)
+    let receipt = found_cut_bucket(
+        tasks,
+        mut dst,
+        names,
+        scratch,
+        c,
+        r,
+        b6_restore_opening(),
+        plan,
+        proof,
+        Some(clone(root)),
+        DF_OP_MS,
+    )?
+    let again = found_cut_bucket(
+        tasks,
+        mut dst,
+        names,
+        disk_test_directory(d),
+        c,
+        r,
+        b6_restore_opening(),
+        plan,
+        proof,
+        Some(clone(root)),
+        DF_OP_MS,
+    )?
+    assert(again == receipt)
+    drop(take dst)
+    let client = deploy_result(stream_service_client(sim, tasks, 19, "child/", "us-east-1"))?
+    let signed = with_checkpoint_signer(
+        object_authority(take client, "bucket", DF_OP_MS),
+        b6_checkpoint_sign(b6_rfc8032_test1()),
+    )
+    let auth = deploy_result(with_pack_pool(take signed, root))?
+    let mut settings = bucket_law_options(false)
+    settings.group_bytes = 65536
+    settings.group_commits = 1
+    let mut claim = bucket_law_adopt_auth()
+    claim.expect = Some(clone(receipt))
+    settings.claim_auth = Some(take claim)
+    let mut readback = open_authority_funded(tasks, take auth, sim.time, r, settings)
+        ?=> |why| Store(clone(why.error))
+    let child_files = deploy_result(fork_law_direct_files(readback))?
+    deploy_result(blob_law_reads(
+        deploy_result(reader(readback))?,
+        snapshot(readback),
+        child_files,
+        value,
+        blob_law_widths(2, 4096, 0),
+    ))?
+    deploy_result(close(take readback))?
+    let _ = s3.bucket.finish(take sim)
+    Ok(())
+}
+
+// Publish an internally consistent MARK whose sorted rows are all exact base
+// members but omit one reachable pack. The real pre-seat reader rejects it.
+fn check_checkpoint_inventory(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    sim: s3.bucket.Bucket,
+    mut cut: CutSource,
+    plan: ForkRestorePlan,
+    root: String,
+    room: u64,
+) -> Result[(), DeployError] waits {
+    let scratch = disk_test_directory(d)
+    let name = restore_work_name(restore_origin_for(plan.point, plan.attempt))?
+    result.unwrap(host.mkdir(scratch, name))
+    let work = result.unwrap(host.open_dir(scratch, name))
+    let mut remaining = room
+    stage_cut_foundation(
+        tasks,
+        mut cut,
+        work,
+        c,
+        b6_restore_opening(),
+        plan,
+        Some(clone(root)),
+        0,
+        mut remaining,
+        plain_restore_release,
+    )?
+    let receipt = fork_restore_receipt(plan)?
+    let all = deploy_result(failure_result_from_rep(manifest.disk_read_file(work, "LOCATE", room)))?
+    let width = history.LOCATE_PACK_ROW
+    assert(remaining < room && list.len(all) >= width)
+    let sealed = bucket_founder_keys((work, receipt, Some(clone(root)), true, 0, room))?
+    assert(option.unwrap(sealed.cut).capture == 0 && list.len(sealed.keys.pool) == 0)
+    // Keep only a suffix of the actual base rows, with all bytes unchanged.
+    let subset = clone(list.slice(all, width, list.len(all)))
+    deploy_result(failure_result_from_rep(manifest.disk_write_synced(work, "LOCATE", subset)))?
+    let incomplete = bucket_founder_keys((work, receipt, Some(clone(root)), true, 0, room))?
+    let proof = option.unwrap(incomplete.cut)
+    let mut dst = deploy_result(stream_service_client(sim, tasks, 18, "omitted/", "us-east-1"))?
+    let _ = found_cut_bucket(
+        tasks,
+        mut dst,
+        RestoreNamespaces(source_place: None, host_stream: None),
+        scratch,
+        c,
+        r,
+        b6_restore_opening(),
+        plan,
+        proof,
+        Some(clone(root)),
+        DF_OP_MS,
+    )?
+    let mut walked = false
+    let inspected = observe_cut_genesis(
+        mut dst,
+        plan,
+        proof,
+        root,
+        DF_OP_MS,
+        None,
+        None,
+        scoped fn(rows: Bytes) -> Result[bool, Error] waits {
+            Ok(rows == subset)
+        },
+        admit_restore_read,
+        scoped fn(
+            mut client: s3.Client,
+            locator: history.HistoryLocator,
+            take m: manifest.PageManifest,
+            path: String,
+        ) -> Result[(), Error] waits {
+            walked = true
+            let _ = validate_foundation_graph(
+                mut client,
+                locator,
+                EachRequest(DF_OP_MS),
+                store_key_to_rep(plan.child),
+                path,
+                take m,
+                admit_restore_read,
+            )?
+            Ok(())
+        },
+    )
+    assert(walked)
+    if let Ok(_) = inspected {
+        fail("inspection admitted an omitted reachable base pack")
+    }
+    Ok(())
+}

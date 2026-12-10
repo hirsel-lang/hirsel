@@ -56,8 +56,8 @@ fn declare_streams(
     store.finish(mut d, take table)
 }
 
-// The ordinary incumbent or an open move can authorize a stream, as can the private
-// restored order that seats a founded fork before its first open.
+// Whether the controller ever assigned `entry`'s Place to its node incarnation at `granted`:
+// the restored fork order, the serving incumbent, or an open move's destination.
 fn stream_assigned(
     tx: store.Tx,
     control: ControlTables,
@@ -66,17 +66,14 @@ fn stream_assigned(
     granted: u64,
 ) -> Result[bool, store.Error] {
     let Some(row) = store.fetch(tx, control.places, entry.place)? else {
+        // A finished private fork has no public Place row on its first wake.
+        // Its restored order commits the exact journal stream it may open.
+        let Some((order, _)) = store.fetch(tx, control.fork_orders, entry.place)? else {
+            return Ok(false)
+        }
         return Ok(
-            match store.fetch(tx, control.fork_orders, entry.place)? {
-                Some((body, _)) => {
-                    let seat = view body.reservation
-                    seat.node == entry.node
-                        && seat.incarnation == entry.incarnation
-                        && seat.generation == granted
-                        && seat.stream.0 == entry.root
-                },
-                None => false,
-            },
+            order.reservation.generation == granted
+                && fork_stream_entry(order.reservation) == entry,
         )
     }
     let k = view row.kernel
@@ -187,7 +184,7 @@ fn pin_pool(
         }
         return Ok(None)
     }
-    if let Some(q) = store.fetch(tx, control.fork_holds, place)? {
+    if let Some(ForkHold(reservation: q, ..)) = store.fetch(tx, control.fork_holds, place)? {
         if platform.operator.pool_shape(q.pool) && q.pool == offered {
             return Ok(Some(clone(q.pool)))
         }
@@ -277,7 +274,16 @@ pub fn stream_message(
     incarnation: u64,
     data: Bytes,
 ) -> Result[(), MoveError] waits {
+    let clock = host_links.wall_clock(hub)
     let decoded = stream_frame(mut d.frames, from, incarnation, data)
+    if let Some(InspectFork(body, sig)) = decoded {
+        if let Some(
+            take reply,
+        ) = inspect_fork(mut c, d, mut db, hub, from, incarnation, body, sig, clock)? {
+            send_stream(mut hub, from, take reply)
+        }
+        return Ok(())
+    }
     if let Some(FinishFork(body, sig)) = decoded {
         if let Some(
             take reply,
@@ -295,7 +301,9 @@ pub fn stream_message(
         return Ok(())
     }
     if let Some(ReserveForkWant(q, sig)) = decoded {
-        if let Some(take reply) = reserve_fork(mut c, d, mut db, hub, from, incarnation, q, sig)? {
+        if let Some(
+            take reply,
+        ) = reserve_fork(mut c, d, mut db, hub, from, incarnation, q, sig, clock)? {
             send_stream(mut hub, from, take reply)
         }
         return Ok(())
@@ -702,7 +710,7 @@ pub fn record_removal(
     let order = store.get(reader, snap, orders.orders, place) ?=> |_| Storage
     let reservation = store.get(reader, snap, control.fork_holds, place) ?=> |_| Storage
     let mut highest = match reservation {
-        Some(q) => q.generation,
+        Some(q) => q.reservation.generation,
         None => 0u64
     }
     if let Some(row) = active {
@@ -739,7 +747,7 @@ pub fn record_removal(
     }
     let pool: Option[Bytes] = match (view active, view reservation) {
         (Some(row), _) => clone(row.pool),
-        (None, Some(q)) => Some(clone(q.pool)),
+        (None, Some(q)) => Some(clone(q.reservation.pool)),
         (None, None) => None,
     }
     let record = Removal(generation, phase, retirement: None, retained: None, pool: take pool)
@@ -1228,7 +1236,7 @@ fn record_erase_order(
     let last = match store.get(reader, snap, d.tables.orders, place) ?=> |_| Storage {
         Some(sent) => clone(sent.order),
         None => {
-            let Some(q) = view reservation else {
+            let Some(ForkHold(reservation: q, ..)) = view reservation else {
                 return Ok(None)
             }
             Order(
@@ -1272,7 +1280,7 @@ fn record_erase_order(
         Option[store.format.SignedRetirement],
     ) = match current {
         Ok(take seen) => {
-            if let Some(q) = view reservation {
+            if let Some(ForkHold(reservation: q, ..)) = view reservation {
                 if seen.store != q.child || seen.binding != bytebuf.view_inline(q.binding, 0, 32) {
                     return Ok(None)
                 }
@@ -1281,7 +1289,7 @@ fn record_erase_order(
                 c,
                 d,
                 match reservation {
-                    Some(q) => clone(q.scope),
+                    Some(q) => clone(q.reservation.scope),
                     None => place_scope(active)
                 },
                 seen,
@@ -1477,7 +1485,7 @@ fn refresh_erase_predecessor(
     }
     let scope = match store.get(reader, store.snapshot(db), c.tables.fork_holds, place)
         ?=> |_| Storage {
-        Some(q) => {
+        Some(ForkHold(reservation: q, ..)) => {
             if seen.store != q.child || seen.binding != bytebuf.view_inline(q.binding, 0, 32) {
                 return Ok(Some(clone(prior)))
             }

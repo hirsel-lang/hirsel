@@ -14,6 +14,7 @@ import re
 import struct
 import sys
 import tempfile
+import time
 
 from deploy_e2e_golden_manifest import SECRET_NAME, render_stack_manifest
 from deploy_e2e_golden_path import (
@@ -146,11 +147,12 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
         else:
             for root in submitted["result"]["roots"]:
                 approve_creation(hirsel, env, root)
-        def diag():
+        def diag(group=None):
             parts = []
             for label, cmd in [
                 ("hub", ("status", "--group", "hub", "--json")),
                 ("sidecar", ("status", "--group", "sidecar", "--json")),
+                *([(group, ("status", "--group", group, "--json"))] if group else []),
                 ("host", ("host", "show", "--json")),
                 *((f"op {root['operation']}", ("op", "get", root["operation"], "--json"))
                   for root in submitted["result"]["roots"]),
@@ -159,11 +161,12 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
                     parts.append(f"{label}: {json.dumps(run_json(hirsel, env, *cmd))}")
                 except Exception as exc:
                     parts.append(f"{label}: <{exc}>")
-            try:
-                logs, _ = run_cli(hirsel, env, "logs", "--group", "hub", "--json")
-                parts.append("hub logs:\n" + "\n".join(logs.splitlines()[-8:]))
-            except AssertionError as exc:
-                parts.append(f"hub logs: <{exc}>")
+            for name in dict.fromkeys(["hub", group] if group else ["hub"]):
+                try:
+                    logs, _ = run_cli(hirsel, env, "logs", "--group", name, "--json")
+                    parts.append(f"{name} logs:\n" + "\n".join(logs.splitlines()[-8:]))
+                except AssertionError as exc:
+                    parts.append(f"{name} logs: <{exc}>")
             if bucket is not None:
                 parts.append(f"simulator denials: {bucket.denied[-12:]}")
                 place_replies = [row for row in bucket.writer_responses if "/place/" in row[1]]
@@ -190,8 +193,9 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
 
         def service(reach):
             path = re.search(r"(/place/[^/]+)/hirsel$", reach["base"]).group(1)
-            wait_ready(addr, prefix=path, on_fail=diag)
-            return f"ws://{addr}{path}/hirsel", path.rsplit("/", 1)[-1]
+            group = path.rsplit("/", 1)[-1]
+            wait_ready(addr, prefix=path, on_fail=lambda: diag(group))
+            return f"ws://{addr}{path}/hirsel", group
 
         def write(url, value):
             assert ws_call(hirsel, env, module, url, "main/write_kv", json.dumps(["key", value])) == f"item-v1:{value}"
@@ -248,9 +252,17 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
                 projected = []
                 for row in rows:
                     value = row["value"]
-                    fields = ("destination", "holder", "issued", "refusal", "place", "failed")
+                    fields = ("destination", "refusal", "place", "failed", "role")
                     kept = {key: value[key] for key in fields if key in value}
-                    for key in ("settled", "pinned", "keys", "founded", "seat", "order"):
+                    if "IssuedNumber" in value:
+                        reservation, proof = value["IssuedNumber"]
+                        kept.update(place=reservation["place"], held=proof is not None)
+                    if "Parent" in value.get("origin", {}):
+                        holder, _lapsed = value["origin"]["Parent"]
+                        kept.update(holder=holder["holder"], issued=holder["issued"],
+                                    settled=holder["settled"] is not None)
+                    for key in ("settled", "pinned", "pin", "answer", "keys", "published",
+                                "inspection", "founded", "seat", "order"):
                         if key in value:
                             kept[key] = value[key] is not None
                     projected.append(kept)
@@ -266,7 +278,9 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
 
         def fork_stages():
             tables = ("fork_jobs", "bucket_fork_sources", "bucket_founders", "fork_numbers", "bucket_fork_readers")
-            return {**{table: fork_rows(table) for table in tables}, "observations": observations}
+            status = run_json(hirsel, env, "status", "--group", parent_group, "--json")["result"]
+            return {**{table: fork_rows(table) for table in tables}, "observations": observations,
+                    "parent_health": status["health"], "parent_generation": status["generation"]}
 
         if recorded:
             blobs_dir = state / "bucket/blobs"
@@ -332,10 +346,40 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
         assert read(child) == "before"
         write(child, "child-only")
         assert read(parent) == "parent-only"
+        if backing == "fleet_bucket":
+            deadline = str(int(time.time() * 1000) + 600000)
+
+            def pinned_cut():
+                reply = route("pin", Parent="source", Until=deadline)
+                if reply.get("status") == "busy":
+                    return False
+                assert reply.get("cut"), reply
+                return reply["cut"]
+
+            try:
+                pinned = until("Promotable resolve did not pin the source", pinned_cut)
+            except AssertionError as err:
+                raise AssertionError(f"{err}; cut resolves: {fork_rows('cut_resolves')}\n{diag(parent_group)}") from err
         assert route("remove", Key="source") is True
         assert route("fork", **args) == {"status": "exists", "base": result["base"]}
         assert read(child) == "child-only"
         assert [row["key"] for row in http_json(f"{http}/children")] == ["dest"]
+        if backing == "fleet_bucket":
+            def fork_retired():
+                reply = route("fork", Key="from-cut", Parent="source", Cut=pinned)
+                if reply.get("status") == "busy":
+                    return False
+                assert reply.get("status") in ("created", "exists"), reply
+                return reply
+
+            try:
+                published = until("fork from the retired parent's cut did not publish", fork_retired)
+            except AssertionError as err:
+                tables = ("fork_jobs", "bucket_fork_sources", "fork_numbers", "bucket_founders")
+                rows = {table: fork_rows(table) for table in tables}
+                raise AssertionError(f"{err}; Catalog rows: {rows}\n{diag()}") from err
+            from_cut, _ = service(published)
+            assert read(from_cut) == "parent-only"
         if is_bucket:
             # Publication hands the founder's attempt-private scratch to the drain.
             until("founder scratch outlived publication",

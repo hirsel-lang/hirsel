@@ -1,0 +1,178 @@
+// One read-only S3 link carries the graph walk and Runner's reads. Even an
+// Opener obtained inside the pager uses this link. Bound each call before it
+// reaches the Bucket and count returned data across all calls on the snapshot.
+type InspectionReads: send {
+    calls: Inbox[s3.LinkCall],
+    upstream: Client[s3.LinkCall],
+    results: Inbox[s3.LinkReply],
+    replies: Client[s3.LinkReply],
+    clock: Clock,
+    deadline: u64,
+    limits: InspectionLimits,
+    monitor: s3.RequestMonitor
+}
+
+// A relayed read in the pinned S3 package can start five HTTP attempts.
+// Reserve their worst-case traffic before the call. The upstream lane count
+// releases unused attempts when the read completes.
+const S3_READ_ATTEMPTS: u64 = 5
+
+fn inspection_attempts(m: s3.RequestMonitor) -> u64 {
+    s3.request_counts(m, ObjectRequest(S3Fetch)).attempts
+        + s3.request_counts(m, ObjectRequest(S3FetchRange)).attempts
+        + s3.request_counts(m, ObjectRequest(S3Head)).attempts
+}
+
+fn serve_inspection_reads(take e: InspectionReads) -> bool waits {
+    let mut room = e.limits.bytes
+    let mut remaining = e.limits.requests
+    let until = At(e.clock, e.deadline)
+    loop {
+        let request = match conn.receive_until(e.calls, until) {
+            Ok(Call(take q)) => take q,
+            Error(Closed) => return true,
+            _ => return false,
+        }
+        let now = host.mono_ns(e.clock)
+        let per_attempt = request.room
+        if now >= e.deadline
+            || remaining < S3_READ_ATTEMPTS
+            || per_attempt > room / S3_READ_ATTEMPTS {
+            return false
+        }
+        let before = inspection_attempts(e.monitor)
+        let mut bounded = take request
+        bounded.wait_ns = order.min(bounded.wait_ns, e.deadline - now)
+        if let Error(_) = conn.send(e.upstream, Call(take bounded)) {
+            return false
+        }
+        loop {
+            let Ok(take reply) = conn.receive_until(e.results, until) else {
+                return false
+            }
+            let done = match view reply {
+                Data(part) => {
+                    let n = list.len(part)
+                    if n > room {
+                        return false
+                    }
+                    room -= n
+                    false
+                },
+                Done(_) => {
+                    let attempts = order.max(1u64, inspection_attempts(e.monitor) - before)
+                    if attempts > S3_READ_ATTEMPTS {
+                        return false
+                    }
+                    remaining -= attempts
+                    room -= (attempts - 1) * per_attempt
+                    true
+                },
+                _ => return false,
+            }
+            if let Error(_) = conn.send(e.replies, take reply) {
+                return false
+            }
+            if done {
+                break
+            }
+        }
+    }
+}
+
+fn metered_child_read[T](
+    take client: s3.Client,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    root: String,
+    limits: InspectionLimits,
+    deadline: u64,
+    read: scoped fn(mut s3.Client) -> Result[T, store.Error] waits,
+) -> (Option[s3.Client], Result[T, store.Error]) waits {
+    let loc = s3.bucket_config(client)
+    let facts = s3.LinkFacts(
+        endpoint: clone(loc.endpoint),
+        aws_region: clone(loc.aws_region),
+        bucket: clone(loc.bucket),
+        prefix: clone(loc.prefix),
+        simulated: s3.simulated(client),
+    )
+    let reads = s3.link_ops([S3Fetch, S3FetchRange, S3Head])
+    let terms = s3.LinkTerms(
+        grants: [
+            s3.LinkGrant(root: clone(loc.prefix), any: reads, named: 0, keys: list.new()),
+            s3.LinkGrant(root: string.from(root), any: reads, named: 0, keys: list.new()),
+        ],
+        pin_ns: 0,
+    )
+    let monitor = s3.request_monitor(client)
+    let Ok(take made) = s3.lane_pool(take client, tasks, 1, 0) else {
+        return (None, Error(Undecided))
+    }
+    let mut pool = take made
+    let result = run_inspection_link(
+        mut pool,
+        tasks,
+        clock,
+        random,
+        take facts,
+        take terms,
+        limits,
+        take monitor,
+        deadline,
+        read,
+    )
+    (Some(s3.finish_pool(take pool)), take result)
+}
+
+fn run_inspection_link[T](
+    mut pool: s3.LanePool,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    take facts: s3.LinkFacts,
+    take terms: s3.LinkTerms,
+    limits: InspectionLimits,
+    take monitor: s3.RequestMonitor,
+    deadline: u64,
+    read: scoped fn(mut s3.Client) -> Result[T, store.Error] waits,
+) -> Result[T, store.Error] waits {
+    let (to_meter, results) = s3.link_replies() ?=> Remote
+    let (_, upstream) = s3.serve_link(mut pool, take terms, take to_meter) ?=> Remote
+    let (replies, back) = s3.link_replies() ?=> Remote
+    let (
+        send,
+        calls,
+    ): (
+        Client[s3.LinkCall],
+        Inbox[s3.LinkCall],
+    ) = conn.new(2, bytes s3.LINK_RECORD_BYTES + s3.LINK_CHUNK_BYTES) ?=> |p| Full(Allocation(p))
+    let e = InspectionReads(
+        calls: take calls,
+        upstream: take upstream,
+        results: take results,
+        replies: take replies,
+        clock,
+        deadline,
+        limits,
+        monitor: take monitor,
+    )
+    let meter = task.try_spawn(tasks, bytes s3.LINK_SERVER_BYTES, take e, serve_inspection_reads)
+        ?=> |(p, _)| Full(Allocation(p))
+    let result = match s3.relayed(tasks, clock, random, Local(take send, take back), take facts) {
+        Ok(take linked) => {
+            let mut reader = take linked
+            read(mut reader)
+        },
+        Error(take why) => Error(Remote(take why)),
+    }
+    let accepted = task.join(take meter)
+    let Ok(true) = accepted else {
+        return Error(Limit(Value))
+    }
+    if host.mono_ns(clock) >= deadline {
+        return Error(Limit(Value))
+    }
+    take result
+}

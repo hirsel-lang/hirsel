@@ -17,50 +17,72 @@ type ForkOffer {
 type ForkPart {
     place: List[String],
     pool: List[String],
+    cut: List[String],
 }
 
 // What the rows make of an offer: serve these place names and pool names under this role
 // and pool root; refuse the fork before (false) or after (true) the pin; or drop the
 // transfer and let the dispatch retry.
 type ForkCheck =
-    Serve(journal_wire.ForkRole, List[String], List[String], Option[String], Inline[u8, 16])
+    Serve(
+        journal_wire.ForkRole,
+        List[String],
+        List[String],
+        Option[String],
+        Option[(String, List[String])],
+        Inline[u8, 16],
+    )
     | Deny(bool)
     | Drop
 
-// A `ServeFork` frame's fixed fields and its two name lists' lengths encode in under 72
-// bytes beside its pool root, which costs its length and 8; each name costs its length
+// A `ServeFork` frame's fixed fields and its three name list lengths encode in under 80
+// bytes beside its two optional roots, each charged its length plus 8; each name costs its length
 // and 4. Every part therefore fits one journal frame.
-const FORK_PART_BYTES: u64 = journal_wire.FRAME_BYTES - 72
+const FORK_PART_BYTES: u64 = journal_wire.FRAME_BYTES - 80
 
 fn fork_parts(
     names: List[String],
     pool_names: List[String],
     pool: Option[String],
+    cut: Option[(String, List[String])],
 ) -> Option[List[ForkPart]] {
     let fixed = match view pool {
         Some(root) => string.byte_len(root) + 8,
         None => 0,
     }
-    if fixed >= FORK_PART_BYTES {
+    let cut_fixed = match view cut {
+        Some((root, _)) => string.byte_len(root) + 8,
+        None => 0u64,
+    }
+    if fixed + cut_fixed >= FORK_PART_BYTES {
         return None
     }
-    let budget = FORK_PART_BYTES - fixed
+    let budget = FORK_PART_BYTES - fixed - cut_fixed
     let mut parts: List[ForkPart] = list.new()
-    let mut part = ForkPart(place: list.new(), pool: list.new())
+    let mut part = ForkPart(place: list.new(), pool: list.new(), cut: list.new())
     let mut size = 0u64
     for name in names {
-        if !fork_part_add(mut parts, mut part, mut size, budget, name, false) {
+        if !fork_part_add(mut parts, mut part, mut size, budget, name, PlaceKeys) {
             return None
         }
     }
     for name in pool_names {
-        if !fork_part_add(mut parts, mut part, mut size, budget, name, true) {
+        if !fork_part_add(mut parts, mut part, mut size, budget, name, PoolKeys) {
             return None
+        }
+    }
+    if let Some((_, leaves)) = view cut {
+        for name in leaves {
+            if !fork_part_add(mut parts, mut part, mut size, budget, name, CutKeys) {
+                return None
+            }
         }
     }
     list.push(mut parts, take part)
     Some(take parts)
 }
+
+type ForkKeySet = PlaceKeys | PoolKeys | CutKeys
 
 // Add one name to the open part, closing it first when the name would not fit; false when
 // no part could hold the name.
@@ -70,20 +92,23 @@ fn fork_part_add(
     mut size: u64,
     budget: u64,
     name: String,
-    pool: bool,
+    set: ForkKeySet,
 ) -> bool {
     let cost = string.byte_len(name) + 4
     if cost > budget {
         return false
     }
     if size + cost > budget {
-        list.push(mut parts, replace(mut part, ForkPart(place: list.new(), pool: list.new())))
+        list.push(
+            mut parts,
+            replace(mut part, ForkPart(place: list.new(), pool: list.new(), cut: list.new())),
+        )
         size = 0
     }
-    if pool {
-        list.push(mut part.pool, string.from(name))
-    } else {
-        list.push(mut part.place, string.from(name))
+    match set {
+        PlaceKeys => list.push(mut part.place, string.from(name)),
+        PoolKeys => list.push(mut part.pool, string.from(name)),
+        CutKeys => list.push(mut part.cut, string.from(name)),
     }
     size += cost
     true
@@ -164,7 +189,10 @@ fn fork_check(h: Host, offer: ForkOffer) -> Result[ForkCheck, Refused] waits {
         let Some(_) = bucket_selection(h, saved)? else {
             return Ok(Drop)
         }
-        let Some((source, _, _, _)) = saved.holder else {
+        let Parent(p, _) = view saved.origin else {
+            return Ok(Drop)
+        }
+        let Some((source, _, _, _)) = p.holder else {
             return Ok(Drop)
         }
         if offer.place != source || !reads {
@@ -176,14 +204,15 @@ fn fork_check(h: Host, offer: ForkOffer) -> Result[ForkCheck, Refused] waits {
             clone(offer.closure),
             take none,
             fork_pool(h),
-            saved.query.attempt,
+            None,
+            p.query.attempt,
         ))
     }
-    let Some(work) = founder_work(h, tag)? else {
+    let Some(work) = founder_work(h, tag, false)? else {
         return Ok(Drop)
     }
     let f = view work.founder
-    if option.is_some(f.founded) || option.is_some(f.failed) {
+    if option.is_some(f.published) || option.is_some(f.founded) || option.is_some(f.failed) {
         return Ok(Drop)
     }
     match view f.keys {
@@ -192,13 +221,31 @@ fn fork_check(h: Host, offer: ForkOffer) -> Result[ForkCheck, Refused] waits {
                 return Ok(Deny(true))
             }
             let none: List[String] = list.new()
-            Ok(Serve(
-                Plan(work.parent),
-                clone(offer.closure),
-                take none,
-                fork_pool(h),
-                saved.query.attempt,
-            ))
+            match (view work.origin, view saved.origin) {
+                (
+                    Holder(_, parent),
+                    Parent(p, _),
+                ) => Ok(Serve(
+                    Plan(parent),
+                    clone(offer.closure),
+                    take none,
+                    fork_pool(h),
+                    None,
+                    p.query.attempt,
+                )),
+                (
+                    Staged(root),
+                    CutOpened(find, opened),
+                ) => Ok(Serve(
+                    CutPlan,
+                    clone(offer.closure),
+                    take none,
+                    clone(work.pool),
+                    Some((string.from(root), clone(opened.names))),
+                    find.nonce,
+                )),
+                _ => Ok(Drop),
+            }
         },
         Some(keys) => {
             if f.pool != work.pool {
@@ -216,7 +263,8 @@ fn fork_check(h: Host, offer: ForkOffer) -> Result[ForkCheck, Refused] waits {
                 clone(keys.place),
                 clone(keys.pool),
                 clone(work.pool),
-                saved.query.attempt,
+                None,
+                (option.unwrap(clone(saved.pinned))).attempt,
             ))
         },
     }
@@ -315,12 +363,12 @@ fn serve_fork(mut h: Host, mut requests: List[launcher.Request]) -> journal_wire
         Error(_) => Drop,
     }
     match take check {
-        Serve(role, take names, take pool_names, take pool, attempt) => {
+        Serve(role, take names, take pool_names, take pool, take cut, attempt) => {
             let pinned = match role {
                 Read(_) => false,
                 _ => true,
             }
-            let Some(take parts) = fork_parts(names, pool_names, clone(pool)) else {
+            let Some(take parts) = fork_parts(names, pool_names, pool, cut) else {
                 end_fork_transfer(mut h, pinned, Some(Unsupported), "fork terms", mut requests)
                 return Idle
             }
@@ -333,6 +381,11 @@ fn serve_fork(mut h: Host, mut requests: List[launcher.Request]) -> journal_wire
                 generation: held.generation,
                 role,
                 pool: take pool,
+                cut: match take cut {
+                    Some((take root, _)) => Some(take root),
+                    None => None
+                },
+                cut_part: list.new(),
                 part: list.new(),
                 pool_part: list.new(),
                 last: false,
@@ -368,9 +421,10 @@ fn next_fork_part(mut h: Host, transfer: u64) -> journal_wire.Answer {
         return Idle
     }
     let mut next = take terms
-    let ForkPart(place: take place, pool: take pool) = list.remove(mut held.parts, 0)
+    let ForkPart(place: take place, pool: take pool, cut: take cut) = list.remove(mut held.parts, 0)
     next.part = take place
     next.pool_part = take pool
+    next.cut_part = take cut
     next.last = list.len(held.parts) == 0
     h.journal.fork = Some(take held)
     ServeFork(transfer, take next)

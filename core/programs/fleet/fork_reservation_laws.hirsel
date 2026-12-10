@@ -30,6 +30,30 @@ fn send_fork_reserve(
     }
 }
 
+// Keep one row from each full locator leaf. The complete base exceeds the
+// largest Store value while the held reference and the retained subset fit.
+fn stage_large_locator(mut cl: MoveCluster, at: live.CutGeneration) -> (Bytes, u64, Bytes) waits {
+    let width = store.history.LOCATE_PACK_ROW
+    let count = store.history.HISTORY_LOCATE_ROWS
+    let mut directory: Bytes = list.new()
+    let mut subset: Bytes = list.new()
+    let mut total = 0u64
+    while total * width <= store.VALUE_LIMIT {
+        let mut leaf: Bytes = list.with_capacity(count * width)
+        for i in 0 .. count {
+            list.put_word_le(mut leaf, 1u64)
+            list.put_word_le(mut leaf, 9u64)
+            list.put_word_le(mut leaf, total + i + 1)
+            list.put_word_le(mut leaf, 1u64)
+            list.put_word_le(mut leaf, 100u64)
+            list.put_word_le(mut leaf, i)
+        }
+        total += result.unwrap(live.append_cut_leaf(cl.control, mut cl.db, at, mut directory, leaf))
+        list.append(mut subset, list.slice(leaf, 0, width))
+    }
+    (take directory, total, take subset)
+}
+
 @test
 fn fleet_reserves_a_fork_before_issuing_any_order(
     network: Net,
@@ -37,10 +61,17 @@ fn fleet_reserves_a_fork_before_issuing_any_order(
     random: Random,
     tasks: Tasks,
 ) -> Result[(), ()] waits {
-    let mut cl = move_cluster(network, clock, random, tasks)
+    let db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 268435456u64, store.default_settings()),
+    ))
+    let mut cl = move_cluster_on(network, clock, random, tasks, PLACES, take db)
     let key = want_key(mut cl, random)
     let a = signed_want(key, random, "kid-a", KID_A, KID_A_PLACE)
-    let q = platform.operator.ForkReservation(
+    let mut q = platform.operator.ForkReservation(
+        cut: None,
         fleet: unhex(FLEET_PUBLIC),
         request: clone(a.request),
         place: a.place,
@@ -75,11 +106,112 @@ fn fleet_reserves_a_fork_before_issuing_any_order(
             0x5au8,
         ],
     )
+    let mut unpinned = clone(q)
+    unpinned
+        .cut = Some(platform.operator.ForkCut(
+        cut: option.unwrap(store.restore_point_cut(cut_point(9u8))),
+        generation: 1,
+        scope: [0u8; 32],
+    ))
+    assert(send_fork_reserve(mut cl, clock, random, key, unpinned) == ForkCutLapsed)
+    assert(held_count(cl) == 0 && issued_rows(cl, q.place) == (false, false))
+    let mut point = cut_point(9u8)
+    point.binding = q.binding
+    point.activation = 7
+    let now = host.wall_ms(clock)
+    let stage = result
+        .unwrap(live.cut_pin_stage(
+        cl.control,
+        mut cl.db,
+        q.pool,
+        point,
+        [9u8; 16],
+        1,
+        [0u8; 32],
+        1700,
+        store.VALUE_LIMIT * 2,
+        now + 600000,
+        now,
+    ))
+    let (directory, rows, subset) = stage_large_locator(mut cl, stage)
+    result
+        .unwrap(live.cut_pin_flip(
+        mut cl.control,
+        mut cl.db,
+        q.fleet,
+        stage,
+        [],
+        directory,
+        rows,
+        now,
+    ))
+    q
+        .cut = Some(platform.operator.ForkCut(
+        cut: option.unwrap(store.restore_point_cut(point)),
+        generation: stage.generation,
+        scope: [0u8; 32],
+    ))
+    let mut stale = clone(q)
+    if let Some(mut cut) = stale.cut {
+        cut.generation += 1
+    }
+    assert(send_fork_reserve(mut cl, clock, random, key, stale) == ForkCutLapsed)
+    let mut forged = clone(q)
+    forged.binding = [19u8; 32]
+    let mut sig: Bytes = list.with_capacity(64)
+    let _ = result
+        .unwrap(secret.sign(
+        key,
+        Ed25519,
+        random,
+        platform.operator.reserve_fork_message(forged),
+        mut sig,
+    ))
+    live.send_stream(mut cl.b.hub, 0, ReserveForkWant(take forged, take sig))
+    // The following request crosses the same authenticated FIFO. The rejected
+    // request must have written neither a hold nor a host request.
+    assert(send_fork_reserve(mut cl, clock, random, key, stale) == ForkCutLapsed)
+    assert(held_count(cl) == 0 && issued_rows(cl, q.place) == (false, false))
+    let body = store.ForkRestorePlan(point, child: q.child, attempt: q.attempt)
+    let codec: std.codec.Codec[store.ForkRestorePlan] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, body))
+    q.plan = std.sha256.hash(raw)
     assert(send_fork_reserve(mut cl, clock, random, key, q) == ForkHeld)
     assert(held_count(cl) == 1 && issued_rows(cl, q.place) == (false, true))
     reopen_controller(mut cl, random)
     cl.control.place_host_max = 1
     assert(send_fork_reserve(mut cl, clock, random, key, q) == ForkHeld)
+    let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, q.fleet, now + 600001))
+    let rd = result.unwrap(store.reader(cl.db))
+    let snap = store.snapshot(cl.db)
+    assert(option
+        .is_none(result
+        .unwrap(store.get(
+        rd,
+        snap,
+        cl.control.tables.cut_pins,
+        (clone(stage.tenant), clone(stage.key)),
+    ))))
+    let hold = option
+        .unwrap(result.unwrap(store.get(rd, snap, cl.control.tables.fork_holds, q.place)))
+    let PinnedBase(index) = view hold.evidence else {
+        fail("missing held locator")
+    }
+    let index_bytes = list.len(directory) + rows * store.history.LOCATE_PACK_ROW
+    let room = cell.new(index_bytes - 1)
+    let Error(
+        Limit(Value),
+    ) = live.cut_index_members(cl.db, cl.control.tables, index, subset, room) else {
+        fail("unfunded locator leaf read")
+    }
+    cell.set(room, index_bytes)
+    assert(result.unwrap(live.cut_index_members(cl.db, cl.control.tables, index, subset, room)))
+    assert(cell.get(room) == 0)
+    cell.set(room, index_bytes)
+    let mut changed = clone(subset)
+    changed[list.len(changed) - 1] ^= 1u8
+    assert(!result.unwrap(live.cut_index_members(cl.db, cl.control.tables, index, changed, room)))
     let mut other = clone(q)
     other.attempt = [42; 16]
     assert(send_fork_reserve(mut cl, clock, random, key, other) == ForkReserveRefused(Taken))
@@ -290,5 +422,34 @@ fn fleet_reserves_a_fork_before_issuing_any_order(
         }
         check_time(clock, replay_start, "abort replay after removal lost its receipt")
     }
+    let index_reader = result.unwrap(store.reader(cl.db))
+    assert(option
+        .is_some(result
+        .unwrap(store.get(
+        index_reader,
+        store.snapshot(cl.db),
+        cl.control.tables.cut_index_dirs,
+        stage.generation,
+    ))))
+    let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, q.fleet, now + 600001))
+    // Reaping releases one bounded batch per round.
+    let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, q.fleet, now + 600002))
+    let collected = store.snapshot(cl.db)
+    assert(option
+        .is_none(result
+        .unwrap(store.get(
+        index_reader,
+        collected,
+        cl.control.tables.cut_index_dirs,
+        stage.generation,
+    ))))
+    assert(option
+        .is_none(result
+        .unwrap(store.get(
+        index_reader,
+        collected,
+        cl.control.tables.cut_index_refs,
+        stage.generation,
+    ))))
     move_done(take cl)
 }

@@ -676,6 +676,12 @@ fn request_param(body: &[u8]) -> Option<Option<u64>> {
             field(&mut at)?;
             field(&mut at)?;
         }
+        // The Hub's private ResolveCut names its class tag, drop fence and encoded ask.
+        130 => {
+            field(&mut at)?;
+            field(&mut at)?;
+            field(&mut at)?;
+        }
         3 => {
             match body.get(at)? {
                 0 => at += 1,

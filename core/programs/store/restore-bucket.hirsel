@@ -40,6 +40,7 @@ fn restore_source_disjoint(
     names: RestoreNamespaces,
 ) -> Result[(), Error] {
     let source_buckets: Option[(s3.Bucket, s3.Bucket)] = match source {
+        Cut(c) => Some((s3.bucket_config(c.staged), s3.bucket_config(c.code))),
         StampedBackup(_) => None,
         Backup(_, _, _) => None,
         Place(ps) => Some((s3.bucket_config(ps.place), s3.bucket_config(ps.code))),
@@ -180,7 +181,10 @@ fn reserve_bucket_child(
 fn read_restore_bucket_head(
     mut dst: s3.Client,
     op_ms: u64,
-) -> Result[Option[(history.HistoryHead, Option[format.Attach], pager.PackHome)], Error] waits {
+) -> Result[
+    Option[(history.HistoryHead, Option[format.Attach], pager.PackHome, Inline[u8, 32])],
+    Error,
+] waits {
     let mut body = failure_result_from_rep(manifest.disk_read_buffer(history.HISTORY_HEAD_ROOM))?
     let fetching = s3.deadline_after_ms(dst, op_ms)
     match history.history_fetch_head(mut dst, mut body, fetching) {
@@ -194,7 +198,7 @@ fn read_restore_bucket_head(
         take attach,
     ) = failure_result_from_rep(history.history_decode_head_attach(body))?
     failure_result_from_rep(history.history_check_namespace(capture, dst))?
-    Ok(Some((capture.head, take attach, clone(capture.config.home))))
+    Ok(Some((capture.head, take attach, clone(capture.config.home), std.sha256.hash(body))))
 }
 
 fn admit_restore_read(_bytes: u64) -> Result[(), types.Failure] {
@@ -206,7 +210,7 @@ fn read_restore_bucket_checkpoint(
     head: history.HistoryHead,
     op_ms: u64,
     charge: scoped fn(u64) -> Result[(), types.Failure],
-) -> Result[(history.HistoryMark, Bytes, manifest.PageManifest), Error] waits {
+) -> Result[(history.HistoryMark, Bytes, manifest.PageManifest, Inline[u8, 32]), Error] waits {
     failure_result_from_rep(charge(restore_mark_workspace(head.checkpoint.len)))?
     let marking = s3.deadline_after_ms(dst, op_ms)
     let (
@@ -215,14 +219,22 @@ fn read_restore_bucket_checkpoint(
     ) = failure_result_from_rep(history.history_checkpoint(mut dst, head, marking))?
     failure_result_from_rep(charge(restore_manifest_workspace(mark.manifest.len)))?
     let reading = s3.deadline_after_ms(dst, op_ms)
-    let take m = failure_result_from_rep(history.history_read_manifest(
+    let name = failure_result_from_rep(history.history_read_key("m-", mark.manifest))?
+    let wire = failure_result_from_rep(history.history_read_object(
         mut dst,
+        name,
+        mark.manifest,
+        reading,
+    ))?
+    let digest = std.sha256.hash(wire)
+    let m = failure_result_from_rep(history.history_decode_manifest(
+        name,
         head.store,
         mark,
         head.checkpoint.seq,
-        reading,
+        take wire,
     ))?
-    Ok((take mark, take entry, take m))
+    Ok((take mark, take entry, take m, digest))
 }
 
 fn restore_bucket_published(
@@ -231,10 +243,15 @@ fn restore_bucket_published(
     exact_retry: bool,
     op_ms: u64,
 ) -> Result[Option[(StoreId, manifest.RestoreOrigin)], Error] waits {
-    let Some((head, _, _)) = read_restore_bucket_head(mut dst, op_ms)? else {
+    let Some((head, _, _, _)) = read_restore_bucket_head(mut dst, op_ms)? else {
         return Ok(None)
     }
-    let (_, _, take m) = read_restore_bucket_checkpoint(mut dst, head, op_ms, admit_restore_read)?
+    let (
+        _,
+        _,
+        take m,
+        _,
+    ) = read_restore_bucket_checkpoint(mut dst, head, op_ms, admit_restore_read)?
     let Some(saved) = m.origin else {
         return Error(Exists("head"))
     }
@@ -264,12 +281,13 @@ pub fn verify_restored_bucket(
     if s3.bucket_config(dst).prefix == "" {
         return Error(Missing("destination prefix"))
     }
-    let Some((head, attach, home)) = read_restore_bucket_head(mut dst, op_ms)? else {
+    let Some((head, attach, home, digest)) = read_restore_bucket_head(mut dst, op_ms)? else {
         return Error(NotFound)
     }
     verify_restored_bucket_head(
         mut dst,
         head,
+        digest,
         attach,
         home,
         fork_pack_home(take pool),
@@ -282,6 +300,7 @@ pub fn verify_restored_bucket(
 fn verify_restored_bucket_head(
     mut dst: s3.Client,
     head: history.HistoryHead,
+    digest: Inline[u8, 32],
     attach: Option[format.Attach],
     home: pager.PackHome,
     expected: pager.PackHome,
@@ -293,7 +312,7 @@ fn verify_restored_bucket_head(
         return Error(Foreign)
     }
     let _ = read_fork_foundation(mut dst, head, attach, home, receipt, op_ms, charge)?
-    confirm_fork_predecessor(mut dst, head, op_ms, charge)
+    confirm_fork_predecessor(mut dst, head, digest, op_ms, charge)
 }
 
 fn read_fork_foundation(
@@ -305,6 +324,23 @@ fn read_fork_foundation(
     op_ms: u64,
     charge: scoped fn(u64) -> Result[(), types.Failure],
 ) -> Result[(history.HistoryLocator, manifest.ValidatedPageManifest), Error] waits {
+    let (
+        take mark,
+        take entry,
+        take m,
+        _,
+    ) = read_fork_metadata(mut dst, head, attach, receipt, op_ms, charge)?
+    restore_read_bucket_graph(mut dst, head, mark, entry, take m, home, op_ms, charge)
+}
+
+fn read_fork_metadata(
+    mut dst: s3.Client,
+    head: history.HistoryHead,
+    attach: Option[format.Attach],
+    receipt: Restored,
+    op_ms: u64,
+    charge: scoped fn(u64) -> Result[(), types.Failure],
+) -> Result[(history.HistoryMark, Bytes, manifest.PageManifest, Inline[u8, 32]), Error] waits {
     if head.pair.epoch != 1
         || head.authority_kind != 1
         || head.entry.seq != 1
@@ -328,6 +364,7 @@ fn read_fork_foundation(
         take mark,
         take entry,
         take m,
+        digest,
     ) = read_restore_bucket_checkpoint(mut dst, head, op_ms, charge)?
     if !restore_same_origin(m, restore_origin_for(point, receipt.attempt)) {
         return Error(Foreign)
@@ -357,23 +394,21 @@ fn read_fork_foundation(
         || m.first_live != 1 {
         return Error(Foreign)
     }
-    restore_read_bucket_graph(mut dst, head, mark, entry, take m, home, op_ms, charge)
+    Ok((take mark, take entry, take m, digest))
 }
 
 fn confirm_fork_predecessor(
     mut dst: s3.Client,
     head: history.HistoryHead,
+    digest: Inline[u8, 32],
     op_ms: u64,
     charge: scoped fn(u64) -> Result[(), types.Failure],
 ) -> Result[Claim, Error] waits {
     failure_result_from_rep(charge(restore_head_workspace()))?
-    let Some((now, now_attach, _)) = read_restore_bucket_head(mut dst, op_ms)? else {
+    let Some((_, _, _, observed)) = read_restore_bucket_head(mut dst, op_ms)? else {
         return Error(Undecided)
     }
-    if fork_observation(now) != fork_observation(head)
-        || now.authority_kind != head.authority_kind
-        || option.is_some(now.origin)
-        || option.is_some(now_attach) {
+    if digest != observed {
         return Error(Undecided)
     }
     claim_from_pair(head.pair)
@@ -399,25 +434,44 @@ fn restore_read_bucket_graph(
         clone(home),
         charge,
     ))?
-    for (_, pack) in history.locator_rows(locator) {
-        failure_result_from_rep(charge(pack.len))?
-    }
-    // The pack scanner owns a fixed read window in addition to the admitted object bodies.
-    failure_result_from_rep(charge(65536))?
     let name = failure_result_from_rep(history.history_read_key("m-", mark.manifest))?
-    let validated = failure_result_from_rep(object_writer.validate_bucket_graph_admitted(
+    let validated = validate_foundation_graph(
         mut dst,
         locator,
         EachRequest(op_ms),
         head.store,
         name,
         take m,
+        charge,
+    )?
+    Ok((take locator, take validated))
+}
+
+fn validate_foundation_graph(
+    mut dst: s3.Client,
+    locator: history.HistoryLocator,
+    budget: history.RequestBudget,
+    id: types.StoreKey,
+    name: String,
+    take m: manifest.PageManifest,
+    charge: scoped fn(u64) -> Result[(), types.Failure],
+) -> Result[manifest.ValidatedPageManifest, Error] waits {
+    for (_, pack) in history.locator_rows(locator) {
+        failure_result_from_rep(charge(pack.len))?
+    }
+    failure_result_from_rep(charge(65536))?
+    failure_result_from_rep(object_writer.validate_bucket_graph_admitted(
+        mut dst,
+        locator,
+        budget,
+        id,
+        name,
+        take m,
         true,
         true,
         None,
         charge,
-    ))?
-    Ok((take locator, take validated))
+    ))
 }
 
 // Charge the remote graph and the largest in-flight upload/readback buffers
@@ -650,6 +704,7 @@ fn restore_emit_bucket(
         take mark,
         take entry,
         take checked,
+        _,
     ) = read_restore_bucket_checkpoint(mut dst, head, op_ms, charge)?
     let (
         take located,
@@ -689,6 +744,30 @@ fn restore_emit_bucket(
         },
         Error(take e) => return Error(take e),
     }
+    restore_publish_head(
+        mut dst,
+        head,
+        home,
+        level_name,
+        mut workspace,
+        origin,
+        child,
+        op_ms,
+        fenced,
+    )
+}
+
+fn restore_publish_head(
+    mut dst: s3.Client,
+    head: history.HistoryHead,
+    home: pager.PackHome,
+    level_name: String,
+    mut workspace: history.HistoryBuffers,
+    origin: manifest.RestoreOrigin,
+    child: StoreId,
+    op_ms: u64,
+    fenced: bool,
+) -> Result[(), Error] waits {
     let config = history.object_history_config(
         s3.bucket_config(dst),
         clone(home),

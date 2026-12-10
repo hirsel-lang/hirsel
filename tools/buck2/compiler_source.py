@@ -27,6 +27,8 @@ OPERATOR_WIRE = [
     "core/programs/platform/operator-cut-pin.hirsel",
     "core/core/places.hirsel",
     "core/programs/store/restore-plan.hirsel",
+    "core/programs/store/restore-cut-output.hirsel",
+    "core/programs/store/store-page-inventory.hirsel",
     "core/programs/runner/edge-policy-schema.hirsel",
 ]
 PRODUCT = "tools/toolchain-dist/product.hcfg"

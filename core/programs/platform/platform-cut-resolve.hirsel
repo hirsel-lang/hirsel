@@ -123,7 +123,7 @@ fn resolve_cut_asked(
             at: clone(ask.at),
             seed_digest: b"",
             requested_template: clone(approval.grant.template),
-            source: string.from(source),
+            source: Some(string.from(source)),
             attempt: runner.fork_attempt(name),
         ),
     )
@@ -153,6 +153,9 @@ fn resolve_cut_asked(
         ) -> Result[(Bytes, Option[(DirectoryFork, ForkJob)]), Refused] {
             let t = view e.0
             let w = view e.2
+            let Some(name) = view w.intent.source else {
+                return Error(Unknown)
+            }
             let g = view w.grant
             let Some(line) = st(store.fetch(tx, t.classes, e.1))? else {
                 return Error(Retiring)
@@ -196,11 +199,11 @@ fn resolve_cut_asked(
                     return Ok((place_unavailable(), None))
                 }
                 // A parent retired mid-selection leaves no query to observe.
-                let live = match st(store.fetch(tx, t.groups, w.intent.source))? {
-                    Some(
-                        s,
-                    ) => fork_source_eligible(s, e.1, w)
-                        && s.incarnation == open.job.source_incarnation,
+                let Some((incarnation, _)) = open.job.source else {
+                    return Error(Unknown)
+                }
+                let live = match st(store.fetch(tx, t.groups, name))? {
+                    Some(s) => fork_source_eligible(s, e.1, w) && s.incarnation == incarnation,
                     None => false,
                 }
                 if live {
@@ -213,7 +216,7 @@ fn resolve_cut_asked(
             if option.is_some(st(store.fetch(tx, t.fork_cleanup, nonce))?) {
                 return Ok((b"\x0a", None))
             }
-            let Some(source) = st(store.fetch(tx, t.groups, w.intent.source))? else {
+            let Some(source) = st(store.fetch(tx, t.groups, name))? else {
                 return Error(Unknown)
             }
             if !fork_source_eligible(source, e.1, w) {
@@ -232,7 +235,7 @@ fn resolve_cut_asked(
                 }
                 // A Bucket-backed home on a host with no Fleet has no selection leg.
                 if option.is_some(st(store.fetch(tx, t.standalone_buckets, source.incarnation))?)
-                    || option.is_some(st(store.fetch(tx, t.assignments, w.intent.source))?) {
+                    || option.is_some(st(store.fetch(tx, t.assignments, name))?) {
                     return Ok((b"\x12", None))
                 }
                 // Charge nothing until a live holder can take the capture.
@@ -258,24 +261,24 @@ fn resolve_cut_asked(
             let mut meta = meta_of(tx, t)?
             let job = ForkJob(
                 handoff: clone(w),
-                source_incarnation: source.incarnation,
-                source_store: store.StoreId(hi, lo),
+                source: Some((source.incarnation, store.StoreId(hi, lo))),
                 incarnation: meta.next_incarnation,
+                capture_limit: budget.job_capture_bytes,
                 capture_bytes: budget.job_capture_bytes,
                 reseal_bytes: 0,
                 refusal: None,
             )
             let mut started: Option[(DirectoryFork, ForkJob)] = None
             if let Some((node, key)) = view e.4 {
-                queue_fork_source(mut tx, t, e.1, job, node, key)?
+                queue_fork_source(mut tx, t, e.1, job, node, key, false)?
             }
             if let Some(gen) = serving {
                 let work = DirectoryFork(
                     tenant: string.from(g.tenant),
                     class: clone(e.1),
-                    source: child_of(w.intent.source, source.incarnation, gen),
+                    source: child_of(name, source.incarnation, gen),
                     target: group_of(w.destination, job.incarnation),
-                    expected: job.source_store,
+                    expected: store.StoreId(hi, lo),
                     capture: job.capture_bytes,
                     reseal: 0,
                     resident: place_planned_bytes(source),
@@ -360,7 +363,11 @@ fn save_bucket_source(
         }
         release_queued_fork(mut tx, t, work.destination)?
         let mut failed = take job
-        failed.refusal = Some(BeforePin(clone(why)))
+        let answer = match view work.origin {
+            Parent(_, true) if why == b"\x0d" => b"\x15",
+            _ => clone(why),
+        }
+        failed.refusal = Some(BeforePin(take answer))
         return st(store.put(mut tx, t.fork_jobs, work.destination, take failed))
     }
     st(store.put(mut tx, t.bucket_fork_sources, tag, clone(work)))
@@ -406,23 +413,7 @@ fn release_resolve_charges(mut tx: store.Tx, t: Tables, job: ForkJob) -> Result[
     if let Some(work) = st(store.fetch(tx, t.directory_forks, nonce))? {
         return queue_fork_cleanup(mut tx, t, nonce, work, false)
     }
-    if let Some(holder) = st(store.fetch(tx, t.bucket_readers, nonce))? {
-        st(store.put(
-            mut tx,
-            t.fork_cleanup,
-            nonce,
-            ForkCleanup(
-                tenant: string.from(tenant),
-                source: clone(holder),
-                target: group_of(job.handoff.destination, job.incarnation),
-                expected: job.source_store,
-                capture: job.capture_bytes,
-                reseal: job.reseal_bytes,
-                fenced: true,
-                discard_destination: false,
-            ),
-        ))?
-    } else {
+    if !queue_bucket_cleanup(mut tx, t, nonce, job)? {
         let mut u = usage_of(tx, t, tenant)?
         u.fork_workers -= 1
         u.fork_capture_bytes -= job.capture_bytes

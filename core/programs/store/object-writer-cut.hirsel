@@ -1,14 +1,10 @@
-fn upload_cut_pack(
-    mut client: s3.Client,
-    home: pager.PackHome,
+fn emit_cut_pack(
     id: types.StoreKey,
     epoch: u64,
     kind: u8,
     seq: u64,
     mut wire: Bytes,
-    fill: Option[View[pager.PagerPort]],
-    mut workspace: history.HistoryBuffers,
-    deadline: u64,
+    emit: scoped fn(pages.HistoryRef, Bytes) -> Result[(), types.Failure] waits,
 ) -> Result[pages.HistoryRef, types.Failure] waits {
     history.history_copy_header(
         mut wire,
@@ -17,46 +13,23 @@ fn upload_cut_pack(
         kind,
     )?
     let item = history.history_new_ref(seq, epoch, wire)
-    workspace.key = pager.own_pack_key(home, id, item)?
-    pager.at_pack_home(
-        mut client,
-        home,
-        scoped fn(mut c: s3.Client) -> Result[(), types.Failure] waits {
-            history.history_upload_pack(mut c, workspace.key, wire, mut workspace.compare, deadline)
-        },
-    )?
-    pager.pager_fill(fill, item, wire)
+    emit(item, wire)?
     Ok(item)
 }
 
 fn history_write_pack_run(
-    mut client: s3.Client,
-    home: pager.PackHome,
     id: types.StoreKey,
     epoch: u64,
     kind: u8,
-    fill: Option[View[pager.PagerPort]],
     pack_layout: manifest.PackRun,
     mut known: manifest.PageLocations,
     mut pack_objects: Map[u64, pages.HistoryRef],
     mut buffers: manifest.PackBuffers,
-    mut workspace: history.HistoryBuffers,
-    deadline: u64,
+    emit: scoped fn(pages.HistoryRef, Bytes) -> Result[(), types.Failure] waits,
 ) -> Result[(), types.Failure] waits {
     for pack in pack_layout.packs {
         manifest.encode_pack(id, pack_layout, pack, mut known, mut buffers.out)?
-        let item = upload_cut_pack(
-            mut client,
-            home,
-            id,
-            epoch,
-            kind,
-            pack.seq,
-            mut buffers.out,
-            fill,
-            mut workspace,
-            deadline,
-        )?
+        let item = emit_cut_pack(id, epoch, kind, pack.seq, mut buffers.out, emit)?
         map.insert(mut pack_objects, pack.seq, item)
     }
     Ok(())
@@ -104,6 +77,97 @@ fn history_write_page_cut_direct(
     mut workspace: history.HistoryBuffers,
     deadline: u64,
 ) -> Result[(manifest.PagedCutLayout, List[pages.PackRef]), types.Failure] waits {
+    list.clear(mut workspace.compare)
+    types.capacity(list.try_reserve(mut workspace.compare, 65536))?
+    let home = history.locator_home(inherited)
+    write_page_cut_to(
+        id,
+        epoch,
+        kind,
+        take prepared,
+        tiered,
+        inherited,
+        direct,
+        mut buffers,
+        scoped fn(item: pages.HistoryRef, wire: Bytes) -> Result[(), types.Failure] waits {
+            workspace.key = pager.own_pack_key(home, id, item)?
+            pager.at_pack_home(
+                mut client,
+                home,
+                scoped fn(mut c: s3.Client) -> Result[(), types.Failure] waits {
+                    history.history_upload_pack(
+                        mut c,
+                        workspace.key,
+                        wire,
+                        mut workspace.compare,
+                        deadline,
+                    )
+                },
+            )?
+            pager.pager_fill(fill, item, wire)
+            Ok(())
+        },
+    )
+}
+
+// A private staging directory receives complete, child-qualified Bucket objects.
+// The caller publishes the directory only after syncing its inventory.
+pub fn scratch_page_cut(
+    directory: Dir,
+    id: types.StoreKey,
+    take prepared: manifest.PagedCutLayout,
+    tiered: List[pager.TieredCutPack],
+    inherited: history.HistoryLocator,
+    mut buffers: manifest.PackBuffers,
+) -> Result[(manifest.PagedCutLayout, List[pages.PackRef]), types.Failure] waits {
+    // Each nonempty pack consumes at least one frame from its own class run.
+    // Tiered stages carry the data frames separately from their PACK_INDEX.
+    let mut remaining: Inline[u64, 5] = [0; 5]
+    remaining[0] = list.len(prepared.data_pages.frames)
+    remaining[1] = list.len(prepared.blobs.frames)
+    remaining[2] = list.len(prepared.lists.run_packs.frames)
+    for pack in tiered {
+        let class: u64 = int.widen(pack.pack.class)
+        if class < 3 || class > 4 {
+            return Error(Foreign)
+        }
+        remaining[
+            class
+        ] = int.checked_add(remaining[class], list.len(pack.frames)) ?=> |_| Limit(Ids)
+    }
+    write_page_cut_to(
+        id,
+        1,
+        1,
+        take prepared,
+        tiered,
+        inherited,
+        None,
+        mut buffers,
+        scoped fn(item: pages.HistoryRef, wire: Bytes) -> Result[(), types.Failure] waits {
+            let path = manifest.paged_pack_path(item.seq)?
+            let _ = history.history_object_context(path, id, 3, item, wire)?
+            let class: u64 = int.widen(wire[30])
+            if remaining[class] == 0 {
+                return Error(Foreign)
+            }
+            remaining[class] -= 1
+            manifest.disk_write_synced(directory, path, wire)
+        },
+    )
+}
+
+fn write_page_cut_to(
+    id: types.StoreKey,
+    epoch: u64,
+    kind: u8,
+    take prepared: manifest.PagedCutLayout,
+    tiered: List[pager.TieredCutPack],
+    inherited: history.HistoryLocator,
+    direct: Option[View[manifest.DirectPacks]],
+    mut buffers: manifest.PackBuffers,
+    emit: scoped fn(pages.HistoryRef, Bytes) -> Result[(), types.Failure] waits,
+) -> Result[(manifest.PagedCutLayout, List[pages.PackRef]), types.Failure] waits {
     let (
         take uploaded,
         take covered_packs,
@@ -118,10 +182,6 @@ fn history_write_page_cut_direct(
             Ok((take refs, list.with_capacity(std.omap.len(prepared.locations.packs.values))))
         },
     )?
-    list.clear(mut workspace.compare)
-    types.capacity(list.try_reserve(mut workspace.compare, 65536))?
-    // New packs go where the inherited rows live: the Store's recorded home.
-    let home = history.locator_home(inherited)
     let manifest.PagedCutLayout(
         locations: take locations,
         blobs: take blobs,
@@ -133,61 +193,20 @@ fn history_write_page_cut_direct(
     let mut rows = take covered_packs
     for pack in tiered {
         pager.write_tiered_body(id, pack, mut buffers.out)?
-        let item = upload_cut_pack(
-            mut client,
-            home,
-            id,
-            epoch,
-            kind,
-            pack.seq,
-            mut buffers.out,
-            fill,
-            mut workspace,
-            deadline,
-        )?
+        let item = emit_cut_pack(id, epoch, kind, pack.seq, mut buffers.out, emit)?
         map.insert(mut packs, pack.seq, item)
     }
+    history_write_pack_run(id, epoch, kind, blobs, mut known, mut packs, mut buffers, emit)?
+    history_write_pack_run(id, epoch, kind, data_pages, mut known, mut packs, mut buffers, emit)?
     history_write_pack_run(
-        mut client,
-        home,
         id,
         epoch,
         kind,
-        fill,
-        blobs,
-        mut known,
-        mut packs,
-        mut buffers,
-        mut workspace,
-        deadline,
-    )?
-    history_write_pack_run(
-        mut client,
-        home,
-        id,
-        epoch,
-        kind,
-        fill,
-        data_pages,
-        mut known,
-        mut packs,
-        mut buffers,
-        mut workspace,
-        deadline,
-    )?
-    history_write_pack_run(
-        mut client,
-        home,
-        id,
-        epoch,
-        kind,
-        fill,
         lists.run_packs,
         mut known,
         mut packs,
         mut buffers,
-        mut workspace,
-        deadline,
+        emit,
     )?
     let mut cursor = std.omap.range(known.packs.values, Unbounded, Unbounded)
     // Unbounded: walks a cursor until its rows run out.

@@ -17,15 +17,15 @@ fn holder_replies_bind_the_attempt() {
     );
     assert_eq!(reap.encode(), bytes);
     assert_eq!(Request::decode(&bytes).unwrap(), reap);
-    let drain = Request::DrainForkReader(serving(), group(), attempt(), 5);
+    let drain = Request::DrainForkReader(Some(serving()), group(), attempt(), 5);
     let bytes = hex(
-        "2a0000000100000067030000000000000001000000070000000000000001000000670300000000000000080706050403020118171615141312110500000000000000",
+        "2a000000010000000100000067030000000000000001000000070000000000000001000000670300000000000000080706050403020118171615141312110500000000000000",
     );
     assert_eq!(drain.encode(), bytes);
     assert_eq!(Request::decode(&bytes).unwrap(), drain);
-    let reaped = Event::ForkReaped(serving(), group(), attempt(), 5);
+    let reaped = Event::ForkReaped(Some(serving()), group(), attempt(), 5);
     let bytes = hex(
-        "2e0000000100000067030000000000000001000000070000000000000001000000670300000000000000080706050403020118171615141312110500000000000000",
+        "2e000000010000000100000067030000000000000001000000070000000000000001000000670300000000000000080706050403020118171615141312110500000000000000",
     );
     assert_eq!(reaped.encode(), bytes);
     assert_eq!(Event::decode(&bytes).unwrap(), reaped);
@@ -129,6 +129,23 @@ fn bucket_point_reader_wire() {
     );
     assert_eq!(found.encode(), wire);
     assert_eq!(Request::decode(&wire).unwrap(), found);
+    let cut = Request::FoundCutFork(CutFounderRequest {
+        target: group(),
+        attempt: attempt(),
+        generation: 5,
+        place: 0,
+        tenant: "t".into(),
+        image: b"i".to_vec(),
+        keys: vec![],
+        job: b"j".to_vec(),
+        pool: "p/".into(),
+        cut: "c/".into(),
+    });
+    let wire = hex(
+        "2e0000000100000067030000000000000008070605040302011817161514131211050000000000000000000000000000000100000074010000006900000000010000006a02000000702f02000000632f",
+    );
+    assert_eq!(cut.encode(), wire);
+    assert_eq!(Request::decode(&wire).unwrap(), cut);
     let founded = Event::BucketForkFounded(attempt(), 5, 18, b"x".to_vec());
     let expected =
         hex("3100000008070605040302011817161514131211050000000000000012000000000000000100000078");

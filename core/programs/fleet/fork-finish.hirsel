@@ -60,9 +60,12 @@ fn resolve_fork_seat(
     let q = view body.reservation
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
+    let Some(hold) = store.get(reader, snap, c.tables.fork_holds, q.place) ?=> |_| Storage else {
+        return Ok(Error(SeatDenied))
+    }
     if option.is_some(store.get(reader, snap, c.tables.revoked_buckets, q.node) ?=> |_| Storage)
         || option.is_some(store.get(reader, snap, c.tables.removals, q.place) ?=> |_| Storage)
-        || store.get(reader, snap, c.tables.fork_holds, q.place) ?=> |_| Storage != Some(clone(q)) {
+        || hold.reservation != q {
         return Ok(Error(SeatDenied))
     }
     if let Some(
@@ -99,10 +102,58 @@ fn resolve_fork_seat(
     }
     let mut dst = take client
     let receipt = store.Restored(child: plan.child, point: clone(plan.point), attempt: plan.attempt)
-    let checked = store.verify_restored_bucket(mut dst, receipt, take pool, HEAD_OP_MS)
+    let checked = match view hold.evidence {
+        LiveParent if option.is_none(
+            body.inspection,
+        ) => store.verify_restored_bucket(mut dst, receipt, take pool, HEAD_OP_MS),
+        PinnedBase(index) => {
+            let Some((saved, result)) = view hold.inspected else {
+                return_turn_client(mut c, take dst)
+                return Ok(Error(SeatConflict))
+            }
+            let message = platform.operator.inspected_fork_message(saved, Checked(clone(result)))
+            if result.base_index != cut_index_identity(index)
+                || saved.reservation != q
+                || saved.plan != body.plan
+                || body.inspection != Some(std.sha256.hash(message))
+                || saved.predecessor != body.predecessor
+                || result.genesis.predecessor != body.predecessor {
+                return_turn_client(mut c, take dst)
+                return Ok(Error(SeatConflict))
+            }
+            let Some(root) = view pool else {
+                return_turn_client(mut c, take dst)
+                return Ok(Error(SeatConflict))
+            }
+            let work = cell.new(c.inspection.work)
+            match store.recheck_cut_genesis(
+                mut dst,
+                plan,
+                saved.output,
+                root,
+                HEAD_OP_MS,
+                result.genesis.head,
+                scoped fn(rows: Bytes) -> Result[bool, store.Error] waits {
+                    cut_index_members(db, c.tables, index, rows, work)
+                },
+                scoped fn(n: u64) -> Result[(), store.types.Failure] {
+                    spend_fork_work(work, n)
+                },
+            ) {
+                Ok(store.GenesisObservation(predecessor: take p, ..)) => Ok(take p),
+                Error(take e) => Error(take e),
+            }
+        },
+        _ => Error(Foreign),
+    }
     return_turn_client(mut c, take dst)
-    let Ok(pair) = checked else {
-        return Ok(Error(SeatUnavailable))
+    let pair = match take checked {
+        Ok(take predecessor) => take predecessor,
+        Error(Foreign)
+            | Error(Corrupt(_))
+            | Error(Exists(_))
+            | Error(NotCurrent(_)) if option.is_some(q.cut) => return Ok(Error(SeatConflict)),
+        Error(_) => return Ok(Error(SeatUnavailable)),
     }
     if pair != body.predecessor {
         return Ok(Error(SeatConflict))
@@ -116,6 +167,7 @@ fn resolve_fork_seat(
         store.copy_env(body),
         clone(proof),
         take entry,
+        store.copy_env(hold),
     )
     let (
         ticket,
@@ -134,11 +186,13 @@ fn resolve_fork_seat(
                 platform.operator.ForkFinish,
                 Bytes,
                 platform.operator.StreamEntry,
+                ForkHold,
             ),
         ) -> Result[bool, store.Error] {
             let held = view e.2.reservation
-            if store.fetch(tx, e.0.fork_holds, held.place)? != Some(clone(held))
+            if store.fetch(tx, e.0.fork_holds, held.place)? != Some(clone(e.5))
                 || option.is_some(store.fetch(tx, e.0.removals, held.place)?)
+                || option.is_some(store.fetch(tx, e.0.revoked_buckets, held.node)?)
                 || option.is_some(store.fetch(tx, e.0.fork_orders, held.place)?)
                 || !stream_root_matches(tx, e.1, e.4)?
                 || option.is_none(pin_pool(mut tx, e.0, held.place, clone(held.pool))?) {

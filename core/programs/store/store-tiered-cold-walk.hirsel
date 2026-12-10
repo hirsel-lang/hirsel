@@ -20,9 +20,11 @@ pub fn check_listed_tiered_present(
     Ok(())
 }
 
+scoped type ColdInput =
+    ColdDirectory(Dir, types.StoreKey)
+    | ColdObjects(View[Map[u64, (pages.PackRef, Bytes)]])
+
 type ColdWalk {
-    d: Dir,
-    id: types.StoreKey,
     next_stamp: u64,
     settled_below: u64,
     headers_checked: Map[u64, ()],
@@ -32,15 +34,13 @@ type ColdWalk {
 }
 
 fn cold_check_pack_header(
-    mut walk: ColdWalk,
+    d: Dir,
+    id: types.StoreKey,
     seq: u64,
     pack: pages.PagePack,
     path: String,
 ) -> Result[(), types.Failure] waits {
-    if map.contains(walk.headers_checked, seq) {
-        return Ok(())
-    }
-    let mut opened = match host.open(walk.d, path, Read) {
+    let mut opened = match host.open(d, path, Read) {
         Ok(take fd) => take fd,
         Error(NotFound) => return Error(format.disk_fault(path, 0, Absent)),
         Error(problem) => return Error(Io(problem)),
@@ -59,15 +59,74 @@ fn cold_check_pack_header(
     manifest.disk_io(host.close(take opened))?
     let header = manifest.disk_allocation(
         scoped fn() -> Result[format.DiskHeader, types.Failure] {
-            manifest.disk_read_header(path, header_raw, 3, Some(seq), Some(walk.id))
+            manifest.disk_read_header(path, header_raw, 3, Some(seq), Some(id))
         },
     )?
     if header.class != pack.class {
         return Error(format.disk_fault(path, 0, Header))
     }
-    types.capacity(map.try_reserve(mut walk.headers_checked, 1))?
-    map.insert(mut walk.headers_checked, seq, ())
     Ok(())
+}
+
+fn cold_frame(
+    source: ColdInput,
+    mut walk: ColdWalk,
+    pack: pages.PagePack,
+    path: String,
+    target: format.TieredTarget,
+) -> Result[Arc[format.TieredFrame], types.Failure] waits {
+    let edge = format.tiered_frame_id(target)
+    match source {
+        ColdDirectory(d, id) => {
+            if !map.contains(walk.headers_checked, edge.pack) {
+                cold_check_pack_header(d, id, edge.pack, pack, path)?
+                types.capacity(map.try_reserve(mut walk.headers_checked, 1))?
+                map.insert(mut walk.headers_checked, edge.pack, ())
+            }
+            let mut fd = manifest.disk_io(host.open(d, path, Read))?
+            let bytes_in = manifest.read_disk_bytes(mut fd, path, edge.offset, 16 + edge.wire)
+            manifest.disk_io(host.close(take fd))?
+            manifest.read_tiered_frame(
+                path,
+                id,
+                target,
+                bytes_in?,
+                edge.offset,
+                walk.next_stamp,
+                mut walk.zstd,
+            )
+        },
+        ColdObjects(bodies) => {
+            let Some((row, raw)) = map.get(bodies, edge.pack) else {
+                return Error(format.disk_fault(path, edge.offset, Absent))
+            }
+            if !map.contains(walk.headers_checked, edge.pack) {
+                let _ = manifest.history_object_context(
+                    path,
+                    row.writer,
+                    3,
+                    pages.pack_history_ref(row),
+                    raw,
+                )?
+                if list.len(raw) != pack.payload_bytes
+                    || row.len != pack.payload_bytes
+                    || raw[30] != pack.class {
+                    return Error(format.disk_fault(path, 0, Header))
+                }
+                types.capacity(map.try_reserve(mut walk.headers_checked, 1))?
+                map.insert(mut walk.headers_checked, edge.pack, ())
+            }
+            manifest.read_tiered_frame(
+                path,
+                row.writer,
+                target,
+                raw,
+                0,
+                walk.next_stamp,
+                mut walk.zstd,
+            )
+        },
+    }
 }
 
 fn cold_record_reached(
@@ -97,10 +156,12 @@ fn cold_record_reached(
 }
 
 fn walk_cold_blob(
+    source: ColdInput,
     mut walk: ColdWalk,
     packs: Map[u64, pages.PagePack],
     reference: page_layout.BlobRef,
     mut stamps: Map[u64, page_layout.LocatedFrame],
+    admit: scoped fn(u64) -> Result[(), types.Failure],
 ) -> Result[(), types.Failure] waits {
     let path = manifest.paged_pack_path(reference.pack)?
     if reference.stamp == 0
@@ -125,34 +186,19 @@ fn walk_cold_blob(
     if reference.pack < walk.settled_below {
         return Ok(())
     }
-    cold_check_pack_header(mut walk, reference.pack, pack, path)?
-    {
-        let mut opened = match host.open(walk.d, path, Read) {
-            Ok(take fd) => take fd,
-            Error(NotFound) => return Error(format.disk_fault(path, reference.offset, Absent)),
-            Error(problem) => return Error(Io(problem)),
-        }
-        let raw = manifest.read_disk_bytes(mut opened, path, reference.offset, 16 + wire)?
-        manifest.disk_io(host.close(take opened))?
-        let _ = manifest.read_tiered_frame(
-            path,
-            walk.id,
-            TieredBlob(reference),
-            raw,
-            reference.offset,
-            walk.next_stamp,
-            mut walk.zstd,
-        )?
-    }
+    admit(16 + 8 + reference.len + bytes[format.TieredFrameId])?
+    let _ = cold_frame(source, mut walk, pack, path, TieredBlob(reference))?
     cold_record_reached(mut walk, format.tiered_frame_id(TieredBlob(reference)))
 }
 
 fn walk_cold_page(
+    source: ColdInput,
     mut walk: ColdWalk,
     packs: Map[u64, pages.PagePack],
     ptr: page_layout.PagePtr,
     expected_level: Option[u8],
     mut stamps: Map[u64, page_layout.LocatedFrame],
+    admit: scoped fn(u64) -> Result[(), types.Failure],
 ) -> Result[(), types.Failure] waits {
     if ptr.stamp == 0 {
         return Ok(())
@@ -184,24 +230,9 @@ fn walk_cold_page(
     if ptr.pack < walk.settled_below {
         return Ok(())
     }
-    cold_check_pack_header(mut walk, ptr.pack, pack, path)?
     let (height, take child_pages, take child_blobs) = {
-        let mut opened = match host.open(walk.d, path, Read) {
-            Ok(take fd) => take fd,
-            Error(NotFound) => return Error(format.disk_fault(path, ptr.offset, Absent)),
-            Error(problem) => return Error(Io(problem)),
-        }
-        let raw = manifest.read_disk_bytes(mut opened, path, ptr.offset, 16 + wire)?
-        manifest.disk_io(host.close(take opened))?
-        let frame = manifest.read_tiered_frame(
-            path,
-            walk.id,
-            TieredPage(ptr),
-            raw,
-            ptr.offset,
-            walk.next_stamp,
-            mut walk.zstd,
-        )?
+        admit(16 + int.widen(ptr.len) + bytes[format.TieredFrameId])?
+        let frame = cold_frame(source, mut walk, pack, path, TieredPage(ptr))?
         manifest.disk_allocation(
             scoped fn() -> Result[
                 (u8, List[page_layout.PagePtr], List[page_layout.BlobRef]),
@@ -244,10 +275,10 @@ fn walk_cold_page(
         if height == 0 {
             return Error(format.disk_fault(path, ptr.offset, Malformed))
         }
-        walk_cold_page(mut walk, packs, child, Some(height - 1), mut stamps)?
+        walk_cold_page(source, mut walk, packs, child, Some(height - 1), mut stamps, admit)?
     }
     for body in child_blobs {
-        walk_cold_blob(mut walk, packs, body, mut stamps)?
+        walk_cold_blob(source, mut walk, packs, body, mut stamps, admit)?
     }
     Ok(())
 }
@@ -255,12 +286,12 @@ fn walk_cold_page(
 // Verifies a touched unsettled class-3/4 pack's PACK_INDEX chain using one
 // frame buffer at a time and matches every reached edge against its row.
 fn verify_cold_pack_index(
-    d: Dir,
-    id: types.StoreKey,
+    source: ColdInput,
     seq: u64,
     pack: pages.PagePack,
     next_stamp: u64,
     take reached_in: List[format.TieredFrameId],
+    admit: scoped fn(u64) -> Result[(), types.Failure],
 ) -> Result[(), types.Failure] waits {
     let path = manifest.paged_pack_path(seq)?
     let mut reached = take reached_in
@@ -280,30 +311,70 @@ fn verify_cold_pack_index(
     } else {
         0x22u8
     }
-    let mut opened = match host.open(d, path, Read) {
-        Ok(take fd) => take fd,
-        Error(NotFound) => return Error(format.disk_fault(path, pack.index, Absent)),
-        Error(problem) => return Error(Io(problem)),
+    match source {
+        ColdDirectory(d, id) => {
+            let mut opened = match host.open(d, path, Read) {
+                Ok(take fd) => take fd,
+                Error(NotFound) => return Error(format.disk_fault(path, pack.index, Absent)),
+                Error(problem) => return Error(Io(problem)),
+            }
+            let checked = match_cold_pack_index(
+                path,
+                id,
+                seq,
+                pack,
+                next_stamp,
+                reached,
+                expected_row_kind,
+                scoped fn(at: u64, width: u64) -> Result[Bytes, types.Failure] waits {
+                    manifest.read_disk_bytes(mut opened, path, at, width)
+                },
+            )
+            manifest.disk_io(host.close(take opened))?
+            take checked
+        },
+        ColdObjects(bodies) => {
+            let Some((row, raw)) = map.get(bodies, seq) else {
+                return Error(format.disk_fault(path, pack.index, Absent))
+            }
+            match_cold_pack_index(
+                path,
+                row.writer,
+                seq,
+                pack,
+                next_stamp,
+                reached,
+                expected_row_kind,
+                scoped fn(at: u64, width: u64) -> Result[Bytes, types.Failure] {
+                    admit(width)?
+                    types.copied(list.slice(raw, at, at + width))
+                },
+            )
+        },
     }
+}
+
+fn match_cold_pack_index(
+    path: String,
+    id: types.StoreKey,
+    seq: u64,
+    pack: pages.PagePack,
+    next_stamp: u64,
+    reached: List[format.TieredFrameId],
+    expected_row_kind: u8,
+    read: scoped fn(u64, u64) -> Result[Bytes, types.Failure] waits,
+) -> Result[(), types.Failure] waits {
     let mut at = pack.index
     let mut prev_index = 0u64
     let mut next_data = 72u64
     let mut rows_seen = 0u64
     let mut matched = 0u64
-    let mut problem: Option[types.Failure] = None
     while at < pack.payload_bytes limit pack.payload_bytes {
         if pack.payload_bytes - at < 16 {
-            problem = Some(format.disk_fault(path, at, Malformed))
-            break
+            return Error(format.disk_fault(path, at, Malformed))
         }
         let width = order.min(format.PACK_INDEX_LIMIT + 16, pack.payload_bytes - at)
-        let wire = match manifest.read_disk_bytes(mut opened, path, at, width) {
-            Ok(take bytes_read) => take bytes_read,
-            Error(take err) => {
-                problem = Some(take err)
-                break
-            },
-        }
+        let wire = read(at, width)?
         let start_data = next_data
         let start_rows = rows_seen
         let start_matched = matched
@@ -359,23 +430,12 @@ fn verify_cold_pack_index(
                 Ok((end, cur_data, cur_rows, cur_matched))
             },
         )
-        match take step {
-            Ok((end, cur_data, cur_rows, cur_matched)) => {
-                prev_index = at
-                at += end
-                next_data = cur_data
-                rows_seen = cur_rows
-                matched = cur_matched
-            },
-            Error(take err) => {
-                problem = Some(take err)
-                break
-            },
-        }
-    }
-    manifest.disk_io(host.close(take opened))?
-    if let Some(take err) = take problem {
-        return Error(take err)
+        let (end, cur_data, cur_rows, cur_matched) = step?
+        prev_index = at
+        at += end
+        next_data = cur_data
+        rows_seen = cur_rows
+        matched = cur_matched
     }
     if at != pack.payload_bytes || next_data != pack.index || rows_seen != int.widen(pack.frames) {
         return Error(format.disk_fault(path, at, Malformed))
@@ -396,12 +456,57 @@ pub fn walk_cold_reachable(
     deferred: List[manifest.DeferredFree],
     mut stamps: Map[u64, page_layout.LocatedFrame],
 ) -> Result[(), types.Failure] waits {
+    walk_cold_input(
+        ColdDirectory(d, id),
+        packs,
+        next_stamp,
+        settled_below,
+        cold_roots,
+        deferred,
+        mut stamps,
+        scoped fn(_n: u64) -> Result[(), types.Failure] {
+            Ok(())
+        },
+    )
+}
+
+// Pack bodies have already passed the Bucket reader's object digest and frame scan.
+// Use them in-place so transitive verification issues no second GET.
+pub fn walk_object_cold_reachable(
+    bodies: Map[u64, (pages.PackRef, Bytes)],
+    packs: Map[u64, pages.PagePack],
+    next_stamp: u64,
+    cold_roots: List[page_layout.PagePtr],
+    deferred: List[manifest.DeferredFree],
+    mut stamps: Map[u64, page_layout.LocatedFrame],
+    admit: scoped fn(u64) -> Result[(), types.Failure],
+) -> Result[(), types.Failure] waits {
+    walk_cold_input(
+        ColdObjects(view bodies),
+        packs,
+        next_stamp,
+        0,
+        cold_roots,
+        deferred,
+        mut stamps,
+        admit,
+    )
+}
+
+fn walk_cold_input(
+    source: ColdInput,
+    packs: Map[u64, pages.PagePack],
+    next_stamp: u64,
+    settled_below: u64,
+    cold_roots: List[page_layout.PagePtr],
+    deferred: List[manifest.DeferredFree],
+    mut stamps: Map[u64, page_layout.LocatedFrame],
+    admit: scoped fn(u64) -> Result[(), types.Failure],
+) -> Result[(), types.Failure] waits {
     if list.len(cold_roots) == 0 && list.len(deferred) == 0 {
         return Ok(())
     }
     let mut walk = ColdWalk(
-        d: d,
-        id: id,
         next_stamp: next_stamp,
         settled_below: settled_below,
         headers_checked: map.new(),
@@ -410,12 +515,14 @@ pub fn walk_cold_reachable(
         zstd: manifest.zstd_slot(),
     )
     for ptr in cold_roots {
-        walk_cold_page(mut walk, packs, ptr, None, mut stamps)?
+        walk_cold_page(source, mut walk, packs, ptr, None, mut stamps, admit)?
     }
     for queued in deferred {
         match queued.target {
-            TieredPage(ptr) => walk_cold_page(mut walk, packs, ptr, None, mut stamps)?,
-            TieredBlob(body) => walk_cold_blob(mut walk, packs, body, mut stamps)?,
+            TieredPage(
+                ptr,
+            ) => walk_cold_page(source, mut walk, packs, ptr, None, mut stamps, admit)?,
+            TieredBlob(body) => walk_cold_blob(source, mut walk, packs, body, mut stamps, admit)?,
         }
     }
     let ColdWalk(reached_by_pack: take touched, ..) = take walk
@@ -423,7 +530,7 @@ pub fn walk_cold_reachable(
         let Some(pack) = map.get(packs, seq) else {
             return Error(format.disk_fault(manifest.paged_pack_path(seq)?, 72, Malformed))
         }
-        verify_cold_pack_index(d, id, seq, pack, next_stamp, take reached)?
+        verify_cold_pack_index(source, seq, pack, next_stamp, take reached, admit)?
     }
     Ok(())
 }

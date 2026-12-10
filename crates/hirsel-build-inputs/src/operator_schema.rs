@@ -23,6 +23,16 @@ const OPERATOR_TYPES: &[(&str, ParseMode, &[&str])] = &[
         ParseMode::Source,
         &["RestoreToken", "RestorePoint"],
     ),
+    (
+        "core/programs/store/restore-cut-output.hirsel",
+        ParseMode::Source,
+        &["CutOutput", "GenesisObservation"],
+    ),
+    (
+        "core/programs/store/store-page-inventory.hirsel",
+        ParseMode::Source,
+        &["HistoryRef"],
+    ),
 ];
 const EDGE_POLICY: &str = "core/programs/runner/edge-policy-schema.hirsel";
 
@@ -178,8 +188,11 @@ impl<'a> Schema<'a> {
                     [self.offset + span.start as usize..self.offset + span.end as usize];
                 match text {
                     "StoreId" | "store.StoreId" => "CatalogStore".into(),
-                    "store.Claim" => "StoreClaim".into(),
+                    "Claim" | "store.Claim" => "StoreClaim".into(),
                     "store.RestorePoint" => "RestorePoint".into(),
+                    "store.CutOutput" => "CutOutput".into(),
+                    "store.GenesisObservation" => "GenesisObservation".into(),
+                    "pages.HistoryRef" => "HistoryRef".into(),
                     "places.CutBoundary" => "CutBoundary".into(),
                     "places.CutId" => "CutId".into(),
                     "Bytes" => "Vec<u8>".into(),

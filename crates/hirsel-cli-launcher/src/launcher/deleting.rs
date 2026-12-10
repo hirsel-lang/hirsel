@@ -148,7 +148,7 @@ impl Deletions {
             if gone {
                 match target {
                     Target::Fork(source, target, attempt, generation) => {
-                        events.push(Event::ForkReaped(source, target, attempt, generation))
+                        events.push(Event::ForkReaped(Some(source), target, attempt, generation))
                     }
                     Target::Group(name) => events.push(Event::StoreDeleted(name)),
                     Target::Place(place, incarnation) => {

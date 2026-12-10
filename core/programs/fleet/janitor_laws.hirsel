@@ -583,6 +583,8 @@ fn fleet_gc_late_stager_cannot_pin(
         gc_fleet(),
         cuts[0],
         names,
+        b"",
+        0,
         t0 + deadline,
     )
     assert(!(result.is_ok(late)))
@@ -599,6 +601,8 @@ fn fleet_gc_late_stager_cannot_pin(
         gc_fleet(),
         cuts[1],
         names,
+        b"",
+        0,
         t0 + deadline - 1,
     ) else {
         fail("a stager inside its deadline could not pin")
@@ -637,7 +641,16 @@ fn fleet_gc_cut_delete_spares_a_newer_stage_of_its_key(
     let names = cut_names()
     let Ok(
         (),
-    ) = live.cut_pin_flip(mut law.control, mut law.db, gc_fleet(), old, names, t0 + 1) else {
+    ) = live.cut_pin_flip(
+        mut law.control,
+        mut law.db,
+        gc_fleet(),
+        old,
+        names,
+        b"",
+        0,
+        t0 + 1,
+    ) else {
         fail("generation 1 did not pin")
     }
     let doomed = result.unwrap(live.cut_pins_expire(law.control, mut law.db, t0 + 1000))
@@ -674,6 +687,7 @@ fn fleet_gc_cut_delete_spares_a_newer_stage_of_its_key(
 // A fork reservation for `place` whose child offers pool `tag`: the GC's `fork_holds` pin.
 fn gc_hold(place: u64, take tag: Bytes) -> platform.operator.ForkReservation {
     platform.operator.ForkReservation(
+        cut: None,
         fleet: gc_fleet(),
         request: gc_tag(1u8, 16),
         place,
@@ -707,14 +721,17 @@ fn gc_set_hold(
         (table, place, take row),
         fn(
             mut tx: store.Tx,
-            e: (
-                store.Table[u64, platform.operator.ForkReservation],
-                u64,
-                Option[platform.operator.ForkReservation],
-            ),
+            e: (store.Table[u64, live.ForkHold], u64, Option[platform.operator.ForkReservation]),
         ) -> Result[(), store.Error] {
             match e.2 {
-                Some(q) => store.put(mut tx, e.0, e.1, clone(q)),
+                Some(
+                    q,
+                ) => store.put(
+                    mut tx,
+                    e.0,
+                    e.1,
+                    live.ForkHold(reservation: clone(q), evidence: LiveParent, inspected: None),
+                ),
                 None => {
                     let _ = store.delete(mut tx, e.0, e.1)?
                     Ok(())
@@ -878,7 +895,16 @@ fn cut_pinned(
     let names = cut_names()
     let Ok(
         (),
-    ) = live.cut_pin_flip(mut law.control, mut law.db, gc_fleet(), at, names, now_ms + 1) else {
+    ) = live.cut_pin_flip(
+        mut law.control,
+        mut law.db,
+        gc_fleet(),
+        at,
+        names,
+        b"",
+        0,
+        now_ms + 1,
+    ) else {
         fail("a staged cut with every object did not pin")
     }
     take at
@@ -1143,14 +1169,7 @@ fn cut_law_verify(ck: CutLawSigner) -> store.CheckpointVerify {
     )
 }
 
-fn cut_law_parent(
-    take client: s3.Client,
-    clock: Clock,
-    random: Random,
-    tasks: Tasks,
-    ck: CutLawSigner,
-    pool: String,
-) -> store.Db waits {
+fn cut_law_authority(take client: s3.Client, ck: CutLawSigner, pool: String) -> store.Authority {
     let signed = store.with_checkpoint_signer(
         store.object_authority(take client, "bucket", 30000),
         store.checkpoint_sign(
@@ -1161,7 +1180,18 @@ fn cut_law_parent(
             cut_law_sign,
         ),
     )
-    let auth = result.unwrap(store.with_pack_pool(take signed, pool))
+    result.unwrap(store.with_pack_pool(take signed, pool))
+}
+
+fn cut_law_parent(
+    take client: s3.Client,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    ck: CutLawSigner,
+    pool: String,
+) -> store.Db waits {
+    let auth = cut_law_authority(take client, ck, pool)
     let fleet = cut_law_signer(b"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
     let policy = store.format.HorizonPolicy(
         request: 1,
@@ -1205,14 +1235,18 @@ fn cut_law_parent(
 }
 
 fn cut_law_put(mut db: store.Db, items: store.Table[u64, u64], key: u64) waits {
+    cut_law_write(mut db, items, key, key * 10)
+}
+
+fn cut_law_write(mut db: store.Db, items: store.Table[u64, u64], key: u64, value: u64) waits {
     let t: store.Table[u64, u64] = clone(items)
     let wrote = result
         .unwrap(store.run(
         mut db,
         None,
-        (take t, key),
-        fn(mut tx: store.Tx, env: (store.Table[u64, u64], u64)) -> Result[(), store.Error] {
-            store.put(mut tx, env.0, env.1, env.1 * 10)
+        (take t, key, value),
+        fn(mut tx: store.Tx, env: (store.Table[u64, u64], u64, u64)) -> Result[(), store.Error] {
+            store.put(mut tx, env.0, env.1, env.2)
         },
     ))
     let Committed(done) = wrote else {
@@ -1238,15 +1272,31 @@ fn cut_law_names(mut client: s3.Client) -> List[String] waits {
 
 // The parent's cut at its second commit, as a worker mounting it selects it.
 fn cut_law_point(
-    law: JanitorLaw,
+    objects: s3.bucket.Bucket,
     clock: Clock,
     random: Random,
     tasks: Tasks,
     ck: CutLawSigner,
     pool: String,
+    activate: bool,
+    replace_row: bool,
 ) -> store.RestorePoint waits {
-    let client = janitor_client(law.objects, tasks, random, "place/9/")
+    let client = janitor_client(objects, tasks, random, "place/9/")
     let mut db = cut_law_parent(take client, clock, random, tasks, ck, pool)
+    if activate {
+        let mut code = janitor_client(objects, tasks, random, "code/")
+        let mut recipe: Bytes = list.new()
+        list.append(mut recipe, b"HIRRECIP\x00\x0f\x00\x0b\x00")
+        list.fill(mut recipe, 11, 0u8)
+        list.append(mut recipe, b"\x00\x0cx86_64-linux")
+        list.append(mut recipe, b"\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00")
+        list.append(mut recipe, b"\x00\x00\x00\x00")
+        let hash = store.code_recipe_hash(recipe)
+        let mut hex = string.with_capacity(64)
+        std.hex.encode(mut hex, bytebuf.view_inline(hash, 0, 32))
+        law_store(mut code, "objects/recipe/\(hex)", take recipe)
+        fork_law_activate(mut db, Some(hash))
+    }
     let mut schema = result.unwrap(store.declare(db, Migrate))
     let created = result
         .unwrap(store.declare_table(mut schema, "items", std.codec.key_u64(), std.codec.of_u64()))
@@ -1255,13 +1305,22 @@ fn cut_law_point(
     cut_law_put(mut db, items, 1)
     let ticket = result.unwrap(store.checkpoint(mut db))
     result.unwrap(store.durable(mut db, ticket))
-    cut_law_put(mut db, items, 2)
+    cut_law_write(
+        mut db,
+        items,
+        if replace_row {
+            1
+        } else {
+            2
+        },
+        20,
+    )
     let v2 = store.version(store.snapshot(db))
     result.unwrap(store.close(take db))
 
     let mut source: store.RestoreSource = Place(store.PlaceSource(
-        place: janitor_client(law.objects, tasks, random, "place/9/"),
-        code: janitor_client(law.objects, tasks, random, "code/"),
+        place: janitor_client(objects, tasks, random, "place/9/"),
+        code: janitor_client(objects, tasks, random, "code/"),
         pool: Some(clone(pool)),
         checkpoint: cut_law_verify(ck),
         op_ms: 30000,
@@ -1298,7 +1357,7 @@ fn fleet_cut_stage_copies_its_cut_and_pins_only_its_packs(
     let tenant = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
     let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
     let pool = result.unwrap(store.pack_pool_root(base, tenant))
-    let point = cut_law_point(law, clock, random, tasks, ck, clone(pool))
+    let point = cut_law_point(law.objects, clock, random, tasks, ck, clone(pool), false, false)
     let Some(id) = store.restore_point_cut(point) else {
         fail("cut stage law: a mounted point names no cut")
     }
@@ -1341,6 +1400,38 @@ fn fleet_cut_stage_copies_its_cut_and_pins_only_its_packs(
     let Some(row) = pinned else {
         fail("cut stage law: the copy never pinned")
     }
+    let mut base = store.cut_walk(id, clone(pool), 1u64 << 22, 4096)
+    let mut checked = false
+    while let Some(
+        obj,
+    ) = result
+        .unwrap(store.cut_walk_next(mut base, mut parent, s3.deadline_after_ms(parent, 30000))) {
+        if let Some((at, end)) = obj.leaf {
+            let raw = list.slice(obj.raw, at, end)
+            assert(result
+                .unwrap(live.cut_index_members(
+                law.db,
+                law.control.tables,
+                row.index,
+                raw,
+                cell.new(1u64 << 22),
+            )))
+            let mut changed = clone(raw)
+            changed[0] = changed[0] ^ 1u8
+            assert(
+                !result
+                    .unwrap(live.cut_index_members(
+                    law.db,
+                    law.control.tables,
+                    row.index,
+                    changed,
+                    cell.new(1u64 << 22),
+                )),
+            )
+            checked = true
+        }
+    }
+    assert(checked)
     let mut stager = cut_stager(law, tasks, random, staged)
     let names = cut_law_names(mut stager)
     let mut copied_len = 0u64
@@ -1445,7 +1536,7 @@ fn fleet_cut_pin_answer_stages_only_a_retained_cut_and_reports_its_copy_refusal(
     let tenant = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
     let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
     let pool = result.unwrap(store.pack_pool_root(base, tenant))
-    let point = cut_law_point(law, clock, random, tasks, ck, clone(pool))
+    let point = cut_law_point(law.objects, clock, random, tasks, ck, clone(pool), false, false)
     let Some(id) = store.restore_point_cut(point) else {
         fail("cut answer law: a mounted point names no cut")
     }
@@ -1507,5 +1598,21 @@ fn fleet_cut_pin_answer_stages_only_a_retained_cut_and_reports_its_copy_refusal(
     }
     assert(row.until_ms == until && row.state == Pinned)
     let _ = janitor_report(take law)
+    Ok(())
+}
+
+// A signed hold survives cut expiry. Fleet inspects the actual child and its
+// Runner release before it accepts a signed finish for that reservation.
+@test
+fn fleet_inspects_a_published_child_after_cut_expiry(
+    dir: Dir,
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    for replace_row in [false, true] {
+        published_cut_readback(dir, network, clock, random, tasks, replace_row)
+    }
     Ok(())
 }

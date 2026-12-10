@@ -637,6 +637,7 @@ impl<I: Images> Launcher<I> {
             Request::DrainForkReader(s, t, a, g) => self.drain_fork_reader(s, t, a, g),
             Request::ReadForkPoint(job) => self.read_fork_point(job),
             Request::FoundBucketFork(job) => self.found_bucket_fork(job),
+            Request::FoundCutFork(job) => self.found_cut_fork(job),
             Request::RunFork(source, target, attempt, generation, job) => {
                 self.run_fork(source, target, attempt, generation, job)
             }

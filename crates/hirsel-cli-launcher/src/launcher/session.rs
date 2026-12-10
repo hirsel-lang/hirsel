@@ -402,8 +402,9 @@ pub enum Request {
     DevResult(u64, Option<Child>, String),
     ReadHubBindings(Child),
     ReadForkPoint(ForkPointRequest),
-    DrainForkReader(Child, Group, Attempt, u64),
+    DrainForkReader(Option<Child>, Group, Attempt, u64),
     FoundBucketFork(BucketFounderRequest),
+    FoundCutFork(CutFounderRequest),
     TailTelemetry(u64, Child, Vec<u8>, u64),
     /// The Catalog's decision on fork transfer T for (attempt, generation): `None` starts
     /// the fork worker on its links; `Some` drops every socket of T and answers empty.
@@ -515,7 +516,7 @@ pub enum Event {
     /// Nothing is left of the Place directory `DropPlace` named.
     PlaceDropped(u64, u64),
     ForkRan(Attempt, u64, Vec<u8>),
-    ForkReaped(Child, Group, Attempt, u64),
+    ForkReaped(Option<Child>, Group, Attempt, u64),
     DevRegister(u64, String),
     DevLaunch(u64, Vec<u8>, Vec<String>, Mode),
     DevAccept(u64, Child, PlaceReady),
@@ -921,9 +922,10 @@ session_wire!(Request, "request tag", w, r;
         w.option(child, |w, child| child.put(w));
         w.bytes(error.as_bytes());
     } => Self::DevResult(r.u64()?, r.option(Child::get)?, r.string()?),
-    42 => DrainForkReader(s, t, a, g) { s.put(w); t.put(w); a.put(w); w.u64(*g); }
-        => Self::DrainForkReader(Child::get(r)?, Group::get(r)?, Attempt::get(r)?, r.u64()?),
+    42 => DrainForkReader(s, t, a, g) { w.option(s, |w, v| v.put(w)); t.put(w); a.put(w); w.u64(*g); }
+        => Self::DrainForkReader(r.option(Child::get)?, Group::get(r)?, Attempt::get(r)?, r.u64()?),
     41 => ReadForkPoint(job) { job.put(w); } => Self::ReadForkPoint(ForkPointRequest::get(r)?),
+    46 => FoundCutFork(job) { job.put(w); } => Self::FoundCutFork(CutFounderRequest::get(r)?),
     43 => FoundBucketFork(job) { job.put(w); } => Self::FoundBucketFork(BucketFounderRequest::get(r)?),
     44 => TailTelemetry(conn, child, cursor, max_bytes) { w.u64(*conn); child.put(w); w.bytes(cursor); w.u64(*max_bytes); }
         => Self::TailTelemetry(r.u64()?, Child::get(r)?, r.bytes()?, r.u64()?),
@@ -938,7 +940,7 @@ session_wire!(Request, "request tag", w, r;
 
 #[path = "session_event_wire.rs"]
 mod event_wire;
-pub use event_wire::{BucketFounderRequest, TailOutcome};
+pub use event_wire::{BucketFounderRequest, CutFounderRequest, TailOutcome};
 
 #[path = "session_room.rs"]
 mod room;

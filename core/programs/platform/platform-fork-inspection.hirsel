@@ -1,0 +1,97 @@
+fn bucket_inspection(
+    tx: store.Tx,
+    t: Tables,
+    tag: Bytes,
+) -> Result[Option[operator.ForkInspection], Refused] {
+    let Some(IssuedNumber(q, Some(_))) = st(store.fetch(tx, t.fork_numbers, tag))? else {
+        return Ok(None)
+    }
+    let Some(source) = st(store.fetch(tx, t.bucket_fork_sources, tag))? else {
+        return Ok(None)
+    }
+    let Some(f) = st(store.fetch(tx, t.bucket_founders, tag))? else {
+        return Ok(None)
+    }
+    let Some(plan) = view source.pinned else {
+        return Ok(None)
+    }
+    let Some(proof) = view f.output else {
+        return Ok(None)
+    }
+    let Some(claim) = view f.published else {
+        return Ok(None)
+    }
+    if !f.drained || option.is_none(q.cut) || f.place != q.place || option.is_some(f.failed) {
+        return Ok(None)
+    }
+    Ok(Some(operator.ForkInspection(
+        reservation: clone(q),
+        plan: plan_bytes(plan),
+        output: clone(proof),
+        predecessor: clone(claim),
+    )))
+}
+
+fn fork_inspection_reply(
+    mut h: Host,
+    body: operator.ForkInspection,
+    state: operator.ForkInspectionResult,
+    sig: Bytes,
+) -> Result[operator.Answer, Refused] waits {
+    let q = view body.reservation
+    let message = operator.inspected_fork_message(body, state)
+    if q.incarnation != h.node.incarnation
+        || enrolled(h) != Some(q.node)
+        || !fleet_signed(h, message, sig) {
+        return Error(Unknown)
+    }
+    let tag = bytebuf.view_inline(q.attempt, 0, 16)
+    let rd = st(store.reader(h.db))?
+    let Some(founder) = st(store.get(rd, store.snapshot(h.db), h.t.bucket_founders, tag))? else {
+        return Ok(ForkSeatRecordedAnswer)
+    }
+    let mut next = take founder
+    if option.is_some(next.inspection) || option.is_some(next.failed) {
+        return Ok(ForkSeatRecordedAnswer)
+    }
+    let why: Option[places.ForkRefused] = match view state {
+        Checked(ok) => {
+            if ok.genesis.predecessor != body.predecessor {
+                return Error(Unknown)
+            }
+            match founded_seat(h, tag, ok.describe)? {
+                Some(take seat) => {
+                    next.seat = Some(take seat)
+                    next.founded = Some((clone(body.predecessor), clone(ok.describe)))
+                    next.inspection = Some(std.sha256.hash(message))
+                    None
+                },
+                None => Some(Unverified),
+            }
+        },
+        CheckRefused(SeatUnavailable) => return Ok(ForkSeatRecordedAnswer),
+        CheckRefused(SeatConflict) => Some(Conflict),
+        CheckRefused(SeatDenied) => Some(Denied),
+    }
+    next.failed = clone(why)
+    let made = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), clone(tag), store.copy_env(body), take next, take why),
+        fn(
+            mut tx: store.Tx,
+            e: (Tables, Bytes, operator.ForkInspection, BucketFounder, Option[places.ForkRefused]),
+        ) -> Result[(), Refused] {
+            if bucket_inspection(tx, e.0, e.1)? != Some(clone(e.2)) {
+                return Ok(())
+            }
+            st(store.put(mut tx, e.0.bucket_founders, e.1, clone(e.3)))?
+            if let Some(why) = view e.4 {
+                refuse_bucket_founder(mut tx, e.0, e.1, e.2.reservation.group, clone(why))?
+            }
+            Ok(())
+        },
+    )
+    decided(mut h, take made)?
+    Ok(ForkSeatRecordedAnswer)
+}

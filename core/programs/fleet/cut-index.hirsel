@@ -1,0 +1,203 @@
+// Controller-private evidence for the base of a staged cut. Each LOCATE leaf
+// has one directory entry (last sequence, row count, SHA-256 of exact rows).
+// The Stage walk admits at most 4096 objects, so the directory is at most
+// 196608 bytes even when the rows themselves span many Store values.
+pub type CutIndex: codec + key + send {
+    tenant: Bytes,
+    cut: places.CutId,
+    generation: u64,
+    scope: Inline[u8, 32],
+    rows: u64,
+    directory_bytes: u64,
+    root: Inline[u8, 32]
+}
+
+fn cut_index_identity(index: CutIndex) -> Inline[u8, 32] {
+    let co: std.codec.Codec[CutIndex] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(co, mut raw, index))
+    std.sha256.hash(raw)
+}
+
+pub type CutIndexOwners: codec + send {
+    tenant: Bytes,
+    refs: u64,
+    bytes: u64
+}
+
+const CUT_INDEX_ENTRY: u64 = 48
+
+fn release_cut_index(
+    mut tx: store.Tx,
+    refs: store.Table[u64, CutIndexOwners],
+    generation: u64,
+) -> Result[(), store.Error] {
+    let Some(take held) = store.fetch(tx, refs, generation)? else {
+        return Error(store.Missing("cut locator index"))
+    }
+    let mut owners = take held
+    owners
+        .refs = int.checked_sub(owners.refs, 1u64)
+        ?=> |_| store.Missing("cut locator index reference")
+    store.put(mut tx, refs, generation, take owners)
+}
+
+/// Append a verified, nonempty LOCATE leaf during the controller's Stage walk.
+pub fn append_cut_leaf(
+    c: Control,
+    mut db: store.Db,
+    staged: CutGeneration,
+    mut directory: Bytes,
+    rows: Bytes,
+) -> Result[u64, CutRefusal] waits {
+    let width = store.history.LOCATE_PACK_ROW
+    let size = list.len(rows)
+    if size == 0 || size % width != 0 {
+        return Error(CutStorage)
+    }
+    let count = size / width
+    let last = store.history.history_locate_pack(rows, size - width)
+    save_cut_leaf(c, mut db, staged, last.seq, rows)?
+    list.put_word_le(mut directory, last.seq)
+    list.put_word_le(mut directory, count)
+    list.append(mut directory, bytebuf.view_inline(std.sha256.hash(rows), 0, 32))
+    Ok(count)
+}
+
+// Charge partial builds and completed indexes alike. Reaping refunds the
+// charge when it deletes the last leaf and the directory for this generation.
+fn save_cut_leaf(
+    c: Control,
+    mut db: store.Db,
+    staged: CutGeneration,
+    last: u64,
+    rows: Bytes,
+) -> Result[(), CutRefusal] waits {
+    let ran = store.run(
+        mut db,
+        None,
+        (store.copy_env(c.tables), clone(staged), last, clone(rows), c.pack_gc.cut_quota_bytes),
+        fn(
+            mut tx: store.Tx,
+            e: (ControlTables, CutGeneration, u64, Bytes, u64),
+        ) -> Result[Result[(), CutRefusal], store.Error] {
+            let at = view e.1
+            let Some(pin) = store.fetch(tx, e.0.cut_pins, (clone(at.tenant), clone(at.key)))? else {
+                return Ok(Error(CutExpired))
+            }
+            if pin.state != Staging || pin.generation != at.generation {
+                return Ok(Error(CutExpired))
+            }
+            let Some(take prior) = store.fetch(tx, e.0.cut_index_refs, at.generation)? else {
+                return Error(store.Missing("cut locator index"))
+            }
+            let mut owners = take prior
+            let charged = option.unwrap_or(store.fetch(tx, e.0.cut_index_charges, at.tenant)?, 0u64)
+            let size = list.len(e.3) + CUT_INDEX_ENTRY
+            if charged > e.4 || size > e.4 - charged {
+                return Ok(Error(CutBudget))
+            }
+            owners.bytes += size
+            store.put(mut tx, e.0.cut_index_charges, at.tenant, charged + size)?
+            store.put(mut tx, e.0.cut_index_refs, at.generation, take owners)?
+            store.put(mut tx, e.0.cut_leaves, (at.generation, e.2), clone(e.3))?
+            Ok(Ok(()))
+        },
+    )
+        ?=> |_| CutStorage
+    let Committed(store.Done(value: take saved, ..)) = take ran else {
+        return Error(CutStorage)
+    }
+    take saved
+}
+
+// Find the first sequence >= seq in a sorted fixed-width record array.
+fn cut_lower_bound(raw: Bytes, width: u64, offset: u64, seq: u64) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(raw) / width
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list.word_le(raw, mid * width + offset) < seq {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo * width
+}
+
+fn spend_fork_work(room: core.Cell[u64], n: u64) -> Result[(), store.types.Failure] {
+    let left = cell.get(room)
+    if n > left {
+        return Error(Limit(Value))
+    }
+    cell.set(room, left - n)
+    Ok(())
+}
+
+/// Verify an ordered subset of canonical LOCATE rows in a single controller
+/// snapshot. Read a leaf only when the child retains a row in it.
+pub fn cut_index_members(
+    db: store.Db,
+    t: ControlTables,
+    index: CutIndex,
+    rows: Bytes,
+    room: core.Cell[u64],
+) -> Result[bool, store.Error] waits {
+    let width = store.history.LOCATE_PACK_ROW
+    if list.len(rows) % width != 0 || list.len(rows) / width > index.rows {
+        return Ok(false)
+    }
+    spend_fork_work(room, index.directory_bytes) ?=> |_| Limit(Value)
+    let rd = store.reader(db)?
+    let snap = store.snapshot(db)
+    let Some(dir) = store.get(rd, snap, t.cut_index_dirs, index.generation)? else {
+        return Error(store.Missing("cut locator directory"))
+    }
+    if list.len(dir) != index.directory_bytes
+        || list.len(dir) % CUT_INDEX_ENTRY != 0
+        || std.sha256.hash(dir) != index.root {
+        return Ok(false)
+    }
+    let mut leaf: Bytes = list.new()
+    let mut through = 0u64
+    let mut previous = 0u64
+    for i in 0 .. list.len(rows) / width {
+        let off = i * width
+        let seq = list.word_le(rows, off + 16)
+        if seq <= previous {
+            return Ok(false)
+        }
+        previous = seq
+        if seq > through {
+            let at = cut_lower_bound(dir, CUT_INDEX_ENTRY, 0, seq)
+            if at == list.len(dir) {
+                return Ok(false)
+            }
+            through = list.word_le(dir, at)
+            let count: u64 = list.word_le(dir, at + 8)
+            if count == 0 || count > store.history.HISTORY_LOCATE_ROWS {
+                return Ok(false)
+            }
+            spend_fork_work(room, count * width) ?=> |_| Limit(Value)
+            let Some(
+                take raw,
+            ) = store.get(rd, snap, t.cut_leaves, (index.generation, through))? else {
+                return Error(store.Missing("cut locator leaf"))
+            }
+            if list.len(raw) % width != 0
+                || list.len(raw) / width != count
+                || bytebuf.view_inline(std.sha256.hash(raw), 0, 32)
+                    != list.slice(dir, at + 16, at + CUT_INDEX_ENTRY) {
+                return Ok(false)
+            }
+            leaf = take raw
+        }
+        let pos = cut_lower_bound(leaf, width, 16, seq)
+        if pos == list.len(leaf)
+            || list.slice(leaf, pos, pos + width) != list.slice(rows, off, off + width) {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}

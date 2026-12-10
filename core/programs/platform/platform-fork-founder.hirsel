@@ -9,6 +9,10 @@ type BucketFounder: codec + send {
     pool: Option[String],
     place: u64,
     charged: store.FounderKeys,
+    output: Option[store.CutOutput],
+    published: Option[store.Claim],
+    drained: bool,
+    inspection: Option[Inline[u8, 32]],
     founded: Option[(store.Claim, Bytes)],
     failed: Option[places.ForkRefused],
     // The receipt and first launch checked against the class line when founded.
@@ -23,6 +27,10 @@ fn opened_founder() -> BucketFounder {
         keys: None,
         pool: None,
         place: 0,
+        output: None,
+        published: None,
+        drained: false,
+        inspection: None,
         charged: store.FounderKeys(place: list.new(), pool: list.new()),
         founded: None,
         failed: None,
@@ -49,7 +57,11 @@ fn founded_seat(
     if !result.is_ok(approved_fork_point(line, job.handoff.grant.template, plan.point)) {
         return Ok(None)
     }
-    let source = group_of(job.handoff.intent.source, job.source_incarnation)
+    let source: runner.ForkSeen = match view saved.origin {
+        Parent(p, _) => Parent(p.query.group_incarnation),
+        CutOpened(_, o) => Pin(o.generation),
+        _ => return Ok(None),
+    }
     let target = group_of(saved.destination, job.incarnation)
     Ok(verified_fork_seat(line, job, source, target, plan, describe))
 }
@@ -86,6 +98,7 @@ fn bucket_finish(
         reservation: clone(q),
         plan: plan_bytes(plan),
         predecessor: clone(claim),
+        inspection: clone(founder.inspection),
         receipt: std.sha256.hash(plan_bytes(receipt)),
     )))
 }
@@ -173,17 +186,24 @@ fn fork_assembly(line: ClassRow, job: ForkJob) -> Option[Bytes] {
 }
 
 fn founder_job(
+    origin: FounderOrigin,
+    output: Option[store.CutOutput],
     plan: store.ForkRestorePlan,
     job: ForkJob,
-    source: GroupRow,
+    resident: u64,
     pool: Option[String],
 ) -> Bytes {
     plan_bytes(runner.BucketFounderJob(
         attempt: plan.attempt,
         generation: job.incarnation,
+        output: clone(output),
         plan: clone(plan),
-        resident: place_planned_bytes(source),
-        capture: job.capture_bytes,
+        source: match origin {
+            Holder(_, _) => FromParent,
+            Staged(root) => FromCut(string.from(root))
+        },
+        resident,
+        capture: job.capture_limit,
         reseal: job.reseal_bytes,
         pool: clone(pool),
     ))
@@ -228,6 +248,7 @@ fn charge_founder(
     place: u64,
     keys: store.FounderKeys,
     pool: Option[String],
+    prefix: String,
 ) -> Result[bool, Refused] {
     let Some(take row) = st(store.fetch(tx, t.bucket_founders, tag))? else {
         return Ok(false)
@@ -245,14 +266,35 @@ fn charge_founder(
     debt.place = place
     charge_more(mut debt.charged.place, keys.place)
     charge_more(mut debt.charged.pool, keys.pool)
+    if let Error(
+        why,
+    ) = store.host_stream.fork_link_terms(
+        prefix,
+        q.stream.0,
+        RepFound(place),
+        clone(debt.charged.place),
+        clone(debt.charged.pool),
+        clone(pool),
+        None,
+    ) {
+        let refusal: places.ForkRefused = match why {
+            RepTooLarge => Full(ForkPhysicalBytes),
+            _ => Denied
+        }
+        debt.failed = Some(clone(refusal))
+        st(store.put(mut tx, t.bucket_founders, tag, take debt))?
+        refuse_bucket_founder(mut tx, t, tag, q.group, refusal)?
+        return Ok(false)
+    }
     st(store.put(mut tx, t.bucket_founders, tag, take debt))?
     Ok(true)
 }
 
+type FounderOrigin = Holder(launcher.Child, u64) | Staged(String)
+
 type FounderWork {
-    child: launcher.Child,
+    origin: FounderOrigin,
     target: launcher.Group,
-    parent: u64,
     tenant: String,
     image: Bytes,
     job: Bytes,
@@ -263,7 +305,11 @@ type FounderWork {
     pool: Option[String],
 }
 
-fn founder_work(h: Host, tag: Bytes) -> Result[Option[FounderWork], Refused] waits {
+fn founder_work(
+    h: Host,
+    tag: Bytes,
+    plan_reply: bool,
+) -> Result[Option[FounderWork], Refused] waits {
     let rd = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
     let Some(saved) = st(store.get(rd, snap, h.t.bucket_fork_sources, tag))? else {
@@ -275,15 +321,6 @@ fn founder_work(h: Host, tag: Bytes) -> Result[Option[FounderWork], Refused] wai
     let Some(plan) = view saved.pinned else {
         return Ok(None)
     }
-    let Some(child) = view saved.issued else {
-        return Ok(None)
-    }
-    let Some((parent, _, _, _)) = saved.holder else {
-        return Ok(None)
-    }
-    let Serving(gen) = child.role else {
-        return Ok(None)
-    }
     if option.is_some(saved.refusal) {
         return Ok(None)
     }
@@ -293,9 +330,6 @@ fn founder_work(h: Host, tag: Bytes) -> Result[Option[FounderWork], Refused] wai
     if option.is_some(job.refusal) {
         return Ok(None)
     }
-    let source = st(store.get(rd, snap, h.t.groups, job.handoff.intent.source))? ?=> |_| Unknown
-    let line = st(store.get(rd, snap, h.t.classes, saved.class))? ?=> |_| Retiring
-    let image = fork_assembly(line, job) ?=> |_| Unknown
     let tenant = string.from(job.handoff.grant.tenant)
     let number = st(store.get(rd, snap, h.t.fork_numbers, tag))?
     let (held, tag_pool) = match view number {
@@ -307,26 +341,51 @@ fn founder_work(h: Host, tag: Bytes) -> Result[Option[FounderWork], Refused] wai
     let Ok(pool) = journal_pool_root(h, tag_pool) else {
         return Ok(None)
     }
-    if serving_ready(h, saved.query.group) != Some(gen) {
-        // Only Found can proceed without the parent: the current Fleet hold and its
-        // matching plan give the founder write access to the charged child keys.
-        let Some(IssuedNumber(q, Some(_))) = view number else {
-            return Ok(None)
-        }
-        if q.incarnation != h.node.incarnation
-            || enrolled(h) != Some(q.node)
-            || option.is_none(founder.keys)
-            || founder.pool != pool {
-            return Ok(None)
-        }
+    let (origin, resident) = match view saved.origin {
+        Parent(p, _) => {
+            let Some(child) = view p.issued else {
+                return Ok(None)
+            }
+            let Some((place, _, _, _)) = p.holder else {
+                return Ok(None)
+            }
+            let Serving(gen) = child.role else {
+                return Ok(None)
+            }
+            // A Plan reply comes from the already scoped worker. Its exact dispatch
+            // digest still binds it if the parent parks before the worker answers.
+            if !plan_reply && serving_ready(h, p.query.group) != Some(gen) {
+                // A parked parent can finish Found on its current, charged Fleet hold.
+                let Some(IssuedNumber(q, Some(_))) = view number else {
+                    return Ok(None)
+                }
+                if q.incarnation != h.node.incarnation
+                    || enrolled(h) != Some(q.node)
+                    || option.is_none(founder.keys) {
+                    return Ok(None)
+                }
+            }
+            let source = st(store.get(rd, snap, h.t.groups, p.query.group))? ?=> |_| Unknown
+            (Holder(clone(child), place), place_planned_bytes(source))
+        },
+        CutOpened(f, o) => {
+            if journal_pool_offer(h, job.handoff.grant.tenant) != f.tenant {
+                return Ok(None)
+            }
+            let root = journal_cut_root(h, f, o.generation)?
+            (Staged(take root), o.resident)
+        },
+        _ => return Ok(None),
     }
+    let line = st(store.get(rd, snap, h.t.classes, saved.class))? ?=> |_| Retiring
+    let image = fork_assembly(line, job) ?=> |_| Unknown
+    let payload = founder_job(origin, founder.output, plan, job, resident, clone(pool))
     Ok(Some(FounderWork(
-        child: clone(child),
+        origin: take origin,
         target: group_of(saved.destination, job.incarnation),
-        parent,
         tenant: take tenant,
         image: take image,
-        job: founder_job(plan, job, source, clone(pool)),
+        job: take payload,
         founder: take founder,
         held,
         pool,
@@ -341,13 +400,12 @@ fn dispatch_founder(
     tag: Bytes,
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
-    let Some(work) = founder_work(h, tag)? else {
+    let Some(work) = founder_work(h, tag, false)? else {
         return Ok(())
     }
     let FounderWork(
-        child: take child,
+        origin: take origin,
         target: take target,
-        parent: parent,
         tenant: take tenant,
         image: take image,
         job: take job,
@@ -356,7 +414,10 @@ fn dispatch_founder(
         pool: pool,
     ) = work
     let f = view founder
-    if option.is_some(f.founded) || option.is_some(f.failed) {
+    if option.is_some(f.published) && !f.drained && option.is_none(h.journal.drain) {
+        h.journal.drain = Some((clone(tag), f.place))
+    }
+    if option.is_some(f.published) || option.is_some(f.founded) || option.is_some(f.failed) {
         return Ok(())
     }
     let (place, keys) = match view f.keys {
@@ -387,27 +448,38 @@ fn dispatch_founder(
                         }
                         let mut again = take row
                         again.keys = None
+                        again.output = None
                         again.pool = None
                         st(store.put(mut tx, e.0.bucket_founders, e.1, take again))?
                         Ok(true)
                     },
                 )
-                if !decided(mut h, take made)? {
+                if !decided(mut h, take made)? || option.is_none(founder_work(h, tag, false)?) {
                     return Ok(())
                 }
                 let none: List[String] = list.new()
                 (0u64, take none)
             } else {
                 if f.place != p || !charges_all(f.charged, keys) {
+                    let Some(seed) = pinned_seed(h) else {
+                        return Ok(())
+                    }
                     let made = store.run(
                         mut h.db,
                         None,
-                        (store.copy_env(h.t), clone(tag), p, clone(keys), clone(pool)),
+                        (
+                            store.copy_env(h.t),
+                            clone(tag),
+                            p,
+                            clone(keys),
+                            clone(pool),
+                            string.from(seed.bucket.prefix),
+                        ),
                         fn(
                             mut tx: store.Tx,
-                            e: (Tables, Bytes, u64, store.FounderKeys, Option[String]),
+                            e: (Tables, Bytes, u64, store.FounderKeys, Option[String], String),
                         ) -> Result[bool, Refused] {
-                            charge_founder(mut tx, e.0, e.1, e.2, clone(e.3), clone(e.4))
+                            charge_founder(mut tx, e.0, e.1, e.2, clone(e.3), clone(e.4), e.5)
                         },
                     )
                     if !decided(mut h, take made)? {
@@ -424,9 +496,11 @@ fn dispatch_founder(
         _ => string.new(),
     }
     let a = launcher.Attempt(hi: list.word_le(tag, 0), lo: list.word_le(tag, 8))
-    list.push(
-        mut out,
-        FoundBucketFork(
+    let command: launcher.Request = match take origin {
+        Holder(
+            take child,
+            parent,
+        ) => FoundBucketFork(
             take child,
             take target,
             a,
@@ -439,7 +513,27 @@ fn dispatch_founder(
             take job,
             read_pool,
         ),
-    )
+        Staged(take root) => {
+            let cut_root = if place == 0 {
+                take root
+            } else {
+                string.new()
+            }
+            FoundCutFork(
+                take target,
+                a,
+                h.node.incarnation,
+                place,
+                take tenant,
+                take image,
+                take keys,
+                take job,
+                read_pool,
+                take cut_root,
+            )
+        },
+    }
+    list.push(mut out, take command)
     Ok(())
 }
 
@@ -461,23 +555,7 @@ fn refuse_bucket_founder(
     let tenant = string.from(job.handoff.grant.tenant)
     let mut u = usage_of(tx, t, tenant)?
     u.groups -= 1u64
-    if let Some(holder) = st(store.fetch(tx, t.bucket_readers, tag))? {
-        st(store.put(
-            mut tx,
-            t.fork_cleanup,
-            tag,
-            ForkCleanup(
-                tenant: string.from(tenant),
-                source: clone(holder),
-                target: group_of(destination, job.incarnation),
-                expected: job.source_store,
-                capture: job.capture_bytes,
-                reseal: job.reseal_bytes,
-                fenced: true,
-                discard_destination: false,
-            ),
-        ))?
-    } else {
+    if !queue_bucket_cleanup(mut tx, t, tag, job)? {
         u.fork_workers -= 1
         u.fork_capture_bytes -= job.capture_bytes
         u.fork_reseal_bytes -= job.reseal_bytes
@@ -499,7 +577,7 @@ fn record_founder(
         return Ok(false)
     }
     let tag = attempt_bytes(attempt)
-    let Some(work) = founder_work(h, tag)? else {
+    let Some(work) = founder_work(h, tag, place == 0)? else {
         return Ok(false)
     }
     if list.slice(raw, 0, 32) != digest_of(work.job) {
@@ -513,12 +591,47 @@ fn record_founder(
         std.codec.decode(co, list.slice(raw, 32, list.len(raw))) ?=> |_| Unknown
     }
     let mut f = clone(work.founder)
-    if option.is_some(f.founded) || option.is_some(f.failed) {
+    if option.is_some(f.published) || option.is_some(f.founded) || option.is_some(f.failed) {
         return Ok(false)
     }
     let mut refused: Option[places.ForkRefused] = None
     match take outcome {
+        CutWriteKeys(take keys, take output) => {
+            let Staged(_) = view work.origin else {
+                return Ok(false)
+            }
+            let co: std.codec.Codec[runner.BucketFounderJob] = std.codec.of()
+            let job = std.codec.decode(co, work.job) ?=> |_| Unknown
+            if place != 0
+                || option.is_some(f.keys)
+                || output.plan != store.fork_plan_digest(job.plan)
+                || option.is_none(job.pool)
+                || job.reseal != 0
+                || output.capture > job.capture {
+                return Ok(false)
+            }
+            if list.len(keys.place) + list.len(keys.pool) > s3.LINK_KEYS_MAX {
+                f.failed = Some(Full(ForkPhysicalBytes))
+                refused = Some(Full(ForkPhysicalBytes))
+            } else {
+                f.output = Some(take output)
+                f.keys = Some(take keys)
+                f.pool = clone(work.pool)
+            }
+        },
+        CutPublished(take claim) => {
+            let Staged(_) = view work.origin else {
+                return Ok(false)
+            }
+            if place == 0 || place != f.place || option.is_none(f.output) {
+                return Ok(false)
+            }
+            f.published = Some(take claim)
+        },
         BucketWriteKeys(take keys) => {
+            let Holder(..) = view work.origin else {
+                return Ok(false)
+            }
             if place != 0 || option.is_some(f.keys) || list.len(keys.place) == 0 {
                 return Ok(false)
             }
@@ -530,6 +643,9 @@ fn record_founder(
             f.pool = clone(work.pool)
         },
         BucketFounded(claim, describe) => {
+            let Holder(..) = view work.origin else {
+                return Ok(false)
+            }
             if place == 0 || place != f.place {
                 return Ok(false)
             }
@@ -551,6 +667,7 @@ fn record_founder(
                 return Ok(false)
             }
             f.keys = None
+            f.output = None
             f.pool = None
         },
         BucketFoundationRefused(why) => {
@@ -574,6 +691,26 @@ fn record_founder(
             mut tx: store.Tx,
             e: (Tables, Bytes, BucketFounder, Option[places.ForkRefused], String),
         ) -> Result[(), Refused] {
+            if let Some(_) = view e.2.published {
+                let Some(output) = view e.2.output else {
+                    return Error(Unknown)
+                }
+                let Some(take previous) = st(store.fetch(tx, e.0.fork_jobs, e.4))? else {
+                    return Ok(())
+                }
+                let mut job = take previous
+                if option.is_some(job.refusal)
+                    || output.capture > job.capture_bytes
+                    || job.reseal_bytes != 0 {
+                    return Error(Unknown)
+                }
+                let tenant = string.from(job.handoff.grant.tenant)
+                let mut usage = usage_of(tx, e.0, tenant)?
+                usage.fork_capture_bytes -= job.capture_bytes - output.capture
+                job.capture_bytes = output.capture
+                st(store.put(mut tx, e.0.usage, tenant, take usage))?
+                st(store.put(mut tx, e.0.fork_jobs, e.4, take job))?
+            }
             st(store.put(mut tx, e.0.bucket_founders, e.1, clone(e.2)))?
             if let Some(why) = view e.3 {
                 refuse_bucket_founder(mut tx, e.0, e.1, string.from(e.4), clone(why))?

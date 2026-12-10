@@ -61,6 +61,52 @@ pub struct BucketFounderRequest {
     pub pool: String,
 }
 
+/// A founder dispatched from one opened cut generation. Place zero reads the
+/// staged metadata and pool. Publication carries only the destination keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutFounderRequest {
+    pub target: Group,
+    pub attempt: Attempt,
+    pub generation: u64,
+    pub place: u64,
+    pub tenant: String,
+    pub image: Vec<u8>,
+    pub keys: Vec<String>,
+    pub job: Vec<u8>,
+    pub pool: String,
+    pub cut: String,
+}
+
+impl Wire for CutFounderRequest {
+    fn put(&self, w: &mut Writer) {
+        self.target.put(w);
+        self.attempt.put(w);
+        w.u64(self.generation);
+        w.u64(self.place);
+        w.bytes(self.tenant.as_bytes());
+        w.bytes(&self.image);
+        w.strings(&self.keys);
+        w.bytes(&self.job);
+        w.bytes(self.pool.as_bytes());
+        w.bytes(self.cut.as_bytes());
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            target: Group::get(r)?,
+            attempt: Attempt::get(r)?,
+            generation: r.u64()?,
+            place: r.u64()?,
+            tenant: r.string()?,
+            image: r.bytes()?,
+            keys: r.strings()?,
+            job: r.bytes()?,
+            pool: r.string()?,
+            cut: r.string()?,
+        })
+    }
+}
+
 impl Wire for ForkPointRequest {
     fn put(&self, w: &mut Writer) {
         self.source.put(w);
@@ -396,8 +442,8 @@ session_wire!(Event, "event tag", w, r;
         Self::EdgeRowsRefused(rows)
     },
     39 => CollectFailed => Self::CollectFailed,
-    46 => ForkReaped(s, t, a, g) { s.put(w); t.put(w); a.put(w); w.u64(*g); }
-        => Self::ForkReaped(Child::get(r)?, Group::get(r)?, Attempt::get(r)?, r.u64()?),
+    46 => ForkReaped(s, t, a, g) { w.option(s, |w, v| v.put(w)); t.put(w); a.put(w); w.u64(*g); }
+        => Self::ForkReaped(r.option(Child::get)?, Group::get(r)?, Attempt::get(r)?, r.u64()?),
     41 => ForkRan(a, g, j) { a.put(w); w.u64(*g); w.bytes(j); }
         => Self::ForkRan(Attempt::get(r)?, r.u64()?, r.bytes()?),
     40 => PlaceDropped(place, incarnation) { w.u64(*place); w.u64(*incarnation); }

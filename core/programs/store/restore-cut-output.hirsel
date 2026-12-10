@@ -1,0 +1,571 @@
+/// Compact commitment carried from a trusted CutPlan to publication and inspection.
+pub type CutOutput: codec + key + send {
+    plan: Inline[u8, 32],
+    mark: pages.HistoryRef,
+    rows: Inline[u8, 32],
+    files: Inline[u8, 32],
+    capture: u64
+}
+
+pub type FounderPlan: codec + key + send {
+    keys: FounderKeys,
+    cut: Option[CutOutput]
+}
+
+type CutFile: codec + send {
+    key: String,
+    ref: pages.HistoryRef,
+    digest: Inline[u8, 32],
+    pool: bool
+}
+
+fn cut_file_list(take records: List[CutFile]) -> Result[Bytes, Error] {
+    let mut files = take records
+    list.sort(
+        mut files,
+        fn(a: CutFile, b: CutFile) -> Order {
+            order.compare(a.key, b.key)
+        },
+    )
+    let mut raw: Bytes = list.new()
+    let co: std.codec.Codec[List[CutFile]] = std.codec.of()
+    std.codec.encode(co, mut raw, files) ?=> |_| Limit(Value)
+    Ok(take raw)
+}
+
+fn cut_rows_digest(rows: List[pages.PackRef]) -> Inline[u8, 32] {
+    let mut raw: Bytes = list.with_capacity(list.len(rows) * history.LOCATE_PACK_ROW)
+    history.history_encode_packs(mut raw, rows)
+    std.sha256.hash(raw)
+}
+
+fn save_cut_metadata(
+    d: Dir,
+    key: String,
+    ref: pages.HistoryRef,
+    body: Bytes,
+    mut records: List[CutFile],
+) -> Result[(), types.Failure] waits {
+    manifest.disk_write_synced(d, key, body)?
+    list.push(
+        mut records,
+        CutFile(key: string.from(key), ref, digest: std.sha256.hash(body), pool: false),
+    )
+    Ok(())
+}
+
+fn cut_file_digest(
+    d: Dir,
+    path: String,
+    ref: pages.HistoryRef,
+) -> Result[Inline[u8, 32], Error] waits {
+    let mut file = failure_result_from_rep(manifest.disk_io(host.open(d, path, Read)))?
+    if (failure_result_from_rep(manifest.disk_io(host.stat_file(mut file)))?).size != ref.len {
+        return Error(Foreign)
+    }
+    let mut digest = std.sha256.start()
+    let mut pos = 0u64
+    while pos < ref.len limit ref.len {
+        let n = order.min(65536, ref.len - pos)
+        let part = failure_result_from_rep(manifest.read_disk_bytes(mut file, path, pos, n))?
+        std.sha256.add(mut digest, part, 0, n)
+        pos += n
+    }
+    failure_result_from_rep(manifest.disk_io(host.close(take file)))?
+    Ok(std.sha256.finish(digest))
+}
+
+// Authenticate the scratch index before using any of its paths. The index is
+// private to this attempt and contains only child-owned files.
+fn publish_cut_files(
+    mut dst: s3.Client,
+    d: Dir,
+    id: types.StoreKey,
+    home: pager.PackHome,
+    proof: CutOutput,
+    resuming: bool,
+    op_ms: u64,
+    mut room: u64,
+) -> Result[(), DeployError] waits {
+    let index = scratch_result(failure_result_from_rep(manifest.disk_read_file(d, "FILES", room)))?
+    restore_spend(mut room, list.len(index))?
+    if std.sha256.hash(index) != proof.files {
+        return Error(Store(Foreign))
+    }
+    let co: std.codec.Codec[List[CutFile]] = std.codec.of()
+    let files = std.codec.decode(co, index) ?=> |_| Store(Foreign)
+    let mut pending: Option[s3.PendingUpload] = None
+    let mut held: Map[String, ()] = map.new()
+    deploy_result(restore_hold(mut held, string.from(RESTORE_RESERVATION)))?
+    for file in files {
+        restore_spend(mut room, file.ref.len)?
+        if file.pool {
+            let path = deploy_result(failure_result_from_rep(manifest.paged_pack_path(
+                file.ref.seq,
+            )))?
+            if deploy_result(cut_file_digest(d, path, file.ref))? != file.digest {
+                return Error(Store(Foreign))
+            }
+            let check = deploy_result(pager.at_pack_home(
+                mut dst,
+                home,
+                scoped fn(mut at: s3.Client) -> Result[RestoreUploadCheck, Error] waits {
+                    restore_upload_pack(
+                        mut at,
+                        d,
+                        id,
+                        file.ref.seq,
+                        home,
+                        op_ms,
+                        resuming,
+                        true,
+                        mut pending,
+                    )
+                },
+            ))?
+            if check.reference != file.ref {
+                return Error(Store(Foreign))
+            }
+            deploy_result(restore_verify_packs_at_home(mut dst, d, id, home, [take check], op_ms))?
+        } else {
+            let mut raw = scratch_result(failure_result_from_rep(manifest.disk_read_file(
+                d,
+                file.key,
+                file.ref.len,
+            )))?
+            if list.len(raw) != file.ref.len || std.sha256.hash(raw) != file.digest {
+                return Error(Store(Foreign))
+            }
+            let mut compare = deploy_result(failure_result_from_rep(manifest.disk_read_buffer(
+                file.ref.len,
+            )))?
+            deploy_result(failure_result_from_rep(history.history_create(
+                mut dst,
+                file.key,
+                mut raw,
+                mut compare,
+                s3.deadline_after_ms(dst, op_ms),
+            )))?
+            deploy_result(restore_hold(mut held, string.from(file.key)))?
+        }
+    }
+    let _ = deploy_result(restore_check_keys(mut dst, held, op_ms, true, admit_restore_read))?
+    Ok(())
+}
+
+fn cut_remote_pack_digest(
+    mut dst: s3.Client,
+    key: String,
+    size: u64,
+    op_ms: u64,
+) -> Result[Inline[u8, 32], Error] waits {
+    let mut digest = std.sha256.start()
+    let mut at = 0u64
+    while at < size limit size {
+        let end = at + order.min(size - at, RESTORE_IO_CHUNK)
+        let buf = failure_result_from_rep(manifest.disk_read_buffer(end - at))?
+        let reply = s3.fetch_range(
+            mut dst,
+            key,
+            at,
+            end,
+            take buf,
+            s3.deadline_after_ms(dst, op_ms),
+        )
+        let (meta, take raw) = restore_range_result(key, at, end, take reply)?
+        if meta.size != size {
+            return Error(Foreign)
+        }
+        std.sha256.add(mut digest, raw, 0, list.len(raw))
+        at = end
+    }
+    Ok(std.sha256.finish(digest))
+}
+
+fn cut_remote_metadata(
+    mut dst: s3.Client,
+    prefix: String,
+    ref: pages.HistoryRef,
+    op_ms: u64,
+    mut records: List[CutFile],
+) -> Result[(), Error] waits {
+    let key = failure_result_from_rep(history.history_read_key(prefix, ref))?
+    let body = failure_result_from_rep(history.history_read_object(
+        mut dst,
+        key,
+        ref,
+        s3.deadline_after_ms(dst, op_ms),
+    ))?
+    list.push(mut records, CutFile(key: take key, ref, digest: std.sha256.hash(body), pool: false))
+    Ok(())
+}
+
+// The mixed inventory is authenticated before a single pool key can be used.
+// The caller supplies its own held-index check before graph traversal.
+fn check_cut_objects(
+    mut dst: s3.Client,
+    head: history.HistoryHead,
+    attach: Option[format.Attach],
+    home: pager.PackHome,
+    receipt: Restored,
+    proof: CutOutput,
+    op_ms: u64,
+    transfer: Option[(u64, u64)],
+    charge: scoped fn(u64) -> Result[(), types.Failure],
+    members: scoped fn(Bytes) -> Result[bool, Error] waits,
+) -> Result[(history.HistoryLocator, manifest.PageManifest, String), Error] waits {
+    if head.checkpoint != proof.mark {
+        return Error(Foreign)
+    }
+    let (
+        take mark,
+        take entry,
+        take image,
+        metadata_digest,
+    ) = read_fork_metadata(mut dst, head, attach, receipt, op_ms, charge)?
+    let located = failure_result_from_rep(history.history_locator_admitted(
+        mut dst,
+        head.store,
+        head.checkpoint,
+        mark,
+        entry,
+        EachRequest(op_ms),
+        clone(home),
+        charge,
+    ))?
+    let count = map.len(history.locator_rows(located))
+    failure_result_from_rep(charge(count * (bytes[pages.PackRef] + 2 * history.LOCATE_PACK_ROW)))?
+    if let Some((bytes_left, requests)) = transfer {
+        if count > requests {
+            return Error(Limit(Value))
+        }
+        let mut left = bytes_left
+        for (_, row) in history.locator_rows(located) {
+            if row.len > left {
+                return Error(Limit(Value))
+            }
+            left -= row.len
+        }
+    }
+    let mut rows: List[pages.PackRef] = list.with_capacity(map.len(history.locator_rows(located)))
+    for (_, row) in history.locator_rows(located) {
+        list.push(mut rows, clone(row))
+    }
+    list.sort(
+        mut rows,
+        fn(a: pages.PackRef, b: pages.PackRef) -> Order {
+            order.compare(a.seq, b.seq)
+        },
+    )
+    if cut_rows_digest(rows) != proof.rows {
+        return Error(Foreign)
+    }
+    let mut foreign: Bytes = list.new()
+    for row in rows {
+        if row.writer != head.store {
+            history.history_encode_packs(mut foreign, [clone(row)])
+        }
+    }
+    if !members(foreign)? {
+        return Error(Foreign)
+    }
+    let mut records: List[CutFile] = list.new()
+    list.push(
+        mut records,
+        CutFile(
+            key: history.history_key("e-", proof.mark),
+            ref: proof.mark,
+            digest: std.sha256.hash(entry),
+            pool: false,
+        ),
+    )
+    let mname = history.history_key("m-", mark.manifest)
+    list.push(
+        mut records,
+        CutFile(key: clone(mname), ref: mark.manifest, digest: metadata_digest, pool: false),
+    )
+    for chunk in history.locator_chunks(located) {
+        failure_result_from_rep(charge(chunk.len))?
+        cut_remote_metadata(mut dst, "l-", chunk, op_ms, mut records)?
+    }
+    let mut captured = 0u64
+    for row in rows {
+        if row.writer != head.store {
+            continue
+        }
+        if row.len > proof.capture - captured {
+            return Error(Foreign)
+        }
+        captured += row.len
+        failure_result_from_rep(charge(row.len))?
+        let ref = pages.pack_history_ref(row)
+        let key = failure_result_from_rep(pager.own_pack_key(home, head.store, ref))?
+        let digest = pager.at_pack_home(
+            mut dst,
+            home,
+            scoped fn(mut at: s3.Client) -> Result[Inline[u8, 32], Error] waits {
+                cut_remote_pack_digest(mut at, key, ref.len, op_ms)
+            },
+        )?
+        list.push(mut records, CutFile(key: take key, ref, digest, pool: true))
+    }
+    if captured != proof.capture || std.sha256.hash(cut_file_list(take records)?) != proof.files {
+        return Error(Foreign)
+    }
+    Ok((take located, take image, take mname))
+}
+
+pub fn found_cut_bucket(
+    tasks: Tasks,
+    mut dst: s3.Client,
+    names: RestoreNamespaces,
+    scratch: Dir,
+    c: Clock,
+    r: Random,
+    request: Opening,
+    plan: ForkRestorePlan,
+    proof: CutOutput,
+    pool: Option[String],
+    op_ms: u64,
+) -> Result[Claim, DeployError] waits {
+    let receipt = fork_restore_receipt(plan)?
+    if fork_plan_digest(plan) != proof.plan || option.is_none(pool) {
+        return Error(Store(Foreign))
+    }
+    let home = fork_pack_home(clone(pool))
+    restore_require_client_prefix(mut dst)?
+    deploy_result(restore_declared_disjoint(s3.bucket_config(dst), names))?
+    let mut room = request.share
+    restore_spend(mut room, restore_request_workspace() + restore_head_workspace())?
+    let origin = restore_origin_for(plan.point, plan.attempt)
+    let ready = restore_work_name(origin)?
+    let mut observed = deploy_result(read_restore_bucket_head(mut dst, op_ms))?
+    if option.is_none(observed) {
+        let d = match host.open_dir(scratch, ready) {
+            Ok(dir) => dir,
+            Error(NotFound) => return Error(Store(NotFound)),
+            Error(e) => return Error(Scratch(Io(e))),
+        }
+        restore_spend(mut room, restore_scratch_size(d, Some(cell.new(room)))?)?
+        let id = store_key_to_rep(plan.child)
+        let charge = Some(cell.new(room))
+        let (
+            _,
+            _,
+            resuming,
+        ) = reserve_funded_bucket_child(mut dst, origin, true, r, op_ms, Some(id), charge)?
+        room = cell.get(option.unwrap(take charge))
+        publish_cut_files(mut dst, d, id, home, proof, resuming, op_ms, mut room)?
+        let holder = deploy_result(failure_result_from_rep(types.capacity(types.disk_identity(r))))?
+        let head = history.HistoryHead(
+            authority_kind: 1,
+            store: id,
+            pair: history.HistoryPair(epoch: 1, holder),
+            activation: plan.point.activation,
+            binding: plan.point.binding,
+            entry: proof.mark,
+            checkpoint: proof.mark,
+            floor: 1,
+            origin: None,
+        )
+        let mut buffers = deploy_result(failure_result_from_rep(history.history_buffers(65536)))?
+        deploy_result(restore_publish_head(
+            mut dst,
+            head,
+            home,
+            "bucket",
+            mut buffers,
+            origin,
+            plan.child,
+            op_ms,
+            true,
+        ))?
+        observed = deploy_result(read_restore_bucket_head(mut dst, op_ms))?
+    }
+    let Some((head, attach, recorded, digest)) = take observed else {
+        return Error(Store(Undecided))
+    }
+    if recorded != home {
+        return Error(Store(Foreign))
+    }
+    let checked = check_cut_objects(
+        mut dst,
+        head,
+        attach,
+        home,
+        receipt,
+        proof,
+        op_ms,
+        None,
+        scoped fn(n: u64) -> Result[(), types.Failure] {
+            if n > room {
+                return Error(Limit(Value))
+            }
+            room -= n
+            Ok(())
+        },
+        scoped fn(_rows: Bytes) -> Result[bool, Error] waits {
+            Ok(true)
+        },
+    )
+    if let Error(Limit(Value)) = checked {
+        return Error(ForkPhysicalBytes)
+    }
+    let _ = deploy_result(take checked)?
+    let claim = deploy_result(confirm_fork_predecessor(
+        mut dst,
+        head,
+        digest,
+        op_ms,
+        admit_restore_read,
+    ))?
+    remove_restore_stage(scratch, ready, false, true)?
+    scratch_result(failure_result_from_rep(manifest.disk_io(host.sync_dir(scratch))))?
+    Ok(take claim)
+}
+
+pub type GenesisObservation: codec + key + send {
+    head: Inline[u8, 32],
+    predecessor: Claim
+}
+
+/// Recheck one publication. The held subset is checked before any pack GET.
+/// Inspection supplies a graph walk and Runner read; finish supplies its
+/// durable receipt and checks only the bounded object set.
+pub fn observe_cut_genesis[T](
+    mut dst: s3.Client,
+    plan: ForkRestorePlan,
+    proof: CutOutput,
+    pool: String,
+    op_ms: u64,
+    expected: Option[Inline[u8, 32]],
+    transfer: Option[(u64, u64)],
+    members: scoped fn(Bytes) -> Result[bool, Error] waits,
+    charge: scoped fn(u64) -> Result[(), types.Failure],
+    inspect: scoped fn(
+        mut s3.Client,
+        history.HistoryLocator,
+        take manifest.PageManifest,
+        String,
+    ) -> Result[T, Error] waits,
+) -> Result[(GenesisObservation, T), Error] waits {
+    if proof.plan != fork_plan_digest(plan) {
+        return Error(Foreign)
+    }
+    let receipt = Restored(child: plan.child, point: clone(plan.point), attempt: plan.attempt)
+    failure_result_from_rep(charge(restore_head_workspace()))?
+    let Some((head, attach, home, digest)) = read_restore_bucket_head(mut dst, op_ms)? else {
+        return Error(NotFound)
+    }
+    if home != Pool(string.from(pool)) || (option.is_some(expected) && expected != Some(digest)) {
+        return Error(Foreign)
+    }
+    let (
+        take located,
+        take image,
+        take path,
+    ) = check_cut_objects(
+        mut dst,
+        head,
+        attach,
+        home,
+        receipt,
+        proof,
+        op_ms,
+        transfer,
+        charge,
+        members,
+    )?
+    let result = inspect(mut dst, located, take image, path)?
+    let predecessor = confirm_fork_predecessor(mut dst, head, digest, op_ms, charge)?
+    Ok((GenesisObservation(head: digest, predecessor: take predecessor), take result))
+}
+
+pub fn inspect_cut_release[T: send](
+    mut dst: s3.Client,
+    plan: ForkRestorePlan,
+    proof: CutOutput,
+    pool: String,
+    op_ms: u64,
+    deadline: u64,
+    transfer: (u64, u64),
+    members: scoped fn(Bytes) -> Result[bool, Error] waits,
+    charge: scoped fn(u64) -> Result[(), types.Failure],
+    inspect: fn(Reader, Snapshot) -> Result[T, Error] waits,
+) -> Result[(GenesisObservation, T), Error] waits {
+    observe_cut_genesis(
+        mut dst,
+        plan,
+        proof,
+        pool,
+        op_ms,
+        None,
+        Some(transfer),
+        members,
+        charge,
+        scoped fn(
+            mut client: s3.Client,
+            locator: history.HistoryLocator,
+            take m: manifest.PageManifest,
+            name: String,
+        ) -> Result[T, Error] waits {
+            let checked = validate_foundation_graph(
+                mut client,
+                locator,
+                StepUntil(deadline),
+                store_key_to_rep(plan.child),
+                name,
+                take m,
+                charge,
+            )?
+            match inspect_validated_rows(
+                mut client,
+                plan.child,
+                Pool(string.from(pool)),
+                locator,
+                take checked,
+                op_ms,
+                inspect,
+            ) {
+                Ok(take value) => Ok(take value),
+                Error(Store(take e)) => Error(take e),
+                Error(_) => Error(Limit(Value)),
+            }
+        },
+    )
+}
+
+pub fn recheck_cut_genesis(
+    mut dst: s3.Client,
+    plan: ForkRestorePlan,
+    proof: CutOutput,
+    pool: String,
+    op_ms: u64,
+    digest: Inline[u8, 32],
+    members: scoped fn(Bytes) -> Result[bool, Error] waits,
+    charge: scoped fn(u64) -> Result[(), types.Failure],
+) -> Result[GenesisObservation, Error] waits {
+    let (
+        take observed,
+        _,
+    ) = observe_cut_genesis(
+        mut dst,
+        plan,
+        proof,
+        pool,
+        op_ms,
+        Some(digest),
+        None,
+        members,
+        charge,
+        scoped fn(
+            mut _dst: s3.Client,
+            _locator: history.HistoryLocator,
+            take _m: manifest.PageManifest,
+            _name: String,
+        ) -> Result[(), Error] waits {
+            Ok(())
+        },
+    )?
+    Ok(take observed)
+}

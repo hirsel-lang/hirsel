@@ -50,12 +50,30 @@ fn only_attributed_hub_grant_checks_reach_the_catalog() {
     ]);
     let grant = |param: &[u8]| frame(&[&[128], &tag_size, b"books", &word, param, &word, &word]);
     let begin = |param: &[u8]| frame(&[&[129], &tag_size, b"birth", &word, param, &word, &word]);
-    for refused in [
+    let resolve = |param: &[u8]| {
+        frame(&[
+            &[130],
+            &tag_size,
+            b"books",
+            &bytes,
+            b"f",
+            &tag_size,
+            b"query",
+            param,
+            &word,
+            &word,
+            &[0],
+        ])
+    };
+    let denied = [
         frame(&[&[4], &word, &word]),
         raw,
         grant(&missing),
         begin(&missing),
-    ] {
+        resolve(&missing),
+    ];
+    let first_approved = denied.len() as u64;
+    for refused in denied {
         client
             .write_all(&(refused.len() as u64).to_le_bytes())
             .unwrap();
@@ -66,13 +84,16 @@ fn only_attributed_hub_grant_checks_reach_the_catalog() {
         assert_eq!(answer, [1, 0, 0, 0, 0, 0, 0, 0, 4]);
         assert!(events.is_empty());
     }
-    for (i, approved) in [grant(&slot), begin(&slot)].into_iter().enumerate() {
+    for (i, approved) in [grant(&slot), begin(&slot), resolve(&slot)]
+        .into_iter()
+        .enumerate()
+    {
         client
             .write_all(&(approved.len() as u64).to_le_bytes())
             .unwrap();
         client.write_all(&approved).unwrap();
         relay.read(&child, &mut events);
-        let number = 4 + i as u64;
+        let number = first_approved + i as u64;
         assert!(
             matches!(events.as_slice(), [ChildNotice::Event(Event::PlacesAsked(c, n, name, actual))]
             if c == &child && *n == number && name == "books" && actual == &approved)

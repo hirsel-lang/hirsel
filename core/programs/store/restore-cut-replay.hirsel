@@ -1,0 +1,286 @@
+/// A single staged generation and the code closure supplied by CutPlan.
+pub type CutSource {
+    staged: s3.Client,
+    code: s3.Client,
+    pool: String,
+    checkpoint: CheckpointVerify,
+    op_ms: u64
+}
+
+type CutReplay {
+    base: pages.HistoryRef,
+    loaded: manifest.LoadedPageStore,
+    locator: history.HistoryLocator,
+    replay: pager.JournalReplay,
+    next_pack: u64
+}
+
+fn cut_deploy_fault(take why: CutFault) -> DeployError {
+    match why {
+        CutGone => Expired,
+        CutBroken => ImportMalformed,
+        CutOverBudget => ForkPhysicalBytes,
+        CutUnreadable => Store(Undecided),
+    }
+}
+
+fn staged_replay_error(take why: PlaceMissingError) -> DeployError {
+    match take why {
+        PlaceMoved(_) => Expired,
+        PlaceDeploy(take error) => take error,
+    }
+}
+
+fn replay_staged_cut(
+    mut source: CutSource,
+    point: RestorePoint,
+    pool: Option[String],
+    mut room: u64,
+) -> Result[CutReplay, DeployError] waits {
+    let Some(cut) = restore_point_cut(point) else {
+        return Error(Store(Foreign))
+    }
+    let b = point.token.boundary
+    if point.token.capture_attempt != [0u8; 16]
+        || b.source_kind != format.RESTORE_SOURCE_PLACE
+        || b.base_ordinal == 0
+        || (b.frame_end == 0) != (b.unit == b.base_ordinal) {
+        return Error(Store(Foreign))
+    }
+    let home = place_source_home(Pool(clone(source.pool)), pool, source.checkpoint)?
+    restore_require_client_prefix(mut source.staged)?
+    restore_require_client_prefix(mut source.code)?
+    restore_spend(mut room, 2 * restore_request_workspace())?
+    let id = store_key_to_rep(point.token.parent)
+    let mut walk = cut_walk(cut, clone(source.pool), room, room / 72)
+    let mut suffix: List[pages.HistoryRef] = list.new()
+    let mut refs: List[pages.PackRef] = list.new()
+    let mut record: Option[manifest.PageManifest] = None
+    let mut next_direct = 1u64
+    loop forever {
+        let pending = walk.next
+        let reading_manifest = option.is_none(pending) && !walk.manifest_read
+        let Some(
+            CutObject(name: take key, raw: take raw, leaf),
+        ) = cut_walk_next(
+            mut walk,
+            mut source.staged,
+            s3.deadline_after_ms(source.staged, source.op_ms),
+        )
+            ?=> cut_deploy_fault else {
+            break
+        }
+        restore_spend(mut room, list.len(raw))?
+        if let Some(entry) = pending {
+            if entry.seq > b.base_ordinal {
+                let item = pages.HistoryRef(
+                    seq: entry.seq,
+                    epoch: entry.epoch,
+                    digest: entry.digest,
+                    len: list.len(raw),
+                )
+                restore_spend(mut room, restore_journal_workspace(item.len))?
+                list.push(mut suffix, item)
+                let ctx = format.DiskContext(store: id, role: 2, seq: item.seq)
+                let direct = deploy_result(failure_result_from_rep(history.entry_direct_packs(
+                    key,
+                    id,
+                    home,
+                    ctx,
+                    raw,
+                )))?
+                for (_, pack, _) in direct {
+                    let after = int.checked_add(pack.seq, 1) ?=> |_| Store(Limit(Ids))
+                    next_direct = order.max(next_direct, after)
+                }
+            }
+        }
+        if reading_manifest {
+            let Some((mark, base)) = view walk.base else {
+                return Error(ImportMalformed)
+            }
+            restore_spend(mut room, restore_manifest_workspace(list.len(raw)))?
+            let m = deploy_result(failure_result_from_rep(history.history_decode_manifest(
+                key,
+                id,
+                mark,
+                base.seq,
+                take raw,
+            )))?
+            verify_place_manifest_signature(id, mark.manifest.epoch, m, source.checkpoint)?
+            if mark.activation.number != point.activation
+                || mark.activation.binding != point.binding {
+                return Error(Store(NotCurrent(point.activation)))
+            }
+            record = Some(take m)
+        } else if let Some((start, end)) = leaf {
+            let count = (end - start) / history.LOCATE_PACK_ROW
+            restore_spend(mut room, count * bytes[pages.PackRef])?
+            for n in 0 .. count {
+                list.push(
+                    mut refs,
+                    history.history_locate_pack(raw, start + n * history.LOCATE_PACK_ROW),
+                )
+            }
+        }
+    }
+    let Some(take m) = take record else {
+        return Error(ImportMalformed)
+    }
+    let Some((take mark, base)) = replace(mut walk.base, None) else {
+        return Error(ImportMalformed)
+    }
+    verify_place_code_bounded(
+        mut source.code,
+        point.activation,
+        point.recipe,
+        source.op_ms,
+        mut room,
+    )?
+    for pack in refs {
+        restore_spend(mut room, pack.len)?
+    }
+    let locator = deploy_result(failure_result_from_rep(history.locator_for_cut(
+        refs,
+        clone(home),
+    )))?
+    let name = deploy_result(failure_result_from_rep(history.history_read_key(
+        "m-",
+        mark.manifest,
+    )))?
+    let graph = object_writer.validate_bucket_graph_admitted(
+        mut source.staged,
+        locator,
+        EachRequest(source.op_ms),
+        id,
+        name,
+        take m,
+        true,
+        true,
+        None,
+        scoped fn(size: u64) -> Result[(), types.Failure] {
+            restore_spend(mut room, size) ?=> |_| Limit(Value)
+            Ok(())
+        },
+    )
+    let loaded = deploy_result(failure_result_from_rep(history.rebuild_page_store(
+        deploy_result(failure_result_from_rep(take graph))?,
+        Some(view locator),
+    )))?
+    let next_pack = order.max(next_direct, loaded.manifest.next_pack)
+    let openers = pager.pack_openers(mut source.staged, clone(home))
+    let domain = cell.new(0u64)
+    loop forever {
+        let initial = deploy_result(failure_result_from_rep(types
+            .capacity(manifest.manifest_state(loaded.manifest, loaded.holders))))?
+        let mut replay = deploy_result(failure_result_from_rep(pager.journal_replay_manifest(
+            take initial,
+            loaded.manifest,
+        )))?
+        replay.immutable = true
+        let floor = cell.get(domain)
+        replay.next_node = order.max(replay.next_node, floor)
+        let mut hit: Option[PlaceMount] = None
+        let mut unused: Option[PlaceMount] = None
+        let mut i = list.len(suffix)
+        while i != 0 limit list.len(suffix) {
+            i -= 1
+            let unit = suffix[i]
+            restore_spend(mut room, restore_journal_workspace(unit.len))?
+            match place_mount_apply_entry_targets(
+                domain,
+                true,
+                mut source.staged,
+                openers,
+                locator,
+                source.op_ms,
+                false,
+                base,
+                point.base_manifest_digest,
+                point.token.parent,
+                unit,
+                mut replay,
+                point,
+                mut hit,
+                None,
+                mut unused,
+            ) {
+                Ok(()) => (),
+                Error(PlaceDeploy(Store(Changed(_)))) if cell.get(domain) > floor => break,
+                Error(take why) => return Error(staged_replay_error(take why)),
+            }
+        }
+        if cell.get(domain) > floor {
+            continue
+        }
+        if b.frame_end != 0 && option.is_none(hit) {
+            return Error(ImportMalformed)
+        }
+        if replay.state.tips[0u64].head != point.main_version
+            || replay.state.tips[0u64].at != point.main_at {
+            return Error(Store(Foreign))
+        }
+        let mut found = false
+        for tip in replay.state.tips {
+            if tip.id == point.branch && tip.head == point.version && tip.at == point.at {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Error(Store(Foreign))
+        }
+        return Ok(CutReplay(
+            base,
+            loaded: take loaded,
+            locator: take locator,
+            replay: take replay,
+            next_pack,
+        ))
+    }
+}
+
+// Replay normally keeps a DirectPut pointer into its source journal. A child
+// must give the shared page planner the value, so surviving suffix values
+// acquire locations in the child's own emitted runs.
+fn materialize_cut_direct(
+    file: String,
+    mut event: format.JournalEvent,
+    replay: pager.JournalReplay,
+) -> Result[(), Error] {
+    if let Commit(mut commit) = event {
+        for i in 0 .. list.len(commit.data) {
+            let row = if let DirectPut(mut edit) = commit.data[i] {
+                if list.len(edit.key) < 4 {
+                    return Error(failure_from_rep(format.disk_fault(file, 0, Malformed)))
+                }
+                let mut blob = false
+                for tip in replay.state.tips {
+                    if tip.id == commit.branch {
+                        blob = pages.collection_kind(
+                            tip.roots.collections,
+                            list.slice(edit.key, 0, 4),
+                        )
+                            == Some(BlobsCollection)
+                        break
+                    }
+                }
+                if !blob {
+                    return Error(failure_from_rep(format.disk_fault(file, 0, Malformed)))
+                }
+                let Some(take body) = replace(mut edit.body, None) else {
+                    return Error(failure_from_rep(format.disk_fault(file, 0, Absent)))
+                }
+                format.JournalRow(
+                    key: clone(edit.key),
+                    prior: edit.prior,
+                    edit: JournalPut(take body),
+                )
+            } else {
+                continue
+            }
+            commit.data[i] = Row(take row)
+        }
+    }
+    Ok(())
+}

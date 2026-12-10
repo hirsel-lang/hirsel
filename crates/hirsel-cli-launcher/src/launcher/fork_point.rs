@@ -1,7 +1,7 @@
 use super::super::{
     journal::Journal,
     secret_rights::SecretDelivery,
-    session::{BucketFounderRequest, Child, ForkPointRequest, Seat, Writer},
+    session::{BucketFounderRequest, Child, CutFounderRequest, ForkPointRequest, Seat, Writer},
     spawn::layout::{BucketFounder, Destination, ForkReader},
 };
 use super::*;
@@ -20,10 +20,26 @@ pub(super) struct Reading {
     pub(super) founding: Option<u64>,
 }
 
+pub(super) enum FounderSource {
+    Place(u64),
+    Cut(String),
+}
+
+pub(super) struct FounderTask {
+    source: FounderSource,
+    attempt: Attempt,
+    generation: u64,
+    place: u64,
+    tenant: String,
+    image: Vec<u8>,
+    job: Vec<u8>,
+    pool: String,
+}
+
 /// A scoped Bucket fork dispatch: a point read or a founder step.
 pub(super) enum Dispatch {
     Read(ForkPointRequest),
-    Found(BucketFounderRequest),
+    Found(FounderTask),
 }
 
 impl Dispatch {
@@ -128,15 +144,18 @@ fn closure(state: &Path, image: &[u8]) -> io::Result<Vec<String>> {
 impl<I: super::super::Images> super::super::Launcher<I> {
     pub(in crate::launcher) fn drain_fork_reader(
         &mut self,
-        source: Child,
+        source: Option<Child>,
         target: Group,
         attempt: Attempt,
         generation: u64,
     ) {
         if generation != 0
-            && matches!(source.role, super::super::session::Role::Serving(_))
-            && source.group.name != target.name
-            && class_tag(&source.group).is_ok_and(|tag| class_tag(&target).ok() == Some(tag))
+            && class_tag(&target).is_ok()
+            && source.as_ref().is_none_or(|holder| {
+                matches!(holder.role, super::super::session::Role::Serving(_))
+                    && holder.group.name != target.name
+                    && class_tag(&holder.group).ok() == class_tag(&target).ok()
+            })
             && birth_attempt(&target) == attempt.bytes()
             && !self.forks.busy()
             && let Ok((forks, _lease)) = worker_lease(&self.forks.state)
@@ -160,7 +179,40 @@ impl<I: super::super::Images> super::super::Launcher<I> {
             } else {
                 job.place != job.parent && !job.keys.is_empty()
             };
-        self.offer_fork(Dispatch::Found(job), scoped);
+        let task = FounderTask {
+            source: FounderSource::Place(job.parent),
+            attempt: job.attempt,
+            generation: job.generation,
+            place: job.place,
+            tenant: job.tenant,
+            image: job.image,
+            job: job.job,
+            pool: job.pool,
+        };
+        self.offer_fork(Dispatch::Found(task), scoped);
+    }
+
+    pub(in crate::launcher) fn found_cut_fork(&mut self, job: CutFounderRequest) {
+        let scoped = job.generation != 0
+            && class_tag(&job.target).is_ok()
+            && birth_attempt(&job.target) == job.attempt.bytes()
+            && names_job(&job.job, &job.attempt, &job.target)
+            && if job.place == 0 {
+                job.keys.is_empty() && !job.pool.is_empty() && !job.cut.is_empty()
+            } else {
+                !job.keys.is_empty() && job.pool.is_empty() && job.cut.is_empty()
+            };
+        let task = FounderTask {
+            source: FounderSource::Cut(job.cut),
+            attempt: job.attempt,
+            generation: job.generation,
+            place: job.place,
+            tenant: job.tenant,
+            image: job.image,
+            job: job.job,
+            pool: job.pool,
+        };
+        self.offer_fork(Dispatch::Found(task), scoped);
     }
 
     pub(in crate::launcher) fn read_fork_point(&mut self, job: ForkPointRequest) {
@@ -296,7 +348,7 @@ impl DirectoryForks {
         poll: &Readiness,
         home: &Seat,
         links: &[UnixStream],
-        job: &BucketFounderRequest,
+        job: &FounderTask,
     ) -> io::Result<()> {
         let custody = crate::operator_cli::store_custody::read_custody_record(&self.state)?;
         if custody.tenant != job.tenant {
@@ -310,7 +362,10 @@ impl DirectoryForks {
         let program = crate::operator_cli::installed("found_fork_bucket")
             .map_err(|e| io::Error::other(e.to_string()))?;
         let services = hirsel_launch::services(&program)?;
-        let parent = format!("{}place/{}/", home.prefix, job.parent);
+        let parent = match &job.source {
+            FounderSource::Place(place) => format!("{}place/{place}/", home.prefix),
+            FounderSource::Cut(root) => root.clone(),
+        };
         // The plan reads the parent; the found dispatch writes the reserved child.
         let seated = if job.place == 0 {
             parent.clone()

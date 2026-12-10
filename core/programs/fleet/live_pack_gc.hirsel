@@ -69,7 +69,8 @@ pub type CutPin: codec + send {
     created_ms: u64,
     until_ms: u64,
     budget_bytes: u64,
-    staged_bytes: u64
+    staged_bytes: u64,
+    index: CutIndex
 }
 
 pub type CutRefusal: send =
@@ -185,6 +186,15 @@ pub fn cut_pin_stage(
         until_ms,
         budget_bytes,
         staged_bytes: 0,
+        index: CutIndex(
+            tenant: clone(tenant),
+            cut: id,
+            generation: 0,
+            scope,
+            rows: 0,
+            directory_bytes: 0,
+            root: std.sha256.hash(b""),
+        ),
     )
     let ran = store.run(
         mut db,
@@ -194,6 +204,7 @@ pub fn cut_pin_stage(
                 store.copy_env(c.tables.cut_pins),
                 store.copy_env(c.tables.cut_charges),
                 store.copy_env(c.tables.cut_generation),
+                store.copy_env(c.tables.cut_index_refs),
             ),
             (clone(tenant), clone(key)),
             take row,
@@ -202,7 +213,12 @@ pub fn cut_pin_stage(
         fn(
             mut tx: store.Tx,
             e: (
-                (store.Table[(Bytes, Bytes), CutPin], store.Table[Bytes, u64], store.Cell[u64]),
+                (
+                    store.Table[(Bytes, Bytes), CutPin],
+                    store.Table[Bytes, u64],
+                    store.Cell[u64],
+                    store.Table[u64, CutIndexOwners],
+                ),
                 (Bytes, Bytes),
                 CutPin,
                 u64,
@@ -216,11 +232,22 @@ pub fn cut_pin_stage(
             if after > e.3 {
                 return Ok(Error(CutBudget))
             }
-            let generation = option.unwrap_or(store.cell_fetch(tx, e.0.2)?, 0u64) + 1
+            let generation = int.checked_add(
+                option.unwrap_or(store.cell_fetch(tx, e.0.2)?, 0u64),
+                1u64,
+            )
+                ?=> |_| store.Missing("cut generations exhausted")
             store.cell_set(mut tx, e.0.2, generation)?
+            store.put(
+                mut tx,
+                e.0.3,
+                generation,
+                CutIndexOwners(tenant: clone(e.1.0), refs: 1, bytes: 0),
+            )?
             store.put(mut tx, e.0.1, clone(e.1.0), after)?
             let mut row = clone(e.2)
             row.generation = generation
+            row.index.generation = generation
             store.put(mut tx, e.0.0, clone(e.1), take row)?
             Ok(Ok(generation))
         },
@@ -247,6 +274,8 @@ pub fn cut_pin_flip(
     fleet: Bytes,
     staged: CutGeneration,
     names: List[String],
+    directory: Bytes,
+    rows: u64,
     now_ms: u64,
 ) -> Result[(), CutRefusal] waits {
     let Some(take held) = cut_client(mut c, fleet) else {
@@ -270,37 +299,38 @@ pub fn cut_pin_flip(
         mut db,
         None,
         (
-            (store.copy_env(c.tables.cut_pins), store.copy_env(c.tables.cut_lapses)),
+            store.copy_env(c.tables),
             (clone(staged.tenant), clone(staged.key)),
             (staged.generation, total, now_ms, c.pack_gc.staging_deadline_ms),
+            (clone(directory), rows),
         ),
         fn(
             mut tx: store.Tx,
-            e: (
-                (store.Table[(Bytes, Bytes), CutPin], store.Table[(Bytes, Bytes), CutLapse]),
-                (Bytes, Bytes),
-                (u64, u64, u64, u64),
-            ),
+            e: (ControlTables, (Bytes, Bytes), (u64, u64, u64, u64), (Bytes, u64)),
         ) -> Result[Result[(), CutRefusal], store.Error] {
-            let Some(row) = store.fetch(tx, e.0.0, e.1)? else {
+            let Some(row) = store.fetch(tx, e.0.cut_pins, e.1)? else {
                 return Ok(Error(CutExpired))
             }
             let (generation, total, now, deadline) = e.2
             if row.generation != generation || row.state != Staging {
                 return Ok(Error(CutExpired))
             }
-            if now >= int.saturating_add(row.created_ms, deadline) {
+            if now >= row.until_ms || now >= int.saturating_add(row.created_ms, deadline) {
                 return Ok(Error(CutExpired))
             }
             if total > row.budget_bytes {
                 return Ok(Error(CutBudget))
             }
             let mut pinned = clone(row)
+            pinned.index.root = std.sha256.hash(e.3.0)
+            pinned.index.rows = e.3.1
+            pinned.index.directory_bytes = list.len(e.3.0)
+            store.put(mut tx, e.0.cut_index_dirs, generation, clone(e.3.0))?
             pinned.state = Pinned
             pinned.staged_bytes = total
-            store.put(mut tx, e.0.0, clone(e.1), take pinned)?
+            store.put(mut tx, e.0.cut_pins, clone(e.1), take pinned)?
             // A repin of a lapsed key is live again: its `Find` must not answer 21.
-            let _ = store.delete(mut tx, e.0.1, e.1)?
+            let _ = store.delete(mut tx, e.0.cut_lapses, e.1)?
             Ok(Ok(()))
         },
     )
@@ -370,31 +400,23 @@ pub fn cut_pins_expire(
     let ran = store.run(
         mut db,
         None,
-        (
-            (
-                store.copy_env(c.tables.cut_pins),
-                store.copy_env(c.tables.cut_charges),
-                store.copy_env(c.tables.cut_lapses),
-            ),
-            take due,
-            (deadline, now_ms),
-        ),
+        (store.copy_env(c.tables), take due, (deadline, now_ms)),
         fn(mut tx, e) -> Result[List[CutGeneration], store.Error] {
             let mut gone: List[CutGeneration] = list.new()
             for d in e.1 {
                 let at = (clone(d.tenant), clone(d.key))
-                let Some(row) = store.fetch(tx, e.0.0, at)? else {
+                let Some(row) = store.fetch(tx, e.0.cut_pins, at)? else {
                     continue
                 }
                 if row.generation != d.generation || !cut_pin_ended(row, e.2.0, e.2.1) {
                     continue
                 }
-                cut_pin_drop(mut tx, e.0.0, e.0.1, clone(at), row.budget_bytes)?
+                cut_pin_drop(mut tx, e.0, row.generation, clone(at), row.budget_bytes)?
                 if row.state == Pinned {
                     if let Some(cut) = store.restore_point_cut(row.point) {
                         cut_lapse_put(
                             mut tx,
-                            e.0.2,
+                            e.0.cut_lapses,
                             clone(at),
                             CutLapse(cut: take cut, scope: row.scope, lapsed_ms: e.2.1),
                         )?
@@ -494,7 +516,7 @@ pub fn pack_gc_pins(c: Control, db: store.Db) -> Result[Map[u64, Bytes], MoveErr
     let mut holds = store.scan(reader, snap, c.tables.fork_holds, Unbounded, Unbounded)
         ?=> |_| Storage
     while let Some((place, q)) = store.next(reader, mut holds) ?=> |_| Storage {
-        gc_pin(mut pins, Some(clone(q.pool)), place)
+        gc_pin(mut pins, Some(clone(q.reservation.pool)), place)
     }
     Ok(take pins)
 }
@@ -704,6 +726,80 @@ fn gc_due(mut sweep: GcSweep, kind: u8, key: String, now_ms: u64, grace_ms: u64)
     false
 }
 
+// Reap a bounded number of immutable leaves after the last pin or hold drops.
+fn reap_cut_index(c: Control, mut db: store.Db) -> Result[(), MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    let mut refs = store.scan(
+        reader,
+        store.snapshot(db),
+        c.tables.cut_index_refs,
+        Unbounded,
+        Unbounded,
+    )
+        ?=> |_| Storage
+    while let Some((generation, owners)) = store.next(reader, mut refs) ?=> |_| Storage {
+        if owners.refs != 0 {
+            continue
+        }
+        let ran = store.run(
+            mut db,
+            None,
+            (store.copy_env(c.tables), generation),
+            fn(mut tx: store.Tx, e: (ControlTables, u64)) -> Result[(), store.Error] {
+                let Some(owners) = store.fetch(tx, e.0.cut_index_refs, e.1)? else {
+                    return Ok(())
+                }
+                if owners.refs != 0 {
+                    return Ok(())
+                }
+                let mut keys: List[(u64, u64)] = list.new()
+                let mut done = false
+                {
+                    let mut leaves = store.range(
+                        tx,
+                        e.0.cut_leaves,
+                        Included((e.1, 0u64)),
+                        Included((e.1, 18446744073709551615u64)),
+                    )?
+                    for _ in 0 .. CUT_STAGE_STEP_OBJECTS {
+                        let Some((key, _)) = store.next_in(tx, mut leaves)? else {
+                            done = true;
+                            break
+                        }
+                        list.push(mut keys, key)
+                    }
+                }
+                for key in keys {
+                    let _ = store.delete(mut tx, e.0.cut_leaves, key)?
+                }
+                if done {
+                    let charged = option.unwrap_or(
+                        store.fetch(tx, e.0.cut_index_charges, owners.tenant)?,
+                        0u64,
+                    )
+                    let left = int.checked_sub(charged, owners.bytes)
+                        ?=> |_| store.Missing("cut index charge")
+                    if left == 0 {
+                        let _ = store.delete(mut tx, e.0.cut_index_charges, owners.tenant)?
+                    } else {
+                        store.put(mut tx, e.0.cut_index_charges, owners.tenant, left)?
+                    }
+                    let _ = store.delete(mut tx, e.0.cut_index_dirs, e.1)?
+                    let _ = store.delete(mut tx, e.0.cut_index_refs, e.1)?
+                }
+                Ok(())
+            },
+        )
+            ?=> |_| Storage
+        let Committed(done) = ran else {
+            return Error(Storage)
+        }
+        store.durable(mut db, done.ticket) ?=> |_| Storage
+        break
+    }
+    Ok(())
+}
+
 /// One GC round at `now_ms` for the Fleet keyed `fleet`: expire and erase cut pins, then
 /// mark every pinned Place's roots and delete what stayed unrooted across two sightings at
 /// least `grace_ms` apart, under `packs/<fleet_tag>/` (objects and pending uploads) and under
@@ -718,6 +814,7 @@ pub fn pack_gc_round(
     let grace = c.pack_gc.grace_ms
     let mut round = GcRound(deleted: 0, aborted: 0, frozen: list.new())
     let doomed = cut_pins_expire(c, mut db, now_ms)?
+    reap_cut_index(c, mut db)?
     round.deleted = cut_pins_erase(mut c, fleet, take doomed, c.pack_gc.max_deletes)?
     let Some(root) = clone(c.heads.root) else {
         return Ok(take round)
