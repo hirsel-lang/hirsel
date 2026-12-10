@@ -199,13 +199,30 @@ fn backward(data: Bytes, mut b: Reverse, n: u64) -> Result[u64, ZstdError] noall
     Ok(value)
 }
 
-// An unchecked read: the caller has checked n <= b.left and refilled to n bits.
-fn bits_unchecked(mut b: Reverse, n: u64) -> u64 noalloc {
-    let value = (b.buffer >> 1) >> (63 - n)
-    b.buffer = b.buffer << n
-    b.valid -= n
-    b.left -= n
-    value
+// Convert a branchless DStream position (ptr >= 8, 0 <= bc <= 63, unread bits = ptr * 8 - bc)
+// back to a Reverse reader for the stream's final bytes.
+fn dstream_to_reverse(data: Bytes, ptr: u64, bc: u64) -> Reverse noalloc {
+    let step = bc >> 3
+    let p = ptr - step
+    let rem = bc & 7
+    if rem == 0 {
+        Reverse(left: p * 8, pos: p, buffer: 0, valid: 0)
+    } else {
+        let byte: u64 = int.widen(data[p - 1])
+        Reverse(left: p * 8 - rem, pos: p - 1, buffer: byte << (56 + rem), valid: 8 - rem)
+    }
+}
+
+fn extra_bits_for(which: u64, sym: u64) -> u64 noalloc {
+    if which == 0 {
+        LL_BITS[sym]
+    } else if which == 1 {
+        sym
+    } else if which == 2 {
+        ML_BITS[sym]
+    } else {
+        0
+    }
 }
 
 // libzstd FSE_buildDTable_internal: -1 counts occupy the table's high end;
@@ -213,7 +230,13 @@ fn bits_unchecked(mut b: Reverse, n: u64) -> u64 noalloc {
 // A single positive count filling the table is valid (all entries use 0 bits).
 // `values` encodes normalized counts plus one (0 = -1, 1 = absent).
 // The table is built in place after every check, so a refusal leaves it unchanged.
-fn build_fse(values: Weights, accuracy: u64, mut table: Fse) -> Result[(), ZstdError] noalloc {
+// Entries pack sym (0..7) | fse_bits (8..11) | baseline (12..20) | extra_bits (21..25).
+fn build_fse_kind(
+    values: Weights,
+    accuracy: u64,
+    which: u64,
+    mut table: Fse,
+) -> Result[(), ZstdError] noalloc {
     let size = 1u64 << accuracy
     let mut symbols: Inline[u8, 512] = [0; 512]
     let mut high = size
@@ -269,7 +292,10 @@ fn build_fse(values: Weights, accuracy: u64, mut table: Fse) -> Result[(), ZstdE
         let state: u64 = int.widen(next[sym])
         next[sym] += 1
         let bits = accuracy - log2(state)
-        table.entries[i] = int.narrow(sym | (bits << 8) | (((state << bits) - size) << 12))
+        let extra = extra_bits_for(which, sym)
+        table.entries[
+            i
+        ] = int.narrow(sym | (bits << 8) | (((state << bits) - size) << 12) | (extra << 21))
         i += 1
     }
     table.log = accuracy
@@ -283,6 +309,7 @@ fn read_fse(
     mut c: Cursor,
     max_symbols: u64,
     max_log: u64,
+    which: u64,
     mut table: Fse,
 ) -> Result[(), ZstdError] noalloc {
     let chunk = list.slice(data, c.pos, list.len(data))
@@ -337,7 +364,7 @@ fn read_fse(
         }
     }
     c.pos += (b.pos + 7) / 8
-    build_fse(values, accuracy, mut table)
+    build_fse_kind(values, accuracy, which, mut table)
 }
 
 // Zig HuffmanTree.assignWeights: two interleaved FSE states. A state update
@@ -345,7 +372,7 @@ fn read_fse(
 fn fse_weights(data: Bytes) -> Result[Weights, ZstdError] noalloc {
     let mut c = Cursor(pos: 0)
     let mut decoding_table = empty_fse()
-    read_fse(data, mut c, 256, 6, mut decoding_table)?
+    read_fse(data, mut c, 256, 6, 3, mut decoding_table)?
     let stream = list.slice(data, c.pos, list.len(data))
     let mut b = reverse(stream)?
     let mut state = backward(stream, mut b, decoding_table.log)?
@@ -487,9 +514,48 @@ fn huffman_stream(
     hi: u64,
     mut out: Bytes,
 ) -> Result[(), ZstdError] noalloc {
-    let mut b = reverse(data)?
-    for i in lo .. hi {
+    let len = list.len(data)
+    if len == 0 {
+        return Error(Corrupt())
+    }
+    let last_byte: u64 = int.widen(data[len - 1])
+    if last_byte == 0 {
+        return Error(Corrupt())
+    }
+    let mut i = lo
+    let mut b = if len >= 16 && hi >= lo + 4 {
+        let shift = 64 - tree.log
+        let mut p = len
+        let mut bc = 8 - log2(last_byte)
+        while i + 4 <= hi && p >= 16 {
+            let st = bc >> 3
+            p -= st
+            bc &= 7
+            let c: u64 = list.word_le(data, p - 8)
+            let e0: u64 = int.widen(tree.entries[((c << bc) >> shift) & 2047])
+            bc += e0 & 15
+            let e1: u64 = int.widen(tree.entries[((c << bc) >> shift) & 2047])
+            bc += e1 & 15
+            let e2: u64 = int.widen(tree.entries[((c << bc) >> shift) & 2047])
+            bc += e2 & 15
+            let e3: u64 = int.widen(tree.entries[((c << bc) >> shift) & 2047])
+            bc += e3 & 15
+            let w: u32 = int.truncate(
+                ((e0 >> 4) & 255)
+                    | (((e1 >> 4) & 255) << 8)
+                    | (((e2 >> 4) & 255) << 16)
+                    | (((e3 >> 4) & 255) << 24),
+            )
+            list.set_word_le(mut out, i, w)
+            i += 4
+        }
+        dstream_to_reverse(data, p, bc)
+    } else {
+        reverse(data)?
+    }
+    while i < hi {
         out[i] = huffman_symbol(data, tree, mut b)?
+        i += 1
     }
     if b.left != 0 {
         return Error(Corrupt())
@@ -509,21 +575,133 @@ fn huffman_four(
     size: u64,
     mut out: Bytes,
 ) -> Result[(), ZstdError] noalloc {
-    let mut b1 = reverse(s1)?
-    let mut b2 = reverse(s2)?
-    let mut b3 = reverse(s3)?
-    let mut b4 = reverse(s4)?
-    let last = size - 3 * quarter
-    for k in 0 .. last {
-        out[k] = huffman_symbol(s1, tree, mut b1)?
-        out[quarter + k] = huffman_symbol(s2, tree, mut b2)?
-        out[2 * quarter + k] = huffman_symbol(s3, tree, mut b3)?
-        out[3 * quarter + k] = huffman_symbol(s4, tree, mut b4)?
+    let n1 = list.len(s1)
+    let n2 = list.len(s2)
+    let n3 = list.len(s3)
+    let n4 = list.len(s4)
+    if n1 == 0 || n2 == 0 || n3 == 0 || n4 == 0 {
+        return Error(Corrupt())
     }
-    for k in last .. quarter {
+    let lb1: u64 = int.widen(s1[n1 - 1])
+    let lb2: u64 = int.widen(s2[n2 - 1])
+    let lb3: u64 = int.widen(s3[n3 - 1])
+    let lb4: u64 = int.widen(s4[n4 - 1])
+    if lb1 == 0 || lb2 == 0 || lb3 == 0 || lb4 == 0 {
+        return Error(Corrupt())
+    }
+    let last = size - 3 * quarter
+    let q2 = 2 * quarter
+    let q3 = 3 * quarter
+    let mut k: u64 = 0
+    let (b10, b20, b30, b40) = if n1 >= 16 && n2 >= 16 && n3 >= 16 && n4 >= 16 && last >= 4 {
+        let shift = 64 - tree.log
+        let mut p1 = n1
+        let mut p2 = n2
+        let mut p3 = n3
+        let mut p4 = n4
+        let mut bc1 = 8 - log2(lb1)
+        let mut bc2 = 8 - log2(lb2)
+        let mut bc3 = 8 - log2(lb3)
+        let mut bc4 = 8 - log2(lb4)
+        while k + 4 <= last && p1 >= 16 && p2 >= 16 && p3 >= 16 && p4 >= 16 {
+            p1 -= bc1 >> 3
+            bc1 &= 7
+            let c1: u64 = list.word_le(s1, p1 - 8)
+            p2 -= bc2 >> 3
+            bc2 &= 7
+            let c2: u64 = list.word_le(s2, p2 - 8)
+            p3 -= bc3 >> 3
+            bc3 &= 7
+            let c3: u64 = list.word_le(s3, p3 - 8)
+            p4 -= bc4 >> 3
+            bc4 &= 7
+            let c4: u64 = list.word_le(s4, p4 - 8)
+            let a0: u64 = int.widen(tree.entries[((c1 << bc1) >> shift) & 2047])
+            bc1 += a0 & 15
+            let a1: u64 = int.widen(tree.entries[((c1 << bc1) >> shift) & 2047])
+            bc1 += a1 & 15
+            let a2: u64 = int.widen(tree.entries[((c1 << bc1) >> shift) & 2047])
+            bc1 += a2 & 15
+            let a3: u64 = int.widen(tree.entries[((c1 << bc1) >> shift) & 2047])
+            bc1 += a3 & 15
+            let w1: u32 = int.truncate(
+                ((a0 >> 4) & 255)
+                    | (((a1 >> 4) & 255) << 8)
+                    | (((a2 >> 4) & 255) << 16)
+                    | (((a3 >> 4) & 255) << 24),
+            )
+            list.set_word_le(mut out, k, w1)
+            let d0: u64 = int.widen(tree.entries[((c2 << bc2) >> shift) & 2047])
+            bc2 += d0 & 15
+            let d1: u64 = int.widen(tree.entries[((c2 << bc2) >> shift) & 2047])
+            bc2 += d1 & 15
+            let d2: u64 = int.widen(tree.entries[((c2 << bc2) >> shift) & 2047])
+            bc2 += d2 & 15
+            let d3: u64 = int.widen(tree.entries[((c2 << bc2) >> shift) & 2047])
+            bc2 += d3 & 15
+            let w2: u32 = int.truncate(
+                ((d0 >> 4) & 255)
+                    | (((d1 >> 4) & 255) << 8)
+                    | (((d2 >> 4) & 255) << 16)
+                    | (((d3 >> 4) & 255) << 24),
+            )
+            list.set_word_le(mut out, quarter + k, w2)
+            let g0: u64 = int.widen(tree.entries[((c3 << bc3) >> shift) & 2047])
+            bc3 += g0 & 15
+            let g1: u64 = int.widen(tree.entries[((c3 << bc3) >> shift) & 2047])
+            bc3 += g1 & 15
+            let g2: u64 = int.widen(tree.entries[((c3 << bc3) >> shift) & 2047])
+            bc3 += g2 & 15
+            let g3: u64 = int.widen(tree.entries[((c3 << bc3) >> shift) & 2047])
+            bc3 += g3 & 15
+            let w3: u32 = int.truncate(
+                ((g0 >> 4) & 255)
+                    | (((g1 >> 4) & 255) << 8)
+                    | (((g2 >> 4) & 255) << 16)
+                    | (((g3 >> 4) & 255) << 24),
+            )
+            list.set_word_le(mut out, q2 + k, w3)
+            let h0: u64 = int.widen(tree.entries[((c4 << bc4) >> shift) & 2047])
+            bc4 += h0 & 15
+            let h1: u64 = int.widen(tree.entries[((c4 << bc4) >> shift) & 2047])
+            bc4 += h1 & 15
+            let h2: u64 = int.widen(tree.entries[((c4 << bc4) >> shift) & 2047])
+            bc4 += h2 & 15
+            let h3: u64 = int.widen(tree.entries[((c4 << bc4) >> shift) & 2047])
+            bc4 += h3 & 15
+            let w4: u32 = int.truncate(
+                ((h0 >> 4) & 255)
+                    | (((h1 >> 4) & 255) << 8)
+                    | (((h2 >> 4) & 255) << 16)
+                    | (((h3 >> 4) & 255) << 24),
+            )
+            list.set_word_le(mut out, q3 + k, w4)
+            k += 4
+        }
+        (
+            dstream_to_reverse(s1, p1, bc1),
+            dstream_to_reverse(s2, p2, bc2),
+            dstream_to_reverse(s3, p3, bc3),
+            dstream_to_reverse(s4, p4, bc4),
+        )
+    } else {
+        (reverse(s1)?, reverse(s2)?, reverse(s3)?, reverse(s4)?)
+    }
+    let mut b1 = b10
+    let mut b2 = b20
+    let mut b3 = b30
+    let mut b4 = b40
+    while k < last {
         out[k] = huffman_symbol(s1, tree, mut b1)?
         out[quarter + k] = huffman_symbol(s2, tree, mut b2)?
-        out[2 * quarter + k] = huffman_symbol(s3, tree, mut b3)?
+        out[q2 + k] = huffman_symbol(s3, tree, mut b3)?
+        out[q3 + k] = huffman_symbol(s4, tree, mut b4)?
+        k += 1
+    }
+    for j in last .. quarter {
+        out[j] = huffman_symbol(s1, tree, mut b1)?
+        out[quarter + j] = huffman_symbol(s2, tree, mut b2)?
+        out[q2 + j] = huffman_symbol(s3, tree, mut b3)?
     }
     if b1.left != 0 || b2.left != 0 || b3.left != 0 || b4.left != 0 {
         return Error(Corrupt())
@@ -531,14 +709,18 @@ fn huffman_four(
     Ok(())
 }
 
-fn read_literals(
+// Parse literals section header and decode into `out` when RLE or Huffman.
+// For raw literals (kind == 0), returns (true, start, end) naming data[start..end]
+// directly with zero copy; otherwise returns (false, 0, size) naming out[0..size].
+fn read_literals_inner(
     data: Bytes,
     mut c: Cursor,
     mut tables: Tables,
     block_limit: u64,
     output_room: u64,
     mut out: Bytes,
-) -> Result[(), ZstdError] noalloc {
+    check_cap: bool,
+) -> Result[(bool, u64, u64), ZstdError] noalloc {
     let first = word(data, mut c, 1)?
     let kind = first & 3
     let format = first >> 2 & 3
@@ -575,14 +757,15 @@ fn read_literals(
     }
     // A one-shot decode sizes the literals buffer to the declared content, so
     // more literals than that overrun the frame.
-    if size > list.capacity(out) {
+    if check_cap && size > list.capacity(out) {
         return Error(ContentSize())
     }
-    list.clear(mut out)
     if kind == 0 {
         let start_bytes = section(data, mut c, size)?
-        put_all(mut out, list.slice(data, start_bytes, c.pos))
-    } else if kind == 1 {
+        return Ok((true, start_bytes, c.pos))
+    }
+    list.clear(mut out)
+    if kind == 1 {
         let byte: u8 = int.narrow(word(data, mut c, 1)?)
         assert(list.fill_within(mut out, size, byte))
     } else {
@@ -616,7 +799,7 @@ fn read_literals(
             huffman_four(s1, s2, s3, s4, tables.huffman, quarter, size, mut out)?
         }
     }
-    Ok(())
+    Ok((false, 0u64, size))
 }
 
 fn sequence_table(
@@ -646,9 +829,10 @@ fn sequence_table(
         if symbol > max_symbol {
             return Error(Corrupt())
         }
+        let extra = extra_bits_for(which, symbol)
         decoding_table.log = 0
         decoding_table.present = true
-        decoding_table.entries[0] = int.narrow(symbol)
+        decoding_table.entries[0] = int.narrow(symbol | (extra << 21))
     } else if mode == 2 {
         read_fse(
             data,
@@ -659,56 +843,13 @@ fn sequence_table(
             } else {
                 9u64
             },
+            which,
             mut decoding_table,
         )?
     } else if !decoding_table.present {
         return Error(Corrupt())
     }
     Ok(())
-}
-
-// Zig Decode.nextSequence: zero literals shift repeat codes by one; code 3
-// then means repeat[0]-1. The repeats survive all blocks, including raw/RLE.
-fn offset(
-    value: u64,
-    literal_length: u64,
-    mut repeats: Inline[u64, 3],
-) -> Result[u64, ZstdError] noalloc {
-    let mut distance: u64 = 0
-    if value > 3 {
-        distance = value - 3
-        repeats[2] = repeats[1]
-        repeats[1] = repeats[0]
-        repeats[0] = distance
-    } else {
-        let index = if literal_length == 0 {
-            value
-        } else {
-            value - 1
-        }
-        if index == 3 {
-            if repeats[0] <= 1 {
-                return Error(Corrupt())
-            }
-            distance = repeats[0] - 1
-            repeats[2] = repeats[1]
-            repeats[1] = repeats[0]
-            repeats[0] = distance
-        } else {
-            distance = repeats[index]
-            if index == 2 {
-                repeats[2] = repeats[1]
-            }
-            if index > 0 {
-                repeats[1] = repeats[0]
-            }
-            repeats[0] = distance
-        }
-    }
-    if distance == 0 {
-        return Error(Corrupt())
-    }
-    Ok(distance)
 }
 
 fn data_error(error: ZstdError) -> Error noalloc {
@@ -721,9 +862,9 @@ fn parse_dictionary(data: Bytes, mut c: Cursor, mut t: Tables) -> Result[u64, Zs
         return Error(Corrupt())
     }
     read_huffman(data, mut c, mut t.huffman)?
-    read_fse(data, mut c, 32, 8, mut t.offsets)?
-    read_fse(data, mut c, 53, 9, mut t.matches)?
-    read_fse(data, mut c, 36, 9, mut t.literals)?
+    read_fse(data, mut c, 32, 8, 1, mut t.offsets)?
+    read_fse(data, mut c, 53, 9, 2, mut t.matches)?
+    read_fse(data, mut c, 36, 9, 0, mut t.literals)?
     let r1 = word(data, mut c, 4)?
     let r2 = word(data, mut c, 4)?
     let r3 = word(data, mut c, 4)?
@@ -987,29 +1128,6 @@ pkg fn smaller(a: u64, b: u64) -> u64 noalloc {
     }
 }
 
-fn reserve_buffers(mut d: DecodeState, window: u64, output: u64) {
-    let block_size = smaller(BLOCK_LIMIT, window)
-    list.clear(mut d.scratch.history)
-    list.clear(mut d.scratch.pending)
-    list.clear(mut d.scratch.literals)
-    list.clear(mut d.payload)
-    let decoded_block = smaller(block_size, output)
-    list.reserve(mut d.scratch.history, smaller(window, output))
-    list.reserve(mut d.scratch.pending, decoded_block)
-    let spare = list.capacity(d.scratch.pending)
-    let _ = list.fill_within(mut d.scratch.pending, spare, 0)
-    d.scratch.filled = 0
-    list.reserve(mut d.scratch.literals, decoded_block)
-    list.reserve(
-        mut d.payload,
-        if block_size == 0 {
-            1
-        } else {
-            block_size
-        },
-    )
-}
-
 fn new_state(
     max_window: u64,
     max_output: u64,
@@ -1046,20 +1164,6 @@ fn new_state(
 // Frame_Header_Descriptor, Window_Descriptor, a 4-byte Dictionary_ID and an
 // 8-byte Frame_Content_Size (RFC 8878 §3.1.1.1).
 const HEADER_CAP: u64 = 14
-
-// A one-shot decode, which sizes its buffers from each frame header.
-fn decode_state(max_window: u64, max_output: u64) -> DecodeState {
-    let mut tables: List[Tables] = list.with_capacity(1)
-    list.push(mut tables, empty_tables())
-    let scratch = Scratch(
-        history: list.new(),
-        pending: list.new(),
-        filled: 0,
-        literals: list.new(),
-        tables: take tables,
-    )
-    new_state(max_window, max_output, 0xffffffffffffffff, true, take scratch, list.new())
-}
 
 // Buffer lengths of a streaming decoder: the history ring, the decoded block
 // (pending and literals each) and the compressed block.
@@ -1199,91 +1303,6 @@ fn remember(f: Frame, mut s: Scratch) noalloc {
     }
 }
 
-fn emit_literals(mut f: Frame, mut s: Scratch, lo: u64, hi: u64) noalloc {
-    let n = hi - lo
-    let dst = s.filled
-    if hi + 8 <= list.len(s.literals) && dst + n + 8 <= list.len(s.pending) {
-        let mut i: u64 = 0
-        while i < n {
-            let w: u64 = list.word_le(s.literals, lo + i)
-            list.set_word_le(mut s.pending, dst + i, w)
-            i += 8
-        }
-    } else {
-        list.copy_from_slice(mut s.pending, dst, list.slice(s.literals, lo, hi))
-    }
-    s.filled += n
-    f.size += n
-}
-
-fn emit_match(
-    mut f: Frame,
-    mut s: Scratch,
-    distance: u64,
-    n: u64,
-    dict: Bytes,
-) -> Result[(), ZstdError] noalloc {
-    let dictionary_size = list.len(dict)
-    // RFC 8878 §5 keeps the dictionary available through exactly Window_Size.
-    if distance > f.size {
-        if f.size > f.window || distance - f.size > dictionary_size {
-            return Error(Corrupt())
-        }
-    } else if distance > f.window {
-        return Error(Corrupt())
-    }
-    let start = f.size - s.filled
-    let mut left = n
-    // The part before this block reads the dictionary, then the history ring.
-    while left > 0 && (distance > f.size || f.size - distance < start) {
-        let run = if distance > f.size {
-            let back = distance - f.size
-            let run = smaller(left, back)
-            let from = dictionary_size - back
-            list.copy_from_slice(mut s.pending, s.filled, list.slice(dict, from, from + run))
-            run
-        } else {
-            let at = f.size - distance
-            let slot = at % f.window
-            let run = smaller(smaller(left, f.window - slot), start - at)
-            list.copy_from_slice(mut s.pending, s.filled, list.slice(s.history, slot, slot + run))
-            run
-        }
-        s.filled += run
-        f.size += run
-        left -= run
-    }
-    if left == 0 {
-        return Ok(())
-    }
-    // The rest reads this block's own output, possibly bytes it writes itself.
-    let src = f.size - distance - start
-    let dst = s.filled
-    if distance >= 8 && dst + left + 8 <= list.len(s.pending) {
-        // Each word reads only bytes at least 8 behind the write.
-        let mut i: u64 = 0
-        while i < left {
-            let w: u64 = list.word_le(s.pending, src + i)
-            list.set_word_le(mut s.pending, dst + i, w)
-            i += 8
-        }
-    } else if distance >= left {
-        list.copy_within(mut s.pending, src, dst, left)
-    } else {
-        // A copy of a whole number of periods continues the period.
-        list.copy_within(mut s.pending, src, dst, distance)
-        let mut done = distance
-        while done < left {
-            let k = smaller(done, left - done)
-            list.copy_within(mut s.pending, src, dst + done, k)
-            done += k
-        }
-    }
-    s.filled += left
-    f.size += left
-    Ok(())
-}
-
 fn check_room(f: Frame, produced: u64, count: u64, room: u64) -> Result[(), ZstdError] noalloc {
     if count > smaller(f.window, BLOCK_LIMIT) - produced {
         return Error(BlockOversize())
@@ -1307,83 +1326,39 @@ fn compressed_block(
     room: u64,
 ) -> Result[(), ZstdError] noalloc {
     let mut c = Cursor(pos: 0)
-    read_literals(
+    let (
+        raw_lits,
+        lit_lo,
+        lit_hi,
+    ) = read_literals_inner(
         data,
         mut c,
         mut s.tables[0],
         smaller(f.window, BLOCK_LIMIT),
         room,
         mut s.literals,
+        true,
     )?
-    let first = word(data, mut c, 1)?
-    let count = if first < 128 {
-        first
-    } else if first < 255 {
-        (first - 128) * 256 + word(data, mut c, 1)?
+    let lits = if raw_lits {
+        list.slice(data, lit_lo, lit_hi)
     } else {
-        word(data, mut c, 2)? + 0x7f00
+        list.slice(s.literals, 0, list.len(s.literals))
     }
-    let mut used: u64 = 0
-    if count > 0 {
-        let modes = word(data, mut c, 1)?
-        if modes & 3 != 0 {
-            return Error(ReservedBit())
-        }
-        sequence_table(data, mut c, modes >> 6, 0, mut s.tables[0].literals)?
-        sequence_table(data, mut c, (modes >> 4) & 3, 1, mut s.tables[0].offsets)?
-        sequence_table(data, mut c, (modes >> 2) & 3, 2, mut s.tables[0].matches)?
-        let stream = list.slice(data, c.pos, list.len(data))
-        let mut b = reverse(stream)?
-        let mut ll = backward(stream, mut b, s.tables[0].literals.log)?
-        let mut off_state = backward(stream, mut b, s.tables[0].offsets.log)?
-        let mut ml = backward(stream, mut b, s.tables[0].matches.log)?
-        let mut repeats = s.tables[0].repeats
-        // check_room passes whenever the block stays under all three limits,
-        // since this block started at f.size - s.filled.
-        let start = f.size - s.filled
-        let mut limit = smaller(smaller(f.window, BLOCK_LIMIT), room)
-        if let Some(size) = f.declared {
-            limit = smaller(limit, size - start)
-        }
-        for i in 0 .. count {
-            let l: u64 = int.widen(s.tables[0].literals.entries[ll])
-            let o: u64 = int.widen(s.tables[0].offsets.entries[off_state])
-            let m: u64 = int.widen(s.tables[0].matches.entries[ml])
-            let lc = l & 255
-            let oc = o & 255
-            let mc = m & 255
-            if lc > 35 || oc > 31 || mc > 52 {
-                return Error(Corrupt())
-            }
-            let off = (1u64 << oc) + backward(stream, mut b, oc)?
-            let match_length = ML_BASE[mc] + backward(stream, mut b, ML_BITS[mc])?
-            let literal_length = LL_BASE[lc] + backward(stream, mut b, LL_BITS[lc])?
-            let distance = offset(off, literal_length, mut repeats)?
-            if literal_length > list.len(s.literals) - used {
-                return Error(Corrupt())
-            }
-            if s.filled + literal_length + match_length > limit {
-                check_room(f, s.filled, literal_length + match_length, room)?
-            }
-            emit_literals(mut f, mut s, used, used + literal_length)
-            used += literal_length
-            emit_match(mut f, mut s, distance, match_length, dict)?
-            if i + 1 < count {
-                ll = (l >> 12) + backward(stream, mut b, (l >> 8) & 15)?
-                ml = (m >> 12) + backward(stream, mut b, (m >> 8) & 15)?
-                off_state = (o >> 12) + backward(stream, mut b, (o >> 8) & 15)?
-            }
-        }
-        s.tables[0].repeats = repeats
-        if b.left != 0 {
-            return Error(Corrupt())
-        }
-    } else if c.pos != list.len(data) {
-        return Error(Corrupt())
-    }
-    let end = list.len(s.literals)
-    check_room(f, s.filled, end - used, room)?
-    emit_literals(mut f, mut s, used, end)
+    let produced = decode_sequences_into(
+        data,
+        mut c,
+        mut s.tables[0],
+        lits,
+        mut s.pending,
+        0,
+        0,
+        true,
+        s.history,
+        dict,
+        mut f,
+        room,
+    )?
+    s.filled = produced
     Ok(())
 }
 
@@ -1770,40 +1745,14 @@ fn decode_frames(
     max_window: u64,
     dict: Option[View[DictionaryState]],
 ) -> Result[(), Error] {
-    if list.len(data) == 0 {
-        return Error(Data(Truncated()))
-    }
     let entry = list.len(out)
-    let mut d = decode_state(max_window, max_output)
-    let mut at: u64 = 0
-    while true {
-        let limit = list.capacity(out)
-        let failure = match run(mut d, data, mut at, limit, mut out, dict) {
-            Ok(Reserve(window, output)) => {
-                reserve_buffers(mut d, window, output)
-                continue
-            },
-            Ok(Stopped(Done())) => {
-                if at == list.len(data) {
-                    return Ok(())
-                }
-                if frame_prefix(data, at) {
-                    continue
-                }
-                Data(TrailingData(at))
-            },
-            Ok(Stopped(NeedInput())) => Data(Truncated()),
-            Ok(Stopped(NeedOutput())) => {
-                list.reserve(mut out, 1)
-                continue
-            },
-            Error(error) => data_error(error),
-        }
-        list.truncate(mut out, entry)
-        return Error(failure)
+    match decode_frames_direct(mut out, data, max_output, max_window, dict) {
+        Ok(()) => Ok(()),
+        Error(error) => {
+            list.truncate(mut out, entry)
+            Error(data_error(error))
+        },
     }
-    list.truncate(mut out, entry)
-    Error(Data(Truncated()))
 }
 
 /// Decode every frame and append the content to out, skipping skippable frames and

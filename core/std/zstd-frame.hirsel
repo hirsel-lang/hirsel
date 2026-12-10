@@ -115,3 +115,694 @@ pub fn frame_info(data: Bytes) -> Result[FrameInfo, Error] noalloc {
         Error(error) => Error(data_error(error)),
     }
 }
+
+fn copy_lits_into(mut out: Bytes, dst: u64, lits: Bytes, used: u64, n: u64) noalloc {
+    if n == 0 {
+        return
+    }
+    if used + n + 16 <= list.len(lits) && dst + n + 16 <= list.len(out) {
+        let v: Simd[u8, 16] = list.lanes(lits, used)
+        list.set_lanes(mut out, dst, v)
+        if n > 16 {
+            let mut i: u64 = 16
+            while i < n {
+                let w: Simd[u8, 16] = list.lanes(lits, used + i)
+                list.set_lanes(mut out, dst + i, w)
+                i += 16
+            }
+        }
+    } else if used + n + 8 <= list.len(lits) && dst + n + 8 <= list.len(out) {
+        let mut i: u64 = 0
+        while i < n {
+            let w: u64 = list.word_le(lits, used + i)
+            list.set_word_le(mut out, dst + i, w)
+            i += 8
+        }
+    } else {
+        list.copy_from_slice(mut out, dst, list.slice(lits, used, used + n))
+    }
+}
+
+fn copy_match_in_out(mut out: Bytes, src: u64, dst: u64, distance: u64, left: u64) noalloc {
+    if dst + left + 16 <= list.len(out) {
+        if distance >= 16 {
+            let v: Simd[u8, 16] = list.lanes(out, src)
+            list.set_lanes(mut out, dst, v)
+            if left > 16 {
+                let mut i: u64 = 16
+                while i < left {
+                    let w: Simd[u8, 16] = list.lanes(out, src + i)
+                    list.set_lanes(mut out, dst + i, w)
+                    i += 16
+                }
+            }
+            return
+        }
+        if distance >= 8 {
+            let mut i: u64 = 0
+            while i < left {
+                let w: u64 = list.word_le(out, src + i)
+                list.set_word_le(mut out, dst + i, w)
+                i += 8
+            }
+            return
+        }
+        if distance == 1 {
+            let b: u64 = int.widen(out[src])
+            let w = b * 0x0101010101010101u64
+            let mut i: u64 = 0
+            while i < left {
+                list.set_word_le(mut out, dst + i, w)
+                i += 8
+            }
+            return
+        }
+    }
+    if distance >= 8 && dst + left + 8 <= list.len(out) {
+        let mut i: u64 = 0
+        while i < left {
+            let w: u64 = list.word_le(out, src + i)
+            list.set_word_le(mut out, dst + i, w)
+            i += 8
+        }
+    } else if distance >= left {
+        list.copy_within(mut out, src, dst, left)
+    } else {
+        list.copy_within(mut out, src, dst, distance)
+        let mut done = distance
+        while done < left {
+            let k = smaller(done, left - done)
+            list.copy_within(mut out, src, dst + done, k)
+            done += k
+        }
+    }
+}
+
+fn emit_match_external(
+    mut out: Bytes,
+    mut dst: u64,
+    out_base: u64,
+    contig_origin: u64,
+    has_history: bool,
+    history: Bytes,
+    dict: Bytes,
+    frame_size_before_block: u64,
+    window: u64,
+    distance: u64,
+    n: u64,
+) -> Result[(), ZstdError] noalloc {
+    let dictionary_size = list.len(dict)
+    let mut cur_size = frame_size_before_block + (dst - out_base)
+    if distance > cur_size {
+        if cur_size > window || distance - cur_size > dictionary_size {
+            return Error(Corrupt())
+        }
+    } else if distance > window {
+        return Error(Corrupt())
+    }
+    let mut left = n
+    while left > 0
+        && (distance > cur_size || (has_history && cur_size - distance < frame_size_before_block)) {
+        let run = if distance > cur_size {
+            let back = distance - cur_size
+            let run = smaller(left, back)
+            let from = dictionary_size - back
+            list.copy_from_slice(mut out, dst, list.slice(dict, from, from + run))
+            run
+        } else {
+            let at = cur_size - distance
+            let slot = at % window
+            let run = smaller(smaller(left, window - slot), frame_size_before_block - at)
+            list.copy_from_slice(mut out, dst, list.slice(history, slot, slot + run))
+            run
+        }
+        dst += run
+        cur_size += run
+        left -= run
+    }
+    if left > 0 {
+        let src = dst - distance
+        assert(dst >= contig_origin + distance)
+        copy_match_in_out(mut out, src, dst, distance, left)
+        dst += left
+    }
+    Ok(())
+}
+
+fn decode_sequences_into(
+    data: Bytes,
+    mut c: Cursor,
+    mut tables: Tables,
+    lits: Bytes,
+    mut out: Bytes,
+    out_base: u64,
+    contig_origin: u64,
+    has_history: bool,
+    history: Bytes,
+    dict: Bytes,
+    mut f: Frame,
+    room: u64,
+) -> Result[u64, ZstdError] noalloc {
+    let first = word(data, mut c, 1)?
+    let count = if first < 128 {
+        first
+    } else if first < 255 {
+        (first - 128) * 256 + word(data, mut c, 1)?
+    } else {
+        word(data, mut c, 2)? + 0x7f00
+    }
+    let lit_len = list.len(lits)
+    let out_len = list.len(out)
+    let mut used: u64 = 0
+    let mut dst = out_base
+    let start_frame_size = f.size
+    let window = f.window
+    let mut limit = smaller(smaller(window, BLOCK_LIMIT), room)
+    if let Some(size) = f.declared {
+        limit = smaller(limit, size - start_frame_size)
+    }
+    let end_dst = out_base + limit
+    if count > 0 {
+        let modes = word(data, mut c, 1)?
+        if modes & 3 != 0 {
+            return Error(ReservedBit())
+        }
+        sequence_table(data, mut c, modes >> 6, 0, mut tables.literals)?
+        sequence_table(data, mut c, (modes >> 4) & 3, 1, mut tables.offsets)?
+        sequence_table(data, mut c, (modes >> 2) & 3, 2, mut tables.matches)?
+        let stream = list.slice(data, c.pos, list.len(data))
+        let stream_len = list.len(stream)
+        if stream_len == 0 {
+            return Error(Corrupt())
+        }
+        let last_byte: u64 = int.widen(stream[stream_len - 1])
+        if last_byte == 0 {
+            return Error(Corrupt())
+        }
+        let mut rep0 = tables.repeats[0]
+        let mut rep1 = tables.repeats[1]
+        let mut rep2 = tables.repeats[2]
+        let mut i: u64 = 0
+        let mut ll: u64 = 0
+        let mut off_state: u64 = 0
+        let mut ml: u64 = 0
+        let mut b = if stream_len >= 24 {
+            let mut ptr = stream_len
+            let mut bc = 8 - log2(last_byte)
+            let mut container: u64 = list.word_le(stream, ptr - 8)
+            let l_log = tables.literals.log
+            ll = ((container << bc) >> 1) >> (63 - l_log)
+            bc += l_log
+            let o_log = tables.offsets.log
+            off_state = ((container << bc) >> 1) >> (63 - o_log)
+            bc += o_log
+            let m_log = tables.matches.log
+            ml = ((container << bc) >> 1) >> (63 - m_log)
+            bc += m_log
+            let fast_count = count - 1
+            while i < fast_count && ptr >= 24 {
+                let l: u64 = int.widen(tables.literals.entries[ll & 511])
+                let o: u64 = int.widen(tables.offsets.entries[off_state & 511])
+                let m: u64 = int.widen(tables.matches.entries[ml & 511])
+                ptr -= bc >> 3
+                bc &= 7
+                container = list.word_le(stream, ptr - 8)
+                let oc = o & 31
+                let off = (1u64 << oc) + (((container << bc) >> 1) >> (63 - oc))
+                bc += oc
+                if oc > 24 {
+                    ptr -= bc >> 3
+                    bc &= 7
+                    container = list.word_le(stream, ptr - 8)
+                }
+                let mc = m & 63
+                let mb = (m >> 21) & 31
+                let match_length = ML_BASE64[mc] + (((container << bc) >> 1) >> (63 - mb))
+                bc += mb
+                let lc = l & 63
+                let lb = (l >> 21) & 31
+                let literal_length = LL_BASE64[lc] + (((container << bc) >> 1) >> (63 - lb))
+                bc += lb
+                if bc > 37 {
+                    ptr -= bc >> 3
+                    bc &= 7
+                    container = list.word_le(stream, ptr - 8)
+                }
+                let lfb = (l >> 8) & 15
+                ll = ((l >> 12) & 511) + (((container << bc) >> 1) >> (63 - lfb))
+                bc += lfb
+                let mfb = (m >> 8) & 15
+                ml = ((m >> 12) & 511) + (((container << bc) >> 1) >> (63 - mfb))
+                bc += mfb
+                let ofb = (o >> 8) & 15
+                off_state = ((o >> 12) & 511) + (((container << bc) >> 1) >> (63 - ofb))
+                bc += ofb
+                let mut distance: u64 = 0
+                if off > 3 {
+                    distance = off - 3
+                    rep2 = rep1
+                    rep1 = rep0
+                    rep0 = distance
+                } else {
+                    let idx = if literal_length == 0 {
+                        off
+                    } else {
+                        off - 1
+                    }
+                    if idx == 0 {
+                        distance = rep0
+                    } else if idx == 1 {
+                        distance = rep1
+                        rep1 = rep0
+                        rep0 = distance
+                    } else if idx == 2 {
+                        distance = rep2
+                        rep2 = rep1
+                        rep1 = rep0
+                        rep0 = distance
+                    } else {
+                        if rep0 <= 1 {
+                            return Error(Corrupt())
+                        }
+                        distance = rep0 - 1
+                        rep2 = rep1
+                        rep1 = rep0
+                        rep0 = distance
+                    }
+                }
+                if literal_length > lit_len - used {
+                    return Error(Corrupt())
+                }
+                if dst + literal_length + match_length > end_dst {
+                    let produced = dst - out_base
+                    f.size = start_frame_size + produced
+                    check_room(f, produced, literal_length + match_length, room)?
+                }
+                if literal_length > 0 {
+                    if used + literal_length + 16 <= lit_len
+                        && dst + literal_length + 16 <= out_len {
+                        let v: Simd[u8, 16] = list.lanes(lits, used)
+                        list.set_lanes(mut out, dst, v)
+                        if literal_length > 16 {
+                            let mut j: u64 = 16
+                            while j < literal_length {
+                                let w: Simd[u8, 16] = list.lanes(lits, used + j)
+                                list.set_lanes(mut out, dst + j, w)
+                                j += 16
+                            }
+                        }
+                    } else {
+                        copy_lits_into(mut out, dst, lits, used, literal_length)
+                    }
+                    used += literal_length
+                    dst += literal_length
+                }
+                if distance <= dst - contig_origin && distance <= window {
+                    let src = dst - distance
+                    if dst + match_length + 16 <= out_len {
+                        if distance >= 16 {
+                            let v: Simd[u8, 16] = list.lanes(out, src)
+                            list.set_lanes(mut out, dst, v)
+                            if match_length > 16 {
+                                let mut j: u64 = 16
+                                while j < match_length {
+                                    let w: Simd[u8, 16] = list.lanes(out, src + j)
+                                    list.set_lanes(mut out, dst + j, w)
+                                    j += 16
+                                }
+                            }
+                        } else if distance >= 8 {
+                            let w0: u64 = list.word_le(out, src)
+                            list.set_word_le(mut out, dst, w0)
+                            if match_length > 8 {
+                                let mut j: u64 = 8
+                                while j < match_length {
+                                    let w: u64 = list.word_le(out, src + j)
+                                    list.set_word_le(mut out, dst + j, w)
+                                    j += 8
+                                }
+                            }
+                        } else {
+                            copy_match_in_out(mut out, src, dst, distance, match_length)
+                        }
+                    } else {
+                        copy_match_in_out(mut out, src, dst, distance, match_length)
+                    }
+                    dst += match_length
+                } else {
+                    emit_match_external(
+                        mut out,
+                        mut dst,
+                        out_base,
+                        contig_origin,
+                        has_history,
+                        history,
+                        dict,
+                        start_frame_size,
+                        window,
+                        distance,
+                        match_length,
+                    )?
+                }
+                i += 1
+            }
+            dstream_to_reverse(stream, ptr, bc)
+        } else {
+            let mut rb = reverse(stream)?
+            ll = backward(stream, mut rb, tables.literals.log)?
+            off_state = backward(stream, mut rb, tables.offsets.log)?
+            ml = backward(stream, mut rb, tables.matches.log)?
+            rb
+        }
+        while i < count {
+            let l: u64 = int.widen(tables.literals.entries[ll & 511])
+            let o: u64 = int.widen(tables.offsets.entries[off_state & 511])
+            let m: u64 = int.widen(tables.matches.entries[ml & 511])
+            let oc = o & 31
+            let mc = m & 63
+            let lc = l & 63
+            let off = (1u64 << oc) + backward(stream, mut b, oc)?
+            let match_length = ML_BASE64[mc] + backward(stream, mut b, (m >> 21) & 31)?
+            let literal_length = LL_BASE64[lc] + backward(stream, mut b, (l >> 21) & 31)?
+            let mut distance: u64 = 0
+            if off > 3 {
+                distance = off - 3
+                rep2 = rep1
+                rep1 = rep0
+                rep0 = distance
+            } else {
+                let idx = if literal_length == 0 {
+                    off
+                } else {
+                    off - 1
+                }
+                if idx == 0 {
+                    distance = rep0
+                } else if idx == 1 {
+                    distance = rep1
+                    rep1 = rep0
+                    rep0 = distance
+                } else if idx == 2 {
+                    distance = rep2
+                    rep2 = rep1
+                    rep1 = rep0
+                    rep0 = distance
+                } else {
+                    if rep0 <= 1 {
+                        return Error(Corrupt())
+                    }
+                    distance = rep0 - 1
+                    rep2 = rep1
+                    rep1 = rep0
+                    rep0 = distance
+                }
+            }
+            if literal_length > lit_len - used {
+                return Error(Corrupt())
+            }
+            if dst + literal_length + match_length > end_dst {
+                let produced = dst - out_base
+                f.size = start_frame_size + produced
+                check_room(f, produced, literal_length + match_length, room)?
+            }
+            copy_lits_into(mut out, dst, lits, used, literal_length)
+            used += literal_length
+            dst += literal_length
+            if distance <= dst - contig_origin && distance <= window {
+                copy_match_in_out(mut out, dst - distance, dst, distance, match_length)
+                dst += match_length
+            } else {
+                emit_match_external(
+                    mut out,
+                    mut dst,
+                    out_base,
+                    contig_origin,
+                    has_history,
+                    history,
+                    dict,
+                    start_frame_size,
+                    window,
+                    distance,
+                    match_length,
+                )?
+            }
+            if i + 1 < count {
+                ll = ((l >> 12) & 511) + backward(stream, mut b, (l >> 8) & 15)?
+                ml = ((m >> 12) & 511) + backward(stream, mut b, (m >> 8) & 15)?
+                off_state = ((o >> 12) & 511) + backward(stream, mut b, (o >> 8) & 15)?
+            }
+            i += 1
+        }
+        tables.repeats = [rep0, rep1, rep2]
+        if b.left != 0 {
+            return Error(Corrupt())
+        }
+    } else if c.pos != list.len(data) {
+        return Error(Corrupt())
+    }
+    let tail = lit_len - used
+    if dst + tail > end_dst {
+        let produced = dst - out_base
+        f.size = start_frame_size + produced
+        check_room(f, produced, tail, room)?
+    }
+    copy_lits_into(mut out, dst, lits, used, tail)
+    dst += tail
+    let total_produced = dst - out_base
+    f.size = start_frame_size + total_produced
+    Ok(total_produced)
+}
+
+// Parse and decode a compressed block's literals for one-shot decode, growing
+// `scratch_lits` only to the block's actual literal size (and zero-copy for raw).
+fn read_literals_one_shot(
+    data: Bytes,
+    mut c: Cursor,
+    mut tables: Tables,
+    block_limit: u64,
+    output_room: u64,
+    declared_left: Option[u64],
+    mut scratch_lits: Bytes,
+) -> Result[(bool, u64, u64), ZstdError] {
+    let saved_pos = c.pos
+    let first = word(data, mut c, 1)?
+    let kind = first & 3
+    let format = first >> 2 & 3
+    let size = if kind < 2 {
+        if format == 0 || format == 2 {
+            first >> 3
+        } else if format == 1 {
+            first >> 4 | word(data, mut c, 1)? << 4
+        } else {
+            first >> 4 | word(data, mut c, 2)? << 4
+        }
+    } else {
+        let mut header = first | word(data, mut c, 2)? << 8
+        if format < 2 {
+            header >> 4 & 1023
+        } else if format == 2 {
+            header = header | word(data, mut c, 1)? << 24
+            header >> 4 & 16383
+        } else {
+            header = header | word(data, mut c, 2)? << 24
+            header >> 4 & 262143
+        }
+    }
+    if size > block_limit {
+        return Error(BlockOversize())
+    }
+    if size > output_room {
+        return Error(TooLarge())
+    }
+    if let Some(left) = declared_left {
+        if size > left {
+            return Error(ContentSize())
+        }
+    }
+    if kind != 0 && list.capacity(scratch_lits) < size {
+        list.clear(mut scratch_lits)
+        list.reserve(mut scratch_lits, size)
+    }
+    c.pos = saved_pos
+    read_literals_inner(data, mut c, mut tables, block_limit, output_room, mut scratch_lits, false)
+}
+
+// One-shot direct-to-output multi-frame decoder: skips the history ring,
+// pending copy and payload copy by decoding straight into `out` and reading
+// prior blocks directly from `out[frame_origin ..]`.
+fn decode_frames_direct(
+    mut out: Bytes,
+    data: Bytes,
+    max_output: u64,
+    max_window: u64,
+    dict: Option[View[DictionaryState]],
+) -> Result[(), ZstdError] {
+    let data_len = list.len(data)
+    if data_len == 0 {
+        return Error(Truncated())
+    }
+    let mut c = Cursor(pos: 0)
+    let mut total: u64 = 0
+    let mut tables = empty_tables()
+    let mut scratch_lits: Bytes = list.new()
+    let empty_bytes = list.slice(data, 0, 0)
+    while true {
+        let magic = word(data, mut c, 4)?
+        if magic & 0xfffffff0 == 0x184d2a50 {
+            let skip_size = word(data, mut c, 4)?
+            let _ = section(data, mut c, skip_size)?
+        } else if magic == 0xfd2fb528 {
+            let info = parse_header(data, mut c)?
+            let window = info.window
+            if window > max_window {
+                return Error(WindowTooLarge(window))
+            }
+            if let Some(content) = info.content_size {
+                if content > max_output - total {
+                    return Error(TooLarge())
+                }
+            }
+            let id = match info.dictionary_id {
+                Some(n) => n,
+                None() => 0,
+            }
+            match dict {
+                Some(saved) => {
+                    if id != 0 && saved.id != id {
+                        return Error(Corrupt())
+                    }
+                    tables = saved.tables
+                },
+                None() => {
+                    if id != 0 {
+                        return Error(Corrupt())
+                    }
+                    tables.literals.present = false
+                    tables.offsets.present = false
+                    tables.matches.present = false
+                    tables.huffman.log = 0
+                    tables.repeats = [1, 4, 8]
+                },
+            }
+            let mut frame = Frame(
+                window: window,
+                size: 0,
+                declared: info.content_size,
+                checksum: info.checksum,
+                hash: xxh_start(),
+                last: false,
+            )
+            let frame_origin = list.len(out)
+            let dict_bytes = match dict {
+                Some(saved) => saved.content,
+                None() => empty_bytes,
+            }
+            let block_limit = smaller(window, BLOCK_LIMIT)
+            while !frame.last {
+                let header = word(data, mut c, 3)?
+                let kind = (header >> 1) & 3
+                let size = header >> 3
+                if kind == 3 {
+                    return Error(Corrupt())
+                }
+                if size > block_limit {
+                    return Error(BlockOversize())
+                }
+                frame.last = header & 1 != 0
+                let chunk: u64 = if kind == 1 {
+                    1
+                } else {
+                    size
+                }
+                let start = section(data, mut c, chunk)?
+                let payload = list.slice(data, start, c.pos)
+                let room = max_output - total
+                let out_base = list.len(out)
+                if kind == 2 {
+                    let mut bc = Cursor(pos: 0)
+                    let declared_left = match frame.declared {
+                        Some(decl) => Some(decl - frame.size),
+                        None() => None(),
+                    }
+                    let (
+                        raw_lits,
+                        lit_lo,
+                        lit_hi,
+                    ) = read_literals_one_shot(
+                        payload,
+                        mut bc,
+                        mut tables,
+                        block_limit,
+                        room,
+                        declared_left,
+                        mut scratch_lits,
+                    )?
+                    let mut block_max = smaller(block_limit, room)
+                    if let Some(left) = declared_left {
+                        block_max = smaller(block_max, left)
+                    }
+                    if list.capacity(out) - out_base < block_max {
+                        list.reserve(mut out, block_max)
+                    }
+                    assert(list.fill_within(mut out, block_max, 0))
+                    let lits = if raw_lits {
+                        list.slice(payload, lit_lo, lit_hi)
+                    } else {
+                        list.slice(scratch_lits, 0, list.len(scratch_lits))
+                    }
+                    let produced = decode_sequences_into(
+                        payload,
+                        mut bc,
+                        mut tables,
+                        lits,
+                        mut out,
+                        out_base,
+                        frame_origin,
+                        false,
+                        empty_bytes,
+                        dict_bytes,
+                        mut frame,
+                        room,
+                    )?
+                    list.truncate(mut out, out_base + produced)
+                    total += produced
+                    if frame.checksum {
+                        xxh_add(mut frame.hash, list.slice(out, out_base, out_base + produced))
+                    }
+                } else {
+                    check_room(frame, 0, size, room)?
+                    if kind == 0 {
+                        list.append(mut out, payload)
+                    } else if size != 0 {
+                        list.fill(mut out, size, payload[0])
+                    }
+                    frame.size += size
+                    total += size
+                    if frame.checksum {
+                        xxh_add(mut frame.hash, list.slice(out, out_base, out_base + size))
+                    }
+                }
+            }
+            if let Some(size) = frame.declared {
+                if size != frame.size {
+                    return Error(ContentSize())
+                }
+            }
+            if frame.checksum {
+                let expected: u32 = int.truncate(word(data, mut c, 4)?)
+                if expected != xxh_finish(frame.hash) {
+                    return Error(Checksum())
+                }
+            }
+        } else {
+            return Error(BadMagic())
+        }
+        if c.pos == data_len {
+            return Ok(())
+        }
+        if !frame_prefix(data, c.pos) {
+            return Error(TrailingData(c.pos))
+        }
+    }
+    Ok(())
+}
