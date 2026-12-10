@@ -1,5 +1,7 @@
 import type {CallCredit, CallItem, Frame, LocalItem, WindowWant} from './protocol/frame.js';
 
+import {afterTurn, type Clock} from './browser.js';
+
 export const callsMax = 256;
 const pipelineBatch = 8;
 export const callHeader = 12;
@@ -87,10 +89,10 @@ export class SendWindow {
     this.spentBytes += BigInt(bytes);
   }
 
-  // When credit fragments a deep compute pipeline, collect grants and demand
-  // for one tick. Full batches and lone calls keep their ordinary turn.
-  shouldCollectCredit(pending: number, stored: bigint): boolean {
-    return this.smallCallFrame && pending - Number(stored) >= pipelineBatch;
+  flush(depth: number, clock: Clock, pump: () => void): void {
+    if (depth <= 1) pump();
+    else if (this.smallCallFrame && depth >= pipelineBatch) clock.set(pump, 1);
+    else afterTurn(pump);
   }
 
   request(want: WindowWant): Extract<Frame, {tag: 'Window'}> | undefined {

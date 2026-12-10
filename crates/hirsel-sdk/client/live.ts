@@ -2,7 +2,7 @@ import {resolveSettings} from './client-api.js';
 import {ClientError, WindowRefused, connectionError, type EventTransport, type Options, type State} from './client-api.js';
 export {Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused} from './client-api.js';
 export type {EntryKind, EventTransport, Identity, Options, State, Transport} from './client-api.js';
-import {afterTurn, listenForBrowserWake, openBrowserSocket, type Socket} from './browser.js';
+import {listenForBrowserWake, openBrowserSocket, type Socket} from './browser.js';
 import {copyWant, indexWants} from './bindings.js';
 import {applyQueue, claimStream, leaseIdleStream, leaseStreams, sameCaller, emptyStream, fresh, hex, maxU64, randomGeneration, streamHex,
   replaceStream, RECOVERY_VERSION, u64, validCaller, validHttpRequest, type Caller, type HttpRequest, type Installation, type Lease, type QueueEdits, type Stored, type StreamId, type StreamRecord} from './persistence.js';
@@ -575,8 +575,8 @@ export class Client extends Session implements EventTransport {
   protected schedulePump(): void {
     if (this.pumpQueued) return;
     this.pumpQueued = true;
-    if (this.window?.shouldCollectCredit(this.kernel.pending.size, this.kernel.stored.work)) this.clock.set(this.enqueuePump, 1);
-    else afterTurn(this.enqueuePump);
+    if (this.window) this.window.flush(this.kernel.pending.size - Number(this.kernel.stored.work) + this.queues.width, this.clock, this.enqueuePump);
+    else this.enqueuePump();
   }
   private readonly enqueuePump = () => { void this.enqueue(this.runPump).catch(ignore); };
   private readonly runPump = () => { this.pumpQueued = false; return this.pump(); };

@@ -79,6 +79,14 @@ export class Queues {
     this.deadlines = new Deadlines(host.clock, () => { void host.enqueue(() => this.sweep()).catch(silent); });
   }
 
+  // Each owned queue can dispatch at most its head.
+  get width(): number {
+    if (!this.held.size) return 0;
+    let active = 0;
+    for (const queue of this.held) if (queue.items.first?.durable) active++;
+    return active;
+  }
+
   // The token of the queue the host names `key`, minted at its first intent.
   token(key: string): bigint {
     let queue = this.own.get(key);

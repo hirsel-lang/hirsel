@@ -67,6 +67,7 @@ export declare class Queues {
     private submitting?;
     readonly deadlines: Deadlines;
     constructor(host: Host);
+    get width(): number;
     token(key: string): bigint;
     submit(call: QueuedCall, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void>;
     sealSubmissions(): void;

@@ -7,7 +7,7 @@ export { Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused } fr
 /**
  * @import {Socket} from './browser.js'
  */
-import { afterTurn, listenForBrowserWake, openBrowserSocket } from './browser.js';
+import { listenForBrowserWake, openBrowserSocket } from './browser.js';
 import { copyWant, indexWants } from './bindings.js';
 /**
  * @import {Caller, HttpRequest, Installation, Lease, QueueEdits, Stored, StreamId, StreamRecord} from './persistence.js'
@@ -941,10 +941,10 @@ export class Client extends Session {
         if (this.pumpQueued)
             return;
         this.pumpQueued = true;
-        if (this.window?.shouldCollectCredit(this.kernel.pending.size, this.kernel.stored.work))
-            this.clock.set(this.enqueuePump, 1);
+        if (this.window)
+            this.window.flush(this.kernel.pending.size - Number(this.kernel.stored.work) + this.queues.width, this.clock, this.enqueuePump);
         else
-            afterTurn(this.enqueuePump);
+            this.enqueuePump();
     }
     enqueuePump = () => { void this.enqueue(this.runPump).catch(ignore); };
     runPump = () => { this.pumpQueued = false; return this.pump(); };

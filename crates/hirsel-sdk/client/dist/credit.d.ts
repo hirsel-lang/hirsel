@@ -1,4 +1,5 @@
 import type { CallCredit, CallItem, Frame, LocalItem, WindowWant } from './protocol/frame.js';
+import { type Clock } from './browser.js';
 export declare const callsMax = 256;
 export declare const callHeader = 12;
 export declare const callItemBytes: (arg: Uint8Array) => number;
@@ -26,7 +27,7 @@ export declare class SendWindow {
         bytes: bigint;
     };
     spend(calls: number, bytes: number): void;
-    shouldCollectCredit(pending: number, stored: bigint): boolean;
+    flush(depth: number, clock: Clock, pump: () => void): void;
     request(want: WindowWant): Extract<Frame, {
         tag: 'Window';
     }> | undefined;

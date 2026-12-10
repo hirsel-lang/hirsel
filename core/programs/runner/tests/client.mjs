@@ -300,7 +300,8 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     credit(2,4096n);await settle();
     const windows=()=>h.server.sent.filter(frame=>frame.tag==='Window');
     assert.deepEqual(windows(),[],'an idle holder keeps its advertised credit');
-    const answer=h.client.call(want,bytes(7),x=>x);await settle();
+    const answer=h.client.call(want,bytes(7),x=>x);
+    await new Promise(resolve=>setImmediate(resolve));
     assert.deepEqual(h.server.calls.map(x=>x.frame.arg),[bytes(7)]);
     const {stream,p}=h.server.calls[0].frame;
     h.server.answer(socket,stream,p,returned(7));
