@@ -17,11 +17,11 @@ pub enum Kind<'a> {
     /// The launcher's own `hirsel` building submitted source.
     Compiler,
     /// An admitted application image binding its grants (install, prepare, serving), with
-    /// the patterns of its `Env` grant if it has one, in its absolute working directory
-    /// `workdir`.
+    /// the patterns of its `Env` grant if it has one, and its own XDG directories.
     Application {
         env: Option<&'a EnvPatterns>,
-        workdir: &'a Path,
+        xdg_home: &'a Path,
+        scratch_xdg: bool,
     },
     /// An application image that binds no live grant: describe and preview bind none, and
     /// a recording's replay binds the grants its tape holds.
@@ -78,10 +78,9 @@ pub(crate) const XDG_BASES: [(&str, &str); 4] = [
     ("XDG_STATE_HOME", "state"),
 ];
 
-/// Makes an application's XDG bases under the open `workdir`'s `.xdg`, opening each component
+/// Makes an application's XDG bases under the open home's `.xdg`, opening each component
 /// without following a link: a `.xdg` or base that is a link, or not a directory, refuses
-/// the start, so an `xdg-*` grant never resolves outside the working directory. `shown` is
-/// the working directory's path, for the refusal.
+/// the start. `shown` is the home's path, for the refusal.
 pub(crate) fn make_xdg_bases(
     workdir: std::os::fd::BorrowedFd<'_>,
     shown: &Path,
@@ -108,6 +107,37 @@ pub(crate) fn make_xdg_bases(
     Ok(())
 }
 
+pub(crate) fn make_scratch_xdg(scratch: &Path) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::fd::AsFd;
+
+    std::fs::create_dir_all(scratch)?;
+    let dir = open(
+        scratch,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    make_xdg_bases(dir.as_fd(), scratch)
+}
+
+pub(crate) fn application<'a>(
+    env: Option<&'a EnvPatterns>,
+    workdir: std::os::fd::BorrowedFd<'_>,
+    shown: &'a Path,
+    scratch: Option<&'a Path>,
+) -> std::io::Result<Kind<'a>> {
+    if let Some(home) = scratch {
+        make_scratch_xdg(home)?;
+    } else {
+        make_xdg_bases(workdir, shown)?;
+    }
+    Ok(Kind::Application {
+        env,
+        xdg_home: scratch.unwrap_or(shown),
+        scratch_xdg: scratch.is_some(),
+    })
+}
+
 /// Whether `name` is one every Hirsel runtime child reads from its starter's environment.
 pub fn runtime(name: &str) -> bool {
     RUNTIME.iter().any(|(listed, _)| *listed == name)
@@ -115,16 +145,16 @@ pub fn runtime(name: &str) -> bool {
 
 /// Resolve an environment Secret in the application's launch environment before
 /// the launcher sends it to a shared helper. Only the designated value crosses.
-pub(crate) fn packed_secret(name: &str, workdir: &Path, dev: bool) -> Option<std::ffi::OsString> {
+pub(crate) fn packed_secret(name: &str, xdg_home: &Path, dev: bool) -> Option<std::ffi::OsString> {
     if dev {
         return (!hirsel_core_net::toolchain_name(name) || runtime(name))
             .then(|| std::env::var_os(name))
             .flatten();
     }
     if let Some((_, dir)) = XDG_BASES.iter().find(|(key, _)| *key == name) {
-        return Some(workdir.join(".xdg").join(dir).into_os_string());
+        return Some(xdg_home.join(".xdg").join(dir).into_os_string());
     }
-    Kind::Application { env: None, workdir }
+    Kind::Helper
         .inherits(OsStr::new(name))
         .then(|| std::env::var_os(name))
         .flatten()
@@ -166,8 +196,16 @@ pub fn command(program: impl AsRef<OsStr>, kind: Kind) -> Command {
             command.env(name, value);
         }
     }
-    if let Kind::Application { workdir, .. } = kind {
-        let root = workdir.join(".xdg");
+    if let Kind::Application {
+        xdg_home,
+        scratch_xdg,
+        ..
+    } = kind
+    {
+        if scratch_xdg {
+            command.env(hirsel_rt_host::entry::APPLICATION_XDG_HOME, xdg_home);
+        }
+        let root = xdg_home.join(".xdg");
         for (name, dir) in XDG_BASES {
             command.env(name, root.join(dir));
         }

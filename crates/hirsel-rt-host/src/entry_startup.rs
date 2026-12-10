@@ -8,7 +8,7 @@ use hirsel_core_ids::{
         SIM_DIR_SLOT, XDG_FORMS, path_grant_refusal, xdg_slot,
     },
 };
-use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -592,10 +592,13 @@ pub(crate) unsafe fn open_slots(
     isolated: Option<&std::path::Path>,
     workdir: Option<BorrowedFd<'_>>,
     assets: Option<BorrowedFd<'_>>,
+    xdg_home: Option<&Path>,
 ) -> Result<DirectorySlots, StartupError> {
+    use crate::os::launcher_paths::GrantBoundary;
+
     let mut slots = DirectorySlots::default();
     let boundary = if input.directories_len > 0 && isolated.is_none() {
-        crate::os::launcher_paths::GrantBoundary::for_application(workdir, assets)?
+        GrantBoundary::for_application(workdir, assets)?
     } else {
         None
     };
@@ -620,9 +623,9 @@ pub(crate) unsafe fn open_slots(
     let (secret_paths, secret_sources): (Vec<_>, Vec<_>) = secret_sources.into_iter().unzip();
     // A Dir root that is a Secret's source file or above it would hand the
     // program the Secret's bytes.
-    let exposes = |fd: &OwnedFd, path: &Path| {
+    let exposes = |boundary: Option<&GrantBoundary>, fd: &OwnedFd, path: &Path| {
         use std::os::fd::AsRawFd;
-        if let Some(boundary) = &boundary {
+        if let Some(boundary) = boundary {
             boundary.directory(fd, false)?;
         }
         match directory_grant::exposed_secret(fd.as_raw_fd(), &secret_sources) {
@@ -648,14 +651,14 @@ pub(crate) unsafe fn open_slots(
             && let Some(dir) = inherited_store.take()
         {
             let path = Path::new("<store>");
-            exposes(&dir, path)?;
+            exposes(boundary.as_ref(), &dir, path)?;
             os.adopt(dir)
                 .map_err(|error| directory_error(path, error))?
         } else if slot == INHERITED_SLOT.as_bytes() {
             let fd = FIRST_INHERITED_FD + index as i32;
             let path = PathBuf::from(format!("/dev/fd/{fd}"));
             let dir = take_inherited(fd).map_err(|error| directory_error(&path, error))?;
-            exposes(&dir, &path)?;
+            exposes(boundary.as_ref(), &dir, &path)?;
             os.adopt(dir)
                 .map_err(|error| directory_error(&path, error))?
         } else if slot == SIM_DIR_SLOT.as_bytes() {
@@ -678,20 +681,41 @@ pub(crate) unsafe fn open_slots(
             let path = Path::new(std::ffi::OsStr::from_bytes(slot));
             let fd = directory_grant::open_read_only(workdir, assets, path)
                 .map_err(|error| read_only_error(assets, path, error))?;
-            exposes(&fd, path)?;
+            exposes(boundary.as_ref(), &fd, path)?;
             os.adopt(fd).map_err(|error| directory_error(path, error))?
         } else {
-            let path = resolve_directory(slot)?;
-            match Directory::prepare_in(workdir, &path)
-                .map_err(|error| directory_error(&path, error))?
-            {
+            let scoped_boundary;
+            let (path, opened, boundary) =
+                if let (Some(home), Some(form)) = (xdg_home, xdg_slot(slot)) {
+                    let xdg = form.map_err(|()| invalid_xdg())?;
+                    let base = XDG_FORMS[xdg.form].0.trim_start_matches("xdg-");
+                    let relative = Path::new(".xdg").join(base).join(xdg.app);
+                    let path = home.join(&relative);
+                    if !home.is_absolute() {
+                        return Err(directory_error(home, io::ErrorKind::InvalidInput.into()));
+                    }
+                    let root = directory_grant::open_directory_at(
+                        None,
+                        home,
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                    )
+                    .map_err(|error| directory_error(home, error))?;
+                    scoped_boundary = GrantBoundary::for_application(Some(root.as_fd()), None)?;
+                    let opened = Directory::prepare_beneath(root.as_fd(), &relative);
+                    (path, opened, scoped_boundary.as_ref())
+                } else {
+                    let path = resolve_directory(slot)?;
+                    let opened = Directory::prepare_in(workdir, &path);
+                    (path, opened, boundary.as_ref())
+                };
+            match opened.map_err(|error| directory_error(&path, error))? {
                 Directory::Open(fd) => {
-                    exposes(&fd, &path)?;
+                    exposes(boundary, &fd, &path)?;
                     os.adopt(fd)
                         .map_err(|error| directory_error(&path, error))?
                 }
                 Directory::Missing { parent, names } => {
-                    if let Some(boundary) = &boundary {
+                    if let Some(boundary) = boundary {
                         boundary.directory(&parent, true)?;
                     }
                     let handle = os
@@ -749,13 +773,15 @@ fn read_only_error(assets: Option<BorrowedFd<'_>>, path: &Path, error: io::Error
     }
 }
 
+fn invalid_xdg() -> StartupError {
+    StartupError::Xdg("a launcher-resolved directory grant names no known form".into())
+}
+
 fn resolve_directory(slot: &[u8]) -> Result<PathBuf, StartupError> {
     let Some(xdg) = xdg_slot(slot) else {
         return Ok(Path::new(std::ffi::OsStr::from_bytes(slot)).to_owned());
     };
-    let xdg = xdg.map_err(|()| {
-        StartupError::Xdg("a launcher-resolved directory grant names no known form".into())
-    })?;
+    let xdg = xdg.map_err(|()| invalid_xdg())?;
     let (_, variable, default) = XDG_FORMS[xdg.form];
     let absolute = |name: &str| {
         std::env::var_os(name)

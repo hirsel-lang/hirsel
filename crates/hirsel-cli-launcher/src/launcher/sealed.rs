@@ -91,11 +91,11 @@ pub(crate) fn rights(entries: &[Entry], state: &Path) -> io::Result<Vec<SecretRi
 pub(super) fn packed_rights(
     entries: &[Entry],
     state: &Path,
-    workdir: &Path,
+    xdg_home: &Path,
     dev: bool,
 ) -> io::Result<Vec<SecretRight>> {
     read(entries, state, |name| {
-        crate::child_env::packed_secret(name, workdir, dev)
+        crate::child_env::packed_secret(name, xdg_home, dev)
     })
 }
 

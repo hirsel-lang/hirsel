@@ -20,6 +20,9 @@ use std::{
     sync::Arc,
 };
 
+/// A dedicated launcher's XDG home for an application with a local Store.
+pub const APPLICATION_XDG_HOME: &str = "HIRSEL_APPLICATION_XDG_HOME";
+
 /// What the host gives one Execution in place of a process's surroundings.
 pub struct ExecutionScope {
     /// A relative Dir designation resolves in this directory.
@@ -154,6 +157,7 @@ impl ExecutionGrants {
             ),
             None => (None, None, None, None),
         };
+        let xdg_home = store.as_ref().and(scratch.as_ref()).cloned();
         Self::open_bound(
             plan,
             Scope {
@@ -165,6 +169,7 @@ impl ExecutionGrants {
                 control,
                 front,
                 scratch,
+                xdg_home,
                 stdout: scope.stdout,
                 stderr: scope.stderr,
                 places,
@@ -193,7 +198,7 @@ impl ExecutionGrants {
             .directories()
             .map(|slot| {
                 let path = slot.strip_prefix(READ_ONLY_DIR_PREFIX).unwrap_or(slot);
-                if !path.starts_with('\0') {
+                if scope.xdg_home.is_some() || !path.starts_with('\0') {
                     return Ok(slot.to_owned());
                 }
                 let Some(Ok(xdg)) = hirsel_core_ids::launch::xdg_slot(path.as_bytes()) else {
@@ -370,6 +375,7 @@ fn empty_scope(launch: Box<Metadata>) -> Scope<'static> {
         control: None,
         front: None,
         scratch: None,
+        xdg_home: None,
         exec: None,
         terminal: [false; 3],
         stdin: None,

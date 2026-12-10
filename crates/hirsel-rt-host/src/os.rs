@@ -46,6 +46,7 @@ pub struct DirectoryOperations {
             Option<&Path>,
             Option<std::os::fd::BorrowedFd<'_>>,
             Option<std::os::fd::BorrowedFd<'_>>,
+            Option<&Path>,
         )
             -> Result<crate::entry::startup::DirectorySlots, crate::entry::StartupError>,
     pub(crate) host_scratch: fn(&mut OsProvider, &Path) -> io::Result<u64>,

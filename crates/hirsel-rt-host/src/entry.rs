@@ -14,7 +14,10 @@ pub mod grants;
 #[path = "entry_launch.rs"]
 mod launch_options;
 pub use crate::stop_signals::StopRequest;
-pub use grants::{ExecutionGrants, ExecutionRefusal, ExecutionScope, PrepareScope, ServingScope};
+pub use grants::{
+    APPLICATION_XDG_HOME, ExecutionGrants, ExecutionRefusal, ExecutionScope, PrepareScope,
+    ServingScope,
+};
 #[path = "entry_foreign.rs"]
 mod foreign;
 pub use foreign::{hirsel_core_os_run_foreign_with_sources, hirsel_core_os_run_foreign_with_units};
@@ -305,6 +308,7 @@ impl OsProcess {
                 control: host_control,
                 front: host_front,
                 scratch,
+                xdg_home,
                 exec,
                 terminal,
                 stdin,
@@ -348,6 +352,7 @@ impl OsProcess {
                         isolated_store,
                         workdir,
                         assets,
+                        xdg_home.as_deref(),
                     )?
                 }
                 _ if isolated_store.is_some() => return Err(denied().into()),

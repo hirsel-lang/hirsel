@@ -361,7 +361,7 @@ def check_bucket_tool_env(hirsel, work, objects):
     )
 
 
-def drill(hirsel, work, recipe, code):
+def drill(hirsel, work, recipe, dedicated_recipe, code):
     state = work / "host"
     state.mkdir(mode=0o700)
     pin = work / "context.hcfg"
@@ -391,6 +391,10 @@ def drill(hirsel, work, recipe, code):
     def spec(name, addr):
         """A Directory group's registration; its Store is `group_dir(state, name)`."""
         return deploy_fixture(work / ("manifest-" + name), name, addr)
+
+    def deploy(name, addr, root):
+        return submit_fixture([str(hirsel), "deploy", "--recipe", root, "--code-store", str(code),
+                               "--context", str(pin), *spec(name, addr), "--wait", "--json"], env=env)
 
     used_addrs = set()
 
@@ -426,9 +430,7 @@ def drill(hirsel, work, recipe, code):
         pin_host(state, pin)
         original = group_dir(state, "original")
         old_addr = next_address()
-        registration = spec("original", old_addr)
-        installed = submit_fixture([str(hirsel), "deploy", "--recipe", recipe, "--code-store", str(code),
-                                    "--context", str(pin), *registration, "--wait", "--json"], env=env)
+        installed = deploy("original", old_addr, recipe)
         image = ready("original@" + installed["target"]["incarnation"], old_addr)
         write(old_addr, image, 1)
         write_bytes(old_addr, image, 100, sentinel)
@@ -495,20 +497,19 @@ def drill(hirsel, work, recipe, code):
         run("store", "backup", "--state", state, "--group", "restored", second)
         assert_sealed_target(second, sentinel)
 
-        profile = work / "bucket.json"
-        profile.write_text(json.dumps({
-            "location": {"endpoint": f"http://127.0.0.1:{objects.server_port}",
-                         "region": "us-east-1", "bucket": "drill", "prefix": "children/adopt/"},
-            "level": "primary-copy", "source_place": None, "host_stream": None,
-        }))
-        profile.chmod(0o600)
-        bucket_plan = run("store", "restore", "--from", backup, "--custody", state, "--target", "latest",
-                          "--to", "@" + str(profile), "--plan", "--json")
-        bucket_receipt = decide(bucket_plan)
-        bucket_child = bucket_receipt["result"]["child"]
-        assembly = installed["result"]["assembly"]
+        def restore_bucket(source, name):
+            profile = work / (name + ".json")
+            profile.write_text(json.dumps({
+                "location": {"endpoint": f"http://127.0.0.1:{objects.server_port}",
+                             "region": "us-east-1", "bucket": "drill", "prefix": f"children/{name}/"},
+                "level": "primary-copy", "source_place": None, "host_stream": None,
+            }))
+            profile.chmod(0o600)
+            plan = run("store", "restore", "--from", source, "--custody", state, "--target", "latest",
+                       "--to", "@" + str(profile), "--plan", "--json")
+            return profile, decide(plan)
 
-        def bucket_adopt(name, addr, backing, receipt):
+        def bucket_adopt(name, addr, backing, receipt, assembly):
             external.write_text(json.dumps(receipt))
             manifest, *bindings = deploy_fixture(work / ("manifest-" + name), name, addr)
             bindings.extend(["--set", f"deploy.store=@{backing}"])
@@ -516,40 +517,70 @@ def drill(hirsel, work, recipe, code):
                        "--as", Path(manifest) / "hirsel.hcfg", *bindings,
                        "--assembly", assembly, "--plan", "--json")
 
+        retire("original", installed["target"]["incarnation"])
+        assert image.parent.name == "modules", image
+        packed_profile, packed_receipt = restore_bucket(backup, "packed-restore")
+        refused_addr = next_address()
+        held = bucket_adopt("packed-restore", refused_addr, packed_profile, packed_receipt,
+                            installed["result"]["assembly"])
         before = objects.objects.copy()
-        held = bucket_adopt("parent-live", next_address(), profile, bucket_receipt)
+        refused = decide(held, host=True, code=1)
+        assert refused["result"]["phase"] == "failed", refused
+        assert "standalone Bucket adoption requires a dedicated release" in json.dumps(refused), refused
+        assert objects.objects == before
+        with socket.socket() as sock:
+            assert sock.connect_ex(("127.0.0.1", int(refused_addr.rsplit(":", 1)[1]))) != 0
+
+        dedicated_addr = next_address()
+        dedicated = deploy("dedicated", dedicated_addr, dedicated_recipe)
+        dedicated_inc = dedicated["target"]["incarnation"]
+        dedicated_image = ready("dedicated@" + dedicated_inc, dedicated_addr)
+        assert dedicated_image.parent.name == "images", dedicated_image
+        assert not (group_dir(state, "dedicated") / ".xdg").exists()
+        scratch = state / "scratch" / ("dedicated".encode().hex() + "-" + dedicated_inc)
+        assert (scratch / ".xdg/state/recovery-drill").is_dir()
+        write(dedicated_addr, dedicated_image, 1)
+        write_bytes(dedicated_addr, dedicated_image, 100, sentinel)
+        dedicated_backup = work / "dedicated-backup"
+        run("store", "backup", "--state", state, "--group", "dedicated", dedicated_backup)
+        assert_sealed_target(dedicated_backup, sentinel)
+        profile, bucket_receipt = restore_bucket(dedicated_backup, "adopt")
+        bucket_child = bucket_receipt["result"]["child"]
+        assembly = dedicated["result"]["assembly"]
+        before = objects.objects.copy()
+        held = bucket_adopt("parent-live", next_address(), profile, bucket_receipt, assembly)
         admission = decide(held, host=True, code=75)
         refused = decide(admission, host=True, code=1)
         assert refused["result"]["phase"] == "failed"
         assert "parent still has a Catalog owner" in json.dumps(refused)
         assert objects.objects == before
 
-        retire("original", installed["target"]["incarnation"])
+        retire("dedicated", dedicated_inc)
         forged = dict(bucket_receipt, result=dict(bucket_receipt["result"], release_binding="00" * 32))
-        denied = decide(bucket_adopt("bad-bucket", next_address(), profile, forged), host=True, code=1)
+        denied = decide(bucket_adopt("bad-bucket", next_address(), profile, forged, assembly), host=True, code=1)
         assert denied["result"]["phase"] == "failed" and objects.objects == before
 
         bucket_addr = next_address()
-        held = bucket_adopt("bucket", bucket_addr, profile, bucket_receipt)
+        held = bucket_adopt("bucket", bucket_addr, profile, bucket_receipt, assembly)
         admission = decide(held, host=True, code=75)
         accepted = decide(admission, host=True)
         bucket_inc = accepted["target"]["incarnation"]
         assert accepted["result"]["phase"] == "installed"
         status = run("status", "--group", "bucket@" + bucket_inc, "--context", pin, "--json")
         assert status["result"]["store_id"] == bucket_child
-        assert ready("bucket@" + bucket_inc, bucket_addr) == image
-        bucket_sentinel = json.loads(run("call", image, "--url", f"ws://{bucket_addr}/hirsel",
+        assert ready("bucket@" + bucket_inc, bucket_addr) == dedicated_image
+        bucket_sentinel = json.loads(run("call", dedicated_image, "--url", f"ws://{bucket_addr}/hirsel",
                                          "--set", "place.n_place=1048576",
                                          "--set", "cli.call_timeout_ms=10000", "--",
                                          "main/row_matches", "--arg",
                                          json.dumps([100, sentinel.hex()])))
         assert bucket_sentinel["tag"] == "Cut" and bucket_sentinel["complete"] and bucket_sentinel["value"] is True, bucket_sentinel
-        write(bucket_addr, image, 9)
+        write(bucket_addr, dedicated_image, 9)
 
         alternate = work / "alternate-bucket.json"
         alternate.write_bytes(profile.read_bytes())
         alternate.chmod(0o600)
-        denied = decide(bucket_adopt("claimed", next_address(), alternate, bucket_receipt), host=True, code=1)
+        denied = decide(bucket_adopt("claimed", next_address(), alternate, bucket_receipt, assembly), host=True, code=1)
         assert denied["result"]["phase"] == "failed" and "already claimed" in json.dumps(denied), denied
         retire("bucket", bucket_inc)
 
@@ -613,19 +644,27 @@ def drill(hirsel, work, recipe, code):
 if __name__ == "__main__":
     hirsel = (Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ["HIRSEL_TOOLCHAIN_BUNDLE"]) / "hirsel").resolve()
     with tempfile.TemporaryDirectory(prefix="host-recovery-", dir=os.environ.get("HIRSEL_OPERATOR_TEST_ROOT")) as temp:
+        import shutil
+
         work = Path(temp)
-        if len(sys.argv) == 4:
-            recipe, code = sys.argv[2], Path(sys.argv[3])
-        else:
-            import shutil
-            package = work / "release"
-            shutil.copytree("tools/tests/fixtures/store-recovery-release", package)
-            code = work / "code"
-            args = [hirsel, "build", package, "--entry", "hirsel.ai/recovery_drill@1/main/main",
+        package = work / "release"
+        shutil.copytree("tools/tests/fixtures/store-recovery-release", package)
+        code = Path(sys.argv[3]).resolve() if len(sys.argv) == 4 else work / "code"
+
+        def build(entry, extra):
+            args = [hirsel, "build", package, "--entry", f"hirsel.ai/recovery_drill@1/main/{entry}",
                     "--emit", "recipe", "--backend", "cranelift", "--code-store", code,
                     "--dir", "live", '--set', 'build.root_limit=2147483648', '--set', 'place.n_place=1048576']
             for grant in ["Net=Listen 127.0.0.0/8 0-65535", "Clock", "Random", "Telemetry", "Tasks", "Process", "Stderr"]:
                 args.extend(["--grant", grant])
-            recipe = subprocess.check_output(args, text=True, cwd=work).strip()
-        assert re.fullmatch("[0-9a-f]{64}", recipe)
-        drill(hirsel, work, recipe, code)
+            root = subprocess.check_output(args + extra, text=True, cwd=work).strip()
+            assert re.fullmatch("[0-9a-f]{64}", root), root
+            return root
+
+        if len(sys.argv) == 4:
+            recipe = sys.argv[2]
+            assert re.fullmatch("[0-9a-f]{64}", recipe), recipe
+        else:
+            recipe = build("main", [])
+        dedicated_recipe = build("dedicated", ["--grant", "Stdin", "--dir", "xdg-state:recovery-drill"])
+        drill(hirsel, work, recipe, dedicated_recipe, code)

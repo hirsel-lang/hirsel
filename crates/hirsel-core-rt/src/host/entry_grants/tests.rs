@@ -58,6 +58,70 @@ fn relative_directories_resolve_in_each_workdir() {
     assert!(second.path().join("made").is_dir());
 }
 
+#[test]
+fn packed_directory_store_keeps_xdg_grants_in_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let scratch = dir.path().join("scratch");
+    let outside = dir.path().join("outside");
+    for path in [&store, &scratch, &outside] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let plan = LaunchPlan {
+        parameters: ["live", "\0xdg-state:app"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, slot)| LaunchParameter {
+                index: index as u64,
+                name: format!("dir{index}"),
+                binding: LaunchBinding::Dir(Some(slot.into())),
+            })
+            .collect(),
+        net_rules: Vec::new(),
+        unix_roots: Default::default(),
+        env_patterns: None,
+        root_limit: 1 << 20,
+        place_allowance: None,
+        accepts_place_links: false,
+        target: "test".into(),
+    };
+    let start = || {
+        let ((front, _f), (control, _c)) =
+            (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
+        let store = std::fs::File::open(&store).unwrap();
+        ExecutionGrants::open_serving(
+            &plan,
+            ExecutionScope {
+                workdir: store.try_clone().unwrap().into(),
+                assets: None,
+                args: Vec::new(),
+                launch: Metadata::source("test", 1, false),
+                stdout: None,
+                stderr: None,
+                serving: Some(ServingScope {
+                    front,
+                    control,
+                    places: None,
+                    scratch: scratch.clone(),
+                }),
+            },
+            None,
+            Default::default(),
+            Some(store.into()),
+            Default::default(),
+        )
+    };
+
+    start().unwrap();
+    let granted = scratch.join(".xdg/state/app");
+    assert!(granted.is_dir());
+    assert!(!store.join(".xdg").exists());
+    std::fs::remove_dir(&granted).unwrap();
+    std::os::unix::fs::symlink(&outside, &granted).unwrap();
+    assert!(matches!(start(), Err(ExecutionRefusal::Startup(_))));
+    assert!(std::fs::read_dir(outside).unwrap().next().is_none());
+}
+
 fn serve(plan: &LaunchPlan, places: bool) -> Result<(), ExecutionRefusal> {
     let dir = tempfile::tempdir().unwrap();
     let ((front, _f), (control, _c)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());

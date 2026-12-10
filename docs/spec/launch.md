@@ -128,8 +128,7 @@ give the entry parameter the same authority as `host.read_only`.
   `xdg-data`, `$XDG_DATA_HOME` or `$HOME/.local/share`; for `xdg-state`,
   `$XDG_STATE_HOME` or `$HOME/.local/state`. A relative value is ignored, as the XDG
   specification says, and `$HOME` too must be absolute. The directory is `<base>/<app>`.
-  Under the launcher these variables are the child's own bases under its working
-  directory ("Child environments"), never the launcher's.
+  Under the launcher these variables name the child's own bases ("Child environments").
   When neither variable gives a base the run does not start (status 103), with the
   line `not started: directory grant `<form>:<app>` needs $<VAR> or $HOME set to an
   absolute path`. The program sees neither value unless it also holds an `Env` that
@@ -2269,7 +2268,9 @@ source profile fetches the receipt's recipe and answers the verifier's Need from
 that profile's code prefix. The launcher checks the rebuilt assembly identity before
 describing it. The Catalog checks the assembly against the restored release
 binding and requires the parent Store to have completed retirement if it was
-registered. The standalone seat and expected genesis claim commit with the new
+registered. Standalone Bucket adoption requires a dedicated assembly. Admission
+refuses a restored release bound to a packed assembly before installing the group.
+The standalone seat and expected genesis claim commit with the new
 StoreId. The first serving open uses that claim as its conditional predecessor.
 Routing waits for the matching `PlaceOpened`. A Fleet-managed seat requires a
 signed assignment.
@@ -4353,11 +4354,12 @@ inherits `HOME`, `PATH`,
 ([cli](cli.md)). A child that binds the program's grants (install, prepare, serving) also
 inherits each name its `Env` grant covers, and is given its own XDG bases: the launcher
 sets `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` to
-`config`, `cache`, `data` and `state` under `.xdg` in the child's working directory, and
-never passes its own bases or `HOME` (an installed host's `XDG_CONFIG_HOME` is its
-credentials directory). The launcher makes those directories before the start and opens
-each without following a link: a `.xdg` or base that is a link, or is not a directory,
-refuses the start. A packed Place resolves its `xdg-*` directories under its own work directory.
+`config`, `cache`, `data` and `state` under `.xdg`. A Place with a local Store uses `.xdg`
+in its group's scratch, outside the Store. Other applications use their working directory.
+The application's bases and `HOME` are independent of the launcher's. The launcher makes
+the bases before the start and opens each without following a link. A link or non-directory
+at `.xdg` or a base refuses the start. A packed Place uses the same bases for its `xdg-*`
+directory grants.
 An `Env` parameter requires a dedicated process. The `certs@1` host is the installation's own helper and
 starts as one. Describe and preview bind no grant, and a recording's replay binds
 only the grants its tape holds: they inherit only `HIRSEL_NETWORK_SETTINGS`. Store bucket helpers inherit the helper allowlist. Each object store key pair a Store bucket

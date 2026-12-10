@@ -412,7 +412,13 @@ impl PackHost {
             None if launch.seat.is_none() => Some(workdir.try_clone()?),
             None => None,
         };
-        crate::child_env::make_xdg_bases(workdir.as_fd(), &shown)?;
+        let xdg_home = if store.is_some() {
+            crate::child_env::make_scratch_xdg(&scratch)?;
+            &scratch
+        } else {
+            crate::child_env::make_xdg_bases(workdir.as_fd(), &shown)?;
+            &shown
+        };
         let (ours, theirs) = UnixStream::pair()?;
         let (front, place) = UnixStream::pair()?;
         // A Hub's `places` stream follows its lifecycle and Front streams.
@@ -429,7 +435,7 @@ impl PackHost {
         let mut rights = super::super::sealed::packed_rights(
             &image.sealed,
             &self.config.protected.state,
-            &std::path::absolute(shown)?,
+            &std::path::absolute(xdg_home)?,
             self.config.dev_workdir.is_some(),
         )?;
         if let Some((seat, _)) = &launch.seat {

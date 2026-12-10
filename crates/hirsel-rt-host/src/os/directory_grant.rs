@@ -165,10 +165,21 @@ impl Directory {
             Err(error) => return Err(error),
         }
 
-        let mut parent = match base {
+        let parent = match base {
             Some(base) if !path.is_absolute() => base.try_clone_to_owned()?,
             _ => open(Path::new(if path.is_absolute() { "/" } else { "." }))?,
         };
+        Self::walk(parent, path)
+    }
+
+    pub(crate) fn prepare_beneath(parent: BorrowedFd<'_>, path: &Path) -> io::Result<Self> {
+        if path.is_absolute() {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        Self::walk(parent.try_clone_to_owned()?, path)
+    }
+
+    fn walk(mut parent: OwnedFd, path: &Path) -> io::Result<Self> {
         let names = path
             .components()
             .filter_map(|component| match component {

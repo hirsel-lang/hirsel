@@ -465,21 +465,18 @@ pub(super) fn spawn_child(
         }
     };
     let n_place = format!("--hirsel-n-place={}", image.n_place);
-    // Only a child that binds the program's grants inherits what its `Env` grant covers
-    // and resolves `xdg-*` directories, under its own working directory. The `certs@1`
-    // host is the installation's own helper, which runs in the host's state directory
-    // and binds no grant of an image.
     let shown = std::path::absolute(&shown)?;
     let kind = if matches!(launch.mode, Mode::Describe(_) | Mode::Preview(..)) {
         crate::child_env::Kind::Inspection
     } else if image.edge.is_some() || dev_workdir.is_some() {
         crate::child_env::Kind::Helper
     } else {
-        crate::child_env::make_xdg_bases(workdir.as_fd(), &shown)?;
-        crate::child_env::Kind::Application {
-            env: image.env.as_ref(),
-            workdir: &shown,
-        }
+        crate::child_env::application(
+            image.env.as_ref(),
+            workdir.as_fd(),
+            &shown,
+            (image.place && launch.seat.is_none() && launch.place.is_none()).then_some(scratch),
+        )?
     };
     let mut command = if dev_workdir.is_some() {
         let mut command = super::dev::session(path);

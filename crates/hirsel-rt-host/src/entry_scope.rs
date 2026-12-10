@@ -40,6 +40,8 @@ pub(crate) struct Scope<'a> {
     pub(crate) front: Option<OwnedFd>,
     /// The serving launch's scratch directory, an absolute path.
     pub(crate) scratch: Option<PathBuf>,
+    /// An application XDG home designated by the launcher outside the Store.
+    pub(crate) xdg_home: Option<PathBuf>,
     pub(crate) exec: Option<crate::exec::Launch>,
     /// Whether Stdin, Stdout and Stderr are terminals.
     pub(crate) terminal: [bool; 3],
@@ -341,6 +343,7 @@ impl OsProcess {
                     control: host_control,
                     front: host_front,
                     scratch,
+                    xdg_home: std::env::var_os(super::APPLICATION_XDG_HOME).map(PathBuf::from),
                     exec,
                     terminal,
                     stdin,

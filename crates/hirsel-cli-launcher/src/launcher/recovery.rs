@@ -53,6 +53,11 @@ impl Verified {
         {
             return Err(invalid("assembly differs from the restored release"));
         }
+        if self.bucket_claim.is_some() && record.packed {
+            return Err(invalid(
+                "standalone Bucket adoption requires a dedicated release: adopt a restore bound to a dedicated assembly",
+            ));
+        }
         Ok(())
     }
 }
@@ -144,7 +149,7 @@ pub(super) fn inspect(
             .ok()
             .and_then(|text| hex::decode(text.trim()))
             .ok_or_else(|| invalid("invalid Bucket claim evidence"))?;
-        return Ok(Verified {
+        let verified = Verified {
             release: retained(
                 records.assembly(pin),
                 plan.code.as_ref().filter(|_| plan.activation != 0),
@@ -152,7 +157,11 @@ pub(super) fn inspect(
             pin: Some(pin),
             digest: None,
             bucket_claim: Some(claim),
-        });
+        };
+        if let Release::Retained(record) = &verified.release {
+            verified.check(record)?;
+        }
+        return Ok(verified);
     }
     let source = File::from(
         group

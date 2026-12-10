@@ -87,13 +87,19 @@ pub(super) fn spawn(
         command.arg("0");
         None
     } else {
+        let xdg_home = if launch.seat.is_none() && launch.place.is_none() {
+            crate::child_env::make_scratch_xdg(scratch)?;
+            scratch
+        } else {
+            shown
+        };
         command.arg("1");
         let (read, delivery) = SecretDelivery::channel(
             poll,
             &super::super::sealed::packed_rights(
                 &image.sealed,
                 &protected.state,
-                &std::path::absolute(shown)?,
+                &std::path::absolute(xdg_home)?,
                 false,
             )?,
         )?;

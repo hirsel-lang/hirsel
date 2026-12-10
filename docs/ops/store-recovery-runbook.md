@@ -68,7 +68,9 @@ Read `hirsel status --group "$NEW_NAME@$NEW_INCARNATION" --context "$CONTEXT" --
 
 For a standalone Bucket child, pass `--set deploy.store=@/absolute/bucket.json`
 with the profile path on the host. The profile must match the published restore receipt. Supply
-`--assembly HEX` with the assembly's identity. The launcher uses its
+`--assembly HEX` with the identity of the dedicated assembly that served the backup.
+For standalone Bucket recovery, take the backup from a dedicated release.
+The launcher uses its
 restore Bucket credentials to verify the child and the credential named by
 `host.bucket.cred=sealed:NAME` to open it for serving. The Catalog refuses a prefix whose claim has changed, a receipt whose
 release or origin differs, and a child whose parent's group still owns its Store.
