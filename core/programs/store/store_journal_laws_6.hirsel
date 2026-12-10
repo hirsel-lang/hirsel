@@ -244,14 +244,30 @@ fn stream_sweep_due_lowered_by_older_admission(
 }
 
 fn count_stream_effect(mut db: Db, take complete: Completion, effect: u64) -> Ticket waits {
-    let plan = Plan(n_e: 65536u64, s_e: 1048576u64, reply_max: 8u64, trace: None)
+    count_stream_effect_with_reply(mut db, take complete, effect, types.key_word(effect))
+}
+
+fn count_stream_effect_with_reply(
+    mut db: Db,
+    take complete: Completion,
+    effect: u64,
+    reply: Bytes,
+) -> Ticket waits {
+    let reply_max = list.len(reply)
+    let plan = Plan(
+        n_e: order.max(65536u64, 4 * reply_max),
+        s_e: 1048576u64,
+        reply_max: reply_max,
+        trace: None,
+    )
     let effect_result = result
         .unwrap(serve(
         mut db,
         take complete,
         plan,
-        effect,
-        fn(mut tx, value) -> Result[Bytes, Bytes] {
+        (effect, copy_env(reply)),
+        fn(mut tx, env) -> Result[Bytes, Bytes] {
+            let value = env.0
             let row = result
                 .unwrap(failure_result_from_rep(catalog.logical_key(1u32, types.key_word(value))))
             let prior = match pages.get_page_row(txn.tx_roots(tx.inner).collections, row) {
@@ -265,7 +281,7 @@ fn count_stream_effect(mut db: Db, take complete: Completion, effect: u64) -> Ti
                 types.key_word(value),
                 types.key_word(prior + 1u64),
             ))
-            Ok(types.key_word(value))
+            Ok(clone(env.1))
         },
     ))
     let Committed(done) = effect_result else {
@@ -860,10 +876,79 @@ fn ordered_owner_fence(c: Clock) -> Result[(), u64] waits {
     }
 }
 
+// AH1 uses the whole argument's length once, before the first piece.
+fn prefix_fragmented_digest(key: Bytes, args: Bytes) -> RequestDigest {
+    let mut hash = std.sha256.start()
+    let prefix = b"\x11hirsel.request.v1\x2b\x00\x00\x00"
+    std.sha256.add(mut hash, prefix, 0, list.len(prefix))
+    std.sha256.add(mut hash, key, 0, list.len(key))
+    std.sha256.add(mut hash, b"\x00\x00\x40\x00", 0, 4)
+    for piece in 0 .. 17u64 {
+        let start = piece * 262093
+        std.sha256.add(mut hash, args, start, order.min(start + 262093, list.len(args)))
+    }
+    RequestDigest(b: std.sha256.finish(hash))
+}
+
+fn prefix_commit_parts(
+    file: String,
+    body: Bytes,
+    stream: Bytes,
+    entry: Bytes,
+    digest: RequestDigest,
+    reply: Bytes,
+) -> Result[bool, types.Failure] {
+    // Skip section 0 (application writes) to inspect the Format 25 stream delta.
+    let mut at = 21u64
+    if format.disk_number(file, body, mut at, 1)? != 0 {
+        return Ok(false)
+    }
+    let _ = format.journal_ops(file, body, mut at)?
+    if format.disk_number(file, body, mut at, 1)? != 1
+        || format.disk_number(file, body, mut at, 4)? != 3
+        || format.disk_number(file, body, mut at, 1)? != 1
+        || format.disk_blob(file, body, mut at, 4096)? != stream {
+        return Ok(false)
+    }
+    let header = format.disk_blob(file, body, mut at, 99)?
+    if list.len(header) != 99 || header[0u64] != 3 {
+        return Ok(false)
+    }
+    let mut chunk_key = clone(b"\xff\xff")
+    list.append(mut chunk_key, stream)
+    list.append(mut chunk_key, b"\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00")
+    if format.disk_number(file, body, mut at, 1)? != 1
+        || format.disk_blob(file, body, mut at, 4096)? != chunk_key {
+        return Ok(false)
+    }
+    let first = format.disk_blob(file, body, mut at, 1048576)?
+    let reply_start = 49u64 + list.len(entry)
+    if list.len(first) != reply_start + 65536
+        || first[0u64] != 0
+        || list.slice(first, 1, 33) != request_digest_bytes(digest)
+        || format.read_le(first, 33, 8) != list.len(reply)
+        || format.read_le(first, 41, 4) != list.len(entry)
+        || format.read_le(first, 45, 4) != list.len(reply)
+        || list.slice(first, 49, reply_start) != entry
+        || list.slice(first, reply_start, list.len(first)) != list.slice(reply, 0, 65536) {
+        return Ok(false)
+    }
+    let last = list.len(chunk_key) - 1
+    chunk_key[last] = 1u8
+    Ok(
+        format.disk_number(file, body, mut at, 1)? == 1
+            && format.disk_blob(file, body, mut at, 4096)? == chunk_key
+            && format.disk_blob(file, body, mut at, 1048576)?
+                == list.slice(reply, 65536, list.len(reply)),
+    )
+}
+
 @test
 fn ordered_journal_prefix(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), u64] waits {
     let source = disk_test_directory(d)
-    let options = journal_crash_options()
+    let mut options = journal_crash_options()
+    options.pack_bytes = 1048576
+    options.stream_window_bytes = 1048576
     let mut db = result.unwrap(open_funded(tasks, source, c, r, options))
     result.unwrap(law_table(mut db, "effects", std.codec.key_u64(), std.codec.of_u64()))
     let name = law_stream_name(b"crash", keyed_time(db))
@@ -881,14 +966,49 @@ fn ordered_journal_prefix(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(
     let start = file_end(db)
     let mut ends: List[u64] = [start]
     let wanted = b"registry.v1/example/entry/key/return-schema"
+    let mut large_args: Bytes = list.new()
+    list.fill(mut large_args, 4194304u64, 0x5au8)
+    large_args[0u64] = 1u8
+    large_args[262144u64] = 2u8
+    large_args[4194303u64] = 3u8
+    let large_digest = request_digest(wanted, large_args)
+    let retry_digest = prefix_fragmented_digest(wanted, large_args)
+    // L35's AH1 byte grammar evaluated with Python hashlib.sha256.
+    if large_digest != retry_digest
+        || !digest_hex(
+            large_digest,
+            "829a76b7685eeb3781803723149a4689bc605198a41ef079f4ba0301b245fd0f",
+        ) {
+        return Error(14)
+    }
+    large_args[4194303u64] = 4u8
+    let wrong_digest = request_digest(wanted, large_args)
+    let mut large_reply: Bytes = list.new()
+    list.fill(mut large_reply, 65544u64, 0x7fu8)
+    large_reply[65536u64] = 0xffu8
+    let replies = [types.key_word(0), types.key_word(1), clone(large_reply)]
+    let digests = [
+        request_digest(wanted, replies[0]),
+        request_digest(wanted, replies[1]),
+        large_digest,
+    ]
     for p in 0 .. 3u64 {
-        let dig = request_digest(wanted, types.key_word(p))
+        let dig = digests[p]
+        let reply = view replies[p]
+        let bound = list.len(reply)
+        if p == 2 {
+            // The Store window funds replies and their metadata.
+            if let QueueBusy = result
+                .unwrap(admit_queue(mut db, owner, p, dig, wanted, 1048577)) {} else {
+                return Error(15)
+            }
+        }
         let QueueRun(
             take token,
-        ) = result.unwrap(admit_queue(mut db, owner, p, dig, wanted, 8)) else {
+        ) = result.unwrap(admit_queue(mut db, owner, p, dig, wanted, bound)) else {
             return Error(2)
         }
-        let ticket = count_stream_effect(mut db, take token, p)
+        let ticket = count_stream_effect_with_reply(mut db, take token, p, reply)
         list.push(mut ends, file_end(db))
         if p == 2 {
             result.unwrap(durable(mut db, ticket))
@@ -903,6 +1023,18 @@ fn ordered_journal_prefix(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(
             return Error(3)
         }
     }
+    if !result
+        .unwrap(prefix_commit_parts(
+        file,
+        list.slice(wal, ends[2] + 16, ends[3]),
+        owner.stream,
+        wanted,
+        large_digest,
+        large_reply,
+    )) {
+        return Error(16)
+    }
+    let retry_digests = [digests[0], digests[1], retry_digest]
     // A group can reach media up to any completed ticket. A torn next frame
     // has the same surviving prefix. None of the three replies was received.
     for cut in 0 .. 7u64 {
@@ -947,11 +1079,27 @@ fn ordered_journal_prefix(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(
                 ) {
                 return Error(6)
             }
-            let dig = request_digest(wanted, args)
+            let dig = retry_digests[p]
+            let reply = view replies[p]
+            let bound = list.len(reply)
             if p < kept {
-                match result.unwrap(admit_queue(mut opened, now, p, dig, wanted, 8)) {
-                    QueueDuplicate(0u8, raw) if raw == args => (),
+                match result.unwrap(admit_queue(mut opened, now, p, dig, wanted, bound)) {
+                    QueueDuplicate(0u8, raw) if raw == reply => (),
                     _ => return Error(7),
+                }
+                if p == 2 {
+                    if let QueueMismatch = result
+                        .unwrap(admit_queue(
+                        mut opened,
+                        now,
+                        p,
+                        wrong_digest,
+                        wanted,
+                        bound,
+                    )) {} else {
+                        return Error(17)
+                    }
+                    continue
                 }
                 if let QueueMismatch = result
                     .unwrap(admit_queue(
@@ -967,10 +1115,10 @@ fn ordered_journal_prefix(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(
             } else {
                 let QueueRun(
                     take token,
-                ) = result.unwrap(admit_queue(mut opened, now, p, dig, wanted, 8)) else {
+                ) = result.unwrap(admit_queue(mut opened, now, p, dig, wanted, bound)) else {
                     return Error(9)
                 }
-                let _ = count_stream_effect(mut opened, take token, p)
+                let _ = count_stream_effect_with_reply(mut opened, take token, p, reply)
             }
         }
         let _ = result.unwrap(checkpoint(mut opened))
@@ -1000,9 +1148,17 @@ fn ordered_journal_prefix(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(
                     return Error(12)
                 }
             }
+            let reply = view replies[p]
             match result
-                .unwrap(admit_queue(mut packed, next, p, request_digest(wanted, args), wanted, 8)) {
-                QueueDuplicate(0u8, raw) if raw == args => (),
+                .unwrap(admit_queue(
+                mut packed,
+                next,
+                p,
+                retry_digests[p],
+                wanted,
+                list.len(reply),
+            )) {
+                QueueDuplicate(0u8, raw) if raw == reply => (),
                 _ => return Error(13),
             }
         }
