@@ -417,11 +417,22 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, types.Failure] w
                 }
                 let _ = channel.send(answers, take outcome)
             },
-            Ok(NewForkLinks(role, take names, take pool, take place, take code, take answers)) => {
+            Ok(
+                NewForkLinks(
+                    role,
+                    take names,
+                    take pool_names,
+                    take pool,
+                    take place,
+                    take code,
+                    take answers,
+                ),
+            ) => {
                 let served = stream_serve_fork(
                     mut s,
                     role,
                     take names,
+                    take pool_names,
                     take pool,
                     take place,
                     take code,
@@ -1440,43 +1451,12 @@ fn fork_ops(take ops: List[s3.Operation]) -> s3.LinkOps {
     s3.link_ops(ops)
 }
 
-// The terms of a fork transfer's links (G-103 §1), every root derived from the
-// helper's `home` prefix: a reader's or a plan's `place` link reads any key of
-// `home place/<source>/` and its `code` link reads only the named keys of
-// `home code/objects/`; a founder's `place` link lists `home place/<child>/`
-// and reads and conditionally writes only its planned keys. A reader's or a
-// plan's `pool`, the source's pool root (G-124 v1.3 §5.2, D-35), adds a second
-// grant to its `place` link: reads of any key under the root. Names are sorted
-// by byte and made unique. Refuses a zero Place, an empty, non-canonical or
-// oversized name set, a founder's pool (its pool keys are not planned), a pool
-// root that is not canonical or overlaps the Place, the code prefix or
-// `stream_root`, and a root over `stream_root`.
-pub fn fork_link_terms(
-    home: String,
-    stream_root: String,
-    role: ForkRoleRep,
-    take names: List[String],
-    take pool: Option[String],
-) -> Result[(s3.LinkTerms, Option[s3.LinkTerms]), ForkLinkRefusalRep] {
-    let (number, found) = match role {
-        RepRead(n) | RepPlan(n) => (n, false),
-        RepFound(n) => (n, true),
-    }
-    if number == 0 || list.len(names) == 0 || (found && option.is_some(pool)) {
-        return Error(RepMalformed)
-    }
-    if list.len(names) > s3.LINK_KEYS_MAX {
-        return Error(RepTooLarge)
-    }
-    let mut named_bytes = 0u64
+// Canonical names sorted by byte and made unique; None when a name is not canonical.
+fn fork_sorted_keys(take names: List[String]) -> Option[List[String]] {
     for name in names {
         if !fork_name_canonical(name) {
-            return Error(RepMalformed)
+            return None
         }
-        named_bytes += string.byte_len(name)
-    }
-    if named_bytes > FORK_TERMS_BYTES {
-        return Error(RepTooLarge)
     }
     let mut sorted = take names
     list.sort(
@@ -1492,6 +1472,61 @@ pub fn fork_link_terms(
             || list.compare_bytes(string.as_bytes(keys[n - 1]), string.as_bytes(name)) != Equal {
             list.push(mut keys, take name)
         }
+    }
+    Some(take keys)
+}
+
+// The terms of a fork transfer's links (G-103 §1), every root derived from the
+// helper's `home` prefix: a reader's or a plan's `place` link reads any key of
+// `home place/<source>/` and its `code` link reads only the named keys of
+// `home code/objects/`; a founder's `place` link lists `home place/<child>/`
+// and reads and conditionally writes only its planned keys. `pool` is a pool
+// root (G-124 v1.3 §5.2, D-35). A reader's or a plan's adds a second grant to
+// its `place` link: reads of any key under the root. A founder's adds a second
+// grant naming exactly `pool_names`, the child's planned pool packs: reads and
+// create-only writes, no list and no `S3PutIf`; none when `pool_names` is
+// empty. Names are sorted by byte and made unique. Refuses a zero Place, an
+// empty, non-canonical or oversized name set, `pool_names` on a reader, a plan
+// or a founder without a pool, a pool root that is not canonical or overlaps
+// the Place, the code prefix or `stream_root`, and a root over `stream_root`.
+pub fn fork_link_terms(
+    home: String,
+    stream_root: String,
+    role: ForkRoleRep,
+    take names: List[String],
+    take pool_names: List[String],
+    take pool: Option[String],
+) -> Result[(s3.LinkTerms, Option[s3.LinkTerms]), ForkLinkRefusalRep] {
+    let (number, found) = match role {
+        RepRead(n) | RepPlan(n) => (n, false),
+        RepFound(n) => (n, true),
+    }
+    let pooled = list.len(pool_names) != 0
+    if number == 0 || list.len(names) == 0 || (pooled && (!found || option.is_none(pool))) {
+        return Error(RepMalformed)
+    }
+    let Some(count) = int.checked_add(list.len(names), list.len(pool_names)) else {
+        return Error(RepTooLarge)
+    }
+    if count > s3.LINK_KEYS_MAX {
+        return Error(RepTooLarge)
+    }
+    let Some(take keys) = fork_sorted_keys(take names) else {
+        return Error(RepMalformed)
+    }
+    let Some(take pool_keys) = fork_sorted_keys(take pool_names) else {
+        return Error(RepMalformed)
+    }
+    // Canonical names are at most 1,024 bytes and number at most LINK_KEYS_MAX.
+    let mut named_bytes = 0u64
+    for name in keys {
+        named_bytes += string.byte_len(name)
+    }
+    for name in pool_keys {
+        named_bytes += string.byte_len(name)
+    }
+    if named_bytes > FORK_TERMS_BYTES {
+        return Error(RepTooLarge)
     }
     let mut tail = string.from("place/")
     string.push_u64(mut tail, number)
@@ -1540,19 +1575,31 @@ pub fn fork_link_terms(
         (take place, Some(take code))
     }
     // The place grant stays first: `stream_serve_fork` reads its root.
-    let place_grants: List[s3.LinkGrant] = match take pool {
-        Some(
-            take root,
-        ) => [
-            take place_grant,
-            s3.LinkGrant(
-                root: take root,
-                any: fork_ops([S3Fetch, S3FetchRange, S3FetchChanged, S3Head]),
-                named: 0,
-                keys: list.new(),
-            ),
-        ],
-        None => [take place_grant],
+    let mut place_grants: List[s3.LinkGrant] = [take place_grant]
+    if let Some(take root) = take pool {
+        if !found {
+            list.push(
+                mut place_grants,
+                s3.LinkGrant(root: take root, any: reads, named: 0, keys: list.new()),
+            )
+        } else if list.len(pool_keys) != 0 {
+            // D-24, D-36: a founder never lists the pool and never replaces a pack.
+            let creates = fork_ops([
+                S3Fetch,
+                S3FetchRange,
+                S3FetchChanged,
+                S3Head,
+                S3PutConditional,
+                S3Upload,
+                S3Part,
+                S3CompleteConditional,
+                S3Abort,
+            ])
+            list.push(
+                mut place_grants,
+                s3.LinkGrant(root: take root, any: 0, named: creates, keys: take pool_keys),
+            )
+        }
     }
     // A fork link never pins a lane: its requests ride ordinary lanes.
     let place_terms = s3.LinkTerms(grants: take place_grants, pin_ns: 0)
@@ -1579,6 +1626,7 @@ fn stream_serve_fork(
     mut s: StreamService,
     role: ForkRoleRep,
     take names: List[String],
+    take pool_names: List[String],
     take pool: Option[String],
     take place: Socket,
     take code: Option[Socket],
@@ -1597,7 +1645,7 @@ fn stream_serve_fork(
     let (
         take place_terms,
         take code_terms,
-    ) = fork_link_terms(s.home, s.link_root, role, take names, take pool)?
+    ) = fork_link_terms(s.home, s.link_root, role, take names, take pool_names, take pool)?
     if found {
         let root = view place_terms.grants[0].root
         for slot in s.slots {

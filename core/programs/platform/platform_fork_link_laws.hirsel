@@ -41,23 +41,32 @@ fn fork_decisions(r: Rig, from: u64, transfer: u64) -> List[Option[String]] {
     seen
 }
 
-// Drop `key` from the founder's charged keys, as a found offered before its charge
-// commits would see them.
-fn uncharge_founder(mut r: Rig, attempt: launcher.Attempt, key: String) waits {
+// Drop `key` from the founder's charged place keys, or its pool keys when `pool`, as a
+// found offered before its charge commits would see them.
+fn uncharge_founder(mut r: Rig, attempt: launcher.Attempt, key: String, pool: bool) waits {
     let t = store.copy_env(r.h.t)
     let ran = store.run(
         mut r.h.db,
         None,
-        (t, attempt_bytes(attempt), clone(key)),
-        fn(mut tx: store.Tx, env: (Tables, Bytes, String)) -> Result[(), Refused] {
+        (t, attempt_bytes(attempt), clone(key), pool),
+        fn(mut tx: store.Tx, env: (Tables, Bytes, String, bool)) -> Result[(), Refused] {
             let mut row = option.unwrap(st(store.fetch(tx, env.0.bucket_founders, env.1))?)
             let mut kept: List[String] = list.new()
-            for have in row.charged {
+            let charged = if env.3 {
+                clone(row.charged.pool)
+            } else {
+                clone(row.charged.place)
+            }
+            for have in charged {
                 if have != env.2 {
                     list.push(mut kept, clone(have))
                 }
             }
-            row.charged = take kept
+            if env.3 {
+                row.charged.pool = take kept
+            } else {
+                row.charged.place = take kept
+            }
             st(store.put(mut tx, env.0.bucket_founders, env.1, take row))
         },
     )
@@ -116,25 +125,44 @@ fn catalog_serves_a_fork_reader_only_on_the_signed_holder(
 
 // L6: after the pin, the plan reads only the pinned parent with Place 0, and the found writes
 // exactly the charged keys under exactly the held number, with the helper connected
-// throughout. A found on any other child, or with a planned key not yet charged, ends the
-// founder with Denied (Hub 132).
+// throughout. A found on any other child, or with a planned place or pool key not yet
+// charged (G-124 v1.3 §5.2 ruling (3)), ends the founder with Denied (Hub 132).
 @test
 fn catalog_serves_a_founder_only_the_charged_keys_on_the_held_child(
     c: Clock,
     rnd: Random,
 ) -> Result[(), ()] waits {
     let denied: places.ForkRefused = Denied
-    for uncharged in [false, true] {
-        founder_link_case(c, rnd, uncharged, denied)
+    for (uncharged, pooled) in [(false, false), (true, false), (false, true), (true, true)] {
+        founder_link_case(c, rnd, uncharged, pooled, denied)
     }
     Ok(())
 }
 
-fn founder_link_case(c: Clock, rnd: Random, uncharged: bool, denied: places.ForkRefused) waits {
+// A Pool child: the connected helper's custody is the job tenant's, so the reservation
+// pins its tag and the founder's packs are pool keys.
+fn pool_custody(mut r: Rig, job: runner.ForkHandoff) {
+    let tag: Bytes = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    r.h.journal.custody = Some((string.from(job.grant.tenant), take tag))
+}
+
+fn founder_link_case(
+    c: Clock,
+    rnd: Random,
+    uncharged: bool,
+    pooled: bool,
+    denied: places.ForkRefused,
+) waits {
     let (take base, job, serial, issuer, hub, place) = admitted_bucket_fork(c, rnd)
     let mut r = take base
+    if pooled {
+        pool_custody(mut r, job)
+    }
     let (q, _, pinned) = settle_and_pin_bucket(mut r, rnd, issuer, place)
     connect_journal(mut r)
+    if pooled {
+        pool_custody(mut r, job)
+    }
     let attempt = fork_attempt_of(q)
     let gen = r.h.node.incarnation
     let ServeFork(1, plan) = offer_fork(mut r, 1, attempt, gen, 0, ["head"]) else {
@@ -154,8 +182,20 @@ fn founder_link_case(c: Clock, rnd: Random, uncharged: bool, denied: places.Fork
     assert(fork_decisions(r, n, 1) == [None])
     let plans = founder_asks(pinned, 0, attempt)
     assert(list.len(plans) == 1)
-    let keys: List[String] = ["restore-reservation", "head", "p-1"]
-    let planned: runner.BucketFoundation = BucketWriteKeys(clone(keys))
+    let (keys, pool_keys): (List[String], List[String]) = if pooled {
+        (
+            ["restore-reservation", "head", "e-1"],
+            [
+                "000000000000000a000000000000000b/p-00000000000000000001-00000000000000000001-00000000000000aa",
+            ],
+        )
+    } else {
+        (["restore-reservation", "head", "p-1"], list.new())
+    }
+    let planned: runner.BucketFoundation = BucketWriteKeys(store.FounderKeys(
+        place: clone(keys),
+        pool: clone(pool_keys),
+    ))
     let _ = apply(
         mut r,
         Got(BucketForkFounded(attempt, gen, 0, founder_reply(plans[0].job, planned))),
@@ -165,7 +205,11 @@ fn founder_link_case(c: Clock, rnd: Random, uncharged: bool, denied: places.Fork
     let proof = fleet_signed_by_key(rnd, operator.reserved_fork_message(held, ForkHeld))
     link_send(mut r, 930, ForkReserveReplyAsk(clone(held), ForkHeld, take proof))
     if uncharged {
-        uncharge_founder(mut r, attempt, "p-1")
+        if pooled {
+            uncharge_founder(mut r, attempt, clone(pool_keys[0]), true)
+        } else {
+            uncharge_founder(mut r, attempt, "p-1", false)
+        }
         let Idle = offer_fork(mut r, 2, attempt, gen, held.place, list.new()) else {
             fail("L6: a found was served with a planned key not charged")
         }
@@ -179,7 +223,14 @@ fn founder_link_case(c: Clock, rnd: Random, uncharged: bool, denied: places.Fork
     let ServeFork(2, found) = offer_fork(mut r, 2, attempt, gen, held.place, list.new()) else {
         fail("L6: the held found was not served")
     }
-    assert(found.role == Found(held.place) && found.part == keys && found.last)
+    assert(
+        found.role == Found(held.place)
+            && found.part == keys
+            && found.pool_part == pool_keys
+            && found.pool == plan.pool
+            && option.is_some(found.pool) == pooled
+            && found.last,
+    )
     let m = list.len(r.asked)
     let Done = journal_of(mut r, ForkServed(2)) else {
         fail("L6: the served verdict was not acknowledged")

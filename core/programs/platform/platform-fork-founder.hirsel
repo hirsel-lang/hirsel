@@ -1,11 +1,14 @@
 // The Bucket founder ledger. The pin opens the row; the plan runs on the parent
-// with read-only keys and returns the founder's write keys. The found dispatch
-// waits for the Fleet's held number and charges P and those keys first, so no
-// founder grant names a key the ledger does not own.
+// with read-only keys and returns the founder's write keys for `pool`, the child's
+// pool root it was planned for. The found dispatch waits for the Fleet's held
+// number and charges P and both key lists first, so no founder grant names a key
+// the ledger does not own. A plan for another pool than the held one is planned
+// again (G-124 v1.3 §5.2 ruling (1)).
 type BucketFounder: codec + send {
-    keys: Option[List[String]],
+    keys: Option[store.FounderKeys],
+    pool: Option[String],
     place: u64,
-    charged: List[String],
+    charged: store.FounderKeys,
     founded: Option[(store.Claim, Bytes)],
     failed: Option[places.ForkRefused],
     // The receipt and first launch checked against the class line when founded.
@@ -18,8 +21,9 @@ type BucketFounder: codec + send {
 fn opened_founder() -> BucketFounder {
     BucketFounder(
         keys: None,
+        pool: None,
         place: 0,
-        charged: [],
+        charged: store.FounderKeys(place: list.new(), pool: list.new()),
         founded: None,
         failed: None,
         seat: None,
@@ -168,7 +172,12 @@ fn fork_assembly(line: ClassRow, job: ForkJob) -> Option[Bytes] {
     }
 }
 
-fn founder_job(plan: store.ForkRestorePlan, job: ForkJob, source: GroupRow) -> Bytes {
+fn founder_job(
+    plan: store.ForkRestorePlan,
+    job: ForkJob,
+    source: GroupRow,
+    pool: Option[String],
+) -> Bytes {
     plan_bytes(runner.BucketFounderJob(
         attempt: plan.attempt,
         generation: job.incarnation,
@@ -176,10 +185,11 @@ fn founder_job(plan: store.ForkRestorePlan, job: ForkJob, source: GroupRow) -> B
         resident: place_planned_bytes(source),
         capture: job.capture_bytes,
         reseal: job.reseal_bytes,
+        pool: clone(pool),
     ))
 }
 
-fn charges_all(charged: List[String], keys: List[String]) -> bool {
+fn holds_all(charged: List[String], keys: List[String]) -> bool {
     for key in keys {
         let mut found = false
         for have in charged {
@@ -194,14 +204,30 @@ fn charges_all(charged: List[String], keys: List[String]) -> bool {
     true
 }
 
-// Record P and every planned key before the grant can be issued. A re-plan after
-// lost scratch only adds keys; the debt never forgets a key once charged.
+// Whether every planned place key and every planned pool key is charged.
+fn charges_all(charged: store.FounderKeys, keys: store.FounderKeys) -> bool {
+    holds_all(charged.place, keys.place) && holds_all(charged.pool, keys.pool)
+}
+
+fn charge_more(mut charged: List[String], keys: List[String]) {
+    for key in keys {
+        if !holds_all(charged, [string.from(key)]) {
+            list.push(mut charged, string.from(key))
+        }
+    }
+}
+
+// Record P and every planned place and pool key before the grant can be issued,
+// and only for keys planned for `pool`, the held reservation's pool root. A re-plan
+// after lost scratch or for another pool only adds keys; the debt never forgets a
+// key once charged.
 fn charge_founder(
     mut tx: store.Tx,
     t: Tables,
     tag: Bytes,
     place: u64,
-    keys: List[String],
+    keys: store.FounderKeys,
+    pool: Option[String],
 ) -> Result[bool, Refused] {
     let Some(take row) = st(store.fetch(tx, t.bucket_founders, tag))? else {
         return Ok(false)
@@ -209,16 +235,16 @@ fn charge_founder(
     let Some(IssuedNumber(q, Some(_))) = st(store.fetch(tx, t.fork_numbers, tag))? else {
         return Ok(false)
     }
-    if q.place != place || (row.place != 0 && row.place != place) || row.keys != Some(clone(keys)) {
+    if q.place != place
+        || (row.place != 0 && row.place != place)
+        || row.keys != Some(clone(keys))
+        || row.pool != pool {
         return Ok(false)
     }
     let mut debt = take row
     debt.place = place
-    for key in keys {
-        if !charges_all(debt.charged, [string.from(key)]) {
-            list.push(mut debt.charged, string.from(key))
-        }
-    }
+    charge_more(mut debt.charged.place, keys.place)
+    charge_more(mut debt.charged.pool, keys.pool)
     st(store.put(mut tx, t.bucket_founders, tag, take debt))?
     Ok(true)
 }
@@ -232,6 +258,9 @@ type FounderWork {
     job: Bytes,
     founder: BucketFounder,
     held: Option[u64],
+    // The child's pool root the job carries: the held reservation's pool, else the
+    // pending reservation's, else the pool this Catalog would offer now.
+    pool: Option[String],
 }
 
 fn founder_work(h: Host, tag: Bytes) -> Result[Option[FounderWork], Refused] waits {
@@ -267,19 +296,26 @@ fn founder_work(h: Host, tag: Bytes) -> Result[Option[FounderWork], Refused] wai
     let source = st(store.get(rd, snap, h.t.groups, job.handoff.intent.source))? ?=> |_| Unknown
     let line = st(store.get(rd, snap, h.t.classes, saved.class))? ?=> |_| Retiring
     let image = fork_assembly(line, job) ?=> |_| Unknown
-    let held = match st(store.get(rd, snap, h.t.fork_numbers, tag))? {
-        Some(IssuedNumber(q, Some(_))) => Some(q.place),
-        _ => None,
+    let tenant = string.from(job.handoff.grant.tenant)
+    let (held, tag_pool) = match st(store.get(rd, snap, h.t.fork_numbers, tag))? {
+        Some(IssuedNumber(q, Some(_))) => (Some(q.place), clone(q.pool)),
+        Some(IssuedNumber(q, None)) => (None, clone(q.pool)),
+        _ => (None, journal_pool_offer(h, tenant)),
+    }
+    // A pinned tag whose root cannot be built now is not a reason to found `Own`.
+    let Ok(pool) = journal_pool_root(h, tag_pool) else {
+        return Ok(None)
     }
     Ok(Some(FounderWork(
         child: clone(child),
         target: group_of(saved.destination, job.incarnation),
         parent,
-        tenant: string.from(job.handoff.grant.tenant),
+        tenant: take tenant,
         image: take image,
-        job: founder_job(plan, job, source),
+        job: founder_job(plan, job, source, clone(pool)),
         founder: take founder,
         held,
+        pool,
     )))
 }
 
@@ -303,6 +339,7 @@ fn dispatch_founder(
         job: take job,
         founder: founder,
         held: held,
+        pool: pool,
     ) = work
     let f = view founder
     if option.is_some(f.founded) || option.is_some(f.failed) {
@@ -317,27 +354,58 @@ fn dispatch_founder(
             let Some(p) = held else {
                 return Ok(())
             }
-            if f.place != p || !charges_all(f.charged, keys) {
+            if f.pool != pool {
+                // Planned for another pool than the held one: forget the keys, keep the
+                // debt, and plan again for the held pool (G-124 v1.3 §5.2 ruling (1)).
                 let made = store.run(
                     mut h.db,
                     None,
-                    (store.copy_env(h.t), clone(tag), p, clone(keys)),
+                    (store.copy_env(h.t), clone(tag), clone(pool)),
                     fn(
                         mut tx: store.Tx,
-                        e: (Tables, Bytes, u64, List[String]),
+                        e: (Tables, Bytes, Option[String]),
                     ) -> Result[bool, Refused] {
-                        charge_founder(mut tx, e.0, e.1, e.2, clone(e.3))
+                        let Some(take row) = st(store.fetch(tx, e.0.bucket_founders, e.1))? else {
+                            return Ok(false)
+                        }
+                        if option.is_none(row.keys) || row.pool == e.2 {
+                            return Ok(false)
+                        }
+                        let mut again = take row
+                        again.keys = None
+                        again.pool = None
+                        st(store.put(mut tx, e.0.bucket_founders, e.1, take again))?
+                        Ok(true)
                     },
                 )
                 if !decided(mut h, take made)? {
                     return Ok(())
                 }
+                let none: List[String] = list.new()
+                (0u64, take none)
+            } else {
+                if f.place != p || !charges_all(f.charged, keys) {
+                    let made = store.run(
+                        mut h.db,
+                        None,
+                        (store.copy_env(h.t), clone(tag), p, clone(keys), clone(pool)),
+                        fn(
+                            mut tx: store.Tx,
+                            e: (Tables, Bytes, u64, store.FounderKeys, Option[String]),
+                        ) -> Result[bool, Refused] {
+                            charge_founder(mut tx, e.0, e.1, e.2, clone(e.3), clone(e.4))
+                        },
+                    )
+                    if !decided(mut h, take made)? {
+                        return Ok(())
+                    }
+                }
+                (p, clone(keys.place))
             }
-            (p, clone(keys))
         },
     }
-    // A plan reads the parent's pool; a found writes no pool (G-124 v1.3 §5.2).
-    let pool = match place {
+    // A plan reads the parent's pool; a found's pool is the job's (G-124 v1.3 §5.2).
+    let read_pool = match place {
         0 => fork_pool_text(h),
         _ => string.new(),
     }
@@ -355,7 +423,7 @@ fn dispatch_founder(
             take image,
             take keys,
             take job,
-            pool,
+            read_pool,
         ),
     )
     Ok(())
@@ -437,10 +505,15 @@ fn record_founder(
     let mut refused: Option[places.ForkRefused] = None
     match take outcome {
         BucketWriteKeys(take keys) => {
-            if place != 0 || option.is_some(f.keys) || list.len(keys) == 0 {
+            if place != 0 || option.is_some(f.keys) || list.len(keys.place) == 0 {
+                return Ok(false)
+            }
+            // An `Own` child's plan names no pool key.
+            if option.is_none(work.pool) && list.len(keys.pool) != 0 {
                 return Ok(false)
             }
             f.keys = Some(take keys)
+            f.pool = clone(work.pool)
         },
         BucketFounded(claim, describe) => {
             if place == 0 || place != f.place {
@@ -464,6 +537,7 @@ fn record_founder(
                 return Ok(false)
             }
             f.keys = None
+            f.pool = None
         },
         BucketFoundationRefused(why) => {
             if place != 0 && place != f.place {

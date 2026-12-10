@@ -8,21 +8,35 @@ type ForkOffer {
     generation: u64,
     place: u64,
     closure: List[String],
-    // The terms' fixed fields once the first part is sent, and the parts not yet sent.
+    // The terms' fixed fields once the first part is sent, and the parts not yet sent:
+    // each part's place names and pool names.
     serving: Option[journal_wire.ForkTerms],
-    parts: List[List[String]],
+    parts: List[ForkPart],
 }
 
-// What the rows make of an offer: serve these names under this role; refuse the fork
-// before (false) or after (true) the pin; or drop the transfer and let the dispatch retry.
-type ForkCheck = Serve(journal_wire.ForkRole, List[String], Inline[u8, 16]) | Deny(bool) | Drop
+type ForkPart {
+    place: List[String],
+    pool: List[String],
+}
 
-// A `ServeFork` frame's fixed fields encode in under 64 bytes beside its pool root, which
-// costs its length and 8; each name costs its length and 4. Every part therefore fits one
-// journal frame.
-const FORK_PART_BYTES: u64 = journal_wire.FRAME_BYTES - 64
+// What the rows make of an offer: serve these place names and pool names under this role
+// and pool root; refuse the fork before (false) or after (true) the pin; or drop the
+// transfer and let the dispatch retry.
+type ForkCheck =
+    Serve(journal_wire.ForkRole, List[String], List[String], Option[String], Inline[u8, 16])
+    | Deny(bool)
+    | Drop
 
-fn fork_parts(names: List[String], pool: Option[String]) -> Option[List[List[String]]] {
+// A `ServeFork` frame's fixed fields and its two name lists' lengths encode in under 72
+// bytes beside its pool root, which costs its length and 8; each name costs its length
+// and 4. Every part therefore fits one journal frame.
+const FORK_PART_BYTES: u64 = journal_wire.FRAME_BYTES - 72
+
+fn fork_parts(
+    names: List[String],
+    pool_names: List[String],
+    pool: Option[String],
+) -> Option[List[ForkPart]] {
     let fixed = match view pool {
         Some(root) => string.byte_len(root) + 8,
         None => 0,
@@ -31,23 +45,48 @@ fn fork_parts(names: List[String], pool: Option[String]) -> Option[List[List[Str
         return None
     }
     let budget = FORK_PART_BYTES - fixed
-    let mut parts: List[List[String]] = list.new()
-    let mut part: List[String] = list.new()
+    let mut parts: List[ForkPart] = list.new()
+    let mut part = ForkPart(place: list.new(), pool: list.new())
     let mut size = 0u64
     for name in names {
-        let cost = string.byte_len(name) + 4
-        if cost > budget {
+        if !fork_part_add(mut parts, mut part, mut size, budget, name, false) {
             return None
         }
-        if size + cost > budget {
-            list.push(mut parts, replace(mut part, list.new()))
-            size = 0
+    }
+    for name in pool_names {
+        if !fork_part_add(mut parts, mut part, mut size, budget, name, true) {
+            return None
         }
-        list.push(mut part, string.from(name))
-        size += cost
     }
     list.push(mut parts, take part)
     Some(take parts)
+}
+
+// Add one name to the open part, closing it first when the name would not fit; false when
+// no part could hold the name.
+fn fork_part_add(
+    mut parts: List[ForkPart],
+    mut part: ForkPart,
+    mut size: u64,
+    budget: u64,
+    name: String,
+    pool: bool,
+) -> bool {
+    let cost = string.byte_len(name) + 4
+    if cost > budget {
+        return false
+    }
+    if size + cost > budget {
+        list.push(mut parts, replace(mut part, ForkPart(place: list.new(), pool: list.new())))
+        size = 0
+    }
+    if pool {
+        list.push(mut part.pool, string.from(name))
+    } else {
+        list.push(mut part.place, string.from(name))
+    }
+    size += cost
+    true
 }
 
 // The pool root a fork reader or plan reads (G-124 v1.3 §5.2): the connected helper's
@@ -107,8 +146,9 @@ fn fork_offered(
 }
 
 // C3: the reader's source must be the Fleet-signed holder of a current selection; a
-// founder plan reads the pinned parent; a found writes exactly the charged keys under
-// the held number. A launcher that names anything else gets a terminal Denied.
+// founder plan reads the pinned parent; a found writes exactly the charged place and
+// pool keys under the held number and its pool. A launcher that names anything else
+// gets a terminal Denied; a plan for another pool is dropped and planned again.
 fn fork_check(h: Host, offer: ForkOffer) -> Result[ForkCheck, Refused] waits {
     let tag = attempt_bytes(offer.attempt)
     let rd = st(store.reader(h.db))?
@@ -130,7 +170,14 @@ fn fork_check(h: Host, offer: ForkOffer) -> Result[ForkCheck, Refused] waits {
         if offer.place != source || !reads {
             return Ok(Deny(false))
         }
-        return Ok(Serve(Read(source), clone(offer.closure), saved.query.attempt))
+        let none: List[String] = list.new()
+        return Ok(Serve(
+            Read(source),
+            clone(offer.closure),
+            take none,
+            fork_pool(h),
+            saved.query.attempt,
+        ))
     }
     let Some(work) = founder_work(h, tag)? else {
         return Ok(Drop)
@@ -144,9 +191,19 @@ fn fork_check(h: Host, offer: ForkOffer) -> Result[ForkCheck, Refused] waits {
             if offer.place != 0 || !reads {
                 return Ok(Deny(true))
             }
-            Ok(Serve(Plan(work.parent), clone(offer.closure), saved.query.attempt))
+            let none: List[String] = list.new()
+            Ok(Serve(
+                Plan(work.parent),
+                clone(offer.closure),
+                take none,
+                fork_pool(h),
+                saved.query.attempt,
+            ))
         },
         Some(keys) => {
+            if f.pool != work.pool {
+                return Ok(Drop)
+            }
             if offer.place == 0
                 || work.held != Some(offer.place)
                 || f.place != offer.place
@@ -154,7 +211,13 @@ fn fork_check(h: Host, offer: ForkOffer) -> Result[ForkCheck, Refused] waits {
                 || reads {
                 return Ok(Deny(true))
             }
-            Ok(Serve(Found(offer.place), clone(keys), saved.query.attempt))
+            Ok(Serve(
+                Found(offer.place),
+                clone(keys.place),
+                clone(keys.pool),
+                clone(work.pool),
+                saved.query.attempt,
+            ))
         },
     }
 }
@@ -252,17 +315,12 @@ fn serve_fork(mut h: Host, mut requests: List[launcher.Request]) -> journal_wire
         Error(_) => Drop,
     }
     match take check {
-        Serve(role, take names, attempt) => {
+        Serve(role, take names, take pool_names, take pool, attempt) => {
             let pinned = match role {
                 Read(_) => false,
                 _ => true,
             }
-            // A founder's pool keys are not planned, so it reads and writes no pool.
-            let pool = match role {
-                Found(_) => None,
-                _ => fork_pool(h),
-            }
-            let Some(take parts) = fork_parts(names, clone(pool)) else {
+            let Some(take parts) = fork_parts(names, pool_names, clone(pool)) else {
                 end_fork_transfer(mut h, pinned, Some(Unsupported), "fork terms", mut requests)
                 return Idle
             }
@@ -276,6 +334,7 @@ fn serve_fork(mut h: Host, mut requests: List[launcher.Request]) -> journal_wire
                 role,
                 pool: take pool,
                 part: list.new(),
+                pool_part: list.new(),
                 last: false,
             )
             held.serving = Some(take terms)
@@ -309,7 +368,9 @@ fn next_fork_part(mut h: Host, transfer: u64) -> journal_wire.Answer {
         return Idle
     }
     let mut next = take terms
-    next.part = list.remove(mut held.parts, 0)
+    let ForkPart(place: take place, pool: take pool) = list.remove(mut held.parts, 0)
+    next.part = take place
+    next.pool_part = take pool
     next.last = list.len(held.parts) == 0
     h.journal.fork = Some(take held)
     ServeFork(transfer, take next)
