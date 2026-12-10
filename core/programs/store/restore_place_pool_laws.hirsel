@@ -116,3 +116,129 @@ fn test_place_restore_reads_only_its_pinned_pool(
     let _ = bucket_law_finish(take sim)
     Ok(())
 }
+
+// The pool's object names relative to `root`, by a listing of the bucket.
+fn pool_names(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    host_id: u64,
+    root: String,
+) -> Result[Map[String, ()], Error] waits {
+    let mut client = stream_service_client(sim, tasks, host_id, root, "us-east-1")?
+    let due = s3.deadline_after_ms(client, DF_OP_MS)
+    let mut found: List[s3.Entry] = list.with_capacity(int.widen(s3.LIST_PAGE_MAX))
+    let page = result.unwrap(s3.list(mut client, mut found, "", "", s3.LIST_PAGE_MAX, due))
+    if page.truncated {
+        fail("cut walk law: the pool holds more objects than one listing")
+    }
+    let mut out: Map[String, ()] = map.new()
+    for entry in found {
+        let mut name = string.new()
+        s3.push_key(mut name, entry.key)
+        map.insert(mut out, take name, ())
+    }
+    Ok(take out)
+}
+
+/// bug: the cut walker names too few packs for the cut to restore, or a pack written after it, skips the base entry or MANIFEST, accepts a root the cut does not hash to, or `cut_retained` still accepts a base the horizon has dropped.
+/// oracle: G-124 S3b cut-staging ruling, rulings 2 and 3 and laws (b) and (e). The pool's own listing at the cut gives the packs that exist there; a restore of the cut with every unreached pack deleted must still read the rows captured at the cut. The base entry and MANIFEST names come from the head the test reads itself; the floor drop is read back from the head's own horizon record.
+@test
+fn test_cut_walk_reaches_the_pool_packs_of_its_cut(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), DeployError] waits {
+    let fleet = b6_rfc8032_test2()
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(305177))
+    let base = deploy_result(pack_pool_base("", clone(fleet.pubkey)))?
+    let tag = deploy_result(pack_pool_tag(b6_checkpoint_verify(b6_rfc8032_test1())))?
+    let root = deploy_result(pack_pool_root(base, tag))?
+    let mut policies: List[format.SignedHorizonPolicy] = list.new()
+    list.push(mut policies, b6_sign_policy(fleet, r, B6_SCOPE, 1, 2, B6_T0))
+    let mut db = deploy_result(pool_place_open(sim, tasks, r, 10, "pA/", root, take policies))?
+    let rows = deploy_result(bucket_law_rows_table(mut db))?
+    let mut obs = deploy_result(stream_service_client(sim, tasks, 11, "pA/", "us-east-1"))?
+    deploy_result(b6_offer_time(db, fleet, r, B6_T0 + B6_HOUR_MS))?
+    deploy_result(b6_put_at(mut db, rows, 1, b"one", B6_T0 + B6_HOUR_MS))?
+    deploy_result(bucket_law_checkpoint(mut db))?
+    let (h1, mark1, _, _) = deploy_result(b6_read_head_and_record(mut obs))?
+    // A commit past the checkpoint: the cut's unit entry is not its base.
+    deploy_result(b6_put_at(mut db, rows, 2, b"two", B6_T0 + B6_HOUR_MS + 1000))?
+    let v2 = version(snapshot(db))
+    let scan = deploy_result(b6_capture_scan(db, rows))?
+    let at_cut = deploy_result(pool_names(sim, tasks, 13, root))?
+    deploy_result(b6_offer_time(db, fleet, r, B6_T0 + 2 * B6_HOUR_MS))?
+    deploy_result(b6_put_at(mut db, rows, 3, b"three", B6_T0 + 2 * B6_HOUR_MS))?
+    deploy_result(bucket_law_checkpoint(mut db))?
+
+    let mut source = deploy_result(pool_place_source(sim, tasks, 20, "pA/", Some(clone(root))))?
+    let Mounted(take mount) = open_place_mount(mut source, Version(0, v2))? else {
+        fail("cut walk law: the selector did not mount")
+    }
+    let Some(id) = cut_id(cut_of_mount(mount)) else {
+        fail("cut walk law: a mount's Cut has no CutId")
+    }
+    drop(take source)
+    let room = 1u64 << 22
+    let due = s3.deadline_after_ms(obs, DF_OP_MS)
+    let mut walk = cut_walk(id, clone(root), room, 4096)
+    let mut names: Map[String, ()] = map.new()
+    loop limit 4096 {
+        match cut_walk_next(mut walk, mut obs, due) {
+            Ok(Some(CutObject(name: take name, ..))) => map.insert(mut names, take name, ()),
+            Ok(None) => break,
+            Error(_) => fail("cut walk law: the walk of a retained cut failed"),
+        }
+    }
+    assert(map.contains(names, history.history_key("e-", h1.checkpoint)))
+    assert(map.contains(names, history.history_key("m-", mark1.manifest)))
+    let Ok(reached) = cut_reach(mut obs, id, clone(root), room, 4096, DF_OP_MS) else {
+        fail("cut walk law: cut_reach refused a retained cut")
+    }
+    // Nothing written after the cut is reached, and the reach is enough: with every other
+    // pool pack deleted, a restore of the cut reads the rows captured at it.
+    let mut pool = deploy_result(stream_service_client(sim, tasks, 14, root, "us-east-1"))?
+    for (name, _) in reached {
+        assert(map.contains(at_cut, name))
+    }
+    for (name, _) in at_cut {
+        if !map.contains(reached, name) {
+            let gone = s3.erase(mut pool, name, s3.deadline_after_ms(pool, DF_OP_MS))
+            deploy_result(b6_s3_ok(take gone))?
+        }
+    }
+    drop(take pool)
+    let mut restored = deploy_result(pool_place_source(sim, tasks, 40, "pA/", Some(clone(root))))?
+    let dir = disk_test_directory(d)
+    let opts = b6_restore_opening()
+    let child = restore_from_source(tasks, mut restored, dir, c, r, opts, Version(0, v2), [6; 16])?
+    let empty = pages.HistoryRef(seq: 0, epoch: 0, len: 0, digest: 0)
+    b6_check_dir_child_scan(dir, c, r, tasks, child.child, scan, empty)?
+    drop(take restored)
+    let Ok(()) = cut_retained(mut obs, id, clone(root), DF_OP_MS) else {
+        fail("cut walk law: cut_retained refused a retained base")
+    }
+    let mut forged = clone(id)
+    forged.root = [0x11u8; 32]
+    let Error(CutBroken) = cut_reach(mut obs, forged, clone(root), room, 4096, DF_OP_MS) else {
+        fail("cut walk law: cut_reach accepted a root its MANIFEST does not hash to")
+    }
+    // Day by day past the 2-day policy the horizon rises past the cut's base, as the head
+    // itself records.
+    for k in 4u64 .. 12 {
+        deploy_result(b6_offer_time(db, fleet, r, B6_T0 + k * B6_DAY_MS + 2 * B6_HOUR_MS))?
+        deploy_result(b6_put_at(mut db, rows, k, b"late", B6_T0 + k * B6_DAY_MS + 2 * B6_HOUR_MS))?
+        deploy_result(bucket_law_checkpoint(mut db))?
+        deploy_result(reclaim_barrier(db))?
+    }
+    let (h_late, _, _, rec_late) = deploy_result(b6_read_head_and_record(mut obs))?
+    assert(manifest.horizon_of(h_late.floor, rec_late.from) > h1.checkpoint.seq)
+    let Error(CutGone) = cut_retained(mut obs, id, clone(root), DF_OP_MS) else {
+        fail("cut walk law: cut_retained accepted a base below the horizon floor")
+    }
+    deploy_result(close(take db))?
+    drop(take obs)
+    let _ = bucket_law_finish(take sim)
+    Ok(())
+}

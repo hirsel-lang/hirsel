@@ -166,6 +166,72 @@ pub fn history_pack_row_valid(
         && pack.len >= 72
 }
 
+// Row `i` of a depth-0 LOCATE `rows` slice of `file`: a pack of Store `id` the checkpoint
+// `checkpoint_ref` locates, past `last_pack` (I-1: seq is unique and strictly ascending
+// across every writer).
+pub fn locate_pack_ref(
+    file: String,
+    rows: Bytes,
+    i: u64,
+    id: types.StoreKey,
+    checkpoint_ref: pages.HistoryRef,
+    home: pager.PackHome,
+    last_pack: u64,
+) -> Result[pages.PackRef, types.Failure] {
+    let pack = history_locate_pack(rows, i * LOCATE_PACK_ROW)
+    if !history_pack_row_valid(pack, id, checkpoint_ref.epoch, home) || pack.seq <= last_pack {
+        return Error(format.disk_fault(file, i * LOCATE_PACK_ROW, Malformed))
+    }
+    Ok(pack)
+}
+
+// Row `i` of a LOCATE `rows` slice of `file` at `depth` > 0: the ref of a child `l-` chunk
+// no newer than the checkpoint `checkpoint_ref`.
+pub fn locate_chunk_ref(
+    file: String,
+    rows: Bytes,
+    i: u64,
+    depth: u8,
+    checkpoint_ref: pages.HistoryRef,
+) -> Result[pages.HistoryRef, types.Failure] {
+    let width = locate_row_width(depth)
+    let item = history_locate_row(rows, i * width)
+    if item.seq == 0
+        || item.epoch == 0
+        || item.epoch > checkpoint_ref.epoch
+        || item.seq > checkpoint_ref.seq
+        || item.len < 88
+        || item.len > 88 + LOCATE_FRAME_LIMIT {
+        return Error(format.disk_fault(file, i * width, Malformed))
+    }
+    Ok(item)
+}
+
+// The LOCATE frame of the `l-` chunk `chunk` (ref `item`, read from a row at `depth`), after
+// its HEADER and name digest check: a nonempty whole number of rows at `depth - 1`.
+pub fn locate_chunk_frame(
+    chunk: String,
+    id: types.StoreKey,
+    item: pages.HistoryRef,
+    depth: u8,
+    payload: Bytes,
+) -> Result[format.DiskFrame, types.Failure] {
+    manifest.disk_allocation(
+        scoped fn() -> Result[format.DiskFrame, types.Failure] {
+            let ctx = history_object_context(chunk, id, 8, item, payload)?
+            history_object_digest(chunk, item, payload)?
+            let field = manifest.history_frame(chunk, ctx, payload, 72, 0x00C0)?
+            let width = locate_row_width(depth - 1)
+            if field.end != list.len(payload)
+                || field.end == field.payload
+                || (field.end - field.payload) % width != 0 {
+                return Error(format.disk_fault(chunk, 72, Malformed))
+            }
+            Ok(field)
+        },
+    )
+}
+
 fn history_locator_rows(
     mut client: s3.Client,
     id: types.StoreKey,
@@ -181,12 +247,15 @@ fn history_locator_rows(
     let row_count = list.len(raw) / width
     for i in 0 .. row_count {
         if depth == 0 {
-            let pack = history_locate_pack(raw, i * width)
-            // I-1: seq is unique and strictly ascending across every writer.
-            if !history_pack_row_valid(pack, id, checkpoint_ref.epoch, located.home)
-                || pack.seq <= located.last_pack {
-                return Error(format.disk_fault(file, i * width, Malformed))
-            }
+            let pack = locate_pack_ref(
+                file,
+                raw,
+                i,
+                id,
+                checkpoint_ref,
+                located.home,
+                located.last_pack,
+            )?
             // This append-only map grows geometrically. Four slots per
             // insertion fund initial room, growth, and overlap with the old table.
             admit(4 * (bytes[u64] + bytes[pages.PackRef] + 16))?
@@ -195,13 +264,7 @@ fn history_locator_rows(
             located.last_pack = pack.seq
             continue
         }
-        let item = history_locate_row(raw, i * width)
-        if item.seq == 0 || item.epoch == 0 || item.epoch > checkpoint_ref.epoch || item.len < 72 {
-            return Error(format.disk_fault(file, i * width, Malformed))
-        }
-        if item.seq > checkpoint_ref.seq || item.len < 88 || item.len > 88 + LOCATE_FRAME_LIMIT {
-            return Error(format.disk_fault(file, i * width, Malformed))
-        }
+        let item = locate_chunk_ref(file, raw, i, depth, checkpoint_ref)?
         // Both append-only indexes survive the recursive read. A non-leaf
         // chunk also keeps an owned copy of its child refs for cut reuse.
         admit(
@@ -216,23 +279,9 @@ fn history_locator_rows(
             item,
             request_deadline(client, budget),
         )?
-        let child = manifest.disk_allocation(
-            scoped fn() -> Result[format.DiskFrame, types.Failure] {
-                let ctx = history_object_context(chunk, id, 8, item, payload)?
-                history_object_digest(chunk, item, payload)?
-                let field = manifest.history_frame(chunk, ctx, payload, 72, 0x00C0)?
-                if field.end != list.len(payload)
-                    || (field.end - field.payload) % locate_row_width(depth - 1) != 0 {
-                    return Error(format.disk_fault(chunk, 72, Malformed))
-                }
-                Ok(field)
-            },
-        )?
+        let child = locate_chunk_frame(chunk, id, item, depth, payload)?
         let child_rows = list.slice(payload, child.payload, child.end)
         let child_count = list.len(child_rows) / locate_row_width(depth - 1)
-        if child_count == 0 {
-            return Error(format.disk_fault(chunk, 72, Malformed))
-        }
         let mut children: List[pages.HistoryRef] = list.new()
         if depth > 1 {
             admit(order.max(4, child_count) * bytes[pages.HistoryRef])?

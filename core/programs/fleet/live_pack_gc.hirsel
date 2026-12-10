@@ -121,6 +121,33 @@ pub fn cut_dir(tenant: Bytes, key: Bytes, generation: u64) -> String {
     take dir
 }
 
+/// The most objects one cut's chain may hold (ruling 1.4 step 5); past it a copy refuses
+/// `Budget`. It bounds the name list a flip takes.
+pub const CUT_STAGE_MAX_OBJECTS: u64 = 4096
+
+/// One pump call ends after the first object that crosses this many milliseconds.
+pub const CUT_STAGE_STEP_MS: u64 = 250
+
+/// One pump call copies at most this many objects.
+pub const CUT_STAGE_STEP_OBJECTS: u64 = 16
+
+/// The turn client with its prefix at one generation's directory, `cuts/<fleet_tag>/` and
+/// `cut_dir` of `at`.
+fn cut_dir_client(mut c: Control, fleet: Bytes, at: CutGeneration) -> Option[s3.Client] waits {
+    let root = clone(c.heads.root)?
+    let Ok(dir) = store.cut_pool_base(root.prefix, fleet) else {
+        return None
+    }
+    let mut base = dir
+    string.push(mut base, cut_dir(at.tenant, at.key, at.generation))
+    let mut client = match replace(mut c.heads.turn, None) {
+        Some(take held) => take held,
+        None => start_root_client(c)?,
+    }
+    let _ = s3.set_prefix(mut client, take base)
+    Some(take client)
+}
+
 /// The turn client with its prefix at the Fleet's `cuts/<fleet_tag>/`.
 fn cut_client(mut c: Control, fleet: Bytes) -> Option[s3.Client] waits {
     let root = clone(c.heads.root)?
@@ -506,6 +533,7 @@ fn gc_hex(tag: Bytes) -> String {
 // cannot all be read freezes that pool and no other.
 fn gc_marks(
     mut c: Control,
+    db: store.Db,
     fleet: Bytes,
     pins: Map[u64, Bytes],
 ) -> Result[Map[String, PoolMarks], MoveError] waits {
@@ -550,7 +578,67 @@ fn gc_marks(
         }
         map.insert(mut pools, take hex, take marks)
     }
+    gc_cut_marks(mut c, db, fleet, base, mut pools)?
     Ok(take pools)
+}
+
+// GC root 2 (ruling 2.4): the packs every `Pinned` cut's staged chain names, read from the
+// controller's own copy, never from a listing or the parent Place. A pin whose copy cannot be
+// read freezes its pool for the round; a `Staging` row roots nothing.
+fn gc_cut_marks(
+    mut c: Control,
+    db: store.Db,
+    fleet: Bytes,
+    base: String,
+    mut pools: Map[String, PoolMarks],
+) -> Result[(), MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    let mut rows = store.scan(reader, store.snapshot(db), c.tables.cut_pins, Unbounded, Unbounded)
+        ?=> |_| Storage
+    let mut pinned: List[(CutGeneration, CutPin)] = list.new()
+    while let Some(((tenant, key), row)) = store.next(reader, mut rows) ?=> |_| Storage {
+        if row.state == Pinned {
+            let at = CutGeneration(
+                tenant: clone(tenant),
+                key: clone(key),
+                generation: row.generation,
+            )
+            list.push(mut pinned, (take at, clone(row)))
+        }
+    }
+    for (at, row) in pinned {
+        let hex = gc_hex(at.tenant)
+        let pool = store.pack_pool_root(base, at.tenant) ?=> |_| Storage
+        let mut marks = match map.remove(mut pools, hex) {
+            Some(take held) => take held,
+            None => PoolMarks(frozen: false, names: map.new(), guards: list.new()),
+        }
+        if !marks.frozen {
+            marks.frozen = true
+            if let Some(id) = store.restore_point_cut(row.point) {
+                if let Some(take held) = cut_dir_client(mut c, fleet, at) {
+                    let mut client = take held
+                    let reached = store.cut_reach(
+                        mut client,
+                        id,
+                        take pool,
+                        row.budget_bytes,
+                        CUT_STAGE_MAX_OBJECTS,
+                        HEAD_OP_MS,
+                    )
+                    return_turn_client(mut c, take client)
+                    if let Ok(names) = reached {
+                        marks.frozen = false
+                        for (name, _) in names {
+                            map.insert(mut marks.names, clone(name), ())
+                        }
+                    }
+                }
+            }
+        }
+        map.insert(mut pools, take hex, take marks)
+    }
+    Ok(())
 }
 
 // A pack name's sequence number: `<writer hex32>/p-<seq, 20 digits>-...`.
@@ -650,7 +738,7 @@ pub fn pack_gc_round(
         return Ok(take round)
     }
     let pins = pack_gc_pins(c, db)?
-    let pools = gc_marks(mut c, fleet, pins)?
+    let pools = gc_marks(mut c, db, fleet, pins)?
     for (hex, marks) in pools {
         if marks.frozen {
             list.push(mut round.frozen, clone(hex))

@@ -1015,3 +1015,246 @@ fn fleet_cut_pin_never_extends_and_replays_its_generation(
     let _ = janitor_report(take law)
     Ok(())
 }
+
+// The cut-staging law's parent: a pooled HORIZON Place at `place/9/` in the janitor bucket,
+// signed with RFC 8032 §7.1 TEST 1 (checkpoints) and TEST 2 (horizon policy); never real keys.
+type CutLawSigner {
+    key: Secret,
+    pubkey: Bytes
+}
+
+fn cut_law_signer(seed_hex: Bytes) -> CutLawSigner {
+    let mut seed_raw: Bytes = list.with_capacity(32)
+    assert(std.hex.decode(mut seed_raw, seed_hex))
+    let seed = result.unwrap(secret.seal(take seed_raw, "seed(ed25519)"))
+    let mut pubkey: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key_from_seed(Ed25519, seed, "sign(ed25519)", mut pubkey))
+    CutLawSigner(key, pubkey)
+}
+
+fn cut_law_sign(key: Secret, r: Random, message: Bytes) -> Result[Bytes, KeyError] {
+    let mut sig: Bytes = list.with_capacity(64)
+    let _ = secret.sign(key, Ed25519, r, message, mut sig)?
+    Ok(take sig)
+}
+
+fn cut_law_verify(ck: CutLawSigner) -> store.CheckpointVerify {
+    store.CheckpointVerify(
+        signer: clone(ck.pubkey),
+        deployment: string.into_bytes(string.from("dep/cut-stage")),
+        tenant: string.into_bytes(string.from("ten/cut-stage")),
+    )
+}
+
+fn cut_law_parent(
+    law: JanitorLaw,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    ck: CutLawSigner,
+    pool: String,
+) -> store.Db waits {
+    let client = janitor_client(law.objects, tasks, random, "place/9/")
+    let signed = store.with_checkpoint_signer(
+        store.object_authority(take client, "bucket", 30000),
+        store.checkpoint_sign(
+            clone(ck.pubkey),
+            string.into_bytes(string.from("dep/cut-stage")),
+            string.into_bytes(string.from("ten/cut-stage")),
+            secret.share(ck.key),
+            cut_law_sign,
+        ),
+    )
+    let auth = result.unwrap(store.with_pack_pool(take signed, pool))
+    let fleet = cut_law_signer(b"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let policy = store.format.HorizonPolicy(
+        request: 1,
+        fleet: clone(fleet.pubkey),
+        scope: string.into_bytes(string.from("place/cut-stage")),
+        revision: 1,
+        days: 2,
+        committed_at_ms: 1700000000000,
+    )
+    let mut sig: Bytes = list.with_capacity(64)
+    let _ = result
+        .unwrap(secret.sign(
+        fleet.key,
+        Ed25519,
+        random,
+        store.format.horizon_policy_message(policy),
+        mut sig,
+    ))
+    let mut policies: List[store.format.SignedHorizonPolicy] = list.with_capacity(1)
+    list.push(
+        mut policies,
+        store.format.SignedHorizonPolicy(policy: take policy, signature: take sig),
+    )
+    let mut settings = store.default_settings()
+    settings.create = Some(true)
+    settings.group_bytes = Some(65536)
+    settings.group_commits = Some(1)
+    settings.head_poll_ms = Some(10000)
+    settings.retained_checkpoints = Some(2u8)
+    settings.compact_permille = Some(0)
+    let mut opening = store.writer_opening(
+        Bucket(Lanes(s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576))),
+        2147483648,
+        take settings,
+    )
+    opening.horizon = Some(store.HorizonOpen(policies: take policies, code: None))
+    match store.open_authority(tasks, take auth, clock, random, opening) {
+        Ok(take db) => take db,
+        Error(_) => fail("cut stage law: the parent Place did not open"),
+    }
+}
+
+fn cut_law_put(mut db: store.Db, items: store.Table[u64, u64], key: u64) waits {
+    let t: store.Table[u64, u64] = clone(items)
+    let wrote = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (take t, key),
+        fn(mut tx: store.Tx, env: (store.Table[u64, u64], u64)) -> Result[(), store.Error] {
+            store.put(mut tx, env.0, env.1, env.1 * 10)
+        },
+    ))
+    let Committed(done) = wrote else {
+        fail("cut stage law: a parent commit was refused")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+}
+
+// Every object name under `client`'s prefix.
+fn cut_law_names(mut client: s3.Client) -> List[String] waits {
+    let due = s3.deadline_after_ms(client, 15000)
+    let mut found: List[s3.Entry] = list.with_capacity(int.widen(s3.LIST_PAGE_MAX))
+    let page = result.unwrap(s3.list(mut client, mut found, "", "", s3.LIST_PAGE_MAX, due))
+    assert(!page.truncated)
+    let mut out: List[String] = list.new()
+    for entry in found {
+        let mut name = string.new()
+        s3.push_key(mut name, entry.key)
+        list.push(mut out, take name)
+    }
+    take out
+}
+
+/// bug: The stager writes a staged object whose bytes differ from the parent's, or the GC
+/// ignores a `Pinned` cut and sweeps a pack only that cut reaches (or keeps a pack it does not).
+/// oracle: G-124 S3b cut-staging ruling, rulings 1 and 2 and laws (a) and (e). Every staged
+/// object equals the parent object of its name, and their lengths sum to the row's
+/// `staged_bytes`. The parent's pool has no root-1 row, so after rounds at t0 and t0 + grace
+/// exactly the packs `store.cut_reach` names for the cut remain (the store law proves that set
+/// restores the cut); after the pin's `until_ms` they are swept too.
+@test
+fn fleet_cut_stage_copies_its_cut_and_pins_only_its_packs(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9513))
+    let grace = law.control.pack_gc.grace_ms
+    let ck = cut_law_signer(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let tenant = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
+    let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
+    let pool = result.unwrap(store.pack_pool_root(base, tenant))
+    let mut db = cut_law_parent(law, clock, random, tasks, ck, pool)
+    let mut schema = result.unwrap(store.declare(db, Migrate))
+    let created = result
+        .unwrap(store.declare_table(mut schema, "items", std.codec.key_u64(), std.codec.of_u64()))
+    let items = result.unwrap(store.finish(mut schema, take created))
+    let _ = result.unwrap(store.seal(mut db, take schema))
+    cut_law_put(mut db, items, 1)
+    let ticket = result.unwrap(store.checkpoint(mut db))
+    result.unwrap(store.durable(mut db, ticket))
+    cut_law_put(mut db, items, 2)
+    let v2 = store.version(store.snapshot(db))
+    result.unwrap(store.close(take db))
+
+    let mut source: store.RestoreSource = Place(store.PlaceSource(
+        place: janitor_client(law.objects, tasks, random, "place/9/"),
+        code: janitor_client(law.objects, tasks, random, "code/"),
+        pool: Some(clone(pool)),
+        checkpoint: cut_law_verify(ck),
+        op_ms: 30000,
+    ))
+    let Mounted(
+        take mount,
+    ) = result.unwrap(store.open_place_mount(mut source, Version(0, v2))) else {
+        fail("cut stage law: the cut did not mount")
+    }
+    drop(take source)
+    let point = store.place_mount_point(mount)
+    let Some(id) = store.restore_point_cut(point) else {
+        fail("cut stage law: a mounted point names no cut")
+    }
+    let mut parent = janitor_client(law.objects, tasks, random, "place/9/")
+    let Ok(reached) = store.cut_reach(mut parent, id, clone(pool), 1u64 << 22, 4096, 30000) else {
+        fail("cut stage law: the parent's cut does not reach")
+    }
+    let t0 = host.wall_ms(clock)
+    let until = t0 + 4 * grace
+    let Ok(
+        staged,
+    ) = live.cut_stage_begin(
+        mut law.control,
+        mut law.db,
+        gc_fleet(),
+        clone(tenant),
+        point,
+        [9u8; 16],
+        9,
+        1u64 << 22,
+        until,
+        t0,
+    ) else {
+        fail("cut stage law: a retained cut was not staged")
+    }
+    let mut pinned: Option[live.CutPin] = None
+    let mut pumps = 0u64
+    while option.is_none(pinned) limit 64 {
+        assert(pumps < 64)
+        pumps += 1
+        let _ = result.unwrap(live.cut_stage_pump(mut law.control, gc_fleet(), mut law.db, clock))
+        if let Some(row) = cut_row(law, staged) {
+            if row.state == Pinned {
+                pinned = Some(row)
+            }
+        }
+    }
+    let Some(row) = pinned else {
+        fail("cut stage law: the copy never pinned")
+    }
+    let mut stager = cut_stager(law, tasks, random, staged)
+    let names = cut_law_names(mut stager)
+    let mut copied_len = 0u64
+    for name in names {
+        let Some(copied) = law_fetch(mut stager, name) else {
+            fail("cut stage law: a listed staged object is missing")
+        }
+        assert(law_fetch(mut parent, name) == Some(clone(copied)))
+        copied_len += list.len(copied)
+    }
+    assert(list.len(names) > 0 && copied_len == row.staged_bytes)
+
+    let mut packs = gc_pool(law, tasks, random, tenant)
+    let before = cut_law_names(mut packs)
+    gc_round_at(mut law, t0)
+    gc_round_at(mut law, t0 + grace)
+    let kept = cut_law_names(mut packs)
+    assert(list.len(kept) == map.len(reached))
+    for name in kept {
+        assert(map.contains(reached, name))
+    }
+    assert(list.len(before) > list.len(kept))
+    gc_round_at(mut law, until + 1)
+    gc_round_at(mut law, until + 1 + grace)
+    assert(list.len(cut_law_names(mut packs)) == 0)
+    drop(take packs)
+    drop(take stager)
+    drop(take parent)
+    let _ = janitor_report(take law)
+    Ok(())
+}

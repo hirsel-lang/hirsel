@@ -198,3 +198,219 @@ pub fn cut_pin_abandon(
     }
     Ok(ended)
 }
+
+/// One cut copy in flight (ruling 1.4 step 3): the generation it fills, the parent Place it
+/// reads, the request nonce its refusal is remembered under, the walk, and the names copied.
+pub type CutCopy {
+    staged: CutGeneration,
+    place: u64,
+    request: Inline[u8, 16],
+    walk: store.CutWalk,
+    names: List[String]
+}
+
+/// The refusals a copy can end with, the parent's own retention check included.
+pub fn cut_copy_refusal(take why: store.CutFault) -> CutRefusal {
+    match why {
+        CutOverBudget => CutBudget,
+        CutGone => CutMissing,
+        CutBroken => CutDamaged,
+        CutUnreadable => CutStorage,
+    }
+}
+
+/// Begin staging the cut `point` names, for `tenant`, from the parent Place `place` (ruling
+/// 1.3 to 1.5): the parent's current head must still retain the cut's base, the `Staging`
+/// row is written with the same `now_ms`, and a copy the pump advances starts. The packs are
+/// named under `tenant`'s pool, which must be the parent's pack home.
+pub fn cut_stage_begin(
+    mut c: Control,
+    mut db: store.Db,
+    fleet: Bytes,
+    tenant: Bytes,
+    point: store.RestorePoint,
+    request: Inline[u8, 16],
+    place: u64,
+    budget_bytes: u64,
+    until_ms: u64,
+    now_ms: u64,
+) -> Result[CutGeneration, CutRefusal] waits {
+    if list.len(tenant) != CUT_TAG_BYTES {
+        return Error(CutUnsupported)
+    }
+    let Some(id) = store.restore_point_cut(point) else {
+        return Error(CutDamaged)
+    }
+    let Some(root) = clone(c.heads.root) else {
+        return Error(CutStorage)
+    }
+    let base = store.pack_pool_base(root.prefix, fleet) ?=> |_| CutStorage
+    let pool = store.pack_pool_root(base, tenant) ?=> |_| CutStorage
+    let Some(take held) = take_turn_client(mut c, place) else {
+        return Error(CutStorage)
+    }
+    let mut client = take held
+    let kept = store.cut_retained(mut client, id, clone(pool), HEAD_OP_MS)
+    return_turn_client(mut c, take client)
+    if let Error(why) = kept {
+        return Error(cut_copy_refusal(why))
+    }
+    let staged = cut_pin_stage(
+        c,
+        mut db,
+        tenant,
+        point,
+        request,
+        place,
+        budget_bytes,
+        until_ms,
+        now_ms,
+    )?
+    let order = c.cut_order
+    c.cut_order += 1
+    map.insert(
+        mut c.cut_copies,
+        order,
+        CutCopy(
+            staged: clone(staged),
+            place,
+            request,
+            walk: store.cut_walk(id, take pool, budget_bytes, CUT_STAGE_MAX_OBJECTS),
+            names: list.new(),
+        ),
+    )
+    Ok(take staged)
+}
+
+/// The refusal a copy for the request `nonce` ended with, taken once (ruling 1.6, first row).
+pub fn cut_outcome_take(
+    mut c: Control,
+    nonce: Inline[u8, 16],
+) -> Option[platform.operator.CutPinRefusal] {
+    let (_, why) = map.remove(mut c.cut_outcomes, nonce)?
+    Some(why)
+}
+
+// Remember why the copy for `nonce` ended; past `CUT_LAPSE_MAX` entries the oldest goes. A
+// lost entry costs one more staging attempt and nothing else (ruling 1.4 step 8).
+fn cut_outcome_put(mut c: Control, nonce: Inline[u8, 16], why: platform.operator.CutPinRefusal) {
+    if map.len(c.cut_outcomes) >= CUT_LAPSE_MAX {
+        let mut oldest: Option[(Inline[u8, 16], u64)] = None
+        for (key, (order, _)) in c.cut_outcomes {
+            let older = match oldest {
+                Some((_, first)) => order < first,
+                None => true,
+            }
+            if older {
+                oldest = Some((key, order))
+            }
+        }
+        if let Some((key, _)) = oldest {
+            let _ = map.remove(mut c.cut_outcomes, key)
+        }
+    }
+    let order = c.cut_order
+    c.cut_order += 1
+    map.insert(mut c.cut_outcomes, nonce, (order, why))
+}
+
+// Read the copy's next object from the parent Place and PUT it, byte for byte, under its
+// generation's directory. False once the chain is read.
+fn cut_copy_step(
+    mut c: Control,
+    mut flight: CutCopy,
+    fleet: Bytes,
+) -> Result[bool, CutRefusal] waits {
+    let Some(take held) = take_turn_client(mut c, flight.place) else {
+        return Error(CutStorage)
+    }
+    let mut client = take held
+    let next = store.cut_walk_next(
+        mut flight.walk,
+        mut client,
+        s3.deadline_after_ms(client, HEAD_OP_MS),
+    )
+    return_turn_client(mut c, take client)
+    let Some(store.CutObject(name, raw)) = next ?=> cut_copy_refusal else {
+        return Ok(false)
+    }
+    let Some(take held) = cut_dir_client(mut c, fleet, flight.staged) else {
+        return Error(CutStorage)
+    }
+    let mut client = take held
+    let (
+        stored,
+        _,
+    ) = s3.store(mut client, clone(name), take raw, s3.deadline_after_ms(client, HEAD_OP_MS))
+    return_turn_client(mut c, take client)
+    let _ = stored ?=> |_| CutStorage
+    list.push(mut flight.names, take name)
+    Ok(true)
+}
+
+/// Advance the oldest cut copy in flight (ruling 1.4 step 2): one call ends after
+/// `CUT_STAGE_STEP_OBJECTS` objects or the first object that crosses `CUT_STAGE_STEP_MS`.
+/// A read chain flips its row; a refusal ends the row at once and is remembered by nonce.
+pub fn cut_stage_pump(
+    mut c: Control,
+    fleet: Bytes,
+    mut db: store.Db,
+    clock: Clock,
+) -> Result[(), MoveError] waits {
+    if option.is_none(c.heads.root) {
+        return Ok(())
+    }
+    let mut first: Option[u64] = None
+    for (order, _) in c.cut_copies {
+        let older = match first {
+            Some(least) => order < least,
+            None => true,
+        }
+        if older {
+            first = Some(order)
+        }
+    }
+    let Some(order) = first else {
+        return Ok(())
+    }
+    let Some(take held) = map.remove(mut c.cut_copies, order) else {
+        return Ok(())
+    }
+    let mut flight = take held
+    let start = host.mono_ns(clock)
+    let mut ended: Option[Result[(), CutRefusal]] = None
+    let mut steps = 0u64
+    while steps < CUT_STAGE_STEP_OBJECTS limit CUT_STAGE_STEP_OBJECTS {
+        steps += 1
+        match cut_copy_step(mut c, mut flight, fleet) {
+            Ok(true) => (),
+            Ok(false) => {
+                ended = Some(cut_pin_flip(
+                    mut c,
+                    mut db,
+                    fleet,
+                    flight.staged,
+                    flight.names,
+                    host.wall_ms(clock),
+                ))
+                break
+            },
+            Error(why) => {
+                ended = Some(Error(why))
+                break
+            },
+        }
+        if host.mono_ns(clock) - start >= CUT_STAGE_STEP_MS * 1000000 {
+            break
+        }
+    }
+    match ended {
+        None => map.insert(mut c.cut_copies, order, take flight),
+        Some(Ok(())) => (),
+        Some(Error(why)) => {
+            let _ = cut_pin_abandon(mut c, mut db, fleet, flight.staged)?
+            cut_outcome_put(mut c, flight.request, cut_pin_refusal(why))
+        },
+    }
+    Ok(())
+}

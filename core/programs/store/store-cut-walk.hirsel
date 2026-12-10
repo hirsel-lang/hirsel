@@ -1,0 +1,348 @@
+// G-124 S3b: one cut's chain read one way (ruling 2.1, 2.4). The Fleet copier stages what
+// the walk yields from the parent Place; GC root 2 walks the staged copy for its packs.
+
+/// Why a cut's chain cannot be read or kept (ruling 1.5, 1.7).
+pub type CutFault: send =
+// The room or object cap ran out before the chain did.
+    CutOverBudget
+    // The head no longer retains the base, the Place is gone, or an object is absent.
+    | CutGone
+    // An object disagrees with its name, its LINK, or the cut's root.
+    | CutBroken
+    // A bucket fault.
+    | CutUnreadable
+
+/// One checked object of a cut, under the leaf name it has in its Place.
+pub type CutObject: send {
+    name: String,
+    raw: Bytes
+}
+
+/// A stepped walk of the cut `id`: its unit entry, the suffix back to the base by LINK, the
+/// base MANIFEST, then the LOCATE tree depth first. Each step reads and checks one object;
+/// the packs the chain names are collected by name and never read.
+pub opaque type CutWalk {
+    id: places.CutId,
+    owner: types.StoreKey,
+    home: pager.PackHome,
+    room: u64,
+    objects: u64,
+    // The entry the next step reads; its length is unknown while `unit`.
+    next: Option[pages.HistoryRef],
+    unit: bool,
+    // The base entry's MARK and ref, once read.
+    base: Option[(history.HistoryMark, pages.HistoryRef)],
+    manifest_read: bool,
+    // `l-` chunks still to read, each with the depth of the row that names it; the last is
+    // read first.
+    frontier: List[(pages.HistoryRef, u8)],
+    last_pack: u64,
+    packs: Map[String, ()]
+}
+
+/// A walk of `id` whose packs are named under the pool `pool`, reading at most `room` bytes
+/// in at most `objects` objects.
+pub fn cut_walk(id: places.CutId, take pool: String, room: u64, objects: u64) -> CutWalk {
+    let b = id.boundary
+    CutWalk(
+        id,
+        owner: types.StoreKey(hi: id.store_hi, lo: id.store_lo),
+        home: Pool(take pool),
+        room,
+        objects,
+        next: Some(pages.HistoryRef(seq: b.unit, epoch: b.epoch, len: 0, digest: b.unit_digest)),
+        unit: true,
+        base: None,
+        manifest_read: false,
+        frontier: list.new(),
+        last_pack: 0,
+        packs: map.new(),
+    )
+}
+
+/// The pack names, relative to the pool, the chain read so far names.
+pub fn cut_walk_packs(walk: CutWalk) -> View[Map[String, ()]] in walk {
+    view walk.packs
+}
+
+/// Bytes the walk has left to read.
+pub fn cut_walk_room(walk: CutWalk) -> u64 {
+    walk.room
+}
+
+/// Read and check the next object of the chain through `client`, whose prefix holds the
+/// chain's objects. None once the chain is read.
+pub fn cut_walk_next(
+    mut walk: CutWalk,
+    mut client: s3.Client,
+    deadline: u64,
+) -> Result[Option[CutObject], CutFault] waits {
+    if let Some(entry) = walk.next {
+        return cut_walk_entry(mut walk, mut client, entry, deadline)
+    }
+    if !walk.manifest_read {
+        return cut_walk_manifest(mut walk, mut client, deadline)
+    }
+    let Some((item, depth)) = list.pop(mut walk.frontier) else {
+        return Ok(None)
+    }
+    cut_walk_chunk(mut walk, mut client, item, depth, deadline)
+}
+
+fn cut_walk_spend(mut walk: CutWalk, len: u64) -> Result[(), CutFault] {
+    if walk.objects == 0 || len > walk.room {
+        return Error(CutOverBudget)
+    }
+    walk.objects -= 1
+    walk.room -= len
+    Ok(())
+}
+
+fn cut_walk_entry(
+    mut walk: CutWalk,
+    mut client: s3.Client,
+    take at: pages.HistoryRef,
+    deadline: u64,
+) -> Result[Option[CutObject], CutFault] waits {
+    let b = walk.id.boundary
+    let mut entry = at
+    if b.base_ordinal == 0
+        || entry.seq < b.base_ordinal
+        || (entry.seq == b.base_ordinal && entry.digest != b.base_digest) {
+        return Error(CutBroken)
+    }
+    let key = history.history_read_key("e-", entry) ?=> cut_fail
+    let raw = if walk.unit {
+        // The one object whose length no ref gives: read with the room left as its cap.
+        if walk.objects == 0 || walk.room < 112 {
+            return Error(CutOverBudget)
+        }
+        let mut raw: Bytes = list.new()
+        if let Error(_) = list.try_reserve(mut raw, walk.room) {
+            return Error(CutOverBudget)
+        }
+        match history.history_fetch(mut client, key, mut raw, deadline) {
+            Ok(_) => (),
+            Error(Remote(TooLarge)) => return Error(CutOverBudget),
+            Error(Remote(NotFound)) => return Error(CutGone),
+            Error(take why) => return Error(cut_fail(take why)),
+        }
+        entry.len = list.len(raw)
+        cut_walk_spend(mut walk, entry.len)?
+        take raw
+    } else {
+        cut_walk_spend(mut walk, entry.len)?
+        history.history_read_object(mut client, key, entry, deadline) ?=> cut_fail
+    }
+    history.history_object_digest(key, entry, raw) ?=> cut_fail
+    let (ctx, prev) = history.history_entry_context(key, walk.owner, entry, raw) ?=> cut_fail
+    walk.unit = false
+    if entry.seq == b.base_ordinal {
+        let mark = history.history_read_mark(key, walk.owner, entry, raw) ?=> cut_fail
+        let rows = list.slice(raw, mark.locate_at, mark.locate_end)
+        cut_walk_rows(mut walk, key, rows, mark.depth, entry)?
+        walk.base = Some((take mark, entry))
+        walk.next = None
+    } else {
+        // A suffix entry: the packs its GROUPs name directly, then its predecessor.
+        let named = history.entry_direct_packs(key, walk.owner, walk.home, ctx, raw) ?=> cut_fail
+        for (name, _, _) in named {
+            map.insert(mut walk.packs, clone(name), ())
+        }
+        walk.next = Some(history.history_length(prev, entry.seq - 1))
+    }
+    Ok(Some(CutObject(name: take key, raw: take raw)))
+}
+
+fn cut_walk_manifest(
+    mut walk: CutWalk,
+    mut client: s3.Client,
+    deadline: u64,
+) -> Result[Option[CutObject], CutFault] waits {
+    let Some((mark, base)) = clone(walk.base) else {
+        return Error(CutBroken)
+    }
+    cut_walk_spend(mut walk, mark.manifest.len)?
+    let name = history.history_read_key("m-", mark.manifest) ?=> cut_fail
+    let raw = history.history_read_object(mut client, name, mark.manifest, deadline) ?=> cut_fail
+    let m = history.history_decode_manifest(name, walk.owner, mark, base.seq, clone(raw))
+        ?=> cut_fail
+    // The root is checked before any `l-` chunk is read.
+    let id = walk.id
+    let root = cut_root(
+        StoreId(hi: id.store_hi, lo: id.store_lo),
+        id.branch,
+        id.boundary,
+        m.manifest_body_digest,
+    )
+    if root != id.root {
+        return Error(CutBroken)
+    }
+    walk.manifest_read = true
+    Ok(Some(CutObject(name: take name, raw: take raw)))
+}
+
+fn cut_walk_chunk(
+    mut walk: CutWalk,
+    mut client: s3.Client,
+    item: pages.HistoryRef,
+    depth: u8,
+    deadline: u64,
+) -> Result[Option[CutObject], CutFault] waits {
+    let Some((_, base)) = clone(walk.base) else {
+        return Error(CutBroken)
+    }
+    cut_walk_spend(mut walk, item.len)?
+    let chunk = history.history_read_key("l-", item) ?=> cut_fail
+    let payload = history.history_read_object(mut client, chunk, item, deadline) ?=> cut_fail
+    let field = history.locate_chunk_frame(chunk, walk.owner, item, depth, payload) ?=> cut_fail
+    cut_walk_rows(mut walk, chunk, list.slice(payload, field.payload, field.end), depth - 1, base)?
+    Ok(Some(CutObject(name: take chunk, raw: take payload)))
+}
+
+// LOCATE rows at `depth`: pack names at depth 0, else chunks pushed so the first row is read
+// next (I-1 orders packs across the whole tree).
+fn cut_walk_rows(
+    mut walk: CutWalk,
+    file: String,
+    rows: Bytes,
+    depth: u8,
+    base: pages.HistoryRef,
+) -> Result[(), CutFault] {
+    let count = list.len(rows) / history.locate_row_width(depth)
+    if depth == 0 {
+        for i in 0 .. count {
+            let pack = history.locate_pack_ref(
+                file,
+                rows,
+                i,
+                walk.owner,
+                base,
+                walk.home,
+                walk.last_pack,
+            )
+                ?=> cut_fail
+            walk.last_pack = pack.seq
+            let name = pager.pack_key(walk.home, walk.owner, pack) ?=> cut_fail
+            map.insert(mut walk.packs, take name, ())
+        }
+        return Ok(())
+    }
+    let mut i = count
+    while i > 0 limit count {
+        i -= 1
+        let item = history.locate_chunk_ref(file, rows, i, depth, base) ?=> cut_fail
+        list.push(mut walk.frontier, (item, depth))
+    }
+    Ok(())
+}
+
+fn cut_fail(take f: types.Failure) -> CutFault {
+    cut_fault(failure_from_rep(take f))
+}
+
+fn cut_fault(take e: Error) -> CutFault {
+    match e {
+        HistoryMissing(_, _) | NotFound | PlaceRemoved | Retired | Remote(NotFound) => CutGone,
+        Full(_) | Limit(_) => CutOverBudget,
+        Corrupt(_) | Decode(_) | Unsupported(_) | Foreign | Schema(_) => CutBroken,
+        _ => CutUnreadable,
+    }
+}
+
+/// The pack names, relative to the pool `pool`, the staged cut `id` under `client`'s prefix
+/// reaches (GC root 2), reading at most `room` bytes in `objects` objects, each request under
+/// its own `op_ms`.
+pub fn cut_reach(
+    mut client: s3.Client,
+    id: places.CutId,
+    take pool: String,
+    room: u64,
+    objects: u64,
+    op_ms: u64,
+) -> Result[Map[String, ()], CutFault] waits {
+    let mut walk = cut_walk(id, take pool, room, objects)
+    while true limit objects + 1 {
+        match cut_walk_next(mut walk, mut client, s3.deadline_after_ms(client, op_ms))? {
+            Some(_) => (),
+            None => return Ok(replace(mut walk.packs, map.new())),
+        }
+    }
+    Error(CutOverBudget)
+}
+
+/// Whether the serving head of the Place under `client`'s prefix, whose packs live in the
+/// pool `pool`, still retains the base of `id` (ruling 1.5): with no HORIZON record, the base
+/// is its checkpoint or one of the MARK's retained checkpoints; with one, the base is at or
+/// above the oldest retained base. A head whose pack home is not `pool` is `CutBroken`.
+pub fn cut_retained(
+    mut client: s3.Client,
+    id: places.CutId,
+    pool: String,
+    op_ms: u64,
+) -> Result[(), CutFault] waits {
+    if cut_retained_read(mut client, id, pool, op_ms)? {
+        return Ok(())
+    }
+    Error(CutGone)
+}
+
+fn cut_retained_read(
+    mut client: s3.Client,
+    id: places.CutId,
+    pool: String,
+    op_ms: u64,
+) -> Result[bool, CutFault] waits {
+    let deadline = s3.deadline_after_ms(client, op_ms)
+    let mut raw: Bytes = list.new()
+    list.try_reserve(mut raw, history.HISTORY_HEAD_ROOM) ?=> |_| CutOverBudget
+    let _ = history.history_fetch_head_bytes(mut client, "head", mut raw, deadline) ?=> cut_fail
+    history.history_require_serving_head(raw, client) ?=> cut_fail
+    let (take capture, _) = history.history_decode_head_attach(raw) ?=> cut_fail
+    let at = capture.head
+    if at.store.hi != id.store_hi || at.store.lo != id.store_lo {
+        return Ok(false)
+    }
+    match capture.config.home {
+        Pool(root) => if root != pool {
+            return Error(CutBroken)
+        },
+        Own => return Error(CutBroken),
+    }
+    let b = id.boundary
+    let (take mark, _) = history.history_checkpoint(mut client, at, deadline) ?=> cut_fail
+    let loaded = history.history_read_manifest(
+        mut client,
+        at.store,
+        mark,
+        at.checkpoint.seq,
+        deadline,
+    )
+        ?=> cut_fail
+    let Some(record) = clone(loaded.horizon) else {
+        // These are exactly the checkpoints root 1 marks.
+        if cut_base_is(b, at.checkpoint) {
+            return Ok(true)
+        }
+        for item in mark.retained {
+            if cut_base_is(b, item) {
+                return Ok(true)
+            }
+        }
+        return Ok(false)
+    }
+    if b.base_ordinal > at.checkpoint.seq {
+        return Ok(false)
+    }
+    let mut room = UNLIMITED_RESTORE_BYTES
+    let floor = match place_retained_floor(mut client, at, mark, loaded, record, op_ms, mut room) {
+        Ok(entry) => entry,
+        Error(PlaceDeploy(Store(take why))) => return Error(cut_fault(take why)),
+        Error(_) => return Error(CutBroken),
+    }
+    Ok(!place_below_floor(b, floor))
+}
+
+fn cut_base_is(b: places.CutBoundary, item: pages.HistoryRef) -> bool {
+    item.seq == b.base_ordinal && item.digest == b.base_digest
+}
