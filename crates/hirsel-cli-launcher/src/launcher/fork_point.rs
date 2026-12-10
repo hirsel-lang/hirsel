@@ -325,6 +325,7 @@ impl DirectoryForks {
             job.tenant.as_bytes(),
             parent.as_bytes(),
             format!("{}code/", home.prefix).as_bytes(),
+            job.pool.as_bytes(),
         ] {
             header.bytes(field)
         }
@@ -410,6 +411,7 @@ impl DirectoryForks {
             custody.deployment.as_bytes(),
             job.tenant.as_bytes(),
             format!("{}code/", home.prefix).as_bytes(),
+            job.pool.as_bytes(),
         ] {
             header.bytes(field)
         }

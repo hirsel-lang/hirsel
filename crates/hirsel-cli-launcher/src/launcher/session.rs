@@ -330,6 +330,8 @@ pub struct ForkPointRequest {
     pub tenant: String,
     pub image: Vec<u8>,
     pub selection: Vec<u8>,
+    /// The pool root the reader's `place` link reads (G-124 v1.3 §5.2); empty reads none.
+    pub pool: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

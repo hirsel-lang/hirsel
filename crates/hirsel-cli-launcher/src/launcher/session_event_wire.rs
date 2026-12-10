@@ -57,6 +57,8 @@ pub struct BucketFounderRequest {
     pub image: Vec<u8>,
     pub keys: Vec<String>,
     pub job: Vec<u8>,
+    /// The parent's pool root a plan reads (G-124 v1.3 §5.2); empty for a found.
+    pub pool: String,
 }
 
 impl Wire for ForkPointRequest {
@@ -69,6 +71,7 @@ impl Wire for ForkPointRequest {
         w.bytes(self.tenant.as_bytes());
         w.bytes(&self.image);
         w.bytes(&self.selection);
+        w.bytes(self.pool.as_bytes());
     }
 
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
@@ -81,6 +84,7 @@ impl Wire for ForkPointRequest {
             tenant: r.string()?,
             image: r.bytes()?,
             selection: r.bytes()?,
+            pool: r.string()?,
         })
     }
 }
@@ -97,6 +101,7 @@ impl Wire for BucketFounderRequest {
         w.bytes(&self.image);
         w.strings(&self.keys);
         w.bytes(&self.job);
+        w.bytes(self.pool.as_bytes());
     }
 
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
@@ -111,6 +116,7 @@ impl Wire for BucketFounderRequest {
             image: r.bytes()?,
             keys: r.strings()?,
             job: r.bytes()?,
+            pool: r.string()?,
         })
     }
 }

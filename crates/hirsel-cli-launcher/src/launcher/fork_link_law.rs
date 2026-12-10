@@ -116,6 +116,7 @@ fn fork_dispatch_unsupported_before_any_offer() {
         tenant: tenant.into(),
         image: b"i".to_vec(),
         selection: selection.clone(),
+        pool: String::new(),
     }));
     assert!(
         !read_events
@@ -157,6 +158,7 @@ fn fork_dispatch_unsupported_before_any_offer() {
         image: b"i".to_vec(),
         keys: vec!["head".into()],
         job: job.clone(),
+        pool: String::new(),
     }));
     assert!(
         !events
