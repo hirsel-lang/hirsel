@@ -941,7 +941,10 @@ export class Client extends Session {
         if (this.pumpQueued)
             return;
         this.pumpQueued = true;
-        afterTurn(this.enqueuePump);
+        if (this.window?.shouldCollectCredit(this.kernel.pending.size, this.kernel.stored.work))
+            this.clock.set(this.enqueuePump, 1);
+        else
+            afterTurn(this.enqueuePump);
     }
     enqueuePump = () => { void this.enqueue(this.runPump).catch(ignore); };
     runPump = () => { this.pumpQueued = false; return this.pump(); };

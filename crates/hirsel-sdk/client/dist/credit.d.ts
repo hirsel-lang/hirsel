@@ -15,6 +15,7 @@ export declare class SendWindow {
     private grant;
     readonly frameMax: number;
     private want;
+    private smallCallFrame;
     private spentCalls;
     private spentBytes;
     constructor(epoch: bigint, grant: CallCredit, frameMax: number, want: WindowWant | undefined);
@@ -25,6 +26,7 @@ export declare class SendWindow {
         bytes: bigint;
     };
     spend(calls: number, bytes: number): void;
+    shouldCollectCredit(pending: number, stored: bigint): boolean;
     request(want: WindowWant): Extract<Frame, {
         tag: 'Window';
     }> | undefined;

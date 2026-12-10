@@ -309,6 +309,34 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.deepEqual(windows().at(-1).values,[socket.epoch,{calls:0,byte_count:0n,head_bytes:0},2n,4096n]);
     h.server.check();
   };
+  tests.pipelined_credit_updates_share_one_call_frame=async()=>{
+    const compute={...want,recovery:{tag:'None'}};
+    const h=await setup(new Memory(),{wants:[compute],kinds:['compute'],prepare:server=>{server.windowCalls=2;}});
+    await ready(h);
+    const inputs=[1,2,3,4,5,6,7,8];
+    const answers=inputs.map(n=>h.client.call(compute,bytes(n),x=>x));
+    await settle();
+    const sent=()=>h.server.sent.filter(frame=>frame.tag==='Call').map(frame=>frame.values[0].map(item=>item.arg[0]));
+    assert.deepEqual(sent(),[[1,2]]);
+    h.server.pauseCredit=true;
+    const socket=h.server.sockets[0];
+    const grant=calls=>{
+      socket.credit={...socket.credit,calls:BigInt(calls),share_calls:calls};
+      h.server.emit(socket,{tag:'Credit',values:[socket.epoch,socket.credit]});
+    };
+    const windows=()=>h.server.sent.filter(frame=>frame.tag==='Window').length;
+    const before=windows();
+    grant(3);await settle();
+    grant(8);await settle();
+    assert.deepEqual(sent(),[[1,2]]);
+    assert.equal(windows(),before);
+    await h.time.advance(1);
+    assert.deepEqual(sent(),[[1,2],[3,4,5,6,7,8]]);
+    assert(windows()-before<=1);
+    for(const {frame} of h.server.calls)h.server.answer(socket,frame.stream,frame.p,returned(frame.arg[0]));
+    assert.deepEqual(await Promise.all(answers),inputs.map(returned));
+    h.server.check();
+  };
   tests.credit_fenced=async()=>{
     const h=await setup(undefined,{prepare:server=>{server.windowCalls=1;}});
     await ready(h);

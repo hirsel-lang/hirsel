@@ -2,6 +2,7 @@
  * @import {CallCredit, CallItem, Frame, LocalItem, WindowWant} from './protocol/frame.js'
  */
 export const callsMax = 256;
+const pipelineBatch = 8;
 export const callHeader = 12;
 export const callItemBytes = (/**
  * @param {Uint8Array} arg
@@ -85,6 +86,7 @@ export class SendWindow {
     grant;
     frameMax;
     want;
+    smallCallFrame = false;
     spentCalls = 0n;
     spentBytes = 0n;
     /**
@@ -129,8 +131,19 @@ export class SendWindow {
         const room = this.available();
         if (BigInt(calls) > room.calls || BigInt(bytes) > room.bytes || bytes + callHeader > this.frameMax)
             throw new RangeError('Call credit exceeded');
+        this.smallCallFrame = calls < pipelineBatch;
         this.spentCalls += BigInt(calls);
         this.spentBytes += BigInt(bytes);
+    }
+    // When credit fragments a deep compute pipeline, collect grants and demand
+    // for one tick. Full batches and lone calls keep their ordinary turn.
+    /**
+     * @param {number} pending
+     * @param {bigint} stored
+     * @returns {boolean}
+     */
+    shouldCollectCredit(pending, stored) {
+        return this.smallCallFrame && pending - Number(stored) >= pipelineBatch;
     }
     /**
      * @param {WindowWant} want

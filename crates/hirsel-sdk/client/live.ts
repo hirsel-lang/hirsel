@@ -575,7 +575,8 @@ export class Client extends Session implements EventTransport {
   protected schedulePump(): void {
     if (this.pumpQueued) return;
     this.pumpQueued = true;
-    afterTurn(this.enqueuePump);
+    if (this.window?.shouldCollectCredit(this.kernel.pending.size, this.kernel.stored.work)) this.clock.set(this.enqueuePump, 1);
+    else afterTurn(this.enqueuePump);
   }
   private readonly enqueuePump = () => { void this.enqueue(this.runPump).catch(ignore); };
   private readonly runPump = () => { this.pumpQueued = false; return this.pump(); };
