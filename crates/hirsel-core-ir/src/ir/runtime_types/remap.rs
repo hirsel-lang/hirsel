@@ -1,4 +1,4 @@
-use super::{RtOp, TypeId};
+use super::{RtOp, TypeId, Wait};
 
 impl RtOp {
     pub fn types(mut self) -> Vec<TypeId> {
