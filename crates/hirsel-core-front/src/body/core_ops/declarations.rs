@@ -109,6 +109,7 @@ pub(crate) fn assert_no_ambient_input(p: &Program<'_>) {
             | Kernel::ReceiveUntil
             | Kernel::TryReceive
             | Kernel::Receive
+            | Kernel::RemainingSteps
             | Kernel::RootLimit
             | Kernel::CodeIdentity
             | Kernel::CodeRevision

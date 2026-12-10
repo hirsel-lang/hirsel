@@ -13,6 +13,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 u64::from(self.step_enter(t, a[0])?),
                 self.site_word(self.site(t)),
             ],
+            RtOp::StepRemaining => vec![self.available_steps(t).unwrap_or(u64::MAX)],
             RtOp::StepEnterClamped => vec![self.step_enter_clamped(t, a[0])?],
             RtOp::StepLeave => {
                 self.step_leave(t);

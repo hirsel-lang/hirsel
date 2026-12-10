@@ -406,6 +406,13 @@ pub fn remaining(context: &Context) -> Option<u64> {
         .map(|current| current.available() + window_left(context))
 }
 
+/// # Safety
+/// The running task owns the context and has flushed its native counter.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_step_remaining(context: *const Context) -> u64 {
+    remaining(unsafe { &*context }).unwrap_or(u64::MAX)
+}
+
 /// A same-unit child participates in the spawner's innermost account.
 pub fn share(child: &mut Context, parent: &mut Context) {
     if let Some(account) = promote(&mut parent.step_bounds) {

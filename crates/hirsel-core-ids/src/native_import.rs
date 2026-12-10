@@ -388,6 +388,7 @@ macro_rules! native_imports {
             hirsel_core_step_enter_clamped Metered,
             hirsel_core_step_leave Metered,
             hirsel_core_step_out Metered,
+            hirsel_core_step_remaining Metered,
             hirsel_core_stream_is_terminal Provider,
             hirsel_core_stream_size Provider,
             hirsel_core_task_drop Task,

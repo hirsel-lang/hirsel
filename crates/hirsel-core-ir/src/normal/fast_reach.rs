@@ -909,6 +909,7 @@ impl FastReachState<'_, '_> {
             | RtOp::IsolateLeave
             | RtOp::IsolateCatch
             | RtOp::StepEnter
+            | RtOp::StepRemaining
             | RtOp::StepEnterClamped
             | RtOp::StepLeave
             | RtOp::StepCatch

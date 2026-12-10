@@ -583,6 +583,7 @@ tags!(RtOp {
     151 => Crc32,
     153 => FailCauses,
     152 => Xxh3Blocks,
+    154 => StepRemaining,
 });
 
 tags!(Wait {

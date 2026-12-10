@@ -727,16 +727,14 @@ pub type CallReserve {
     steps: u64
 }
 
-pub fn call_reserves(plan: Plan) -> Option[CallReserve] {
+pub fn call_reserve_bytes(n_e: u64) -> Option[u64] {
     // The isolate needs only the cause cell that a block charge includes.
     let cause = charge.block(bytes[()], 0)?
-    let Some(retained) = int.checked_add(plan.n_e, cause) else {
-        return None
-    }
-    let Some(steps) = int.checked_add(plan.s_e, transfer.CALL_FIXED_STEPS) else {
-        return None
-    }
-    Some(CallReserve(retained: retained, steps: steps))
+    int.checked_add(n_e, cause)
+}
+
+pub fn call_reserves(plan: Plan) -> Option[CallReserve] {
+    Some(CallReserve(retained: call_reserve_bytes(plan.n_e)?, steps: plan.s_e))
 }
 
 pub type ServeError = Before(Error, Option[Pending]) | After(Error)
@@ -947,7 +945,7 @@ fn run_draft_on[R, A](
     healthy(db)?
     let i = branch_index(db, b)?
     // A retry-capable call is bounded, so a body that loops on a caught
-    // Missed ends at its bound and the driver reruns it (§13.3).
+    // Missed exhausts its request grant (§13.3).
     if let None = steps {
         if call_captures_tiered(db, i) {
             return Error(Missing("steps"))
@@ -979,7 +977,7 @@ fn stage_with[R, A](
     attempt: Option[core.Cell[pager.TieredTouchSet]],
     pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
-) -> Stage[R, A] {
+) -> (Stage[R, A], u64) {
     let reads: core.Log[Read] = log.new()
     let issued: core.Cell[u64] = cell.new(0)
     let ci = call_info(
@@ -989,72 +987,66 @@ fn stage_with[R, A](
         wall,
         pages.holder_heads(db.holders)[i].at,
     )
-    let caught = isolate(
-        fn() -> Result[Finished[R, A], OutOfTime] {
-            let perform = scoped fn() -> Finished[R, A] {
-                let mut staged = draft_with(
-                    tx_start(db),
-                    pages.holder_bases(db.holders),
-                    db.accounting.tiered,
-                    indexes.index_registry(db.indexes),
-                    pages.holder_heads(db.holders)[i].roots,
-                    pages.holder_heads(db.holders)[i].bank,
-                    ci,
-                    keep_reply,
-                    Some(view reads),
-                    issued,
-                    attempt,
-                    pins,
-                    body,
-                )
-                if let Prepared(_, mut prepared) = staged {
-                    match prepare_writer_pages(
-                        db,
-                        pages.holder_heads(db.holders)[i].roots,
-                        issued,
-                        attempt,
-                        pins,
-                        mut prepared,
-                    ) {
-                        Ok(()) => (),
-                        Error(Full(problem)) => return RolledBack(Refused(problem)),
-                        Error(take problem) => return DraftFault(take problem),
-                    }
-                    if let Error(
-                        problem,
-                    ) = frame_draft(
-                        db,
-                        pages.holder_heads(db.holders)[i].roots.collections,
-                        ci,
-                        force_frame,
-                        mut prepared,
-                    ) {
-                        return RolledBack(Refused(Allocation(problem)))
-                    }
-                }
-                take staged
+    let perform: scoped[view] fn() -> Finished[R, A] = scoped fn() -> Finished[R, A] {
+        let mut staged = draft_with(
+            tx_start(db),
+            pages.holder_bases(db.holders),
+            db.accounting.tiered,
+            indexes.index_registry(db.indexes),
+            pages.holder_heads(db.holders)[i].roots,
+            pages.holder_heads(db.holders)[i].bank,
+            ci,
+            keep_reply,
+            Some(view reads),
+            issued,
+            attempt,
+            pins,
+            body,
+        )
+        if let Prepared(_, mut prepared) = staged {
+            match prepare_writer_pages(
+                db,
+                pages.holder_heads(db.holders)[i].roots,
+                issued,
+                attempt,
+                pins,
+                mut prepared,
+            ) {
+                Ok(()) => (),
+                Error(Full(problem)) => return RolledBack(Refused(problem)),
+                Error(take problem) => return DraftFault(take problem),
             }
-            match steps {
-                Some(s) => bound steps s {
-                    perform()
-                },
-                None => Ok(perform()),
+            if let Error(
+                problem,
+            ) = frame_draft(
+                db,
+                pages.holder_heads(db.holders)[i].roots.collections,
+                ci,
+                force_frame,
+                mut prepared,
+            ) {
+                return RolledBack(Refused(Allocation(problem)))
             }
-        },
-    )
+        }
+        take staged
+    }
+    let (take caught, unused) = run_attempt_steps(steps, perform)
     // The latch is read before anything else: a latched attempt's ids and
     // reads are discarded with it, so the watermark never depends on reruns.
     if pager.call_attempt_latched(attempt) {
         let _ = cell.into_inner(take issued)
         let _ = log.finish(take reads)
-        return Latched
+        if let Ok(Ok(Error(limit))) = caught {
+            return (Over(Stopped(limit)), unused)
+        }
+        return (Latched, unused)
     }
     let high = cell.into_inner(take issued)
     if high > pages.holder_next_node(db.holders) {
         pages.set_next_node(mut db.holders, high)
     }
     let seen = log.finish(take reads)
-    match take caught {
+    let staged: Stage[R, A] = match take caught {
         Error(c) => Over(Refused(Allocation(c))),
         Ok(Error(take cs)) => match manifest.raised_capacity(cs) {
             Some(c) => Over(Refused(Allocation(c))),
@@ -1069,6 +1061,7 @@ fn stage_with[R, A](
             take seen,
         ),
     }
+    (take staged, unused)
 }
 
 pub fn durable(mut db: Db, t: Ticket) -> Result[(), Error] waits {
@@ -1889,10 +1882,10 @@ fn reserve_tx(mut tx: Tx, fault: bool) -> Result[Bytes, Bytes] {
     Ok(types.key_word(7))
 }
 
-// L33: AM5 and MEM-24 give 4096 + 32 bytes. MEM-30 gives 8192 + 8 steps.
+// L33: the call admits its draft and cause cell and retains its declared step grant.
 pub fn law_call_reserve(c: Clock) -> bool waits {
     let byte_total = 4128u64
-    let step_total = 8200u64
+    let step_total = 8192u64
     let plan = Plan(n_e: 4096, s_e: 8192, reply_max: 4096, trace: None)
     let Some(grant) = call_reserves(plan) else {
         return false
@@ -1907,7 +1900,6 @@ pub fn law_call_reserve(c: Clock) -> bool waits {
         caller: Caller(issuer: 2u8, subject: take key),
         id: StreamId(t: keyed_time(db), n: 0u64),
     )
-    let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
     for fault in [false, true] {
         let p = if fault {
             1u64
@@ -1917,62 +1909,6 @@ pub fn law_call_reserve(c: Clock) -> bool waits {
         let admission = result.unwrap(admit(mut db, stream_name, p, request))
         let Admitted(take complete) = take admission else {
             return false
-        }
-        let ci = next_call_info(db)
-        // One step is the call of metered_draft_with outside its own reserve.
-        let rejected = bound steps step_total {
-            metered_draft_with(
-                db,
-                complete,
-                ci,
-                plan,
-                grant,
-                None,
-                no_pins,
-                scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
-                    apply_body(
-                        mut draft,
-                        writes,
-                        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
-                            reserve_tx(mut tx, fault)
-                        },
-                    )
-                },
-            )
-        }
-        match take rejected {
-            Ok(Error(DraftStopped(OutOfSteps(used)))) => if used != step_total {
-                return false
-            },
-            _ => return false,
-        }
-        let admitted = bound steps step_total + 1u64 {
-            metered_draft_with(
-                db,
-                complete,
-                ci,
-                plan,
-                grant,
-                None,
-                no_pins,
-                scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
-                    apply_body(
-                        mut draft,
-                        writes,
-                        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
-                            reserve_tx(mut tx, fault)
-                        },
-                    )
-                },
-            )
-        }
-        match take admitted {
-            Ok(Ok(draft)) => match draft.stage {
-                Ran(_) if !fault => (),
-                Over(Failed(_)) if fault => (),
-                _ => return false,
-            },
-            _ => return false,
         }
         let short = bound bytes byte_total - 1u64 {
             serve(
@@ -2115,31 +2051,6 @@ fn reserve_settles_pin(c: Clock, rows: u64, plan: Plan) -> bool waits {
         return false
     }
     let cut = db.accounting.checkpointed
-    let Some(grant) = call_reserves(plan) else {
-        return false
-    }
-    let ci = next_call_info(db)
-    let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
-    let short = bound steps grant.steps {
-        metered_draft(
-            db,
-            complete,
-            ci,
-            plan,
-            grant,
-            None,
-            no_pins,
-            fn(mut tx: Tx) -> Result[Bytes, Bytes] {
-                Ok(types.key_word(7))
-            },
-        )
-    }
-    match take short {
-        Ok(Error(DraftStopped(OutOfSteps(used)))) => if used != grant.steps {
-            return false
-        },
-        _ => return false,
-    }
     match serve(
         mut db,
         take complete,

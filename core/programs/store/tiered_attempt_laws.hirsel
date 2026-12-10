@@ -29,9 +29,8 @@ fn l62_bounded_resolve(
 
 // A step stop can land anywhere in a touch. Whatever it hits, the attempt is
 // whole: the stamp is present iff its 1,049 bytes (8 + 1,025 + 16) are
-// counted, a cold attempt is latched on stamp 1 iff it is touched, and the
-// hit and the miss commit at the same step, since nothing miss-specific runs
-// before the one assignment that installs the touch.
+// counted, a cold attempt is latched on stamp 1 iff it is touched, and a hit
+// completes with its charge and no latch.
 fn l62_stop_sweep() -> Result[(), Error] {
     let cold_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
     let mut warm_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
@@ -62,8 +61,8 @@ fn l62_stop_sweep() -> Result[(), Error] {
         if cold_latched != cold_touched {
             fail("L62: a miss latch and its touch diverged")
         }
-        if cold_touched != warm_touched {
-            fail("L62: the hit and the miss committed at different steps")
+        if (cold_done && !cold_touched) || (warm_done && !warm_touched) {
+            fail("L62: a completed resolve omitted its touch")
         }
         if warm_touched {
             saw_after = true
@@ -315,13 +314,13 @@ fn cold_look[E: inert, R](
 
 const FETCH_MANY_STEPS: u64 = 100000000
 
-// One `run` of the body, and what it added to `Accounts.rerun_steps`.
+// One `run` of the body, and how many of its attempts were discarded.
 fn fetch_many_run(
     mut db: Db,
     rows: Table[u64, u64],
     batched: bool,
 ) -> Result[(u64, List[Option[u64]]), Error] waits {
-    let before = accounts(db).rerun_steps
+    let before = accounts(db).rerun_attempts
     let Committed(
         done,
     ) = run(
@@ -334,7 +333,7 @@ fn fetch_many_run(
     )? else {
         fail("fetch_many: the read commits")
     }
-    Ok((accounts(db).rerun_steps - before, clone(done.value)))
+    Ok((accounts(db).rerun_attempts - before, clone(done.value)))
 }
 
 @test
@@ -349,15 +348,38 @@ fn test_fetch_many_cold_keys_rerun_once(
     let expected = fetch_many_expected(fetch_many_keys())
     let mut db = open_funded(tasks, d, c, r, l70_open_options(floor)?)?
     let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let read_handle = reader(db)?
+    let looked = look(
+        read_handle,
+        snapshot(db),
+        Some(100000),
+        copy_env(rows),
+        fn(tx: Tx, table: Table[u64, u64]) -> Result[Option[u64], Error] {
+            // A caught miss keeps the attempt alive until its grant runs out.
+            loop forever {
+                match fetch(tx, table, 7u64) {
+                    Error(Missed) => (),
+                    take value => return take value,
+                }
+            }
+        },
+    )?
+    if let Stopped(OutOfTime(steps: 100000, ..), reads) = looked {
+        if list.len(reads) != 0 {
+            fail("look returned the discarded attempt's reads")
+        }
+    } else {
+        fail("look renewed the exhausted Cold attempt")
+    }
+    drop(take read_handle)
     let (single, one_by_one) = fetch_many_run(mut db, rows, false)?
     let (batched, together) = fetch_many_run(mut db, rows, true)?
     if one_by_one != expected || together != one_by_one {
         fail("fetch_many: the rows are what fetch returns key by key")
     }
     // The sixteen keys sit in different Cold leaves, so fetch reruns for
-    // more than one of them; fetch_many reruns once for all. Each attempt
-    // that did not decide the call adds its whole bound (§13.3).
-    if single < 2 * FETCH_MANY_STEPS || batched != FETCH_MANY_STEPS {
+    // more than one of them; fetch_many reruns once for all.
+    if single < 2 || batched != 1 {
         fail("fetch_many: the Cold rows of one body cost one rerun")
     }
     // Staged edits in the same body: fetch_many still answers as fetch does.

@@ -163,6 +163,10 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         window > count && self.steps.checked_add(count).is_some()
     }
 
+    pub(super) fn available_steps(&mut self, t: &Task) -> Option<u64> {
+        t.step_bounds.last().map(|b| self.account(b.id).available())
+    }
+
     /// The innermost account's balance; a work charge reads it around itself.
     pub(super) fn steps_left(&mut self, t: &Task) -> Option<u64> {
         let &StepBound { id } = t.step_bounds.last()?;

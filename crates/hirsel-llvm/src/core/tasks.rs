@@ -277,6 +277,9 @@ impl FunctionEmitter<'_> {
                 values.push(at);
                 values
             }
+            RtOp::StepRemaining => {
+                self.native_call(hirsel_core_step_remaining, &[U], &[ptr(CONTEXT)])
+            }
             RtOp::StepEnterClamped => self.native_call(
                 hirsel_core_step_enter_clamped,
                 &[U],

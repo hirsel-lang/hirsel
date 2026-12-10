@@ -119,43 +119,47 @@ pub type Swept {
 /// aggregate and change feed sees an ordinary delete. Only Public expiry
 /// indexes this release binds are swept. An entry whose row is absent proves
 /// the index wrong: the commit stops with Drift and the index is demoted and
-/// rebuilt, as for any write. Not built: Tiered stores (`Missing("steps")`).
+/// rebuilt, as for any write. Selection and deletion share a grant of 2^30 steps.
 /// A refusal that leaves the store working owes `Expiry` until a sweep
 /// succeeds (§1.16 O6).
 pub fn sweep_expired(mut db: Db, limits: Limits) -> Result[Swept, Error] waits {
-    let swept = sweep_expired_attempt(mut db, limits)
+    sweep_expired_with_steps(mut db, limits, 1u64 << 30)
+}
+
+/// Sweeps with a caller-supplied step grant across all attempts. Exhaustion
+/// returns Limit(Transaction) and leaves all due rows in place.
+pub fn sweep_expired_with_steps(
+    mut db: Db,
+    limits: Limits,
+    steps: u64,
+) -> Result[Swept, Error] waits {
+    let swept = sweep_expired_attempt(mut db, limits, steps)
     upkeep_owed(mut db, ExpiryJob, swept)
     swept
 }
 
-fn sweep_expired_attempt(mut db: Db, limits: Limits) -> Result[Swept, Error] waits {
+fn sweep_expired_attempt(mut db: Db, limits: Limits, steps: u64) -> Result[Swept, Error] waits {
     journal_poll(mut db)?
     healthy(db)?
     if limits.rows == 0 {
         return Error(Limit(Transaction))
     }
-    if pages.tiered_collections(pages.holder_heads(db.holders)[0].roots.collections.root) {
-        return Error(Missing("steps"))
-    }
     let now = keyed_time(db)
-    let due = failure_result_from_rep(maintenance.due_rows(
-        pages.holder_heads(db.holders)[0].roots,
-        db.indexes,
-        now,
-        limits.rows,
-        limits.byte_limit,
-    ))?
-    if list.len(due) == 0 {
-        return Ok(Swept(rows: 0, ticket: None))
-    }
     let no_reply: Option[fn(Error) -> bool] = None
     let settled = store_body_at(
         mut db,
         0u64,
         now,
-        None,
+        Some(steps),
         no_reply,
-        scoped fn(mut tx: Tx) -> Result[(), Error] {
+        scoped fn(mut tx: Tx) -> Result[u64, Error] {
+            let due = failure_result_from_rep(maintenance.due_rows(
+                tx.inner,
+                option.unwrap(tx.indexes).rows,
+                now,
+                limits.rows,
+                limits.byte_limit,
+            ))?
             for row in due {
                 let indexes = failure_result_from_rep(declared_indexes(tx, row.table, row.schema))?
                 if !failure_result_from_rep(remove_indexed(
@@ -168,11 +172,13 @@ fn sweep_expired_attempt(mut db: Db, limits: Limits) -> Result[Swept, Error] wai
                     return Error(expiry_drift(mut tx, row.table)?)
                 }
             }
-            Ok(())
+            Ok(list.len(due))
         },
     )?
     match take settled {
-        Committed(take done) => Ok(Swept(rows: list.len(due), ticket: Some(done.ticket))),
+        Committed(Done(value: 0, ..)) => Ok(Swept(rows: 0, ticket: None)),
+        Committed(take done) => Ok(Swept(rows: done.value, ticket: Some(done.ticket))),
+        Stopped(_) => Error(Limit(Transaction)),
         Failed(Drift(_)) => Ok(Swept(rows: 0, ticket: None)),
         Refused(c) => Error(Full(c)),
         Aborted(Undone(value: take e, ..)) => Error(take e),

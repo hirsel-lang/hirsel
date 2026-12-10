@@ -72,6 +72,7 @@ operations! {
     ("arc", "share", Lane::Runtime(Kernel::Share(Counted::Arc)), "A", "core-ops-914", false),
     ("arc", "try_unwrap", Lane::Runtime(Kernel::TryUnwrap(Counted::Arc)), "A", "core-ops-914", false),
     ("arc", "with_unique", Lane::Runtime(Kernel::WithUnique(Counted::Arc)), "A", "core-ops-914", false),
+    ("runtime", "remaining_steps", Lane::Runtime(Kernel::RemainingSteps), "A", "metering-30634", true),
     ("runtime", "root_limit", Lane::Runtime(Kernel::RootLimit), "A", "w3a-b-sized-2009", false),
     ("args", "len", Lane::Runtime(Kernel::ArgsLen), "B", "core-ops-914", false),
     ("args", "get", Lane::Runtime(Kernel::ArgsGet), "B", "core-ops-914", false),
@@ -743,6 +744,22 @@ pub(in crate::body) fn simd_call(row: Option<u16>) -> Option<SimdCall> {
 }
 
 impl Cx<'_, '_, '_> {
+    pub(in crate::body) fn builtin_use(&mut self, f: usize, n: NodeId) {
+        let function = &self.p.fns[f];
+        let definition = &function.path;
+        if self.live()
+            && function.body.is_none()
+            && hirsel_core_ir::is_versioned_builtin(definition)
+        {
+            self.inst(
+                Inst::BuiltinUse {
+                    definition: definition.clone(),
+                },
+                n,
+            );
+        }
+    }
+
     pub(in crate::body) fn core_operation(
         &mut self,
         f: usize,

@@ -246,6 +246,7 @@ fn drive_served(
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
 ) -> Result[Served, ServeError] waits {
     let mut call = take carry
+    let mut available = grant
     let mut revoked = false
     // Unbounded: reruns the call after pinning each missed page.
     loop forever {
@@ -270,7 +271,7 @@ fn drive_served(
             complete,
             ci,
             plan,
-            grant,
+            available,
             attempt,
             call.pins.frames,
             body,
@@ -281,45 +282,62 @@ fn drive_served(
         if let None = state.stopped {
             return decide_traced(mut db, take complete, take metered, take span)
         }
-        match retry_served_attempt(mut db, take state, take call, mut revoked)? {
+        match retry_served_attempt(
+            mut db,
+            take state,
+            take metered,
+            take call,
+            mut available,
+            plan.s_e,
+            mut revoked,
+        )? {
             RetryNow(take retry) => {
                 end_attempt(take span, Rerun, 0)
-                count_rerun(mut db, Some(plan.s_e))
                 call = take retry
             },
             ParkAt(id) => {
                 end_attempt(take span, Parked, 0)
-                count_rerun(mut db, Some(plan.s_e))
                 return Ok(Parked(Parked(
                     id: id,
                     completion: take complete,
                     plan: plan,
-                    grant: grant,
+                    grant: available,
                     at: ci.at,
                 )))
             },
-            RefusedAttempt(problem) => {
-                let unchanged = pages.holder_next_node(db.holders)
-                return decide_traced(
-                    mut db,
-                    take complete,
-                    Ok(DraftedCall(stage: Over(Refused(problem)), next_id: unchanged)),
-                    take span,
-                )
-            },
+            DecideAttempt(
+                take decided,
+            ) => return decide_traced(mut db, take complete, take decided, take span),
         }
     }
 }
 
-type AttemptProgress = RetryNow(txn.CallRun) | ParkAt(u64) | RefusedAttempt(StoreCapacity)
+type AttemptProgress =
+    RetryNow(txn.CallRun)
+    | ParkAt(u64)
+    | DecideAttempt(Result[DraftedCall, DraftRefusal])
 
 fn retry_served_attempt(
     mut db: Db,
     take state: pager.TieredTouchSet,
+    take metered: Result[DraftedCall, DraftRefusal],
     take carry: txn.CallRun,
+    mut available: CallReserve,
+    total_steps: u64,
     mut revoked: bool,
 ) -> Result[AttemptProgress, ServeError] waits {
     let mut call = take carry
+    let remaining = match take metered {
+        Ok(drafted) => drafted.remaining_steps,
+        Error(take refusal) => return Ok(DecideAttempt(Error(take refusal))),
+    }
+    if let Some(AttemptFold(_) | AttemptMiss(_)) = state.stopped {
+        count_rerun(mut db, available.steps - remaining)
+        available.steps = remaining
+        if remaining == 0 {
+            return Ok(DecideAttempt(Error(DraftStopped(OutOfSteps(total_steps)))))
+        }
+    }
     let refused = match state.stopped {
         None => fail("store: retry needs a stopped attempt"),
         Some(AttemptPinLimit(problem)) => Cache(problem),
@@ -393,7 +411,11 @@ fn retry_served_attempt(
             return Ok(ParkAt(id))
         },
     }
-    Ok(RefusedAttempt(refused))
+    Ok(DecideAttempt(Ok(DraftedCall(
+        stage: Over(Refused(refused)),
+        next_id: pages.holder_next_node(db.holders),
+        remaining_steps: remaining,
+    ))))
 }
 
 // The deciding attempt's draft, settled as `serve` settles it.
@@ -425,7 +447,7 @@ fn decide_served(
     take complete: Completion,
     take metered: Result[DraftedCall, DraftRefusal],
 ) -> Result[Served, ServeError] waits {
-    let DraftedCall(stage: take draft, next_id: next_id) = match take metered {
+    let DraftedCall(stage: take draft, next_id: next_id, ..) = match take metered {
         Error(AdmissionBytes(problem)) => return Error(Before(Full(Allocation(problem)), None)),
         Error(DraftStopped(take stop)) => return Ok(Failed(untried(take complete), take stop)),
         Ok(take draft) => take draft,

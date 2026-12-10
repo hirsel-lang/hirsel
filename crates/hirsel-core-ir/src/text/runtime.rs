@@ -153,6 +153,7 @@ pub(super) fn task(name: &str) -> Option<RtOp> {
 pub(super) fn step(name: &str) -> Option<RtOp> {
     Some(match name {
         "step_enter" => RtOp::StepEnter,
+        "step_remaining" => RtOp::StepRemaining,
         "step_enter_clamped" => RtOp::StepEnterClamped,
         "step_leave" => RtOp::StepLeave,
         "step_catch" => RtOp::StepCatch,
@@ -392,6 +393,7 @@ pub(super) fn rt(op: RtOp) -> String {
         RtOp::StepPaid => "rt.step_paid".into(),
         RtOp::StepRoom => "rt.step_room".into(),
         RtOp::StepEnter => "rt.step_enter".into(),
+        RtOp::StepRemaining => "rt.step_remaining".into(),
         RtOp::StepEnterClamped => "rt.step_enter_clamped".into(),
         RtOp::StepLeave => "rt.step_leave".into(),
         RtOp::StepCatch => "rt.step_catch".into(),

@@ -354,6 +354,11 @@ impl Dfn<'_, '_> {
                 result(self, 1, site.0, Type::I64);
                 self.stop_test();
             }
+            RtOp::StepRemaining => {
+                self.flush_steps();
+                let remaining = self.load(&Type::I64, &Value::global(compute_rt::STEPS_NOW), 8);
+                result(self, 0, remaining, Type::I64);
+            }
             RtOp::StepEnterClamped => {
                 self.flush_steps();
                 let remaining = self.load(&Type::I64, &Value::global(compute_rt::STEPS_NOW), 8);

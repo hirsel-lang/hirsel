@@ -1,0 +1,159 @@
+@test
+fn test_expiry_unrelated_tiered_collection(
+    d: Dir,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    l63_call_fixture(
+        d,
+        c,
+        tasks,
+        scoped fn(mut db: Db, _: (Table[u64, u32], Table[u64, u32])) -> Result[(), Error] waits {
+            let before = version(snapshot(db))
+            let swept = sweep_expired(mut db, Limits(rows: 1, byte_limit: 1, postings: 0))?
+            if swept.rows != 0 || option.is_some(swept.ticket) || version(snapshot(db)) != before {
+                fail("empty expiry sweep must leave the head untouched")
+            }
+            Ok(())
+        },
+    )
+}
+
+fn expires_at(_key: u64, value: u64) -> Option[u64] {
+    Some(value)
+}
+
+// Advance the wall clock on the first cold miss, before delivering its page.
+fn expiry_pager_clock(
+    take input: (Receiver[pager.PagerCommand], pager.PagerPort, ClockHand),
+) -> u64 waits {
+    let (take incoming, take forward, take clock_hand) = take input
+    let mut hand = take clock_hand
+    let mut demands = 0u64
+    // Unbounded: the fixture closes its pager port after the sweep.
+    while let Ok((take msg, _)) = channel.receive(incoming) forever {
+        if let PagerPoint(_, _) = view msg {
+            demands += 1
+            clock.set_wall(mut hand, 101)
+        }
+        result.unwrap(pager.send_pager(forward, take msg))
+    }
+    demands
+}
+
+fn cold_expiry_fixture(d: Dir, tasks: Tasks, drift: bool) -> Result[(), Error] waits {
+    let (time, take hand) = provide.clock(0, 100)
+    let mut db = test_db(time, 2147483648)
+    let mut decl = declare(db, Migrate)?
+    let mut items = declare_table(mut decl, "items", std.codec.key_u64(), std.codec.of_u64())?
+    expire_rows(mut decl, mut items, code.describe(expires_at))?
+    let rows = finish(mut decl, take items)?
+    let _ = seal(mut db, take decl)?
+    if !typed_put(mut db, rows, 1, 100)
+        || !typed_put(mut db, rows, 2, 100)
+        || !typed_put(mut db, rows, 3, 101) {
+        fail("expiry fixture failed to write its rows")
+    }
+    if drift {
+        // Leave key 2's expiry entry after removing its primary.
+        let mut tree = pages.share_page_tree(pages.holder_heads(db.holders)[0u64].roots.collections)
+        let mut draw = failure_result_from_rep(catalog
+            .stamp_after(pages.holder_next_node(db.holders)))?
+        let first = draw
+        let mut key = failure_result_from_rep(catalog.prefix(rows.id))?
+        list.put_word_be(mut key, 2u64)
+        assert(failure_result_from_rep(pages.remove_page_row(mut tree, key, first, mut draw))?)
+        pages.set_head_collection(mut db.holders, 0u64, take tree)
+        pages.set_next_node(mut db.holders, draw - 1)
+    }
+    let fixtures = disk_test_directory(d)
+    let index_id = catalog_entry_in(
+        pages.holder_heads(db.holders)[0u64].roots.catalog,
+        failure_result_from_rep(catalog.catalog_index_key(rows.id, maintenance.EXPIRY_INDEX))?,
+    )?
+        .id
+    l62_prepare_snapshot_pages(mut db, fixtures, index_id, 8)?
+    l62_prepare_snapshot_pages(mut db, fixtures, rows.id, 9)?
+    let worker = law_start_directory_pager(mut db, fixtures, tasks)?
+    let (take intercept, take incoming, _) = pager.pager_channel(1)
+    let forward = option.unwrap(pager.replace_requests(mut db.pager, Some(take intercept)))
+    let observer = task.spawn(
+        tasks,
+        bytes 262144,
+        (take incoming, take forward, take hand),
+        expiry_pager_clock,
+    )
+    let limits = Limits(rows: 8, byte_limit: 4096, postings: 0)
+    let before = version(snapshot(db))
+    if drift {
+        // Find a grant that can discover a cold page but cannot settle the batch.
+        let reran = db.accounting.rerun_steps
+        for shift in 0u64 .. 30u64 {
+            let refusal = sweep_expired_with_steps(mut db, limits, 1u64 << shift)
+            let Error(Limit(Transaction)) = refusal else {
+                fail("expiry published before the first short grant that reached a cold miss")
+            }
+            assert(version(snapshot(db)) == before)
+            if host.wall_ms(time) == 101 {
+                break
+            }
+        }
+        assert(host.wall_ms(time) == 101 && db.accounting.rerun_steps > reran)
+    }
+    let swept = sweep_expired(mut db, limits)?
+    assert(version(snapshot(db)) == before + 1)
+    assert(host.wall_ms(time) == 101)
+    if drift {
+        let attention = attention(db)?
+        assert(swept.rows == 0 && !option.is_some(swept.ticket))
+        assert(
+            list.len(attention.drift) == 1 && attention.drift[0].index == maintenance.EXPIRY_INDEX,
+        )
+        assert(attention.drift[0].count == 1 && attention.drift[0].demoted == 1)
+    } else {
+        assert(swept.rows == 2 && option.is_some(swept.ticket))
+        assert(pages.holder_heads(db.holders)[0u64].at == 100)
+    }
+    let Committed(
+        done,
+    ) = run(
+        mut db,
+        Some(1000000),
+        copy_env(rows),
+        fn(
+            mut tx: Tx,
+            table: Table[u64, u64],
+        ) -> Result[(Option[u64], Option[u64], Option[u64]), Error] {
+            Ok((fetch(tx, table, 1)?, fetch(tx, table, 2)?, fetch(tx, table, 3)?))
+        },
+    )? else {
+        fail("could not read the rows after the expiry sweep")
+    }
+    assert(
+        done.value.0
+            == if drift {
+                Some(100u64)
+            } else {
+                None
+            },
+    )
+    assert(done.value.1 == None && done.value.2 == Some(101u64))
+    if !drift {
+        let oversized = sweep_expired(mut db, Limits(rows: 8, byte_limit: 0, postings: 0))?
+        assert(oversized.rows == 1 && option.is_some(oversized.ticket))
+    }
+    pager.close_requests(mut db.pager)
+    assert(result.unwrap(task.join(take observer)) >= 2)
+    let _ = result.unwrap(task.join(take worker))
+    Ok(())
+}
+
+@test
+fn test_expiry_cold_index_and_primary(d: Dir, tasks: Tasks) -> Result[(), Error] waits {
+    cold_expiry_fixture(d, tasks, false)
+}
+
+@test
+fn test_expiry_cold_drift_rolls_back_deletes(d: Dir, tasks: Tasks) -> Result[(), Error] waits {
+    cold_expiry_fixture(d, tasks, true)
+}

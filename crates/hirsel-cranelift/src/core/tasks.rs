@@ -79,6 +79,11 @@ impl Function<'_, '_, '_> {
                 outputs[1] = site;
                 2
             }
+            RtOp::StepRemaining => {
+                outputs[0] =
+                    self.c_call(hirsel_core_step_remaining, &[P], &[U], &[self.context])?[0];
+                1
+            }
             RtOp::StepEnterClamped => {
                 outputs[0] = self.c_call(
                     hirsel_core_step_enter_clamped,

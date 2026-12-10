@@ -16,18 +16,19 @@ pub type DueRow {
 }
 
 // The due rows of the first expiry indexes in catalog order, up to the limits.
-pub fn due_rows(
-    roots: pages.Roots,
-    owner: indexes.IndexOwner,
+pub fn due_rows[Event: inert + shareable + send](
+    tx: txn.TxState[Event],
+    bindings: indexes.IndexRows,
     now: u64,
     rows: u64,
     byte_limit: u64,
 ) -> Result[List[DueRow], types.Failure] {
+    let roots = txn.tx_roots(tx)
     let mut out: List[DueRow] = list.new()
     let mut taken = 0u64
     // Only a table this release binds an index on can have a bound expiry
     // index; its record is the one under the table's expiry key.
-    for table_id in indexes.bound_tables(owner) {
+    for table_id in indexes.bound_row_tables(bindings) {
         let key = catalog.catalog_index_key(table_id, EXPIRY_INDEX)?
         let Some(raw) = pages.get_page_row(roots.catalog, key) else {
             continue
@@ -36,7 +37,7 @@ pub fn due_rows(
             continue
         }
         let record = indexes.decode_catalog_row(key, raw)?
-        let Some(extractor) = indexes.bound_extractor(owner, record) else {
+        let Some(extractor) = indexes.row_extractor(bindings, record, false) else {
             continue
         }
         let high = if now == 18446744073709551615u64 {
@@ -46,23 +47,43 @@ pub fn due_rows(
             std.codec.encode_key(std.codec.key_u64(), mut k, now + 1)
             take k
         }
-        let mut due = read.byte_cursor(
-            roots.collections,
-            Included(catalog.prefix(record.id)?),
-            high,
-        )?
-        // Unbounded: walks a cursor until its rows run out.
-        while let Some((take entry_key, _)) = catalog.next_bytes(mut due)? forever {
+        let low = catalog.prefix(record.id)?
+        let (take resident, take paged) = txn.open_range_bounds(tx, record.id, low, high, false)?
+        let mut cursor = take resident
+        let mut tiered = take paged
+        // Unbounded: advances the transaction cursor until its range ends or the limits are met.
+        loop forever {
+            let entry_key = if let Some(mut cold) = tiered {
+                let Some(
+                    (take key, _),
+                ) = read.next_tiered_in(
+                    roots.collections,
+                    txn.tx_attempt(tx),
+                    txn.tx_pins(tx),
+                    record.id,
+                    cold.staged,
+                    mut cold.from,
+                    mut cold.to,
+                    false,
+                )? else {
+                    break
+                }
+                take key
+            } else if let Some(mut hot) = cursor {
+                let mut key: Bytes = list.new()
+                let Some(_) = page_layout.cursor_next_key(mut hot.walk, mut key, hot.leading) else {
+                    break
+                }
+                take key
+            } else {
+                break
+            }
             let primary = types.copied(list.slice(entry_key, 12, list.len(entry_key)))?
-            let size = match pages.get_page_row(
-                roots.collections,
-                catalog.logical_key(record.owner, primary)?,
-            ) {
+            let size = match txn.transaction_row(tx, catalog.logical_key(record.owner, primary)?)? {
                 Some(row) => list.len(row),
                 None => 0u64,
             }
-            if list.len(out) != 0
-                && (list.len(out) == rows || int.saturating_add(taken, size) > byte_limit) {
+            if list.len(out) != 0 && int.saturating_add(taken, size) > byte_limit {
                 return Ok(take out)
             }
             taken = int.saturating_add(taken, size)
@@ -74,6 +95,9 @@ pub fn due_rows(
                     primary: take primary,
                 ),
             )
+            if list.len(out) == rows {
+                return Ok(take out)
+            }
         }
     }
     Ok(take out)

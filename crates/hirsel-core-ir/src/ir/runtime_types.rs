@@ -543,6 +543,8 @@ pub enum RtOp {
     StepRoom,
     /// Specialization only. Spend the count unchecked under a `StepRoom` grant.
     StepPaid,
+    /// Fuel available in the active account, or u64::MAX when unbounded.
+    StepRemaining,
     /// Reserve up to the requested steps, returning the reservation.
     StepEnterClamped,
     CtBarrier,
@@ -616,10 +618,8 @@ impl RtOp {
     /// `f` is a plain function `(&X) -> () dest R`. `channel_new` with `cap` 0 fails
     /// with `Bounds`; `send`, `receive`, `join` and `check_cancel` fail with
     /// `Cancelled` when they observe it (CONC-7). `isolate_catch` fails, adding no
-    /// cause, when the chain it would catch has the primary cause `Cancelled`. Every
-    /// provider row can fail (for example `Cancelled` or `Bounds`). These are the rows
-    /// that can fail
-    /// ([`RtOp::fails`]); the others never do.
+    /// cause, when the primary cause is `Cancelled`. Every provider row can fail
+    /// (for example `Cancelled` or `Bounds`). See [`RtOp::fails`] for the full set.
     ///
     /// `compare_bytes` orders unsigned bytes from the first, a proper prefix first
     /// (SEM-7); it reads both ranges, writes nothing, admits nothing and takes no
@@ -750,7 +750,7 @@ impl RtOp {
                 vec![RtParam::own(RtTy::Ptr(RtPtr::SharedNode(item)))],
                 vec![],
             ),
-            RtOp::DestId => (vec![], vec![u64_]),
+            RtOp::DestId | RtOp::GlueMark | RtOp::StepRemaining => (vec![], vec![u64_]),
             RtOp::CompareBytes => (vec![w(rd), w(u64_), w(rd), w(u64_)], vec![i8_]),
             RtOp::MapHashBytes | RtOp::MapPlaceBytes | RtOp::MapStrongBytes => {
                 (vec![w(rd), w(u64_)], vec![u64_])
@@ -784,7 +784,6 @@ impl RtOp {
                 ],
                 vec![],
             ),
-            RtOp::GlueMark => (vec![], vec![u64_]),
             RtOp::GluePush { frame } => (vec![view(frame)], vec![]),
             RtOp::GluePop { frame } => (vec![w(u64_), out(frame)], vec![bool_]),
             RtOp::GlueCut => (vec![w(u64_)], vec![]),

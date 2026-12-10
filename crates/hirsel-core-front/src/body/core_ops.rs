@@ -58,6 +58,7 @@ pub(crate) enum Kernel {
     Media(HostOp),
     SecretSeal,
     SecretRender,
+    RemainingSteps,
     RootLimit,
     ArgsLen,
     ArgsGet,
@@ -131,22 +132,6 @@ struct Entry {
     private: bool,
 }
 impl<'c, 'a> Cx<'c, 'a, '_> {
-    pub(super) fn builtin_use(&mut self, f: usize, n: NodeId) {
-        let function = &self.p.fns[f];
-        let definition = &function.path;
-        if self.live()
-            && function.body.is_none()
-            && hirsel_core_ir::is_versioned_builtin(definition)
-        {
-            self.inst(
-                Inst::BuiltinUse {
-                    definition: definition.clone(),
-                },
-                n,
-            );
-        }
-    }
-
     fn pending_code(
         &mut self,
         entry: &Entry,
@@ -398,6 +383,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             Kernel::Join => self.runtime_join(types[0], vals[0]?, result, n),
             Kernel::TryJoin => self.runtime_try_join(types[0], vals[0]?, result, n),
+            Kernel::RemainingSteps => self.runtime_row(RtOp::StepRemaining, &[], n).map(|v| v[0]),
             Kernel::RootLimit => self
                 .runtime_row(RtOp::ByteGrant { current: false }, &[], n)
                 .map(|v| v[1]),

@@ -379,6 +379,7 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
         ],
     ),
     ("result", &[("unwrap", 1)]),
+    ("runtime", &[("remaining_steps", 1)]),
     ("schedule", &[("tls13_pq", 1)]),
     (
         "secret",

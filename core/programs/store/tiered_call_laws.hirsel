@@ -36,6 +36,15 @@ fn l63_call_fixture(
         fail("L63: fixture inserts did not commit")
     }
     l62_prepare_snapshot_pages(mut db, fixtures, rows.id, 8)?
+    let worker = law_start_directory_pager(mut db, fixtures, tasks)?
+    let answer = call(mut db, (rows, marks))
+    clear_parked(mut db)
+    pager.close_requests(mut db.pager)
+    let _ = result.unwrap(task.join(take worker))
+    answer
+}
+
+fn law_start_directory_pager(mut db: Db, fixtures: Dir, tasks: Tasks) -> Result[Task[()], Error] {
     let _ = pager.replace_writer_pin_bytes(mut db.pager, 1048576)
     let funding = pager.TieredPagerFunding(
         queue_slots: DEFAULT_PAGER_QUEUE,
@@ -53,12 +62,7 @@ fn l63_call_fixture(
         None,
         funding,
     ))?
-    let worker = attach_tiered_pager(mut db, take link)
-    let answer = call(mut db, (rows, marks))
-    clear_parked(mut db)
-    pager.close_requests(mut db.pager)
-    let _ = result.unwrap(task.join(take worker))
-    answer
+    Ok(attach_tiered_pager(mut db, take link))
 }
 
 // Reads `marks` back through a Hot body.
@@ -78,11 +82,7 @@ fn l63_mark(mut db: Db, marks: Table[u64, u32], k: u64) -> Result[Option[u32], E
     Ok(done.value)
 }
 
-// (a) The first attempt misses row 3 and its body, catching the failure in
-// `isolate`, retries forever until the step bound stops it; the driver
-// discards that attempt, delivers the
-// page and reruns, and the rerun hits and commits once. Unbounded, the same call
-// is refused before it runs, since a body that loops on the miss never ends.
+// A body can catch a Cold miss and loop until the logical call exhausts its grant.
 fn l63_retry_until_hit(
     mut db: Db,
     handles: (Table[u64, u32], Table[u64, u32]),
@@ -119,8 +119,8 @@ fn l63_retry_until_hit(
     let Error(Io(Closed)) = unserved else {
         fail("L63: a miss with no pager is Io(Closed)")
     }
-    let Committed(
-        _,
+    let Stopped(
+        OutOfTime(steps: 100000, ..),
     ) = run(
         mut db,
         Some(100000),
@@ -144,13 +144,13 @@ fn l63_retry_until_hit(
             }
         },
     )? else {
-        fail("L63: the rerun after the delivered miss commits")
+        fail("L63: the caught miss exhausts the whole call")
     }
-    if version(snapshot(db)) != before + 1 {
-        fail("L63: the call commits exactly once")
+    if version(snapshot(db)) != before {
+        fail("L63: the exhausted call published a version")
     }
-    if l63_mark(mut db, handles.1, 2)? != Some(30) {
-        fail("L63: the committed attempt read row 3 as 30")
+    if l63_mark(mut db, handles.1, 2)? != None {
+        fail("L63: the exhausted call published its mark")
     }
     let before_abort = version(snapshot(db))
     let Aborted(
@@ -179,7 +179,7 @@ fn l63_retry_until_hit(
 }
 
 @test
-fn test_l63_caught_miss_reruns_and_commits_once(
+fn test_l63_caught_miss_exhausts_request(
     d: Dir,
     c: Clock,
     tasks: Tasks,
@@ -273,10 +273,25 @@ fn l63_serve_rerun(
         fail("L63: the released call reserves its position again")
     }
     let partition = pager.replace_writer_pin_bytes(mut db.pager, 1)
-    let refused = serve(mut db, take starved, plan, copy_env(handles), body)
+    let discarded = accounts(db).rerun_attempts
+    let refused = serve(
+        mut db,
+        take starved,
+        plan,
+        handles.0,
+        fn(mut tx, rows) -> Result[Bytes, Bytes] {
+            let _ = fetch(tx, rows, 3u64)
+            // Exhaust the attempt after the cache refusal has latched.
+            for _ in 0u64 .. 1048576 {}
+            Ok(list.new())
+        },
+    )
     let _ = pager.replace_writer_pin_bytes(mut db.pager, partition)
     let Ok(NoRoom(_, Cache(_))) = refused else {
         fail("L63: a served call over its pin partition is NoRoom(Cache)")
+    }
+    if accounts(db).rerun_attempts != discarded {
+        fail("the cache refusal is a terminal latch")
     }
     let before = version(snapshot(db))
     release_stream_admit(
@@ -384,9 +399,14 @@ fn l63_moved_head(
     let Admitted(take first) = admit_law_stream(mut db, stream, 0, request)? else {
         fail("L63: the parking call is admitted")
     }
+    let discarded_before = accounts(db).rerun_steps
     let parked = serve(mut db, take first, plan, copy_env(handles), l63_parking_body)
     let Ok(Parked(take p)) = take parked else {
         fail("L63: a served call's first miss parks it")
+    }
+    let spent = accounts(db).rerun_steps - discarded_before
+    if spent == 0 || spent >= plan.s_e || p.grant.steps != plan.s_e - spent {
+        fail("the parked call must retain exactly the fuel its first attempt did not spend")
     }
     let Committed(
         _,
@@ -681,7 +701,7 @@ fn test_l63_parked_rerun_takes_moved_prior(
 // its misses, so a root at level l costs l + 2 attempts, h + 1 for a tree of
 // h = l + 1 levels: the Cold root, one batched round per level below it (the
 // pages there and their siblings for every key), and the deciding attempt.
-// Each discarded attempt adds its whole bound to `rerun_steps`. The edited
+// The edited
 // root is Hot after the commit, so its level is read there. Each put carries prior 1 + |3k| as of_u64 stores it, 2
 // schema bytes and 8, so 11, and replay's account equals the live one.
 // Red when a put reads its Cold row or the plan stops at its first miss:
@@ -726,7 +746,7 @@ fn l63_batched_writes(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), E
     let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
     let seq = file_seq(db)
     let start = file_end(db)
-    let before = accounts(db).rerun_steps
+    let before = accounts(db).rerun_attempts
     let Committed(
         receipt,
     ) = run(
@@ -751,7 +771,7 @@ fn l63_batched_writes(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), E
         Some((HotPage(page), _)) => int.widen(page_layout.level(page_layout.image_of(page))),
         _ => fail("L63 (k): the edited collection root is Hot"),
     }
-    if level == 0 || accounts(db).rerun_steps - before != (1 + level) * L63_BATCH_STEPS {
+    if level == 0 || accounts(db).rerun_attempts - before != 1 + level {
         fail("L63 (k): k Cold puts rerun for the root and once per level below it")
     }
     let path = failure_result_from_rep(types.capacity(manifest.disk_path("j-", seq, "")))?
@@ -1445,10 +1465,15 @@ fn cold_output_case(
         fail("output law: admission")
     }
     let plan = Plan(n_e: 1048576u64, s_e: 1048576u64, reply_max: 16u64, trace: None)
+    let discarded_before = accounts(db)
     let Ok(
         WithoutOutput(Parked(take first)),
     ) = serve_with_output(mut db, take token, plan, tables, cold_output_body) else {
         fail("first Cold miss must park without output")
+    }
+    let spent = accounts(db).rerun_steps - discarded_before.rerun_steps
+    if spent == 0 || spent >= plan.s_e || first.grant.steps != plan.s_e - spent {
+        fail("a parked output attempt must count its spent steps exactly once")
     }
     let Committed(
         _,
@@ -1480,11 +1505,26 @@ fn cold_output_case(
             result.unwrap(channel.receive(notices))
             continue
         }
+        // Revoking both delivered maps forces two parks, then a held miss and
+        // immediate retry. Each resume accounts only for its discarded attempt.
+        revoke_parked(mut db)
+        let before_resume = accounts(db).rerun_steps
+        let available = pending.grant.steps
         match resume_with_output(mut db, take pending, tables, cold_output_body) {
             Ok(WithoutOutput(Parked(take later))) => {
+                let used = accounts(db).rerun_steps - before_resume
+                if used == 0 || used >= available || later.grant.steps != available - used {
+                    fail("a second park must retain the unused part of the resumed grant")
+                }
                 pending = take later
             },
             Ok(CommittedOutput(receipt, value)) => {
+                let used = accounts(db).rerun_steps - before_resume
+                if used == 0
+                    || used >= available
+                    || accounts(db).rerun_attempts != discarded_before.rerun_attempts + 3 {
+                    fail("an immediate output retry must count its discarded attempt")
+                }
                 if value != 91u64
                     || receipt.reply != types.key_word((moved + 1u64) * 1000u64 + 91u64) {
                     fail(
@@ -1505,4 +1545,57 @@ fn cold_output_case(
 @test
 fn cold_parked_output(d: Dir, c: Clock, tasks: Tasks) -> Result[(), Error] waits {
     l63_call_fixture(d, c, tasks, cold_output_case)
+}
+
+fn l63_spend_before_fetch(
+    mut tx: Tx,
+    tables: (Table[u64, u32], Table[u64, u32]),
+) -> Result[Bytes, Bytes] {
+    for _ in 0u64 .. 30000 {}
+    l63_parking_body(mut tx, tables)
+}
+
+fn l63_parked_grant(
+    mut db: Db,
+    tables: (Table[u64, u32], Table[u64, u32]),
+) -> Result[(), Error] waits {
+    let stream = law_stream_bytes(types.key_word(48), keyed_time(db))
+    let Admitted(
+        take token,
+    ) = admit_law_stream(mut db, stream, 0, request_digest(stream, stream))? else {
+        fail("expected an admitted call")
+    }
+    let plan = Plan(n_e: 1048576, s_e: 55000, reply_max: 16, trace: None)
+    let Ok(
+        Parked(take first),
+    ) = serve(mut db, take token, plan, tables, l63_spend_before_fetch) else {
+        fail("the first attempt fits and must park on its cold fetch")
+    }
+    let Committed(_) = run(
+        mut db,
+        Some(100000),
+        tables.1,
+        fn(mut tx, marks) -> Result[(), Error] {
+            put(mut tx, marks, 7u64, 70u32)
+        },
+    )? else {
+        fail("the other writer has its own grant")
+    }
+    let before = main_commit_version(db)
+    let Ok(
+        Failed(_, OutOfSteps(total)),
+    ) = l63_settle(mut db, Ok(Parked(take first)), tables, l63_spend_before_fetch) else {
+        fail("resuming with a fresh step allowance would commit this call")
+    }
+    if total != plan.s_e
+        || main_commit_version(db) != before
+        || l63_mark(mut db, tables.1, 8)? != None {
+        fail("the parked call must stop at its original grant without publishing")
+    }
+    Ok(())
+}
+
+@test
+fn parked_grant_survives_another_writer(d: Dir, c: Clock, tasks: Tasks) -> Result[(), Error] waits {
+    l63_call_fixture(d, c, tasks, l63_parked_grant)
 }

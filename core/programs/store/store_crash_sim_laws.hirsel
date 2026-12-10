@@ -1388,8 +1388,8 @@ fn csim_run_outcomes(
 // beside a nemesis that takes every kind of share a commit can meet. Whether a
 // commit edits a page in place or copies it depends on who else holds the
 // page, so the bug this catches is a commit whose journal bytes, reply,
-// ticket, call seed, stamp draws, refusal or step and byte charge depend on
-// those holders: replay, a follower and a metered caller would then disagree
+// ticket, call seed or stamp draws depend on those holders under sufficient
+// grants: replay, a follower and a caller would then disagree
 // with the writer that acknowledged the call. Inside the nemesis run, every
 // share reads the rows it read when it was taken, so an edit applied in place
 // to a page a reader still holds fails here too.
@@ -1409,8 +1409,7 @@ fn csim_run_outcomes(
 // in-place commit, so the comparison cannot pass by copying everything.
 const TWIN_STEPS: u64 = 96
 
-// The top of both grant searches. A call that needs more stops under this
-// step grant in both runs alike.
+// A sufficient step grant for the seeded edits.
 const TWIN_GRANT: u64 = 131072
 
 const TW_PLAIN: u64 = 0
@@ -1487,69 +1486,30 @@ fn twin_body(mut tx: Tx, env: TwinPut) -> Result[Bytes, Error] {
     Ok(take reply)
 }
 
-// Stages the call under a step or a byte grant and drops the draft. The stamp
-// counter is put back, so a probe leaves the store as it found it. Returns
-// whether the call staged and whether its edits were planned in place.
-fn twin_probe(
-    mut db: Db,
-    i: u64,
-    job: TwinPut,
-    steps: Option[u64],
-    grant: Option[u64],
-) -> (bool, bool) {
+// Record whether the funded draft uses an inline plan. Dropping the draft
+// and restoring the stamp counter leaves the store ready for the real call.
+fn twin_probe(mut db: Db, i: u64, job: TwinPut) -> bool {
     let saved = pages.holder_next_node(db.holders)
     let wall = host.wall_ms(db.clock)
     let keep: Option[fn(Error) -> bool] = None
     let attempt: Option[core.Cell[pager.TieredTouchSet]] = None
-    let limit = match grant {
-        Some(n) => n,
-        None => TWIN_GRANT * 2048,
-    }
-    let staged = bound bytes limit {
-        stage(
-            mut db,
-            i,
-            wall,
-            steps,
-            keep,
-            attempt,
-            map.new(),
-            scoped fn(mut tx: Tx) -> Result[Bytes, Error] {
-                twin_body(mut tx, job)
-            },
-        )
-    }
+    let staged = stage(
+        mut db,
+        i,
+        wall,
+        Some(TWIN_GRANT),
+        keep,
+        attempt,
+        map.new(),
+        scoped fn(mut tx: Tx) -> Result[Bytes, Error] {
+            twin_body(mut tx, job)
+        },
+    )
     pages.set_next_node(mut db.holders, saved)
     match staged {
-        Ok(Ran(draft)) => (
-            true,
-            match draft.inline_plan {
-                Some(_) => true,
-                None => false,
-            },
-        ),
-        _ => (false, false),
+        Ran(draft) => option.is_some(draft.inline_plan),
+        _ => false,
     }
-}
-
-// The smallest grant under which the call stages: steps, or bytes.
-fn twin_boundary(mut db: Db, i: u64, job: TwinPut, by_room: bool) -> u64 {
-    let mut lo = 0u64
-    let mut hi = TWIN_GRANT
-    while lo < hi limit int.saturating_sub(hi, lo) {
-        let mid = lo + (hi - lo) / 2
-        let (staged, _) = if by_room {
-            twin_probe(mut db, i, job, None, Some(mid))
-        } else {
-            twin_probe(mut db, i, job, Some(mid), None)
-        }
-        if staged {
-            hi = mid
-        } else {
-            lo = mid + 1
-        }
-    }
-    lo
 }
 
 fn twin_hold(
@@ -1735,10 +1695,8 @@ fn twin_files(dir: Dir) -> Result[Map[String, Bytes], String] waits {
     Ok(take files)
 }
 
-// One commit of 1 to 3 rows on head `slot`. Both runs first find the exact
-// step and byte grants the call needs, then commit under exactly that step
-// grant, so a charge that depended on a holder shows as a different grant or
-// as a stop.
+// One commit of 1 to 3 rows on head `slot`. Compare its funded outcome and
+// durable image across holders. The inline meter law probes each boundary.
 fn twin_commit(
     mut db: Db,
     rows: Table[u64, Bytes],
@@ -1750,27 +1708,13 @@ fn twin_commit(
     let id = pages.holder_heads(db.holders)[slot].id
     let was = pages.holder_heads(db.holders)[slot].head
     let job = TwinPut(table: clone(rows), edits: clone(edits))
-    let steps = twin_boundary(mut db, slot, job, false)
-    let room = twin_boundary(mut db, slot, job, true)
-    let (_, in_place) = twin_probe(mut db, slot, job, Some(steps), None)
-    string.push(mut line, " steps=")
-    string.push_u64(mut line, steps)
-    string.push(mut line, " bytes=")
-    string.push_u64(mut line, room)
-    string.push(
-        mut line,
-        if in_place {
-            " in-place"
-        } else {
-            " rebuilt"
-        },
-    )
     let mut before: Option[TwinHeld] = None
     if let Some(mut n) = nemesis {
         if std.rand.below(mut n.g, 3) == 0 {
             before = Some(twin_hold(db, rows, arc.new(head_snapshot(db, slot)), TW_EVENT)?)
         }
     }
+    let in_place = option.is_some(nemesis) && twin_probe(mut db, slot, job)
     let root_alone = pages.edit_inline_collection(
         mut db.holders,
         slot,
@@ -1788,7 +1732,7 @@ fn twin_commit(
     }
     let followed = option.is_some(branch_follower_slot(db.followers, id))
     let on = Branch(store: db.store, id: id)
-    let outcome = run_on(mut db, on, Some(steps), copy_env(job), twin_body)
+    let outcome = run_on(mut db, on, Some(TWIN_GRANT), copy_env(job), twin_body)
         ?=> |e| csim_error_name(e)
     let committed = match take outcome {
         Committed(done) => {
@@ -1823,10 +1767,7 @@ fn twin_commit(
             string.push(mut line, " refused")
             false
         },
-        Stopped(_) => {
-            string.push(mut line, " stopped")
-            false
-        },
+        Stopped(_) => return Error("sharing twin: funded commit exhausted its steps"),
     }
     if let Some(mut n) = nemesis {
         if committed && in_place {
@@ -2074,7 +2015,7 @@ fn twin_compare(seed: u64, alone: TwinTrace, beside: TwinTrace) -> Result[(), St
         if alone.lines[i] != beside.lines[i] {
             return Error(twin_differs(
                 seed,
-                "a step's outcome, charge or state",
+                "a step's outcome or state",
                 alone.lines[i],
                 beside.lines[i],
             ))
