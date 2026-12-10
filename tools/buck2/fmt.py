@@ -759,7 +759,6 @@ STAGES = (
     source('pool budgets', preflight(lambda: check_pool_budgets(ROOT))),
     source('notices', preflight(lambda: check_notices())),
     source('doc references', script('tools/check_doc_refs.py')),
-    source('skill primer', script('tools/skill_primer.py', '--check')),
     source('doc gate', script('tools/doc_gate.py')),
     source('ci reach', preflight(lambda: check_ci_reach(ROOT)), ci_reach_applies),
     source('target', lambda plan: preflight(lambda: check_target(ROOT, paths=plan.change.paths))(plan)),

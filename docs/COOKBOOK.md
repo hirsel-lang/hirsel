@@ -1,9 +1,8 @@
 # Hirsel cookbook
 
-Nine complete, checked recipes bridging the [Primer](PRIMER.md) and the
-[Specification](spec/index.md). Every Hirsel snippet below is checked against the
-compiler. Always run `hirsel explain primer` and `hirsel inspect --std --interface` from your
-installed binary as the exact authority for your installed version.
+Checked recipes for the programs and libraries introduced in the [Primer](PRIMER.md).
+Read this guide for your installed version with `hirsel docs show guide/cookbook`
+or `hirsel explain cookbook`. Use `hirsel inspect --std --interface` to check signatures.
 
 ## 1. CLI configuration with `Args` and `Env`
 
@@ -269,6 +268,85 @@ tests: Some(Tests(
     ],
     runs: [],
 )),
+```
+
+### An HTTP server and client test
+
+Replace `main.hirsel`, empty `tests.hirsel`, and remove the manifest's `program` field.
+The test connects to the ephemeral port returned by `host.listen`.
+
+```hirsel
+fn hello(req: std.http.Request, scratch: Region, mut out: std.http.Responder, state: ()) -> Result[std.http.Outcome, std.http.HandlerError] {
+    Ok(Reply(std.http.response(200, b"hello", true)?))
+}
+
+type Server: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    errors: Stderr
+}
+
+fn serve(take job: Server) waits {
+    let Server(listener: take listener, clock: c, tasks, errors) = take job
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take listener)
+    let mut builder: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut builder, "GET", "/", std.router.raw(hello)))
+    let routes = result.unwrap(std.router.build(take builder))
+    let cfg = std.http.defaults()
+    result.unwrap(std.http.serve(Listeners(take listeners, None), c, tasks, errors, take cfg, take routes, ()))
+}
+
+pub fn main(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), Exit] waits {
+    let (take listener, _) = result.unwrap(host.listen(n, std.net.localhost(8080), 8))
+    serve(Server(listener: take listener, clock: c, tasks, errors))
+    Ok(())
+}
+
+@test
+fn get_hello(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), ()] waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let server = task.spawn(tasks, bytes 16777216, Server(listener: take listener, clock: c, tasks, errors), serve)
+    let deadline = clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let req = std.http_client.Request(method: "GET", target: "/", headers: list.new(), body: Fixed(0))
+    let mut client = result.unwrap(std.http_client.dial(n, addr, "127.0.0.1", c, req, deadline))
+    result.unwrap(std.http_client.finish_request(mut client, 1024))
+    if std.http_client.status(std.http_client.head(client)) != 200 {
+        fail("expected 200")
+    }
+    let mut body: Bytes = list.with_capacity(16)
+    while result.unwrap(std.http_client.read(mut client, mut body)) != 0 {}
+    if body != b"hello" {
+        fail("wrong response body")
+    }
+    std.http_client.close(take client)
+    let _ = task.cancel_join(take server)
+    Ok(())
+}
+```
+
+In the test manifest, port zero requests an ephemeral port, so the loopback Listen grant
+covers `0-65535` and Connect covers `1-65535`:
+
+```hcfg
+tests: Some(Tests(
+    sources: [],
+    root_limit: Some(67108864),
+    grants: [
+        Clock,
+        Tasks,
+        Stderr,
+        Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+        Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
+    ],
+    runs: [],
+)),
+```
+
+```sh
+hirsel test
+hirsel run --grant Clock --grant Tasks --grant Stderr --grant 'Net=Listen 127.0.0.1/32 8080-8080'
 ```
 
 ## 4. Store: typed table, secondary index, and transactions
@@ -670,6 +748,37 @@ hirsel test --sim --seeds 10 --filter simulated_network_round_trip
 hirsel test --laws
 ```
 
+### A test with a simulated clock
+
+A virtual clock starts at a reading you choose. `clock.deadline_after_ms` takes an absolute
+monotonic reading in nanoseconds and a duration in milliseconds.
+`clock.deadline_after_ms(2_000_000, 5)` returns `7_000_000`. This test advances the clock to
+the next pending deadline without sleeping on the host.
+
+```hirsel
+fn wait(take c: Clock) -> u64 waits {
+    host.sleep_until(c, clock.deadline_after_ms(host.mono_ns(c), 5))
+    host.mono_ns(c)
+}
+
+@test
+fn wakes_at_the_deadline(tasks: Tasks) -> Result[(), ()] waits {
+    let (c, take control) = provide.clock(2_000_000, 0)
+    let mut hand = take control
+    let child = task.spawn(tasks, bytes 4096, c, wait)
+    let Some(deadline) = clock.idle(mut hand) else {
+        fail("expected a waiting task")
+    }
+    clock.advance_to(mut hand, deadline)
+    if result.unwrap(task.join(take child)) != 7_000_000 {
+        fail("wrong wake time")
+    }
+    Ok(())
+}
+```
+
+Save this as `tests.hirsel` in the package from `hirsel new`, add `Tasks` to `tests`'s
+`grants` in `hirsel.hcfg`, and run `hirsel test`. The test creates its own `Clock` with `provide.clock`.
 ## 7. High-throughput loops: `Inline[T, N]`, `Simd[T, N]`, `bytes[T]`, and `bound steps`
 
 ### Index bytes and iterate up to a typed endpoint

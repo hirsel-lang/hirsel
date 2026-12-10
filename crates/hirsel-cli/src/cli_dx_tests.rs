@@ -31,6 +31,9 @@ fn scaffold_in_existing_git_directory_preserves_existing_files_and_refuses_clobb
     assert!(agents.contains("If you do not know a library name or signature, look it up"));
     assert!(agents.contains("hirsel inspect --std --module <name> --interface"));
     assert!(agents.contains("hirsel inspect --core --interface"));
+    assert!(agents.contains("hirsel docs show guide/primer"));
+    assert!(agents.contains("`f::[T](x)`"));
+    assert!(!agents.contains("never shadow names"));
 
     let err = new_package(root.to_str().unwrap(), Scaffold::Application).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);

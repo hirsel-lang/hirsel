@@ -267,9 +267,10 @@ it. Both tools read with the same limits, with `diagnostics` raised to
 | 4 | `unresolved` | `data.root.unknown`, `.ambiguous`, `.inaccessible`, `.mismatched` or `.no_workspace`. |
 | 5 | `unavailable` | The schema package does not check, or its lock or resolution fails. |
 
-`--json` prints the verdict, the schema binding, each issue's code, path,
-byte span, one-based line and character column and role, its related site,
-and a fault's rule site. The editor shows the same issues with their related
+`--json` writes a [v2 envelope](cli.md#machine-output). `result` contains the
+verdict, the schema binding, and any issues with their paths, site roles, and
+spans. Read canonical diagnostics from top-level `diagnostics`. The editor
+shows the same issues with their related
 sites, a fault's rule in the schema file, hover from the schema's `///`
 documentation and definition on fields, cases, types and the document head.
 A document never keeps a previous version's verdict: a schema that cannot
@@ -295,7 +296,7 @@ for which file a command reads. [Accepted roots][project-roots] and [project sch
 pkg_v1.Package(
     name: "local/app",
     version: "1.0.0",
-    min_hirsel: "0.4.4",
+    min_hirsel: "0.5.0",
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [],
@@ -789,7 +790,7 @@ readiness dependencies, prerequisite jobs and route policy.
 
 ```hcfg
 pkg_v1.Package(
-    name: "local/orders", version: "1.0.0", min_hirsel: "0.4.4",
+    name: "local/orders", version: "1.0.0", min_hirsel: "0.5.0",
     charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [],
     program: Some(Program(grants: Some([Clock]))),
     deploy: Some(Deploy(serve: Some([Http(["orders.example"])]),
@@ -805,7 +806,7 @@ reference to it uses `Published`. An unreferenced Template still requires a reci
 
 ```hcfg
 pkg_v1.Package(
-    name: "local/hub", version: "1.0.0", min_hirsel: "0.4.4",
+    name: "local/hub", version: "1.0.0", min_hirsel: "0.5.0",
     charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [],
     program: Some(Program()),
     deploy: Some(Deploy(places: [

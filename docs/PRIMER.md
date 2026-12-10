@@ -1,11 +1,9 @@
 # Hirsel primer
 
-Hirsel is a systems language with value semantics: loops and local mutation, no garbage
-collector, no raw pointers, no lifetimes to write. This primer is for a programmer who
-knows Rust or OCaml and has the `hirsel` binary. Every `hirsel` block below is checked by
-CI, and a `// refused: RULE, why` comment marks a line the checker rejects, the rule it
-breaks and why. When the compiler refuses code it prints that short rule code (e.g.
-`OWN-7`), which `hirsel explain OWN-7` explains; `hirsel explain --list` lists them all.
+Hirsel is a systems language with value semantics, local mutation, and explicit
+capabilities. CI checks the `hirsel` blocks below. A `// refused: RULE, why`
+comment marks a line the compiler rejects. For the rule, run `hirsel explain OWN-7`
+or discover all rule IDs with `hirsel explain --list`.
 
 ## 1. A first program
 
@@ -39,17 +37,11 @@ stderr.
 
 ## 2. What is not there
 
-Hirsel has **no imports, no methods, no traits and no turbofish**.
+Hirsel has no imports, methods, or traits.
 
-- `list`, `string`, `map`, `int`, `option`, `rc` and the rest are core modules. Call their
-  functions by path — `list.push(mut xs, 1)`, never `xs.push(1)`. Another module of your
-  package is `wal.append(..)` and a std module is `std.json.parse(..)`, all with no `use`.
-  A std module that extends a core module merges into it, so `list.sort` is std's.
-  Run `hirsel inspect --core --interface` for core and `hirsel inspect --std --interface`
-  for std, including its extensions to core. `hirsel explain clock` points to both
-  listings. For sockets, look for `host.listen` in `hirsel inspect --core --interface`.
-- A dotted name after a value reads a field. A method call is a field read, so it is
-  refused:
+- Call functions by module path (`list.push(mut xs, 1)`, `wal.append(..)`, `std.json.parse(..)`).
+  An extension of a core module merges into the bare name, as in `list.sort`.
+- A dotted name after a value reads a field.
 
 ```hirsel
 fn count(xs: List[u64]) -> u64 { xs.len() }               // refused: PROG-2, no methods; use list.len(xs)
@@ -60,10 +52,6 @@ fn count(xs: List[u64]) -> u64 { xs.len() }               // refused: PROG-2, no
 
 ```hirsel
 fn f(x: u64) -> u64 { let x = x + 1; x }                  // f(4) is 5
-```
-```hirsel
-fn width() -> u64 { 8 }
-fn f() -> u64 { let width: u64 = 1; width }               // 1: the local hides width
 ```
 ```hirsel
 fn f(x: u64, x: u64) -> u64 { x }                         // refused: LANG-7, x twice
@@ -106,25 +94,14 @@ fn small(n: u64) -> u8 { option.unwrap(int.try_narrow(n)) }
 fn f() -> u64 { let x = 7; x }                            // refused: LANG-11, 7 has no expected type
 ```
 ```hirsel
-fn g() -> List[u64] { let xs = list.new(); xs }           // LANG-12 at xs. Write let xs: List[u64]
+fn g() -> List[u64] { let xs = list.new(); xs }           // refused: LANG-12, xs needs List[u64]
 ```
 
-Use a binding type, an ascription `(e : T)`, or explicit type arguments `f::[T](x)`
-to fix otherwise open type parameters. An ascription checks the written type.
+Use a binding type or an ascription `(e : T)` to fix open type parameters.
+On a direct call to a named generic function, `f::[T](x)` supplies every non-region
+type argument in declaration order. Region arguments are inferred.
 
-Tuples, records and sequences compare lexicographically, so order by two keys
-with one comparison rather than nested `if`s:
-
-```hirsel
-fn sorted_pairs(ks: List[u64], vs: List[u64]) -> bool {
-  let mut i: u64 = 1
-  while i < list.len(ks) {
-    if (ks[i], vs[i]) < (ks[i - 1], vs[i - 1]) { return false }
-    i += 1
-  }
-  true
-}
-```
+Tuples, records, and sequences compare lexicographically.
 
 ## 4. Kinds: the type decides who frees
 
@@ -178,7 +155,8 @@ fn add(mut xs: List[u64]) {}
 fn g(mut xs: List[u64]) { add(xs) } // refused: OWN-7, needs mut xs
 ```
 
-Use `take` to move from a place. Pass fresh values bare. A read-only view lasts to the end
+Use `take` to move from a place. Pass fresh values bare. For a parameter
+`bytes n: u64`, write `bytes e` at the call site; for `steps`, write `steps e`. A read-only view lasts to the end
 of its `let` block, pattern arm or loop body, or its statement if temporary. It prevents
 writes to the place while it lives.
 
@@ -193,6 +171,16 @@ fn f(mut m: Inbox) {
 A function returning a view names its anchor:
 `fn first(xs: List[String]) -> Option[View[String]] in xs`.
 
+Plain `fn` values capture nothing. `own fn` can own captures and `scoped fn` can
+borrow them. A `scoped[view] fn` accepts only view captures from a scoped
+closure, including captures of callbacks it uses; it also accepts plain and
+owning callables. [Callable types](spec/language.md#lang-13-callables).
+
+```hirsel
+fn read_now(f: scoped[view] fn() -> u64) -> u64 { f() }
+fn size(xs: List[u64]) -> u64 { read_now(fn() -> u64 { list.len(xs) }) }
+```
+
 ### Building and reading text
 
 Use `\(expression)` in a cooked string to format a value as text. Each expression has
@@ -201,18 +189,7 @@ zero-padded decimal, `:016x` for zero-padded lowercase hex, `:.2f` for two decim
 places, and `:<N`, `:>N` or `:^N` to align text to N Unicode scalars.
 
 ```hirsel
-fn endpoint(host: String, port: u16) -> String {
-    "\(host):\(port)"
-}
-
-fn append_clock(mut out: String, hour: u8, minute: u8) {
-    string.push(mut out, "\(hour:02d):\(minute:02d)")
-}
-
-fn write_endpoint(mut w: std.io.Out, host: String, port: u16) -> Result[(), WriteError] waits {
-    std.format.write(mut w, "\(host):\(port)\n")?
-    std.io.flush(mut w)
-}
+fn endpoint(host: String, port: u16) -> String { "\(host):\(port)" }
 
 fn stylesheet() -> String {
     #|.notice {
@@ -223,21 +200,14 @@ fn stylesheet() -> String {
 ```
 
 An interpolated value owns its bytes. Passing the literal directly to `string.push`
-appends without making an intermediate string. For buffered output, use
-`std.format.write(mut w, literal)?` and flush explicitly. Each `#|` line preserves
+appends without making an intermediate string. Use `std.format.write` for buffered output and flush explicitly. Each `#|` line preserves
 everything after the marker without interpreting escapes; the empty final marker
 above gives the stylesheet a trailing newline.
 
-Use `std.string.join(mut out, parts, sep)` to append a list of strings to a
-buffer, or `std.string.join_with` to emit borrowed pieces
-from a scoped producer without building a list. For reading, `std.string.contains`
-checks for a substring, `std.string.rsplit_once` borrows both sides of the last
-match, `std.string.trim` borrows text without outer Unicode whitespace, and
-`std.string.each_line` visits borrowed lines in order. Use the line cursor when
-you need an offset or early exit.
-
-Interpolation does not escape JSON, HTML or URL components. Use the writer for
-the protocol you are producing.
+Use `string.join` for a list of strings and `string.join_with` for a scoped
+producer. `string.trim` and `string.rsplit_once` return views. `string.each_line`
+passes each line to a callback. Use the protocol's writer to escape JSON, HTML,
+or URL components.
 
 ## 6. Errors and failures
 
@@ -273,55 +243,14 @@ byte size under `charge-v1`, usable in `const` and generic code alongside `charg
 helpers. `region r { .. }` opens a region whose data frees all at once on exit; no value
 naming `r` may escape.
 
-```hirsel run
-fn requested(causes: Causes) -> u64 {
-  for c in causes { match c.kind { Capacity(k) => return k.requested, _ => {} } }
-  0
+```hirsel
+fn one(limit: u64) -> Result[u64, Capacity] {
+  bound bytes limit { let xs: List[u64] = [1]; list.len(xs) }
 }
-
-fn fill(limit: u64) -> Result[u64, Capacity] {
-  bound bytes limit {
-    let mut xs: List[u64] = list.new()
-    let mut i: u64 = 0
-    while i < 100 { list.push(mut xs, i); i += 1 }
-    i
-  }
-}
-
-fn attempt(limit: u64) -> u64 {
-  match isolate(fn() -> Result[u64, Capacity] { fill(limit) }) {
-    Ok(Ok(Ok(n))) => n,
-    Ok(Ok(Error(_))) => 0,
-    Ok(Error(causes)) => requested(causes),
-    Error(_) => 0,
-  }
-}
-
 fn width(s: String) -> u64 {
   region r { let t = text.copy_in(r, s); text.len(t) }
 }
-
-pub fn main(out: Stdout) -> Result[(), WriteError] waits {
-  let mut line = string.new()
-  string.push_u64(mut line, attempt(4096))
-  string.push(mut line, " ")
-  string.push_u64(mut line, attempt(64))
-  string.push(mut line, " ")
-  string.push_u64(mut line, width("hello"))
-  string.push(mut line, "\n")
-  stdout.write(out, line)
-}
 ```
-
-```text
-100 64 5
-```
-
-Outcome: success.
-
-The list grows to 4 elements, then doubles, holding old and new storage together during each
-growth. Under 4096 bytes all 100 pushes fit; under 64 bytes, growing from 4 to 8 needs
-32 + 64 bytes, so that push fails with `requested` 64.
 
 `@compact(W) type` declares region data: one contiguous blob with `W`-wide offsets, built in
 place through `build_in`'s `Dest` or `build_stream_in`'s `Writer`, and immutable once
@@ -346,28 +275,9 @@ Fixed-size values and deterministic budgets avoid heap traffic on hot paths:
 - `Simd[T, N]` is a 16- or 32-byte plain vector of integer or float lanes (valid in locals,
   parameters, results, and struct fields), operated on through `simd.*`, `list.lanes`, and
   `inline.lanes` with target-independent semantics.
-- `bytes[T]` gives the compile-time logical charge of `T`, and `bound steps n { .. }`
-  caps loop back-edges and calls to `n` steps.
+- `bytes[T]` can size a region allocation or help choose a byte budget.
 
-```hirsel
-const MASK: Inline[u8, 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-const MASK_BYTES: u64 = bytes[Inline[u8, 16]]
-
-fn has_byte(b: Bytes, at: u64, needle: u8) -> bool {
-  let chunk: Simd[u8, 16] = list.lanes(b, at)
-  let target: Simd[u8, 16] = simd.splat(needle)
-  simd.any(simd.eq(chunk, target))
-}
-
-fn bounded_sum(n: u64) -> Result[u64, OutOfTime] {
-  bound steps 1000 {
-    let mut i: u64 = 0
-    let mut acc: u64 = 0
-    while i < n { acc += i; i += 1 }
-    acc
-  }
-}
-```
+[Budget and layout rules](spec/budgets.md) · [SIMD recipes](COOKBOOK.md#7-high-throughput-loops-inlinet-n-simdt-n-bytest-and-bound-steps)
 
 ## 8. Capabilities, `waits`, and units
 
@@ -387,20 +297,6 @@ fn stamp(c: Clock) -> u64 { host.mono_ns(c) }
 fn stamp() -> u64 { host.mono_ns() }                      // refused: CAP-1, missing Clock argument
 ```
 
-Capability arguments stay explicit: there is no implicit context. Three habits keep them
-short: capture an authority at construction when a value keeps using it (`std.config.new`
-stores its optional `Env`, `store.Db` keeps its `Clock`), group three or more travelling
-capabilities into one small record, and pass each leaf only the field it actually needs.
-
-```hirsel
-type Caps { out: Stdout, clock: Clock, tasks: Tasks }
-fn report(caps: Caps) -> Result[(), WriteError] waits {
-    let _ = stamp(caps.clock)
-    stdout.write(caps.out, "done\n")
-}
-fn stamp(c: Clock) -> u64 { host.mono_ns(c) }
-```
-
 A function that calls a `waits` function declares `waits`. A function may also declare
 `waits` as a conservative bound on its behavior. Program entry and finalizers have their
 own rules. A waiting operation may observe cancellation. Tasks share nothing:
@@ -418,10 +314,6 @@ fn run_helper(tasks: Tasks, take xs: List[u64]) -> Result[Task[u64], (Capacity, 
 }
 ```
 
-```hirsel
-fn twice(x: u64) -> u64 waits { x * 2 }
-```
-
 ## 9. Tests and packages
 
 A `@test` function takes only capabilities and returns `Result[(), E]`.
@@ -435,18 +327,8 @@ fn doubles() -> Result[(), ()] { assert(twice(21) == 42); Ok(()) }
 fn greets(out: Stdout) -> Result[(), WriteError] waits { stdout.write(out, "hi\n") }
 ```
 
-`assert(cond)` fails with `Fail("assert")`. `Result[T, E]` supports `==`
-when both types are `key`. Here `u64` is already `key`:
-
-```hirsel
-type SplitError: key = NoParts()
-
-fn expect_no_parts(r: Result[u64, SplitError]) {
-  assert(r == Error(NoParts()))
-}
-```
-
-Return the callee's error with `?` so the runner prints it. [Testing idioms](COOKBOOK.md#9-testing).
+`assert(cond)` fails with `Fail("assert")`. Return a callee's error with `?`
+so the runner prints it. [Testing idioms](COOKBOOK.md#9-testing).
 
 In `hirsel.hcfg`, [`tests.grants`](spec/hcfg.md#tests) takes `[Stdout]` for
 `greets`. Separately, [`program.grants`](spec/hcfg.md#program) takes
@@ -456,7 +338,7 @@ In `hirsel.hcfg`, [`tests.grants`](spec/hcfg.md#tests) takes `[Stdout]` for
 pkg_v1.Package(
     name: "local/app",
     version: "1.0.0",
-    min_hirsel: "0.4.4",
+    min_hirsel: "0.5.0",
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
@@ -473,175 +355,40 @@ To test that a dependent cannot misuse your API, list refusal cases in `tests.re
 
 ```sh
 hirsel new app && cd app
-hirsel check                       # check program and test sources
-hirsel explain LANG-11             # explain a compiler rule code, with an example
-hirsel test                        # run every @test, each in its own process
-hirsel run -- a b                  # build and run with the manifest grants
-hirsel run . --record run.tape     # record a run into an owner-only tape
-hirsel tape replay . --tape run.tape    # replay a recording with no host grants
-hirsel build --release --set build.root_limit=1048576 -o program  # build a native executable
-hirsel prof run --release --set build.root_limit=1048576 .        # sample CPU into profile.hprof
-hirsel prof top profile.hprof      # hottest functions and source lines; profile before tuning
-hirsel prof replay . --tape run.tape --mem=sampled --out replay.hprof  # sample replay memory
-hirsel inspect --core --interface  # lists pub declarations, omitting pkg and module-private helpers
-hirsel inspect --std --interface   # public std declarations
-hirsel fmt --check .               # check canonical formatting (hirsel fmt . writes in place)
-```
-
-When `check` refuses, read its rule code and site first, then run `hirsel explain RULE` for
-the exact statement. Look up operations with `hirsel inspect --core --interface` or
-`hirsel inspect --std --interface`. `hirsel explain primer` prints this
-document.
-
-## 11. A command that reads a file
-
-Replace `main.hirsel`, empty `tests.hirsel`, and remove the manifest's `program` field
-to grant capabilities on the command line. `Args` starts with the first argument after
-`--`. `Dir` confines access to paths under the directory passed to `--dir`.
-
-```hirsel
-pub fn main(argv: Args, files: Dir, out: Stdout) -> Result[(), Exit] waits {
-    let Some(path) = args.get(argv, 0) else {
-        fail("give a file name after --")
-    }
-    let mut text = string.new()
-    result.unwrap(std.file.read_string(files, mut text, path))
-    result.unwrap(stdout.write(out, text))
-    Ok(())
-}
-
-@test
-fn reads_utf8(files: Dir, out: Stdout) -> Result[(), ()] waits {
-    result.unwrap(std.file.write(files, "note.txt", b"hello\n"))
-    let mut text = string.new()
-    result.unwrap(std.file.read_string(files, mut text, "note.txt"))
-    if text != "hello\n" {
-        fail("wrong file contents")
-    }
-    result.unwrap(stdout.write(out, text))
-    Ok(())
-}
-```
-
-In `hirsel.hcfg`, update the `tests` block. Each test starts in an empty temporary directory, so putting `Dir(".")` in `grants` gives your test access to that scratch directory.
-
-```hcfg
-tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [Stdout, Dir(".")], runs: [])),
-```
-
-```sh
-printf 'hello\n' > note.txt
-hirsel run --dir . --grant Stdout -- note.txt
+hirsel check --json
+hirsel explain OWN-7
+hirsel fix
+hirsel fmt .
 hirsel test
+hirsel run
+hirsel build --release --set build.root_limit=1048576 -o program
 ```
 
-## 12. An HTTP server and client test
+Read rule IDs and sites in the v2 envelope's top-level `diagnostics`. See
+`hirsel help <command> --json` for options and the machine contract. Use
+`hirsel eval <expr>` for a pure expression. [CLI reference](spec/cli.md).
 
-Replace `main.hirsel`, empty `tests.hirsel`, and remove the manifest's `program` field.
-The test connects to the ephemeral port returned by `host.listen`.
+### Find an existing operation
 
-```hirsel
-fn hello(req: std.http.Request, scratch: Region, mut out: std.http.Responder, state: ()) -> Result[std.http.Outcome, std.http.HandlerError] {
-    Ok(Reply(std.http.response(200, b"hello", true)?))
-}
+1. Run `hirsel docs search "<topic>" --json` to search the installed guides, rules,
+   and symbol index; open a result with `hirsel docs show <ID>`. Read this primer
+   with `hirsel docs show guide/primer`, or `hirsel explain primer` without the bundle.
+2. Check signatures with `hirsel inspect --core --interface` or
+   `hirsel inspect --std --interface --filter <text>`. Text, collections, codecs,
+   HTTP, cryptography, and simulation already have library support.
+   [Capability map](../core/std/CAPABILITIES.md).
+3. Look in the [package registry](https://pkg.hirsel.ai/) before writing a new library.
+   Use `hirsel add <package>@<version>` for a selected release and `hirsel audit` to
+   review its authority. Run `hirsel inspect <alias> --interface` for its public API.
 
-type Server: send {
-    listener: Listener,
-    clock: Clock,
-    tasks: Tasks,
-    errors: Stderr
-}
+Use `hirsel search <query>` to find libraries and `hirsel info <target>` for details.
 
-fn serve(take job: Server) waits {
-    let Server(listener: take listener, clock: c, tasks, errors) = take job
-    let mut listeners: List[Listener] = list.new()
-    list.push(mut listeners, take listener)
-    let mut builder: std.router.Builder[()] = std.router.builder()
-    result.unwrap(std.router.add(mut builder, "GET", "/", std.router.raw(hello)))
-    let routes = result.unwrap(std.router.build(take builder))
-    let cfg = std.http.defaults()
-    result.unwrap(std.http.serve(Listeners(take listeners, None), c, tasks, errors, take cfg, take routes, ()))
-}
+### Places
 
-pub fn main(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), Exit] waits {
-    let (take listener, _) = result.unwrap(host.listen(n, std.net.localhost(8080), 8))
-    serve(Server(listener: take listener, clock: c, tasks, errors))
-    Ok(())
-}
-
-@test
-fn get_hello(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), ()] waits {
-    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
-    let server = task.spawn(tasks, bytes 16777216, Server(listener: take listener, clock: c, tasks, errors), serve)
-    let deadline = clock.deadline_after_ms(host.mono_ns(c), 5000)
-    let req = std.http_client.Request(method: "GET", target: "/", headers: list.new(), body: Fixed(0))
-    let mut client = result.unwrap(std.http_client.dial(n, addr, "127.0.0.1", c, req, deadline))
-    result.unwrap(std.http_client.finish_request(mut client, 1024))
-    if std.http_client.status(std.http_client.head(client)) != 200 {
-        fail("expected 200")
-    }
-    let mut body: Bytes = list.with_capacity(16)
-    while result.unwrap(std.http_client.read(mut client, mut body)) != 0 {}
-    if body != b"hello" {
-        fail("wrong response body")
-    }
-    std.http_client.close(take client)
-    let _ = task.cancel_join(take server)
-    Ok(())
-}
-```
-
-In the test manifest, port zero requests an ephemeral port, so the loopback Listen grant
-covers `0-65535` and Connect covers `1-65535`:
-
-```hcfg
-tests: Some(Tests(
-    sources: [],
-    root_limit: Some(67108864),
-    grants: [
-        Clock,
-        Tasks,
-        Stderr,
-        Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
-        Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
-    ],
-    runs: [],
-)),
-```
-
-```sh
-hirsel test
-hirsel run --grant Clock --grant Tasks --grant Stderr --grant 'Net=Listen 127.0.0.1/32 8080-8080'
-```
-
-## 13. A test with a simulated clock
-
-A virtual clock starts at a reading you choose. `clock.deadline_after_ms` takes an absolute
-monotonic reading in nanoseconds first and a duration in milliseconds second — so
-`clock.deadline_after_ms(2_000_000, 5)` returns `7_000_000`. A test advances the clock to
-the next pending deadline without sleeping on the host.
-
-```hirsel
-fn wait(take c: Clock) -> u64 waits {
-    host.sleep_until(c, clock.deadline_after_ms(host.mono_ns(c), 5))
-    host.mono_ns(c)
-}
-
-@test
-fn wakes_at_the_deadline(tasks: Tasks) -> Result[(), ()] waits {
-    let (c, take control) = provide.clock(2_000_000, 0)
-    let mut hand = take control
-    let child = task.spawn(tasks, bytes 4096, c, wait)
-    let Some(deadline) = clock.idle(mut hand) else {
-        fail("expected a waiting task")
-    }
-    clock.advance_to(mut hand, deadline)
-    if result.unwrap(task.join(take child)) != 7_000_000 {
-        fail("wrong wake time")
-    }
-    Ok(())
-}
-```
-
-Save this as `tests.hirsel` in the package from `hirsel new`, add `Tasks` to `tests`'s
-`grants` in `hirsel.hcfg`, and run `hirsel test`. The test creates its own `Clock` with `provide.clock`.
+A Place has durable state and named entries. Use `hirsel new notes --place` to create
+one and `hirsel dev` from the package directory to serve it locally. Declare deployment
+policy in `hirsel.hcfg` under `deploy`. A `Places` capability admits calls to
+configured places; for a fork, `places.ensure_from(p, key, seed, parent_key, at)`
+accepts `Latest`, `Version(u64)`, `At(u64)`, or `Cut(CutId)` as the `ForkAt`
+selector. Resolve a reusable cut with `places.resolve_cut`.
+[Place guide](PLACES.md) · [First day](FIRST-DAY.md) · [Cookbook](COOKBOOK.md)

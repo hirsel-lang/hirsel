@@ -140,7 +140,6 @@ if stale:
         self.write('tools/check_doc_refs.py', '')
         self.write('tools/check_env_vars.py', '')
         self.write('tools/check_unreachable_rationale.py', '')
-        self.write('tools/skill_primer.py', '')
         self.write('tools/doc_gate.py', '')
         self.write('core/tools/settings_reference.py', '''import os, sys
 

@@ -2,7 +2,7 @@
 
 ## Install
 
-These examples use `v0.4.4-pre` or later. Follow the [Linux install steps](../README.md#install), then open a new terminal and check the installed version.
+Install [Hirsel v0.5.0-pre](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.0-pre), then open a new terminal and check the installed version.
 
 ```sh
 hirsel version
@@ -24,9 +24,51 @@ You should see `Hello, Hirsel!`. Edit `main.hirsel` and run the same checks to t
 
 ### Grant a capability to a test
 
-If a test takes `out: Stdout`, change `grants: []` to `grants: [Stdout]` inside the existing `tests: Some(Tests(...))` in `hirsel.hcfg`. A named test can override those grants through [`tests.runs`](spec/hcfg.md#tests). Run `hirsel test` to confirm that the test starts and passes.
+If a test takes `out: Stdout`, change `grants: []` to `grants: [Stdout]` inside the existing `tests: Some(Tests(...))` in `hirsel.hcfg`. A named test can override those grants through [`tests.runs`](spec/hcfg.md#tests).
 
-With `v0.4.6-pre`, `hirsel check` reports CAP-4 when a declared test suite or per-test override lacks a required grant. It checks the manifest, while `hirsel test` verifies that the test can start and run. In `v0.4.5-pre`, a successful `hirsel check` can still be followed by a missing-grant error at test startup.
+`hirsel check` reports CAP-4 when a declared test suite or per-test override lacks a required grant. Run `hirsel test` to verify that the test can start and run.
+
+## Read a file
+
+Replace `main.hirsel`, empty `tests.hirsel`, and remove the manifest's `program` field
+to grant capabilities on the command line. `Args` starts with the first argument after
+`--`. `Dir` confines access to paths under the directory passed to `--dir`.
+
+```hirsel
+pub fn main(argv: Args, files: Dir, out: Stdout) -> Result[(), Exit] waits {
+    let Some(path) = args.get(argv, 0) else {
+        fail("give a file name after --")
+    }
+    let mut text = string.new()
+    result.unwrap(std.file.read_string(files, mut text, path))
+    result.unwrap(stdout.write(out, text))
+    Ok(())
+}
+
+@test
+fn reads_utf8(files: Dir, out: Stdout) -> Result[(), ()] waits {
+    result.unwrap(std.file.write(files, "note.txt", b"hello\n"))
+    let mut text = string.new()
+    result.unwrap(std.file.read_string(files, mut text, "note.txt"))
+    if text != "hello\n" {
+        fail("wrong file contents")
+    }
+    result.unwrap(stdout.write(out, text))
+    Ok(())
+}
+```
+
+In `hirsel.hcfg`, update the `tests` block. Each test starts in an empty temporary directory, so putting `Dir(".")` in `grants` gives your test access to that scratch directory.
+
+```hcfg
+tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [Stdout, Dir(".")], runs: [])),
+```
+
+```sh
+printf 'hello\n' > note.txt
+hirsel run --dir . --grant Stdout -- note.txt
+hirsel test
+```
 
 ## Add a library
 
@@ -42,7 +84,7 @@ The built-in route resolves this package through the preview registry. An exact 
 
 ### Add a test-only dependency
 
-With `v0.4.6-pre`, put a binding used only by tests in [`tests.dependencies`](spec/hcfg.md#tests). Inside `Tests(...)` use `dependencies: Some([("alias", dependency_binding)])` with the same binding syntax as production dependencies. Only the files listed in `tests.sources` can use its alias, even when they share a module with production files. Commit [`hirsel.test.lock`](spec/packages.md#8-hirsellock) with that change. Production builds and published libraries use the production closure.
+Put a binding used only by tests in [`tests.dependencies`](spec/hcfg.md#tests). Inside `Tests(...)` use `dependencies: Some([("alias", dependency_binding)])` with the same binding syntax as production dependencies. Only the files listed in `tests.sources` can use its alias, even when they share a module with production files. Commit [`hirsel.test.lock`](spec/packages.md#8-hirsellock) with that change. Production builds and published libraries use the production closure.
 
 ## Develop a Place
 
@@ -72,7 +114,9 @@ hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT" --wait
 
 Review the plan before approving it. Review each later held stage before deciding it.
 
-Run `hirsel explain first-day` or `hirsel explain cookbook` to read either guide offline.
+Read the installed guides offline with `hirsel docs show guide/first-day` and
+`hirsel docs show guide/cookbook`. Without the bundle, use `hirsel explain first-day`
+or `hirsel explain cookbook`.
 
 ## Publish a library
 
