@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {getEventListeners, once} from 'node:events';
-import {cp, mkdtemp, readFile, writeFile, rm} from 'node:fs/promises';
+import {cp, mkdir, mkdtemp, readFile, writeFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL, fileURLToPath} from 'node:url';
@@ -210,10 +210,14 @@ function observeSubscription(client, want, args, read, end, decode) {
   return sub;
 }
 
+// The runtime sits in `client/` beside a generated `sdk/`, as in a built SDK: generated
+// modules import `../client/*`.
 export async function loadRuntime(mutant) {
-  const dir=await mkdtemp(join(tmpdir(),'hirsel-client-'));
+  const root=await mkdtemp(join(tmpdir(),'hirsel-client-'));
+  const dir=join(root,'client');
   try {
-    await writeFile(join(dir,'package.json'),'{"type":"module"}');
+    await mkdir(dir);
+    await writeFile(join(root,'package.json'),'{"type":"module"}');
     await cp(new URL('protocol/',source),join(dir,'protocol'),{recursive:true});
     await cp(new URL('http-subscribe.js',source),join(dir,'http-subscribe.js'));
     for(const name of ['bindings','browser','live','client-api','credit','deadlines','delivery','durable-browser','event','fifo','image','inbox','kernel','lanes','memory','node','outcome','persistence','publication','publication-driver','queues','recovery-driver','room','round-trip','session','signals','snapshots','state','subscriptions','tap','testing']) {
@@ -228,9 +232,9 @@ export async function loadRuntime(mutant) {
     const signals=await import(pathToFileURL(join(dir,'signals.js')).href);
     const memory=await import(pathToFileURL(join(dir,'memory.js')).href);
     const tap=await import(pathToFileURL(join(dir,'tap.js')).href);
-    return {tap,...client,...node,...persistence,...browser,...memory,...signals,dir,dispose:()=>rm(dir,{recursive:true,force:true})};
+    return {tap,...client,...node,...persistence,...browser,...memory,...signals,dir,dispose:()=>rm(root,{recursive:true,force:true})};
   }catch(error){
-    await rm(dir,{recursive:true,force:true});
+    await rm(root,{recursive:true,force:true});
     throw error;
   }
 }
@@ -901,10 +905,12 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.equal(h.server.sockets.length,1,'a wire revision close never reconnects by itself');
   };
   if (http) {
+    const sdk = join(runtime.dir, '..', 'sdk');
+    await mkdir(sdk);
     for (const name of ['http.js', 'codec.js', 'entries.js']) {
-      await writeFile(join(runtime.dir, name), await readFile(new URL(name, http)));
+      await writeFile(join(sdk, name), await readFile(new URL(name, http)));
     }
-    const {bindHttp} = await import(pathToFileURL(join(runtime.dir, 'http.js')).href);
+    const {bindHttp} = await import(pathToFileURL(join(sdk, 'http.js')).href);
     const encoder = new TextEncoder();
     const vectors = await readFile(new URL('./b9-vectors.hirsel', import.meta.url), 'utf8');
     const corpus = Object.fromEntries(Array.from(vectors.matchAll(/^const B9_(\w+): String =\s*(".*")$/gm),
