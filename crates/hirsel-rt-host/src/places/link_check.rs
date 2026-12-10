@@ -332,7 +332,31 @@ pub fn check_link_carriers() -> std::io::Result<()> {
     assert_eq!(received(&far_side)?, Some(small.clone()));
     assert_eq!(received(&far_side)?, Some(large.clone()));
     assert_eq!(received(&near)?, Some(large.clone()));
+    check_inline_short_writes()?;
     check_sealed_records(&large)?;
+    Ok(())
+}
+
+fn check_inline_short_writes() -> std::io::Result<()> {
+    let mut calls: Vec<Vec<usize>> = Vec::new();
+    let mut output = Vec::new();
+    super::carrier::write_frame_parts_with(&4u64.to_le_bytes(), b"ping", |parts| {
+        let mut left = match calls.len() {
+            0 => 3,
+            1 => 7,
+            _ => usize::MAX,
+        };
+        calls.push(parts.iter().map(|part| part.len()).collect());
+        let before = output.len();
+        for part in parts {
+            let n = left.min(part.len());
+            output.extend_from_slice(&part[..n]);
+            left -= n;
+        }
+        Ok(output.len() - before)
+    })?;
+    assert_eq!(output, b"\x04\0\0\0\0\0\0\0ping");
+    assert_eq!(calls, [vec![8, 4], vec![5, 4], vec![2]]);
     Ok(())
 }
 

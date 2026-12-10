@@ -384,5 +384,31 @@ fn check_carriers_without_a_claim() -> std::io::Result<()> {
 pub fn check_split_hub_tier1_relay() -> std::io::Result<()> {
     let provider = sync_provider();
     check_ops_across_the_split(&provider)?;
-    check_carriers_without_a_claim()
+    check_carriers_without_a_claim()?;
+    check_streamed_frames()
+}
+
+fn check_streamed_frames() -> std::io::Result<()> {
+    let (source, mut launcher) = UnixStream::pair()?;
+    let mut runner = UnixStream::from(relay::start(source.into(), 0)?);
+    runner.set_nonblocking(false)?;
+    runner.set_read_timeout(Some(Duration::from_secs(5)))?;
+    launcher.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    // An empty frame, a non-answer spanning two relay reads, and another frame.
+    let size = (1 << 16) + 17u64;
+    let mut frames = vec![0; 8];
+    frames.extend_from_slice(&size.to_le_bytes());
+    frames.extend((0..size).map(|i| i as u8));
+    frames.extend_from_slice(b"\x01\0\0\0\0\0\0\0a");
+    std::thread::scope(|scope| {
+        let sending = scope.spawn(|| launcher.write_all(&frames));
+        let mut got = vec![0; frames.len()];
+        runner.read_exact(&mut got)?;
+        assert_eq!(got, frames);
+        sending
+            .join()
+            .map_err(|_| std::io::Error::other("launcher writer panicked"))??;
+        Ok(())
+    })
 }

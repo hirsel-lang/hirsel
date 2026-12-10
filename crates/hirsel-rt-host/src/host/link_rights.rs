@@ -77,27 +77,35 @@ pub(crate) fn send_with_right(
     bytes: &[u8],
     fd: BorrowedFd<'_>,
 ) -> io::Result<usize> {
+    send(stream, &[io::IoSlice::new(bytes)], Some(fd))
+}
+
+/// One vectored send, optionally carrying a descriptor on the first byte.
+pub(crate) fn send(
+    stream: &UnixStream,
+    parts: &[io::IoSlice<'_>],
+    right: Option<BorrowedFd<'_>>,
+) -> io::Result<usize> {
     let mut control = [0u64; 4];
-    let mut data = libc::iovec {
-        iov_base: bytes.as_ptr().cast_mut().cast(),
-        iov_len: bytes.len(),
-    };
     let size = std::mem::size_of::<RawFd>() as u32;
     loop {
-        // SAFETY: every msghdr pointer borrows a live, aligned buffer through sendmsg.
+        // SAFETY: IoSlice has iovec's ABI. sendmsg reads the slices and their bytes,
+        // and the optional control message and borrowed fd stay live until it returns.
         let n = unsafe {
             let mut message: libc::msghdr = std::mem::zeroed();
-            message.msg_iov = &raw mut data;
-            message.msg_iovlen = 1;
-            message.msg_control = control.as_mut_ptr().cast();
-            message.msg_controllen = libc::CMSG_SPACE(size) as _;
-            let header = libc::CMSG_FIRSTHDR(&message);
-            (*header).cmsg_level = libc::SOL_SOCKET;
-            (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(size) as _;
-            libc::CMSG_DATA(header)
-                .cast::<RawFd>()
-                .write_unaligned(fd.as_raw_fd());
+            message.msg_iov = parts.as_ptr().cast_mut().cast();
+            message.msg_iovlen = parts.len() as _;
+            if let Some(fd) = right {
+                message.msg_control = control.as_mut_ptr().cast();
+                message.msg_controllen = libc::CMSG_SPACE(size) as _;
+                let header = libc::CMSG_FIRSTHDR(&message);
+                (*header).cmsg_level = libc::SOL_SOCKET;
+                (*header).cmsg_type = libc::SCM_RIGHTS;
+                (*header).cmsg_len = libc::CMSG_LEN(size) as _;
+                libc::CMSG_DATA(header)
+                    .cast::<RawFd>()
+                    .write_unaligned(fd.as_raw_fd());
+            }
             libc::sendmsg(stream.as_raw_fd(), &message, NO_SIGNAL)
         };
         if n >= 0 {

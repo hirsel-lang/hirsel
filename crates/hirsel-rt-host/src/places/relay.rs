@@ -70,11 +70,10 @@ fn copy(mut from: &UnixStream, mut to: &UnixStream) {
 fn relay_one(from: &mut Rights, to: &mut &UnixStream, pair: u64) -> Option<()> {
     let mut word = [0; 8];
     from.read_exact(&mut word)?;
-    to.write_all(&word).ok()?;
     let len = u64::from_le_bytes(word);
     if len == 0 {
         from.fds.clear();
-        return Some(());
+        return to.write_all(&word).ok();
     }
     let mut op = [0];
     from.read_exact(&mut op)?;
@@ -98,13 +97,16 @@ fn relay_one(from: &mut Rights, to: &mut &UnixStream, pair: u64) -> Option<()> {
             ));
         }
         drop(fds);
-        return to.write_all(&body).ok();
+        return carrier::write_frame_parts(to, &word, &body).ok();
     }
-    to.write_all(&op).ok()?;
-    let mut left = len - 1;
-    let mut buf = vec![0; CHUNK.min(left as usize)];
+    let first = len.min(CHUNK as u64) as usize;
+    let mut buf = vec![0; first];
+    buf[0] = op[0];
+    from.read_exact(&mut buf[1..])?;
+    carrier::write_frame_parts(to, &word, &buf).ok()?;
+    let mut left = len - first as u64;
     while left > 0 {
-        let n = CHUNK.min(left as usize);
+        let n = left.min(CHUNK as u64) as usize;
         from.read_exact(&mut buf[..n])?;
         to.write_all(&buf[..n]).ok()?;
         left -= n as u64;

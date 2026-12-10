@@ -6,7 +6,7 @@ use super::link::{Rights, Waiter};
 use crate::host::link_rights;
 use std::{
     collections::VecDeque,
-    io::Write,
+    io::{self, IoSlice, Write},
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::net::UnixStream,
@@ -579,8 +579,32 @@ fn write_frame(socket: &mut UnixStream, frame: &[u8]) -> std::io::Result<()> {
         let n = link_rights::send_with_right(socket, &header, fd.as_fd())?;
         return socket.write_all(&header[n..]);
     }
-    socket.write_all(&(frame.len() as u64).to_le_bytes())?;
-    socket.write_all(frame)
+    write_frame_parts(socket, &(frame.len() as u64).to_le_bytes(), frame)
+}
+
+pub(super) fn write_frame_parts(
+    socket: &UnixStream,
+    header: &[u8; 8],
+    body: &[u8],
+) -> io::Result<()> {
+    write_frame_parts_with(header, body, |parts| link_rights::send(socket, parts, None))
+}
+
+pub(super) fn write_frame_parts_with(
+    header: &[u8; 8],
+    body: &[u8],
+    mut send: impl FnMut(&[IoSlice<'_>]) -> io::Result<usize>,
+) -> io::Result<()> {
+    let mut parts = [IoSlice::new(header), IoSlice::new(body)];
+    let mut remaining = parts.as_mut_slice();
+    while !remaining.is_empty() {
+        let written = send(remaining)?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        IoSlice::advance_slices(&mut remaining, written);
+    }
+    Ok(())
 }
 
 fn read_frame(reader: &mut Rights) -> ReadFrame {
