@@ -242,6 +242,19 @@ impl Own<'_> {
                             .map_err(|e| Error::Own(e.in_block(bi)))?;
                     }
                 }
+                if check {
+                    let exit = match b.terminators[bi] {
+                        Terminator::Return(_) => Some(true),
+                        Terminator::Propagate | Terminator::Raise { cleanup: None, .. } => {
+                            Some(false)
+                        }
+                        _ => None,
+                    };
+                    if let Some(returns) = exit {
+                        self.stale_exit(&now, returns)
+                            .map_err(|e| Error::Own(e.in_block(bi)))?;
+                    }
+                }
                 if check && let Terminator::Return(r) = b.terminators[bi] {
                     let values = r.get(&b.pools.values).unwrap_or_default();
                     for (v, _) in values.iter().zip(&self.own_results).filter(|(_, o)| **o) {

@@ -104,6 +104,16 @@ impl Own<'_> {
                 {
                     out.push(Act::Use(from));
                 }
+                // An install into an owning carrier gives the block up to it; one
+                // into a view carrier borrows it, and the carrier's data word holds
+                // that borrow until the block is given up (`stale`).
+                if let CarrierKind::Block { block, .. } = kind {
+                    if self.modes.installs(to, block) {
+                        out.push(Act::Consume(block));
+                    } else if self.modes.owned(block) || self.stale.tracks(block) {
+                        out.push(Act::Live(block));
+                    }
+                }
                 out.push(Act::Write(to));
             }
             Inst::Copy { to, from, .. } | Inst::Move { to, from, .. } => {

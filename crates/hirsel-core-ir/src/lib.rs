@@ -230,12 +230,11 @@
 //! # Views (FORM v1b)
 //!
 //! A `View[T]` is carried exactly as a `T` is carried: it is `T`'s own bytes, a
-//! non-owning copy that nobody cleans (OWN-8). A view of a scalar is the scalar.
-//! Any other view is a place of `T`: passed as the address of a place holding
-//! those bytes (the owner itself or a frame copy) and returned by writing them
-//! into the caller's `dest`, like any non-scalar result. One rule, whatever made
-//! the view: viewed storage is frozen while the view lives, so the copy cannot be
-//! told apart from the owner.
+//! non-owning copy that nobody cleans (OWN-8). A view of a scalar is the scalar. Any
+//! other view is a place of `T`: passed as the address of a place holding those bytes
+//! (the owner itself or a frame copy) and returned by writing them into the caller's
+//! `dest`, like any non-scalar result. One rule, whatever made the view: viewed storage
+//! is frozen while the view lives, so the copy cannot be told apart from the owner.
 //! - **`View[String]`, `View[Bytes]`, `View[List[T]]`** are therefore a carrier
 //!   `{data, length, capacity}`. A view of a whole value copies the owner's
 //!   capacity, so `list.capacity` and `string.into_bytes` read the truth through
@@ -261,13 +260,14 @@
 //!   fields or collections). A view of a view-typed field is those same bytes
 //!   again. A view of compact data is its locator (Compact data), so
 //!   `FieldTy::View(Inline(C))` of a compact `C` is laid out as a `Locator`.
+//! - **An owning install gives the block up**; a view install borrows it: once the block
+//!   goes, wf refuses every use of its words and a return keeping them (`StaleBorrow`).
 //! - **Inside a generic template** the rule is the same: a view of `$i` is a row
-//!   `View[$i]` that materialization lays out by substitution alone, as the
-//!   argument's own row with no cleanup (a `Locator` for a compact argument). At
-//!   `T = String`, `View[T]` and `View[List[u8]]` are the 24-byte carrier,
-//!   identical to the concrete row, so a template and concrete code agree on every
-//!   `Option[View[T]]` that crosses between them. No per-instance kind flag is
-//!   needed: a view is never a pointer word.
+//!   `View[$i]` that materialization lays out by substitution alone, as the argument's
+//!   own row with no cleanup (a `Locator` for a compact argument). At `T = String`,
+//!   `View[T]` and `View[List[u8]]` are the 24-byte carrier, identical to the concrete
+//!   row, so a template and concrete code agree on every `Option[View[T]]` that crosses
+//!   between them. No per-instance kind flag is needed: a view is never a pointer word.
 //!
 //! # Strings and literals (FORM v1b)
 //!

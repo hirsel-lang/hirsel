@@ -633,10 +633,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let c_addr = self.address(AddressBase::Value(c), &[], c_place, n);
         let fits_new = self.list_compare(CompareOp::Le, len, new_cap, n);
         self.require_invariant(fits_new, n);
-        let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
-        let (copy, copied) = (self.new_block(&[]), self.new_block(&[]));
-        self.list_branch(nonempty, copy, copied, n);
-        self.start(copy);
+        // The new block is installed once, into a carrier of its own; the columns
+        // move into it, and then it moves whole into the header.
         let new_c = self.new_slot(c_place, n);
         self.inst(
             Inst::Carrier {
@@ -649,6 +647,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
+        let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
+        let (copy, copied) = (self.new_block(&[]), self.new_block(&[]));
+        self.list_branch(nonempty, copy, copied, n);
+        self.start(copy);
         for k in 0..cols.tys.len() {
             let from = self.address(
                 AddressBase::Address(c_addr),
@@ -674,7 +676,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         self.jump(copied, &[], n);
         self.start(copied);
-        // The carrier gives up its old block before the new one is installed.
+        // The carrier gives up its old block before the new one moves in.
         let old_data = self.take_sequence_data(c, storage_ty, n);
         let (free, freed) = (self.new_block(&[]), self.new_block(&[]));
         self.list_branch(owned, free, freed, n);
@@ -690,17 +692,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.jump(freed, &[], n);
         self.start(freed);
-        self.inst(
-            Inst::Carrier {
-                to: c_addr,
-                kind: hirsel_core_ir::CarrierKind::Block {
-                    block,
-                    len,
-                    capacity: new_cap,
-                },
-            },
-            n,
-        );
+        self.move_carrier(c_addr, new_c, n);
         if let Refusal::Return(to, _) = refusal {
             self.inst(
                 Inst::SetCase {

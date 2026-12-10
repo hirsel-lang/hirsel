@@ -888,24 +888,26 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             fits_new
         };
         self.require_invariant(fits_new, n);
+        // The new block is installed once, into a carrier of its own; the elements
+        // move into it, and then it moves whole into the header.
+        let new_c = self.new_slot(PlaceTy::Declared(carrier), n);
+        self.inst(
+            Inst::Carrier {
+                to: new_c,
+                kind: hirsel_core_ir::CarrierKind::Block {
+                    block,
+                    len,
+                    capacity: new_cap,
+                },
+            },
+            n,
+        );
         let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
         let copy_data = self.new_block(&[]);
         let commit = self.new_block(&[]);
         self.list_branch(nonempty, copy_data, commit, n);
         self.start(copy_data);
         if let Some(elem_place) = self.rep_at(item, n)?.stored() {
-            let new_c = self.new_slot(PlaceTy::Declared(carrier), n);
-            self.inst(
-                Inst::Carrier {
-                    to: new_c,
-                    kind: hirsel_core_ir::CarrierKind::Block {
-                        block,
-                        len,
-                        capacity: new_cap,
-                    },
-                },
-                n,
-            );
             let from = self.carrier_deref_index(header, carrier, zero, elem_place, n);
             let to_data = self.address(
                 AddressBase::Address(new_c),
@@ -934,17 +936,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             )?;
         }
         let header_addr = self.seq_carrier_root(header, carrier, n);
-        self.inst(
-            Inst::Carrier {
-                to: header_addr,
-                kind: hirsel_core_ir::CarrierKind::Block {
-                    block,
-                    len,
-                    capacity: new_cap,
-                },
-            },
-            n,
-        );
+        self.move_carrier(header_addr, new_c, n);
         self.jump(success, &[], n);
         // Owned storage is replaced by one `grow` (crate docs, "Growth"), which
         // admits like the old block and refunds its charge after the install.

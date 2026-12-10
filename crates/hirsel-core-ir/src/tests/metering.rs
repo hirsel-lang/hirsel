@@ -438,14 +438,15 @@ pub(super) fn failure_drain_uses_the_initialized_allocation_and_its_paid_count()
     let source = r#"core v1
 type t0 = own "sample@1/count/Element" { x: u64 }
 type t1 = own "sample@1/count/List" { items: seq t0 }
+type t2 = scoped "sample@1/count/Drain" { items: view seq t0 }
 sig g0 = (u64, &view t1) -> ()
 sig g1 = (u64, u64, u64) -> ()
 inst n0 = sample@1/count/drain [] []
 fn f0 = n0 g0 {
   slot s0 = u64
-  slot s1 = t1
+  slot s1 = t2
   addr a0 = s0 : u64
-  addr a1 = s1 : t1
+  addr a1 = s1 : t2
   addr a2 = v1 field 0 seq len : u64
   addr a3 = a1 field 0 deref index v2 : t0
   addr a4 = v1 field 0 deref index v2 : t0

@@ -791,17 +791,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         } else {
             let fits_cap = self.map_compare(CompareOp::Le, live, cap, n);
             self.require_invariant(fits_cap, n);
-            self.inst(
-                Inst::Carrier {
-                    to: header_addr,
-                    kind: hirsel_core_ir::CarrierKind::Block {
-                        block,
-                        len: live,
-                        capacity: cap,
-                    },
-                },
-                n,
-            );
+            let tmp = new_carrier.expect("a relocation off place has its own carrier");
+            let address = self.word_at(AddressBase::Address(tmp), &[], 8, u, n)?;
+            let value = live;
+            self.inst(Inst::Store { address, value }, n);
+            self.move_carrier(header_addr, tmp, n);
         }
         let live_at = self.map_live_at(header, entry, n)?;
         self.inst(

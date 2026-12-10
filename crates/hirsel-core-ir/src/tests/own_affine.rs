@@ -331,3 +331,64 @@ b0(v0: ptr(place t1)):
     );
     assert_eq!(refusal("release_taken", &module("take")), Ok(()));
 }
+
+/// Two owning `List` slots and a fresh block `v1` of 8 `u64`s (`v5` bytes); `{body}`
+/// runs once it is known not null, and `{fail}` names the block that cleans up.
+fn lists(body: &str, fail: &str) -> String {
+    format!(
+        r#"core v1
+type t0 = own "app@1/main/List" {{ items: seq u64 }}
+sig g0 = () -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  slot s1 = t0
+  addr a0 = s0 : t0
+  addr a1 = s1 : t0
+  addr a2 = s0 field 0 seq data : ptr(storage seq u64)
+b0:
+  live s0
+  live s1
+  v0: u64 = const 8
+  v5: u64 = const 64
+  v1: ptr(storage seq u64), v2: u64 = alloc for seq u64 capacity v0 align 8 charge v5
+  v3: ptr(storage seq u64) = const 0x0
+  v4: bool = ne v1, v3
+  branch v4, b1, {fail}
+b1:
+  address a0
+  carrier a0 block v1, v0, v0
+{body}  dead s1
+  dead s0
+  return
+{fail}:
+  dead s1
+  dead s0
+  return
+}}
+"#
+    )
+}
+
+/// Bug (R1): an installed block stayed an owned value, so it could be freed beside
+/// the carrier that owns it, or installed as the owner of a second one. Run
+/// unchecked, each refused body stops in the evaluator with `free of a non-block`.
+#[test]
+pub(super) fn an_installed_block_belongs_to_its_carrier() {
+    let body = |body: &str| lists(body, "b2");
+    assert_eq!(
+        refusal(
+            "freed_installed",
+            &body("  free v1 charge v5\n  drop a0 t0\n")
+        ),
+        Err((RefusalKind::DoubleConsume, Some(1)))
+    );
+    assert_eq!(
+        refusal(
+            "installed_twice",
+            &body("  address a1\n  carrier a1 block v1, v0, v0\n  drop a0 t0\n  drop a1 t0\n")
+        ),
+        Err((RefusalKind::DoubleConsume, Some(1)))
+    );
+    assert_eq!(refusal("installed_once", &body("  drop a0 t0\n")), Ok(()));
+}

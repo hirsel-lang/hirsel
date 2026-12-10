@@ -11,8 +11,15 @@
 //! write over a place, `set_case`, `grow` and the closed length instructions make
 //! stale the borrows under it across a `deref` or a case field. A stale borrow is
 //! never walked, stored or lent. A word that may hold a stale borrow, and a `lend`
-//! copy whose source gave up what it holds, is not read until written again.
-//! Nothing writes through a borrow of a `view` parameter's place.
+//! copy whose source gave up what it holds, is not read, nor written or dropped
+//! through, until written again, and is not left in a place the caller keeps (the
+//! `dest` or a `mut` parameter's place) at an exit. Nothing writes through a borrow
+//! of a `view` parameter's place.
+//!
+//! A view carrier filled from an owned block (`carrier .. block` into a carrier
+//! reached through a `View` field) holds a borrow of the block, as a store of it
+//! would: giving the block up, or closing the region it was allocated in, makes the
+//! carrier's words stale. A `copy` or `move` of those words holds it too.
 //!
 //! A counted node's payload is written, dropped, taken or lent `mut` only where
 //! the node is known to have one holder: past the true edge of its `try_unwrap`,
@@ -20,9 +27,13 @@
 //! consumed.
 
 mod act;
+mod carried;
 mod places;
+mod plain;
 
+use super::modes::Modes;
 use super::*;
+use carried::view_install;
 use places::*;
 use std::collections::HashMap;
 
@@ -64,6 +75,9 @@ struct At<I> {
     arm: Vec<I>,
     /// A use or drop of it is refused when one of these is set.
     walk: Vec<I>,
+    /// It lies behind a `deref` of the target of these holds: a write or drop of
+    /// it is refused when one is set and armed.
+    through: Vec<(I, I)>,
     /// A counted payload: a write or drop needs one of these nodes clear.
     payload: Option<Vec<I>>,
     /// Its walk starts from a borrow of a `view` parameter's place.
@@ -80,6 +94,7 @@ impl<I> Default for At<I> {
             hold: Vec::new(),
             arm: Vec::new(),
             walk: Vec::new(),
+            through: Vec::new(),
             payload: None,
             shared: false,
         }
@@ -114,11 +129,15 @@ pub(in crate::wf) struct Stale {
     /// Per borrow: its places as reached through it, each taken from its dropped
     /// place's bit when the borrow is made.
     defs: HashMap<usize, Vec<(u32, u32)>>,
+    /// The holds whose word lies in a place the caller keeps: (hold bit, armed bit,
+    /// whether that place is the `dest`, which a failing exit leaves unread).
+    pub(in crate::wf) exits: Vec<(u32, u32, bool)>,
 }
 
-/// Whether a body makes a borrow, has a `view` parameter or holds a counted node:
-/// only then does it need the loan view and this analysis.
-pub(in crate::wf) fn wanted(m: &Module, b: &Body, views: &[bool]) -> bool {
+/// Whether a body makes a borrow, has a `view` parameter, holds a counted node or
+/// fills a view carrier from an owned block: only then does it need the loan view
+/// and this analysis.
+pub(in crate::wf) fn wanted(m: &Module, b: &Body, views: &[bool], modes: &Modes) -> bool {
     views.iter().any(|&v| v)
         || b.values.iter().any(|t| counted(m, t))
         || b.insts.iter().any(|i| match *i {
@@ -126,6 +145,10 @@ pub(in crate::wf) fn wanted(m: &Module, b: &Body, views: &[bool]) -> bool {
             Inst::Read { result, mode, .. } => {
                 mode == ReadMode::Bits && matches!(b.values[result.index()], Ty::Ptr(_))
             }
+            Inst::Carrier {
+                to,
+                kind: CarrierKind::Block { block, .. },
+            } => view_install(modes, to, block),
             _ => false,
         })
 }
@@ -163,63 +186,6 @@ impl Stale {
     }
     pub(in crate::wf) fn lends_payload(&self, v: ValueId) -> bool {
         self.muts.contains_key(&v.index())
-    }
-    /// For `own_proof.rs`: each borrow whose stale bit only its own `Define`, a
-    /// consume or a `dead` writes, as its value, the bit's state index, and the
-    /// values whose consume and the slots whose `dead` set it.
-    pub(in crate::wf) fn plain(&self) -> Vec<(usize, usize, Vec<usize>, Vec<usize>)> {
-        let mut written = vec![false; self.width];
-        let mut mark = |bits: &mut dyn Iterator<Item = u32>| {
-            for b in bits {
-                written[b as usize] = true;
-            }
-        };
-        for x in self.addrs.values() {
-            let cased = x.cased.iter().map(|&(_, b)| b);
-            mark(
-                &mut x
-                    .full
-                    .iter()
-                    .chain(&x.deep)
-                    .chain(&x.clear)
-                    .copied()
-                    .chain(cased),
-            );
-        }
-        for x in self.begins.values().chain(self.escapes.values()) {
-            mark(&mut x.iter().copied());
-        }
-        for (clears, moves) in self.edges.values() {
-            mark(
-                &mut clears
-                    .iter()
-                    .copied()
-                    .chain(moves.iter().map(|&(_, to, _)| to)),
-            );
-        }
-        for x in self.defs.values() {
-            mark(&mut x.iter().map(|&(to, _)| to));
-        }
-        let by = |of: &HashMap<usize, Vec<u32>>, b: u32| {
-            let mut keys: Vec<usize> = of
-                .iter()
-                .filter(|(_, bits)| bits.contains(&b))
-                .map(|(&k, _)| k)
-                .collect();
-            keys.sort_unstable();
-            keys
-        };
-        (self.bit.iter().enumerate())
-            .filter(|&(_, &b)| b != NONE && !written[b as usize])
-            .map(|(v, &b)| {
-                (
-                    v,
-                    self.at + b as usize,
-                    by(&self.consumes, b),
-                    by(&self.deads, b),
-                )
-            })
-            .collect()
     }
     /// Every node may have another holder until a `try_unwrap` or `alloc` says not.
     pub(in crate::wf) fn init(&self, init: &mut [u8]) {
@@ -262,6 +228,7 @@ impl Stale {
 
     pub(in crate::wf) fn new(
         m: &Module,
+        sig: &Signature,
         own: &Own<'_>,
         l: &Names,
         scratch: &Debit<'_>,
@@ -312,6 +279,12 @@ impl Stale {
             x.resize(na, false);
         }
         let mut consumed = Vec::new();
+        // Per region: the blocks allocated in it, which its close gives up.
+        let mut in_region: HashMap<usize, Vec<usize>> = HashMap::new();
+        // Each `copy` or `move` that is no `lend`: (to, from).
+        let mut copies: Vec<(usize, usize)> = Vec::new();
+        // Per entry of `ctx.stores`: whether it is a view carrier's hold of a block.
+        let mut carried: Vec<bool> = Vec::new();
         let mut sites: Vec<Arg> = Vec::new();
         let mut muts: Vec<usize> = Vec::new();
         let mut unwraps: HashMap<usize, usize> = HashMap::new();
@@ -351,12 +324,41 @@ impl Stale {
                 Inst::Store { address, value } => {
                     if lent(value.index()) && !l.vals[value.index()].is_empty() {
                         scratch.reserve(&mut ctx.stores, 1)?;
+                        scratch.reserve(&mut carried, 1)?;
                         ctx.stores.push((address.index(), value.index()));
+                        carried.push(false);
                     }
                     if counted(value.index()) {
                         scratch.reserve(&mut sites, 1)?;
                         sites.push(Arg::Value(value));
                     }
+                }
+                Inst::Carrier {
+                    to,
+                    kind: CarrierKind::Block { block, .. },
+                } if view_install(modes, to, block) && !l.vals[block.index()].is_empty() => {
+                    scratch.reserve(&mut ctx.stores, 1)?;
+                    scratch.reserve(&mut carried, 1)?;
+                    ctx.stores.push((to.index(), block.index()));
+                    carried.push(true);
+                }
+                Inst::Alloc {
+                    result,
+                    place: AllocPlace::Region(r),
+                    ..
+                } => {
+                    scratch.allocation::<usize>(1)?;
+                    in_region.entry(r.index()).or_default().push(result.index());
+                }
+                Inst::Copy {
+                    to, from, transfer, ..
+                } if transfer != Transfer::Lend => {
+                    scratch.reserve(&mut copies, 1)?;
+                    copies.push((to.index(), from.index()));
+                }
+                Inst::Move { to, from, .. } => {
+                    scratch.reserve(&mut copies, 1)?;
+                    copies.push((to.index(), from.index()));
                 }
                 Inst::Copy {
                     to,
@@ -400,6 +402,8 @@ impl Stale {
                 _ => {}
             }
         }
+        // A view carrier's words copied elsewhere hold its block there too.
+        carried::copied(l, &copies, &mut ctx.stores, &mut carried, scratch)?;
         // Each borrow's places, and each word's or copy's: what kills reach.
         let mut vals: ByRoot<Id> = ByRoot::new();
         let mut shared = Vec::new();
@@ -516,6 +520,9 @@ impl Stale {
                     if used[a] && overlap(p, t) {
                         push(&mut x.hold, (Id::Hold(*e), Id::Armed(*e)));
                     }
+                    if (written[a] || dropped[a]) && behind(p, t) {
+                        push(&mut x.through, (Id::Hold(*e), Id::Armed(*e)));
+                    }
                 }
                 // A drop of a place a borrow reaches and its drop does not free: the
                 // walks through the borrow that reach it.
@@ -582,6 +589,7 @@ impl Stale {
             y.deep.extend(x.deep);
             y.cased.extend(x.cased);
             y.hold.extend(x.hold);
+            y.through.extend(x.through);
             y.shared = x.shared;
         }
         // A write of one place that covers a dropped place, or its slot's `live`,
@@ -663,7 +671,9 @@ impl Stale {
         let mut consumes: HashMap<usize, Vec<Id>> = HashMap::new();
         for &v in &consumed {
             scratch.check()?;
-            let ids = kills(&mut l.vals[v].iter());
+            // A region's close gives up every block allocated in it.
+            let blocks = in_region.get(&v).into_iter().flatten();
+            let ids = kills(&mut l.vals[v].iter().chain(blocks.flat_map(|&k| &l.vals[k])));
             scratch.allocation::<Id>(ids.len() + 1)?;
             consumes.insert(v, ids);
         }
@@ -772,8 +782,16 @@ impl Stale {
                     .chain(x.cased.iter().map(|(_, id)| id)),
             );
             set.extend(&x.arm);
-            checked.extend(x.hold.iter().flat_map(|(h, a)| [h, a]).chain(&x.walk));
+            checked.extend(
+                (x.hold.iter().chain(&x.through))
+                    .flat_map(|(h, a)| [h, a])
+                    .chain(&x.walk),
+            );
         }
+        // A view carrier's hold whose word lies in a place the caller keeps is
+        // checked at each exit.
+        let exits = carried::exits(sig, own, entry, l, &ctx.stores, &carried, scratch)?;
+        checked.extend(exits.iter().flat_map(|(h, a, _)| [h, a]));
         // A borrow's walk bit is taken from its place's when the borrow is made.
         let walked: Vec<Id> = checked
             .iter()
@@ -853,6 +871,13 @@ impl Stale {
                     .collect(),
                 arm: map(&x.arm),
                 walk: map(&x.walk),
+                through: x
+                    .through
+                    .iter()
+                    .filter_map(|(h, a)| {
+                        Some((*bits.get(h)?, bits.get(a).copied().unwrap_or(NONE)))
+                    })
+                    .collect(),
                 payload: x.payload.as_deref().map(map),
                 shared: x.shared,
             };
@@ -863,6 +888,7 @@ impl Stale {
                 && y.hold.is_empty()
                 && y.arm.is_empty()
                 && y.walk.is_empty()
+                && y.through.is_empty()
                 && y.payload.is_none()
                 && !y.shared;
             if !empty {
@@ -876,6 +902,12 @@ impl Stale {
                 .filter(|(_, ids)| !ids.is_empty())
                 .collect()
         };
+        st.exits = exits
+            .iter()
+            .filter_map(|&(h, a, dest)| {
+                Some((*bits.get(&h)?, bits.get(&a).copied().unwrap_or(NONE), dest))
+            })
+            .collect();
         st.consumes = keep(consumes);
         st.deads = keep(deads);
         st.begins = keep(begins);

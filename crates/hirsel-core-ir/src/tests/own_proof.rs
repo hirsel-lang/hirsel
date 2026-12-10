@@ -123,6 +123,11 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         own_affine::releasing_a_borrowed_counted_holder_is_a_forged_owner,
     ),
     (
+        "own_affine",
+        "an_installed_block_belongs_to_its_carrier",
+        own_affine::an_installed_block_belongs_to_its_carrier,
+    ),
+    (
         "own_ledger",
         "a_length_store_does_not_cover_a_dropped_element",
         own_ledger::a_length_store_does_not_cover_a_dropped_element,
@@ -236,6 +241,21 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         "own_stale",
         "a_pointer_into_a_freed_block_is_stale",
         own_stale::a_pointer_into_a_freed_block_is_stale,
+    ),
+    (
+        "own_stale",
+        "a_view_carrier_dies_with_its_block",
+        own_stale::a_view_carrier_dies_with_its_block,
+    ),
+    (
+        "own_stale",
+        "a_freed_block_does_not_leave_in_a_view",
+        own_stale::a_freed_block_does_not_leave_in_a_view,
+    ),
+    (
+        "own_stale",
+        "a_region_block_dies_with_its_region",
+        own_stale::a_region_block_dies_with_its_region,
     ),
     (
         "own_view",

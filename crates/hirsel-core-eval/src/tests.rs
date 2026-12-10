@@ -641,12 +641,20 @@ fn a_frame_slot_ends_with_its_activation() {
 /// Retiring a buffer must keep its address identity and all stale-pointer faults,
 /// including after another allocation. Native engines trust lifetime checking;
 /// these deliberately malformed runs test the evaluator's oracle itself, unchecked.
-/// wf refuses the double free.
+/// wf refuses each: the view carrier's word holds a borrow of the freed block.
 #[test]
 fn retired_blocks_keep_stale_read_write_and_free_faults() {
     for (operation, refused, expected) in [
-        ("  v8: u64 = read a1\n", None, "use of a freed block"),
-        ("  store a1, v0\n", None, "use of a freed block"),
+        (
+            "  v8: u64 = read a1\n",
+            Some("reads a word that may hold a stale borrow"),
+            "use of a freed block",
+        ),
+        (
+            "  store a1, v0\n",
+            Some("writes through a word that may hold a stale borrow"),
+            "use of a freed block",
+        ),
         (
             "  free v1 charge v0\n",
             Some("consumed where it may be consumed already"),

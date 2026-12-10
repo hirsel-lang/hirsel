@@ -46,6 +46,17 @@ pub(super) fn under(o: &Pl, p: &Pl) -> bool {
             .iter()
             .any(|&(k, ..)| matches!(k, 1 | 6 | 7))
 }
+/// `p` lies behind a `deref` of `t`: a write or drop of `p` goes through `t`'s
+/// pointer.
+pub(super) fn behind(p: &Pl, t: &Pl) -> bool {
+    p.root == t.root
+        && !t.cut
+        && p.steps.len() > t.steps.len()
+        && p.steps.starts_with(&t.steps)
+        && p.steps[t.steps.len()..]
+            .iter()
+            .any(|&(k, ..)| matches!(k, 6 | 7))
+}
 /// A write over `w` writes all of `p`.
 pub(super) fn over(w: &Pl, p: &Pl) -> bool {
     w.root == p.root && !w.cut && p.steps.starts_with(&w.steps)

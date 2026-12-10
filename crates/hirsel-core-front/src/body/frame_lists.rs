@@ -451,11 +451,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let fits_new = self.list_compare(CompareOp::Le, len, new_cap, n);
         self.require_invariant(fits_new, n);
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
-        let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
-        let (fill, commit) = (self.new_block(&[]), self.new_block(&[]));
-        self.list_branch(nonempty, fill, commit, n);
-        self.start(fill);
-        let commit_kind = match lent_block {
+        // The new storage is installed once, into a carrier of its own; the elements
+        // move into it, and then it moves whole into the header.
+        let new_c = self.new_slot(PlaceTy::Declared(carrier), n);
+        let kind = match lent_block {
             Some(block) => hirsel_core_ir::CarrierKind::Block {
                 block,
                 len,
@@ -467,15 +466,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 capacity: new_cap,
             },
         };
+        self.inst(Inst::Carrier { to: new_c, kind }, n);
+        let nonempty = self.list_compare(CompareOp::Ne, len, zero, n);
+        let (fill, commit) = (self.new_block(&[]), self.new_block(&[]));
+        self.list_branch(nonempty, fill, commit, n);
+        self.start(fill);
         if let Some(elem_place) = self.rep_at(f.item, n)?.stored() {
-            let new_c = self.new_slot(PlaceTy::Declared(carrier), n);
-            self.inst(
-                Inst::Carrier {
-                    to: new_c,
-                    kind: commit_kind,
-                },
-                n,
-            );
             let from = self.carrier_deref_index(header, carrier, zero, elem_place, n);
             let to = self.address(
                 AddressBase::Address(new_c),
@@ -495,13 +491,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         self.jump(commit, &[], n);
         self.start(commit);
-        self.inst(
-            Inst::Carrier {
-                to: header_addr,
-                kind: commit_kind,
-            },
-            n,
-        );
+        self.move_carrier(header_addr, new_c, n);
         self.jump(success, &[], n);
         // Local-only storage keeps its in-frame growth. The shared grow path
         // replaces lent storage and settles its original payer.
@@ -543,23 +533,23 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let fits_spill = self.list_compare(CompareOp::Le, len, new_cap, n);
         self.require_invariant(fits_spill, n);
         let spill_zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
+        let new_c = self.new_slot(PlaceTy::Declared(carrier), n);
+        self.inst(
+            Inst::Carrier {
+                to: new_c,
+                kind: hirsel_core_ir::CarrierKind::Block {
+                    block,
+                    len,
+                    capacity: new_cap,
+                },
+            },
+            n,
+        );
         let spill_nonempty = self.list_compare(CompareOp::Ne, len, spill_zero, n);
         let (spill_copy, spill_commit) = (self.new_block(&[]), self.new_block(&[]));
         self.list_branch(spill_nonempty, spill_copy, spill_commit, n);
         self.start(spill_copy);
         if let Some(elem_place) = self.rep_at(f.item, n)?.stored() {
-            let new_c = self.new_slot(PlaceTy::Declared(carrier), n);
-            self.inst(
-                Inst::Carrier {
-                    to: new_c,
-                    kind: hirsel_core_ir::CarrierKind::Block {
-                        block,
-                        len,
-                        capacity: new_cap,
-                    },
-                },
-                n,
-            );
             let from = self.carrier_deref_index(header, carrier, spill_zero, elem_place, n);
             let to = self.address(
                 AddressBase::Address(new_c),
@@ -579,20 +569,23 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         self.jump(spill_commit, &[], n);
         self.start(spill_commit);
-        self.inst(
-            Inst::Carrier {
-                to: header_addr,
-                kind: hirsel_core_ir::CarrierKind::Block {
-                    block,
-                    len,
-                    capacity: new_cap,
-                },
-            },
-            n,
-        );
+        self.move_carrier(header_addr, new_c, n);
         self.inst(Inst::FrameRefund { storage: f.bytes }, n);
         self.jump(success, &[], n);
         let _ = (frame, moved);
         Some(())
+    }
+
+    /// Move the carrier at `from`, its storage with it, over the one at `to`.
+    pub(super) fn move_carrier(&mut self, to: AddressId, from: AddressId, n: NodeId) {
+        self.inst(
+            Inst::Copy {
+                to,
+                from,
+                len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Move,
+            },
+            n,
+        );
     }
 }

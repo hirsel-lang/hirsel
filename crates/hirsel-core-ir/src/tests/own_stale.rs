@@ -594,3 +594,158 @@ b1(v4: ptr p0):
         Ok(())
     );
 }
+
+const SPAN: &str = r#"core v1
+type t0 = scoped "Span" { data: view seq u64 }
+inst n0 = core@1/m/probe [] []
+"#;
+
+/// Bug (R1): a carrier install tied nothing to the block, so a view of a freed
+/// block was read and written. The body is the evaluator's
+/// `retired_blocks_keep_stale_read_write_and_free_faults`, which runs it unchecked
+/// to `use of a freed block`.
+#[test]
+pub(super) fn a_view_carrier_dies_with_its_block() {
+    let body = |order: &str| {
+        format!(
+            "{SPAN}sig g0 = () -> ()
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  addr a0 = s0 : t0
+  addr a1 = a0 field 0 deref index v5 : u64
+b0:
+  live s0
+  v0: u64 = const 8
+  v5: u64 = const 0
+  v1: ptr(storage seq u64), v2: u64 = alloc for seq u64 capacity v0 align 8 charge v0
+  v6: ptr(storage seq u64) = const 0x0
+  v7: bool = ne v1, v6
+  branch v7, b1, b2
+b1:
+  address a0
+  carrier a0 block v1, v0, v0
+  address a1
+  store a1, v0
+{order}  dead s0
+  return
+b2:
+  dead s0
+  return
+}}
+"
+        )
+    };
+    let (free, again) = (
+        "  free v1 charge v0\n",
+        "  v3: ptr(storage seq u64), v4: u64 = alloc for seq u64 capacity v0 align 8 charge v0\n",
+    );
+    let other = "  free v3 charge v0\n";
+    for operation in ["  v8: u64 = read a1\n", "  store a1, v0\n"] {
+        assert_eq!(
+            refusal(
+                "freed_view",
+                &body(&format!("{free}{again}{operation}{other}"))
+            ),
+            Err((RefusalKind::StaleBorrow, Some(1))),
+            "{operation}"
+        );
+        assert_eq!(
+            refusal(
+                "live_view",
+                &body(&format!("{again}{operation}{free}{other}"))
+            ),
+            Ok(()),
+            "{operation}"
+        );
+    }
+}
+
+/// Bug (R1): a view of a body's own block could be handed to the caller and the
+/// block then freed; the caller's place reaches a freed block.
+#[test]
+pub(super) fn a_freed_block_does_not_leave_in_a_view() {
+    let body = |free: &str| {
+        format!(
+            "{SPAN}sig g0 = (&mut t0) -> ()
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  addr a0 = s0 : t0
+  addr a1 = v0 : t0
+b0(v0: ptr(place t0)):
+  live s0
+  v1: u64 = const 8
+  v2: ptr(storage seq u64), v3: u64 = alloc for seq u64 capacity v1 align 8 charge v1
+  v4: ptr(storage seq u64) = const 0x0
+  v5: bool = ne v2, v4
+  branch v5, b1, b2
+b1:
+  address a0
+  carrier a0 block v2, v1, v1
+  address a1
+  copy a1, a0, whole
+{free}  dead s0
+  return
+b2:
+  dead s0
+  return
+}}
+"
+        )
+    };
+    assert_eq!(
+        refusal("freed_out", &body("  free v2 charge v1\n")),
+        Err((RefusalKind::StaleBorrow, Some(1)))
+    );
+    assert_eq!(refusal("leaked_out", &body("")), Ok(()));
+}
+
+/// Bug (R1): a block allocated in a region dies with the region's close; a view
+/// carrier filled from it is not read after.
+#[test]
+pub(super) fn a_region_block_dies_with_its_region() {
+    let body = |order: &str| {
+        format!(
+            r#"core v1
+type t0 = scoped "Blob" {{ data: view seq u8 }}
+inst n0 = core@1/m/probe [] []
+sig g0 = () -> (u8)
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  addr a0 = s0 : t0
+  addr a1 = a0 field 0 deref byte v5 : u8
+b0:
+  live s0
+  v0: u64 = const 8
+  v5: u64 = const 0
+  v2: ptr(token region) = region_open
+  v1: ptr(storage seq u8), v3: u64, v4: u64 = alloc region v0 align 8 charge v0 in v2
+  v6: ptr(storage seq u8) = const 0x0
+  v7: bool = ne v1, v6
+  branch v7, b1, b2
+b1:
+  address a0
+  carrier a0 block v1, v0, v0
+  address a1
+  v9: u8 = const 1
+  store a1, v9
+{order}  dead s0
+  return v8
+b2:
+  region_close v2
+  dead s0
+  v10: u8 = const 0
+  return v10
+}}
+"#
+        )
+    };
+    let (close, read) = ("  region_close v2\n", "  v8: u8 = read a1\n");
+    assert_eq!(
+        refusal("closed_region", &body(&format!("{close}{read}"))),
+        Err((RefusalKind::StaleBorrow, Some(1)))
+    );
+    assert_eq!(
+        refusal("open_region", &body(&format!("{read}{close}"))),
+        Ok(())
+    );
+}

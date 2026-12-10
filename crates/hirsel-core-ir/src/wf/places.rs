@@ -50,6 +50,9 @@ pub(super) struct Walked {
     pub(super) at: At,
     pub(super) readonly: bool,
     pub(super) counted: Vec<Option<TypeId>>,
+    /// The walk passed a `View` field or a locator's bytes: what lies there is
+    /// borrowed, never owned by the place.
+    pub(super) view: bool,
 }
 
 fn held(m: &Module, t: TypeId) -> At {
@@ -138,18 +141,27 @@ pub(super) fn is_u64_handle(h: hirsel_core_layout::Handle) -> bool {
 /// A place of a one-field own or scoped record is that field's place: the same
 /// bytes, read and dropped the same way (`Box[T]` over a `box T` field,
 /// `List[T]` over a `seq T`).
-pub(super) fn unwrap(m: &Module, mut at: At) -> At {
+pub(super) fn unwrap(m: &Module, at: At) -> At {
+    unwrap_view(m, at).0
+}
+
+/// [`unwrap`], and whether a field it stripped is a `View`.
+pub(super) fn unwrap_view(m: &Module, mut at: At) -> (At, bool) {
+    let mut view = false;
     for _ in 0..=m.types.len() {
         let At::Declared(t) = at else { break };
         match m.types.get(t.index()) {
             Some(r) if matches!(r.repr, Repr::Own | Repr::Scoped) => match &r.body {
-                RowBody::Record(fields) if fields.len() == 1 => at = field_at(m, &fields[0].ty),
+                RowBody::Record(fields) if fields.len() == 1 => {
+                    view |= matches!(fields[0].ty, FieldTy::View(_));
+                    at = field_at(m, &fields[0].ty);
+                }
                 _ => break,
             },
             _ => break,
         }
     }
-    at
+    (at, view)
 }
 
 /// Whether a place the walk reached may be used as `ty`: the same place after
@@ -309,11 +321,13 @@ pub(super) fn address(
         mut at,
         mut readonly,
         mut counted,
+        mut view,
     } = match a.base {
         AddressBase::Slot(s) => Walked {
             at: stated(m, b.slots[s.index()]),
             readonly: false,
             counted: Vec::new(),
+            view: false,
         },
         AddressBase::Address(x) => ats[x.index()].clone(),
         AddressBase::Value(v) => {
@@ -330,6 +344,7 @@ pub(super) fn address(
                 at,
                 readonly,
                 counted: Vec::new(),
+                view: false,
             }
         }
     };
@@ -507,6 +522,7 @@ pub(super) fn address(
                         .and_then(|r| r.fields(None))
                         .and_then(|fs| fs.get(f as usize))
                         .ok_or_else(|| format!("a{i}: t{} has no such field", t.0))?;
+                    view |= matches!(field.ty, FieldTy::View(_));
                     field_at(m, &field.ty)
                 }
                 At::Storage(FieldTy::Columns(row)) => {
@@ -553,7 +569,10 @@ pub(super) fn address(
                     | FieldTy::SeqSpan(_)
                     | FieldTy::IndexedSpan(_),
                 ) => match f {
-                    0 => At::Field(FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8)))),
+                    0 => {
+                        view = true;
+                        At::Field(FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8))))
+                    }
                     1 => At::Value(Ty::Scalar(Scalar::U64)),
                     _ => return Err(format!("a{i}: locator has only fields 0 and 1")),
                 },
@@ -579,6 +598,7 @@ pub(super) fn address(
                     .and_then(|r| r.fields(Some(case)))
                     .and_then(|fs| fs.get(f as usize))
                     .ok_or_else(|| format!("a{i}: t{} has no such field", t.0))?;
+                view |= matches!(field.ty, FieldTy::View(_));
                 field_at(m, &field.ty)
             }
         };
@@ -587,6 +607,7 @@ pub(super) fn address(
         at,
         readonly,
         counted,
+        view,
     });
     Ok(())
 }

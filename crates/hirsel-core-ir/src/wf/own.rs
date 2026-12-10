@@ -49,6 +49,9 @@
 //! A join place has a bit of its own, which each edge sets from the place it binds
 //! the join to: a drop or a copy through a join reads that bit, not the bits of the
 //! places the join names on other paths.
+//!
+//! A `carrier .. block` install is an ownership act ([`acts`]): an owning carrier
+//! consumes an owned block; a view carrier uses it, and its words borrow it ([`stale`]).
 
 mod acts;
 mod drops;
@@ -546,7 +549,7 @@ pub(super) fn prepare<'a>(
     modes::keeps(m, sig, b, &n, &modes, entry.len(), scratch)?;
     // The one loan check: every call's `mut` places against its other arguments
     // in the loan view, whose bytes go back before the flow is built.
-    let stale = stale::wanted(m, b, &views);
+    let stale = stale::wanted(m, b, &views, &modes);
     let l = if b.calls.is_empty() && !stale {
         None
     } else {
@@ -988,7 +991,7 @@ pub(super) fn prepare<'a>(
     own.consumed = width;
     width += own.modes.owned;
     if let Some(l) = l.filter(|_| stale) {
-        own.stale = stale::Stale::new(m, &own, &l, scratch)?;
+        own.stale = stale::Stale::new(m, sig, &own, &l, scratch)?;
         own.stale.at = width;
         width += own.stale.width;
     }

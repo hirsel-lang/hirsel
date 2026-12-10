@@ -26,6 +26,20 @@ impl Own<'_> {
                 )
             })
         };
+        // A hold is set and armed: its word may still hold a stale borrow.
+        let fresh = |now: &[u8], holds: &[(u32, u32)]| {
+            holds.iter().all(|&(h, a)| {
+                now[at + h as usize] == 0 || (a != NONE && now[at + a as usize] == 0)
+            })
+        };
+        let behind = |now: &[u8], a: AddressId, x: &At<u32>| {
+            refuse(fresh(now, &x.through), Kind::StaleBorrow, || {
+                format!(
+                    "a{}: writes through a word that may hold a stale borrow",
+                    a.0
+                )
+            })
+        };
         let unique = |now: &[u8], nodes: Option<&[u32]>, what: &dyn Fn() -> String| {
             let one = nodes.is_none_or(|n| n.iter().any(|&b| now[at + b as usize] == 0));
             refuse(one, Kind::SharedPayloadWrite, || {
@@ -38,10 +52,7 @@ impl Own<'_> {
         match *act {
             Act::Use(a) => {
                 if check && let Some(x) = s.addrs.get(&a.index()) {
-                    let fresh = x.hold.iter().all(|&(h, a)| {
-                        now[at + h as usize] == 0 || (a != NONE && now[at + a as usize] == 0)
-                    });
-                    refuse(fresh, Kind::StaleBorrow, || {
+                    refuse(fresh(now, &x.hold), Kind::StaleBorrow, || {
                         format!("a{}: reads a word that may hold a stale borrow", a.0)
                     })?;
                     walked(now, a, x)?;
@@ -51,6 +62,7 @@ impl Own<'_> {
                 if let Some(x) = s.addrs.get(&a.index()) {
                     if check {
                         walked(now, a, x)?;
+                        behind(now, a, x)?;
                         unique(now, x.payload.as_deref(), &|| format!("a{}", a.0))?;
                     }
                     set(now, &x.full, 1);
@@ -62,6 +74,7 @@ impl Own<'_> {
                         refuse(!x.shared, Kind::WriteThroughShared, || {
                             format!("a{}: writes through a borrow of a view parameter", a.0)
                         })?;
+                        behind(now, a, x)?;
                         unique(now, x.payload.as_deref(), &|| format!("a{}", a.0))?;
                     }
                     set(now, &x.clear, 0);
@@ -112,5 +125,19 @@ impl Own<'_> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// At an exit: no view carrier word the caller keeps may hold a stale borrow.
+    /// A failing exit leaves the `dest` unread, so only on a return is it checked.
+    pub(in crate::wf) fn stale_exit(&self, now: &[u8], returns: bool) -> Result<(), Refusal> {
+        let s = &self.stale;
+        let held = s.exits.iter().any(|&(h, a, dest)| {
+            (returns || !dest)
+                && now[s.at + h as usize] != 0
+                && (a == NONE || now[s.at + a as usize] != 0)
+        });
+        refuse(!held, Kind::StaleBorrow, || {
+            "leaves a view of a block given up in a place the caller keeps".to_owned()
+        })
     }
 }

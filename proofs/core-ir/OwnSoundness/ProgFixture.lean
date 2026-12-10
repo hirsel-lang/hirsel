@@ -2626,6 +2626,165 @@ set_option maxRecDepth 100000 in
 theorem «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken».accepted : Accepted «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken» :=
   ⟨«releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken».start, by decide +kernel⟩
 
+/-- `an_installed_block_belongs_to_its_carrier/freed_installed`: refused at `b1`, faulting [.doubleConsume]. -/
+def «an_installed_block_belongs_to_its_carrier».«freed_installed» : Prog where
+  slots := 2
+  roots := 2
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨0, [(0, 0, 0), (2, 0, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 1, .write 0], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.drop 0], none, true⟩,
+      ⟨[.dead 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.dead 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1]
+  nulls := [3]
+
+/-- `solve`'s block start states. -/
+def «an_installed_block_belongs_to_its_carrier».«freed_installed».start : Nat → Option AState := table «an_installed_block_belongs_to_its_carrier».«freed_installed» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «an_installed_block_belongs_to_its_carrier».«freed_installed».refused : refuses «an_installed_block_belongs_to_its_carrier».«freed_installed» «an_installed_block_belongs_to_its_carrier».«freed_installed».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «an_installed_block_belongs_to_its_carrier».«freed_installed».rejected : ¬ Accepted «an_installed_block_belongs_to_its_carrier».«freed_installed» :=
+  rejected_of_faults (ks := [.doubleConsume]) (fuel := 40) (by decide +kernel)
+
+/-- `an_installed_block_belongs_to_its_carrier/installed_twice`: refused at `b1`, faulting [.doubleConsume]. -/
+def «an_installed_block_belongs_to_its_carrier».«installed_twice» : Prog where
+  slots := 2
+  roots := 2
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨0, [(0, 0, 0), (2, 0, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩, ⟨1, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none,
+    .pair ⟨1, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 1, .write 0], none, false⟩,
+      ⟨[.consume 1, .write 1], none, false⟩,
+      ⟨[.drop 0], none, true⟩,
+      ⟨[.drop 1], none, true⟩,
+      ⟨[.dead 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.dead 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1]
+  nulls := [3]
+
+/-- `solve`'s block start states. -/
+def «an_installed_block_belongs_to_its_carrier».«installed_twice».start : Nat → Option AState := table «an_installed_block_belongs_to_its_carrier».«installed_twice» [
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «an_installed_block_belongs_to_its_carrier».«installed_twice».refused : refuses «an_installed_block_belongs_to_its_carrier».«installed_twice» «an_installed_block_belongs_to_its_carrier».«installed_twice».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «an_installed_block_belongs_to_its_carrier».«installed_twice».rejected : ¬ Accepted «an_installed_block_belongs_to_its_carrier».«installed_twice» :=
+  rejected_of_faults (ks := [.doubleConsume]) (fuel := 40) (by decide +kernel)
+
+/-- `an_installed_block_belongs_to_its_carrier/installed_once`: accepted. -/
+def «an_installed_block_belongs_to_its_carrier».«installed_once» : Prog where
+  slots := 2
+  roots := 2
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨0, [(0, 0, 0), (2, 0, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 1, .write 0], none, false⟩,
+      ⟨[.drop 0], none, true⟩,
+      ⟨[.dead 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.dead 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1]
+  nulls := [3]
+
+/-- `solve`'s block start states. -/
+def «an_installed_block_belongs_to_its_carrier».«installed_once».start : Nat → Option AState := table «an_installed_block_belongs_to_its_carrier».«installed_once» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «an_installed_block_belongs_to_its_carrier».«installed_once».accepted : Accepted «an_installed_block_belongs_to_its_carrier».«installed_once» :=
+  ⟨«an_installed_block_belongs_to_its_carrier».«installed_once».start, by decide +kernel⟩
+
 /-- `a_push_needs_a_proof_of_room/push_at_cap`: refused at `b1`, faulting [.deadElement]. -/
 def «a_push_needs_a_proof_of_room».«push_at_cap» : Prog where
   slots := 0
@@ -3096,7 +3255,7 @@ def «an_install_with_live_elements_is_refused».«install_len_4» : Prog where
     ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
     ⟨[
       ⟨[.drop 0, .sealed], none, true⟩,
-      ⟨[.write 0, .sealed, .guard false], none, false⟩,
+      ⟨[.consume 3, .write 0, .sealed, .guard false], none, false⟩,
     ], .other [.sealed] []⟩,
     ⟨[
     ], .other [.sealed] []⟩,
@@ -3145,7 +3304,7 @@ def «an_install_with_live_elements_is_refused».«install_len_0» : Prog where
     ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
     ⟨[
       ⟨[.drop 0, .sealed], none, true⟩,
-      ⟨[.write 0, .sealed, .guard true], none, false⟩,
+      ⟨[.consume 3, .write 0, .sealed, .guard true], none, false⟩,
     ], .other [.sealed] []⟩,
     ⟨[
     ], .other [.sealed] []⟩,
@@ -5438,6 +5597,202 @@ set_option maxRecDepth 100000 in
 theorem «a_pointer_into_a_freed_block_is_stale».«given_live».accepted : Accepted «a_pointer_into_a_freed_block_is_stale».«given_live» :=
   ⟨«a_pointer_into_a_freed_block_is_stale».«given_live».start, by decide +kernel⟩
 
+/-- `a_view_carrier_dies_with_its_block/live_view`: accepted. -/
+def «a_view_carrier_dies_with_its_block».«live_view» : Prog where
+  slots := 1
+  roots := 1
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 3 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.write 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.define 3], none, false⟩,
+      ⟨[.use 1, .use 3], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.consume 3], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1, 3]
+  nulls := [6]
+
+/-- `solve`'s block start states. -/
+def «a_view_carrier_dies_with_its_block».«live_view».start : Nat → Option AState := table «a_view_carrier_dies_with_its_block».«live_view» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_view_carrier_dies_with_its_block».«live_view».accepted : Accepted «a_view_carrier_dies_with_its_block».«live_view» :=
+  ⟨«a_view_carrier_dies_with_its_block».«live_view».start, by decide +kernel⟩
+
+/-- `a_view_carrier_dies_with_its_block/live_view_2`: accepted. -/
+def «a_view_carrier_dies_with_its_block».«live_view_2» : Prog where
+  slots := 1
+  roots := 1
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 3 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.write 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.define 3], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.consume 3], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1, 3]
+  nulls := [6]
+
+/-- `solve`'s block start states. -/
+def «a_view_carrier_dies_with_its_block».«live_view_2».start : Nat → Option AState := table «a_view_carrier_dies_with_its_block».«live_view_2» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_view_carrier_dies_with_its_block».«live_view_2».accepted : Accepted «a_view_carrier_dies_with_its_block».«live_view_2» :=
+  ⟨«a_view_carrier_dies_with_its_block».«live_view_2».start, by decide +kernel⟩
+
+/-- `a_freed_block_does_not_leave_in_a_view/leaked_out`: accepted. -/
+def «a_freed_block_does_not_leave_in_a_view».«leaked_out» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 1 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 2], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.write 0], none, false⟩,
+      ⟨[.use 0, .write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [2]
+  nulls := [4]
+
+/-- `solve`'s block start states. -/
+def «a_freed_block_does_not_leave_in_a_view».«leaked_out».start : Nat → Option AState := table «a_freed_block_does_not_leave_in_a_view».«leaked_out» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_freed_block_does_not_leave_in_a_view».«leaked_out».accepted : Accepted «a_freed_block_does_not_leave_in_a_view».«leaked_out» :=
+  ⟨«a_freed_block_does_not_leave_in_a_view».«leaked_out».start, by decide +kernel⟩
+
+/-- `a_region_block_dies_with_its_region/open_region`: accepted. -/
+def «a_region_block_dies_with_its_region».«open_region» : Prog where
+  slots := 1
+  roots := 1
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 3 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 2], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.write 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.use 1, .use 3], none, false⟩,
+      ⟨[.consume 2], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.consume 2], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1, 2]
+  nulls := [6]
+
+/-- `solve`'s block start states. -/
+def «a_region_block_dies_with_its_region».«open_region».start : Nat → Option AState := table «a_region_block_dies_with_its_region».«open_region» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_region_block_dies_with_its_region».«open_region».accepted : Accepted «a_region_block_dies_with_its_region».«open_region» :=
+  ⟨«a_region_block_dies_with_its_region».«open_region».start, by decide +kernel⟩
+
 /-- `ownership_refuses_to_drop_a_copy_of_a_view_payload/view_payload_copy`: refused at `b1`: a view-derived place's drop. -/
 def «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy» : Prog where
   slots := 2
@@ -6071,6 +6426,10 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `a_pointer_read_from_a_view_is_not_written_through/view_write`: refused by a check the model does not have: b0: a1: writes through a borrow of a view parameter
 * `a_lent_copy_of_a_given_up_box_is_stale/freed_source`: refused by a check the model does not have: b0: a3: reads a word that may hold a stale borrow
 * `a_walk_through_a_borrow_to_a_dropped_field_is_refused/dropped_field`: refused by a check the model does not have: b0: a3: reaches through a borrow a place that may be dropped
+* `a_view_carrier_dies_with_its_block/freed_view`: refused by a check the model does not have: b1: a1: reads a word that may hold a stale borrow
+* `a_view_carrier_dies_with_its_block/freed_view_2`: refused by a check the model does not have: b1: a1: writes through a word that may hold a stale borrow
+* `a_freed_block_does_not_leave_in_a_view/freed_out`: refused by a check the model does not have: b1: leaves a view of a block given up in a place the caller keeps
+* `a_region_block_dies_with_its_region/closed_region`: refused by a check the model does not have: b1: a1: reads a word that may hold a stale borrow
 * `mutable_call_compares_byte_windows_of_one_record/apart`: names byte windows; the model's places overlap by prefix only
 * `mutable_call_compares_byte_windows_of_one_record/shared`: refused before the analysis has tables: v2: a mut place overlaps argument 1
 * `mutable_call_compares_byte_windows_of_one_record/shared_2`: refused before the analysis has tables: v2: a mut place overlaps argument 1
@@ -6219,6 +6578,11 @@ theorem verdicts :
     refuses «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed» «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed».start 0 = true ∧
     ¬ Accepted «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed» ∧
     Accepted «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken» ∧
+    refuses «an_installed_block_belongs_to_its_carrier».«freed_installed» «an_installed_block_belongs_to_its_carrier».«freed_installed».start 1 = true ∧
+    ¬ Accepted «an_installed_block_belongs_to_its_carrier».«freed_installed» ∧
+    refuses «an_installed_block_belongs_to_its_carrier».«installed_twice» «an_installed_block_belongs_to_its_carrier».«installed_twice».start 1 = true ∧
+    ¬ Accepted «an_installed_block_belongs_to_its_carrier».«installed_twice» ∧
+    Accepted «an_installed_block_belongs_to_its_carrier».«installed_once» ∧
     refuses «a_push_needs_a_proof_of_room».«push_at_cap» «a_push_needs_a_proof_of_room».«push_at_cap».start 1 = true ∧
     ¬ Accepted «a_push_needs_a_proof_of_room».«push_at_cap» ∧
     Accepted «a_push_needs_a_proof_of_room».«push_below_cap» ∧
@@ -6289,6 +6653,10 @@ theorem verdicts :
     refuses «a_pointer_into_a_freed_block_is_stale».«given_block» «a_pointer_into_a_freed_block_is_stale».«given_block».start 1 = true ∧
     ¬ Accepted «a_pointer_into_a_freed_block_is_stale».«given_block» ∧
     Accepted «a_pointer_into_a_freed_block_is_stale».«given_live» ∧
+    Accepted «a_view_carrier_dies_with_its_block».«live_view» ∧
+    Accepted «a_view_carrier_dies_with_its_block».«live_view_2» ∧
+    Accepted «a_freed_block_does_not_leave_in_a_view».«leaked_out» ∧
+    Accepted «a_region_block_dies_with_its_region».«open_region» ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy».start 1 = true ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2».start 2 = true ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».start 1 = true ∧
@@ -6373,6 +6741,11 @@ theorem verdicts :
     «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed».refused,
     «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_borrowed».rejected,
     «releasing_a_borrowed_counted_holder_is_a_forged_owner».«release_taken».accepted,
+    «an_installed_block_belongs_to_its_carrier».«freed_installed».refused,
+    «an_installed_block_belongs_to_its_carrier».«freed_installed».rejected,
+    «an_installed_block_belongs_to_its_carrier».«installed_twice».refused,
+    «an_installed_block_belongs_to_its_carrier».«installed_twice».rejected,
+    «an_installed_block_belongs_to_its_carrier».«installed_once».accepted,
     «a_push_needs_a_proof_of_room».«push_at_cap».refused,
     «a_push_needs_a_proof_of_room».«push_at_cap».rejected,
     «a_push_needs_a_proof_of_room».«push_below_cap».accepted,
@@ -6443,6 +6816,10 @@ theorem verdicts :
     «a_pointer_into_a_freed_block_is_stale».«given_block».refused,
     «a_pointer_into_a_freed_block_is_stale».«given_block».rejected,
     «a_pointer_into_a_freed_block_is_stale».«given_live».accepted,
+    «a_view_carrier_dies_with_its_block».«live_view».accepted,
+    «a_view_carrier_dies_with_its_block».«live_view_2».accepted,
+    «a_freed_block_does_not_leave_in_a_view».«leaked_out».accepted,
+    «a_region_block_dies_with_its_region».«open_region».accepted,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy».refused,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2».refused,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».refused,

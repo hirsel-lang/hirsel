@@ -11,7 +11,10 @@
 //!
 //! Each `Owned` value gets one state bit: whether it may be consumed. A store into a
 //! holder word, a `free`, `release` or region `close`, an `own` argument or result,
-//! and a block-edge argument consume it; any other use of a consumed value is
+//! an install into an owning carrier (a `carrier .. block` into a `seq`, `columns`
+//! or `map` reached through no `View` field), and a block-edge argument consume it.
+//! An install into a view carrier consumes nothing: the carrier's data word borrows
+//! the block (`stale`). Any other use of a consumed value is
 //! `UseAfterConsume`, a second consume `DoubleConsume`. A holder word stored, or an
 //! `own` slot filled, from a value that owns nothing is `ForgedOwner`. Leaks are
 //! allowed: nothing requires an `Owned` value to be consumed before an exit.
@@ -21,7 +24,7 @@
 //! `BorrowEscape`.
 
 use super::*;
-use crate::wf::places::{At, Walked};
+use crate::wf::places::{At, Walked, unwrap_view};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::wf) enum Mode {
@@ -52,11 +55,18 @@ pub(in crate::wf) struct Modes {
     /// holder word or a row with a drop recipe). A `move` of bytes that own nothing
     /// leaves nothing behind to drop; it is a plain copy.
     pub(in crate::wf) owning: Vec<bool>,
+    /// Per address a `carrier .. block` fills: whether the carrier owns its storage,
+    /// reached through no `View` field or locator.
+    pub(in crate::wf) owns_storage: Vec<bool>,
 }
 
 impl Modes {
     pub(in crate::wf) fn owned(&self, v: ValueId) -> bool {
         self.mode[v.index()] == Mode::Owned
+    }
+    /// Whether installing `block` into the carrier at `to` gives the block up to it.
+    pub(in crate::wf) fn installs(&self, to: AddressId, block: ValueId) -> bool {
+        self.owned(block) && self.owns_storage.get(to.index()).copied().unwrap_or(false)
     }
 }
 
@@ -221,8 +231,25 @@ pub(in crate::wf) fn modes(
             .and_then(|k| csig.params.get(k + skip))
             .is_some_and(|p| matches!(p, Param::Own(_)))
     };
+    let mut owns_storage = Vec::new();
+    scratch.reserve(&mut owns_storage, b.addresses.len())?;
+    owns_storage.resize(b.addresses.len(), false);
+    for i in &b.insts {
+        if let Inst::Carrier {
+            to,
+            kind: CarrierKind::Block { .. },
+        } = *i
+            && let Some(w) = ats.get(to.index())
+        {
+            owns_storage[to.index()] = !w.view && !unwrap_view(m, w.at.clone()).1;
+        }
+    }
     let gives_up = b.insts.iter().any(|i| match *i {
         Inst::Free { .. } | Inst::RegionClose { .. } | Inst::Release { .. } => true,
+        Inst::Carrier {
+            to,
+            kind: CarrierKind::Block { block, .. },
+        } => mode[block.index()] == Mode::Owned && owns_storage[to.index()],
         Inst::Store { address, value } => store_takes(b, &holder, &mode, address, value),
         Inst::Call { call } => {
             let site = &b.calls[call.index()];
@@ -265,6 +292,7 @@ pub(in crate::wf) fn modes(
         holder,
         gives_up,
         owning,
+        owns_storage,
     })
 }
 
