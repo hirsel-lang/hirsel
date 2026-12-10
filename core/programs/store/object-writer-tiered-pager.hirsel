@@ -4,13 +4,14 @@ pub fn start_tiered_pager(
     opened: u64,
     take authority: pager.TieredPagerSource,
     home: pager.PackHome,
+    take locate: Option[Arc[pages.TieredReadInventory]],
     funding: pager.TieredPagerFunding,
 ) -> Result[(Sender[pager.TieredPagerMessage], Task[()]), types.Failure] {
     let pager.TieredPagerLink(
         requests: take requests,
         worker: take worker,
         ..,
-    ) = start_tiered_pager_link(tasks, owner, opened, take authority, home, funding)?
+    ) = start_tiered_pager_link(tasks, owner, opened, take authority, home, take locate, funding)?
     Ok((take requests, take worker))
 }
 
@@ -20,6 +21,7 @@ pub fn start_tiered_pager_link(
     opened: u64,
     take authority: pager.TieredPagerSource,
     home: pager.PackHome,
+    take locate: Option[Arc[pages.TieredReadInventory]],
     funding: pager.TieredPagerFunding,
 ) -> Result[pager.TieredPagerLink, types.Failure] {
     let Some(shared) = int.checked_sub(funding.cache_bytes, funding.writer_pin_bytes) else {
@@ -63,6 +65,7 @@ pub fn start_tiered_pager_link(
         opened: opened,
         authority: take authority,
         home: clone(home),
+        locate: take locate,
         inbox: take incoming,
         writer: take writer_slot,
         notices: take notify,
@@ -90,6 +93,7 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
         opened: opened,
         authority: take authority,
         home: take home,
+        locate: take locate,
         inbox: take incoming,
         writer: take writer,
         notices: take notify,
@@ -108,7 +112,7 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
         },
     }
     let mut private_cache = pager.new_tiered_cache(shared)
-    let mut warm = tiered_warm_run(input, take place)
+    let mut warm = tiered_warm_run(input, take place, take locate)
     if warm.active {
         pager.tiered_warm_enable(mut private_cache)
     }
@@ -240,6 +244,8 @@ fn tiered_pager_handle(
 type TieredWarmRun {
     // The Place-prefix opener: the warm hint and the capture witness read there.
     place: Option[s3.Opener],
+    // The open's LOCATE inventory, held until the hint is resolved (D-37).
+    locate: Option[Arc[pages.TieredReadInventory]],
     active: bool,
     asked: bool,
     rows: List[pager.WarmPack],
@@ -249,8 +255,13 @@ type TieredWarmRun {
     waiters: List[Sender[pager.Warmup]]
 }
 
-// Only a Bucket pager with an NVMe tier and a budget warms up.
-fn tiered_warm_run(input: pager.TieredPagerInput, take place: Option[s3.Opener]) -> TieredWarmRun {
+// Only a Bucket pager with an NVMe tier, a budget and the open's LOCATE
+// inventory warms up: a hint row is followed only where LOCATE names it.
+fn tiered_warm_run(
+    input: pager.TieredPagerInput,
+    take place: Option[s3.Opener],
+    take locate: Option[Arc[pages.TieredReadInventory]],
+) -> TieredWarmRun {
     let budget = match input {
         PagerObjects(
             _,
@@ -259,9 +270,11 @@ fn tiered_warm_run(input: pager.TieredPagerInput, take place: Option[s3.Opener])
         ) => order.min(index.cache.warmup_budget_bytes, index.cache.capacity_bytes),
         _ => 0u64,
     }
+    let active = budget != 0 && option.is_some(locate)
     TieredWarmRun(
         place: take place,
-        active: budget != 0,
+        locate: take locate,
+        active: active,
         asked: false,
         rows: list.new(),
         next: 0,
@@ -273,6 +286,7 @@ fn tiered_warm_run(input: pager.TieredPagerInput, take place: Option[s3.Opener])
 
 fn tiered_warm_end(mut warm: TieredWarmRun) {
     warm.active = false
+    warm.locate = None
     warm.rows = list.new()
     for take waiter in replace(mut warm.waiters, list.new()) {
         // try_send-drop-ok: each waiter is await_warmup's fresh cap-1 reply; failure means it gave up
@@ -298,12 +312,26 @@ fn tiered_warm_step(
                     Some(at_place) => tiered_warm_hint(at_place, deadline),
                     None => Ok(None),
                 }
+                // The inventory is released before the first fetch.
+                let locate = replace(mut warm.locate, None)
                 match take hint {
-                    Ok(Some(take rows)) => {
-                        for row in rows {
-                            pager.tiered_warm_seed(mut private_cache, row)
+                    Ok(Some(take candidates)) => {
+                        let resolved = match locate {
+                            Some(inventory) => pager.tiered_warm_resolve(inventory, candidates),
+                            None => Ok(list.new()),
                         }
-                        warm.rows = take rows
+                        match take resolved {
+                            Ok(take rows) => {
+                                for row in rows {
+                                    pager.tiered_warm_seed(mut private_cache, row)
+                                }
+                                warm.rows = take rows
+                            },
+                            Error(_) => {
+                                pager.tiered_warm_mute(mut private_cache)
+                                tiered_warm_end(mut warm)
+                            },
+                        }
                     },
                     Ok(None) => tiered_warm_end(mut warm),
                     Error(()) => {
@@ -324,10 +352,11 @@ fn tiered_warm_step(
                     warm.report.skipped += 1
                 },
                 Some(mut local) => {
+                    let named = pages.pack_history_ref(item)
                     if item.len == 0
                         || item.len > warm.left
-                        || !pager.pack_cache_fits(local, item)
-                        || pager.pack_cache_holds_pack(local, item) {
+                        || !pager.pack_cache_fits(local, named)
+                        || pager.pack_cache_holds_pack(local, named) {
                         warm.report.skipped += 1
                         return
                     }
@@ -362,9 +391,10 @@ fn tiered_warm_step(
 fn tiered_warm_pack(
     reach: pager.PackReach,
     mut index: pager.PackCacheIndex,
-    item: pages.HistoryRef,
+    pack: pages.PackRef,
     deadline: u64,
 ) -> Result[bool, ()] waits {
+    let item = pages.pack_history_ref(pack)
     let count = pager.tiered_tile_count(item.len)
     let Ok(
         take buffer,
@@ -387,7 +417,7 @@ fn tiered_warm_pack(
         } else {
             let fetched = history.read_tiered_bucket_window(
                 reach,
-                pages.own_pack_ref(reach.own, item),
+                pack,
                 pager.TieredRange(lo: lo, hi: hi),
                 deadline,
             )
@@ -412,7 +442,7 @@ fn tiered_warm_pack(
 fn tiered_warm_hint(
     client: s3.Opener,
     deadline: u64,
-) -> Result[Option[List[pager.WarmPack]], ()] waits {
+) -> Result[Option[List[pager.WarmCandidate]], ()] waits {
     let prepared = manifest.disk_allocation(
         fn() -> Result[s3.GetRange, types.Failure] {
             Ok(s3.GetRange(
@@ -795,11 +825,7 @@ fn tiered_pager_frame_with_pack(
         },
         PagerObjects(reach, op_ms, mut cache) => {
             let item = option.unwrap(demand.object)
-            pager.tiered_warm_note(
-                mut private_cache,
-                pages.pack_history_ref(item),
-                demand.inventory.class,
-            )
+            pager.tiered_warm_note(mut private_cache, item, demand.inventory.class)
             let window = pager.tiered_bucket_range(path, demand.edge, item.len)?
             let deadline = if demand.deadline == 0 {
                 s3.opener_deadline_ms(reach.opener, op_ms)

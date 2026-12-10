@@ -46,12 +46,23 @@ const WARM_ROW: u64 = 48
 
 pub const WARM_HINT_BYTES: u64 = 24 + WARM_PACKS * WARM_ROW + 8
 
-// A tracked pack's count is `heat` halved once per era since `era`.
+// A tracked pack's count is `heat` halved once per era since `era`. Its ref
+// always comes from a LOCATE row this open held, never from a hint (D-37).
 pub type WarmPack {
-    item: pages.HistoryRef,
+    item: pages.PackRef,
     class: u8,
     heat: u64,
     era: u64
+}
+
+// One decoded hint row. Nothing in it is trusted: it names a pack only once
+// `tiered_warm_resolve` finds the same pack in the open's LOCATE.
+pub type WarmCandidate {
+    seq: u64,
+    epoch: u64,
+    len: u64,
+    digest: u64,
+    heat: u64
 }
 
 // What one open's warm-up did: packs stored, bytes requested, rows dropped
@@ -127,7 +138,7 @@ pub fn tiered_warm_hit(mut pager_cache: TieredCache, seq: u64) {
     }
 }
 
-fn tiered_warm_place(mut pager_cache: TieredCache, item: pages.HistoryRef, class: u8, heat: u64) {
+fn tiered_warm_place(mut pager_cache: TieredCache, item: pages.PackRef, class: u8, heat: u64) {
     if pager_cache.warm_packs == 0 {
         return
     }
@@ -154,7 +165,7 @@ fn tiered_warm_place(mut pager_cache: TieredCache, item: pages.HistoryRef, class
 
 // A frame of `item` read outside the RAM cache: a tracked pack gains one, a
 // new index or branch pack enters at 1 and replaces the coldest when full.
-pub fn tiered_warm_note(mut pager_cache: TieredCache, item: pages.HistoryRef, class: u8) {
+pub fn tiered_warm_note(mut pager_cache: TieredCache, item: pages.PackRef, class: u8) {
     if !pager_cache.warm_on || (class != 3 && class != 4) {
         return
     }
@@ -226,7 +237,7 @@ pub fn tiered_warm_encode(mut pager_cache: TieredCache) -> Result[Option[Bytes],
 
 // The rows of a hint body in warm-up order, or None for anything that is
 // not exactly a version 1 hint. Nothing in a row is trusted.
-pub fn tiered_warm_decode(body: Bytes) -> Option[List[WarmPack]] {
+pub fn tiered_warm_decode(body: Bytes) -> Option[List[WarmCandidate]] {
     if list.len(body) != WARM_HINT_BYTES
         || list.word_le(body, 0) != WARM_MAGIC
         || list.word_le(body, 8) != 1 {
@@ -237,7 +248,7 @@ pub fn tiered_warm_decode(body: Bytes) -> Option[List[WarmPack]] {
         || std.check.xxh3(body, 0, WARM_HINT_BYTES - 8) != list.word_le(body, WARM_HINT_BYTES - 8) {
         return None
     }
-    let mut rows: List[WarmPack] = list.new()
+    let mut rows: List[WarmCandidate] = list.new()
     if let Error(_) = list.try_reserve(mut rows, count) {
         return None
     }
@@ -250,20 +261,43 @@ pub fn tiered_warm_decode(body: Bytes) -> Option[List[WarmPack]] {
         }
         list.push(
             mut rows,
-            WarmPack(
-                item: pages.HistoryRef(
-                    seq: list.word_le(body, at),
-                    epoch: list.word_le(body, at + 8),
-                    len: list.word_le(body, at + 16),
-                    digest: list.word_le(body, at + 24),
-                ),
-                class: int.truncate(class),
+            WarmCandidate(
+                seq: list.word_le(body, at),
+                epoch: list.word_le(body, at + 8),
+                len: list.word_le(body, at + 16),
+                digest: list.word_le(body, at + 24),
                 heat: heat,
-                era: 0,
             ),
         )
     }
     Some(take rows)
+}
+
+// The candidates the open's LOCATE vouches for (D-37): its row for the seq
+// names an object with the same epoch, length and digest. The ref and the
+// class are the inventory's; a candidate without such a row is dropped.
+pub fn tiered_warm_resolve(
+    locate: pages.TieredReadInventory,
+    candidates: List[WarmCandidate],
+) -> Result[List[WarmPack], types.Failure] {
+    let mut rows: List[WarmPack] = list.new()
+    types.capacity(list.try_reserve(mut rows, list.len(candidates)))?
+    for row in candidates {
+        let Some(located) = std.omap.get(locate.packs, row.seq) else {
+            continue
+        }
+        let Some(item) = located.object else {
+            continue
+        }
+        let class = located.inventory.class
+        if item.epoch == row.epoch
+            && item.len == row.len
+            && item.digest == row.digest
+            && (class == 3 || class == 4) {
+            list.push(mut rows, WarmPack(item: item, class: class, heat: row.heat, era: 0))
+        }
+    }
+    Ok(take rows)
 }
 
 pub const TIERED_CACHE_GHOSTS_MAX: u64 = 4096

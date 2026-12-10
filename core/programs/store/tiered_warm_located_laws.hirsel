@@ -1,0 +1,156 @@
+// G-124 D-37: K7 warm-hint law on a pooled Place: a hint row is followed only
+// where the open's LOCATE inventory names the same pack (STORE-SPEC §13.2, L111 g).
+
+// A K7 Place whose packs live under the pool `root`, opened as a signed
+// Bucket writer with a full NVMe tier and warm-up budget.
+fn k7_open_pool(
+    model: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+    cache: Dir,
+    create: bool,
+    prefix: String,
+    root: String,
+) -> Result[Db, Error] waits {
+    let client = df_client_host(model.endpoint, model.time, tasks, "spare.test", 7001, prefix, 2)?
+    let cached = objects_cache(
+        object_authority(take client, "bucket", DF_OP_MS),
+        cache,
+        K7_CACHE,
+        K7_CACHE,
+    )
+    let signed = with_checkpoint_signer(take cached, b6_checkpoint_sign(b6_rfc8032_test1()))
+    let auth = with_pack_pool(take signed, root)?
+    let mut options = exit_open_opts(create, 1)
+    options.retain = 1
+    options.probe_budget = 65536
+    options.free_budget = 65536
+    options.lease_generations = 32
+    Ok(
+        open_authority_funded(tasks, take auth, model.time, r, options)
+            ?=> |Refusal(error: take e, ..)| take e,
+    )
+}
+
+fn k7_fetch_hint(mut probe: s3.Client) -> Result[Bytes, Error] waits {
+    let (
+        take status,
+        take body,
+    ) = s3.fetch(
+        mut probe,
+        "warm",
+        list.with_capacity(pager.WARM_HINT_BYTES),
+        s3.deadline_after_ms(probe, DF_OP_MS),
+    )
+    if let Error(_) = status {
+        fail("K7 pool: the holder stored no warm hint at its cut")
+    }
+    Ok(take body)
+}
+
+// A hint row as its six words: seq, epoch, len, digest, class, heat.
+fn k7_row_words(body: Bytes, slot: u64) -> List[u64] {
+    let mut words: List[u64] = list.new()
+    for i in 0u64 .. 6 {
+        list.push(mut words, list.word_le(body, 24 + slot * 48 + 8 * i))
+    }
+    take words
+}
+
+// D-37: a hint row is followed only where the open's LOCATE names the same
+// pack. A pooled Place's hint is replaced by five rows with a valid checksum:
+// a seq LOCATE never held, a true seq three times with a wrong epoch, length
+// or digest, and one true row. An open on an empty cache warms the true row
+// alone, and the hint it writes next names none of the forged rows.
+@test
+fn test_k7_warm_hint_follows_only_located_rows(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let model = df_complete_expired_sim(tasks, c, 7131)
+    let outcome = k7_located_case(d, model, r, tasks)
+    let _ = s3.bucket.finish(take model)
+    outcome
+}
+
+fn k7_located_case(
+    d: Dir,
+    model: s3.bucket.Bucket,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let prefix = "k7p/"
+    let pool = "k7pool/"
+    let mut probe = df_client_host(
+        model.endpoint,
+        model.time,
+        tasks,
+        "spare.test",
+        7002,
+        prefix,
+        1,
+    )?
+    let mut db = k7_open_pool(model, tasks, r, disk_test_directory(d), true, prefix, pool)?
+    let (rows, aux) = k7_fill(mut db)?
+    close(take db)?
+    // A cold open reads every row, then cuts, so the holder writes a hint.
+    let mut cold = k7_open_pool(model, tasks, r, disk_test_directory(d), false, prefix, pool)?
+    let _ = warmed(cold)
+    residency_check_rows(cold, snapshot(cold), rows, K7_ROWS)?
+    k7_touch(mut cold, aux)?
+    close(take cold)?
+    let good = k7_fetch_hint(mut probe)?
+    if list.word_le(good, 16) < 2 {
+        fail("K7 pool: the hint named under two packs")
+    }
+    let truth = k7_row_words(good, 0)
+    let mut forged: List[List[u64]] = list.new()
+    let mut absent = k7_row_words(good, 1)
+    absent[0u64] += 1000000
+    list.push(mut forged, take absent)
+    // Row 1 again, lying in its epoch, its length, then its digest.
+    for word in 1u64 .. 4 {
+        let mut lie = k7_row_words(good, 1)
+        lie[word] ^= 1u64
+        list.push(mut forged, take lie)
+    }
+    let mut body: Bytes = clone(good)
+    k7_set_word(mut body, 16, 5)
+    let mut slot = 0u64
+    for row in forged {
+        for i in 0u64 .. 6 {
+            k7_set_word(mut body, 24 + slot * 48 + 8 * i, row[i])
+        }
+        slot += 1
+    }
+    for i in 0u64 .. 6 {
+        k7_set_word(mut body, 24 + 4 * 48 + 8 * i, truth[i])
+    }
+    let end = list.len(body) - 8
+    k7_set_word(mut body, end, std.check.xxh3(body, 0, end))
+    k7_put_hint(mut probe, body)?
+    let mut hinted = k7_open_pool(model, tasks, r, disk_test_directory(d), false, prefix, pool)?
+    let report = warmed(hinted)
+    if report.packs != 1 || report.requested != truth[2u64] || report.skipped != 0 {
+        fail(
+            "K7 pool: a forged hint warmed \(report.packs) packs, \(report.requested) bytes, skipped \(report.skipped)",
+        )
+    }
+    k7_touch(mut hinted, aux)?
+    close(take hinted)?
+    let next = k7_fetch_hint(mut probe)?
+    let Some(named) = pager.tiered_warm_decode(next) else {
+        fail("K7 pool: the next hint does not decode")
+    }
+    for row in named {
+        let tuple = [row.seq, row.epoch, row.len, row.digest]
+        for lie in forged {
+            if tuple == [lie[0u64], lie[1u64], lie[2u64], lie[3u64]] {
+                fail("K7 pool: the next hint carries forged row \(row.seq)")
+            }
+        }
+    }
+    Ok(())
+}
