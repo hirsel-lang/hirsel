@@ -156,11 +156,21 @@ fn encode_delivery_frame(
     if list.len(rows) == 0u64 {
         return encode_published_frame(framing, frame, groups)
     }
+    let mut b: Bytes = list.new()
+    append_receipt_frame(framing, mut b, frame, rows)?
+    Ok(take b)
+}
+
+fn append_receipt_frame(
+    framing: RowFraming,
+    mut b: Bytes,
+    frame: Frame,
+    rows: List[EncodedDone],
+) -> Result[(), std.wsock.Error] {
     let Batch(version, by, age_ms, _, _, local) = view frame else {
         fail("runner: packed outcomes outside Batch")
     }
     let size = BATCH_HEADER_BYTES + wire_local_done_bytes(local) + encoded_done_bytes(rows)
-    let mut b: Bytes = list.new()
     row_frame_parts(
         framing,
         mut b,
@@ -179,8 +189,82 @@ fn encode_delivery_frame(
             std.codec.encode(codec, mut dst, local) ?=> |_| 1011u16
             Ok(())
         },
-    )?
-    Ok(take b)
+    )
+}
+
+fn pack_owner_frame[C: send](
+    mut st: WireRow[C],
+    take f: Frame,
+    grant: bool,
+    check: Option[u64],
+) -> Result[Bytes, std.wsock.Error] {
+    let groups = replace(mut st.work.state.writes.packing, list.new())
+    let rows = replace(mut st.work.state.writes.encoded, list.new())
+    // The reader leg, Event budget, binding and first-write observer
+    // each require a completion or release check for a single frame.
+    let collect = (list.len(rows) != 0u64 || grant)
+        && list.len(st.work.state.writes.output) != 0u64
+        && option.is_none(check)
+        && held_external_bytes(st.work.state.writes.sending) == 0u64
+        && option.is_none(st.turn.output.first_write)
+        && option.is_none(st.transport.auth_end)
+        && !std.stream_watch.guarded(st.turn.binding.auth_guard)
+        && option.is_none(st.work.state.writes.reader_relay)
+        && option.is_none(st.work.state.writes.reader_named)
+    let mut packet = shared_pack(st.turn.framing, take f, take groups, take rows)?
+    if collect {
+        append_front_receipts(
+            st.turn.framing,
+            st.turn.turn_route.c.max_frame,
+            mut packet,
+            mut st.work.state.writes,
+        )
+    }
+    Ok(take packet)
+}
+
+// One Front write can carry several complete WebSocket frames. Each receipt keeps
+// its delivery version and the row holds every mark until Sent for the whole write.
+fn append_front_receipts(
+    framing: RowFraming,
+    maximum: u64,
+    mut packet: Bytes,
+    mut writes: WireWriteProgress,
+) {
+    if let BareFraming(_) = framing {
+        return
+    }
+    let mut count = 0u64
+    for item in writes.output {
+        if item.external != Managed
+            || option.is_some(item.check)
+            || list.len(item.encoded) == 0u64 {
+            break
+        }
+        // Encoded receipts are staged only for an outcome-only Batch. Leave an
+        // oversized Batch for the ordinary per-frame continuation path.
+        let size = wire_output_size(item.frame) + encoded_done_bytes(item.encoded)
+        if size + 14u64 > int.saturating_sub(maximum, list.len(packet)) {
+            break
+        }
+        if let Error(_) = append_receipt_frame(framing, mut packet, item.frame, item.encoded) {
+            break
+        }
+        count += 1u64
+    }
+    if count == 0u64 {
+        return
+    }
+    for i in 0 .. count {
+        for take mark in replace(mut writes.output[i].marks, list.new()) {
+            list.push(mut writes.sending, take mark)
+        }
+    }
+    let left = list.len(writes.output) - count
+    for i in 0 .. left {
+        list.swap(mut writes.output, i, count + i)
+    }
+    list.truncate(mut writes.output, left)
 }
 
 fn call_answer(
