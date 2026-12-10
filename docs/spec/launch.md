@@ -4079,8 +4079,12 @@ The registered Place receives the exchange on its own Front stream, with its pub
 route key and the `/place/<key>` prefix removed from the target and request line. On the
 shared route, Front strips request `Cookie`, response `Set-Cookie` and `Clear-Site-Data`,
 and sets `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`.
-On the isolated origin, Front resolves the birth from the ingress host and refuses
-keyed paths to other Places. The registrant applies its `std.http_origin.OriginPolicy`
+On the isolated origin, Front resolves the birth from the request authority. It
+lowercases the host and removes one trailing dot. The host must be a single PlaceKey
+label followed by its class's suffix. TLS accepts an omitted port or `:443`. A loopback
+origin must name the Hub listener's bound port. A mismatched authority in the same
+request is refused with 400. A wrong suffix or port, an unknown or retired birth, and
+any `/place` path at a birth origin receive 404. The registrant applies its `std.http_origin.OriginPolicy`
 to the upgrade. The exchange counts toward the registrant's connections.
 
 A client receives exactly one of these for each exchange:

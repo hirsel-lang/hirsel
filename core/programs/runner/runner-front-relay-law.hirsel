@@ -326,6 +326,7 @@ fn route_law_tls(
     addr: Addr,
     roots: Bytes,
     clock: Clock,
+    name: String,
     protocol: String,
 ) -> Result[(ReadHalf, WriteHalf), String] waits {
     let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
@@ -336,21 +337,24 @@ fn route_law_tls(
         take r,
         take w,
         _,
-    ) = tls.connect(n, take sock, string.from("wire.test"), Roots(clone(roots)), alpn, until)
+    ) = tls.connect(n, take sock, string.from(name), Roots(clone(roots)), alpn, until)
         ?=> |_| "tls connect failed"
     Ok((take r, take w))
 }
 
+// `name` is the TLS server name; `head_lines` is the request line and its `Host` line.
 fn route_law_h1_page(
     n: Net,
     addr: Addr,
     roots: Bytes,
     clock: Clock,
+    name: String,
+    head_lines: Bytes,
 ) -> Result[(u16, List[(Bytes, Bytes)], Bytes), String] waits {
-    let (take r0, take w0) = route_law_tls(n, addr, roots, clock, "http/1.1")?
+    let (take r0, take w0) = route_law_tls(n, addr, roots, clock, name, "http/1.1")?
     let mut r = take r0
     let mut w = take w0
-    let mut request: Bytes = clone(b"GET /place/kid/x HTTP/1.1\r\nHost: wire.test\r\n")
+    let mut request: Bytes = clone(head_lines)
     for (nm, val) in route_law_credentials() {
         list.append(mut request, nm)
         list.append(mut request, b": ")
@@ -381,13 +385,18 @@ fn route_law_h1_page(
     Ok((head.status, take fields, clone(list.slice(raw, head.end, list.len(raw)))))
 }
 
+// `name` is the TLS server name; `host` is a `host` field sent beside `:authority`.
 fn route_law_h2_page(
     n: Net,
     addr: Addr,
     roots: Bytes,
     clock: Clock,
+    name: String,
+    authority: Bytes,
+    path: Bytes,
+    host_field: Option[Bytes],
 ) -> Result[(u16, List[(Bytes, Bytes)], Bytes), String] waits {
-    let (take r0, take w0) = route_law_tls(n, addr, roots, clock, "h2")?
+    let (take r0, take w0) = route_law_tls(n, addr, roots, clock, name, "h2")?
     let mut r = take r0
     let mut w = take w0
     let mut preface: Bytes = clone(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
@@ -397,8 +406,12 @@ fn route_law_h2_page(
     }
     // A zero HPACK table, then each credential as a literal that is never indexed.
     let mut block: Bytes = clone(b"\x20")
-    list.append(mut block, h2_law_block(b"/place/kid/x", b"wire.test"))
-    for (nm, val) in route_law_credentials() {
+    list.append(mut block, h2_law_block(path, authority))
+    let mut sent = route_law_credentials()
+    if let Some(other) = host_field {
+        list.push(mut sent, (clone(b"host"), clone(other)))
+    }
+    for (nm, val) in sent {
         list.push(mut block, 0x10u8)
         list.push(mut block, int.narrow(list.len(nm)))
         list.append(mut block, nm)
@@ -435,8 +448,8 @@ fn route_law_h2_page(
                 let nm = h2.hpack.name(got, i)
                 let val = h2.hpack.value(got, i)
                 if nm == b":status" {
-                    if val == b"200" {
-                        status = 200u16
+                    for digit in val {
+                        status = status * 10u16 + int.widen(digit - b'0')
                     }
                 } else {
                     list.push(mut fields, (clone(nm), clone(val)))
@@ -534,11 +547,20 @@ fn place_relay_is_inert_over_tls_h1_and_h2(
     // pair is the control: the same relay once the name's route policy writes its own HSTS.
     let wrote: Bytes = clone(b"max-age=63072000")
     let mut why = string.from("")
-    let (s1, f1, b1) = route_law_h1_page(n, addr, roots, clock)?
-    let (s2, f2, b2) = route_law_h2_page(n, addr, roots, clock)?
+    let h1 = b"GET /place/kid/x HTTP/1.1\r\nHost: wire.test\r\n"
+    let (s1, f1, b1) = route_law_h1_page(n, addr, roots, clock, "wire.test", h1)?
+    let (
+        s2,
+        f2,
+        b2,
+    ) = route_law_h2_page(n, addr, roots, clock, "wire.test", b"wire.test", b"/place/kid/x", None)?
     assert(publish_edge_routes(e, route_law_inert_routes("wire.test", true)))
-    let (s3, f3, b3) = route_law_h1_page(n, addr, roots, clock)?
-    let (s4, f4, b4) = route_law_h2_page(n, addr, roots, clock)?
+    let (s3, f3, b3) = route_law_h1_page(n, addr, roots, clock, "wire.test", h1)?
+    let (
+        s4,
+        f4,
+        b4,
+    ) = route_law_h2_page(n, addr, roots, clock, "wire.test", b"wire.test", b"/place/kid/x", None)?
     route_law_also(mut why, route_law_inert_check("h1", true, None, s1, f1, b1))
     route_law_also(mut why, route_law_inert_check("h2", true, None, s2, f2, b2))
     route_law_also(mut why, route_law_inert_check("h1 hsts", true, Some(clone(wrote)), s3, f3, b3))
@@ -562,6 +584,7 @@ fn route_law_h3_page(
     server: Addr,
     name: String,
     pin: Inline[u8, 32],
+    authority: Bytes,
     path: Bytes,
 ) -> Result[(u16, List[(Bytes, Bytes)], Bytes), String] waits {
     let deadline = int.saturating_add(host.mono_ns(clock), 5000000000u64)
@@ -587,7 +610,7 @@ fn route_law_h3_page(
     ) = h3_law_exchange(
         mut client,
         clock,
-        h3_law_req_fields(b"GET", string.as_bytes(name), path, route_law_credentials()),
+        h3_law_req_fields(b"GET", authority, path, route_law_credentials()),
         b"",
         deadline,
     )?
@@ -662,7 +685,7 @@ fn place_relay_is_inert_over_h3(r: Random, tasks: Tasks) -> Result[(), String] w
         status,
         fields,
         body,
-    ) = route_law_h3_page(n, clock, server_addr, "hub.test", hub_pin, b"/place/kid/x")?
+    ) = route_law_h3_page(n, clock, server_addr, "hub.test", hub_pin, b"hub.test", b"/place/kid/x")?
     route_law_inert_check("h3", true, None, status, fields, body)?
     // The control: the same relay once the name's route policy writes its own HSTS.
     assert(publish_edge_routes(e, route_law_inert_routes("hub.test", true)))
@@ -670,7 +693,7 @@ fn place_relay_is_inert_over_h3(r: Random, tasks: Tasks) -> Result[(), String] w
         hsts_status,
         hsts_fields,
         hsts_body,
-    ) = route_law_h3_page(n, clock, server_addr, "hub.test", hub_pin, b"/place/kid/x")?
+    ) = route_law_h3_page(n, clock, server_addr, "hub.test", hub_pin, b"hub.test", b"/place/kid/x")?
     route_law_inert_check(
         "h3 hsts",
         true,
@@ -683,7 +706,7 @@ fn place_relay_is_inert_over_h3(r: Random, tasks: Tasks) -> Result[(), String] w
         own_status,
         own_fields,
         own_body,
-    ) = route_law_h3_page(n, clock, server_addr, "kid.test", kid_pin, b"/x")?
+    ) = route_law_h3_page(n, clock, server_addr, "kid.test", kid_pin, b"kid.test", b"/x")?
     route_law_inert_check("h3", false, None, own_status, own_fields, own_body)?
     let _ = channel.try_send(stop_tx, int.saturating_add(host.mono_ns(clock), 200000000u64))
     let _ = task.join(take server)

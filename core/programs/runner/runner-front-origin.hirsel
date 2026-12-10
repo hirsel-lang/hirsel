@@ -1,0 +1,229 @@
+// Isolated birth origins (docs/spec/launch.md "Front route"). A class with an `origin`
+// gives each child the browser origin `<PlaceKey>.<suffix>`. The Front reads the birth
+// from the request's host on every protocol with the one matcher below: HTTP/1.1 reads
+// `Host`, and HTTP/2 and HTTP/3 read `:authority`, which the Front writes as the `Host`
+// of the head it routes by.
+
+// A request authority: its name in lower case without one trailing dot, and the port when
+// one is written.
+type FrontAuthority {
+    name: String,
+    port: Option[u16],
+}
+
+fn front_authority(value: Bytes) -> Option[FrontAuthority] {
+    if !std.http.valid_authority(value) {
+        return None
+    }
+    let (colon, port): (u64, Option[u16]) = match std.http_connection_fields.authority_port(value) {
+        Some((at, number)) => (at, Some(number)),
+        None => (list.len(value), None),
+    }
+    let end = if colon > 0u64 && value[colon - 1u64] == b'.' {
+        colon - 1u64
+    } else {
+        colon
+    }
+    let Ok(take name) = string.from_utf8(clone(list.slice(value, 0u64, end))) else {
+        return None
+    }
+    let mut lower = take name
+    string.make_ascii_lower(mut lower)
+    Some(FrontAuthority(name: take lower, port))
+}
+
+// A birth label followed by one dot and the complete suffix.
+fn birth_of(name: String, suffix: String) -> Option[(Bytes, Bytes)] {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    if n < 43u64 || raw[41u64] != b'.' || list.slice(raw, 42u64, n) != string.as_bytes(suffix) {
+        return None
+    }
+    let label = list.slice(raw, 0u64, 41u64)
+    let Ok(take key) = string.from_utf8(clone(label)) else {
+        return None
+    }
+    let Some(take tag) = place_key_tag(key) else {
+        return None
+    }
+    Some((string.into_bytes(take key), take tag))
+}
+
+// Whether some label of `name` has the shape of a PlaceKey. Such a name is the origin of
+// a birth or of nothing: a longer, shorter or foreign name that carries a PlaceKey never
+// falls back to the group that would otherwise serve it.
+fn names_birth(name: String) -> bool noalloc {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    let mut from = 0u64
+    loop {
+        let end = match list.find_byte(raw, from, n, b'.') {
+            Some(at) => at,
+            None => n,
+        }
+        if place_key_label(list.slice(raw, from, end)) {
+            return true
+        }
+        if end == n {
+            return false
+        }
+        from = end + 1u64
+    }
+}
+
+type BirthHost = BirthOrigin(u64, Bytes) | BirthRefused | NoBirth
+
+// The same host matcher decides HTTP/1.1's Host and HTTP/2 and HTTP/3's :authority
+// (carried in the common request head), and the localhost name on a dev listener.
+fn edge_birth_host(
+    routes: List[EdgeRoute],
+    host: FrontAuthority,
+    loopback: Option[Addr],
+) -> BirthHost {
+    if !names_birth(host.name) {
+        return NoBirth
+    }
+    for i in 0 .. list.len(routes) {
+        let Some(births) = view routes[i].births else {
+            continue
+        }
+        let found = match loopback {
+            Some(
+                at,
+            ) if births.loopback && host.port == Some(at.port) => birth_of(host.name, "localhost"),
+            None if !births.loopback
+                && (
+                    host.port == None || host.port == Some(443u16)
+                ) => birth_of(host.name, births.suffix),
+            _ => None,
+        }
+        let Some((key, tag)) = view found else {
+            continue
+        }
+        for class in births.classes {
+            if class.tag == tag && class.local == loopback {
+                return BirthOrigin(i, clone(key))
+            }
+        }
+    }
+    BirthRefused
+}
+
+// A birth's origin serves that birth alone. `/place` and everything below it names no
+// Place there, so a page of one child cannot relay to another, and no other path reaches
+// the Hub that owns the class.
+fn birth_target(key: Bytes, uri: Bytes) -> FrontTarget {
+    match place_target(uri) {
+        OwnTarget => PlaceTarget(clone(key), 0u64),
+        _ => NoPlaceTarget,
+    }
+}
+
+// The wildcard is also announced to certificate management. Its class tags belong
+// to this exact suffix, including when several Hubs use it.
+pub type EdgeBirths: codec + shareable + send {
+    suffix: String,
+    classes: List[EdgeBirthClass],
+    loopback: bool,
+}
+
+pub type EdgeBirthClass: codec + shareable + send {
+    tag: Bytes,
+    hub: String,
+    local: Option[Addr],
+}
+
+fn births_claim(
+    names: List[EdgeFeedName],
+    births: EdgeBirths,
+) -> Result[EdgeHostClaim, EdgeRouteError] {
+    if births.loopback {
+        return Ok(HttpPaths(map.new()))
+    }
+    if list.len(names) != 1u64 || names[0u64].name != "*.\(births.suffix)" {
+        return Error(EdgeInvalidName("*.\(births.suffix)"))
+    }
+    Ok(HttpPaths(map.new()))
+}
+
+fn births_forward(births: EdgeBirths) -> Result[Option[EdgeForward], EdgeRouteError] {
+    if list.len(births.classes) == 0u64 {
+        return Error(EdgeInvalidPolicy)
+    }
+    let key = string.as_bytes(births.classes[0u64].hub)
+    if !place_key(key) {
+        return Error(EdgeInvalidName(string.from(births.classes[0u64].hub)))
+    }
+    let Some(take open) = compile_edge_policy(edge_default_policy()) else {
+        return Error(EdgeInvalidPolicy)
+    }
+    Ok(Some(EdgeHttp(clone(key), [take open])))
+}
+
+fn empty_front_origins() -> Latest[Option[Arc[List[EdgeRoute]]]] {
+    let empty: Option[Arc[List[EdgeRoute]]] = None
+    latest.new(arc.new(take empty))
+}
+
+fn install_front_origins(directory: FrontDirectory, take routes: Arc[List[EdgeRoute]]) {
+    latest.publish(directory.origins, arc.new(Some(take routes)))
+}
+
+fn front_origin_routes(routing: Option[FrontRouting]) -> Option[Arc[List[EdgeRoute]]] {
+    let Some(held) = view routing else {
+        return None
+    }
+    let table = latest.read(held.origins)
+    match view table {
+        Some(routes) => Some(arc.share(routes)),
+        None => None,
+    }
+}
+
+// The socket's own loopback port and the group whose listener accepted it bind the
+// request to that listener. A class with an origin is served there by its Hub only.
+fn loopback_birth_target(
+    routing: Option[FrontRouting],
+    listener: Option[Addr],
+    raw: Bytes,
+    head: std.http1.Head,
+) -> Result[Option[FrontTarget], u16] {
+    if option.is_none(listener) {
+        return Ok(None)
+    }
+    let Some(take routes) = front_origin_routes(routing) else {
+        return Ok(None)
+    }
+    let uri = list.slice(raw, head.target.start, head.target.end)
+    let host = match edge_authority(raw, head) {
+        Ok(take host) => take host,
+        // The direct request parser has already validated any Host field.
+        Error(_) if head.version == 0u8 => return Ok(None),
+        Error(status) => return Error(status),
+    }
+    if let Some(colon) = list.find_byte3(uri, 0u64, list.len(uri), b':', b'/', b'?') {
+        if starts_with_bytes(list.slice(uri, colon, list.len(uri)), b"://") {
+            let (meta, _) = std.http_connection_fields.request_policy(raw, view head)?
+            if let Some(a) = meta.authority {
+                if let Some(absolute) = front_authority(list.slice(raw, a.start, a.end)) {
+                    if names_birth(host.name) || names_birth(absolute.name) {
+                        return Error(400u16)
+                    }
+                }
+            }
+        }
+    }
+    match edge_birth_host(routes, host, listener) {
+        BirthOrigin(
+            _,
+            key,
+        ) if canonical_edge_path(list.slice(
+            uri,
+            0u64,
+            uri_path_end(uri),
+        )) => Ok(Some(birth_target(key, uri))),
+        BirthOrigin(_, _) => Error(400u16),
+        BirthRefused => Error(404u16),
+        NoBirth => Ok(None),
+    }
+}

@@ -293,6 +293,7 @@ pub type EdgeFeedForward: codec + send =
     EdgeFeedHttp(String, List[EdgePolicy])
     | EdgeFeedStream(String, u64)
     | EdgeFeedTurn(String, u32)
+    | EdgeFeedBirths(EdgeBirths)
 
 fn run_edge_query[H](
     tx: store.Tx,
@@ -424,6 +425,11 @@ pub fn claim_edge_route(
     row: EdgeFeedRow,
 ) -> Result[(), EdgeRouteError] {
     if list.len(row.names) == 0u64 {
+        if let EdgeFeedBirths(births) = row.forward {
+            if births.loopback {
+                return Ok(())
+            }
+        }
         return Error(EdgeNoNames)
     }
     let claim: EdgeHostClaim = match row.forward {
@@ -447,6 +453,7 @@ pub fn claim_edge_route(
         },
         EdgeFeedStream(..) => StreamName,
         EdgeFeedTurn(..) => StreamName,
+        EdgeFeedBirths(births) => births_claim(row.names, births)?,
     }
     let mut names: Map[String, EdgeChallenge] = map.new()
     for named in row.names {
@@ -528,6 +535,7 @@ fn compile_edge_forward(forward: EdgeFeedForward) -> Result[Option[EdgeForward],
             let lifetime: u64 = int.widen(lifetime_s)
             edge_bound_stream(addr, listen, lifetime * 1000000000u64)
         },
+        EdgeFeedBirths(births) => births_forward(births),
     }
 }
 
@@ -568,7 +576,11 @@ fn compile_edge_routes(rows: List[EdgeFeedRow]) -> Option[List[EdgeRoute]] {
         for named in row.names {
             list.push(mut names, clone(named.name))
         }
-        list.push(mut routes, EdgeRoute(names: take names, forward: take forward))
+        let births: Option[EdgeBirths] = match row.forward {
+            EdgeFeedBirths(b) => Some(clone(b)),
+            _ => None,
+        }
+        list.push(mut routes, EdgeRoute(names: take names, forward: take forward, births))
     }
     Some(take routes)
 }
@@ -594,6 +606,9 @@ fn edge_names(table: EdgeRoutesTable) -> EdgeNames {
     let mut index: Map[(String, u64), u64] = map.new()
     let mut seen: Map[(u64, String), ()] = map.new()
     for row in table.rows {
+        if list.len(row.names) == 0u64 {
+            continue
+        }
         let id = (string.from(row.group), row.incarnation)
         let prior: Option[u64] = match map.get(index, id) {
             Some(existing) => Some(clone(existing)),
@@ -634,9 +649,14 @@ pub type EdgeForward: shareable + send =
 
 /// The names one group serves at the edge and how they are forwarded. A name is exact or
 /// a wildcard for one leftmost label; an exact name wins over a wildcard.
+///
+/// `births` marks the names of a class origin. Their connections belong to the Front of
+/// the Hub that owns the class, as `forward` says, and each exchange goes to the birth its
+/// host names (`edge_birth_host`), never to the Hub.
 pub type EdgeRoute: shareable + send {
     names: List[String],
     forward: EdgeForward,
+    births: Option[EdgeBirths],
 }
 
 type EdgeRoutes: shareable + send {
@@ -931,8 +951,12 @@ pub fn publish_edge_routes(e: Edge, rows: List[EdgeFeedRow]) -> bool {
 }
 
 fn install_edge_routes(e: Edge, take routes: List[EdgeRoute]) {
+    install_shared_edge_routes(e, arc.new(take routes))
+}
+
+fn install_shared_edge_routes(e: Edge, take routes: Arc[List[EdgeRoute]]) {
     let prev = latest.read(e.routes).version
-    latest.publish(e.routes, arc.new(EdgeRoutes(version: prev + 1u64, items: arc.new(take routes))))
+    latest.publish(e.routes, arc.new(EdgeRoutes(version: prev + 1u64, items: take routes)))
 }
 
 /// Another holder of the same edge, for one task.
@@ -1664,29 +1688,6 @@ fn acme_tls_offer(offers: List[Bytes]) -> bool noalloc {
         }
     }
     false
-}
-
-// The route holding `name`: an exact name in any route wins over a wildcard.
-fn edge_route(routes: List[EdgeRoute], name: String) -> Option[EdgeForward] {
-    let wanted = string.as_bytes(name)
-    if list.len(wanted) == 0u64 || wanted[0u64] == b'*' {
-        return None
-    }
-    let mut wild: Option[u64] = None
-    for i in 0 .. list.len(routes) {
-        for candidate in routes[i].names {
-            if std.http1.equal_ascii(string.as_bytes(candidate), wanted) {
-                return Some(clone(routes[i].forward))
-            }
-            if wild == None && std.https.wildcard_covers(candidate, name) {
-                wild = Some(i)
-            }
-        }
-    }
-    match wild {
-        Some(i) => Some(clone(routes[i].forward)),
-        None => None,
-    }
 }
 
 // RFC 8738 uses reverse DNS notation in the SNI of an IP challenge. Parse exactly
@@ -2421,21 +2422,6 @@ fn serve_http_request(take job: EdgeHttpWork) waits {
     )
     let _ = send_edge_bytes(mut output, reply, write_until)
     let _ = channel.send(events, HttpWorkEnded(id))
-}
-
-// The first head chooses a route. Keep-alive requests select again.
-fn plain_edge_key(raw: Bytes, head: std.http1.Head, routes: List[EdgeRoute]) -> Result[Bytes, u16] {
-    let name = edge_authority(raw, head)?
-    let uri = list.slice(raw, head.target.start, head.target.end)
-    let path = list.slice(uri, 0u64, uri_path_end(uri))
-    if !canonical_edge_path(path) {
-        return Error(400u16)
-    }
-    let (row, _) = edge_policy_route(routes, name, path)?
-    match routes[row].forward {
-        EdgeHttp(key, _) => Ok(clone(key)),
-        _ => Error(421u16),
-    }
 }
 
 fn http_edge_reply(
