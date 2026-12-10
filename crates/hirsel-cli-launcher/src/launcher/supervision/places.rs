@@ -388,8 +388,9 @@ impl PlacesStream {
         }
         let minted = if same {
             let mut token = [0u8; 16];
-            // SAFETY: getrandom fills only the 16 bytes it is lent.
-            let n = unsafe { libc::getrandom(token.as_mut_ptr().cast(), token.len(), 0) };
+            // SAFETY: the draw fills only the 16 bytes it is lent.
+            let n =
+                unsafe { hirsel_rt_kernel::host::sys::random(token.as_mut_ptr(), token.len(), 0) };
             if n != token.len() as isize {
                 return Minted::Refused(UNAVAILABLE);
             }

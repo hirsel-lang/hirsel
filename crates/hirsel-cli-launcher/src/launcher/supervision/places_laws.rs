@@ -375,7 +375,7 @@ fn heard_with_rights(
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = std::mem::size_of_val(&control) as _;
         // SAFETY: message describes live buffers.
-        let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
+        let n = unsafe { hirsel_host_tools::receive(socket.as_raw_fd(), &mut message) };
         assert!(n > 0, "the stream ended before a whole frame");
         // SAFETY: recvmsg filled the control buffer with valid headers.
         unsafe {
