@@ -35,6 +35,16 @@ impl Ask {
                 end_ns: call.end_ns,
                 frame: 128 + call.source_fence.len() + call.source_class.len() + call.caller.len(),
             }),
+            HostCommand::HubLink(link) => Some(Self {
+                ticket: link.ticket,
+                arg: link.packet.len(),
+                end_ns: link.end_ns,
+                frame: 128
+                    + link
+                        .source
+                        .as_ref()
+                        .map_or(0, |s| s.caller.len() + s.class_name.len() + s.fence.len()),
+            }),
             HostCommand::ChildCall(call) => Some(Self {
                 ticket: call.ticket,
                 arg: call.arg.len(),

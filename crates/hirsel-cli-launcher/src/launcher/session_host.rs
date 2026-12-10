@@ -4,7 +4,8 @@ use super::{
     InstallRefusal, Origin, PlaceReady, Reader, ResolvedRoom, Wire, Writer, malformed,
 };
 use super::{
-    ChildCall, ClassCountKey, CountWant, HubCall, HubTicket, OwnerStamp, PinResult, RegistryCount,
+    ChildCall, ClassCountKey, CountWant, HubCall, HubLink, HubTicket, OwnerStamp, PinResult,
+    RegistryCount,
 };
 use std::io;
 
@@ -385,6 +386,10 @@ impl Wire for HostCommand {
                 w.u32(22);
                 call.put(w);
             }
+            Self::HubLink(link) => {
+                w.u32(29);
+                link.put(w);
+            }
             Self::CallCancel(ticket) => {
                 w.u32(23);
                 ticket.put(w);
@@ -504,6 +509,7 @@ impl Wire for HostCommand {
             }
             21 => Self::RegistryCountsRelease(r.bytes()?),
             22 => Self::HubCall(HubCall::get(r)?),
+            29 => Self::HubLink(HubLink::get(r)?),
             23 => Self::CallCancel(HubTicket::get(r)?),
             25 => Self::ForkStatus(r.string()?, r.u64()?, r.bytes()?, r.u64()?, r.u64()?),
             24 => Self::FenceForkCapture(r.u64()?, r.u64()?, fork_attempt(r)?),

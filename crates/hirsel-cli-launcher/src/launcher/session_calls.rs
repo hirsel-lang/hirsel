@@ -25,6 +25,68 @@ pub struct HubCall {
     pub arg: Vec<u8>,
 }
 
+/// The delegated caller stamp. A manager link uses the destination Hub's own slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkSource {
+    pub caller: String,
+    pub class_name: String,
+    pub fence: Vec<u8>,
+    pub store: (u64, u64),
+    pub activation: u64,
+    pub binding: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubLink {
+    pub ticket: HubTicket,
+    pub source: Option<LinkSource>,
+    pub end_ns: u64,
+    pub packet: Vec<u8>,
+}
+
+impl Wire for HubLink {
+    fn put(&self, w: &mut Writer) {
+        self.ticket.put(w);
+        w.option(&self.source, |w, s| {
+            w.bytes(s.caller.as_bytes());
+            w.bytes(s.class_name.as_bytes());
+            w.bytes(&s.fence);
+            w.u64(s.store.0);
+            w.u64(s.store.1);
+            w.u64(s.activation);
+            w.u32(s.binding);
+        });
+        w.u64(self.end_ns);
+        w.bytes(&self.packet);
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            ticket: HubTicket::get(r)?,
+            source: r.option(|r| {
+                Ok(LinkSource {
+                    caller: r.string()?,
+                    class_name: r.string()?,
+                    fence: r.bytes()?,
+                    store: (r.u64()?, r.u64()?),
+                    activation: r.u64()?,
+                    binding: r.u32()?,
+                })
+            })?,
+            end_ns: r.u64()?,
+            packet: hub_argument(r)?,
+        })
+    }
+}
+
+fn hub_argument(r: &mut Reader<'_>) -> io::Result<Vec<u8>> {
+    let arg = r.slice()?;
+    if arg.len() > MAX_ARGUMENT {
+        return Err(malformed("oversized Hub argument"));
+    }
+    Ok(arg.to_vec())
+}
+
 impl Wire for HubTicket {
     fn put(&self, w: &mut Writer) {
         w.0.extend_from_slice(&self.session);
@@ -66,13 +128,7 @@ impl Wire for HubCall {
             activation: r.u64()?,
             binding: r.u32()?,
             end_ns: r.u64()?,
-            arg: {
-                let arg = r.slice()?;
-                if arg.len() > MAX_ARGUMENT {
-                    return Err(malformed("oversized Hub argument"));
-                }
-                arg.to_vec()
-            },
+            arg: hub_argument(r)?,
         })
     }
 }

@@ -1,0 +1,110 @@
+// A manager's link checks its own serving registry. Only the ticket and the authority
+// to release its answer survive dispatch. The launcher retains the birth and cutoff.
+type ManagerLink: send {
+    child: launcher.Child,
+    n: u64,
+    parameter: String,
+    position: u64,
+    grant: (runner.CallExecution, u64),
+    deadline: u64,
+}
+
+fn manager_link_grant(
+    h: Host,
+    child: launcher.Child,
+    parameter: String,
+    position: u64,
+) -> Result[(runner.CallExecution, u64), u8] waits {
+    let (_, take source) = owning_source(h, child)?
+    let class = ClassId(hub: string.from(child.group.name), param: string.from(parameter))
+    let Some(row) = class_catalog_row(h, class) ?=> |_| 5u8 else {
+        return Error(4u8)
+    }
+    if int.widen(row.slot) != position {
+        return Error(4u8)
+    }
+    if option.is_some(row.ending) || option.is_some(row.pending) {
+        return Error(3u8)
+    }
+    Ok((take source, row.incarnation))
+}
+
+fn issue_manager_link(
+    mut h: Host,
+    child: launcher.Child,
+    n: u64,
+    parameter: String,
+    position: u64,
+    end_ns: u64,
+    packet: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[(), u8] waits {
+    let Some(origin) = h.calls.origin else {
+        return Error(5u8)
+    }
+    let deadline = int.saturating_sub(end_ns, origin)
+    if deadline <= h.observed_mono_ns {
+        return Error(20u8)
+    }
+    if deadline - h.observed_mono_ns > 10000000000u64 || option.is_none(h.calls.session) {
+        return Error(5u8)
+    }
+    let grant = manager_link_grant(h, child, parameter, position)?
+    let mut v = vol_read(h, child.group.name)
+    v.last_hub_request = Some((grant.0.gen, n))
+    vol_put(mut h, child.group.name, take v)
+    let (from_source, _) = call_load(h, child.group, "")
+    if from_source >= HUB_SOURCE_WINDOW || calls_in_flight(h) >= 1024u64 {
+        return Error(10u8)
+    }
+    let ticket = next_hub_ticket(mut h) ?=> |_| 10u8
+    map.insert(
+        mut h.calls.manager_links,
+        ticket,
+        ManagerLink(
+            child: clone(child),
+            n,
+            parameter: string.from(parameter),
+            position,
+            grant: take grant,
+            deadline,
+        ),
+    )
+    list.push(mut out, Command(clone(child), HostHubLink(ticket, None, end_ns, clone(packet))))
+    Ok(())
+}
+
+fn answer_manager_link(
+    mut h: Host,
+    ticket: runner.HubTicket,
+    take reply: Bytes,
+    mut out: List[launcher.Request],
+) waits {
+    let Some(take link) = map.remove(mut h.calls.manager_links, ticket) else {
+        return
+    }
+    let body = if h.observed_mono_ns >= link.deadline {
+        place_tag(20u8)
+    } else {
+        match manager_link_grant(h, link.child, link.parameter, link.position) {
+            Ok(grant) if grant == link.grant => link_status(take reply),
+            Ok(_) => place_tag(3u8),
+            Error(tag) => place_tag(tag),
+        }
+    }
+    list.push(mut out, PlacesAnswered(clone(link.child), link.n, take body))
+}
+
+fn expire_manager_links(mut h: Host, mut out: List[launcher.Request]) {
+    let mut expired: List[runner.HubTicket] = list.new()
+    for (ticket, link) in h.calls.manager_links {
+        if h.observed_mono_ns >= link.deadline {
+            list.push(mut expired, ticket)
+        }
+    }
+    for ticket in expired {
+        if let Some(take link) = map.remove(mut h.calls.manager_links, ticket) {
+            list.push(mut out, PlacesAnswered(clone(link.child), link.n, place_tag(20u8)))
+        }
+    }
+}

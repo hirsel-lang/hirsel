@@ -1,6 +1,6 @@
 use super::{
     CallExecution, CallScope, ChildCall, ClassCountKey, CountWant, HostCommand, HostReply, HubCall,
-    HubTicket, OwnerStamp, PinResult, RegistryCount, Wire, hex,
+    HubLink, HubTicket, OwnerStamp, PinResult, RegistryCount, Wire, hex,
 };
 
 #[test]
@@ -26,6 +26,15 @@ fn hub_lifecycle_literal_frames() {
         (
             call,
             "16000000000102030405060708090a0b0c0d0e0f110000000000000029000000636161616161616161616161616161616161616161616161616161616161616161616161616161616102000000000000000300000000000000030000007372630100000078040000000000000005000000000000000600000000000000070000000800000000000000020000006162",
+        ),
+        (
+            HostCommand::HubLink(HubLink {
+                ticket,
+                source: None,
+                end_ns: 8,
+                packet: vec![12],
+            }),
+            "1d000000000102030405060708090a0b0c0d0e0f1100000000000000000000000800000000000000010000000c",
         ),
         (
             HostCommand::CallCancel(ticket),

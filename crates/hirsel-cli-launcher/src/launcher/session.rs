@@ -156,6 +156,7 @@ pub enum HostCommand {
     PinOwned(HubTicket, OwnerStamp, u64),
     ChildCall(ChildCall),
     FinishOwned(HubTicket, bool),
+    HubLink(HubLink),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -671,7 +672,7 @@ mod child_wire;
 #[path = "session_calls.rs"]
 mod session_calls;
 pub use session_calls::{
-    CallExecution, CallScope, ChildCall, HubCall, HubTicket, OwnerStamp, PinResult,
+    CallExecution, CallScope, ChildCall, HubCall, HubLink, HubTicket, OwnerStamp, PinResult,
 };
 
 #[path = "session_host.rs"]
