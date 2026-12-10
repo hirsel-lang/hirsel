@@ -92,7 +92,11 @@ fn installed_fleet_sim_matches_source() {
         "--json",
     ];
     let digest = |output: &[u8]| {
-        let mut report: serde_json::Value = serde_json::from_slice(output).unwrap();
+        let mut envelope: serde_json::Value = serde_json::from_slice(output).unwrap();
+        assert_eq!(envelope["v"], 2);
+        assert_eq!(envelope["command"], "fleet sim");
+        assert_eq!(envelope["exit"], 0);
+        let mut report = envelope["result"].take();
         assert_eq!(report["script"], "Script(6036, [])");
         assert_eq!(report["hosts"], 5);
         assert_eq!(report["rounds"], 24);
