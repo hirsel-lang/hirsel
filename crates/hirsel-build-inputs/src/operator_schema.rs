@@ -521,9 +521,6 @@ fn constructor(ty: &str, variant: &str, fields: &[String]) -> String {
 mod tests {
     #[test]
     fn generates_external_edge_policy_wire_and_skips_non_codec_types() {
-        let operator = r#"
-pub type Forward: codec + send = Http(List[runner.EdgePolicy]) | Stream
-"#;
         let edge_policy = r#"
 pub type EdgePeer: codec + shareable + send {
     cidrs: List[String],
@@ -534,7 +531,13 @@ pub opaque type CompiledEdgePolicy: shareable + send {
     prefix: Option[String],
 }
 "#;
-        let out = super::generate(operator, edge_policy);
+        let mut out = String::new();
+        super::generate_external_wire(
+            &mut out,
+            super::EDGE_POLICY,
+            edge_policy,
+            "hirsel_config_schema::pkg_v1",
+        );
         assert!(out.contains("impl Wire for hirsel_config_schema::pkg_v1::EdgePeer {"));
         assert!(out.contains("self.cidrs.put(w);\n        self.header.put(w);"));
         assert!(out.contains("impl Wire for hirsel_config_schema::pkg_v1::Exposure {"));
