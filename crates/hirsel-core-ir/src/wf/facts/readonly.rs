@@ -1,6 +1,7 @@
 //! Static carrier storage is read-only (G-96): a carrier made from a static's
 //! bytes, a descriptor's identity or a relocated static `String` points at R/NX
-//! data, and no body writes through it. `MemFacts::static_carriers` is a may-fact
+//! data, and no body writes through it. A `map_groups` view is read-only too: a
+//! map writes its groups only through its own carrier (crate docs, "Maps"). `MemFacts::static_carriers` is a may-fact
 //! (union at joins); a carrier leaves it only by being overwritten whole or by a
 //! `grow` whose result is proven non-null.
 //!
@@ -73,10 +74,11 @@ impl<'a> Analysis<'a> {
                         .static_string_res
                         .get(&block.0)
                         .map(|&(_, cap)| cap != capacity),
+                    // A map writes its groups only through its own carrier.
+                    CarrierKind::MapGroups { .. } => Some(true),
                     // A view's capacity word is its length.
                     CarrierKind::Slice { from, .. }
                     | CarrierKind::Column { from, .. }
-                    | CarrierKind::MapGroups { from }
                     | CarrierKind::FrozenView { from } => self
                         .tainted(st, &self.addr_pl[from.index()])
                         .then_some(true),
@@ -143,7 +145,9 @@ impl<'a> Analysis<'a> {
                 (None, Some(w)) => (carrier, off, Term::Const(w)),
                 (None, None) => return false,
             },
-            StorageAccess::MapHeader { .. } | StorageAccess::DirectMapGroups => return false,
+            StorageAccess::MapHeader { .. }
+            | StorageAccess::MapGroups { .. }
+            | StorageAccess::DirectMapGroups => return false,
         };
         let start = self.term_of(start);
         let caps = st
@@ -233,7 +237,8 @@ impl<'a> Analysis<'a> {
                 let carrier = match s {
                     StorageAccess::Index { carrier, .. }
                     | StorageAccess::MapHeader { carrier, .. }
-                    | StorageAccess::Byte { carrier, .. } => carrier,
+                    | StorageAccess::Byte { carrier, .. }
+                    | StorageAccess::MapGroups { carrier, .. } => carrier,
                     StorageAccess::DirectMapGroups => return false,
                 };
                 let coarse = coarsen_pl(carrier);
@@ -244,7 +249,7 @@ impl<'a> Analysis<'a> {
                 })
             });
             need(!hit, || {
-                format!("b{bi}: a{}: writes static carrier storage", a.0)
+                format!("b{bi}: a{}: writes read-only carrier storage", a.0)
             })?;
         }
         Ok(())

@@ -358,7 +358,7 @@ operations! {
     ("map", "clear_index", Lane::Value, "A", "map-nf3-impl-1702", true),
     ("map", "set_strong", Lane::Value, "A", "map-nf3-impl-1702", true),
     ("map", "slot_meta", Lane::Value, "A", "map-nf3-impl-1702", true),
-    ("map", "copy_entry", Lane::Value, "A", "map-nf3-impl-1702", true),
+    ("map", "set_meta", Lane::Value, "A", "map-nf3-impl-1702", true),
     ("map", "new", Lane::Value, "A", "core-check-callables-913", false),
     ("map", "len", Lane::Value, "A", "core-check-callables-913", false),
     ("float", "sqrt", Lane::Numeric, "A", "core-check-895", false),

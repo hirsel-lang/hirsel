@@ -46,8 +46,8 @@ fn builtin_arity(module: &str, name: &str) -> Option<(usize, usize)> {
             "group_empty" | "group_vacant" | "bucket_entry" | "erase" | "regrow" | "try_regrow"
             | "take_entry" | "kill" | "slot_meta" | "slot_key" | "slot_value",
         ) => (2, 2),
-        ("map", "push_entry" | "group_match" | "swap_value") => (2, 3),
-        ("map", "copy_entry" | "install") => (2, 4),
+        ("map", "group_match" | "swap_value" | "set_meta") => (2, 3),
+        ("map", "push_entry" | "install") => (2, 4),
         ("map", "with_value") => (3, 3),
         ("list" | "columns", "new") => (1, 0),
         ("list" | "columns", "len" | "capacity" | "pop" | "clear" | "with_capacity") => (1, 1),

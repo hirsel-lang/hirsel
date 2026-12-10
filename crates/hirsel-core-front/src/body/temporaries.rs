@@ -68,9 +68,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         e: NodeId,
         w: Want,
         place: Option<AddressId>,
-        placed: bool,
     ) -> (TyId, Option<ValueId>) {
-        if place.is_some() || placed {
+        if place.is_some() {
             return self.expr_into(e, Some(w), place);
         }
         self.scalar_argument(call, w.ty, |cx| cx.expr_into(e, Some(w), None))

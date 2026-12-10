@@ -147,6 +147,35 @@ b3:
         refusal("raised_over_dropped", &text),
         Err((RefusalKind::LenWord, Some(2)))
     );
+    // A map's `slots` word is its length: raised raw, it makes entries live that
+    // nothing wrote (M1).
+    let map = r#"core v1
+type t0 = own "app@1/main/Leaf" { x: u64 }
+type t1 = own "app@1/main/Holder" { b: box t0 }
+type t2 = own "app@1/main/Map" { m: map u64 t1 }
+inst n0 = app@1/main/f [] []
+sig g0 = (&mut t2) -> ()
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 seq cap : u64
+b0(v0: ptr(place t2)):
+  address a0
+  address a1
+  v1: u64 = const 1
+  v2: u64 = read a1
+  v3: bool = le v1, v2
+  branch v3, b1, b2
+b1:
+  store a0, v1
+  return
+b2:
+  return
+}
+"#;
+    assert_eq!(
+        refusal("map_slots", map),
+        Err((RefusalKind::LenWord, Some(1)))
+    );
 }
 
 /// Bug (c): `seq.push` writes element `len`, so it needs `len < cap`; at `len == cap`
@@ -505,4 +534,168 @@ b3:
     }
     let ok = body(&format!("{refill}  jump b2\n"), rest);
     assert_eq!(refusal("refilled_whole", &ok), Ok(()));
+}
+
+/// Bug: the element ledger tracked only `seq` storage, so any module could address a
+/// `Map` entry's value and drop it twice; map entries had no liveness rule at all (G1).
+#[test]
+pub(super) fn a_map_entry_is_held_to_the_element_ledger() {
+    let text = r#"core v1
+type t0 = own "app@1/main/Leaf" { x: u64 }
+type t1 = own "app@1/main/Holder" { b: box t0 }
+type t2 = own "app@1/main/Map" { m: map u64 t1 }
+inst n0 = app@1/main/f [] []
+sig g0 = (&mut t2) -> ()
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref field 0 index v2 field 2 : t1
+b0(v0: ptr(place t2)):
+  address a0
+  v1: u64 = read a0
+  v2: u64 = const 0
+  v3: bool = lt v2, v1
+  branch v3, b1, b2
+b1:
+  address a1
+  drop a1 t1
+  address a1
+  drop a1 t1
+  return
+b2:
+  return
+}
+"#;
+    assert_eq!(
+        refusal("map", text),
+        Err((RefusalKind::ElementHole, Some(1)))
+    );
+}
+
+/// A `Map[u64, Holder]` whose values each own a box: `a1` is entry `v2`'s value and
+/// `a2` its `meta` word, behind a bounds check on the `slots` word `a0`. `{b1}` runs
+/// in bounds; `{b2}`, when given, is the block `b1` reaches when `meta` is not 0.
+fn one_entry(b1: &str, b2: &str) -> String {
+    format!(
+        r#"core v1
+type t0 = own "app@1/main/Leaf" {{ x: u64 }}
+type t1 = own "app@1/main/Holder" {{ b: box t0 }}
+type t2 = own "app@1/main/Map" {{ m: map u64 t1 }}
+inst n0 = app@1/main/f [] []
+sig g0 = (&mut t2) -> ()
+fn f0 = n0 g0 {{
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref field 0 index v2 field 2 : t1
+  addr a2 = v0 field 0 deref field 0 index v2 field 0 : u64
+b0(v0: ptr(place t2)):
+  address a0
+  v1: u64 = read a0
+  v2: u64 = const 0
+  v3: bool = lt v2, v1
+  branch v3, b1, b3
+b1:
+{b1}b2:
+{b2}  return
+b3:
+  return
+}}
+"#
+    )
+}
+
+/// The `b1` of [`one_entry`] that reads entry `v2`'s `meta` and goes to `b2` when it
+/// is not 0: the entry is Live there.
+const LIVE: &str = "  address a2
+  v4: u64 = read a2
+  v5: bool = ne v4, v2
+  branch v5, b2, b3
+";
+
+/// Bug: a removed entry's value could be dropped again, because a bounds check was
+/// all an entry walk needed (M2).
+#[test]
+pub(super) fn a_map_value_is_reached_only_in_a_live_entry() {
+    let unproven = one_entry("  address a1\n  drop a1 t1\n  jump b2\n", "");
+    assert_eq!(
+        refusal("unproven", &unproven),
+        Err((RefusalKind::ElementHole, Some(1)))
+    );
+    let live = one_entry(
+        LIVE,
+        "  address a1\n  drop a1 t1\n  address a2\n  store a2, v2\n",
+    );
+    assert_eq!(refusal("live", &live), Ok(()));
+    // A pointer taken while the entry is Live reaches the value only while it still is.
+    let lent = |b2: &str| {
+        one_entry(
+            LIVE,
+            &format!("  address a1\n  v6: ptr(place t1) = pointer a1\n{b2}"),
+        )
+        .replace("b0(v0", "  addr a3 = v6 : t1\nb0(v0")
+    };
+    let (drop, retire) = (
+        "  address a3\n  drop a3 t1\n",
+        "  address a2\n  store a2, v2\n",
+    );
+    assert_eq!(
+        refusal("through_retired", &lent(&format!("{retire}{drop}"))),
+        Err((RefusalKind::ElementHole, Some(2)))
+    );
+    assert_eq!(
+        refusal("through_live", &lent(&format!("{drop}{retire}"))),
+        Ok(())
+    );
+}
+
+/// Bug: a Live entry's value could be dropped twice, or left dead in an entry still
+/// marked Live (M4).
+#[test]
+pub(super) fn a_live_map_entry_is_killed_once() {
+    let twice = one_entry(
+        LIVE,
+        "  address a1\n  drop a1 t1\n  drop a1 t1\n  address a2\n  store a2, v2\n",
+    );
+    assert_eq!(
+        refusal("twice", &twice),
+        Err((RefusalKind::ElementHole, Some(2)))
+    );
+    let left_live = one_entry(LIVE, "  address a1\n  drop a1 t1\n");
+    assert_eq!(
+        refusal("left_live", &left_live),
+        Err((RefusalKind::ElementHole, Some(2)))
+    );
+}
+
+/// Bug: a `meta` word was any `u64`, so a removed entry could be marked Live again over
+/// a dead value (M3).
+#[test]
+pub(super) fn a_vacant_map_entry_is_not_revived() {
+    let revive = |v: u32| format!("  v{v}: u64 = const 1\n  address a2\n  store a2, v{v}\n");
+    let unproven = one_entry(&format!("{}  jump b2\n", revive(4)), "");
+    assert_eq!(
+        refusal("revived", &unproven),
+        Err((RefusalKind::ElementHole, Some(1)))
+    );
+    assert_eq!(refusal("kept_live", &one_entry(LIVE, &revive(6))), Ok(()));
+}
+
+/// Bug: `map.get` over `String` values was refused, because building its `Option`
+/// result in `dest` killed the Live fact on the entry whose value it lends. A write
+/// of a `mut` or `dest` parameter's own bytes cannot reach another root's entry
+/// (crate docs, "Loans").
+#[test]
+pub(super) fn a_write_of_an_exclusive_place_keeps_an_entry_live() {
+    let text = one_entry(
+        LIVE,
+        "  address a1\n  address a2\n  address a3\n  set_case a3, 0\n  drop a1 t1\n  store a2, v2\n",
+    )
+    .replace(
+        "inst n0",
+        "type t3 = own \"app@1/main/Got\" | None { } | Some { 0: seq u8 }\ninst n0",
+    )
+    .replace("(&mut t2)", "(&mut t2, &mut t3)")
+    .replace(
+        "b0(v0: ptr(place t2))",
+        "  addr a3 = v6 : t3\nb0(v0: ptr(place t2), v6: ptr(place t3))",
+    );
+    assert_eq!(refusal("own_bytes", &text), Ok(()));
 }

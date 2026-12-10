@@ -1065,7 +1065,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         self.start(live);
         if matches!(skip, MapSkip::Step { .. }) {
-            return self.map_take_entry(header, collection, index, pair, n);
+            return self.map_take_entry(header, collection, entry, pair, n);
         }
         let place = self.place_ty(pair, n)?;
         let to = self.new_slot(place, n);
@@ -1107,7 +1107,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         &mut self,
         header: ValueId,
         collection: TyId,
-        index: ValueId,
+        entry: AddressId,
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
@@ -1115,7 +1115,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             self.gap(n, "a map that is not a declared type is not built");
             return None;
         };
-        self.map_take_entry_values(header, collection, index, result, args[0], args[1], n)
+        self.map_take_entry_values(header, entry, result, args[0], args[1], n)
     }
 
     /// The row of `List[item]`, whose one field is the `seq` carrier (FORM #113).

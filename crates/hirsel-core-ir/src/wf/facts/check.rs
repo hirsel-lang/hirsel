@@ -251,11 +251,51 @@ impl<'a> Analysis<'a> {
                     )
                 })
             }
+            StorageAccess::MapGroups {
+                carrier,
+                off,
+                width,
+            } => {
+                let Some(width) = *width else {
+                    return Err(format!(
+                        "b{bi}: a{}: byte step v{} into map groups has no fixed access width",
+                        addr.0, off.0
+                    ));
+                };
+                let t = self.term_of(*off);
+                let ok = self
+                    .group_bounds(st, carrier)
+                    .any(|bound| st.val.proves_range_in(t, Term::Const(width), bound));
+                need(ok, || {
+                    format!(
+                        "b{bi}: a{}: map group byte step v{} (size {width}) not proven within a map_groups view of the map's capacity",
+                        addr.0, off.0
+                    )
+                })
+            }
             StorageAccess::DirectMapGroups => Err(format!(
-                "b{bi}: a{}: map index groups must be accessed via carrier map_groups",
+                "b{bi}: a{}: map index groups are reached only by a byte step",
                 addr.0
             )),
         }
+    }
+
+    /// The lengths of the `map_groups` views made at a capacity the map `carrier`'s
+    /// capacity word still holds: each is the byte count of its group region.
+    fn group_bounds<'s>(&self, st: &'s State, carrier: &Pl) -> impl Iterator<Item = Term> + 's {
+        let caps = st
+            .mem
+            .carrier_words
+            .get(&(carrier.clone(), CarrierWord::Cap));
+        let words = &st.mem.carrier_words;
+        words
+            .iter()
+            .filter(move |((_, w), made)| {
+                *w == CarrierWord::GroupCap && caps.is_some_and(|c| !made.is_disjoint(c))
+            })
+            .filter_map(move |((view, _), _)| words.get(&(view.clone(), CarrierWord::Len)))
+            .flatten()
+            .copied()
     }
 
     fn check_storage_range(
@@ -309,8 +349,8 @@ impl<'a> Analysis<'a> {
                 "b{bi}: a{}: ranged copy not allowed on map header region",
                 addr.0
             )),
-            StorageAccess::DirectMapGroups => Err(format!(
-                "b{bi}: a{}: map index groups must be accessed via carrier map_groups",
+            StorageAccess::MapGroups { .. } | StorageAccess::DirectMapGroups => Err(format!(
+                "b{bi}: a{}: ranged copy not allowed on map groups region",
                 addr.0
             )),
         }

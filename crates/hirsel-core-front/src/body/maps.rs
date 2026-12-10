@@ -11,292 +11,7 @@ pub(super) struct MapEntry {
     collection: TyId,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct MapInsertion {
-    full: ValueId,
-    existing: ValueId,
-    index: ValueId,
-    hash: ValueId,
-    crowded: ValueId,
-    pub(super) replacement: Option<patterns::SlotReplacement>,
-}
-
 impl<'c, 'a> Cx<'c, 'a, '_> {
-    pub(super) fn map_key_destination(
-        &mut self,
-        types: &[TyId; 2],
-        header: ValueId,
-        n: NodeId,
-    ) -> Option<AddressId> {
-        let ty = self.nonempty_aggregate(types[0])?;
-        let (count, full) = self.map_room(header, n);
-        self.choose_spare_slot(ty, full, n, |cx| {
-            cx.map_field(types, header, count, 1, PlaceTy::Declared(ty), n)
-        })
-        .map(|(at, _)| at)
-    }
-
-    pub(super) fn map_insertion(
-        &mut self,
-        types: &[TyId; 2],
-        header: ValueId,
-        key: Option<ValueId>,
-        construct_value: bool,
-        n: NodeId,
-    ) -> Option<MapInsertion> {
-        if !self.live() {
-            return None;
-        }
-        let probe = self.p.core_helper(crate::CoreHelper::MapProbeStaged)?;
-        let probe_ty = self.t.mk(TyKind::Tuple(vec![
-            scalar(Scalar::U64),
-            scalar(Scalar::U64),
-            BOOL,
-            BOOL,
-        ]));
-        let value = self.emit_call(probe, types, &[Some(header), key], probe_ty, n)?;
-        let id = self.place_row(probe_ty, "a map probe requires a tuple", n)?;
-        let at = self.address(AddressBase::Value(value), &[], PlaceTy::Declared(id), n);
-        let (u, boolean) = (Ty::Scalar(Scalar::U64), Ty::Scalar(Scalar::Bool));
-        let [hash, index, existing, crowded] =
-            [(0, u), (1, u), (2, boolean), (3, boolean)].map(|(i, t)| {
-                let field = self.address(
-                    AddressBase::Address(at),
-                    &[Step::Field(i)],
-                    PlaceTy::Value(t),
-                    n,
-                );
-                self.read_bits(field, t, n)
-            });
-        let (count, full) = self.map_room(header, n);
-        let replacement = if construct_value {
-            self.prepare_map_value(types, header, count, full, existing, index, n)
-        } else {
-            None
-        };
-        Some(MapInsertion {
-            full,
-            existing,
-            index,
-            hash,
-            crowded,
-            replacement,
-        })
-    }
-
-    fn map_room(&mut self, header: ValueId, n: NodeId) -> (ValueId, ValueId) {
-        let u = Ty::Scalar(Scalar::U64);
-        let count = self.read_sequence_word(header, 8, u, n);
-        let cap = self.read_sequence_word(header, 16, u, n);
-        (count, self.list_compare(CompareOp::Eq, count, cap, n))
-    }
-
-    fn map_field(
-        &mut self,
-        types: &[TyId; 2],
-        header: ValueId,
-        index: ValueId,
-        field: u32,
-        place: PlaceTy,
-        n: NodeId,
-    ) -> Option<AddressId> {
-        let collection = self.map_type(types)?;
-        let entry = self.map_entry_at(header, collection, index, n)?;
-        Some(self.address(AddressBase::Address(entry), &[Step::Field(field)], place, n))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_map_value(
-        &mut self,
-        types: &[TyId; 2],
-        header: ValueId,
-        count: ValueId,
-        full: ValueId,
-        existing: ValueId,
-        index: ValueId,
-        n: NodeId,
-    ) -> Option<patterns::SlotReplacement> {
-        let ty = self.nonempty_aggregate(types[1])?;
-        let place = PlaceTy::Declared(ty);
-        let saved = self.new_slot(place, n);
-        let old = self.new_block(&[]);
-        let absent = self.new_block(&[]);
-        let decl_ty = self.e.decl_ptr(ty);
-        let chosen = self.new_block(&[decl_ty]);
-        self.list_branch(existing, old, absent, n);
-        self.start(old);
-        let address = self.map_field(types, header, index, 2, place, n)?;
-        let pointer = self.pointer(address, n);
-        self.copy_to(saved, pointer, ty, n);
-        self.jump(chosen, &[pointer], n);
-        self.start(absent);
-        let (address, _) = self.choose_spare_slot(ty, full, n, |cx| {
-            cx.map_field(types, header, count, 2, place, n)
-        })?;
-        let pointer = self.pointer(address, n);
-        self.jump(chosen, &[pointer], n);
-        self.start(chosen);
-        let pointer = self.block_params(chosen)[0];
-        let replacement = patterns::SlotReplacement {
-            slot: self.address(AddressBase::Value(pointer), &[], place, n),
-            previous: self.pointer(saved, n),
-            present: existing,
-            ty,
-        };
-        self.restore_on_exit(replacement);
-        Some(replacement)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_map_insertion(
-        &mut self,
-        insertion: MapInsertion,
-        key_at: Option<AddressId>,
-        f: usize,
-        types: &[TyId; 2],
-        vals: &[Option<ValueId>],
-        result: TyId,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        if insertion.replacement.is_some() {
-            self.commit_restored_slot();
-        }
-        if !self.live() {
-            return None;
-        }
-        let header = vals[0]?;
-        let key = vals[1];
-        let value = vals[2];
-        let direct = |cx: &Self, value: Option<ValueId>, at: Option<AddressId>| {
-            at.is_some() && value.and_then(|v| cx.pointer_address(v)) == at
-        };
-        let direct_key = direct(self, key, key_at);
-        let direct_value = direct(self, value, insertion.replacement.map(|r| r.slot));
-        let owners = [self.temp_index(key), self.temp_index(value)].map(|i| {
-            i.map(|i| {
-                let cleanup::Owner::Temp(temp) = self.owners[i] else {
-                    unreachable!("the index names a temporary");
-                };
-                (i, temp.avail)
-            })
-        });
-        let replace = self.new_block(&[]);
-        let absent = self.new_block(&[]);
-        let full = self.new_block(&[]);
-        let spare = self.new_block(&[]);
-        let join = self.new_result_join();
-        self.list_branch(insertion.existing, replace, absent, n);
-        self.start(absent);
-        // A place key is moved into its entry, so a crowded reprobe after the
-        // append has no key to name: it takes the call's own path.
-        let key_place = matches!(self.rep(types[0]), Ok(Rep::Place(_)));
-        let to_fallback = if direct_key || key_place {
-            self.list_bool(BinaryOp::BitOr, insertion.full, insertion.crowded, n)
-        } else {
-            insertion.full
-        };
-        self.list_branch(to_fallback, full, spare, n);
-        self.start(full);
-        let mark = self.owner_mark();
-        let mut call_vals = vals.to_vec();
-        if direct_key && let Ok(Rep::Place(k_ty)) = self.rep(types[0]) {
-            let tmp = self.new_slot(PlaceTy::Declared(k_ty), n);
-            self.install(tmp, Rep::Place(k_ty), key, n);
-            let ptr = self.pointer(tmp, n);
-            self.temp(types[0], Some(ptr));
-            call_vals[1] = Some(ptr);
-        }
-        if direct_value && let Ok(Rep::Place(v_ty)) = self.rep(types[1]) {
-            let tmp = self.new_slot(PlaceTy::Declared(v_ty), n);
-            self.install(tmp, Rep::Place(v_ty), value, n);
-            let ptr = self.pointer(tmp, n);
-            self.temp(types[1], Some(ptr));
-            call_vals[2] = Some(ptr);
-        }
-        let built = self.emit_call(f, types, &call_vals, result, n);
-        self.end_owners(mark, None, true, n);
-        self.goto(join, result, built, n);
-        for &(owner, state) in owners.iter().flatten() {
-            self.set_temp(owner, state);
-        }
-        self.start(spare);
-        let (count, _) = self.map_room(header, n);
-        self.map_append(
-            types,
-            header,
-            count,
-            [key, value],
-            [direct_key, direct_value],
-            n,
-        )?;
-        if direct_key || key_place {
-            let commit = self.p.core_helper(crate::CoreHelper::MapCommit)?;
-            self.emit_call(
-                commit,
-                types,
-                &[Some(header), Some(insertion.index), Some(insertion.hash)],
-                UNIT,
-                n,
-            );
-        } else {
-            let vacant = self.new_block(&[]);
-            let crowded = self.new_block(&[]);
-            let committed = self.new_block(&[]);
-            self.list_branch(insertion.crowded, crowded, vacant, n);
-            self.start(crowded);
-            let commit = self.p.core_helper(crate::CoreHelper::MapCommitCrowded)?;
-            self.emit_call(commit, types, &[Some(header), key], UNIT, n);
-            self.jump(committed, &[], n);
-            self.start(vacant);
-            let commit = self.p.core_helper(crate::CoreHelper::MapCommit)?;
-            self.emit_call(
-                commit,
-                types,
-                &[Some(header), Some(insertion.index), Some(insertion.hash)],
-                UNIT,
-                n,
-            );
-            self.jump(committed, &[], n);
-            self.start(committed);
-        }
-        let built = self.wrap_case(result, 0, UNIT, None, n);
-        self.goto(join, result, built, n);
-        for &(owner, state) in owners.iter().flatten() {
-            self.set_temp(owner, state);
-        }
-        self.start(replace);
-        if let Some(replacement) = insertion.replacement {
-            self.install(replacement.slot, Rep::Place(replacement.ty), value, n);
-            let mark = self.owner_mark();
-            self.temp(types[1], Some(replacement.previous));
-            self.end_owners(mark, None, true, n);
-            if let Some(key) = key
-                && let Some(id) = self.drop_id(types[0])
-            {
-                self.consume(Some(key), n);
-                self.emit_drop(AddressBase::Value(key), id, n);
-            }
-        } else {
-            let mark = self.owner_mark();
-            let mut call_vals = vals.to_vec();
-            if direct_key && let Ok(Rep::Place(k_ty)) = self.rep(types[0]) {
-                let tmp = self.new_slot(PlaceTy::Declared(k_ty), n);
-                self.install(tmp, Rep::Place(k_ty), key, n);
-                let ptr = self.pointer(tmp, n);
-                self.temp(types[0], Some(ptr));
-                call_vals[1] = Some(ptr);
-            }
-            let built = self.emit_call(f, types, &call_vals, result, n);
-            self.end_owners(mark, None, true, n);
-            self.goto(join, result, built, n);
-            return self.land(join);
-        }
-        self.consume(key, n);
-        let built = self.wrap_case(result, 0, UNIT, None, n);
-        self.goto(join, result, built, n);
-        self.land(join)
-    }
-
     pub(super) fn map_value(
         &mut self,
         name: &str,
@@ -314,22 +29,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             "push_entry" => Some(self.map_push(types, vals, n)),
             "compact" => {
                 let entry = self.map_entry(types[0], types[1], n)?;
-                let header = vals[0]?;
-                let storage_ty = self.carrier_storage_ptr(header);
-                let data = self.read_sequence_word(header, 0, storage_ty, n);
-                let cap = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
-                let stride = self.layout_size(entry.ty, false, n)?;
-                self.map_relocate(header, entry, cap, data, cap, stride, None, n)?;
+                self.map_compact(vals[0]?, entry, n)?;
                 Some(None)
             }
-            "copy_entry" => {
-                let header = vals[0]?;
-                let entry = self.map_entry(types[0], types[1], n)?;
-                let index = self.read_sequence_word(header, 8, Ty::Scalar(Scalar::U64), n);
-                self.map_append(types, header, index, [vals[2], vals[3]], [false; 2], n)?;
-                let at = self.map_entry_meta(header, entry, index, n)?;
-                self.map_store(at, vals[1]?, n);
-                self.map_advance(header, entry, n)?;
+            "set_meta" => {
+                // Promotion rewrites a Live entry's placement word (§3.5 M3).
+                let collection = self.map_type(types)?;
+                let entry = self.map_live_entry(vals[0]?, collection, vals[1]?, n)?;
+                let at = self.map_meta_at(entry, n);
+                let bit = self.map_u64(idx::LIVE_BIT, n)?;
+                let meta = self.map_binary(BinaryOp::BitOr, vals[2]?, bit, n);
+                self.map_store(at, meta, n);
                 Some(None)
             }
             "advance" => {
@@ -382,7 +92,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             "try_regrow" => Some(self.map_regrow(types, vals[0]?, vals[1]?, Some(result), n)),
             "with_value" => {
                 let collection = self.map_type(types)?;
-                let entry = self.map_entry_at(vals[0]?, collection, vals[1]?, n)?;
+                let entry = self.map_live_entry(vals[0]?, collection, vals[1]?, n)?;
                 let place = self.place_ty(types[1], n)?;
                 let at = self.address(AddressBase::Address(entry), &[Step::Field(2)], place, n);
                 let pointer = self.pointer(at, n);
@@ -396,15 +106,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             "take_entry" => {
                 let collection = self.map_type(types)?;
-                let value = self.map_take_entry_values(
-                    vals[0]?, collection, vals[1]?, result, types[0], types[1], n,
-                )?;
+                let entry = self.map_live_entry(vals[0]?, collection, vals[1]?, n)?;
+                let value =
+                    self.map_take_entry_values(vals[0]?, entry, result, types[0], types[1], n)?;
                 self.temp(result, Some(value));
                 Some(Some(value))
             }
             "swap_value" | "kill" => {
                 let collection = self.map_type(types)?;
-                let entry = self.map_entry_at(vals[0]?, collection, vals[1]?, n)?;
+                let entry = self.map_live_entry(vals[0]?, collection, vals[1]?, n)?;
                 let value_ty = self.place_ty(types[1], n)?;
                 let value_at =
                     self.address(AddressBase::Address(entry), &[Step::Field(2)], value_ty, n);
@@ -435,7 +145,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             "slot_meta" | "slot_key" | "slot_value" => {
                 let collection = self.map_type(types)?;
-                let entry = self.map_entry_at(vals[0]?, collection, vals[1]?, n)?;
+                let entry = if name == "slot_meta" {
+                    self.map_entry_at(vals[0]?, collection, vals[1]?, n)?
+                } else {
+                    self.map_live_entry(vals[0]?, collection, vals[1]?, n)?
+                };
                 let (field, ty) = match name {
                     "slot_meta" => (0, PlaceTy::Value(Ty::Scalar(Scalar::U64))),
                     "slot_key" => (1, self.place_ty(types[0], n)?),
@@ -453,20 +167,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
     }
 
-    /// Move one live entry out of its insertion-order slot. The caller has
-    /// already checked the state word. Marking the slot dead before publishing
-    /// the tuple makes Map cleanup skip the moved key and value on every exit.
+    /// Move the key and value out of `entry`, which the caller proved Live, and
+    /// retire it in the same block (§3.5 M4): Map cleanup skips a Vacant entry on
+    /// every exit.
     pub(super) fn map_take_entry_values(
         &mut self,
         header: ValueId,
-        collection: TyId,
-        index: ValueId,
+        entry: AddressId,
         result: TyId,
         key_ty: TyId,
         value_ty: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
-        let entry = self.map_entry_at(header, collection, index, n)?;
         let to = self.slot(result, None, n)?;
         for (field, ty) in [(0, key_ty), (1, value_ty)] {
             let rep = match self.rep(ty) {
@@ -496,19 +208,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         let u = Ty::Scalar(Scalar::U64);
         let zero = self.konst(u, 0, n)?;
-        let state = self.address(
-            AddressBase::Address(entry),
-            &[Step::Field(0)],
-            PlaceTy::Value(u),
-            n,
-        );
-        self.inst(
-            Inst::Store {
-                address: state,
-                value: zero,
-            },
-            n,
-        );
+        let state = self.map_meta_at(entry, n);
+        self.map_store(state, zero, n);
         let layout = self.map_entry(key_ty, value_ty, n)?;
         let live_at = self.map_live_at(header, layout, n)?;
         let live = self.read_bits(live_at, u, n);
@@ -524,33 +225,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         Some(self.pointer(to, n))
     }
 
+    /// `push_entry`: the entry `{p | LIVE_BIT, k, v}` is built in a frame record and
+    /// pushed whole (§3.5 M5).
     fn map_push(&mut self, types: &[TyId], vals: &[Option<ValueId>], n: NodeId) -> Option<ValueId> {
         let header = vals[0]?;
-        let u = Ty::Scalar(Scalar::U64);
-        let count = self.read_sequence_word(header, 8, u, n);
-        self.map_append(types, header, count, [vals[1], vals[2]], [false; 2], n)?;
-        None
-    }
-
-    fn map_append(
-        &mut self,
-        types: &[TyId],
-        header: ValueId,
-        count: ValueId,
-        values: [Option<ValueId>; 2],
-        placed: [bool; 2],
-        n: NodeId,
-    ) -> Option<()> {
-        let collection = self.map_type(types)?;
-        let entry = self.map_entry_at(header, collection, count, n)?;
-        for (i, (value, already_placed)) in values.into_iter().zip(placed).enumerate() {
-            if already_placed {
-                self.consume(value, n);
-                continue;
-            }
-            let field = i as u32 + 1;
-            let ty = types[i];
-            let rep = match self.rep(ty) {
+        let entry = self.map_entry(types[0], types[1], n)?;
+        let record = self.new_slot(PlaceTy::Declared(entry.place), n);
+        let at = self.map_meta_at(record, n);
+        let bit = self.map_u64(idx::LIVE_BIT, n)?;
+        let meta = self.map_binary(BinaryOp::BitOr, vals[1]?, bit, n);
+        self.map_store(at, meta, n);
+        for (i, value) in [vals[2], vals[3]].into_iter().enumerate() {
+            let rep = match self.rep(types[i]) {
                 Ok(rep) => rep,
                 Err(what) => {
                     self.gap(n, what);
@@ -558,11 +244,42 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 }
             };
             if let Some(place) = rep.stored() {
-                let at = self.address(AddressBase::Address(entry), &[Step::Field(field)], place, n);
+                let field = i as u32 + 1;
+                let at = self.address(
+                    AddressBase::Address(record),
+                    &[Step::Field(field)],
+                    place,
+                    n,
+                );
                 self.install(at, rep, value, n);
             }
         }
+        self.map_push_record(header, record, n)?;
+        None
+    }
+
+    /// `seq.push` of the entry record at `from` onto the map at `header`, behind
+    /// its proof of room: `slots < cap` (§3.5 M5).
+    fn map_push_record(&mut self, header: ValueId, from: AddressId, n: NodeId) -> Option<()> {
+        let u = Ty::Scalar(Scalar::U64);
+        let slots = self.read_sequence_word(header, 8, u, n);
+        let cap = self.read_sequence_word(header, 16, u, n);
+        let room = self.map_compare(CompareOp::Lt, slots, cap, n);
+        self.require_invariant(room, n);
+        let carrier = self.map_root(header, n)?;
+        self.inst(Inst::SeqPush { carrier, from }, n);
         Some(())
+    }
+
+    /// The `meta` word of the entry (or entry record) at `entry`.
+    fn map_meta_at(&mut self, entry: AddressId, n: NodeId) -> AddressId {
+        let u = Ty::Scalar(Scalar::U64);
+        self.address(
+            AddressBase::Address(entry),
+            &[Step::Field(0)],
+            PlaceTy::Value(u),
+            n,
+        )
     }
 
     fn map_regrow(
@@ -638,18 +355,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let strong_word = self.map_pick_u64(strong, strong_bit, zero, n);
         let wide_word = self.map_pick_u64(wide, wide_bit, zero, n);
         let mode = self.map_binary(BinaryOp::BitOr, strong_word, wide_word, n);
-        let allocate = |cx: &mut Self| {
-            cx.map_relocate(
-                header,
-                entry,
-                old_cap,
-                block,
-                cap,
-                plan.logical,
-                Some([groups, stride, mode]),
-                n,
-            )
-        };
+        let allocate =
+            |cx: &mut Self| cx.map_relocate(header, entry, block, cap, [groups, stride, mode], n);
         let Some(result) = result else {
             self.raise_unless(ok, charge, available, n);
             allocate(self)?;
@@ -676,138 +383,82 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Move the map at `header` onto the fresh `block` (§3.5 M1, M5): the old carrier
+    /// moves whole into a frame slot, `block` is installed at length 0, each Live
+    /// entry is pushed onto it and retired in the old one, and the old carrier, now
+    /// all Vacant, is dropped whole.
     fn map_relocate(
         &mut self,
         header: ValueId,
         entry: MapEntry,
-        old_cap: ValueId,
         block: ValueId,
         cap: ValueId,
-        logical: ValueId,
-        index: Option<[ValueId; 3]>,
+        [groups, group_stride, mode]: [ValueId; 3],
         n: NodeId,
     ) -> Option<()> {
-        let in_place = index.is_none();
         let u = Ty::Scalar(Scalar::U64);
         let header_ty = self.b.values[header.index()];
         let Some(Pointee::Place(header_place)) = self.e.pointee_of(header_ty).cloned() else {
             return None;
         };
-        let slots = self.read_sequence_word(header, 8, u, n);
-        let zero = self.konst(u, 0, n)?;
-        let one = self.konst(u, 1, n)?;
-        let new_carrier = if in_place {
-            None
-        } else {
-            let tmp = self.new_slot(header_place, n);
-            self.inst(
-                Inst::Carrier {
-                    to: tmp,
-                    kind: hirsel_core_ir::CarrierKind::Block {
-                        block,
-                        len: zero,
-                        capacity: cap,
-                    },
-                },
-                n,
-            );
-            Some(tmp)
+        let PlaceTy::Declared(header_row) = header_place else {
+            return None;
         };
-        let head = self.new_block(&[u, u]);
-        let body = self.new_block(&[]);
-        let copied = self.new_block(&[]);
-        self.jump(head, &[zero, zero], n);
-        self.start(head);
-        let ps = self.block_params(head);
-        let (i, live) = (ps[0], ps[1]);
-        let more = self.map_compare(CompareOp::Lt, i, slots, n);
-        self.map_branch(more, body, copied, n);
-        self.start(body);
-        let source = self.map_entry_at(header, entry.collection, i, n)?;
-        let at = self.address(
-            AddressBase::Address(source),
-            &[Step::Field(0)],
-            PlaceTy::Value(u),
+        let old = self.new_slot(header_place, n);
+        let root = self.map_root(header, n)?;
+        self.inst(
+            Inst::Copy {
+                to: old,
+                from: root,
+                len: hirsel_core_ir::CopyLen::Whole,
+                transfer: hirsel_core_ir::Transfer::Move,
+            },
             n,
         );
+        let zero = self.konst(u, 0, n)?;
+        let one = self.konst(u, 1, n)?;
+        let root = self.map_root(header, n)?;
+        self.inst(
+            Inst::Carrier {
+                to: root,
+                kind: hirsel_core_ir::CarrierKind::Block {
+                    block,
+                    len: zero,
+                    capacity: cap,
+                },
+            },
+            n,
+        );
+        let old_header = self.pointer(old, n);
+        let slots = self.read_sequence_word(old_header, 8, u, n);
+        let head = self.new_block(&[u]);
+        let body = self.new_block(&[]);
+        let moved = self.new_block(&[]);
+        self.jump(head, &[zero], n);
+        self.start(head);
+        let i = self.block_params(head)[0];
+        let next = self.map_binary(BinaryOp::Add, i, one, n);
+        let more = self.map_compare(CompareOp::Lt, i, slots, n);
+        self.map_branch(more, body, moved, n);
+        self.start(body);
+        let source = self.map_entry_at(old_header, entry.collection, i, n)?;
+        let at = self.map_meta_at(source, n);
         let state = self.read_bits(at, u, n);
         let active = self.map_compare(CompareOp::Ne, state, zero, n);
         let keep = self.new_block(&[]);
         let skip = self.new_block(&[]);
         self.map_branch(active, keep, skip, n);
         self.start(keep);
-        let to = if let Some(new_c) = new_carrier {
-            let in_new = self.map_compare(CompareOp::Lt, live, cap, n);
-            self.require_invariant(in_new, n);
-            self.address(
-                AddressBase::Address(new_c),
-                &[Step::Deref, Step::Field(0), Step::Index(live)],
-                PlaceTy::Declared(entry.place),
-                n,
-            )
-        } else {
-            self.map_entry_at(header, entry.collection, live, n)?
-        };
-        // Distinct entry indices never overlap. Skip an unchanged prefix rather
-        // than pass equal pointers to memcpy; later live entries move only left.
-        let after_copy = in_place.then(|| self.new_block(&[]));
-        if let Some(done) = after_copy {
-            let moved = self.new_block(&[]);
-            let unchanged = self.map_compare(CompareOp::Eq, i, live, n);
-            self.map_branch(unchanged, done, moved, n);
-            self.start(moved);
-        }
-        self.inst(
-            Inst::Copy {
-                to,
-                from: source,
-                len: hirsel_core_ir::CopyLen::Whole,
-                transfer: hirsel_core_ir::Transfer::Move,
-            },
-            n,
-        );
-        if let Some(done) = after_copy {
-            self.jump(done, &[], n);
-            self.start(done);
-        }
-        let next_i = self.map_binary(BinaryOp::Add, i, one, n);
-        let next_live = self.map_binary(BinaryOp::Add, live, one, n);
-        self.jump(head, &[next_i, next_live], n);
+        self.map_push_record(header, source, n)?;
+        let at = self.map_meta_at(source, n);
+        self.map_store(at, zero, n);
+        self.jump(head, &[next], n);
         self.start(skip);
-        let next_i = self.map_binary(BinaryOp::Add, i, one, n);
-        self.jump(head, &[next_i, live], n);
-        self.start(copied);
-        let header_addr = self.address(AddressBase::Value(header), &[], header_place, n);
-        // The header gives up its old block before the new one is installed.
-        let old_data = (!in_place).then(|| {
-            let storage_ty = self.carrier_storage_ptr(header);
-            self.take_sequence_data(header, storage_ty, n)
-        });
-        if in_place {
-            let fits_slots = self.map_compare(CompareOp::Le, live, slots, n);
-            self.require_invariant(fits_slots, n);
-            self.sequence_word(header, 8, u, live, n);
-        } else {
-            let fits_cap = self.map_compare(CompareOp::Le, live, cap, n);
-            self.require_invariant(fits_cap, n);
-            let tmp = new_carrier.expect("a relocation off place has its own carrier");
-            let address = self.word_at(AddressBase::Address(tmp), &[], 8, u, n)?;
-            let value = live;
-            self.inst(Inst::Store { address, value }, n);
-            self.move_carrier(header_addr, tmp, n);
-        }
+        self.jump(head, &[next], n);
+        self.start(moved);
+        let live = self.read_sequence_word(header, 8, u, n);
         let live_at = self.map_live_at(header, entry, n)?;
-        self.inst(
-            Inst::Store {
-                address: live_at,
-                value: live,
-            },
-            n,
-        );
-        let (Some([groups, group_stride, mode]), Some(old_data)) = (index, old_data) else {
-            return Some(());
-        };
+        self.map_store(live_at, live, n);
         let group_mask = self.map_binary(BinaryOp::Sub, groups, one, n);
         let at = self.map_header_at(header, idx::GROUP_MASK, n)?;
         self.map_store(at, group_mask, n);
@@ -815,27 +466,67 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.map_store(at, mode, n);
         let at = self.map_header_at(header, 24, n)?;
         self.map_store(at, zero, n);
-        let groups_carrier = self.map_groups_carrier(header, n)?;
-        self.map_clear(groups_carrier, groups, group_stride, n)?;
-        let has_old = self.map_compare(CompareOp::Ne, old_cap, zero, n);
-        let free = self.new_block(&[]);
-        let done = self.new_block(&[]);
-        self.map_branch(has_old, free, done, n);
-        self.start(free);
-        let (raw, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, old_cap, logical, n);
-        let seven = self.konst(u, 7, n)?;
-        let rounded = self.map_binary(BinaryOp::Add, raw, seven, n);
-        let mask = self.konst(u, !7, n)?;
-        let charge = self.map_binary(BinaryOp::BitAnd, rounded, mask, n);
+        let groups_view = self.map_groups_carrier(header, n)?;
+        self.map_clear(header, groups_view, groups, group_stride, n)?;
+        self.emit_drop(AddressBase::Address(old), header_row, n);
+        Some(())
+    }
+
+    /// `compact`: each Live entry is exchanged down to the next free index, so the
+    /// Vacant ones end at the top, and `seq.truncate` cuts them (§3.5 M5).
+    fn map_compact(&mut self, header: ValueId, entry: MapEntry, n: NodeId) -> Option<()> {
+        let u = Ty::Scalar(Scalar::U64);
+        let slots = self.read_sequence_word(header, 8, u, n);
+        let zero = self.konst(u, 0, n)?;
+        let one = self.konst(u, 1, n)?;
+        let head = self.new_block(&[u, u]);
+        let body = self.new_block(&[]);
+        let packed = self.new_block(&[]);
+        self.jump(head, &[zero, zero], n);
+        self.start(head);
+        let ps = self.block_params(head);
+        let (i, live) = (ps[0], ps[1]);
+        let next_i = self.map_binary(BinaryOp::Add, i, one, n);
+        let more = self.map_compare(CompareOp::Lt, i, slots, n);
+        self.map_branch(more, body, packed, n);
+        self.start(body);
+        let source = self.map_entry_at(header, entry.collection, i, n)?;
+        let at = self.map_meta_at(source, n);
+        let state = self.read_bits(at, u, n);
+        let active = self.map_compare(CompareOp::Ne, state, zero, n);
+        let keep = self.new_block(&[]);
+        let skip = self.new_block(&[]);
+        self.map_branch(active, keep, skip, n);
+        self.start(keep);
+        let next_live = self.map_binary(BinaryOp::Add, live, one, n);
+        let moved = self.new_block(&[]);
+        let unchanged = self.map_compare(CompareOp::Eq, i, live, n);
+        let after = self.new_block(&[]);
+        self.map_branch(unchanged, after, moved, n);
+        self.start(moved);
+        let to = self.map_entry_at(header, entry.collection, live, n)?;
+        let from = self.map_entry_at(header, entry.collection, i, n)?;
+        self.inst(Inst::Exchange { a: to, b: from }, n);
+        self.jump(after, &[], n);
+        self.start(after);
+        self.jump(head, &[next_i, next_live], n);
+        self.start(skip);
+        self.jump(head, &[next_i, live], n);
+        self.start(packed);
+        let fits = self.map_compare(CompareOp::Le, live, slots, n);
+        self.require_invariant(fits, n);
+        let carrier = self.map_root(header, n)?;
         self.inst(
-            Inst::Free {
-                block: old_data,
-                charge,
+            Inst::SeqTruncate {
+                carrier,
+                to: live,
+                ty: entry.place,
+                fail: None,
             },
             n,
         );
-        self.jump(done, &[], n);
-        self.start(done);
+        let live_at = self.map_live_at(header, entry, n)?;
+        self.map_store(live_at, live, n);
         Some(())
     }
 
@@ -885,21 +576,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let saved = self.slot(types[1], value, n)?;
         let value = self.read_carried_rep(saved, rep, n);
         self.temp(types[1], value);
+        // The key dies while the entry is still Live; the zero `meta` store right
+        // after retires it in the same block (§3.5 M4).
+        let key_ty = self.place_ty(types[0], n)?;
+        let key = self.address(AddressBase::Address(entry), &[Step::Field(1)], key_ty, n);
+        self.drop_map_key(key, types[0], n);
         let u = Ty::Scalar(Scalar::U64);
         let zero = self.konst(u, 0, n)?;
-        let state = self.address(
-            AddressBase::Address(entry),
-            &[Step::Field(0)],
-            PlaceTy::Value(u),
-            n,
-        );
-        self.inst(
-            Inst::Store {
-                address: state,
-                value: zero,
-            },
-            n,
-        );
+        let state = self.map_meta_at(entry, n);
+        self.map_store(state, zero, n);
         let layout = self.map_entry(types[0], types[1], n)?;
         let live_at = self.map_live_at(header, layout, n)?;
         let live = self.read_bits(live_at, u, n);
@@ -912,9 +597,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        let key_ty = self.place_ty(types[0], n)?;
-        let key = self.address(AddressBase::Address(entry), &[Step::Field(1)], key_ty, n);
-        self.drop_map_key(key, types[0], n);
         value
     }
     fn map_root(&mut self, header: ValueId, n: NodeId) -> Option<AddressId> {
@@ -937,6 +619,33 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             n,
         );
         Some(to)
+    }
+
+    /// The `ty` at byte `offset` of the group index of the map at `header`, reached
+    /// through the map's own carrier and bounded by the length of `view`, a
+    /// `map_groups` view of it: the view is read-only, the map writes its groups.
+    fn map_group_at(
+        &mut self,
+        header: ValueId,
+        view: AddressId,
+        offset: ValueId,
+        scalar: Scalar,
+        n: NodeId,
+    ) -> Option<AddressId> {
+        let len = self.blob_len(view, n);
+        let size = self.map_u64(scalar.size(), n)?;
+        let (end, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, offset, size, n);
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let fits = self.map_compare(CompareOp::Le, end, len, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
+        self.require_invariant(ok, n);
+        let root = self.map_root(header, n)?;
+        Some(self.address(
+            AddressBase::Address(root),
+            &[Step::Deref, Step::Field(2), Step::Byte(offset)],
+            PlaceTy::Value(Ty::Scalar(scalar)),
+            n,
+        ))
     }
 
     fn map_live_at(&mut self, header: ValueId, _entry: MapEntry, n: NodeId) -> Option<AddressId> {
@@ -1157,10 +866,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
 
     fn map_bucket_entry(
         &mut self,
-        groups: AddressId,
-        group_off: ValueId,
-        lane: ValueId,
-        wide: ValueId,
+        header: ValueId,
+        (groups, group_off, lane, wide): (AddressId, ValueId, ValueId, ValueId),
         store: Option<ValueId>,
         n: NodeId,
     ) -> Option<ValueId> {
@@ -1178,8 +885,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             let (index, _) = self.list_arith(ArithOp::Mul, ArithMode::Wrapping, lane, bytes, n);
             let delta = self.map_binary(BinaryOp::Add, width, index, n);
             let offset = self.map_binary(BinaryOp::Add, group_off, delta, n);
-            let at = self.byte_at(groups, offset, PlaceTy::Value(ty), n)?;
             if let Some(value) = store {
+                let at = self.map_group_at(header, groups, offset, scalar, n)?;
                 let value = if ty == word {
                     value
                 } else {
@@ -1188,6 +895,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 self.map_store(at, value, n);
                 self.jump(join, &[], n);
             } else {
+                let at = self.byte_at(groups, offset, PlaceTy::Value(ty), n)?;
                 let value = self.read_bits(at, ty, n);
                 let value = if ty == word {
                     value
@@ -1201,43 +909,21 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.block_params(join).first().copied()
     }
 
+    /// `advance`: one more Live entry. The entry's own `seq.push` moved `slots`.
     fn map_advance(&mut self, carrier: ValueId, entry: MapEntry, n: NodeId) -> Option<()> {
         let u = Ty::Scalar(Scalar::U64);
-        let count = self.read_sequence_word(carrier, 8, u, n);
-        let cap = self.read_sequence_word(carrier, 16, u, n);
         let one = self.map_u64(1, n)?;
-        let (next, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, count, one, n);
-        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
-        let fits = self.map_compare(CompareOp::Le, next, cap, n);
-        let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
-        self.require_invariant(ok, n);
         let at = self.map_live_at(carrier, entry, n)?;
         let live = self.read_bits(at, u, n);
         let live = self.map_binary(BinaryOp::Add, live, one, n);
         self.map_store(at, live, n);
-        self.sequence_word(carrier, 8, u, next, n);
         Some(())
-    }
-
-    fn map_entry_meta(
-        &mut self,
-        carrier: ValueId,
-        entry: MapEntry,
-        index: ValueId,
-        n: NodeId,
-    ) -> Option<AddressId> {
-        let entry = self.map_entry_at(carrier, entry.collection, index, n)?;
-        Some(self.address(
-            AddressBase::Address(entry),
-            &[Step::Field(0)],
-            PlaceTy::Value(Ty::Scalar(Scalar::U64)),
-            n,
-        ))
     }
 
     fn map_clear(
         &mut self,
-        groups_carrier: AddressId,
+        header: ValueId,
+        groups_view: AddressId,
         groups: ValueId,
         stride: ValueId,
         n: NodeId,
@@ -1257,9 +943,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.map_branch(more, body, done, n);
         self.start(body);
         let group_off = self.map_group_offset(index, stride, n);
-        let first = self.byte_at(groups_carrier, group_off, PlaceTy::Value(u), n)?;
+        let first = self.map_group_at(header, groups_view, group_off, Scalar::U64, n)?;
         let second_off = self.map_binary(BinaryOp::Add, group_off, eight, n);
-        let second = self.byte_at(groups_carrier, second_off, PlaceTy::Value(u), n)?;
+        let second = self.map_group_at(header, groups_view, second_off, Scalar::U64, n)?;
         self.map_store(first, empty, n);
         self.map_store(second, empty, n);
         let next = self.map_binary(BinaryOp::Add, index, one, n);
@@ -1307,29 +993,26 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 let groups = self.map_binary(BinaryOp::Add, mask, one, n);
                 let wide = self.map_mode_bit(carrier, idx::WIDE, n)?;
                 let stride = self.map_group_stride(wide, n)?;
-                let groups_carrier = self.map_groups_carrier(carrier, n)?;
-                self.map_clear(groups_carrier, groups, stride, n)?;
+                let groups_view = self.map_groups_carrier(carrier, n)?;
+                self.map_clear(carrier, groups_view, groups, stride, n)?;
                 None
             }
             "bucket_entry" | "install" | "erase" => {
-                let (groups, group_off, lane, wide) = self.map_bucket(carrier, vals[1]?, n)?;
+                let bucket = self.map_bucket(carrier, vals[1]?, n)?;
+                let (groups, group_off, lane, _) = bucket;
                 if name == "bucket_entry" {
-                    return self.map_bucket_entry(groups, group_off, lane, wide, None, n);
+                    return self.map_bucket_entry(carrier, bucket, None, n);
                 }
                 let byte = Ty::Scalar(Scalar::U8);
                 let control_off = self.map_binary(BinaryOp::Add, group_off, lane, n);
-                let control = self.byte_at(groups, control_off, PlaceTy::Value(byte), n)?;
+                let control = self.map_group_at(carrier, groups, control_off, Scalar::U8, n)?;
                 if name == "install" {
                     let p = vals[2]?;
                     let i = vals[3]?;
                     let shift = self.map_u64(u64::from(idx::TAG_SHIFT), n)?;
                     let tag = self.map_binary(BinaryOp::Shr, p, shift, n);
                     let tag = self.map_cast(byte, tag, ConvertMode::Truncate, n);
-                    let _ = self.map_bucket_entry(groups, group_off, lane, wide, Some(i), n);
-                    let at = self.map_entry_meta(carrier, entry, i, n)?;
-                    let bit = self.map_u64(idx::LIVE_BIT, n)?;
-                    let meta = self.map_binary(BinaryOp::BitOr, p, bit, n);
-                    self.map_store(at, meta, n);
+                    let _ = self.map_bucket_entry(carrier, bucket, Some(i), n);
                     self.map_store(control, tag, n);
                 } else {
                     let empty = self.map_u64(u64::from(idx::EMPTY), n)?;
@@ -1367,6 +1050,26 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         Some(entry)
     }
 
+    /// Entry `index` of the map at `header`, proven below `slots` and Live: a walk
+    /// into a Vacant entry's key or value traps first (§3.5 M2).
+    pub(super) fn map_live_entry(
+        &mut self,
+        header: ValueId,
+        collection: TyId,
+        index: ValueId,
+        n: NodeId,
+    ) -> Option<AddressId> {
+        let entry = self.map_entry_at(header, collection, index, n)?;
+        let u = Ty::Scalar(Scalar::U64);
+        let at = self.map_meta_at(entry, n);
+        let meta = self.read_bits(at, u, n);
+        let zero = self.konst(u, 0, n)?;
+        let live = self.map_compare(CompareOp::Ne, meta, zero, n);
+        self.require_invariant(live, n);
+        Some(entry)
+    }
+
+    /// Entry `index` of the map at `header`, proven below `slots` (§3.5 M1).
     pub(super) fn map_entry_at(
         &mut self,
         header: ValueId,
@@ -1379,9 +1082,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return None;
         };
         let entry = self.map_entry(args[0], args[1], n)?;
-        let cap = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
-        let in_cap = self.map_compare(CompareOp::Lt, index, cap, n);
-        self.require_invariant(in_cap, n);
+        let slots = self.read_sequence_word(header, 8, Ty::Scalar(Scalar::U64), n);
+        let in_slots = self.map_compare(CompareOp::Lt, index, slots, n);
+        self.require_invariant(in_slots, n);
         let root = self.map_root(header, n)?;
         Some(self.address(
             AddressBase::Address(root),

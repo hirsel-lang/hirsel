@@ -6413,9 +6413,20 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `a_core_instance_name_buys_no_element_trust/app@1/main/f`: tracks no place; refused by another check: f0: b1: i3: an element place dies while Pl { root: 0, steps: [(6, 0, 0), (9, 0, 0)], cut: false } is dead
 * `a_core_instance_name_buys_no_element_trust/core@1/list/f`: tracks no place; refused by another check: f0: b1: i3: an element place dies while Pl { root: 0, steps: [(6, 0, 0), (9, 0, 0)], cut: false } is dead
 * `a_raw_length_store_over_dropped_elements_is_refused/raised_over_dropped`: tracks no place; refused by another check: f0: b2: i1: an owning carrier's length or storage changes outside a proven closed length instruction
+* `a_raw_length_store_over_dropped_elements_is_refused/map_slots`: tracks no place; refused by another check: f0: b1: i0: an owning carrier's length or storage changes outside a proven closed length instruction
 * `a_pointer_to_a_popped_element_is_stale/walk_after_pop`: refused by a check the model does not have: b1: v6: a borrow used where its place may have died
 * `a_ranged_move_out_of_owning_elements_is_refused/ranged_move`: tracks no place; refused by another check: f0: b1: i2: a ranged move out of an owning carrier's elements leaves them dead
 * `a_ranged_move_out_of_owning_elements_is_refused/empty_ranged_move`: tracks no place, so the analysis checks nothing
+* `a_map_entry_is_held_to_the_element_ledger/map`: tracks no place; refused by another check: f0: b1: i0: a map entry's key or value is reached, the entry used whole, or its meta written non-zero, where it is not proven Live
+* `a_map_value_is_reached_only_in_a_live_entry/unproven`: tracks no place; refused by another check: f0: b1: i0: a map entry's key or value is reached, the entry used whole, or its meta written non-zero, where it is not proven Live
+* `a_map_value_is_reached_only_in_a_live_entry/live`: tracks no place, so the analysis checks nothing
+* `a_map_value_is_reached_only_in_a_live_entry/through_retired`: holds map entries, which the model's element ledger has not
+* `a_map_value_is_reached_only_in_a_live_entry/through_live`: holds map entries, which the model's element ledger has not
+* `a_live_map_entry_is_killed_once/twice`: tracks no place; refused by another check: f0: b2: i2: a place dies in map entry Pl { root: 0, steps: [(6, 0, 0), (0, 0, 0), (9, 0, 0)], cut: false } while Pl { root: 0, steps: [(6, 0, 0), (0, 0, 0), (9, 0, 0), (0, 2, 0)], cut: false } is dead
+* `a_live_map_entry_is_killed_once/left_live`: tracks no place; refused by another check: f0: b2: element place Pl { root: 0, steps: [(6, 0, 0), (0, 0, 0), (9, 0, 0), (0, 2, 0)], cut: false } is dead at the block's end
+* `a_vacant_map_entry_is_not_revived/revived`: tracks no place; refused by another check: f0: b1: i2: a map entry's key or value is reached, the entry used whole, or its meta written non-zero, where it is not proven Live
+* `a_vacant_map_entry_is_not_revived/kept_live`: tracks no place, so the analysis checks nothing
+* `a_write_of_an_exclusive_place_keeps_an_entry_live/own_bytes`: tracks no place, so the analysis checks nothing
 * `a_borrow_of_a_dropped_box_is_stale/dropped_box`: refused by a check the model does not have: b0: v1: a borrow used where its place may have died
 * `a_pointer_into_a_grown_carrier_is_stale/grown`: refused by a check the model does not have: b1: v5: a borrow used where its place may have died
 * `a_word_holding_a_pointer_to_a_dead_slot_is_stale/dead_slot`: refused by a check the model does not have: b0: a1: reads a word that may hold a stale borrow

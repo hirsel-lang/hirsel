@@ -1,8 +1,9 @@
 use super::*;
 
 /// The closed sequence instructions and `exchange` (§2.7): each names a carrier
-/// place whose `seq` edge fixes the element type, and an element place of that
-/// type, or two places of one fixed-size type.
+/// place whose `seq` or `map` edge fixes the element type (a map's element is its
+/// entry, §3.5 M5), and an element place of that type, or two places of one
+/// fixed-size type.
 pub(super) fn inst(c: &mut Ctx, inst: &Inst) -> R {
     match *inst {
         Inst::SeqPush { carrier, from } => {
@@ -19,19 +20,16 @@ pub(super) fn inst(c: &mut Ctx, inst: &Inst) -> R {
             ty,
             fail,
         } => {
-            // Each cut element is cleaned as a `drop` of a place of `ty`.
+            // Each cut element is cleaned as a `drop` of a place of `ty`; a map's Live
+            // entries only, key before value.
             let e = sequence(c, carrier)?;
             c.tid(ty)?;
-            need(
-                places::unwrap(c.m, places::stated(c.m, PlaceTy::Declared(ty)))
-                    == places::unwrap(c.m, places::field_at(c.m, &e)),
-                || {
-                    format!(
-                        "a{}: seq.truncate cleans its elements as t{}, not their row",
-                        carrier.0, ty.0
-                    )
-                },
-            )?;
+            need(places::agrees(c.m, &e, PlaceTy::Declared(ty)), || {
+                format!(
+                    "a{}: seq.truncate cleans its elements as t{}, not their row",
+                    carrier.0, ty.0
+                )
+            })?;
             c.is(to, Ty::Scalar(Scalar::U64))?;
             c.fail(fail, true)
         }
@@ -57,29 +55,36 @@ pub(super) fn inst(c: &mut Ctx, inst: &Inst) -> R {
     }
 }
 
-/// The element type of the `seq` carrier `carrier` names; the carrier is written.
-fn sequence(c: &Ctx, carrier: AddressId) -> Result<hirsel_core_layout::FieldTy, String> {
+/// The element place of the carrier `carrier` names: a `seq E` carrier's `E`, or a
+/// `map K V` carrier's entry. The carrier is written.
+fn sequence(c: &Ctx, carrier: AddressId) -> Result<places::At, String> {
     c.writes(carrier)?;
     let place = c.place(carrier)?;
-    let e = match sequence_edge(&c.m.types, place) {
-        Some(hirsel_core_layout::FieldTy::Seq(e)) => Some((**e).clone()),
+    let e = match closed_edge(&c.m.types, place) {
+        Some(hirsel_core_layout::FieldTy::Map(k, v)) => {
+            Some(places::At::MapEntry((**k).clone(), (**v).clone()))
+        }
+        Some(hirsel_core_layout::FieldTy::Seq(e)) => Some(places::field_at(c.m, e)),
         _ => None,
     };
-    need(e.is_some(), || {
+    e.ok_or_else(|| {
         format!(
-            "a{}: a closed instruction on a place that is not a sequence carrier",
+            "a{}: a closed instruction on a place that is not a sequence or map carrier",
             carrier.0
         )
-    })?;
-    Ok(e.expect("the carrier's edge is a sequence"))
+    })
 }
 
 /// `element` is a place of `carrier`'s element type.
 fn element(c: &Ctx, carrier: AddressId, element: AddressId) -> R {
     let e = sequence(c, carrier)?;
-    c.place(element)?;
+    let place = c.place(element)?;
     let at = places::unwrap(c.m, c.ats[element.index()].at.clone());
-    need(at == places::unwrap(c.m, places::field_at(c.m, &e)), || {
+    let ok = match e {
+        places::At::MapEntry(..) => places::agrees(c.m, &e, place),
+        e => at == places::unwrap(c.m, e),
+    };
+    need(ok, || {
         format!(
             "a{}: not a place of a{}'s element type",
             element.0, carrier.0

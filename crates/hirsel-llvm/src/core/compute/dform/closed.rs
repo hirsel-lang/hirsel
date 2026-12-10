@@ -1,6 +1,8 @@
 //! The closed sequence instructions and `exchange` (normal form 11) over wasm32
 //! memory. A sequence carrier's header holds its data address (an `i32`), its
-//! length and its capacity at bytes 0, 8 and 16.
+//! length and its capacity at bytes 0, 8 and 16; a map carrier's holds its
+//! entries, `slots` and capacity there, and its elements are entries, of which
+//! only the Live ones (`meta` not 0) hold a key and value.
 
 use super::*;
 
@@ -39,7 +41,7 @@ impl Dfn<'_, '_> {
         let i64 = Type::I64;
         match *inst {
             Inst::SeqPush { carrier, from } => {
-                let stride = self.seq_stride(carrier);
+                let stride = self.seq_stride(carrier).0;
                 let at = self.addr(carrier);
                 let len_at = self.offset_word(&at, 8);
                 let len = self.load_at(&i64, &len_at, 8);
@@ -50,7 +52,7 @@ impl Dfn<'_, '_> {
                 self.store_at(&i64, &len, &len_at, 8);
             }
             Inst::SeqPop { carrier, to } => {
-                let stride = self.seq_stride(carrier);
+                let stride = self.seq_stride(carrier).0;
                 let at = self.addr(carrier);
                 let len_at = self.offset_word(&at, 8);
                 let len = self.load_at(&i64, &len_at, 8);
@@ -102,16 +104,24 @@ impl Dfn<'_, '_> {
         Ok(())
     }
 
-    /// The wasm32 stride of the elements of the sequence carrier at `carrier`.
-    fn seq_stride(&self, carrier: AddressId) -> u64 {
+    /// The wasm32 stride of the elements of the sequence or map carrier at
+    /// `carrier`, and a map entry's `meta` offset.
+    fn seq_stride(&self, carrier: AddressId) -> (u64, Option<u64>) {
         let place = self.body.addresses[carrier.index()].ty;
-        let Some(FieldTy::Seq(item)) = hirsel_core_ir::sequence_edge(&self.module().types, place)
-        else {
-            unreachable!("wf: a closed instruction names a sequence carrier")
-        };
-        PHYSICAL
-            .held_size(&self.module().types, self.input.recipes, Repr::Own, item)
-            .0
+        let types = &self.module().types;
+        match hirsel_core_ir::closed_edge(types, place) {
+            Some(FieldTy::Seq(item)) => (
+                PHYSICAL
+                    .held_size(types, self.input.recipes, Repr::Own, item)
+                    .0,
+                None,
+            ),
+            Some(FieldTy::Map(k, v)) => {
+                let e = PHYSICAL.map_entry(types, self.input.recipes, k, v);
+                (e.stride, Some(e.meta))
+            }
+            _ => unreachable!("wf: a closed instruction names a sequence or map carrier"),
+        }
     }
 
     /// The carrier at `at`'s data address.
@@ -147,14 +157,15 @@ impl Dfn<'_, '_> {
         );
     }
 
-    /// Drop the cut elements `[to, old)` of row `t` in ascending order. A failed
-    /// drop still cleans the rest, then the merged failure takes `fail` (FAIL-12).
+    /// Drop the cut elements `[to, old)` of row `t` in ascending order, skipping a
+    /// map's Vacant entries (`meta` 0). A failed drop still cleans the rest, then
+    /// the merged failure takes `fail` (FAIL-12).
     fn cut(
         &mut self,
         at: &Value,
         to: &Value,
         old: &Value,
-        stride: u64,
+        (stride, meta): (u64, Option<u64>),
         t: TypeId,
         fail: Option<BlockId>,
     ) {
@@ -163,9 +174,11 @@ impl Dfn<'_, '_> {
         let (index, failed): (Value, Value) = (CUT_INDEX.into(), CUT_FAILED.into());
         self.store(&i64, to, &index, 8);
         self.store(&i32, &int(0), &failed, 4);
-        let (head, body, done) = (
+        let (head, body, live, step, done) = (
             self.label("cut_head"),
             self.label("cut_body"),
+            self.label("cut_live"),
+            self.label("cut_step"),
             self.label("cut_done"),
         );
         self.br(head);
@@ -176,6 +189,16 @@ impl Dfn<'_, '_> {
         self.block(body);
         let off = self.bin(Binary::Mul, &i64, &i, &int(stride));
         let element = self.bin(Binary::Add, &i64, &data, &off);
+        match meta {
+            Some(meta) => {
+                let m = self.offset_word(&element, meta);
+                let m = self.load_at(&i64, &m, 8);
+                let held = self.cmp(Predicate::Ne, &i64, &m, &int(0));
+                self.cond(&held, live, step);
+            }
+            None => self.br(live),
+        }
+        self.block(live);
         let site = self.site.clone();
         self.rt(
             "hirsel_rt_drop",
@@ -191,6 +214,8 @@ impl Dfn<'_, '_> {
         let before = self.load(&i32, &failed, 4);
         let merged = self.bin(Binary::Or, &i32, &before, &now);
         self.store(&i32, &merged, &failed, 4);
+        self.br(step);
+        self.block(step);
         let next = self.bin(Binary::Add, &i64, &i, &int(1));
         self.store(&i64, &next, &index, 8);
         self.br(head);

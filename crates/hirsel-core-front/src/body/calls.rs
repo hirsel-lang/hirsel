@@ -335,8 +335,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let outer_args = std::mem::take(&mut self.direct_args);
         let mut push = None;
         let mut replacement = None;
-        let mut map_key_at = None;
-        let mut map_insertion = None;
         let prior_refusals = self.out.refusals.len();
         let mut inferred: Option<inference::ArgumentInference> = None;
         for (i, &a) in args.iter().enumerate() {
@@ -447,31 +445,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     {
                         replacement = self.list_replacement(t, header, index, e);
                         replacement.map(|slot| slot.slot)
-                    } else if i != 0
-                        && flags & crate::FN_CORE_MAP_INSERT != 0
-                        && let Some(header) = vals[0]
-                        && let [Some(k), Some(v)] = found.as_slice()
-                    {
-                        let types = [*k, *v];
-                        if i == 1 && self.can_construct(e) {
-                            map_key_at = self.map_key_destination(&types, header, e);
-                            map_key_at
-                        } else if i == 2 {
-                            let construct =
-                                self.can_construct(e) && self.nonempty_aggregate(t).is_some();
-                            if map_key_at.is_some() || construct {
-                                map_insertion =
-                                    self.map_insertion(&types, header, vals[1], construct, e);
-                            }
-                            map_insertion.and_then(|p| p.replacement.map(|r| r.slot))
-                        } else {
-                            None
-                        }
                     } else {
                         None
                     };
-                    let (ty, value) =
-                        self.argument_into(call, e, w, place, map_insertion.is_some());
+                    let (ty, value) = self.argument_into(call, e, w, place);
                     if from_discovery {
                         let ty = self.inference_operand_type(g, i, ty);
                         self.arg_ty_rooted(pt, ty, e, found, roots);
@@ -632,14 +609,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         // `int.work_steps` is MEM-30's work charge, lowered with the core values.
         let builtin = flags & crate::FN_CORE_BUILTIN_INTRINSIC != 0;
-        // A plain or explicitly taken value can skip the ordinary expression
-        // arm. A staged key still needs to publish into its vacant entry.
-        if map_insertion.is_none()
-            && map_key_at.is_some()
-            && let Some(header) = vals[0]
-        {
-            map_insertion = self.map_insertion(&[tys[0], tys[1]], header, vals[1], false, n);
-        }
         // A prefetch never fails, so it takes no step (MEM-30).
         if flags & crate::FN_CORE_PREFETCH == 0 {
             self.source_step(n);
@@ -658,9 +627,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 self.coerce(actual, Want::new(pin), args[0]);
             }
             self.pack_reflect_call(source_function, f, tys, vals, args[0], result, n)
-        } else if let Some(insertion) = map_insertion {
-            self.builtin_use(f, n);
-            self.finish_map_insertion(insertion, map_key_at, f, &[tys[0], tys[1]], vals, result, n)
         } else if let Some(replacement) = replacement {
             self.builtin_use(f, n);
             self.finish_list_replacement(tys[0], replacement, vals[2], n)

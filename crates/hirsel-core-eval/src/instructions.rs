@@ -103,25 +103,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         continue;
                     }
                     At::MapEntry(idx) => {
-                        let FieldTy::Map(ref k, ref v) = self.carriers[idx] else {
-                            unreachable!("MapEntry carrier is Map")
-                        };
-                        let me = hirsel_core_layout::map_entry(&self.m.types, &self.recipes, k, v);
-                        match f {
-                            0 => {
-                                p += me.meta;
-                                at = At::Other;
-                            }
-                            1 => {
-                                p += me.key;
-                                at = self.at_field(k);
-                            }
-                            2 => {
-                                p += me.value;
-                                at = self.at_field(v);
-                            }
-                            _ => panic!("map entry has only fields 0, 1, and 2"),
-                        }
+                        (p, at) = self.entry_field(idx, f, p);
                         continue;
                     }
                     At::Node(t) => match f {

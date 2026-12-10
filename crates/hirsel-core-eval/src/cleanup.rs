@@ -100,13 +100,23 @@ impl<'m> CleanupWork<'m> {
         Self::new(Work::Release(node, ty, shared))
     }
 
-    /// A `seq_truncate`'s cut elements, in ascending index order.
+    /// A `seq_truncate`'s cut elements, in ascending index order; a map's cut
+    /// entries clean only when Live, each key before its value.
     pub(super) fn cut(cut: closed::Cut) -> Self {
-        Self::new(Work::Rows(
-            vec![(cut.element, cut.base, cut.stride)],
-            cut.from,
-            cut.to,
-        ))
+        Self::new(match (cut.edge, cut.entry) {
+            (FieldTy::Map(k, v), Some(e)) => Work::Entries {
+                block: cut.base,
+                slots: cut.to,
+                i: cut.from,
+                e,
+                k: *k,
+                v: *v,
+            },
+            (FieldTy::Seq(element), None) => {
+                Work::Rows(vec![(*element, cut.base, cut.stride)], cut.from, cut.to)
+            }
+            _ => unreachable!("a closed edge is a sequence or a map"),
+        })
     }
 }
 
@@ -276,7 +286,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     k,
                     v,
                 } => {
-                    // SEM-5: removed entries (state 0) were cleaned by `map.remove`.
+                    // A Vacant entry (`meta` 0) holds no key or value (crate docs, "Maps").
                     while i < slots && self.load(block + i * e.stride + e.meta, 8) == 0 {
                         i += 1;
                     }

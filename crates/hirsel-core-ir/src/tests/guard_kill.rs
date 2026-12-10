@@ -59,6 +59,7 @@ const CORPUS: &[fn()] = &[
     provenance::nested_carrier_length_fact_does_not_cross_row_indices,
     provenance::indexed_record_sibling_carriers_do_not_share_length_facts,
     provenance::loop_rebound_row_index_forgets_element_must_facts,
+    provenance::a_map_writes_its_groups_only_through_its_own_carrier,
     own_modes::a_plain_copy_of_owning_bytes_is_refused,
     own_modes::a_scoped_row_escapes_no_frame,
     own_modes::a_pointer_parameter_states_its_mode,

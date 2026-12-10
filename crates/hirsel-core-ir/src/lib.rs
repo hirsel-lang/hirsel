@@ -388,13 +388,30 @@
 //!
 //! `map.new` is the empty carrier `{0, 0, 0}` and `map.len` reads the live count.
 //! `get`, `insert`, `set` and `remove` are ordinary code in core's `map` module over
-//! private bodiless operations, each a sequence over the `map_entry` recipe: an
-//! entry's hash, state, key and value by slot; the lookup index (a power of two of
-//! u64 words after the entries, each a slot + 1 or 0, probed linearly); appending
-//! an entry; swapping a value; removing an entry (state 0, the key cleaned, the
-//! value moved out); and growth (admit, copy the live entries in order, free the
-//! old storage when its capacity is not 0). Cleanup is the recipe's: live entries in
-//! insertion order, each key before its value.
+//! private bodiless operations on the `map_entry` recipe. The carrier is an owning
+//! sequence of entries `{meta, key, value}` followed by the lookup index (a power of
+//! two of u64 words, each a slot + 1 or 0, probed linearly). An entry is Vacant when
+//! its `meta` is 0 and Live otherwise; only a Live entry's key and value exist.
+//!
+//! Entries live below `slots`, and the carrier's words change only through the
+//! closed length instructions, an install at length 0, or a whole move (M1). A key
+//! or value is reached only under a dominating `ne 0` on its entry's `meta` (M2).
+//! A `meta` store writes 0, or writes an entry already proven Live; nothing revives
+//! a Vacant entry (M3). Killing a Live entry's key or value opens a hole that the
+//! same block closes, by a refill or a zero `meta` store (M4). A push needs
+//! `slots < cap`, a truncate cleans the Live entries it cuts, key before value, and an
+//! exchange swaps whole entries (M5). The index words are plain words (M6), written
+//! only through the map's own carrier: each group write is bounded by the length of
+//! a read-only `map_groups` view made at the map's current capacity.
+//!
+//! Each operation is a sequence of those steps. Every slot access bounds the slot by
+//! `slots`; a key or value access and `with_value` also prove it Live, trapping
+//! otherwise. Appending builds the entry in a frame slot and pushes it. `kill` and
+//! `take_entry` move or drop the key and value, then store 0 to `meta`, in one block.
+//! Growth installs fresh storage at length 0, pushes the Live entries in order
+//! (zeroing each source `meta`), and drops the old carrier whole. `compact` exchanges
+//! Live entries down and truncates to the live count. Cleanup is the sequence's: Live
+//! entries in order, each key before its value.
 //!
 //! A key's hash is SipHash-1-3 of its structural encoding, using the run key
 //! acquired at CAP-8. Encode fields in declaration order and a variant's case

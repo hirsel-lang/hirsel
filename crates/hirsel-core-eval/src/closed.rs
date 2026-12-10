@@ -4,9 +4,11 @@
 use super::*;
 
 /// The cleanup a `seq_truncate` leaves: elements `[from, to)` of the carrier's
-/// storage at `base`, each `stride` bytes of `element`.
+/// storage at `base`, each `stride` bytes of `edge`'s element, or a map's entries
+/// `[from, to)`, of which only the Live ones hold a key and value.
 pub(super) struct Cut {
-    pub element: FieldTy,
+    pub edge: FieldTy,
+    pub entry: Option<hirsel_core_layout::MapEntry>,
     pub base: u64,
     pub stride: u64,
     pub from: u64,
@@ -14,35 +16,37 @@ pub(super) struct Cut {
 }
 
 impl<'m, H: Host<'m>> Machine<'m, H> {
-    /// The carrier at `carrier`: its address, storage, length, capacity and element.
+    /// The carrier at `carrier`: its address, storage, length, capacity, edge and
+    /// element stride. A map's length is its `slots` word and its element an entry.
     fn seq_carrier(
         &mut self,
         b: &Body,
         places: &[(u64, At)],
         carrier: AddressId,
-    ) -> (u64, u64, u64, u64, FieldTy) {
+    ) -> (u64, u64, u64, u64, FieldTy, u64) {
         let at = places[carrier.index()].0;
-        let Some(FieldTy::Seq(element)) =
-            sequence_edge(&self.m.types, b.addresses[carrier.index()].ty)
-        else {
-            unreachable!("wf: a closed instruction names a sequence carrier")
+        let edge = closed_edge(&self.m.types, b.addresses[carrier.index()].ty)
+            .expect("wf: a closed instruction names a sequence or map carrier")
+            .clone();
+        let stride = match &edge {
+            FieldTy::Seq(element) => self.stride(element),
+            FieldTy::Map(k, v) => map_entry(&self.m.types, &self.recipes, k, v).stride,
+            _ => unreachable!("a closed edge is a sequence or a map"),
         };
-        let element = (**element).clone();
         self.touch(carrier, at, hirsel_core_layout::SEQ_CARRIER as usize, true);
         let (data, len, cap) = (
             self.load(at, 8),
             self.load(at + 8, 8),
             self.load(at + 16, 8),
         );
-        (at, data, len, cap, element)
+        (at, data, len, cap, edge, stride)
     }
 
     pub(super) fn closed(&mut self, b: &Body, places: &[(u64, At)], inst: &Inst) {
         match *inst {
             Inst::SeqPush { carrier, from } => {
-                let (at, data, len, cap, element) = self.seq_carrier(b, places, carrier);
+                let (at, data, len, cap, _, n) = self.seq_carrier(b, places, carrier);
                 assert!(len < cap, "push onto a full carrier");
-                let n = self.stride(&element);
                 // A zero-sized element has no storage: its carrier's data may be null.
                 if n > 0 {
                     let f = places[from.index()].0;
@@ -52,9 +56,8 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 self.store(at + 8, 8, len + 1);
             }
             Inst::SeqPop { carrier, to } => {
-                let (at, data, len, _, element) = self.seq_carrier(b, places, carrier);
+                let (at, data, len, _, _, n) = self.seq_carrier(b, places, carrier);
                 assert!(len > 0, "pop from an empty carrier");
-                let n = self.stride(&element);
                 self.store(at + 8, 8, len - 1);
                 if n > 0 {
                     let t = places[to.index()].0;
@@ -89,17 +92,40 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         carrier: AddressId,
         to: ValueId,
     ) -> Cut {
-        let (at, data, len, _, element) = self.seq_carrier(b, places, carrier);
+        let (at, data, len, _, edge, stride) = self.seq_carrier(b, places, carrier);
         let to = vals[to.index()];
         assert!(to <= len, "truncate past the carrier's length");
         self.store(at + 8, 8, to);
-        let stride = self.stride(&element);
+        let entry = match &edge {
+            FieldTy::Map(k, v) => Some(map_entry(&self.m.types, &self.recipes, k, v)),
+            _ => None,
+        };
         Cut {
-            element,
+            edge,
+            entry,
             base: data,
             stride,
             from: to,
             to: len,
+        }
+    }
+
+    /// Field `f` of the entry of map carrier `idx` at `entry`: its `meta` word, key
+    /// or value. A Vacant entry (`meta` 0) has no key or value (crate docs, "Maps").
+    pub(super) fn entry_field(&self, idx: usize, f: u32, entry: u64) -> (u64, At) {
+        let FieldTy::Map(ref k, ref v) = self.carriers[idx] else {
+            unreachable!("MapEntry carrier is Map")
+        };
+        let me = map_entry(&self.m.types, &self.recipes, k, v);
+        assert!(
+            f == 0 || self.load(entry + me.meta, 8) != 0,
+            "reach into a vacant map entry"
+        );
+        match f {
+            0 => (entry + me.meta, At::Other),
+            1 => (entry + me.key, self.at_field(k)),
+            2 => (entry + me.value, self.at_field(v)),
+            _ => panic!("map entry has only fields 0, 1, and 2"),
         }
     }
 }

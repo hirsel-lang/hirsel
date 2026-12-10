@@ -1,4 +1,4 @@
-//! Path construction, slot privacy, and type/layout helpers for `wf::facts`.
+//! Path construction, slot privacy, and type helpers for `wf::facts`.
 
 use super::*;
 
@@ -28,7 +28,14 @@ pub(super) enum StorageAccess {
         off: ValueId,
         width: Option<u64>,
     },
-    /// Direct `Map` region 2 access (must use `CarrierKind::MapGroups` instead).
+    /// `Step::Byte(off)` on `Map` region 2, the group index, through the map's own
+    /// carrier (bound: the length of a `map_groups` view made at the same capacity).
+    MapGroups {
+        carrier: Pl,
+        off: ValueId,
+        width: Option<u64>,
+    },
+    /// Any other `Map` region 2 access: the groups are reached only by a byte step.
     DirectMapGroups,
 }
 
@@ -48,16 +55,33 @@ pub(super) struct AddrStorage {
     /// The address is an owning carrier that a carrier install, `grow` or closed
     /// instruction writes.
     pub(super) owner: bool,
+    /// The entry of an owning map the address lies in, not under a `deref` past it, and
+    /// which part of it the address is.
+    pub(super) entry: Option<(Pl, Part)>,
+    /// The owning map entries whose key or value the address passes through: each
+    /// must be proven Live where the address is used (§3.5 M2).
+    pub(super) live: Vec<Pl>,
 }
 
-/// Whether the carrier `form` (`seq E`) owns its elements: cleaning its storage drops
-/// them (§2.7). Map entries are not held: their liveness is the `map_entry` recipe's
-/// state word, which no rule checks, so the publisher proviso still covers them until
-/// they become a checked variant (G1). An owning
-/// `columns R` keeps the `len..cap` bounds until it has per-column closed length
-/// instructions (C6): its push still writes each column at `len` before raising it.
+/// Which part of an owning map entry `{meta: u64, key: K, value: V}` an address is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::wf) enum Part {
+    /// The whole entry.
+    Whole,
+    /// Its `meta` word: 0 when the entry is Vacant.
+    Meta,
+    /// Its key or value, or a place in one.
+    Held,
+}
+
+/// Whether the carrier `form` (`seq E`, or `map K V`) owns its elements: cleaning its
+/// storage drops them (§2.7). A map's elements are its entries, held below `slots`
+/// (its length word) like a sequence's, and an entry's key and value exist only while
+/// its `meta` is non-zero (§3.5 M1-M5). An owning `columns R` keeps the `len..cap`
+/// bounds until it has per-column closed length instructions (C6): its push still
+/// writes each column at `len` before raising it.
 pub(super) fn owning_carrier(m: &Module, recipes: &[RecipeRow], form: &FieldTy) -> bool {
-    matches!(form, FieldTy::Seq(_))
+    matches!(form, FieldTy::Seq(_) | FieldTy::Map(..))
         && hirsel_core_layout::cleanup_class(&m.types, recipes, form)
             == Some(hirsel_core_layout::Cleanup::Dynamic)
 }
@@ -117,6 +141,8 @@ pub(super) fn compute_addr_storage(
                     word: addr_storage[x].word && steps.is_empty(),
                     elem: addr_storage[x].elem,
                     under: addr_storage[x].under,
+                    entry: addr_storage[x].entry.clone(),
+                    live: addr_storage[x].live.clone(),
                     ..AddrStorage::default()
                 },
                 _ => AddrStorage::default(),
@@ -153,6 +179,7 @@ pub(super) fn compute_addr_storage(
                 Step::Deref => {
                     st_acc.under |= st_acc.elem;
                     st_acc.elem = false;
+                    st_acc.entry = None;
                     let uw = places::unwrap(m, cur_at.clone());
                     if matches!(
                         uw,
@@ -186,6 +213,12 @@ pub(super) fn compute_addr_storage(
                     at = field_step_at(m, cur_at, f);
                     if !transparent {
                         exact_step(&mut pl, s, Some(init_consts));
+                    }
+                    if let Some((e, part @ Part::Whole)) = &mut st_acc.entry {
+                        *part = if f == 0 { Part::Meta } else { Part::Held };
+                        if f != 0 {
+                            st_acc.live.push(e.clone());
+                        }
                     }
                 }
                 Step::CaseField { case, field: f } => {
@@ -262,15 +295,22 @@ pub(super) fn compute_addr_storage(
                             form: FieldTy::Map(k, v),
                             region: 0,
                         } => {
+                            let owning = owning(&FieldTy::Map(k.clone(), v.clone()));
+                            st_acc.elem |= owning;
                             if let Some(c) = cur_carrier.clone() {
                                 let acc = StorageAccess::Index {
                                     carrier: c,
                                     idx,
-                                    owning: false,
+                                    owning,
                                 };
                                 push_acc(acc, &mut st_acc);
                             }
                             at = Some(At::MapEntry(*k, *v));
+                            if owning {
+                                let mut e = pl.clone();
+                                exact_step(&mut e, s, Some(init_consts));
+                                st_acc.entry = Some((e, Part::Whole));
+                            }
                         }
                         At::StorageRegion {
                             form: FieldTy::Map(..),
@@ -321,7 +361,15 @@ pub(super) fn compute_addr_storage(
                             form: FieldTy::Map(..),
                             region: 2,
                         } => {
-                            push_acc(StorageAccess::DirectMapGroups, &mut st_acc);
+                            let acc = match cur_carrier.clone() {
+                                Some(carrier) => StorageAccess::MapGroups {
+                                    carrier,
+                                    off,
+                                    width: place_fixed_size(m, recipes, info.ty),
+                                },
+                                None => StorageAccess::DirectMapGroups,
+                            };
+                            push_acc(acc, &mut st_acc);
                         }
                         _ => {}
                     }
@@ -611,7 +659,7 @@ pub(super) fn is_strictly_below_carrier(writer: &Pl, carrier: &Pl, word: Carrier
         // Writing another SeqWord of the same carrier does not modify `word`.
         2 => {
             let want = match word {
-                CarrierWord::Len => SeqWord::Len as u32,
+                CarrierWord::Len | CarrierWord::GroupCap => SeqWord::Len as u32,
                 CarrierWord::Cap => SeqWord::Cap as u32,
             };
             next.1 != want
@@ -926,168 +974,4 @@ pub(super) fn field_step_at(m: &Module, at: At, f: u32) -> Option<At> {
         },
         _ => return None,
     })
-}
-
-pub(super) fn place_fixed_size(m: &Module, recipes: &[RecipeRow], p: PlaceTy) -> Option<u64> {
-    match p {
-        PlaceTy::Value(Ty::Scalar(s)) => Some(s.size()),
-        PlaceTy::Value(Ty::Ptr(_)) => Some(8),
-        PlaceTy::Value(Ty::Vector(v)) => Some(v.size()),
-        PlaceTy::Declared(t) => {
-            if matches!(
-                m.types.get(t.index()).map(|r| &r.repr),
-                Some(Repr::Resource | Repr::Region)
-            ) {
-                Some(8)
-            } else {
-                match &recipes.get(t.index())?.layout {
-                    Layout::Fixed(f) => Some(f.size),
-                    Layout::Compact(_) => None,
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn at_fixed_size(m: &Module, recipes: &[RecipeRow], at: &At) -> Option<u64> {
-    match at {
-        At::Value(v) => place_fixed_size(m, recipes, PlaceTy::Value(*v)),
-        At::Declared(t) => place_fixed_size(m, recipes, PlaceTy::Declared(*t)),
-        At::Array(e, n) => {
-            let stride = hirsel_core_layout::field_size(&m.types, recipes, e).0;
-            n.checked_mul(stride)
-        }
-        _ => None,
-    }
-}
-
-/// Whether `[start, end)` inside fixed-size place `at` lies in bounds and covers
-/// strictly plain bytes (no pointer, holder, carrier, handle, callable, or variant tag).
-pub(super) fn plain_bytes_only(
-    m: &Module,
-    recipes: &[RecipeRow],
-    at: &At,
-    start: u64,
-    end: u64,
-) -> bool {
-    if start > end {
-        return false;
-    }
-    match at {
-        At::Value(Ty::Scalar(s)) => end <= s.size(),
-        At::Value(Ty::Vector(v)) => end <= v.size(),
-        At::Value(Ty::Ptr(_))
-        | At::Pointer(_)
-        | At::Counted(_)
-        | At::Node(_)
-        | At::Env(_)
-        | At::Field(_)
-        | At::Static(_)
-        | At::Descriptor(_)
-        | At::Pack(_)
-        | At::Storage(_)
-        | At::StorageRegion { .. }
-        | At::MapEntry(..) => false,
-        At::Array(e, n) => {
-            let stride = hirsel_core_layout::field_size(&m.types, recipes, e).0;
-            let Some(total) = n.checked_mul(stride) else {
-                return false;
-            };
-            if end > total {
-                return false;
-            }
-            if start == end || stride == 0 {
-                return true;
-            }
-            let elem_at = places::field_at(m, e);
-            if plain_whole_no_tags(m, recipes, &elem_at) {
-                return true;
-            }
-            let first = start / stride;
-            let last = (end - 1) / stride;
-            for idx in first..=last {
-                let elem_start = idx * stride;
-                let sub_s = start.saturating_sub(elem_start);
-                let sub_e = (end - elem_start).min(stride);
-                if !plain_bytes_only(m, recipes, &elem_at, sub_s, sub_e) {
-                    return false;
-                }
-            }
-            true
-        }
-        At::Declared(t) => {
-            let Some(shape) = m.types.get(t.index()) else {
-                return false;
-            };
-            if matches!(shape.repr, Repr::Resource | Repr::Region) {
-                return false;
-            }
-            let Some(recipe) = recipes.get(t.index()) else {
-                return false;
-            };
-            let Layout::Fixed(fixed) = &recipe.layout else {
-                return false;
-            };
-            if end > fixed.size {
-                return false;
-            }
-            if fixed.tag.is_some() {
-                return false;
-            }
-            let RowBody::Record(fields) = &shape.body else {
-                return false;
-            };
-            if recipe.plain && plain_whole_no_tags(m, recipes, at) {
-                return true;
-            }
-            for (fi, f) in fields.iter().enumerate() {
-                let f_off = fixed.offsets[0][fi];
-                let f_size = hirsel_core_layout::field_size(&m.types, recipes, &f.ty).0;
-                let f_end = f_off.saturating_add(f_size);
-                if start < f_end && end > f_off {
-                    let sub_s = start.saturating_sub(f_off);
-                    let sub_e = (end - f_off).min(f_size);
-                    let fat = places::field_at(m, &f.ty);
-                    if !plain_bytes_only(m, recipes, &fat, sub_s, sub_e) {
-                        return false;
-                    }
-                }
-            }
-            true
-        }
-    }
-}
-
-pub(super) fn plain_whole_no_tags(m: &Module, recipes: &[RecipeRow], at: &At) -> bool {
-    match at {
-        At::Value(Ty::Scalar(_) | Ty::Vector(_)) => true,
-        At::Array(e, _) => plain_whole_no_tags(m, recipes, &places::field_at(m, e)),
-        At::Declared(t) => {
-            let Some(shape) = m.types.get(t.index()) else {
-                return false;
-            };
-            if matches!(shape.repr, Repr::Resource | Repr::Region) {
-                return false;
-            }
-            let Some(recipe) = recipes.get(t.index()) else {
-                return false;
-            };
-            if !recipe.plain {
-                return false;
-            }
-            let Layout::Fixed(fixed) = &recipe.layout else {
-                return false;
-            };
-            if fixed.tag.is_some() {
-                return false;
-            }
-            let RowBody::Record(fields) = &shape.body else {
-                return false;
-            };
-            fields
-                .iter()
-                .all(|f| plain_whole_no_tags(m, recipes, &places::field_at(m, &f.ty)))
-        }
-        _ => false,
-    }
 }

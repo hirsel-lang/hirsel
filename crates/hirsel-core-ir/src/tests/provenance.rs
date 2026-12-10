@@ -218,7 +218,7 @@ b0:
     accepted(&write.replace("ACCESS", "v2: u8 = read a1"));
     refused(
         &write.replace("ACCESS", "store a1, v1"),
-        "writes static carrier storage",
+        "writes read-only carrier storage",
     );
 }
 
@@ -257,7 +257,7 @@ b0:
     accepted(&write.replace("ACCESS", "v3: u8 = read a2"));
     refused(
         &write.replace("ACCESS", "store a2, v1"),
-        "writes static carrier storage",
+        "writes read-only carrier storage",
     );
 }
 
@@ -311,7 +311,7 @@ b7:
   raise unwrap
 }
 ";
-    refused(write, "writes static carrier storage");
+    refused(write, "writes read-only carrier storage");
 }
 
 /// Bug (provenance slice 5): a length read before the carrier is shortened no
@@ -719,4 +719,57 @@ b{no}:
         &body("v2, v1"),
         "not proven below carrier length or capacity",
     );
+}
+
+/// Bug (8e ruling): a map wrote its group index through a `map_groups` view, which
+/// is read-only by type under `View`. A group write goes through the map's own
+/// carrier, bounded by the length of a view made at that map's capacity: a bound
+/// on the capacity itself, or on a view of another map, proves nothing, and a write
+/// through the view is refused.
+#[test]
+pub(super) fn a_map_writes_its_groups_only_through_its_own_carrier() {
+    let body = |bound: &str, view_of: &str, target: &str| {
+        format!(
+            "core v1
+type t0 = own \"Map\" {{ m: map u64 u64 }}
+type t1 = scoped \"Blob\" {{ data: view seq u8 }}
+sig g0 = (&mut t0, &mut t0) -> ()
+inst n0 = p@0/m/install [] []
+fn f0 = n0 g0 {{
+  slot s0 = t1
+  addr a0 = v0 field 0 seq cap : u64
+  addr a1 = {view_of} : t0
+  addr a2 = s0 : t1
+  addr a3 = s0 field 0 seq len : u64
+  addr a4 = v0 field 0 deref field 2 byte v3 : u64
+  addr a5 = s0 field 0 deref byte v3 : u64
+b0(v0: ptr(place t0), v1: ptr(place t0)):
+  live s0
+  address a0
+  v2: u64 = read a0
+  address a1
+  address a2
+  carrier a2 map_groups a1
+  address a3
+  v3: u64 = const 0
+  v4: u64 = read a3
+  v5: u64 = const 8
+  v6: bool = le v5, {bound}
+  branch v6, b1, b2
+b1:
+  address {target}
+  store {target}, v5
+  jump b2
+b2:
+  dead s0
+  return
+}}
+"
+        )
+    };
+    accepted(&body("v4", "v0", "a4"));
+    let unbound = "not proven within a map_groups view of the map's capacity";
+    refused(&body("v2", "v0", "a4"), unbound);
+    refused(&body("v4", "v1", "a4"), unbound);
+    refused(&body("v4", "v0", "a5"), "writes read-only carrier storage");
 }

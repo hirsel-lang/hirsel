@@ -3,12 +3,18 @@
 //! (`LenWord`), and an element left without a value is written again before anything
 //! else can see the carrier (`ElementHole`).
 //!
+//! An owning map's elements are its entries (§3.5 M1-M5): an entry is Vacant when its
+//! `meta` is 0 and Live otherwise, and only a Live entry's key and value exist. Killing
+//! a Live entry's key or value opens a hole on that entry, which a refill or the zero
+//! `meta` store closes; while it is open no other element is reached, and the dead
+//! place is not read, lent or killed again.
+//!
 //! A hole never lives across a block edge, so each block is checked alone, from
 //! `Sealed`: no fixed point is needed. `facts` supplies which addresses lie in an
 //! owning carrier's elements or are its words, and which length preconditions it
 //! could not prove ([`super::facts::Ledger`]).
 
-use super::facts::Ledger;
+use super::facts::{Ledger, Part};
 use super::own_names::Pl;
 use super::{Error, Refusal, RefusalKind as Kind, refuse};
 use crate::decode::Debit;
@@ -33,6 +39,21 @@ pub(in crate::wf) enum Event {
     /// A length precondition: `true` when proven, `false` for a raw write of an
     /// owning carrier's word or an unproven closed instruction.
     Guard(bool),
+    /// A drop, take or move out of a place in a Live map entry (the first `Pl`): it
+    /// is dead until written or the entry is retired (§3.5 M4).
+    Dead(Pl, Pl),
+    /// A whole write of a place in a map entry: it covers the holes at or under it.
+    Fill(Pl, Pl),
+    /// A walk to a place in a map entry: it must not pass through a dead one.
+    Reach(Pl, Pl),
+    /// A read, partial write or loan of a place in a map entry: no part of it is dead.
+    Touch(Pl, Pl),
+    /// A zero store to a map entry's `meta`: the entry is Vacant, and its dead key
+    /// and value with it.
+    Retire(Pl),
+    /// A use of a map entry's key or value, of the whole entry, or a non-zero `meta`
+    /// store, where `facts` proves no Live entry (§3.5 M2, M3).
+    Vacant,
 }
 
 /// Whether the write of `w` covers the hole `h`: `h` lies at or under `w`.
@@ -62,12 +83,38 @@ fn addresses(inst: &Inst) -> impl Iterator<Item = AddressId> {
 pub(in crate::wf) fn events(b: &Body, l: &Ledger, gi: usize, inst: &Inst, out: &mut Vec<Event>) {
     out.clear();
     let elem = |a: AddressId| l.elem.get(a.index()).and_then(Option::as_ref);
+    let entry = |a: AddressId| {
+        l.entry
+            .get(a.index())
+            .and_then(Option::as_ref)
+            .map(|(e, _)| e.clone())
+    };
     let word = |a: AddressId| l.word.get(a.index()).copied().unwrap_or(false);
+    // The event of each use of an element place: in a map entry, its entry's.
+    let dead = |a: AddressId, k: &Pl| match entry(a) {
+        Some(e) => Event::Dead(e, k.clone()),
+        None => Event::Open(k.clone()),
+    };
+    let fill = |a: AddressId, k: &Pl| match entry(a) {
+        Some(e) => Event::Fill(e, k.clone()),
+        None => Event::Close(k.clone()),
+    };
+    let walk = |a: AddressId, k: &Pl| match entry(a) {
+        Some(e) => Event::Reach(e, k.clone()),
+        None => Event::Walk(k.clone()),
+    };
+    let touch = |a: AddressId, k: &Pl| match entry(a) {
+        Some(e) => Event::Touch(e, k.clone()),
+        None => Event::Elem,
+    };
     let access = |a: AddressId, out: &mut Vec<Event>| {
-        if elem(a).is_some() {
-            out.push(Event::Elem);
+        if let Some(k) = elem(a) {
+            out.push(touch(a, k));
         }
     };
+    if l.vacant.contains(&gi) {
+        out.push(Event::Vacant);
+    }
     // A place under an element's pointer is reached through that element: any use of
     // it walks there.
     for a in addresses(inst) {
@@ -76,21 +123,37 @@ pub(in crate::wf) fn events(b: &Body, l: &Ledger, gi: usize, inst: &Inst, out: &
         }
     }
     match *inst {
-        Inst::Address { address, .. } | Inst::Pointer { address, .. } => {
+        Inst::Address { address, .. } => match l.entry.get(address.index()) {
+            // An entry's `meta` word is reached as the entry itself, so an entry moved
+            // out whole can still be retired; a read or non-zero store of a dead `meta`
+            // is still refused (§3.5 M4).
+            Some(Some((e, Part::Meta))) => out.push(Event::Reach(e.clone(), e.clone())),
+            _ => {
+                if let Some(k) = elem(address) {
+                    out.push(walk(address, k));
+                }
+            }
+        },
+        Inst::Pointer { address, .. } => {
             if let Some(k) = elem(address) {
-                out.push(Event::Walk(k.clone()));
+                out.push(match entry(address) {
+                    Some(e) => Event::Touch(e, k.clone()),
+                    None => Event::Walk(k.clone()),
+                });
             }
         }
         Inst::Read { address, mode, .. } => match (elem(address), mode) {
-            (Some(k), ReadMode::Take) => out.push(Event::Open(k.clone())),
-            (Some(_), _) => out.push(Event::Elem),
+            (Some(k), ReadMode::Take) => out.push(dead(address, k)),
+            (Some(k), _) => out.push(touch(address, k)),
             (None, _) => {}
         },
         Inst::Case { address, .. } | Inst::SetCase { address, .. } => access(address, out),
         Inst::PutLanes { to, .. } => access(to, out),
         Inst::Store { address, .. } => {
-            if let Some(k) = elem(address) {
-                out.push(Event::Close(k.clone()));
+            match (elem(address), entry(address)) {
+                (Some(_), Some(e)) if l.retire.contains(&gi) => out.push(Event::Retire(e)),
+                (Some(k), _) => out.push(fill(address, k)),
+                (None, _) => {}
             }
             if word(address) {
                 out.extend([Event::Seal, Event::Guard(false)]);
@@ -104,16 +167,16 @@ pub(in crate::wf) fn events(b: &Body, l: &Ledger, gi: usize, inst: &Inst, out: &
         } => {
             let whole = len == CopyLen::Whole;
             match (elem(from), transfer, whole) {
-                (Some(k), Transfer::Move, true) => out.push(Event::Open(k.clone())),
+                (Some(k), Transfer::Move, true) => out.push(dead(from, k)),
                 // A ranged move `facts` proves empty moves nothing out.
                 (Some(_), Transfer::Move, false) if !l.unproven.contains(&gi) => {}
                 (Some(_), Transfer::Move, false) => out.push(Event::Strand),
-                (Some(_), _, _) => out.push(Event::Elem),
+                (Some(k), _, _) => out.push(touch(from, k)),
                 (None, ..) => {}
             }
             match elem(to) {
-                Some(k) if whole => out.push(Event::Close(k.clone())),
-                Some(_) => out.push(Event::Elem),
+                Some(k) if whole => out.push(fill(to, k)),
+                Some(k) => out.push(touch(to, k)),
                 None => {}
             }
             if word(to) {
@@ -128,7 +191,7 @@ pub(in crate::wf) fn events(b: &Body, l: &Ledger, gi: usize, inst: &Inst, out: &
             }
         }
         Inst::Drop { address, .. } => match elem(address) {
-            Some(k) => out.push(Event::Open(k.clone())),
+            Some(k) => out.push(dead(address, k)),
             // Another place's drop may run a finalizer.
             None => out.push(Event::Seal),
         },
@@ -165,8 +228,8 @@ pub(in crate::wf) fn events(b: &Body, l: &Ledger, gi: usize, inst: &Inst, out: &
             // An element `seq.push` moves out is dead, and one `seq.pop` moves into
             // is written whole.
             match *inst {
-                Inst::SeqPush { from, .. } => out.extend(elem(from).cloned().map(Event::Open)),
-                Inst::SeqPop { to, .. } => out.extend(elem(to).cloned().map(Event::Close)),
+                Inst::SeqPush { from, .. } => out.extend(elem(from).map(|k| dead(from, k))),
+                Inst::SeqPop { to, .. } => out.extend(elem(to).map(|k| fill(to, k))),
                 _ => {}
             }
         }
@@ -183,46 +246,74 @@ pub(in crate::wf) fn events(b: &Body, l: &Ledger, gi: usize, inst: &Inst, out: &
     }
 }
 
-/// The hole a block's prefix leaves open, as the ledger tracks it.
+/// The holes a block's prefix leaves open, as the ledger tracks them: one element
+/// place, or places of one map entry (§3.5 M4).
 #[derive(Default)]
-pub(in crate::wf) struct Hole(Option<Pl>);
+pub(in crate::wf) struct Hole {
+    dead: Vec<Pl>,
+    /// The map entry every dead place lies in, when they lie in one.
+    entry: Option<Pl>,
+}
 
 impl Hole {
+    fn open(&self) -> String {
+        match self.dead.as_slice() {
+            [one] => format!("{one:?}"),
+            many => format!("{many:?}"),
+        }
+    }
+
+    /// Whether a use in the map entry `e` may see these holes: none is open, or each
+    /// lies in `e`.
+    fn within(&self, e: &Pl) -> bool {
+        self.dead.is_empty() || self.entry.as_ref() == Some(e)
+    }
+
+    /// Whether `k` lies strictly under a dead place.
+    fn under_dead(&self, k: &Pl) -> bool {
+        self.dead.iter().any(|h| covers(h, k) && !covers(k, h))
+    }
+
+    /// Whether `k` shares any part with a dead place.
+    fn meets_dead(&self, k: &Pl) -> bool {
+        self.dead.iter().any(|h| covers(h, k) || covers(k, h))
+    }
+
     /// Apply `e`, or the refusal it meets.
     pub(in crate::wf) fn apply(&mut self, e: &Event) -> Result<(), Refusal> {
-        let open = |h: &Option<Pl>| h.as_ref().map(|p| format!("{p:?}"));
+        let none = |what: &str, h: &Self| {
+            refuse(h.dead.is_empty(), Kind::ElementHole, || {
+                format!("{what} while {} is dead", h.open())
+            })
+        };
+        let entry = |en: &Pl, bad: bool, what: &str, h: &Self| {
+            refuse(h.within(en) && !bad, Kind::ElementHole, || {
+                format!("{what} in map entry {en:?} while {} is dead", h.open())
+            })
+        };
         match e {
             Event::Open(k) => {
-                refuse(self.0.is_none(), Kind::ElementHole, || {
-                    format!(
-                        "an element place dies while {} is dead",
-                        open(&self.0).unwrap()
-                    )
-                })?;
-                self.0 = Some(k.clone());
+                none("an element place dies", self)?;
+                self.dead = vec![k.clone()];
+                self.entry = None;
             }
-            Event::Close(k) => match &self.0 {
-                Some(h) if covers(k, h) => self.0 = None,
-                Some(_) => refuse(false, Kind::ElementHole, || {
-                    format!(
-                        "an element is written while {} is dead",
-                        open(&self.0).unwrap()
-                    )
-                })?,
-                None => {}
-            },
+            Event::Close(k) => {
+                let all = self.dead.iter().all(|h| covers(k, h));
+                refuse(all, Kind::ElementHole, || {
+                    format!("an element is written while {} is dead", self.open())
+                })?;
+                self.dead.clear();
+                self.entry = None;
+            }
             Event::Walk(k) => {
-                let through = self.0.as_ref().is_some_and(|h| !covers(k, h));
+                let through = self.dead.iter().any(|h| !covers(k, h));
                 refuse(!through, Kind::ElementHole, || {
-                    format!(
-                        "an element is reached while {} is dead",
-                        open(&self.0).unwrap()
-                    )
+                    format!("an element is reached while {} is dead", self.open())
                 })?;
             }
             Event::Elem | Event::Seal => {
-                refuse(self.0.is_none(), Kind::ElementHole, || {
-                    format!("element place {} is dead here", open(&self.0).unwrap())
+                refuse(self.dead.is_empty(), Kind::ElementHole, || {
+                    format!("element place {} is dead here", self.open())
                 })?;
             }
             Event::Strand => refuse(false, Kind::ElementHole, || {
@@ -233,17 +324,38 @@ impl Hole {
                  length instruction"
                     .into()
             })?,
+            Event::Dead(en, k) => {
+                entry(en, self.meets_dead(k), "a place dies", self)?;
+                self.dead.push(k.clone());
+                self.entry = Some(en.clone());
+            }
+            Event::Fill(en, k) => {
+                entry(en, self.under_dead(k), "a place is written", self)?;
+                self.dead.retain(|h| !covers(k, h));
+                if self.dead.is_empty() {
+                    self.entry = None;
+                }
+            }
+            Event::Reach(en, k) => entry(en, self.under_dead(k), "a place is reached", self)?,
+            Event::Touch(en, k) => entry(en, self.meets_dead(k), "a place is used", self)?,
+            Event::Retire(en) => {
+                entry(en, false, "an entry is retired", self)?;
+                self.dead.clear();
+                self.entry = None;
+            }
+            Event::Vacant => refuse(false, Kind::ElementHole, || {
+                "a map entry's key or value is reached, the entry used whole, or its meta \
+                 written non-zero, where it is not proven Live"
+                    .into()
+            })?,
         }
         Ok(())
     }
 
     /// The block ends: no element may be dead across its edges.
     pub(in crate::wf) fn end(&self) -> Result<(), Refusal> {
-        refuse(self.0.is_none(), Kind::ElementHole, || {
-            format!(
-                "element place {:?} is dead at the block's end",
-                self.0.as_ref().unwrap()
-            )
+        refuse(self.dead.is_empty(), Kind::ElementHole, || {
+            format!("element place {} is dead at the block's end", self.open())
         })
     }
 }

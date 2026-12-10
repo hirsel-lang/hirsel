@@ -126,6 +126,22 @@ pub fn sequence_edge(shapes: &[Row], place: PlaceTy) -> Option<&FieldTy> {
     }
 }
 
+/// The `Seq` or `Map` edge that `seq.push`, `seq.pop` and `seq.truncate` act on:
+/// a sequence's elements, or a map's `{meta, key, value}` entries below its `slots`
+/// word (crate docs, "Maps").
+pub fn closed_edge(shapes: &[Row], place: PlaceTy) -> Option<&FieldTy> {
+    let PlaceTy::Declared(t) = place else {
+        return None;
+    };
+    match &shapes.get(t.index())?.body {
+        hirsel_core_layout::Body::Record(fields) => match fields.as_slice() {
+            [f] if matches!(f.ty, FieldTy::Seq(_) | FieldTy::Map(..)) => Some(&f.ty),
+            _ => None,
+        },
+        hirsel_core_layout::Body::Variant(_) => None,
+    }
+}
+
 /// The row a `seq.truncate` drops in place for each element it cuts, or `None`
 /// for any other instruction.
 pub fn cut_row(inst: &Inst) -> Option<TypeId> {

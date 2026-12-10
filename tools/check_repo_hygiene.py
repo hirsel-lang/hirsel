@@ -41,6 +41,7 @@ LARGE_FILE_ALLOWLIST = {
     'core/std/tests/vectors/sha512/SHA384LongMsg.rsp',  # NIST SHA-384 CAVP vector.
     'core/std/tests/vectors/sha512/SHA512LongMsg.rsp',  # NIST SHA-512 CAVP vector.
     # Generated HCFG witnesses carry the checked deployment and edge-policy rule images.
+    'crates/hirsel-config-schema/rules/pkg_v1.Lock.witness',
     'crates/hirsel-config-schema/rules/pkg_v1.Package.witness',
     'crates/hirsel-config-schema/rules/pkg_v1.Stack.witness',
     'crates/hirsel-config-schema/rules/pkg_v1.Workspace.witness',

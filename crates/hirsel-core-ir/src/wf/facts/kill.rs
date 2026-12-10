@@ -67,6 +67,29 @@ impl Analysis<'_> {
         st.mem
             .case_vals
             .retain(|_, (p, var_ty)| !kills_variant(p, *var_ty));
+        // A Live fact dies with any write that may reach its entry's `meta`.
+        let we_excl = self.is_exclusive_param(w_exact);
+        let kills_entry = |p: &Pl| -> bool {
+            let meta = live::meta_of(p);
+            if w_exact.root == meta.root || overlap(w_exact, &meta) {
+                return overlap(w_exact, &meta);
+            }
+            // A `dest` or `mut` parameter's own bytes overlap no other argument's
+            // place, nor anything the body reaches from another root (Loans).
+            if we_priv
+                || we_excl
+                || self.is_private(p)
+                || (we_direct && self.is_direct_slot_or_param(p))
+            {
+                return false;
+            }
+            match write_kind {
+                WriteKind::SeqWord(_) => false,
+                WriteKind::General => type_may_contain_carrier(self.m, w_ty),
+            }
+        };
+        st.mem.live.retain(|p| !kills_entry(p));
+        st.mem.meta_vals.retain(|_, p| !kills_entry(p));
 
         // Kill `carrier_words` and `pending_grow`.
         let w_storage = &self.addr_storage[written.index()];
@@ -74,7 +97,8 @@ impl Analysis<'_> {
             let matches_acc = |acc: &StorageAccess| match acc {
                 StorageAccess::Index { carrier, .. }
                 | StorageAccess::MapHeader { carrier, .. }
-                | StorageAccess::Byte { carrier, .. } => carrier == c_pl,
+                | StorageAccess::Byte { carrier, .. }
+                | StorageAccess::MapGroups { carrier, .. } => carrier == c_pl,
                 StorageAccess::DirectMapGroups => false,
             };
             w_storage.prefix.iter().any(matches_acc)
@@ -107,7 +131,8 @@ impl Analysis<'_> {
                 WriteKind::SeqWord(sw) => {
                     matches!(
                         (sw, word),
-                        (SeqWord::Len, CarrierWord::Len) | (SeqWord::Cap, CarrierWord::Cap)
+                        (SeqWord::Len, CarrierWord::Len | CarrierWord::GroupCap)
+                            | (SeqWord::Cap, CarrierWord::Cap)
                     )
                 }
                 WriteKind::General => type_may_contain_carrier(self.m, w_ty),
@@ -124,13 +149,21 @@ impl Analysis<'_> {
         }
     }
 
-    pub(super) fn kill_call(&self, st: &mut State, call: &CallSite) {
-        // Clause 2: a call kills every non-private memory fact.
+    /// Forget every memory fact a run of unknown code may falsify: all but a private
+    /// slot's.
+    pub(super) fn forget_shared(&self, st: &mut State) {
         st.mem.cases.retain(|p, _| self.is_private(p));
         st.mem.case_vals.retain(|_, (p, _)| self.is_private(p));
         st.mem
             .carrier_words
             .retain(|(c_pl, _), _| self.is_private(c_pl));
+        st.mem.live.retain(|p| self.is_private(p));
+        st.mem.meta_vals.retain(|_, p| self.is_private(p));
+    }
+
+    pub(super) fn kill_call(&self, st: &mut State, call: &CallSite) {
+        // Clause 2: a call kills every non-private memory fact.
+        self.forget_shared(st);
         st.mem
             .pending_grow
             .retain(|_, (c_pl, _)| self.is_private(c_pl));

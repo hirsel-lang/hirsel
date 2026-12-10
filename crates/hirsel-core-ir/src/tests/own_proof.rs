@@ -183,6 +183,31 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         own_ledger::a_hole_is_one_element_refilled_whole_in_its_block,
     ),
     (
+        "own_ledger",
+        "a_map_entry_is_held_to_the_element_ledger",
+        own_ledger::a_map_entry_is_held_to_the_element_ledger,
+    ),
+    (
+        "own_ledger",
+        "a_map_value_is_reached_only_in_a_live_entry",
+        own_ledger::a_map_value_is_reached_only_in_a_live_entry,
+    ),
+    (
+        "own_ledger",
+        "a_live_map_entry_is_killed_once",
+        own_ledger::a_live_map_entry_is_killed_once,
+    ),
+    (
+        "own_ledger",
+        "a_vacant_map_entry_is_not_revived",
+        own_ledger::a_vacant_map_entry_is_not_revived,
+    ),
+    (
+        "own_ledger",
+        "a_write_of_an_exclusive_place_keeps_an_entry_live",
+        own_ledger::a_write_of_an_exclusive_place_keeps_an_entry_live,
+    ),
+    (
         "own_remade_join",
         "a_pointer_remade_from_a_join_keeps_the_joins_state",
         own_remade_join::a_pointer_remade_from_a_join_keeps_the_joins_state,

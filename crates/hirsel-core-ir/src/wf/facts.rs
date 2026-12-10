@@ -19,20 +19,29 @@ mod closure;
 mod helpers;
 mod kill;
 mod lemmas;
+mod live;
 mod readonly;
+mod sizes;
 mod sorted;
 #[cfg(test)]
 mod tests;
 mod trans;
 
 use analysis::Analysis;
+pub(super) use helpers::Part;
 use helpers::*;
 use lemmas::*;
+use live::EntryUse;
+use sizes::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CarrierWord {
     Len,
     Cap,
+    /// On a `map_groups` view: the capacity of the map it was made from. A map's
+    /// group region holds a byte count fixed by its capacity, so the view's length
+    /// bounds a group access through any map whose capacity word is one of these.
+    GroupCap,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -49,6 +58,10 @@ struct MemFacts {
     pending_grow: BTreeMap<u32, (Pl, Term)>,
     /// May-fact: carrier `P` may hold read-only static storage (`readonly`).
     static_carriers: BTreeMap<Pl, Taint>,
+    /// Owning map entries known Live: their `meta` is non-zero (§3.5 M2).
+    live: BTreeSet<Pl>,
+    /// `v = read E.meta` for the owning map entry `E`.
+    meta_vals: BTreeMap<u32, Pl>,
 }
 
 /// How a carrier in `MemFacts::static_carriers` may hold static storage.
@@ -99,6 +112,16 @@ impl MemFacts {
             changed |= !keep;
             keep
         });
+        self.live.retain(|k| {
+            let keep = other.live.contains(k);
+            changed |= !keep;
+            keep
+        });
+        self.meta_vals.retain(|k, v| {
+            let keep = other.meta_vals.get(k) == Some(v);
+            changed |= !keep;
+            keep
+        });
         for (k, o) in &other.static_carriers {
             let merged = match self.static_carriers.get(k) {
                 None => *o,
@@ -120,6 +143,9 @@ impl MemFacts {
             .retain(|pl, _| !pl_mentions_val(pl, slots_len, v));
         self.case_vals
             .retain(|&cv, (pl, _)| cv != v && !pl_mentions_val(pl, slots_len, v));
+        self.live.retain(|pl| !pl_mentions_val(pl, slots_len, v));
+        self.meta_vals
+            .retain(|&mv, pl| mv != v && !pl_mentions_val(pl, slots_len, v));
         let tv = Term::Val(v);
         self.pending_grow
             .retain(|&gv, (pl, cap)| gv != v && *cap != tv && !pl_mentions_val(pl, slots_len, v));
@@ -157,6 +183,28 @@ impl MemFacts {
         for (k, &val) in &snap.cases {
             if let Some((k2, true)) = pl_map_params(k, slots_len, vals_len, pairs, &old_p) {
                 self.cases.insert(k2, val);
+            }
+        }
+        for k in &snap.live {
+            if let Some((k2, true)) = pl_map_params(k, slots_len, vals_len, pairs, &old_p) {
+                self.live.insert(k2);
+            }
+        }
+        for (&v, k) in &snap.meta_vals {
+            let mapped_k = pl_map_params(k, slots_len, vals_len, pairs, &old_p);
+            if !old_p.contains(&v)
+                && !self.meta_vals.contains_key(&v)
+                && let Some((k2, _)) = &mapped_k
+            {
+                self.meta_vals.insert(v, k2.clone());
+            }
+            for &(a, p) in pairs {
+                if a == v
+                    && a != p
+                    && let Some((k2, _)) = &mapped_k
+                {
+                    self.meta_vals.insert(p, k2.clone());
+                }
             }
         }
         for (&v, (k, ty)) in &snap.case_vals {
@@ -459,7 +507,10 @@ fn solve_entry_states(
 pub(super) fn checked_install(kind: CarrierKind) -> bool {
     !matches!(
         kind,
-        CarrierKind::Empty | CarrierKind::Slice { .. } | CarrierKind::Column { .. }
+        CarrierKind::Empty
+            | CarrierKind::MapStrongEmpty
+            | CarrierKind::Slice { .. }
+            | CarrierKind::Column { .. }
     )
 }
 
@@ -476,6 +527,13 @@ pub(super) struct Ledger {
     /// Per address: it is an owning carrier a carrier install, `grow` or closed
     /// instruction writes.
     pub(super) owner: Vec<bool>,
+    /// Per address: the owning map entry it lies in, and which part of it it is.
+    pub(super) entry: Vec<Option<(Pl, Part)>>,
+    /// Instructions that reach a map entry's key or value, write its `meta` non-zero,
+    /// or use it whole, where no fact proves it Live (§3.5 M2, M3).
+    pub(super) vacant: BTreeSet<usize>,
+    /// Instructions that store 0 to a map entry's `meta`: the entry is Vacant after.
+    pub(super) retire: BTreeSet<usize>,
     /// Instructions (indices into `Body::insts`) whose length precondition no fact
     /// proves: `len < cap` for `seq.push`, `len > 0` for `seq.pop`, `to ≤ len` for
     /// `seq.truncate`, `len = 0` for an install into an owning carrier, and a
@@ -501,6 +559,7 @@ impl Ledger {
         self.elem.iter().any(Option::is_some)
             || self.word.iter().any(|&w| w)
             || self.owner.iter().any(|&o| o)
+            || !self.vacant.is_empty()
     }
 }
 
@@ -527,6 +586,9 @@ pub(super) fn check(
         ledger.under.push(acc.under.then(|| pl.clone()));
         ledger.word.push(acc.word);
         ledger.owner.push(acc.owner);
+        ledger
+            .entry
+            .push(acc.entry.clone().filter(|(e, _)| !e.cut && !pl.cut));
     }
 
     // Verification pass over all reachable blocks using converged entry states.
@@ -539,7 +601,7 @@ pub(super) fn check(
         let first = b.blocks[bi].insts.start as usize;
         let needs_verify = insts
             .iter()
-            .any(|i| needs_fact_verify(i) || analysis.length_bound(i));
+            .any(|i| needs_fact_verify(i) || analysis.length_bound(i) || analysis.touches_entry(i));
         if !needs_verify {
             continue;
         }
@@ -552,6 +614,15 @@ pub(super) fn check(
                 if !analysis.proves_length(&st, inst) {
                     ledger.unproven.insert(first + k);
                 }
+            }
+            match analysis.entry_use(&st, inst) {
+                EntryUse::Unproven => {
+                    ledger.vacant.insert(first + k);
+                }
+                EntryUse::Retire => {
+                    ledger.retire.insert(first + k);
+                }
+                EntryUse::Proven => {}
             }
             if needs_fact_verify(inst) {
                 if analysis.verify_inst(bi, &st, inst).is_err() {

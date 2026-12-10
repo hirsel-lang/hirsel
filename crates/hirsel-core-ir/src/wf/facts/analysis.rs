@@ -27,8 +27,8 @@ pub(super) struct Analysis<'a> {
     pub(super) static_string_res: BTreeMap<u32, (Term, ValueId)>,
     /// Slot privacy: `true` when slot `s`'s address never leaves the body (§4.2).
     pub(super) slot_private: Vec<bool>,
-    /// Entry values that are address parameters (`Param::Address` or `dest`).
-    pub(super) addr_param_roots: BTreeSet<usize>,
+    /// Entry address parameters (`Param::Address`, `dest`): exclusive if `dest` or `mut`.
+    pub(super) addr_param_roots: BTreeMap<usize, bool>,
     /// Constant `u64` / integer values from `Inst::Const` (for fast step checks).
     pub(super) init_consts: Vec<Option<u64>>,
     /// Null pointer constants (`Const { bits: 0 }` of `Ty::Ptr`).
@@ -307,7 +307,7 @@ impl<'a> Analysis<'a> {
             compute_addr_storage(m, b, ats, &exact_pl, &init_consts, recipes, scratch)?;
 
         // Compute entry address-parameter roots (including `dest`).
-        let mut addr_param_roots = BTreeSet::new();
+        let mut addr_param_roots = BTreeMap::new();
         let entry_vals = b
             .blocks
             .first()
@@ -316,15 +316,15 @@ impl<'a> Analysis<'a> {
         let mut ei = 0;
         if sig.dest.is_some() {
             if let Some(&v) = entry_vals.get(ei) {
-                addr_param_roots.insert(b.slots.len() + v.index());
+                addr_param_roots.insert(b.slots.len() + v.index(), true);
             }
             ei += 1;
         }
         for p in &sig.params {
-            if matches!(p, Param::Address { .. })
+            if let Param::Address { loan, .. } = *p
                 && let Some(&v) = entry_vals.get(ei)
             {
-                addr_param_roots.insert(b.slots.len() + v.index());
+                addr_param_roots.insert(b.slots.len() + v.index(), loan == Loan::Mut);
             }
             ei += 1;
         }
@@ -373,7 +373,7 @@ impl<'a> Analysis<'a> {
     }
 
     pub(super) fn is_direct_slot_or_param(&self, pl: &Pl) -> bool {
-        (pl.root < self.b.slots.len() || self.addr_param_roots.contains(&pl.root))
+        (pl.root < self.b.slots.len() || self.addr_param_roots.contains_key(&pl.root))
             && !pl.steps.iter().any(|&(k, ..)| matches!(k, 6 | 7))
     }
 
@@ -568,6 +568,7 @@ impl<'a> Analysis<'a> {
                 }
             }
         }
+        self.deduce_live(st);
         // Equality between two `CaseVal`s propagates known cases.
         for &(v1, ref pl1, ty1) in &cvs {
             for &(v2, ref pl2, ty2) in &cvs {
@@ -651,6 +652,7 @@ impl<'a> Analysis<'a> {
                 address,
                 mode: ReadMode::Bits | ReadMode::Take,
             } => {
+                self.read_meta(st, address, result);
                 let info = &self.b.addresses[address.index()];
                 let steps = info.steps.get(&self.b.pools.steps).unwrap_or_default();
                 if let Some(&Step::Seq(w @ (SeqWord::Len | SeqWord::Cap))) = steps.last() {
@@ -672,7 +674,7 @@ impl<'a> Analysis<'a> {
                         if self.addr_storage[address.index()].word {
                             let other = match cw {
                                 CarrierWord::Len => CarrierWord::Cap,
-                                CarrierWord::Cap => CarrierWord::Len,
+                                _ => CarrierWord::Len,
                             };
                             if let Some(&o) = st
                                 .mem
@@ -682,7 +684,7 @@ impl<'a> Analysis<'a> {
                             {
                                 match cw {
                                     CarrierWord::Len => st.val.add_le(read, o),
-                                    CarrierWord::Cap => st.val.add_le(o, read),
+                                    _ => st.val.add_le(o, read),
                                 }
                             }
                         }
@@ -704,6 +706,7 @@ impl<'a> Analysis<'a> {
                 }
             }
             Inst::Store { address, value } => {
+                let was = self.meta_live(st, address);
                 let info = &self.b.addresses[address.index()];
                 let steps = info.steps.get(&self.b.pools.steps).unwrap_or_default();
                 if let Some(&Step::Seq(w)) = steps.last() {
@@ -734,6 +737,7 @@ impl<'a> Analysis<'a> {
                         set.insert(self.term_of(value));
                         st.mem.slot_u64.insert(pl.root, set);
                     }
+                    self.stored_meta(st, address, value, was);
                 }
             }
             Inst::StorageLive { slot } | Inst::StorageDead { slot } => {
@@ -786,11 +790,7 @@ impl<'a> Analysis<'a> {
                     .and_then(|r| r.drop.as_ref())
                     .is_some_and(|d| d.finalizer.is_some())
                 {
-                    st.mem.cases.retain(|p, _| self.is_private(p));
-                    st.mem.case_vals.retain(|_, (p, _)| self.is_private(p));
-                    st.mem
-                        .carrier_words
-                        .retain(|(c_pl, _), _| self.is_private(c_pl));
+                    self.forget_shared(st);
                 }
             }
             Inst::Closure { to: address, .. } | Inst::PromoteFrame { carrier: address } => {
@@ -817,11 +817,7 @@ impl<'a> Analysis<'a> {
             Inst::SeqTruncate { carrier, to, .. } => {
                 let kept = self.carrier_kept(st, carrier);
                 self.kill_write(st, carrier, WriteKind::General);
-                st.mem.cases.retain(|p, _| self.is_private(p));
-                st.mem.case_vals.retain(|_, (p, _)| self.is_private(p));
-                st.mem
-                    .carrier_words
-                    .retain(|(c_pl, _), _| self.is_private(c_pl));
+                self.forget_shared(st);
                 let c_pl = &self.exact_pl[carrier.index()];
                 if !c_pl.cut && self.is_private(c_pl) {
                     let len = Some(BTreeSet::from([self.term_of(to)]));
@@ -848,14 +844,15 @@ impl<'a> Analysis<'a> {
                 }
             }
             Inst::Carrier { to, kind } => {
-                let col_from_len = match kind {
-                    CarrierKind::Column { from, .. } => st
-                        .mem
-                        .carrier_words
-                        .get(&(self.exact_pl[from.index()].clone(), CarrierWord::Len))
-                        .cloned(),
+                let from_word = match kind {
+                    CarrierKind::Column { from, .. } => Some((from, CarrierWord::Len)),
+                    CarrierKind::MapGroups { from } => Some((from, CarrierWord::Cap)),
                     _ => None,
                 };
+                let from_word = from_word.and_then(|(from, w)| {
+                    let key = (self.exact_pl[from.index()].clone(), w);
+                    st.mem.carrier_words.get(&key).cloned()
+                });
                 self.kill_write(st, to, WriteKind::General);
                 let c_pl = self.exact_pl[to.index()].clone();
                 if c_pl.cut {
@@ -899,11 +896,18 @@ impl<'a> Analysis<'a> {
                         st.mem.carrier_words.insert((c_pl, CarrierWord::Cap), cs);
                     }
                     CarrierKind::Column { .. } => {
-                        if let Some(ls) = col_from_len {
+                        if let Some(ls) = from_word {
                             st.mem
                                 .carrier_words
                                 .insert((c_pl.clone(), CarrierWord::Len), ls.clone());
                             st.mem.carrier_words.insert((c_pl, CarrierWord::Cap), ls);
+                        }
+                    }
+                    CarrierKind::MapGroups { .. } => {
+                        if let Some(caps) = from_word {
+                            st.mem
+                                .carrier_words
+                                .insert((c_pl, CarrierWord::GroupCap), caps);
                         }
                     }
                     CarrierKind::Slice { lo, hi, .. } => {

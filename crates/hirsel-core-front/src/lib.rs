@@ -239,9 +239,6 @@ pub const PRELUDE: [&str; 15] = [
 pub enum CoreHelper {
     ListGrow,
     ListGrowBy,
-    MapProbeStaged,
-    MapCommitCrowded,
-    MapCommit,
 }
 impl CoreHelper {
     /// The helper's module in core and its name there.
@@ -249,9 +246,6 @@ impl CoreHelper {
         match self {
             Self::ListGrow => ("list", "grow"),
             Self::ListGrowBy => ("list", "grow_by"),
-            Self::MapProbeStaged => ("map", "probe_staged"),
-            Self::MapCommitCrowded => ("map", "commit_crowded"),
-            Self::MapCommit => ("map", "commit"),
         }
     }
 }
@@ -282,17 +276,11 @@ impl SiblingReads {
 /// those items, though no resolved name of the body reaches them, so its reuse
 /// key hashes their closures (`Keys::for_body`). Lowering builds no other path:
 /// a new one is added here first.
-pub const SIBLING_READS: [(&str, &str, &str, SiblingReads); 9] = {
+pub const SIBLING_READS: [(&str, &str, &str, SiblingReads); 8] = {
     use CoreHelper::*;
     use SiblingReads::*;
     [
         ("core", "list", "push", Core(&[ListGrow])),
-        (
-            "core",
-            "map",
-            "insert",
-            Core(&[MapProbeStaged, MapCommitCrowded, MapCommit]),
-        ),
         // `codec.of[T]` at a built-in T calls T's maker (body/calls.rs `codec_of`,
         // and body/templates.rs `codec_maker` at an instance).
         (

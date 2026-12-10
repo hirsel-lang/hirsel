@@ -1987,16 +1987,13 @@ fn copy_libraries(shipped: &Path, copy: &Path, edit: &dyn Fn(String) -> String) 
     }
 }
 
-/// A body whose lowering calls a core helper by a path it builds (list growth,
-/// Map's staged probe and commits) is rechecked when that helper's header moves; here the helper is
+/// A body whose lowering calls a core helper by a path it builds (list growth)
+/// is rechecked when that helper's header moves; here the helper is
 /// renamed away, so lowering no longer finds it. The sets are read off the
 /// lowering by hand, not from the key's table: `list.push` calls `grow`
 /// (body/lists.rs `list_push`); `reserve` at a fresh amount, `append`, `fill`
-/// and String's `push` and `reserve` call `grow_by` (`list_reserve_shared`);
-/// a constructed `map.insert` value calls `probe_staged`,
-/// `commit_crowded` and `commit` (body/maps.rs). A body that calls none of
-/// them is never rechecked. Red on a key that hashed `probe_insert` for
-/// `map.insert` (cx-reuse-key-refs-1726).
+/// and String's `push` and `reserve` call `grow_by` (`list_reserve_shared`).
+/// A body that calls neither is never rechecked (cx-reuse-key-refs-1726).
 #[test]
 fn renamed_lowering_helpers_recheck_the_bodies_that_lower_through_them() {
     const APP: &str = "\
@@ -2007,9 +2004,7 @@ fn append_list(mut xs: List[u64], ys: List[u64]) { list.append(mut xs, ys) }
 fn fill_list(mut xs: List[u64], n: u64) { list.fill(mut xs, n, 0u64) }
 fn push_string(mut s: String) { let _ = string.push(mut s, \"!\") }
 fn reserve_string(mut s: String, n: u64) { string.reserve(mut s, n) }
-fn insert_map(mut m: Map[u64, (u64, u64)]) { map.insert(mut m, 1u64, (2u64, 3u64)) }
 ";
-    let map = ["insert_map"].as_slice();
     let growth = [
         "append_list",
         "fill_list",
@@ -2017,12 +2012,9 @@ fn insert_map(mut m: Map[u64, (u64, u64)]) { map.insert(mut m, 1u64, (2u64, 3u64
         "reserve_list",
         "reserve_string",
     ];
-    let cases: [(&str, &str, &[&str]); 5] = [
+    let cases: [(&str, &str, &[&str]); 2] = [
         ("list", "grow", &["push_list"]),
         ("list", "grow_by", &growth),
-        ("map", "probe_staged", map),
-        ("map", "commit_crowded", map),
-        ("map", "commit", map),
     ];
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("libraries");

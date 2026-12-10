@@ -1,7 +1,9 @@
 //! The closed sequence instructions and `exchange` (normal form 11). A sequence
-//! carrier's header holds data, length and capacity at bytes 0, 8 and 16.
+//! carrier's header holds data, length and capacity at bytes 0, 8 and 16; a map
+//! carrier's holds its entries, `slots` and capacity there, and its elements are
+//! entries, of which only the Live ones (`meta` not 0) hold a key and value.
 use super::*;
-use hirsel_core_layout::{FieldTy, field_size};
+use hirsel_core_layout::{FieldTy, field_size, map_entry};
 
 impl FunctionEmitter<'_> {
     /// Lower `seq.push`, `seq.pop`, `seq.truncate` or `exchange`.
@@ -9,7 +11,7 @@ impl FunctionEmitter<'_> {
         let i64 = Type::I64;
         match *inst {
             Inst::SeqPush { carrier, from } => {
-                let (_, stride) = self.element(carrier);
+                let (stride, _) = self.element(carrier);
                 let (at, from) = (self.address(carrier), self.address(from));
                 let len_at = self.offset(&at, 8);
                 let len = self.load(&i64, &len_at, 8);
@@ -19,7 +21,7 @@ impl FunctionEmitter<'_> {
                 self.store(&i64, &len, &len_at, 8);
             }
             Inst::SeqPop { carrier, to } => {
-                let (_, stride) = self.element(carrier);
+                let (stride, _) = self.element(carrier);
                 let (at, to) = (self.address(carrier), self.address(to));
                 let len_at = self.offset(&at, 8);
                 let len = self.load(&i64, &len_at, 8);
@@ -34,14 +36,14 @@ impl FunctionEmitter<'_> {
                 ty,
                 fail,
             } => {
-                let stride = self.element(carrier).1;
+                let element = self.element(carrier);
                 let at = self.address(carrier);
                 let to = self.numeric(to);
                 let len_at = self.offset(&at, 8);
                 let old = self.load(&i64, &len_at, 8);
                 self.store(&i64, &to, &len_at, 8);
                 if self.recipes[ty.index()].drop.is_some() {
-                    self.cut(&at, &to, &old, stride, ty, fail);
+                    self.cut(&at, &to, &old, element, ty, fail);
                 }
             }
             Inst::Exchange { a, b } => {
@@ -56,15 +58,20 @@ impl FunctionEmitter<'_> {
         }
     }
 
-    /// The element edge and stride of the sequence carrier at `carrier`.
-    fn element(&self, carrier: AddressId) -> (FieldTy, u64) {
+    /// The element stride of the sequence or map carrier at `carrier`, and a map
+    /// entry's `meta` offset.
+    fn element(&self, carrier: AddressId) -> (u64, Option<u64>) {
         let place = self.body.addresses[carrier.index()].ty;
-        let Some(FieldTy::Seq(item)) = hirsel_core_ir::sequence_edge(&self.module.types, place)
-        else {
-            unreachable!("wf: a closed instruction names a sequence carrier")
-        };
-        let stride = field_size(&self.module.types, self.recipes, item).0;
-        ((**item).clone(), stride)
+        match hirsel_core_ir::closed_edge(&self.module.types, place) {
+            Some(FieldTy::Seq(item)) => {
+                (field_size(&self.module.types, self.recipes, item).0, None)
+            }
+            Some(FieldTy::Map(k, v)) => {
+                let e = map_entry(&self.module.types, self.recipes, k, v);
+                (e.stride, Some(e.meta))
+            }
+            _ => unreachable!("wf: a closed instruction names a sequence or map carrier"),
+        }
     }
 
     /// The address of element `index` of the carrier whose header is at `at`.
@@ -87,15 +94,15 @@ impl FunctionEmitter<'_> {
         );
     }
 
-    /// Drop the cut elements `[to, old)` of row type `t` in ascending order. A
-    /// failed drop still cleans the rest, then the merged status takes `fail`
-    /// (FAIL-12).
+    /// Drop the cut elements `[to, old)` of row type `t` in ascending order,
+    /// skipping a map's Vacant entries (`meta` 0). A failed drop still cleans the
+    /// rest, then the merged status takes `fail` (FAIL-12).
     fn cut(
         &mut self,
         at: &Value,
         to: &Value,
         old: &Value,
-        stride: u64,
+        (stride, meta): (u64, Option<u64>),
         t: TypeId,
         fail: Option<BlockId>,
     ) {
@@ -106,9 +113,11 @@ impl FunctionEmitter<'_> {
         let failed = self.temp(Type::I8);
         self.store(&i8, &int(0), &failed, 0);
         let label = self.counter();
-        let (head, body, done) = (
+        let (head, body, live, step, done) = (
             Label::new("cut_head", label),
             Label::new("cut_body", label),
+            Label::new("cut_live", label),
+            Label::new("cut_step", label),
             Label::new("cut_done", label),
         );
         self.br(head);
@@ -119,6 +128,16 @@ impl FunctionEmitter<'_> {
         self.block(body);
         let off = self.bin(Binary::Mul, &i64, &i, &int(stride));
         let element = self.offset_by(&data, &off);
+        match meta {
+            Some(meta) => {
+                let m = self.offset(&element, meta);
+                let m = self.load(&i64, &m, 8);
+                let held = self.cmp(Predicate::Ne, &i64, &m, &int(0));
+                self.cond(&held, live, step);
+            }
+            None => self.br(live),
+        }
+        self.block(live);
         let site = self.site_word();
         let status = self.call(
             &super::cleanup::drop_signature(),
@@ -129,6 +148,8 @@ impl FunctionEmitter<'_> {
         let before = self.load(&i8, &failed, 0);
         let after = self.bin(Binary::Or, &i8, &before, &status);
         self.store(&i8, &after, &failed, 0);
+        self.br(step);
+        self.block(step);
         let next = self.bin(Binary::Add, &i64, &i, &int(1));
         self.store(&i64, &next, &index, 0);
         self.br(head);

@@ -463,28 +463,28 @@ pub(super) const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
             Step::Field(2),
             Step::Byte(ValueId(1)),
         ];
-        walk(b, AddressBase::Address(AddressId(1)), &steps, ty);
+        walk(b, AddressBase::Address(AddressId(0)), &steps, ty);
     }),
     ("map storage has only regions 0, 1, and 2", CLEANUP, |m| {
         let steps = [Step::Field(0), Step::Deref, Step::Field(3)];
         walk(
             func(m, 7),
-            AddressBase::Address(AddressId(1)),
+            AddressBase::Address(AddressId(0)),
             &steps,
             PlaceTy::Value(U64),
         );
     }),
-    ("map header index v3 not proven below 4", CLEANUP, |m| {
+    ("map header index v2 not proven below 4", CLEANUP, |m| {
         let b = func(m, 7);
         let steps = [
             Step::Field(0),
             Step::Deref,
             Step::Field(1),
-            Step::Index(ValueId(3)),
+            Step::Index(ValueId(2)),
         ];
         let address = walk(
             b,
-            AddressBase::Address(AddressId(1)),
+            AddressBase::Address(AddressId(0)),
             &steps,
             PlaceTy::Value(U64),
         );
@@ -523,7 +523,7 @@ pub(super) const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
             ];
             let address = walk(
                 b,
-                AddressBase::Address(AddressId(1)),
+                AddressBase::Address(AddressId(0)),
                 &steps,
                 PlaceTy::Value(U64),
             );

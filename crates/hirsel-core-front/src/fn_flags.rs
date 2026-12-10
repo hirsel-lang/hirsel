@@ -19,7 +19,6 @@ pub(crate) const FN_STD_FORMAT_WRITE: u32 = 1 << 8;
 pub(crate) const FN_CORE_LIST_WORD: u32 = 1 << 9;
 pub(crate) const FN_CORE_LIST_PUSH: u32 = 1 << 10;
 pub(crate) const FN_CORE_LIST_SET: u32 = 1 << 11;
-pub(crate) const FN_CORE_MAP_INSERT: u32 = 1 << 12;
 pub(crate) const FN_CORE_FLOW_STAGE: u32 = 1 << 13;
 pub(crate) const FN_CORE_CLONE: u32 = 1 << 14;
 pub(crate) const FN_CORE_BUILTIN_INTRINSIC: u32 = 1 << 15;
@@ -92,7 +91,6 @@ impl Program<'_> {
                     ("list", "push") => flags |= FN_CORE_LIST_PUSH,
                     ("list", "set") => flags |= FN_CORE_LIST_SET,
                     ("list", "prefetch") | ("inline", "prefetch") => flags |= FN_CORE_PREFETCH,
-                    ("map", "insert") => flags |= FN_CORE_MAP_INSERT,
                     ("flow", "stage") => flags |= FN_CORE_FLOW_STAGE,
                     ("core", "clone" | "clone_in") => flags |= FN_CORE_CLONE,
                     ("core", "assert") => flags |= FN_CORE_ASSERT,
