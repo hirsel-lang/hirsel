@@ -6,7 +6,7 @@
  */
 import { Frame } from './protocol/frame.js';
 /**
- * @typedef {{attempt: number; data: unknown[]; bytes: bigint}} Incoming
+ * @typedef {{attempt: number; data: unknown[]; bytes: bigint; drain(): Promise<void>}} Incoming
  */
 /**
  * @typedef {Extract<Frame, {tag: 'Batch'}>} Batch
@@ -76,6 +76,37 @@ export class Inbox {
      * @returns {({data}: {data: unknown}) => void}
      */
     receiver(attempt, codec, limit, receive) {
+        /**
+         * @type {Incoming | undefined}
+         */
+        let spare;
+        const group = (/**
+         * @returns {Incoming}
+         */
+        () => {
+            /**
+             * @type {unknown[]}
+             */
+            const data = [];
+            /**
+             * @type {Batch[]}
+             */
+            const adjacent = [];
+            const batch = { attempt, data, bytes: 0n, drain: async () => {
+                    if (this.tail === batch)
+                        this.seal();
+                    try {
+                        if (this.endedAttempt !== attempt)
+                            await this.drain(data, adjacent, codec, receive);
+                    }
+                    finally {
+                        this.buffered -= batch.bytes;
+                        data.length = adjacent.length = 0;
+                        spare = batch;
+                    }
+                } };
+            return batch;
+        });
         return ({ data }) => {
             if (this.endedAttempt === attempt)
                 return;
@@ -94,36 +125,24 @@ export class Inbox {
                 this.tail.bytes += bytes;
                 return;
             }
-            /**
-             * @type {Incoming}
-             */
-            const batch = { attempt, data: [data], bytes };
-            receive.schedule(async () => {
-                if (this.tail === batch)
-                    this.seal();
-                try {
-                    if (this.endedAttempt !== attempt)
-                        await this.drain(batch.data, codec, receive);
-                }
-                finally {
-                    this.buffered -= batch.bytes;
-                }
-            });
+            const batch = spare ?? group();
+            spare = undefined;
+            batch.bytes = bytes;
+            batch.data.push(data);
+            receive.schedule(batch.drain);
             this.tail = batch;
         };
     }
     /**
      * @param {unknown[]} messages
+     * @param {Batch[]} adjacent
      * @param {Codec<Frame>} codec
      * @param {Receive} receive
      * @returns {Promise<void>}
      */
-    async drain(messages, codec, receive) {
-        /**
-         * @type {Batch[] | undefined}
-         */
-        let adjacent;
-        for (const message of messages) {
+    async drain(messages, adjacent, codec, receive) {
+        for (let i = 0; i < messages.length; i++) {
+            const message = messages[i];
             /**
              * @type {Frame}
              */
@@ -135,24 +154,24 @@ export class Inbox {
                 frame = (codec === Frame ? decodeReplyBatch(bytes) : undefined) ?? codec.decode(bytes);
             }
             catch {
-                if (adjacent)
+                if (adjacent.length)
                     await receive.settle(adjacent);
                 await receive.invalid();
                 return;
             }
             if (frame.tag === 'Batch' && frame.values[3].length === 0 && frame.values[5].length === 0 &&
                 frame.values[4].length > 0 && frame.values[4].every(({ outcome }) => outcome.tag === 'Returned' || outcome.tag === 'Failed')) {
-                (adjacent ??= []).push(frame);
+                adjacent.push(frame);
             }
             else {
-                if (adjacent) {
+                if (adjacent.length) {
                     await receive.settle(adjacent);
-                    adjacent = undefined;
+                    adjacent.length = 0;
                 }
                 await receive.frame(frame);
             }
         }
-        if (adjacent)
+        if (adjacent.length)
             await receive.settle(adjacent);
     }
 }

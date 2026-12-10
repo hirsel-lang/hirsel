@@ -1,5 +1,5 @@
 import {
-  CorruptState, fresh, intact, sameCaller,
+  CorruptState, fresh, intact, patchMemory, sameCaller,
   type Installation, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits,
 } from './persistence.js';
 import type {Caller} from './protocol/frame.js';
@@ -60,13 +60,18 @@ export class RecoveryDriver {
       throw error;
     }
   }
-  async patch(streams: StreamEdits, queue: QueueEdits = {}): Promise<boolean> {
-    try { if (await this.storage.patch(this.scope, streams, queue)) return true; }
-    catch (error) {
-      if (!(error instanceof CorruptState)) throw error;
-      await this.storage.write(fresh(this.scope.installation));
-    }
-    await this.fence();
-    return false;
+  patch(streams: StreamEdits, queue: QueueEdits = {}): true | Promise<boolean> {
+    try {
+      const committed = this.storage[patchMemory]?.(this.scope, streams, queue);
+      if (committed === true) return true;
+      if (committed === false) return this.fenced();
+      return this.storage.patch(this.scope, streams, queue).then(ok => ok || this.fenced(), error => this.failed(error));
+    } catch (error) { return this.failed(error); }
   }
+  private async failed(error: unknown): Promise<boolean> {
+    if (!(error instanceof CorruptState)) throw error;
+    await this.storage.write(fresh(this.scope.installation));
+    return this.fenced();
+  }
+  private async fenced(): Promise<boolean> { await this.fence(); return false; }
 }

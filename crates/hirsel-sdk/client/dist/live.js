@@ -72,7 +72,7 @@ function base64url(bytes) {
 /**
  * @import {Binding, Completion, Lane, QueuedCall, Waiter} from './lanes.js'
  */
-import { buildCallFrame, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, rejectLaneCall, settledRecord, collectAnswers, takeCalls, takeRecovery, TypedCall } from './lanes.js';
+import { buildCallFrame, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall } from './lanes.js';
 import { Session } from './session.js';
 /**
  * @import {HttpAttempt, HttpReply} from './delivery.js'
@@ -84,7 +84,6 @@ const futureSlackMs = 300000n;
  */
 const gone = { tag: 'Failed', value: { tag: 'Gone' } };
 const noError = () => false;
-const ignore = () => { };
 const emptyBytes = new Uint8Array();
 const textEncoder = new TextEncoder();
 const httpDecoder = new TextDecoder();
@@ -112,6 +111,7 @@ function refused(intent, error) {
  * @implements {EventTransport}
  */
 export class Client extends Session {
+    selection = new CallSelection();
     callWriter = new CallWriter();
     /**
      * @param {Options} options
@@ -711,7 +711,7 @@ export class Client extends Session {
         const entry = binding ? this.wants[binding.slot] : want;
         const wire = stored ? deadlineMs : deadlineMs ?? this.settings.deadlineMs;
         const host = this.reduce({ tag: 'Host', value: { tag: 'Call', values: [intentBytes(intent), entry, args,
-                    wire === undefined ? { tag: 'None' } : { tag: 'Some', value: wire }, stored ? intentBytes(this.queues.token(key)) : emptyBytes] } }, intent);
+                    wire === undefined ? { tag: 'None' } : { tag: 'Some', value: wire }, stored ? this.queues.tokenBytes(key) : emptyBytes] } }, intent);
         if (host.refusal.tag === 'Some') {
             const code = host.refusal.value.tag === 'Capacity' ? 'CallQueueFull' : host.refusal.value.tag;
             return (/**
@@ -809,15 +809,7 @@ export class Client extends Session {
         else
             this.queues.unwait(item);
     }
-    /**
-     * @returns {QueuedCall[]}
-     */
-    waiting() {
-        const waiting = this.queues.heads();
-        this.calls.appendTo(waiting);
-        return waiting;
-    }
-    callDemand = () => callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), this.waiting());
+    callDemand = () => callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), this.queues.waitingCalls(this.calls));
     /**
      * @param {bigint} wireEpoch
      * @param {number} head
@@ -835,7 +827,7 @@ export class Client extends Session {
             await this.retire(oldest, 'LocallyUnknown');
         }
         else {
-            const call = this.waiting().find(call => !call.http);
+            const call = this.queues.waitingCalls(this.calls).find(call => !call.http);
             call?.reject(new WindowRefused(head, max));
             if (call?.queue)
                 await this.queues.refuse(call, 'WindowRefused');
@@ -853,12 +845,13 @@ export class Client extends Session {
         const { epoch } = this.phase, window = this.window;
         if (this.queues.deadlines.due(this.clock.now()))
             await this.queues.sweep();
-        for (const call of this.queues.heads())
-            if (this.absent.has((/**
-             * @type {Binding}
-             */
-            (call.binding)).slot))
-                await this.queues.refuse(call, gone);
+        if (this.absent.size)
+            for (const call of this.queues.waitingCalls())
+                if (this.absent.has((/**
+                 * @type {Binding}
+                 */
+                (call.binding)).slot))
+                    await this.queues.refuse(call, gone);
         /**
          * @type {QueuedCall[]}
          */
@@ -891,41 +884,38 @@ export class Client extends Session {
         }
         if (!current(this.phase, { epoch }) || this.phase.tag !== 'Ready')
             return;
-        const { ready, count, bytes } = takeRecovery(this.pendingLanes.candidates.size > 1
-            ? this.lanes.values() : this.pendingLanes.candidates, window, this.phase);
-        const { stored: take, local } = takeCalls(this.waiting(), window, count, bytes);
-        // The one send of an unrecovered intent is recorded before it leaves.
-        if (local.some(call => call.queue) && !await this.installationLock(() => this.queues.sending(local)))
-            return;
-        if (!current(this.phase, { epoch }))
-            return;
-        if (take.length || ready.length) {
-            // A queue keeps its stream while it holds an intent, and no other call takes that stream.
-            const kept = this.queues.reserved();
-            const idle = [...this.lanes.values()].filter(lane => !lane.record.pending && !lane.call && !kept.has(lane));
-            const free = take.map(call => { const own = this.queues.laneOf(call); return own && !own.record.pending ? own : idle.shift(); });
-            const now = this.keyed.now(), age = this.keyed.retention / 2n - futureSlackMs - BigInt(this.settings.deadlineMs) - 1n;
-            const refresh = (/**
-             * @param {Lane} lane
-             */
-            (lane) => needsRemint(lane.record, this.installationId, now, age));
-            const needsDirectory = free.some(lane => !lane?.record.id || refresh(lane)) || ready.some(refresh);
-            const send = (/**
-             * @param {Installation} [state]
-             */
-            async (state) => {
-                if (take.length && !await this.dispatch(take, free, ready, state))
-                    return;
-                if (current(this.phase, { epoch }))
-                    await this.prepareLanes(ready, local, epoch, now, refresh, state);
-            });
-            if (needsDirectory)
-                await this.installation(send);
-            else
-                await this.installationLock(send);
+        const { ready, stored: take, local, free } = this.selection;
+        try {
+            this.selection.select(this.pendingLanes.candidates.size > 1 ? this.lanes.values() : this.pendingLanes.candidates, this.queues.waitingCalls(this.calls), window, this.phase);
+            // The one send of an unrecovered intent is recorded before it leaves.
+            if (local.some(call => call.queue) && !await this.installationLock(() => this.queues.sending(local)))
+                return;
+            if (!current(this.phase, { epoch }))
+                return;
+            if (take.length || ready.length) {
+                // A queue keeps its stream while it holds an intent, and no other call takes that stream.
+                this.queues.selectLanes(take, this.lanes, free);
+                const now = this.keyed.now(), age = this.keyed.retention / 2n - futureSlackMs - BigInt(this.settings.deadlineMs) - 1n;
+                const send = (/**
+                 * @param {Installation} [state]
+                 */
+                async (state) => {
+                    if (take.length && !await this.dispatch(take, free, ready, state))
+                        return;
+                    if (current(this.phase, { epoch }))
+                        await this.prepareLanes(ready, local, epoch, now, age, state);
+                });
+                if (this.selection.needsDirectory(this.installationId, now, age))
+                    await this.installation(send);
+                else
+                    await this.installationLock(send);
+            }
+            else if (local.length > 0) {
+                this.sendCallFrame(epoch, [], local);
+            }
         }
-        else if (local.length > 0) {
-            this.sendCallFrame(epoch, [], local);
+        finally {
+            this.selection.clear();
         }
         if (!current(this.phase, { epoch }))
             return;
@@ -946,7 +936,7 @@ export class Client extends Session {
         else
             this.enqueuePump();
     }
-    enqueuePump = () => { void this.enqueue(this.runPump).catch(ignore); };
+    enqueuePump = () => { void this.enqueue(this.runPump); };
     runPump = () => { this.pumpQueued = false; return this.pump(); };
     /**
      * @param {readonly QueuedCall[]} take
@@ -962,9 +952,9 @@ export class Client extends Session {
             this.calls.delete(call);
         this.reduce({ tag: 'IntentPhases', updates: take.map(({ intent }) => ({ intent, phase: { tag: 'Preparing' } })) });
         /**
-         * @type {Array<{lane: Lane; stream: string; lease: Lease}>}
+         * @type {Array<{lane: Lane; stream: string; lease: Lease}> | undefined}
          */
-        const claimed = [];
+        let claimed;
         try {
             const start = ready.length;
             /**
@@ -982,7 +972,7 @@ export class Client extends Session {
                     const id = mintStream(this.keyed.now()), stream = streamHex(id);
                     const record = { ...before, id, minter: this.installationId };
                     record.pending = pendingFor(record, call, this.installationId);
-                    claimed.push({ lane, stream, lease: await claimStream(this.options.storage, (/**
+                    (claimed ??= []).push({ lane, stream, lease: await claimStream(this.options.storage, (/**
                          * @type {Installation}
                          */
                         (state)), lane.stream, stream, record, false) });
@@ -995,14 +985,18 @@ export class Client extends Session {
                 Object.assign(state.streams, edits);
                 await this.writeStorage(state);
             }
-            else if (!await this.patchStorage(edits)) {
-                for (const call of take)
-                    this.publications.reject(call, new ClientError('Fenced'));
-                return;
+            else {
+                const receipt = this.patchStorage(edits);
+                if (receipt !== true && !await receipt) {
+                    for (const call of take)
+                        this.publications.reject(call, new ClientError('Fenced'));
+                    return;
+                }
             }
-            for (const { lane, stream, lease } of claimed)
-                await this.swapLease(lane, stream, lease);
-            claimed.length = 0;
+            if (claimed)
+                for (const { lane, stream, lease } of claimed)
+                    await this.swapLease(lane, stream, lease);
+            claimed = undefined;
             /**
              * @type {Array<{intent: bigint; phase: IntentPhase}>}
              */
@@ -1023,8 +1017,9 @@ export class Client extends Session {
             return true;
         }
         catch (error) {
-            for (const { lease } of claimed)
-                await lease.release();
+            if (claimed)
+                for (const { lease } of claimed)
+                    await lease.release();
             for (const call of take)
                 call.reject(error);
             throw error;
@@ -1043,18 +1038,19 @@ export class Client extends Session {
      * @param {readonly QueuedCall[]} local
      * @param {number} epoch
      * @param {bigint} now
-     * @param {(lane: Lane) => boolean} refresh
+     * @param {bigint} age
      * @param {Installation} [state]
      * @returns {Promise<void>}
      */
-    async prepareLanes(lanes, local, epoch, now, refresh, state) {
+    async prepareLanes(lanes, local, epoch, now, age, state) {
         const wire = this.settings.deadlineMs;
         /**
          * @type {Record<string, StreamRecord>}
          */
         const edits = {};
         let prepared = 0;
-        for (const lane of lanes) {
+        for (let i = 0; i < lanes.length; i++) {
+            const lane = lanes[i];
             if (lane.call?.deadlineAt !== undefined && expired(lane.call, this.clock.now())) {
                 await this.drop(lane.call, {}, true);
                 if (state)
@@ -1068,7 +1064,7 @@ export class Client extends Session {
             if (prepare)
                 await prepare;
             let record = lane.record;
-            if (state && refresh(lane)) {
+            if (state && needsRemint(record, this.installationId, now, age)) {
                 const id = mintStream(now);
                 record = { ...record, id, next: 0n, pending: { ...(/**
                          * @type {import("./persistence.js").Pending}
@@ -1088,7 +1084,8 @@ export class Client extends Session {
                 pending: { ...pending, slot, inflight: true, untouched: pending.untouched && !pending.inflight } };
             prepared++;
         }
-        if (prepared > 0 && !await this.patchStorage(edits))
+        const receipt = prepared === 0 || this.patchStorage(edits);
+        if (receipt !== true && !await receipt)
             return;
         /**
          * @type {CallItem[]}
@@ -1098,8 +1095,8 @@ export class Client extends Session {
          * @type {Array<{intent: bigint; phase: IntentPhase}>}
          */
         const updates = [];
-        for (const lane of lanes) {
-            const record = edits[lane.stream];
+        for (let i = 0; i < lanes.length; i++) {
+            const lane = lanes[i], record = edits[lane.stream];
             if (!record)
                 continue;
             const pending = (/**
@@ -1433,7 +1430,8 @@ export class Client extends Session {
                 if (item)
                     settled.push(item);
             }
-            if (!await this.patchStorage(edits, queue))
+            const receipt = this.patchStorage(edits, queue);
+            if (receipt !== true && !await receipt)
                 return;
             for (const item of settled)
                 this.queues.applySettlement(item, queue);

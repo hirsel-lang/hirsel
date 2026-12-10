@@ -71,7 +71,10 @@ export class SendWindow {
   apply(epoch: bigint, grant: CallCredit): boolean {
     if (epoch !== this.epoch || grant.calls < this.grant.calls || grant.byte_count < this.grant.byte_count) return false;
     this.grant = grant;
-    return true;
+    // A grant for calls already sent only replenishes the idle floor. A
+    // newly eligible queue head schedules its own pump on admission or settlement.
+    return this.want?.head_bytes !== 0 || grant.calls - this.spentCalls > BigInt(grant.share_calls) ||
+      grant.byte_count - this.spentBytes > grant.share_bytes;
   }
 
   refused(): void { this.want = undefined; }

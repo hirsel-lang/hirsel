@@ -1,8 +1,8 @@
 import { copyWant } from './bindings.js';
 /**
- * @import {Installation, InstallationScope, ImageIndex, Lease, QueueEdits, Storage, StreamEdits} from './persistence.js'
+ * @import {Installation, InstallationScope, ImageIndex, Lease, QueueEdits, Storage, Stored, StreamEdits} from './persistence.js'
  */
-import { admitImage, matchesRecords, matchesScope, RECOVERY_VERSION, runMemoryInstallation } from './persistence.js';
+import { admitImage, matchesRecords, matchesScope, patchMemory, RECOVERY_VERSION, runMemoryInstallation } from './persistence.js';
 const released = Promise.resolve();
 /**
  * @typedef {{ queue?: Array<() => void> }} LockCell
@@ -65,6 +65,15 @@ class MemoryLease {
     }
 }
 /**
+ * @param {Stored | null} row
+ * @returns {Stored | null}
+ */
+function copyStored(row) {
+    return row && { ...row, want: copyWant(row.want), args: new Uint8Array(row.args),
+        caller: row.caller && { ...row.caller, subject: new Uint8Array(row.caller.subject) },
+        ...(row.retained && { retained: structuredClone(row.retained) }) };
+}
+/**
  * @implements {Storage}
  */
 export class MemoryStorage {
@@ -91,7 +100,7 @@ export class MemoryStorage {
     fastCell = {};
     /**
      * @template T
-     * @param {() => Promise<T>} work
+     * @param {() => T | Promise<T>} work
      * @returns {Promise<T> | undefined}
      */
     [runMemoryInstallation](work) {
@@ -102,7 +111,7 @@ export class MemoryStorage {
     }
     /**
      * @template T
-     * @param {() => Promise<T>} work
+     * @param {() => T | Promise<T>} work
      * @returns {Promise<T>}
      */
     async runOwned(work) {
@@ -152,42 +161,79 @@ export class MemoryStorage {
      * @returns {Promise<boolean>}
      */
     async patch(scope, streams, queue) {
+        return this.commitPatch(scope, streams, queue);
+    }
+    /**
+     * @param {InstallationScope} scope
+     * @param {StreamEdits} streams
+     * @param {QueueEdits} queue
+     * @returns {boolean | undefined}
+     */
+    [patchMemory](scope, streams, queue) {
+        if (this.patch === memoryPatch)
+            return this.commitPatch(scope, streams, queue);
+    }
+    /**
+     * @param {InstallationScope} scope
+     * @param {StreamEdits} streams
+     * @param {QueueEdits} queue
+     * @returns {boolean}
+     */
+    commitPatch(scope, streams, queue) {
         const state = this.installation;
         if (!state || !matchesScope(state, scope) || !matchesRecords(state, streams))
             return false;
         // Prepare the owned queue values before changing the committed installation.
-        const keys = Object.keys(queue);
+        /**
+         * @type {string | undefined}
+         */
+        let first;
         // Prepare the owned queue values before changing the committed installation.
         /**
-         * @type {Array<QueueEdits[string]>}
+         * @type {Stored | null}
          */
-        const writes = [];
-        for (const key of keys) {
-            const row = queue[key];
-            writes.push(row === null ? null : { ...row, want: copyWant(row.want), args: new Uint8Array(row.args),
-                caller: row.caller && { ...row.caller, subject: new Uint8Array(row.caller.subject) },
-                ...(row.retained && { retained: structuredClone(row.retained) }) });
-        }
-        for (const name of Object.keys(streams)) {
-            const record = streams[name];
-            const owned = state.streams[name];
-            const previous = owned.pending;
-            Object.assign(owned, record);
-            if (record.pending)
-                owned.pending = previous && previous.intent === record.pending.intent
-                    && previous.queue === record.pending.queue && previous.http === record.pending.http
-                    ? Object.assign(previous, record.pending) : { ...record.pending };
-            else if (!Object.hasOwn(record, 'pending'))
-                delete owned.pending;
-            if (!Object.hasOwn(record, 'id'))
-                Reflect.deleteProperty(owned, 'id');
-        }
-        for (let i = 0; i < keys.length; i++) {
-            const row = writes[i];
-            if (row === null)
-                delete state.queue[keys[i]];
+        let value = null;
+        // Prepare the owned queue values before changing the committed installation.
+        /**
+         * @type {Record<string, Stored | null> | undefined}
+         */
+        let rest;
+        for (const key in queue)
+            if (Object.hasOwn(queue, key)) {
+                if (first === undefined) {
+                    first = key;
+                    value = copyStored(queue[key]);
+                }
+                else
+                    (rest ??= Object.create(null))[key] = copyStored(queue[key]);
+            }
+        for (const name in streams)
+            if (Object.hasOwn(streams, name)) {
+                const record = streams[name];
+                const owned = state.streams[name];
+                const previous = owned.pending;
+                Object.assign(owned, record);
+                if (record.pending)
+                    owned.pending = previous && previous.intent === record.pending.intent
+                        && previous.queue === record.pending.queue && previous.http === record.pending.http
+                        ? Object.assign(previous, record.pending) : { ...record.pending };
+                else if (!Object.hasOwn(record, 'pending'))
+                    delete owned.pending;
+                if (!Object.hasOwn(record, 'id'))
+                    Reflect.deleteProperty(owned, 'id');
+            }
+        if (first !== undefined) {
+            if (value)
+                state.queue[first] = value;
             else
-                state.queue[keys[i]] = row;
+                delete state.queue[first];
+            for (const key in rest) {
+                const row = rest[key];
+                if (row)
+                    state.queue[key] = row;
+                else
+                    delete state.queue[key];
+            }
         }
         return true;
     }
@@ -219,3 +265,4 @@ export class MemoryStorage {
         this.index = { seq: 0, entries: {} };
     }
 }
+const memoryPatch = MemoryStorage.prototype.patch;

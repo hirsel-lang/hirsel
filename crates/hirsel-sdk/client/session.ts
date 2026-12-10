@@ -192,10 +192,10 @@ export abstract class Session {
       return fn(state);
     });
   }
-  protected installationLock<T>(fn: () => Promise<T>): Promise<T> {
+  protected installationLock<T>(fn: () => T | Promise<T>): Promise<T> {
     return this.options.storage[runMemoryInstallation]?.(fn) ?? this.waitForInstallation(fn);
   }
-  private async waitForInstallation<T>(fn: () => Promise<T>): Promise<T> {
+  private async waitForInstallation<T>(fn: () => T | Promise<T>): Promise<T> {
     const lock = await this.recovery.acquire(true);
     if (!lock) {
       const error = new ClientError('StorageUnavailable');
@@ -233,7 +233,7 @@ export abstract class Session {
       streams: this.recovery.streams(this.lanes.values(), state.streams, this.caller),
       issue: request => this.effect(request), complete: (id, value) => this.complete(id, value)});
   }
-  protected patchStorage(patch: StreamEdits, queue?: QueueEdits): Promise<boolean> {
+  protected patchStorage(patch: StreamEdits, queue?: QueueEdits): true | Promise<boolean> {
     return this.recovery.patch(patch, queue);
   }
   protected complete(operation: bigint, completion: DriverCompletion): Promise<void> {

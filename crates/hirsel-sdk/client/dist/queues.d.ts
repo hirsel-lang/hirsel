@@ -21,6 +21,7 @@ export interface Item {
 }
 export interface Queue {
     readonly token: bigint;
+    bytes?: Uint8Array;
     lease?: Lease;
     readonly items: Fifo<Item>;
     records: number;
@@ -44,8 +45,8 @@ interface Host {
     caller(): Caller | null;
     bindingFor(want: Want): Binding | undefined;
     returnedError?: (want: Want, bytes: Uint8Array) => boolean;
-    locked<T>(fn: () => Promise<T>): Promise<T>;
-    patch(streams: StreamEdits, queue: QueueEdits): Promise<boolean>;
+    locked<T>(fn: () => T | Promise<T>): Promise<T>;
+    patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>;
     reduce(event: KernelEvent): Transition;
     record(delivery: {
         fate: Fate;
@@ -68,7 +69,7 @@ export declare class Queues {
     readonly deadlines: Deadlines;
     constructor(host: Host);
     get width(): number;
-    token(key: string): bigint;
+    tokenBytes(key: string): Uint8Array;
     submit(call: QueuedCall, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void>;
     sealSubmissions(): void;
     private store;
@@ -77,10 +78,9 @@ export declare class Queues {
     adopt(state: Installation, leased: ReadonlySet<string>): Promise<Adopted>;
     private pendingIntent;
     attach(lane: Lane): boolean;
-    heads(): QueuedCall[];
+    waitingCalls(calls?: Fifo<QueuedCall>): QueuedCall[];
     item(call: QueuedCall | Waiter | undefined): Item | undefined;
-    laneOf(call: QueuedCall): Lane | undefined;
-    reserved(): Set<Lane>;
+    selectLanes(calls: readonly QueuedCall[], lanes: ReadonlyMap<number, Lane>, selected: (Lane | undefined)[]): void;
     bound(call: QueuedCall, lane: Lane): void;
     sent(item: Item, id: bigint): void;
     dropped(lane: Lane): void;

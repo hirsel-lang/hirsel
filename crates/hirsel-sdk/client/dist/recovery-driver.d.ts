@@ -17,5 +17,7 @@ export declare class RecoveryDriver {
         issue(request: DriverRequest): StepEffect;
         complete(operation: bigint, completion: Completion): Promise<void>;
     }): Promise<void>;
-    patch(streams: StreamEdits, queue?: QueueEdits): Promise<boolean>;
+    patch(streams: StreamEdits, queue?: QueueEdits): true | Promise<boolean>;
+    private failed;
+    private fenced;
 }

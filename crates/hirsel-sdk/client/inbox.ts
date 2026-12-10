@@ -1,7 +1,7 @@
 import type {Codec} from './protocol/codec.js';
 import {Frame, type Done} from './protocol/frame.js';
 
-type Incoming = {attempt: number; data: unknown[]; bytes: bigint};
+type Incoming = {attempt: number; data: unknown[]; bytes: bigint; drain(): Promise<void>};
 type Batch = Extract<Frame, {tag: 'Batch'}>;
 interface Receive {
   schedule: (drain: () => Promise<void>) => void;
@@ -47,6 +47,21 @@ export class Inbox {
   seal(): void { this.tail = undefined; }
 
   receiver(attempt: number, codec: Codec<Frame>, limit: bigint, receive: Receive): ({data}: {data: unknown}) => void {
+    let spare: Incoming | undefined;
+    const group = (): Incoming => {
+      const data: unknown[] = [], adjacent: Batch[] = [];
+      const batch = {attempt, data, bytes: 0n, drain: async () => {
+        if (this.tail === batch) this.seal();
+        try {
+          if (this.endedAttempt !== attempt) await this.drain(data, adjacent, codec, receive);
+        } finally {
+          this.buffered -= batch.bytes;
+          data.length = adjacent.length = 0;
+          spare = batch;
+        }
+      }};
+      return batch;
+    };
     return ({data}) => {
       if (this.endedAttempt === attempt) return;
       const length = data instanceof ArrayBuffer || data instanceof Uint8Array ? data.byteLength : 0;
@@ -64,41 +79,37 @@ export class Inbox {
         this.tail.bytes += bytes;
         return;
       }
-      const batch: Incoming = {attempt, data: [data], bytes};
-      receive.schedule(async () => {
-        if (this.tail === batch) this.seal();
-        try {
-          if (this.endedAttempt !== attempt) await this.drain(batch.data, codec, receive);
-        } finally {
-          this.buffered -= batch.bytes;
-        }
-      });
+      const batch = spare ?? group();
+      spare = undefined;
+      batch.bytes = bytes;
+      batch.data.push(data);
+      receive.schedule(batch.drain);
       this.tail = batch;
     };
   }
 
-  private async drain(messages: unknown[], codec: Codec<Frame>, receive: Receive): Promise<void> {
-    let adjacent: Batch[] | undefined;
-    for (const message of messages) {
+  private async drain(messages: unknown[], adjacent: Batch[], codec: Codec<Frame>, receive: Receive): Promise<void> {
+    for (let i = 0; i < messages.length; i++) {
+      const message = messages[i];
       let frame: Frame;
       try {
         if (!(message instanceof ArrayBuffer) && !(message instanceof Uint8Array)) throw new Error('binary Frame required');
         const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
         frame = (codec === Frame ? decodeReplyBatch(bytes) : undefined) ?? codec.decode(bytes);
       } catch {
-        if (adjacent) await receive.settle(adjacent);
+        if (adjacent.length) await receive.settle(adjacent);
         await receive.invalid();
         return;
       }
       if (frame.tag === 'Batch' && frame.values[3].length === 0 && frame.values[5].length === 0 &&
           frame.values[4].length > 0 && frame.values[4].every(({outcome}) =>
             outcome.tag === 'Returned' || outcome.tag === 'Failed')) {
-        (adjacent ??= []).push(frame);
+        adjacent.push(frame);
       } else {
-        if (adjacent) { await receive.settle(adjacent); adjacent = undefined; }
+        if (adjacent.length) { await receive.settle(adjacent); adjacent.length = 0; }
         await receive.frame(frame);
       }
     }
-    if (adjacent) await receive.settle(adjacent);
+    if (adjacent.length) await receive.settle(adjacent);
   }
 }

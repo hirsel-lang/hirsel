@@ -30,6 +30,7 @@ import { Session } from './session.js';
 import { type HttpReply } from './delivery.js';
 export type { HttpReply } from './delivery.js';
 export declare class Client extends Session implements EventTransport {
+    private readonly selection;
     private readonly callWriter;
     static open(options: Options): Promise<Client>;
     private restore;
@@ -77,7 +78,6 @@ export declare class Client extends Session implements EventTransport {
         error?: unknown;
     }, locked?: boolean): Promise<void>;
     protected expire(item: Item): Promise<void>;
-    private waiting;
     private callDemand;
     private refuseWindow;
     private pump;

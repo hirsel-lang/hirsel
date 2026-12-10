@@ -78,7 +78,7 @@ export declare abstract class Session {
     protected intentsChanged(): void;
     protected unavailable(error: unknown): Promise<void>;
     protected installation<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
-    protected installationLock<T>(fn: () => Promise<T>): Promise<T>;
+    protected installationLock<T>(fn: () => T | Promise<T>): Promise<T>;
     private waitForInstallation;
     /** Every kernel input passes through here. The Tap build overrides it; this build has no other seam. */
     protected reduce(input: KernelEvent, callKey?: bigint): Transition;
@@ -88,7 +88,7 @@ export declare abstract class Session {
     protected effect(request: DriverRequest): StepEffect;
     protected request(request: DriverRequest): bigint;
     protected writeStorage(state: Installation): Promise<void>;
-    protected patchStorage(patch: StreamEdits, queue?: QueueEdits): Promise<boolean>;
+    protected patchStorage(patch: StreamEdits, queue?: QueueEdits): true | Promise<boolean>;
     protected complete(operation: bigint, completion: DriverCompletion): Promise<void>;
     protected arm(ms: number, expired: () => void): unknown;
     protected post(event: Event): void;

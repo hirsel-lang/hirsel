@@ -410,7 +410,7 @@ export class Session {
     }
     /**
      * @template T
-     * @param {() => Promise<T>} fn
+     * @param {() => T | Promise<T>} fn
      * @returns {Promise<T>}
      */
     installationLock(fn) {
@@ -418,7 +418,7 @@ export class Session {
     }
     /**
      * @template T
-     * @param {() => Promise<T>} fn
+     * @param {() => T | Promise<T>} fn
      * @returns {Promise<T>}
      */
     async waitForInstallation(fn) {
@@ -497,7 +497,7 @@ export class Session {
     /**
      * @param {StreamEdits} patch
      * @param {QueueEdits} [queue]
-     * @returns {Promise<boolean>}
+     * @returns {true | Promise<boolean>}
      */
     patchStorage(patch, queue) {
         return this.recovery.patch(patch, queue);

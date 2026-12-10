@@ -7,7 +7,7 @@ import {pathToFileURL, fileURLToPath} from 'node:url';
 import {stripTypeScriptTypes} from 'node:module';
 import {spawn} from 'node:child_process';
 import {signalLaws} from './client_signals.mjs';
-import {realRecoveryLaws} from './client_recovery.mjs';
+import {realRecoveryLaws, within} from './client_recovery.mjs';
 import {corpusLaws as corpusTests} from './client_corpus.mjs';
 import {tapLaws, tapLawNames} from './client_tap.mjs';
 
@@ -308,6 +308,35 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.deepEqual(await answer,returned(7));await settle();
     credit(0,0n);await settle();
     assert.deepEqual(windows().at(-1).values,[socket.epoch,{calls:0,byte_count:0n,head_bytes:0},2n,4096n]);
+    h.server.check();
+  };
+  tests.serial_refills_share_the_advertised_window=async()=>{
+    const compute={...want,recovery:{tag:'None'}};
+    const h=await setup(new Memory(),{wants:[compute],kinds:['compute'],prepare:server=>{
+      server.pauseCredit=true;
+      server.onHello=socket=>{
+        socket.credit={calls:1n,byte_count:4096n,share_calls:1,share_bytes:4096n};
+        server.emit(socket,{tag:'Credit',values:[socket.epoch,socket.credit]});
+      };
+      server.onCall=(item,socket)=>{
+        socket.credit={...socket.credit,calls:socket.spentCalls+1n,byte_count:socket.spentBytes+4096n};
+        server.emit(socket,{tag:'Credit',values:[socket.epoch,socket.credit]});
+        server.answer(socket,item.stream,item.p,returned(item.arg[0]));
+      };
+    }});
+    await ready(h);
+    // A serial worker checks readiness, decodes the reply, and races its scenario against a deadline.
+    async function invoke(n) {
+      await h.client.whenReady();
+      return await h.client.call(compute,bytes(n),x=>x);
+    }
+    const scenario=async n=>await invoke(n);
+    const bounded=async n=>await within(scenario(n),'serial compute');
+    for(let i=1;i<=8;i++)assert.deepEqual(await bounded(i),returned(i));
+    await settle();
+    assert.deepEqual(h.server.calls.map(x=>x.frame.arg[0]),[1,2,3,4,5,6,7,8]);
+    const windows=h.server.sent.filter(frame=>frame.tag==='Window').map(frame=>frame.values[1].calls);
+    assert.deepEqual(windows,[1,0]);
     h.server.check();
   };
   tests.pipelined_credit_updates_share_one_call_frame=async()=>{

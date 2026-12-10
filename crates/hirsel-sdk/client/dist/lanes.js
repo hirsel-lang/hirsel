@@ -317,64 +317,82 @@ export function callDemand(pending, lanes, local, queue) {
     }
     return { calls: Math.min(calls, callsMax), byte_count: BigInt(bytes), head_bytes: head };
 }
-/**
- * @param {Iterable<QueuedCall>} calls
- * @param {SendWindow} window
- * @param {number} count
- * @param {number} bytes
- */
-export function takeCalls(calls, window, count, bytes) {
-    const room = window.available();
-    /**
-     * @type {QueuedCall[]}
-     */
-    const stored = [];
-    /**
-     * @type {QueuedCall[]}
-     */
-    const local = [];
-    for (const call of calls) {
-        if (call.http) {
-            stored.push(call);
-            continue;
-        }
-        const size = callSize(call);
-        if (count === callsMax || BigInt(count + 1) > room.calls || BigInt(bytes + size) > room.bytes ||
-            bytes + size + callHeader > window.frameMax)
-            break;
-        count++;
-        bytes += size;
-        (unrecovered(call.want) ? local : stored).push(call);
-    }
-    return { stored, local };
-}
-/**
- * @param {Iterable<Lane>} lanes
- * @param {SendWindow} window
- * @param {Extract<Phase, {tag: 'Ready'}>} phase
- */
-export function takeRecovery(lanes, window, phase) {
+// Owned by the serial session pump. The selected rows stay live through the
+// storage receipt, then clear before the next pump or idle period.
+export class CallSelection {
     /**
      * @type {Lane[]}
      */
-    const ready = [];
-    const room = window.available();
-    let count = 0, bytes = 0;
-    for (const lane of lanes) {
-        const pending = lane.record.pending;
-        if (!pending || lane.connectDenied || laneAttempt(phase, lane.id).attempt.tag !== 'Idle')
-            continue;
-        if (!pending.http) {
-            const cost = callItemBytes(pending.args);
-            if (count === callsMax || BigInt(count + 1) > room.calls || BigInt(bytes + cost) > room.bytes ||
-                bytes + cost + callHeader > window.frameMax)
+    ready = [];
+    /**
+     * @type {QueuedCall[]}
+     */
+    stored = [];
+    /**
+     * @type {QueuedCall[]}
+     */
+    local = [];
+    /**
+     * @type {(Lane | undefined)[]}
+     */
+    free = [];
+    /**
+     * @param {Iterable<Lane>} recovery
+     * @param {readonly QueuedCall[]} waiting
+     * @param {SendWindow} window
+     * @param {Extract<Phase, {tag: 'Ready'}>} phase
+     * @returns {void}
+     */
+    select(recovery, waiting, window, phase) {
+        const room = window.available();
+        let count = 0, bytes = 0;
+        for (const lane of recovery) {
+            const row = lane.record.pending;
+            if (!row || lane.connectDenied || laneAttempt(phase, lane.id).attempt.tag !== 'Idle')
+                continue;
+            if (!row.http) {
+                const size = callItemBytes(row.args);
+                if (count === callsMax || BigInt(count + 1) > room.calls || BigInt(bytes + size) > room.bytes ||
+                    bytes + size + callHeader > window.frameMax)
+                    break;
+                count++;
+                bytes += size;
+            }
+            this.ready.push(lane);
+        }
+        for (const call of waiting) {
+            if (call.http) {
+                this.stored.push(call);
+                continue;
+            }
+            const size = callSize(call);
+            if (count === callsMax || BigInt(count + 1) > room.calls || BigInt(bytes + size) > room.bytes ||
+                bytes + size + callHeader > window.frameMax)
                 break;
             count++;
-            bytes += cost;
+            bytes += size;
+            (unrecovered(call.want) ? this.local : this.stored).push(call);
         }
-        ready.push(lane);
     }
-    return { ready, count, bytes };
+    /**
+     * @param {bigint} installation
+     * @param {bigint} now
+     * @param {bigint} age
+     * @returns {boolean}
+     */
+    needsDirectory(installation, now, age) {
+        for (const lane of this.free)
+            if (!lane?.record.id || needsRemint(lane.record, installation, now, age))
+                return true;
+        for (const lane of this.ready)
+            if (needsRemint(lane.record, installation, now, age))
+                return true;
+        return false;
+    }
+    /**
+     * @returns {void}
+     */
+    clear() { this.ready.length = this.stored.length = this.local.length = this.free.length = 0; }
 }
 /**
  * @param {StreamRecord} arg0
@@ -606,16 +624,12 @@ export const pendingFor = (/**
  * @returns {StreamRecord}
  */
 export function settledRecord({ lane, advance, retire }) {
-    const { pending, ...record } = lane.record;
-    const { p } = (/**
+    const { id, caller, pending, next, retired, minter, sent } = lane.record, p = (/**
      * @type {Pending}
      */
-    (pending));
-    if (advance && p !== maxU64)
-        record.next = p + 1n;
-    if (retire || (advance && p === maxU64))
-        record.retired = true;
-    return record;
+    (pending)).p;
+    return { ...(id && { id }), caller, minter, sent, next: advance && p !== maxU64 ? p + 1n : next,
+        retired: retired || !!retire || (advance && p === maxU64) };
 }
 /**
  * @param {LeasedStreams} lanes

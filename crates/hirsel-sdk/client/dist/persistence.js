@@ -41,8 +41,9 @@ export const RECOVERY_VERSION = 7;
 // state between read and write. Nested caller, want, args, http and stream id are immutable once stored.
 // Hold the installation lease across a read/modify/write sequence.
 export const runMemoryInstallation = Symbol('runMemoryInstallation');
+export const patchMemory = Symbol('patchMemory');
 /**
- * @typedef {{ [runMemoryInstallation]?<T>(work: () => Promise<T>): Promise<T> | undefined; readonly version: number; readonly durability?: 'crash'; readonly discarded?: number; lock(name: string, wait: boolean): Promise<Lease | null>; read(): Promise<Installation | null>; write(state: Installation): Promise<void>; patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>; image(key: string): Promise<Uint8Array | null>; putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void>; clearImages(): Promise<void> }} Storage
+ * @typedef {{ [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): boolean | undefined; [runMemoryInstallation]?<T>(work: () => T | Promise<T>): Promise<T> | undefined; readonly version: number; readonly durability?: 'crash'; readonly discarded?: number; lock(name: string, wait: boolean): Promise<Lease | null>; read(): Promise<Installation | null>; write(state: Installation): Promise<void>; patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>; image(key: string): Promise<Uint8Array | null>; putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void>; clearImages(): Promise<void> }} Storage
  */
 /**
  * @typedef {{ readonly slot: number; readonly key: Uint8Array; readonly value: Uint8Array }} SnapshotRow

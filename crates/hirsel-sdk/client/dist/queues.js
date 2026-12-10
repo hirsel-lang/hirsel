@@ -32,7 +32,7 @@ import { intentBytes } from './publication-driver.js';
  * @typedef {{ record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; slotIndex?: number; durable: boolean; withdrawn?: true; lane?: Lane; local?: bigint }} Item
  */
 /**
- * @typedef {{ readonly token: bigint; lease?: Lease; readonly items: Fifo<Item>; records: number; ownKey?: string; lane?: Lane }} Queue
+ * @typedef {{ readonly token: bigint; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; ownKey?: string; lane?: Lane }} Queue
  */
 /**
  * @typedef {{ readonly edits: QueueEdits; applied(): void }} Settlement
@@ -41,7 +41,7 @@ import { intentBytes } from './publication-driver.js';
  * @typedef {{ readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }} Adopted
  */
 /**
- * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => Promise<T>): Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): Promise<boolean>; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; withdrawn(): void; enqueue(fn: () => Promise<void>): Promise<void>; expired(item: Item): Promise<void>; timeout(call: QueuedCall): Promise<void>; pump(): void; leaseLost(): Promise<void> }} Host
+ * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; withdrawn(): void; enqueue(fn: () => Promise<void>): Promise<void>; expired(item: Item): Promise<void>; timeout(call: QueuedCall): Promise<void>; pump(): void; leaseLost(): Promise<void> }} Host
  */
 const silent = () => { };
 /**
@@ -132,9 +132,9 @@ export class Queues {
     // The token of the queue the host names `key`, minted at its first intent.
     /**
      * @param {string} key
-     * @returns {bigint}
+     * @returns {Uint8Array}
      */
-    token(key) {
+    tokenBytes(key) {
         let queue = this.own.get(key);
         if (!queue) {
             this.own.set(key, queue = { token: randomGeneration(), items: (/**
@@ -143,7 +143,7 @@ export class Queues {
                 (new Fifo())), records: 0, ownKey: key });
             this.held.add(queue);
         }
-        return queue.token;
+        return queue.bytes ??= intentBytes(queue.token);
     }
     // Stores an intent the kernel accepted. `stored` settles when its record is durable.
     /**
@@ -204,18 +204,21 @@ export class Queues {
             this.sealSubmissions();
         if (items.every(item => item.withdrawn))
             return;
+        const write = () => {
+            /**
+             * @type {Record<string, Stored>}
+             */
+            const writes = Object.create(null);
+            for (const item of items)
+                if (!item.withdrawn)
+                    writes[item.key] = item.record;
+            return this.host.patch({}, writes);
+        };
         try {
-            const committed = await this.host.locked(async () => {
-                queue.lease ??= await this.lease(queue);
-                /**
-                 * @type {Record<string, Stored>}
-                 */
-                const writes = Object.create(null);
-                for (const item of items)
-                    if (!item.withdrawn)
-                        writes[item.key] = item.record;
-                return this.host.patch({}, writes);
-            });
+            const committed = await this.host.locked(() => queue.lease ? write() : this.lease(queue).then(lease => {
+                queue.lease = lease;
+                return write();
+            }));
             if (!committed)
                 throw new ClientError('Fenced');
             for (const item of items)
@@ -223,7 +226,9 @@ export class Queues {
                     item.durable = true;
                     this.schedule(item);
                 }
-            this.host.pump();
+            const head = queue.items.first;
+            if (head && this.waiting(head))
+                this.host.pump();
         }
         catch (error) {
             for (const item of items)
@@ -371,9 +376,10 @@ export class Queues {
     }
     // The head of each queue that can be dispatched now.
     /**
+     * @param {Fifo<QueuedCall>} [calls]
      * @returns {QueuedCall[]}
      */
-    heads() {
+    waitingCalls(calls) {
         /**
          * @type {QueuedCall[]}
          */
@@ -383,6 +389,7 @@ export class Queues {
             if (head?.durable && !head.lane && head.local === undefined)
                 heads.push(head.call);
         }
+        calls?.appendTo(heads);
         return heads;
     }
     /**
@@ -396,24 +403,47 @@ export class Queues {
         (call)))?.queue ?? '');
         return item?.call === call ? item : undefined;
     }
-    // The stream a queue keeps while it holds an intent, and the lanes so kept.
     /**
-     * @param {QueuedCall} call
-     * @returns {Lane | undefined}
+     * @param {readonly QueuedCall[]} calls
+     * @param {ReadonlyMap<number, Lane>} lanes
+     * @param {(Lane | undefined)[]} selected
+     * @returns {void}
      */
-    laneOf(call) { return this.byKey.get(call.queue ?? '')?.queue.lane; }
-    /**
-     * @returns {Set<Lane>}
-     */
-    reserved() {
-        const lanes = (/**
-         * @type {Set<Lane>}
+    selectLanes(calls, lanes, selected) {
+        selected.length = calls.length;
+        /**
+         * @type {IterableIterator<Lane> | undefined}
          */
-        (new Set()));
-        for (const { lane } of this.held)
-            if (lane)
-                lanes.add(lane);
-        return lanes;
+        let pool;
+        /**
+         * @type {Set<Lane> | undefined}
+         */
+        let reserved;
+        for (let i = 0; i < calls.length; i++) {
+            const own = this.item(calls[i])?.queue.lane;
+            if (own && !own.record.pending) {
+                selected[i] = own;
+                continue;
+            }
+            selected[i] = undefined;
+            if (!pool) {
+                pool = lanes.values();
+                reserved = new Set();
+                for (const queue of this.held)
+                    if (queue.lane)
+                        reserved.add(queue.lane);
+            }
+            for (let row = pool.next(); !row.done; row = pool.next()) {
+                const lane = row.value;
+                if (!lane.record.pending && !lane.call && !(/**
+                 * @type {Set<Lane>}
+                 */
+                (reserved)).has(lane)) {
+                    selected[i] = lane;
+                    break;
+                }
+            }
+        }
     }
     /**
      * @param {QueuedCall} call

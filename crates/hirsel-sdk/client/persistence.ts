@@ -46,8 +46,10 @@ export type QueueEdits = Readonly<Record<string, Stored | null>>;
 // state between read and write. Nested caller, want, args, http and stream id are immutable once stored.
 // Hold the installation lease across a read/modify/write sequence.
 export const runMemoryInstallation = Symbol('runMemoryInstallation');
+export const patchMemory = Symbol('patchMemory');
 export interface Storage {
-  [runMemoryInstallation]?<T>(work: () => Promise<T>): Promise<T> | undefined;
+  [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): boolean | undefined;
+  [runMemoryInstallation]?<T>(work: () => T | Promise<T>): Promise<T> | undefined;
   // The recovery format this driver stores: the installation state, the stored intents and the
   // image snapshots of that version. A client refuses a driver of any other version at open.
   readonly version: number;

@@ -1,7 +1,7 @@
 /**
  * @import {Installation, InstallationScope, Lease, QueueEdits, Storage, StreamEdits} from './persistence.js'
  */
-import { CorruptState, fresh, intact, sameCaller, } from './persistence.js';
+import { CorruptState, fresh, intact, patchMemory, sameCaller, } from './persistence.js';
 /**
  * @import {Caller} from './protocol/frame.js'
  */
@@ -107,19 +107,33 @@ export class RecoveryDriver {
     /**
      * @param {StreamEdits} streams
      * @param {QueueEdits} [queue]
-     * @returns {Promise<boolean>}
+     * @returns {true | Promise<boolean>}
      */
-    async patch(streams, queue = {}) {
+    patch(streams, queue = {}) {
         try {
-            if (await this.storage.patch(this.scope, streams, queue))
+            const committed = this.storage[patchMemory]?.(this.scope, streams, queue);
+            if (committed === true)
                 return true;
+            if (committed === false)
+                return this.fenced();
+            return this.storage.patch(this.scope, streams, queue).then(ok => ok || this.fenced(), error => this.failed(error));
         }
         catch (error) {
-            if (!(error instanceof CorruptState))
-                throw error;
-            await this.storage.write(fresh(this.scope.installation));
+            return this.failed(error);
         }
-        await this.fence();
-        return false;
     }
+    /**
+     * @param {unknown} error
+     * @returns {Promise<boolean>}
+     */
+    async failed(error) {
+        if (!(error instanceof CorruptState))
+            throw error;
+        await this.storage.write(fresh(this.scope.installation));
+        return this.fenced();
+    }
+    /**
+     * @returns {Promise<boolean>}
+     */
+    async fenced() { await this.fence(); return false; }
 }

@@ -9,6 +9,7 @@ export function vectors(c) {
     cases++;
     assert.equal(hex(codec.encode(value)),bytes.replaceAll(' ',''));
     assert.deepEqual(codec.decode(from(bytes)),value);
+    assert.deepEqual(codec.decode(from('ee'+bytes+'ff').subarray(1,-1)),value);
     assert.throws(() => codec.decode(from(bytes + '00')),c.Malformed);
     for (let n=0;n<from(bytes).length;n++) assert.throws(() => codec.decode(from(bytes).slice(0,n)),c.Malformed);
   }
@@ -34,6 +35,9 @@ export function vectors(c) {
     vector(descending, {value: min}, inverted(keyMin));
     vector(descending, {value: max}, inverted(keyMax));
   }
+  const detached = new Uint8Array(0);
+  structuredClone(detached.buffer,{transfer:[detached.buffer]});
+  assert.throws(() => c.values.unit.decode(detached),TypeError);
   vector(c.values.u64,9007199254740993n,'0100000000002000');
   assert.throws(() => c.values.u64.encode(9007199254740993),TypeError);
   for (const [name,value,bytes] of [['unit',undefined,''],['bool',true,'01'],['char','é','e9000000'],['u16',4660,'3412'],['u32',7,'07000000'],['i8',-1,'ff'],['i16',-2,'feff'],['i32',-3,'fdffffff'],['f32',1,'0000803f'],['f64',-0.5,'000000000000e0bf'],['string','hé','0300000068c3a9'],['string','\ufeff','03000000efbbbf']]) vector(c.values[name],value,bytes);

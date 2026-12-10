@@ -15,15 +15,22 @@ class Reader {
   reset(bytes) {
     if (!(bytes instanceof Uint8Array)) throw new TypeError('expected Uint8Array');
     this.bytes = bytes; this.at = 0; this.inverted = false;
-    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    // Constructing the empty view also rejects a detached input, including a unit value.
+    if (!byteLength.call(bytes)) this.scalarView = new DataView(byteBuffer.call(bytes), byteOffset.call(bytes), 0);
+  }
+  get view() {
+    return this.scalarView ??= new DataView(byteBuffer.call(this.bytes), byteOffset.call(this.bytes), byteLength.call(this.bytes));
   }
   take(n) {
-    if (n > this.bytes.length - this.at) throw new Malformed('truncated');
+    if (n > byteLength.call(this.bytes) - this.at) throw new Malformed('truncated');
     const at = this.at; this.at += n; return at;
   }
-  count() { return this.view.getUint32(this.take(4), true); }
+  count() {
+    const at = this.take(4), b = this.bytes;
+    return (b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24) >>> 0;
+  }
   byte() { return this.bytes[this.take(1)] ^ (this.inverted ? 255 : 0); }
-  done() { if (this.at !== this.bytes.length) throw new Malformed('trailing bytes'); }
+  done() { if (this.at !== byteLength.call(this.bytes)) throw new Malformed('trailing bytes'); }
 }
 class Writer {
   constructor() {
@@ -171,6 +178,8 @@ function numberInteger(width, min, max, get, set) {
   const mask = signed ? -1 : max;
   return {
     reader(key) {
+      if (!key && width === 4) return signed ? r => r.count() | 0 : r => r.count();
+      if (!key && width === 1) return signed ? r => r.byte() << 24 >> 24 : r => r.byte();
       if (!key) return r => get.call(r.view, r.take(width), true);
       return r => {
         const value = get.call(r.view, r.take(width), false) ^ min ^ (r.inverted ? mask : 0);
@@ -193,7 +202,10 @@ function bigInteger(min, max, get) {
   const mask = min < 0n ? -1n : max;
   return {
     reader(key) {
-      if (!key) return r => get.call(r.view, r.take(8), true);
+      if (!key) return r => {
+        const lo = r.count(), hi = r.count();
+        return hi === 0 ? BigInt(lo) : BigInt(min < 0n ? hi | 0 : hi) << 32n | BigInt(lo);
+      };
       return r => get.call(r.view, r.take(8), false) ^ min ^ (r.inverted ? mask : 0n);
     },
     write(value, w, key) {
@@ -257,8 +269,8 @@ function readF64(r) {
   return value;
 }
 function readParts(parts, r) {
-  const values = [];
-  for (const part of parts) values.push(part(r));
+  const values = new Array(parts.length);
+  for (let i = 0; i < parts.length; i++) values[i] = parts[i](r);
   return values;
 }
 function compileReader(root, definitions, key, bounded = false, borrow = false) {
@@ -492,7 +504,7 @@ function decodeValue(bytes, read, remaining, maxDepth) {
     r.remaining = remaining; r.maxDepth = maxDepth; r.depth = 0;
     const value = read(r); r.done(); return value;
   } finally {
-    r.bytes = r.view = undefined;
+    r.bytes = r.scalarView = undefined;
     spareReader = r;
   }
 }

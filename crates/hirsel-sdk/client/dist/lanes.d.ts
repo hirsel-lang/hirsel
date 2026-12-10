@@ -91,17 +91,17 @@ export declare function recoverLanes(state: Installation, leased: readonly Lease
 export declare const unrecovered: (w: Want) => boolean;
 export declare const callSize: (call: QueuedCall) => number;
 export declare function callDemand(pending: PendingLanes, lanes: Iterable<Lane>, local: Iterable<QueuedCall>, queue: Iterable<QueuedCall>): WindowWant;
-export declare function takeCalls(calls: Iterable<QueuedCall>, window: SendWindow, count: number, bytes: number): {
-    stored: QueuedCall[];
-    local: QueuedCall[];
-};
-export declare function takeRecovery(lanes: Iterable<Lane>, window: SendWindow, phase: Extract<Phase, {
-    tag: 'Ready';
-}>): {
-    ready: Lane[];
-    count: number;
-    bytes: number;
-};
+export declare class CallSelection {
+    readonly ready: Lane[];
+    readonly stored: QueuedCall[];
+    readonly local: QueuedCall[];
+    readonly free: (Lane | undefined)[];
+    select(recovery: Iterable<Lane>, waiting: readonly QueuedCall[], window: SendWindow, phase: Extract<Phase, {
+        tag: 'Ready';
+    }>): void;
+    needsDirectory(installation: bigint, now: bigint, age: bigint): boolean;
+    clear(): void;
+}
 export declare function needsRemint({ id, sent, minter }: StreamRecord, installation: bigint, now: bigint, age: bigint): boolean;
 export declare function buildCallFrame(window: SendWindow, calls: CallItem[], local: LocalItem[]): Frame | undefined;
 export declare const deadlineRefused: Outcome<Uint8Array>;
