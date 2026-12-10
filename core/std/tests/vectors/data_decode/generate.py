@@ -25,4 +25,9 @@ print(re.sub(r'\bGrant\b', 'SiteGrant', (schema / 'fixtures/orders_v1.hirsel').r
 for name, file in (('workspace', 'hirsel.hcfg'), ('package', 'app/hirsel.hcfg'),
                    ('config', 'config.hcfg'), ('stack', 'stack.hcfg'), ('site', 'site.hcfg')):
     source = (schema / 'fixtures' / file).read_bytes().decode('ascii')
+    if name == 'config':
+        # Only the host's built-in descriptor defaults user_v1.Config.git_auth to [];
+        # the source codec has no default, so std decodes the explicit form.
+        assert source.endswith('\n)\n') and 'git_auth' not in source
+        source = source[:-2] + '    git_auth: [],\n)\n'
     print(f'fn {name}_bytes() -> Bytes {{ b{json.dumps(source)} }}')
