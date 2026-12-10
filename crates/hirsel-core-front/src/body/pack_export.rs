@@ -157,9 +157,13 @@ impl Emitter {
                     loan: Loan::Mut,
                 }),
                 (_, Rep::None) => {}
-                (_, Rep::Scalar(value)) => params.push(Param::Value(value)),
+                (_, Rep::Scalar(value)) => {
+                    params.push(carried_param(mode, value, &self.module.pointees))
+                }
                 (_, Rep::Place(row)) => match self.module.types[row.index()].carried {
-                    Carried::Value(value) => params.push(carried_param(mode, value)),
+                    Carried::Value(value) => {
+                        params.push(carried_param(mode, value, &self.module.pointees))
+                    }
                     Carried::Nothing => {}
                     Carried::Address => params.push(Param::Address {
                         place: PlaceTy::Declared(row),

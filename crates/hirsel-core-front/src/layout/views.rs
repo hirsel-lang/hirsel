@@ -53,3 +53,50 @@ pub(crate) fn view_field(inner: FieldTy) -> FieldTy {
         _ => FieldTy::View(Box::new(inner)),
     }
 }
+
+pub(crate) fn blob_carrier_row(shapes: &mut Vec<Row>, names: &mut ShapeNames) -> TypeId {
+    scoped_slot_row(shapes, names, "core@1/core/$blob_carrier", || {
+        (
+            "data",
+            FieldTy::View(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
+                Scalar::U8,
+            ))))),
+        )
+    })
+}
+
+pub(crate) fn region_alias_row(shapes: &mut Vec<Row>, names: &mut ShapeNames, pt: PtId) -> TypeId {
+    scoped_slot_row(shapes, names, "core@1/core/$region_alias", || {
+        ("region", FieldTy::Ptr(pt))
+    })
+}
+
+fn scoped_slot_row(
+    shapes: &mut Vec<Row>,
+    of: &mut ShapeNames,
+    name: &str,
+    field: impl FnOnce() -> (&'static str, FieldTy),
+) -> TypeId {
+    if let Some(&r) = of.get(name) {
+        return TypeId(r.0);
+    }
+    let (row, _) = intern_shape(
+        shapes,
+        of,
+        Shape {
+            presentation: Default::default(),
+            name: name.into(),
+            repr: LRepr::Scoped,
+            carried: Carried::Address,
+            body: record(vec![field()]),
+            finalizer: None,
+            clone: None,
+            codec: None,
+            key_codec: None,
+            grant: 0,
+            send: false,
+            held: None,
+        },
+    );
+    TypeId(row.0)
+}

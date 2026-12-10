@@ -38,7 +38,7 @@ impl<T: TyRead> Shapes<'_, T> {
                         place: PlaceTy::Value(t),
                         loan: crate::body::loan(mode),
                     },
-                    Carried::Value(t) => crate::body::carried_param(mode, t),
+                    Carried::Value(t) => crate::body::carried_param(mode, t, self.pointees),
                     Carried::Address => Param::Address {
                         place: PlaceTy::Declared(TypeId(self.shape(pty)?.0)),
                         loan: crate::body::loan(mode),
@@ -109,13 +109,17 @@ impl<T: TyRead> Shapes<'_, T> {
                             });
                         }
                         (_, Carried::Nothing) => {}
-                        (_, Carried::Value(t)) => params.push(crate::body::carried_param(mode, t)),
+                        (_, Carried::Value(t)) => {
+                            params.push(crate::body::carried_param(mode, t, self.pointees))
+                        }
                         (_, Carried::Address) => {
                             let row = TypeId(self.shape(pty)?.0);
                             match self.shapes[row.index()].carried {
-                                Carried::Value(value) => {
-                                    params.push(crate::body::carried_param(mode, value))
-                                }
+                                Carried::Value(value) => params.push(crate::body::carried_param(
+                                    mode,
+                                    value,
+                                    self.pointees,
+                                )),
                                 Carried::Nothing => {}
                                 Carried::Address => params.push(Param::Address {
                                     place: PlaceTy::Declared(row),

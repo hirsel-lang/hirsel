@@ -99,7 +99,7 @@ impl Cx<'_, '_, '_> {
             arguments
                 .iter()
                 .zip(loans)
-                .map(|(&t, loan)| lent_param(loan, t))
+                .map(|(&t, loan)| lent_param(loan, t, &self.e.module.pointees))
                 .collect(),
             Vec::new(),
             None,

@@ -10,7 +10,7 @@ mod row_recipes;
 mod signatures;
 mod views;
 pub(crate) use row_recipes::RowRecipes;
-pub(crate) use views::{view_field, view_row, view_target};
+pub(crate) use views::{blob_carrier_row, region_alias_row, view_field, view_row, view_target};
 
 use crate::Program;
 use crate::decls::{DeclBody, LayoutKinds, Repr, Role};
@@ -1165,37 +1165,6 @@ pub(crate) fn writer_state_row(
             repr: LRepr::Scoped,
             carried: Carried::Address,
             body: Body::Record(fields),
-            finalizer: None,
-            clone: None,
-            codec: None,
-            key_codec: None,
-            grant: 0,
-            send: false,
-            held: None,
-        },
-    );
-    TypeId(row.0)
-}
-
-pub(crate) fn blob_carrier_row(shapes: &mut Vec<Row>, of: &mut ShapeNames) -> TypeId {
-    const NAME: &str = "core@1/core/$blob_carrier";
-    if let Some(&r) = of.get(NAME) {
-        return TypeId(r.0);
-    }
-    let (row, _) = intern_shape(
-        shapes,
-        of,
-        Shape {
-            presentation: Default::default(),
-            name: NAME.into(),
-            repr: LRepr::Scoped,
-            carried: Carried::Address,
-            body: Body::Record(vec![hirsel_core_layout::Field {
-                name: "data".into(),
-                ty: FieldTy::View(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
-                    Scalar::U8,
-                ))))),
-            }]),
             finalizer: None,
             clone: None,
             codec: None,

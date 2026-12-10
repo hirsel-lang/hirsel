@@ -177,7 +177,7 @@ impl SignatureRows {
             match demand {
                 RowDemand::Ptr(_, mode) => {
                     let ty = demand.bind_ptr(e, p, t)?;
-                    signature.params[i] = callable_abi::carried_param(mode, ty);
+                    signature.params[i] = callable_abi::carried_param(mode, ty, &e.module.pointees);
                 }
                 RowDemand::MutPtr(_) => {
                     let ty = demand.bind_ptr(e, p, t)?;

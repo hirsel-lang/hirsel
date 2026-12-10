@@ -29,7 +29,7 @@ fn line_col(modules: &[ModuleInput], site: &Site) -> String {
     format!("{line}:{col}")
 }
 
-fn root() -> PathBuf {
+pub(super) fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/front")
 }
 

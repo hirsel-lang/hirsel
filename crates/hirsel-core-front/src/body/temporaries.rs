@@ -11,6 +11,29 @@ pub(super) struct Reached {
 }
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
+    /// A new slot of `ty`, begun here, and its address.
+    pub(super) fn new_slot(&mut self, ty: PlaceTy, n: NodeId) -> AddressId {
+        self.out.counts.places += 1;
+        // A Region alias borrows the opener's token, including when a closure
+        // captures its address. Its scoped pointer field never takes ownership.
+        let (storage, steps): (_, &[Step]) = match ty {
+            PlaceTy::Value(Ty::Ptr(pt))
+                if self.e.module.pointees[pt.index()] == Pointee::Token(IrTokenKind::Region) =>
+            {
+                let row = crate::layout::region_alias_row(
+                    &mut self.e.module.types,
+                    &mut self.e.types,
+                    pt,
+                );
+                (PlaceTy::Declared(row), &[Step::Field(0)])
+            }
+            _ => (ty, &[]),
+        };
+        self.b.slots.push(storage);
+        let slot = SlotId(self.b.slots.len() as u32 - 1);
+        self.inst(Inst::StorageLive { slot }, n);
+        self.address(AddressBase::Slot(slot), steps, ty, n)
+    }
     /// Copy argument `at` of open call `call` (OWN-7), read first as a scalar (OWN-9).
     pub(super) fn copy_argument(&mut self, at: At, call: u32, n: NodeId) {
         self.scalar_argument(call, at.ty, |cx| cx.use_place(at, Use::Value, n));

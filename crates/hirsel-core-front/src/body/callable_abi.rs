@@ -15,13 +15,22 @@ pub(crate) fn loan(mode: Mode) -> Loan {
 
 /// The parameter a value carried as `ty` takes under `mode`: a taken pointer's
 /// ownership, a pointer lent for the call, or the scalar or vector itself.
-pub(crate) fn carried_param(mode: Mode, ty: Ty) -> Param {
-    lent_param(loan(mode), ty)
+pub(crate) fn carried_param(mode: Mode, ty: Ty, pointees: &[Pointee]) -> Param {
+    lent_param(loan(mode), ty, pointees)
 }
 
 /// [`carried_param`], under the loan a by-address parameter stated.
-pub(crate) fn lent_param(loan: Loan, ty: Ty) -> Param {
+pub(crate) fn lent_param(loan: Loan, ty: Ty, pointees: &[Pointee]) -> Param {
     match (loan, ty) {
+        // Taking a Region copies its handle. Only the lexical opener closes it.
+        (Loan::Take, Ty::Ptr(pt))
+            if pointees[pt.index()] == Pointee::Token(IrTokenKind::Region) =>
+        {
+            Param::Borrow {
+                pt,
+                loan: Loan::View,
+            }
+        }
         (Loan::Take, ty) => Param::carried(ty),
         (loan, Ty::Ptr(pt)) => Param::Borrow { pt, loan },
         (_, ty) => Param::Value(ty),

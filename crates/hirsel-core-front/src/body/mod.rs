@@ -1765,14 +1765,6 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         }
         self.address(base, &[Step::Deref], PlaceTy::Declared(id), n)
     }
-    /// A new slot of `ty`, begun here, and its address.
-    fn new_slot(&mut self, ty: PlaceTy, n: NodeId) -> AddressId {
-        self.out.counts.places += 1;
-        self.b.slots.push(ty);
-        let slot = SlotId(self.b.slots.len() as u32 - 1);
-        self.inst(Inst::StorageLive { slot }, n);
-        self.address(AddressBase::Slot(slot), &[], ty, n)
-    }
     pub(super) fn carrier_storage_ptr(&mut self, header: ValueId) -> Ty {
         let header_ty = self.b.values[header.index()];
         let Some(Pointee::Place(place)) = self.e.pointee_of(header_ty).cloned() else {

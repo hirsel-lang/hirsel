@@ -206,3 +206,32 @@ fn nested_layout_failure_refuses_owning_field_not_unrelated_root_gap() {
     assert_eq!(p.refusals[0].rule, "OWN-2");
     assert_eq!(p.refusals[0].primary, expected_site);
 }
+
+#[test]
+fn region_handles_keep_the_lexical_owner_across_calls_and_captures() {
+    for (case, function) in [
+        ("callable-region-take-result", "agreement"),
+        ("callable-region-mut", "invoke"),
+        ("scoped-view-structures", "region_view"),
+    ] {
+        let path = crate::tests::root()
+            .join("cases/body")
+            .join(format!("{case}.hirsel"));
+        let source = std::fs::read_to_string(path).unwrap();
+        let (index, modules) = crate::tests::program_inputs(&source);
+        let program = Program::declare(&index, &modules);
+        let index = program
+            .fns
+            .iter()
+            .position(|f| f.path.package_is("app", "1") && f.path.0.name == function)
+            .unwrap();
+        let mut emitter = crate::Emitter::new();
+        let checked = program.check_lower(index, &mut emitter);
+        assert!(
+            checked.function.is_some() && checked.refusals.is_empty() && checked.gaps.is_empty(),
+            "{function}: {checked:?}"
+        );
+        emitter.seal();
+        hirsel_core_ir::wf::module(&emitter.module).unwrap_or_else(|e| panic!("{function}: {e}"));
+    }
+}

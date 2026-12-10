@@ -87,7 +87,7 @@ impl Plan {
             let mapped = match change {
                 Change::Keep => Some(param),
                 Change::Value(t, _) => match param {
-                    Param::Address { loan, .. } => Some(lent_param(loan, t)),
+                    Param::Address { loan, .. } => Some(lent_param(loan, t, &module.pointees)),
                     _ => unreachable!("only an address parameter changes to a value"),
                 },
                 Change::Place(t, loan) => Some(Param::Address {
