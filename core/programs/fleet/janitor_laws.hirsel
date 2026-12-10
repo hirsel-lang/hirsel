@@ -1140,26 +1140,15 @@ fn cut_law_names(mut client: s3.Client) -> List[String] waits {
     take out
 }
 
-/// bug: The stager writes a staged object whose bytes differ from the parent's, or the GC
-/// ignores a `Pinned` cut and sweeps a pack only that cut reaches (or keeps a pack it does not).
-/// oracle: G-124 S3b cut-staging ruling, rulings 1 and 2 and laws (a) and (e). Every staged
-/// object equals the parent object of its name, and their lengths sum to the row's
-/// `staged_bytes`. The parent's pool has no root-1 row, so after rounds at t0 and t0 + grace
-/// exactly the packs `store.cut_reach` names for the cut remain (the store law proves that set
-/// restores the cut); after the pin's `until_ms` they are swept too.
-@test
-fn fleet_cut_stage_copies_its_cut_and_pins_only_its_packs(
-    directory: Dir,
+// The parent's cut at its second commit, as a worker mounting it selects it.
+fn cut_law_point(
+    law: JanitorLaw,
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
-    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9513))
-    let grace = law.control.pack_gc.grace_ms
-    let ck = cut_law_signer(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
-    let tenant = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
-    let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
-    let pool = result.unwrap(store.pack_pool_root(base, tenant))
+    ck: CutLawSigner,
+    pool: String,
+) -> store.RestorePoint waits {
     let mut db = cut_law_parent(law, clock, random, tasks, ck, pool)
     let mut schema = result.unwrap(store.declare(db, Migrate))
     let created = result
@@ -1187,6 +1176,32 @@ fn fleet_cut_stage_copies_its_cut_and_pins_only_its_packs(
     }
     drop(take source)
     let point = store.place_mount_point(mount)
+    let picked = clone(point)
+    drop(take mount)
+    take picked
+}
+
+/// bug: The stager writes a staged object whose bytes differ from the parent's, or the GC
+/// ignores a `Pinned` cut and sweeps a pack only that cut reaches (or keeps a pack it does not).
+/// oracle: G-124 S3b cut-staging ruling, rulings 1 and 2 and laws (a) and (e). Every staged
+/// object equals the parent object of its name, and their lengths sum to the row's
+/// `staged_bytes`. The parent's pool has no root-1 row, so after rounds at t0 and t0 + grace
+/// exactly the packs `store.cut_reach` names for the cut remain (the store law proves that set
+/// restores the cut); after the pin's `until_ms` they are swept too.
+@test
+fn fleet_cut_stage_copies_its_cut_and_pins_only_its_packs(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9513))
+    let grace = law.control.pack_gc.grace_ms
+    let ck = cut_law_signer(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let tenant = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
+    let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
+    let pool = result.unwrap(store.pack_pool_root(base, tenant))
+    let point = cut_law_point(law, clock, random, tasks, ck, clone(pool))
     let Some(id) = store.restore_point_cut(point) else {
         fail("cut stage law: a mounted point names no cut")
     }
@@ -1255,6 +1270,125 @@ fn fleet_cut_stage_copies_its_cut_and_pins_only_its_packs(
     drop(take packs)
     drop(take stager)
     drop(take parent)
+    let _ = janitor_report(take law)
+    Ok(())
+}
+
+fn cut_answer(
+    mut law: JanitorLaw,
+    tenant: Bytes,
+    point: store.RestorePoint,
+    nonce: u8,
+    place: u64,
+    budget_bytes: u64,
+    until_ms: u64,
+    now_ms: u64,
+) -> platform.operator.CutPinState waits {
+    live.cut_pin_answer(
+        mut law.control,
+        mut law.db,
+        gc_fleet(),
+        clone(tenant),
+        clone(point),
+        [nonce; 16],
+        place,
+        budget_bytes,
+        until_ms,
+        now_ms,
+    )
+}
+
+// The row at `tenant`'s `key` and the tenant's charge.
+fn cut_key_state(law: JanitorLaw, tenant: Bytes, key: Bytes) -> (Option[live.CutPin], u64) waits {
+    let reader = result.unwrap(store.reader(law.db))
+    let snap = store.snapshot(law.db)
+    let row = result
+        .unwrap(store.get(reader, snap, law.control.tables.cut_pins, (clone(tenant), clone(key))))
+    let charged = result.unwrap(store.get(reader, snap, law.control.tables.cut_charges, tenant))
+    (take row, option.unwrap_or(charged, 0u64))
+}
+
+/// bug: A Stage stages a cut its parent's head does not retain, so its `Staging` row roots
+/// packs GC may already have deleted; or a copier's refusal is never answered, is answered
+/// twice, or leaves its row or charge behind.
+/// oracle: G-124 S3b cut-staging ruling 1.4 steps 7 and 8, 1.5 and 1.6. Place 8 holds no
+/// head, so it retains no cut: `Missing`, with no row and no charge. A 64-byte budget is
+/// smaller than the parent's unit entry, so the copy refuses `Budget`: its row and charge go,
+/// the next Stage under its nonce hears `Budget`, and the one after stages again. The pinned
+/// row then answers its own generation and `until_ms`.
+@test
+fn fleet_cut_pin_answer_stages_only_a_retained_cut_and_reports_its_copy_refusal(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9516))
+    let ck = cut_law_signer(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let tenant = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
+    let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
+    let pool = result.unwrap(store.pack_pool_root(base, tenant))
+    let point = cut_law_point(law, clock, random, tasks, ck, clone(pool))
+    let Some(id) = store.restore_point_cut(point) else {
+        fail("cut answer law: a mounted point names no cut")
+    }
+    let key = live.cut_key_of(id)
+    let t0 = host.wall_ms(clock)
+    let until = t0 + 100000
+    let budget = 1u64 << 22
+    match cut_answer(mut law, clone(tenant), clone(point), 1u8, 8, budget, until, t0) {
+        Refused(Missing) => (),
+        _ => fail("cut answer law: a cut no head retains was not refused Missing"),
+    }
+    let (row, charged) = cut_key_state(law, clone(tenant), clone(key))
+    assert(option.is_none(row) && charged == 0)
+
+    match cut_answer(mut law, clone(tenant), clone(point), 2u8, 9, 64, until, t0) {
+        Pending => (),
+        _ => fail("cut answer law: a retained cut was not staged"),
+    }
+    let mut pumps = 0u64
+    let mut staging = true
+    while staging limit 16 {
+        assert(pumps < 16)
+        pumps += 1
+        let _ = result.unwrap(live.cut_stage_pump(mut law.control, gc_fleet(), mut law.db, clock))
+        let (left, _) = cut_key_state(law, clone(tenant), clone(key))
+        staging = option.is_some(left)
+    }
+    let (_, refunded) = cut_key_state(law, clone(tenant), clone(key))
+    assert(refunded == 0)
+    match cut_answer(mut law, clone(tenant), clone(point), 2u8, 9, budget, until, t0) {
+        Refused(Budget) => (),
+        _ => fail("cut answer law: a copy's Budget refusal was not answered to its nonce"),
+    }
+    match cut_answer(mut law, clone(tenant), clone(point), 2u8, 9, budget, until, t0) {
+        Pending => (),
+        _ => fail("cut answer law: a copy's refusal was answered twice"),
+    }
+    let mut pinned = false
+    pumps = 0
+    while !pinned limit 64 {
+        assert(pumps < 64)
+        pumps += 1
+        let _ = result.unwrap(live.cut_stage_pump(mut law.control, gc_fleet(), mut law.db, clock))
+        if let (Some(row), _) = cut_key_state(law, clone(tenant), clone(key)) {
+            pinned = row.state == Pinned
+        }
+    }
+    let now = host.wall_ms(clock)
+    match cut_answer(mut law, clone(tenant), clone(point), 3u8, 9, budget, until, now) {
+        Pinned(_, end, held) if end == until && store.restore_point_cut(held) == Some(id) => (),
+        _ => fail("cut answer law: a pinned cut did not answer its row"),
+    }
+    match cut_answer(mut law, clone(tenant), clone(point), 3u8, 9, budget, until + 1, now) {
+        Refused(Future) => (),
+        _ => fail("cut answer law: a longer until_ms was not refused Future"),
+    }
+    let (Some(row), _) = cut_key_state(law, clone(tenant), clone(key)) else {
+        fail("cut answer law: a refused extension lost the pin's row")
+    }
+    assert(row.until_ms == until && row.state == Pinned)
     let _ = janitor_report(take law)
     Ok(())
 }
