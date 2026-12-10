@@ -612,7 +612,7 @@ pub fn untried(take complete: Completion) -> Pending   // AM1: for a position th
 
 pub opaque type Rows[K, V]: send         // Arc shares of a path + bounds + Key[K] + Codec[V]
 pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Error] waits   // §13.4: takes a Reader and waits
-pub scoped type IndexRows[K, V] { rows: PageRows[K, V], reads: Option[View[core.Log[Read]]], low: Bytes, high: Bytes, tiered: Option[TxIndexTiered], tiered_index: Option[u32] }          // index cursor, primary Table, View[Log[Read]] of its Tx (J1)
+pub opaque scoped type IndexRows[K, V]          // index cursor, primary Table, View[Log[Read]] of its Tx (J1)
 pub fn next_indexed[K, V](mut r: IndexRows[K, V]) -> Result[Option[(K, V)], Error]   // records the index gap it scanned and Point(table id ‖ Key[K]) per row returned
 pub opaque scoped type IndexEntries[J, K, P]
 pub fn next_entry[J, K, P](mut r: IndexEntries[J, K, P]) -> Result[Option[(J, K, P)], Error]   // records the index gap only
@@ -2992,7 +2992,7 @@ pub type ScrubReport: send { generation: u64, checked: u64, next: Option[u64], p
 pub fn begin_scrub_with_mode(mut db: Db, mode: ScrubMode) -> Result[Scrub, Error]
 pub fn begin_scrub(mut db: Db) -> Result[Scrub, Error]
 pub fn scrub_step(mut tour: Scrub, budget: u64) -> Result[ScrubReport, Error] waits
-pub type RepairSource: send = Image(Dir)
+pub type RepairSource: send = Image(Dir, BackupOpen)
 pub type RepairStatus: send { damaged: u64, repaired: u64, unrepaired: u64, bytes_left: u64, ops_left: u64, ms_left: u64 }
 pub fn repair_status(mut db: Db) -> RepairStatus
 pub fn scrub_repair(mut db: Db) -> Result[Option[Ticket], Error] waits
@@ -4100,11 +4100,11 @@ pub opaque type JournalSlot: cross                               // one Place's 
 pub type StreamRoot: cross { prefix: String }
 pub fn read_stream_plan(input: Bytes, limits: std.data.Limits) -> Result[StreamPlan, std.data.Report]
 pub fn stream_service_bytes(plan: StreamPlan, op_ms: u64) -> Result[u64, Error]
-pub type StreamRelayed = fn(Tasks, Clock, Random, take s3.LinkEnd, take s3.LinkFacts) -> Result[s3.Client, s3.Error]
-pub type StreamLinks: shareable + send { serve_link: ..., serve_link_stream: ..., relayed: StreamRelayed, split: fn(take Socket) -> (ReadHalf, WriteHalf) }
+pub type StreamRelayed = host_stream.StreamRelayed               // the host's relayed-client op, below
+pub type StreamLinks = host_stream.StreamLinks                   // the host's link ops, below
 pub fn journal_service(tasks: Tasks, take a: Authority, take pool: Authority, plan: StreamPlan, budget: u64, c: Clock, r: Random, links: StreamLinks) -> Result[JournalService, Refusal] waits
 pub fn journal_slot(mut s: JournalService, place: String) -> Result[JournalSlot, Error] waits
-pub fn journal_seat_slot(mut s: JournalService, place: String, take object: Socket) -> Result[JournalSlot, Error] waits   // serves the seat's object link (§12.11.12)
+pub fn journal_seat_slot(mut s: JournalService, place: String, take object: Socket, pool: Option[String]) -> Result[JournalSlot, Error] waits   // serves the seat's object link (§12.11.12); `pool` is a Pool Place's pool root
 pub fn streamed(tasks: Tasks, clock: Clock, random: Random, take slot: JournalSlot, relayed: StreamRelayed) -> Result[Authority, Error] waits   // a writer Authority whose opens attach, over a local link
 pub fn streamed_seat(tasks: Tasks, clock: Clock, random: Random, take slot: JournalSlot, take input: ReadHalf, take output: WriteHalf, relayed: StreamRelayed) -> Result[Authority, Error]   // the same, over the seat's object link
 pub fn stream_reader(take a: Authority, root: StreamRoot) -> Result[Authority, Error]   // a read-only Authority (§12.11.9)
@@ -4116,6 +4116,17 @@ pub fn janitor_ask_prefix(ask: JanitorAsk) -> String             // the key pref
 pub fn janitor_ask_claim(ask: JanitorAsk) -> Result[Claim, Error]   // the head pair the ask was raised over
 pub fn janitor_close(tasks: Tasks, mut service: JournalService, c: Clock, r: Random, input: Opening, take attempt: Bytes, ask: JanitorAsk) -> Result[JanitorClose, Error] waits
 pub fn journal_observe_head(tasks: Tasks, mut service: JournalService, clock: Clock, random: Random, place: String, expect: Option[StoreId]) -> Result[Option[StreamHeadObservation], Error] waits
+```
+
+The host passes the lane pool's link operations as function values (`s3.serve_link`, `s3.serve_link_stream`, `s3.relayed`, `net.split`), so `Net` charges the host's package, never `store@1`:
+
+```hirsel signatures store/host_stream
+pub type StreamRelayed = fn(Tasks, Clock, Random, take s3.LinkEnd, take s3.LinkFacts) -> Result[s3.Client, s3.Error]
+pub type StreamLinks: shareable + send {
+    serve_link: fn(mut s3.LanePool, take s3.LinkTerms, take Client[s3.LinkReply]) -> Result[(s3.LinkId, Client[s3.LinkCall]), s3.Error],
+    serve_link_stream: fn(mut s3.LanePool, take s3.LinkTerms, take ReadHalf, take WriteHalf) -> Result[s3.LinkId, s3.Error],
+    relayed: StreamRelayed,
+    split: fn(take Socket) -> (ReadHalf, WriteHalf) }
 ```
 
 - At host open, [`host.journal`](../../../docs/operator-settings.md#host-journal) selects standalone operation or a stream plan. A streamed in-process host requires Bucket authority under [`host.backing`](../../../docs/operator-settings.md#host-backing). It starts one journal service and gives each Place a slot. The Store service also accepts a strong sim authority.
@@ -6324,9 +6335,14 @@ The signed manifest carries the expected old value itself, so a party that can w
 
 **Authority.** Making and reading a backup take different grants, and neither holds the other's key. As with the checkpoint key, the host package holding the `Secret` passes the secret-touching function values (`sign`, `recipient`, `open_object`, `open_chunk`, `share_secret`), so `store@1` reaches no `Secret`:
 
-```hirsel
-pub type BackupSeal { deployment: Bytes, tenant: Bytes, signer: Bytes, key: Secret, sign: BackupSignFn, recipients: List[Bytes], epoch: u64 }
-pub type BackupOpen { deployment: Bytes, tenant: Bytes, signer: Bytes, opener: Secret, recipient: BackupRecipientFn, open_object: BackupOpenObjectFn, open_chunk: BackupOpenChunkFn, share_secret: BackupShareSecretFn, expect: BackupPointer, ledger: Dir, random: Random }
+```hirsel signatures store/manifest
+pub type BackupSignFn = fn(Secret, Random, Bytes) -> Result[Bytes, KeyError]
+pub type BackupRecipientFn = fn(Secret, mut Bytes) -> Result[u64, KeyError]
+pub type BackupOpenObjectFn = fn(Secret, hse1.Object, u64, hse1.Commitment, Bytes) -> Result[hse1.Opening, KeyError]
+pub type BackupOpenChunkFn = fn(mut hse1.Opening, u64, Bytes, mut Bytes) -> Result[(), KeyError] noalloc
+pub type BackupShareSecretFn = fn(Secret) -> Secret noalloc
+pub type BackupSeal: send { deployment: Bytes, tenant: Bytes, signer: Bytes, recipients: List[Bytes], epoch: u64, key: Secret, sign: BackupSignFn }
+pub type BackupOpen: send { deployment: Bytes, tenant: Bytes, signer: Bytes, opener: Secret, recipient: BackupRecipientFn, open_object: BackupOpenObjectFn, open_chunk: BackupOpenChunkFn, share_secret: BackupShareSecretFn, expect: format.BackupPointer, ledger: Dir, random: Random }
 ```
 
 - A seal grant holds the checkpoint key, to sign with, and 1 to 64 recipient public keys with their epoch. Sealing needs no secret but the signature. The grant holds no opener key, so its holder cannot read any backup, the one it writes included.
