@@ -4,6 +4,9 @@ use hirsel_core_ir::*;
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
 
+mod sweep;
+use sweep::Named;
+
 /// One reached instance's emission unit. Generated bodies belong to this unit too.
 #[derive(Clone, Copy)]
 pub struct Unit<'a> {
@@ -31,22 +34,27 @@ struct Remap {
     functions: Vec<FuncId>,
     statics: Vec<StaticId>,
     items: Vec<ItemId>,
+    /// While bodies are copied: the joined rows they name.
+    named: Option<Named>,
 }
 impl renumber::Renumber for Remap {
     fn ty(&mut self, ty: TypeId) -> TypeId {
         self.types[ty.index()]
     }
     fn signature(&mut self, signature: SigId) -> SigId {
-        self.signatures[signature.index()]
+        let id = self.signatures[signature.index()];
+        self.named.as_mut().map_or(id, |named| named.signature(id))
     }
     fn pointee(&mut self, pointee: PtId) -> PtId {
-        self.pointees[pointee.index()]
+        let id = self.pointees[pointee.index()];
+        self.named.as_mut().map_or(id, |named| named.pointee(id))
     }
     fn function(&mut self, function: FuncId) -> FuncId {
         self.functions[function.index()]
     }
     fn data(&mut self, data: StaticId) -> StaticId {
-        self.statics[data.index()]
+        let id = self.statics[data.index()];
+        self.named.as_mut().map_or(id, |named| named.data(id))
     }
     fn item(&mut self, item: ItemId) -> ItemId {
         self.items[item.index()]
@@ -121,6 +129,8 @@ pub struct Join<'e> {
     aggregates: Rows,
     computed: Rows,
     items: Rows,
+    /// The joined signature, pointee and static rows the copied bodies name.
+    named: Named,
     root: Option<FuncId>,
 }
 
@@ -139,6 +149,7 @@ impl<'e> Join<'e> {
             aggregates: Rows::default(),
             computed: Rows::default(),
             items: Rows::default(),
+            named: Named::default(),
             root: None,
         }
     }
@@ -508,6 +519,8 @@ impl<'e> Join<'e> {
                 }
             }
         }
+        self.named.grow(out);
+        map.named = Some(std::mem::take(&mut self.named));
         for i in 0..module.functions.len() {
             let body = match &mut module {
                 Cow::Borrowed(module) => module.functions[i].body.clone(),
@@ -534,11 +547,16 @@ impl<'e> Join<'e> {
                 row.body = Some(body);
             }
         }
+        self.named = map
+            .named
+            .take()
+            .expect("the body copy holds the named rows");
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<(Module, FuncId), String> {
         let root = self.root.ok_or("entry has no reached unit")?;
+        sweep::keep_named(&mut self.out, self.named);
         self.out.intern();
         Ok((self.out, root))
     }

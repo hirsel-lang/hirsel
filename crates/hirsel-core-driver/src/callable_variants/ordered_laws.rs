@@ -4,15 +4,19 @@ use hirsel_core_layout::FuncRef;
 
 #[test]
 fn ordered_join_resolves_forward_declarations_and_keeps_encounter_ordinals() {
-    fn unit(name: &str, callee: &str, value: u64) -> Module {
+    // Each unit reads one shared literal at its own alignment.
+    fn unit(name: &str, callee: &str, value: u64, align: u32) -> Module {
         let ir = format!(
             r#"core v1
 type t0 = own "Word" value u64 {{ 0: u64 }}
+static d0 = align {align} hex 6f6e6520736861726564206c69746572616c
+pointee p0 = static d0
 sig g0 = () -> (u64)
 inst n0 = app@1/main/{name} [] []
 inst n1 = app@1/main/{callee} [] []
 fn f0 = n0 g0 {{
 b0:
+    v1: ptr p0 = static d0
     v0: u64 = const {value}
     return v0
 }}
@@ -42,15 +46,9 @@ b0:
         staged.join(&identities[0], &identities)
     }
 
-    let mut before = unit("zeta", "alpha", 1);
-    let mut alpha = unit("alpha", "other", 2);
-    let mut last = unit("omega", "other", 3);
-    for (m, align) in [(&mut before, 1), (&mut alpha, 8), (&mut last, 2)] {
-        m.statics.push(Static::Bytes {
-            align,
-            bytes: b"one shared literal".to_vec(),
-        });
-    }
+    let before = unit("zeta", "alpha", 1, 1);
+    let mut alpha = unit("alpha", "other", 2, 8);
+    let mut last = unit("omega", "other", 3, 2);
     std::sync::Arc::make_mut(&mut alpha.types[0]).codec = Some(FuncRef(0));
     std::sync::Arc::make_mut(&mut last.types[0]).key_codec = Some(FuncRef(0));
     let body = alpha.functions[0].body.as_mut().unwrap();
@@ -102,7 +100,7 @@ b0:
 
     let mut conflict = alpha.clone();
     conflict.signatures[0].never = true;
-    for conflict in [conflict, unit("alpha", "other", 4)] {
+    for conflict in [conflict, unit("alpha", "other", 4, 8)] {
         let error = join(&[before.clone(), alpha.clone(), conflict], 3).unwrap_err();
         assert!(
             matches!(error, NativeStop::Emit { ref message, .. }
@@ -156,4 +154,87 @@ b0:
             "{error}",
         );
     }
+}
+
+/// Regression for `specialize input: g844: static pointee p678 is not allowed in a
+/// signature` (`//:mixed-place-llvm-starter`, `//:hirsel-starter-module-*`):
+/// specialization drops the body no call reaches, here one that fails with a
+/// literal, and the join kept every row of its unit, so the dropped body's
+/// `rt.static_string` signature stayed as a row no call uses, naming its literal's
+/// static pointee. The join keeps the rows its live bodies name and what those name:
+/// the signature, both pointees it names and the static go, and the live body's
+/// literal is renumbered to the one static left.
+#[test]
+fn a_join_keeps_only_the_rows_its_live_bodies_name() {
+    let module = text::parse(
+        r#"core v1
+static d0 = align 1 hex 64656164
+static d1 = align 1 hex 6b657074
+pointee p0 = static d0
+pointee p1 = static d1
+pointee p2 = storage seq u8
+sig g0 = () -> (u64)
+sig g1 = (borrow view p0, u64) -> (own p2, u64)
+inst n0 = app@1/main/main [] []
+inst n1 = app@1/main/unreached [] []
+fn f0 = n0 g0 {
+b0:
+    v0: ptr p1 = static d1
+    v1: u64 = const 4
+    return v1
+}
+fn f1 = n1 g0 {
+b0:
+    v0: ptr p0 = static d0
+    v1: u64 = const 4
+    v2: ptr p2, v3: u64 = call rt.static_string g1 (v0, v1)
+    return v3
+}
+"#,
+    )
+    .unwrap();
+    let identity = module.identity(module.functions[0].instance);
+    let reached = std::slice::from_ref(&identity);
+    let mut units = OrderedUnits::new(tempfile::tempfile().unwrap(), 1);
+    units.insert(0, module).unwrap();
+    units
+        .specialize(reached, Roots::Entry(&identity.definition), 64, |_| {
+            Ok((FuncId(0), ContentHash::default(), false))
+        })
+        .unwrap();
+    let (joined, root) = units.join(&identity, reached).unwrap();
+
+    hirsel_core_ir::wf::module(&joined).unwrap();
+    assert!(
+        joined.functions[1].body.is_none(),
+        "the unreached body is dropped"
+    );
+    assert_eq!(
+        joined.statics,
+        [Static::Bytes {
+            align: 1,
+            bytes: b"kept".to_vec(),
+        }],
+    );
+    assert_eq!(
+        joined.pointees,
+        [hirsel_core_ir::Pointee::Static(hirsel_core_ir::StaticId(0))],
+    );
+    assert_eq!(
+        joined.signatures.len(),
+        1,
+        "only the functions' signature is named"
+    );
+    let body = joined.functions[root.index()].body.as_ref().unwrap();
+    assert_eq!(
+        body.values[0],
+        hirsel_core_ir::Ty::Ptr(hirsel_core_layout::PtRef(0))
+    );
+    assert!(matches!(
+        body.insts[0],
+        hirsel_core_ir::Inst::ReadStatic {
+            data: hirsel_core_ir::StaticId(0),
+            ..
+        },
+    ));
 }
