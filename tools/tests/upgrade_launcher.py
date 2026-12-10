@@ -245,31 +245,38 @@ cat "$VALIDATION_ASSETS/$VALIDATION_WORKER"
     install(proof_home, "--version", A)
     default_record = proof_home / ".install/default.json"
     before_proof = default_record.read_bytes()
-    refs = root / "tagged-compiler-refs.json"
-    refs.write_text(json.dumps([{"ref": f"refs/tags/v{B}"}]))
-    proof = [*qualification, "--use-tagged-compiler", B.split("-", 1)[0], refs, "--version"]
-    signed_b = catalog / "tags" / f"v{B}.json"
-    valid_record = signed_b.read_bytes()
-    signed_b.write_bytes((catalog / "tags" / f"v{A}.json").read_bytes())
+    # The signed catalog alone locates a core's tag; no forge is reachable here.
+    # B's core has no stable or -pre tag (C's is withdrawn), so `latest` names it.
+    proof = [*qualification, "--use-tagged-compiler", B.split("-", 1)[0], "--version"]
+    signed_b, signed_c = (catalog / "tags" / f"v{v}.json" for v in (B, C))
+    valid_record, stable_c = signed_b.read_bytes(), signed_c.read_bytes()
+    signed_c.unlink()
     try:
+        missing = command(proof, HIRSEL_HOME=str(proof_home), code=1)
+        assert "release_missing" in missing.stderr and not missing.stdout, missing.stderr
+        publish_pointers(latest=B)
+        signed_b.write_bytes((catalog / "tags" / f"v{A}.json").read_bytes())
         denied = command(proof, HIRSEL_HOME=str(proof_home), code=1)
         assert "integrity_failure" in denied.stderr and not denied.stdout, denied.stderr
+        signed_b.write_bytes(valid_record)
+        observed = command(proof, HIRSEL_HOME=str(proof_home))
+        assert observed.stdout.splitlines()[0] == f"hirsel {B}", observed.stdout
+        # The leased fixture dispatches to a real compiler carried in the signed
+        # archive. Its native binary is unregistered and supplies its own libraries.
+        package = root / "proof-package"
+        package.mkdir()
+        (package / "hirsel.hcfg").write_text('pkg_v1.Package(name: "fixture.test/proof", version: "1.0.0", '
+            'min_hirsel: "0.5.0", charge: ChargeV1, sources: [("api.hirsel", "api")], dependencies: [])\n')
+        (package / "api.hirsel").write_text("pub fn word() -> u64 { 7 }\n")
+        proof_env = dict(HIRSEL_HOME=str(proof_home), XDG_CONFIG_HOME=str(root / "proof-config"),
+                         HIRSEL_NO_RESIDENT="1")
+        driver = Path(os.environ["HIRSEL_UPGRADE_TEST_DRIVER"]).resolve(strict=True)
+        command([driver, "pack", ".", "-o", root / "proof.hpkg"], cwd=package, **proof_env)
+        command([*proof[:-1], "check", "proof.hpkg", "--store", "compiler"], **proof_env)
     finally:
         signed_b.write_bytes(valid_record)
-    observed = command(proof, HIRSEL_HOME=str(proof_home))
-    assert observed.stdout.splitlines()[0] == f"hirsel {B}", observed.stdout
-    # The leased fixture dispatches to a real compiler carried in the signed
-    # archive. Its native binary is unregistered and supplies its own libraries.
-    package = root / "proof-package"
-    package.mkdir()
-    (package / "hirsel.hcfg").write_text('pkg_v1.Package(name: "fixture.test/proof", version: "1.0.0", '
-        'min_hirsel: "0.5.0", charge: ChargeV1, sources: [("api.hirsel", "api")], dependencies: [])\n')
-    (package / "api.hirsel").write_text("pub fn word() -> u64 { 7 }\n")
-    proof_env = dict(HIRSEL_HOME=str(proof_home), XDG_CONFIG_HOME=str(root / "proof-config"),
-                     HIRSEL_NO_RESIDENT="1")
-    driver = Path(os.environ["HIRSEL_UPGRADE_TEST_DRIVER"]).resolve(strict=True)
-    command([driver, "pack", ".", "-o", root / "proof.hpkg"], cwd=package, **proof_env)
-    command([*proof[:-1], "check", "proof.hpkg", "--store", "compiler"], **proof_env)
+        signed_c.write_bytes(stable_c)
+        (catalog / "channels.json").unlink(missing_ok=True)
     assert not (root / "hirsel.lock").exists()
     assert default_record.read_bytes() == before_proof
 
