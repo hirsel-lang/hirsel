@@ -313,3 +313,271 @@ pub fn http_request_span_exchange(
 }
 
 fn discard_http_span_peer(take _reader: ReadHalf, take _writer: WriteHalf) {}
+
+type StreamTriggerSeed: send {
+    net: Net,
+    addr: Addr,
+    clock: Clock,
+    started: Sender[(triggers.Attempt, u64)],
+    returned: Sender[CreditRelease],
+}
+
+type StreamTriggerGrant: send {
+    net: Net,
+    addr: Addr,
+    clock: Clock,
+    started: Sender[(triggers.Attempt, u64)],
+    credit: CreditPart,
+    mint_free: u64,
+}
+
+fn stream_trigger_mint(
+    seed: StreamTriggerSeed,
+    _h: TriggerLawTables,
+    ctx: TriggerContext,
+) -> Result[StreamTriggerGrant, Capacity] {
+    let id = triggers.run_id(trigger_attempt(ctx))
+    let mint_free = place_charge_free()
+    let credit = CreditPart(
+        to: channel.sender(seed.returned),
+        epoch: id.version,
+        sequence: id.index,
+        byte_count: 64u32,
+        reply_max: 32u32,
+    )
+        ?=> |(cap, _)| cap
+    Ok(StreamTriggerGrant(
+        net: seed.net,
+        addr: seed.addr,
+        clock: seed.clock,
+        started: channel.sender(seed.started),
+        credit: take credit,
+        mint_free,
+    ))
+}
+
+fn stream_trigger_body(
+    g: StreamTriggerGrant,
+    ctx: TriggerContext,
+    _caller: Caller,
+    take arg: u64,
+) -> Result[u64, Capacity] waits {
+    let req = std.http_client.Request(
+        method: "GET",
+        target: "/",
+        headers: list.new(),
+        body: Fixed(0),
+    )
+    let mut call = result
+        .unwrap(std.http_client.dial(
+        g.net,
+        g.addr,
+        "localhost",
+        g.clock,
+        req,
+        std.clock.deadline_after_ms(host.mono_ns(g.clock), 30000u64),
+    ))
+    result.unwrap(std.http_client.finish_request(mut call, 2u64))
+    let mut body: Bytes = list.with_capacity(2u64)
+    assert(result.unwrap(std.http_client.read(mut call, mut body)) == 1 && body == b"a")
+    result.unwrap(channel.send(g.started, (trigger_attempt(ctx), g.mint_free)))
+    if let Error(_) = std.http_client.read(mut call, mut body) {
+        return Ok(0u64)
+    }
+    assert(body == b"ab")
+    Ok(arg)
+}
+
+fn stream_trigger_place(
+    mut reg: Registry[StreamTriggerGrant, TriggerLawTables],
+) -> Result[(), RegisterError] {
+    granted_attempt(mut reg, code.describe(stream_trigger_body), 1048576u64, DEFAULT_STEPS)
+}
+
+@test
+fn cancel_in_flight_http_trigger(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let (take acceptor, addr) = result.unwrap(host.listen(n, std.net.localhost(0u16), 1u16))
+    let mut listener = take acceptor
+    let (
+        started,
+        arrivals,
+    ): (Sender[(triggers.Attempt, u64)], Receiver[(triggers.Attempt, u64)]) = channel.new(1)
+    let (returned, refunds): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(4)
+    let dir = triggers.law_directory(d)
+    let opening = store.writer_opening(Directory, 48u64 * 1048576u64, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, opening))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, trigger_law_schema))
+    let tables = clone(h.triggers)
+    let seed = StreamTriggerSeed(
+        net: n,
+        addr,
+        clock: c,
+        started: take started,
+        returned: take returned,
+    )
+    let grants = Grants(
+        attempt: Some(Mint(
+            seed: take seed,
+            mint: stream_trigger_mint,
+            mint_bytes: 65536,
+            mint_steps: DEFAULT_STEPS,
+        )),
+        call: None,
+        claim: None,
+        bind: None,
+    )
+    let running = start_grants(tasks, h, grant_start(take grants))
+    let target = result.unwrap(triggers.granted_attempt(code.describe(stream_trigger_body)))
+    let mut entries = triggers.empty_entries()
+    result.unwrap(triggers.allow(mut entries, target))
+    let allowed = store.copy_env(entries)
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4)
+    let reg = result.unwrap(placed(code.describe(stream_trigger_place), 1048576u64))
+    let (
+        take built,
+        take published,
+    ) = trigger_law_driving_head(
+        take db,
+        take h,
+        take reg,
+        c,
+        tasks,
+        take to,
+        take entries,
+        running,
+        trace_sink,
+    )
+    let mut hd = take built
+    let mut previous_room: Option[u64] = None
+    let mut cancelled: Option[triggers.Id] = None
+    for cancel in [true, false] {
+        let added = result
+            .unwrap(trigger_commit(store.run(
+            mut hd.db,
+            None,
+            (store.copy_env(tables), store.copy_env(allowed), store.copy_env(target)),
+            fn(mut tx, e) -> Result[triggers.Id, triggers.Error] {
+                triggers.write(mut tx, e.0, e.1, e.2, 7u64, AfterCommit)
+            },
+        )))
+        let id = added.value
+        result.unwrap(publish_trigger(mut hd, added.ticket))
+        assert(result.unwrap(advance_triggers(mut hd)))
+        let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+        let (take peer, _) = result.unwrap(host.accept(mut listener, until))
+        let (take input, take output) = net.split(take peer)
+        let mut reader = take input
+        let mut writer = take output
+        let mut request: Bytes = list.with_capacity(512)
+        while option.is_none(route_law_head_end(request)) {
+            let room = 512u64 - list.len(request)
+            assert(result.unwrap(host.recv_bounded(mut reader, mut request, room, until)) > 0)
+        }
+        http_law_write(mut writer, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na", until)
+        let (a, room) = result.unwrap(channel.receive_until(arrivals, until))
+        if let Some(before) = previous_room {
+            assert(room == before)
+        }
+        previous_room = Some(room)
+        assert(triggers.run_id(a) == id)
+        if let Ok(_) = channel.try_receive(refunds) {
+            fail("credit released during HTTP call")
+        }
+        if !cancel {
+            http_law_write(mut writer, b"b", until)
+            let TriggerDone(
+                done,
+                take reply,
+            ) = result.unwrap(channel.receive_until(inbox, until)) else {
+                fail("missing completion")
+            }
+            result.unwrap(trigger_done(mut hd, done, take reply, false))
+        }
+        let version = store.version(store.snapshot(hd.db))
+        let marked = store.run(
+            mut hd.db,
+            None,
+            (store.copy_env(tables), id),
+            fn(mut tx, e) -> Result[(), triggers.Error] {
+                triggers.request_cancel(mut tx, e.0, e.1)
+            },
+        )
+        if cancel {
+            cancelled = Some(id)
+            let commit = result.unwrap(trigger_commit(take marked))
+            result.unwrap(publish_trigger(mut hd, commit.ticket))
+            assert(result.unwrap(advance_triggers(mut hd)))
+            if let Some(Cancelled) = trigger_law_outcome(hd, id) {} else {
+                fail("missing Cancelled")
+            }
+            let settled = store.version(store.snapshot(hd.db))
+            assert(settled == version + 2)
+            result.unwrap(trigger_done(mut hd, a, Some(Returned(b"late")), false))
+            assert(store.version(store.snapshot(hd.db)) == settled)
+        } else {
+            if let Ok(Aborted(store.Undone(value: StaleAttempt, ..))) = marked {} else {
+                fail("late cancel committed")
+            }
+            assert(store.version(store.snapshot(hd.db)) == version)
+            let Some(Returned(raw)) = trigger_law_outcome(hd, id) else {
+                fail("lost completed outcome")
+            }
+            assert(result.unwrap(std.codec.decode(std.codec.of_u64(), raw)) == 7u64)
+        }
+        let mut tail: Bytes = list.with_capacity(1)
+        assert(result.unwrap(host.recv_bounded(mut reader, mut tail, 1, until)) == 0)
+        let Ok(CallReleased(refund)) = channel.try_receive(refunds) else {
+            fail("missing call credit")
+        }
+        assert(
+            refund.epoch == id.version
+                && refund.sequence == id.index
+                && refund.byte_count == 64
+                && refund.reply_max == 32,
+        )
+        if let Ok(_) = channel.try_receive(refunds) {
+            fail("duplicate call credit")
+        }
+        assert(!result.unwrap(advance_triggers(mut hd)))
+        drain_published(published)
+    }
+    let Head(db: take kept, trigger_drive: take drive, ..) = take hd
+    let _ = stop_triggers(option.unwrap(take drive))
+    stop_grants(Some(take running))
+    result.unwrap(store.close(take kept))
+
+    // Lose the cancel acknowledgement and retry it against the reopened writer.
+    let mut reopened = result.unwrap(store.open(tasks, dir, c, r, opening))
+    let handles = result.unwrap(store.bind_declaration(mut reopened, Open, trigger_law_schema))
+    let id = option.unwrap(cancelled)
+    let before = store.version(store.snapshot(reopened))
+    let retry = store.run(
+        mut reopened,
+        None,
+        (store.copy_env(handles.triggers), id),
+        fn(mut tx, e) -> Result[(), triggers.Error] {
+            triggers.request_cancel(mut tx, e.0, e.1)
+        },
+    )
+    if let Ok(Aborted(store.Undone(value: StaleAttempt, ..))) = retry {} else {
+        fail("cancel retried after reopen")
+    }
+    let snap = store.snapshot(reopened)
+    let rd = result.unwrap(store.reader(reopened))
+    assert(store.version(snap) == before)
+    if let Some(
+        Cancelled,
+    ) = result.unwrap(triggers.outcome(rd, snap, handles.triggers, id)) {} else {
+        fail("lost durable cancellation")
+    }
+    assert(option.is_none(result.unwrap(triggers.pending_at(rd, snap, handles.triggers, id))))
+    result.unwrap(store.close(take reopened))
+    Ok(())
+}
