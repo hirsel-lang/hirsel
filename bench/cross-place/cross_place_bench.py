@@ -393,8 +393,9 @@ def check_deployed_links(kit, output, cases, disk_root, *, gate_writes):
 
 
 def check_links(kit, output, cases, disk_root):
-    # A crash must reopen its real Directory. The private journal filesystem is
-    # only part of the cases that need to hold a write across the release fence.
+    # The crash runs on its own deployment. The drain ends its holder by SIGTERM, an end the
+    # host did not order, so a crash of the same birth is its second unsuccessful end: the
+    # host waits host.restart.backoff_first, and until then a link open is refused Gone.
     held = {"held-release", "drain"}
     output.mkdir()
     errors = []
