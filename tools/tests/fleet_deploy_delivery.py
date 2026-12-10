@@ -355,6 +355,8 @@ class SeatHandler(ObjectHandler):
             return False
         if self.role == "control":
             return key.startswith("fleet/control/")
+        if key.startswith("fleet/packs/"):
+            return self.role == "expiry"
         return self.role in ("expiry", "seat-founder") and key.startswith(("fleet/place/", "fleet/code/"))
 
     def multipart(self):

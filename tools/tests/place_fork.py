@@ -14,7 +14,6 @@ import re
 import struct
 import sys
 import tempfile
-import time
 
 from deploy_e2e_golden_manifest import SECRET_NAME, render_stack_manifest
 from deploy_e2e_golden_path import (
@@ -149,7 +148,6 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
                 ("hub", ("status", "--group", "hub", "--json")),
                 ("sidecar", ("status", "--group", "sidecar", "--json")),
                 ("host", ("host", "show", "--json")),
-                ("hub logs", ("logs", "--group", "hub", "--json")),
                 *((f"op {root['operation']}", ("op", "get", root["operation"], "--json"))
                   for root in submitted["result"]["roots"]),
             ]:
@@ -157,6 +155,15 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
                     parts.append(f"{label}: {json.dumps(run_json(hirsel, env, *cmd))}")
                 except Exception as exc:
                     parts.append(f"{label}: <{exc}>")
+            try:
+                logs, _ = run_cli(hirsel, env, "logs", "--group", "hub", "--json")
+                parts.append("hub logs:\n" + "\n".join(logs.splitlines()[-8:]))
+            except AssertionError as exc:
+                parts.append(f"hub logs: <{exc}>")
+            if bucket is not None:
+                parts.append(f"simulator denials: {bucket.denied[-12:]}")
+                place_replies = [row for row in bucket.writer_responses if "/place/" in row[1]]
+                parts.append(f"simulator Place replies: {place_replies[-12:]}")
             log = work / "launcher.log"
             if log.is_file():
                 parts.append(f"launcher.log:\n{log.read_text(errors='replace')[-4000:]}")
@@ -212,48 +219,43 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
         assert [row["key"] for row in http_json(f"{http}/children")] == ["source"]
         args = {"Key": "dest", "Parent": "source"}
 
-        def fork_stages(started_ms):
-            stages = {}
-            tables = ("fork_jobs", "bucket_fork_sources", "bucket_founders", "fork_numbers", "bucket_fork_readers")
-            for table in tables:
-                try:
-                    rows = run_json(hirsel, env, "store", "rows", state / "catalog", "platform." + table,
-                                    "--limit", "4", "--json")["result"]["rows"]
-                    stages[table] = [{k: v for k, v in row.get("value", {}).items()
-                                      if k in ("destination", "holder", "issued", "refusal", "place", "busy")}
-                                     for row in rows]
-                except AssertionError as exc:
-                    stages[table] = str(exc)[-400:]
-            # A definitive refusal retires the attempt. Inspect source rows around the
-            # original handoff as well as the current head.
-            if is_bucket:
-                history = {}
-                for elapsed_ms in (50, 200, 500, 1000, 3000):
-                    try:
-                        rows = run_json(hirsel, env, "store", "rows", state / "catalog",
-                                        "platform.bucket_fork_sources", "--at", f"at:0,{started_ms + elapsed_ms}",
-                                        "--limit", "4", "--json")["result"]["rows"]
-                        history[elapsed_ms] = [{k: v for k, v in row.get("value", {}).items()
-                                                if k in ("destination", "holder", "issued", "refusal")}
-                                               for row in rows]
-                    except AssertionError as exc:
-                        history[elapsed_ms] = str(exc)[-400:]
-                stages["bucket_fork_sources_ms"] = history
-            return stages
+        observations = []
 
-        started_ms = time.time_ns() // 1_000_000
+        def fork_rows(table):
+            try:
+                rows = run_json(hirsel, env, "store", "rows", state / "catalog", "platform." + table,
+                                "--limit", "4", "--json")["result"]["rows"]
+                fields = ("destination", "holder", "issued", "refusal", "place", "busy")
+                return [{key: value for key, value in row["value"].items() if key in fields} for row in rows]
+            except (AssertionError, AttributeError, KeyError, TypeError) as exc:
+                return str(exc)[-400:]
+
+        def observe_fork_source():
+            if is_bucket:
+                row = fork_rows("bucket_fork_sources")
+                if row and row not in observations:
+                    observations.append(row)
+
+        def fork_stages():
+            tables = ("fork_jobs", "bucket_fork_sources", "bucket_founders", "fork_numbers", "bucket_fork_readers")
+            return {**{table: fork_rows(table) for table in tables}, "source_observations": observations}
+
         if recorded:
             blobs_dir = state / "bucket/blobs"
             blobs_before = set(blobs_dir.rglob("*")) if blobs_dir.is_dir() else set()
+
             def terminal_fork_result():
                 reply = route("fork", **args)
-                return None if reply == {"status": "busy"} else reply
+                if reply == {"status": "busy"}:
+                    observe_fork_source()
+                    return None
+                return reply
 
             try:
                 result = until("recorded fork returned only Busy", terminal_fork_result)
                 assert result == {"refused": UNSUPPORTED_REFUSAL_HEX}, result
             except AssertionError as err:
-                raise AssertionError(f"{err}; Catalog rows: {fork_stages(started_ms)}") from err
+                raise AssertionError(f"{err}; Catalog rows: {fork_stages()}") from err
             assert [row["key"] for row in http_json(f"{http}/children")] == ["source"]
             if (state / "forks").is_dir():
                 assert not any((state / "forks").glob("bucket-*"))
@@ -268,11 +270,14 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
         if result.get("status") == "busy":
             # The caller leaves after the first handoff. Only a read-only list
             # observes publication. A second ensure must recognize that birth.
+            def published():
+                observe_fork_source()
+                return any(row["key"] == "dest" for row in http_json(f"{http}/children"))
+
             try:
-                until("fork remained pending after the caller left",
-                      lambda: any(row["key"] == "dest" for row in http_json(f"{http}/children")))
+                until("fork remained pending after the caller left", published)
             except AssertionError as err:
-                raise AssertionError(f"{err}; Catalog rows: {fork_stages(started_ms)}") from err
+                raise AssertionError(f"{err}; Catalog rows: {fork_stages()}") from err
             result = route("fork", **args)
             assert result.get("status") == "exists", result
         else:
