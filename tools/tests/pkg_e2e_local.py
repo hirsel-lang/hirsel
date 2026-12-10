@@ -52,7 +52,6 @@ from pathlib import Path
 import platform
 import re
 import selectors
-import shutil
 import signal
 import socket
 import subprocess
@@ -553,25 +552,47 @@ def stop(boot, registry, deadline):
     print("ok stop", flush=True)
 
 
+def install_minimum(release, work):
+    """Admit the real signed catalog record and host archive once for the publishing clients."""
+    tag, = (release / "tags").glob("*.json")
+    setup = [release / "launcher", "toolchain", "setup"]
+    env = dict(os.environ, HIRSEL_HOME=str(work / "toolchains"), TMPDIR=str(work))
+    resolved = subprocess.run([*setup, "resolve", "--version", tag.stem, "--catalog", release, "--json"],
+                              cwd=work, env=env, check=True, stdout=subprocess.PIPE, timeout=STEP_SECONDS)
+    record = json.loads(resolved.stdout)["result"]["record_sha256"]
+    subprocess.run([*setup, "install", "--offline", "--record", record, "--archive", release / "archive.tar.gz"],
+                   cwd=work, env=env, check=True, timeout=STEP_SECONDS)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--hirsel", type=Path, default=os.environ.get("HIRSEL_TOOLCHAIN_BUNDLE") and
                         Path(os.environ["HIRSEL_TOOLCHAIN_BUNDLE"]) / "hirsel")
     parser.add_argument("--registry", type=Path, default=os.environ.get("HIRSEL_REGISTRY_BOOT"),
                         help="the unpacked local-boot tarball (//tools/buck2:registry-local-boot)")
+    parser.add_argument("--minimum", type=Path, default=os.environ.get("HIRSEL_PKG_E2E_MINIMUM"),
+                        help="signed minimum compiler fixture (//tools/buck2:pkg-e2e-minimum)")
     args = parser.parse_args()
     if not args.hirsel or not args.registry:
         parser.error("pass --hirsel and --registry, or set HIRSEL_TOOLCHAIN_BUNDLE and HIRSEL_REGISTRY_BOOT")
     # The release ships linux-x86_64 only; any other host is a red, never a silent pass.
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         sys.exit(f"pkg-e2e-local: the registry local-boot tarball is linux-x86_64 only, not {platform.system()} {platform.machine()}")
-    hirsel = args.hirsel.resolve()
-    work = Path(tempfile.mkdtemp(prefix="pkg-e2e-"))
+    # The admitted compiler and its retained archive need disk-backed scratch.
+    with tempfile.TemporaryDirectory(prefix="pkg-e2e-", dir=os.environ.get("XDG_CACHE_HOME")) as directory:
+        work = Path(directory)
+        if args.minimum:
+            install_minimum(args.minimum.resolve(), work)
+            os.environ["HIRSEL_HOME"] = str(work / "toolchains")
+        run_registry(args.hirsel.resolve(), args.registry.resolve(), work)
+
+
+def run_registry(hirsel, registry_boot, work):
     boot_tmp = work / "boot"
     boot_tmp.mkdir()
     # A minimal environment: nothing of the test's (HIRSEL_LAUNCH_COMPILER above all) reaches the
     # registry, which keeps its state and scratch in a directory of its own.
-    boot = subprocess.Popen([args.registry.resolve() / "boot"], cwd=boot_tmp, start_new_session=True,
+    boot = subprocess.Popen([registry_boot / "boot"], cwd=boot_tmp, start_new_session=True,
                             env={"PATH": os.defpath, "HOME": str(boot_tmp), "TMPDIR": str(boot_tmp), "LC_ALL": "C"},
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=(work / "boot.log").open("wb"))
     try:
@@ -588,8 +609,6 @@ def main():
             boot.wait()
         sys.stderr.write((work / "boot.log").read_text(errors="replace")[-8000:])
         raise
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
     print("pkg-e2e-local: pass", flush=True)
 
 

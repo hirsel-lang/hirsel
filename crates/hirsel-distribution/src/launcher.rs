@@ -284,12 +284,12 @@ pub fn with_tagged_compiler_at<T>(
 ) -> Result<T> {
     let home = home(executable)?;
     let state = state(&home)?;
-    let resolve = |selection: catalog::Selection<'_>| match catalog::resolve(
+    let resolve = |selection: catalog::Selection<'_>, cached_only| match catalog::resolve(
         &home,
         executable,
         selection,
         authority,
-        false,
+        cached_only,
         state.as_ref(),
         &[],
     ) {
@@ -301,11 +301,18 @@ pub fn with_tagged_compiler_at<T>(
     let (major, minor, patch) = core;
     let name = format!("{major}.{minor}.{patch}");
     let mut release = None;
-    for suffix in ["", "-pre"] {
-        let tag = crate::Channel::Exact(format!("v{name}{suffix}").parse()?);
-        release = resolve(catalog::Selection::Bootstrap(&tag))?;
-        if release.is_some() {
-            break;
+    let tags = [
+        crate::Channel::Exact(format!("v{name}").parse()?),
+        crate::Channel::Exact(format!("v{name}-pre").parse()?),
+    ];
+    // One core has at most one signed tag. Try both cached spellings before
+    // contacting the catalog for a spelling that may never have existed.
+    'discovery: for cached_only in [true, false] {
+        for tag in &tags {
+            release = resolve(catalog::Selection::Bootstrap(tag), cached_only)?;
+            if release.is_some() {
+                break 'discovery;
+            }
         }
     }
     let has_core = |tag: &Tag| {
@@ -313,11 +320,11 @@ pub fn with_tagged_compiler_at<T>(
         (version.major, version.minor, version.patch) == (major.into(), minor.into(), patch.into())
     };
     if release.is_none()
-        && let Some(latest) = resolve(catalog::Selection::Inspect(&crate::Channel::Latest))?
+        && let Some(latest) = resolve(catalog::Selection::Inspect(&crate::Channel::Latest), false)?
         && has_core(&latest.tag)
     {
         let tag = crate::Channel::Exact(latest.tag);
-        release = resolve(catalog::Selection::Bootstrap(&tag))?;
+        release = resolve(catalog::Selection::Bootstrap(&tag), false)?;
     }
     let release = release.ok_or_else(|| {
         Failure::new(
