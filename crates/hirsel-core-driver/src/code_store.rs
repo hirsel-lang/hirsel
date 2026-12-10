@@ -40,10 +40,12 @@ pub(crate) fn release_resident_packs() {
 pub const PUBLISH_RECIPE_STAGE: &str = "HIRSEL_PUBLISH_RECIPE_STAGE";
 
 /// A Hub template's receipt directory: the launcher writes the public publish body to
-/// `PUBLISH_BODY` there, and the compiler writes the build's `RootEvidence` to
+/// `PUBLISH_BODY` and the class's exact package roots to `PUBLISH_APPROVALS`.
+/// The compiler writes the build's `RootEvidence` to
 /// `PUBLISH_RECEIPT` (launch.md "Published source").
 pub const PUBLISH_EVIDENCE: &str = "HIRSEL_PUBLISH_EVIDENCE";
 pub const PUBLISH_BODY: &str = "body";
+pub const PUBLISH_APPROVALS: &str = "approvals";
 pub const PUBLISH_RECEIPT: &str = "evidence";
 
 pub use hirsel_code_admission::ObjectKind;

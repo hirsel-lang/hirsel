@@ -5,7 +5,9 @@
 //! `vendor/packages/<2 hex>/<62 hex>`, or the admission ends before any store is consulted.
 use super::super::session::{Approvals, Failure};
 use super::{Admission, Tree, open_publish::Hub};
-use hirsel_core_driver::code_store::{PUBLISH_BODY, PUBLISH_EVIDENCE, PUBLISH_RECEIPT};
+use hirsel_core_driver::code_store::{
+    PUBLISH_APPROVALS, PUBLISH_BODY, PUBLISH_EVIDENCE, PUBLISH_RECEIPT,
+};
 use hirsel_core_ids::ContentHash;
 use hirsel_pkg::package_content::Root;
 use hirsel_pkg::package_lock::{self, LockSource, RowKind};
@@ -148,11 +150,22 @@ fn seal(
             RowKind::Published {
                 source: LockSource::Git { .. },
                 ..
-            } => None,
+            } => {
+                if !approved.contains(&root.0) {
+                    return Err(Failure::Invalid(format!(
+                        "SuppliedPure GitSource for {id} {root} ({source}): Git pins require a verified fetch and class approval"
+                    )));
+                }
+                None
+            }
             RowKind::Published { version, .. } => match submission.supplies(id, root, version) {
                 Ok(true) => Some(vendored_bytes(&submission, root)),
                 Ok(false) => None,
-                Err(why) => return Err(Failure::Invalid(format!("{id} {root}: {why}"))),
+                Err(why) => {
+                    return Err(Failure::Invalid(format!(
+                        "SuppliedPure InvalidPackageBytes for {id} {root}: {why}"
+                    )));
+                }
             },
         };
         if let Some(bytes) = vendored {
@@ -163,8 +176,8 @@ fn seal(
         let refused = || {
             let hex = hirsel_core_ids::hex::encode(&root.0);
             Failure::Invalid(format!(
-                "{id} {root} ({source}) is not one of the group's package roots: submit its \
-                 bytes at vendor/packages/{}/{} or obtain approval",
+                "SuppliedPure MissingPackageBytes for {id} {root} ({source}): submit its \
+                 bytes at vendor/packages/{}/{} or obtain class approval",
                 &hex[..2],
                 &hex[2..]
             ))
@@ -183,6 +196,7 @@ fn seal(
         }
     }
     fs::write(receipt.join(PUBLISH_BODY), &body).map_err(|e| invalid(&e))?;
+    fs::write(receipt.join(PUBLISH_APPROVALS), approved.as_flattened()).map_err(|e| invalid(&e))?;
     Ok(Sealed {
         packages,
         receipt,
@@ -251,14 +265,21 @@ impl Sealed {
             .check_inputs(&expected, submission.lock())
             .map_err(|e| invalid(&e))?;
         for row in &evidence.rows {
-            let allowed = match row.usage {
-                PinUse::SuppliedPure => self.supplied.contains(&(row.id.clone(), row.root)),
-                PinUse::NeedsApproval => self.approved.contains(&row.root.0),
+            let reason = match row.usage {
+                PinUse::SuppliedPure if !self.supplied.contains(&(row.id.clone(), row.root)) => {
+                    Some((
+                        "ReceiptSource",
+                        "the sealed view did not take this pin from the submission",
+                    ))
+                }
+                PinUse::NeedsApproval if !self.approved.contains(&row.root.0) => {
+                    Some(("ReceiptApproval", "this pin has no class approval"))
+                }
+                _ => None,
             };
-            if !allowed {
+            if let Some((condition, detail)) = reason {
                 return Err(Failure::Invalid(format!(
-                    "{} {} is not one of the group's package roots, and this build does not \
-                     prove it a self-supplied zero-authority library",
+                    "SuppliedPure {condition} for {} {}: {detail}",
                     row.id, row.root
                 )));
             }

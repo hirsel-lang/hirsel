@@ -3301,7 +3301,9 @@ operator changes a class line, the deploy holds for approval before admitting co
 pub opaque type Template: codec + key + send
 pub type Tree: codec + send { package: String, grants: List[String], files: List[TreeFile], assets: Option[AssetSet] = None }
 pub type TreeFile: codec + send { path: String, content: Bytes }
-pub type Published: codec + send { template: Template, describe: Bytes }
+pub type PinUse: codec + send = NeedsApproval | SuppliedPure
+pub type PinRow: codec + send { id: String, root: Inline[u8, 32], usage: PinUse }
+pub type Published: codec + send { template: Template, describe: Bytes, pins: List[PinRow] }
 pub type PublishRefused: codec + send = Uncompiled(String) | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
 pub type Moved: codec + send = Moved | Current
 pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable
@@ -3368,7 +3370,9 @@ computed, a refusal at any step records nothing, and nothing holds for a person:
    `NeedsApproval` root is one of the class's roots.
 2. **The build.** The launcher builds the source. When the package declares Program
    grants, it builds the recipe with those declarations. Otherwise it uses the tree's
-   grant arguments. A refused check answers `Error(Uncompiled(report))`.
+   grant arguments. A refused check answers `Error(Uncompiled(report))`. When an unapproved
+   pin fails the `SuppliedPure` check, the report names its package and root, the production
+   or gate variant, and the member or definition and condition that failed.
 3. **The law gate** uses its test grant allowance. A test granted more than the gate
    allows answers `Error(Denied(text))` and runs no test. A red gate answers
    `Error(Red(rows))`. A lost gate answers `Error(Unavailable)`.
@@ -3388,8 +3392,10 @@ computed, a refusal at any step records nothing, and nothing holds for a person:
    `Green(tree, H, toolchain)` and its file generation. The same commit charges recipe bytes, image bytes and logical file bytes
    to the Hub's tenant, or answers `Error(Full(TenantBytes(n)))`.
 
-`publish` answers `Ok(Published(template, describe))`, with the describe answer's codec
-bytes ("Describe launch"). An asset-only change can reuse the checked backend. The Catalog rechecks the class line, binding approvals, toolchain and tenant quota at commit. A
+`publish` answers `Ok(Published(template, describe, pins))`, with the describe answer's codec
+bytes ("Describe launch") and the checked usage for each exact package pin in the submission's
+lock, in receipt order. An asset-only change can reuse the checked backend. The Catalog rechecks
+the class line, binding approvals, toolchain and tenant quota at commit. A
 tree whose template the class already holds answers from the class row and compiles
 nothing. Concurrent calls for one tree share one admission.
 

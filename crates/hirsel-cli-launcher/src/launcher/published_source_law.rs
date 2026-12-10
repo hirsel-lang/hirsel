@@ -11,7 +11,7 @@ use hirsel_pkg::root_evidence::PinRow;
 const ID: &str = "fixture.test/json@1";
 
 /// An empty library `fixture.test/json@1` version 1.0.0, as its root and encoded bytes.
-fn library() -> (Root, Vec<u8>) {
+fn library(source: &'static str) -> (Root, Vec<u8>) {
     let content = Content {
         comptime: Default::default(),
         id: Id {
@@ -30,7 +30,7 @@ fn library() -> (Root, Vec<u8>) {
             "json.hirsel".into(),
             Source {
                 module: vec!["json".into()],
-                bytes: b"pub const one: u64 = 1u64\n".as_slice().into(),
+                bytes: source.as_bytes().into(),
             },
         )]
         .into(),
@@ -98,7 +98,7 @@ fn holds(store: &Path, root: Root) -> bool {
 /// are read without approval from an empty shared store.
 #[test]
 fn sealed_view_discloses_no_other_groups_roots() {
-    let (root, bytes) = library();
+    let (root, bytes) = library("pub const one: u64 = 1u64\n");
     let dir = tempfile::tempdir().unwrap();
     let host = dir.path().join("host");
     let scratch = |name: &str| {
@@ -109,7 +109,9 @@ fn sealed_view_discloses_no_other_groups_roots() {
     let pinned = tree(root, None);
     let cold = seal(&pinned, &[], &host, &scratch("cold")).err();
     assert!(
-        matches!(&cold, Some(Failure::Invalid(text)) if text.contains(ID)),
+        matches!(&cold, Some(Failure::Invalid(text)) if text.starts_with(
+            &format!("SuppliedPure MissingPackageBytes for {ID} {root} ")
+        )),
         "{cold:?}"
     );
     let other = PackageStore::new(Some(host.clone())).unwrap();
@@ -140,10 +142,186 @@ fn sealed_view_discloses_no_other_groups_roots() {
     assert!(submitted.supplied.contains(&(ID.to_string(), root)));
     let mut forged = bytes.clone();
     forged.push(0);
-    assert!(
-        seal(&tree(root, Some(&forged)), &[], &empty, &scratch("forged")).is_err(),
-        "bytes that are not the pinned root were supplied"
+    assert_eq!(
+        seal(&tree(root, Some(&forged)), &[], &empty, &scratch("forged")).err(),
+        Some(Failure::Invalid(format!(
+            "SuppliedPure InvalidPackageBytes for {ID} {root}: submitted bytes do not match {root}"
+        )))
     );
+    let mut git = tree(root, Some(&bytes));
+    git.files[1].1 = String::from_utf8(git.files[1].1.clone())
+        .unwrap()
+        .replace(
+            r#"Archive("vendor/json.hpkg")"#,
+            r#"Git(url: "https://fixture.test/json", rev: "0123456789abcdef0123456789abcdef01234567")"#,
+        )
+        .into_bytes();
+    assert!(
+        matches!(seal(&git, &[], &host, &scratch("git")), Err(Failure::Invalid(text))
+            if text.starts_with(&format!("SuppliedPure GitSource for {ID} {root} "))
+                && text.ends_with("Git pins require a verified fetch and class approval"))
+    );
+}
+
+#[test]
+fn publication_receipt_requires_pin_provenance_and_approval() {
+    let (root, bytes) = library("pub const one: u64 = 1u64\n");
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path().join("host");
+    PackageStore::new(Some(host.clone()))
+        .unwrap()
+        .install_entry(root, &bytes)
+        .unwrap();
+    let view = |name, vendored, approved: &[[u8; 32]]| {
+        let scratch = dir.path().join(name);
+        fs::create_dir(&scratch).unwrap();
+        seal(&tree(root, vendored), approved, &host, &scratch).unwrap()
+    };
+    let approved = view("approved", None, &[root.0]);
+    let supplied = view("supplied", Some(&bytes), &[]);
+    let recipe = ContentHash([0x45; 32]);
+    let toolchain = b"fixture compiler";
+    for (view, correct, wrong, condition) in [
+        (
+            &approved,
+            PinUse::NeedsApproval,
+            PinUse::SuppliedPure,
+            "ReceiptSource",
+        ),
+        (
+            &supplied,
+            PinUse::SuppliedPure,
+            PinUse::NeedsApproval,
+            "ReceiptApproval",
+        ),
+    ] {
+        let submission = Submission::parse(&view.body).unwrap();
+        let mut evidence = RootEvidence {
+            inputs: Inputs {
+                tree: submission.tree(),
+                lock: Sha256::digest(submission.lock()).into(),
+                graph: [0; 32],
+                recipe: recipe.0,
+                toolchain: Sha256::digest(toolchain).into(),
+            },
+            rows: vec![PinRow {
+                id: ID.into(),
+                root,
+                usage: correct,
+            }],
+        };
+        let receipt = view.receipt.join(PUBLISH_RECEIPT);
+        fs::write(&receipt, evidence.encode().unwrap()).unwrap();
+        assert_eq!(view.evidence(recipe, toolchain), Ok(evidence.clone()));
+        evidence.rows[0].usage = wrong;
+        fs::write(&receipt, evidence.encode().unwrap()).unwrap();
+        assert!(
+            matches!(view.evidence(recipe, toolchain), Err(Failure::Invalid(text)) if text.starts_with(
+                &format!("SuppliedPure {condition} for {ID} {root}: ")
+            ))
+        );
+    }
+}
+
+#[test]
+fn publication_cli_names_the_refused_pin_and_boundary() {
+    use super::super::super::stores::Stores;
+    use super::super::compiler_at;
+    use hirsel_pkg_registry::{package_resolve::Resolution, package_sources::PackageSources};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap())
+        .canonicalize()
+        .unwrap();
+    let identity = hirsel_compiler_id::IDENTITY;
+    let stores = Stores::open(identity, dir.path(), Duration::from_secs(86400)).unwrap();
+    let ad = Admission::open(
+        identity,
+        dir.path(),
+        stores.records(),
+        super::super::super::limits(),
+        64 << 20,
+        Default::default(),
+    )
+    .unwrap()
+    .compile_with(compiler_at(compiler));
+    for (name, library_source, allowance, condition, member, detail) in [
+        (
+            "mutable",
+            "pub fn replace(mut x: u64) -> () { x = 7u64 }\n",
+            "",
+            "FunctionBoundary",
+            "fixture.test/json@1/json/replace",
+            "parameter x has unsupported mode Mut",
+        ),
+        (
+            "callback",
+            "pub fn call(f: fn(u64) -> u64, x: u64) -> u64 { f(x) }\n",
+            "",
+            "FunctionBoundary",
+            "fixture.test/json@1/json/call",
+            "parameter f requires owned inert codec data",
+        ),
+        (
+            "type",
+            "pub type Value { value: u64 }\n",
+            "",
+            "TypeBoundary",
+            "fixture.test/json@1/json/Value",
+            "public type does not declare codec",
+        ),
+        (
+            "allowance",
+            "pub const one: u64 = 1u64\n",
+            "Clock",
+            "DependencyAuthority",
+            ID,
+            "dependencies.json from local/app@1 allows Clock",
+        ),
+    ] {
+        let (root, bytes) = library(library_source);
+        let mut tree = tree(root, Some(&bytes));
+        let manifest = format!(
+            r#"pkg_v1.Package(name:"local/app",version:"1.0.0",min_hirsel:"0.5.0",charge:ChargeV1,sources:[("main.hirsel","main")],dependencies:[("json",Published(package:"fixture.test/json",major:1,root:"{root}",locator:Store,authority:[{allowance}]))])"#
+        );
+        let main = b"pub fn main() -> Result[(), ()] { Ok(()) }\n";
+        tree.files[0].1 = manifest.as_bytes().to_vec();
+        tree.files.push(("main.hirsel".into(), main.to_vec()));
+
+        let source = dir.path().join(name);
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("hirsel.hcfg"), manifest).unwrap();
+        fs::write(source.join("main.hirsel"), main).unwrap();
+        let packages = PackageSources::new(Some(dir.path().join("fixture-packages"))).unwrap();
+        packages.cache.install_entry(root, &bytes).unwrap();
+        let workspace =
+            hirsel_pkg::package_workspace::Workspace::discover_standalone(&source).unwrap();
+        let resolution = Resolution::resolve(workspace, packages, true).unwrap();
+        tree.files[1].1 =
+            package_lock::encode(&hirsel_pkg_registry::package_lock::make_rows(&resolution))
+                .into_bytes();
+        let refused = super::super::publish(
+            &ad,
+            &tree,
+            Some(1 << 20),
+            None,
+            &Approvals::default(),
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(300),
+        )
+        .unwrap()
+        .err();
+        let expected =
+            format!("SuppliedPure {condition} for {ID} {root} (production, {member}): {detail}");
+        assert!(
+            matches!(&refused, Some(Failure::Uncompiled(text)) if text.contains(&expected)),
+            "{name}: expected {expected:?}, got {refused:?}"
+        );
+        assert!(!holds(&dir.path().join("packages"), root));
+    }
 }
 
 /// Event 26 is the attempt, recipe root and summary of the first `Admitted` session vector,

@@ -169,13 +169,13 @@ fn publication_library_evidence_uses_checked_bodies_and_submitted_source_on_cach
     files.insert("hirsel.lock".into(), lock.into_bytes());
     let body = submission(&files);
     let tree = Submission::parse(&body).unwrap();
-    let id = resolved.workspace.selected().unwrap();
+    let selected = resolved.workspace.selected().unwrap();
     let check = |tests| {
         Driver::new(hirsel_compiler_id::IDENTITY)
             .check_publication_variant(
                 &tree,
                 &resolved,
-                id,
+                selected,
                 tests,
                 &scratch.path().join("bodies"),
                 &mut Meter::new(false),
@@ -183,12 +183,118 @@ fn publication_library_evidence_uses_checked_bodies_and_submitted_source_on_cach
             .unwrap()
     };
     let cold = check(false);
-    assert_eq!(cold.pins, expected);
     assert!(!cold.product.rechecked.is_empty());
-    let warm = check(true);
-    assert_eq!(warm.pins, expected);
+    let mut warm = check(true);
+    assert_eq!(cold.pins, warm.pins);
     assert_eq!(cold.graph.digest().unwrap(), warm.graph.digest().unwrap());
     assert!(warm.product.rechecked.is_empty());
+
+    let key = |name| {
+        expected
+            .keys()
+            .find(|(id, _)| id == &format!("guest.test/{name}@1"))
+            .unwrap()
+    };
+    let proof = |name| cold.pins[key(name)].as_ref().unwrap_err();
+    for (name, condition, member, detail) in [
+        (
+            "absent",
+            Condition::UncheckedPackage,
+            "guest.test/absent@1",
+            "no checked library boundary for this exact pin",
+        ),
+        (
+            "foreign",
+            Condition::ForeignInput,
+            "guest.test/foreign@1",
+            "foreign module native",
+        ),
+        (
+            "host",
+            Condition::Source,
+            "guest.test/host@1",
+            "missing submitted package bytes",
+        ),
+        (
+            "lent",
+            Condition::FunctionBoundary,
+            "guest.test/lent@1/api/call",
+            "parameter f requires owned inert codec data",
+        ),
+        (
+            "write",
+            Condition::FunctionBoundary,
+            "guest.test/write@1/api/replace",
+            "parameter x has unsupported mode Mut",
+        ),
+    ] {
+        assert_eq!(proof(name), &Failure::new(condition, member, detail));
+    }
+    let allowed = proof("allowed");
+    assert_eq!(allowed.condition, Condition::DependencyAuthority);
+    assert_eq!(allowed.member, "guest.test/allowed@1");
+    assert_eq!(
+        allowed.detail,
+        "dependencies.allowed from local/app@1 allows Clock"
+    );
+
+    let approved: Vec<_> = expected
+        .iter()
+        .filter_map(|((_, root), usage)| (*usage == PinUse::NeedsApproval).then_some(root.0))
+        .collect();
+    let rows = cold.pin_rows(&warm, &approved).unwrap();
+    assert_eq!(
+        rows.into_iter()
+            .map(|row| ((row.id, row.root), row.usage))
+            .collect::<BTreeMap<_, _>>(),
+        expected
+    );
+    let error = cold.pin_rows(&warm, &[]).unwrap_err().to_string();
+    for name in ["absent", "foreign", "host", "lent", "write", "allowed"] {
+        let why = proof(name);
+        let (id, root) = key(name);
+        assert!(
+            error.lines().any(|line| line
+                == format!(
+                    "SuppliedPure {:?} for {id} {root} (production, {}): {}",
+                    why.condition, why.member, why.detail
+                )),
+            "{error}"
+        );
+    }
+
+    let (id, root) = key("pure");
+    warm.pins.remove(key("pure")).unwrap().unwrap();
+    assert_eq!(
+        cold.pin_rows(&warm, &approved).unwrap_err().to_string(),
+        format!(
+            "SuppliedPure MissingGatePin for {id} {root} (gate, {id}): exact pin is absent from the gate lock"
+        ),
+    );
+    warm.pins.insert(
+        key("pure").clone(),
+        Err(Failure::new(
+            Condition::FunctionBoundary,
+            "guest.test/pure@1/api/add",
+            "test function",
+        )),
+    );
+    assert_eq!(
+        cold.pin_rows(&warm, &approved).unwrap_err().to_string(),
+        format!(
+            "SuppliedPure FunctionBoundary for {id} {root} (gate, guest.test/pure@1/api/add): test function"
+        ),
+    );
+    warm.pins.insert(key("pure").clone(), Ok(()));
+    let extra_root = Root([0x33; 32]);
+    warm.pins
+        .insert(("guest.test/gate@1".into(), extra_root), Ok(()));
+    assert_eq!(
+        cold.pin_rows(&warm, &approved).unwrap_err().to_string(),
+        format!(
+            "SuppliedPure GateOnlyPin for guest.test/gate@1 {extra_root} (gate, guest.test/gate@1): exact pin is absent from the production lock"
+        ),
+    );
 
     // Reusing the resolution cannot attest different submitted source, even when
     // every library record and the submitted lock still match.
@@ -201,7 +307,7 @@ fn publication_library_evidence_uses_checked_bodies_and_submitted_source_on_cach
         .check_publication_variant(
             &Submission::parse(&changed).unwrap(),
             &resolved,
-            id,
+            selected,
             false,
             &scratch.path().join("bodies"),
             &mut Meter::new(false),

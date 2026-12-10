@@ -4,7 +4,9 @@
 //! alone, publishes the production recipe and writes the compiler's `RootEvidence` beside
 //! the public publish body it was given. No other build path issues a receipt.
 use super::packages::{self, PackageInput};
-use hirsel_core_driver::code_store::{CodeStore, PUBLISH_BODY, PUBLISH_EVIDENCE, PUBLISH_RECEIPT};
+use hirsel_core_driver::code_store::{
+    CodeStore, PUBLISH_APPROVALS, PUBLISH_BODY, PUBLISH_EVIDENCE, PUBLISH_RECEIPT,
+};
 use hirsel_core_driver::{Driver, Meter, NativeOptions};
 use hirsel_core_ids::ContentHash;
 use hirsel_pkg::root_evidence::Submission;
@@ -58,6 +60,11 @@ impl Request {
         let n_place = n_place.unwrap_or(crate::launch_settings::PLACE_DEFAULT_BYTES);
         let body = std::fs::read(self.dir.join(PUBLISH_BODY))?;
         let tree = Submission::parse(&body)?;
+        let approvals = std::fs::read(self.dir.join(PUBLISH_APPROVALS))?;
+        let (approved, remainder) = approvals.as_chunks::<32>();
+        if !remainder.is_empty() {
+            return Err("publication approval file has a partial package root".into());
+        }
         let workspace = || {
             packages::discover(directory, None, None)?
                 .ok_or_else(|| Box::<dyn Error>::from("publication source has no workspace"))
@@ -74,7 +81,8 @@ impl Request {
         let production =
             driver.check_publication_variant(&tree, &production, &selected, false, store, meter)?;
         let gate = driver.check_publication_variant(&tree, &gate, &selected, true, store, meter)?;
-        let (root, evidence) = production.publish(&gate, &tree, &options, code, n_place)?;
+        let (root, evidence) =
+            production.publish(&gate, &tree, &options, code, n_place, approved)?;
         std::fs::write(self.dir.join(PUBLISH_RECEIPT), evidence.encode()?)?;
         Ok(root)
     }

@@ -163,6 +163,10 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
     .unwrap();
     let build = |warm| {
         let r = resolve();
+        let approved: Vec<_> = hirsel_pkg_registry::package_lock::make_rows(&r)
+            .values()
+            .filter_map(|row| row.root().filter(|pin| *pin != root).map(|pin| pin.0))
+            .collect();
         let variant = |tests| {
             let v = Driver::new(identity)
                 .check_publication_variant(
@@ -188,6 +192,7 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
                 &options,
                 &CodeStore::new(dir.join("receipt-code")),
                 1 << 20,
+                &approved,
             )
             .unwrap();
         assert_eq!(receipt.inputs.recipe, published.0);

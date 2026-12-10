@@ -13,9 +13,12 @@ use std::{io, path::Path, sync::Arc};
 
 mod boundary;
 mod capture;
+mod purity;
+use purity::{Condition, Failure, Proof};
 #[cfg(test)]
 mod tests;
 pub(super) use boundary::proven as boundaries;
+pub(super) type PinProofs = BTreeMap<PackageId, Proof>;
 
 /// The same product that may now be published or tested, with the evidence from its
 /// declarations and bodies. A cached top-level verdict cannot construct this type.
@@ -25,7 +28,7 @@ pub struct Variant {
     tree: Hash,
     tests: bool,
     graph: Graph,
-    pins: BTreeMap<(String, Root), PinUse>,
+    pins: BTreeMap<(String, Root), Proof>,
 }
 
 impl Driver {
@@ -93,7 +96,7 @@ impl Driver {
         request.inputs.normalise(request.manifest.as_deref());
         let graph = capture::graph(tree, resolution, &request.inputs, &installed, tests)?;
         let inputs = request.inputs.clone();
-        let mut proven = BTreeSet::new();
+        let mut proven = PinProofs::new();
         let product = self
             .check_inner::<false>(
                 request,
@@ -137,19 +140,28 @@ impl Driver {
             .iter()
             .map(|pkg| (&pkg.package, pkg))
             .collect();
-        let executable: BTreeSet<_> = workspace
+        let executable: BTreeMap<_, _> = workspace
             .members
             .values()
-            .filter(|m| {
-                m.package.program.is_some()
-                    || !m.package.guest_archives.is_empty()
-                    || !m.package.compute_exports.is_empty()
-                    || !m.package.exports.is_empty()
-                    || !m.package.schemas.is_empty()
+            .filter_map(|m| {
+                let pkg = &m.package;
+                let feature = if pkg.program.is_some() {
+                    "program"
+                } else if !pkg.guest_archives.is_empty() {
+                    "guest archives"
+                } else if !pkg.compute_exports.is_empty() {
+                    "compute exports"
+                } else if !pkg.exports.is_empty() {
+                    "exports"
+                } else if !pkg.schemas.is_empty() {
+                    "schemas"
+                } else {
+                    return None;
+                };
+                Some((pkg.id.compiler_id(), feature))
             })
-            .map(|m| m.package.id.compiler_id())
             .collect();
-        let closure_checked = |root: &PackageId| {
+        let closure_checked = |root: &PackageId| -> Proof {
             let mut seen = BTreeSet::new();
             let mut todo = vec![root.clone()];
             while let Some(id) = todo.pop() {
@@ -157,65 +169,98 @@ impl Driver {
                     continue;
                 }
                 let Some(pkg) = checked.get(&id) else {
-                    return false;
+                    return Err(Failure::package(
+                        Condition::UncheckedPackage,
+                        &id,
+                        "package is outside the checked dependency closure",
+                    ));
                 };
                 // The bundled core/std have no dependency authority card. The
                 // graph binds their compiler-fixed identities, and any body
                 // actually reached across this boundary still needs proof.
-                if pkg.namespace.is_some()
-                    && (executable.contains(&id)
-                        || product
-                            .authority_facts()
-                            .get(&id)
-                            .is_none_or(Result::is_err))
-                {
-                    return false;
+                if pkg.namespace.is_some() {
+                    if let Some(feature) = executable.get(&id) {
+                        return Err(Failure::package(
+                            Condition::ExecutableMember,
+                            &id,
+                            format!("workspace member declares {feature}"),
+                        ));
+                    }
+                    match product.authority_facts().get(&id) {
+                        Some(Ok(_)) => (),
+                        Some(Err(why)) => {
+                            return Err(Failure::package(
+                                Condition::AuthorityFacts,
+                                &id,
+                                why.clone(),
+                            ));
+                        }
+                        None => {
+                            return Err(Failure::package(
+                                Condition::AuthorityFacts,
+                                &id,
+                                "missing checked dependency authority facts",
+                            ));
+                        }
+                    }
                 }
                 todo.extend(pkg.dependencies.iter().cloned());
             }
-            true
+            Ok(())
         };
         let mut pins = BTreeMap::new();
         for (id, row) in rows {
             let Some(root) = row.root() else { continue };
             let p = id.compiler_id();
-            let clean = product.authority_cards().get(&p).is_some_and(|c| {
-                c.reached.kinds == 0
-                    && c.reached.provided == 0
-                    && c.reached.unresolved.is_none()
-                    && c.reached.contained.is_empty()
-                    && c.reached.operations.is_empty()
-                    && c.exports.values().all(|e| {
-                        e.carried.takes | e.carried.returns == 0 && e.reached.unresolved.is_none()
-                    })
-            });
             let supplied = match &row.kind {
                 RowKind::Published {
                     source: LockSource::Git { .. },
                     ..
-                } => false,
+                } => Err("Git pins require a verified fetch"),
                 RowKind::Published { version, .. } => tree
                     .supplies(&id, root, version)
-                    .map_err(io::Error::other)?,
-                RowKind::Member { .. } => resolution.checked_member_root(&id) == Some(root),
-                RowKind::Toolchain => false,
+                    .map_err(|why| io::Error::other(format!("{id} {root}: {why}")))?
+                    .then_some(())
+                    .ok_or("missing submitted package bytes"),
+                RowKind::Member { .. } => (resolution.checked_member_root(&id) == Some(root))
+                    .then_some(())
+                    .ok_or("checked workspace member does not match the pinned root"),
+                RowKind::Toolchain => Err("toolchain package is installed"),
             };
-            let pure = supplied
-                && proven.contains(&p)
-                && closure_checked(&p)
-                && clean
-                && product
-                    .authority_facts()
-                    .get(&p)
-                    .is_some_and(|f| f.as_ref().is_ok_and(|w| w.is_empty()));
-            pins.insert(
-                (id.to_string(), root),
-                if pure {
-                    PinUse::SuppliedPure
-                } else {
-                    PinUse::NeedsApproval
-                },
-            );
+            let proof = supplied
+                .map_err(|why| Failure::package(Condition::Source, &p, why))
+                .and_then(|()| {
+                    proven.remove(&p).unwrap_or_else(|| {
+                        let why = if p == entry.0.package {
+                            "selected program cannot prove a library boundary"
+                        } else {
+                            "no checked library boundary for this exact pin"
+                        };
+                        Err(Failure::package(Condition::UncheckedPackage, &p, why))
+                    })
+                })
+                .and_then(|()| closure_checked(&p))
+                .and_then(|()| purity::authority(&p, product.authority_cards().get(&p)))
+                .and_then(|()| match product.authority_facts().get(&p) {
+                    Some(Ok(facts)) if facts.is_empty() => Ok(()),
+                    Some(Ok(facts)) => Err(Failure::package(
+                        Condition::AuthorityFacts,
+                        &p,
+                        format!(
+                            "reaches authority through {}",
+                            facts.values().next().expect("nonempty facts")
+                        ),
+                    )),
+                    Some(Err(why)) => {
+                        Err(Failure::package(Condition::AuthorityFacts, &p, why.clone()))
+                    }
+                    None => Err(Failure::package(
+                        Condition::AuthorityFacts,
+                        &p,
+                        "missing checked authority facts",
+                    )),
+                });
+            pins.insert((id.to_string(), root), proof);
         }
         Ok(Variant {
             product,
@@ -242,6 +287,7 @@ impl Variant {
         options: &NativeOptions,
         code: &crate::code_store::CodeStore,
         n_place: u64,
+        approved: &[[u8; 32]],
     ) -> io::Result<(ContentHash, RootEvidence)> {
         if self.tests
             || !gate.tests
@@ -263,11 +309,7 @@ impl Variant {
                 "a child template cannot request ChildCall",
             ));
         }
-        if gate.pins.keys().any(|key| !self.pins.contains_key(key)) {
-            return Err(io::Error::other(
-                "gate has an exact pin absent from root lock",
-            ));
-        }
+        let rows = self.pin_rows(gate, approved)?;
         let reached = self.product.reachable_recipe(&self.entry, options)?;
         let (root, recipe) = self
             .product
@@ -295,24 +337,73 @@ impl Variant {
             &self.product.compiler.0.0,
         )
         .map_err(io::Error::other)?;
-        let rows = self
-            .pins
-            .iter()
-            .map(|(key, usage)| PinRow {
-                id: key.0.clone(),
-                root: key.1,
-                usage: if *usage == PinUse::SuppliedPure && gate.pins.get(key) == Some(usage) {
-                    PinUse::SuppliedPure
-                } else {
-                    PinUse::NeedsApproval
-                },
-            })
-            .collect();
         let evidence = RootEvidence { inputs, rows };
         evidence
             .check_inputs(&evidence.inputs, tree.lock())
             .map_err(io::Error::other)?;
         evidence.encode().map_err(io::Error::other)?;
         Ok((root, evidence))
+    }
+    fn pin_rows(&self, gate: &Self, approved: &[[u8; 32]]) -> io::Result<Vec<PinRow>> {
+        use std::fmt::Write as _;
+        let mut failures = String::new();
+        let mut report = |key: &(String, Root), variant, why: &Failure| {
+            let Failure {
+                condition,
+                member,
+                detail,
+            } = why;
+            let (id, root) = key;
+            let _ = writeln!(
+                failures,
+                "SuppliedPure {condition:?} for {id} {root} ({variant}, {member}): {detail}"
+            );
+        };
+        for key in gate.pins.keys().filter(|key| !self.pins.contains_key(*key)) {
+            report(
+                key,
+                "gate",
+                &Failure::new(
+                    Condition::GateOnlyPin,
+                    &key.0,
+                    "exact pin is absent from the production lock",
+                ),
+            );
+        }
+        let mut rows = Vec::new();
+        for (key, proof) in &self.pins {
+            let gate_proof = gate.pins.get(key);
+            let usage = if proof.is_ok() && gate_proof.is_some_and(Result::is_ok) {
+                PinUse::SuppliedPure
+            } else if approved.contains(&key.1.0) {
+                PinUse::NeedsApproval
+            } else {
+                if let Err(why) = proof {
+                    report(key, "production", why);
+                } else {
+                    let missing = Failure::new(
+                        Condition::MissingGatePin,
+                        &key.0,
+                        "exact pin is absent from the gate lock",
+                    );
+                    match gate_proof {
+                        Some(Err(why)) => report(key, "gate", why),
+                        None => report(key, "gate", &missing),
+                        Some(Ok(())) => unreachable!("both proofs passed"),
+                    }
+                }
+                continue;
+            };
+            rows.push(PinRow {
+                id: key.0.clone(),
+                root: key.1,
+                usage,
+            });
+        }
+        if failures.is_empty() {
+            Ok(rows)
+        } else {
+            Err(io::Error::other(failures.trim_end().to_owned()))
+        }
     }
 }

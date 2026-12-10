@@ -260,7 +260,9 @@ pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied 
 pub opaque type Template: codec + key + send
 pub type Tree: codec + send { package: String, grants: List[String], files: List[TreeFile], assets: Option[AssetSet] = None }
 pub type TreeFile: codec + send { path: String, content: Bytes }
-pub type Published: codec + send { template: Template, describe: Bytes }
+pub type PinUse: codec + send = NeedsApproval | SuppliedPure
+pub type PinRow: codec + send { id: String, root: Inline[u8, 32], usage: PinUse }
+pub type Published: codec + send { template: Template, describe: Bytes, pins: List[PinRow] }
 pub type PublishRefused: codec + send = Uncompiled(String) | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
 pub type Moved: codec + send = Moved | Current
 pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable
