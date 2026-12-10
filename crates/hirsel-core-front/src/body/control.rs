@@ -115,7 +115,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         && let Ok(r @ Rep::Place(id)) = self.rep(ty)
                         && self.b.addresses[to.index()].ty == PlaceTy::Declared(id)
                     {
-                        self.install(to, r, v, pat);
+                        self.install_typed(to, ty, r, v, pat);
                         Some(to)
                     } else {
                         self.slot(ty, v, pat)
@@ -191,6 +191,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         false
     }
     /// A `let mut` slot holding `v`; its address is evaluated once, where it begins.
+    /// A view slot lends `v`'s bytes (`install_typed`): their owner keeps them.
     pub(super) fn slot(&mut self, ty: TyId, v: Option<ValueId>, n: NodeId) -> Option<AddressId> {
         let r = self.rep_at(ty, n)?;
         if !self.live() {
@@ -198,7 +199,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         let place = self.slot_place(ty, n)?;
         let address = self.new_slot(place, n);
-        self.install(address, r, v, n);
+        self.install_typed(address, ty, r, v, n);
         Some(address)
     }
     /// The place a slot of `ty` holds; a value carried as nothing has its type's row.

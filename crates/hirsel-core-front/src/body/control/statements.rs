@@ -184,7 +184,8 @@ impl Cx<'_, '_, '_> {
                         self.drop_at(address, at.ty, s);
                     }
                 }
-                self.install(address, r, v, s);
+                // A view place lends the new value's bytes; their owner keeps them.
+                self.install_typed(address, at.ty, r, v, s);
                 if at.place.len == 0 {
                     self.installed(q, s);
                 }

@@ -238,6 +238,29 @@ fn run(take tag: String) -> u64 {
     lower_and_check(source);
 }
 
+/// Bug (`core-driver-backend-native` `loop_anchor_lifetimes`, `specialize_unit input:
+/// f5: b2: a16: s0.0 is used where it may be dropped`): a `View[String]` local took
+/// its value as a move. `let mut v = view p.s` moved the String out of `p`, and each
+/// pass's `v = view p.s` moved it again. A view place lends the bytes; `p` keeps them.
+#[test]
+fn view_local_bound_and_reassigned_in_a_loop_lends_its_owner_bytes() {
+    let source = r#"
+type P {
+    s: String
+}
+
+fn part() -> u64 {
+    let p = P(s: "ab")
+    let mut v: View[String] in p = view p.s
+    for _ in 0u64 .. 2 {
+        v = view p.s
+    }
+    string.byte_len(v)
+}
+"#;
+    lower_and_check(source);
+}
+
 /// Bug (Runtime 9508, `store@1/txn/visit_materialized_edit`, `specialize_unit input:
 /// f0: b14: v66`): a tuple field's destination pointer was taken before its operand
 /// ran. `view chunk.stored` views the `Arc` in a temporary first, and wf reads the
