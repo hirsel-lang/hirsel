@@ -227,3 +227,49 @@ fn test_runs_sealed_creds_parses_and_refuses_bad_entries() {
         "empty fixture path must be refused"
     );
 }
+
+#[test]
+fn suite_grant_deltas_expand_loopback_after_applying_typed_changes() {
+    let loopback = cfg::Grant::Net(cfg::NetRule::Loopback);
+    let suite = cfg::Grant::Dir("fixtures".into());
+    let run = |change| cfg::TestRun {
+        root_limit: None,
+        place_seed: None,
+        open_places: None,
+        sealed_creds: None,
+        grant_change: Some(change),
+    };
+    let add = "local/pkg@1/laws/add";
+    let remove = "local/pkg@1/laws/remove";
+    let config = cfg::Tests {
+        dependencies: None,
+        sources: vec![],
+        root_limit: None,
+        grants: vec![suite.clone(), loopback.clone()],
+        runs: vec![
+            (
+                add.into(),
+                run(cfg::GrantChange::Add(vec![
+                    suite,
+                    loopback.clone(),
+                    cfg::Grant::Dir("extra".into()),
+                ])),
+            ),
+            (remove.into(), run(cfg::GrantChange::Remove(vec![loopback]))),
+        ],
+        refusals: None,
+    };
+    let runs = TestRuns::from_config(&config, Path::new("/tmp/pkg/hirsel.hcfg")).unwrap();
+    let added = &runs.named[&DefPath::from_full(add).unwrap()].grants;
+    let removed = &runs.named[&DefPath::from_full(remove).unwrap()].grants;
+    let expected = hirsel_core_net::NetGrant::parse([
+        "Listen 127.0.0.0/8 0-65535",
+        "Connect 127.0.0.0/8 0-65535",
+    ])
+    .unwrap();
+    assert_eq!(added.net_rules, expected.rules);
+    assert_eq!(added.directories, ["fixtures", "extra"]);
+    assert!(removed.net_rules.is_empty());
+    assert_eq!(removed.directories, ["fixtures"]);
+    assert_eq!(runs.package.grants.net_rules, expected.rules);
+}

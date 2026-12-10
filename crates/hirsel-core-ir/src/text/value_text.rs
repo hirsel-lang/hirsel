@@ -52,3 +52,19 @@ impl ReadMode {
         .find(|mode| mode.keyword() == word)
     }
 }
+
+impl Line<'_> {
+    pub(super) fn static_value(&mut self) -> R<StaticValue> {
+        let case = if self.eat("case") {
+            Some(self.num()?)
+        } else {
+            None
+        };
+        if case.is_some() || self.peek() == Some("[") {
+            let fields = self.seq("[", "]", Self::static_value)?;
+            Ok(StaticValue::Fields { case, fields })
+        } else {
+            Ok(StaticValue::Bits(self.num()?))
+        }
+    }
+}

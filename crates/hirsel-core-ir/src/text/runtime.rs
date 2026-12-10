@@ -282,6 +282,7 @@ pub(super) fn rt(op: RtOp) -> String {
         RtOp::TelemetryCell => "rt.telemetry_cell".into(),
         RtOp::Mldsa65Verify => "rt.mldsa65_verify".into(),
         RtOp::Argon2id => "rt.argon2id".into(),
+        RtOp::FailCauses => "rt.fail_causes".into(),
         RtOp::CauseNext => "rt.cause_next".into(),
         RtOp::CauseValue => "rt.cause_value".into(),
         RtOp::ArgsLen => "rt.args_len".into(),

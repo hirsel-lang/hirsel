@@ -342,6 +342,8 @@ pub fn non_dir(g: O) -> G {
     }
 }
 
+pub const LOOPBACK_RULES: [&str; 2] = ["Listen 127.0.0.0/8 0-65535", "Connect 127.0.0.0/8 0-65535"];
+
 fn network(net: &mut net::NetGrant, rule: N) -> Result<(), String> {
     let address = |dir, cidr: &str, first, last, reach| {
         net::Rule::from_cidr(dir, cidr, first, last, reach).map(GrantRule::Address)
@@ -363,6 +365,10 @@ fn network(net: &mut net::NetGrant, rule: N) -> Result<(), String> {
             })
     };
     let rule = match rule {
+        N::Loopback => {
+            net.rules.extend(NetGrant::parse(LOOPBACK_RULES)?.rules);
+            return Ok(());
+        }
         N::Listen {
             cidr,
             first_port,

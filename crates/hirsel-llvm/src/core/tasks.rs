@@ -379,6 +379,9 @@ impl FunctionEmitter<'_> {
             RtOp::FrameRecord(_) => {
                 self.native_call(hirsel_core_frame_record, &[P], &[ptr(CONTEXT), u(&args[0])])
             }
+            RtOp::FailCauses => {
+                self.native_call(hirsel_core_fail_causes, &[K], &[ptr(CONTEXT), p(&args[0])])
+            }
             RtOp::CauseNext => self.native_call(hirsel_core_cause_next, &[P], &[p(&args[0])]),
             RtOp::CauseValue => self.native_call(hirsel_core_cause_value, &[P], &[p(&args[0])]),
             RtOp::MapHashBytes => self.map_hash(

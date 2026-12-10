@@ -135,6 +135,15 @@ impl NameIndex {
                     NodeKind::Public => d.visibility = Visibility::Public,
                     NodeKind::PackageVisibility => d.visibility = Visibility::Package,
                     NodeKind::Opaque => d.opaque = true,
+                    NodeKind::Bounds if root.kind == NodeKind::BoundAlias => {
+                        let bounds = item
+                            .tree
+                            .children(child)
+                            .iter()
+                            .filter_map(|&node| item.tree.node(node).token.map(|t| item.symbol(t)))
+                            .collect();
+                        self.bound_aliases.insert(id, bounds);
+                    }
                     NodeKind::Fields | NodeKind::Variants => {
                         let start = self.member_names.len() as u32;
                         for &child in item.tree.children(child) {
@@ -172,5 +181,18 @@ impl NameIndex {
             self.members.insert((module, name), id);
         }
         self.definitions.push(d);
+    }
+}
+
+impl NameIndex {
+    /// Discard source headers while retaining the package and module topology.
+    pub fn clear_editor_headers(&mut self) {
+        self.definitions = Table::default();
+        self.members = Map::default();
+        self.occurrences = Map::default();
+        self.member_names = Table::default();
+        self.bound_aliases.clear();
+        self.prelude = Map::default();
+        self.variants.clear();
     }
 }

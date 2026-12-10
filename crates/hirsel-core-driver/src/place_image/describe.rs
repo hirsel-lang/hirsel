@@ -22,6 +22,7 @@ impl VerifiedRelease {
         let entry = entry.identity.clone();
         let (body, annex) = self.serve_body();
         let decl = EntryDecl {
+            unit: false,
             exit: true,
             parameters: annex
                 .1

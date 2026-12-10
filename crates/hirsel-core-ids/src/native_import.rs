@@ -98,6 +98,7 @@ macro_rules! native_imports {
             hirsel_core_exec_signal Exec,
             hirsel_core_exec_spawn Exec,
             hirsel_core_exec_wait Exec,
+            hirsel_core_fail_causes Metered,
             hirsel_core_finalizer_begin Metered,
             hirsel_core_finalizer_end Metered,
             hirsel_core_flow Task,

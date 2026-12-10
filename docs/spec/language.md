@@ -465,7 +465,8 @@ when `a` outlives `r` ([MEM-6](memory.md#mem-6-roots)); an `IndexedSpan[T]` to a
 `SeqSpan[T]`, for reading only, keeping its region, `W` and locator
 ([MEM-12](memory.md#mem-12-region-sequences)), never a `Writer`, a `Child` or a field's
 declared encoding; a `u8`, `u16` or `u32` index to `u64`, zero-extended
-([LANG-21](#lang-21-operators)); and a callable to a callable type it fits ([LANG-13](#lang-13-callables)).
+([LANG-21](#lang-21-operators)); a top-level function name at a `StaticFn[F]` parameter to `code.describe(name)`
+with the same expected descriptor type (PROG-9); and a callable to a callable type it fits ([LANG-13](#lang-13-callables)).
 A conversion applies to an expression whose type is already synthesised, against its
 expected type; it never settles a type parameter, which the steps above fix as written. So
 a holder nested in a generic call whose result type was fixed from outside is refused, at
@@ -972,7 +973,7 @@ local or parameter. Hirsel has no other compile-time code: no marker on a functi
 compile-time parameter and no compile-time block ([reserved](reserved.md#not-in-v1)).
 
 **Two kinds of constant, one keyword.** A **manifest constant expression** uses only
-literals, operators, tuple, plain and `Inline` array constructions, manifest constants, the
+literals, operators, tuples, records, plain values, `Inline` array constructions, manifest constants, the
 toolchain constants below and `bytes[T]` ([MEM-33](budgets.md#mem-33-reading-a-logical-charge));
 it calls no function. A constant whose initialiser is one is a **manifest constant**. A
 **computed constant** is one whose initialiser calls a function or names a computed
@@ -1037,6 +1038,8 @@ plain value holds no owned storage, so no check at run time is needed. No consta
 computed or manifest, has a type that holds a capability at any depth, such as
 `Option[Dir]` or `(u64, Clock)`: it is refused at the type as
 [CAP-1](capabilities.md#cap-1-authority-is-explicit), before its initialiser is checked.
+
+A manifest tuple, record or `Inline` array may contain static `String` values nested alongside plain fields. Each string reads from read-only storage with capacity zero. Reading the aggregate allocates nothing and is permitted in a `noalloc` body.
 
 **Static values.** A `String` or `FrozenBytes` constant is a **static computed constant**.
 Only the bytes its initialiser returns survive the run: the toolchain stores them once, in
@@ -1109,7 +1112,7 @@ const TITLE: String = NAME
 fn title() -> String { TITLE }
 ```
 ```hirsel
-const PAIR: (String, u64) = ("a", 1)                      // refused: LANG-20, String in a tuple
+const PAIR: (String, u64) = ("a", 1)
 ```
 ```hirsel
 fn square(n: u64) -> u64 { n * n }
@@ -1168,7 +1171,7 @@ shift takes a scalar count of its lane type. A compound assignment `a op= b` typ
 | `<< >>` | an integer left operand and a count of its type ([SEM-1](semantics.md#sem-1-integers)), or a `Simd[T, n]` left operand with integer lanes and a count of type `T` (SEM-11) | the left type |
 | unary `!`, `&&`, `\|\|` | `bool` | `bool` |
 | `== !=` | one `key` type ([SEM-7](semantics.md#sem-7-equality-and-order)) | `bool` |
-| `< <= > >=` | one `ordered` type (SEM-7) | `bool` |
+| `< <= > >=` | one float type (SEM-2), or one `ordered` type (SEM-7) | `bool` |
 | index `a[i]` | `a` a `List[T]`, an `Inline[T, n]` or a `FixedSpan[T]`, or a view of one; `i` a `u8`, `u16`, `u32` or `u64` | a place of type `T` |
 
 An integer or float parameter can stand for its family in the table when every member

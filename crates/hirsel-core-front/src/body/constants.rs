@@ -22,7 +22,43 @@ impl Cx<'_, '_, '_> {
                 self.konst(ty, bits, n)
             }
             crate::ConstData::Unit => None,
-            crate::ConstData::StaticString(_) => unreachable!("strings use their literal carrier"),
+            crate::ConstData::StaticString(i) => {
+                self.static_string(&self.p.constant_strings[i as usize], value.ty, true, n)
+            }
+            crate::ConstData::Fields {
+                start,
+                len,
+                case: None,
+            } if self.type_kind(value.ty) != Kind::Plain => {
+                // Loaded images retain each owned static string on read. Construct its
+                // carriers in the frame and keep the literal bytes in read-only storage.
+                let Rep::Place(id) = self.rep_at(value.ty, n)? else {
+                    return None;
+                };
+                let to = self.new_slot(PlaceTy::Declared(id), n);
+                let array = matches!(self.t.kind(value.ty), TyKind::Array(..));
+                for i in 0..len {
+                    let part = self.p.constant_parts[(start + i) as usize];
+                    let rep = self.rep_at(part.ty, n)?;
+                    let Some(place) = rep.stored() else {
+                        continue;
+                    };
+                    let at = if array {
+                        let index = self.konst(Ty::Scalar(Scalar::U64), u64::from(i), n)?;
+                        self.address(
+                            AddressBase::Address(to),
+                            &[Step::Field(0), Step::Element(index)],
+                            place,
+                            n,
+                        )
+                    } else {
+                        self.address(AddressBase::Address(to), &[Step::Field(i)], place, n)
+                    };
+                    let child = self.constant_value(part, n);
+                    self.install(at, rep, child, n);
+                }
+                Some(self.pointer(to, n))
+            }
             crate::ConstData::Fields { .. } => {
                 let (data, ty) = if let Some(&data) = self.e.constant_statics.get(&value) {
                     let hirsel_core_ir::Static::Aggregate { ty, .. } =
@@ -312,6 +348,7 @@ impl Cx<'_, '_, '_> {
         }
         if values.iter().all(|v| *v == value) {
             let emitted = self.constant_value(value, n);
+            self.temp(value.ty, emitted);
             return (value.ty, emitted);
         }
         // A value that differs by target: one block per target, joined.

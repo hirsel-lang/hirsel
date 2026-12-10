@@ -47,6 +47,8 @@ round to nearest even. [core](core.md) lists every numeric conversion. `%` is in
 Floats are neither `key` nor `ordered`; `float.total_order` orders them by IEEE 754
 totalOrder. The predicates `float.eq`, `float.lt`, `float.le`, `float.gt` and `float.ge`
 perform the IEEE 754 quiet comparisons described in [core](core.md#contracts-the-signatures-do-not-state).
+The operators `<`, `<=`, `>` and `>=` use the corresponding quiet predicates. Each returns
+false if either operand is NaN. Float equality and inequality require named predicates.
 These rules apply at each float lane and reduction node of [SEM-11](#sem-11-vectors),
 including on entry to Hirsel, after a foreign call and on resumption. A native entry
 preserves its embedder's floating-point control state on return.
@@ -241,7 +243,7 @@ fn grow(mut xs: List[u64]) {
 
 ### SEM-7: Equality and order
 
-`==` and `!=` take `key` operands and `<`, `<=`, `>` and `>=` take `ordered` operands
+`==` and `!=` take `key` operands and `<`, `<=`, `>` and `>=` take same-type float or `ordered` operands
 ([OWN-4](ownership.md#own-4-bounds)); any other operand is refused by
 [LANG-21](language.md#lang-21-operators), at the operator. This rule says what equality and
 order mean, and refuses nothing. Integers, `bool`, `char`, unit, `String` and `Text`
@@ -323,6 +325,9 @@ checked IR its compiler made: it is still the same on every engine and optimisat
 type `T` held inline, with no block: its size is `n` × the size of `T` and it admits nothing.
 `n` is a value from 0 to `2^64 − 1`; a suffix on it is not part of the type, so
 `Inline[u8, 2u8]` is `Inline[u8, 2]`.
+
+In a constant declaration, `Inline[T, _]` takes its length from the bracket literal
+that initialises it. An empty literal gives length zero and `[value; n]` gives length `n`.
 
 **Named lengths.** A **length constant** is a manifest constant
 ([LANG-20](language.md#lang-20-constants)) of an integer type whose initialiser holds only

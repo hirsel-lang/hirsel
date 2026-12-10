@@ -149,6 +149,8 @@ fn f(c: Bytes, take s: String) { let x = Cursor(input: view c, owned: take s); l
 
 ### OWN-4: Bounds
 
+A bound declaration such as `pub bound Wire = codec + send` names a list of built-in bounds. A use in a declaration’s bound list expands to those bounds, with the same restrictions as writing each bound there. The ordinary visibility and module lookup rules apply.
+
 The bounds are:
 
 - `plain`: exactly the types of plain kind (OWN-2, OWN-3). An own type, `List[T]` and

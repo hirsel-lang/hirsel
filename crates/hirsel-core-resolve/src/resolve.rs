@@ -874,6 +874,8 @@ impl<'a, const RECORD_LOCAL: bool> Resolver<'a, '_, RECORD_LOCAL> {
                         self.visit(child);
                     }
                 }
+                NodeKind::BoundAlias => {}
+                NodeKind::BoundAliasUse => self.bound_alias_use(n),
                 NodeKind::BoundName => self.numeric_bound(n, token.unwrap()),
                 NodeKind::Error => {}
                 NodeKind::TypeArguments if self.held_send(c) || self.inline_length(c) => {}

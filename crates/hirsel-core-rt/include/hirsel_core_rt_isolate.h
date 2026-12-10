@@ -10,4 +10,5 @@ void hirsel_core_isolate_leave(HirselCoreContext *);
 /* status 1 passes a Cancelled or OutOfTime primary through with the saved chain restored;
    otherwise causes owns the caught chain and status is zero. */
 HirselCoreIsolateCatch hirsel_core_isolate_catch(HirselCoreContext *);
+uint8_t hirsel_core_fail_causes(HirselCoreContext *, HirselCoreCauseCell *);
 #endif

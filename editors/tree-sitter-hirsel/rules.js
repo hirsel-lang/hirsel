@@ -104,8 +104,10 @@ module.exports = (name, entry, data = false) => grammar({
     ...entry,
     _item: $ => choice(
       $.function_definition, $.function_signature, $.type_definition,
-      $.constant_definition, $.clone_definition,
+      $.constant_definition, $.clone_definition, $.bound_alias,
     ),
+    bound_alias: $ => seq(optional($.visibility), 'bound', field('name', $.identifier), '=',
+      choice(...bounds), repeat(seq('+', choice(...bounds)))),
     visibility: _ => choice('pub', 'pkg'),
     attribute: $ => seq('@', choice('test', 'codec_value', ...(data ? [] : ['private_kernel']), seq('compact', '(', choice('u16', 'u32', 'u64'), ')'),
       seq('validate', '(', field('hook', $.identifier), ')'))),
@@ -132,7 +134,8 @@ module.exports = (name, entry, data = false) => grammar({
     outlives: $ => seq($.type_path, ':', $.type_path),
     generic_parameters: $ => seq('[', nonempty($.generic_parameter), ']'),
     generic_parameter: $ => seq(optional('in'), field('name', $.identifier), optional(seq(':', $.bounds))),
-    bounds: $ => prec.right(seq($._bound, repeat(seq('+', $._bound)))),
+    bounds: $ => prec.right(seq($.bound_term, repeat(seq('+', $.bound_term)))),
+    bound_term: $ => choice($._bound, /[A-Z][A-Za-z0-9_]*/, seq($.identifier, repeat1(seq('.', $.identifier)))),
     _bound: _ => choice(...bounds),
     constant_definition: $ => seq(
       repeat($.attribute), choice(
@@ -190,7 +193,7 @@ module.exports = (name, entry, data = false) => grammar({
     _type_atom: $ => choice($.type_path, $.generic_type, $.tuple_type, $.callable_type),
     type_path: $ => prec.right(seq($.identifier, repeat(seq('.', $.identifier)))),
     generic_type: $ => seq(field('name', $.type_path), '[', nonempty($._type_argument), ']'),
-    _type_argument: $ => choice($.type, $.anchor, $.integer_literal),
+    _type_argument: $ => choice($.type, $.anchor, $.integer_literal, '_'),
     tuple_type: $ => seq('(', commaList($.type), ')'),
     anchor: $ => seq('in', $.type_path),
     callable_type: $ => prec.right(seq(
@@ -370,7 +373,7 @@ module.exports = (name, entry, data = false) => grammar({
       format_field: $ => seq($._expression, optional($.format_spec)),
       format_spec: _ => token(/:((0[0-9]+)?[dxX]|\.[0-9]+f|[<>^][0-9]+)/),
     }),
-    byte_string_literal: _ => token(seq('b"', repeat(choice(/[\x20-\x21\x23-\x5b\x5d-\x7e]/, byteEscape)), '"')),
+    byte_string_literal: _ => token(choice(seq('b"', repeat(choice(/[\x20-\x21\x23-\x5b\x5d-\x7e]/, byteEscape)), '"'), /x"([ \t]|[a-fA-F0-9]{2})*"/)),
     character_literal: _ => token(seq("'", choice(
       /[^'\\\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/, stringEscape,
     ), "'")),

@@ -577,6 +577,9 @@ the following fields.
 Use `ReplaceAll(List[Grant])` to replace every grant,
 `ReplaceDirs(List[Directory])` to replace only directory grants, or
 `ReplaceNonDir(List[NonDirGrant])` to replace only the other grants.
+`Add(List[Grant])` appends each grant absent from the suite in the order written.
+`Remove(List[Grant])` removes every matching suite entry and preserves the order of the rest.
+Both compare complete typed entries before interpreting the grants.
 A test with a `places.Seed` parameter may choose its child's application key and seed body
 with `TestRun.place_seed: Option[PlaceSeed]`. Both fields are `Bytes` and default to empty
 when the test omits `place_seed`. A test with one or more `places.Places` parameters may
@@ -622,6 +625,8 @@ follow the CLI merge rules. See [entry grants](capabilities.md#cap-4-entry-grant
 and [test authority](programs.md#prog-4-tests) for capability rules.
 
 #### Network rules
+
+`Net(Loopback)` grants TCP listen and connect on IPv4 `127.0.0.0/8`, ports 0–65535.
 
 The [`NetRule` schema][grant-schema] declares these payloads. The [Net chapter](net.md)
 defines the meaning and validity of each rule.

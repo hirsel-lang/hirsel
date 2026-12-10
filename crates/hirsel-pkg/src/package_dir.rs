@@ -233,6 +233,23 @@ impl TestRuns {
                 Some(cfg::GrantChange::ReplaceAll(all)) => {
                     grants::decode(all.iter().cloned()).map_err(refuse)?
                 }
+                Some(cfg::GrantChange::Add(extra)) => {
+                    let mut grants = config.grants.clone();
+                    for grant in extra {
+                        if !grants.contains(grant) {
+                            grants.push(grant.clone());
+                        }
+                    }
+                    grants::decode(grants).map_err(refuse)?
+                }
+                Some(cfg::GrantChange::Remove(removed)) => grants::decode(
+                    config
+                        .grants
+                        .iter()
+                        .filter(|grant| !removed.contains(grant))
+                        .cloned(),
+                )
+                .map_err(refuse)?,
                 Some(cfg::GrantChange::ReplaceDirs(dirs)) => {
                     let mut next = package.grants.clone();
                     next.directories = dirs

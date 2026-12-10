@@ -181,7 +181,7 @@ impl ConstCx<'_, '_> {
         }
         let args: Vec<TyId> = type_args.iter().map(|x| x.unwrap_or(ERROR)).collect();
         let ty = ty.unwrap_or_else(|| self.p.types.mk(TyKind::Adt(d, args)));
-        if self.p.kind(ty) != Kind::Plain {
+        if self.p.kind(ty) != Kind::Plain && !self.p.static_string_aggregate(ty) {
             return self.fail(n, "a constant constructor must be plain");
         }
         if matches!(target, Target::ContextualConstructor { .. })

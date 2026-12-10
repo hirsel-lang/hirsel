@@ -28,6 +28,12 @@ impl NameIndex {
             dependencies: writer.table(&rows(&self.dependencies))?,
             test_aliases: Default::default(),
             test_sources: Default::default(),
+            bound_aliases: self
+                .bound_aliases
+                .iter()
+                .filter(|(id, _)| id.0 as usize >= self.definitions.base_len())
+                .map(|(&id, bounds)| (id, bounds.clone()))
+                .collect(),
             member_names: writer.table(&rows(&self.member_names))?,
             variants: self.variants.clone(),
             published_variants: Map::default(),
@@ -85,6 +91,7 @@ impl NameIndex {
             self.package_ids.insert(key, value);
         }
         self.dependencies.extend(image.dependencies.iter().copied());
+        self.bound_aliases.extend(image.bound_aliases.clone());
         self.member_names.extend(image.member_names.iter().copied());
         self.variants.extend(image.variants.iter().copied());
         for (module, &containment) in image.foreign_modules.iter().enumerate() {

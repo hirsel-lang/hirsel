@@ -12,7 +12,10 @@ impl DefinitionKind {
         match node {
             NodeKind::Function => Some(Self::Function),
             NodeKind::Constant => Some(Self::Constant),
-            NodeKind::TypeDecl | NodeKind::ResourceType | NodeKind::ScopedType => Some(Self::Type),
+            NodeKind::TypeDecl
+            | NodeKind::ResourceType
+            | NodeKind::ScopedType
+            | NodeKind::BoundAlias => Some(Self::Type),
             NodeKind::CloneHook => Some(Self::Clone),
             _ => None,
         }

@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) struct DeliveredCauses {
+    pub(super) chain: Vec<Cause>,
+    pub(super) cells: Vec<(Limit, u64)>,
+}
+
 /// One cause of a chain: its `CauseKind` case and, for `Fail`, the message's
 /// `String` carrier `{data, length, capacity}`, which the cause owns (FAIL-10).
 #[derive(Clone, Copy, Debug)]
@@ -137,7 +142,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             self.store(cell + CELL_NEXT, 8, head);
             head = cell;
         }
-        self.causes.insert(head, cells);
+        self.causes.insert(head, DeliveredCauses { chain, cells });
         Ok(head)
     }
 }

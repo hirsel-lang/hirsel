@@ -316,6 +316,11 @@ impl Dfn<'_, '_> {
             RtOp::IsolateLeave => {
                 self.rt("hirsel_rt_isolate_leave", &[]);
             }
+            RtOp::FailCauses => {
+                let status = self.rt("hirsel_rt_fail_causes", &[a[0].clone()]).unwrap();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
             RtOp::IsolateCatch => {
                 let r = self.rt("hirsel_rt_isolate_catch", &[]).unwrap();
                 result(self, 0, r.clone(), Type::I32);

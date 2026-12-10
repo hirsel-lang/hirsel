@@ -153,6 +153,7 @@ fn no_callback(op: RtOp) -> bool {
             | TelemetryAdd
             | TelemetryDrain
             | TelemetryCell
+            | FailCauses
             | CauseNext
             | CauseValue
             | IsolateEnter

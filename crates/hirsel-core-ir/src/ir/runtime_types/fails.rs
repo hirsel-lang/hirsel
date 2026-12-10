@@ -26,6 +26,7 @@ impl RtOp {
                     | RtOp::ConnReceive { .. }
                     | RtOp::ConnReceiveUntil { .. }
                     | RtOp::SpawnUnit { .. }
+                    | RtOp::FailCauses
                     | RtOp::IsolateCatch
                     | RtOp::Flow(_)
             )

@@ -167,7 +167,19 @@ impl Program<'_> {
                 // A FrozenBytes constant is always computed; a String one is when
                 // its initialiser calls, and is a static string otherwise.
                 if self.role_of(c.ty) == Some(Role::FrozenBytes) || self.calls_in_initialiser(i) {
-                    self.declare_computed(i);
+                    if self.kind(c.ty) != Kind::Plain
+                        && !matches!(self.role_of(c.ty), Some(Role::String | Role::FrozenBytes))
+                    {
+                        let (at, expr) = (c.at, c.expr);
+                        self.const_refuse(
+                            at,
+                            expr,
+                            "constant aggregates with String fields require a manifest initializer",
+                        );
+                        self.constants[i].ty = ERROR;
+                    } else {
+                        self.declare_computed(i);
+                    }
                 } else {
                     self.evaluate_constant(i, string);
                 }
@@ -494,6 +506,9 @@ impl ConstCx<'_, '_> {
                     .enumerate()
                 {
                     let field = self.expr(child, elem, active)?;
+                    if repeat && self.p.kind(field.ty) != Kind::Plain {
+                        return self.fail(child, "a repeated element must be plain");
+                    }
                     elem = Some(field.ty);
                     if repeat {
                         for i in 0..count {
@@ -671,6 +686,29 @@ impl ConstCx<'_, '_> {
             (a, b)
         };
         if compare {
+            if !matches!(op, "==" | "!=")
+                && let (
+                    TyKind::Scalar(s @ (Scalar::F32 | Scalar::F64)),
+                    ConstData::Bits(x),
+                    ConstData::Bits(y),
+                ) = (self.p.types.kind(a.ty), a.data, b.data)
+            {
+                let number = |bits| {
+                    if *s == Scalar::F32 {
+                        f64::from(f32::from_bits(bits as u32))
+                    } else {
+                        f64::from_bits(bits)
+                    }
+                };
+                let (x, y) = (number(x), number(y));
+                let yes = match op {
+                    "<" => x < y,
+                    "<=" => x <= y,
+                    ">" => x > y,
+                    _ => x >= y,
+                };
+                return Some(self.bits(Scalar::Bool, u64::from(yes)));
+            }
             if crate::decls::has_bounds(&self.p.decls, &self.p.types, a.ty, &[])
                 & if matches!(op, "==" | "!=") {
                     crate::KEY

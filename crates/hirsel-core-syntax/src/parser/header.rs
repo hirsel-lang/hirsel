@@ -111,3 +111,50 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
         self.node(s, k, n, &[t])
     }
 }
+
+impl<const BORROWED: bool> Parser<'_, BORROWED> {
+    pub(super) fn bounds(&mut self, callable: bool) -> Parsed<NodeId> {
+        self.bound_list(callable, !callable)
+    }
+    pub(super) fn bound_list(&mut self, callable: bool, aliases: bool) -> Parsed<NodeId> {
+        let s = self.pos;
+        let mut c: Nodes = smallvec![];
+        loop {
+            let st = self.pos;
+            let kind = if BOUNDS.contains(&self.word(0)) || callable && self.at(sym::VIEW) {
+                NodeKind::BoundName
+            } else if aliases
+                && !BORROWED
+                && self.current.kind == TokenKind::Ident
+                && (self
+                    .text_token(self.current_index)
+                    .starts_with(char::is_uppercase)
+                    || self.word(1) == sym::DOT)
+            {
+                NodeKind::BoundAliasUse
+            } else {
+                if BORROWED {
+                    return self.data_refusal(self.current.span);
+                }
+                let required = BOUNDS
+                    .iter()
+                    .map(|&b| self.symbols.unwrap().text(b))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return self.fail_expected("LANG-5", &required, "unknown bound");
+            };
+            let n = self.bump();
+            if kind == NodeKind::BoundAliasUse {
+                while self.eat(sym::DOT) {
+                    self.name()?;
+                }
+            }
+            self.reserve_children(&mut c, 1)?;
+            c.push(self.node(st, kind, Some(n), &[])?);
+            if !self.continuing() || !self.eat(sym::PLUS) {
+                break;
+            }
+        }
+        self.node(s, NodeKind::Bounds, None, &c)
+    }
+}

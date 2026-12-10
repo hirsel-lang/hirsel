@@ -376,7 +376,7 @@ fn find_grants_list(bytes: &[u8], manifest_key: &str) -> Option<(Span, bool, boo
         if let Some(run_parens) = find_named_run_parens(&toks, runs_val, test_name)
             && let Some(gc_val) = find_field_value(&toks, run_parens, "grant_change")
         {
-            for variant in ["ReplaceAll", "ReplaceNonDir"] {
+            for variant in ["ReplaceAll", "ReplaceNonDir", "Add"] {
                 if let Some(var_parens) = find_inner_parens(&toks, gc_val, variant)
                     && let Some((span, has_items)) = bracket_span(&toks, var_parens)
                 {

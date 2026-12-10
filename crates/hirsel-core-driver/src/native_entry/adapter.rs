@@ -38,7 +38,10 @@ pub(super) fn emit(
         f.b.ins().brif(is_error, done, &[], setup, &[]);
         f.b.switch_to_block(setup);
     }
-    let mut args = vec![params[0], result];
+    let mut args = vec![params[0]];
+    if plan.layout.tag.is_some() {
+        args.push(result);
+    }
     if !plan.parameters.is_empty() {
         let grants = f.load(I64, params[1], abi::PROCESS_CONFIG_GRANTS);
         use hirsel_core_ids::launch::GrantKind;
@@ -131,7 +134,9 @@ pub(super) fn emit(
 }
 
 fn result_is_error(f: &mut Code<'_, '_>, plan: &Plan<'_>, result: ir::Value) -> Result<ir::Value> {
-    let tag = plan.layout.tag.expect("checked Result is a variant");
+    let Some(tag) = plan.layout.tag else {
+        return Ok(f.b.ins().iconst(I8, 0));
+    };
     let ty = match tag.width {
         1 => I8,
         2 => ir::types::I16,

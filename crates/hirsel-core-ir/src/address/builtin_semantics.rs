@@ -100,6 +100,7 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
             ("clone_in", 2),
             ("emit", 1),
             ("fail", 1),
+            ("fail_causes", 1),
             ("finish", 1),
             ("finish_trim", 1),
             ("isolate", 1),

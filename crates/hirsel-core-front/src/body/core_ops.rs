@@ -71,6 +71,7 @@ pub(crate) enum Kernel {
     Unbox,
     Spawn,
     TrySpawn,
+    FailCauses,
     CheckCancel,
     Cancel,
     Widen,
@@ -212,6 +213,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Kernel::Unique => self
                 .runtime_row(RtOp::DestId, &[], n)
                 .map(|values| values[0]),
+            Kernel::FailCauses => {
+                if self.live() {
+                    let head = self.runtime_take_handle(vals[0]?, n);
+                    self.consume(vals[0], n);
+                    self.runtime_row(RtOp::FailCauses, &[Arg::Value(head)], n)?;
+                    self.end(Terminator::Unreachable, Some(n));
+                }
+                None
+            }
             Kernel::StringShorten => {
                 // A String's carrier is the List[u8] row's (stride 1, no bound).
                 let carrier = self.list_carrier(scalar(Scalar::U8), n)?;
@@ -1137,40 +1147,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     pub(super) fn list_ty(&mut self, item: TyId, n: NodeId) -> Option<TyId> {
         let list = self.prelude("List", n)?;
         Some(self.t.mk(TyKind::Adt(list, vec![item])))
-    }
-
-    /// `code.callable(s)`: the code word of `s`'s descriptor, or the function
-    /// itself when this body described `s`.
-    pub(super) fn runtime_code_callable(
-        &mut self,
-        value: ValueId,
-        result: TyId,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        let code = if let Some(&(function, _, _)) = self.static_fns.get(&value) {
-            let sig = self.e.module.functions[function.index()].signature;
-            let fn_ty = self.e.fn_ptr(sig);
-            let code = self.value(fn_ty);
-            self.inst(
-                Inst::FunctionRef {
-                    result: code,
-                    function,
-                },
-                n,
-            );
-            code
-        } else {
-            let val_ty = self.b.values[value.index()];
-            let Some(Pointee::Descriptor(sig)) = self.e.pointee_of(val_ty).cloned() else {
-                self.gap(n, "StaticFn callable carriage is not built");
-                return None;
-            };
-            let fn_ty = self.e.fn_ptr(sig);
-            let at = self.address(AddressBase::Value(value), &[], PlaceTy::Value(fn_ty), n);
-            self.callable_pointer(at, ReadMode::DescriptorCode, fn_ty, n)
-        };
-        self.temp(result, Some(code));
-        Some(code)
     }
 
     fn owner_payload(

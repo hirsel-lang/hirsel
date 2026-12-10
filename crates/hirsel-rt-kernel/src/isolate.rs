@@ -155,3 +155,13 @@ pub unsafe extern "C" fn hirsel_core_isolate_catch(context: *mut Context) -> Iso
         }
     }
 }
+
+/// Transfer the cells of a delivered failure, including their original funding.
+/// # Safety
+/// The caller owns the running context and transfers its entire live cause chain.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_fail_causes(context: *mut Context, head: *mut Cell) -> u8 {
+    // SAFETY: the consuming runtime row moves the head out of the Causes holder.
+    unsafe { (*context).causes.append_chain(Causes::from_raw(head)) };
+    1
+}

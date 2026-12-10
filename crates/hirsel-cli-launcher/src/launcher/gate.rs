@@ -110,7 +110,8 @@ pub(super) fn authority(tree: &Tree) -> Result<(), Failure> {
         let test = format!("tests.runs.{name}");
         match run.grant_change {
             None => {}
-            Some(GrantChange::ReplaceAll(values)) => {
+            Some(GrantChange::Remove(_)) => {}
+            Some(GrantChange::ReplaceAll(values) | GrantChange::Add(values)) => {
                 for grant in &values {
                     check(&test, grant)?;
                 }

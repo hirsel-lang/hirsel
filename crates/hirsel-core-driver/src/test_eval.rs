@@ -95,7 +95,7 @@ impl CheckProduct {
         let Layout::Fixed(layout) = &abi.recipe.layout else {
             return Err(stop(&"a test's Result has a fixed layout"));
         };
-        let tag = layout.tag.ok_or_else(|| stop(&"a test returns a Result"))?;
+        let tag = layout.tag;
         let mut destination = vec![0; layout.size as usize];
         let anchored = hirsel_core_ir::source::anchored_items(&module);
         let sources = self.native_sources(&anchored)?;
@@ -112,7 +112,7 @@ impl CheckProduct {
                 &handles,
                 options.root_limit,
                 Nans::Scrambled,
-                Some(&mut destination),
+                tag.map(|_| destination.as_mut_slice()),
                 u64::MAX,
                 &revisions,
                 false,
@@ -151,7 +151,7 @@ impl CheckProduct {
                     bytes[..width].copy_from_slice(&destination[at as usize..at as usize + width]);
                     u64::from_le_bytes(bytes)
                 };
-                if case_of(&tag, word(tag.offset, tag.width as usize)) == 0 {
+                if tag.is_none_or(|tag| case_of(&tag, word(tag.offset, tag.width as usize)) == 0) {
                     0
                 } else if let Some(offset) = abi.exit_offset {
                     // `Error(Exit(s))`: s when 1..=100, else 1.

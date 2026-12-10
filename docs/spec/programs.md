@@ -197,8 +197,8 @@ pub fn main() -> u8 { 3 }                                     // refused: PROG-3
 ### PROG-4: Tests
 
 A function marked `@test` takes no type parameters and no parameters other than
-capabilities, unmarked as `main`'s are (PROG-3), so never `Args`; it returns `Result[(), E]`
-for any `E`, and may be `waits`. Each test runs as its own run with its own root limit: the
+capabilities, unmarked as `main`'s are (PROG-3), so never `Args`; it returns `()` or `Result[(), E]`
+for any `E`, and may be `waits`. Returning `()` passes the test. A raised failure fails it. Each test runs as its own run with its own root limit: the
 test run's configuration grants its parameters and supplies its root limit as a run's
 configuration does for `main` ([CAP-4](capabilities.md#cap-4-entry-grants),
 [MEM-19](budgets.md#mem-19-limits)), and a test whose run does not start fails. The package

@@ -531,6 +531,16 @@ impl Function<'_, '_, '_> {
                 1
             }
             RtOp::Argon2id => self.argon2id(&args, call.fail, &mut outputs)?,
+            RtOp::FailCauses => {
+                let status = self.c_call(
+                    hirsel_core_fail_causes,
+                    &[P, P],
+                    &[K],
+                    &[self.context, args[0]],
+                )?[0];
+                self.call_failure(status, call.fail)?;
+                0
+            }
             RtOp::CauseNext | RtOp::CauseValue => {
                 let name = if op == RtOp::CauseNext {
                     hirsel_core_cause_next

@@ -41,7 +41,7 @@ constructor or pattern label, or as the field of a projection after a `.`. A rec
 may also use a keyword as its former name after `was`. In other positions a keyword cannot
 be used as a name. These words are contextual and ordinary elsewhere: `drop` after a resource declaration; `plain`, `shareable`, `send`, `cross`, `key`, `ordered`, `integer`, `float`, `packed`,
 `streamable`, `codec` and `inert` in a bound list; `via` after a bound list, and `to` and `from` in
-its parentheses; `removed` before a field or variant name; `was` after a type's bounds, and after a field's type or a variant on the same line; `own` before `fn` in a type; `waits` after a function or callable header; `noalloc` after a function, callable or closure header, after `waits`, and after a finalizer's parameter; `bound` before `bytes` or `steps` at the start of a primary expression; `steps` after `bound`, as a parameter mark and as an argument mark; `clone` at the start of an item; `pkg` in the visibility position of a named declaration; `cold` before `fn` at the start of a function item; `limit` and `forever` after `loop` or a `while` condition, before the body; `grant` after a type's bounds. Library types and functions, including `Region`,
+its parentheses; `removed` before a field or variant name; `was` after a type's bounds, and after a field's type or a variant on the same line; `own` before `fn` in a type; `waits` after a function or callable header; `noalloc` after a function, callable or closure header, after `waits`, and after a finalizer's parameter; `bound` before `bytes` or `steps` at the start of a primary expression or before a bound alias name at item scope; `steps` after `bound`, as a parameter mark and as an argument mark; `clone` at the start of an item; `pkg` in the visibility position of a named declaration; `cold` before `fn` at the start of a function item; `limit` and `forever` after `loop` or a `while` condition, before the body; `grant` after a type's bounds. Library types and functions, including `Region`,
 `View`, `Rc`, `Arc` and `Capacity`, are ordinary names. `_` is the discard pattern, and after `const` it names an assertion
 ([LANG-20](language.md#lang-20-constants)). In a function or closure parameter list,
 it discards the parameter without introducing a name. Each discarded parameter keeps its
@@ -84,8 +84,9 @@ raw-byte-string    = "br", hashes, '"', ascii-raw-body, '"', hashes ;
 hashes       = { "#" } ;
 character    = "'", ( character-scalar | escape ), "'" ;
 byte         = "b'", ( ascii-character-scalar | byte-escape ), "'" ;
+hex-bytes    = 'x"', { hex-digit, hex-digit | " " | tab }, '"' ;
 literal      = integer | float | character | byte | string | byte-string
-             | raw-string | raw-byte-string | "true" | "false" ;
+             | hex-bytes | raw-string | raw-byte-string | "true" | "false" ;
 ```
 
 `string-scalar` excludes `"`, `\`, the controls U+0000–U+001F and U+007F, newlines and
@@ -94,7 +95,9 @@ scalars other than LF and CR; `byte-escape` is `escape` without its `\u{..}` for
 forms also exclude non-ASCII. In strings and characters `\xNN`
 is at most 7F and `\u{..}` has one to six digits denoting a Unicode scalar value; in byte strings
 and byte literals `\xNN` is any byte and `\u{..}` is absent. A character literal is exactly
-one scalar. A raw literal closes at the first `"` followed by its opening number of
+one scalar. Hex byte literals spell one byte per digit pair. Spaces and tabs may separate
+pairs. `x"dead beef"` has the same bytes and typing rules as `b"\xde\xad\xbe\xef"`.
+A raw literal closes at the first `"` followed by its opening number of
 hashes on the line it opens, keeps every source byte, and has no escapes; a newline inside
 it is refused under LANG-1. Integer literals have no sign: `-128i8` is negation of a magnitude, and the
 magnitude of `MIN` is accepted there. A malformed number or suffix is one invalid token. A
@@ -251,7 +254,7 @@ fn first(a: u64) -> u64 {
 (* files and items *)
 file        = { NL | item, ( END | EOF ) }, EOF ;
 item        = { attribute }, ( [ visibility ], [ "cold" ], function
-            | [ visibility, [ "opaque" ] ], type-def | [ visibility ], const-def
+            | [ visibility, [ "opaque" ] ], type-def | [ visibility ], const-def | [ visibility ], bound-alias
             | "const", "_", ":", type, "=", expression )
             | "clone", fn-header, block ;
 attribute   = "@", ( "test" | "codec_value" | "private_kernel" | "compact", "(", ( "u16" | "u32" | "u64" ), ")" ) ;
@@ -264,7 +267,9 @@ parameter   = [ "take" | "mut" | "bytes" | "steps" ], parameter-name, ":", type 
 parameter-name = name | "_" ;
 generics    = "[", nonempty(generic), "]" ;
 generic     = name, [ ":", bounds ] | "in", name ;
-bounds      = bound-name, { "+", bound-name } ;
+bound-alias = "bound", name, "=", bound-name, { "+", bound-name } ;
+bounds      = bound-term, { "+", bound-term } ;
+bound-term  = bound-name | path ;
 bound-name  = "plain" | "shareable" | "send" | "cross" | "key" | "ordered" | "integer" | "float"
             | "packed" | "streamable" | "codec" | "inert" | "noalloc_drop" ;
 outlives    = "where", place, ":", place, { ",", place, ":", place } ;

@@ -194,7 +194,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     pub(super) fn comparison_allowed(&self, ty: TyId, ordered: bool) -> bool {
         ty == ERROR
             || has_bounds(&self.p.decls, &self.t, ty, &self.params)
-                & if ordered { ORDERED } else { KEY }
+                & if ordered { ORDERED | FLOAT } else { KEY }
                 != 0
     }
     pub(super) fn is_numeric(&self, t: TyId) -> bool {

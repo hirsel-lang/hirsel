@@ -113,6 +113,9 @@ pub fn quoted_bytes(spelling: &str, bytes: bool) -> Option<Vec<u8>> {
 /// Decode into storage reserved by the caller for at least spelling.len()
 /// additional bytes. The decoded body never exceeds the original spelling.
 pub fn quoted_into(spelling: &str, bytes: bool, out: &mut Vec<u8>) -> Option<()> {
+    if bytes && let Some(hex) = spelling.strip_prefix("x\"") {
+        return hex_bytes(hex.strip_suffix('"')?.as_bytes(), |byte| out.push(byte));
+    }
     let spelling = if bytes {
         spelling.strip_prefix('b')?
     } else {
@@ -126,6 +129,21 @@ pub fn quoted_into(spelling: &str, bytes: bool, out: &mut Vec<u8>) -> Option<()>
         return Some(());
     }
     cooked_into(spelling.strip_prefix('"')?.strip_suffix('"')?, bytes, out)
+}
+
+pub(crate) fn hex_bytes(mut body: &[u8], mut emit: impl FnMut(u8)) -> Option<()> {
+    while let Some((&first, rest)) = body.split_first() {
+        body = rest;
+        if matches!(first, b' ' | b'\t') {
+            continue;
+        }
+        let (&second, rest) = body.split_first()?;
+        let high = char::from(first).to_digit(16)?;
+        let low = char::from(second).to_digit(16)?;
+        emit((high * 16 + low) as u8);
+        body = rest;
+    }
+    Some(())
 }
 
 pub fn cooked_into(body: &str, bytes: bool, out: &mut Vec<u8>) -> Option<()> {

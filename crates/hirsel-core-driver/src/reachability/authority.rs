@@ -115,6 +115,7 @@ impl Node {
             | RtOp::MapStrongStart
             | RtOp::Sha256Blocks
             | RtOp::Sha512Blocks
+            | RtOp::FailCauses
             | RtOp::CauseNext
             | RtOp::CauseValue
             | RtOp::IsolateEnter

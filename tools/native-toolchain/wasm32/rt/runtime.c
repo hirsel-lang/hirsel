@@ -217,6 +217,14 @@ void hirsel_rt_isolate_leave(void) {
     close_isolation(0);
 }
 
+unsigned hirsel_rt_fail_causes(addr head) {
+    Cell *first = (Cell *)(uintptr_t)head;
+    Cell *last = first;
+    while (last->next) last = last->next;
+    append_chain(&causes, (Chain){first, last});
+    invocation.status = 1;
+    return 1;
+}
 addr hirsel_rt_isolate_catch(void) {
     return isolate_catch();
 }

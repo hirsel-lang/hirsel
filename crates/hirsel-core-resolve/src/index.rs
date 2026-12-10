@@ -348,6 +348,7 @@ pub struct NameIndex {
     test_aliases: std::collections::BTreeSet<(PackageKey, Symbol)>,
     #[serde(skip)]
     test_sources: std::collections::BTreeSet<SourceId>,
+    bound_aliases: std::collections::BTreeMap<DefinitionId, Vec<Symbol>>,
     member_names: Table<Symbol>,
     variants: Vec<(Symbol, DefinitionId)>,
     published_variants: Map<Symbol, Vec<DefinitionId>>,
@@ -411,6 +412,7 @@ impl NameIndex {
             dependencies: Table::default(),
             test_aliases: Default::default(),
             test_sources: Default::default(),
+            bound_aliases: Default::default(),
             member_names: Table::default(),
             variants: vec![],
             published_variants: Map::default(),
@@ -616,15 +618,6 @@ impl NameIndex {
             })
             .or_else(|| self.core_module(name))
     }
-    /// Discard source headers while retaining the package and module topology.
-    pub fn clear_editor_headers(&mut self) {
-        self.definitions = Table::default();
-        self.members = Map::default();
-        self.occurrences = Map::default();
-        self.member_names = Table::default();
-        self.prelude = Map::default();
-        self.variants.clear();
-    }
     pub fn get(&self, id: DefinitionId) -> &Definition {
         &self.definitions[id.0 as usize]
     }
@@ -677,6 +670,9 @@ impl NameIndex {
             }
         })
         .then_some((id, d))
+    }
+    pub fn bound_alias(&self, definition: DefinitionId) -> Option<&[Symbol]> {
+        self.bound_aliases.get(&definition).map(Vec::as_slice)
     }
     pub fn field_names(&self, d: DefinitionId) -> &[Symbol] {
         self.get(d).fields.slice(&self.member_names)

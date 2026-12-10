@@ -437,7 +437,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             }
             FieldTy::Handle(Handle::Causes) => {
                 let head = self.load(at, 8);
-                let cells = self.causes.remove(&head).expect("Causes dropped twice");
+                let delivered = self.causes.remove(&head).expect("Causes dropped twice");
                 let mut cell = head;
                 while cell != 0 {
                     let next = self.load(cell + CELL_NEXT, 8);
@@ -449,7 +449,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     self.free(cell);
                     cell = next;
                 }
-                for (l, n) in cells {
+                for (l, n) in delivered.cells {
                     self.refund(l, n);
                 }
             }

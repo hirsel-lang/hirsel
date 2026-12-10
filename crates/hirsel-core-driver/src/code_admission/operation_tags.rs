@@ -35,6 +35,7 @@ fn runtime_probes() -> Module {
         RtOp::CompareBytes,
         RtOp::Sha256Blocks,
         RtOp::Sha512Blocks,
+        RtOp::FailCauses,
         RtOp::CauseNext,
         RtOp::CauseValue,
         RtOp::ArgsLen,

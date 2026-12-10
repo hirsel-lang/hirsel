@@ -817,6 +817,22 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 }
                 true
             }
+            Mode::View | Mode::Take
+                if self.kind(e) == NodeKind::Path
+                    && matches!(self.t.kind(pt), TyKind::Adt(d, _) if self.p.decls[d.index()].role == Some(Role::StaticFn))
+                    && self.named_callee(e).is_some() =>
+            {
+                let TyKind::Adt(d, _) = *self.t.kind(pt) else {
+                    unreachable!("the parameter matched the StaticFn declaration")
+                };
+                let expected = self.known_rooted(pt, found, roots);
+                let generic = self.t.mk(TyKind::Param(0));
+                let descriptor = self.t.mk(TyKind::Adt(d, vec![generic]));
+                let (actual, value) = self.code_describe(descriptor, e, expected, e);
+                self.arg_ty_rooted(pt, actual, e, found, roots);
+                *val = value;
+                true
+            }
             Mode::View | Mode::Take if unary.is_none() => {
                 let mut at = match self.place(e) {
                     Ok(Some(at)) => at,
@@ -959,95 +975,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             .map(|(_, result)| result)
             .unwrap_or_default();
         (Some(key), result)
-    }
-
-    /// `pt` with the type arguments found so far, a hole for each one still open.
-    pub(super) fn partial(&mut self, pt: TyId, s: &[Option<TyId>]) -> TyId {
-        self.partial_rooted(pt, s, &[])
-    }
-    // Substituted caller types and roots are atoms. Walking into them again would
-    // confuse a caller's Parameter/Generic index with a callee's index.
-    pub(super) fn partial_rooted(
-        &mut self,
-        pt: TyId,
-        s: &[Option<TyId>],
-        roots: &[Option<TyId>],
-    ) -> TyId {
-        if pt <= HOLE || (roots.is_empty() && !has_param(&self.t, pt)) {
-            return pt;
-        }
-        match self.t.kind(pt) {
-            TyKind::Param(i) | TyKind::Region(Root::Generic(i)) => {
-                return s[*i as usize].unwrap_or(HOLE);
-            }
-            TyKind::Region(Root::Parameter(i)) => {
-                return roots.get(*i as usize).copied().flatten().unwrap_or(pt);
-            }
-            _ => {}
-        }
-        let (key, mut memo) = self.call_substitution(pt, s, roots);
-        if let Some(result) = memo.partial {
-            return self.check_type(result, self.node);
-        }
-        let result = fill_call_type(&mut self.t, pt, s, roots);
-        memo.partial = Some(result);
-        if let Some(key) = key {
-            self.t.call_substitution = Some((key, memo));
-        }
-        self.check_type(result, self.node)
-    }
-    /// `pt` with the type arguments found so far, when they determine it.
-    pub(super) fn known(&mut self, pt: TyId, s: &[Option<TyId>]) -> Option<TyId> {
-        self.known_rooted(pt, s, &[])
-    }
-    pub(super) fn known_rooted(
-        &mut self,
-        pt: TyId,
-        s: &[Option<TyId>],
-        roots: &[Option<TyId>],
-    ) -> Option<TyId> {
-        if pt <= HOLE || (roots.is_empty() && !has_param(&self.t, pt)) {
-            return Some(pt);
-        }
-        match self.t.kind(pt) {
-            TyKind::Param(i) | TyKind::Region(Root::Generic(i)) => return s[*i as usize],
-            TyKind::Region(Root::Parameter(i)) => {
-                return Some(roots.get(*i as usize).copied().flatten().unwrap_or(pt));
-            }
-            _ => {}
-        }
-        fn ready(t: &impl TyRead, ty: TyId, found: &[Option<TyId>]) -> bool {
-            if !has_param(t, ty) {
-                return true;
-            }
-            match t.kind(ty) {
-                TyKind::Param(i) | TyKind::Region(Root::Generic(i)) => found[*i as usize].is_some(),
-                TyKind::Anchored(x, root) => ready(t, *x, found) && ready(t, *root, found),
-                TyKind::Array(x, _) => ready(t, *x, found),
-                TyKind::Tuple(xs) | TyKind::Adt(_, xs) => xs.iter().all(|&x| ready(t, x, found)),
-                TyKind::View(x) => ready(t, *x, found),
-                TyKind::Fn(ps, r, _, _) => {
-                    ps.iter().all(|&(_, p)| ready(t, p, found)) && ready(t, *r, found)
-                }
-                _ => true,
-            }
-        }
-        let (key, mut memo) = self.call_substitution(pt, s, roots);
-        if let Some(known) = memo.known {
-            return known.map(|ty| self.check_type(ty, self.node));
-        }
-        // A fully bound call environment already proves readiness. The fill
-        // still substitutes the same parameters and lexical roots.
-        let known = (s.iter().all(Option::is_some) || ready(&self.t, pt, s)).then(|| {
-            *memo
-                .partial
-                .get_or_insert_with(|| fill_call_type(&mut self.t, pt, s, roots))
-        });
-        memo.known = Some(known);
-        if let Some(key) = key {
-            self.t.call_substitution = Some((key, memo));
-        }
-        known.map(|ty| self.check_type(ty, self.node))
     }
 
     /// Find type arguments from one argument type; false when one is found twice

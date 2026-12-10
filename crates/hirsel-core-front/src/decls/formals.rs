@@ -106,3 +106,46 @@ pub(crate) fn formal_root(
         })?;
     }
 }
+
+impl Program<'_> {
+    pub(super) fn written_bound(&self, at: ItemRef, n: NodeId) -> u16 {
+        let item = self.item(at);
+        let node = item.tree.node(n);
+        if node.kind == NodeKind::BoundAliasUse {
+            return self
+                .resolved(at, n)
+                .and_then(|u| match u.target {
+                    Target::Definition(id) => self.index.bound_alias(id),
+                    _ => None,
+                })
+                .into_iter()
+                .flatten()
+                .fold(0, |bits, &symbol| {
+                    bits | bound_bit(self.index.symbols.text(symbol))
+                });
+        }
+        bound_bit(item.tree.token_text(item.text, node.token.unwrap()))
+    }
+
+    pub(super) fn generics(&mut self, at: ItemRef, n: NodeId) -> Vec<Generic> {
+        let item = self.item(at);
+        let mut out = vec![];
+        for &g in item.tree.children(n) {
+            let gn = item.tree.node(g);
+            let name = item.symbol(gn.token.unwrap());
+            let mut bounds = 0;
+            for &b in item.tree.children(g) {
+                for &bn in item.tree.children(b) {
+                    bounds |= self.written_bound(at, bn);
+                }
+            }
+            out.push(Generic {
+                name,
+                written_bounds: bounds,
+                bounds: implied(bounds),
+                region: gn.kind == NodeKind::RegionGeneric,
+            });
+        }
+        out
+    }
+}

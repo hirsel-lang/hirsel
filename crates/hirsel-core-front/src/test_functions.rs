@@ -96,11 +96,14 @@ pub(crate) fn check(p: &mut Program<'_>) {
                 ));
             }
         }
-        if fd.result != ERROR && core(fd.result, &["Result"]).is_none_or(|a| a[0] != UNIT) {
+        if fd.result != ERROR
+            && fd.result != UNIT
+            && core(fd.result, &["Result"]).is_none_or(|a| a[0] != UNIT)
+        {
             p.refusals.push(refusal(
                 "PROG-4",
                 fd.result_site,
-                "a test returns `Result[(), E]`",
+                "a test returns `()` or `Result[(), E]`",
             ));
         }
     }

@@ -286,6 +286,39 @@ fn text(item: hirsel_core_syntax::Item<'_>, n: NodeId) -> String {
 }
 
 fn literal(item: hirsel_core_syntax::Item<'_>, n: NodeId) -> Result<u64, LengthRefusal> {
+    if item
+        .tree
+        .node(n)
+        .token
+        .is_some_and(|t| item.symbol(t) == hirsel_core_syntax::sym::UNDERSCORE)
+    {
+        let issue = || {
+            Some((
+                "SEM-9",
+                "an inferred Inline length needs a const array literal".into(),
+            ))
+        };
+        let root = item.tree.children(item.root);
+        if item.tree.node(item.root).kind != NodeKind::Constant || root.len() < 2 {
+            return Err(issue());
+        }
+        let ty = root[root.len() - 2];
+        if item.tree.node(ty).kind != NodeKind::TypeArguments
+            || item.tree.children(ty).get(2) != Some(&n)
+        {
+            return Err(issue());
+        }
+        let mut expr = root[root.len() - 1];
+        while item.tree.node(expr).kind == NodeKind::Group {
+            expr = item.tree.children(expr)[0];
+        }
+        let children = item.tree.children(expr);
+        return match item.tree.node(expr).kind {
+            NodeKind::Array => Ok(children.len() as u64),
+            NodeKind::RepeatArray => literal(item, children[1]),
+            _ => Err(issue()),
+        };
+    }
     crate::decls::literal_length(item, n).ok_or_else(|| {
         Some((
             "LANG-3",

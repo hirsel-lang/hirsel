@@ -504,7 +504,7 @@ struct Machine<'m, H = WorldHost<'m>> {
     peak_reserved: u64,
     regions: Vec<Vec<usize>>,
     /// Each live delivered `Causes`, by its head cell: the charged cells it owns.
-    causes: HashMap<u64, Vec<(Limit, u64)>>,
+    causes: HashMap<u64, DeliveredCauses>,
     /// Every inline array field type of the module: element and length.
     arrays: Vec<(FieldTy, u64)>,
     /// By inline array, its element's stride and what an element holds.

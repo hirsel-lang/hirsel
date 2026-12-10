@@ -25,28 +25,32 @@ impl Program<'_> {
         let decl = DeclId(self.decls.len() as u32);
         let (mut promised, mut asserted) = (0, 0);
         for &node in item.tree.children(list) {
-            let token = item.tree.node(node).token.unwrap();
-            let bit = bound_bit(item.tree.token_text(item.text, token));
-            if bit & (PLAIN | INERT | NOALLOC_DROP | ENCODED) != 0 {
-                if asserted & bit == 0 {
-                    self.pending.push(Pending::Assertion {
-                        decl,
-                        bit,
-                        site: self.site(at, node),
-                    });
-                    asserted |= bit;
+            let mut bits = self.written_bound(at, node);
+            while bits != 0 {
+                let bit = bits & bits.wrapping_neg();
+                bits &= !bit;
+                if bit & (PLAIN | INERT | NOALLOC_DROP | ENCODED) != 0 {
+                    if asserted & bit == 0 {
+                        self.pending.push(Pending::Assertion {
+                            decl,
+                            bit,
+                            site: self.site(at, node),
+                        });
+                        asserted |= bit;
+                    }
+                } else {
+                    if bit == CODEC
+                        && (compact
+                            || matches!(root, NodeKind::ResourceType | NodeKind::ScopedType))
+                    {
+                        self.refusals.push(refusal(
+                            "OWN-4",
+                            self.site(at, node),
+                            "a resource, region or scoped definition cannot declare codec",
+                        ));
+                    }
+                    promised |= implied(bit);
                 }
-            } else {
-                if bit == CODEC
-                    && (compact || matches!(root, NodeKind::ResourceType | NodeKind::ScopedType))
-                {
-                    self.refusals.push(refusal(
-                        "OWN-4",
-                        self.site(at, node),
-                        "a resource, region or scoped definition cannot declare codec",
-                    ));
-                }
-                promised |= implied(bit);
             }
         }
         promised

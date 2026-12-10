@@ -581,6 +581,7 @@ tags!(RtOp {
     149 => TryAesRound,
     150 => TryClmul,
     151 => Crc32,
+    153 => FailCauses,
     152 => Xxh3Blocks,
 });
 

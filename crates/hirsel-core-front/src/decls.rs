@@ -428,6 +428,9 @@ impl Program<'_> {
             let mut module_path = None;
             for (i, item) in module.syntax.items().enumerate() {
                 let root = item.tree.node(item.root);
+                if root.kind == NodeKind::BoundAlias {
+                    continue;
+                }
                 if (root.kind == NodeKind::Function && !self.index.module_is_foreign(module.id))
                     != functions
                 {
@@ -712,29 +715,6 @@ impl Program<'_> {
                 self.refusals.push(r);
             }
         }
-    }
-
-    fn generics(&mut self, at: ItemRef, n: NodeId) -> Vec<Generic> {
-        let item = self.item(at);
-        let mut out = vec![];
-        for &g in item.tree.children(n) {
-            let gn = item.tree.node(g);
-            let name = item.symbol(gn.token.unwrap());
-            let mut bounds = 0;
-            for &b in item.tree.children(g) {
-                for &bn in item.tree.children(b) {
-                    let t = item.tree.node(bn).token.unwrap();
-                    bounds |= bound_bit(item.tree.token_text(item.text, t));
-                }
-            }
-            out.push(Generic {
-                name,
-                written_bounds: bounds,
-                bounds: implied(bounds),
-                region: gn.kind == NodeKind::RegionGeneric,
-            });
-        }
-        out
     }
 
     /// MEM-17: `clone[..](x: T[..]) { .. }` is a core item, so a core type's copy is

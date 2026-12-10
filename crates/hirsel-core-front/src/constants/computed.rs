@@ -81,12 +81,56 @@ impl Program<'_> {
         }
     }
 
+    /// Manifest aggregates may carry static strings and plain fields. Other
+    /// owners (including resources with plain fields) cannot be duplicated by a read.
+    pub(super) fn static_string_aggregate(&self, ty: TyId) -> bool {
+        let mut types = crate::types::Local::new(&self.types);
+        let mut pending = vec![ty];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(t) = pending.pop() {
+            if !seen.insert(t) || crate::decls::kind(&self.decls, &types, t, &[]) == Kind::Plain {
+                continue;
+            }
+            match types.kind(t).clone() {
+                TyKind::Tuple(parts) => pending.extend(parts),
+                TyKind::Array(element, _) => pending.push(element),
+                TyKind::Adt(d, args) => {
+                    let decl = &self.decls[d.index()];
+                    if decl.role == Some(Role::String) {
+                        continue;
+                    }
+                    if decl.role.is_some()
+                        || decl.repr != crate::decls::Repr::Own
+                        || decl.finalizer.is_some()
+                        || decl.summary.cycle
+                    {
+                        return false;
+                    }
+                    let DeclBody::Record(fields) = &decl.body else {
+                        return false;
+                    };
+                    pending.extend(
+                        fields
+                            .iter()
+                            .map(|field| subst(&mut types, field.ty, &args)),
+                    );
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Why a constant may not have type `ty`: it is neither plain, `string` nor
     /// FrozenBytes. Bytes is a List, and no List is static. When a part of the type
     /// is what makes it non-plain, the refusal names that part.
     pub(crate) fn constant_type_refusal(&self, ty: TyId, string: Option<TyId>) -> Option<String> {
         let role = self.role_of(ty);
-        if string == Some(ty) || role == Some(Role::FrozenBytes) || self.kind(ty) == Kind::Plain {
+        if string == Some(ty)
+            || role == Some(Role::FrozenBytes)
+            || self.kind(ty) == Kind::Plain
+            || self.static_string_aggregate(ty)
+        {
             return None;
         }
         Some(if role == Some(Role::List) {

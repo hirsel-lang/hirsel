@@ -238,6 +238,8 @@ pub enum NodeKind {
     LoopLimit,
     /// `forever` between a `loop` or `while` header and its body (LANG-16).
     LoopForever,
+    BoundAlias,
+    BoundAliasUse,
 }
 /// `token` is the defining name, operator, literal or projection token, according to kind.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -312,7 +314,7 @@ impl ResolutionSize {
     pub(crate) fn add(&mut self, kind: NodeKind) {
         match kind {
             NodeKind::Interpolation => self.format = true,
-            NodeKind::Path | NodeKind::TypePath => self.names += 1,
+            NodeKind::Path | NodeKind::TypePath | NodeKind::BoundAliasUse => self.names += 1,
             NodeKind::Break | NodeKind::Continue => self.exits += 1,
             NodeKind::BindPattern => {
                 self.names += 1;

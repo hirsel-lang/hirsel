@@ -6,26 +6,32 @@ pub(crate) fn cleanup_identity(module: &Module) -> Identity {
 }
 
 /// Check's part of an entry binding, from the declaration table alone.
-pub(crate) fn bind_entry(p: &mut Program<'_>, entry: &DefPath) -> EntryBinding {
+pub(crate) fn bind_entry(p: &mut Program<'_>, entry: &DefPath, test: bool) -> EntryBinding {
     use hirsel_core_front::TyKind;
     let binding = (|| {
         let fd = p.function(entry).ok_or("entry declaration unavailable")?;
-        let TyKind::Adt(result, args) = p.types.kind(fd.result) else {
-            return Err("PROG-3 requires Result[(), E]");
+        let unit = test && matches!(p.types.kind(fd.result), TyKind::Unit);
+        let error_ty = if unit {
+            None
+        } else {
+            let TyKind::Adt(result, args) = p.types.kind(fd.result) else {
+                return Err("PROG-3 requires Result[(), E]");
+            };
+            if p.decls[result.index()].path != DefPath::from_full("core@1/core/Result").unwrap()
+                || args.len() != 2
+                || !matches!(p.types.kind(args[0]), TyKind::Unit)
+            {
+                return Err("PROG-3 requires Result[(), E]");
+            }
+            Some(args[1])
         };
-        let result = &p.decls[result.index()];
-        if result.path != DefPath::from_full("core@1/core/Result").unwrap()
-            || args.len() != 2
-            || !matches!(p.types.kind(args[0]), TyKind::Unit)
-        {
-            return Err("PROG-3 requires Result[(), E]");
-        }
-        let exit = matches!(
-            p.types.kind(args[1]),
-            TyKind::Adt(d, a) if a.is_empty()
-                && p.decls[d.index()].path == DefPath::from_full("core@1/core/Exit").unwrap()
-        );
-        let error_ty = args[1];
+        let exit = error_ty.is_some_and(|ty| {
+            matches!(
+                p.types.kind(ty),
+                TyKind::Adt(d, a) if a.is_empty()
+                    && p.decls[d.index()].path == DefPath::from_full("core@1/core/Exit").unwrap()
+            )
+        });
         let parameters = fd
             .params
             .iter()
@@ -55,8 +61,11 @@ pub(crate) fn bind_entry(p: &mut Program<'_>, entry: &DefPath) -> EntryBinding {
                 })
             })
             .collect::<Result<Vec<_>, &str>>()?;
-        let error = (!exit).then(|| crate::entry_show::describe(&mut p.types, &p.decls, error_ty));
+        let error = error_ty
+            .filter(|_| !exit)
+            .map(|ty| crate::entry_show::describe(&mut p.types, &p.decls, ty));
         Ok(EntryDecl {
+            unit,
             exit,
             error,
             parameters,
@@ -81,6 +90,7 @@ pub struct EntryAbi {
 /// table, while it is live: the error is `Exit`, and the provider parameters.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct EntryDecl {
+    pub(crate) unit: bool,
     pub(crate) exit: bool,
     /// `E` described from its declarations, unless it is `Exit`.
     pub(crate) error: Option<crate::entry_show::ErrorShown>,
@@ -122,6 +132,32 @@ pub(crate) fn bound_entry_abi(
 ) -> Result<(EntryAbi, Option<Module>), String> {
     let binding = (|| {
         let signature = &module.signatures[module.functions[function.index()].signature.index()];
+        if decl.unit {
+            if signature.dest.is_some() || !signature.results.is_empty() {
+                return Err("unit test has a result in its emitted signature");
+            }
+            let recipe = Recipe {
+                layout: Layout::Fixed(hirsel_core_layout::Fixed {
+                    size: 0,
+                    align: 1,
+                    tag: None,
+                    offsets: vec![vec![]],
+                    niche: None,
+                }),
+                logical_size: Some(0),
+                plain: true,
+                drop: None,
+            };
+            return Ok((
+                EntryAbi {
+                    recipe,
+                    exit_offset: None,
+                    error_text: None,
+                    parameters: decl.parameters.clone(),
+                },
+                None,
+            ));
+        }
         let dest = signature
             .dest
             .ok_or("entry result has no emitted destination")?;

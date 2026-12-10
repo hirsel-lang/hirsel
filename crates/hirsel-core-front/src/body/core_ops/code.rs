@@ -159,3 +159,39 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         Some(self.new_slot(PlaceTy::Declared(id), n))
     }
 }
+
+impl Cx<'_, '_, '_> {
+    /// `code.callable(s)`: the code word of `s`'s descriptor, or the function
+    /// itself when this body described `s`.
+    pub(in crate::body) fn runtime_code_callable(
+        &mut self,
+        value: ValueId,
+        result: TyId,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let code = if let Some(&(function, _, _)) = self.static_fns.get(&value) {
+            let sig = self.e.module.functions[function.index()].signature;
+            let fn_ty = self.e.fn_ptr(sig);
+            let code = self.value(fn_ty);
+            self.inst(
+                Inst::FunctionRef {
+                    result: code,
+                    function,
+                },
+                n,
+            );
+            code
+        } else {
+            let val_ty = self.b.values[value.index()];
+            let Some(Pointee::Descriptor(sig)) = self.e.pointee_of(val_ty).cloned() else {
+                self.gap(n, "StaticFn callable carriage is not built");
+                return None;
+            };
+            let fn_ty = self.e.fn_ptr(sig);
+            let at = self.address(AddressBase::Value(value), &[], PlaceTy::Value(fn_ty), n);
+            self.callable_pointer(at, ReadMode::DescriptorCode, fn_ty, n)
+        };
+        self.temp(result, Some(code));
+        Some(code)
+    }
+}

@@ -361,6 +361,12 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             c.push(self.block()?);
             return self.node(s, NodeKind::CloneHook, Some(name), &c);
         }
+        if self.eat(sym::BOUND) {
+            let name = self.name()?;
+            self.expect(sym::EQ)?;
+            c.push(self.bound_list(false, false)?);
+            return self.node(s, NodeKind::BoundAlias, Some(name), &c);
+        }
         if self.eat(sym::CONST) {
             // `const _` is an assertion (LANG-20): it names nothing, so it is not `pub`.
             let name = if self.at(sym::UNDERSCORE) {
@@ -586,31 +592,6 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
         }
         self.node(s, NodeKind::Generics, None, &c)
     }
-    fn bounds(&mut self, callable: bool) -> Parsed<NodeId> {
-        let s = self.pos;
-        let mut c: Nodes = smallvec![];
-        loop {
-            let st = self.pos;
-            if !BOUNDS.contains(&self.word(0)) && !(callable && self.at(sym::VIEW)) {
-                if BORROWED {
-                    return self.data_refusal(self.current.span);
-                }
-                let required = BOUNDS
-                    .iter()
-                    .map(|&b| self.symbols.unwrap().text(b))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return self.fail_expected("LANG-5", &required, "unknown bound");
-            }
-            let n = self.bump();
-            self.reserve_children(&mut c, 1)?;
-            c.push(self.node(st, NodeKind::BoundName, Some(n), &[])?);
-            if !self.continuing() || !self.eat(sym::PLUS) {
-                break;
-            }
-        }
-        self.node(s, NodeKind::Bounds, None, &c)
-    }
     fn ty(&mut self) -> Parsed<NodeId> {
         self.nested(|p| p.ty_inner())
     }
@@ -658,15 +639,20 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             };
             self.node(s, k, None, &c)?
         } else {
+            let inline = self.at(sym::INLINE) && self.word(1) == sym::LBRACKET;
             let path = self.path(NodeKind::TypePath)?;
             if self.eat(sym::LBRACKET) {
                 let mut c: Nodes = smallvec![path];
+                let mut index = 0;
                 let args = self.list(sym::RBRACKET, |p| {
+                    index += 1;
                     if p.eat(sym::IN) {
                         let st = p.pos - 1;
                         let path = p.path(NodeKind::Path)?;
                         p.node(st, NodeKind::Anchor, None, &[path])
-                    } else if p.token(0).kind == TokenKind::Integer {
+                    } else if p.token(0).kind == TokenKind::Integer
+                        || inline && index == 2 && p.at(sym::UNDERSCORE)
+                    {
                         let st = p.pos;
                         let token = p.bump();
                         p.node(st, NodeKind::Literal, Some(token), &[])

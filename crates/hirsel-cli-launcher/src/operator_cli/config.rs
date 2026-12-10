@@ -64,6 +64,7 @@ fn grant(g: G) -> String {
         G::Net(rule) => format!(
             "Net={}",
             match rule {
+                N::Loopback => hirsel_pkg::package_dir::grants::LOOPBACK_RULES.join(";"),
                 N::Listen {
                     cidr,
                     first_port,

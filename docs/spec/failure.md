@@ -153,6 +153,8 @@ FAIL-12) appends its cause to the chain in the order it happens, and cleanup con
 the next value. The chain is delivered whole to the joiner (FAIL-14). Cleaning never
 replaces the primary cause, and no cause is dropped.
 
+`core.fail_causes(take cs)` consumes a delivered `Causes` value and raises the chain again. It preserves the order, sites, messages and funding of its cells and has type `Never`.
+
 A cause is stored in a **cause cell**. Propagating a failure moves the existing chain and
 reserves nothing. A cell is reserved only with an obligation that can add a cause: each
 task has one primary cell from its start, and each resource value that is not mechanical

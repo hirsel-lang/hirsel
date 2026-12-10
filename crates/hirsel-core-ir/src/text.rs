@@ -1058,19 +1058,6 @@ impl<'a> Line<'a> {
             }
         })
     }
-    fn static_value(&mut self) -> R<StaticValue> {
-        let case = if self.eat("case") {
-            Some(self.num()?)
-        } else {
-            None
-        };
-        if case.is_some() || self.peek() == Some("[") {
-            let fields = self.seq("[", "]", Self::static_value)?;
-            Ok(StaticValue::Fields { case, fields })
-        } else {
-            Ok(StaticValue::Bits(self.num()?))
-        }
-    }
     fn fields(&mut self) -> R<Vec<hirsel_core_layout::Field>> {
         self.expect("{")?;
         let mut out = Vec::new();
@@ -1848,6 +1835,7 @@ impl BodyParser {
                 name if let Some(op) = runtime::telemetry(name) => op,
                 name if let Some(op) = runtime::verify(name) => op,
                 "argon2id" => RtOp::Argon2id,
+                "fail_causes" => RtOp::FailCauses,
                 "cause_next" => RtOp::CauseNext,
                 "cause_value" => RtOp::CauseValue,
                 "args_len" => RtOp::ArgsLen,

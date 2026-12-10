@@ -22,6 +22,18 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 let (caught, site) = self.step_catch(t);
                 vec![u64::from(caught), site]
             }
+            RtOp::FailCauses => {
+                let mut head = a[0];
+                let delivered = self.causes.remove(&head).expect("a live Causes holder");
+                t.chain.extend(delivered.chain);
+                t.cells.extend(delivered.cells);
+                while head != 0 {
+                    let next = self.load(head + CELL_NEXT, 8);
+                    self.free(head);
+                    head = next;
+                }
+                return Err(Stop::Chained);
+            }
             RtOp::CauseNext => vec![self.load(a[0] + CELL_NEXT, 8)],
             RtOp::CauseValue => vec![a[0]],
             // Isolation (crate docs): a reservation on entry, set aside with the

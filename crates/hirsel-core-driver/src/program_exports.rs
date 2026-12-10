@@ -56,7 +56,7 @@ fn bind_entries(
         .map(|path| placement(result, path))
         .transpose()?
         .flatten();
-    result.native_entry = entry.map(|e| crate::native::bind_entry(p, e));
+    result.native_entry = entry.map(|e| crate::native::bind_entry(p, e, false));
     let mut fail_calls = BTreeMap::new();
     result.tripwire_inventory = Arc::new(p.tripwires(|path, calls| {
         fail_calls.insert(path.clone(), calls);
@@ -66,7 +66,7 @@ fn bind_entries(
     for f in p.fns.base_len()..p.fns.len() {
         if p.fns[f].is_test {
             let path = p.fns[f].path.clone();
-            let (path, decl) = crate::native::bind_entry(p, &path);
+            let (path, decl) = crate::native::bind_entry(p, &path, true);
             result.test_entries.insert(path, decl);
         }
         bind(result, p, f, entry, exports, pack, None);

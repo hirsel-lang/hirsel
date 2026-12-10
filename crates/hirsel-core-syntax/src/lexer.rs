@@ -246,6 +246,29 @@ impl<N: Names, const DATA: bool> Scanner<'_, N, DATA> {
         let byte = bytes[pos];
         // Fast path for the overwhelmingly common cases: identifiers and single-byte punctuation.
         if BYTE_CLASS[byte as usize] == BYTE_IDENT {
+            if byte == b'x' && bytes.get(pos + 1) == Some(&b'"') {
+                self.pos += 2;
+                let body = self.pos;
+                while self.pos < len && !matches!(bytes[self.pos], b'"' | b'\r' | b'\n') {
+                    self.pos += 1;
+                }
+                let end = self.pos;
+                let closed = bytes.get(end) == Some(&b'"');
+                self.pos += usize::from(closed);
+                let kind = if closed && literals::hex_bytes(&bytes[body..end], |_| {}).is_some() {
+                    TokenKind::Bytes
+                } else {
+                    self.error(
+                        "LANG-3",
+                        start,
+                        self.pos,
+                        "a hex literal contains pairs of hex digits on one line",
+                    );
+                    TokenKind::Invalid
+                };
+                self.emit(start, kind, sym::NONE);
+                return;
+            }
             if byte == b'r'
                 && pos + 1 < len
                 && matches!(bytes[pos + 1], b'"' | b'#')
