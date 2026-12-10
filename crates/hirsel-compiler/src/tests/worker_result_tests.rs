@@ -378,9 +378,9 @@ fn file_limit_guest_cache_preserves_worker_output_cap() {
             ] {
                 out.write_all(&value.to_le_bytes())?;
             }
-            // PACK-14 digest for the closed callable fn(())->().
+            // PACK-14 digest for fn(())->() with the v4 closure and ABI signature domains.
             out.write_all(
-                &parse_digest("7e65675fac7845028c17dbfe879187d68ccb2c19df499b4cb91a6bdf507300be")
+                &parse_digest("d340bd8d9580e78bde686625edbd2aa57acc6f38e7e9a3e5adc2b92db317396d")
                     .unwrap()
                     .0,
             )?;
