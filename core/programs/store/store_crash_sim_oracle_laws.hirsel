@@ -70,6 +70,113 @@ fn oc_count(ev: CsimEvidence, damaged: bool) -> u64 {
     n
 }
 
+fn csim_disk_exhaustion_controls() -> Result[(), String] {
+    // At arity 10,000 these words select rolls 0, 1, 2 and 0.
+    let words: List[u64] = [0, 0x0008000000000000, 0x0010000000000000, 0]
+    let streams: List[List[u64]] = [list.new(), take words]
+    let script = CsimScript(
+        source: std.sim.world.Script(tail: None, streams: take streams),
+        disk_tail: QuietDiskTail,
+    )
+    let mut ctrl = csim_ctrl_plan(script.source)
+    let mut cursor = 0u64
+    let mut swarm = std.sim.world.Swarm(
+        seed: 0,
+        profile: SoakProfile,
+        eio: 0,
+        sync_unknown: 0,
+        writes: std.sim.world.WriteFaults(corrupt: 0, misdirect: 0, lost_write: 0),
+        rest: std.sim.world.RestFaults(rot: 0),
+    )
+    let mut p = csim_script_mount_plan(swarm, script, mut ctrl, mut cursor)
+    if option.is_some(std.sim.world.write_fault(mut p)) || std.sim.world.rest_fault(mut p) {
+        return Error("scripted disk: disabled fault family delivered a fault")
+    }
+    std.sim.world.set_write_faults(
+        mut p,
+        std.sim.world.WriteFaults(corrupt: 1, misdirect: 1, lost_write: 1),
+    )
+    std.sim.world.set_rest_faults(mut p, std.sim.world.RestFaults(rot: 1))
+    match (
+        std.sim.world.write_fault(mut p),
+        std.sim.world.write_fault(mut p),
+        std.sim.world.write_fault(mut p),
+    ) {
+        (Some(Corrupt), Some(Misdirect), Some(LostWrite)) => (),
+        _ => return Error(
+            "scripted disk: explicit fault word changed or a disabled family used it",
+        ),
+    }
+    if !std.sim.world.rest_fault(mut p)
+        || std.sim.world.rest_fault(mut p)
+        || std.sim.world.pick(mut p, 10000) != 0 {
+        return Error("scripted disk: explicit rot, exhausted rot or generic pick changed")
+    }
+    swarm.writes = std.sim.world.WriteFaults(corrupt: 1, misdirect: 1, lost_write: 9998)
+    swarm.rest = std.sim.world.RestFaults(rot: 10000)
+    let mut certain = csim_script_mount_plan(swarm, script, mut ctrl, mut cursor)
+    match (std.sim.world.write_fault(mut certain), std.sim.world.rest_fault(mut certain)) {
+        (Some(LostWrite), true) => Ok(()),
+        _ => Error("scripted disk: a certain fault disappeared after exhaustion"),
+    }
+}
+
+@test
+fn test_csim_scripted_disk_exhaustion(tasks: Tasks, c: Clock) -> Result[(), String] waits {
+    let mut image = oc_image(tasks, c)?
+    let swarm = std.sim.world.Swarm(
+        seed: 0,
+        profile: SoakProfile,
+        eio: 0,
+        sync_unknown: 0,
+        writes: std.sim.world.WriteFaults(corrupt: 1, misdirect: 1, lost_write: 1),
+        rest: std.sim.world.RestFaults(rot: 1),
+    )
+    let mut words: List[u64] = list.with_capacity(8)
+    list.fill(mut words, 8, 0xffffffffffffffffu64)
+    let mut streams: List[List[u64]] = list.with_capacity(2)
+    list.push(mut streams, list.new())
+    list.push(mut streams, take words)
+    let script = CsimScript(
+        source: std.sim.world.Script(tail: None, streams: take streams),
+        disk_tail: QuietDiskTail,
+    )
+    let mut ctrl = csim_ctrl_plan(script.source)
+    let mut cursor = 0u64
+    for mount in 0u64 .. 2 {
+        let plan = csim_script_mount_plan(swarm, script, mut ctrl, mut cursor)
+        let (
+            tx,
+            rx,
+        ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(256)
+        let (
+            d,
+            server,
+        ) = sim_disk_mount_tapped(tasks, c, take image, take plan, OC_ROOM, Some(take tx))
+        let mut f = host.open(d, "s/j-1", ReadWrite) ?=> |_| "scripted disk: open failed"
+        let mut data: Bytes = list.with_capacity(64)
+        list.fill(mut data, 64, 0x55u8)
+        // The open consumes one rot draw. The fourth write uses draw nine.
+        for _ in 0u64 .. 16 {
+            host.write_at(mut f, 0, data) ?=> |_| "scripted disk: write failed"
+        }
+        host.sync(mut f) ?=> |_| "scripted disk: sync failed"
+        let mut read: Bytes = list.with_capacity(64)
+        let _ = host.read_at(mut f, 0, mut read) ?=> |_| "scripted disk: read failed"
+        host.close(take f) ?=> |_| "scripted disk: close failed"
+        image = sim_disk_unmount(take d, take server)
+        if let Ok(receipt) = channel.try_receive(rx) {
+            return Error(
+                "scripted disk: unexpected \(receipt.op) at mount \(mount), site \(receipt.site)",
+            )
+        }
+        if std.sim.fs.receipts_dropped(image) != 0 || read != data {
+            return Error("scripted disk: missing receipts or changed file bytes")
+        }
+    }
+    csim_disk_exhaustion_controls()
+}
+
 @test
 fn test_csim_oracle_negative_rates_without_injection(
     tasks: Tasks,

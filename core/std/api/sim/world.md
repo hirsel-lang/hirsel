@@ -109,6 +109,12 @@ request is served. It must be at most 10,000. `rest_fault(mut plan)` draws
 it; with a zero chance it consumes no draws. `Rot` can also be scripted at a
 site, where it rots once without a draw.
 
+`quiet_disk_tail(mut plan)` makes `write_fault` and `rest_fault` use roll
+9,999 once a zero-tailed prefix runs out. A distribution with a total rate
+below 10,000 has a clean outcome at that roll. A rate distribution totaling
+10,000 still faults. Explicit words, ordinary picks and seeded tails keep
+their interpretation.
+
 ## Swarm faults and liveness
 
 ```hirsel

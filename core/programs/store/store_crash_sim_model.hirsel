@@ -26,7 +26,17 @@ type CsimPlan: send {
 type CsimResult {
     retention: Option[RtTrace],
     outcomes: Inline[u64, 6],
-    replay: Option[String]
+    replay: Option[String],
+    d6_receipts: List[std.sim.world.Receipt]
+}
+
+fn csim_finish(mut st: CsimState) -> CsimResult {
+    CsimResult(
+        retention: replace(mut st.trace, None),
+        outcomes: st.outcomes,
+        replay: replace(mut st.replay, None),
+        d6_receipts: replace(mut st.d6_receipts, list.new()),
+    )
 }
 
 type CsimHeld {
@@ -644,11 +654,57 @@ const CSIM_SCRIPT_PROVIDERS: u64 = 2
 
 const CSIM_SCRIPT_DRAWS: u64 = 24
 
+type CsimDiskTail: key + send = LegacyDiskTail | QuietDiskTail
+
+type CsimScript: send {
+    source: std.sim.world.Script,
+    disk_tail: CsimDiskTail
+}
+
 type CsimScriptMode: send {
     // 0 = auto (soak/fault), 1 = SoakProfile, 2 = FaultProfile
     profile: u64,
     mid_step_kill: bool,
     record: bool
+}
+
+fn csim_disk_script_gen() -> std.prop.Gen[std.sim.world.Script] {
+    let std.prop.Gen(
+        draw: take draw,
+        show: take show,
+    ) = std.sim.world.script_gen(CSIM_SCRIPT_PROVIDERS, CSIM_SCRIPT_DRAWS)
+    std.prop.make(
+        fn(mut src: std.prop.Source) -> std.sim.world.Script {
+            let script = draw(mut src)
+            // Version marker after the two prefixes. Its only value is zero,
+            // and it leaves the preceding words and their shrink spans intact.
+            let _ = std.prop.below(mut src, 1)
+            take script
+        },
+        take show,
+    )
+}
+
+fn csim_replay_disk_tail(cfg: std.prop.Config, values: List[u64]) -> CsimDiskTail {
+    let Some(
+        (_, prefix),
+    ) = std.prop.draw_resumed(
+        cfg,
+        std.sim.world.script_gen(CSIM_SCRIPT_PROVIDERS, CSIM_SCRIPT_DRAWS),
+        values,
+        0,
+        0,
+    ) else {
+        fail("crash sim: invalid replay prefix")
+    }
+    let n = list.len(prefix)
+    if list.len(values) == n {
+        return LegacyDiskTail
+    }
+    if list.len(values) == n + 1 && values[n] == 0 {
+        return QuietDiskTail
+    }
+    fail("crash sim: invalid replay disk tail version")
 }
 
 fn store_script_config(
@@ -824,11 +880,14 @@ fn csim_slice_plan(
 
 fn csim_script_mount_plan(
     swarm: std.sim.world.Swarm,
-    script: std.sim.world.Script,
+    script: CsimScript,
     mut ctrl: std.sim.world.Plan,
     mut fault_cursor: u64,
 ) -> std.sim.world.Plan {
-    let mut p = csim_slice_plan(script, 1, mut fault_cursor, 8, false)
+    let mut p = csim_slice_plan(script.source, 1, mut fault_cursor, 8, false)
+    if script.disk_tail == QuietDiskTail {
+        std.sim.world.quiet_disk_tail(mut p)
+    }
     std.sim.world.set_write_faults(mut p, swarm.writes)
     std.sim.world.set_rest_faults(mut p, swarm.rest)
     if swarm.eio != 0 && std.sim.world.pick(mut ctrl, 1000) >= 1000 - swarm.eio {
@@ -841,15 +900,21 @@ fn csim_script_mount_plan(
 }
 
 fn csim_script_case(
-    take case: std.prop.Case[std.sim.world.Script, CsimScriptMode],
+    take case: std.prop.Case[std.sim.world.Script, (CsimScriptMode, CsimDiskTail)],
 ) -> Result[(), String] waits {
-    let std.prop.Case(value: take script, index: nth, world_seed, tasks, context: mode) = take case
+    let std.prop.Case(
+        value: take script,
+        index: nth,
+        world_seed,
+        tasks,
+        context: (mode, disk_tail),
+    ) = take case
     let plan = csim_plan_from_script(world_seed, script, mode)
     let _ = csim_run_outcomes(
         std.prop.Case(value: take plan, index: nth, world_seed, tasks, context: ()),
         None,
         mode.record,
-        Some(take script),
+        Some(CsimScript(source: take script, disk_tail)),
     )?
     Ok(())
 }
@@ -869,13 +934,18 @@ fn csim_seed_mode(
         335544320,
         (CSIM_STEPS + 8) * 400000000,
     )
-    std.prop.check_tasks(
-        tasks,
-        mode,
-        cfg,
-        std.sim.world.script_gen(CSIM_SCRIPT_PROVIDERS, CSIM_SCRIPT_DRAWS),
-        csim_script_case,
-    )
+    let disk_tail = if let Some(token) = cfg.replay {
+        let (_, values) = std.prop.replay_values(token, cfg.max_choices)
+        csim_replay_disk_tail(cfg, values)
+    } else {
+        QuietDiskTail
+    }
+    let gen = if disk_tail == LegacyDiskTail {
+        std.sim.world.script_gen(CSIM_SCRIPT_PROVIDERS, CSIM_SCRIPT_DRAWS)
+    } else {
+        csim_disk_script_gen()
+    }
+    std.prop.check_tasks(tasks, (mode, disk_tail), cfg, gen, csim_script_case)
 }
 
 fn csim_seed(tasks: Tasks, seed_grant: Env, seed: u64) -> Result[(), ()] waits {
@@ -887,27 +957,21 @@ fn csim_seed(tasks: Tasks, seed_grant: Env, seed: u64) -> Result[(), ()] waits {
     )
 }
 
-fn csim_replay_pinned(
+fn csim_run_pinned(
     tasks: Tasks,
     seed: u64,
-    take script: std.sim.world.Script,
-    need: u64,
-) -> Result[(), String] waits {
+    take script: CsimScript,
+    record: bool,
+) -> Result[CsimResult, String] waits {
     let world_seed = std.prop.world_seed(seed, 0)
-    let mode = CsimScriptMode(profile: 1, mid_step_kill: false, record: false)
-    let plan = csim_plan_from_script(world_seed, script, mode)
-    let observed = csim_run_outcomes(
+    let mode = CsimScriptMode(profile: 1, mid_step_kill: false, record)
+    let plan = csim_plan_from_script(world_seed, script.source, mode)
+    csim_run_outcomes(
         std.prop.Case(value: take plan, index: 0, world_seed, tasks, context: ()),
         None,
         mode.record,
         Some(take script),
-    )?
-    for outcome in 0u64 .. 6 {
-        if need & (1u64 << outcome) != 0 && observed.outcomes[outcome] == 0 {
-            return Error(csim_unreached(seed, outcome))
-        }
-    }
-    Ok(())
+    )
 }
 
 fn csim_seed_soak(tasks: Tasks, seed_grant: Env, seed: u64) -> Result[(), ()] waits {
