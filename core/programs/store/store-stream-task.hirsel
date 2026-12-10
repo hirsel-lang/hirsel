@@ -59,6 +59,8 @@ type ServiceSlot {
     // The Place its holder named, the root of its link's first grant, and
     // the link the pool serves it (§12.11.12).
     link_place: String,
+    // A `Pool` Place's pool root, its link's third grant (G-124 v1.3 §5.1).
+    link_pool: Option[String],
     link: Option[s3.LinkId],
     urgent: bool,
     urgent_synced: bool,
@@ -367,10 +369,10 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, types.Failure] w
     // Unbounded: drains control messages until the channel is empty.
     loop forever {
         match channel.try_receive(s.control) {
-            Ok(NewSlot(take place, take object, take answers)) => {
+            Ok(NewSlot(take place, take pool, take object, take answers)) => {
                 // A slot whose Place let go is free once its lanes are read.
                 stream_service_reports(mut s)?
-                let granted = stream_new_slot(mut s, false, take place)
+                let granted = stream_new_slot(mut s, false, take place, take pool)
                 // A seat's link is served with its slot, so the seat never
                 // holds a slot without one.
                 let served = match (take granted, take object) {
@@ -390,7 +392,7 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, types.Failure] w
             },
             Ok(NewReservedSlot(take place, take answers)) => {
                 stream_service_reports(mut s)?
-                let granted = stream_new_slot(mut s, true, take place)
+                let granted = stream_new_slot(mut s, true, take place, None)
                 let _ = channel.send(answers, take granted)
             },
             Ok(NewJanitorLink(take place, take replies, take answers)) => {
@@ -401,7 +403,7 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, types.Failure] w
                 ] = if option.is_some(s.janitor_link) {
                     Error(Full(Slots(Capacity(requested: 1, available: 0))))
                 } else {
-                    let terms = stream_link_terms(place, s.link_root, s.plan.limits.hold_ms)
+                    let terms = stream_link_terms(place, s.link_root, None, s.plan.limits.hold_ms)
                     match (s.links.serve_link)(mut s.pool, take terms, take replies) {
                         Ok((link, take calls)) => {
                             s.janitor_link = Some(link)
@@ -503,6 +505,7 @@ fn stream_new_slot(
     mut s: StreamService,
     reserved: bool,
     take place: String,
+    take pool: Option[String],
 ) -> Result[SlotLanes, types.Failure] {
     if !reserved {
         let pins_limit: u64 = int.widen(s.plan.limits.max_pins)
@@ -569,6 +572,7 @@ fn stream_new_slot(
         asked: 0,
         janitor: reserved,
         link_place: take place,
+        link_pool: take pool,
         link: None,
         urgent: reserved,
         urgent_synced: !reserved,
@@ -1142,11 +1146,18 @@ fn stream_serving_slot(s: StreamService, store: types.StoreKey, epoch: u64) -> O
     None
 }
 
-// The two grants of a slot's object link (§12.11.12): every object operation
-// the Store issues under the Place prefix, and under the stream root the GET,
+// The grants of a slot's object link (§12.11.12): every object operation the
+// Store issues under the Place prefix, and under the stream root the GET,
 // range GET and conditional PUT a head task issues for the streams of its
-// live and sealed tails. Listing pending uploads is in neither.
-fn stream_link_terms(place: String, root: String, hold_ms: u64) -> s3.LinkTerms {
+// live and sealed tails. A `Pool` Place's slot adds a third, its pool root:
+// reads and create-only writes of packs, never an erase, a listing or an
+// overwrite (G-124 v1.3 D-35). Listing pending uploads is in none.
+fn stream_link_terms(
+    place: String,
+    root: String,
+    pool: Option[String],
+    hold_ms: u64,
+) -> s3.LinkTerms {
     let mut place_ops: List[s3.Operation] = list.with_capacity(15)
     list.push(mut place_ops, S3Fetch)
     list.push(mut place_ops, S3FetchRange)
@@ -1168,7 +1179,7 @@ fn stream_link_terms(place: String, root: String, hold_ms: u64) -> s3.LinkTerms 
     list.push(mut stream_ops, S3FetchRange)
     list.push(mut stream_ops, S3PutConditional)
     list.push(mut stream_ops, S3PutIf)
-    let mut grants: List[s3.LinkGrant] = list.with_capacity(2)
+    let mut grants: List[s3.LinkGrant] = list.with_capacity(3)
     list.push(
         mut grants,
         s3.LinkGrant(
@@ -1187,6 +1198,26 @@ fn stream_link_terms(place: String, root: String, hold_ms: u64) -> s3.LinkTerms 
             keys: list.new(),
         ),
     )
+    if let Some(home) = pool {
+        let mut pool_ops: List[s3.Operation] = list.with_capacity(8)
+        list.push(mut pool_ops, S3Fetch)
+        list.push(mut pool_ops, S3FetchRange)
+        list.push(mut pool_ops, S3Head)
+        list.push(mut pool_ops, S3PutConditional)
+        list.push(mut pool_ops, S3Upload)
+        list.push(mut pool_ops, S3Part)
+        list.push(mut pool_ops, S3CompleteConditional)
+        list.push(mut pool_ops, S3Abort)
+        list.push(
+            mut grants,
+            s3.LinkGrant(
+                root: string.from(home),
+                any: s3.link_ops(pool_ops),
+                named: 0,
+                keys: list.new(),
+            ),
+        )
+    }
     s3.LinkTerms(grants: take grants, pin_ns: hold_ms * 1000000u64)
 }
 
@@ -1197,7 +1228,12 @@ fn stream_serve_object(
     take input: ReadHalf,
     take output: WriteHalf,
 ) -> Result[(), types.Failure] {
-    let terms = stream_link_terms(s.slots[slot].link_place, s.link_root, s.plan.limits.hold_ms)
+    let terms = stream_link_terms(
+        s.slots[slot].link_place,
+        s.link_root,
+        s.slots[slot].link_pool,
+        s.plan.limits.hold_ms,
+    )
     let link = (s.links.serve_link_stream)(mut s.pool, take terms, take input, take output)
         ?=> |problem| Remote(problem)
     s.slots[slot].link = Some(link)
@@ -1221,7 +1257,12 @@ fn stream_serve_local(
         let _ = conn.try_send(answer, LinkRefused(Exists(string.from("link"))))
         return
     }
-    let terms = stream_link_terms(s.slots[slot].link_place, s.link_root, s.plan.limits.hold_ms)
+    let terms = stream_link_terms(
+        s.slots[slot].link_place,
+        s.link_root,
+        s.slots[slot].link_pool,
+        s.plan.limits.hold_ms,
+    )
     match (s.links.serve_link)(mut s.pool, take terms, take replies) {
         Ok((link, take calls)) => {
             s.slots[slot].link = Some(link)

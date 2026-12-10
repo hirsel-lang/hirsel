@@ -126,6 +126,20 @@ fn journal_tenant(h: Host, name: String) -> Result[String, Refused] waits {
     Ok(string.from(g.tenant))
 }
 
+// The slot root of a granted pin (G-124 v1.3 §5.1): `None` for an empty pin, else the
+// pin's pool under this Fleet's base. The plan's tag never names a root (D-34 rule 5).
+fn journal_pool_root(h: Host, pin: Bytes) -> Result[Option[String], Refused] {
+    if list.len(pin) == 0 {
+        return Ok(None)
+    }
+    let Some(seed) = pinned_seed(h) else {
+        return Error(Unknown)
+    }
+    let base = store.pack_pool_base(string.from(seed.bucket.prefix), seed.fleet_key) ?=> |_| Unknown
+    let root = store.pack_pool_root(base, pin) ?=> |_| Unknown
+    Ok(Some(take root))
+}
+
 // The pool this Catalog offers for a Place of `tenant` (G-124 v1.3 D-34 rule 2): the
 // connected helper's custody tag when the custody's tenant is `tenant`, else empty.
 fn journal_pool_offer(h: Host, tenant: String) -> Bytes {
@@ -374,11 +388,12 @@ fn journal_stream(
 // Whether `group` may use the helper's stream (fleet.md FLT-10 "Who could hold a pin"). The
 // controller's grant for this exact plan and assignment generation must be recorded, and
 // its first use is durable before the caller answers the helper.
+// With the predecessor it answers the pin the grant carries (D-34 rule 5): empty or a 16 B tag.
 fn journal_admit(
     mut h: Host,
     group: String,
     live_sid: Option[(u64, u64)],
-) -> Result[Option[store.host_stream.StreamPredecessor], Refused] waits {
+) -> Result[Option[(store.host_stream.StreamPredecessor, Bytes)], Refused] waits {
     let Some((take entry, generation)) = journal_stream(h, group)? else {
         return Ok(None)
     }
@@ -413,24 +428,25 @@ fn journal_admit(
                 store.copy_env(previous),
                 store.copy_env(seed.fleet_key),
             ),
-            fn(mut tx, e) -> Result[bool, Refused] {
+            fn(mut tx, e) -> Result[Option[Bytes], Refused] {
                 if let Some(floor) = st(store.fetch(tx, e.3, e.1.place))? {
                     if e.2 < floor {
-                        return Ok(false)
+                        return Ok(None)
                     }
                 }
                 let Some(destination) = st(store.fetch(tx, e.0, clone(e.1)))? else {
-                    return Ok(false)
+                    return Ok(None)
                 }
                 if !root_authorized_stream(e.5, destination, e.1, e.2) {
-                    return Ok(false)
+                    return Ok(None)
                 }
+                let pin = clone(destination.pool)
                 if let Some(prior) = view e.4 {
                     let Some(row) = st(store.fetch(tx, e.0, clone(prior)))? else {
-                        return Ok(false)
+                        return Ok(None)
                     }
                     if !root_authorized_stream(e.5, row, prior, e.2) {
-                        return Ok(false)
+                        return Ok(None)
                     }
                     if !row.used {
                         let mut next = row
@@ -443,15 +459,15 @@ fn journal_admit(
                     next.used = true
                     st(store.put(mut tx, e.0, clone(e.1), next))?
                 }
-                Ok(true)
+                Ok(Some(take pin))
             },
         )
     }
     let granted = decided(mut h, take ran)?
     synced(mut h)?
-    if granted {
+    if let Some(take pin) = take granted {
         let _ = map.remove(mut h.journal.predecessor_needs, entry.place)
-        return Ok(Some(take predecessor))
+        return Ok(Some((take predecessor, take pin)))
     }
     if let Some(take need) = take previous {
         map.insert(mut h.journal.predecessor_needs, entry.place, (take need, generation))
@@ -672,9 +688,14 @@ fn journal_request(
                         journal_tenant(h, child.group.name),
                     ) {
                         (
-                            Ok(Some(take predecessor)),
+                            Ok(Some((take predecessor, take pin))),
                             Ok(take tenant),
-                        ) => Some((take prefix, id, take predecessor, take tenant)),
+                        ) => match journal_pool_root(h, pin) {
+                            Ok(
+                                take pool,
+                            ) => Some((take prefix, id, take predecessor, take tenant, take pool)),
+                            Error(_) => None,
+                        },
                         _ => None,
                     },
                     Error(_) => None,
@@ -708,7 +729,7 @@ fn journal_request(
                 match take allowed {
                     Ok(Some((take g, number, take attempt))) => {
                         match journal_admit(mut h, g.name, observed.live_sid) {
-                            Ok(Some(take predecessor)) => {
+                            Ok(Some((take predecessor, _))) => {
                                 h.journal.closing = Some((clone(g), number))
                                 Claim(Some((take g, number, take attempt, take predecessor)))
                             },
