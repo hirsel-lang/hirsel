@@ -33,9 +33,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Registry 4406's FIRST_C, the canonical C bytes accepted by its signed first-key law.
-const ROOT: &[u8] = b"365a28af753442f61e2eaac891a13b5894dd3237e1493dfa57788cc259ca5fbe";
-const CONTENT: &str = "050004040d61636d652e6465762f6c65616601000000096368617267652d763100010b6c6561662e68697273656c01046c6561661a70756220666e206f6e652829202d3e20753634207b2031207d0a00";
+// Registry 4406's FIRST_C package `acme.dev/leaf` 1.0.0, re-encoded as content v6 (minimum
+// 0.5.0, default comptime allowances); ROOT is its `hirsel.library-root.v1` digest.
+const ROOT: &[u8] = b"b893a19c9ec8b8f70c115e6692424197b8b7878cf83526b66e21982f111a9431";
+const CONTENT: &str = "060005000d61636d652e6465762f6c65616601000000096368617267652d7631808080088080802080208080801000010b6c6561662e68697273656c01046c6561661a70756220666e206f6e652829202d3e20753634207b2031207d0a00";
 
 fn pair(ctx: &mut Context, files: &mut Files) -> (UnixStream, u64) {
     let pair = unsafe { hirsel_core_compiler_library_pipe(ctx, 1, 0) };
