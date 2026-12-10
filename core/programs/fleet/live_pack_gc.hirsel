@@ -368,19 +368,19 @@ fn cut_pin_ended(row: CutPin, deadline_ms: u64, now_ms: u64) -> bool {
     }
 }
 
-/// Delete the objects of rowless cut generations, at most `max_deletes` of them. Each
-/// delete stays inside its own generation's directory, so a newer row of the same
-/// `cut_key` keeps its objects. What is left falls to the rowless sweep. The DELETEs sent.
+/// Delete the objects of rowless cut generations, at most `budget` of them. Each delete stays
+/// inside its own generation's directory, so a newer row of the same `cut_key` keeps its
+/// objects. What is left falls to the rowless sweep. The DELETEs sent.
 pub fn cut_pins_erase(
     mut c: Control,
     fleet: Bytes,
     doomed: List[CutGeneration],
+    budget: u64,
 ) -> Result[u64, MoveError] waits {
     let Some(take held) = cut_client(mut c, fleet) else {
         return Ok(0u64)
     }
     let mut client = take held
-    let budget = c.pack_gc.max_deletes
     let mut sent = 0u64
     for d in doomed {
         if sent >= budget {
@@ -400,4 +400,451 @@ pub fn cut_pins_erase(
     }
     return_turn_client(mut c, take client)
     Ok(sent)
+}
+
+/// Default `fleet.gc.lists_per_s`: the LIST pages a second the rowless cut sweep spends.
+pub const PACK_GC_LISTS_PER_S: u64 = 10
+
+const GC_COMMIT_ROWS: u64 = 64
+
+/// What one GC round did.
+pub type GcRound {
+    // DELETEs and upload aborts sent; together never more than `max_deletes`.
+    deleted: u64,
+    aborted: u64,
+    // The pinned pools, by tag in hex, whose roots could not all be read.
+    frozen: List[String]
+}
+
+// One pinned pool's marks: its frozen state, the pack names its Places reach, and each live
+// writer's directory with its MANIFEST's next pack (a pack at or past it may be uploading).
+type PoolMarks {
+    frozen: bool,
+    names: Map[String, ()],
+    guards: List[(String, u64)]
+}
+
+/// The pool pins (G-124 v1.3 D-34), by the Place whose head roots each: the 16-byte `pool`
+/// of every Place row, every removal row and every `fork_holds` row.
+pub fn pack_gc_pins(c: Control, db: store.Db) -> Result[Map[u64, Bytes], MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let mut pins: Map[u64, Bytes] = map.new()
+    let mut places = store.scan(reader, snap, c.tables.places, Unbounded, Unbounded) ?=> |_| Storage
+    while let Some((place, row)) = store.next(reader, mut places) ?=> |_| Storage {
+        gc_pin(mut pins, clone(row.pool), place)
+    }
+    let mut removals = store.scan(reader, snap, c.tables.removals, Unbounded, Unbounded)
+        ?=> |_| Storage
+    while let Some((place, row)) = store.next(reader, mut removals) ?=> |_| Storage {
+        gc_pin(mut pins, clone(row.pool), place)
+    }
+    let mut holds = store.scan(reader, snap, c.tables.fork_holds, Unbounded, Unbounded)
+        ?=> |_| Storage
+    while let Some((place, q)) = store.next(reader, mut holds) ?=> |_| Storage {
+        gc_pin(mut pins, Some(clone(q.pool)), place)
+    }
+    Ok(take pins)
+}
+
+fn gc_pin(mut pins: Map[u64, Bytes], pool: Option[Bytes], place: u64) {
+    let Some(tag) = pool else {
+        return
+    }
+    if list.len(tag) == CUT_TAG_BYTES {
+        map.insert(mut pins, place, clone(tag))
+    }
+}
+
+fn gc_hex(tag: Bytes) -> String {
+    let mut hex = string.with_capacity(2 * CUT_TAG_BYTES)
+    std.hex.encode(mut hex, tag)
+    take hex
+}
+
+// Read every pinned Place's head. A Place marks only inside its pinned pool; one whose roots
+// cannot all be read freezes that pool and no other.
+fn gc_marks(
+    mut c: Control,
+    fleet: Bytes,
+    pins: Map[u64, Bytes],
+) -> Result[Map[String, PoolMarks], MoveError] waits {
+    let mut pools: Map[String, PoolMarks] = map.new()
+    let Some(root) = clone(c.heads.root) else {
+        return Ok(take pools)
+    }
+    let base = store.pack_pool_base(root.prefix, fleet) ?=> |_| Storage
+    for (place, tag) in pins {
+        let hex = gc_hex(tag)
+        let pinned = store.pack_pool_root(base, tag) ?=> |_| Storage
+        let mut marks = match map.remove(mut pools, hex) {
+            Some(take held) => take held,
+            None => PoolMarks(frozen: false, names: map.new(), guards: list.new()),
+        }
+        if !marks.frozen {
+            match take_turn_client(mut c, place) {
+                Some(take held) => {
+                    let mut client = take held
+                    let reached = store.pool_reach(
+                        mut client,
+                        s3.deadline_after_ms(client, HEAD_OP_MS),
+                    )
+                    return_turn_client(mut c, take client)
+                    match take reached {
+                        Ok(Reached(take r)) => if r.home == Some(clone(pinned)) {
+                            for (name, _) in r.names {
+                                map.insert(mut marks.names, clone(name), ())
+                            }
+                            list.push(mut marks.guards, (clone(r.writer), r.next_pack))
+                        },
+                        Ok(Tombstoned) => (),
+                        Ok(Undecidable) | Error(_) => {
+                            marks.frozen = true
+                        },
+                    }
+                },
+                None => {
+                    marks.frozen = true
+                },
+            }
+        }
+        map.insert(mut pools, take hex, take marks)
+    }
+    Ok(take pools)
+}
+
+// A pack name's sequence number: `<writer hex32>/p-<seq, 20 digits>-...`.
+fn gc_pack_seq(name: String, at: u64) -> Option[u64] {
+    let raw = string.as_bytes(name)
+    let from = at + 2
+    if list.len(raw) < from + 20 || raw[at] != b'p' || raw[at + 1] != b'-' {
+        return None
+    }
+    let mut n = 0u64
+    for i in from .. from + 20 {
+        let d = raw[i]
+        if d < b'0' || d > b'9' {
+            return None
+        }
+        n = int.saturating_add(int.saturating_mul(n, 10u64), int.widen(d - b'0'))
+    }
+    Some(n)
+}
+
+// Whether a pack key under `packs/<fleet_tag>/` is rooted: its pool is frozen, a pinned
+// Place reaches it, or it is a live writer's pack at or past that writer's next pack.
+fn gc_pack_kept(pools: Map[String, PoolMarks], key: String) -> Option[bool] {
+    let tag_len = 2 * CUT_TAG_BYTES
+    if string.byte_len(key) <= tag_len + 1 {
+        return None
+    }
+    let tag = string.from(string.slice(key, 0, tag_len))
+    let Some(marks) = map.get(pools, tag) else {
+        return Some(false)
+    }
+    if marks.frozen {
+        return Some(true)
+    }
+    let rest = string.from(string.slice(key, tag_len + 1, string.byte_len(key)))
+    if map.contains(marks.names, rest) {
+        return Some(true)
+    }
+    for (writer, next_pack) in marks.guards {
+        let dir = string.byte_len(writer)
+        if string.byte_len(rest) > dir && string.from(string.slice(rest, 0, dir)) == writer {
+            if let Some(seq) = gc_pack_seq(rest, dir) {
+                if seq >= next_pack {
+                    return Some(true)
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
+// The sighting rows this round keeps or adds, and the DELETEs and aborts it may still send.
+type GcSweep {
+    before: Map[Bytes, u64],
+    after: Map[Bytes, u64],
+    // Kinds whose listing this round did not finish: their old rows stay.
+    partial: List[u8],
+    budget: u64
+}
+
+fn gc_sighting(kind: u8, key: String) -> Bytes {
+    let mut row: Bytes = list.with_capacity(1 + string.byte_len(key))
+    list.push(mut row, kind)
+    list.extend(mut row, string.as_bytes(key))
+    take row
+}
+
+// An unrooted object's turn: true when it was first seen at least `grace_ms` ago and the
+// round may still delete; otherwise its first sighting is kept or recorded.
+fn gc_due(mut sweep: GcSweep, kind: u8, key: String, now_ms: u64, grace_ms: u64) -> bool {
+    let row = gc_sighting(kind, key)
+    let first = option.unwrap_or(option.copied(map.get(sweep.before, row)), now_ms)
+    if now_ms >= first && now_ms - first >= grace_ms && sweep.budget > 0 {
+        sweep.budget -= 1
+        return true
+    }
+    map.insert(mut sweep.after, take row, first)
+    false
+}
+
+/// One GC round at `now_ms` for the Fleet keyed `fleet`: expire and erase cut pins, then
+/// mark every pinned Place's roots and delete what stayed unrooted across two sightings at
+/// least `grace_ms` apart, under `packs/<fleet_tag>/` (objects and pending uploads) and under
+/// `cuts/<fleet_tag>/` (rowless generations). The round sends at most `max_deletes` DELETEs
+/// and aborts. The GC is the only principal that lists or aborts pool uploads (D-36).
+pub fn pack_gc_round(
+    mut c: Control,
+    mut db: store.Db,
+    fleet: Bytes,
+    now_ms: u64,
+) -> Result[GcRound, MoveError] waits {
+    let grace = c.pack_gc.grace_ms
+    let mut round = GcRound(deleted: 0, aborted: 0, frozen: list.new())
+    let doomed = cut_pins_expire(c, mut db, now_ms)?
+    round.deleted = cut_pins_erase(mut c, fleet, take doomed, c.pack_gc.max_deletes)?
+    let Some(root) = clone(c.heads.root) else {
+        return Ok(take round)
+    }
+    let pins = pack_gc_pins(c, db)?
+    let pools = gc_marks(mut c, fleet, pins)?
+    for (hex, marks) in pools {
+        if marks.frozen {
+            list.push(mut round.frozen, clone(hex))
+        }
+    }
+    let mut sweep = GcSweep(
+        before: gc_sightings(c, db)?,
+        after: map.new(),
+        partial: list.new(),
+        budget: c.pack_gc.max_deletes - round.deleted,
+    )
+    let pack_base = store.pack_pool_base(root.prefix, fleet) ?=> |_| Storage
+    let cut_base = store.cut_pool_base(root.prefix, fleet) ?=> |_| Storage
+    let mut client = match replace(mut c.heads.turn, None) {
+        Some(take held) => take held,
+        None => {
+            let Some(take started) = start_root_client(c) else {
+                return Ok(take round)
+            }
+            take started
+        },
+    }
+    let _ = s3.set_prefix(mut client, take pack_base)
+    match cut_list(mut client, "") {
+        Ok(found) => for (key, _) in found {
+            match gc_pack_kept(pools, key) {
+                Some(true) => (),
+                Some(false) => if gc_due(mut sweep, b'p', key, now_ms, grace) {
+                    round.deleted += 1
+                    let _ = s3.erase(mut client, key, s3.deadline_after_ms(client, HEAD_OP_MS))
+                },
+                None => (),
+            }
+        },
+        Error(_) => list.push(mut sweep.partial, b'p'),
+    }
+    gc_uploads(mut client, pools, mut sweep, mut round, now_ms, grace)
+    let _ = s3.set_prefix(mut client, take cut_base)
+    gc_rowless_cuts(mut c, db, mut client, mut sweep, mut round, now_ms, grace)?
+    return_turn_client(mut c, take client)
+    gc_commit(c, mut db, take sweep)?
+    Ok(take round)
+}
+
+// Pending uploads under `packs/<fleet_tag>/`: an unrooted one is aborted on the same two
+// sightings, keyed by its object key (s3 exposes no upload id).
+fn gc_uploads(
+    mut client: s3.Client,
+    pools: Map[String, PoolMarks],
+    mut sweep: GcSweep,
+    mut round: GcRound,
+    now_ms: u64,
+    grace_ms: u64,
+) waits {
+    let mut after: Option[s3.UploadCursor] = None
+    loop {
+        let mut page: List[s3.PendingUpload] = list.new()
+        let next = s3.pending_uploads_page(
+            mut client,
+            mut page,
+            "",
+            replace(mut after, None),
+            s3.deadline_after_ms(client, HEAD_OP_MS),
+        )
+        while let Some(take item) = list.pop(mut page) {
+            let s3.PendingUpload(key: take key, handle: take handle) = take item
+            if gc_pack_kept(pools, key) == Some(false)
+                && gc_due(mut sweep, b'u', key, now_ms, grace_ms) {
+                round.aborted += 1
+                let _ = s3.abort(mut client, take handle, s3.deadline_after_ms(client, HEAD_OP_MS))
+            }
+        }
+        match take next {
+            Ok(Some(take cursor)) => {
+                after = Some(take cursor)
+            },
+            Ok(None) => return,
+            Error(_) => {
+                list.push(mut sweep.partial, b'u')
+                return
+            },
+        }
+    }
+}
+
+// Rowless cut generations under `cuts/<fleet_tag>/`, listed under the GC's LIST ceiling. A
+// generation whose `(tenant_tag, cut_key)` row is this generation's is owned; the rest is
+// deleted on two sightings `grace_ms` apart.
+fn gc_rowless_cuts(
+    mut c: Control,
+    db: store.Db,
+    mut client: s3.Client,
+    mut sweep: GcSweep,
+    mut round: GcRound,
+    now_ms: u64,
+    grace_ms: u64,
+) -> Result[(), MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let mut owned: Map[String, ()] = map.new()
+    let mut rows = store.scan(reader, snap, c.tables.cut_pins, Unbounded, Unbounded) ?=> |_| Storage
+    while let Some(((tenant, key), row)) = store.next(reader, mut rows) ?=> |_| Storage {
+        map.insert(mut owned, cut_dir(tenant, key, row.generation), ())
+    }
+    refill(mut c.gc_lists, now_ms)
+    let mut after = string.new()
+    loop {
+        if c.gc_lists.tokens_milli < MILLI {
+            list.push(mut sweep.partial, b'c')
+            return Ok(())
+        }
+        c.gc_lists.tokens_milli -= MILLI
+        let mut page: List[s3.Entry] = list.new()
+        let Ok(
+            got,
+        ) = s3.list(
+            mut client,
+            mut page,
+            "",
+            after,
+            1000u32,
+            s3.deadline_after_ms(client, HEAD_OP_MS),
+        ) else {
+            list.push(mut sweep.partial, b'c')
+            return Ok(())
+        }
+        for item in page {
+            let mut key = string.new()
+            s3.push_key(mut key, item.key)
+            if !gc_cut_owned(owned, key) && gc_due(mut sweep, b'c', key, now_ms, grace_ms) {
+                round.deleted += 1
+                let _ = s3.erase(mut client, key, s3.deadline_after_ms(client, HEAD_OP_MS))
+            }
+        }
+        if !got.truncated {
+            return Ok(())
+        }
+        after = string.new()
+        s3.push_key(mut after, got.after)
+    }
+}
+
+// Whether `key` (`<tenant>/<cut_key>/<generation>/<name>`) lies in an owned generation.
+fn gc_cut_owned(owned: Map[String, ()], key: String) -> bool {
+    let raw = string.as_bytes(key)
+    let mut slashes = 0u64
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == b'/' {
+            slashes += 1
+            if slashes == 3 {
+                return map.contains(owned, string.from(string.slice(key, 0, i + 1)))
+            }
+        }
+    }
+    false
+}
+
+fn gc_sightings(c: Control, db: store.Db) -> Result[Map[Bytes, u64], MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let mut seen: Map[Bytes, u64] = map.new()
+    let mut rows = store.scan(reader, snap, c.tables.gc_sightings, Unbounded, Unbounded)
+        ?=> |_| Storage
+    while let Some((key, first)) = store.next(reader, mut rows) ?=> |_| Storage {
+        map.insert(mut seen, clone(key), first)
+    }
+    Ok(take seen)
+}
+
+// Write the round's sightings: new first sightings, and drop every old row the round
+// deleted, found rooted, or no longer listed, except under a kind it did not finish listing.
+fn gc_commit(c: Control, mut db: store.Db, take sweep: GcSweep) -> Result[(), MoveError] waits {
+    let mut writes: List[(Bytes, Option[u64])] = list.new()
+    for (row, first) in sweep.before {
+        if !map.contains(sweep.after, row) && !std.list.contains(sweep.partial, row[0u64]) {
+            list.push(mut writes, (clone(row), None))
+        }
+    }
+    for (row, first) in sweep.after {
+        if option.copied(map.get(sweep.before, row)) != Some(first) {
+            list.push(mut writes, (clone(row), Some(first)))
+        }
+    }
+    let mut at = 0u64
+    while at < list.len(writes) {
+        let end = std.order.min(at + GC_COMMIT_ROWS, list.len(writes))
+        let mut chunk: List[(Bytes, Option[u64])] = list.new()
+        for i in at .. end {
+            list.push(mut chunk, clone(writes[i]))
+        }
+        at = end
+        let ran = store.run(
+            mut db,
+            None,
+            (store.copy_env(c.tables.gc_sightings), take chunk),
+            fn(
+                mut tx: store.Tx,
+                e: (store.Table[Bytes, u64], List[(Bytes, Option[u64])]),
+            ) -> Result[(), store.Error] {
+                for (row, first) in e.1 {
+                    match first {
+                        Some(t) => store.put(mut tx, e.0, clone(row), t)?,
+                        None => {
+                            let _ = store.delete(mut tx, e.0, row)?
+                        },
+                    }
+                }
+                Ok(())
+            },
+        )
+            ?=> |_| Storage
+        let Committed(done) = ran else {
+            return Error(Storage)
+        }
+        let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
+    }
+    Ok(())
+}
+
+/// Default `fleet.gc.period_ms`: one GC round a minute.
+pub const PACK_GC_PERIOD_MS: u64 = 60000
+
+/// Run a GC round when one is due by the wall clock.
+pub fn pack_gc_pump(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    clock: Clock,
+) -> Result[(), MoveError] waits {
+    let now_ms = host.wall_ms(clock)
+    if now_ms < c.pack_gc_due_ms || option.is_none(c.heads.root) {
+        return Ok(())
+    }
+    c.pack_gc_due_ms = int.saturating_add(now_ms, PACK_GC_PERIOD_MS)
+    let _ = pack_gc_round(mut c, mut db, fleet_key(d), now_ms)?
+    Ok(())
 }

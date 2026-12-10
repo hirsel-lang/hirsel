@@ -629,7 +629,13 @@ fn fleet_gc_cut_delete_spares_a_newer_stage_of_its_key(
     let mut second = cut_stager(law, tasks, random, new)
     law_store(mut second, "leaf", [2u8])
     law_store(mut second, "manifest", [2u8])
-    let sent = result.unwrap(live.cut_pins_erase(mut law.control, gc_fleet(), take doomed))
+    let sent = result
+        .unwrap(live.cut_pins_erase(
+        mut law.control,
+        gc_fleet(),
+        take doomed,
+        law.control.pack_gc.max_deletes,
+    ))
     assert(sent == 2)
     assert(law_fetch(mut first, "leaf") == None && law_fetch(mut first, "manifest") == None)
     assert(law_fetch(mut second, "leaf") == Some([2u8]))
@@ -641,5 +647,191 @@ fn fleet_gc_cut_delete_spares_a_newer_stage_of_its_key(
     drop(take first)
     drop(take second)
     let _ = janitor_report(take law)
+    Ok(())
+}
+
+// A fork reservation for `place` whose child offers pool `tag`: the GC's `fork_holds` pin.
+fn gc_hold(place: u64, take tag: Bytes) -> platform.operator.ForkReservation {
+    platform.operator.ForkReservation(
+        fleet: gc_fleet(),
+        request: gc_tag(1u8, 16),
+        place,
+        group: string.from("g"),
+        group_incarnation: 1,
+        candidate: 0,
+        node: 1,
+        incarnation: 1,
+        scope: list.new(),
+        stream: (string.from("s"), 0, 0),
+        attempt: [5u8; 16],
+        generation: 1,
+        plan: [0u8; 32],
+        binding: [0u8; 32],
+        child: store.StoreId(hi: place, lo: 1),
+        pool: take tag,
+    )
+}
+
+// Put (Some) or drop (None) the `fork_holds` row of `place`.
+fn gc_set_hold(
+    mut law: JanitorLaw,
+    place: u64,
+    take row: Option[platform.operator.ForkReservation],
+) waits {
+    let table = store.copy_env(law.control.tables.fork_holds)
+    let ran = result
+        .unwrap(store.run(
+        mut law.db,
+        None,
+        (table, place, take row),
+        fn(
+            mut tx: store.Tx,
+            e: (
+                store.Table[u64, platform.operator.ForkReservation],
+                u64,
+                Option[platform.operator.ForkReservation],
+            ),
+        ) -> Result[(), store.Error] {
+            match e.2 {
+                Some(q) => store.put(mut tx, e.0, e.1, clone(q)),
+                None => {
+                    let _ = store.delete(mut tx, e.0, e.1)?
+                    Ok(())
+                },
+            }
+        },
+    ))
+    let Committed(done) = ran else {
+        fail("a fork_holds fixture row did not commit")
+    }
+    result.unwrap(store.durable(mut law.db, done.ticket))
+}
+
+// A client at pool `tag`'s root under the law Fleet's `packs/<fleet_tag>/`.
+fn gc_pool(law: JanitorLaw, tasks: Tasks, random: Random, tag: Bytes) -> s3.Client waits {
+    let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
+    janitor_client(law.objects, tasks, random, result.unwrap(store.pack_pool_root(base, tag)))
+}
+
+fn gc_pack(n: u64) -> String {
+    "00000000000000010000000000000002/p-0000000000000000000\(n)-00000000000000000001-0123456789abcdef"
+}
+
+fn gc_round_at(mut law: JanitorLaw, now_ms: u64) waits {
+    let _ = result.unwrap(live.pack_gc_round(mut law.control, mut law.db, gc_fleet(), now_ms))
+}
+
+/// bug: The GC ignores `fork_holds` pins and sweeps a pool a reserved fork child is filling,
+/// or it sweeps an unrooted pack before two sightings `gc_grace` apart.
+/// oracle: G-124 §3.5 and v1.3 D-34: a `fork_holds` row's `pool` is a pin, and a pinned Place
+/// whose head cannot be read (a fork child has none yet) freezes its pool. The pack survives
+/// rounds at t0 and t0 + 900 000. With the row gone, it is first seen unrooted at
+/// t1 = t0 + 900 001, survives t1 + 899 999 and is gone at t1 + 900 000.
+@test
+fn fleet_gc_fork_hold_pins_its_pool_until_two_unpinned_sightings(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9512))
+    let t0 = 1000000u64
+    let grace = law.control.pack_gc.grace_ms
+    assert(grace == 900000)
+    let tag = gc_tag(10u8, 16)
+    gc_set_hold(mut law, 5, Some(gc_hold(5, clone(tag))))
+    let mut pool = gc_pool(law, tasks, random, tag)
+    law_store(mut pool, gc_pack(1), [1u8])
+    gc_round_at(mut law, t0)
+    gc_round_at(mut law, t0 + grace)
+    assert(law_fetch(mut pool, gc_pack(1)) == Some([1u8]))
+    gc_set_hold(mut law, 5, None)
+    let t1 = t0 + grace + 1
+    gc_round_at(mut law, t1)
+    gc_round_at(mut law, t1 + grace - 1)
+    assert(law_fetch(mut pool, gc_pack(1)) == Some([1u8]))
+    gc_round_at(mut law, t1 + grace)
+    assert(law_fetch(mut pool, gc_pack(1)) == None)
+    drop(take pool)
+    let _ = janitor_report(take law)
+    Ok(())
+}
+
+/// bug: One Place whose head cannot be read freezes every pool in the round, or none.
+/// oracle: G-124 v1.3 §9: an unreadable root freezes only its own Place's pool. Place 1's
+/// head is 64 garbage bytes and pins pool A; Place 2's head is a removal tombstone, which
+/// roots nothing, and pins pool B. After rounds at t0 and t0 + 900 000, A's pack is kept and
+/// B's is deleted.
+@test
+fn fleet_gc_unreadable_root_freezes_only_its_pool(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9512))
+    let t0 = 1000000u64
+    let grace = law.control.pack_gc.grace_ms
+    let a = gc_tag(11u8, 16)
+    let b = gc_tag(12u8, 16)
+    let mut head = janitor_client(law.objects, tasks, random, "place/1/")
+    law_store(mut head, "head", gc_tag(238u8, 64))
+    janitor_entry(mut law, tasks, random, 2, 1000, t0 + 3600000)
+    gc_set_hold(mut law, 1, Some(gc_hold(1, clone(a))))
+    gc_set_hold(mut law, 2, Some(gc_hold(2, clone(b))))
+    let mut pool_a = gc_pool(law, tasks, random, a)
+    let mut pool_b = gc_pool(law, tasks, random, b)
+    law_store(mut pool_a, gc_pack(1), [1u8])
+    law_store(mut pool_b, gc_pack(1), [2u8])
+    gc_round_at(mut law, t0)
+    gc_round_at(mut law, t0 + grace)
+    assert(law_fetch(mut pool_a, gc_pack(1)) == Some([1u8]))
+    assert(law_fetch(mut pool_b, gc_pack(1)) == None)
+    drop(take head)
+    drop(take pool_a)
+    drop(take pool_b)
+    let _ = janitor_report(take law)
+    Ok(())
+}
+
+/// bug: A GC round sends more DELETEs than `fleet.gc.max_deletes`.
+/// oracle: Arroyo C4: each round sends at most `max_deletes` DELETEs and aborts. With the bound
+/// at 2 and five unpinned packs first seen at t0, the rounds at t0 + 900 000, + 900 001 and
+/// + 900 002 send 2, 2 and 1 DELETEs, counted at the service.
+@test
+fn fleet_gc_round_keeps_to_its_delete_bound(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9512))
+    law.control.pack_gc = result.unwrap(live.pack_gc_config(900000, 60000, 2, 1024))
+    let t0 = 1000000u64
+    let mut pool = gc_pool(law, tasks, random, gc_tag(13u8, 16))
+    for n in 1u64 .. 6u64 {
+        law_store(mut pool, gc_pack(n), [1u8])
+    }
+    let mut log = janitor_client(law.objects, tasks, random, "")
+    gc_round_at(mut law, t0)
+    for i in 0u64 .. 3u64 {
+        janitor_mark(mut log, i)
+        gc_round_at(mut law, t0 + 900000 + i)
+    }
+    janitor_mark(mut log, 3)
+    drop(take pool)
+    drop(take log)
+    let report = janitor_report(take law)
+    let mut sent: List[u64] = list.new()
+    for i in 0u64 .. 3u64 {
+        let mut deletes = 0u64
+        for (method, _) in janitor_requests_between(report, i) {
+            if method == "DELETE" {
+                deletes += 1
+            }
+        }
+        list.push(mut sent, deletes)
+    }
+    assert(sent == [2u64, 2u64, 1u64])
     Ok(())
 }

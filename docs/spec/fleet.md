@@ -548,6 +548,13 @@ An external Fleet starts on its bucket. Before starting the founder, set
 `fleet_control_write` and `fleet_bucket` credentials in the host's sealed vault.
 Give the controller its own S3 principal for `PREFIX/control/*`. Limit the worker writer
 to `PREFIX/place/*` and to reading and creating objects under `PREFIX/code/*` (FLT-6).
+The controller's pack-pool GC also needs `PREFIX/packs/<fleet_tag>/*` and
+`PREFIX/cuts/<fleet_tag>/*` for listing, deleting and aborting uploads. It is the only
+principal that lists or aborts pool uploads (G-124 D-36). Each round, it marks what every
+pinned Place's head reaches inside that Place's pinned pool. It deletes an unrooted pack,
+pending upload or rowless cut generation only after two sightings at least
+`fleet.gc.grace_ms` apart, and sends at most `fleet.gc.max_deletes` DELETEs and aborts per
+round. A head it cannot read freezes that Place's pool and no other.
 The launcher persists a fresh control prefix in `STATE/store` before the first open
 and pins the StoreId before opening operator sockets. Every later controller open uses
 that StoreId and disables creation.
