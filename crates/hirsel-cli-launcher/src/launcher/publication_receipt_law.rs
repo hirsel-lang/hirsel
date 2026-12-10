@@ -189,7 +189,7 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
                 1 << 20,
             )
             .unwrap();
-        assert_eq!(receipt.inputs.recipe, published.root().0);
+        assert_eq!(receipt.inputs.recipe, published.0);
         assert_eq!(receipt.inputs.toolchain, expected_toolchain);
         assert_ne!(receipt.inputs.tree.as_slice(), &green.tree);
         let expected_guest = PinRow {

@@ -112,14 +112,13 @@ fn inspect_packed_inner(
 ) -> Result<hirsel_core_driver::test_eval::Evaluated, Error> {
     let (release, plan) = admit_packed(compiler, code, root, decoded_bytes, None)?;
     let recipe = release.serving_recipe()?.ok_or("the release is no Place")?;
-    let bytes = std::fs::read(module)?;
-    let (_, digest) =
-        hirsel_mod::named(&bytes[..]).map_err(|refused| format!("module: {refused:?}"))?;
+    let file = std::fs::File::open(module)?;
+    let (_, digest) = hirsel_mod::named(&file).map_err(|refused| format!("module: {refused:?}"))?;
     let installer = start_installer(hirsel_compiler::DEFAULT_RETIRED_BYTES)
         .map_err(|refused| format!("start_serving: {refused:?}"))?;
-    let image = PackedImage::open(installer, &recipe, &bytes, digest)
+    let image = PackedImage::open(installer, &recipe, &file, digest)
         .map_err(|refusal| format!("install: {refusal:?}"))?;
-    drop((image, bytes));
+    drop((image, file));
     let mut launch =
         hirsel_core_ids::launch::Metadata::embedded(Some(digest.0), &plan.target, n_place, true)
             .with_launch_identity(Some(recipe.factory.revision.0), true);

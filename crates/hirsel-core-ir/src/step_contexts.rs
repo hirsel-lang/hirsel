@@ -54,7 +54,7 @@ pub(crate) fn convention(
     let mut name = |t: TypeId| {
         *closures
             .entry(t)
-            .or_insert_with(|| module.abi_closure(t).hash)
+            .or_insert_with(|| module.abi_closure_hash(t))
     };
     let fmt_ty = |t: Ty| match t {
         Ty::Ptr(_) => "ptr".to_owned(),

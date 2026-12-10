@@ -939,8 +939,8 @@ fn versioned_flag_enters_the_body_and_release_copies_do_not() {
 }
 
 /// A body whose `n` callees each take a wrapper of one `depth`-deep record chain, so
-/// decoding hashes `n` closures that each walk the whole chain.
-fn wrapped_chain(n: usize, depth: usize) -> Vec<u8> {
+/// encoding and decoding hash `n` closures that each walk the whole chain.
+fn wrapped_chain(n: usize, depth: usize) -> Module {
     let mut text = String::from("core v1\n");
     for i in 0..depth {
         let field = if i + 1 < depth {
@@ -965,7 +965,7 @@ fn wrapped_chain(n: usize, depth: usize) -> Vec<u8> {
     for j in 0..n {
         text += &format!("fn f{} = n{} g0 extern\n", j + 1, j + 1);
     }
-    encode(&checked(&text), FuncId(0)).bytes
+    checked(&text)
 }
 
 /// The fewest decoded bytes `bytes` decodes within.

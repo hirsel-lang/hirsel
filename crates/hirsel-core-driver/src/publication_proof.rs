@@ -1,8 +1,8 @@
 //! Compiler receipts for an open class publication. Resolution and both compiler
 //! variants must use the launcher's sealed admission view; no store is searched here.
-use crate::native::{NativeOptions, recipe_build::Publication};
+use crate::native::NativeOptions;
 use crate::{CheckProduct, CheckRequest, DefPath, Driver, Meter};
-use hirsel_core_ids::PackageId;
+use hirsel_core_ids::{ContentHash, PackageId};
 use hirsel_pkg::package_content::{Id, Root};
 use hirsel_pkg::package_lock::{self, LockSource, RowKind};
 use hirsel_pkg::root_evidence::{Graph, Hash, Inputs, PinRow, PinUse, RootEvidence, Submission};
@@ -242,7 +242,7 @@ impl Variant {
         options: &NativeOptions,
         code: &crate::code_store::CodeStore,
         n_place: u64,
-    ) -> io::Result<(Publication, RootEvidence)> {
+    ) -> io::Result<(ContentHash, RootEvidence)> {
         if self.tests
             || !gate.tests
             || self.tree != tree.tree()
@@ -269,11 +269,11 @@ impl Variant {
             ));
         }
         let reached = self.product.reachable_recipe(&self.entry, options)?;
-        let publication = self
+        let (root, recipe) = self
             .product
-            .publish_release(&self.entry, &reached, options, code, n_place)
+            .publish_recipe(&self.entry, &reached, options, code, n_place)
             .map_err(io::Error::other)?;
-        if !publication.recipe().serve().is_some_and(|export| {
+        if !recipe.serve().is_some_and(|export| {
             matches!(
                 export.role,
                 hirsel_core_ir::release_recipe::Role::Serve(
@@ -291,7 +291,7 @@ impl Variant {
             &gate.graph,
             &options.target,
             options_hash,
-            publication.root().0,
+            root.0,
             &self.product.compiler.0.0,
         )
         .map_err(io::Error::other)?;
@@ -313,6 +313,6 @@ impl Variant {
             .check_inputs(&evidence.inputs, tree.lock())
             .map_err(io::Error::other)?;
         evidence.encode().map_err(io::Error::other)?;
-        Ok((publication, evidence))
+        Ok((root, evidence))
     }
 }

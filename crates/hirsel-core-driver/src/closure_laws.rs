@@ -634,6 +634,8 @@ fn reachability_keeps_borrowed_and_owned_generic_arguments_distinct() {
 
 #[test]
 fn release_publication_binds_the_same_borrowed_option_as_development() {
+    use crate::meter::trace;
+
     let dir = tempfile::tempdir().unwrap();
     let (product, entry) = option_view_program(dir.path());
     let mut options = crate::test_fixtures::native_options(
@@ -645,9 +647,12 @@ fn release_publication_binds_the_same_borrowed_option_as_development() {
     let dev = product.reachable(&entry, 256).unwrap();
     let reached = product.reachable_recipe(&entry, &options).unwrap();
     let store = crate::code_store::CodeStore::new(dir.path().join("code"));
+    trace::begin();
     let publication = product
         .publish_release(&entry, &reached, &options, &store, 0)
         .unwrap();
+    let eager_units = trace::work("release assembly units");
+    trace::finish();
     assert_eq!(
         publication.recipe.exports[0].address,
         dev.address(&entry).unwrap()
@@ -657,6 +662,17 @@ fn release_publication_binds_the_same_borrowed_option_as_development() {
         .publish_place_release(&entry, &reached, &options, &place_store, 0)
         .unwrap();
     assert_eq!(place.root(), publication.root());
+
+    let recipe_store = crate::code_store::CodeStore::new(dir.path().join("recipe-code"));
+    trace::begin();
+    let (root, _) = product
+        .publish_recipe(&entry, &reached, &options, &recipe_store, 0)
+        .unwrap();
+    let recipe_units = trace::work("release assembly units");
+    trace::finish();
+    assert!(eager_units > 1);
+    assert_eq!(recipe_units, 1);
+    assert_eq!(root, publication.root());
 }
 
 #[test]

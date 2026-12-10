@@ -296,7 +296,7 @@ impl<'m> ModuleOrder<'m> {
         *self
             .closure_hashes
             .entry((ty, kind.index() as u8))
-            .or_insert_with(|| self.module.closure_with_kind(ty, kind).hash)
+            .or_insert_with(|| self.module.closure_hash(ty, kind))
     }
 
     fn row(&mut self, kind: GlobalRow, row: usize) -> u32 {
@@ -626,7 +626,7 @@ fn planned_closure(
     meter: Option<&PlanMeter<'_>>,
 ) -> Option<ContentHash> {
     match meter {
-        None => Some(module.closure(ty).hash),
+        None => Some(module.closure_hash(ty, ClosureKind::Full)),
         Some(meter) => {
             meter.do_with(|budget| metered_closure_hash(module, ty, ClosureKind::Full, budget))
         }

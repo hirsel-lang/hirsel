@@ -207,7 +207,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             RtOp::GlueMark => vec![self.glue.len() as u64],
             RtOp::GluePush { frame } => {
                 let size = self.fixed(TypeRef(frame.0)).size as usize;
-                let hash = self.m.abi_closure(frame).hash.0;
+                let hash = self.m.abi_closure_hash(frame).0;
                 let bytes = if size == 0 {
                     Vec::new()
                 } else {
@@ -222,7 +222,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 }
                 let entry = self.glue.pop().unwrap();
                 let size = self.fixed(TypeRef(frame.0)).size as usize;
-                let expected = self.m.abi_closure(frame).hash.0;
+                let expected = self.m.abi_closure_hash(frame).0;
                 if entry.bytes.len() != size || entry.hash != expected {
                     if H::PURE {
                         return Err(Stop::Run(PureStop::Code));

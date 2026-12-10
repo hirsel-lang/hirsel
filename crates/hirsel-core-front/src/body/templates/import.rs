@@ -168,7 +168,7 @@ pub(super) fn import(
     let want_codec = closure.rows.iter().any(|r| r.hooks[2].is_some());
     let want_key = closure.rows.iter().any(|r| r.hooks[3].is_some());
     let check_kind = hirsel_core_ir::ClosureKind::from_flags(want_codec, want_key);
-    if module.closure_with_kind(root, check_kind).hash != closure.hash {
+    if module.closure_hash(root, check_kind) != closure.hash {
         return Err(format!(
             "instance argument {}: this module's row of that name is another type",
             closure.rows[0].shape.name

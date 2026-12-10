@@ -245,10 +245,20 @@ pub(super) fn run_world(
     f: FuncId,
     args: &[u64],
     limit: u64,
+    input: WorldInput<'_>,
+) -> (Report, Checked) {
+    run_world_module(std::borrow::Cow::Borrowed(m), f, args, limit, input)
+}
+
+pub(super) fn run_world_module(
+    module: std::borrow::Cow<'_, Module>,
+    f: FuncId,
+    args: &[u64],
+    limit: u64,
     mut input: WorldInput<'_>,
 ) -> (Report, Checked) {
-    let recipes = compute(&m.types).expect("layouts");
-    let native = hirsel_core_ir::native_layout::resolve(std::borrow::Cow::Borrowed(m), &recipes);
+    let recipes = compute(&module.types).expect("layouts");
+    let native = hirsel_core_ir::native_layout::resolve(module, &recipes);
     let m = native.as_ref();
     work_tally::module(m);
     let mut mach = Machine::new(m, recipes, limit, &input);

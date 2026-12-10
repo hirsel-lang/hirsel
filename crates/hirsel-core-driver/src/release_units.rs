@@ -22,7 +22,7 @@ impl CheckProduct {
         let entry = &roots[0];
         let local = index.filter(|_| {
             crate::working_sets::retaining()
-                && (store.is_cache() || preparation == UnitPreparation::Place)
+                && (store.is_cache() || preparation == UnitPreparation::EntryOnly)
         });
         let table = local
             .map(|index| {
@@ -84,7 +84,7 @@ impl CheckProduct {
         let mut kept = Vec::with_capacity(instances.len());
         let mut used_prev_files = vec![false; previous_files.len()];
         for identity in instances {
-            let keep_unit = preparation != UnitPreparation::Place || identity == entry;
+            let keep_unit = preparation != UnitPreparation::EntryOnly || identity == entry;
             let can_defer = !keep_unit
                 && materialized.recipe_prior.is_some()
                 && materialized.get_opt(identity).is_none();
@@ -268,7 +268,7 @@ impl CheckProduct {
             let instance = materialized
                 .get_opt(identity)
                 .unwrap_or_else(|| &deferred[&idx]);
-            let keep_unit = preparation != UnitPreparation::Place || identity == entry;
+            let keep_unit = preparation != UnitPreparation::EntryOnly || identity == entry;
             let factory = factory_of(identity);
             let memo = match (index, &files) {
                 (Some(index), Some(files)) if identity != entry && factory.is_none() => {
@@ -345,9 +345,8 @@ impl CheckProduct {
                     },
                 )
             };
-            let annex = Arc::new(annex);
-            // A Place keeps only its entry's unit; each other unit's body/annex
-            // refs stay in the table so the next edit reuses them without bytes.
+            // In entry-only preparation other units leave only their body/annex
+            // refs in the table so the next edit reuses them without bytes.
             if let Some(key) = memo.filter(|_| reusable) {
                 next.insert(
                     identity.clone(),
@@ -363,7 +362,7 @@ impl CheckProduct {
                         code,
                         module,
                         values: instance.values.clone(),
-                        annex,
+                        annex: Arc::new(annex),
                         builtins: instance_builtins(instance),
                         memo,
                         coverage,
@@ -435,6 +434,7 @@ impl CheckProduct {
         groups.sort_unstable_by_key(|group| group.hash);
         inline_groups.sort_unstable_by_key(|group| group.hash);
         units.retain(|identity, _| addresses.contains_key(identity));
+        crate::meter::trace::count("release assembly units", units.len() as u64);
         codes.retain(|identity, _| addresses.contains_key(identity));
         memos.retain(|identity, _| addresses.contains_key(identity));
         Ok(Released {

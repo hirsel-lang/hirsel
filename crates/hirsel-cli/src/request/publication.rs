@@ -74,8 +74,8 @@ impl Request {
         let production =
             driver.check_publication_variant(&tree, &production, &selected, false, store, meter)?;
         let gate = driver.check_publication_variant(&tree, &gate, &selected, true, store, meter)?;
-        let (publication, evidence) = production.publish(&gate, &tree, &options, code, n_place)?;
+        let (root, evidence) = production.publish(&gate, &tree, &options, code, n_place)?;
         std::fs::write(self.dir.join(PUBLISH_RECEIPT), evidence.encode()?)?;
-        Ok(publication.root())
+        Ok(root)
     }
 }

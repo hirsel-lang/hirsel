@@ -19,6 +19,8 @@ mod allocation;
 mod body;
 mod closed;
 mod closure;
+#[cfg(test)]
+pub(crate) use closure::OWNED_CLOSURE_ROWS;
 mod compact_encode;
 pub(crate) use closure::ClosureOrder;
 pub use closure::{Closure, ClosureHook, ClosureKind, ClosureRow};

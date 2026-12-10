@@ -1,5 +1,5 @@
 //! A published release recipe can assemble without its checked source product.
-use super::{Meter, NativeOptions, Output, Path, PathBuf, ReachableOutput};
+use super::{Meter, NativeOptions, Outcome, Output, Path, PathBuf, ReachableOutput};
 use hirsel_core_driver::reach::ReachCounters;
 use hirsel_core_driver::request_record::{self, Answer, Value};
 use hirsel_core_driver::{BuildProduct, CheckProduct, GapStop, NativeStop, Reachable};
@@ -27,15 +27,6 @@ pub(super) fn dev_dedicated_reason(
 pub(super) enum Published {
     Native(Publication),
     Place(PlacePublication),
-}
-
-impl Published {
-    pub(super) fn root(&self) -> ContentHash {
-        match self {
-            Self::Native(publication) => publication.root(),
-            Self::Place(publication) => publication.root(),
-        }
-    }
 }
 
 pub(super) fn assemble_native(
@@ -232,7 +223,7 @@ pub(super) fn published(
     json: bool,
     meter: &Meter,
     metrics: Option<std::path::PathBuf>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Outcome> {
     if let Some(path) = metrics {
         meter.write_metrics(path)?;
     }
@@ -246,5 +237,5 @@ pub(super) fn published(
     } else {
         println!("{root}");
     }
-    Ok(())
+    Ok(Outcome::Exit(0))
 }

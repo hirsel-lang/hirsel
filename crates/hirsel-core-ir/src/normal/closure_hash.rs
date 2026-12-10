@@ -4,10 +4,15 @@ use super::*;
 impl Module {
     /// Hash the ABI closure of a built row without constructing its owned rows and signatures.
     pub fn abi_closure_hash(&self, ty: TypeId) -> ContentHash {
+        self.closure_hash(ty, ClosureKind::Abi)
+    }
+
+    /// Hash a built row and the requested hooks in canonical closure order.
+    pub fn closure_hash(&self, ty: TypeId, kind: ClosureKind) -> ContentHash {
         metered_closure_hash(
             self,
             ty,
-            ClosureKind::Abi,
+            kind,
             // unbounded-ok: this hashes rows already built or admitted into the module.
             &crate::decode::DecodeBudget::built().debit(),
         )

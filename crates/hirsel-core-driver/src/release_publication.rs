@@ -320,7 +320,7 @@ impl PlacePublication {
 pub(super) enum UnitPreparation {
     Eager,
     Deferred,
-    Place,
+    EntryOnly,
 }
 
 pub(super) enum RootAnnex<'a> {
@@ -329,6 +329,26 @@ pub(super) enum RootAnnex<'a> {
 }
 
 impl CheckProduct {
+    /// Publish the recipe and its objects for a caller that only needs the stored release.
+    pub fn publish_recipe(
+        &self,
+        entry: &DefPath,
+        reached: &Reachable<'_>,
+        options: &NativeOptions,
+        store: &CodeStore,
+        n_place: u64,
+    ) -> Result<(ContentHash, Recipe), NativeStop> {
+        let publication = self.publish_release_for(
+            entry,
+            reached,
+            options,
+            store,
+            n_place,
+            UnitPreparation::EntryOnly,
+        )?;
+        Ok((publication.root, publication.recipe))
+    }
+
     pub fn publish_release(
         &self,
         entry: &DefPath,
@@ -361,7 +381,7 @@ impl CheckProduct {
             options,
             store,
             n_place,
-            UnitPreparation::Place,
+            UnitPreparation::EntryOnly,
         )
         .map(PlacePublication)
     }

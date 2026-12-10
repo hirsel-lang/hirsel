@@ -182,7 +182,7 @@ impl Module {
                                 let kind = self.instance_arg_closure_kind(key, arg_idx);
                                 *closures
                                     .entry((t, kind))
-                                    .or_insert_with(|| self.closure_with_kind(t, kind).hash)
+                                    .or_insert_with(|| self.closure_hash(t, kind))
                             })
                             .collect(),
                     }
@@ -203,7 +203,7 @@ impl Module {
                 .enumerate()
                 .map(|(arg_idx, &t)| {
                     let kind = self.instance_arg_closure_kind(key, arg_idx);
-                    self.closure_with_kind(t, kind).hash
+                    self.closure_hash(t, kind)
                 })
                 .collect(),
         }

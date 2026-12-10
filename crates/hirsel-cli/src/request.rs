@@ -697,8 +697,7 @@ fn run_compiler_request(
         let code = (&code_store, n_place);
         let root =
             publication.publish(compiler, &dir, options, code, &request.store, &mut meter)?;
-        release::published(root, json, &meter, metrics)?;
-        return conclude(Outcome::Exit(0));
+        return conclude(release::published(root, json, &meter, metrics)?);
     }
     driver.schema_limits = schema_limits.unwrap_or_default();
     let mut case_base = None;
@@ -955,11 +954,16 @@ fn run_compiler_request(
             .ok_or("build/run requires an entry")?;
         let reached = reach.as_mut().unwrap();
         let bundle = debug_bundle::Beside::new(options.standalone && !no_debug_bundle, options);
-        let assembled = if use_recipe {
+        let n_place = n_place.unwrap_or(settings::PLACE_DEFAULT_BYTES);
+        let assembled = if emit_recipe {
+            match product.publish_recipe(entry, reached, options, &code_store, n_place) {
+                Ok((root, _)) => return conclude(release::published(root, json, &meter, metrics)?),
+                Err(error) => Err(error),
+            }
+        } else if use_recipe {
             let local_code = (!recipe_command && !grant_lines && !place_module)
                 .then(|| CodeStore::cache(&options.cas))
                 .transpose()?;
-            let n_place = n_place.unwrap_or(settings::PLACE_DEFAULT_BYTES);
             let publication = if place_module {
                 product
                     .publish_place_release(entry, reached, options, &code_store, n_place)
@@ -977,11 +981,6 @@ fn run_compiler_request(
             };
             match publication {
                 Ok(publication) => {
-                    let root = publication.root();
-                    if emit_recipe {
-                        release::published(root, json, &meter, metrics)?;
-                        return conclude(Outcome::Exit(0));
-                    }
                     if let release::Published::Place(place) = &publication
                         && let Some(build) = dev.as_deref_mut()
                         && let Some(why) = release::dev_dedicated_reason(place, options)

@@ -110,8 +110,8 @@ impl Module {
     /// two modules agree on exactly when their rows are one type.
     pub fn spawn_key(&self, spawn: SpawnTypes) -> ContentHash {
         let (x, r) = (
-            self.abi_closure(spawn.x).hash,
-            self.abi_closure(spawn.r).hash,
+            self.abi_closure_hash(spawn.x),
+            self.abi_closure_hash(spawn.r),
         );
         ContentHash::of_parts("hirsel.spawn-entry.v1", [&x.0[..], &r.0[..]])
     }

@@ -152,7 +152,7 @@ fn run(
         })
         .transpose()?;
     let (report, checked) = eval::run_entry_with_grants(
-        module,
+        std::borrow::Cow::Borrowed(module),
         function,
         &handles,
         setting.root_limit,

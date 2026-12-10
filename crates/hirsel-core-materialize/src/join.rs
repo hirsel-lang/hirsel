@@ -447,7 +447,7 @@ impl<'e> Join<'e> {
                             .map(|(arg_idx, &t)| {
                                 let kind = module.instance_arg_closure_kind(key, arg_idx);
                                 *unit_closures[t.index()][kind.index()]
-                                    .get_or_insert_with(|| module.closure_with_kind(t, kind).hash)
+                                    .get_or_insert_with(|| module.closure_hash(t, kind))
                             })
                             .collect(),
                     }

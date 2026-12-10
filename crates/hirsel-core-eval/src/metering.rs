@@ -125,7 +125,7 @@ pub fn run_entry_with_meter(
     meter: Option<StepMeter>,
 ) -> (Report, Checked) {
     run_entry_with_grants(
-        m,
+        std::borrow::Cow::Borrowed(m),
         f,
         args,
         limit,
@@ -160,7 +160,7 @@ impl From<bool> for EntryObservations {
 /// As run_entry_with_meter, with an explicitly supplied registry check service.
 #[allow(clippy::too_many_arguments)]
 pub fn run_entry_with_grants(
-    m: &Module,
+    module: std::borrow::Cow<'_, Module>,
     f: FuncId,
     args: &[u64],
     limit: u64,
@@ -176,8 +176,8 @@ pub fn run_entry_with_grants(
     compiler: Option<CompilerGrant>,
 ) -> (Report, Checked) {
     let observations = observations.into();
-    run_world(
-        m,
+    scheduler::run_world_module(
+        module,
         f,
         args,
         limit,

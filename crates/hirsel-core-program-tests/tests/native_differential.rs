@@ -190,7 +190,7 @@ fn contract_agrees(contract: &mut ContractEval, generated: &differential::Progra
         let f = names[&name];
         let signature = &program.signatures[program.functions[f.index()].signature.index()];
         let (report, _) = eval::run_entry_with_grants(
-            &program,
+            std::borrow::Cow::Borrowed(&program),
             f,
             &[],
             u64::MAX,

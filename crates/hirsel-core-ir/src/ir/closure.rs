@@ -1,6 +1,11 @@
 //! A module row's closure: the rows a type reaches.
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OWNED_CLOSURE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A hook of a closure row: its definition and dictionaries, each type argument as a
 /// closure position, and its signature with every declared row, `dest` and pointee as a
 /// position.
@@ -14,11 +19,11 @@ pub struct ClosureHook {
 
 /// A row of a [`Closure`]: the shape with every row it names replaced by that row's
 /// closure position and its hooks unset, and its finalizer, clone body and codec maker
-/// as hooks.
+/// as hooks. Each present hook owns its signature and arguments.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ClosureRow {
     pub shape: Shape,
-    pub hooks: [Option<ClosureHook>; 4],
+    pub hooks: [Option<Box<ClosureHook>>; 4],
 }
 
 /// The rows, signatures and pointees a root row reaches, independent of any module's
@@ -513,12 +518,14 @@ impl Module {
             &crate::decode::DecodeBudget::built().debit(),
         )
         .expect("a walk over a built module is never refused");
+        #[cfg(test)]
+        OWNED_CLOSURE_ROWS.update(|n| n + order.rows.len());
         let hook = |f: FuncRef| {
             let f = &self.functions[f.0 as usize];
             let key = &self.instances[f.instance.index()];
             let mut signature = self.signatures[f.signature.index()].clone();
             remap_signature_closure(&mut signature, &order);
-            ClosureHook {
+            Box::new(ClosureHook {
                 definition: key.definition.clone(),
                 dictionaries: key.dictionaries.clone(),
                 arguments: key
@@ -527,7 +534,7 @@ impl Module {
                     .map(|arg| order.number(arg.0))
                     .collect(),
                 signature,
-            }
+            })
         };
         struct ClosureMapper<'a>(&'a ClosureOrder);
         impl hirsel_core_layout::RefMap for ClosureMapper<'_> {

@@ -57,7 +57,7 @@ impl VerifiedRelease {
         let mut result = vec![0; layout.size as usize];
         let grants = vec![0; decl.parameters.len()];
         let (report, _) = hirsel_core_eval::run_entry_with_grants(
-            &module,
+            Cow::Owned(module),
             function,
             &grants,
             limit,

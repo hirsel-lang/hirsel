@@ -331,7 +331,7 @@ const VALUE_MAGIC: &[u8] = b"HIRVALUE\0\x01\x00";
 pub fn value_closure(module: &crate::Module, ty: &FieldTy) -> Option<ContentHash> {
     match ty {
         FieldTy::Inline(t) if t.index() < module.types.len() => {
-            Some(module.abi_closure(crate::TypeId(t.0)).hash)
+            Some(module.abi_closure_hash(crate::TypeId(t.0)))
         }
         FieldTy::Scalar(s) => Some(ContentHash::of_parts(
             SCALAR_CLOSURE_DOMAIN,
