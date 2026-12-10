@@ -27,6 +27,39 @@ fn repo_root() -> PathBuf {
         .to_owned()
 }
 
+const IMPORTED_GUIDES: [(&str, &str, &str); 6] = [
+    (
+        "guide/place-store",
+        "place-store.md",
+        include_str!("../../../../docs/place-store.md"),
+    ),
+    (
+        "guide/fleet-and-scaling",
+        "fleet-and-scaling.md",
+        include_str!("../../../../docs/fleet-and-scaling.md"),
+    ),
+    (
+        "guide/testing-and-simulation",
+        "testing-and-simulation.md",
+        include_str!("../../../../docs/testing-and-simulation.md"),
+    ),
+    (
+        "guide/packages",
+        "packages.md",
+        include_str!("../../../../docs/packages.md"),
+    ),
+    (
+        "guide/foreign",
+        "foreign.md",
+        include_str!("../../../../docs/foreign.md"),
+    ),
+    (
+        "guide/status",
+        "STATUS.md",
+        include_str!("../../../../docs/STATUS.md"),
+    ),
+];
+
 /// Build a hermetic source root containing fixture guides/specs plus a link to the
 /// workspace `core/` sources so the test runs identically locally and on RE sandboxes.
 fn make_test_source_root(dir: &Path) -> PathBuf {
@@ -47,6 +80,9 @@ fn make_test_source_root(dir: &Path) -> PathBuf {
         include_str!("../../../../docs/COOKBOOK.md"),
     )
     .unwrap();
+    for (_, filename, text) in IMPORTED_GUIDES {
+        fs::write(src.join("docs").join(filename), text).unwrap();
+    }
     fs::write(
         src.join("docs/spec/cli.md"),
         "# Command-line interface\n\n## Offline documentation\n\nOffline docs sidecar reference.\n",
@@ -447,6 +483,11 @@ fn docs_search_show_dump_and_v2_json_envelope_laws() {
     assert!(full_cli.text.contains("Offline docs sidecar reference."));
     let show_env = build_show_envelope(&full_cli, &[]);
     assert_valid_docs_envelope(&show_env, "docs show", 0);
+
+    for (id, _, text) in IMPORTED_GUIDES {
+        let guide = execute_show(&sidecar, &empty_overlay, id).unwrap();
+        assert_eq!(guide.text, text, "{id}");
+    }
 
     let sub = execute_show(&sidecar, &empty_overlay, "spec/cli#offline-documentation").unwrap();
     assert_eq!(sub.anchor.as_deref(), Some("offline-documentation"));

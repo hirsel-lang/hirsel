@@ -1,0 +1,69 @@
+# Foreign code and ecosystem layers
+
+Hirsel has no `unsafe` block and no raw `syscall()` escape hatch in source code. Allowing ambient native pointers or unchecked syscalls inside ordinary modules would break four guarantees the rest of the system relies on: explicit capabilities (`CAP-1`), logical `bound bytes` and `bound steps` limits, deterministic replay (`SEM-8`), and Lean 4 ownership soundness.
+
+To keep those guarantees intact while still letting you call existing C, C++, and Rust libraries when needed, Hirsel divides its ecosystem into four explicit layers behind one package format (`.hpkg`) and one `Foreign[I]` capability boundary.
+
+## The four ecosystem layers
+
+| Layer | Mechanism | Memory & step bounds | Replay (`SEM-8`) | Trust & status |
+| --- | --- | --- | --- | --- |
+| 1. Pure Hirsel packages | Standard `.hpkg` (`authority: [...]`) | Full (`bound bytes` / `bound steps`) | Yes | Verified by compiler & `hirsel audit`; shipped |
+| 2. Audited `core` / `std` | Toolchain host primitives (`Net`, `Dir`, `Secret`, TLS, crypto) | Full (with `std.sim` twins) | Yes | Audited in toolchain; shipped |
+| 3. Wasm-contained `Foreign` | `Contained` `.wasm` module in Wasmtime (`FFI-10` to `FFI-16`) | Linear memory → `bound bytes`; fuel → `bound steps` | Yes | Zero OS access; supported on Linux and Apple Silicon macOS, refused on iOS |
+| 4. Audited native `Foreign` | SHA-256-pinned static archive (`FFI-1` to `FFI-9`) | Trusted (unchecked inside native code) | **Refused (`FFI-8`)** | Full process trust; explicit `--grant Foreign=D`; shipped |
+
+A fifth layer, OS-sandboxed `worker` containment (a separate helper process with Landlock/seccomp for GPU or kernel drivers, plus an opt-in recordable provider contract), is specified in `docs/spec/foreign.md` as deferred future work. It is not built yet.
+
+## Pure Hirsel first (`std`, Store, and protocol stacks)
+
+Because LLVM release builds match safe Rust on data structures and compute kernels (see [Benchmarks](/docs/benchmarks/)), Hirsel keeps its entire standard library, embedded B+tree database (`store@1`), and reactive `runner@1` in pure Hirsel with zero `Foreign` grants. The same holds for [`hirsel.ai/h2`](/blog/http2/), [`hirsel.ai/datastar`](/blog/datastar-over-sse/), and all 14 packages of the [`realtime`](/blog/realtime-media/) media stack (RTP, SRTP, DTLS 1.2, ICE, TURN, QUIC, WebTransport, MoQ, and the WebRTC SFU).
+
+Writing a library in pure Hirsel gives every consumer deterministic simulation (`std.sim`), capability auditing (`authority: []`), bounded memory, and Wasm32 portability out of the box. Reserve `Foreign` for existing C, C++, or Rust codecs, parsers, and system SDKs that are impractical to port.
+
+## Wasmtime-contained `Foreign` (`FFI-10` to `FFI-16`)
+
+For pure-compute C, C++, or Rust libraries (`libpng`, `pdfium`, `tree-sitter`, media or compression libraries), you do not have to hand the whole process to an unaudited static archive. Compile the library to a core WebAssembly module and bind it with `Contained` in `hirsel.hcfg`:
+
+```hcfg
+foreign: Some([
+    ("native", Contained(
+        symbols: "hpng_",
+        file: "native/png.wasm",
+        sha256: "<64 lower-case hex digits>",
+    )),
+]),
+```
+
+Wrapper code uses the same bodyless function headers, `Foreign[I]` parameter, and `foreign.Ptr[K]` handles as native FFI, while the runtime enforces containment at four checkpoints.
+
+First, before compiling or linking, `FFI-11` checks the raw SHA-256 pin and verifies a core Wasm module (not a component). It validates the module against Wasmtime's admitted feature set (refusing Wasm threads, multi-memory, 64-bit memory, and relaxed SIMD), requires an exported `memory` and only fixed null imports, and matches every export against the `hirsel_abi` custom section and symbol prefix.
+
+Second, under `FFI-13`, each task gets its own Wasmtime (48 LTS) `Store` per interface on first call, and contained handles are never `send`. Linear memory and tables charge against the caller's `bound bytes` (or root limit); Wasmtime fuel (16 fuel units per step) charges against `bound steps`.
+
+Third, `FFI-15` ahead-of-time compiles the `.wasm` module for the target CPU baseline and embeds the compiled artifact in the binary. The runtime loads it without creating writable executable pages.
+
+Fourth, `FFI-14` keeps `cranelift_nan_canonicalization` enabled to canonicalize floating-point NaNs under `SEM-2`. With no clock, threads, or OS access, programs reaching only contained `Foreign` modules keep full recording and replay.
+
+> Timing side channels are outside the containment guarantee (`FFI-10`). A contained module shares the host process with your program's memory and `Secret` values, even though it cannot address them directly and Cranelift's heap Spectre mitigations remain on. Do not load untrusted contained modules into the same process as sensitive secrets.
+
+## Audited native `Foreign` (`FFI-1` to `FFI-9`)
+
+When a library needs direct native performance or host OS calls, such as [`hirsel-lang/sqlite`](https://github.com/hirsel-lang/sqlite) or the AV1, Opus, and H.264 bindings in [`hirsel-lang/codecs`](/gallery/#codecs), bind a static archive per target triple in `hirsel.hcfg` and expose a safe wrapper package.
+
+Three enforcement gates keep native FFI visible from manifest to launch:
+
+1. Any workspace depending on a package that reaches native code must declare `authority: [Foreign]` on that dependency row, or `hirsel check` and `hirsel audit` refuse the build.
+2. Before `ld.lld` links an object, `FFI-3` verifies the archive's SHA-256 pin, rejects disallowed ELF or Mach-O features (executable stacks, `IFUNC`, `STB_GNU_UNIQUE`), requires every global or weak symbol to start with the declared prefix, checks `.hirsel_abi` against reached headers, verifies zero symbol collisions, and refuses undeclared system library imports.
+3. No native foreign code executes unless the operator passes `--grant Foreign=D` at launch (`FFI-4`). Before program code starts, the launcher prints a `foreign:` line to `stderr` listing every admitted archive pin and thread mode.
+
+### Recording refusal (`FFI-8`)
+
+Native archive code is trusted and unchecked: Hirsel cannot observe its syscalls, memory writes, or hidden threads. Because of that, any program whose checked call graph reaches a native foreign function is **refused by recording and replay**:
+
+- `hirsel tape replay` exits 2 before building or executing native code.
+- `hirsel test --replay` fails each native-foreign test individually.
+- `hirsel test --laws` runs native-foreign tests in the ordinary build and marks them unobserved.
+- `PROG-4` never caches or reuses a passing test verdict for any test that reaches native foreign code.
+
+For the normative rules covering handles, loans, pinned threads (`Own` / `Initial`), and ABI headers (`hirsel inspect --foreign-header` and `hirsel inspect --foreign-abi`), read the [Foreign specification](/docs/spec/foreign/).

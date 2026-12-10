@@ -49,6 +49,42 @@ pub const ALLOWLISTED_GUIDES: &[(&str, &str, &str, &str)] = &[
         "guides/places.md",
     ),
     (
+        "guide/place-store",
+        "Place Store",
+        "docs/place-store.md",
+        "guides/place-store.md",
+    ),
+    (
+        "guide/fleet-and-scaling",
+        "Fleet and scaling",
+        "docs/fleet-and-scaling.md",
+        "guides/fleet-and-scaling.md",
+    ),
+    (
+        "guide/testing-and-simulation",
+        "Testing and simulation",
+        "docs/testing-and-simulation.md",
+        "guides/testing-and-simulation.md",
+    ),
+    (
+        "guide/packages",
+        "Packages and registry",
+        "docs/packages.md",
+        "guides/packages.md",
+    ),
+    (
+        "guide/foreign",
+        "Foreign code and ecosystem layers",
+        "docs/foreign.md",
+        "guides/foreign.md",
+    ),
+    (
+        "guide/status",
+        "Pre-1.0 status",
+        "docs/STATUS.md",
+        "guides/status.md",
+    ),
+    (
         "guide/deploy",
         "Deploying Hirsel",
         "docs/DEPLOY.md",
