@@ -807,13 +807,20 @@ fn run_compiler_request(
     )?;
     let grant_lines = command == "run" && !grants.foreign.is_empty();
     let place_module = output_kind == OutputKind::Module && product.has_placement();
-    // Dev asks for a Place module; a program with no Place runs from an executable.
     if output_kind == OutputKind::Module
-        && !place_module
         && let Some(build) = dev.as_deref_mut()
     {
-        build.require_executable();
-        return conclude(Outcome::Exit(0));
+        if !place_module {
+            build.require_executable();
+            return conclude(Outcome::Exit(0));
+        }
+        if let (Some(entry), Some(Ok(options))) = (&selected_entry, &prepared)
+            && let Some(why) = release::dev_dedicated_reason(&product, entry, options)
+        {
+            eprintln!("hirsel dev: the Place serves in its own process: {why}");
+            build.require_executable();
+            return conclude(Outcome::Exit(0));
+        }
     }
     let use_recipe = place_module
         || output_kind != OutputKind::Module
@@ -981,14 +988,6 @@ fn run_compiler_request(
             };
             match publication {
                 Ok(publication) => {
-                    if let release::Published::Place(place) = &publication
-                        && let Some(build) = dev.as_deref_mut()
-                        && let Some(why) = release::dev_dedicated_reason(place, options)
-                    {
-                        eprintln!("hirsel dev: the Place serves in its own process: {why}");
-                        build.require_executable();
-                        return conclude(Outcome::Exit(0));
-                    }
                     let mut report = release::Report::new(&product, reached, key, json);
                     let counters = reached.counters;
                     let library = product.image.as_ref().map(|image| image.store_root());

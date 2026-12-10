@@ -134,6 +134,7 @@ NATIVE_EXEC_TEST_CASES = [
 DEV_TEST_CASES = ["native::tests::dev_laws::" + case for case in [
     "commit_law::dev_save_pack_commit_budget",
     "checkpoint_law::package_dev_checkpoint_restore_round_trip",
+    "dedicated_first_build_skips_packed_publication",
     "diff_law::package_dev_store_diff_last_and_out_of_window_refusal",
     "loopback_law::package_dev_loopback_serves_a_streamed_store",
     "place_starter::dev_compiles_guest_after_dependency_edit",

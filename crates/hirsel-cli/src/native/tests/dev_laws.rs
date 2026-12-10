@@ -487,6 +487,21 @@ fn package_dev_s1_recovers_before_store_install() {
 }
 
 #[test]
+fn dedicated_first_build_skips_packed_publication() {
+    let fixture = Fixture::dedicated();
+    let code = fixture.law.path("runner/.hirsel-dev/code");
+    let recipes = code.join("recipes");
+    let bodies = code.join("bodies");
+    fs::create_dir_all(&recipes).unwrap();
+    fs::create_dir_all(&bodies).unwrap();
+
+    seed_old(&fixture);
+
+    assert_eq!(fs::read_dir(recipes).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(bodies).unwrap().count(), 0);
+}
+
+#[test]
 fn package_dev_s1_persistence_and_fencing() {
     let fixture = Fixture::dedicated();
     let (old_ref, id) = seed_old(&fixture);

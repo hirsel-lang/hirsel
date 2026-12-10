@@ -12,11 +12,12 @@ use hirsel_core_ids::ContentHash;
 use std::time::Duration;
 
 pub(super) fn dev_dedicated_reason(
-    publication: &PlacePublication,
+    product: &CheckProduct,
+    entry: &hirsel_core_ids::DefPath,
     options: &NativeOptions,
 ) -> Option<&'static str> {
     use hirsel_core_driver::native::recipe_build::ServingExecutor;
-    let (plan, executor) = publication.serving_plan(options).ok()?;
+    let (plan, executor) = product.dev_serving_plan(entry, options).ok()?;
     if executor != ServingExecutor::Packed {
         return Some("the release serves in a dedicated process");
     }

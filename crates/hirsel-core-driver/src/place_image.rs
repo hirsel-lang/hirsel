@@ -28,16 +28,22 @@ impl CheckProduct {
     pub fn has_placement(&self) -> bool {
         self.serving_selection.is_some()
     }
+
+    /// Select dev's artifact from the checked Serve declaration. Executor selection
+    /// and dev's places grants depend only on the entry bindings and target.
+    pub fn dev_serving_plan(
+        &self,
+        entry: &DefPath,
+        options: &NativeOptions,
+    ) -> Result<(hirsel_core_net::LaunchPlan, ServingExecutor), NativeStop> {
+        let parameters = &self.entry_decl(entry)?.parameters;
+        let plan = crate::native_entry::launch_plan(&entry.to_string(), parameters, options)?;
+        let executor = serving_executor(self.has_placement(), &plan);
+        Ok((plan, executor))
+    }
 }
 
 impl PlacePublication {
-    pub fn serving_plan(
-        &self,
-        options: &NativeOptions,
-    ) -> Result<(hirsel_core_net::LaunchPlan, ServingExecutor), NativeStop> {
-        self.0.serving_plan(options)
-    }
-
     pub fn assemble_place(
         self,
         store: &CodeStore,
@@ -50,21 +56,6 @@ impl PlacePublication {
 }
 
 impl Publication {
-    /// Select a serving executor from this publication's launch requirements
-    /// before assembling the Place module.
-    pub fn serving_plan(
-        &self,
-        options: &NativeOptions,
-    ) -> Result<(hirsel_core_net::LaunchPlan, ServingExecutor), NativeStop> {
-        let main = self.recipe().serve().expect("published Serve");
-        let plan = launch_plan(self.recipe(), &self.units[&main.identity].annex, options)?;
-        let executor = serving_executor(
-            matches!(main.role, Role::Serve(wire::Serve::Place(_))),
-            &plan,
-        );
-        Ok((plan, executor))
-    }
-
     pub fn assemble_place(
         self,
         store: &CodeStore,
