@@ -1,0 +1,152 @@
+// The client's open over a same-host link (RUNNER-SPEC §3 "Same-host links"), driven through
+// `link_greeting`'s send and receive so a law needs no host link.
+
+fn link_open_welcome() -> runner.Frame {
+    Welcome(
+        store.Caller(issuer: 2u8, subject: b"owner"),
+        1u64,
+        runner.CallCredit(
+            calls: 1u64,
+            byte_count: 4096u64,
+            share_calls: 1u32,
+            share_bytes: 4096u64,
+        ),
+        65536u32,
+        65536u64,
+        b"",
+        "link",
+        1048576u64,
+        1u64,
+        10000u64,
+        store.StoreId(hi: 0u64, lo: 0u64),
+        0u32,
+    )
+}
+
+// One wanted key, `e`, with zero fingerprints and no recovery.
+fn link_open_keys() -> List[Bytes] {
+    let mut key: Bytes = list.new()
+    list.push(mut key, 101u8)
+    for _ in 0u64 .. 17u64 {
+        list.push(mut key, 0u8)
+    }
+    let mut keys: List[Bytes] = list.new()
+    list.push(mut keys, take key)
+    keys
+}
+
+// `link_greeting` over a link that takes `room` client frames and answers `answers`, then
+// ends. Returns the result, the frames the client sent and whether it was welcomed.
+fn link_open_run(
+    random: Random,
+    keys: List[Bytes],
+    opening: Bytes,
+    answers: List[runner.Frame],
+    room: u64,
+) -> (Result[Option[Welcomed], ConnectError], List[Bytes], bool) waits {
+    let (sent_to, sent): (Sender[Bytes], Receiver[Bytes]) = channel.new(8u64)
+    let (answer_to, answered): (Sender[Bytes], Receiver[Bytes]) = channel.new(8u64)
+    for f in answers {
+        result.unwrap(channel.try_send(answer_to, frame_bytes(f)))
+    }
+    let (room_to, rooms): (Sender[()], Receiver[()]) = channel.new(8u64)
+    for _ in 0u64 .. room {
+        result.unwrap(channel.try_send(room_to, ()))
+    }
+    let mut greeting = Greeting(welcomed: false, close_code: None, bookmark: None)
+    let outcome = link_greeting(
+        opening,
+        keys,
+        random,
+        mut greeting,
+        scoped fn(frame: Bytes) -> bool waits {
+            match channel.try_receive(rooms) {
+                Ok(()) => result.is_ok(channel.try_send(sent_to, clone(frame))),
+                Error(_) => false,
+            }
+        },
+        scoped fn() -> Option[Bytes] waits {
+            match channel.try_receive(answered) {
+                Ok(take frame) => Some(take frame),
+                Error(_) => None,
+            }
+        },
+    )
+    let mut frames: List[Bytes] = list.new()
+    while let Ok(take frame) = channel.try_receive(sent) {
+        list.push(mut frames, take frame)
+    }
+    (take outcome, take frames, greeting.welcomed)
+}
+
+// Bug: a link that ends before Welcome is reported as the open's error, so a routine cutover
+/// ends a healthy client instead of sending the open to the public route; or the link's first
+/// frame is not the opening record followed by Hello.
+@test
+fn link_open_unanswered_before_welcome_goes_public(random: Random) -> Result[(), String] waits {
+    let mut anonymous: Bytes = list.new()
+    list.push(mut anonymous, 0u8)
+    let (refused, _, welcomed) = link_open_run(random, list.new(), anonymous, list.new(), 0u64)
+    match refused {
+        Ok(None) if !welcomed => (),
+        _ => return Error("a link that took no frame did not send the open to the public route"),
+    }
+    let (closed, sent, welcomed) = link_open_run(random, list.new(), anonymous, list.new(), 2u64)
+    match closed {
+        Ok(None) if !welcomed => (),
+        _ => return Error("a link closed before Welcome did not send the open to the public route"),
+    }
+    if list.len(sent) != 2u64 || sent[0u64] != anonymous {
+        return Error("the link's first frame was not the opening record")
+    }
+    let codec: std.codec.Codec[runner.Frame] = std.codec.of()
+    match std.codec.decode(codec, sent[1u64]) {
+        Ok(Hello(..)) => Ok(()),
+        _ => Error("the frame after the opening record was not Hello"),
+    }
+}
+
+// Bug: a link that ends after Welcome sends the open to the public route, which opens a
+/// second session for one open, instead of reporting the lost connection.
+@test
+fn link_open_lost_after_welcome_is_not_retried(random: Random) -> Result[(), String] waits {
+    let mut anonymous: Bytes = list.new()
+    list.push(mut anonymous, 0u8)
+    let mut whole: List[runner.Frame] = list.new()
+    list.push(mut whole, link_open_welcome())
+    list.push(mut whole, Placed(Ready(0u32)))
+    match link_open_run(random, link_open_keys(), anonymous, whole, 2u64) {
+        (Ok(Some((caller, _, _, _))), _, true) if caller.subject == b"owner" => (),
+        _ => return Error("a whole link greeting did not open the session"),
+    }
+    let mut cut: List[runner.Frame] = list.new()
+    list.push(mut cut, link_open_welcome())
+    match link_open_run(random, link_open_keys(), anonymous, cut, 2u64) {
+        (Error(Transport(Eof)), _, true) => Ok(()),
+        _ => Error("a link lost after Welcome was not a lost connection"),
+    }
+}
+
+// Bug: a Sealed token leaves the run over a link, or the opening record's bearer differs from
+/// the Authorization value a dial carries, so the holder refuses a good credential.
+@test
+fn opening_record_carries_the_dial_bearer_and_never_a_sealed_token() -> Result[(), String] {
+    let mut anonymous: Bytes = list.new()
+    list.push(mut anonymous, 0u8)
+    match opening_record(None) {
+        Ok(record) if record == anonymous => (),
+        _ => return Error("an anonymous opening record is not 00"),
+    }
+    let mut bearer: Bytes = list.new()
+    list.push(mut bearer, 1u8)
+    list.append(mut bearer, b"Bearer t0k")
+    match opening_record(Some(Clear(clone(b"t0k")))) {
+        Ok(record) if record == bearer => (),
+        _ => return Error("a Clear opening record is not 01 and the dial's bearer value"),
+    }
+    let sealed = secret.seal(clone(b"t0k"), "tls_send(wire.test)") ?=> |_| "the token did not seal"
+    match opening_record(Some(Sealed(take sealed))) {
+        Error(SealedOffTls) => Ok(()),
+        _ => Error("a Sealed token was written to a link"),
+    }
+}

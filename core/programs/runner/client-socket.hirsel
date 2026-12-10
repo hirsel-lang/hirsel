@@ -1,7 +1,36 @@
 /// How a wire client reaches a Place: plain TCP to an address with the Host authority and
-/// the upgrade's request target, TLS to an address (`TlsRoute`), or an in-process dialer.
-/// `Tls` is the one route a `Sealed` credential is sent on.
-pub type Route: send = Tcp(Net, Addr, Bytes, String) | Tls(TlsRoute) | InProcess(std.wsock.Dialer)
+/// the upgrade's request target, TLS to an address (`TlsRoute`), an in-process dialer, or a
+/// Place a `Places` scope reaches (`PlaceRoute`). `Tls` is the one route a `Sealed`
+/// credential is sent on.
+pub type Route: send =
+    Tcp(Net, Addr, Bytes, String)
+    | Tls(TlsRoute)
+    | InProcess(std.wsock.Dialer)
+    | Placed(PlaceRoute)
+
+/// A Place resolved again on every open (RUNNER-SPEC §3 "Same-host links"): `wire`
+/// answers a same-host link, which carries that open once, or `Public`, and the open
+/// dials `reach.base` under `trust` as `route` does. A link that closes before `Welcome`
+/// sends the open to the public route too. The `Net` is the authority both paths use.
+pub opaque type PlaceRoute: send {
+    places: places.Places,
+    net: Net,
+    reach: places.Reach,
+    trust: Trust,
+    wire: fn(places.Places, Net, places.Reach) -> Result[places.WireOpen, places.HubError] waits,
+}
+
+/// The route to `reach` through the `Places` scope `p`. The caller passes `places.wire`:
+/// binding it reaches the `Places` grant, which the caller holds and this package does not.
+pub fn place_route(
+    p: places.Places,
+    n: Net,
+    reach: places.Reach,
+    trust: Trust,
+    wire: fn(places.Places, Net, places.Reach) -> Result[places.WireOpen, places.HubError] waits,
+) -> Route {
+    Placed(PlaceRoute(places: p, net: n, reach: clone(reach), trust: clone(trust), wire))
+}
 
 /// A `wss://` route: TCP to `address`, `tls.connect` under `server_name` and `trust`
 /// (TLS-9), then the hirsel.13 upgrade of `target` with `authority` as Host. The `Net` needs
@@ -118,6 +147,15 @@ pub fn copy_route(r: Route) -> Route {
             target: clone(t.target),
         )),
         InProcess(dialer) => InProcess(std.wsock.copy_dialer(dialer)),
+        Placed(
+            p,
+        ) => Placed(PlaceRoute(
+            places: p.places,
+            net: p.net,
+            reach: clone(p.reach),
+            trust: clone(p.trust),
+            wire: p.wire,
+        )),
     }
 }
 
@@ -133,7 +171,9 @@ pub fn copy_destination(d: Destination) -> Destination {
 }
 
 // The socket that saw the refusal supplies its generation. Other sockets can
-// already have refreshed it while this one was offline.
+// already have refreshed it while this one was offline. A `Placed` route opens its link
+// once, with no refresh, and an open the link does not answer runs here on the public
+// route with the same credential.
 pub fn establish(
     tasks: Tasks,
     d: Destination,
@@ -152,12 +192,76 @@ pub fn establish(
     if d.idle_ms == 0u64 {
         return Error(Transport(Configuration))
     }
-    let mut bytes_out = if expired {
+    let bytes_out = if expired {
         credential.refused(mut auth)
     } else {
         credential.current(mut auth)
     }
         ?=> |_| Unbound(None)
+    let Placed(p) = d.route else {
+        return establish_on(
+            tasks,
+            d,
+            keys,
+            mut auth,
+            take bytes_out,
+            within_ms,
+            bookmark,
+            mut mailbox,
+            mut last_close_code,
+            take notes,
+        )
+    }
+    let mut greeting = Greeting(welcomed: false, close_code: None, bookmark)
+    let opened = place_open(p, d, keys, bytes_out, within_ms, mut greeting)
+    if greeting.welcomed {
+        credential.welcomed(mut auth) ?=> |_| Unbound(None)
+    }
+    match opened ?=> connect_to_open {
+        OverLink(take greeted) => {
+            if !credential.accepts(mut auth, greeted.session.0) {
+                return Error(Fenced)
+            }
+            Ok(conn_over(tasks, take greeted, d.clock, true, mut mailbox, take notes) ?=> Transport)
+        },
+        OverPublic(take public) => {
+            let fallback = Destination(
+                route: take public,
+                clock: d.clock,
+                random: d.random,
+                socket: clone(d.socket),
+                within_ms: d.within_ms,
+                idle_ms: d.idle_ms,
+            )
+            establish_on(
+                tasks,
+                fallback,
+                keys,
+                mut auth,
+                take bytes_out,
+                within_ms,
+                bookmark,
+                mut mailbox,
+                mut last_close_code,
+                take notes,
+            )
+        },
+    }
+}
+
+fn establish_on(
+    tasks: Tasks,
+    d: Destination,
+    keys: List[Bytes],
+    mut auth: credential.Session,
+    take first: Option[credential.Token],
+    within_ms: u64,
+    bookmark: Option[store.Position],
+    mut mailbox: Option[Mailbox],
+    mut last_close_code: Option[u16],
+    take notes: Option[Receiver[Note]],
+) -> Result[Conn, OpenError] waits {
+    let mut bytes_out = take first
     loop {
         let mut greeting = Greeting(welcomed: false, close_code: None, bookmark)
         let made = handshake(d, keys, take bytes_out, within_ms, mut greeting)
@@ -185,16 +289,21 @@ pub fn establish(
                 if !credential.accepts(mut auth, opened.3) {
                     return Error(Fenced)
                 }
-                let interval = match d.route {
-                    InProcess(_) => NO_IDLE_MS,
-                    Tcp(..) => d.idle_ms,
-                    Tls(..) => d.idle_ms,
-                }
+                let greeted = over_socket(take opened, socket_idle(d))
                 return Ok(
-                    conn_over(tasks, take opened, d.clock, interval, true, mut mailbox, take notes)
+                    conn_over(tasks, take greeted, d.clock, true, mut mailbox, take notes)
                         ?=> Transport,
                 )
             },
         }
+    }
+}
+
+// The idle bound of a socket route's reads: none on an in-process dialer, as CONC-17 has
+// no timed receive.
+fn socket_idle(d: Destination) -> u64 noalloc {
+    match d.route {
+        InProcess(_) => NO_IDLE_MS,
+        _ => d.idle_ms,
     }
 }

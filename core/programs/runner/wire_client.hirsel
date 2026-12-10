@@ -95,8 +95,37 @@ pub type Conn {
     round_trip: Latest[RoundTrip]
 }
 
+// A session's two directions: a WebSocket, or a same-host link's halves, which carry one
+// codec-encoded `Frame` per link frame and no control frames (RUNNER-SPEC §3 "Same-host
+// links").
+type Inward: send = SocketIn(std.wsock.Reader) | LinkIn(places.WireIn)
+
+type Outward: send = SocketOut(std.wsock.Writer, std.wsock.Outbound) | LinkOut(places.WireOut)
+
+// What a Welcome opens: the Caller, the minted call stream, the credit window and the
+// store and branch.
+type Welcomed = (runner.Caller, store.StreamId, ClientWindow, (store.StoreId, u32))
+
+// A greeted session and the idle bound of its reads, ready for its tasks.
+type Greeted: send {
+    input: Inward,
+    output: Outward,
+    idle_ms: u64,
+    session: Welcomed,
+}
+
+fn over_socket(take made: Opened, idle_ms: u64) -> Greeted {
+    let (take r, take w, take out, take who, stream, window, domain) = take made
+    Greeted(
+        input: SocketIn(take r),
+        output: SocketOut(take w, take out),
+        idle_ms,
+        session: (take who, stream, window, domain),
+    )
+}
+
 type Read: send {
-    reader: std.wsock.Reader,
+    reader: Inward,
     to: Sender[Incoming],
     control: Sender[Command],
     credits: Receiver[()],
@@ -130,8 +159,7 @@ fn note_out(mut n: Noted) {
 }
 
 type Write: send {
-    writer: std.wsock.Writer,
-    outgoing: std.wsock.Outbound,
+    writer: Outward,
     from: Receiver[Command],
     clock: Clock
 }
@@ -232,7 +260,14 @@ fn read_frames(take seed: Read, mut noted: Noted) -> () waits {
         round_trip: take measured,
         ..,
     ) = take seed
-    let mut r = take input
+    let socket = match take input {
+        SocketIn(take socket) => take socket,
+        LinkIn(take link) => {
+            read_link(link, to, control, credits, eager, mut noted)
+            return
+        },
+    }
+    let mut r = take socket
     // The SDK leaves half its idle window for the peer's Pong. A fixture
     // supplies the interval between its two probes directly.
     let interval_ns = int.saturating_mul(
@@ -373,6 +408,59 @@ fn read_frames(take seed: Read, mut noted: Noted) -> () waits {
     }
 }
 
+// A link's reader: bare frames, with no Ping, no idle bound and no close code. The link
+// ending is the session ending; a frame that does not decode drops both halves.
+fn read_link(
+    input: places.WireIn,
+    to: Sender[Incoming],
+    control: Sender[Command],
+    credits: Receiver[()],
+    eager: bool,
+    mut noted: Noted,
+) waits {
+    let codec: std.codec.Codec[runner.Frame] = std.codec.of()
+    loop {
+        if !eager {
+            if let Error(_) = channel.receive(credits) {
+                break
+            }
+        }
+        let Ok(take b) = places.recv_in(input) else {
+            break
+        }
+        let length = list.len(b)
+        let Ok(take f) = std.codec.decode(codec, b) else {
+            break
+        }
+        if let Error(_) = channel.send(to, Got(take f, length)) {
+            break
+        }
+        note_out(mut noted)
+    }
+    let _ = channel.send(control, Close)
+}
+
+// A link's writer: each frame is one link frame. A link has no control frames, so a Close
+// ends the writer, and dropping its half closes the link.
+fn write_link(output: places.WireOut, from: Receiver[Command]) waits {
+    loop {
+        let b = match channel.receive(from) {
+            Ok(Send(take f)) => frame_bytes(f),
+            Ok(RoomSet(sub, take state, take done)) => {
+                // try_send-drop-ok: requester-owned ack; failure means it gave up
+                let _ = channel.try_send(done, ())
+                let f: runner.Frame = Set(sub, clone(latest.read(state).value))
+                frame_bytes(f)
+            },
+            Ok(Control(_, _)) => continue,
+            _ => return,
+        }
+        if let Error(_) = places.send_out(output, b) {
+            return
+        }
+    }
+}
+
 fn frame_bytes(f: runner.Frame) -> Bytes {
     let codec: std.codec.Codec[runner.Frame] = std.codec.of()
     let mut b: Bytes = list.new()
@@ -381,8 +469,15 @@ fn frame_bytes(f: runner.Frame) -> Bytes {
 }
 
 fn write(take seed: Write) -> () waits {
-    let Write(writer: take output, outgoing: take outgoing, from: take from, clock: c) = take seed
-    let mut w = take output
+    let Write(writer: take output, from: take from, clock: c) = take seed
+    let (take socket, take outgoing) = match take output {
+        SocketOut(take socket, take outgoing) => (take socket, take outgoing),
+        LinkOut(take link) => {
+            write_link(link, from)
+            return
+        },
+    }
+    let mut w = take socket
     let mut out = take outgoing
     loop {
         let (opcode, take b) = match channel.receive(from) {
@@ -702,6 +797,9 @@ fn handshake(
                 Never,
             )
         },
+        // A Placed route resolves first (`place_open`), so a handshake sees only the route it
+        // resolved to.
+        Placed(_) => return Error(Transport(Configuration)),
     }
     greet(take connected, d.clock, d.random, keys, until, mut greeting)
 }
@@ -844,19 +942,23 @@ fn greet(
     let mut r = take input
     let mut w = take output
     let mut out = take outgoing
-    let codec: std.codec.Codec[runner.Frame] = std.codec.of()
-    let hello: runner.Frame = Hello(wants(keys), IDLE_WINDOW, greeting.bookmark)
-    let mut b: Bytes = list.new()
-    result.unwrap(std.codec.encode(codec, mut b, hello))
-    send(mut w, mut out, 2u8, b, c) ?=> Transport
-    let (
-        take who,
-        keyed_ms,
-        wire_epoch,
-        initial_grant,
-        maximum,
-        domain,
-    ) = match read_frame(mut r, mut w, mut out, c, until, mut greeting.close_code) ?=> Transport {
+    send(mut w, mut out, 2u8, frame_bytes(hello_frame(keys, greeting.bookmark)), c) ?=> Transport
+    let first = read_frame(mut r, mut w, mut out, c, until, mut greeting.close_code) ?=> Transport
+    let (take who, stream, window, domain) = welcome_of(take first, random)?
+    greeting.welcomed = true
+    for _ in keys {
+        placed(read_frame(mut r, mut w, mut out, c, until, mut greeting.close_code) ?=> Transport)?
+    }
+    Ok((take r, take w, take out, take who, stream, window, domain))
+}
+
+fn hello_frame(keys: List[Bytes], bookmark: Option[store.Position]) -> runner.Frame {
+    Hello(wants(keys), IDLE_WINDOW, bookmark)
+}
+
+// The session the open's first frame opens, or the open's answer when it is not Welcome.
+fn welcome_of(take first: runner.Frame, random: Random) -> Result[Welcomed, ConnectError] {
+    match take first {
         Welcome(
             take p,
             epoch,
@@ -870,41 +972,171 @@ fn greet(
             _,
             store,
             branch,
-        ) => (take p, now_ms, epoch, credit, frame_bound, (store, branch)),
-        SubjectTooLong(limit, actual) => return Error(SubjectTooLong(limit, actual)),
-        RefusedOpen(Behind(applied)) => return Error(Behind(applied)),
+        ) => Ok((
+            take p,
+            mint_stream(random, now_ms),
+            ClientWindow(
+                epoch,
+                grant: credit,
+                frame_max: frame_bound,
+                spent_calls: 0u64,
+                spent_bytes: 0u64,
+                reported: IDLE_WINDOW,
+            ),
+            (store, branch),
+        )),
+        SubjectTooLong(limit, actual) => Error(SubjectTooLong(limit, actual)),
+        RefusedOpen(Behind(applied)) => Error(Behind(applied)),
         Reset(
             _,
             _,
             _,
             done,
             local,
-        ) if list.len(done) == 0u64 && list.len(local) == 0u64 => return Error(BookmarkReset),
-        _ => return Error(Transport(Protocol(1008u16)))
+        ) if list.len(done) == 0u64 && list.len(local) == 0u64 => Error(BookmarkReset),
+        _ => Error(Transport(Protocol(1008u16)))
     }
+}
+
+// Each wanted key's answer after Welcome.
+fn placed(f: runner.Frame) -> Result[(), ConnectError] {
+    match f {
+        Placed(_) => Ok(()),
+        _ => Error(Transport(Protocol(1008u16)))
+    }
+}
+
+// The first frame of an open over a link: 00, or 01 and the bearer value a dial carries
+// (never empty). A Sealed token never leaves the run.
+fn opening_record(token: Option[credential.Token]) -> Result[Bytes, ConnectError] {
+    let mut record: Bytes = list.new()
+    match token {
+        None => list.push(mut record, 0u8),
+        Some(Clear(b)) => {
+            list.push(mut record, 1u8)
+            list.append(mut record, bearer_value(b))
+        },
+        Some(Sealed(_)) => return Error(SealedOffTls),
+    }
+    Ok(take record)
+}
+
+// The open's exchange over a link's halves. `None` is a link that ended before Welcome,
+// which answers nothing, so the open goes to the public route; a link that ends after
+// Welcome is a lost connection.
+fn link_greeting(
+    opening: Bytes,
+    keys: List[Bytes],
+    random: Random,
+    mut greeting: Greeting,
+    put: scoped fn(Bytes) -> bool waits,
+    next: scoped fn() -> Option[Bytes] waits,
+) -> Result[Option[Welcomed], ConnectError] waits {
+    if !put(opening) || !put(frame_bytes(hello_frame(keys, greeting.bookmark))) {
+        return Ok(None)
+    }
+    let Some(take first) = next() else {
+        return Ok(None)
+    }
+    let session = welcome_of(link_frame(first)?, random)?
     greeting.welcomed = true
     for _ in keys {
-        match read_frame(mut r, mut w, mut out, c, until, mut greeting.close_code) ?=> Transport {
-            Placed(_) => (),
-            _ => return Error(Transport(Protocol(1008u16)))
+        let Some(take frame) = next() else {
+            return Error(Transport(Eof))
         }
+        placed(link_frame(frame)?)?
     }
-    Ok((
-        take r,
-        take w,
-        take out,
-        take who,
-        mint_stream(random, keyed_ms),
-        ClientWindow(
-            epoch: wire_epoch,
-            grant: initial_grant,
-            frame_max: maximum,
-            spent_calls: 0u64,
-            spent_bytes: 0u64,
-            reported: IDLE_WINDOW,
-        ),
-        domain,
-    ))
+    Ok(Some(take session))
+}
+
+fn link_frame(b: Bytes) -> Result[runner.Frame, ConnectError] {
+    let codec: std.codec.Codec[runner.Frame] = std.codec.of()
+    Ok(std.codec.decode(codec, b) ?=> |_| Transport(Protocol(1007u16)))
+}
+
+// One open over the link `places.wire` answered. A Sealed token refuses before the link is
+// split or written, and the dropped link closes with no frame.
+fn link_handshake(
+    take w: places.PlaceWire,
+    keys: List[Bytes],
+    token: Option[credential.Token],
+    random: Random,
+    mut greeting: Greeting,
+) -> Result[Option[Greeted], ConnectError] waits {
+    let opening = opening_record(token)?
+    let (take input, take output) = places.split(take w)
+    // Hirsel gap: `places.recv_in` takes no deadline, so `within_ms` does not bound a
+    // link's Welcome; the holder's hello deadline closes a link it does not greet.
+    let answer = link_greeting(
+        opening,
+        keys,
+        random,
+        mut greeting,
+        scoped fn(frame: Bytes) -> bool waits {
+            result.is_ok(places.send_out(output, frame))
+        },
+        scoped fn() -> Option[Bytes] waits {
+            match places.recv_in(input) {
+                Ok(take frame) => Some(take frame),
+                Error(_) => None,
+            }
+        },
+    )?
+    let Some(take session) = take answer else {
+        return Ok(None)
+    }
+    Ok(Some(Greeted(
+        input: LinkIn(take input),
+        output: LinkOut(take output),
+        idle_ms: NO_IDLE_MS,
+        session: take session,
+    )))
+}
+
+type PlaceOpen: send = OverLink(Greeted) | OverPublic(Route)
+
+// The open of a `Placed` route: the link `places.wire` answers, tried once with no
+// credential refresh, else the public route for this open, when there is no link or the
+// link ends before Welcome.
+fn place_open(
+    p: PlaceRoute,
+    d: Destination,
+    keys: List[Bytes],
+    token: Option[credential.Token],
+    within_ms: u64,
+    mut greeting: Greeting,
+) -> Result[PlaceOpen, ConnectError] waits {
+    let wire = p.wire
+    match wire(p.places, p.net, p.reach) {
+        Ok(Linked(take w)) => {
+            if let Some(
+                take greeted,
+            ) = link_handshake(take w, keys, token, d.random, mut greeting)? {
+                return Ok(OverLink(take greeted))
+            }
+        },
+        Ok(Public) => (),
+        Error(e) => return Error(Transport(wire_refusal(e))),
+    }
+    let until = within(d.clock, within_ms)
+    let public = route(p.net, p.reach.base, p.trust, until) ?=> |e| Transport(route_refusal(take e))
+    Ok(OverPublic(take public))
+}
+
+fn wire_refusal(e: places.HubError) -> std.wsock.Error noalloc {
+    match e {
+        Denied => Configuration,
+        Busy => Busy,
+        Deadline => Network(TimedOut),
+        _ => Eof,
+    }
+}
+
+fn route_refusal(take e: std.websocket.Error) -> std.wsock.Error {
+    match take e {
+        Network(n) => Network(n),
+        _ => Configuration,
+    }
 }
 
 pub fn connect_for(
@@ -967,7 +1199,7 @@ fn funded_socket(
         until,
     )?
     let mut mailbox: Option[Mailbox] = Some(channel.new(64u64))
-    Ok(conn_over(tasks, take made, c, idle_ms, false, mut mailbox, None) ?=> Transport)
+    Ok(conn_over(tasks, over_socket(take made, idle_ms), c, false, mut mailbox, None) ?=> Transport)
 }
 
 /// `connect_socket` on an in-process place, through its dial client. Its reads have no
@@ -985,7 +1217,10 @@ pub fn connect_dial(
     client.admit_workers(client.worker_cost(SocketWorkers), budget) ?=> Underfunded
     let made = open_dial(dialer, c, random, keys, take token, config)?
     let mut mailbox: Option[Mailbox] = Some(channel.new(64u64))
-    Ok(conn_over(tasks, take made, c, NO_IDLE_MS, false, mut mailbox, None) ?=> Transport)
+    Ok(
+        conn_over(tasks, over_socket(take made, NO_IDLE_MS), c, false, mut mailbox, None)
+            ?=> Transport,
+    )
 }
 
 // The idle bound of an in-process connection's reads: none, as CONC-17 has no timed receive.
@@ -993,14 +1228,18 @@ const NO_IDLE_MS: u64 = 0xffffffffffffffffu64
 
 fn conn_over(
     tasks: Tasks,
-    take made: Opened,
+    take made: Greeted,
     c: Clock,
-    idle_ms: u64,
     eager: bool,
     mut mailbox: Option[Mailbox],
     take notes: Option[Receiver[Note]],
 ) -> Result[Conn, std.wsock.Error] waits {
-    let (take r, take w, take out, take who, minted, window, domain) = take made
+    let Greeted(
+        input: take r,
+        output: take w,
+        idle_ms,
+        session: (take who, minted, window, domain),
+    ) = take made
     let (to, commands): (Sender[Command], Receiver[Command]) = channel.new(64u64)
     let frames = match view mailbox {
         Some(endpoints) => channel.sender(endpoints.0),
@@ -1024,7 +1263,7 @@ fn conn_over(
     )
     let reading = task.try_spawn(tasks, bytes client.READER_BYTES, take read_seed, read)
         ?=> |(cap, _)| Allocation(cap)
-    let write_seed = Write(writer: take w, outgoing: take out, from: take commands, clock: c)
+    let write_seed = Write(writer: take w, from: take commands, clock: c)
     let writing = match task.try_spawn(tasks, bytes client.WRITER_BYTES, take write_seed, write) {
         Ok(take writer_task) => take writer_task,
         Error((cap, _)) => {
@@ -1056,12 +1295,12 @@ fn conn_over(
 }
 
 pub opaque type Handshaked: send {
-    opened: Opened,
+    greeted: Greeted,
     close_code: Option[u16],
 }
 
 pub fn handshaked_caller(h: Handshaked) -> runner.Caller {
-    clone(h.opened.3)
+    clone(h.greeted.session.0)
 }
 
 pub fn handshaked_close_code(h: Handshaked) -> Option[u16] noalloc {
@@ -1079,11 +1318,44 @@ pub fn handshake_once(
         return Error((Transport(Configuration), None, false))
     }
     let mut greeting = Greeting(welcomed: false, close_code: None, bookmark)
-    match handshake(d, keys, take token, within_ms, mut greeting) {
-        Ok(take opened) => Ok(Handshaked(opened: take opened, close_code: greeting.close_code)),
+    match handshake_greeted(d, keys, take token, within_ms, mut greeting) {
+        Ok(take greeted) => Ok(Handshaked(greeted: take greeted, close_code: greeting.close_code)),
         Error(
             take err,
         ) => Error((connect_to_open(take err), greeting.close_code, greeting.welcomed)),
+    }
+}
+
+// One open of `d`, a `Placed` route's link or its public route included.
+fn handshake_greeted(
+    d: Destination,
+    keys: List[Bytes],
+    take token: Option[credential.Token],
+    within_ms: u64,
+    mut greeting: Greeting,
+) -> Result[Greeted, ConnectError] waits {
+    let Placed(p) = d.route else {
+        return Ok(over_socket(
+            handshake(d, keys, take token, within_ms, mut greeting)?,
+            socket_idle(d),
+        ))
+    }
+    match place_open(p, d, keys, token, within_ms, mut greeting)? {
+        OverLink(take greeted) => Ok(take greeted),
+        OverPublic(take public) => {
+            let fallback = Destination(
+                route: take public,
+                clock: d.clock,
+                random: d.random,
+                socket: clone(d.socket),
+                within_ms: d.within_ms,
+                idle_ms: d.idle_ms,
+            )
+            Ok(over_socket(
+                handshake(fallback, keys, take token, within_ms, mut greeting)?,
+                socket_idle(fallback),
+            ))
+        },
     }
 }
 
@@ -1105,13 +1377,8 @@ pub fn attach_handshaked(
     mut mailbox: Option[Mailbox],
     take notes: Option[Receiver[Note]],
 ) -> Result[Conn, std.wsock.Error] waits {
-    let Handshaked(opened: take opened, ..) = take h
-    let interval = match d.route {
-        InProcess(_) => NO_IDLE_MS,
-        Tcp(..) => d.idle_ms,
-        Tls(..) => d.idle_ms,
-    }
-    conn_over(tasks, take opened, d.clock, interval, true, mut mailbox, take notes)
+    let Handshaked(greeted: take greeted, ..) = take h
+    conn_over(tasks, take greeted, d.clock, true, mut mailbox, take notes)
 }
 
 pub fn position(c: Conn, version: u64) -> store.Position {
