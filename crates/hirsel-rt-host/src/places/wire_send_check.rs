@@ -242,76 +242,81 @@ pub fn check_link_send_parking_and_cancel() -> std::io::Result<()> {
         let stop_sending = std::sync::atomic::AtomicBool::new(false);
         let sender_done = std::sync::atomic::AtomicBool::new(false);
 
-        let (sent_count, drained_during_wake) = std::thread::scope(|scope| {
-            let sender = scope.spawn(|| {
-                let sender_provider = park_notifying_provider(&signal);
-                let sender_grants = [Grant {
-                    kind: GrantKind::Places as u8,
-                    provider: &raw const sender_provider,
-                    handle: places_handle,
-                    terminal: false,
-                }];
-                let sender_config = make_config(&sender_provider, &sender_grants);
-                let mut ctx = hirsel_rt_kernel::context::new(1 << 20);
-                ctx.run = &raw const sender_config;
-                for seq in 0..4096u64 {
-                    let payload = tagged_frame(seq, frame_size);
-                    let v = view(&payload);
-                    let outcome =
-                        unsafe { hirsel_core_place_link_send(&raw mut ctx, a, &raw const v, 0) };
-                    assert_eq!(
-                        (outcome.status, outcome.error, outcome.value),
-                        (0, IoError::OK, 0),
-                        "parked send must wake with 0 (tier1={tier1}, seq={seq})"
-                    );
-                    if stop_sending.load(std::sync::atomic::Ordering::Acquire) {
-                        sender_done.store(true, std::sync::atomic::Ordering::Release);
-                        return seq + 1;
+        let (sent_count, drained_during_wake) =
+            std::thread::scope(|scope| -> std::io::Result<_> {
+                let sender = scope.spawn(|| -> std::io::Result<u64> {
+                    let sender_provider = park_notifying_provider(&signal);
+                    let sender_grants = [Grant {
+                        kind: GrantKind::Places as u8,
+                        provider: &raw const sender_provider,
+                        handle: places_handle,
+                        terminal: false,
+                    }];
+                    let sender_config = make_config(&sender_provider, &sender_grants);
+                    let mut ctx = hirsel_rt_kernel::context::new(1 << 20);
+                    ctx.run = &raw const sender_config;
+                    for seq in 0..4096u64 {
+                        let payload = tagged_frame(seq, frame_size);
+                        let v = view(&payload);
+                        let outcome = unsafe {
+                            hirsel_core_place_link_send(&raw mut ctx, a, &raw const v, 0)
+                        };
+                        assert_eq!(
+                            (outcome.status, outcome.error, outcome.value),
+                            (0, IoError::OK, 0),
+                            "parked send must wake with 0 (tier1={tier1}, seq={seq})"
+                        );
+                        if stop_sending.load(std::sync::atomic::Ordering::Acquire) {
+                            sender_done.store(true, std::sync::atomic::Ordering::Release);
+                            return Ok(seq + 1);
+                        }
+                    }
+                    Err(std::io::Error::other(format!(
+                        "send never parked within 4096 frames (tier1={tier1})"
+                    )))
+                });
+
+                signal.wait_settled_parked(Duration::from_millis(25));
+
+                // Second parked send on the same link answers Busy (10) immediately.
+                let second_payload = tagged_frame(u64::MAX, frame_size);
+                let second_view = view(&second_payload);
+                let busy = unsafe {
+                    hirsel_core_place_link_send(&raw mut main_ctx, a, &raw const second_view, 0)
+                };
+                assert_eq!(
+                    (busy.status, busy.error, busy.value),
+                    (0, IoError::OK, 10),
+                    "second send while parked must answer Busy (tier1={tier1})"
+                );
+
+                stop_sending.store(true, std::sync::atomic::Ordering::Release);
+
+                // Take frame 0 (and on Tier 1, as many frames as needed for the kernel socket
+                // buffer to unblock the write pump) until the parked send wakes with 0.
+                let mut next_expected = 0u64;
+                loop {
+                    let mut buf = empty_buf();
+                    let got = unsafe {
+                        hirsel_core_place_link_recv(&raw mut main_ctx, b, &raw mut buf, 0)
+                    };
+                    assert_eq!((got.status, got.error, got.value), (0, IoError::OK, 0));
+                    assert_eq!(frame_seq(buf_bytes(&buf)), next_expected);
+                    next_expected += 1;
+                    if !tier1 {
+                        break;
+                    }
+                    if sender_done.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    if sender_done.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
                     }
                 }
-                panic!("send never parked within 4096 frames (tier1={tier1})");
-            });
 
-            signal.wait_settled_parked(Duration::from_millis(25));
-
-            // Second parked send on the same link answers Busy (10) immediately.
-            let second_payload = tagged_frame(u64::MAX, frame_size);
-            let second_view = view(&second_payload);
-            let busy = unsafe {
-                hirsel_core_place_link_send(&raw mut main_ctx, a, &raw const second_view, 0)
-            };
-            assert_eq!(
-                (busy.status, busy.error, busy.value),
-                (0, IoError::OK, 10),
-                "second send while parked must answer Busy (tier1={tier1})"
-            );
-
-            stop_sending.store(true, std::sync::atomic::Ordering::Release);
-
-            // Take frame 0 (and on Tier 1, as many frames as needed for the kernel socket
-            // buffer to unblock the write pump) until the parked send wakes with 0.
-            let mut next_expected = 0u64;
-            loop {
-                let mut buf = empty_buf();
-                let got =
-                    unsafe { hirsel_core_place_link_recv(&raw mut main_ctx, b, &raw mut buf, 0) };
-                assert_eq!((got.status, got.error, got.value), (0, IoError::OK, 0));
-                assert_eq!(frame_seq(buf_bytes(&buf)), next_expected);
-                next_expected += 1;
-                if !tier1 {
-                    break;
-                }
-                if sender_done.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-                if sender_done.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-            }
-
-            (sender.join().unwrap(), next_expected)
-        });
+                Ok((sender.join().unwrap()?, next_expected))
+            })?;
 
         // Drain the remaining frames and verify exact order, no duplicate or drop.
         for expected in drained_during_wake..sent_count {
@@ -344,7 +349,7 @@ pub fn check_link_send_parking_and_cancel() -> std::io::Result<()> {
         let closing_peer = std::sync::atomic::AtomicBool::new(false);
 
         std::thread::scope(|scope| {
-            let sender = scope.spawn(|| {
+            let sender = scope.spawn(|| -> std::io::Result<()> {
                 let sender_provider2 = park_notifying_provider(&signal2);
                 let sender_grants2 = [Grant {
                     kind: GrantKind::Places as u8,
@@ -366,14 +371,16 @@ pub fn check_link_send_parking_and_cancel() -> std::io::Result<()> {
                             (0, IoError::OK, 3),
                             "peer close must wake parked send with Gone (tier1={tier1})"
                         );
-                        return;
+                        return Ok(());
                     }
                     assert_eq!(
                         (outcome.status, outcome.error, outcome.value),
                         (0, IoError::OK, 0)
                     );
                 }
-                panic!("send never parked before peer close (tier1={tier1})");
+                Err(std::io::Error::other(format!(
+                    "send never parked before peer close (tier1={tier1})"
+                )))
             });
 
             signal2.wait_settled_parked(Duration::from_millis(25));
@@ -383,8 +390,8 @@ pub fn check_link_send_parking_and_cancel() -> std::io::Result<()> {
                 (closed.status, closed.error, closed.value),
                 (0, IoError::OK, 0)
             );
-            sender.join().unwrap();
-        });
+            sender.join().unwrap()
+        })?;
         let _ = unsafe { hirsel_core_place_link_close(&raw mut main_ctx, a2, 3, 0) };
     }
 
