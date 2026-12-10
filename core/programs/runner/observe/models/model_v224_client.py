@@ -333,6 +333,63 @@ def ordered(mutant='none'):
     return len(parent), None
 
 
+@dataclass(frozen=True)
+class Writer:
+    owner: int = 1
+    # Position zero was emitted. Send 1 is its late retry, or an unsent U.
+    slot: str = 'head'
+    issued: int = 1
+    send_owner: int = 1
+    completed: tuple = ()
+    credit: int = 0
+    reset: bool = False
+    fates: tuple = (0,)
+
+
+def writer_steps(st, cut):
+    if st.slot == 'head':
+        yield replace(st, slot='staged')
+    if st.owner == 1 and st.slot == cut:
+        yield replace(st, owner=2)
+    if st.slot == 'staged' and not (cut == 'staged' and st.owner == 1):
+        yield replace(st, slot='writer' if st.send_owner == st.owner else 'revoked')
+    if st.slot == 'writer' and cut == 'bounced' and st.owner == 1:
+        yield replace(st, slot='bounced', reset=True)
+    if st.reset and st.owner == 2:
+        yield replace(st, slot='staged', reset=False)
+    if st.slot in ('writer', 'revoked') and st.owner == 2:
+        # Bytes already handed to the writer keep the old owner at settlement.
+        fates = st.fates + (1,) if st.slot == 'writer' and st.send_owner == st.owner else st.fates
+        yield replace(st, slot='idle', completed=st.completed + (st.issued,),
+                      credit=st.credit + 1, fates=fates)
+    if st.slot == 'idle' and st.issued == 1 and st.credit:
+        yield replace(st, slot='head', issued=2, send_owner=st.owner, credit=st.credit - 1)
+
+
+def check_fence_writer():
+    reports = []
+    for cut in ('bounced', 'writer', 'staged'):
+        todo = deque([Writer()])
+        visited = set()
+        terminals = set()
+        while todo:
+            st = todo.popleft()
+            if st in visited:
+                continue
+            visited.add(st)
+            assert st.credit == 1 + len(st.completed) - st.issued
+            assert st.completed == tuple(range(1, len(st.completed) + 1))
+            assert st.fates == ((0, 1) if 2 in st.completed else (0,))
+            successors = list(writer_steps(st, cut))
+            if not successors:
+                terminals.add(st)
+            todo.extend(successors)
+        assert terminals and all(st.issued == 2 and st.completed == (1, 2)
+                                 and st.credit == 1 for st in terminals), (cut, terminals)
+        reports.append(f'[fence {cut}] states={len(visited)} passed')
+    return reports
+
+
 def check_ordered():
     reports = []
     for mutant in ('none', 'compare_after_duplicate', 'unchecked_join', 'release_before_sync'):
@@ -366,6 +423,7 @@ def main():
         if caught:
             rows.append('    ' + caught[0][1][:400])
     rows.extend(check_ordered())
+    rows.extend(check_fence_writer())
     print('\n'.join(rows))
     return 0 if ok else 1
 
