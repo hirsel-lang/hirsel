@@ -42,6 +42,10 @@ class ReadyCutTest(unittest.TestCase):
         self.git("tag", "v0.4.4-pre")
         self.queue = Queue(self.root / "state", self.origin)
         self.controller = runpy.run_path(str(HERE / "cut"))
+        self.enterContext(patch.dict(self.controller["main"].__globals__, ROOT=self.origin))
+        self.dispatch = self.origin / "tools/ci-dispatch"
+        self.dispatch.write_text("#!/bin/sh\nexit 0\n")
+        self.dispatch.chmod(0o755)
         self.channels = self.enterContext(patch.object(release_publish, "rolling_channels",
                                                        return_value={"pre": "v0.4.4-pre"}))
 
@@ -59,24 +63,23 @@ class ReadyCutTest(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def main(self, *args):
-        with patch.dict(self.controller["main"].__globals__, ROOT=self.origin), \
-             patch.object(sys, "argv", ["cut", "--state-dir", str(self.queue.directory), *args]), \
+        with patch.object(sys, "argv", ["cut", "--state-dir", str(self.queue.directory), *args]), \
              patch.dict(os.environ, HIRSEL_RELEASE_TMPDIR=str(self.root / "tmp")):
             return self.controller["main"]()
 
     def tag(self, commit):
         return self.queue.rolling_tag(commit, int(time.time()), channel_floor(self.channels.return_value))
 
-    def ready(self):
-        tag = self.tag(self.first)
-        directory, request = self.queue.request("canary", self.first, tag, (self.first,))
+    def ready(self, kind="canary", tag=None):
+        tag = tag or self.tag(self.first)
+        directory, request = self.queue.request(kind, self.first, tag, (self.first,))
         release = directory / "release"
         release.mkdir()
         sums = release / "SHA256SUMS"
         sums.write_bytes(b"fixture")
         candidate = directory / "candidate"
         candidate.mkdir()
-        record = {"tag": tag, "commit": self.first, "class": "canary", "sums_sha256": sha(sums)}
+        record = {"tag": tag, "commit": self.first, "class": kind, "sums_sha256": sha(sums)}
         write_json(candidate / "candidate.json", record)
         write_json(directory / "ready.json", {"candidate": record, "gates": {"release_gates": "passed"}})
         return directory, request
@@ -202,6 +205,33 @@ class ReadyCutTest(unittest.TestCase):
         progress = read_json(directory / "promotion.json")
         self.assertEqual(progress["received_at"], start)
         self.assertEqual(progress["request_to_install_seconds"], 10)
+
+    def test_promote_dispatches_tap_after_prerelease_publication_only(self):
+        _, canary = self.ready()
+        tag = "v0.4.5-pre"
+        self.git("tag", "-a", tag, "-m", tag, self.first)
+        self.dispatch.write_text('#!/bin/sh\nset -eu\n{ cat .channel; printf "%s\\n" "$@"; } >> .tap-refresh\n')
+        channel = self.origin / ".channel"
+        refresh = self.origin / ".tap-refresh"
+        key = self.root / "key"
+        key.touch()
+
+        def publish(queue, directory, request, ready, key, *, bootstrap_format_cutover):
+            channel.write_text(request["kind"] + "\n")
+
+        with patch.object(release_queue, "QUALIFICATION", self.first), \
+             patch.object(release_publish, "publish", publish), \
+             patch.object(release_publish, "measure_hosts", side_effect=lambda *a, **k: {
+                 "x86": {"finished_at": time.time()}}):
+            self.ready("pre", tag)
+            self.main("promote", canary["tag"], "--key", str(key))
+            self.assertFalse(refresh.exists())
+            self.main("promote", tag, "--key", str(key))
+            self.main("promote", tag, "--key", str(key))
+
+        self.assertTrue(refresh.is_file(), "prerelease promotion did not dispatch the tap refresh")
+        self.assertEqual(refresh.read_text().splitlines(),
+                         ["pre", "refresh.yml", "main", "-R", "hirsel-lang/homebrew-tap"])
 
     def test_a_prerelease_tag_is_pushed_only_after_its_release_gates_pass_at_its_commit(self):
         tag = "v0.4.5-pre"

@@ -237,7 +237,8 @@ runs: the GitHub prerelease, the signed catalog stage and promote, and the publi
 installer smoke. `promotion.json` records `stranger_gate` as deferred, never as
 passed. Once the package is published, run the post-publish walkthrough below.
 
-After publication and tap refresh, run
+After promoting the `pre` and `latest` channels, `cut promote` dispatches the
+Homebrew tap's refresh workflow. When the workflow has published the formula, run
 `tools/toolchain-dist/stranger-cold-start TAG --receipt /path/to/stranger-public.json`.
 This uses the tagged GitHub installer and the public tap. Once the install guide
 selects the tag, repeat with `--installer-url https://hirsel.ai/install.sh` and a
