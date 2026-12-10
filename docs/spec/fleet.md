@@ -2063,7 +2063,7 @@ satisfies this step immediately at any move count.
   signature domain. An absent head proves neither non-use nor stream clearance.
 
 Fleet verifies each proof against the frozen entry and counts it once.
-`remove --wait`, including its JSON timeout result, identifies the removal
+`hirsel fleet remove --wait`, including its JSON timeout result, identifies the removal
 generation and each outstanding node, incarnation and stream ID. An unreachable
 stream remains outstanding. The permanent head lets its holder return and clear.
 

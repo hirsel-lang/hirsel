@@ -15,6 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import check_agent_docs
 import check_doc_refs
 import check_repo_hygiene
 import check_spec_narration
@@ -148,6 +149,59 @@ if name == "--version" {}
         errors = list(check_doc_refs.check(root))
         self.assertTrue(any("STANDALONE_INSTALLER" in e for e in errors), errors)
         self.assertTrue(any("unknown Hirsel command bogus" in e for e in errors), errors)
+
+
+class CheckAgentDocsTests(unittest.TestCase):
+    def setUp(self):
+        self.commands = {
+            'help': dict(options=[dict(names=['--json'])], operands='many', subcommands=[]),
+            'docs': dict(options=[], operands='namespace', subcommands=['show']),
+            'docs show': dict(options=[dict(names=['--json'])], operands='one', subcommands=[]),
+            'run': dict(options=[dict(names=['--grant'])], operands='guest_tail', subcommands=[]),
+            'test': dict(options=[dict(names=['--laws'])], operands='one', subcommands=[]),
+        }
+        self.flags = {'--json', '--grant', '--laws'}
+
+    def check(self, markdown):
+        return list(check_agent_docs.check_document(markdown, self.commands, self.flags))
+
+    def test_selects_command_before_checking_flags(self):
+        self.assertEqual(self.check(
+            'See `hirsel docs show guide/primer --json` and `hirsel help docs show --json`.\n'
+            'Use `hirsel run --grant "Dir=--test" -- --guest-flag`.\n'
+            'The planned `hirsel docs plan`<!-- doc-ref: planned --> is specified elsewhere.\n'
+        ), [])
+        self.assertEqual(self.check(
+            'Use `hirsel docs launch`.\n'
+            '```sh\n'
+            'sudo hirsel docs show guide/primer \\\n'
+            '    --laws\n'
+            '```\n'
+            'Use `hirsel test [--laws | --typo]`.\n'
+            'Use `hirsel docs show guide/primer\n --laws`.\n'
+        ), [
+            (1, 'unknown command hirsel docs launch'),
+            (3, 'unknown flag --laws for hirsel docs show'),
+            (6, 'unknown flag --typo for hirsel test'),
+            (7, 'unknown flag --laws for hirsel docs show'),
+        ])
+
+    def test_checks_fence_tags_and_stale_text_in_code(self):
+        self.assertEqual(self.check('```\nresult.diagnostics\n```\n'), [
+            (1, 'code fence needs a language tag'),
+            (2, "stale text 'result.diagnostics'"),
+        ])
+
+    def test_budget_counts_bytes(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for path in check_agent_docs.BUDGETS:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text('', encoding='utf-8')
+            (root / check_agent_docs.SKILL).write_text('é' * 1751, encoding='utf-8')
+            self.assertEqual(list(check_agent_docs.check(root, self.commands)), [
+                'skills/hirsel/SKILL.md: 3502 bytes exceeds the 3500-byte budget',
+            ])
 
 
 class CheckSpecNarrationTests(GitRepoMixin, unittest.TestCase):

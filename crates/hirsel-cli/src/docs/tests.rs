@@ -88,7 +88,8 @@ fn make_test_source_root(dir: &Path) -> PathBuf {
         "# Command-line interface\n\n## Offline documentation\n\nOffline docs sidecar reference.\n",
     )
     .unwrap();
-    std::os::unix::fs::symlink(repo_root().join("core"), src.join("core")).unwrap();
+    let core = fs::canonicalize(repo_root().join("core")).unwrap();
+    std::os::unix::fs::symlink(core, src.join("core")).unwrap();
     src
 }
 
@@ -488,6 +489,11 @@ fn docs_search_show_dump_and_v2_json_envelope_laws() {
         let guide = execute_show(&sidecar, &empty_overlay, id).unwrap();
         assert_eq!(guide.text, text, "{id}");
     }
+    let capabilities = execute_show(&sidecar, &empty_overlay, "guide/capabilities").unwrap();
+    assert_eq!(
+        capabilities.text,
+        include_str!("../../../../core/std/CAPABILITIES.md")
+    );
 
     let sub = execute_show(&sidecar, &empty_overlay, "spec/cli#offline-documentation").unwrap();
     assert_eq!(sub.anchor.as_deref(), Some("offline-documentation"));

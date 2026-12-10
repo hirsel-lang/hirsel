@@ -70,7 +70,7 @@ These are out of scope:
 - a minimum-coverage option or any other gate;
 - profile-guided optimisation from these files;
 - separate profiles for the cases of one property run;
-- `hirsel build --coverage` and `hirsel run --coverage`;
+- coverage through `hirsel build` or `hirsel run`;
 - coverage from the evaluator.
 
 This document, like [recording](recording.md) and the [law table](laws.md), is a tool
@@ -724,7 +724,7 @@ the map's stem, so every run has its own file and its map's stem begins its name
 land in the batch bundle's `coverage/`, which `run-batch` creates before any seed: the local
 executor's workers write it in place, and on Boat the dispatcher fetches it back. After the batch, `tools/sim-campaign batch` merges one profile for
 each law group with `hirsel coverage merge @LIST --map ...` into `RESULTS.coverage/GROUP.json`,
-beside the `--results` file. A raw file with no `end` mark, or none at all, is left out of the
+beside the batch command's `--results`<!-- doc-ref: external --> file. A raw file with no `end` mark, or none at all, is left out of the
 merge and counted on stderr as an unobserved run, since the merge cannot tell which seed it
 was. A run killed after its header reads as failed. Coverage never changes the campaign's
 exit status. The recording builds have no coverage, so tapes record and replay as before.

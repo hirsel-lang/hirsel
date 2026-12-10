@@ -50,7 +50,7 @@ an inline helper `hirsel_embed_v4_require_anchor_<b>()` that reads it through a 
 pointer (`*(const volatile uint8_t *)&hirsel_embed_v4_anchor_<b>`). Every generated
 consumer calls that helper on its start path: the Swift `EmbeddedPlace` in EMB-5, or a C host
 using `hirsel_product.h` <!-- doc-ref: planned -->. Because the read is `volatile`,
-compiler optimization (`-O`, whole-module optimization and LTO) cannot dead-strip the
+compiler optimization (`-O`<!-- doc-ref: external -->, whole-module optimization and LTO) cannot dead-strip the
 reference.
 
 The reference forces a lazy archive link to extract that member. Two Hirsel libraries

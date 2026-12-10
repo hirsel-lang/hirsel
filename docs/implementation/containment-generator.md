@@ -186,7 +186,7 @@ fn g1(tasks: Tasks) -> u64 waits {
   Groce et al. 2012). A policy is a random subset of the productions, plus weights and a size
   class. This lets rare combinations, such as deep recursion with a nested `isolate` and a
   spawn, come up often instead of being diluted by every other form.
-- **Seed ranges.** A night's seeds start at the board's start time in seconds (`--base-seed`)
+- **Seed ranges.** A night's seeds start at the board's start time in seconds (`--base-seed`<!-- doc-ref: external -->)
   and count up, so nights never repeat a range. There is no seed ledger and no replay of an
   earlier night's reds: a red that is still open shows again on new seeds.
 
@@ -502,7 +502,7 @@ mean over the 200 batches):
 
 The 200 batches took 374 CPU-s, and 9906 of 9906 compared records agreed exactly.
 
-Measured in slice C2 over seeds 0..200 with every build and metering (`--meter-runtime`, the
+Measured in slice C2 over seeds 0..200 with every build and metering (`--meter-runtime`<!-- doc-ref: external -->, the
 testing runtime), eight batches at a time and so slower per part than C1 (wall seconds per
 part, mean over the 200 batches):
 
@@ -520,10 +520,10 @@ The 200 batches took 5044 CPU-s, and 33156 of 33156 compared records agreed exac
 **Hook.** The controller admits containment as an independent correctness job once its build inputs are ready. It:
 
 - builds the driver, the driver and testing runtime archives and
-  `//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval` with `--show-json-output`;
+  `//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval` with `--show-json-output`<!-- doc-ref: external -->;
 - runs `taskset -c 8-11 python3 core/tools/containment_fuzz.py nightly` on every build with
-  metering, `--cpu-seconds 3600`, `--base-seed` the board's start time, `--jobs 4
-  --run-jobs 1`, `--out "$run/containment"` and `--alert "$run/containment/alert.txt"`.
+  metering, `--cpu-seconds 3600`<!-- doc-ref: external -->, `--base-seed`<!-- doc-ref: external --> the board's start time, `--jobs 4
+  --run-jobs 1`<!-- doc-ref: external -->, `--out "$run/containment"` and `--alert "$run/containment/alert.txt"`<!-- doc-ref: external -->.
   Batches stop at 45 CPU-minutes; then the gap controls run, then each red key is minimised
   while the hour lasts (a red started inside the hour may run up to its 10-minute cap past it).
 
@@ -568,7 +568,7 @@ the new check working on real programs. There are no seeded bugs and no mutants.
 | **C1, vertical thread** | `containment_gen.py`: SplitMix64 stream, typed environment, the template with `clone`, `==`, loops, recursion and nested `isolate` / `bound steps` at both size classes, O3a self-checks, tag stream. `containment_fuzz.py`: one batch through the factored `std_native` path on evaluator and Cranelift dev, with O1, O2 and O3a. Measure the real batch cost and replace the estimates above | `containment_fuzz.py once --seed <s> --builds evaluator,cranelift-dev` at the large size class finds the expected O1 red: a deep `Box` chain cloned with `n` above depth/4 and depth past the stack (E2, while 3227 is open). If 3227 has landed, the gate is the measured cost table plus a green batch with ≥ 80% of records compared exactly | O2 differences in the tolerated rows; any E2-class O1 red still open after 3227 |
 | **C2, all builds and metering** | LLVM dev and LLVM release; O5 through `check_metering`; O4a, O4b and O4c; the Map and task exclusions | `containment_fuzz.py once` over the three native builds and 32 seeds: green, or a red filed under its key, with ≥ 80% of records compared exactly | none of the compile, schema or policy reds |
 | **C3, independent work tally** | the O3b evaluator tally behind `HIRSEL_TEST_WORK_TALLY`; the O3c static cycle check; gap controls | one batch with the tally on: every gap control shows its sanctioned O3b excess (the named MEM-30 gaps are open on main), and any step-free non-drop glue cycle O3c finds is filed under its key | gap controls are reported, not red |
-| **C4, minimise, alert, nightly** | choice-stream and AST reduction, size bisection; dedup keys; one alert line per key; the independent containment job in `tools/perf-check-worker`. Ruled out: issue filing or commenting, a local report mode, `--containment-status`. Not built: ledger allocation, O4d | the open run-stop reds minimise to one scope each, the signal red in its package, and a short `nightly` run writes one alert line per key | the night's containment reds are findings and never fail the land |
+| **C4, minimise, alert, nightly** | choice-stream and AST reduction, size bisection; dedup keys; one alert line per key; the independent containment job in `tools/perf-check-worker`. Ruled out: issue filing or commenting, a local report mode, `--containment-status`<!-- doc-ref: external -->. Not built: ledger allocation, O4d | the open run-stop reds minimise to one scope each, the signal red in its package, and a short `nightly` run writes one alert line per key | the night's containment reds are findings and never fail the land |
 
 C1 to C3 touch only `core/tools/` and `crates/hirsel-core-eval` (behind `HIRSEL_TEST_WORK_TALLY`). C4 is the
 first slice to touch the board script. The board's units are not edited.

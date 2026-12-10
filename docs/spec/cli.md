@@ -755,7 +755,7 @@ A refusal names the export, the reason, and the functions from the export to the
 retained code holds the refused instruction, each the function through which the next was first
 reached:
 
-```
+```text
 hirsel: local/app@1/main/tick: compute reaches unavailable runtime operation Host(MonoNs)
   local/app@1/main/tick -> local/app@1/main/hot_tick -> local/app@1/main/phase_ns at byte 412
 ```

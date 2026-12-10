@@ -391,7 +391,7 @@ def python_gates(out, reads, root):
          ["tools/capped", "core/tools/timing_shield.py", "core/tools/bench_cpus.py", "bench/wire/Cargo.toml"]),
         ("test-event-logs", "tools/tests/event_logs.py", [event_log_source]),
         ("test-fmt-checkers", "tools/tests/fmt_checkers.py",
-         ["tools/check_doc_refs.py", "tools/check_repo_hygiene.py", "tools/check_spec_narration.py",
+         ["tools/check_agent_docs.py", "tools/check_doc_refs.py", "tools/check_repo_hygiene.py", "tools/check_spec_narration.py",
           "tools/check_workflows.py", "tools/doc_gate.py", "tools/doc_constants.py", "tools/sanitizers/run.py"]),
         ("test-check-file-lengths", "tools/test_check_file_lengths.py", source_checks),
         ("test-check-bug-classes", "tools/test_check_bug_classes.py",

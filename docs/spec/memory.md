@@ -111,7 +111,7 @@ fn names(r: Region) -> FixedSpan[String] in r {  // refused: MEM-12, String is n
 
 ### MEM-4: Sized destinations
 
-```
+```text
 fn build_in[T](r: Region, bytes n: u64,
                w: scoped fn(mut Dest[T]) -> Result[Child[T], BuildError])
     -> Result[Builder[T, in r], BuildError]
@@ -155,7 +155,7 @@ fn note(r: Region, s: String) -> Result[Note in r, BuildError] {
 A document of a `streamable` type (MEM-12) is instead written top-down, each value once at
 its final offset:
 
-```
+```text
 fn build_stream_in[T: streamable](r: Region, bytes n: u64,
                    w: scoped fn(take Writer[T, in r]) -> Result[Child[T], BuildError])
     -> Result[Builder[T, in r], BuildError]

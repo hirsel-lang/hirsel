@@ -661,7 +661,7 @@ Outcome: success.
   width's bits of `x` (a signed `x` by its two's-complement bits) by the `u32` count `n` modulo
   the width, and `int.swap_bytes(x)` reverses the bytes of `x`, so it returns `x` on an 8-bit type.
   None of the three fails or admits bytes, and each call takes one Step
-  ([MEM-30](budgets.md#mem-30-step-bounds)), whatever the count. `int.abs(a)` is `a` on an unsigned type; on a signed type it is `-a` for
+  ([MEM-30](budgets.md#mem-30-step-bounds)), whatever the count. `int.abs(a)` is `a` on an unsigned type; on a signed type it is `-a`<!-- doc-ref: external --> for
   a negative `a` and `a` otherwise, so `int.abs(MIN)` fails with `Overflow` at the call, as `-MIN` does. `checked_div` returns `None` for a zero divisor and for `MIN /
   -1`. `int.mul_wide(a, b)` returns the high and low halves of the exact 128-bit product.
   `int.ilog2(x)` accepts only an unsigned `T` and returns `None` for 0, otherwise `Some` of

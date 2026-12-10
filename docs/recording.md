@@ -487,7 +487,7 @@ verdict or the order, names, ids and payloads of regenerated records.
 
 `hirsel tape replay PACKAGE --tape TAPE --outputs DIR` writes the bytes the
 program recomputed and committed. The operator can also request this on
-`replay --state STATE`, including with `--unit`, if the pinned image supports
+`hirsel tape replay --state STATE`, including with `--unit`, if the pinned image supports
 output export. DIR must be new. Hirsel publishes it with owner-only access
 after all selected streams seal. A divergence, unsupported image, or export
 failure leaves the destination absent. A pre-existing destination is preserved.
@@ -621,8 +621,8 @@ source text.
   map and the source. Its CoreIR is the CoreIR the recording build's backend compiled, with
   every `step` instruction that build runs. `hirsel build` writes it beside the image, the registry publishes it
   with the release, and `hirsel debug bundle` writes it from a checkout.
-- `hirsel debug` takes the bundle from the working tree when its revision is the tape's,
-  from `--bundle PATH`, or from the registry by revision. With no match the verdict is
+- `hirsel debug`<!-- doc-ref: planned --> takes the bundle from the working tree when its revision is the tape's,
+  from `--bundle PATH`<!-- doc-ref: planned -->, or from the registry by revision. With no match the verdict is
   `RevisionUnknown`.
 
 ### What a session shows

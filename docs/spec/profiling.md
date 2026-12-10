@@ -306,7 +306,7 @@ divides it by the run time to report `bytes_per_s`. `run_meta` lists
 `charged_bytes`, `slack_bytes` and `budget_near_misses` in
 `mem_absent_metrics`. `prof peak-mem` reports null budgets for live runs.
 
-`prof attach --mem` refuses. Retained bytes can only be attributed to
+`hirsel prof attach` refuses memory sampling. Retained bytes can only be attributed to
 allocations that were sampled when they were made, so an attached capture
 would miss everything the process allocated before it.
 

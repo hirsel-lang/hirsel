@@ -822,9 +822,9 @@ program could open the blob itself.
 and answers its length, `1 + 4 + len(policy) + 32 + len(s) + 16`. `policy` is the
 canonical text of `s`'s policy. The construction is ChaCha20-Poly1305 (RFC 8439) under a
 key derived per blob: HKDF-SHA512 (RFC 5869) with the 32 random salt bytes as salt, the KEK
-as input keying material and `hirsel secret.wrap 2 chacha20-poly1305` as info. The nonce
+as input keying material and `"hirsel secret.wrap 2 chacha20-poly1305"` as info. The nonce
 is twelve zero bytes. The fresh salt separates the keys for independent wraps.
-The associated data is `hirsel secret.wrap 2`, a zero byte, then every header byte
+The associated data is `"hirsel secret.wrap 2"`, a zero byte, then every header byte
 before the ciphertext, including the payload provenance tag, policy length, policy and salt.
 
 `unwrap(kek, blob, uses)` opens a blob under `kek` and answers a new designation with one

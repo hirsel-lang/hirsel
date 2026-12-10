@@ -152,6 +152,12 @@ pub const ALLOWLISTED_GUIDES: &[(&str, &str, &str, &str)] = &[
         "guides/std-api.md",
     ),
     (
+        "guide/capabilities",
+        "Core and standard library capabilities",
+        "core/std/CAPABILITIES.md",
+        "guides/capabilities.md",
+    ),
+    (
         "guide/store-spec",
         "Store Specification",
         "core/programs/store/STORE-SPEC.md",
