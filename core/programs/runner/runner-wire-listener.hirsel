@@ -291,7 +291,7 @@ type ServeRowOp =
     | ReleaseCredits(List[CreditRelease])
     | OpeningChunk(u64, u64, Bytes)
     | OpeningWritten(u64, u64, u64)
-    | FrontMessage(u64, Bytes)
+    | FrontMessage(u64, Bytes, Option[Bytes])
     | FrontControl(u64, u8, Bytes)
     | FrontGuardProbe(u64)
     | FrontClosed(u64, CloseCause, Option[u16])
@@ -414,6 +414,7 @@ fn serve_rows_loop(
     lifecycle: Option[ServeDrain],
     take sessions: Option[SessionOwners],
     initial_lookup: Option[SiteResponder],
+    link_reads: u64,
     step_ops: scoped fn(
         FrontFence,
         take ServeRowOp,
@@ -611,19 +612,12 @@ fn serve_rows_loop(
     let mut parked: Option[(WireArrival, u64)] = None
     // The Place has opened: its installed workers start now, never before.
     let _ = step_ops(front_fence, FrontOpened, mut due, mut wall_due, mut effects, mut ready)?
-    // G-131 D-3: a managed serve takes its same-host links from here, one at a time.
     let mut link_tasks: Map[u64, LinkTasks] = map.new()
-    let (link_ack, link_wait): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let link_accept = match lifecycle {
-        Some(
-            ServeDrain(links: Some(args), ..),
-        ) => Some(LinkAccept(args, to: channel.sender(to), taken: take link_wait, clock: time)),
-        _ => None,
-    }
-    let mut linking: Option[Task[()]] = match take link_accept {
-        Some(take job) => Some(task.spawn(tasks, bytes LINK_TASK_BYTES, take job, accept_links)),
-        None => None,
-    }
+    let (
+        link_ack,
+        take accept_task,
+    ) = start_link_accept(lifecycle, tasks, to, time, mut link_tasks, limit)
+    let mut linking = take accept_task
     loop {
         // The Place's retire and replacement front (RUNNER-SPEC invariant A), read each turn.
         if let Some(control) = lifecycle {
@@ -1215,7 +1209,7 @@ fn serve_rows_loop(
                         mut ready,
                     )?,
                 )
-                if count_now >= limit {
+                if count_now >= limit || map.len(link_tasks) >= limit {
                     if let Some(tracked) = session_owners {
                         note_admission_refusal(tracked.telemetry, LocalDial, None)
                     }
@@ -1270,6 +1264,7 @@ fn serve_rows_loop(
                     to,
                     id,
                     config.socket.max_frame,
+                    link_reads,
                 ) else {
                     let _ = step_ops(
                         front_fence,
@@ -1352,6 +1347,7 @@ fn serve_rows_loop(
                 },
                 LinkMessage(
                     take whole,
+                    take digests,
                 ) => if serve_row_flag(
                     step_ops(
                         front_fence,
@@ -1364,7 +1360,7 @@ fn serve_rows_loop(
                 ) {
                     let _ = step_ops(
                         front_fence,
-                        FrontMessage(id, take whole),
+                        FrontMessage(id, take whole, Some(take digests)),
                         mut due,
                         mut wall_due,
                         mut effects,
@@ -1923,16 +1919,13 @@ fn serve_rows[C: send, S: send](
                 }
                 Ok(RowDone)
             },
-            FrontMessage(id, take whole) => {
-                let mut holder = Some(take whole)
+            FrontMessage(id, take whole, take digests) => {
                 let scheduled = seat_change(
                     mut owners,
                     id,
                     fn(mut cell: SessionTask[C, S]) -> bool {
                         if let Some((mut row, _)) = cell.row {
-                            if let Some(take payload) = replace(mut holder, None) {
-                                wire_row_message(mut row, mut shared, take payload)
-                            }
+                            wire_row_message(mut row, mut shared, whole, digests)
                         }
                         let already = cell.in_message_batch
                         cell.in_message_batch = true
@@ -2144,7 +2137,14 @@ fn serve_rows[C: send, S: send](
             },
         }
     }
-    serve_rows_loop(take seed, lifecycle, take sessions, site_responder, step_ops)
+    serve_rows_loop(
+        take seed,
+        lifecycle,
+        take sessions,
+        site_responder,
+        link_window(hooked || one_read),
+        step_ops,
+    )
 }
 
 fn owner_control(

@@ -65,6 +65,7 @@ fn link_record_credential(take record: Bytes) -> Option[Option[Bytes]] {
 }
 
 type LinkReading: send {
+    max_frame: u64,
     input: places.WireIn,
     grants: Receiver[LinkGrant],
     to: Sender[ServeInput],
@@ -74,7 +75,7 @@ type LinkReading: send {
 // The reader task of one admitted link. Its first receive is the opening record, which
 // takes no read grant; every later frame goes through link_reader.
 fn read_link_row(take job: LinkReading) -> () waits {
-    let LinkReading(input: take input, grants: take grants, to: take to, id) = take job
+    let LinkReading(max_frame, input: take input, grants: take grants, to: take to, id) = take job
     let opened = match places.recv_in(input) {
         Ok(take record) => LinkRecord(id, box.new(take record)),
         Error(_) => LinkTraffic(id, box.new(LinkEnded(None))),
@@ -92,6 +93,7 @@ fn read_link_row(take job: LinkReading) -> () waits {
     }
     link_reader(
         grants,
+        max_frame,
         scoped fn() -> Option[Bytes] waits {
             match places.recv_in(input) {
                 Ok(take frame) => Some(take frame),
@@ -157,6 +159,61 @@ type LinkTasks {
     writer: Option[Task[()]],
 }
 
+fn link_window(single: bool) -> u64 noalloc {
+    if single {
+        1u64
+    } else {
+        SESSION_OUTPUT_C
+    }
+}
+
+// Queued channel payloads keep their reader as payer until the Place decodes them.
+fn link_reader_bytes(frame: u64, reads: u64) -> u64 {
+    LINK_TASK_BYTES
+        + reads * (option.unwrap(charge.seq(bytes[u8], frame)) + digest_trailer_charge())
+}
+
+// The accept task and up to one reader/writer pair for each admitted session.
+fn link_transport_bytes(owners: u64, frame: u64, single: bool) -> Result[u64, Capacity] {
+    let pair = charged_task(link_reader_bytes(frame, link_window(single)))
+        + charged_task(LINK_TASK_BYTES)
+        + option.unwrap(charge.channel(bytes[LinkOut], LINK_OUT_SLOTS))
+        + option.unwrap(charge.channel(bytes[LinkGrant], LINK_GRANT_SLOTS))
+    let table = if owners == 0u64 {
+        0u64
+    } else {
+        option.unwrap(charge.map(bytes[u64], bytes[LinkTasks], order.max(owners, 4u64)))
+    }
+    let fixed = charged_task(LINK_TASK_BYTES)
+        + option.unwrap(charge.channel(bytes[()], 1u64))
+        + table
+    add_place_bytes(fixed, multiply_place_bytes(owners, pair)?)
+}
+
+fn accepts_links(startup: Option[ServingStartup]) -> bool noalloc {
+    match startup {
+        Some(s) => option.is_some(s.links),
+        None => false,
+    }
+}
+
+fn start_link_accept(
+    lifecycle: Option[ServeDrain],
+    tasks: Tasks,
+    to: Sender[ServeInput],
+    clock: Clock,
+    mut links: Map[u64, LinkTasks],
+    limit: u64,
+) -> (Sender[()], Option[Task[()]]) waits {
+    let (ack, taken): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let Some(ServeDrain(links: Some(args), ..)) = view lifecycle else {
+        return (take ack, None)
+    }
+    map.reserve(mut links, limit)
+    let job = LinkAccept(args, to: channel.sender(to), taken: take taken, clock)
+    (take ack, Some(task.spawn(tasks, bytes LINK_TASK_BYTES, take job, accept_links)))
+}
+
 // Starts an admitted link's reader and writer. None when the pool cannot fund them.
 fn start_link_tasks(
     tasks: Tasks,
@@ -166,6 +223,7 @@ fn start_link_tasks(
     to: Sender[ServeInput],
     id: u64,
     max_frame: u64,
+    reads: u64,
 ) -> Option[(LinkTasks, Sender[LinkOut])] waits {
     let LinkOpening(input: take input, output: take output) = box.unbox(take opening)
     let (out_tx, out_rx): (Sender[LinkOut], Receiver[LinkOut]) = channel.new(LINK_OUT_SLOTS)
@@ -173,11 +231,15 @@ fn start_link_tasks(
         grant_tx,
         grant_rx,
     ): (Sender[LinkGrant], Receiver[LinkGrant]) = channel.new(LINK_GRANT_SLOTS)
-    let reading = LinkReading(input: take input, grants: take grant_rx, to: channel.sender(to), id)
+    let reading = LinkReading(
+        max_frame,
+        input: take input,
+        grants: take grant_rx,
+        to: channel.sender(to),
+        id,
+    )
     let read: fn(take LinkReading) -> () waits = read_link_row
-    // A linked ingress expands a received frame once for its digest trailer.
-    let room = LINK_TASK_BYTES
-        + option.unwrap(charge.seq(bytes[u8], max_frame + CALL_DIGEST_BYTES_MAX))
+    let room = link_reader_bytes(max_frame, reads)
     let reader = match task.try_spawn(tasks, bytes room, take reading, read) {
         Ok(take spawned) => take spawned,
         Error(_) => return None,
@@ -279,11 +341,7 @@ fn seat_link_row[C: send, S: send](
         deque.push_back(mut effects, RowEnded(id, 0u64))
         return
     }
-    let read_window = if hooked || one_read {
-        1u64
-    } else {
-        SESSION_OUTPUT_C
-    }
+    let read_window = link_window(hooked || one_read)
     let opened = wire_row_open(
         WireOwner(
             source: std.net.LOCALHOST_V4,
