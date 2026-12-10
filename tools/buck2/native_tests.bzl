@@ -33,7 +33,7 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
         files_env["HIRSEL_PLACE_TEST_INSTALL"] = "//:place-test-install"
         files_env["HIRSEL_PLACE_TEST_HOST"] = "//:toolchain-helpers[platform_main]"
     if delegated_cgroup:
-        files_env = {}
+        files_env = {"HIRSEL_TEST_SUPERVISOR": "//:toolchain-helpers[supervisor]"}
     if owner == "hirsel-cli":
         files_env["HIRSEL_TEST_SUPERVISOR"] = "//:toolchain-helpers[supervisor]"
     cases = OPENAT2_TEST_CASES.get(name, [])
@@ -54,6 +54,7 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
             labels = ["local-execution", "requires-cgroup"],
             exec_compatible_with = [budget_constraint("host")],
             pool = False,
+            extra_env = {"HIRSEL_TEST_DELEGATED_CGROUP": "1"},
             test_binary = name,
             **common
         )

@@ -169,6 +169,11 @@ export XDG_CONFIG_HOME="$action_scratch/config"
 export XDG_STATE_HOME="$action_scratch/state"
 export XDG_CACHE_HOME="$cache_scratch/cache"
 export XDG_DATA_HOME="$cache_scratch/data"
+# Delegated cgroup laws contact the host's user manager through its bus.
+if [ "${HIRSEL_TEST_DELEGATED_CGROUP:-}" = 1 ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+  host_runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$host_runtime/bus"
+fi
 export XDG_RUNTIME_DIR="$action_scratch/runtime"
 export HIRSEL_NO_RESIDENT="${HIRSEL_NO_RESIDENT:-1}"
 mkdir -m 700 "$TMPDIR" "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
