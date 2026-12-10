@@ -256,7 +256,7 @@ pub type CutMode: codec + send = EvaluateOnly | Promotable(u64, u64)
 pub type ForkAt: codec + send = Latest | Version(u64) | At(u64) | Cut(CutId)
 pub type TargetMiss: codec + send = Past | Future | NoData | InGap | BelowFloor | VersionAbsent
 pub type ForkLimit: codec + send = Limit(Limit) | ForkPhysicalBytes | CutBudget
-pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied | Unpublished | Busy | Unavailable | SourceMissing | NoHistory | Target(TargetMiss) | Unverified | Damaged | Unsupported | CutMismatch | CutExpired
+pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied | Unpublished | Busy | Unavailable | SourceMissing | NoHistory | Target(TargetMiss) | Unverified | Damaged | Unsupported | CutMismatch | CutExpired | UnheldGeneration | UnheldBinding
 pub opaque type Template: codec + key + send
 pub type Tree: codec + send { package: String, grants: List[String], files: List[TreeFile], assets: Option[AssetSet] = None }
 pub type TreeFile: codec + send { path: String, content: Bytes }
