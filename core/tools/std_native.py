@@ -29,7 +29,7 @@ from std_contracts import (Contract, NativeOnly, discover, evaluator_meter, host
                            native_meter, reached_sites, test_module, contract_dir_fixture, native_compiler_contract)
 from case_progress import Case
 # library_sources and wait_load are re-exported for the bench scripts.
-from contract_exec import (Evaluator, build_result, command_envelope, first_stop, library_sources,
+from contract_exec import (Evaluator, build_result, command_envelope, first_stop, fixture_source, library_sources,
                            native_build, source_manifest, wait_load)  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,15 +37,6 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from loopback_peer import accept_from
 
 LOOPBACK_RULES = ('Connect 127.0.0.0/8 1-65535', 'Listen 127.0.0.0/8 1-65535', 'Tls *.test 0-65535 System')
-
-
-def fixture_source(file):
-    """A contract file's source, with its generated vectors when it opts in."""
-    source = file.read_text()
-    if source.startswith('// test-vectors\n'):
-        generator = file.parent / 'vectors' / file.stem / 'generate.py'
-        source += '\n' + subprocess.check_output([sys.executable, generator], text=True)
-    return source
 
 
 def reviewed_cases(root, contracts):

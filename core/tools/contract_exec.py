@@ -23,6 +23,15 @@ except ModuleNotFoundError:
     from tools.lib.hcfg import library_sources
 
 
+def fixture_source(file):
+    """A contract file's source, with its generated vectors when it opts in."""
+    source = file.read_text()
+    if source.startswith('// test-vectors\n'):
+        generator = file.parent / 'vectors' / file.stem / 'generate.py'
+        source += '\n' + subprocess.check_output([sys.executable, generator], text=True)
+    return source
+
+
 class Evaluator:
     """One checked-product store per gate, one fresh evaluator world per request."""
     def __init__(self, binary, env=None):

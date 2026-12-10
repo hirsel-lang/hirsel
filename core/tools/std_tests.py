@@ -17,7 +17,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from contract_exec import library_sources  # noqa: E402
+from contract_exec import fixture_source, library_sources  # noqa: E402
 
 
 def main():
@@ -37,15 +37,19 @@ def main():
              for word in ('--exact', f'stdtests@1/tests/{p.stem}/{name}')]
     core = {'name': 'core', 'version': '1'}
     std = {'name': 'std', 'version': '1'}
-    inputs = {'core': core, 'packages': [
-        {'package': core, 'sources': library_sources(root / 'core/core', True), 'dependencies': []},
-        {'package': std, 'sources': library_sources(root / 'core/std', False), 'dependencies': [core]},
-        {'package': {'name': 'stdtests', 'version': '1'},
-         'sources': [{'file': str(p), 'modules': ['tests', p.stem], 'signatures': False}
-                     for p in modules],
-         'dependencies': [core, std]}]}
     with tempfile.TemporaryDirectory(prefix='std-tests-') as scratch:
         scratch = Path(scratch)
+        test_sources = scratch / 'sources'
+        test_sources.mkdir()
+        for path in modules:
+            (test_sources / path.name).write_text(fixture_source(path))
+        inputs = {'core': core, 'packages': [
+            {'package': core, 'sources': library_sources(root / 'core/core', True), 'dependencies': []},
+            {'package': std, 'sources': library_sources(root / 'core/std', False), 'dependencies': [core]},
+            {'package': {'name': 'stdtests', 'version': '1'},
+             'sources': [{'file': str(test_sources / p.name), 'modules': ['tests', p.stem], 'signatures': False}
+                         for p in modules],
+             'dependencies': [core, std]}]}
         (scratch / 'inputs.json').write_text(json.dumps(inputs))
         result = subprocess.run(
             [args.compiler, 'test', '--inputs', scratch / 'inputs.json', '--runtime', runtime,

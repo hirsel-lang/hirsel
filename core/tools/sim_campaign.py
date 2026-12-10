@@ -24,6 +24,7 @@ from pinned_workspace import stage as external_workspace
 import runner_tests
 import scratch_owner
 import std_native
+from contract_exec import fixture_source
 
 
 ROOT = std_native.ROOT
@@ -203,7 +204,7 @@ def contract_inputs(group, work, source_laws=None):
         groups[case.file].append((law, case))
     entries = {}
     for index, (path, cases) in enumerate(groups.items()):
-        source = std_native.fixture_source(path)
+        source = fixture_source(path)
         first = cases[0][1]
         modules = [first.test_of] if first.test_of else ['tests', path.stem]
         in_core = first.package == 'core'
