@@ -255,10 +255,20 @@ def drill(hirsel, work):
     assert plan("latest")["result"]["point"]["version"] == "4"
     # The format-25 MANIFEST records branch 1 at this time before j-5.
     assert plan("at:1,1796918895472")["result"]["point"]["version"] == "3"
-    review = plan("version:1,3")
+    review = plan("version:+0001,+0003")
     cut = review["result"]["point"]
     assert (cut["parent"], cut["branch"], cut["version"]) == (stamp[1], "1", "3")
+    assert review["contract"] == "plan" and review["exit"] == 0
     assert review["outcome"]["effect"] == "none"
+    zero = run("op", "get", review["operation"]["id"], "--wait=000ms", "--json", code=75)
+    assert zero["contract"] == "wait" and zero["exit"] == 75
+    assert zero["outcome"] == {"kind": "AwaitDecision", "effect": "none"}
+    assert zero["error"] == {
+        "code": "decision_input_required",
+        "exit_class": "blocked",
+        "message": "store restore is not terminal",
+        "retry": {"kind": "none"},
+    }
     assert plan("boundary:" + cut["boundary"])["result"]["point"]["boundary"] == cut["boundary"]
     plan("version:main,5", code=1)
     plan("latest", to=export2 / "nested", code=2)

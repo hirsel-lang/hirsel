@@ -124,7 +124,7 @@ fn toolchain_diagnostics_corpus() {
     fs::remove_file(&registration).unwrap();
     fs::write(
         app.join("hirsel.hcfg"),
-        r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1,
+        r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [("store", Toolchain(package: "store", major: 1, authority: []))])"#,
     )
