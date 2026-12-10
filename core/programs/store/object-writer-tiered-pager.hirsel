@@ -3,13 +3,14 @@ pub fn start_tiered_pager(
     owner: types.StoreKey,
     opened: u64,
     take authority: pager.TieredPagerSource,
+    home: pager.PackHome,
     funding: pager.TieredPagerFunding,
 ) -> Result[(Sender[pager.TieredPagerMessage], Task[()]), types.Failure] {
     let pager.TieredPagerLink(
         requests: take requests,
         worker: take worker,
         ..,
-    ) = start_tiered_pager_link(tasks, owner, opened, take authority, funding)?
+    ) = start_tiered_pager_link(tasks, owner, opened, take authority, home, funding)?
     Ok((take requests, take worker))
 }
 
@@ -18,6 +19,7 @@ pub fn start_tiered_pager_link(
     owner: types.StoreKey,
     opened: u64,
     take authority: pager.TieredPagerSource,
+    home: pager.PackHome,
     funding: pager.TieredPagerFunding,
 ) -> Result[pager.TieredPagerLink, types.Failure] {
     let Some(shared) = int.checked_sub(funding.cache_bytes, funding.writer_pin_bytes) else {
@@ -60,6 +62,7 @@ pub fn start_tiered_pager_link(
         store: owner,
         opened: opened,
         authority: take authority,
+        home: clone(home),
         inbox: take incoming,
         writer: take writer_slot,
         notices: take notify,
@@ -86,25 +89,26 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
         store: owner,
         opened: opened,
         authority: take authority,
+        home: take home,
         inbox: take incoming,
         writer: take writer,
         notices: take notify,
         shared_bytes: shared,
     ) = take launch
+    let mut place: Option[s3.Opener] = None
     let mut input: pager.TieredPagerInput = match take authority {
         PagerDirectory(d) => PagerLocal(d),
-        PagerBucket(
-            take requests,
-            op_ms,
-            cache,
-        ) => PagerObjects(
-            take requests,
-            op_ms,
-            pager.pack_cache_open_index(history.pack_cache_directory(cache)),
-        ),
+        PagerBucket(take at_place, take packs, op_ms, cache) => {
+            place = Some(take at_place)
+            PagerObjects(
+                pager.PackReach(opener: take packs, home: take home, own: owner),
+                op_ms,
+                pager.pack_cache_open_index(history.pack_cache_directory(cache)),
+            )
+        },
     }
     let mut private_cache = pager.new_tiered_cache(shared)
-    let mut warm = tiered_warm_run(input)
+    let mut warm = tiered_warm_run(input, take place)
     if warm.active {
         pager.tiered_warm_enable(mut private_cache)
     }
@@ -184,11 +188,12 @@ fn tiered_pager_handle(
         },
         PagerWitness(observed, answer) => {
             let result = match input {
-                PagerObjects(
-                    client,
-                    op_ms,
-                    _,
-                ) => history.refresh_missing_capture(client, op_ms, owner, observed),
+                PagerObjects(_, op_ms, _) => match warm.place {
+                    Some(
+                        at_place,
+                    ) => history.refresh_missing_capture(at_place, op_ms, owner, observed),
+                    None => Error(Foreign),
+                },
                 PagerLocal(..) => Error(Foreign),
             }
             // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
@@ -233,6 +238,8 @@ fn tiered_pager_handle(
 // One open's warm-up (§13.2 "Warm hints"): the hint's rows, the next row,
 // what is left of the budget, and who waits for the end.
 type TieredWarmRun {
+    // The Place-prefix opener: the warm hint and the capture witness read there.
+    place: Option[s3.Opener],
     active: bool,
     asked: bool,
     rows: List[pager.WarmPack],
@@ -243,7 +250,7 @@ type TieredWarmRun {
 }
 
 // Only a Bucket pager with an NVMe tier and a budget warms up.
-fn tiered_warm_run(input: pager.TieredPagerInput) -> TieredWarmRun {
+fn tiered_warm_run(input: pager.TieredPagerInput, take place: Option[s3.Opener]) -> TieredWarmRun {
     let budget = match input {
         PagerObjects(
             _,
@@ -253,6 +260,7 @@ fn tiered_warm_run(input: pager.TieredPagerInput) -> TieredWarmRun {
         _ => 0u64,
     }
     TieredWarmRun(
+        place: take place,
         active: budget != 0,
         asked: false,
         rows: list.new(),
@@ -282,11 +290,15 @@ fn tiered_warm_step(
     mut warm: TieredWarmRun,
 ) waits {
     match input {
-        PagerObjects(client, op_ms, mut cache) => {
-            let deadline = s3.opener_deadline_ms(client, op_ms)
+        PagerObjects(reach, op_ms, mut cache) => {
+            let deadline = s3.opener_deadline_ms(reach.opener, op_ms)
             if !warm.asked {
                 warm.asked = true
-                match tiered_warm_hint(client, deadline) {
+                let hint = match warm.place {
+                    Some(at_place) => tiered_warm_hint(at_place, deadline),
+                    None => Ok(None),
+                }
+                match take hint {
                     Ok(Some(take rows)) => {
                         for row in rows {
                             pager.tiered_warm_seed(mut private_cache, row)
@@ -321,7 +333,7 @@ fn tiered_warm_step(
                     }
                     warm.left -= item.len
                     warm.report.requested += item.len
-                    match tiered_warm_pack(client, mut local, item, deadline) {
+                    match tiered_warm_pack(reach, mut local, item, deadline) {
                         Ok(true) => {
                             warm.report.packs += 1
                         },
@@ -348,7 +360,7 @@ fn tiered_warm_step(
 // stays within TIERED_GET_MAX. Tiles already held are read from the slab for
 // the digest. Ok(false): the pack failed its digest and its tiles are dropped.
 fn tiered_warm_pack(
-    client: s3.Opener,
+    reach: pager.PackReach,
     mut index: pager.PackCacheIndex,
     item: pages.HistoryRef,
     deadline: u64,
@@ -374,8 +386,8 @@ fn tiered_warm_pack(
             std.check.add(mut check, held, 0, list.len(held))
         } else {
             let fetched = history.read_tiered_bucket_window(
-                client,
-                item,
+                reach,
+                pages.own_pack_ref(reach.own, item),
                 pager.TieredRange(lo: lo, hi: hi),
                 deadline,
             )
@@ -781,12 +793,16 @@ fn tiered_pager_frame_with_pack(
                 },
             )?
         },
-        PagerObjects(client, op_ms, mut cache) => {
+        PagerObjects(reach, op_ms, mut cache) => {
             let item = option.unwrap(demand.object)
-            pager.tiered_warm_note(mut private_cache, item, demand.inventory.class)
+            pager.tiered_warm_note(
+                mut private_cache,
+                pages.pack_history_ref(item),
+                demand.inventory.class,
+            )
             let window = pager.tiered_bucket_range(path, demand.edge, item.len)?
             let deadline = if demand.deadline == 0 {
-                s3.opener_deadline_ms(client, op_ms)
+                s3.opener_deadline_ms(reach.opener, op_ms)
             } else {
                 demand.deadline
             }
@@ -795,7 +811,7 @@ fn tiered_pager_frame_with_pack(
                 _,
                 take checked_frame,
             ) = read_checked_bucket_window(
-                client,
+                reach,
                 mut cache,
                 request,
                 scoped fn(raw: Bytes) -> Result[Arc[format.TieredFrame], types.Failure] {
@@ -803,7 +819,7 @@ fn tiered_pager_frame_with_pack(
                         scoped fn() -> Result[Arc[format.TieredFrame], types.Failure] {
                             manifest.read_tiered_frame(
                                 path,
-                                owner,
+                                item.writer,
                                 demand.edge,
                                 raw,
                                 window.lo,
