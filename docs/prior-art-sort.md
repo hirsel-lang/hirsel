@@ -24,11 +24,12 @@ merge, `merge_up`, `merge_down` and the drop guard), `shared/pivot.rs:13-100`
 
 Hirsel elements are owned and may be move-only, and the comparator may fail at any
 call. Above the allocation-free insertion cutoff, one scratch block (`slots_new`)
-holds elements in flight. Its byte charge is admitted before any comparator call;
-for lists longer than 256 elements it holds half the list length. A `Hole` guard records the single
-operation that holds scratch slots at a comparator call (merge up, merge down or
-insertion, partition, small-sort merge) and its drop returns exactly those slots to the holes in the
-list, so every element stays owned once on every exit. Core loops take no Steps;
+as long as the list takes copies of plain elements. Its byte charge is admitted before
+any comparator call. The list holds every element at every comparator call: a merge,
+small sort or partition reads the list and writes scratch, then copies scratch back
+with no comparator call in between; an insertion compares first, then shifts. Both
+lists reach the loops as their own `mut` parameters, so a failure needs no restore and
+no drop guard. Core loops take no Steps;
 each callback entry is one Step, so failure sites are comparator calls only.
 
 Per mechanism:
@@ -54,43 +55,44 @@ Per mechanism:
   ADOPTED, with checked indices.
 - Four-way unroll of the partition scan (`stable_partition`, `UNROLL_LEN = 4`):
   ADAPTED. Rust unrolls only when `size_of::<T>() <= 16`; Hirsel cannot ask the size
-  of `T`, so every element type takes the unrolled loop and pays its code size. Each
-  step still updates the Hole state before the next comparison.
+  of `T`, so every element type takes the unrolled loop and pays its code size.
 - `choose_pivot` / `median3_rec` / `median3`: ADOPTED, as indices into the list.
 - Shorter-run buffered merge with branchless source selection (`merge_up`,
-  `merge_down`): ADOPTED. Rust's `MergeState` drop becomes the `Hole` restore arms.
+  `merge_down`): ADAPTED. Rust copies the shorter run to scratch and merges back
+  into the list, and its `MergeState` drop restores a failed merge. Here both runs
+  merge out of the list into scratch, which copies back, so no restore exists; the
+  shorter run still picks the direction.
 - Merge trimming by galloping (CPython `Objects/listsort.txt`, "Galloping"): ADAPTED.
   Rust merges whole runs. Before a merge, an exponential then binary search from the
   run boundary finds the left keys not after the right run's first key and the right
   keys not before the left run's last; only the overlap is merged. On the nearly
   sorted rounds of LangArena BWT this cut instructions by 29%. The searches compare
-  in place with no hole open. TimSort's in-merge galloping mode: NOT TAKEN.
+  in place before anything is copied. TimSort's in-merge galloping mode: NOT TAKEN.
 - Insertion for whole lists of at most 20 (`MAX_LEN_ALWAYS_INSERTION_SORT`): ADOPTED,
-  as a hole insertion expressed as a one-element merge down so it shares that restore
-  arm.
+  by swaps with no scratch.
 - `small_sort_general` for quicksort leaves and eager runs: ADAPTED. The threshold is
   40, not Rust's 32: on 510c749d, 24, 28, 32, 40, 48 and 64 moved LangArena Sort::Self
   instructions by +2.49%, +1.09%, +0.15%, -0.75%, -0.71% and -0.32%, and 40 also cut
   BWTEncode 1.30% and BWTDecode 0.91%.
   Each half starts from a `sort4_stable` network, grows by `insert_tail` and the halves
-  meet in one `bidirectional_merge`. The network makes all five comparisons before it
-  moves a key, so a failure inside it holds nothing. Rust builds the halves in scratch
-  with bitwise copies; here they are built in xs, so only the merge holds scratch (two
-  runs at once, restored by their own `Hole` arm). Rust's merge reads past an exhausted
-  run (Freeze copies) and panics on an order violation at the end; here the rounds stop
+  meet in one `bidirectional_merge`. The network and `insert_tail` make their
+  comparisons before they move a key. Rust builds the halves in scratch with bitwise
+  copies; here they are built in xs, and the merge writes scratch, which copies back.
+  Rust's merge reads past an exhausted run (Freeze copies) and panics on an order
+  violation at the end; here the rounds stop
   when either run empties and the other run's remainder fills the gap, so every
   comparator yields a permutation with no check. `sort8_stable`: NOT TAKEN (measured
   +3.1% Sort::Self instructions at threshold 32, cycles unchanged).
 - Uninitialized `MaybeUninit` scratch, 4 KiB stack buffer, 8 MB full-scratch cap and
-  type-size specialization: REPLACED by one `Slots[T]` allocation admitted up
-  front, with half-length scratch on large lists.
+  type-size specialization: REPLACED by one `Slots[T]` allocation of the list's
+  length admitted up front.
 
 The failure laws in `core/core/tests/list_sort_failure.hirsel` fail the comparator
 at every call of lists that reach each phase (natural runs, small sorts, partitions,
 equal partitions, merges), audit the permutation after each failure, and expect the
 complete sort's call count from an independent replay model of this algorithm.
-Per-call twins on the evaluator check scratch and list slot liveness, and each
-restore arm has laws that go red when it is removed.
+Per-call twins on the evaluator check scratch and list slot liveness, and a bound
+around the 104 sweep fails when a failed sort keeps its scratch charge.
 
 ## Unstable partition storage
 

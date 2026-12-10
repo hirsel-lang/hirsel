@@ -18,7 +18,8 @@ fn builtin_arity(module: &str, name: &str) -> Option<(usize, usize)> {
     Some(match (module, name) {
         ("list", "slots_new") => (1, 1),
         ("list", "slots_list_view") => (1, 2),
-        ("list", "slots_list_move") => (1, 5),
+        ("list", "slots_list_copy") => (1, 5),
+        ("list", "slots_list_shift") => (1, 4),
         (
             "int" | "string" | "list" | "deque" | "log" | "compiler" | "hashbank" | "crc32"
             | "crc32c" | "crc64nvme",

@@ -1,8 +1,9 @@
 //! Core-private scratch over the shared List admission/carrier: `sort_stable`'s
-//! Slots, the nominal single-field record { raw: List[T] }, and the aliases that
-//! move elements between it and the sorted List. Neither header's length moves
-//! while elements are out, so the scratch holds no live prefix: the element ledger
-//! holds no such carrier, and Slots holds only elements whose cleaning does nothing.
+//! Slots, the nominal single-field record { raw: List[T] }, and its kernels: a view
+//! of a slot, a copy from a viewed List into a `mut` one, and an overlapping shift
+//! within one `mut` List. Neither header's length moves, so the scratch holds no live
+//! prefix: the element ledger holds no such carrier, and Slots holds only elements
+//! whose cleaning does nothing, so a slot's copy never owns the element it copies.
 use super::*;
 
 use hirsel_core_ir::{ArithMode, ArithOp};
@@ -28,70 +29,96 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 let (at, _) = self.slots_at(item, vals[0]?, vals[1]?, n)?;
                 Some(self.read_carried(at, item, n))
             }
-            "slots_list_move" => {
+            "slots_list_copy" => {
                 let (source, from, target, to, count) =
                     (vals[0]?, vals[1]?, vals[2]?, vals[3]?, vals[4]?);
-                // FORM #90: a move between distinct blocks is a run of `count`
-                // slots, one copy. A run of none may leave an empty ring, whose
-                // `data` is null: its slots are formed only once the run holds one.
-                let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
-                let some = self.list_compare(CompareOp::Ne, count, zero, n);
-                let (run, done) = (self.new_block(&[]), self.new_block(&[]));
-                self.list_branch(some, run, done, n);
-                self.start(run);
-                let (_, ty) = self.slots_at(item, source, from, n)?;
-                self.slots_at(item, target, to, n)?;
-                let src_cap = self.read_sequence_word(source, 16, Ty::Scalar(Scalar::U64), n);
-                let dst_cap = self.read_sequence_word(target, 16, Ty::Scalar(Scalar::U64), n);
-                let (src_end, src_over) =
-                    self.list_arith(ArithOp::Add, ArithMode::Checked, from, count, n);
-                let (dst_end, dst_over) =
-                    self.list_arith(ArithOp::Add, ArithMode::Checked, to, count, n);
-                let src_no_over = self.emit_unary(UnaryOp::Not, BOOL, src_over, n)?;
-                let dst_no_over = self.emit_unary(UnaryOp::Not, BOOL, dst_over, n)?;
-                let src_fits = self.list_compare(CompareOp::Le, src_end, src_cap, n);
-                let dst_fits = self.list_compare(CompareOp::Le, dst_end, dst_cap, n);
-                let src_ok = self.list_bool(BinaryOp::BitAnd, src_no_over, src_fits, n);
-                let dst_ok = self.list_bool(BinaryOp::BitAnd, dst_no_over, dst_fits, n);
-                let both_ok = self.list_bool(BinaryOp::BitAnd, src_ok, dst_ok, n);
-                self.require_invariant(both_ok, n);
-                let carrier = self.list_carrier(item, n)?;
-                let emit_copy = |cx: &mut Self| {
-                    let source_copy = cx.carrier_deref_index(source, carrier, from, ty, n);
-                    let target_copy = cx.carrier_deref_index(target, carrier, to, ty, n);
-                    cx.inst(
-                        Inst::Copy {
-                            to: target_copy,
-                            from: source_copy,
-                            len: hirsel_core_ir::CopyLen::Elements(count),
-                            transfer: Transfer::Move,
-                        },
-                        n,
-                    );
-                };
-                if !matches!(ty, PlaceTy::Declared(_)) {
-                    emit_copy(self);
-                } else {
-                    match self.list_storage(item, n)? {
-                        lists::ListStorage::Empty => {}
-                        lists::ListStorage::Stored => emit_copy(self),
-                        lists::ListStorage::Dynamic(is_zst) => {
-                            let do_copy = self.new_block(&[]);
-                            let after_copy = self.new_block(&[]);
-                            self.list_branch(is_zst, after_copy, do_copy, n);
-                            self.start(do_copy);
-                            emit_copy(self);
-                            self.jump(after_copy, &[], n);
-                            self.start(after_copy);
-                        }
-                    }
-                }
-                self.jump(done, &[], n);
-                self.start(done);
+                self.slots_copy(item, source, from, target, to, count, false, n)?;
+                Some(None)
+            }
+            "slots_list_shift" => {
+                let (list, from, to, count) = (vals[0]?, vals[1]?, vals[2]?, vals[3]?);
+                self.slots_copy(item, list, from, list, to, count, true, n)?;
                 Some(None)
             }
             _ => None,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn slots_copy(
+        &mut self,
+        item: TyId,
+        source: ValueId,
+        from: ValueId,
+        target: ValueId,
+        to: ValueId,
+        count: ValueId,
+        within: bool,
+        n: NodeId,
+    ) -> Option<()> {
+        // FORM #90: a run of `count` slots is one copy, or one overlapping move
+        // `within` a single List. A run of none may leave an empty ring, whose
+        // `data` is null: its slots are formed only once the run holds one.
+        let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
+        let some = self.list_compare(CompareOp::Ne, count, zero, n);
+        let (run, done) = (self.new_block(&[]), self.new_block(&[]));
+        self.list_branch(some, run, done, n);
+        self.start(run);
+        let (_, ty) = self.slots_at(item, source, from, n)?;
+        self.slots_at(item, target, to, n)?;
+        let src_cap = self.read_sequence_word(source, 16, Ty::Scalar(Scalar::U64), n);
+        let dst_cap = self.read_sequence_word(target, 16, Ty::Scalar(Scalar::U64), n);
+        let (src_end, src_over) = self.list_arith(ArithOp::Add, ArithMode::Checked, from, count, n);
+        let (dst_end, dst_over) = self.list_arith(ArithOp::Add, ArithMode::Checked, to, count, n);
+        let src_no_over = self.emit_unary(UnaryOp::Not, BOOL, src_over, n)?;
+        let dst_no_over = self.emit_unary(UnaryOp::Not, BOOL, dst_over, n)?;
+        let src_fits = self.list_compare(CompareOp::Le, src_end, src_cap, n);
+        let dst_fits = self.list_compare(CompareOp::Le, dst_end, dst_cap, n);
+        let src_ok = self.list_bool(BinaryOp::BitAnd, src_no_over, src_fits, n);
+        let dst_ok = self.list_bool(BinaryOp::BitAnd, dst_no_over, dst_fits, n);
+        let both_ok = self.list_bool(BinaryOp::BitAnd, src_ok, dst_ok, n);
+        self.require_invariant(both_ok, n);
+        let carrier = self.list_carrier(item, n)?;
+        let emit_copy = |cx: &mut Self| {
+            let source_copy = cx.carrier_deref_index(source, carrier, from, ty, n);
+            let target_copy = cx.carrier_deref_index(target, carrier, to, ty, n);
+            let len = hirsel_core_ir::CopyLen::Elements(count);
+            let inst = if within {
+                Inst::Move {
+                    to: target_copy,
+                    from: source_copy,
+                    len,
+                }
+            } else {
+                Inst::Copy {
+                    to: target_copy,
+                    from: source_copy,
+                    len,
+                    transfer: Transfer::Plain,
+                }
+            };
+            cx.inst(inst, n);
+        };
+        if !matches!(ty, PlaceTy::Declared(_)) {
+            emit_copy(self);
+        } else {
+            match self.list_storage(item, n)? {
+                lists::ListStorage::Empty => {}
+                lists::ListStorage::Stored => emit_copy(self),
+                lists::ListStorage::Dynamic(is_zst) => {
+                    let do_copy = self.new_block(&[]);
+                    let after_copy = self.new_block(&[]);
+                    self.list_branch(is_zst, after_copy, do_copy, n);
+                    self.start(do_copy);
+                    emit_copy(self);
+                    self.jump(after_copy, &[], n);
+                    self.start(after_copy);
+                }
+            }
+        }
+        self.jump(done, &[], n);
+        self.start(done);
+        Some(())
     }
 
     fn slots_new(

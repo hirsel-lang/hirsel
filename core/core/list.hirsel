@@ -599,8 +599,8 @@ fn radix_tail[T: integer](mut xs: List[T], lo: u64, hi: u64, rem_bits: u32) noal
     }
 }
 
-// sort_stable's scratch over plain elements. The aliases below never touch its len,
-// which stays 0: Hole alone tracks and restores its live set.
+// sort_stable's scratch over plain elements. The kernels below never touch its len,
+// which stays 0: a slot holds a copy of an element of xs, never the element itself.
 type Slots[T] {
     raw: List[T]
 }
@@ -610,9 +610,8 @@ fn slots_new[T](n: u64) -> Slots[T]
 // Stable sort on the shape of Rust's driftsort (library/core/src/slice/sort/stable/
 // drift.rs, quicksort.rs and merge.rs at a7c37f9f): Powersort merge order over logical
 // runs. A run shorter than min_good stays unsorted until a stable quicksort with a
-// branchless partition sorts it. Between operations every element is in xs.
-// Scratch holds elements during one merge, insertion, small sort or partition,
-// and Hole.st describes which.
+// branchless partition sorts it. xs holds every element at every call of before:
+// a merge, small sort or partition reads xs, writes scratch, then copies scratch back.
 pub fn sort_stable[T](mut xs: List[T], before: scoped fn(T, T) -> Order) {
     let n = list.len(xs)
     if n < 2 {
@@ -632,11 +631,8 @@ pub fn sort_stable[T](mut xs: List[T], before: scoped fn(T, T) -> Order) {
     }
     // Full-width scratch lets large unsorted inputs partition in one quicksort
     // without an extra top-level merge pass (matching Rust driftsort).
-    let scratch_len = n
-    let scratch: Slots[T] = slots_new(scratch_len)
-    let mut g = Hole(xs: view xs, s: view scratch.raw, p: view xs, scratch_len, st: idle())
-    drift(mut g, 0, n, n <= 2 * small_len(), before)
-    let _ = take g
+    let mut scratch: Slots[T] = slots_new(n)
+    drift(mut xs, mut scratch.raw, 0, n, n <= 2 * small_len(), before)
 }
 
 // The compiler selects this body for sort_stable at an element whose cleaning does
@@ -689,7 +685,14 @@ fn small_len() -> u64 noalloc {
 // Merges logical runs of [lo, hi) in Powersort order (drift.rs `sort`). Eager mode, used
 // for short inputs and as quicksort's fallback, sorts each short run at once, which
 // bounds the work at O(n log n).
-fn drift[T](mut g: Hole[T], lo: u64, hi: u64, eager: bool, before: scoped fn(T, T) -> Order) {
+fn drift[T](
+    mut xs: List[T],
+    mut s: List[T],
+    lo: u64,
+    hi: u64,
+    eager: bool,
+    before: scoped fn(T, T) -> Order,
+) {
     let size = hi - lo
     // ceil(2^62 / size): scaled run midpoints make a merge node's depth one leading-zero count.
     let scale = ((1u64 << 62) + size - 1) / size
@@ -714,7 +717,7 @@ fn drift[T](mut g: Hole[T], lo: u64, hi: u64, eager: bool, before: scoped fn(T, 
         let mut next: u64 = 1
         let mut depth: u64 = 0
         if scan < hi {
-            next = create_run(mut g, scan, hi, min_good, eager, before)
+            next = create_run(mut xs, mut s, scan, hi, min_good, eager, before)
             let mid = scan - lo
             let x = mid - (prev >> 1) + mid
             let y = mid + mid + (next >> 1)
@@ -725,7 +728,7 @@ fn drift[T](mut g: Hole[T], lo: u64, hi: u64, eager: bool, before: scoped fn(T, 
             let top = runs[stack - 1]
             let left = ((top >> 8) << 1) | (top & 1)
             let merged = (left >> 1) + (prev >> 1)
-            prev = logical_merge(mut g, scan - merged, scan, left, prev, before)
+            prev = logical_merge(mut xs, mut s, scan - merged, scan, left, prev, before)
             stack -= 1
         }
         runs[stack] = (prev >> 1) << 8 | depth << 1 | (prev & 1)
@@ -737,7 +740,7 @@ fn drift[T](mut g: Hole[T], lo: u64, hi: u64, eager: bool, before: scoped fn(T, 
         prev = next
     }
     if (prev & 1) == 0 {
-        stable_quicksort(mut g, lo, hi, before)
+        stable_quicksort(mut xs, mut s, lo, hi, before)
     }
 }
 
@@ -751,7 +754,8 @@ fn sqrt_approx(n: u64) -> u64 noalloc {
 // A natural run of at least min_good is sorted; otherwise eager mode sorts a short
 // run now and lazy mode returns an unsorted run of min_good.
 fn create_run[T](
-    mut g: Hole[T],
+    mut xs: List[T],
+    mut s: List[T],
     lo: u64,
     hi: u64,
     min_good: u64,
@@ -760,10 +764,10 @@ fn create_run[T](
 ) -> u64 {
     let size = hi - lo
     if size >= min_good && size >= 2 {
-        let (run, descending) = existing_run(g.xs, lo, hi, before)
+        let (run, descending) = existing_run(view xs, lo, hi, before)
         if run >= min_good {
             if descending {
-                reverse_run(mut g, lo, lo + run)
+                reverse_run(mut xs, lo, lo + run)
             }
             return (run << 1) | 1
         }
@@ -774,7 +778,7 @@ fn create_run[T](
         } else {
             small_len()
         }
-        small_sort(mut g, lo, lo + k, before)
+        small_sort(mut xs, mut s, lo, lo + k, before)
         return (k << 1) | 1
     }
     let k = if size < min_good {
@@ -807,22 +811,21 @@ fn existing_run[T](
     (end - lo, descending)
 }
 
-fn reverse_run[T](mut g: Hole[T], lo: u64, hi: u64) noalloc {
+fn reverse_run[T](mut xs: List[T], lo: u64, hi: u64) noalloc {
     let mut a = lo
     let mut b = hi - 1
     while a < b {
-        slots_list_move(g.xs, a, g.s, 0, 1)
-        slots_list_move(g.xs, b, g.xs, a, 1)
-        slots_list_move(g.s, 0, g.xs, b, 1)
+        list.swap(mut xs, a, b)
         a += 1
         b -= 1
     }
 }
 
-// Two unsorted runs join lazily while they fit in scratch.
+// Two unsorted runs join lazily while they fit in scratch, which is as long as xs.
 // Otherwise each unsorted side is quicksorted and the two merge (drift.rs `logical_merge`).
 fn logical_merge[T](
-    mut g: Hole[T],
+    mut xs: List[T],
+    mut s: List[T],
     lo: u64,
     hi: u64,
     left: u64,
@@ -830,132 +833,168 @@ fn logical_merge[T](
     before: scoped fn(T, T) -> Order,
 ) -> u64 {
     let size = hi - lo
-    if size <= g.scratch_len && (left & 1) == 0 && (right & 1) == 0 {
+    if size <= list.len(xs) && (left & 1) == 0 && (right & 1) == 0 {
         return size << 1
     }
     let mid = lo + (left >> 1)
     if (left & 1) == 0 {
-        stable_quicksort(mut g, lo, mid, before)
+        stable_quicksort(mut xs, mut s, lo, mid, before)
     }
     if (right & 1) == 0 {
-        stable_quicksort(mut g, mid, hi, before)
+        stable_quicksort(mut xs, mut s, mid, hi, before)
     }
-    merge(mut g, lo, mid, hi, before)
+    merge(mut xs, mut s, lo, mid, hi, before)
     (size << 1) | 1
 }
 
-// The shorter run moves to scratch and merges back into xs from its end (merge.rs).
-fn merge[T](mut g: Hole[T], lo0: u64, mid: u64, hi0: u64, before: scoped fn(T, T) -> Order) {
+// Both runs merge out of xs into scratch, which then copies back (merge.rs merges the
+// shorter run back into xs; here xs is not written while the comparator runs). The
+// shorter side picks the direction, as in merge.rs.
+fn merge[T](
+    mut xs: List[T],
+    mut s: List[T],
+    lo0: u64,
+    mid: u64,
+    hi0: u64,
+    before: scoped fn(T, T) -> Order,
+) {
     if mid == lo0 || mid == hi0 {
         return
     }
     // Left keys not after xs[mid] and right keys not before xs[mid - 1] are already in
     // place; only the overlap between them moves. Both searches gallop out from the run
     // boundary, so near-sorted input costs O(log overlap) calls (CPython listsort.txt,
-    // "Galloping"). No slot is out of the list while they compare.
-    let lo = gallop_left(g.xs, lo0, mid, before)
+    // "Galloping").
+    let lo = gallop_left(view xs, lo0, mid, before)
     if lo == mid {
         return
     }
-    let hi = gallop_right(g.xs, mid, hi0, before)
+    let hi = gallop_right(view xs, mid, hi0, before)
     if mid - lo <= hi - mid {
-        slots_list_move(g.xs, lo, g.s, 0, mid - lo)
-        g.st = Active(op: 1, a: 0, b: mid - lo, c: mid, d: 0, e: 0)
-        merge_up(mut g, hi, before)
-        let st = g.st
-        if st.a < st.b {
-            slots_list_move(g.s, st.a, g.xs, st.c - (st.b - st.a), st.b - st.a)
-        }
+        let (a, c) = merge_up(view xs, mut s, lo, mid, hi, before)
+        let base = int.wrapping_add(lo, mid)
+        let at = int.wrapping_sub(int.wrapping_add(a, c), base)
+        merge_rest(view xs, mut s, a, mid, at, c, hi)
     } else {
-        slots_list_move(g.xs, mid, g.s, 0, hi - mid)
-        g.st = Active(op: 2, a: mid, b: 0, c: hi - mid, d: 0, e: 0)
-        merge_down(mut g, lo, before)
-        let st = g.st
-        if st.b < st.c {
-            slots_list_move(g.s, st.b, g.xs, st.a, st.c - st.b)
-        }
+        let (a, c) = merge_down(view xs, mut s, lo, mid, hi, before)
+        merge_rest(view xs, mut s, lo, a, 0, mid, c)
     }
-    g.st = idle()
+    slots_list_copy(view s, 0, mut xs, lo, hi - lo)
 }
 
-// Left run remaining in scratch [a, b), right in xs [c, hi); output fills xs up to
-// a + c - b. Unrolled 8-way branchless merge with Timsort galloping when a full
-// block of 8 elements comes from one run.
-fn merge_up[T](mut g: Hole[T], hi: u64, before: scoped fn(T, T) -> Order) {
-    while int.wrapping_sub(g.st.b, g.st.a) >= 8 && int.wrapping_sub(hi, g.st.c) >= 8 {
+// After a merge one run is spent: the other's remainder xs [a, b) or [c, d) fills
+// scratch from at, the left first.
+fn merge_rest[T](
+    xs: View[List[T]],
+    mut s: List[T],
+    a: u64,
+    b: u64,
+    at: u64,
+    c: u64,
+    d: u64,
+) noalloc {
+    let left = int.wrapping_sub(b, a)
+    if left != 0 {
+        slots_list_copy(xs, a, mut s, at, left)
+    }
+    let right = int.wrapping_sub(d, c)
+    if right != 0 {
+        slots_list_copy(xs, c, mut s, int.wrapping_add(at, left), right)
+    }
+}
+
+// Left run xs [a, mid), right run xs [c, hi); output fills scratch up from
+// (a - lo) + (c - mid). Unrolled 8-way branchless merge with Timsort galloping when a
+// full block of 8 elements comes from one run. Returns where both runs stopped.
+fn merge_up[T](
+    xs: View[List[T]],
+    mut s: List[T],
+    lo: u64,
+    mid: u64,
+    hi: u64,
+    before: scoped fn(T, T) -> Order,
+) -> (u64, u64) {
+    let base = int.wrapping_add(lo, mid)
+    let mut a = lo
+    let mut c = mid
+    while int.wrapping_sub(mid, a) >= 8 && int.wrapping_sub(hi, c) >= 8 {
         let mut wins = 0u64
         for _ in 0u64 .. 8 {
-            wins = int.wrapping_add(wins, merge_up_one(mut g, before))
+            let step = merge_up_one(xs, mut s, base, a, c, before)
+            wins = int.wrapping_add(wins, step)
+            a = int.wrapping_add(a, step)
+            c = int.wrapping_add(c, int.wrapping_sub(1, step))
         }
         if wins == 8 || wins == 0 {
             let mut from_left = wins == 8
-            while g.st.a < g.st.b && g.st.c < hi {
+            while a < mid && c < hi {
                 let mut count = 0u64
                 if from_left {
-                    let st = g.st
-                    count = gallop_up_left(g.s, st.a, st.b, g.xs, st.c, before)
+                    count = gallop_up_left(xs, a, mid, xs, c, before)
                     if count != 0 {
-                        let dst = int.wrapping_sub(int.wrapping_add(g.st.a, g.st.c), g.st.b)
-                        slots_list_move(g.s, g.st.a, g.xs, dst, count)
-                        g.st.a = int.wrapping_add(g.st.a, count)
+                        let out = int.wrapping_sub(int.wrapping_add(a, c), base)
+                        slots_list_copy(xs, a, mut s, out, count)
+                        a = int.wrapping_add(a, count)
                     }
-                    if g.st.a == g.st.b {
-                        return
+                    if a == mid {
+                        return (a, c)
                     }
-                    let dst = int.wrapping_sub(int.wrapping_add(g.st.a, g.st.c), g.st.b)
-                    slots_list_move(g.xs, g.st.c, g.xs, dst, 1)
-                    g.st.c = int.wrapping_add(g.st.c, 1)
-                    if g.st.c == hi {
-                        return
+                    let out = int.wrapping_sub(int.wrapping_add(a, c), base)
+                    slots_list_copy(xs, c, mut s, out, 1)
+                    c = int.wrapping_add(c, 1)
+                    if c == hi {
+                        return (a, c)
                     }
                 }
                 from_left = true
-                let st = g.st
-                let rcount = gallop_up_right(g.xs, st.c, hi, g.s, st.a, before)
+                let rcount = gallop_up_right(xs, c, hi, xs, a, before)
                 if rcount != 0 {
-                    let dst = int.wrapping_sub(int.wrapping_add(g.st.a, g.st.c), g.st.b)
-                    slots_list_move(g.xs, g.st.c, g.xs, dst, rcount)
-                    g.st.c = int.wrapping_add(g.st.c, rcount)
+                    let out = int.wrapping_sub(int.wrapping_add(a, c), base)
+                    slots_list_copy(xs, c, mut s, out, rcount)
+                    c = int.wrapping_add(c, rcount)
                 }
-                if g.st.c == hi {
-                    return
+                if c == hi {
+                    return (a, c)
                 }
-                let dst = int.wrapping_sub(int.wrapping_add(g.st.a, g.st.c), g.st.b)
-                slots_list_move(g.s, g.st.a, g.xs, dst, 1)
-                g.st.a = int.wrapping_add(g.st.a, 1)
+                let out = int.wrapping_sub(int.wrapping_add(a, c), base)
+                slots_list_copy(xs, a, mut s, out, 1)
+                a = int.wrapping_add(a, 1)
                 if count < 7 && rcount < 7 {
                     break
                 }
             }
         }
     }
-    while g.st.a < g.st.b && g.st.c < hi {
-        let _ = merge_up_one(mut g, before)
+    while a < mid && c < hi {
+        let step = merge_up_one(xs, mut s, base, a, c, before)
+        a = int.wrapping_add(a, step)
+        c = int.wrapping_add(c, int.wrapping_sub(1, step))
     }
+    (a, c)
 }
 
-fn merge_up_one[T](mut g: Hole[T], before: scoped fn(T, T) -> Order) -> u64 {
-    let take_left = !precedes(slots_list_view(g.xs, g.st.c), slots_list_view(g.s, g.st.a), before)
+// 1 when xs[a] went to scratch, 0 when xs[c] did.
+fn merge_up_one[T](
+    xs: View[List[T]],
+    mut s: List[T],
+    base: u64,
+    a: u64,
+    c: u64,
+    before: scoped fn(T, T) -> Order,
+) -> u64 {
+    let take_left = !precedes(slots_list_view(xs, c), slots_list_view(xs, a), before)
     let at = if take_left {
-        g.st.a
+        a
     } else {
-        g.st.c
+        c
     }
-    slots_list_move(
-        side(view g, take_left),
-        at,
-        g.xs,
-        int.wrapping_sub(int.wrapping_add(g.st.a, g.st.c), g.st.b),
-        1,
-    )
-    let step: u64 = if take_left {
+    let out = int.wrapping_sub(int.wrapping_add(a, c), base)
+    slots_list_copy(xs, at, mut s, out, 1)
+    if take_left {
         1
     } else {
         0
     }
-    g.st.a = int.wrapping_add(g.st.a, step)
-    g.st.c = int.wrapping_add(g.st.c, int.wrapping_sub(1, step))
-    step
 }
 
 // Number of leading elements in s[lo..hi) that are not after xs[key_at] (<= key).
@@ -1044,106 +1083,104 @@ fn gallop_up_right[T](
     l
 }
 
-// Left run remaining in xs [lo, a), right in scratch [b, c); output fills xs down from
-// a + c - b. Equal keys take the right element last, so they keep their order.
-fn merge_down[T](mut g: Hole[T], lo: u64, before: scoped fn(T, T) -> Order) {
-    while int.wrapping_sub(g.st.a, lo) >= 8 && int.wrapping_sub(g.st.c, g.st.b) >= 8 {
+// Left run xs [lo, a), right run xs [mid, c); output fills scratch down from
+// (a - lo) + (c - mid). Equal keys take the right element last, so they keep their
+// order. Returns where both runs stopped.
+fn merge_down[T](
+    xs: View[List[T]],
+    mut s: List[T],
+    lo: u64,
+    mid: u64,
+    hi: u64,
+    before: scoped fn(T, T) -> Order,
+) -> (u64, u64) {
+    let base = int.wrapping_add(lo, mid)
+    let mut a = mid
+    let mut c = hi
+    while int.wrapping_sub(a, lo) >= 8 && int.wrapping_sub(c, mid) >= 8 {
         let mut wins = 0u64
         for _ in 0u64 .. 8 {
-            wins = int.wrapping_add(wins, merge_down_one(mut g, before))
+            let step = merge_down_one(xs, mut s, base, a, c, before)
+            wins = int.wrapping_add(wins, step)
+            a = int.wrapping_sub(a, step)
+            c = int.wrapping_sub(c, int.wrapping_sub(1, step))
         }
         if wins == 8 || wins == 0 {
             let mut from_left = wins == 8
-            while g.st.a > lo && g.st.c > g.st.b {
+            while a > lo && c > mid {
                 let mut count = 0u64
                 if from_left {
-                    let st = g.st
-                    count = gallop_down_left(g.xs, lo, st.a, g.s, int.wrapping_sub(st.c, 1), before)
+                    count = gallop_down_left(xs, lo, a, xs, int.wrapping_sub(c, 1), before)
                     if count != 0 {
-                        let from = int.wrapping_sub(g.st.a, count)
-                        let to = int.wrapping_add(from, int.wrapping_sub(g.st.c, g.st.b))
-                        slots_list_move(g.xs, from, g.xs, to, count)
-                        g.st.a = from
+                        let from = int.wrapping_sub(a, count)
+                        let out = int.wrapping_sub(int.wrapping_add(from, c), base)
+                        slots_list_copy(xs, from, mut s, out, count)
+                        a = from
                     }
-                    if g.st.a == lo {
-                        return
+                    if a == lo {
+                        return (a, c)
                     }
-                    let r = int.wrapping_sub(g.st.c, 1)
-                    slots_list_move(
-                        g.s,
-                        r,
-                        g.xs,
-                        int.wrapping_add(g.st.a, int.wrapping_sub(r, g.st.b)),
-                        1,
-                    )
-                    g.st.c = r
-                    if g.st.c == g.st.b {
-                        return
+                    let r = int.wrapping_sub(c, 1)
+                    let out = int.wrapping_sub(int.wrapping_add(a, r), base)
+                    slots_list_copy(xs, r, mut s, out, 1)
+                    c = r
+                    if c == mid {
+                        return (a, c)
                     }
                 }
                 from_left = true
-                let st = g.st
-                let rcount = gallop_down_right(
-                    g.s,
-                    st.b,
-                    st.c,
-                    g.xs,
-                    int.wrapping_sub(st.a, 1),
-                    before,
-                )
+                let rcount = gallop_down_right(xs, mid, c, xs, int.wrapping_sub(a, 1), before)
                 if rcount != 0 {
-                    let from = int.wrapping_sub(g.st.c, rcount)
-                    let to = int.wrapping_add(g.st.a, int.wrapping_sub(from, g.st.b))
-                    slots_list_move(g.s, from, g.xs, to, rcount)
-                    g.st.c = from
+                    let from = int.wrapping_sub(c, rcount)
+                    let out = int.wrapping_sub(int.wrapping_add(a, from), base)
+                    slots_list_copy(xs, from, mut s, out, rcount)
+                    c = from
                 }
-                if g.st.c == g.st.b {
-                    return
+                if c == mid {
+                    return (a, c)
                 }
-                let l = int.wrapping_sub(g.st.a, 1)
-                slots_list_move(
-                    g.xs,
-                    l,
-                    g.xs,
-                    int.wrapping_add(l, int.wrapping_sub(g.st.c, g.st.b)),
-                    1,
-                )
-                g.st.a = l
+                let l = int.wrapping_sub(a, 1)
+                let out = int.wrapping_sub(int.wrapping_add(l, c), base)
+                slots_list_copy(xs, l, mut s, out, 1)
+                a = l
                 if count < 7 && rcount < 7 {
                     break
                 }
             }
         }
     }
-    while g.st.a > lo && g.st.c > g.st.b {
-        let _ = merge_down_one(mut g, before)
+    while a > lo && c > mid {
+        let step = merge_down_one(xs, mut s, base, a, c, before)
+        a = int.wrapping_sub(a, step)
+        c = int.wrapping_sub(c, int.wrapping_sub(1, step))
     }
+    (a, c)
 }
 
-fn merge_down_one[T](mut g: Hole[T], before: scoped fn(T, T) -> Order) -> u64 {
-    let l = int.wrapping_sub(g.st.a, 1)
-    let r = int.wrapping_sub(g.st.c, 1)
-    let take_left = precedes(slots_list_view(g.s, r), slots_list_view(g.xs, l), before)
+// 1 when xs[a - 1] went to scratch, 0 when xs[c - 1] did.
+fn merge_down_one[T](
+    xs: View[List[T]],
+    mut s: List[T],
+    base: u64,
+    a: u64,
+    c: u64,
+    before: scoped fn(T, T) -> Order,
+) -> u64 {
+    let l = int.wrapping_sub(a, 1)
+    let r = int.wrapping_sub(c, 1)
+    let take_left = precedes(slots_list_view(xs, r), slots_list_view(xs, l), before)
     let at = if take_left {
         l
     } else {
         r
     }
-    slots_list_move(
-        side(view g, !take_left),
-        at,
-        g.xs,
-        int.wrapping_add(l, int.wrapping_sub(g.st.c, g.st.b)),
-        1,
-    )
-    let step: u64 = if take_left {
+    let out = int.wrapping_sub(int.wrapping_add(l, c), base)
+    slots_list_copy(xs, at, mut s, out, 1)
+    if take_left {
         1
     } else {
         0
     }
-    g.st.a = int.wrapping_sub(g.st.a, step)
-    g.st.c = int.wrapping_sub(g.st.c, int.wrapping_sub(1, step))
-    step
 }
 
 // Number of trailing elements in xs[lo..hi) that strictly follow s[key_at] (> key).
@@ -1234,36 +1271,42 @@ fn gallop_down_right[T](
     l
 }
 
-// Inserting xs[i] is merge_down of [lo, i) with the one-element run scratch[0, 1).
-fn insert_tail[T](mut g: Hole[T], lo: u64, i: u64, before: scoped fn(T, T) -> Order) {
-    let prev = int.wrapping_sub(i, 1)
-    if !precedes(slots_list_view(g.xs, i), slots_list_view(g.xs, prev), before) {
+// Inserts xs[i] into the sorted xs [lo, i): the comparisons find its place without
+// writing, then it rotates there through scratch.
+fn insert_tail[T](
+    mut xs: List[T],
+    mut s: List[T],
+    lo: u64,
+    i: u64,
+    before: scoped fn(T, T) -> Order,
+) {
+    let mut a = int.wrapping_sub(i, 1)
+    if !precedes(slots_list_view(view xs, i), slots_list_view(view xs, a), before) {
         return
     }
-    slots_list_move(g.xs, i, g.s, 0, 1)
-    slots_list_move(g.xs, prev, g.xs, i, 1)
-    g.st.op = 2
-    g.st.a = prev
-    g.st.b = 0
-    g.st.c = 1
-    while g.st.a > lo
+    while a > lo
         && precedes(
-            slots_list_view(g.s, 0),
-            slots_list_view(g.xs, int.wrapping_sub(g.st.a, 1)),
+            slots_list_view(view xs, i),
+            slots_list_view(view xs, int.wrapping_sub(a, 1)),
             before,
         ) {
-        slots_list_move(g.xs, int.wrapping_sub(g.st.a, 1), g.xs, g.st.a, 1)
-        g.st.a = int.wrapping_sub(g.st.a, 1)
+        a = int.wrapping_sub(a, 1)
     }
-    slots_list_move(g.s, 0, g.xs, g.st.a, 1)
-    g.st.op = 0
+    slots_list_copy(view xs, i, mut s, 0, 1)
+    slots_list_shift(mut xs, a, int.wrapping_add(a, 1), int.wrapping_sub(i, a))
+    slots_list_copy(view s, 0, mut xs, a, 1)
 }
 
 // smallsort.rs `small_sort_general`: each half of [lo, hi) starts as one sort4_stable
 // network from 8 keys (else one key), grows by insert_tail, and the halves meet in one
-// bidirectional merge. Rust builds the halves in scratch; here they are built in xs, so
-// only the merge holds two scratch runs at once.
-fn small_sort[T](mut g: Hole[T], lo: u64, hi: u64, before: scoped fn(T, T) -> Order) {
+// bidirectional merge. Rust builds the halves in scratch; here they are built in xs.
+fn small_sort[T](
+    mut xs: List[T],
+    mut s: List[T],
+    lo: u64,
+    hi: u64,
+    before: scoped fn(T, T) -> Order,
+) {
     let size = hi - lo
     if size < 2 {
         return
@@ -1271,32 +1314,44 @@ fn small_sort[T](mut g: Hole[T], lo: u64, hi: u64, before: scoped fn(T, T) -> Or
     let mid = lo + size / 2
     let mut presorted: u64 = 1
     if size >= 8 {
-        sort4_stable(mut g, lo, before)
-        sort4_stable(mut g, mid, before)
+        sort4_stable(mut xs, mut s, lo, before)
+        sort4_stable(mut xs, mut s, mid, before)
         presorted = 4
     }
     let mut i = int.wrapping_add(lo, presorted)
     while i < mid {
-        insert_tail(mut g, lo, i, before)
+        insert_tail(mut xs, mut s, lo, i, before)
         i = int.wrapping_add(i, 1)
     }
     i = int.wrapping_add(mid, presorted)
     while i < hi {
-        insert_tail(mut g, mid, i, before)
+        insert_tail(mut xs, mut s, mid, i, before)
         i = int.wrapping_add(i, 1)
     }
-    bidirectional_merge(mut g, lo, mid, hi, before)
+    bidirectional_merge(mut xs, mut s, lo, mid, hi, before)
 }
 
 // smallsort.rs `sort4_stable`: five comparisons pick the order of xs [v, v + 4), then
-// the four keys pass through scratch into place. Every comparison comes before any move,
-// so a failing comparator leaves xs as it was and no Hole operation is needed.
-fn sort4_stable[T](mut g: Hole[T], v: u64, before: scoped fn(T, T) -> Order) {
+// the four keys pass through scratch into place.
+fn sort4_stable[T](mut xs: List[T], mut s: List[T], v: u64, before: scoped fn(T, T) -> Order) {
+    let (least, second, third, most) = sort4_order(view xs, v, before)
+    slots_list_copy(view xs, least, mut s, 0, 1)
+    slots_list_copy(view xs, second, mut s, 1, 1)
+    slots_list_copy(view xs, third, mut s, 2, 1)
+    slots_list_copy(view xs, most, mut s, 3, 1)
+    slots_list_copy(view s, 0, mut xs, v, 4)
+}
+
+fn sort4_order[T](
+    xs: View[List[T]],
+    v: u64,
+    before: scoped fn(T, T) -> Order,
+) -> (u64, u64, u64, u64) {
     let v1 = int.wrapping_add(v, 1)
     let v2 = int.wrapping_add(v, 2)
     let v3 = int.wrapping_add(v, 3)
-    let c1 = precedes(slots_list_view(g.xs, v1), slots_list_view(g.xs, v), before)
-    let c2 = precedes(slots_list_view(g.xs, v3), slots_list_view(g.xs, v2), before)
+    let c1 = precedes(slots_list_view(xs, v1), slots_list_view(xs, v), before)
+    let c2 = precedes(slots_list_view(xs, v3), slots_list_view(xs, v2), before)
     let a = if c1 {
         v1
     } else {
@@ -1317,8 +1372,8 @@ fn sort4_stable[T](mut g: Hole[T], v: u64, before: scoped fn(T, T) -> Order) {
     } else {
         v3
     }
-    let c3 = precedes(slots_list_view(g.xs, c), slots_list_view(g.xs, a), before)
-    let c4 = precedes(slots_list_view(g.xs, d), slots_list_view(g.xs, b), before)
+    let c3 = precedes(slots_list_view(xs, c), slots_list_view(xs, a), before)
+    let c4 = precedes(slots_list_view(xs, d), slots_list_view(xs, b), before)
     let least = if c3 {
         c
     } else {
@@ -1349,11 +1404,7 @@ fn sort4_stable[T](mut g: Hole[T], v: u64, before: scoped fn(T, T) -> Order) {
     } else {
         inner_b
     }
-    let c5 = precedes(
-        slots_list_view(g.xs, unknown_right),
-        slots_list_view(g.xs, unknown_left),
-        before,
-    )
+    let c5 = precedes(slots_list_view(xs, unknown_right), slots_list_view(xs, unknown_left), before)
     let second = if c5 {
         unknown_right
     } else {
@@ -1364,103 +1415,95 @@ fn sort4_stable[T](mut g: Hole[T], v: u64, before: scoped fn(T, T) -> Order) {
     } else {
         unknown_right
     }
-    slots_list_move(g.xs, least, g.s, 0, 1)
-    slots_list_move(g.xs, second, g.s, 1, 1)
-    slots_list_move(g.xs, third, g.s, 2, 1)
-    slots_list_move(g.xs, most, g.s, 3, 1)
-    slots_list_move(g.s, 0, g.xs, v, 4)
+    (least, second, third, most)
 }
 
-// smallsort.rs `bidirectional_merge` of the sorted runs xs [lo, mid) and [mid, hi):
-// both move to scratch, then each round places the least remaining key at the front
-// and the greatest at the back. Rust reads past an exhausted run and checks the
+// smallsort.rs `bidirectional_merge` of the sorted runs xs [lo, mid) and [mid, hi) into
+// scratch, which then copies back. Each round places the least remaining key at the
+// front and the greatest at the back. Rust reads past an exhausted run and checks the
 // cursors at the end; here the rounds stop when either run is empty, and the other
 // run's remainder fills the gap, so any comparator leaves a permutation.
 fn bidirectional_merge[T](
-    mut g: Hole[T],
+    mut xs: List[T],
+    mut s: List[T],
     lo: u64,
     mid: u64,
     hi: u64,
     before: scoped fn(T, T) -> Order,
 ) {
-    let split = mid - lo
-    slots_list_move(g.xs, lo, g.s, 0, hi - lo)
-    g.st = Active(op: 4, a: 0, b: split, c: split, d: hi - lo, e: int.wrapping_sub(lo, split))
-    merge_both(mut g, before)
-    let st = g.st
-    let to = int.wrapping_add(int.wrapping_add(st.a, st.c), st.e)
-    let left = int.wrapping_sub(st.b, st.a)
-    if left != 0 {
-        slots_list_move(g.s, st.a, g.xs, to, left)
-    }
-    let right = int.wrapping_sub(st.d, st.c)
-    if right != 0 {
-        slots_list_move(g.s, st.c, g.xs, to, right)
-    }
-    g.st = idle()
+    let (a, b, c, d) = merge_both(view xs, mut s, lo, mid, hi, before)
+    let at = int.wrapping_sub(int.wrapping_add(a, c), int.wrapping_add(lo, mid))
+    merge_rest(view xs, mut s, a, b, at, c, d)
+    slots_list_copy(view s, 0, mut xs, lo, hi - lo)
 }
 
-// Left run scratch [a, b), right run [c, d); the front fills xs from a + c + e and
-// the back down from b + d + e. Equal keys take the left at the front and the right
-// at the back, so they keep their order.
-fn merge_both[T](mut g: Hole[T], before: scoped fn(T, T) -> Order) {
-    while g.st.a < g.st.b && g.st.c < g.st.d {
-        let take_left = !precedes(
-            slots_list_view(g.s, g.st.c),
-            slots_list_view(g.s, g.st.a),
-            before,
-        )
+// Left run xs [a, b), right run xs [c, d); the front fills scratch up from
+// (a - lo) + (c - mid) and the back down from (b - lo) + (d - mid). Equal keys take the
+// left at the front and the right at the back, so they keep their order. Returns the
+// runs' remainders.
+fn merge_both[T](
+    xs: View[List[T]],
+    mut s: List[T],
+    lo: u64,
+    mid: u64,
+    hi: u64,
+    before: scoped fn(T, T) -> Order,
+) -> (u64, u64, u64, u64) {
+    let base = int.wrapping_add(lo, mid)
+    let mut a = lo
+    let mut b = mid
+    let mut c = mid
+    let mut d = hi
+    while a < b && c < d {
+        let take_left = !precedes(slots_list_view(xs, c), slots_list_view(xs, a), before)
         let at = if take_left {
-            g.st.a
+            a
         } else {
-            g.st.c
+            c
         }
-        slots_list_move(
-            g.s,
-            at,
-            g.xs,
-            int.wrapping_add(int.wrapping_add(g.st.a, g.st.c), g.st.e),
-            1,
-        )
+        let front = int.wrapping_sub(int.wrapping_add(a, c), base)
+        slots_list_copy(xs, at, mut s, front, 1)
         let step: u64 = if take_left {
             1
         } else {
             0
         }
-        g.st.a = int.wrapping_add(g.st.a, step)
-        g.st.c = int.wrapping_add(g.st.c, int.wrapping_sub(1, step))
-        if g.st.a == g.st.b || g.st.c == g.st.d {
-            return
+        a = int.wrapping_add(a, step)
+        c = int.wrapping_add(c, int.wrapping_sub(1, step))
+        if a == b || c == d {
+            return (a, b, c, d)
         }
-        let l = int.wrapping_sub(g.st.b, 1)
-        let r = int.wrapping_sub(g.st.d, 1)
-        let take_right = !precedes(slots_list_view(g.s, r), slots_list_view(g.s, l), before)
+        let l = int.wrapping_sub(b, 1)
+        let r = int.wrapping_sub(d, 1)
+        let take_right = !precedes(slots_list_view(xs, r), slots_list_view(xs, l), before)
         let from = if take_right {
             r
         } else {
             l
         }
-        slots_list_move(
-            g.s,
-            from,
-            g.xs,
-            int.wrapping_sub(int.wrapping_add(int.wrapping_add(g.st.b, g.st.d), g.st.e), 1),
-            1,
-        )
-        let back: u64 = if take_right {
+        let back = int.wrapping_sub(int.wrapping_sub(int.wrapping_add(b, d), base), 1)
+        slots_list_copy(xs, from, mut s, back, 1)
+        let right_step: u64 = if take_right {
             1
         } else {
             0
         }
-        g.st.d = int.wrapping_sub(g.st.d, back)
-        g.st.b = int.wrapping_sub(g.st.b, int.wrapping_sub(1, back))
+        d = int.wrapping_sub(d, right_step)
+        b = int.wrapping_sub(b, int.wrapping_sub(1, right_step))
     }
+    (a, b, c, d)
 }
 
-fn stable_quicksort[T](mut g: Hole[T], lo: u64, hi: u64, before: scoped fn(T, T) -> Order) {
+fn stable_quicksort[T](
+    mut xs: List[T],
+    mut s: List[T],
+    lo: u64,
+    hi: u64,
+    before: scoped fn(T, T) -> Order,
+) {
     // At most 2 floor(log2(size)) unbalanced partitions before the eager merge fallback.
     let log: u64 = int.widen(option.unwrap(int.ilog2((hi - lo) | 1)))
-    quicksort(mut g, lo, hi, 2 * log, before)
+    quicksort(mut xs, mut s, lo, hi, 2 * log, before)
 }
 
 // quicksort.rs: partition, then sort both sides. Rust recurses on the right side; here
@@ -1473,7 +1516,14 @@ fn stable_quicksort[T](mut g: Hole[T], lo: u64, hi: u64, before: scoped fn(T, T)
 // skips them. A partition with nothing left of the pivot proves the same without an
 // ancestor. A left range has no ancestor here: Rust carries its ancestor by copy, and
 // the index of one moves when the range is partitioned.
-fn quicksort[T](mut g: Hole[T], lo: u64, hi: u64, limit: u64, before: scoped fn(T, T) -> Order) {
+fn quicksort[T](
+    mut xs: List[T],
+    mut s: List[T],
+    lo: u64,
+    hi: u64,
+    limit: u64,
+    before: scoped fn(T, T) -> Order,
+) {
     // A pending range is its start, end, remaining budget and ancestor (none is hi).
     let mut starts: Inline[u64, 64] = [0; 64]
     let mut ends: Inline[u64, 64] = [0; 64]
@@ -1489,9 +1539,9 @@ fn quicksort[T](mut g: Hole[T], lo: u64, hi: u64, limit: u64, before: scoped fn(
         let size = b - a
         if size <= small_len() || budget == 0 {
             if size <= small_len() {
-                small_sort(mut g, a, b, before)
+                small_sort(mut xs, mut s, a, b, before)
             } else {
-                drift(mut g, a, b, true, before)
+                drift(mut xs, mut s, a, b, true, before)
             }
             if pending == 0 {
                 return
@@ -1504,21 +1554,25 @@ fn quicksort[T](mut g: Hole[T], lo: u64, hi: u64, limit: u64, before: scoped fn(
             continue
         }
         budget -= 1
-        let pivot = choose_pivot(g.xs, a, size, before)
+        let pivot = choose_pivot(view xs, a, size, before)
         let least = ancestor != no_anc
-            && !precedes(slots_list_view(g.xs, ancestor), slots_list_view(g.xs, pivot), before)
+            && !precedes(
+                slots_list_view(view xs, ancestor),
+                slots_list_view(view xs, pivot),
+                before,
+            )
         let mut left: u64 = 0
         let mut moved = pivot
         let mut left_ancestor = no_anc
         if !least {
-            let (l, m, anc) = partition_hole(mut g, a, b, pivot, false, ancestor, before)
+            let (l, m, anc) = stable_partition(mut xs, mut s, a, b, pivot, false, ancestor, before)
             left = l
             moved = m
             left_ancestor = anc
         }
         if left == 0 {
             // The permutation so far is the identity, so the pivot is still at its index.
-            let (equal, _, _) = partition_hole(mut g, a, b, pivot, true, no_anc, before)
+            let (equal, _, _) = stable_partition(mut xs, mut s, a, b, pivot, true, no_anc, before)
             a += equal
             ancestor = no_anc
         } else {
@@ -1586,14 +1640,15 @@ fn median3[T](xs: View[List[T]], a: u64, b: u64, c: u64, before: scoped fn(T, T)
 }
 
 // Stable partition of xs [lo, hi) around xs[p] (quicksort.rs `stable_partition`).
-// Each scanned element moves to scratch: left ones up from 0, right ones down from
-// size - 1; then both blocks return (left by bulk move, right by 4-way unrolled reverse
-// copy). Comparisons are batched 4 at a time before moving so `Active` updates once per
-// 4 elements and the pivot stays hoisted across the batch. When ancestor is in [lo, hi)
-// and distinct from p, its destination index in the left block is tracked without adding
-// branches to the inner scan loop.
-fn partition_hole[T](
-    mut g: Hole[T],
+// Each scanned element is copied out of xs into scratch: left ones up from 0, right
+// ones down from size - 1, and the pivot to its own slot. Only then do both blocks copy
+// back (left in bulk, right by a 4-way unrolled reverse copy), so xs holds every
+// element while the comparator runs. Comparisons are batched 4 at a time with the
+// pivot hoisted. When ancestor is in [lo, hi) and distinct from p, its destination
+// index in the left block is tracked without adding branches to the inner scan loop.
+fn stable_partition[T](
+    mut xs: List[T],
+    mut s: List[T],
     lo0: u64,
     hi: u64,
     p: u64,
@@ -1604,102 +1659,91 @@ fn partition_hole[T](
     let no_anc = int.U64_MAX
     let mut lo = lo0
     if equal {
-        // Equal-key blocks are already in place when every element is <= pivot.
-        // Skip the leading prefix before moving anything into scratch.
-        let cur = {
-            let pv = slots_list_view(g.xs, p)
-            let mut c = lo0
-            while c < p && !precedes(pv, slots_list_view(g.xs, c), before) {
-                c = int.wrapping_add(c, 1)
-            }
-            if c == p {
-                c = int.wrapping_add(p, 1)
-                while c < hi && !precedes(pv, slots_list_view(g.xs, c), before) {
-                    c = int.wrapping_add(c, 1)
-                }
-            }
-            c
-        }
+        let cur = equal_prefix(view xs, lo0, hi, p, before)
         if cur == hi {
             return (int.wrapping_sub(hi, lo0), p, no_anc)
         }
         if cur > p {
-            // [lo0, cur) is already <= pivot and contains p; xs[cur] is known > pivot.
             let size = int.wrapping_sub(hi, cur)
             let t = int.wrapping_sub(hi, 1)
-            g.st = Active(op: 3, a: cur, b: size, c: cur, d: 0, e: 0)
-            partition_one(mut g, t, false)
-            partition_scan(mut g, false, p, hi, t, true, before)
-            let left = g.st.d
-            g.st = idle()
-            if left != 0 {
-                slots_list_move(g.s, 0, g.xs, cur, left)
+            let mut d = partition_step(view xs, mut s, cur, t, 0, false)
+            d = partition_scan(view xs, mut s, p, int.wrapping_add(cur, 1), hi, t, d, true, before)
+            if d != 0 {
+                slots_list_copy(view s, 0, mut xs, cur, d)
             }
-            let right = int.wrapping_sub(size, left)
             reverse_from_scratch(
-                mut g,
+                view s,
+                mut xs,
                 int.wrapping_sub(size, 1),
-                int.wrapping_add(cur, left),
-                right,
+                int.wrapping_add(cur, d),
+                int.wrapping_sub(size, d),
             )
-            return (int.wrapping_add(int.wrapping_sub(cur, lo0), left), p, no_anc)
+            return (int.wrapping_add(int.wrapping_sub(cur, lo0), d), p, no_anc)
         }
         lo = cur
     }
     let skipped = int.wrapping_sub(lo, lo0)
     let size = int.wrapping_sub(hi, lo)
-    // The right element scanned at index i goes to scratch t - i + left.
     let t = int.wrapping_sub(hi, 1)
     let track_anc = !equal && ancestor != no_anc && ancestor != p
     let mut left_ancestor = no_anc
-    g.st = Active(op: 3, a: lo, b: size, c: lo, d: 0, e: 0)
+    let mut d: u64 = 0
     if equal {
-        // xs[lo] was already compared > pivot in the prefix skip above.
-        partition_one(mut g, t, false)
-        partition_scan(mut g, false, p, p, t, true, before)
+        d = partition_step(view xs, mut s, lo, t, d, false)
+        d = partition_scan(view xs, mut s, p, int.wrapping_add(lo, 1), p, t, d, true, before)
     } else if track_anc && ancestor < p {
-        partition_scan(mut g, false, p, ancestor, t, equal, before)
-        let anc_left = precedes(slots_list_view(g.xs, ancestor), slots_list_view(g.xs, p), before)
+        d = partition_scan(view xs, mut s, p, lo, ancestor, t, d, false, before)
+        let anc_left = precedes(
+            slots_list_view(view xs, ancestor),
+            slots_list_view(view xs, p),
+            before,
+        )
         if anc_left {
-            left_ancestor = int.wrapping_add(lo, g.st.d)
+            left_ancestor = int.wrapping_add(lo, d)
         }
-        partition_one(mut g, t, anc_left)
-        partition_scan(mut g, false, p, p, t, equal, before)
+        d = partition_step(view xs, mut s, ancestor, t, d, anc_left)
+        d = partition_scan(view xs, mut s, p, int.wrapping_add(ancestor, 1), p, t, d, false, before)
     } else {
-        partition_scan(mut g, false, p, p, t, equal, before)
+        d = partition_scan(view xs, mut s, p, lo, p, t, d, equal, before)
     }
-    // The pivot is never compared with itself.
-    let left_before = g.st.d
+    let left_before = d
     let at = if equal {
         left_before
     } else {
         int.wrapping_add(int.wrapping_sub(t, p), left_before)
     }
-    slots_list_move(g.xs, p, g.s, at, 1)
+    slots_list_copy(view xs, p, mut s, at, 1)
     if equal {
-        g.st.d = int.wrapping_add(left_before, 1)
+        d = int.wrapping_add(left_before, 1)
     }
-    g.st.c = int.wrapping_add(p, 1)
+    let after = int.wrapping_add(p, 1)
     if track_anc && ancestor > p {
-        partition_scan(mut g, true, at, ancestor, t, equal, before)
-        let anc_left = precedes(slots_list_view(g.xs, ancestor), slots_list_view(g.s, at), before)
+        d = partition_scan(view xs, mut s, p, after, ancestor, t, d, false, before)
+        let anc_left = precedes(
+            slots_list_view(view xs, ancestor),
+            slots_list_view(view xs, p),
+            before,
+        )
         if anc_left {
-            left_ancestor = int.wrapping_add(lo, g.st.d)
+            left_ancestor = int.wrapping_add(lo, d)
         }
-        partition_one(mut g, t, anc_left)
-        partition_scan(mut g, true, at, hi, t, equal, before)
+        d = partition_step(view xs, mut s, ancestor, t, d, anc_left)
+        let next = int.wrapping_add(ancestor, 1)
+        d = partition_scan(view xs, mut s, p, next, hi, t, d, false, before)
     } else {
-        partition_scan(mut g, true, at, hi, t, equal, before)
+        d = partition_scan(view xs, mut s, p, after, hi, t, d, equal, before)
     }
-    let left = g.st.d
-    g.st = idle()
+    let left = d
     if left != 0 {
-        slots_list_move(g.s, 0, g.xs, lo, left)
+        slots_list_copy(view s, 0, mut xs, lo, left)
     }
-    let right = int.wrapping_sub(size, left)
-    reverse_from_scratch(mut g, int.wrapping_sub(size, 1), int.wrapping_add(lo, left), right)
-    // Equal: the pivot follows the left keys scanned before it. Normal: it follows the
-    // left block and the right keys scanned before it.
+    reverse_from_scratch(
+        view s,
+        mut xs,
+        int.wrapping_sub(size, 1),
+        int.wrapping_add(lo, left),
+        int.wrapping_sub(size, left),
+    )
     let moved = if equal {
         int.wrapping_add(lo, left_before)
     } else {
@@ -1708,7 +1752,36 @@ fn partition_hole[T](
     (int.wrapping_add(skipped, left), moved, left_ancestor)
 }
 
-fn reverse_from_scratch[T](mut g: Hole[T], back: u64, front: u64, right: u64) noalloc {
+// The first index from lo whose key the pivot precedes: keys before it stay put.
+fn equal_prefix[T](
+    xs: View[List[T]],
+    lo: u64,
+    hi: u64,
+    p: u64,
+    before: scoped fn(T, T) -> Order,
+) -> u64 {
+    let pv = slots_list_view(xs, p)
+    let mut c = lo
+    while c < p && !precedes(pv, slots_list_view(xs, c), before) {
+        c = int.wrapping_add(c, 1)
+    }
+    if c == p {
+        c = int.wrapping_add(p, 1)
+        while c < hi && !precedes(pv, slots_list_view(xs, c), before) {
+            c = int.wrapping_add(c, 1)
+        }
+    }
+    c
+}
+
+// Copies scratch [back - right + 1, back] reversed into xs from front.
+fn reverse_from_scratch[T](
+    s: View[List[T]],
+    mut xs: List[T],
+    back: u64,
+    front: u64,
+    right: u64,
+) noalloc {
     let mut k: u64 = 0
     let right4 = if right >= 3 {
         int.wrapping_sub(right, 3)
@@ -1716,98 +1789,128 @@ fn reverse_from_scratch[T](mut g: Hole[T], back: u64, front: u64, right: u64) no
         0
     }
     while k < right4 {
-        let mut s0 = int.wrapping_sub(back, k)
-        let mut d0 = int.wrapping_add(front, k)
-        slots_list_move(g.s, s0, g.xs, d0, 1)
-        slots_list_move(g.s, int.wrapping_sub(s0, 1), g.xs, int.wrapping_add(d0, 1), 1)
-        slots_list_move(g.s, int.wrapping_sub(s0, 2), g.xs, int.wrapping_add(d0, 2), 1)
-        slots_list_move(g.s, int.wrapping_sub(s0, 3), g.xs, int.wrapping_add(d0, 3), 1)
+        let s0 = int.wrapping_sub(back, k)
+        let d0 = int.wrapping_add(front, k)
+        slots_list_copy(s, s0, mut xs, d0, 1)
+        slots_list_copy(s, int.wrapping_sub(s0, 1), mut xs, int.wrapping_add(d0, 1), 1)
+        slots_list_copy(s, int.wrapping_sub(s0, 2), mut xs, int.wrapping_add(d0, 2), 1)
+        slots_list_copy(s, int.wrapping_sub(s0, 3), mut xs, int.wrapping_add(d0, 3), 1)
         k = int.wrapping_add(k, 4)
     }
     while k < right {
-        slots_list_move(g.s, int.wrapping_sub(back, k), g.xs, int.wrapping_add(front, k), 1)
+        slots_list_copy(s, int.wrapping_sub(back, k), mut xs, int.wrapping_add(front, k), 1)
         k = int.wrapping_add(k, 1)
     }
 }
 
 // Batched 4-way branchless partition into scratch: all 4 comparisons run before any
-// element moves, so a comparator failure leaves `st` exact without storing `st.c`/`st.d`
-// on every element, and all-left runs copy in one bulk move.
+// copy, and the pivot view stays hoisted across the batch.
 fn partition_scan[T](
-    mut g: Hole[T],
-    pivot_in_scratch: bool,
-    at: u64,
+    xs: View[List[T]],
+    mut s: List[T],
+    p: u64,
+    from: u64,
     end: u64,
     t: u64,
+    d0: u64,
     equal: bool,
     before: scoped fn(T, T) -> Order,
-) {
-    g.p = side(view g, pivot_in_scratch)
+) -> u64 {
+    let mut c = from
+    let mut d = d0
     let unroll_end = if end >= 3 {
         int.wrapping_sub(end, 3)
     } else {
         0
     }
     if equal {
-        while g.st.c < unroll_end {
-            let c0 = g.st.c
-            let l0 = !precedes(slots_list_view(g.p, at), slots_list_view(g.xs, c0), before)
+        while c < unroll_end {
+            let l0 = !precedes(slots_list_view(xs, p), slots_list_view(xs, c), before)
             let l1 = !precedes(
-                slots_list_view(g.p, at),
-                slots_list_view(g.xs, int.wrapping_add(c0, 1)),
+                slots_list_view(xs, p),
+                slots_list_view(xs, int.wrapping_add(c, 1)),
                 before,
             )
             let l2 = !precedes(
-                slots_list_view(g.p, at),
-                slots_list_view(g.xs, int.wrapping_add(c0, 2)),
+                slots_list_view(xs, p),
+                slots_list_view(xs, int.wrapping_add(c, 2)),
                 before,
             )
             let l3 = !precedes(
-                slots_list_view(g.p, at),
-                slots_list_view(g.xs, int.wrapping_add(c0, 3)),
+                slots_list_view(xs, p),
+                slots_list_view(xs, int.wrapping_add(c, 3)),
                 before,
             )
-            partition_four(mut g, t, c0, l0, l1, l2, l3)
+            d = partition_four(xs, mut s, t, c, d, l0, l1, l2, l3)
+            c = int.wrapping_add(c, 4)
         }
-        while g.st.c < end {
-            let left = !precedes(slots_list_view(g.p, at), slots_list_view(g.xs, g.st.c), before)
-            partition_one(mut g, t, left)
+        while c < end {
+            let left = !precedes(slots_list_view(xs, p), slots_list_view(xs, c), before)
+            d = partition_step(xs, mut s, c, t, d, left)
+            c = int.wrapping_add(c, 1)
         }
     } else {
-        while g.st.c < unroll_end {
-            let c0 = g.st.c
-            let l0 = precedes(slots_list_view(g.xs, c0), slots_list_view(g.p, at), before)
+        while c < unroll_end {
+            let l0 = precedes(slots_list_view(xs, c), slots_list_view(xs, p), before)
             let l1 = precedes(
-                slots_list_view(g.xs, int.wrapping_add(c0, 1)),
-                slots_list_view(g.p, at),
+                slots_list_view(xs, int.wrapping_add(c, 1)),
+                slots_list_view(xs, p),
                 before,
             )
             let l2 = precedes(
-                slots_list_view(g.xs, int.wrapping_add(c0, 2)),
-                slots_list_view(g.p, at),
+                slots_list_view(xs, int.wrapping_add(c, 2)),
+                slots_list_view(xs, p),
                 before,
             )
             let l3 = precedes(
-                slots_list_view(g.xs, int.wrapping_add(c0, 3)),
-                slots_list_view(g.p, at),
+                slots_list_view(xs, int.wrapping_add(c, 3)),
+                slots_list_view(xs, p),
                 before,
             )
-            partition_four(mut g, t, c0, l0, l1, l2, l3)
+            d = partition_four(xs, mut s, t, c, d, l0, l1, l2, l3)
+            c = int.wrapping_add(c, 4)
         }
-        while g.st.c < end {
-            let left = precedes(slots_list_view(g.xs, g.st.c), slots_list_view(g.p, at), before)
-            partition_one(mut g, t, left)
+        while c < end {
+            let left = precedes(slots_list_view(xs, c), slots_list_view(xs, p), before)
+            d = partition_step(xs, mut s, c, t, d, left)
+            c = int.wrapping_add(c, 1)
         }
     }
+    d
 }
 
-fn partition_step[T](mut g: Hole[T], c: u64, t: u64, d: u64, left: bool) -> u64 noalloc {
+fn partition_four[T](
+    xs: View[List[T]],
+    mut s: List[T],
+    t: u64,
+    c: u64,
+    d0: u64,
+    l0: bool,
+    l1: bool,
+    l2: bool,
+    l3: bool,
+) -> u64 noalloc {
+    let mut d = partition_step(xs, mut s, c, t, d0, l0)
+    d = partition_step(xs, mut s, int.wrapping_add(c, 1), t, d, l1)
+    d = partition_step(xs, mut s, int.wrapping_add(c, 2), t, d, l2)
+    partition_step(xs, mut s, int.wrapping_add(c, 3), t, d, l3)
+}
+
+// Left keys go to scratch up from 0, right keys down from t - c + d.
+fn partition_step[T](
+    xs: View[List[T]],
+    mut s: List[T],
+    c: u64,
+    t: u64,
+    d: u64,
+    left: bool,
+) -> u64 noalloc {
     let base: u64 = if left {
         0
     } else {
         int.wrapping_sub(t, c)
     }
-    slots_list_move(g.xs, c, g.s, int.wrapping_add(base, d), 1)
+    slots_list_copy(xs, c, mut s, int.wrapping_add(base, d), 1)
     int.wrapping_add(
         d,
         if left {
@@ -1816,31 +1919,6 @@ fn partition_step[T](mut g: Hole[T], c: u64, t: u64, d: u64, left: bool) -> u64 
             0u64
         },
     )
-}
-
-fn partition_four[T](
-    mut g: Hole[T],
-    t: u64,
-    c0: u64,
-    l0: bool,
-    l1: bool,
-    l2: bool,
-    l3: bool,
-) noalloc {
-    let mut d = g.st.d
-    d = partition_step(mut g, c0, t, d, l0)
-    d = partition_step(mut g, int.wrapping_add(c0, 1), t, d, l1)
-    d = partition_step(mut g, int.wrapping_add(c0, 2), t, d, l2)
-    d = partition_step(mut g, int.wrapping_add(c0, 3), t, d, l3)
-    g.st.d = d
-    g.st.c = int.wrapping_add(c0, 4)
-}
-
-// Left keys go to scratch up from 0, right keys down from t - st.c.
-fn partition_one[T](mut g: Hole[T], t: u64, left: bool) noalloc {
-    let d = partition_step(mut g, g.st.c, t, g.st.d, left)
-    g.st.d = d
-    g.st.c = int.wrapping_add(g.st.c, 1)
 }
 
 // The first i in [lo, mid] with xs[mid] before every key of xs[i..mid).
@@ -1900,81 +1978,13 @@ fn precedes[T](a: T, b: T, before: scoped fn(T, T) -> Order) -> bool {
     }
 }
 
-// The scratch slots an active operation holds, and the xs holes they return to:
-// op 1 (merge_up): scratch [a, b) to xs ending at c.
-// op 2 (merge_down and insertion): scratch [b, c) to xs from a.
-// op 3 (partition of b elements from a, scanned up to c, d of them left):
-// scratch [0, d) to xs [a, a + d), and the c - a - d right ones, which end at
-// b, to xs from a + d.
-// op 4 (bidirectional merge, e is the wrapping output base): scratch [a, b)
-// then [c, d) to xs from a + c + e.
-type Active {
-    op: u64,
-    a: u64,
-    b: u64,
-    c: u64,
-    d: u64,
-    e: u64
-}
-
-fn idle() -> Active noalloc {
-    Active(op: 0, a: 0, b: 0, c: 0, d: 0, e: 0)
-}
-
-// Scratch when `scratch`, else xs: a temporary, so no view of g outlives its statement.
-fn side[T](g: Hole[T], scratch: bool) -> View[List[T]] in g noalloc {
-    if scratch {
-        g.s
-    } else {
-        g.xs
-    }
-}
-
-scoped type Hole[T] {
-    xs: View[List[T]],
-    s: View[List[T]],
-    p: View[List[T]],
-    scratch_len: u64,
-    st: Active
-} drop(g) {
-    let st = g.st
-    if st.op == 1 {
-        let count = int.wrapping_sub(st.b, st.a)
-        if count != 0 {
-            slots_list_move(g.s, st.a, g.xs, int.wrapping_sub(st.c, count), count)
-        }
-    } else if st.op == 2 {
-        let count = int.wrapping_sub(st.c, st.b)
-        if count != 0 {
-            slots_list_move(g.s, st.b, g.xs, st.a, count)
-        }
-    } else if st.op == 3 {
-        if st.d != 0 {
-            slots_list_move(g.s, 0, g.xs, st.a, st.d)
-        }
-        let right = int.wrapping_sub(int.wrapping_sub(st.c, st.a), st.d)
-        if right != 0 {
-            let from = int.wrapping_sub(st.b, right)
-            slots_list_move(g.s, from, g.xs, int.wrapping_add(st.a, st.d), right)
-        }
-    } else if st.op == 4 {
-        let to = int.wrapping_add(int.wrapping_add(st.a, st.c), st.e)
-        let left = int.wrapping_sub(st.b, st.a)
-        if left != 0 {
-            slots_list_move(g.s, st.a, g.xs, to, left)
-        }
-        let right = int.wrapping_sub(st.d, st.c)
-        if right != 0 {
-            slots_list_move(g.s, st.c, g.xs, int.wrapping_add(to, left), right)
-        }
-    }
-}
-
-// These private aliases keep both headers fixed while Hole tracks liveness:
-// xs keeps its original length and capacity throughout.
+// Private kernels that keep both headers fixed: xs keeps its length and capacity,
+// scratch keeps len 0, and a copy into scratch leaves its source in xs.
 fn slots_list_view[T](xs: View[List[T]], i: u64) -> View[T] in xs noalloc
 
-fn slots_list_move[T](src: View[List[T]], i: u64, dst: View[List[T]], j: u64, n: u64) noalloc
+fn slots_list_copy[T](src: View[List[T]], i: u64, mut dst: List[T], j: u64, n: u64) noalloc
+
+fn slots_list_shift[T](mut xs: List[T], i: u64, j: u64, n: u64) noalloc
 
 // MEM-30's work charge for a loop in this module: `code` names a row of the
 // work table (hirsel-core-ids work_steps::code: 0 walk, 1 parse, 2 UTF-8,
