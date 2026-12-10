@@ -6055,6 +6055,8 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `a_projected_borrow_stored_into_a_mut_parameter_keeps_its_anchor/projected_kept`: lends through a native pointer result
 * `a_length_store_does_not_cover_a_dropped_element/dropped_then_raised`: tracks no place; refused by another check: f0: b1: i2: element place Pl { root: 0, steps: [(6, 0, 0), (9, 3, 0)], cut: false } is dead here
 * `a_length_store_does_not_cover_a_dropped_element/live_element`: tracks no place, so the analysis checks nothing
+* `a_core_instance_name_buys_no_element_trust/app@1/main/f`: tracks no place; refused by another check: f0: b1: i3: an element place dies while Pl { root: 0, steps: [(6, 0, 0), (9, 0, 0)], cut: false } is dead
+* `a_core_instance_name_buys_no_element_trust/core@1/list/f`: tracks no place; refused by another check: f0: b1: i3: an element place dies while Pl { root: 0, steps: [(6, 0, 0), (9, 0, 0)], cut: false } is dead
 * `a_raw_length_store_over_dropped_elements_is_refused/raised_over_dropped`: tracks no place; refused by another check: f0: b2: i1: an owning carrier's length or storage changes outside a proven closed length instruction
 * `a_pointer_to_a_popped_element_is_stale/walk_after_pop`: refused by a check the model does not have: b1: v6: a borrow used where its place may have died
 * `a_ranged_move_out_of_owning_elements_is_refused/ranged_move`: tracks no place; refused by another check: f0: b1: i2: a ranged move out of an owning carrier's elements leaves them dead

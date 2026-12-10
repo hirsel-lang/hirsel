@@ -106,8 +106,9 @@
 //!   step order a counted release resumes by, dynamic sequences and maps
 //!   included, are stated in `hirsel-core-layout` (`DropRecipe`, `map_entry`).
 //!
-//! **FORM v1c (slot kernels; header `core v1`):** `mark` and a core finalizer on an own row,
-//! below ("Slot kernels"). Nothing else changes, and no v1a or v1b row changes meaning.
+//! **FORM v1c (own-row finalizers and clone bodies; header `core v1`):** a
+//! finalizer or clone body on an own row, below ("Own-row finalizers and clone
+//! bodies"). Nothing else changes, and no v1a or v1b row changes meaning.
 //!
 //! **FORM v1d (growth, #93; header `core v1`):** `grow`, the one instruction that
 //! replaces a sequence carrier's owned storage, below ("Growth"). No earlier row
@@ -117,50 +118,18 @@
 //! Brands, `SlotOwner` and `uses` lists are not in FORM v1 at all: a pool handle
 //! is plain data checked at run time.
 //!
-//! # Slot kernels (FORM v1c)
+//! # Own-row finalizers and clone bodies (FORM v1c)
 //!
-//! core's collections that hold uninhabited slots (`Deque`, a heap's sift, a
-//! stable sort's merge) are core code over one private carrier, `Slots[T]`
-//! `{raw: List[T]}`, whose `List` length word is the count of live slots. Three
-//! rows exist only for them; well-formedness refuses each outside a function
-//! that is an instance of a core@1 definition.
-//! - **`mark a, vN, live|empty : t`** says the `vN` (u64) consecutive slots from
-//!   `a`, each a place of `t` at its size's stride, now hold a value (`live`, after
-//!   a put) or none (`empty`, after a take). A move of a run of `n` slots between
-//!   two blocks is one `copy` of `n` times the size, with its source marked
-//!   `empty` and its destination `live`, `n` slots each (FORM #90); a move within
-//!   one block is one slot (a `copy`'s two ranges are the same or disjoint). It
-//!   has no run-time effect: engines emit nothing for it, so a body's code is the
-//!   same with its marks removed. The evaluator keeps it as a
-//!   liveness shadow and stops the run on a take (`empty`) of a slot marked empty,
-//!   a put (`live`) over a slot marked live, a `read` of, or `copy` from, bytes of
-//!   a slot marked empty, and a `free` (or cleanup's free) of a block with a slot
-//!   marked live. A `drop` of a marked slot, and `List` cleanup of one, is a take
-//!   too: the slot must be marked live and is then marked empty, so cleanup that
-//!   reaches a slot a kernel emptied stops the run. A slot never marked may be
-//!   either (storage a `List` hands over is all live and unmarked; a new block
-//!   needs no registration). A zero-size slot has no storage to identify it and is
-//!   not shadowed.
-//! - **`unmark a, vN, live|empty : t`** is the inverse: the slots leave the shadow
-//!   and are ordinary storage again, in the state the kernel names. A kernel that hands
-//!   its storage back as an ordinary `List` (a sort's scratch returned to its
-//!   owner) unmarks each slot it marked, `live` over the prefix `0..len` and
-//!   `empty` past it, so later `List` operations see plain storage. The evaluator
-//!   stops the run on `unmark live` of a slot marked empty (a hole handed back as
-//!   a value) and `unmark empty` of one marked live (a value left behind); a slot
-//!   never marked passes. Engines emit nothing for it, as for `mark`.
-//! - **Writes behind a view.** A core@1 slot kernel may move elements in and out of
-//!   the storage behind a `View[List[T]]` of a list its function holds by a `mut`
-//!   loan (`sort_stable` holds `xs` so; its guard keeps the view). The view
-//!   freezes the header, not that storage, so no engine may emit a deep-storage
-//!   immutability fact for a `View` (readonly or invariant loads of the elements
-//!   behind it); a loan's own facts cover only the place passed.
+//! An own row may name a finalizer and a clone body. Both are ordinary checked
+//! bodies: no rule reads which package an instance claims, so core's code is held
+//! to the same rules as any other module's (a `Deque`'s slots are `Option`
+//! elements of an owning `List`). The element ledger holds owning `seq` storage
+//! only: `map` entries and owning `columns` rows stay outside it, and their
+//! liveness is still the publisher's proviso.
 //! - **A finalizer on an own row** (`type tN = own "Deque[T]" drop fM { .. }`,
 //!   `DropRecipe::finalizer`) is called with the value's address, as `(ptr) ->
 //!   ()`, before its fields are cleaned (FAIL-8), under the current limit with no
-//!   grant and no cause cell. It only moves slots, to restore its fields' own
-//!   invariant (a `Deque` moves its live slots into the prefix `0..len` of its
-//!   `List`, front first), and cannot fail: wf refuses a finalizer body from which
+//!   grant and no cause cell. It cannot fail: wf refuses a finalizer body from which
 //!   a failure is reachable ([`failure::Failures`]: a fallible instruction, `raise`
 //!   or `propagate`, an indirect call, a failing runtime call, or a call of such a
 //!   function or of one whose body the module does not hold). Arithmetic its
@@ -763,8 +732,8 @@
 //! than the old block's charge, or a block that cannot hold the elements.
 //!
 //! `grow` covers the "new block, move the run `0..len`, free the old" kernel of a
-//! `List` reserve. A map rehash moves entries to new slots, and a deque's grow
-//! rotates two runs, so they keep `alloc .. like` with `copy`/`slots_move`.
+//! `List` reserve. A map rehash moves entries to new slots, so it keeps
+//! `alloc .. like` with `copy`.
 //!
 //! # Cleanup classes (FORM #84, #89)
 //!
@@ -1067,8 +1036,7 @@
 //!   of one place may be passed together.
 //! - A buffer is storage reached through a carrier's data pointer by `index` or `byte`.
 //!   Moves transfer buffers between carriers, so they share `Buffers` unless the body
-//!   seals or views their carrier ([`roles`]). A view gives its buffer `ViewBuffers`,
-//!   except in a core slot kernel that marks elements as live or empty.
+//!   seals or views their carrier ([`roles`]). A view gives its buffer `ViewBuffers`.
 //! - `Buffer(root)`: the buffers of a **sealed** `mut` or `take` parameter, whose
 //!   buffer never changes hands within the body. Every address that reaches the
 //!   carrier is a carrier-role word access, a `pointer` of one, or a `view` lend

@@ -112,8 +112,8 @@ const SAMPLES: &[(&str, &str)] = &[
         include_str!("../../hirsel-core-ir/samples/scalar-rows.core"),
     ),
     (
-        "kernel",
-        include_str!("../../hirsel-core-ir/samples/kernel.core"),
+        "finalizer",
+        include_str!("../../hirsel-core-ir/samples/finalizer.core"),
     ),
     (
         "isolate",

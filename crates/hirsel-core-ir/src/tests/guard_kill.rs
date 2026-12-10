@@ -19,7 +19,7 @@ const CORPUS: &[fn()] = &[
     shared_slots::sharing_preserves_conditional_initialization,
     well_formedness_rejects_producer_mistakes,
     instance_identity_separates_closures_and_dictionaries,
-    only_core_finalizes_own_rows,
+    an_own_rows_finalizer_may_not_fail,
     residue_joins_private_inputs_and_keeps_open_entries_unrestricted,
     wf_pointer_root_refuses_cycles_and_charges_depth_budget,
     injected_native_entry_failure_reaches_direct_callers,

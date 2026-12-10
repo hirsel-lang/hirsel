@@ -237,7 +237,7 @@ fn shared_cleanup_runs_the_native_memory_corpus() {
     for source in [
         include_str!("../../../hirsel-core-ir/samples/cleanup.core"),
         include_str!("../../../hirsel-core-ir/samples/counted.core"),
-        include_str!("../../../hirsel-core-ir/samples/kernel.core"),
+        include_str!("../../../hirsel-core-ir/samples/finalizer.core"),
     ] {
         let module = text::parse(source).unwrap();
         for llvm in [false, true] {

@@ -674,10 +674,10 @@ pub struct Shape {
     /// How a signature carries a value of this row (see [`Carried`]).
     pub carried: Carried,
     pub body: Body,
-    /// A resource's finalizer (FAIL-11), or a core slot kernel's on an own row
-    /// (FORM v1c), called with the value's address before its fields are cleaned.
+    /// A resource's finalizer (FAIL-11), or an own row's (FORM v1c), called with the
+    /// value's address before its fields are cleaned.
     pub finalizer: Option<FuncRef>,
-    /// A core own row's declared clone body (MEM-17, `clone[..](x: T) { .. }`), the
+    /// An own row's declared clone body (MEM-17, `clone[..](x: T) { .. }`), the
     /// finalizer's counterpart: `(ptr from, ptr to) -> (u64 requested, u64 available)`.
     /// The derived clone of any value holding this row calls it, after the byte copy,
     /// instead of walking the row's fields; it writes the copy to `to` and returns

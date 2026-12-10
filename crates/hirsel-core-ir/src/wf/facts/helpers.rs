@@ -51,7 +51,9 @@ pub(super) struct AddrStorage {
 }
 
 /// Whether the carrier `form` (`seq E`) owns its elements: cleaning its storage drops
-/// them (§2.7). Map storage keeps the core kernels' own discipline (G1). An owning
+/// them (§2.7). Map entries are not held: their liveness is the `map_entry` recipe's
+/// state word, which no rule checks, so the publisher proviso still covers them until
+/// they become a checked variant (G1). An owning
 /// `columns R` keeps the `len..cap` bounds until it has per-column closed length
 /// instructions (C6): its push still writes each column at `len` before raising it.
 pub(super) fn owning_carrier(m: &Module, recipes: &[RecipeRow], form: &FieldTy) -> bool {
@@ -67,7 +69,6 @@ pub(super) fn compute_addr_storage(
     exact_pl: &[Pl],
     init_consts: &[Option<u64>],
     recipes: &[RecipeRow],
-    kernel: bool,
     scratch: &Debit<'_>,
 ) -> Result<Vec<AddrStorage>, Error> {
     let mut addr_storage: Vec<AddrStorage> = Vec::new();
@@ -90,13 +91,10 @@ pub(super) fn compute_addr_storage(
         }
     }
     let mut owning_rows: std::collections::HashMap<FieldTy, bool> = Default::default();
-    // A core@1 slot kernel keeps live elements outside `0..len` (`Slots`, G1): it is
-    // held to the plain-carrier rules until slice 7 deletes the `core_fn` privileges.
     let mut owning = |form: &FieldTy| {
-        !kernel
-            && *owning_rows
-                .entry(form.clone())
-                .or_insert_with(|| owning_carrier(m, recipes, form))
+        *owning_rows
+            .entry(form.clone())
+            .or_insert_with(|| owning_carrier(m, recipes, form))
     };
     for i in 0..b.addresses.len() {
         scratch.check()?;

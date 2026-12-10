@@ -5,9 +5,7 @@
 //! one buffer. Nothing writes them during the call (OWN-10 freezes a viewed list's
 //! elements, OWN-9 keeps every `mut` argument off them), and another role may reach
 //! them only to read. The evaluator stops a run that writes one, or that reads one
-//! where another role wrote. Core slot kernels can move elements behind a fixed
-//! header under an enclosing mutable loan. A core@1 instance's view buffers
-//! get no role.
+//! where another role wrote. No body, core's included, is exempt.
 //!
 //! The alias claims stop at storage that values only refer to, which two arguments
 //! can share: `Rc` and `Arc` payloads, region and compact storage, maps, queues and
@@ -376,13 +374,6 @@ impl Facts {
                 Some(Param::Address { loan: Loan::View, .. })
             ))
         };
-        // A core slot kernel moves elements behind a fixed header. Its view of that
-        // header can alias storage it fills, including through another view, so
-        // no core@1 instance claims a role for its view buffers.
-        let slot_kernel = m
-            .instances
-            .get(m.functions[f.index()].instance.index())
-            .is_some_and(|k| k.definition.package_is("core", "1"));
         // A slot a `lend` copy fills reaches its source's buffer, so its buffer
         // takes the source's role; a slot lent from two sources, or from part of
         // a carrier, claims none.
@@ -425,7 +416,6 @@ impl Facts {
                 })
                 .and_then(|l| match l {
                     Loc::Carrier(root, _) if viewed(root) => None,
-                    Loc::Buffer(root) if slot_kernel && viewed(root) => None,
                     l => Some(l),
                 })
                 .map(|l| match l {

@@ -514,12 +514,11 @@ pub(super) fn check(
     ats: &[Walked],
     roots: &Roots,
     recipes: &[RecipeRow],
-    kernel: bool,
     budget: &Debit<'_>,
 ) -> Result<Ledger, Error> {
     let scratch = budget.scratch();
     scratch.check()?;
-    let analysis = Analysis::new(m, sig, b, ats, roots, recipes, kernel, &scratch)?;
+    let analysis = Analysis::new(m, sig, b, ats, roots, recipes, &scratch)?;
     let entry = solve_entry_states(&analysis, b, &scratch)?;
     let mut ledger = Ledger::default();
     for (a, acc) in analysis.addr_storage.iter().enumerate() {
@@ -572,10 +571,8 @@ pub(super) fn check(
 
 /// Standalone `wf::facts` check for one body (used by `residue::planner` so
 /// specialization never drops a proof or lowers `Element` beyond `wf::facts`).
-/// `f` is the function whose body `b` is (its `core_fn` privilege).
 pub(crate) fn check_body_facts(
     m: &Module,
-    f: u32,
     sig: &Signature,
     b: &Body,
     recipes: &[RecipeRow],
@@ -587,18 +584,9 @@ pub(crate) fn check_body_facts(
     let budget = crate::decode::DecodeBudget::built();
     let debit = budget.debit();
     let roots = Roots::new(b, &ats, &debit).map_err(|e| format!("{e:?}"))?;
-    check(
-        m,
-        sig,
-        b,
-        &ats,
-        &roots,
-        recipes,
-        super::core_fn(m, f),
-        &debit,
-    )
-    .map(drop)
-    .map_err(|e| format!("{e:?}"))
+    check(m, sig, b, &ats, &roots, recipes, &debit)
+        .map(drop)
+        .map_err(|e| format!("{e:?}"))
 }
 
 /// Inline-array `Step::Element` addresses in `b` whose final element index is
@@ -638,7 +626,7 @@ pub(crate) fn proven_element_addresses(
         return BTreeSet::new();
     };
     let scratch = debit.scratch();
-    let Ok(analysis) = Analysis::new(m, sig, b, &ats, &roots, recipes, false, &scratch) else {
+    let Ok(analysis) = Analysis::new(m, sig, b, &ats, &roots, recipes, &scratch) else {
         return BTreeSet::new();
     };
     let Ok(entry) = solve_entry_states(&analysis, b, &scratch) else {

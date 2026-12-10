@@ -60,10 +60,10 @@ fn mixed_float_and_large_returns_through_indirect_calls() {
 }
 
 #[test]
-fn kernel_finalizers() {
-    // This sample's hand-built ring assumes its buffer allocation succeeds.
+fn own_row_finalizers() {
+    // This sample's hand-built Lifo assumes its buffer allocation succeeds.
     // Keep the existing ordinary-case oracle; refusal-safe samples are above.
-    let source = include_str!("../../hirsel-core-ir/samples/kernel.core");
+    let source = include_str!("../../hirsel-core-ir/samples/finalizer.core");
     let module = text::parse(source).unwrap();
     for optimize in [false, true] {
         execute(&module, &sample_runs(&module, source), optimize);

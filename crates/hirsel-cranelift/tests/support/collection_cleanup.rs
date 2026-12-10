@@ -3,15 +3,15 @@ mod collection_cleanup {
 
     #[test]
     fn collection_cleanup_runs_the_row_finalizer_before_its_fields() {
-        let kernel = include_str!("../../../hirsel-core-ir/samples/kernel.core");
-        let source = kernel
+        let sample = include_str!("../../../hirsel-core-ir/samples/finalizer.core");
+        let source = sample
             .replace(
                 "sig g0 =",
                 "type t10 = own \"Rows\" { rows: seq t7 }\nsig g0 =",
             )
             .replace(
                 "fn f0 =",
-                "inst n11 = samples@0/kernel/drop_rows [] []\nfn f0 =",
+                "inst n11 = samples@0/finalizer/drop_rows [] []\nfn f0 =",
             )
             + r#"
 fn f11 = n11 g3 {

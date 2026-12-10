@@ -67,7 +67,7 @@ const SAMPLES: &[(&str, &str)] = &[
     ("providers", include_str!("../samples/providers.core")),
     ("stable-keys", include_str!("../samples/stable-keys.core")),
     ("scalar-rows", include_str!("../samples/scalar-rows.core")),
-    ("kernel", include_str!("../samples/kernel.core")),
+    ("finalizer", include_str!("../samples/finalizer.core")),
     ("isolate", include_str!("../samples/isolate.core")),
     ("log", include_str!("../samples/log.core")),
     ("steps", include_str!("../samples/steps.core")),
@@ -813,41 +813,29 @@ fn coreir_data_crates_depend_only_on_neutral_crates() {
     }
 }
 
-/// Bug: a producer other than core's kernels gives an own row a finalizer, so a
-/// user type gets cleanup that bypasses its recipe.
+/// Bug: an own row's finalizer runs where nothing can resume a failure, so it may
+/// not fail itself (its step count checked) or through what it calls (reverse).
 #[test]
-fn only_core_finalizes_own_rows() {
-    let kernel = include_str!("../samples/kernel.core");
-    let m = load("kernel", kernel);
-    wf::module(&m).expect("core's kernels are well formed");
+fn an_own_rows_finalizer_may_not_fail() {
+    let sample = include_str!("../samples/finalizer.core");
+    let m = load("finalizer", sample);
+    wf::module(&m).expect("the sample's finalizers are well formed");
     for (edits, why) in [
         (
-            &[(
-                "inst n1 = core@1/deque/Deque.drop",
-                "inst n1 = samples@0/deque/Deque.drop",
-            )][..],
-            "only core declares a finalizer",
-        ),
-        // An own row's finalizer runs where nothing can resume a failure, so it may
-        // not fail itself (its step count checked) or through what it calls (reverse).
-        (
-            &[(
-                "v20: u64 = wrapping_add v15, v19",
-                "v20: u64 = add v15, v19",
-            )][..],
+            &[("v8: u64 = wrapping_sub v5, v2", "v8: u64 = sub v5, v2")][..],
             "an own row's finalizer may fail",
         ),
         (
-            &[("v6: u64 = wrapping_add v3, v5", "v6: u64 = add v3, v5")][..],
+            &[("v5: u64 = wrapping_sub v2, v4", "v5: u64 = sub v2, v4")][..],
             "an own row's finalizer may fail",
         ),
     ] {
-        let mut text = kernel.to_string();
+        let mut text = sample.to_string();
         for (from, to) in edits {
             assert!(text.contains(from));
             text = text.replace(from, to);
         }
-        let err = wf::module(&load("kernel", &text)).expect_err(why);
+        let err = wf::module(&load("finalizer", &text)).expect_err(why);
         assert!(err.contains(why), "expected `{why}`, got `{err}`");
     }
 }

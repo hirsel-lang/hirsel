@@ -48,7 +48,6 @@ impl<'a> Analysis<'a> {
         ats: &'a [Walked],
         roots: &Roots,
         recipes: &'a [RecipeRow],
-        kernel: bool,
         scratch: &Debit<'_>,
     ) -> Result<Self, Error> {
         let mut init_consts = Vec::new();
@@ -305,7 +304,7 @@ impl<'a> Analysis<'a> {
             exact_pl.push(build_pl(m, b, ats, roots, a, Some(&init_consts)));
         }
         let addr_storage =
-            compute_addr_storage(m, b, ats, &exact_pl, &init_consts, recipes, kernel, scratch)?;
+            compute_addr_storage(m, b, ats, &exact_pl, &init_consts, recipes, scratch)?;
 
         // Compute entry address-parameter roots (including `dest`).
         let mut addr_param_roots = BTreeSet::new();

@@ -70,6 +70,41 @@ b2:
     assert_eq!(refusal("live_element", &body("")), Ok(()));
 }
 
+/// Bug: wf trusted every body whose instance names `core@1` as a slot kernel and held
+/// its owning carriers to the plain rules, so any producer that named its function
+/// a core instance could drop one element twice. No instance name buys trust (G1).
+#[test]
+pub(super) fn a_core_instance_name_buys_no_element_trust() {
+    for inst in ["app@1/main/f", "core@1/list/f"] {
+        let text = BOXES.replace("app@1/main/f", inst)
+            + "sig g0 = (&mut t2) -> ()
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v2 : t1
+b0(v0: ptr(place t2)):
+  address a0
+  v1: u64 = read a0
+  v2: u64 = const 0
+  v3: bool = lt v2, v1
+  branch v3, b1, b2
+b1:
+  address a1
+  drop a1 t1
+  address a1
+  drop a1 t1
+  return
+b2:
+  return
+}
+";
+        assert_eq!(
+            refusal(inst, &text),
+            Err((RefusalKind::ElementHole, Some(1))),
+            "{inst}"
+        );
+    }
+}
+
 /// Bug (b): the length is cut to 0, which drops every element, then stored back up
 /// to 5 within the capacity; element 0 is then a dropped `Text`.
 #[test]

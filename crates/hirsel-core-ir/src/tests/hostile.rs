@@ -30,7 +30,7 @@ const CALLS: &str = include_str!("../../samples/calls.core");
 const CLOSURE: &str = include_str!("../../samples/closure-chain.core");
 const COMPARE: &str = include_str!("../../samples/compare-convert.core");
 const COUNTED: &str = include_str!("../../samples/counted.core");
-const KERNEL: &str = include_str!("../../samples/kernel.core");
+const KERNEL: &str = include_str!("../../samples/finalizer.core");
 const SEQUENCES: &str = include_str!("../../samples/sequences.core");
 const SLOTS: &str = include_str!("../../samples/slots.core");
 const STEPS: &str = include_str!("../../samples/steps.core");
@@ -672,23 +672,19 @@ const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
         KERNEL,
         |m| row(m, 3).clone = Some(FuncRef(1)),
     ),
-    (
-        "t0: only core declares a clone body, on an own row",
-        KERNEL,
-        |m| {
-            let arg = |loan| Param::Address {
-                place: PlaceTy::Declared(TypeId(0)),
-                loan,
-            };
-            let mut g = m.signatures[3].clone();
-            g.params = vec![arg(Loan::View), arg(Loan::Mut)];
-            m.signatures.push(g);
-            let mut f = m.functions[0].clone();
-            (f.body, f.signature) = (None, SigId(m.signatures.len() as u32 - 1));
-            m.functions.push(f);
-            row(m, 0).clone = Some(FuncRef(m.functions.len() as u32 - 1));
-        },
-    ),
+    ("t0: a clone body sits on an own row", KERNEL, |m| {
+        let arg = |loan| Param::Address {
+            place: PlaceTy::Declared(TypeId(0)),
+            loan,
+        };
+        let mut g = m.signatures[3].clone();
+        g.params = vec![arg(Loan::View), arg(Loan::Mut)];
+        m.signatures.push(g);
+        let mut f = m.functions[0].clone();
+        (f.body, f.signature) = (None, SigId(m.signatures.len() as u32 - 1));
+        m.functions.push(f);
+        row(m, 0).clone = Some(FuncRef(m.functions.len() as u32 - 1));
+    }),
     (
         "t3: codec maker must return its codec and take no arguments",
         KERNEL,

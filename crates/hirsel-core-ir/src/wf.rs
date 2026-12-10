@@ -139,13 +139,9 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
                 }
             })
             .map_err(Error::Invalid)?;
-            // An own row's finalizer is a core slot kernel's (crate docs, "Slot kernels").
-            need(
-                t.repr == hirsel_core_layout::Repr::Resource || core_fn(m, f.0),
-                || format!("t{i}: only core declares a finalizer on a row that is not a resource"),
-            )
-            .map_err(Error::Invalid)?;
-            // It only moves slots, so nothing in it, or in what it calls, can fail. A
+            // A finalizer on a row that is not a resource is an ordinary checked body: the
+            // element ledger holds what it drops, whichever module defines it. Nothing in
+            // it, or in what it calls, can fail. A
             // module that only names the row checks nothing here: the module holding the
             // finalizer's body does.
             if t.repr != hirsel_core_layout::Repr::Resource
@@ -170,7 +166,7 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
             }
         }
         if let Some(f) = t.clone {
-            // A core own row's clone body: (from, to) -> (); a refusal raises.
+            // An own row's clone body: (from, to) -> (); a refusal raises.
             let place = PlaceTy::Declared(TypeId(i as u32));
             let [from, to] = [Loan::View, Loan::Mut].map(|loan| Param::Address { place, loan });
             let sig_ok = signatures::unit_params(m, f.0) == Some(&[from, to][..]);
@@ -178,10 +174,9 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
                 format!("t{i}: clone body signature does not match (&view t{i}, &mut t{i}) -> ()")
             })
             .map_err(Error::Invalid)?;
-            need(
-                t.repr == hirsel_core_layout::Repr::Own && core_fn(m, f.0),
-                || format!("t{i}: only core declares a clone body, on an own row"),
-            )
+            need(t.repr == hirsel_core_layout::Repr::Own, || {
+                format!("t{i}: a clone body sits on an own row")
+            })
             .map_err(Error::Invalid)?;
         }
         for f in [t.codec, t.key_codec].into_iter().flatten() {
@@ -235,7 +230,6 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
                 m,
                 &m.signatures[f.signature.index()],
                 b,
-                core_fn(m, i as u32),
                 &mut layouts,
                 &scratch,
             )
@@ -267,14 +261,6 @@ fn structural(m: &Module, budget: &Debit<'_>, specialized: bool) -> Result<(), E
         }
     }
     Ok(())
-}
-
-/// Whether function `f` is an instance of a core@1 definition.
-pub(crate) fn core_fn(m: &Module, f: u32) -> bool {
-    m.functions
-        .get(f as usize)
-        .and_then(|f| m.instances.get(f.instance.index()))
-        .is_some_and(|k| k.definition.package_is("core", "1"))
 }
 
 struct Ctx<'a> {
@@ -448,15 +434,13 @@ pub fn body_with_budget(
 ) -> Result<(), Error> {
     let layout_scratch = budget.scratch();
     let mut layouts = own_names::Layouts::new(m, &layout_scratch);
-    body_with_layouts(m, sig, b, false, &mut layouts, budget)
+    body_with_layouts(m, sig, b, &mut layouts, budget)
 }
 
-/// `kernel`: `b` is a core@1 instance's body (`core_fn`).
 fn body_with_layouts(
     m: &Module,
     sig: &Signature,
     b: &Body,
-    kernel: bool,
     layouts: &mut own_names::Layouts<'_, '_>,
     budget: &Debit<'_>,
 ) -> Result<(), Error> {
@@ -728,7 +712,7 @@ fn body_with_layouts(
     available::check(b, budget)?;
     frame::obligations(m, b, budget)?;
     written::check(m, b, budget)?;
-    let ledger = facts::check(m, sig, b, &ats, &roots, layouts.recipes()?, kernel, budget)?;
+    let ledger = facts::check(m, sig, b, &ats, &roots, layouts.recipes()?, budget)?;
     own_flow::check(m, sig, b, &ats, layouts, budget)?;
     ledger::check(b, &ledger, budget)?;
     own_flow::ended(b, &m.signatures, budget)
@@ -745,7 +729,7 @@ pub(crate) fn ledger_of(
     budget: &Debit<'_>,
 ) -> Result<facts::Ledger, Error> {
     let roots = roots::Roots::new(b, ats, &budget.scratch())?;
-    facts::check(m, sig, b, ats, &roots, layouts.recipes()?, false, budget)
+    facts::check(m, sig, b, ats, &roots, layouts.recipes()?, budget)
 }
 
 /// Whether block `bi` opens with `rt.isolate_catch`: a handler (crate docs,

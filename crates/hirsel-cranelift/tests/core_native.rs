@@ -371,12 +371,12 @@ fn every_whole_v1a_sample_matches_evaluator() {
     }
 }
 
-/// Bug: Cranelift skips an own row's core finalizer (FORM v1c) in ordinary or
-/// counted cleanup, or brackets it with a resource's grant switch, so a Deque drops
-/// the wrong slots or leaks.
+/// Bug: Cranelift skips an own row's finalizer (FORM v1c) in ordinary or counted
+/// cleanup, or brackets it with a resource's grant switch, so a Lifo drops its items
+/// in push order or leaks.
 #[test]
-fn slot_kernels_match_evaluator() {
-    let source = include_str!("../../hirsel-core-ir/samples/kernel.core");
+fn own_row_finalizers_match_evaluator() {
+    let source = include_str!("../../hirsel-core-ir/samples/finalizer.core");
     let module = text::parse(source).unwrap();
     for optimize in [false, true] {
         execute(&module, &sample_runs(&module, source), optimize);

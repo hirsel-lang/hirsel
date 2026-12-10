@@ -129,6 +129,11 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
     ),
     (
         "own_ledger",
+        "a_core_instance_name_buys_no_element_trust",
+        own_ledger::a_core_instance_name_buys_no_element_trust,
+    ),
+    (
+        "own_ledger",
         "a_raw_length_store_over_dropped_elements_is_refused",
         own_ledger::a_raw_length_store_over_dropped_elements_is_refused,
     ),

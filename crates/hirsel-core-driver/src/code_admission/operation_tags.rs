@@ -340,8 +340,8 @@ fn every_admitted_tag_lowers_in_both_engines() {
             include_str!("../../../hirsel-core-ir/samples/receiver-chain.core"),
         ),
         (
-            "kernel",
-            include_str!("../../../hirsel-core-ir/samples/kernel.core"),
+            "finalizer",
+            include_str!("../../../hirsel-core-ir/samples/finalizer.core"),
         ),
         (
             "budget",
