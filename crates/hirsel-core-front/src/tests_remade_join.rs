@@ -201,6 +201,43 @@ fn run(take source: String, take arg: String) -> u64 {
     lower_and_check(source);
 }
 
+/// Bug (sentinel 18944b78, `std@1/prop/filter$closure0`: `parameter 0.1.1 is used
+/// where it may be dropped`): a call views its callee, but a whole-slot `own fn`
+/// callee (a closure's capture, or an owned local) was moved out into a temporary
+/// before each call, so the loop's next pass called a moved place. Both are called
+/// in place, any number of times, and each is dropped once by its owner.
+#[test]
+fn own_fn_capture_and_local_called_in_a_loop_pass_wf_and_residue() {
+    let source = r#"
+fn counter(take pred: own fn(u64) -> bool) -> own fn(u64) -> u64 {
+    fn(n: u64) -> u64 {
+        let mut hits: u64 = 0
+        let mut i: u64 = 0
+        loop {
+            if i == n {
+                break hits
+            }
+            if pred(i) {
+                hits += 1
+            }
+            i += 1
+        }
+    }
+}
+
+fn run(take tag: String) -> u64 {
+    let even: own fn(u64) -> bool = fn(x: u64) -> bool {
+        x % 2 == 0 && string.byte_len(tag) > 0
+    }
+    let first = if even(2) { 1u64 } else { 0u64 }
+    let second = if even(3) { 1u64 } else { 0u64 }
+    let count = counter(take even)
+    count(4) + count(6) + first + second
+}
+"#;
+    lower_and_check(source);
+}
+
 /// Bug (Runtime 9508, `store@1/txn/visit_materialized_edit`, `specialize_unit input:
 /// f0: b14: v66`): a tuple field's destination pointer was taken before its operand
 /// ran. `view chunk.stored` views the `Arc` in a temporary first, and wf reads the

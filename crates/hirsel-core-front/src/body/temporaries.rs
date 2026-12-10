@@ -413,14 +413,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.copy_lent(to, from, id, n);
         self.snapshot_of(from, to, n)
     }
-    /// The value of a callee place, which the call views. An owning field of an owned
-    /// local is called in place: copied out, it would move out of the local, which
-    /// cleanup then drops whole (OWN-14 moves only whole slots).
+    /// The value of a callee place, which the call views. An owning callee held in
+    /// storage is called in place, whether a field of an owned local or a whole slot
+    /// (a local, or a closure's capture). Copied out, it would move: a field out of a
+    /// local that cleanup then drops whole (OWN-14 moves only whole slots), a slot
+    /// out of itself, so a second call (a loop's next pass) would use it moved.
     pub(super) fn callee_place(&mut self, at: At, n: NodeId) -> Option<ValueId> {
-        let owning_part = at.place.len > 0
+        let stored =
+            at.place.len > 0 || matches!(self.var(at.place.slot).binding, Binding::Slot(_));
+        let owning = stored
             && !self.is_view(at.ty)
             && matches!(self.rep(at.ty), Ok(Rep::Place(id)) if self.e.needs_drop(id));
-        if owning_part {
+        if owning {
             self.place_ptr(at, n)
         } else {
             self.emit_place(at, n)
