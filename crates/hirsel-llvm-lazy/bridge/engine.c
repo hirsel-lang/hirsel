@@ -565,9 +565,11 @@ static void emit_program(const HirselLlvmUnit *units, size_t count,
     int partition = hirsel_llvm_release_partition(module);
     if (export_count) {
         for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
-            // A partition declares the bodies it calls in the others hidden;
-            // an exported one keeps the default visibility it is defined with.
-            int declared = partition && LLVMIsDeclaration(f) &&
+            // A partition declares the bodies it calls in the others hidden,
+            // and lowers those it imports for its inliner hidden too; an
+            // exported one keeps the default visibility it is defined with.
+            int declared = partition && (LLVMIsDeclaration(f) ||
+                LLVMGetLinkage(f) == LLVMAvailableExternallyLinkage) &&
                 LLVMGetVisibility(f) == LLVMHiddenVisibility;
             if (!declared && !public_body(f)) continue;
             size_t len;

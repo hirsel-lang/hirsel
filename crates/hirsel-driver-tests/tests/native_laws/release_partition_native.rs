@@ -40,7 +40,9 @@ fn release_parts() -> String {
 /// partitions alone, and links as the cold build does: catches a key of the
 /// whole unit's tables or numbering, under which any body added anywhere,
 /// or a second Place's bodies beside the same library's, re-lowers every
-/// partition.
+/// partition. An edit to a call-free helper (`twice`) that `pong`'s partition
+/// imports from its own (exit 34) links as the cold build does: catches a
+/// key without the imported bodies, which reuses `pong` with the old helper.
 #[test]
 #[ignore = "explicit native integration target"]
 fn release_partitions_edit_is_the_cold_build() {
@@ -102,6 +104,22 @@ fn release_partitions_edit_is_the_cold_build() {
         &record_check(&added, &core, dir.path(), "added-fresh"),
         &apart("added-fresh"),
     );
+    // `pong` calls a call-free helper another partition defines and imports
+    // its body for the inliner: 2 * 2 + 4 = 8 as before, then 2 * 3 + 4 = 10.
+    let helper = program
+        .replace("width(\"ab\") * 2u64", "twice(width(\"ab\"))")
+        .replace("fn ping(", "fn twice(x: u64) -> u64 { x * 2u64 }\nfn ping(");
+    let helped = helper.replace("{ x * 2u64 }", "{ x * 3u64 }");
+    let (_, _, helper_status) =
+        reach_build(&record_check(&helper, &core, dir.path(), "store"), &options);
+    super::release::RELEASE_LOWERED.set(0);
+    let (_, helped_bytes, helped_status) =
+        reach_build(&record_check(&helped, &core, dir.path(), "store"), &options);
+    let helped_lowered = super::release::RELEASE_LOWERED.get();
+    let (_, helped_fresh, helped_fresh_status) = reach_build(
+        &record_check(&helped, &core, dir.path(), "helped-fresh"),
+        &apart("helped-fresh"),
+    );
     super::release::RELEASE_JOBS.set(Some(1));
     let (_, serial_bytes, serial_status) = reach_build(
         &record_check(&program, &core, dir.path(), "serial"),
@@ -154,6 +172,18 @@ fn release_partitions_edit_is_the_cold_build() {
     assert!(
         abi_bytes == abi_fresh,
         "the edited ABI links like the cold build"
+    );
+    assert_eq!(
+        (helper_status, helped_status, helped_fresh_status),
+        (Some(32), Some(34), Some(34))
+    );
+    assert!(
+        helped_bytes == helped_fresh,
+        "an edit to a helper another partition inlines is the cold build"
+    );
+    assert_eq!(
+        helped_lowered, 2,
+        "the edited helper and the partition that imports it lower"
     );
     assert_eq!((added_status, added_fresh_status), (Some(32), Some(32)));
     assert_eq!(

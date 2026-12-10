@@ -43,6 +43,9 @@ pub(super) struct Analyses {
     /// partition may no longer hold.
     pub(super) descriptors: Descriptors,
     no_jump_tables: bool,
+    /// The bodies a release partition lowers only for its always-inliner:
+    /// another partition defines each ([`Projection`](project::Projection)).
+    pub(super) imported: Vec<bool>,
 }
 
 impl Analyses {
@@ -144,6 +147,7 @@ impl Analyses {
                 .then(|| hirsel_core_ir::roles::Facts::new(module)),
             descriptors,
             no_jump_tables: provided.no_jump_tables,
+            imported: Vec::new(),
         }
     }
 
@@ -198,6 +202,17 @@ impl Analyses {
             release_sites: None,
             direct: BTreeSet::new(),
             inline_steps: Default::default(),
+        }
+    }
+
+    /// The linkage of body `function`'s definition: `own` behind a public
+    /// wrapper (`private`), else defined by its code identity, unless another
+    /// partition defines it and this one lowers it for its inliner alone.
+    pub(super) fn body_linkage(&self, function: usize, private: bool, own: Linkage) -> Linkage {
+        match (self.imported.get(function), private) {
+            (Some(true), _) => Linkage::AvailableExternally,
+            (_, true) => own,
+            (_, false) => Linkage::WeakOdr,
         }
     }
 

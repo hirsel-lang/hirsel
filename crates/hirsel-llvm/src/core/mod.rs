@@ -781,7 +781,7 @@ fn emit_prepared(
             };
             let body_name = format!("{body_base}{suffix}");
             let attrs = FnAttrs {
-                linkage: if private { own } else { Linkage::WeakOdr },
+                linkage: analyses.body_linkage(i, private, own),
                 level,
                 subprogram: function_debug.map(|d| d.scope),
                 ..body_attrs.clone()

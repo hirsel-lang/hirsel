@@ -40,6 +40,7 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Passes/StandardInstrumentations.h>
 #include <llvm/Transforms/IPO/AlwaysInliner.h>
+#include <llvm/Transforms/IPO/ElimAvailExtern.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/Inliner.h>
 #include <llvm/Analysis/AssumptionCache.h>
@@ -1242,10 +1243,13 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release_partition(
     ReleasePipeline release(module, machine);
     ModulePassManager pipeline;
     // As the full pipeline does, specialize the home group, inline the
-    // always-inline helpers and share their entry frame checks.
+    // always-inline helpers and share their entry frame checks. The helpers
+    // another partition defines come in `available_externally` for the
+    // inliner alone and leave after it, so each call it leaves reaches theirs.
     pipeline.addPass(GlobalDCEPass());
     pipeline.addPass(createModuleToFunctionPassAdaptor(MapHomeGroupPass()));
     pipeline.addPass(AlwaysInlinerPass());
+    pipeline.addPass(EliminateAvailableExternallyPass());
     pipeline.addPass(createModuleToFunctionPassAdaptor(SharedFrameCheckPass()));
     if (auto error = release.builder.parsePassPipeline(pipeline,
             ("function<eager-inv>(" + LargeFunctionPasses + "),globaldce").str()))

@@ -92,6 +92,23 @@ pub(super) fn function_attrs(out: &mut String, attrs: &FnAttrs, no_jump_tables: 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(in crate::core) enum Linkage {
+    External,
+    Internal,
+    Private,
+    /// A body every unit that carries it defines by its code identity; the linker keeps one.
+    WeakOdr,
+    /// A placeholder another object may define over: its contents are never folded into a use.
+    Weak,
+    /// A release partition's own body: global for the unit's other partitions, never exported.
+    Hidden,
+    /// Another release partition's body, lowered here only for the always-inliner and
+    /// dropped after it: each call it leaves reaches the defining partition's body.
+    AvailableExternally,
+}
+
 impl Linkage {
     pub(super) fn text(self) -> &'static str {
         match self {
@@ -101,6 +118,7 @@ impl Linkage {
             Self::WeakOdr => "weak_odr ",
             Self::Weak => "weak ",
             Self::Hidden => "hidden ",
+            Self::AvailableExternally => "available_externally hidden ",
         }
     }
 }

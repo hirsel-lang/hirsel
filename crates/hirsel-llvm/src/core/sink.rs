@@ -434,19 +434,6 @@ pub(super) struct CallAttrs {
     pub scopes: Option<Scoped>,
     pub tbaa: Option<usize>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub(super) enum Linkage {
-    External,
-    Internal,
-    Private,
-    /// A body every unit that carries it defines by its code identity; the linker keeps one.
-    WeakOdr,
-    /// A placeholder another object may define over: its contents are never folded into a use.
-    Weak,
-    /// A release partition's own body: global for the unit's other partitions, never exported.
-    Hidden,
-}
 #[derive(Clone, Debug)]
 pub(super) struct FnAttrs {
     pub linkage: Linkage,
@@ -660,7 +647,7 @@ fn scopes(out: &mut String, scoped: &Option<Scoped>) {
         }
     }
 }
-pub(super) use text_attrs::result_type;
+pub(super) use text_attrs::{Linkage, result_type};
 fn md_string(out: &mut String, text: &str) {
     out.push('!');
     quoted(out, text);

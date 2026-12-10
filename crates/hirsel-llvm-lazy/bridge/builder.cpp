@@ -157,10 +157,11 @@ static LLVMValueRef global_ref(HirselLlvmBuilder *u, const char *name, size_t le
                                   GlobalValue::ExternalWeakLinkage, nullptr, "");
     return wrap(slot);
 }
-// The last, a release partition's own body or another partition's (`Linkage::Hidden`), is
-// external with hidden visibility.
-static const GlobalValue::LinkageTypes linkages[] = {GlobalValue::ExternalLinkage, GlobalValue::InternalLinkage, GlobalValue::PrivateLinkage, GlobalValue::WeakODRLinkage, GlobalValue::WeakAnyLinkage, GlobalValue::ExternalLinkage};
-static const unsigned HIDDEN = 5;
+// A release partition's own body or another partition's (`Linkage::Hidden`) is
+// external with hidden visibility; another partition's body lowered for the
+// inliner (`Linkage::AvailableExternally`) is hidden too.
+static const GlobalValue::LinkageTypes linkages[] = {GlobalValue::ExternalLinkage, GlobalValue::InternalLinkage, GlobalValue::PrivateLinkage, GlobalValue::WeakODRLinkage, GlobalValue::WeakAnyLinkage, GlobalValue::ExternalLinkage, GlobalValue::AvailableExternallyLinkage};
+static const unsigned HIDDEN = 5, AVAILABLE_EXTERNALLY = 6;
 static void resolve(HirselLlvmBuilder *u, StringRef symbol, GlobalValue *definition) {
     auto it = u->forward.find(symbol);
     if (it == u->forward.end()) return;
@@ -175,7 +176,7 @@ static void global(HirselLlvmBuilder *u, const char *name, size_t len, LLVMTypeR
     auto *g = new GlobalVariable(*u->module, unwrap(type), false, GlobalValue::ExternalLinkage, nullptr, symbol);
     if (init) g->setInitializer(cast<Constant>(unwrap(init)));
     g->setConstant(constant); g->setLinkage(linkages[linkage]); g->setExternallyInitialized(externally_initialized);
-    if (linkage == HIDDEN) g->setVisibility(GlobalValue::HiddenVisibility);
+    if (linkage == HIDDEN || linkage == AVAILABLE_EXTERNALLY) g->setVisibility(GlobalValue::HiddenVisibility);
     if (alignment) g->setAlignment(Align(alignment));
     if (section_len) g->setSection(StringRef(section, section_len));
     if (absolute) {
@@ -197,7 +198,7 @@ static LLVMValueRef function(HirselLlvmBuilder *u, const char *name, size_t len,
     StringRef symbol(name, len);
     auto *f = Function::Create(signature(result, types, n), GlobalValue::ExternalLinkage, symbol, *u->module);
     f->setLinkage(linkages[linkage]);
-    if (linkage == HIDDEN) f->setVisibility(GlobalValue::HiddenVisibility);
+    if (linkage == HIDDEN || linkage == AVAILABLE_EXTERNALLY) f->setVisibility(GlobalValue::HiddenVisibility);
     // The parser assigns the written attributes; intrinsic attributes are
     // reapplied at its end-of-module upgrade (finish_declaration).
     f->setAttributes(AttributeList());

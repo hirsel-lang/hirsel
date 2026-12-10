@@ -7,10 +7,10 @@ use super::*;
 use hirsel_core_ids::{ContentHash, encoding::hash_fixed};
 use hirsel_core_ir::renumber::{self, Renumber};
 
-/// What a partition's lowering reads: its members' bodies first, then every
-/// function they name, each row those name in the order first named, and the
-/// unit's analyses of them. A function another partition defines keeps only
-/// that it has a body.
+/// What a partition's lowering reads: its members' bodies first, then the
+/// bodies it imports ([`imports`]), then every function they name, each row
+/// those name in the order first named, and the unit's analyses of them.
+/// Another function another partition defines keeps only that it has a body.
 pub(super) struct Projection {
     pub(super) module: Module,
     pub(super) bodies: bodies::Bodies,
@@ -18,7 +18,8 @@ pub(super) struct Projection {
     pub(super) recipes: Vec<hirsel_core_layout::RecipeRow>,
     pub(super) analyses: Analyses,
     pub(super) roles: hirsel_core_ir::roles::Facts,
-    /// The functions the partition defines: the projection's first.
+    /// The functions the partition lowers: the projection's first, its
+    /// members then its imports ([`Analyses::imported`]).
     pub(super) members: Vec<bool>,
     pub(super) items: std::sync::Arc<[hirsel_core_ids::DefPath]>,
 }
@@ -106,12 +107,18 @@ impl Projection {
             member[f.index()] = true;
             map.function(f);
         }
-        // No lowering reads another body than its own: the others are
-        // declared from their signatures and analyses ([`foreign_symbols`]).
+        let imports = imports(module, analyses, &member, members, sealed)?;
+        for &f in &imports {
+            map.function(f);
+        }
+        let lowered = members.len() + imports.len();
+        // No lowering reads another body than its own and its imports': the
+        // others are declared from their signatures and analyses
+        // ([`foreign_symbols`]).
         let mut bytes = Vec::new();
-        let mut writer = bodies::Writer::new(scratch, members.len());
-        let mut parked = Vec::with_capacity(members.len());
-        for &member in members {
+        let mut writer = bodies::Writer::new(scratch, lowered);
+        let mut parked = Vec::with_capacity(lowered);
+        for &member in members.iter().chain(&imports) {
             let mut body = sealed.read(member, &mut bytes)?;
             body.debug = Default::default();
             renumber::body(&mut map, &mut body);
@@ -267,11 +274,11 @@ impl Projection {
                     .iter()
                     .map(|&old| analyses.failures.drop_is_mechanical(TypeId(old)))
                     .collect(),
-                // By value of each body the partition defines.
+                // By value of each body the partition lowers.
                 constants: order
                     .iter()
                     .enumerate()
-                    .map(|(new, old)| match new < members.len() {
+                    .map(|(new, old)| match new < lowered {
                         true => analyses.failures.constants[old.index()].clone(),
                         false => Vec::new(),
                     })
@@ -279,6 +286,7 @@ impl Projection {
             },
             byte_scopes: members
                 .iter()
+                .chain(&imports)
                 .enumerate()
                 .filter_map(|(i, f)| {
                     analyses
@@ -295,12 +303,13 @@ impl Projection {
             local_roles: None,
             descriptors,
             no_jump_tables: analyses.no_jump_tables,
+            imported: (0..order.len())
+                .map(|f| (members.len()..lowered).contains(&f))
+                .collect(),
         };
         let items = std::sync::Arc::from(sub.items.clone());
         Ok(Self {
-            members: (0..sub.functions.len())
-                .map(|f| f < members.len())
-                .collect(),
+            members: (0..sub.functions.len()).map(|f| f < lowered).collect(),
             module: sub,
             bodies: writer.finish(),
             parked,
@@ -359,12 +368,13 @@ impl Projection {
             .map(|&(_, function, identity, spawn)| (function, identity, spawn))
             .collect();
         hash_fixed(
-            "hirsel.release-partition-input.v2",
+            "hirsel.release-partition-input.v3",
             &(
                 (
                     framed,
                     parked,
                     self.members.iter().filter(|&&m| m).count(),
+                    &analyses.imported,
                     module.external_call_sites,
                     &module.descriptor_revisions,
                     module.law_observation,
@@ -392,6 +402,68 @@ impl Projection {
             ),
         )
     }
+}
+
+/// The bodies a partition imports for its always-inliner, in the order its
+/// members first call them: each call-free always-inline body another
+/// partition defines that its members call directly. Each is lowered
+/// `available_externally` ([`Linkage::AvailableExternally`]) beside the
+/// members, so a call into another partition inlines as one within it does,
+/// and the defining partition's body serves every call the inliner leaves.
+/// A call-free body names no other body, so an import imports nothing, and
+/// it holds nothing a partition defines once for the unit: no descriptor,
+/// level variant, step dispatch or pack export.
+fn imports(
+    module: &Module,
+    analyses: &Analyses,
+    member: &[bool],
+    members: &[FuncId],
+    sealed: &bodies::Bodies,
+) -> std::io::Result<Vec<FuncId>> {
+    let described: BTreeSet<usize> = analyses
+        .descriptors
+        .refs
+        .iter()
+        .flat_map(|&(holder, function, _, _)| [holder, function.index()])
+        .collect();
+    let candidate = |f: FuncId| {
+        let i = f.index();
+        let function = &module.functions[i];
+        !member[i]
+            && function.body.is_some()
+            && analyses.inline[i] == Some(Inline::Always)
+            && !function.cold
+            && !function.pack_export
+            && !analyses.items.is_versioned(f)
+            && analyses.items.step_dispatch[i].is_none()
+            && !module.step_free.contains_key(&f)
+            && !module.descriptor_revisions.contains_key(&f)
+            && !described.contains(&i)
+    };
+    let mut seen = vec![false; module.functions.len()];
+    let mut imports = Vec::new();
+    let mut bytes = Vec::new();
+    for &f in members {
+        let body = sealed.read(f, &mut bytes)?;
+        for call in &body.calls {
+            let Callee::Direct(callee) = call.callee else {
+                continue;
+            };
+            if std::mem::replace(&mut seen[callee.index()], true) || !candidate(callee) {
+                continue;
+            }
+            let callee_body = sealed.read(callee, &mut bytes)?;
+            if callee_body.calls.is_empty()
+                && !callee_body
+                    .insts
+                    .iter()
+                    .any(|inst| matches!(inst, Inst::Step { .. }))
+            {
+                imports.push(callee);
+            }
+        }
+    }
+    Ok(imports)
 }
 
 /// The unit's descriptor references a partition defines ([`Descriptors::refs`])
