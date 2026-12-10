@@ -2,6 +2,7 @@ use super::super::hpack::{self, Pack, Put};
 #[cfg(any(test, feature = "native-test-fixtures"))]
 use super::TMP;
 use super::{Entry, Keyed, Listed, MERGE, Name, Packs, present, put, stamp, tier};
+use rustc_hash::FxHashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -87,6 +88,24 @@ impl PackRef<'_> {
         match self {
             Self::Borrowed(pack) => pack,
             Self::Owned(pack) => pack,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CarryRevision {
+    expected: u64,
+    found: bool,
+    invalid: bool,
+}
+
+impl CarryRevision {
+    fn observe(&mut self, pack: &Pack, row: usize, active: bool) {
+        if !self.invalid
+            && let Some((Some(revision), _)) = pack.entry_revised(row)
+        {
+            self.invalid = active || revision > self.expected;
+            self.found |= revision == self.expected;
         }
     }
 }
@@ -200,66 +219,78 @@ impl Packs {
         &self,
         items: &mut Vec<QueuedWrite>,
     ) -> io::Result<()> {
+        let mut carries: FxHashMap<_, _> = items
+            .iter()
+            .filter_map(|item| match item {
+                QueuedWrite::Carry {
+                    key,
+                    revision: Some(expected),
+                    ..
+                } => Some((
+                    *key,
+                    CarryRevision {
+                        expected: *expected,
+                        found: false,
+                        invalid: false,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
         let generations = self.generations()?;
-        let active = generations.last().copied();
-        let prev = generations
-            .len()
-            .checked_sub(2)
-            .map(|index| generations[index]);
-
-        let mut active_packs = Vec::new();
-        let mut prev_packs = Vec::new();
-        for (target, gen_opt) in [(&mut active_packs, active), (&mut prev_packs, prev)] {
-            let Some(generation) = gen_opt else {
-                continue;
-            };
+        let existing: FxHashMap<_, _> = self
+            .packs
+            .iter()
+            .map(|listed| ((listed.generation, listed.stamp.as_str()), &listed.pack))
+            .collect();
+        for (index, &generation) in generations.iter().rev().take(2).enumerate() {
+            let active = index == 0;
             let Some(directory) = present(File::open(self.generation(generation)))? else {
                 continue;
             };
             directory.lock_shared()?;
+            let mut packs = Vec::new();
             for stamp in self.stamps(generation)?.into_iter().rev() {
-                if let Some(existing) = self
-                    .packs
-                    .iter()
-                    .find(|listed| listed.generation == generation && listed.stamp == stamp)
-                {
-                    if existing.pack.has_revised() {
-                        target.push(PackRef::Borrowed(&existing.pack));
-                    }
-                    continue;
-                }
-                let pack = self.open(generation, &stamp)?;
+                let pack = match existing.get(&(generation, stamp.as_str())) {
+                    Some(pack) => Some(PackRef::Borrowed(pack)),
+                    None => self.open(generation, &stamp)?.map(PackRef::Owned),
+                };
                 if let Some(pack) = pack
-                    && pack.has_revised()
+                    && pack.as_ref().has_revised()
                 {
-                    target.push(PackRef::Owned(pack));
+                    packs.push(pack);
                 }
             }
-        }
-
-        let max_in = |packs: &[PackRef<'_>], (name, origin): Keyed| -> Option<u64> {
-            let mut best: Option<u64> = None;
+            drop(directory);
             for pack in packs {
                 let pack = pack.as_ref();
-                if let Some(at) = pack.find(name.0, &name.1, |id| *id == origin)
-                    && let Some((Some(rev), _)) = pack.entry_revised(at)
-                {
-                    best = Some(best.map_or(rev, |prev| prev.max(rev)));
+                // Scan small indexes once for a batch. Probe larger packs
+                // so a sparse carry never needs to scan the entire index.
+                if pack.rows() <= carries.len() {
+                    for (at, row, origin) in pack.revised_rows() {
+                        if let Some(carry) = carries.get_mut(&((row.kind, row.name), origin)) {
+                            carry.observe(pack, at, active);
+                        }
+                    }
+                } else {
+                    for (&(name, origin), carry) in &mut carries {
+                        if !carry.invalid
+                            && let Some(at) = pack.find(name.0, &name.1, |id| *id == origin)
+                        {
+                            carry.observe(pack, at, active);
+                        }
+                    }
                 }
             }
-            best
-        };
+            carries.retain(|_, carry| !carry.invalid);
+        }
 
         items.retain(|item| match item {
             QueuedWrite::Carry {
                 key,
-                revision: Some(carry_rev),
+                revision: Some(_),
                 ..
-            } => {
-                let active_max = max_in(&active_packs, *key);
-                let prev_max = max_in(&prev_packs, *key);
-                active_max.is_none() && prev_max == Some(*carry_rev)
-            }
+            } => carries.get(key).is_some_and(|carry| carry.found),
             _ => true,
         });
         Ok(())

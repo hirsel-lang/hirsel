@@ -465,6 +465,95 @@ fn mutable_copy_forward_never_resurrects_superseded_value() {
 }
 
 #[test]
+fn mutable_copy_forward_batches_only_live_checked_revisions() {
+    use std::os::unix::fs::FileExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let process = || Packs::new(dir.path().into(), Key::of(&[21; 32]), CAPACITY);
+    let keys: Vec<_> = (0..48).map(|i| sample(0, i, 0).0).collect();
+    let mut writer = process();
+    for (i, &name) in keys.iter().enumerate() {
+        writer
+            .put_mutable(name, hpack::LOCAL, Arc::from([i as u8]))
+            .unwrap();
+    }
+    writer.commit().unwrap();
+    writer.flip(0).unwrap();
+    let mut reader = process();
+    for (i, &name) in keys.iter().enumerate() {
+        assert_eq!(read(&mut reader, name), Some(vec![i as u8]));
+    }
+
+    let row = |name, origin, revision| {
+        super::put((name, origin), Entry::Pending(Arc::from([255])), revision)
+    };
+    let superseded = format!("{:032x}", 1);
+    writer
+        .write(
+            0,
+            &superseded,
+            vec![row(keys[2], hpack::LOCAL, Some(2))],
+            false,
+        )
+        .unwrap();
+    let small = format!("{:032x}", 2);
+    writer
+        .write(
+            1,
+            &small,
+            vec![
+                row(keys[0], hpack::LOCAL, Some(1)),
+                row(keys[1], hpack::LOCAL, None),
+                row(keys[3], hpack::LOCAL, Some(2)),
+            ],
+            false,
+        )
+        .unwrap();
+    let pack = writer.open(1, &small).unwrap().unwrap();
+    let damaged = pack.find(keys[3].0, &keys[3].1, |_| true).unwrap();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(writer.path(1, &small))
+        .unwrap();
+    file.write_all_at(&[0], pack.row(damaged).offset).unwrap();
+    drop((file, pack));
+
+    let large = format!("{:032x}", 3);
+    let mut rows: Vec<_> = (0..64)
+        .map(|i| row(sample(1, i, 0).0, hpack::LOCAL, Some(2)))
+        .collect();
+    rows.extend([
+        row(keys[4], [23; 32], Some(2)),
+        row((9, keys[5].1), hpack::LOCAL, Some(2)),
+        row(keys[6], hpack::LOCAL, Some(2)),
+    ]);
+    writer.write(1, &large, rows, false).unwrap();
+
+    reader.commit().unwrap();
+    let stamps = reader.stamps(1).unwrap();
+    let [published]: [_; 1] = stamps
+        .iter()
+        .filter(|&stamp| stamp != &small && stamp != &large)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let pack = reader.open(1, published).unwrap().unwrap();
+    assert_eq!(pack.rows(), keys.len() - 3);
+    for (i, &(kind, name)) in keys.iter().enumerate() {
+        let carried = pack
+            .find(kind, &name, |id| *id == hpack::LOCAL)
+            .and_then(|at| pack.entry_revised(at));
+        if [0, 2, 6].contains(&i) {
+            assert!(carried.is_none(), "carried stale key {i}");
+        } else {
+            let (revision, bytes) = carried.expect("eligible carry");
+            assert_eq!(revision, Some(1));
+            assert_eq!(bytes.as_ref(), [i as u8]);
+        }
+    }
+}
+
+#[test]
 fn merge_preserves_mutable_write_revision_and_recovers_corrupt_counter() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("packs");

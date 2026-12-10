@@ -703,6 +703,14 @@ impl Pack {
         self.has_revised
     }
 
+    /// Mutable row keys, without reading or checking their payloads.
+    pub(crate) fn revised_rows(&self) -> impl Iterator<Item = (usize, Row, [u8; 32])> + '_ {
+        (0..self.rows).filter_map(|at| {
+            let row = self.row(at);
+            (row.encoding == REVISED).then(|| (at, row, self.origins[usize::from(row.origin)]))
+        })
+    }
+
     /// The highest valid logical write revision in this pack, or 0 if none.
     /// Used only to recover a missing or damaged revision counter.
     pub(crate) fn max_revision(&self) -> u64 {
