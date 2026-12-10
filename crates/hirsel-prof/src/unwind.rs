@@ -97,26 +97,24 @@ impl<S: UnwindSection<Reader>> Indexed<S> {
         if matches!(ra_rule, RegisterRule::Undefined) {
             return Some(Step::Root);
         }
-        let ip = evaluate(ra_register, ra_rule, registers, stack, cfa);
-        let bp = evaluate(FP, bp_rule, registers, stack, cfa);
-        Some(match (ip, bp) {
-            (Ok(Some(pc)), Ok(fp)) if pc != 0 => {
-                let next = Registers {
-                    pc,
-                    sp: cfa,
-                    fp,
-                    link: Some(pc),
-                };
-                if cfa < registers.sp || (cfa == registers.sp && pc == registers.pc) {
-                    Step::EvalError
-                } else {
-                    Step::Caller(next)
-                }
-            }
-            (Ok(_), _) => Step::EvalError,
-            (Err(Step::Truncated), _) | (_, Err(Step::Truncated)) => Step::Truncated,
-            _ => Step::EvalError,
-        })
+        let pc = match evaluate(ra_register, ra_rule, registers, stack, cfa) {
+            Ok(Some(pc)) if pc != 0 => pc,
+            Ok(_) => return Some(Step::EvalError),
+            Err(error) => return Some(error),
+        };
+        let fp = match evaluate(FP, bp_rule, registers, stack, cfa) {
+            Ok(fp) => fp,
+            Err(error) => return Some(error),
+        };
+        if cfa < registers.sp || (cfa == registers.sp && pc == registers.pc) {
+            return Some(Step::EvalError);
+        }
+        Some(Step::Caller(Registers {
+            pc,
+            sp: cfa,
+            fp,
+            link: Some(pc),
+        }))
     }
 }
 
@@ -297,6 +295,48 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_short_copy_can_lose_the_saved_frame_pointer_after_the_return_address() {
+        let mut table = FrameTable::default();
+        let mut cie = CommonInformationEntry::new(
+            gimli::Encoding {
+                format: gimli::Format::Dwarf32,
+                version: 1,
+                address_size: 8,
+            },
+            1,
+            -8,
+            RA,
+        );
+        cie.add_instruction(CallFrameInstruction::Cfa(SP, 16));
+        cie.add_instruction(CallFrameInstruction::Offset(RA, -16));
+        cie.add_instruction(CallFrameInstruction::Offset(FP, -8));
+        let cie = table.add_cie(cie);
+        table.add_fde(
+            cie,
+            FrameDescriptionEntry::new(Address::Constant(0x1000), 16),
+        );
+        let mut section = OutputFrame::from(EndianVec::new(LittleEndian));
+        table.write_eh_frame(&mut section).unwrap();
+        let info = UnwindInfo::new(Some((0, section.0.slice())), None, None, 0, 0);
+        let mut context = UnwindContext::new();
+        let regs = Registers::new(0x1000, 0x2000, 0, 0);
+        let bytes = [0x3000u64.to_le_bytes(), 0x4000u64.to_le_bytes()].concat();
+        let mut stack = Stack {
+            base: regs.sp,
+            bytes: &bytes[..8],
+        };
+        assert!(matches!(
+            info.step(regs.pc, &mut context, &regs, &stack),
+            Step::Truncated
+        ));
+        stack.bytes = &bytes;
+        let Step::Caller(caller) = info.step(regs.pc, &mut context, &regs, &stack) else {
+            panic!("the complete stack copy must unwind");
+        };
+        assert_eq!((caller.pc, caller.fp), (0x3000, Some(0x4000)));
+    }
 
     #[test]
     fn cfi_failures_cannot_become_successful_frame_pointer_unwinds() {

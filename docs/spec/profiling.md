@@ -296,9 +296,11 @@ would miss everything the process allocated before it.
 `--limit` sets the row limit. It defaults to 20 rows, or 500 for SQL.
 Every JSON query includes `quality` and `result`. `quality` contains the
 `run_meta` fields, an `unresolved_pct`, a `host_stack_share` between zero
-and one, a `verdict` and `warnings`. A share is null when no samples were
-captured. Query results encode unsigned integers above 2^53 as decimal
-strings.
+and one, a `verdict` and `warnings`. A host-root stack is a successful
+unwind, whether it ends at a native thread's root or at a host stack
+boundary. Its share describes how much of the capture reached host roots.
+A share is null when no samples were captured. Query results encode
+unsigned integers above 2^53 as decimal strings.
 
 ### Summary and schema
 

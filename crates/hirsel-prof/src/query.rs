@@ -148,7 +148,6 @@ pub(crate) fn quality(db: &Connection) -> Result<Value> {
         ("stacks_truncated", "truncated_stacks"),
         ("unwind_failed", "unwind_failures"),
         ("unresolved_samples", "unresolved_symbols"),
-        ("host_root_samples", "host_stacks"),
     ] {
         if count(key)? != 0 {
             warnings.push(label);

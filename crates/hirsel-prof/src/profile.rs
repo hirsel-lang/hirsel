@@ -341,6 +341,7 @@ mod tests {
             .quality;
         assert_eq!(quality["samples_total"], 2);
         assert_eq!(quality["samples_lost"], 4);
+        assert_eq!(quality["verdict"], "degraded");
         assert_eq!(quality["lost_fraction"], serde_json::json!(4.0 / 6.0));
         assert_eq!(quality["unresolved_fraction"], serde_json::json!(0.5));
         assert_eq!(quality["stacks_truncated"], 1);
@@ -352,6 +353,49 @@ mod tests {
                 .unwrap()
                 .contains(&serde_json::json!("kernel_samples_unavailable"))
         );
+    }
+
+    #[test]
+    fn summary_accepts_a_sample_unwound_to_a_host_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.hprof");
+        let writer = ProfileWriter::create(&path).unwrap();
+        writer
+            .connection()
+            .execute_batch(
+                "INSERT INTO thread VALUES (1,1,1,'main',0,NULL);
+                 INSERT INTO function VALUES (1,NULL,'main','main','foreign');
+                 INSERT INTO frame VALUES (1,NULL,NULL,1,NULL,NULL,NULL,0);
+                 INSERT INTO callsite VALUES (1,NULL,1,0);
+                 INSERT INTO cpu_sample VALUES
+                     (1,1,1,NULL,NULL,0,1,'0x10','cycles',3,'host','ok');",
+            )
+            .unwrap();
+        writer
+            .finish(&RunMeta {
+                capture_mode: "attach",
+                target: "",
+                cmdline: "",
+                build_id: "",
+                image_digest: "",
+                symbol_tier: "",
+                clock: "",
+                primary_event: "cycles",
+                primary_unit: "cycles",
+                freq_hz: 997,
+                fallback_reason: "",
+                start_ns: 0,
+                duration_ns: 3,
+                samples_lost: 0,
+            })
+            .unwrap();
+
+        let quality = crate::query(&path, crate::Query::Summary, 5)
+            .unwrap()
+            .quality;
+        assert_eq!(quality["host_stack_share"], 1.0);
+        assert_eq!(quality["verdict"], "healthy");
+        assert_eq!(quality["warnings"], serde_json::json!([]));
     }
 
     #[test]
