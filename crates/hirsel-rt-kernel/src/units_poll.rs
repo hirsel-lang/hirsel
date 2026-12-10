@@ -8,6 +8,50 @@ thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Wake a sleeping worker unless the workers already searching cover the
+/// queued units. A handed worker counts as searching before the OS runs it,
+/// so a burst wakes several workers at once instead of one wake at a time.
+pub(super) fn notify_worker(p: &Pool, reserved: usize) {
+    let covered = |p: &Pool| {
+        let s = p.searching.load(Ordering::SeqCst) + reserved;
+        p.work.queued(Ordering::SeqCst) <= s
+    };
+    if covered(p) {
+        return;
+    }
+    if p.nsleep.load(Ordering::SeqCst) > 0 {
+        let idle = p
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !covered(p) {
+            hand_search(p, idle);
+        }
+    }
+}
+
+/// Wake the most recently parked worker, if any, with the search role.
+fn hand_search(p: &Pool, mut idle: crate::unit::MutexGuard<'_, Vec<usize>>) -> bool {
+    let Some(w) = idle.pop() else { return false };
+    p.nsleep.fetch_sub(1, Ordering::SeqCst);
+    // The woken worker searches on this count.
+    p.searching.fetch_add(1, Ordering::SeqCst);
+    p.handed[w].store(true, Ordering::Release);
+    drop(idle);
+    wake_slot(p, w);
+    true
+}
+
+/// Wake slot `ix`'s thread out of its poller, or make its next wait return
+/// at once: a MSG_RING completion on io_uring, the set's own wake otherwise.
+pub fn wake_slot(p: &Pool, ix: usize) {
+    bump(S_OS_WAKES);
+    match p.slots[ix].waker {
+        Some(waker) => sync::wake(waker),
+        None => p.slots[ix].poller.wake(),
+    }
+}
+
 /// Poll one slot and return the number of units queued by socket arrivals.
 /// `None` waits for an event and `Some(0)` is nonblocking.
 struct SlotPoll {

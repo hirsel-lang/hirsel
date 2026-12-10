@@ -1,8 +1,10 @@
 //! Work queues for untied units. The worker owns its private slot. Other workers
 //! steal from the back of its local queue when they run dry, and take from its
-//! front on their fairness turn.
+//! front on their fairness turn. A unit woken into the private slot waits there
+//! for its sender's next switch only until the slot's grace passes; a sender
+//! still running then shares it with a free worker (`share_private_from`).
 use super::Mutex;
-use super::atomics::{AtomicPtr, AtomicU32, AtomicUsize};
+use super::atomics::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize};
 use std::{cell::Cell, collections::VecDeque, ptr, sync::atomic::Ordering};
 
 /// A pinned unit directory entry. The directory owns lifetime and reuse.
@@ -28,6 +30,8 @@ pub enum Queue {
 pub struct WorkQueues<T> {
     locals: Vec<Mutex<VecDeque<UnitPointer<T>>>>,
     lifo: Vec<AtomicPtr<T>>,
+    /// When the private slot's unit arrived there.
+    lifo_at: Vec<AtomicU64>,
     lifo_runs: Vec<AtomicU32>,
     injector: Mutex<VecDeque<UnitPointer<T>>>,
     queued: AtomicUsize,
@@ -47,6 +51,7 @@ impl<T> WorkQueues<T> {
             lifo: (0..workers)
                 .map(|_| AtomicPtr::new(ptr::null_mut()))
                 .collect(),
+            lifo_at: (0..workers).map(|_| AtomicU64::new(0)).collect(),
             lifo_runs: (0..workers).map(|_| AtomicU32::new(0)).collect(),
             injector: Mutex::new(VecDeque::new()),
             queued: AtomicUsize::new(0),
@@ -60,10 +65,21 @@ impl<T> WorkQueues<T> {
         self.lifo.get(ix)
     }
 
-    pub fn enqueue(&self, ix: usize, from_unit: bool, unit: UnitPointer<T>, notify: impl FnOnce()) {
-        if ix < self.locals.len() && from_unit {
+    /// Queue `unit` from worker `ix`. A unit sending on its turn (`turn` is
+    /// the time it sends) fills the private slot and wakes no one.
+    pub fn enqueue(
+        &self,
+        ix: usize,
+        turn: Option<u64>,
+        unit: UnitPointer<T>,
+        notify: impl FnOnce(),
+    ) {
+        if ix < self.locals.len()
+            && let Some(at) = turn
+        {
             let prev = self.lifo[ix].load(Ordering::Relaxed);
             self.lifo[ix].store(unit.0.cast_mut(), Ordering::Relaxed);
+            self.lifo_at[ix].store(at, Ordering::Relaxed);
             if !prev.is_null() {
                 self.push(Some(ix), UnitPointer(prev));
                 notify();
@@ -80,6 +96,18 @@ impl<T> WorkQueues<T> {
         if !private.is_null() {
             self.push(Some(ix), UnitPointer(private));
         }
+    }
+    /// Share the private slot's unit if it arrived at or before `cutoff`, and
+    /// say whether it did. Its sender kept its turn past the slot's grace, so
+    /// a searcher takes the unit rather than wait for the sender's slice.
+    pub fn share_private_from(&self, ix: usize, cutoff: u64) -> bool {
+        if self.lifo[ix].load(Ordering::Relaxed).is_null()
+            || self.lifo_at[ix].load(Ordering::Relaxed) > cutoff
+        {
+            return false;
+        }
+        self.share_private(ix);
+        true
     }
     pub fn push(&self, local: Option<usize>, unit: UnitPointer<T>) {
         let queue = local.map_or(&self.injector, |ix| &self.locals[ix]);
@@ -228,6 +256,9 @@ impl<T> WorkQueues<T> {
     }
     pub fn lifo(&self, ix: usize) -> &AtomicPtr<T> {
         &self.lifo[ix]
+    }
+    pub fn lifo_at(&self, ix: usize) -> &AtomicU64 {
+        &self.lifo_at[ix]
     }
     pub fn lifo_runs(&self, ix: usize) -> &AtomicU32 {
         &self.lifo_runs[ix]

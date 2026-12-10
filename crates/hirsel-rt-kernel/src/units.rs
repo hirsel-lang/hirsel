@@ -122,6 +122,14 @@ pub(crate) fn spin() -> bool {
 // unit, and the unit takes the queue at its next switch. Timers of parked
 // units sit in one shared heap.
 //
+// Private slot: a unit woken on its sender's turn goes to the sender's
+// worker, without a wake, and runs when the sender switches, keeping the
+// locality of a send followed by a wait. A sender that is still running
+// LIFO_GRACE_NS later shares that unit at its next checkpoint, when a worker
+// is idle or searching, and wakes it, so a woken unit never waits behind a
+// whole slice while a worker is free (Go steals a running P's runnext only
+// from an idle P). With every worker busy it stays in the slot.
+//
 // Idle workers: a searcher watches the queued count for a few microseconds,
 // then parks on its own handle. A wake hands one parked worker the searching
 // role, so a burst of newly runnable units wakes one worker at a time.
@@ -135,6 +143,10 @@ pub(crate) use directory::{Job, UnitPin};
 const WAKE_TAG: u64 = u64::MAX;
 const CONNECTION_SPINS: u64 = 16;
 const SLICE_NS: u64 = 500_000;
+/// How long a unit woken into its sender's private slot waits for the sender
+/// to switch before the sender shares it with a searcher: Go's back-off
+/// before stealing a running P's runnext.
+const LIFO_GRACE_NS: u64 = 3_000;
 const POLL_EVERY_NS: u64 = 100_000;
 
 pub const PARKED: u8 = 0;
@@ -588,6 +600,16 @@ fn yield_unit_if_needed() {
     if p.work.queued(Ordering::Relaxed) == 0 && private.load(Ordering::Relaxed).is_null() {
         return;
     }
+    let t = now();
+    // Past the grace, a woken unit goes where an idle or searching worker
+    // can take it. With none, it stays first in line for this worker.
+    let free = p.nsleep.load(Ordering::SeqCst) + p.searching.load(Ordering::SeqCst) > 0;
+    if free
+        && p.work
+            .share_private_from(ix, t.saturating_sub(LIFO_GRACE_NS))
+    {
+        notify_worker(&p, 0);
+    }
     // SAFETY: called on the unit's own stack while it runs.
     let u = unsafe { &*cur() };
     // A turn that started without competition did not claim a timed slice.
@@ -595,7 +617,7 @@ fn yield_unit_if_needed() {
     if u.active_turn()
         .slice_start
         .get()
-        .is_some_and(|start| now().saturating_sub(start) < SLICE_NS)
+        .is_some_and(|start| t.saturating_sub(start) < SLICE_NS)
     {
         return;
     }
@@ -682,18 +704,18 @@ fn enqueue(p: &Pool, u: &Unit) {
     observe::queued(u);
     let ix = worker_ix();
     let sender = cur();
-    let on_turn = ix < p.w && !sender.is_null();
-    if on_turn {
+    let turn = (ix < p.w && !sender.is_null()).then(now);
+    if let Some(at) = turn {
         // A local publication starts competition. Give the sender its normal
         // bounded slice so a following guest wait can park it in this turn.
         // SAFETY: only this worker executes the bound sender.
         let start = unsafe { &(*sender).active_turn().slice_start };
         if start.get().is_none() {
-            start.set(Some(now()));
+            start.set(Some(at));
         }
     }
-    p.work.enqueue(ix, on_turn, UnitPointer(u), || {
-        if !on_turn {
+    p.work.enqueue(ix, turn, UnitPointer(u), || {
+        if turn.is_none() {
             notify_worker(p, 0);
         }
     });
@@ -713,54 +735,11 @@ pub fn in_unit() -> bool {
     !cur().is_null() && worker_ix() < pool().w
 }
 
-/// Wake a sleeping worker unless the workers already searching cover the
-/// queued units. A handed worker counts as searching before the OS runs it,
-/// so a burst wakes several workers at once instead of one wake at a time.
-fn notify_worker(p: &Pool, reserved: usize) {
-    let covered = |p: &Pool| {
-        let s = p.searching.load(Ordering::SeqCst) + reserved;
-        p.work.queued(Ordering::SeqCst) <= s
-    };
-    if covered(p) {
-        return;
-    }
-    if p.nsleep.load(Ordering::SeqCst) > 0 {
-        let idle = p
-            .idle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !covered(p) {
-            hand_search(p, idle);
-        }
-    }
-}
-
-/// Wake the most recently parked worker, if any, with the search role.
-fn hand_search(p: &Pool, mut idle: crate::unit::MutexGuard<'_, Vec<usize>>) -> bool {
-    let Some(w) = idle.pop() else { return false };
-    p.nsleep.fetch_sub(1, Ordering::SeqCst);
-    // The woken worker searches on this count.
-    p.searching.fetch_add(1, Ordering::SeqCst);
-    p.handed[w].store(true, Ordering::Release);
-    drop(idle);
-    wake_slot(p, w);
-    true
-}
-
-/// Wake slot `ix`'s thread out of its poller, or make its next wait return
-/// at once: a MSG_RING completion on io_uring, the set's own wake otherwise.
-pub fn wake_slot(p: &Pool, ix: usize) {
-    bump(S_OS_WAKES);
-    match p.slots[ix].waker {
-        Some(waker) => sync::wake(waker),
-        None => p.slots[ix].poller.wake(),
-    }
-}
-
 #[path = "units_poll.rs"]
 pub mod poll;
 pub(crate) use hooks::{has_xready, take_xready};
-use poll::{check_slot, park_slot};
+pub use poll::wake_slot;
+use poll::{check_slot, notify_worker, park_slot};
 
 fn find(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
     p.work.find(

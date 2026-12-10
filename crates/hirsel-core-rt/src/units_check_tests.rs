@@ -199,3 +199,8 @@ fn conn_flat_slot_reuse() {
 fn deferred_sender_wakes_parked_worker_for_surplus() {
     check("deferred_sender_wakes_parked_worker_for_surplus");
 }
+
+#[test]
+fn woken_unit_behind_running_sender() {
+    check("woken_unit_behind_running_sender");
+}
