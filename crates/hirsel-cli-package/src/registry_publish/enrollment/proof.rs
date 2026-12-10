@@ -334,9 +334,56 @@ fn txt(http: &ureq::Agent, resolver: &str, host: &str) -> Result<Vec<String>> {
         .flatten()
         .filter(|row| row["type"] == 16 && owner_is_query(row))
         .filter_map(|row| row["data"].as_str())
-        .flat_map(|data| serde_json::Deserializer::from_str(data).into_iter::<String>())
-        .filter_map(std::result::Result::ok)
+        .filter_map(txt_value)
         .collect())
+}
+
+/// One TXT record's value from a DoH JSON `data` field. Cloudflare writes the
+/// record in zone-file form, one or more quoted character-strings; Google
+/// writes the character-strings already joined. Both mean the concatenation.
+fn txt_value(data: &str) -> Option<String> {
+    if !data.starts_with('"') {
+        return Some(data.into());
+    }
+    let mut value = Vec::new();
+    let mut bytes = data.bytes();
+    loop {
+        match bytes.next() {
+            None => break,
+            Some(b' ' | b'\t') => continue,
+            Some(b'"') => {}
+            Some(_) => return None,
+        }
+        loop {
+            match bytes.next()? {
+                b'"' => break,
+                b'\\' => match bytes.next()? {
+                    digit @ b'0'..=b'9' => {
+                        let mut code = u32::from(digit - b'0');
+                        for _ in 0..2 {
+                            let digit = bytes.next().filter(u8::is_ascii_digit)?;
+                            code = code * 10 + u32::from(digit - b'0');
+                        }
+                        value.push(u8::try_from(code).ok()?);
+                    }
+                    escaped => value.push(escaped),
+                },
+                byte => value.push(byte),
+            }
+        }
+    }
+    String::from_utf8(value).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn quoted_txt_segments_join_with_their_escapes_decoded() {
+    assert_eq!(
+        txt_value(r#""v=DKIM1; p=MIIB/" "OPoA" "q\"\\\059""#).as_deref(),
+        Some(r#"v=DKIM1; p=MIIB/OPoAq"\;"#)
+    );
+    assert_eq!(txt_value(r#""open"#), None);
+    assert_eq!(txt_value(r#""a"b"#), None);
 }
 
 fn get_json(http: &ureq::Agent, url: &str, cap: u64) -> Result<Option<Value>> {

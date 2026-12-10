@@ -485,8 +485,15 @@ fn enrollment_with_external_keys_commits_only_the_explicit_grants() {
     let home = dir.join("data");
     assert!(!home.exists());
     let line = plan["result"]["scope"]["proof"]["line"].as_str().unwrap();
-    peer.state.lock().unwrap().enroll_document = line.to_owned();
+    // Cloudflare alone sees the line: the resolvers disagree, so nothing is sent.
+    peer.state.lock().unwrap().dns_line = [line.to_owned(), String::new()];
+    let refused = run(&grants, 3);
+    assert_eq!(refused["error"]["code"], "registry_enrollment_refused");
+    assert_eq!(peer.state.lock().unwrap().submissions, 0);
+    // Both see it, Cloudflare quoted and Google bare: one DNS proof.
+    peer.state.lock().unwrap().dns_line = [line.to_owned(), line.to_owned()];
     let receipt = run(&grants, 0);
+    assert_eq!(receipt["result"]["scope"]["proof"]["channel"], "dns");
     assert_eq!(receipt["result"]["signer"]["role"], "publisher");
     assert_eq!(
         receipt["result"]["intent_digest"],

@@ -52,21 +52,25 @@ impl State {
                 "hirsel-enroll={}",
                 fixture_base32(&Sha256::digest(claim.to_string()))
             );
-            assert_eq!(
-                self.enroll_document, line,
-                "submitted grants must match the pending proof"
-            );
-            json!([
-                "https",
-                null,
-                null,
-                claim,
-                [[
-                    "https://fixture.test/.well-known/hirsel-enroll",
-                    "100",
-                    BASE64.encode(&line),
-                ]]
-            ])
+            if self.dns_line.iter().all(|seen| *seen == line) {
+                json!(["dns", null, null, claim, []])
+            } else {
+                assert_eq!(
+                    self.enroll_document, line,
+                    "submitted grants must match the pending proof"
+                );
+                json!([
+                    "https",
+                    null,
+                    null,
+                    claim,
+                    [[
+                        "https://fixture.test/.well-known/hirsel-enroll",
+                        "100",
+                        BASE64.encode(&line),
+                    ]]
+                ])
+            }
         };
         let evidence = serde_json::to_vec(&evidence).unwrap();
         let digest = crate::registry_laws::hex(&Sha256::digest(&evidence));

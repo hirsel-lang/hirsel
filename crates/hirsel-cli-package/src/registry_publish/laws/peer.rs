@@ -35,6 +35,8 @@ struct State {
     tamper: Option<Tamper>,
     refusal: Option<(u16, Vec<u8>)>,
     enroll_document: String,
+    /// The `_hirsel` TXT line each resolver sees: Cloudflare, then Google.
+    dns_line: [String; 2],
     evidence: BTreeMap<String, Vec<u8>>,
     /// Each member's verified G-51 docs payload, from the submission trailer.
     docs: BTreeMap<String, Vec<u8>>,
@@ -429,8 +431,37 @@ impl State {
                 (200, self.enroll_document.as_bytes().to_vec())
             };
         }
-        if path.starts_with("/dns-query?") || path.starts_with("/resolve?") {
-            return (200, br#"{"Status":3,"TC":false,"Question":[{"name":"_hirsel.fixture.test.","type":16}]}"#.to_vec());
+        // Each resolver's live answer shape: Cloudflare quotes the
+        // character-strings and drops the root dot; Google keeps it bare.
+        let resolver = if path.starts_with("/dns-query?") {
+            Some((&self.dns_line[0], "_hirsel.fixture.test", true))
+        } else if path.starts_with("/resolve?") {
+            Some((&self.dns_line[1], "_hirsel.fixture.test.", false))
+        } else {
+            None
+        };
+        if let Some((line, name, quoted)) = resolver {
+            let question = json!([{"name":name,"type":16}]);
+            if line.is_empty() {
+                return (
+                    200,
+                    json!({"Status":3,"TC":false,"Question":question})
+                        .to_string()
+                        .into_bytes(),
+                );
+            }
+            let data = if quoted {
+                format!("\"{line}\"")
+            } else {
+                line.clone()
+            };
+            let answer = json!([{"name":name,"type":16,"TTL":120,"data":data}]);
+            return (
+                200,
+                json!({"Status":0,"TC":false,"Question":question,"Answer":answer})
+                    .to_string()
+                    .into_bytes(),
+            );
         }
         if let Some(digest) = path.strip_prefix("/e/") {
             return self
