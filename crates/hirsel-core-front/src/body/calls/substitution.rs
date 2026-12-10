@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn fill_call_type(
+fn fill_call_type(
     t: &mut impl TyRead,
     ty: TyId,
     found: &[Option<TyId>],

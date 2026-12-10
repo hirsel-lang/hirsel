@@ -135,7 +135,7 @@ module.exports = (name, entry, data = false) => grammar({
     generic_parameters: $ => seq('[', nonempty($.generic_parameter), ']'),
     generic_parameter: $ => seq(optional('in'), field('name', $.identifier), optional(seq(':', $.bounds))),
     bounds: $ => prec.right(seq($.bound_term, repeat(seq('+', $.bound_term)))),
-    bound_term: $ => choice($._bound, /[A-Z][A-Za-z0-9_]*/, seq($.identifier, repeat1(seq('.', $.identifier)))),
+    bound_term: $ => choice($._bound, $.type_path),
     _bound: _ => choice(...bounds),
     constant_definition: $ => seq(
       repeat($.attribute), choice(

@@ -269,7 +269,7 @@ generics    = "[", nonempty(generic), "]" ;
 generic     = name, [ ":", bounds ] | "in", name ;
 bound-alias = "bound", name, "=", bound-name, { "+", bound-name } ;
 bounds      = bound-term, { "+", bound-term } ;
-bound-term  = bound-name | path ;
+bound-term  = bound-name | type-path ;
 bound-name  = "plain" | "shareable" | "send" | "cross" | "key" | "ordered" | "integer" | "float"
             | "packed" | "streamable" | "codec" | "inert" | "noalloc_drop" ;
 outlives    = "where", place, ":", place, { ",", place, ":", place } ;
@@ -301,7 +301,7 @@ type-atom   = type-path, [ "[", nonempty(type-arg), "]" ]
             | [ ( "scoped" | "own" ), [ "[", callable-bound, { "+", callable-bound }, "]" ] ],
               "fn", "(", list(fn-param), ")",
               [ "->", type ], [ "waits" ], [ "noalloc" ] ;
-type-arg    = type | "in", place | integer ;
+type-arg    = type | "in", place | integer | "_" ;  (* _ only for the length in Inline[T, _], SEM-9 *)
 callable-bound = "view" | bound-name ;
 fn-param    = [ "take" | "mut" | "bytes" | "steps" ], [ name, ":" ], type ;
 type-path   = name, { ".", name } ;

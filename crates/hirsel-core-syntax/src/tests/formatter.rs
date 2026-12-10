@@ -588,3 +588,21 @@ fn reserved_keywords_are_reported_at_the_name() {
         }
     }
 }
+
+#[test]
+fn bound_alias_and_hex_array_roundtrip() {
+    formatted(
+        "pub bound wire = key + ordered\nfn f[T: wire](x: T) {}\nconst DATA: Inline[u8, _] = [1, 2]\nfn literal() { let s: FrozenBytes = x\"deAD 00ff\" }",
+        ParseMode::Source,
+    );
+    for malformed in ["f", "0g", "f f", "dead\\nbeef"] {
+        let source = format!("fn bad() {{ let v: FrozenBytes = x\"{malformed}\" }}");
+        assert!(
+            parse(&source, ParseMode::Source)
+                .diagnostics
+                .iter()
+                .any(|d| d.rule == "LANG-3"),
+            "{source}"
+        );
+    }
+}

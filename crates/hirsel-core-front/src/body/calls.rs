@@ -7,7 +7,7 @@ mod emit;
 pub(super) mod inference;
 mod numeric;
 mod substitution;
-use substitution::{contained, fill_call_type};
+use substitution::contained;
 
 #[derive(Clone, Copy)]
 pub(super) enum DiagnosticCallee {

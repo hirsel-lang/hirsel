@@ -126,10 +126,7 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             } else if aliases
                 && !BORROWED
                 && self.current.kind == TokenKind::Ident
-                && (self
-                    .text_token(self.current_index)
-                    .starts_with(char::is_uppercase)
-                    || self.word(1) == sym::DOT)
+                && !self.at(sym::UNDERSCORE)
             {
                 NodeKind::BoundAliasUse
             } else {
