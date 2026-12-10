@@ -64,10 +64,40 @@ fn queue_superseded(
     Ok(())
 }
 
+// The cut's Tiered stage between its quanta (TEND-2): what the fold, the
+// queue and compaction left, and the planning's progress.
+type TieredStaging {
+    roots: List[pages.Roots],
+    next_stamp: u64,
+    first_pack: u64,
+    cap: u64,
+    folded: bool,
+    materialized: bool,
+    queue: manifest.CutQueue,
+    compaction: pager.TieredCompaction,
+    direct: Map[u64, ()],
+    promoted_direct: Map[u64, ()],
+    journal_holders: Map[u64, u32],
+    resident: pager.ResidentChunks,
+    moving: Map[u64, pager.TieredQueueMove],
+    phase: StagingPhase,
+    planner: pager.TieredPlanner,
+    packs: List[pager.TieredCutPack],
+    emitted: Map[u64, page_layout.LocatedFrame]
+}
+
+// The class-4 run, then the resident chunk copies and the class-3 run (T4).
+// A cut that emits, moves and folds nothing plans no page run.
+type StagingPhase =
+    PlanBlobs(pages: List[pager.TieredEmitFrame])
+    | PlanPages(moved: bool)
+    | StagingIdle
+
 // T2 then T4: every Hot Tiered page and blob that a participant reaches is
 // emitted once by stamp, class 4 then class 3, from the installed `next_pack`
-// upward.
-fn stage_tiered_cut(
+// upward. Opening runs the fold, the queue and compaction; planning follows
+// in quanta of at most `units` frames.
+fn open_tiered_cut(
     db: Db,
     delta: HolderDelta,
     take participants: List[pages.Roots],
@@ -77,7 +107,7 @@ fn stage_tiered_cut(
     cap: u64,
     first_pack: u64,
     units: u64,
-) -> Result[pager.TieredCutStage, Error] waits {
+) -> Result[TieredStaging, Error] waits {
     let pager_link: Option[
         View[Sender[pager.TieredPagerMessage]],
     ] = match pager.pager_requests(db.pager) {
@@ -230,28 +260,94 @@ fn stage_tiered_cut(
         mut promoted_direct,
     ))?
     let pager.TieredCutFrames(pages: take staged_page_frames, blobs: take blobs, ..) = take pending
-    let mut packs: List[pager.TieredCutPack] = list.new()
-    let mut emitted: Map[u64, page_layout.LocatedFrame] = map.new()
-    let blob_run = failure_result_from_rep(pager.layout_tiered_packs(
-        take blobs,
-        4,
-        first_pack,
-        cap,
-    ))?
-    let mut first_page_pack = blob_run.next_pack
-    failure_result_from_rep(pager.plan_tiered_run(take blob_run, mut emitted, mut packs))?
-    let moved_resident = failure_result_from_rep(pager.relocate_resident_chunks(
-        resident,
+    let mut planner = pager.tiered_planner(first_pack)
+    pager.start_tiered_run(mut planner, take blobs, 4, cap)
+    Ok(TieredStaging(
+        roots: take roots,
+        next_stamp: next_stamp,
+        first_pack: first_pack,
+        cap: cap,
+        folded: folded,
+        materialized: materialized,
+        queue: take queue,
+        compaction: take compaction,
+        direct: take direct,
+        promoted_direct: take promoted_direct,
+        journal_holders: take journal_holders,
+        resident: take resident,
+        moving: take moving,
+        phase: PlanBlobs(pages: take staged_page_frames),
+        planner: take planner,
+        packs: list.new(),
+        emitted: map.new(),
+    ))
+}
+
+// One planning quantum: at most `units` frames of the current run, then the
+// resident chunk copies after the class-4 run. Returns whether planning is
+// done.
+fn plan_tiered_quantum(db: Db, mut staging: TieredStaging, units: u64) -> Result[bool, Error] {
+    if let StagingIdle = staging.phase {
+        return Ok(true)
+    }
+    if !failure_result_from_rep(pager.plan_tiered_packs(
+        mut staging.planner,
+        mut staging.emitted,
+        mut staging.packs,
+        units,
+    ))? {
+        return Ok(false)
+    }
+    let staged_page_frames = match replace(mut staging.phase, StagingIdle) {
+        PlanBlobs(pages: take frames) => take frames,
+        take phase => {
+            staging.phase = take phase
+            return Ok(true)
+        },
+    }
+    let moved = failure_result_from_rep(pager.relocate_resident_chunks(
+        staging.resident,
         disk_state(db).packs,
-        compaction.probes,
-        queue.retiring,
-        emitted,
-        mut roots,
-        mut next_stamp,
-        mut first_page_pack,
-        mut packs,
+        staging.compaction.probes,
+        staging.queue.retiring,
+        staging.emitted,
+        mut staging.roots,
+        mut staging.next_stamp,
+        mut staging.planner,
+        mut staging.packs,
     ))?
-    if list.len(staged_page_frames) == 0 && list.len(packs) == 0 && !moved_resident && !folded {
+    if list.len(staged_page_frames) == 0
+        && list.len(staging.packs) == 0
+        && !moved
+        && !staging.folded {
+        return Ok(true)
+    }
+    pager.start_tiered_run(mut staging.planner, take staged_page_frames, 3, staging.cap)
+    staging.phase = PlanPages(moved: moved)
+    Ok(false)
+}
+
+// Seals the participants' roots to the planned locations.
+fn close_tiered_cut(db: Db, take staging: TieredStaging) -> Result[pager.TieredCutStage, Error] {
+    let TieredStaging(
+        roots: take roots,
+        next_stamp: next_stamp,
+        first_pack: first_pack,
+        folded: folded,
+        materialized: materialized,
+        queue: take queue,
+        compaction: take compaction,
+        direct: take direct,
+        promoted_direct: take promoted_direct,
+        journal_holders: take journal_holders,
+        moving: take moving,
+        phase: take phase,
+        planner: take planner,
+        packs: take packs,
+        emitted: take emitted,
+        ..,
+    ) = take staging
+    let PlanPages(moved: moved_resident) = phase else {
         return Ok(pager.TieredCutStage(
             packs: take packs,
             roots: take roots,
@@ -267,14 +363,7 @@ fn stage_tiered_cut(
             journal_holders: take journal_holders,
         ))
     }
-    let page_run = failure_result_from_rep(pager.layout_tiered_packs(
-        take staged_page_frames,
-        3,
-        first_page_pack,
-        cap,
-    ))?
-    let next_pack = page_run.next_pack
-    failure_result_from_rep(pager.plan_tiered_run(take page_run, mut emitted, mut packs))?
+    let mut queue = take queue
     failure_result_from_rep(pager.settle_queue_moves(
         mut queue,
         moving,
@@ -301,7 +390,7 @@ fn stage_tiered_cut(
     Ok(pager.TieredCutStage(
         packs: take packs,
         roots: take sealed,
-        next_pack: next_pack,
+        next_pack: planner.seq,
         stamp_end: next_stamp,
         folded: folded || moved_resident,
         materialized: materialized,
@@ -312,6 +401,40 @@ fn stage_tiered_cut(
         promoted_direct: take promoted_direct,
         journal_holders: take journal_holders,
     ))
+}
+
+// The whole stage in one quantum: an objects@1 cut runs from pin to publish
+// as one (TEND-6).
+fn stage_tiered_cut(
+    db: Db,
+    delta: HolderDelta,
+    take participants: List[pages.Roots],
+    branches: List[u32],
+    heads: u64,
+    promote: Option[u64],
+    cap: u64,
+    first_pack: u64,
+    units: u64,
+) -> Result[pager.TieredCutStage, Error] waits {
+    let mut staging = open_tiered_cut(
+        db,
+        delta,
+        take participants,
+        branches,
+        heads,
+        promote,
+        cap,
+        first_pack,
+        units,
+    )?
+    let mut done = false
+    for _ in 0u64 .. 3 {
+        if !done {
+            done = plan_tiered_quantum(db, mut staging, 0xffffffffffffffff)?
+        }
+    }
+    assert(done)
+    close_tiered_cut(db, take staging)
 }
 
 // T8 step 4 reads queued pages through the installed inventory. A cut with

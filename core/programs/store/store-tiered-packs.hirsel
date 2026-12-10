@@ -80,6 +80,85 @@ fn tiered_frame_extent(
     Ok((end, next_room))
 }
 
+// Appends a planned frame after those in the draft, whatever the draft's
+// cap: its head, its payload as planned, and its position-bound check.
+pub fn add_planned_frame(
+    mut draft: TieredPackDraft,
+    frame: PlannedTieredFrame,
+) -> Result[page_layout.LocatedFrame, types.Failure] {
+    let (class, kind): (u8, u8) = if frame.kind == 0x0021 {
+        (3, 0x21)
+    } else {
+        (4, 0x22)
+    }
+    assert(draft.class == class)
+    let width = planned_wire_len(frame)
+    let (
+        next_size,
+        next_index_room,
+    ) = tiered_frame_extent(draft.planned_bytes, draft.index_room, width, list.len(frame.key))?
+    let key = types.copied(frame.key)?
+    types.capacity(list.try_reserve(mut draft.rows, 1))?
+    types.capacity(list.try_reserve(mut draft.raw, 16 + width))?
+    let offset = list.len(draft.raw)
+    list.put_word_le(mut draft.raw, frame.kind)
+    list.put_word_le(mut draft.raw, frame.flags)
+    let size: u32 = int.truncate(width)
+    list.put_word_le(mut draft.raw, size)
+    list.put_word_le(mut draft.raw, 0u64)
+    if frame.kind == 0x0022 {
+        list.put_word_le(mut draft.raw, frame.stamp)
+    }
+    match frame.wire {
+        RawValue(body) => list.append(mut draft.raw, body),
+        Encoded(encoded) => list.append(mut draft.raw, encoded),
+    }
+    let context = draft.context
+    let check = manifest.disk_allocation(
+        scoped fn() -> Result[u64, types.Failure] {
+            types
+                .capacity(format.disk_check(
+                context,
+                offset,
+                list.slice(draft.raw, offset, offset + 8),
+                list.slice(draft.raw, offset + 16, list.len(draft.raw)),
+            ))
+        },
+    )
+    let check = match check {
+        Ok(value) => value,
+        Error(take problem) => {
+            list.truncate(mut draft.raw, offset)
+            return Error(take problem)
+        },
+    }
+    list.set_word_le(mut draft.raw, offset + 8, check)
+    list.push(
+        mut draft.rows,
+        manifest.PackIndexRow(
+            offset: offset,
+            len: size,
+            kind: kind,
+            collection: frame.collection,
+            stamp: frame.stamp,
+            key: take key,
+        ),
+    )
+    draft.planned_bytes = next_size
+    draft.index_room = next_index_room
+    draft.live += width
+    Ok(page_layout.LocatedFrame(
+        pack: draft.context.seq,
+        offset: offset,
+        logical: frame.logical,
+        wire: size,
+        checksum: frame.checksum,
+        stamp: frame.stamp,
+    ))
+}
+
+// Plans the frame Raw and appends it, unless it would take a nonempty draft
+// past its cap.
 pub fn add_tiered_pack_frame(
     mut draft: TieredPackDraft,
     frame: manifest.PackFrame,
@@ -87,45 +166,21 @@ pub fn add_tiered_pack_frame(
     key: Bytes,
     locate: scoped[view] fn(u64) -> page_layout.LocatedFrame,
 ) -> Result[Option[page_layout.LocatedFrame], types.Failure] {
-    let (class, kind): (u8, u8) = match frame.body {
-        PageBody(_) => (3, 0x21),
-        BlobBody(_) => (4, 0x22),
-    }
-    assert(draft.class == class)
+    let mut scratch: Bytes = list.new()
+    let planned = plan_tiered_frame(frame, collection, key, mut scratch, locate)?
     let (
         next_size,
-        next_index_room,
-    ) = tiered_frame_extent(draft.planned_bytes, draft.index_room, frame.size, list.len(key))?
+        _,
+    ) = tiered_frame_extent(
+        draft.planned_bytes,
+        draft.index_room,
+        planned_wire_len(planned),
+        list.len(key),
+    )?
     if list.len(draft.rows) != 0 && (next_size > draft.cap || list.len(draft.rows) == 4294967295) {
         return Ok(None)
     }
-    let logical = types.copied(key)?
-    types.capacity(list.try_reserve(mut draft.rows, 1))?
-    types.capacity(list.try_reserve(mut draft.raw, 16 + frame.size))?
-    let offset = list.len(draft.raw)
-    let encoded = manifest.emit_located_frame(mut draft.raw, draft.context, frame, locate)
-    let place = match take encoded {
-        Ok(ptr) => ptr,
-        Error(take problem) => {
-            list.truncate(mut draft.raw, offset)
-            return Error(take problem)
-        },
-    }
-    list.push(
-        mut draft.rows,
-        manifest.PackIndexRow(
-            offset: place.offset,
-            len: place.wire,
-            kind: kind,
-            collection: collection,
-            stamp: place.stamp,
-            key: take logical,
-        ),
-    )
-    draft.planned_bytes = next_size
-    draft.index_room = next_index_room
-    draft.live += frame.size
-    Ok(Some(place))
+    Ok(Some(add_planned_frame(mut draft, planned)?))
 }
 
 pub fn finish_tiered_pack(

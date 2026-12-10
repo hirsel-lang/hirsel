@@ -142,98 +142,254 @@ pub fn tiered_cut_frames_restamped(
     Ok(take pending)
 }
 
-type TieredPackRun: shareable + send {
-    class: u8,
-    frames: List[TieredEmitFrame],
-    packs: List[manifest.PlannedPack],
-    next_pack: u64
+// A frame's payload as a Tiered pack carries it: a Raw BLOB's value shared
+// with its page, or bytes encoded once at plan time (a PAGE's located image,
+// or a Zstd1 frame).
+pub type TieredWire: shareable + send = RawValue(Arc[Bytes]) | Encoded(Bytes)
+
+// A frame planned into a Tiered pack (§5.3 compress once): written from
+// `wire` by `write_tiered_body`, never encoded again.
+pub type PlannedTieredFrame: shareable + send {
+    kind: u16,
+    flags: u16,
+    collection: u32,
+    key: Bytes,
+    stamp: u64,
+    // The decoded payload's length: a PAGE's image, or 8 + a BLOB's value.
+    logical: u32,
+    // xxh3-64 of the PAGE image or the BLOB value.
+    checksum: u64,
+    // A PAGE's whole payload, or a BLOB's payload after its stamp.
+    wire: TieredWire
 }
 
-pub fn layout_tiered_packs(
+pub fn planned_wire_len(frame: PlannedTieredFrame) -> u64 {
+    let stamp_bytes = if frame.kind == 0x0022 {
+        8u64
+    } else {
+        0u64
+    }
+    stamp_bytes
+        + match frame.wire {
+            RawValue(body) => list.len(body),
+            Encoded(encoded) => list.len(encoded),
+        }
+}
+
+// One cut's Tiered planning across runs and quanta (TEND-2): the run's
+// frames in post-order, the next to plan, and the open pack.
+pub type TieredPlanner: send {
+    class: u8,
+    cap: u64,
+    frames: List[TieredEmitFrame],
+    slot: u64,
+    // The open pack's seq, or the next pack's once a run is done.
+    seq: u64,
+    extent: u64,
+    index_room: u64,
+    payload: u64,
+    open: List[PlannedTieredFrame],
+    scratch: Bytes
+}
+
+pub fn tiered_planner(first_pack: u64) -> TieredPlanner {
+    TieredPlanner(
+        class: 4,
+        cap: 0,
+        frames: list.new(),
+        slot: 0,
+        seq: first_pack,
+        extent: 72,
+        index_room: 0,
+        payload: 0,
+        open: list.new(),
+        scratch: list.new(),
+    )
+}
+
+// Starts a run of `class` frames from the planner's next pack.
+pub fn start_tiered_run(
+    mut planner: TieredPlanner,
     take frames: List[TieredEmitFrame],
     class: u8,
-    first_pack: u64,
     cap: u64,
-) -> Result[TieredPackRun, types.Failure] {
-    let mut packs: List[manifest.PlannedPack] = list.new()
-    let mut seq = first_pack
-    let mut first = 0u64
-    let mut extent = 72u64
-    let mut index_room = 0u64
-    let mut payload = 0u64
-    for slot in 0 .. list.len(frames) {
-        let item = view frames[slot]
-        let width = item.frame.size
-        let key_width = list.len(item.key)
-        let (following, room) = tiered_frame_extent(extent, index_room, width, key_width)?
-        if slot != first && (following > cap || slot - first == 4294967295) {
-            types.capacity(list.try_reserve(mut packs, 1))?
-            list.push(
-                mut packs,
-                manifest.PlannedPack(
-                    seq: seq,
-                    first: first,
-                    end: slot,
-                    size: extent,
-                    payload_bytes: payload,
-                ),
-            )
-            seq = catalog.stamp_after(seq)?
-            first = slot
-            let (fresh_extent, fresh_room) = tiered_frame_extent(72, 0, width, key_width)?
-            extent = fresh_extent
-            index_room = fresh_room
-            payload = width
-        } else {
-            extent = following
-            index_room = room
-            payload += width
-        }
+) {
+    assert(planner.slot == list.len(planner.frames) && list.len(planner.open) == 0)
+    planner.class = class
+    planner.cap = cap
+    planner.frames = take frames
+    planner.slot = 0
+}
+
+// Encodes a frame's logical body once into the payload a pack carries.
+pub fn plan_tiered_frame(
+    frame: manifest.PackFrame,
+    collection: u32,
+    key: Bytes,
+    mut scratch: Bytes,
+    locate: scoped[view] fn(u64) -> page_layout.LocatedFrame,
+) -> Result[PlannedTieredFrame, types.Failure] {
+    let logical: u32 = int.truncate(frame.size)
+    let (kind, checksum, wire): (u16, u64, TieredWire) = match frame.body {
+        BlobBody(
+            body,
+        ) => (0x0022, std.check.xxh3(body, 0, list.len(body)), RawValue(arc.share(body))),
+        PageBody(page) => {
+            list.clear(mut scratch)
+            types.capacity(list.try_reserve(mut scratch, frame.size))?
+            let checksum = manifest.emit_located_page(
+                mut scratch,
+                page,
+                frame.size,
+                frame.stamp,
+                locate,
+            )?
+            (0x0021, checksum, Encoded(types.copied(scratch)?))
+        },
     }
-    let end = list.len(frames)
-    if end != first {
-        types.capacity(list.try_reserve(mut packs, 1))?
-        list.push(
-            mut packs,
-            manifest.PlannedPack(
-                seq: seq,
-                first: first,
-                end: end,
-                size: extent,
-                payload_bytes: payload,
-            ),
-        )
-        seq = catalog.stamp_after(seq)?
-    }
-    Ok(TieredPackRun(class: class, frames: take frames, packs: take packs, next_pack: seq))
+    Ok(PlannedTieredFrame(
+        kind: kind,
+        flags: 1,
+        collection: collection,
+        key: types.copied(key)?,
+        stamp: frame.stamp,
+        logical: logical,
+        checksum: checksum,
+        wire: take wire,
+    ))
 }
 
 // PACK_INDEX frame boundaries use the worst-case width. The pack-list
 // row records the actual front-coded width and is known before emission.
-pub fn planned_tiered_pack(layout: TieredPackRun, pack: manifest.PlannedPack) -> pages.PagePack {
-    let total = pack.end - pack.first
-    let index_at = 72 + 16 * total + pack.payload_bytes
+fn close_tiered_pack(
+    mut planner: TieredPlanner,
+    mut packs: List[TieredCutPack],
+) -> Result[(), types.Failure] {
+    let total = list.len(planner.open)
+    if total == 0 {
+        return Ok(())
+    }
+    let index_at = 72 + 16 * total + planner.payload
     let mut room = 0u64
     let mut index_bytes = 0u64
-    for slot in pack.first .. pack.end {
-        let key = view layout.frames[slot].key
+    for slot in 0 .. total {
+        let key = view planner.open[slot].key
         let width = manifest.PACK_INDEX_ROW + list.len(key)
         if room == 0 || width > format.PACK_INDEX_LIMIT - room {
             room = manifest.PACK_INDEX_PREFIX + width
             index_bytes += 16 + room
         } else {
             room += width
-            let common = page_layout.common_prefix(layout.frames[slot - 1].key, key)
+            let common = page_layout.common_prefix(planner.open[slot - 1].key, key)
             index_bytes += width - common
         }
     }
-    pages.PagePack(
-        class: layout.class,
+    let pack = pages.PagePack(
+        class: planner.class,
         frames: int.truncate(total),
-        live: pack.payload_bytes,
+        live: planner.payload,
         payload_bytes: index_at + index_bytes,
         index: index_at,
     )
+    types.capacity(list.try_reserve(mut packs, 1))?
+    list.push(
+        mut packs,
+        TieredCutPack(seq: planner.seq, pack: pack, frames: replace(mut planner.open, list.new())),
+    )
+    planner.seq = catalog.stamp_after(planner.seq)?
+    planner.extent = 72
+    planner.index_room = 0
+    planner.payload = 0
+    Ok(())
+}
+
+// Plans at most `units` frames of the run (TEND-2) in post-order: each is
+// encoded once against its children's places, placed by its wire extent,
+// and recorded in `emitted`. Returns whether the run is done, its last pack
+// closed.
+pub fn plan_tiered_packs(
+    mut planner: TieredPlanner,
+    mut emitted: Map[u64, page_layout.LocatedFrame],
+    mut packs: List[TieredCutPack],
+    units: u64,
+) -> Result[bool, types.Failure] {
+    let mut spent = 0u64
+    while planner.slot < list.len(planner.frames) limit list.len(planner.frames) {
+        if spent == units {
+            return Ok(false)
+        }
+        let mut scratch = replace(mut planner.scratch, list.new())
+        let (in_image, planned) = {
+            let item = view planner.frames[planner.slot]
+            (
+                item.stamp_in_image,
+                plan_tiered_frame(
+                    item.frame,
+                    item.collection,
+                    item.key,
+                    mut scratch,
+                    scoped fn(stamp: u64) -> page_layout.LocatedFrame {
+                        tiered_child_place(emitted, stamp)
+                    },
+                ),
+            )
+        }
+        planner.scratch = take scratch
+        let planned = planned?
+        let width = planned_wire_len(planned)
+        let key_width = list.len(planned.key)
+        let (
+            following,
+            room,
+        ) = tiered_frame_extent(planner.extent, planner.index_room, width, key_width)?
+        let (
+            extent,
+            index_room,
+        ) = if list.len(planner.open) != 0
+            && (following > planner.cap || list.len(planner.open) == 4294967295) {
+            close_tiered_pack(mut planner, mut packs)?
+            tiered_frame_extent(72, 0, width, key_width)?
+        } else {
+            (following, room)
+        }
+        let offset = 72 + 16 * list.len(planner.open) + planner.payload
+        types.capacity(map.try_reserve(mut emitted, 1))?
+        types.capacity(list.try_reserve(mut planner.open, 1))?
+        map.insert(
+            mut emitted,
+            in_image,
+            page_layout.LocatedFrame(
+                pack: planner.seq,
+                offset: offset,
+                logical: planned.logical,
+                wire: int.truncate(width),
+                checksum: planned.checksum,
+                stamp: planned.stamp,
+            ),
+        )
+        list.push(mut planner.open, take planned)
+        planner.extent = extent
+        planner.index_room = index_room
+        planner.payload += width
+        planner.slot += 1
+        spent += 1
+    }
+    close_tiered_pack(mut planner, mut packs)?
+    Ok(true)
+}
+
+// Plans the whole run in one step.
+pub fn plan_tiered_run(
+    mut planner: TieredPlanner,
+    take frames: List[TieredEmitFrame],
+    class: u8,
+    cap: u64,
+    mut emitted: Map[u64, page_layout.LocatedFrame],
+    mut packs: List[TieredCutPack],
+) -> Result[(), types.Failure] {
+    start_tiered_run(mut planner, take frames, class, cap)
+    let _ = plan_tiered_packs(mut planner, mut emitted, mut packs, list.len(planner.frames))?
+    Ok(())
 }
 
 fn seal_tiered_map_slot(
