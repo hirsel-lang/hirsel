@@ -63,3 +63,27 @@ fn match_result_inference_preserves_pattern_loans() {
     let failures = run_case(&root().join("cases/body/match-probe-pattern-loan.hirsel"));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn diagnostic_open_let() {
+    let failures: Vec<_> = [
+        "diag-open-let-store",
+        "diag-open-let-direct",
+        "diag-open-let-try",
+        "diag-open-let-non-result",
+        "inference-no-extra-sources",
+        "arm-join-refused",
+        "call-order",
+        "variant-unexpected",
+        "numeric-rigid-refused",
+        "scoped-element-call",
+    ]
+    .into_iter()
+    .flat_map(|case| {
+        run_case(&root().join(format!("cases/body/{case}.hirsel")))
+            .into_iter()
+            .map(move |failure| format!("{case}: {failure}"))
+    })
+    .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

@@ -1,4 +1,4 @@
-use super::*;
+use super::{types::open_type_parameters, *};
 mod clone;
 mod codec;
 mod data_decode;
@@ -83,16 +83,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return None;
         }
         Some(&resolved.target)
-    }
-
-    pub(super) fn named_callee(&self, callee: NodeId) -> Option<usize> {
-        let Target::Definition(id) = self.call_target(callee)? else {
-            return None;
-        };
-        match self.p.by_definition[id.0 as usize] {
-            Some(Def::Fn(f)) => Some(f as usize),
-            _ => None,
-        }
     }
 
     fn lend_direct_argument(&self, call: u32, at: At) -> bool {
@@ -571,9 +561,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 None => {}
             }
         }
-        let mut undetermined = super::types::open_type_parameters(g, found)
-            .next()
-            .is_some();
+        let mut undetermined = open_type_parameters(g, found).next().is_some();
         let discovering = undetermined && self.defer_for_call_context();
         // Let sibling arguments and arms fix the expected type before defaulting clone's result.
         if !discovering
@@ -591,12 +579,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             s.or_else(|| g.generics[i].region.then(|| self.t.mk(generic_arg(g, i))))
                 .unwrap_or(ERROR)
         }));
-        // An undetermined type argument is refused once; the call's type is then the
-        // refused type, so nothing built from it is refused again. Unfixed region
-        // generics are legal PROG-9 headers and are erased by instance formation.
-        let open = || super::types::open_type_parameters(g, found);
-        if undetermined && !discovering && !self.broken {
-            self.refuse_open_type_parameters(n, g, found, &open().collect::<Vec<_>>());
+        // A surrounding call keeps the refused result's shape for LANG-12 only.
+        if undetermined && !discovering {
+            if !self.broken {
+                self.refuse_open_type_parameters(
+                    n,
+                    g,
+                    found,
+                    &open_type_parameters(g, found).collect::<Vec<_>>(),
+                );
+            } else if self.open_result.is_some() {
+                self.carry_open_call(n, g, args, found);
+            }
         }
         // The call completes: its arguments' holds end, except an argument the scoped
         // result is anchored to. A view argument stays frozen, and a `mut` argument's

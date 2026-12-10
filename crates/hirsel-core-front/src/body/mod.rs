@@ -1162,6 +1162,7 @@ struct Cx<'c, 'a, 'e> {
     call_scratch: Vec<calls::CallScratch>,
     diagnostic_callee: Option<calls::DiagnosticCallee>,
     discovery: calls::inference::DiscoveryState,
+    open_result: Option<Box<types::OpenResult>>,
     /// The `if` or `match` whose arms are being typed (LANG-11).
     joining: Option<arm_join::Joining>,
     /// Completed array elements still owned separately during construction.
@@ -1452,13 +1453,6 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         self.halted.get_or_insert(self.node);
         self.broken = true;
         self.cur = None;
-    }
-    /// Project the part of `ty` constrained by the expectation.
-    fn expected_part(&self, mut ty: TyId, want: Want) -> Option<TyId> {
-        for _ in 0..want.payload {
-            ty = self.result_parts(ty)?.1;
-        }
-        Some(ty)
     }
     /// A success projection that reaches a still-rigid parameter follows that
     /// parameter into its argument, without inventing its Result/Option shape.

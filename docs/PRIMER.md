@@ -106,7 +106,7 @@ fn small(n: u64) -> u8 { option.unwrap(int.try_narrow(n)) }
 fn f() -> u64 { let x = 7; x }                            // refused: LANG-11, 7 has no expected type
 ```
 ```hirsel
-fn g() -> u64 { list.len(list.new()) }                    // refused: LANG-12, element type T is unknown
+fn g() -> List[u64] { let xs = list.new(); xs }           // LANG-12 at xs. Write let xs: List[u64]
 ```
 
 Use a binding type, an ascription `(e : T)`, or explicit type arguments `f::[T](x)`

@@ -698,55 +698,35 @@ impl<'a> FixContext<'a> {
 
     // ---- LANG-12: an open type parameter of the callee ----
 
-    /// `let j = 8 + int.widen(i)`: give the result a type, or suffix the literal.
     fn lang12_fixes(&self) -> Vec<Fix> {
-        let Some(RefusalDetail::OpenNumericResult { types, suffix_at }) =
-            self.refusal.detail.as_deref()
-        else {
-            return Vec::new();
+        let (at, text) = match self.refusal.detail.as_deref() {
+            Some(RefusalDetail::BindingType(ty)) => {
+                (self.refusal.primary.span.end, format!(": {ty}"))
+            }
+            Some(RefusalDetail::OpenNumericResult {
+                types,
+                suffix_at: Some(at),
+            }) => {
+                let flavor = if types[0].starts_with('f') {
+                    LiteralFlavor::Float
+                } else {
+                    LiteralFlavor::Integer { signed_only: false }
+                };
+                let hint = self
+                    .path_to_span(self.refusal.primary.span)
+                    .as_deref()
+                    .and_then(|path| self.enclosing_untyped_let(path))
+                    .and_then(|(_, name)| name)
+                    .and_then(|name| self.tail_return_scalar_hint(name, flavor));
+                let ty = literal_type_candidates(flavor, hint)
+                    .into_iter()
+                    .find(|ty| types.iter().any(|candidate| candidate == ty))
+                    .unwrap_or(&types[0]);
+                (*at, ty.to_owned())
+            }
+            _ => return Vec::new(),
         };
-        let Some(path) = self.path_to_span(self.refusal.primary.span) else {
-            return Vec::new();
-        };
-        let kind = if types[0].starts_with('f') {
-            LiteralFlavor::Float
-        } else {
-            LiteralFlavor::Integer { signed_only: false }
-        };
-        let hint = self
-            .enclosing_untyped_let(&path)
-            .and_then(|(_, name)| name)
-            .and_then(|name| self.tail_return_scalar_hint(name, kind));
-        let ty = literal_type_candidates(kind, hint)
-            .into_iter()
-            .find(|ty| types.iter().any(|candidate| candidate == ty))
-            .unwrap_or(&types[0]);
-        if let Some(at) = *suffix_at {
-            return vec![self.single_fix(Applicability::Maybe, Span { start: at, end: at }, ty)];
-        }
-        let mut idx = path.len() - 1;
-        while idx > 0 && self.node_kind(path[idx - 1]) == NodeKind::Group {
-            idx -= 1;
-        }
-        let Some(&stmt) = idx.checked_sub(1).and_then(|i| path.get(i)) else {
-            return Vec::new();
-        };
-        let kids = self.item.tree.children(stmt);
-        if !matches!(self.node_kind(stmt), NodeKind::Let | NodeKind::LetMut)
-            || kids.get(1) != Some(&path[idx])
-            || !matches!(
-                kids.first().map(|&p| self.node_kind(p)),
-                Some(NodeKind::BindPattern | NodeKind::Wildcard)
-            )
-        {
-            return Vec::new();
-        }
-        let at = self.node_span(kids[0]).end;
-        vec![self.single_fix(
-            Applicability::Maybe,
-            Span { start: at, end: at },
-            format!(": {ty}"),
-        )]
+        vec![self.single_fix(Applicability::Maybe, Span { start: at, end: at }, text)]
     }
 
     // ---- LANG-21: a narrower second integer operand ----

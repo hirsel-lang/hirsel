@@ -72,6 +72,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.frame_string_let(s, pat, value);
         let (t, v) = self.expr_into(value, declared.and_then(expect), to);
         self.frame_string_copies.truncate(frame_copies);
+        if t == ERROR
+            && declared.is_none()
+            && self.kind(pat) == NodeKind::BindPattern
+            && self.open_result.is_some()
+        {
+            self.diagnose_open_binding(pat, value);
+        }
         if self.out.resource_refusal.is_some() {
             return false;
         }

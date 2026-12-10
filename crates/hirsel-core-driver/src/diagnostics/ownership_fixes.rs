@@ -743,7 +743,9 @@ impl crate::CheckProduct {
                 expected_types: Vec::new(),
                 suffix_at: None,
             }),
-            RefusalDetail::ViewRequiredBeforePlace | RefusalDetail::MissingFunction => None,
+            RefusalDetail::ViewRequiredBeforePlace
+            | RefusalDetail::MissingFunction
+            | RefusalDetail::BindingType(_) => None,
             RefusalDetail::MissingArguments { parameters } => Some(RepairFact::MissingArguments {
                 parameters: parameters.clone(),
             }),

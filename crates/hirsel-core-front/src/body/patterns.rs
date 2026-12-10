@@ -1187,19 +1187,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Rep::Scalar(_) => Some(value),
         }
     }
-    pub(super) fn result_parts(&self, ty: TyId) -> Option<(DeclId, TyId, Option<TyId>)> {
-        let TyKind::Adt(d, args) = self.t.kind(ty) else {
-            return None;
-        };
-        let path = &self.p.decls[d.index()].path;
-        if is_core_prelude(path, &["Result"]) {
-            Some((*d, args[0], Some(args[1])))
-        } else if is_core_prelude(path, &["Option"]) {
-            Some((*d, args[0], None))
-        } else {
-            None
-        }
-    }
     pub(super) fn wrap_case(
         &mut self,
         ty: TyId,
@@ -1279,6 +1266,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         });
         let subject = self.subject(operand, SubjectUse::Consume, hint);
         if subject.ty == ERROR || subject.ty == NEVER {
+            if self.open_result.is_some() {
+                self.carry_open_try(n, operand);
+            }
             return (subject.ty, None);
         }
         if subject.viewed

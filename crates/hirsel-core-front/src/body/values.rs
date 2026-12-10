@@ -732,6 +732,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         self.expr(e, None)
                     };
                     if at == ERROR {
+                        self.carry_open_result(n, lit.unwrap_or(own), &found, [(e, f.ty)]);
                         return (ERROR, None);
                     }
                     if !self.unify(f.ty, at, &mut found) {
@@ -762,7 +763,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 return (self.partial(lit.unwrap_or(own), &found), None);
             }
             if !self.broken {
-                self.refuse_open_constructor(n, decl, &found);
+                self.refuse_open_constructor(n, decl, lit.unwrap_or(own), &found);
             }
             return (ERROR, None);
         }

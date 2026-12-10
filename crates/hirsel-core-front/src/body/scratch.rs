@@ -330,6 +330,7 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
             call_scratch: s.call_scratch,
             diagnostic_callee: None,
             discovery: calls::inference::DiscoveryState::default(),
+            open_result: None,
             joining: None,
             array_parts: vec![],
             instance_rows: s.instance_rows,

@@ -49,9 +49,12 @@ pub fn source_manifest(source: &str, path: PathBuf, core: &Path, module: &str) -
     let mut packages = vec![PackageManifest::directory(core, package("core"), true).unwrap()];
     let uses_runner = source.lines().any(|line| line == "// library: runner");
     let uses_std = source.lines().any(|line| line == "// library: std");
+    // Runner signatures name Store types, so its cases can name them too.
+    if uses_runner || source.lines().any(|line| line == "// library: store") {
+        dependencies.push(package("store"));
+    }
     if uses_runner {
-        // Runner signatures name Store types, so a case calling them can name them too.
-        dependencies.extend([package("store"), package("runner")]);
+        dependencies.push(package("runner"));
     }
     if uses_std {
         dependencies.push(package("std"));

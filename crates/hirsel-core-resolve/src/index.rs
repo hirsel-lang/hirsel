@@ -190,6 +190,7 @@ pub enum RefusalDetail {
         param_name: String,
         manifest_key: String,
     },
+    BindingType(String),
 }
 
 impl RefusalDetail {
@@ -214,6 +215,7 @@ impl RefusalDetail {
             Self::MissingFunction => "missing_function",
             Self::MutInNonArmPattern => "mut_in_non_arm_pattern",
             Self::MissingGrant { .. } => "missing_grant",
+            Self::BindingType(_) => "binding_type",
         }
     }
 }

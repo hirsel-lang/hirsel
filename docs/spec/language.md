@@ -455,7 +455,7 @@ When every argument needs more context and none can fix a parameter, the refusal
 names the open parameters of the enclosing call. Nothing is inferred across statements,
 from a later use or between definitions. For `fn unit[F: float]() -> F { 1.0 }`, the expected
 result in `let one: f32 = unit()` fixes `F`. The binding `let one = unit()` leaves it
-open. An unsuffixed number needs an
+open, and LANG-12 points at `one`. An unsuffixed number needs an
 expected type ([LANG-3](syntax.md#lang-3-literals)); operands follow
 [LANG-21](#lang-21-operators). There are no implicit conversions except these: `Never` to any type; a
 `View[T]` of a plain `T` to `T` ([OWN-8](ownership.md#own-8-views)); a `Box`, `Rc` or `Arc`
@@ -490,7 +490,7 @@ fn pick(c: bool) -> u64 { let o = if c { None } else { None }; 0 }
 ```
 ```hirsel
 fn pick(c: bool) -> Option[u64] { let o = None; if c { o } else { Some(1u64) } }
-                                                          // refused: LANG-12, at None: no later statement fixes T
+                                                          // refused: LANG-12, at o: no later statement fixes T
 ```
 ```hirsel
 type N = Num(i64)
@@ -549,9 +549,12 @@ later agrees with it is not a second site. A type argument written in a type, as
 `Rc[HostFile]` for `Rc[T: shareable]`, that lacks a bound its parameter declares is refused
 here, at that argument. A record or variant constructor is typed exactly as such a
 call, its payloads the arguments: its type arguments are fixed by its expected type and its
-own payloads, and one still open when the constructor has been typed is refused here, at the
-constructor. Nothing to its right, in its statement or later, fixes it; only as the value of
-a branch or arm does it stay open, until that join ends
+own payloads, and one still open when the constructor has been typed is refused here.
+When an open parameter of a call or constructor reaches the type of an untyped `let`,
+the refusal points at the binding and names the missing parameter. The annotation
+requires a complete type. Otherwise the refusal points at the expression that left the
+parameter open. A later expression cannot fix a constructor's open parameter. A branch
+or arm value keeps the parameter open until its join ends
 ([LANG-11](#lang-11-typing-is-local)). So `let x = None`, `let y = Ok(1u64)`, `let xs =
 list.new()` and `let r = if c { None } else { None }` are refused without a written
 type, on the binding or as an ascription (LANG-11), and
@@ -584,9 +587,9 @@ fn f() -> bool { let x: Option[u64] = None; x == Some(1u64) }
 fn g(v: Option[u64]) -> bool { v == None }
 ```
 ```hirsel
-fn f() -> bool { let x = None; x == Some(1u64) }          // refused: LANG-12, at None: T is open
+fn f() -> bool { let x = None; x == Some(1u64) }          // refused: LANG-12, at x: T is open
 fn h(v: Option[u64]) -> bool { None == v }                // refused: LANG-12, at None: T is open
-fn g() -> u64 { let y = Error(1u64); 0 }                  // refused: LANG-12, at Error(1u64): T is open
+fn g() -> u64 { let y = Error(1u64); 0 }                  // refused: LANG-12, at y: T is open
 ```
 ```hirsel
 fn f(a: f64, b: f64) -> f64 { int.wrapping_add(a, b) }    // refused: LANG-12, at the call: f64 is not integer

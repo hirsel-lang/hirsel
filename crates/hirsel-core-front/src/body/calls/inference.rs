@@ -36,6 +36,16 @@ enum Discovery {
 }
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
+    pub(in crate::body) fn named_callee(&self, callee: NodeId) -> Option<usize> {
+        let Target::Definition(id) = self.call_target(callee)? else {
+            return None;
+        };
+        match self.p.by_definition[id.0 as usize] {
+            Some(Def::Fn(f)) => Some(f as usize),
+            _ => None,
+        }
+    }
+
     /// Discovery can retain the known parts of an expression's type.
     pub(in crate::body) fn defer_for_call_context(&mut self) -> bool {
         if let Some(waiting) = &mut self.discovery.active {

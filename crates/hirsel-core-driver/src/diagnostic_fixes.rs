@@ -622,7 +622,7 @@ fn ds_learnings_refusals_name_their_fix_and_the_fix_compiles() {
     );
     assert!(
         whole_rendered.contains(
-            "cannot infer type parameter `U` of `int.widen`. Give the call a result type"
+            "cannot infer type parameter `U` of `int.widen` for `j`. Write `j: u64` on the `let`."
         ),
         "got:\n{whole_rendered}"
     );

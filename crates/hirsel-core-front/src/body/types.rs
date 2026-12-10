@@ -1,6 +1,7 @@
 use super::*;
 
-const SCRUTINEE_ASCRIPTION: &str = "Ascribe the scrutinee as `(expr : T)`.";
+mod open_binding;
+pub(super) use open_binding::OpenResult;
 
 pub(super) fn open_type_parameters<'a>(
     function: &'a FnDecl,
@@ -12,29 +13,28 @@ pub(super) fn open_type_parameters<'a>(
         .filter_map(|(i, t)| (t.is_none() && !function.generics[i].region).then_some(i))
 }
 
-fn mentions_parameter(types: &impl TyRead, ty: TyId, index: u32) -> bool {
-    if !has_param(types, ty) {
-        return false;
-    }
-    match types.kind(ty) {
-        TyKind::Param(i) => *i == index,
-        TyKind::Adt(_, fields) | TyKind::Tuple(fields) => fields
-            .iter()
-            .any(|&ty| mentions_parameter(types, ty, index)),
-        TyKind::Array(ty, _) | TyKind::Anchored(ty, _) | TyKind::View(ty) => {
-            mentions_parameter(types, *ty, index)
-        }
-        TyKind::Fn(params, result, _, _) => {
-            mentions_parameter(types, *result, index)
-                || params
-                    .iter()
-                    .any(|&(_, ty)| mentions_parameter(types, ty, index))
-        }
-        _ => false,
-    }
-}
-
 impl<'c, 'a> Cx<'c, 'a, '_> {
+    pub(super) fn result_parts(&self, ty: TyId) -> Option<(DeclId, TyId, Option<TyId>)> {
+        let TyKind::Adt(d, args) = self.t.kind(ty) else {
+            return None;
+        };
+        let path = &self.p.decls[d.index()].path;
+        if is_core_prelude(path, &["Result"]) {
+            Some((*d, args[0], Some(args[1])))
+        } else if is_core_prelude(path, &["Option"]) {
+            Some((*d, args[0], None))
+        } else {
+            None
+        }
+    }
+
+    /// Project the part of `ty` constrained by the expectation.
+    pub(super) fn expected_part(&self, mut ty: TyId, want: Want) -> Option<TyId> {
+        for _ in 0..want.payload {
+            ty = self.result_parts(ty)?.1;
+        }
+        Some(ty)
+    }
     pub(super) fn capture_holds(&self, ty: TyId) -> u8 {
         // MEM-17: a clone body runs only for a value whose clone passed this check,
         // so its parameters hold no resource, scoped value or opaque value.
@@ -48,224 +48,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             crate::param_holds(params.get(i as usize).copied().unwrap_or(0)) & cloned
         });
         crate::decls::holds_of(&self.p.decls, &self.t, ty, &mut read)
-    }
-
-    /// LANG-12: the constructor `n` of `decl` leaves type parameters open.
-    pub(super) fn refuse_open_constructor(
-        &mut self,
-        n: NodeId,
-        decl: &crate::decls::TypeDecl,
-        found: &[Option<TyId>],
-    ) {
-        let open: Vec<_> = (decl.generics.iter().zip(found))
-            .filter(|(_, found)| found.is_none())
-            .map(|(g, _)| format!("`{}`", self.p.index.symbols.text(g.name)))
-            .collect();
-        let message = if self.patterns.scrutinee_value == Some(n) {
-            format!(
-                "{} of `{}` is still open: nothing here fixes it. {SCRUTINEE_ASCRIPTION}",
-                open.join(", "),
-                decl.path.0.name
-            )
-        } else {
-            format!(
-                "{} of `{}` is still open: nothing here fixes it; write the type on the `let`, \
-                 or ascribe the value",
-                open.join(", "),
-                decl.path.0.name
-            )
-        };
-        self.refuse("LANG-12", n, message);
-    }
-
-    pub(super) fn refuse_open_type_parameters(
-        &mut self,
-        call: NodeId,
-        function: &FnDecl,
-        found: &[Option<TyId>],
-        open: &[usize],
-    ) {
-        let names = open
-            .iter()
-            .map(|&i| format!("`{}`", self.p.index.symbols.text(function.generics[i].name)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let children = self.kids(call);
-        let callee = match self.kind(call) {
-            NodeKind::Try => children[1],
-            _ => children[0],
-        };
-        let callee = crate::decls::path_text(self.item, callee);
-        let mut message = format!("cannot infer type parameter {names} of `{callee}`.");
-        let mut numeric = self.numeric_result_types(function, found, open);
-        let suffix_at = (!numeric.is_empty())
-            .then(|| self.left_number_of(call))
-            .flatten()
-            .and_then(|(literal, negative)| {
-                let text = self.token_text(literal);
-                let fitting: Vec<_> = numeric
-                    .iter()
-                    .copied()
-                    .filter(|&ty| match self.token_kind(literal) {
-                        Some(TokenKind::Integer) => {
-                            let Some((signed, width)) = Ty::Scalar(ty).int() else {
-                                return false;
-                            };
-                            let limit = if signed {
-                                (1u128 << (width - 1)) - u128::from(!negative)
-                            } else if negative {
-                                return false;
-                            } else {
-                                (1u128 << width) - 1
-                            };
-                            int_magnitude(text).is_some_and(|n| n <= limit)
-                        }
-                        Some(TokenKind::Float) => parse_float_bits(ty, text, negative).is_some(),
-                        _ => false,
-                    })
-                    .collect();
-                if fitting.is_empty() {
-                    return None;
-                }
-                numeric = fitting;
-                Some(self.cause(literal).span.end)
-            });
-        let in_result = open
-            .iter()
-            .any(|&i| mentions_parameter(&self.t, function.result, i as u32));
-        if suffix_at.is_some() {
-            message.push_str(" Suffix the left operand's literal with a type that fits the call.");
-        } else if in_result {
-            let result = self.partial(function.result, found);
-            let scrutinee = self.patterns.scrutinee_value == Some(call);
-            if result != HOLE {
-                let shape = self.shown(result);
-                message.push_str(&format!(
-                    " Give the call a result type with shape `{shape}`, filling in the missing types."
-                ));
-            } else if !scrutinee {
-                message.push_str(" Give the call a result type in a binding or an ascription.");
-            }
-            if scrutinee {
-                message.push(' ');
-                message.push_str(SCRUTINEE_ASCRIPTION);
-            }
-        } else if function.params.iter().any(|param| {
-            open.iter()
-                .any(|&i| mentions_parameter(&self.t, param.ty, i as u32))
-        }) {
-            message.push_str(" Supply a typed argument that constrains the parameter.");
-        } else {
-            let list = function
-                .generics
-                .iter()
-                .filter(|g| !g.region)
-                .map(|_| "Type")
-                .collect::<Vec<_>>()
-                .join(", ");
-            message.push_str(&format!(" This parameter appears in neither the argument types nor the result type. Select the instance with `{callee}::[{list}](…)`."));
-        }
-        let mut refusal = refusal("LANG-12", self.cause(call), message);
-        if !numeric.is_empty() {
-            refusal.detail = Some(Box::new(RefusalDetail::OpenNumericResult {
-                types: numeric.into_iter().map(|ty| ty.name().to_owned()).collect(),
-                suffix_at,
-            }));
-        }
-        self.push_refusal(refusal);
-    }
-
-    fn numeric_result_types(
-        &self,
-        function: &FnDecl,
-        found: &[Option<TyId>],
-        open: &[usize],
-    ) -> Vec<Scalar> {
-        let [i] = open else { return Vec::new() };
-        if !matches!(self.t.kind(function.result), TyKind::Param(p) if *p as usize == *i) {
-            return Vec::new();
-        }
-        let Some(op) = numeric_glue::NumericOp::named(&function.path) else {
-            return Vec::new();
-        };
-        let args = function.params.iter().map(|p| {
-            let ty = match self.t.kind(p.ty) {
-                TyKind::Param(i) => found[*i as usize]?,
-                _ => p.ty,
-            };
-            scalar_kind(ty)
-        });
-        let Some(args) = args.collect::<Option<Vec<_>>>() else {
-            return Vec::new();
-        };
-        Scalar::ALL
-            .into_iter()
-            .filter(|&s| op.accepts(&args, Some(s), &[]))
-            .collect()
-    }
-
-    fn left_number_of(&self, call: NodeId) -> Option<(NodeId, bool)> {
-        let tree = self.item.tree;
-        let nodes = self.item.range.nodes.clone();
-        let start = nodes.start;
-        let mut parent = vec![u32::MAX; (nodes.end - start) as usize];
-        for id in nodes {
-            let n = NodeId(id);
-            for &child in tree.children(n) {
-                if let Some(p) = parent.get_mut(child.0.wrapping_sub(start) as usize) {
-                    *p = id;
-                }
-            }
-        }
-        let up = |n: NodeId| {
-            parent
-                .get(n.0.wrapping_sub(start) as usize)
-                .filter(|&&p| p != u32::MAX)
-                .map(|&p| NodeId(p))
-        };
-        let mut at = call;
-        let mut p = up(at)?;
-        while self.kind(p) == NodeKind::Group {
-            at = p;
-            p = up(at)?;
-        }
-        if self.kind(p) != NodeKind::Binary
-            || !matches!(
-                self.token_text(p),
-                "+" | "-"
-                    | "*"
-                    | "/"
-                    | "%"
-                    | "&"
-                    | "|"
-                    | "^"
-                    | "<"
-                    | "<="
-                    | ">"
-                    | ">="
-                    | "=="
-                    | "!="
-            )
-        {
-            return None;
-        }
-        let [left, right] = self.kids(p) else {
-            return None;
-        };
-        if *right != at {
-            return None;
-        }
-        let mut literal = *left;
-        while self.kind(literal) == NodeKind::Group {
-            literal = self.kids(literal)[0];
-        }
-        let negative = self.kind(literal) == NodeKind::Unary && self.token_text(literal) == "-";
-        if negative {
-            literal = self.kids(literal)[0];
-        }
-        let literal = self.bare_number(literal)?;
-        self.unsuffixed_number(literal)
-            .then_some((literal, negative))
     }
 
     /// MEM-29: an element outside core's element module meets the element condition,

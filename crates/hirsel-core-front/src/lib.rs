@@ -451,33 +451,36 @@ impl<'a> Program<'a> {
             ));
         }
         if let Some(d) = elsewhere {
-            let decl = &self.decls[d.index()];
-            let path = &decl.path.0;
-            // The reader writes a dependency's alias, never its canonical name, and
-            // reaches the package's root module through that head alone.
-            let head = self.index.package_head(from, decl.site.module);
-            let mut modules: &[String] = &path.modules;
-            if head.is_some() {
-                let package = self.index.module_package(decl.site.module);
-                let short = self
-                    .index
-                    .symbols
-                    .text(self.index.packages[package.0 as usize].short);
-                if modules.first().is_some_and(|module| module == short) {
-                    modules = &modules[1..];
-                }
-            }
-            let spelling = head
-                .into_iter()
-                .chain(modules.iter().map(String::as_str))
-                .chain(std::iter::once(path.name.as_str()))
-                .collect::<Vec<_>>()
-                .join(".");
+            let spelling = self.qualified_type_name(from, d);
             return Err(format!(
                 "variant `{text}` is outside the current module and prelude. Use `{spelling}` as its expected type"
             ));
         }
         Err(format!("no visible type declares `{text}`"))
+    }
+
+    fn qualified_type_name(&self, from: ModuleId, d: DeclId) -> String {
+        let decl = &self.decls[d.index()];
+        let path = &decl.path.0;
+        // The reader writes a dependency's alias, never its canonical name, and
+        // reaches the package's root module through that head alone.
+        let head = self.index.package_head(from, decl.site.module);
+        let mut modules: &[String] = &path.modules;
+        if head.is_some() {
+            let package = self.index.module_package(decl.site.module);
+            let short = self
+                .index
+                .symbols
+                .text(self.index.packages[package.0 as usize].short);
+            if modules.first().is_some_and(|module| module == short) {
+                modules = &modules[1..];
+            }
+        }
+        head.into_iter()
+            .chain(modules.iter().map(String::as_str))
+            .chain(std::iter::once(path.name.as_str()))
+            .collect::<Vec<_>>()
+            .join(".")
     }
 
     fn resource_constructor(
