@@ -32,6 +32,7 @@ pub(crate) mod process {
         crate::request::main(hirsel_compiler_id::IDENTITY, args)
     }
 }
+mod byte_vectors;
 mod dev_laws;
 include!("../test_resident_native.rs");
 include!("../test_run_namespace_native.rs");

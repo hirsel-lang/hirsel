@@ -154,24 +154,6 @@ fn postorder(m: &Module) -> Vec<usize> {
     order
 }
 
-fn observe<E>(
-    f: &Facts,
-    returns: &[Ranges],
-    mut visit: impl FnMut(usize, Option<usize>, &State) -> Result<(), E>,
-) -> Result<(), E> {
-    for (i, block) in f.b.blocks.iter().enumerate() {
-        let Some(mut state) = f.entry[i].clone() else {
-            continue;
-        };
-        for at in block.insts.start..block.insts.start + block.insts.len {
-            visit(i, Some(at as usize), &state)?;
-            f.transfer(&mut state, &f.b.insts[at as usize], returns);
-        }
-        visit(i, None, &state)?;
-    }
-    Ok(())
-}
-
 /// `roots` are all external entries. Address-taken functions, exports, and
 /// finalizers also admit their full parameter types. Return summaries use full
 /// input types in callee-first order; a recursive back edge starts at full type.
@@ -182,9 +164,11 @@ pub fn report<E>(
     mut emit: impl FnMut(Check<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
     let failures = failure::Failures::new(m);
-    bodies(m, Some(roots), |id, f, returns| {
-        let headers = headers(f.b);
-        observe(f, returns, |block, at, s| {
+    bodies(
+        m,
+        Some(roots),
+        |_, f| headers(f.b),
+        |id, f, headers, block, at, s| {
             let anchor = at.map_or(f.b.blocks[block].anchor, |i| f.b.inst_anchors[i]);
             checks::at(f, s, block, at, &failures, |kind, proven, fact| {
                 emit(Check {
@@ -199,14 +183,15 @@ pub fn report<E>(
                     proven,
                 })
             })
-        })
-    })
+        },
+    )
 }
 
-fn bodies<E>(
+fn bodies<C, E>(
     m: &Module,
     roots: Option<&[FuncId]>,
-    mut visit: impl FnMut(FuncId, &Facts<'_>, &[Ranges]) -> Result<(), E>,
+    mut prepare: impl FnMut(FuncId, &Facts<'_>) -> C,
+    mut visit: impl FnMut(FuncId, &Facts<'_>, &C, usize, Option<usize>, &State) -> Result<(), E>,
 ) -> Result<(), E> {
     let order = postorder(m);
     let mut open: BTreeSet<_> = roots.unwrap_or_default().iter().copied().collect();
@@ -219,11 +204,11 @@ fn bodies<E>(
     let mut returns = vec![vec![]; m.functions.len()];
     let mut calls = vec![BTreeMap::<(usize, usize), Ranges>::new(); m.functions.len()];
     for &i in &order {
-        let function = &m.functions[i];
-        let mut f = Facts::new(m, function);
-        f.solve(&[], &returns);
+        let id = FuncId(i as u32);
+        let f = Facts::new(m, &m.functions[i]);
+        let context = (!closed).then(|| prepare(id, &f));
         let mut result = None;
-        observe(&f, &returns, |block, at, s| {
+        f.visit_sites(&[], &returns, |block, at, s| {
             if let Some(at) = at {
                 match f.b.insts[at] {
                     Inst::FunctionRef { function, .. } | Inst::DescriptorRef { function, .. } => {
@@ -242,12 +227,12 @@ fn bodies<E>(
                         .collect(),
                 );
             }
-            Ok(())
+            match &context {
+                Some(context) => visit(id, &f, context, block, at, s),
+                None => Ok(()),
+            }
         })?;
         returns[i] = result.unwrap_or_default();
-        if !closed {
-            visit(FuncId(i as u32), &f, &returns)?;
-        }
     }
 
     if !closed {
@@ -262,16 +247,15 @@ fn bodies<E>(
                 union(&mut args, v.clone());
             }
         }
-        let mut f = Facts::new(m, function);
-        f.solve(&args.unwrap_or_default(), &returns);
-        visit(id, &f, &returns)?;
-        observe(&f, &returns, |_, at, s| {
+        let f = Facts::new(m, function);
+        let context = prepare(id, &f);
+        f.visit_sites(&args.unwrap_or_default(), &returns, |block, at, s| {
             if let Some(at) = at
                 && let Inst::Call { call } = f.b.insts[at]
             {
                 record_call(&f, s, i, at, call, &mut calls);
             }
-            Ok(())
+            visit(id, &f, &context, block, at, s)
         })?;
     }
     Ok(())

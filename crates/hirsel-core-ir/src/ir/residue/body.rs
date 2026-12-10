@@ -1,5 +1,5 @@
 use super::{Interval, domain::invert};
-use crate::*;
+use crate::{decode::DecodeBudget, *};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -9,7 +9,7 @@ enum Name {
     Frozen(usize),
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub(super) struct State {
     ranges: BTreeMap<Name, Interval>,
     reads: BTreeMap<ValueId, Name>,
@@ -119,21 +119,23 @@ impl State {
     }
 
     fn join(&mut self, f: &Facts, other: &Self, widen: bool) -> bool {
-        let before = self.clone();
+        let reads = self.reads.len();
+        let order = self.order.len();
         self.reads.retain(|v, n| other.reads.get(v) == Some(n));
         self.order.retain(|p| other.order.contains(p));
+        let mut changed = reads != self.reads.len() || order != self.order.len();
         self.ranges.retain(|n, q| {
             let Some(&r) = other.ranges.get(n) else {
+                changed = true;
                 return false;
             };
-            *q = if widen {
-                q.widen(r, f.limit(*n))
-            } else {
-                q.join(r)
-            };
-            *q != f.limit(*n)
+            let limit = f.limit(*n);
+            let next = if widen { q.widen(r, limit) } else { q.join(r) };
+            changed |= next != *q || next == limit;
+            *q = next;
+            next != limit
         });
-        *self != before
+        changed
     }
 }
 
@@ -144,7 +146,6 @@ pub(super) struct Facts<'a> {
     places: Vec<Option<Name>>,
     frozen_types: Vec<Ty>,
     pub bounds: Vec<Vec<wf::places::ElementBound>>,
-    pub entry: Vec<Option<State>>,
 }
 
 /// A scalar slot whose contents can change only through direct scalar stores.
@@ -289,7 +290,6 @@ impl<'a> Facts<'a> {
             places,
             frozen_types,
             bounds: wf::places::inline_bounds(m, b),
-            entry: vec![None; b.blocks.len()],
         }
     }
 
@@ -487,10 +487,21 @@ impl<'a> Facts<'a> {
         }
     }
 
-    pub fn solve(&mut self, args: &[Option<Interval>], returns: &[Vec<Option<Interval>>]) {
+    /// Visit each block at convergence, then release its entry state. Only
+    /// blocks in the same component can send facts back to it.
+    pub fn visit_sites<E>(
+        &self,
+        args: &[Option<Interval>],
+        returns: &[Vec<Option<Interval>>],
+        mut visit: impl FnMut(usize, Option<usize>, &State) -> Result<(), E>,
+    ) -> Result<(), E> {
         let b = self.b;
-        self.entry.fill(None);
-        let mut entry = State::default();
+        let BodyComponents { groups, group_of } =
+            // unbounded-ok: this walk uses the CFG of an already built or admitted CoreIR body.
+            BodyComponents::new(b, &DecodeBudget::built().debit())
+                .expect("well-formed CoreIR component graph");
+        let mut entry = vec![None; b.blocks.len()];
+        let mut initial = State::default();
         for (&v, &r) in b.blocks[0]
             .params
             .get(&b.pools.values)
@@ -498,83 +509,111 @@ impl<'a> Facts<'a> {
             .iter()
             .zip(args)
         {
-            entry.assign(self, v, r);
+            initial.assign(self, v, r);
         }
-        self.entry[0] = Some(entry);
-        let mut todo = VecDeque::from([0]);
+        entry[0] = Some(initial);
+        let mut todo = VecDeque::new();
         let mut queued = vec![false; b.blocks.len()];
-        while let Some(i) = todo.pop_front() {
-            queued[i] = false;
-            let mut s = self.entry[i].clone().unwrap();
-            let mut edges = Vec::new();
-            for inst in b.blocks[i].insts.get(&b.insts).unwrap() {
-                if let Some(fail) = inst.fail(b) {
-                    edges.push((fail.index(), State::default()));
+        for (group, blocks) in groups.into_iter().enumerate().rev() {
+            for &i in &blocks {
+                if entry[i].is_some() {
+                    todo.push_back(i);
+                    queued[i] = true;
                 }
-                self.transfer(&mut s, inst, returns);
             }
-            let mut edge = |id: EdgeId, mut s: State| {
-                let e = &b.edges[id.index()];
-                let params = b.blocks[e.target.index()]
-                    .params
-                    .get(&b.pools.values)
-                    .unwrap();
-                let ranges: Vec<_> = e
-                    .args
-                    .get(&b.pools.values)
-                    .unwrap()
-                    .iter()
-                    .map(|&v| s.range(self, v))
-                    .collect();
-                for &p in params {
-                    s.forget(Name::Value(p));
-                }
-                for (&p, r) in params.iter().zip(ranges) {
-                    s.assign(self, p, r);
-                }
-                edges.push((e.target.index(), s));
-            };
-            match b.terminators[i] {
-                Terminator::Jump(e) => edge(e, s),
-                Terminator::Branch { condition, yes, no } => {
-                    let mut t = s.clone();
-                    if let Some(&Inst::Compare {
-                        op, left, right, ..
-                    }) = self.def(condition)
-                    {
-                        t.assume(self, left, op, right);
-                        s.assume(self, left, invert(op), right);
+            while let Some(i) = todo.pop_front() {
+                queued[i] = false;
+                let state = entry[i].clone().expect("queued block has entry facts");
+                self.propagate(i, state, returns, |j, incoming| {
+                    let changed = match &mut entry[j] {
+                        Some(old) => old.join(self, &incoming, j <= i),
+                        slot @ None => {
+                            *slot = Some(incoming);
+                            true
+                        }
+                    };
+                    if changed && group_of[j] == group && !queued[j] {
+                        todo.push_back(j);
+                        queued[j] = true;
                     }
-                    edge(yes, t);
-                    edge(no, s);
-                }
-                Terminator::Switch {
-                    arms, otherwise, ..
-                } => {
-                    for arm in arms.get(&b.pools.arms).unwrap() {
-                        edge(arm.edge, s.clone());
-                    }
-                    edge(otherwise, s);
-                }
-                Terminator::Raise {
-                    cleanup: Some(t), ..
-                } => edges.push((t.index(), s)),
-                _ => {}
+                });
             }
-            for (j, incoming) in edges {
-                let mut old = self.entry[j].take();
-                let changed = if let Some(old) = &mut old {
-                    old.join(self, &incoming, j <= i)
-                } else {
-                    old = Some(incoming);
-                    true
+            for i in blocks {
+                let Some(mut state) = entry[i].take() else {
+                    continue;
                 };
-                self.entry[j] = old;
-                if changed && !queued[j] {
-                    todo.push_back(j);
-                    queued[j] = true;
+                let insts = b.blocks[i].insts;
+                for at in insts.start..insts.start + insts.len {
+                    visit(i, Some(at as usize), &state)?;
+                    self.transfer(&mut state, &b.insts[at as usize], returns);
                 }
+                visit(i, None, &state)?;
             }
+        }
+        Ok(())
+    }
+
+    fn propagate(
+        &self,
+        i: usize,
+        mut s: State,
+        returns: &[Vec<Option<Interval>>],
+        mut push: impl FnMut(usize, State),
+    ) {
+        let b = self.b;
+        for inst in b.blocks[i].insts.get(&b.insts).unwrap() {
+            if let Some(fail) = inst.fail(b) {
+                push(fail.index(), State::default());
+            }
+            self.transfer(&mut s, inst, returns);
+        }
+        let mut edge = |id: EdgeId, mut s: State| {
+            let e = &b.edges[id.index()];
+            let params = b.blocks[e.target.index()]
+                .params
+                .get(&b.pools.values)
+                .unwrap();
+            let ranges: Vec<_> = e
+                .args
+                .get(&b.pools.values)
+                .unwrap()
+                .iter()
+                .map(|&v| s.range(self, v))
+                .collect();
+            for &p in params {
+                s.forget(Name::Value(p));
+            }
+            for (&p, r) in params.iter().zip(ranges) {
+                s.assign(self, p, r);
+            }
+            push(e.target.index(), s);
+        };
+        match b.terminators[i] {
+            Terminator::Jump(e) => edge(e, s),
+            Terminator::Branch { condition, yes, no } => {
+                let mut t = s.clone();
+                if let Some(&Inst::Compare {
+                    op, left, right, ..
+                }) = self.def(condition)
+                {
+                    t.assume(self, left, op, right);
+                    s.assume(self, left, invert(op), right);
+                }
+                edge(yes, t);
+                edge(no, s);
+            }
+            Terminator::Switch {
+                arms, otherwise, ..
+            } => {
+                for arm in arms.get(&b.pools.arms).unwrap() {
+                    edge(arm.edge, s.clone());
+                }
+                edge(otherwise, s);
+            }
+            Terminator::Raise {
+                cleanup: Some(t), ..
+            } => push(t.index(), s),
+            _ => {}
         }
     }
 }

@@ -301,18 +301,22 @@ pub(super) fn checked(pass: &str, verify: impl FnOnce() -> Result<(), String>) {
 fn plan(m: &mut Module, roots: Option<&[FuncId]>) -> bool {
     let recipes = hirsel_core_layout::compute(&m.types).unwrap_or_default();
     let mut edits = BTreeMap::<FuncId, BTreeMap<usize, Rewrite>>::new();
-    bodies(m, roots, |id, f, returns| {
-        let sig = &m.signatures[m.functions[id.index()].signature.index()];
-        let proven_elements = wf::facts::proven_element_addresses(m, sig, f.b, &recipes);
-        observe(f, returns, |_, at, s| {
+    bodies(
+        m,
+        roots,
+        |id, f| {
+            let sig = &m.signatures[m.functions[id.index()].signature.index()];
+            wf::facts::proven_element_addresses(m, sig, f.b, &recipes)
+        },
+        |id, f, proven_elements, _, at, s| {
             if let Some(i) = at
-                && let Some(change) = decide(f, s, &f.b.insts[i], &proven_elements)
+                && let Some(change) = decide(f, s, &f.b.insts[i], proven_elements)
             {
                 edits.entry(id).or_default().insert(i, change);
             }
             Ok::<(), std::convert::Infallible>(())
-        })
-    })
+        },
+    )
     .unwrap_or_else(|never| match never {});
     let mut changed = false;
     for (id, changes) in edits {
