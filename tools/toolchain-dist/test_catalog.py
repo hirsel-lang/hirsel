@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -105,6 +106,55 @@ class CatalogTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "concurrent write"):
                 catalog.apply({CHANNELS: (previous, channels)})
             self.assertEqual(store.get(CHANNELS).body, promoted)
+
+    def test_schema_2_prerelease_pointer_advances_to_schema_3_only_from_its_verified_sequence(self):
+        corpus = json.loads((HERE.parents[1] / "crates/hirsel-distribution/src/statements/fixtures/corpus.json").read_bytes())
+        tool = Path(os.environ["HIRSEL_RELEASE_TOOL"]).resolve()
+        der = bytes.fromhex("302e020100300506032b657004220420")
+        with TemporaryDirectory() as temporary:
+            store = Store({SOURCE["KEYS"]: corpus["inputs"]["keys1"].encode()})
+            catalog = Catalog(store, tool, Path(temporary), now=300)
+            catalog.root = catalog.file("root.pub", base64.b64decode(corpus["root"]))
+            catalog.load_keys()
+            successor = catalog.record("v2.3.5-pre", corpus["inputs"]["pre-release"].encode())
+            # The verifier no longer signs schema 2 records, so seal the served predecessor directly.
+            payload = base64.b64decode(json.loads(corpus["inputs"]["pre-release"])["payload"])
+            payload = payload.replace(b'"schema":3', b'"schema":2').replace(b"v2.3.5-pre", b"v2.3.4-pre")
+            record_key = catalog.file("record.der", der + hashlib.sha256(b"Hirsel v2 public fixture record").digest())
+            message = catalog.file("message", b"hirsel.release.record.v2\0" + payload)
+            public_key = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-in", record_key,
+                                                  "-pubout", "-outform", "DER"])[-32:]
+            signature = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin", "-keyform", "DER",
+                                                 "-inkey", record_key, "-in", message])
+            predecessor = catalog.record("v2.3.4-pre", SOURCE["encode"](dict(
+                key_id=hashlib.sha256(public_key).hexdigest(), payload=base64.b64encode(payload).decode(),
+                signature=base64.b64encode(signature).decode())))
+            self.assertEqual((predecessor.kind, predecessor.fields["schema"]), ("pre", 2))
+            for record in (predecessor, successor):
+                store.put(record.paths()[0], record.body)
+            key = catalog.file("pointer.der", der + hashlib.sha256(b"Hirsel v2 public fixture pointer").digest())
+            key.chmod(0o600)
+
+            def old(selector):
+                body = dict(schema=2, sequence=500, valid_from=200, expires=1000, selector=selector,
+                            tag=predecessor.tag, record_sha256=predecessor.digest)
+                return json.loads(catalog.run("sign-pointer", catalog.root, catalog.keys, key, selector, "200", "0",
+                                              catalog.file("payload", SOURCE["encode"](body)),
+                                              catalog.file("record", predecessor.body)))
+
+            channels = dict(stable=None, pre=old("pre"), latest=old("latest"))
+            store.put(CHANNELS, SOURCE["encode"](channels))
+            ((_, advanced),) = catalog.plan(["pre", "latest"], successor, 1300, 1300, key).values()
+            for selector in ("pre", "latest"):
+                pointer, record = catalog.current(selector, advanced[selector])
+                self.assertEqual((pointer["sequence"], record.digest, record.fields["schema"]),
+                                 (501, successor.digest, 3))
+            with self.assertRaisesRegex(ValueError, "non-increasing validity interval for pre"):
+                catalog.plan(["pre", "latest"], successor, 501, 501, key)
+            forged = dict(channels["pre"], signature=base64.b64encode(bytes(64)).decode())
+            store.put(CHANNELS, SOURCE["encode"](dict(channels, pre=forged)), previous=store.get(CHANNELS).etag)
+            with self.assertRaises(subprocess.CalledProcessError):
+                catalog.plan(["pre", "latest"], successor, 1300, 1300, key)
 
     def test_canary_publication_checks_each_signed_asset_once_before_selecting_it(self):
         from fixtures.synthetic_releases import write_release
