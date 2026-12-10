@@ -413,6 +413,7 @@ fn clean_never_runs_beside_an_open_store_and_finishes_after_any_kill() {
     // closing the store before the next clean.
     for n in 0.. {
         populate();
+        let format = fs::metadata(root.join("FORMAT")).unwrap().len();
         KILL_AFTER.set(Some(n));
         let cleaned = collect::clean(&root);
         KILL_AFTER.set(None);
@@ -420,7 +421,10 @@ fn clean_never_runs_beside_an_open_store_and_finishes_after_any_kill() {
             // Killed before deleting anything from the trash: it holds the
             // whole store, `FORMAT`, the image and the link slot.
             assert!(cleaned.is_err() && !root.exists());
-            assert_eq!(collect::stats(&root).unwrap().trash_bytes, 15 + 4096 + 10);
+            assert_eq!(
+                collect::stats(&root).unwrap().trash_bytes,
+                format + 4096 + 10
+            );
         }
         drop(Store::cas(&root).unwrap());
         if let Err(e) = collect::clean(&root) {
