@@ -259,6 +259,14 @@ the host's Chrome for Testing pair, then add decimal from `https://pkg.hirsel.ai
 and check the same project. The controller retains `stranger-staged.json` with
 the release inventory and observed results.
 
+`cut promote TAG --key KEY --bootstrap-format-cutover` skips only that
+pre-publish gate, for a package-format cutover: when the gate's package (decimal)
+can only be published in the new format once this release's signed record is
+in the catalog, the gate cannot pass before publication. Everything else still
+runs: the GitHub prerelease, the signed catalog stage and promote, and the public
+installer smoke. `promotion.json` records `stranger_gate` as deferred, never as
+passed. Once the package is published, run the post-publish walkthrough below.
+
 After publication and tap refresh, run
 `tools/toolchain-dist/stranger-cold-start TAG --receipt /path/to/stranger-public.json`.
 This uses the tagged GitHub installer and the public tap. Once the install guide

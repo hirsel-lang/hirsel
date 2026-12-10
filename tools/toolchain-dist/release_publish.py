@@ -238,9 +238,10 @@ def stage_assets(queue, directory, request, ready):
         catalog(directory, "upload", request["tag"], directory / "release")
 
 
-def publish(queue, directory, request, ready, key):
+def publish(queue, directory, request, ready, key, *, bootstrap_format_cutover=False):
+    """Sign and publish; the prerelease stranger gate runs first unless a format cutover defers it."""
     tag = request["tag"]
-    if request["kind"] == "pre":
+    if request["kind"] == "pre" and not bootstrap_format_cutover:
         stranger_gate(directory, ready["candidate"])
     envelope = directory / "record.json"
     expected = ready["candidate"] if request["kind"] == "canary" else prerelease_payload(directory, ready)

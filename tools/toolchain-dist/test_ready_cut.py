@@ -179,7 +179,7 @@ class ReadyCutTest(unittest.TestCase):
         calls = []
         start = time.time() - 3
 
-        def publish(queue, directory, request, ready, key):
+        def publish(queue, directory, request, ready, key, **flags):
             calls.append(request["tag"])
 
         def install(*args, **kwargs):
@@ -306,6 +306,45 @@ class ReadyCutTest(unittest.TestCase):
         self.assertEqual(invoke.call_count, 2)
         for call in invoke.call_args_list:
             self.assertEqual(call.args[1:4], (tag, "--candidate", self.root / "candidate"))
+
+    def test_format_cutover_flag_defers_only_the_stranger_gate(self):
+        tag = "v0.4.5-pre"
+        self.git("tag", "-a", tag, "-m", tag)
+        directory = self.root / "candidate-dir"
+        (directory / "release").mkdir(parents=True)
+        (directory / "candidate").mkdir()
+        (directory / "release/SHA256SUMS").write_bytes(b"fixture")
+        request = dict(kind="pre", tag=tag, commit=self.first, commit_at=0)
+        record = dict(tag=tag, commit=self.first, sums_sha256=sha(directory / "release/SHA256SUMS"),
+                      published_at=1, hosts=[])
+        record["class"] = "pre"
+        write_json(directory / "candidate/candidate.json", record)
+        write_json(directory / "ready.json", {"candidate": record, "gates": {"release_gates": "passed"}})
+        catalog, smokes = [], []
+
+        def sign(*args, stdout=None, **kwargs):
+            stdout.write(b"envelope")
+
+        def smoke(*args, public):
+            smokes.append(public)
+            return {"x86": {"finished_at": time.time()}}
+
+        refused = subprocess.CalledProcessError(1, ["stranger-cold-start", tag])
+        with patch.object(self.queue, "validate"), \
+             patch.object(release_publish, "stranger_gate", side_effect=refused) as gate, \
+             patch.object(release_publish, "github_publish", return_value=1) as github, \
+             patch.object(release_publish, "invoke", sign), \
+             patch.object(release_publish, "output", return_value=json.dumps({"record": record})), \
+             patch.object(release_publish, "catalog", lambda directory, *args: catalog.append(args[0])), \
+             patch.object(release_publish, "measure_hosts", smoke):
+            promote = self.controller["promote"]
+            with self.assertRaises(subprocess.CalledProcessError):
+                promote(self.queue, directory, request, self.root / "key", time.time())
+            self.assertEqual((gate.call_count, github.call_count, catalog, smokes), (1, 0, [], []))
+            promote(self.queue, directory, request, self.root / "key", time.time(), bootstrap_format_cutover=True)
+        self.assertEqual((gate.call_count, github.call_count, catalog, smokes), (1, 1, ["stage", "promote"], [True]))
+        self.assertEqual(read_json(directory / "promotion.json")["stranger_gate"],
+                         "deferred: --bootstrap-format-cutover")
 
     def test_ready_cut_does_not_wait_behind_a_background_build(self):
         directory, request = self.ready()
