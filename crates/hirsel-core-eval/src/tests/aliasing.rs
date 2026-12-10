@@ -246,6 +246,23 @@ fn loans_stop_producer_aliasing() {
         "got `{err}`"
     );
     admitted(&lent("  v4: u64 = read a3\n")).unwrap();
+    // (e) bug (G-17 toolchain helpers): an inbox token read out of an indexed
+    // element's word, lent beside a slot later moved into the element's other
+    // field. The run-time index cut both places to the element, so the move's
+    // source joined the token's origins; two fields of one element type are
+    // apart whichever elements they are in. Its twin moves the slot into the
+    // field holding the word, so the token may be the one the slot held.
+    let indexed = |target: &str| {
+        format!(
+            "core v1\ntype t0 = own \"E\" {{ w: t2, held: t2 }}\ntype t1 = own \"L\" {{ items: seq t0 }}\ntype t2 = own \"W\" held inbox {{ i: inbox }}\npointee p0 = token inbox\nsig g0 = (&mut t1, u64) -> ()\nsig g1 = (borrow view p0, &mut t2) -> ()\ninst n0 = p@0/m/main [] []\ninst n1 = p@0/m/callee [] []\nfn f0 = n0 g0 {{\n  slot s0 = t2\n  addr a0 = v0 : t1\n  addr a1 = v0 field 0 seq len : u64\n  addr a2 = v0 field 0 deref index v1 field 0 field 0 : ptr p0\n  addr a3 = s0 : t2\n  addr a4 = v0 field 0 deref index v1 {target} : t2\nb0(v0: ptr(place t1), v1: u64):\n  live s0\n  address a0\n  address a1\n  address a3\n  v2: u64 = read a1\n  v3: bool = lt v1, v2\n  branch v3, b1, b2\nb1:\n  address a2\n  v4: ptr p0 = read a2\n  call f1 g1 (v4, &a3)\n  v5: u64 = read a1\n  v6: bool = lt v1, v5\n  branch v6, b3, b2\nb2:\n  dead s0\n  return\nb3:\n  address a4\n  drop a4 t2\n  copy a4, a3, whole move\n  dead s0\n  return\n}}\nfn f1 = n1 g1 extern\n"
+        )
+    };
+    admitted(&indexed("field 1")).unwrap();
+    let err = wf_err(&indexed("field 0"));
+    assert!(
+        err.contains("a mut place overlaps argument 0"),
+        "got `{err}`"
+    );
 }
 /// Storage roles (crate docs, "Roles"): the evaluator stops a run whose accesses
 /// break a role's claim, and the derivation claims nothing a valid body breaks.

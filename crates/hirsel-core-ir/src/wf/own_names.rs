@@ -14,7 +14,9 @@ use origins::origins;
 /// node's type index plus one, 0 for a box), and `(7, node, 0)`, a counted node an
 /// ended place lies behind ([`enter`]). The facts pass keys a variant's case at
 /// the element an `index` or `element` step reaches: `(8, value, 0)`, or `(9, lo,
-/// hi)` for a constant index (`facts::helpers::exact_step`).
+/// hi)` for a constant index (`facts::helpers::exact_step`). The loan view's
+/// element walk, inside [`origins`] alone, adds `(10, 0, 0)`, some element of an
+/// `index` or `element` step, after which static steps are kept.
 pub(super) type Steps = Vec<(u8, u32, u32)>;
 
 /// A root and its static steps; `cut` when a run-time offset stands for some part
@@ -53,14 +55,20 @@ pub(super) struct Span {
 }
 
 /// The loan view's step ([`loans`]): as [`step`], with each `deref` entered
-/// ([`enter`]) at the node `nodes` gives it, in step order.
-fn reach(p: &mut Pl, steps: &[Step], nodes: &[u32]) {
+/// ([`enter`]) at the node `nodes` gives it, in step order. In the element walk
+/// (`elements`), an `index` or `element` step is `(10, 0, 0)`, so two fields of
+/// one element type stay apart whichever elements they are in.
+fn reach(p: &mut Pl, steps: &[Step], nodes: &[u32], elements: bool) {
     let mut nodes = nodes.iter();
     for s in steps {
-        if *s == Step::Deref {
-            enter(p, nodes.next().copied().unwrap_or(0));
-        } else {
-            step(p, s);
+        match s {
+            Step::Deref => enter(p, nodes.next().copied().unwrap_or(0)),
+            Step::Index(_) | Step::Element(_) if elements && !p.cut && p.steps.len() < DEEP => {
+                p.steps.push((10, 0, 0));
+            }
+            _ => {
+                step(p, s);
+            }
         }
     }
 }
@@ -355,9 +363,10 @@ fn spread(
                         Some(Win::Deref(at)) => {
                             let d = steps[..at].iter().filter(|s| **s == Step::Deref).count();
                             enter(&mut p, nodes.get(d).copied().unwrap_or(0));
-                            reach(&mut p, &steps[at + 1..], nodes.get(d + 1..).unwrap_or(&[]));
+                            let rest = nodes.get(d + 1..).unwrap_or(&[]);
+                            reach(&mut p, &steps[at + 1..], rest, h.elements);
                         }
-                        None => reach(&mut p, steps, nodes),
+                        None => reach(&mut p, steps, nodes, h.elements),
                     }
                     out.push(p);
                     continue;
@@ -531,12 +540,15 @@ pub(super) fn names(
 }
 
 /// What the loan view needs of the address walks (`places::address`).
+#[derive(Clone)]
 struct Holders {
     /// Per address: the node of each `deref` step of its own, in step order.
     derefs: Vec<Vec<u32>>,
     /// Each read of a holder word (a box or counted word, as `Roots::new` finds
     /// them): its result, its address and the node behind the word.
     reads: Vec<(usize, usize, u32)>,
+    /// The element walk ([`reach`]).
+    elements: bool,
 }
 
 fn holders(m: &Module, b: &Body, scratch: &Debit<'_>) -> Result<Holders, Error> {
@@ -581,7 +593,11 @@ fn holders(m: &Module, b: &Body, scratch: &Debit<'_>) -> Result<Holders, Error> 
             reads.push((result.index(), address.index(), node(t)));
         }
     }
-    Ok(Holders { derefs, reads })
+    Ok(Holders {
+        derefs,
+        reads,
+        elements: false,
+    })
 }
 
 /// The loan view, for [`check_call`] alone (crate docs, "Loans"). A `deref` is a
@@ -638,8 +654,34 @@ pub(super) fn loans(
             edges.push((a.index(), p.index()));
         }
     }
+    // Origins are found in the element walk, where an indexed element's fields
+    // stay apart, and given in the loan view's form ([`origins`]).
+    let elements = b.addresses.iter().any(|a| {
+        a.steps
+            .get(&b.pools.steps)
+            .unwrap_or_default()
+            .iter()
+            .any(|s| matches!(s, Step::Index(_) | Step::Element(_)))
+    });
+    let fine = if elements {
+        let walk = Holders {
+            elements: true,
+            ..holders.clone()
+        };
+        Some(spread(
+            b,
+            vals.clone(),
+            true,
+            &edges,
+            &spans,
+            Some(&walk),
+            scratch,
+        )?)
+    } else {
+        None
+    };
     let mut n = spread(b, vals, true, &edges, &spans, Some(&holders), scratch)?;
-    n.origins = origins(m, b, &n, scratch)?;
+    n.origins = origins(m, b, fine.as_ref().unwrap_or(&n), scratch)?;
     Ok(n)
 }
 

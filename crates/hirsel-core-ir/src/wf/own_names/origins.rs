@@ -13,6 +13,9 @@ use super::*;
 /// of an address does (a sequence carrier's data word the carrier's), in a
 /// parameter's place too: two words of one place are taken to point apart. A
 /// call's anchored result may point anywhere in its anchor arguments' places.
+/// `n` is the element walk when the body indexes ([`loans`]), so a word in one
+/// field of an indexed element meets no copy into another field; the origins are
+/// given coarsened to the loan view's form ([`coarse`]).
 pub(super) fn origins(
     m: &Module,
     b: &Body,
@@ -98,7 +101,7 @@ pub(super) fn origins(
         }
     }
     if reads.is_empty() {
-        return Ok(origins);
+        return Ok(coarse(origins));
     }
     if origins.is_empty() {
         scratch.reserve(&mut origins, b.values.len())?;
@@ -170,7 +173,32 @@ pub(super) fn origins(
             }
         }
     }
-    Ok(origins)
+    Ok(coarse(origins))
+}
+
+/// The loan view's form of the element walk's places ([`loans`]): each cut at its
+/// first `(10, 0, 0)`, some element, keeping every counted node behind it as `(7,
+/// node, 0)`, as [`enter`] keeps one past a cut.
+fn coarse(mut origins: Vec<Vec<Pl>>) -> Vec<Vec<Pl>> {
+    for ps in &mut origins {
+        let mut out: Vec<Pl> = Vec::with_capacity(ps.len());
+        for mut p in ps.drain(..) {
+            if let Some(at) = p.steps.iter().position(|&(k, ..)| k == 10) {
+                let behind = p.steps.split_off(at);
+                p.cut = true;
+                for &(k, node, _) in &behind {
+                    if matches!(k, 6 | 7) && node != 0 && !p.steps.contains(&(7, node, 0)) {
+                        p.steps.push((7, node, 0));
+                    }
+                }
+            }
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        *ps = out;
+    }
+    origins
 }
 
 /// What the places `from` may reach in the loan view `n`: each place, and through
