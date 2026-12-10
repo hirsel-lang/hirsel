@@ -110,7 +110,7 @@ impl Launcher<DevImages> {
                 idle_ms: hirsel_config_schema::host_v1::DEFAULT_IDLE_MS,
                 fleet_listen: None,
                 streamed: true,
-                package_dev: true,
+                mode: bootstrap::CatalogMode::PackageDev,
             },
         )?;
         // The founder and its Catalog exchange orders over private Unix sockets.

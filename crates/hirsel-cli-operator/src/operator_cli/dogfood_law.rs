@@ -885,7 +885,8 @@ fn pinned_and_published_classes_lower_the_same_valued_ceiling() {
         sources: [], dependencies: [], program: Some(Program()),
         deploy: Some(Deploy(places: [
             Class(param: "fixed", code: Pinned("child"), children: 1, retire: Delete, {room}),
-            Class(param: "apps", code: Published("child", 2), children: 1, retire: Delete, {room}),
+            Class(param: "apps", code: Published("child", 2), children: 1, retire: Delete,
+                  origin: Some(Suffix("*.apps.example")), {room}),
         ])),
     ))),
     ("child", StackMember(role: Template, recipe: Some("{recipe}"), package: Package(
@@ -907,6 +908,7 @@ fn pinned_and_published_classes_lower_the_same_valued_ceiling() {
     let published = preview::class_json(published, "t", "hub", false);
     assert_eq!(pinned["ceiling"], published["ceiling"]);
     assert_eq!(pinned["warnings"], published["warnings"]);
+    assert_eq!(published["origin"], "*.apps.example");
     let shown = published.to_string();
     for line in [
         "Foreign",

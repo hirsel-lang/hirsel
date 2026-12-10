@@ -602,6 +602,7 @@ impl Declaration {
                 retire,
                 room,
                 fork,
+                origin,
             } = class;
             let name = match &code {
                 h::Code::Pinned(name) | h::Code::Published(name, _) => name,
@@ -644,6 +645,8 @@ impl Declaration {
                 },
                 room,
                 fork,
+                origin: origin
+                    .map(|h::ClassOrigin::Suffix(name)| crate::operator::ClassOrigin::Suffix(name)),
             });
         }
         let spread = deploy.spread.map(|h::Spread::Regions(regions)| regions);

@@ -811,7 +811,8 @@ pkg_v1.Package(
     deploy: Some(Deploy(places: [
         Class(param: "boards", code: Pinned("board"), children: 4000, retire: Keep),
         Class(param: "apps", code: Published("app", 256), children: 16000,
-              memory_bytes: Some(33554432), retire: Delete, room: Some(Process)),
+              memory_bytes: Some(33554432), retire: Delete, room: Some(Process),
+              origin: Some(Suffix("*.apps.example"))),
     ])),
 )
 ```
@@ -822,6 +823,8 @@ The `code` member name is explicit. Both classes use the Template member's
 the ceiling in deploy preview before template admission. A class can declare
 `room: Some(Pool("name"))` or `room: Some(Process)` and
 `fork: Some(true)` to approve copying retained state between children.
+The optional `origin` assigns each birth a [separate browser origin](launch.md#front-route)
+under a canonical wildcard DNS suffix.
 `Started(name)`, `Healthy(name)` and `Optional(name)` refer to roots.
 `CompletedJob(name)` and the names in `jobs` refer to Job members.
 A secret binding maps a Program Secret parameter to the host-local name in its

@@ -2841,6 +2841,13 @@ sets what removal does with the Store. `Keep` detaches the Store from the child.
 drains the child and frees its Store bytes. The class also declares an optional `room`
 (`Room::Pool(name)` or `Room::Process`) and the default-off `fork` permission.
 
+`origin: Some(Suffix("*.apps.example"))` gives each child a browser origin derived
+from its birth. The wildcard is the initial `*.` and the only wildcard. It precedes
+at least two lowercase ASCII DNS labels, each 1–63 bytes, with letters, digits and
+interior hyphens. Supply internationalized labels as A-labels. The name formed with
+the 41-byte `PlaceKey` fits in 253 bytes. The class refuses a trailing dot, port or
+noncanonical spelling. The Catalog stores `apps.example` as the suffix.
+
 The operator approves the class line in the deploy decision before the host admits
 templates. Changing any of the approved facts holds for a new decision. The CLI's
 `--approve all` stops at that decision so the operator can review the exact plan. An approval
@@ -3047,14 +3054,20 @@ retiring or removed one. It reads one committed catalog state and wakes no child
 
 #### Front route
 
-A class child has no listener and no SNI name. Its public ingress is the Front's Place
-route, `/place/<PlaceKey>/hirsel*`, and `Reach.base` is that URL under the Hub's
-origin: `https://<name>` for its first named HTTP Front, else `http://<host>:<port>`
-for its concrete listener (an unspecified address read as loopback), else none for an
-unbound `:0` Hub. A caller dials an `http(s)` base as `ws(s)`. `Reach` is data: no
-code branches on its shape. The route exists from the commit that creates the child and
-ends at the commit that marks it retiring. The Place route meets three requirements for
-a class child:
+A class child has no listener of its own. A class with `origin: Some(Suffix(...))`
+issues `Reach.base` as `https://<PlaceKey>.<suffix>/hirsel`. On a loopback development
+listener it issues `http://<PlaceKey>.localhost:<port>/hirsel` with the bound port.
+An origin-free class issues `<front-origin>/place/<PlaceKey>/hirsel`. The origin is
+`https://<name>` for the Hub's first named HTTP Front, `http://<host>:<port>` for
+its concrete listener, or empty for an unbound `:0` Hub. An unspecified listener
+address uses loopback. A caller dials an `http(s)` base as `ws(s)`. The Hub registry
+uses the launcher's resolved origin for every Reach it returns. `places.wire` uses the
+issued base verbatim for scope, Net and public fallback.
+
+Front serves `/` and `/hirsel` on the isolated origin for that birth alone. The shared
+`/place/<PlaceKey>/` path remains an inert relay. A route exists from the commit that
+creates the child and ends at the commit that marks it retiring. The Place route meets
+three requirements for a class child:
 
 1. **A request for a registered cold child is a wake cause.** The Front asks the host to
    wake the child and serves the request once the child serves, under the wake rules of
@@ -4041,13 +4054,13 @@ The launcher takes the attachment's role from the selected child's placement. Th
 role word is 0 for a holder and 1 for a local reader. Reattaching that child
 preserves its role.
 
-The registered Place receives the exchange on its own Front stream as it receives its
-own: the target and the request line carry no `/place/<key>` prefix, the route key is
-the one its published routes give that path, and every header is unchanged. The Front
-authorizes nothing. It checks that the key names a live registration, or asks the host. The Origin is
-checked where it is for the Place's own listener: the registrant applies its
-`std.http_origin.OriginPolicy` to the upgrade, and the page's origin is the listener's.
-The exchange counts toward the registrant's connections.
+The registered Place receives the exchange on its own Front stream, with its published
+route key and the `/place/<key>` prefix removed from the target and request line. On the
+shared route, Front strips request `Cookie`, response `Set-Cookie` and `Clear-Site-Data`,
+and sets `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`.
+On the isolated origin, Front resolves the birth from the ingress host and refuses
+keyed paths to other Places. The registrant applies its `std.http_origin.OriginPolicy`
+to the upgrade. The exchange counts toward the registrant's connections.
 
 A client receives exactly one of these for each exchange:
 
@@ -4686,9 +4699,10 @@ is catalog data.
 
 ### Wildcard names and the default group
 
-The group that holds a wildcard name with a fallback HTTP policy is the **default group** of
-every name the wildcard covers. No other field declares it. The ingress reads nothing
-from the label the wildcard matched, and no rule ties a label to a Place key.
+A group that declares an HTTP Front wildcard with a fallback policy is the **default
+group** of every name that wildcard covers. A wildcard from a class `origin` instead
+binds its leftmost label to a live birth of that class. It uses DNS-01 for the one
+wildcard certificate. The child needs no certificate entry of its own.
 
 An HTTP connection belongs to the Front. Each exchange first selects its [path policy](http.md#public-front-route-policy). An explicit prefix routes to its own group. For a fallback policy the target selects the destination as follows.
 
@@ -4697,11 +4711,10 @@ An HTTP connection belongs to the Front. Each exchange first selects its [path p
 | `/place/<key>/…` | the registrant of `<key>`, resolved through the Front directory ("Place routes" above), whether or not the default group is attached |
 | every other target | the default group, as its own listener serves it |
 
-Both are exchanges on the one origin of the name the client dialed, so a page served by
-the default group opens a WebSocket or fetches a blob under `/place/<key>/…` with no
-cross-origin request. Each exchange travels from the ingress to its registrant's Place
-stream. The default group's process relays no byte of a `/place/<key>/…` exchange and is
-not started by one.
+Both use the origin of the name the client dialed. A default group's page can use the
+shared keyed route for Wire calls. An isolated child's page uses its own `/hirsel`.
+Each exchange travels from the ingress to its registrant's Place stream. Keyed traffic
+neither starts the default group's process nor traverses it.
 
 A target for a default group with no attached serving child is resolved as a key with no
 live registration is: the ingress asks the host, a cold group is woken, and the answers

@@ -77,6 +77,12 @@ pub(super) fn configure_host(
     );
 }
 
+pub(super) enum CatalogMode {
+    Service,
+    Development,
+    PackageDev,
+}
+
 pub(super) struct CatalogSettings<'a> {
     pub(super) compiler: hirsel_core_ids::CompilerIdentity,
     pub(super) bounds: crate::operator::Bounds,
@@ -84,7 +90,7 @@ pub(super) struct CatalogSettings<'a> {
     pub(super) idle_ms: u64,
     pub(super) fleet_listen: Option<&'a str>,
     pub(super) streamed: bool,
-    pub(super) package_dev: bool,
+    pub(super) mode: CatalogMode,
 }
 
 impl<I: super::Images> super::Launcher<I> {
@@ -126,8 +132,10 @@ impl<I: super::Images> super::Launcher<I> {
         args.push(OsString::from(
             crate::host::host_memory_capacity_bytes().to_string(),
         ));
-        if settings.package_dev {
-            args.push(OsString::from("package-dev"));
+        match settings.mode {
+            CatalogMode::Service => {}
+            CatalogMode::Development => args.push(OsString::from("development")),
+            CatalogMode::PackageDev => args.push(OsString::from("package-dev")),
         }
         crate::host::wsl_storage::create_store_dir_all(&state.join("catalog"))?;
         self.bootstrap = Some(Bootstrap::new(

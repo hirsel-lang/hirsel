@@ -439,7 +439,11 @@ pub fn run(
                 idle_ms,
                 fleet_listen: fleet_listen.as_deref(),
                 streamed,
-                package_dev: false,
+                mode: if development {
+                    bootstrap::CatalogMode::Development
+                } else {
+                    bootstrap::CatalogMode::Service
+                },
             },
         )?;
     }

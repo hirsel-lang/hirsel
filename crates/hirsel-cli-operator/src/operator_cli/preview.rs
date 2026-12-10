@@ -1,8 +1,8 @@
 //! Semantic facts projected from the operator protocol.
 use crate::launcher::session::Grants;
 use crate::operator::{
-    ClassLine, ClassRoom, Code, Decision, DecisionStage, Disposal, EntryChange, HeldBy, HeldFate,
-    Migration, Preview,
+    ClassLine, ClassOrigin, ClassRoom, Code, Decision, DecisionStage, Disposal, EntryChange,
+    HeldBy, HeldFate, Migration, Preview,
 };
 use hirsel_core_ids::hex;
 
@@ -95,6 +95,9 @@ pub(super) fn class_json(
     });
     if !calls.is_empty() {
         shown["calls"] = calls.into();
+    }
+    if let Some(ClassOrigin::Suffix(name)) = &class.origin {
+        shown["origin"] = json!(name);
     }
     shown
 }
