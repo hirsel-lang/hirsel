@@ -55,19 +55,18 @@ Hirsel has **no imports, no methods, no traits and no turbofish**.
 fn count(xs: List[u64]) -> u64 { xs.len() }               // refused: PROG-2, no methods; use list.len(xs)
 ```
 
-- A fresh local hides an outer local, parameter, module value or prelude function until
-  its scope ends; a `let`'s initializer still reads the old binding. Names bound by one
-  pattern or one header must be distinct:
+- A fresh local hides an outer binding until its scope ends; its initializer still
+  reads the old one. Names bound by one pattern or header must be distinct:
 
 ```hirsel
-fn f(x: u64) -> u64 { let x = x + 1; x }                  // f(4) is 5; the initializer reads the parameter
+fn f(x: u64) -> u64 { let x = x + 1; x }                  // f(4) is 5
 ```
 ```hirsel
 fn width() -> u64 { 8 }
-fn f() -> u64 { let width: u64 = 1; width }               // 1: the local hides the function
+fn f() -> u64 { let width: u64 = 1; width }               // 1: the local hides width
 ```
 ```hirsel
-fn f(x: u64, x: u64) -> u64 { x }                         // refused: LANG-7, x twice in one header
+fn f(x: u64, x: u64) -> u64 { x }                         // refused: LANG-7, x twice
 ```
 
 - Generic bounds are fixed: `plain`, `shareable`, `send`, `cross`, `key`, `ordered`, `codec`,
