@@ -177,8 +177,9 @@ def wait_load(limit_s=WAIT_LOAD_S):
 
 
 def native_build(compiler, runtime, inputs, entry, backend, store, output, *, limit, release=False,
-                 grants=(), cc=None, cwd=None, progress=None):
-    """Build `entry` of a source manifest natively, reading the manifest's core sources."""
+                 grants=(), directory=None, cc=None, cwd=None, progress=None):
+    """Build `entry` of a source manifest natively, reading the manifest's core sources.
+    `directory` grants the entry's Dir parameter (R3: a build grants every entry parameter)."""
     command = [str(compiler), 'build', '--source-core', '--inputs', str(inputs), '--entry', entry,
                '--backend', backend, '--runtime', str(runtime), '--store', str(store),
                '--json', '--set', f'build.root_limit={limit}', '-o', str(output)]
@@ -186,6 +187,8 @@ def native_build(compiler, runtime, inputs, entry, backend, store, output, *, li
         command.append('--release')
     for grant in grants:
         command.extend(['--grant', grant])
+    if directory is not None:
+        command.extend(['--dir', str(directory)])
     if cc:
         command.extend(['--cc', str(cc)])
     run = progress.run if progress else subprocess.run

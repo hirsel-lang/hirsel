@@ -737,9 +737,12 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                     if compare_revisions and not probe:
                         grants = [capability for capability in ('Tasks', 'Clock', 'Compiler')
                                   if simulated and capability == 'Tasks' or not simulated and ':' + capability in host_parameter(case)[0]]
+                        # The evaluator gives a Dir entry (byte_components) its model root; the
+                        # build grants the same empty fixture root, as the native run does.
+                        directory = host if not simulated and ':Dir' in host_parameter(case)[0] else None
                         built = native_build(compiler, runtime, inputs, entry, 'cranelift', work / 'revision-store',
                                              scratch / 'revision-program', limit=case.root_limit, grants=grants,
-                                             cc=cc, cwd=host, progress=progress)
+                                             directory=directory, cc=cc, cwd=host, progress=progress)
                         try:
                             product = build_result(built.stdout)
                         except ValueError:
