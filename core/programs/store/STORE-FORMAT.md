@@ -13,7 +13,7 @@ All integers are little-endian unless marked BE. "str" means a u16 length follow
 | Offset | Size | Field | Rule |
 |---|---|---|---|
 | 0 | 2 | kind u16 | 0 is invalid |
-| 2 | 2 | flags u16 | bit 0 = MUST; bits 1–15 must be zero, else `Flags` |
+| 2 | 2 | flags u16 | bit 0 = MUST; bit 1 = Zstd1, allowed only on a PAGE or BLOB frame in a class-3 or class-4 pack ([Zstd1 frames](#zstd1-frames)); bits 2–15 must be zero. Any other bit is `Flags`. |
 | 4 | 4 | len u32 | payload length; above the kind's limit (§2.7), or above `UNKNOWN_LIMIT` for an unknown kind, is refused before any allocation |
 | 8 | 8 | check u64 | xxh3-64 (seed 0, default secret) of the 33-byte binding `identity[16] ‖ role u8 ‖ seq u64 LE ‖ offset u64 LE`, then bytes [0, 8) of this head, then the payload. A mismatch is `Checksum`. |
 | 16 | len | payload | decoded exactly; bytes left over are `Malformed` |
@@ -144,7 +144,8 @@ Three failures stay distinct: a validation error (`Corrupt`, `Dangling` or `Unsu
 | 8 | 4 | format u32 | the format word in §11.1 AP1 |
 | 12 | 1 | role u8 | 1 manifest, 2 journal segment (and an objects@1 entry), 3 pack, 4 end file, 7 the objects@1 `head`, 8 an objects@1 locator chunk, 18 an objects@1 base-index chunk, 19 an objects@1 retirement receipt (16 and 17 are retired and never reassigned); must match the file's or object's name |
 | 13 | 1 | authority u8 | 0 = log (unchanged for every existing directory store), 1 = objects, 2 = sim (§12.1), the same in every file of the store; a memory store writes no file. 3–255 are `Unsupported` |
-| 14 | 2 | zero | |
+| 14 | 1 | class u8 | a pack's class (0–4, AP14), equal to its MANIFEST row's class, else `Header`; 0 in every other role. Above 4 is `Header`. |
+| 15 | 1 | zero | |
 | 16 | 16 | identity | equal to the manifest's, else `Header` (a file from another store) |
 | 32 | 8 | epoch u64 | 0, except in every objects@1 object (entry, MANIFEST, pack, `head`), where it is the creating epoch (≥ 1) and must match the object's name (§12.2); non-zero elsewhere is `Unsupported` |
 | 40 | 8 | seq u64 | manifest generation, segment number or pack number (role 4: its segment's); must match the file name |
@@ -282,12 +283,22 @@ Three failures stay distinct: a validation error (`Corrupt`, `Dangling` or `Unsu
 | Field | Size | Rule |
 |---|---|---|
 | offset | u64 | the frame head's offset; strictly increasing across the pack's rows |
-| len | u32 | the payload length (AP20 `len`): `PagePtr.len` for a PAGE, and 8 + `BlobRef.len` for a BLOB, whose payload is the blob's stamp u64 followed by the value  |
+| len | u32 | the payload's wire length (AP20 `len`): `PagePtr.wire` for a PAGE, and 8 + `BlobRef.wire` for a BLOB, whose payload is the blob's stamp u64 followed by the value or its Zstd1 frame |
 | kind | u8 | PAGE or BLOB |
 | collection | u32 | the owning collection's id |
 | stamp | u64 | a PAGE's header stamp; for a BLOB, the blob's own stamp, the first 8 bytes of its payload, which its BlobRef also carries  |
 | shared | u16 | bytes of the previous row's key shared by this row's key; 0 on each frame's first row |
 | suffix | u16 + bytes | the rest of the key |
+
+<a id="zstd1-frames"></a>
+
+### Zstd1 frames (§13.1)
+
+- **Eligible:** a PAGE frame (logical 24 to 8,384 bytes) in a class-3 pack, and a BLOB frame whose value is at most `ZSTD1_LOGICAL_MAX` = 131,072 bytes in a class-4 pack. Every other frame, every frame of classes 0–2 and every frame a Memory collection or a direct cut writes is Raw.
+- **Payload:** a PAGE's payload is one zstd frame of its logical image. A BLOB's payload is its stamp u64, Raw, then one zstd frame of its value. Head `len` is the wire length (8 + wire for a BLOB).
+- **The zstd frame:** magic `0xFD2FB528`, `Single_Segment`, `Frame_Content_Size` equal to the logical length, no `Content_Checksum`, no `Dictionary_ID`, window at most 131,072, and nothing after it (no second or skippable frame). Anything else is `Corrupt(Malformed)`, refused from the header before any output is allocated.
+- **Keep rule (writer):** a frame is written Zstd1 only when `wire × 100 ≤ logical × 90`, the BLOB stamp excluded from both sides; otherwise Raw. A reader does not apply it: bit 1 set needs `wire < logical`, clear needs `wire = logical`, and a disagreement is `Checksum`.
+- **Checks:** the frame check covers the wire bytes and runs before any zstd parsing. The pointer's checksum is xxh3-64 of the logical bytes, checked after decoding.
 
 <a id="bucket-objects"></a>
 

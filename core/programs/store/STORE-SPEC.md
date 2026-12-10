@@ -541,7 +541,7 @@ and the value-codec encoding of the snapshot in that order. A restore gives the
 Store a new physical identity while preserving the version used here.
 
 - **Export.** `catalog_snapshot(db)` takes it from an open store. `hirsel store snapshot DIR --release EXE` takes it from a copy of an offline store; `hirsel store snapshot --release EXE` takes a release's by declaring its `schema` in mode `Migrate` on an empty Memory store (every row count 0, `disk` false) (docs/spec/launch.md, launch word 20). `hirsel store rehearse --snapshot FILE --release EXE` runs `plan_snapshot` in the release. A served Place's snapshot goes through its host: `hirsel store snapshot --state S --group G -o FILE` sends `SnapshotAsk(G)` over `S/operator.sock`; when `G` has a Ready serving place and no deploy or backup is in flight, the host forwards `HostSnapshot` to it without stopping it, its head runs `catalog_snapshot` with its activation's Describe layout version as one read at its head between its writes, and the place answers the codec bytes as `PlaceSnapshot`, which the host relays as `SnapshotAnswer(group, bytes)` and the CLI writes to FILE. The snapshot takes the group's backup slot, so a deploy or backup in flight is `Error(Busy)`. A cold group is `Error(Conflict)` naming its store directory, which the offline form reads. Law: `runner_live_snapshot_matches_quiescent_catalog` (`runner-snapshot-law.hirsel`).
-- **The platform boundary.** A release plans only a snapshot of its own platform. Every loader of snapshot bytes, including `hirsel store rehearse --snapshot`, checks the format word and Describe layout in the fixed snapshot header before it decodes any catalog rows. `plan_snapshot` also checks the platform of a snapshot supplied as a value. A snapshot whose format word differs from the release's is refused `NewStore(FormatWord(store's, release's))`; one whose Describe layout version differs, `NewStore(DescribeLayout(store's, release's))`. The refusal comes before anything is loaded or planned: no plan, no step and no refusal line, and the scratch store is left untouched. It is never a schema difference. `new_store_text` renders it as `the store's format word is 20 and this release's is 23: no upgrade exists; this release needs a new Store` (or `Describe layout version` in place of `format word`) (law EV-8, `test_snapshot_platform`).
+- **The platform boundary.** A release plans only a snapshot of its own platform. Every loader of snapshot bytes, including `hirsel store rehearse --snapshot`, checks the format word and Describe layout in the fixed snapshot header before it decodes any catalog rows. `plan_snapshot` also checks the platform of a snapshot supplied as a value. A snapshot whose format word differs from the release's is refused `NewStore(FormatWord(store's, release's))`; one whose Describe layout version differs, `NewStore(DescribeLayout(store's, release's))`. The refusal comes before anything is loaded or planned: no plan, no step and no refusal line, and the scratch store is left untouched. It is never a schema difference. `new_store_text` renders it as `the store's format word is 20 and this release's is 24: no upgrade exists; this release needs a new Store` (or `Describe layout version` in place of `format word`) (law EV-8, `test_snapshot_platform`).
 - **Planning.** `plan_snapshot(mut scratch, snapshot, describe, tasks, configure, schema)` loads the snapshot into `scratch`, an empty store the caller opened for it, in one schema commit: each catalog row as given and an empty collection for each. It then runs `plan_evolution`'s planner on `scratch` with the snapshot's row counts standing for the rows it lacks and the snapshot's disk flag. There is one planner; only its input differs. A `scratch` that holds a catalog row is refused `Exists("catalog")`; a record that does not decode, a key whose kind is not its record's, a repeated id or an id at or past the next collection id is refused before anything is written.
 - **What it equals.** A snapshot's plan equals the store's plan in every element that does not depend on the rows themselves (law EV-2): every step, every refusal's line, the rollback verdict and `partial`. The elements that do are a Unique conflict (SE301), which only the rows show; a build's `read` and `written`, which are 0; and a hot Tiered build's `deferred`, which a Memory scratch store never makes. Rehearsal (§15.6) is where those are decided.
 
@@ -2068,7 +2068,7 @@ Every expected value comes from M, from hand-derived arithmetic, or from a publi
 
 ### 11.1 Format word, kinds and limits
 
-**AP1. The format word is 22 (§2.4 AH3, AP1a).** Open returns `NewStore(FormatWord(found, 22))` at the first HEADER with any other word (§13.1). On Directory this precedes LOCK, cleanup, rotation and worker startup. On Bucket it precedes claim. This also refuses a Store containing pending admissions in an older format, before it reads a row or changes any bytes. To deploy on the new format, the operator provisions a fresh Store, which starts with an empty stream inventory. Open itself leaves the refused Store intact.
+**AP1. The format word is 24 (§2.4 AH3, AP1a).** Open returns `NewStore(FormatWord(found, 24))` at the first HEADER with any other word (§13.1). On Directory this precedes LOCK, cleanup, rotation and worker startup. On Bucket it precedes claim. This also refuses a Store containing pending admissions in an older format, before it reads a row or changes any bytes. To deploy on the new format, the operator provisions a fresh Store, which starts with an empty stream inventory. Open itself leaves the refused Store intact.
 
 Section 2.7 lists frame kinds, roles, required flags and decode limits.
 
@@ -2234,8 +2234,9 @@ Entry 0's separator is always empty (slen 0): it stands for "below every key" an
 |---|---|---|---|
 | 0 | 8 | pack u64 | the seq of the pack that holds the child's PAGE frame: class 0 in a data tree, class 2 in a list tree (AP14) |
 | 8 | 8 | offset u64 | the byte offset of that frame's head in the pack |
-| 16 | 4 | len u32 | the frame's payload length, which is the page's length |
-| 20 | 8 | checksum u64 | xxh3-64 of the page's payload bytes (not the frame head) |
+| 16 | 2 | logical u16 | the page's length; 24 to 8,384 when `pack` is non-zero |
+| 18 | 2 | wire u16 | the frame's payload length: `logical` for a Raw frame, less for a Zstd1 frame (§13.1 "Zstd1 frames"), and then at least 9. Above `logical` is `Corrupt(Malformed)`, before any read. |
+| 20 | 8 | checksum u64 | xxh3-64 of the page's logical bytes (after decoding a Zstd1 frame; not the frame head) |
 | 28 | 8 | stamp u64 | the child's stamp; equal to the stamp in the child's header |
 
 **The empty tree** is the all-zero PagePtr: stamp 0 is never issued. It is allowed only as a `CollectionRoot` root and as a MANIFEST root. In a branch entry, or with stamp 0 and any other field non-zero, it is `Corrupt(Malformed)` (M3).
@@ -2243,8 +2244,8 @@ Entry 0's separator is always empty (slen 0): it stands for "below every key" an
 **A load through a PagePtr checks five things:**
 - the frame at `offset` in `p-<pack>` passes its frame check (§2.1), which binds store, file and offset;
 - its kind is PAGE;
-- its payload length is `len`;
-- xxh3-64 of its payload is `checksum`;
+- its payload length is `wire`, and its Zstd1 bit is set exactly when `wire` < `logical`;
+- xxh3-64 of its logical page (the payload, or its decoded Zstd1 frame) is `checksum`;
 - its header stamp is `stamp`.
 
 A failure is `Corrupt(Checksum)`. A pack not listed, or an offset at which no frame of the pack starts, is `Dangling(stamp)`. A pack listed with class 1 is `Corrupt(Malformed)`. In a list tree (the MANIFEST's `packs` root and every edge below it) the rule is reversed: the PagePtr must name a class-2 pack, which is a `p-*` file that `packs` does not list, so a list PagePtr into a listed pack is `Corrupt(Malformed)` and a data PagePtr into a class-2 pack is `Dangling(stamp)`. The frame check alone cannot catch a pointer that names another valid page of the same store; the checksum and stamp checks catch it (L47).
@@ -2304,7 +2305,7 @@ A sequence domain occupies one table descriptor and one Memory Cell descriptor. 
 | 44 | 8 | bytes u64 | row charge of the collection's rows: the sum of `entry(k, v)` (AP15) |
 | 52 | 1 | kind u8 | 1 table, 2 index, 3 Cell, 4 Log (as the catalog's kind; §14.1); other values `Corrupt(Malformed)` |
 | 53 | 1 | residency u8 | 0 = Memory. 1 = Tiered (§13.1). Other values are `Corrupt(Malformed)`. |
-| 54 | 1 | tree u8 | 0 = B+ pages. 1–255 are reserved (a future per-collection Bε-tree) and are `Unsupported(0x0021)`. |
+| 54 | 1 | compress u8 | 0 = a Tiered collection's eligible frames may be written Zstd1 (§13.1), the default. 1 = always Raw, for a collection that mixes secrets with attacker-chosen input (no length side channel). 2–255 are `Unsupported(0x0021)`. |
 | 55 | 1 | zero u8 | non-zero is `Corrupt(Malformed)` |
 
 **Counts.**
@@ -2325,8 +2326,9 @@ The private sequence Cell stores one schema-tagged `of_u64()` value inline when 
 | Off | Size | Field | Rule |
 |---|---|---|---|
 | 0 | 8 | stamp u64 | the blob's stamp (AP6), non-zero |
-| 8 | 8 | len u64 | v, the value's length: at least 1 and at most `FORMAT_VALUE_MAX` (AP4), else `Corrupt(Malformed)`. A reader never compares it with the threshold or with `VALUE_LIMIT`. |
-| 16 | 8 | checksum u64 | xxh3-64 of the v value bytes |
+| 8 | 4 | len u32 | v, the value's length: at least 1 and at most `FORMAT_VALUE_MAX` (AP4), else `Corrupt(Malformed)`. A reader never compares it with the threshold or with `VALUE_LIMIT`. |
+| 12 | 4 | wire u32 | the value's bytes in the pack: v for a Raw frame; less for a Zstd1 frame (§13.1), and then v ≤ 131,072 and wire ≥ 9. Above v, or not v while `pack` is 0, is `Corrupt(Malformed)`. |
+| 16 | 8 | checksum u64 | xxh3-64 of the v value bytes (logical, after decoding) |
 | 24 | 8 | pack u64 | the seq of the class-1 pack that holds the BLOB frame |
 | 32 | 8 | offset u64 | the byte offset of that frame's head |
 | 40 | 2 | body u16 | the index of this value's body in the page's `blobs` (AP2); 0, 1, … in slot order on disk |
@@ -2334,7 +2336,7 @@ The private sequence Cell stores one schema-tagged `of_u64()` value inline when 
 **BLOB payload (kind 0x0022):** `stamp u64 ‖ the value bytes`. A load through a BlobRef checks:
 - the frame check;
 - the kind;
-- payload length = 8 + len;
+- payload length = 8 + wire, and the Zstd1 bit is set exactly when wire < len;
 - the payload's stamp = the BlobRef's stamp;
 - xxh3-64 of the value bytes = checksum.
 
@@ -4623,6 +4625,12 @@ A **Tiered** collection can be larger than RAM. Its sealed pages live in packs. 
 
 The Blobs chunk slot is a class-4 edge even when its metadata is resident. The class-4 pack participates in the Tiered holder, probe and lease walks wherever such an edge occurs. A Blobs holder that can reach a Cold chunk precludes the Tiered-idle shortcut. For other values, a Tiered frame is never written into a class 0, 1 or 2 pack, and a Memory frame never into a class 3 or 4 pack. AP16 holds a location record for a resident direct chunk for as long as a Memory leaf owns it. Frames reached solely through Cold slots need no per-frame record in RAM. The first 29 bytes of the pack row encode `class u8, frames u32, live u64, bytes u64, index u64`. `index` is the offset of the pack's first PACK_INDEX frame, and is 0 for classes 0–2.
 
+**Zstd1 frames.** A Tiered PAGE or BLOB frame may be compressed: [Zstd1 frames](STORE-FORMAT.md#zstd1-frames) gives the frame head's bit 1, the payload and the zstd frame it admits. A pack's HEADER records its class at byte 14, so every pack walker (open, scrub, capture, restore's reseal) refuses bit 1 outside class 3 and 4 as `Flags` without the MANIFEST.
+- **Compress once at the cut.** `plan_tiered_packs` encodes each eligible frame's logical bytes once with the cut's reusable encoder, applies the keep rule (`wire × 100 ≤ logical × 90`), places the frame by its wire extent and keeps the wire bytes for the pack writer. A collection whose descriptor says `compress` = 1, a Memory collection and a direct cut write Raw. Compaction decodes and re-plans; only a restore's reseal copies wire bytes verbatim.
+- **Wire and logical.** A pack row's `live`, the PACK_INDEX `len`, range planning and the replaced list count wire bytes. The account (AP15, L50), cache charges and pins count logical bytes. Compression is invisible to rows, `requested`, touched counts and the account.
+- **Read order.** Admission from the pointer (logical within the kind's limit, wire ≤ logical) comes before any I/O; then the head, the flags, the wire frame check, the zstd header (above) before any output is allocated, decoding into the pin reserved at the logical length, and last the logical checksum and stamp. Decoding runs only in pager, recovery, scrub, export and compaction tasks, never in a reader body. Open and scrub check each Zstd1 frame's header without decoding, so a zip bomb is refused at open.
+- **The cut's budget.** The cut task adds `cut_zstd` = `encoder_bytes` at level 1 and window log 17 for 131,072 bytes, plus 117,964 (90% of 131,072) and 64, and the retained wire bytes of the frames it plans.
+
 **PACK_INDEX.** Every class 3 and class 4 pack ends with one or more PACK_INDEX frames within the framed limit in §2.7. Together they list every PAGE or BLOB in offset order, one row per frame.
 
 [Tiered pack index (§13.1)](STORE-FORMAT.md#tiered-pack-index)
@@ -4764,6 +4772,8 @@ Which slots of a snapshot are Hot is fixed when the snapshot is captured. No lat
 - `overlap` counts evicted frames another holder may still share, such as a Reader's or a parked call's pin. On eviction the pager keeps its own share in an overlap list and on each request calls `arc.try_unwrap` on each entry: success means it was the last holder and frees the frame; `Err` hands the share back and it stays counted. Std exposes no holder count, so this is the test.
 - A target that still does not fit is delivered to the waiting call alone: it lives in that call's pins and is never inserted.
 - The pager's own state (its cache map, waiter lists and ghost list) is charged to the pager task, whose root limit is `pager_task_bytes` (§13.11).
+- **The pager floor.** `pager_floor(cache)` = `TIERED_GET_STREAMS` × 262,144 (the in-flight tile GET buffers) + `decoder_bytes(17, 131,072, 117,964)` (one serial Zstd1 decode slot) + `tile_index_bytes(cache)` (the cache's slot and ghost index, priced by `charge.counted`). An open, export or promotion that starts a Tiered pager with `pager_task_bytes` below it is `Full(Allocation(Capacity(requested: floor, available)))` before the pager starts.
+- **Tiles fit HSE1 chunks.** `T` is a whole number of 64 KiB chunks (`T % 65,536 = 0`, checked at compile time), so future HSE1 chunk encryption sits below pack and tile framing and leaves `wire ≤ logical` and every pointer rule unchanged.
 
 **The pin partition (Q3).** `cache_bytes` is split at open:
 - `writer_pin_bytes` (at least 2 × VALUE_LIMIT + 1,048,576, else `Missing("writer_pin_bytes")`) for the Db task's calls;
@@ -6647,7 +6657,7 @@ that rewrites all source rows validates them during the build. Rehearsal reports
 the most-read key for each lookup, counting a source row once per key across a hop
 chain.
 
-**The dry-run's report.** `hirsel store rehearse` prints the release's evolution plan (§1.2 "The evolution plan"), one line each, in this order: the planner's `store sizes` line; each step (`resolve T: value schema N appended, R rows keep their stored schemas`, `add table T` or `add index IX` or `add sequence table T`, a `backfill` line, `drop table T: R rows deleted`, `rename table T to U`); `refuse ` and a refusal's line for each refusal; `partial: the refusal above ended the declaration; collections declared after it are not classified` for a partial plan; and last the rollback verdict's line. It exits nonzero when the plan has a refusal or a failure. A build of a hot Tiered index that the plan does not run ends `, deferred to activation: R rows`. `hirsel store rehearse --snapshot FILE` prints the same report for `plan_snapshot` (§1.2 "The catalog snapshot (SE-R2)") without the `store sizes` line. A snapshot of another platform (§1.2 "The platform boundary") has no plan: after the header its report is the one line `new store: ` and the `new_store_text` line, for example `new store: the store's format word is 20 and this release's is 23: no upgrade exists; this release needs a new Store`, with no step, refusal or rollback line, and the dry run exits nonzero.
+**The dry-run's report.** `hirsel store rehearse` prints the release's evolution plan (§1.2 "The evolution plan"), one line each, in this order: the planner's `store sizes` line; each step (`resolve T: value schema N appended, R rows keep their stored schemas`, `add table T` or `add index IX` or `add sequence table T`, a `backfill` line, `drop table T: R rows deleted`, `rename table T to U`); `refuse ` and a refusal's line for each refusal; `partial: the refusal above ended the declaration; collections declared after it are not classified` for a partial plan; and last the rollback verdict's line. It exits nonzero when the plan has a refusal or a failure. A build of a hot Tiered index that the plan does not run ends `, deferred to activation: R rows`. `hirsel store rehearse --snapshot FILE` prints the same report for `plan_snapshot` (§1.2 "The catalog snapshot (SE-R2)") without the `store sizes` line. A snapshot of another platform (§1.2 "The platform boundary") has no plan: after the header its report is the one line `new store: ` and the `new_store_text` line, for example `new store: the store's format word is 20 and this release's is 24: no upgrade exists; this release needs a new Store`, with no step, refusal or rollback line, and the dry run exits nonzero.
 
 **The rebuild cause.** The report names why it rebuilds each index: `backfill T.IX (CAUSE): read N, wrote M`, where CAUSE is `new index`, `unfinished build`, or every input that changed, comma-separated: the catalog's `shape`, `extractor`, `index key schema`, `payload schema` or `projection`, and the composite's parts `extractor code`, `table key codec`, `row codec`, `index key codec` or `payload codec` (`revision layout` for a composite of another length: one written before, or the 416-byte composite of  to, whose parts cannot be compared with fingerprints). N is the table's exact row count.
 

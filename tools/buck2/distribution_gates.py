@@ -421,7 +421,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                        "HIRSEL_OPERATOR_RELEASES": ":operator-remote-releases"}))
     # The installed Store helpers open Directory grants with openat2.
     out.append("\n" + call("hirsel_script_test", name="store-restore-directory", script="tools/tests/store_restore.py", host=True,
-                            data=Raw('glob(["core/programs/store/corpus/format-23/directory/*"]) + ["core/tools/operator_fixture.py"]'),
+                            data=Raw('glob(["core/programs/store/corpus/format-24/directory/*"]) + ["core/tools/operator_fixture.py"]'),
                             files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
     out.append("\n" + call("hirsel_script_test", name="query-replay", script="tools/tests/replay.py", host=True,
                             data=Raw('glob(["tools/tests/fixtures/replay/*"])'),

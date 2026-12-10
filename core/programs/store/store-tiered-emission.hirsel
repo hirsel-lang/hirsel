@@ -2,7 +2,9 @@ pub type TieredEmitFrame: shareable + send {
     collection: u32,
     stamp_in_image: u64,
     key: Bytes,
-    frame: manifest.PackFrame
+    frame: manifest.PackFrame,
+    // The collection's policy (§5.6): false keeps the frame Raw.
+    compress: bool
 }
 
 pub type TieredCutFrames: send {
@@ -11,9 +13,10 @@ pub type TieredCutFrames: send {
     seen: Map[u64, ()]
 }
 
-fn tiered_emit_tree(
+pub fn tiered_emit_tree(
     mut pending: TieredCutFrames,
     collection: u32,
+    compress: bool,
     root: page_layout.Slot,
 ) -> Result[(), types.Failure] {
     let HotPage(page) = view root else {
@@ -28,7 +31,7 @@ fn tiered_emit_tree(
     map.insert(mut pending.seen, stamp, ())
     for slot in 0u64 .. page_layout.count(image) {
         if let Some(edge) = page_layout.child_slot(page, slot) {
-            tiered_emit_tree(mut pending, collection, edge)?
+            tiered_emit_tree(mut pending, collection, compress, edge)?
         } else if let Some(BlobEdge(reference)) = page_layout.owning_edge(image, slot) {
             if let Some(HotBlob(body)) = page_layout.blob_slot(page, reference.body) {
                 if !map.contains(pending.seen, reference.stamp) {
@@ -50,6 +53,7 @@ fn tiered_emit_tree(
                             stamp_in_image: reference.stamp,
                             key: take key,
                             frame: take frame,
+                            compress,
                         ),
                     )
                 }
@@ -70,9 +74,23 @@ fn tiered_emit_tree(
             stamp_in_image: stamp,
             key: take key,
             frame: take frame,
+            compress,
         ),
     )
     Ok(())
+}
+
+// A collection's §5.6 policy in the collection map `map`. A collection the map
+// no longer lists keeps the default.
+pub fn collection_compresses(
+    map: Arc[page_layout.Page],
+    collection: u32,
+) -> Result[bool, types.Failure] {
+    let key = catalog.prefix(collection)?
+    match page_layout.collection_slot(map, key) {
+        Some((_, descriptor)) => Ok(pages.collection_descriptor(descriptor).compress),
+        None => Ok(true),
+    }
 }
 
 // `restamp` names the collection this cut moves Memory -> Tiered on the
@@ -95,13 +113,15 @@ fn tiered_emit_map(
             let mut key: Bytes = list.new()
             assert(page_layout.key_at(mut key, image, slot))
             let collection: u32 = list.word_be(key, 0)
+            let compress = pages.unwrap_collection_descriptor(page_layout.value_at(root, slot))
+                .compress
             let edge = option.unwrap(page_layout.child_slot(root, slot))
             if restamp == Some(collection) {
                 let TieredCutFrames(
                     pages: take pages,
                     blobs: take blobs,
                     ..,
-                ) = restamp_tiered_emission(edge, collection, mut next_stamp)?
+                ) = restamp_tiered_emission(edge, collection, compress, mut next_stamp)?
                 types.capacity(list.try_reserve(mut pending.pages, list.len(pages)))?
                 types.capacity(list.try_reserve(mut pending.blobs, list.len(blobs)))?
                 for take frame in take pages {
@@ -111,7 +131,7 @@ fn tiered_emit_map(
                     list.push(mut pending.blobs, take frame)
                 }
             } else {
-                tiered_emit_tree(mut pending, collection, edge)?
+                tiered_emit_tree(mut pending, collection, compress, edge)?
             }
         }
     }
@@ -163,6 +183,62 @@ pub type PlannedTieredFrame: shareable + send {
     wire: TieredWire
 }
 
+// The cut's one reusable Zstd1 encoder ({1, 17, false} over frames of at most
+// 131072 bytes), built on the first frame it tries, and the buffer a frame is
+// encoded into before the planned frame keeps its exact copy (§5.3).
+pub type TieredEncoder: send {
+    encoder: Option[std.zstd.Encoder],
+    out: Bytes
+}
+
+pub fn tiered_encoder() -> TieredEncoder {
+    TieredEncoder(encoder: None, out: list.new())
+}
+
+pub fn zstd1_profile() -> std.zstd.Profile noalloc {
+    std.zstd.Profile(
+        level: option.unwrap(std.zstd.checked_level(1)),
+        window_log: manifest.ZSTD1_WINDOW_LOG,
+        checksum: false,
+    )
+}
+
+pub fn zstd1_encoder_bytes() -> u64 noalloc {
+    std.zstd.encoder_bytes(zstd1_profile(), page_layout.ZSTD1_LOGICAL_MAX)
+}
+
+// A cut's Zstd1 working set (STORE-SPEC §5.5 cut_zstd): its one reusable
+// encoder and the keep rule's output buffer, floor(131072 * 9 / 10) bytes,
+// with 64 bytes of sequence header. Kept frames are copied out of it into
+// the planned pack, inside the cut's work.
+pub fn zstd1_cut_bytes() -> u64 noalloc {
+    zstd1_encoder_bytes() + manifest.ZSTD1_WIRE_MAX + 64
+}
+
+// The keep rule (§5.2, F-5): a Zstd1 frame is kept only when its wire is at
+// most 90% of the logical bytes it encodes, floor(logical * 9 / 10). None
+// keeps the frame Raw.
+fn zstd1_kept(mut zstd: TieredEncoder, logical: Bytes) -> Result[Option[Bytes], types.Failure] {
+    let len = list.len(logical)
+    if len == 0 || len > page_layout.ZSTD1_LOGICAL_MAX {
+        return Ok(None)
+    }
+    let limit = len * 9 / 10
+    list.clear(mut zstd.out)
+    types.capacity(list.try_reserve(mut zstd.out, limit))?
+    let mut encoder = match replace(mut zstd.encoder, None) {
+        Some(take built) => take built,
+        None => types
+            .capacity(std.zstd.try_encoder(zstd1_profile(), page_layout.ZSTD1_LOGICAL_MAX))?,
+    }
+    let fit = std.zstd.encode_bounded(mut encoder, mut zstd.out, logical, limit)
+    zstd.encoder = Some(take encoder)
+    match fit {
+        Over => Ok(None),
+        Fit => Ok(Some(types.copied(zstd.out)?)),
+    }
+}
+
 pub fn planned_wire_len(frame: PlannedTieredFrame) -> u64 {
     let stamp_bytes = if frame.kind == 0x0022 {
         8u64
@@ -189,7 +265,8 @@ pub type TieredPlanner: send {
     index_room: u64,
     payload: u64,
     open: List[PlannedTieredFrame],
-    scratch: Bytes
+    scratch: Bytes,
+    zstd: TieredEncoder
 }
 
 pub fn tiered_planner(first_pack: u64) -> TieredPlanner {
@@ -204,6 +281,7 @@ pub fn tiered_planner(first_pack: u64) -> TieredPlanner {
         payload: 0,
         open: list.new(),
         scratch: list.new(),
+        zstd: tiered_encoder(),
     )
 }
 
@@ -221,19 +299,31 @@ pub fn start_tiered_run(
     planner.slot = 0
 }
 
-// Encodes a frame's logical body once into the payload a pack carries.
+// Encodes a frame's logical body once into the payload a pack carries: Zstd1
+// when `compress` allows it and the keep rule holds, else Raw.
 pub fn plan_tiered_frame(
     frame: manifest.PackFrame,
     collection: u32,
     key: Bytes,
+    compress: bool,
     mut scratch: Bytes,
+    mut zstd: TieredEncoder,
     locate: scoped[view] fn(u64) -> page_layout.LocatedFrame,
 ) -> Result[PlannedTieredFrame, types.Failure] {
     let logical: u32 = int.truncate(frame.size)
-    let (kind, checksum, wire): (u16, u64, TieredWire) = match frame.body {
-        BlobBody(
-            body,
-        ) => (0x0022, std.check.xxh3(body, 0, list.len(body)), RawValue(arc.share(body))),
+    let (kind, flags, checksum, wire): (u16, u16, u64, TieredWire) = match frame.body {
+        BlobBody(body) => {
+            let checksum = std.check.xxh3(body, 0, list.len(body))
+            let kept = if compress {
+                zstd1_kept(mut zstd, body)?
+            } else {
+                None
+            }
+            match kept {
+                Some(take encoded) => (0x0022, 3, checksum, Encoded(take encoded)),
+                None => (0x0022, 1, checksum, RawValue(arc.share(body))),
+            }
+        },
         PageBody(page) => {
             list.clear(mut scratch)
             types.capacity(list.try_reserve(mut scratch, frame.size))?
@@ -244,12 +334,20 @@ pub fn plan_tiered_frame(
                 frame.stamp,
                 locate,
             )?
-            (0x0021, checksum, Encoded(types.copied(scratch)?))
+            let kept = if compress {
+                zstd1_kept(mut zstd, scratch)?
+            } else {
+                None
+            }
+            match kept {
+                Some(take encoded) => (0x0021, 3, checksum, Encoded(take encoded)),
+                None => (0x0021, 1, checksum, Encoded(types.copied(scratch)?)),
+            }
         },
     }
     Ok(PlannedTieredFrame(
         kind: kind,
-        flags: 1,
+        flags: flags,
         collection: collection,
         key: types.copied(key)?,
         stamp: frame.stamp,
@@ -319,6 +417,7 @@ pub fn plan_tiered_packs(
             return Ok(false)
         }
         let mut scratch = replace(mut planner.scratch, list.new())
+        let mut zstd = replace(mut planner.zstd, tiered_encoder())
         let (in_image, planned) = {
             let item = view planner.frames[planner.slot]
             (
@@ -327,7 +426,9 @@ pub fn plan_tiered_packs(
                     item.frame,
                     item.collection,
                     item.key,
+                    item.compress,
                     mut scratch,
+                    mut zstd,
                     scoped fn(stamp: u64) -> page_layout.LocatedFrame {
                         tiered_child_place(emitted, stamp)
                     },
@@ -335,6 +436,7 @@ pub fn plan_tiered_packs(
             )
         }
         planner.scratch = take scratch
+        planner.zstd = take zstd
         let planned = planned?
         let width = planned_wire_len(planned)
         let key_width = list.len(planned.key)

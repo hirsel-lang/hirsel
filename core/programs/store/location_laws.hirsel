@@ -25,11 +25,18 @@ type LawLocationGraph {
     incoming: Map[(u64, LawLocationSource), u64]
 }
 
+// PagePtr's logical and wire lengths are u16 each (STORE-FORMAT §5.2).
+fn law_read_u16(raw: Bytes, at: u64) -> u32 {
+    let word: u16 = list.word_le(raw, at)
+    int.widen(word)
+}
+
 fn law_read_location_ptr(raw: Bytes, at: u64) -> page_layout.PagePtr {
     page_layout.PagePtr(
         pack: list.word_le(raw, at),
         offset: list.word_le(raw, at + 8),
-        len: list.word_le(raw, at + 16),
+        len: law_read_u16(raw, at + 16),
+        wire: law_read_u16(raw, at + 18),
         checksum: list.word_le(raw, at + 20),
         stamp: list.word_le(raw, at + 28),
     )
@@ -74,31 +81,34 @@ fn law_scan_location_pack(mut graph: LawLocationGraph, seq: u64, class: u8, raw:
         if end > list.len(raw) || size < minimum || actual_kind != kind {
             fail("location law: pack frame")
         }
-        let stamp: u64 = list.word_le(
-            raw,
-            if blob {
-                body
-            } else {
-                body + 8
-            },
-        )
+        // A Zstd1 frame (head flag bit 1) carries its logical bytes as one
+        // zstd frame; a BLOB's stamp stays outside it (STORE-FORMAT §5.1).
+        let flags: u16 = list.word_le(raw, at + 2)
+        let wire_at = if blob {
+            body + 8
+        } else {
+            body
+        }
+        let logical = law_frame_logical(raw, flags, wire_at, end)
+        let stamp: u64 = if blob {
+            list.word_le(raw, body)
+        } else {
+            list.word_le(logical, 8)
+        }
         if stamp == 0 || stamp >= graph.next_stamp {
             fail("location law: frame stamp watermark")
         }
-        let checksum = std.check.xxh3(
-            raw,
-            if blob {
-                body + 8
-            } else {
-                body
-            },
-            end,
-        )
+        let logical_width = if blob {
+            8 + list.len(logical)
+        } else {
+            list.len(logical)
+        }
         let ptr = page_layout.PagePtr(
             pack: seq,
             offset: at,
-            len: width,
-            checksum: checksum,
+            len: int.narrow(logical_width),
+            wire: width,
+            checksum: std.check.xxh3(logical, 0, list.len(logical)),
             stamp: stamp,
         )
         map.insert(mut graph.physical, (seq, at), ptr)
@@ -107,6 +117,22 @@ fn law_scan_location_pack(mut graph: LawLocationGraph, seq: u64, class: u8, raw:
         at = end
     }
     map.insert(mut graph.packs, seq, pack)
+}
+
+// A frame's logical bytes after its stamp prefix: the wire itself, or the
+// std zstd decode of a Zstd1 wire.
+fn law_frame_logical(raw: Bytes, flags: u16, wire_at: u64, end: u64) -> Bytes {
+    let mut logical: Bytes = list.new()
+    if flags & 2 != 0 {
+        if let Error(
+            _,
+        ) = std.zstd.decode(mut logical, list.slice(raw, wire_at, end), 131072, 131072) {
+            fail("location law: Zstd1 frame does not decode")
+        }
+    } else {
+        list.append(mut logical, list.slice(raw, wire_at, end))
+    }
+    logical
 }
 
 fn law_check_location_indexes(raw: Bytes, first: u64, frames: u32) {
@@ -172,6 +198,7 @@ fn law_location_blob(page: Bytes, body: u64) -> page_layout.PagePtr {
         pack: list.word_le(page, body + 24),
         offset: list.word_le(page, body + 32),
         len: int.truncate(8 + format.read_le(page, body + 8, 8)),
+        wire: int.truncate(8 + format.read_le(page, body + 8, 8)),
         checksum: list.word_le(page, body + 16),
         stamp: list.word_le(page, body),
     )
@@ -275,7 +302,7 @@ fn law_follow_bounded(
     hi: Option[Bytes],
 ) -> Result[(), Error] waits {
     if ptr.stamp == 0 {
-        if ptr != page_layout.PagePtr(pack: 0, offset: 0, len: 0, checksum: 0, stamp: 0) {
+        if ptr != page_layout.PagePtr(pack: 0, offset: 0, len: 0, wire: 0, checksum: 0, stamp: 0) {
             fail("location law: empty pointer")
         }
         return Ok(())
@@ -303,12 +330,14 @@ fn law_follow_bounded(
         fail("location law: missing physical frame")
     }
     let mut pack: pages.PagePack = clone(option.unwrap(map.get(graph.packs, ptr.pack)))
-    let width: u64 = int.widen(ptr.len)
+    // A pack's live bytes are its frames' wire bytes.
+    let width: u64 = int.widen(ptr.wire)
     pack.live += width
     map.insert(mut graph.packs, ptr.pack, pack)
     let mut frame = LawLocationFrame(place: ptr, class: class, outgoing: list.new())
     if class != 1 && class != 4 {
-        let page = list.slice(raw, ptr.offset + 16, ptr.offset + 16 + width)
+        let flags: u16 = list.word_le(raw, ptr.offset + 2)
+        let page = law_frame_logical(raw, flags, ptr.offset + 16, ptr.offset + 16 + width)
         let slots = format.read_le(page, 2, 2)
         let on_branch = page[0u64] != 0
         let mut slot = list.len(page) - 2 * slots

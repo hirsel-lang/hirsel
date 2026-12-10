@@ -11,7 +11,8 @@ pub opaque type CapturePacks {
     next_pack: u64,
     next_stamp: u64,
     hold: bool,
-    files: List[HeldCapturePack]
+    files: List[HeldCapturePack],
+    zstd: manifest.ZstdSlot
 }
 
 pub fn capture_packs(
@@ -28,6 +29,7 @@ pub fn capture_packs(
         next_stamp: m.next_stamp,
         hold: hold,
         files: list.with_capacity(slots),
+        zstd: manifest.zstd_slot(),
     )
 }
 
@@ -35,15 +37,19 @@ fn capture_open_pack(
     packs: CapturePacks,
     path: String,
     seq: u64,
+    class: u8,
 ) -> Result[HostFile, types.Failure] waits {
     let mut file = manifest.disk_io(host.open(packs.dir, path, Read))?
-    let _ = manifest.disk_read_header(
+    let header = manifest.disk_read_header(
         path,
         manifest.read_disk_bytes(mut file, path, 0, 72)?,
         3,
         Some(seq),
         Some(packs.id),
     )?
+    if header.class != class {
+        return Error(format.disk_fault(path, 0, Header))
+    }
     Ok(take file)
 }
 
@@ -74,7 +80,7 @@ fn capture_with_pack[T](
         return Error(format.disk_fault(path, at, Malformed))
     }
     if !packs.hold {
-        let mut file = capture_open_pack(packs, path, seq)?
+        let mut file = capture_open_pack(packs, path, seq, class)?
         return read(mut file)
     }
     let lo = capture_pack_slot(packs.files, seq)
@@ -82,7 +88,7 @@ fn capture_with_pack[T](
         if list.len(packs.files) == list.capacity(packs.files) {
             return Error(format.disk_fault(path, at, Dangling(stamp)))
         }
-        let file = capture_open_pack(packs, path, seq)?
+        let file = capture_open_pack(packs, path, seq, class)?
         list.insert(
             mut packs.files,
             lo,
@@ -104,69 +110,95 @@ fn capture_page(
 ) -> Result[page_layout.Image, types.Failure] waits {
     let path = manifest.paged_pack_path(ptr.pack)?
     let id = packs.id
-    let width: u64 = int.widen(ptr.len)
-    if width > manifest.PAGE_LIMIT {
-        return Error(format.disk_fault(path, ptr.offset, Malformed))
-    }
-    capture_with_pack(
+    let raw = capture_with_pack(
         mut packs,
         path,
         ptr.pack,
         ptr.stamp,
         ptr.offset,
         class,
-        scoped fn(mut file: HostFile) -> Result[page_layout.Image, types.Failure] waits {
-            capture_read_page_mode(
-                mut file,
-                path,
-                id,
-                ptr,
-                domain,
-                expected_level,
-                domain == CollectionMap,
-            )
+        scoped fn(mut file: HostFile) -> Result[Bytes, types.Failure] waits {
+            capture_read_page_wire(mut file, path, id, ptr, class)
         },
+    )?
+    capture_page_image(
+        path,
+        ptr,
+        take raw,
+        mut packs.zstd,
+        domain,
+        expected_level,
+        domain == CollectionMap,
     )
 }
 
-pub fn capture_read_page_mode(
+// A located PAGE frame's head and wire payload: its kind, flags against the
+// pack's class, its wire length against the pointer and its envelope check.
+// Returns the frame with its 16-byte head.
+pub fn capture_read_page_wire(
     mut file: HostFile,
     path: String,
     id: types.StoreKey,
     ptr: page_layout.PagePtr,
+    class: u8,
+) -> Result[Bytes, types.Failure] waits {
+    let width: u64 = int.widen(ptr.wire)
+    if int.widen(ptr.len) > manifest.PAGE_LIMIT || width > int.widen(ptr.len) {
+        return Error(format.disk_fault(path, ptr.offset, Malformed))
+    }
+    let size = manifest.disk_io(host.stat_file(mut file))?.size
+    if ptr.offset > size || 16 + width > size - ptr.offset {
+        return Error(format.disk_fault(path, ptr.offset, Malformed))
+    }
+    let raw = manifest.read_disk_bytes(mut file, path, ptr.offset, 16 + width)?
+    {
+        let head = list.slice(raw, 0, 16)
+        let frame = manifest.disk_read_pack_frame_head(path, head, ptr.offset, class)?
+        let payload = list.slice(raw, 16, 16 + width)
+        let ctx = format.DiskContext(store: id, role: 3, seq: ptr.pack)
+        manifest.disk_check_frame_kind(path, ctx, frame.kind, frame.flags, ptr.offset, class)?
+        if frame.kind != 0x0021
+            || frame.size != width
+            || (frame.flags & 2 != 0) != (ptr.wire < ptr.len)
+            || types.capacity(format.disk_check(ctx, ptr.offset, head, payload))?
+                != frame.checksum {
+            return Error(format.disk_fault(path, ptr.offset, Checksum))
+        }
+    }
+    Ok(take raw)
+}
+
+// The page a checked frame holds: decoded from Zstd1 when its wire is
+// shorter than its logical length, checked against the pointer, and decoded.
+pub fn capture_page_image(
+    path: String,
+    ptr: page_layout.PagePtr,
+    take raw: Bytes,
+    mut zstd: manifest.ZstdSlot,
     domain: page_layout.Domain,
     expected_level: Option[u8],
     allow_tiered: bool,
-) -> Result[page_layout.Image, types.Failure] waits {
-    let width: u64 = int.widen(ptr.len)
-    if width > manifest.PAGE_LIMIT {
-        return Error(format.disk_fault(path, ptr.offset, Malformed))
-    }
-    let image = {
-        let size = manifest.disk_io(host.stat_file(mut file))?.size
-        if ptr.offset > size || 16 + width > size - ptr.offset {
-            return Error(format.disk_fault(path, ptr.offset, Malformed))
-        }
-        let raw = manifest.read_disk_bytes(mut file, path, ptr.offset, 16 + width)?
-        {
-            let head = list.slice(raw, 0, 16)
-            let frame = manifest.disk_read_frame_head(path, head, ptr.offset)?
-            let payload = list.slice(raw, 16, 16 + width)
-            let ctx = format.DiskContext(store: id, role: 3, seq: ptr.pack)
-            manifest.disk_check_frame_kind(path, ctx, frame.kind, frame.flags, ptr.offset)?
-            if frame.kind != 0x0021
-                || frame.size != width
-                || types.capacity(format.disk_check(ctx, ptr.offset, head, payload))?
-                    != frame.checksum {
-                return Error(format.disk_fault(path, ptr.offset, Checksum))
-            }
-            manifest.check_page_pointer(path, ptr, payload)?
-        }
+) -> Result[page_layout.Image, types.Failure] {
+    let width: u64 = int.widen(ptr.wire)
+    let buffer = if ptr.wire < ptr.len {
+        let mut decoded: Bytes = list.new()
+        manifest.decode_zstd1(
+            path,
+            ptr.offset,
+            mut zstd,
+            list.slice(raw, 16, 16 + width),
+            int.widen(ptr.len),
+            mut decoded,
+        )?
+        take decoded
+    } else {
         let mut buffer = take raw
         list.copy_within(mut buffer, 16, 0, width)
         list.truncate(mut buffer, width)
-        manifest.decode_manifest_page(path, ptr.offset, take buffer, domain, allow_tiered)?
+        take buffer
     }
+    manifest.check_page_pointer(path, ptr, buffer)?
+    let image = manifest.decode_manifest_page(path, ptr.offset, take buffer, domain, allow_tiered)?
     let height = page_layout.level(image)
     if height >= 65
         || (

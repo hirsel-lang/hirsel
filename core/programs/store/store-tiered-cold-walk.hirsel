@@ -27,7 +27,8 @@ type ColdWalk {
     settled_below: u64,
     headers_checked: Map[u64, ()],
     page_levels: Map[u64, u8],
-    reached_by_pack: Map[u64, List[format.TieredFrameId]]
+    reached_by_pack: Map[u64, List[format.TieredFrameId]],
+    zstd: manifest.ZstdSlot
 }
 
 fn cold_check_pack_header(
@@ -56,11 +57,14 @@ fn cold_check_pack_header(
     }
     let header_raw = manifest.read_disk_bytes(mut opened, path, 0, 72)?
     manifest.disk_io(host.close(take opened))?
-    let _ = manifest.disk_allocation(
+    let header = manifest.disk_allocation(
         scoped fn() -> Result[format.DiskHeader, types.Failure] {
             manifest.disk_read_header(path, header_raw, 3, Some(seq), Some(walk.id))
         },
     )?
+    if header.class != pack.class {
+        return Error(format.disk_fault(path, 0, Header))
+    }
     types.capacity(map.try_reserve(mut walk.headers_checked, 1))?
     map.insert(mut walk.headers_checked, seq, ())
     Ok(())
@@ -104,24 +108,17 @@ fn walk_cold_blob(
         || reference.len > manifest.BLOB_LIMIT - 8 {
         return Error(format.disk_fault(path, reference.offset, Malformed))
     }
-    let width = 8 + reference.len
+    let wire = 8 + reference.wire
     let Some(pack) = map.get(packs, reference.pack) else {
         return Error(format.disk_fault(path, reference.offset, Dangling(reference.stamp)))
     }
     if pack.class != 4
         || reference.offset < 72
         || reference.offset >= pack.index
-        || 16 + width > pack.index - reference.offset {
+        || 16 + wire > pack.index - reference.offset {
         return Error(format.disk_fault(path, reference.offset, Malformed))
     }
-    let loc = page_layout.LocatedFrame(
-        pack: reference.pack,
-        offset: reference.offset,
-        logical: int.truncate(width),
-        wire: int.truncate(width),
-        checksum: reference.checksum,
-        stamp: reference.stamp,
-    )
+    let loc = page_layout.blob_frame(reference)
     if !manifest.mark_reached(mut stamps, path, loc)? {
         return Ok(())
     }
@@ -135,19 +132,16 @@ fn walk_cold_blob(
             Error(NotFound) => return Error(format.disk_fault(path, reference.offset, Absent)),
             Error(problem) => return Error(Io(problem)),
         }
-        let raw = manifest.read_disk_bytes(mut opened, path, reference.offset, 16 + width)?
+        let raw = manifest.read_disk_bytes(mut opened, path, reference.offset, 16 + wire)?
         manifest.disk_io(host.close(take opened))?
-        let _ = manifest.disk_allocation(
-            scoped fn() -> Result[Arc[format.TieredFrame], types.Failure] {
-                manifest.read_tiered_frame(
-                    path,
-                    walk.id,
-                    TieredBlob(reference),
-                    raw,
-                    reference.offset,
-                    walk.next_stamp,
-                )
-            },
+        let _ = manifest.read_tiered_frame(
+            path,
+            walk.id,
+            TieredBlob(reference),
+            raw,
+            reference.offset,
+            walk.next_stamp,
+            mut walk.zstd,
         )?
     }
     cold_record_reached(mut walk, format.tiered_frame_id(TieredBlob(reference)))
@@ -167,14 +161,14 @@ fn walk_cold_page(
     let Some(pack) = map.get(packs, ptr.pack) else {
         return Error(format.disk_fault(path, ptr.offset, Dangling(ptr.stamp)))
     }
-    let width: u64 = int.widen(ptr.len)
+    let wire: u64 = int.widen(ptr.wire)
     if pack.class != 3
         || ptr.stamp >= walk.next_stamp
-        || width < 24
-        || width > manifest.PAGE_LIMIT
+        || ptr.len < 24
+        || int.widen(ptr.len) > manifest.PAGE_LIMIT
         || ptr.offset < 72
         || ptr.offset >= pack.index
-        || 16 + width > pack.index - ptr.offset {
+        || 16 + wire > pack.index - ptr.offset {
         return Error(format.disk_fault(path, ptr.offset, Malformed))
     }
     if !manifest.mark_reached(mut stamps, path, page_layout.page_frame(ptr))? {
@@ -197,21 +191,22 @@ fn walk_cold_page(
             Error(NotFound) => return Error(format.disk_fault(path, ptr.offset, Absent)),
             Error(problem) => return Error(Io(problem)),
         }
-        let raw = manifest.read_disk_bytes(mut opened, path, ptr.offset, 16 + width)?
+        let raw = manifest.read_disk_bytes(mut opened, path, ptr.offset, 16 + wire)?
         manifest.disk_io(host.close(take opened))?
+        let frame = manifest.read_tiered_frame(
+            path,
+            walk.id,
+            TieredPage(ptr),
+            raw,
+            ptr.offset,
+            walk.next_stamp,
+            mut walk.zstd,
+        )?
         manifest.disk_allocation(
             scoped fn() -> Result[
                 (u8, List[page_layout.PagePtr], List[page_layout.BlobRef]),
                 types.Failure,
             ] {
-                let frame = manifest.read_tiered_frame(
-                    path,
-                    walk.id,
-                    TieredPage(ptr),
-                    raw,
-                    ptr.offset,
-                    walk.next_stamp,
-                )?
                 let page = manifest.fold_page(frame)
                 let image = page_layout.image_of(page)
                 let h = page_layout.level(image)
@@ -412,6 +407,7 @@ pub fn walk_cold_reachable(
         headers_checked: map.new(),
         page_levels: map.new(),
         reached_by_pack: map.new(),
+        zstd: manifest.zstd_slot(),
     )
     for ptr in cold_roots {
         walk_cold_page(mut walk, packs, ptr, None, mut stamps)?

@@ -44,7 +44,7 @@ pub fn scrub_segment_frame(
     }
     let head = scrub_prefix(mut reading.input, reading.path, at, 16u64, mut spent)?
     let frame = disk_read_frame_head(reading.path, head, at)?
-    disk_check_frame_kind(reading.path, reading.context, frame.kind, frame.flags, at)?
+    disk_check_frame_kind(reading.path, reading.context, frame.kind, frame.flags, at, 0)?
     if frame.size > reading.end - at - 16u64 {
         return Error(format.disk_fault(reading.path, at, Truncated))
     }
@@ -115,6 +115,7 @@ pub type ScrubInput {
     checked_pack: PackScan,
     expected: List[page_layout.LocatedFrame],
     slot: u64,
+    zstd: ZstdSlot,
     named: ScrubNamed
 }
 
@@ -154,6 +155,7 @@ pub fn scrub_input(
         checked_pack: take checked_pack,
         expected: take expected,
         slot: 0,
+        zstd: zstd_slot(),
         named: ScrubNamed(
             scratch: take scratch,
             frames: 0,
@@ -320,6 +322,7 @@ pub fn scrub_frame(
         mut reading.checked_pack,
         at,
         check_pointer,
+        mut reading.zstd,
         mut spent,
     )?
     if check_pointer {
@@ -369,10 +372,25 @@ pub fn read_pack_frame(
     mut checked_pack: PackScan,
     at: u64,
     check_pointer: bool,
+    mut zstd: ZstdSlot,
     mut spent: u64,
 ) -> Result[ScannedPackFrame, types.Failure] waits {
     let head = scrub_prefix(mut input, path, at, 16, mut spent)?
-    let frame = disk_read_frame_head(path, head, at)?
+    let frame = disk_read_pack_frame_head(path, head, at, checked_pack.class)?
+    if frame.flags & 2 != 0 {
+        return read_zstd1_frame(
+            mut input,
+            path,
+            context,
+            mut checked_pack,
+            at,
+            head,
+            frame,
+            check_pointer,
+            mut zstd,
+            mut spent,
+        )
+    }
     let keep = if frame.kind == checked_pack.kind {
         order.min(checked_pack.stamp_at + 8, frame.size)
     } else {
@@ -410,6 +428,75 @@ pub fn read_pack_frame(
             )?,
             0u64,
         )
+    }
+    let stamp = scan_pack_frame(
+        mut checked_pack,
+        path,
+        at,
+        frame.kind,
+        frame.flags,
+        frame.size,
+        stamp_bytes,
+    )?
+    Ok(ScannedPackFrame(stamp, size: frame.size, checksum))
+}
+
+// A Zstd1 frame (STORE-FORMAT §5.4): its whole wire, admitted from its
+// content size, then decoded when its stamp or a pointer's logical checksum
+// is inside the compressed body. A BLOB's stamp stays outside it.
+fn read_zstd1_frame(
+    mut input: format.JournalInput,
+    path: String,
+    context: format.DiskContext,
+    mut checked_pack: PackScan,
+    at: u64,
+    head: Bytes,
+    frame: format.DiskFrameHead,
+    check_pointer: bool,
+    mut zstd: ZstdSlot,
+    mut spent: u64,
+) -> Result[ScannedPackFrame, types.Failure] waits {
+    // The zstd body starts after a BLOB's stamp and at a PAGE's first byte.
+    let body = 8 - checked_pack.stamp_at
+    if frame.size > body + ZSTD1_WIRE_MAX {
+        return Error(format.disk_fault(path, at, Malformed))
+    }
+    let mut wire = disk_allocation(
+        scoped fn() -> Result[Bytes, types.Failure] {
+            Ok(list.with_capacity(frame.size))
+        },
+    )?
+    let _ = scrub_payload(
+        mut input,
+        path,
+        context,
+        at,
+        head,
+        frame,
+        frame.size,
+        mut wire,
+        mut spent,
+    )?
+    let logical = admit_pack_zstd1(path, at, frame.kind, wire)?
+    let page = checked_pack.stamp_at == 8
+    let (take stamp_bytes, checksum) = if page || check_pointer {
+        let mut decoded: Bytes = list.new()
+        decode_zstd1(
+            path,
+            at,
+            mut zstd,
+            list.slice(wire, body, list.len(wire)),
+            logical,
+            mut decoded,
+        )?
+        let checksum = std.check.xxh3(decoded, 0, list.len(decoded))
+        if page {
+            (take decoded, checksum)
+        } else {
+            (take wire, checksum)
+        }
+    } else {
+        (take wire, 0u64)
     }
     let stamp = scan_pack_frame(
         mut checked_pack,

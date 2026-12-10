@@ -1,17 +1,23 @@
 // Store page pointers: the 36-byte PagePtr and 42-byte BlobRef encodings and
 // the in-memory LocatedFrame a writer or planner records (STORE-FORMAT).
 
+// `len` is the PAGE image's logical length and `wire` its payload in the
+// pack: equal for Raw, smaller for Zstd1 (STORE-FORMAT §5.2).
 pub type PagePtr: key {
     pack: u64,
     offset: u64,
     len: u32,
+    wire: u32,
     checksum: u64,
     stamp: u64
 }
 
+// `len` is the value's logical length and `wire` its body in the pack after
+// the 8-byte stamp: equal for Raw, smaller for Zstd1 (STORE-FORMAT §5.2).
 pub type BlobRef: key {
     stamp: u64,
     len: u64,
+    wire: u64,
     checksum: u64,
     pack: u64,
     offset: u64,
@@ -32,7 +38,7 @@ pub type LocatedFrame: key {
 }
 
 pub fn unlocated(id: u64) -> PagePtr noalloc {
-    PagePtr(pack: 0, offset: 0, len: 0, checksum: 0, stamp: id)
+    PagePtr(pack: 0, offset: 0, len: 0, wire: 0, checksum: 0, stamp: id)
 }
 
 pub fn unlocated_frame(id: u64) -> LocatedFrame noalloc {
@@ -46,6 +52,7 @@ pub fn page_place(frame: LocatedFrame) -> PagePtr noalloc {
         pack: frame.pack,
         offset: frame.offset,
         len: frame.logical,
+        wire: frame.wire,
         checksum: frame.checksum,
         stamp: frame.stamp,
     )
@@ -56,17 +63,60 @@ pub fn page_frame(ptr: PagePtr) -> LocatedFrame noalloc {
         pack: ptr.pack,
         offset: ptr.offset,
         logical: ptr.len,
-        wire: ptr.len,
+        wire: ptr.wire,
         checksum: ptr.checksum,
         stamp: ptr.stamp,
     )
 }
 
+/// A BLOB frame's reference as its parent records it: a LocatedFrame's
+/// lengths count the 8-byte stamp, a BlobRef's do not.
+pub fn blob_place(frame: LocatedFrame, body: u16) -> BlobRef noalloc {
+    assert(frame.logical > 8 && frame.wire > 8 && frame.wire <= frame.logical)
+    BlobRef(
+        stamp: frame.stamp,
+        len: int.widen(frame.logical) - 8,
+        wire: int.widen(frame.wire) - 8,
+        checksum: frame.checksum,
+        pack: frame.pack,
+        offset: frame.offset,
+        body,
+    )
+}
+
+/// A hot BLOB's reference before the cut places it: Raw, so its wire length
+/// is its logical one, and its pack and offset are filled in when written.
+pub fn hot_blob_ref(stamp: u64, value: Bytes, width: u64, body: u16) -> BlobRef {
+    BlobRef(
+        stamp,
+        len: width,
+        wire: width,
+        checksum: check.xxh3(value, 0, width),
+        pack: 0,
+        offset: 0,
+        body,
+    )
+}
+
+pub fn blob_frame(reference: BlobRef) -> LocatedFrame noalloc {
+    LocatedFrame(
+        pack: reference.pack,
+        offset: reference.offset,
+        logical: int.truncate(8 + reference.len),
+        wire: int.truncate(8 + reference.wire),
+        checksum: reference.checksum,
+        stamp: reference.stamp,
+    )
+}
+
 fn ptr_at(raw: Bytes, at: u64) -> PagePtr noalloc {
+    let logical: u16 = list.word_le(raw, at + 16)
+    let wire: u16 = list.word_le(raw, at + 18)
     PagePtr(
         pack: list.word_le(raw, at),
         offset: list.word_le(raw, at + 8),
-        len: list.word_le(raw, at + 16),
+        len: int.widen(logical),
+        wire: int.widen(wire),
         checksum: list.word_le(raw, at + 20),
         stamp: list.word_le(raw, at + 28),
     )
@@ -76,7 +126,10 @@ fn ptr_at(raw: Bytes, at: u64) -> PagePtr noalloc {
 pub fn put_ptr(mut raw: Bytes, at: u64, ptr: PagePtr) noalloc {
     list.set_word_le(mut raw, at, ptr.pack)
     list.set_word_le(mut raw, at + 8, ptr.offset)
-    list.set_word_le(mut raw, at + 16, ptr.len)
+    let logical: u16 = int.narrow(ptr.len)
+    let wire: u16 = int.narrow(ptr.wire)
+    list.set_word_le(mut raw, at + 16, logical)
+    list.set_word_le(mut raw, at + 18, wire)
     list.set_word_le(mut raw, at + 20, ptr.checksum)
     list.set_word_le(mut raw, at + 28, ptr.stamp)
 }
@@ -94,16 +147,33 @@ pub fn decode_ptr(raw: Bytes) -> Result[PagePtr, Error] noalloc {
         return Error(MalformedPage)
     }
     let ptr = ptr_at(raw, 0)
-    if ptr.stamp == 0 && ptr != unlocated(0) {
+    if !valid_ptr(ptr) {
         return Error(MalformedPage)
     }
     Ok(ptr)
 }
 
+// An unlocated pointer names no frame; a located one names a PAGE of HEADER
+// to PAGE_MAX logical bytes whose wire is no longer, and a Zstd1 wire is at
+// least the smallest zstd frame (STORE-FORMAT §5.2).
+pub fn valid_ptr(ptr: PagePtr) -> bool noalloc {
+    if ptr.pack == 0 {
+        return ptr.offset == 0 && ptr.len == 0 && ptr.wire == 0 && ptr.checksum == 0
+    }
+    ptr.stamp != 0
+        && ptr.len >= int.truncate(HEADER)
+        && ptr.len <= int.truncate(PAGE_MAX)
+        && ptr.wire <= ptr.len
+        && (ptr.wire == ptr.len || ptr.wire >= ZSTD1_WIRE_MIN)
+}
+
 fn ref_at(raw: Bytes, at: u64) -> BlobRef noalloc {
+    let len: u32 = list.word_le(raw, at + 8)
+    let wire: u32 = list.word_le(raw, at + 12)
     BlobRef(
         stamp: list.word_le(raw, at),
-        len: list.word_le(raw, at + 8),
+        len: int.widen(len),
+        wire: int.widen(wire),
         checksum: list.word_le(raw, at + 16),
         pack: list.word_le(raw, at + 24),
         offset: list.word_le(raw, at + 32),
@@ -113,15 +183,25 @@ fn ref_at(raw: Bytes, at: u64) -> BlobRef noalloc {
 
 fn put_ref(mut raw: Bytes, at: u64, blob: BlobRef) noalloc {
     list.set_word_le(mut raw, at, blob.stamp)
-    list.set_word_le(mut raw, at + 8, blob.len)
+    let len: u32 = int.narrow(blob.len)
+    let wire: u32 = int.narrow(blob.wire)
+    list.set_word_le(mut raw, at + 8, len)
+    list.set_word_le(mut raw, at + 12, wire)
     list.set_word_le(mut raw, at + 16, blob.checksum)
     list.set_word_le(mut raw, at + 24, blob.pack)
     list.set_word_le(mut raw, at + 32, blob.offset)
     list.set_word_le(mut raw, at + 40, blob.body)
 }
 
-fn valid_ref(blob: BlobRef) -> bool noalloc {
-    blob.stamp != 0 && blob.len > 0 && blob.len <= VALUE_MAX
+pub fn valid_ref(blob: BlobRef) -> bool noalloc {
+    if blob.stamp == 0 || blob.len == 0 || blob.len > VALUE_MAX || blob.wire > blob.len {
+        return false
+    }
+    if blob.pack == 0 {
+        return blob.offset == 0 && blob.wire == blob.len
+    }
+    blob.wire == blob.len
+        || (blob.len <= ZSTD1_LOGICAL_MAX && blob.wire >= int.widen(ZSTD1_WIRE_MIN))
 }
 
 /// Append the 42-byte BLOB reference encoding. Alloc: growth of `out` by 42.

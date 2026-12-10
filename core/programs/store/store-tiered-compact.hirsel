@@ -75,7 +75,9 @@ pub type TieredRepairReads {
     passed: Map[u64, u64],
     spent_bytes: u64,
     spent_ops: u64,
-    spent_ms: u64
+    spent_ms: u64,
+    // The repair reads' one Zstd1 decode slot.
+    zstd: manifest.ZstdSlot
 }
 
 pub fn no_repair_reads() -> TieredRepairReads {
@@ -91,6 +93,7 @@ pub fn no_repair_reads() -> TieredRepairReads {
         spent_bytes: 0,
         spent_ops: 0,
         spent_ms: 0,
+        zstd: manifest.zstd_slot(),
     )
 }
 
@@ -112,6 +115,7 @@ pub fn repair_reads(
         spent_bytes: 0,
         spent_ops: 0,
         spent_ms: 0,
+        zstd: manifest.zstd_slot(),
     )
 }
 
@@ -124,6 +128,7 @@ fn image_frame(
     owner: types.StoreKey,
     target: format.TieredTarget,
     next_stamp: u64,
+    mut zstd: manifest.ZstdSlot,
 ) -> Result[Arc[format.TieredFrame], types.Failure] waits {
     let wanted = format.tiered_frame_id(target)
     let path = manifest.paged_pack_path(wanted.pack)?
@@ -140,11 +145,7 @@ fn image_frame(
         Error(BackupIo(io)) => return Error(Io(io)),
         Error(_) => return Error(Io(NotFound)),
     }
-    manifest.disk_allocation(
-        scoped fn() -> Result[Arc[format.TieredFrame], types.Failure] {
-            manifest.read_tiered_frame(path, owner, target, raw, wanted.offset, next_stamp)
-        },
-    )
+    manifest.read_tiered_frame(path, owner, target, raw, wanted.offset, next_stamp, mut zstd)
 }
 
 // §11.17's order for a frame of a damaged pack: the pack's own bytes or the
@@ -184,7 +185,14 @@ fn compact_fold(
         }
         reads.ops_left -= 1
         reads.spent_ops += 1
-        let tried = image_frame(image, grant, reads.owner, target, source.next_stamp)
+        let tried = image_frame(
+            image,
+            grant,
+            reads.owner,
+            target,
+            source.next_stamp,
+            mut reads.zstd,
+        )
         match take tried {
             Ok(take found) => {
                 types.capacity(map.try_reserve(mut reads.verified, 1))?
@@ -377,7 +385,7 @@ fn compact_note_moved(
     types.capacity(map.try_reserve(mut work.moved_stamps, 1))?
     map.insert(mut work.moved_stamps, ptr.stamp, ())
     types.capacity(list.try_reserve(mut work.moved, 1))?
-    list.push(mut work.moved, (ptr.pack, int.widen(ptr.len)))
+    list.push(mut work.moved, (ptr.pack, int.widen(ptr.wire)))
     Ok(())
 }
 
@@ -871,13 +879,17 @@ fn queue_moves_in_order(moving: Map[u64, TieredQueueMove]) -> Result[List[u64], 
 pub fn tiered_emit_queue(
     mut pending: TieredCutFrames,
     moving: Map[u64, TieredQueueMove],
+    collections: Arc[page_layout.Page],
 ) -> Result[(), types.Failure] {
     for at in queue_moves_in_order(moving)? {
         let Some(moved) = map.get(moving, at) else {
             continue
         }
         match moved.value {
-            MovedQueuePage(slot) => tiered_emit_tree(mut pending, moved.collection, slot)?,
+            MovedQueuePage(slot) => {
+                let compress = collection_compresses(collections, moved.collection)?
+                tiered_emit_tree(mut pending, moved.collection, compress, slot)?
+            },
             MovedQueueBlob(reference, body) => {
                 if !map.contains(pending.seen, reference.stamp) {
                     let key = types.copied(moved.key)?
@@ -896,6 +908,7 @@ pub fn tiered_emit_queue(
                             stamp_in_image: reference.stamp,
                             key: take key,
                             frame: take frame,
+                            compress: collection_compresses(collections, moved.collection)?,
                         ),
                     )
                 }
@@ -933,14 +946,7 @@ pub fn settle_queue_moves(
                 let Some(place) = map.get(emitted, reference.stamp) else {
                     fail("store: the cut omitted a moved queue BLOB")
                 }
-                TieredBlob(page_layout.BlobRef(
-                    stamp: reference.stamp,
-                    len: reference.len,
-                    checksum: place.checksum,
-                    pack: place.pack,
-                    offset: place.offset,
-                    body: reference.body,
-                ))
+                TieredBlob(page_layout.blob_place(place, reference.body))
             },
         }
         let row = manifest.DeferredFree(branch_id: moved.branch_id, target: take target)
