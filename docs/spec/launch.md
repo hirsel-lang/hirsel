@@ -2851,6 +2851,9 @@ at least two lowercase ASCII DNS labels, each 1–63 bytes, with letters, digits
 interior hyphens. Supply internationalized labels as A-labels. The name formed with
 the 41-byte `PlaceKey` fits in 253 bytes. The class refuses a trailing dot, port or
 noncanonical spelling. The Catalog stores `apps.example` as the suffix.
+The Hub group must declare the matching wildcard as an HTTP `FrontName` using
+DNS-01. A wildcard `FrontName` defaults to DNS-01. Front name matching is ASCII
+case-insensitive.
 
 The operator approves the class line in the deploy decision before the host admits
 templates. Changing any of the approved facts holds for a new decision. The CLI's
@@ -4725,9 +4728,9 @@ is catalog data.
 ### Wildcard names and the default group
 
 A group that declares an HTTP Front wildcard with a fallback policy is the **default
-group** of every name that wildcard covers. A wildcard from a class `origin` instead
-binds its leftmost label to a live birth of that class. It uses DNS-01 for the one
-wildcard certificate. The child needs no certificate entry of its own.
+group** for ordinary names that wildcard covers. For a class `origin` with that
+wildcard, Front binds a PlaceKey leftmost label to its birth. The group uses DNS-01
+for the wildcard certificate. The child needs no certificate entry of its own.
 
 An HTTP connection belongs to the Front. Each exchange first selects its [path policy](http.md#public-front-route-policy). An explicit prefix routes to its own group. For a fallback policy the target selects the destination as follows.
 
