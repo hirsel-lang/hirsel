@@ -37,8 +37,13 @@ fn rerun_parked[G: send, H: shareable + inert + send](
                     span: take span,
                     facts: facts,
                 ) = list.remove(mut hd.parked, i)
+                let current = queue_park_live(hd.db, q, parked_call)?
                 let _ = store.cancel_parked(mut hd.db, take parked_call)
-                refuse_admitted(mut hd, take q, Deadline)?
+                if current {
+                    refuse_admitted(mut hd, take q, Deadline)?
+                } else {
+                    commitless(mut hd, take q, Refused(Deadline))?
+                }
                 end_call(hd.tel.t, take span, facts, Refused, 3, 0)
             } else {
                 i += 1u64
@@ -63,6 +68,13 @@ fn rerun_parked[G: send, H: shareable + inert + send](
             span: take span,
             facts: facts,
         ) = list.remove(mut hd.parked, i)
+        if !queue_park_live(hd.db, q, parked_call)? {
+            let _ = store.cancel_parked(mut hd.db, take parked_call)
+            commitless(mut hd, take q, Refused(Overloaded))?
+            end_call(hd.tel.t, take span, facts, Refused, 2, 0)
+            resumed = true
+            continue
+        }
         note_park(span, CALL_UNPARK, facts)
         let run: HeadRun[store.Parked] = match registered_entry(hd.r, q.key) {
             Some(Checked(Transact(_, _, _, go))) => {
@@ -99,6 +111,22 @@ fn execute[G: send, H: shareable + inert + send](
 ) -> Result[(), store.Error] waits {
     // An emitting entry runs out of line, so an ordinary call's frame never holds the
     // snapshot and event result.
+    let current = match view incoming.origin {
+        Ordered(
+            route,
+        ) => store.queue_completion_active(
+            hd.db,
+            complete,
+            route.owner,
+            incoming.p,
+            incoming.digest,
+            incoming.key,
+        )?,
+        _ => true,
+    }
+    if !current {
+        return commitless(mut hd, take incoming, Refused(Overloaded))
+    }
     let mut q = take incoming
     flight_worker(hd.ports.recorder, mut q.flight)
     let mut span: Option[CallSpan] = None
@@ -259,6 +287,9 @@ fn begin[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     take q: Request,
 ) -> Result[(), store.Error] waits {
+    if !ordered_route_current(hd.db, q)? {
+        return retire_wrong_queue(mut hd, take q)
+    }
     if option.is_some(q.claim) {
         return begin_keyed_request(mut hd, take q)
     }
@@ -275,6 +306,9 @@ fn begin[G: send, H: shareable + inert + send](
         entry_reply_max(hd.r, q.key)
     } -
         DONE_POSITION_BYTES
+    if let Ordered(_) = q.origin {
+        return begin_ordered(mut hd, take q, maximum)
+    }
     let a = match admit_head_stream(
         mut hd.db,
         hd.busy,
@@ -320,6 +354,9 @@ fn worker[G: send, H: shareable + inert + send](
     t: store.Ticket,
     version: u64,
 ) -> Result[(), store.Error] {
+    if is_queue_origin(q.origin) {
+        return stage_queue_worker(mut hd, take q, take o, t, version)
+    }
     store.record_wait_call(hd.db, version, t, q.flight.dispatched)
     flight_complete(mut hd.ports.recorder, q.flight, q.deadline, true, false)
     let owner = latest.read(q.identity).number
@@ -378,7 +415,27 @@ fn execute_local[G: send, H: shareable + inert + send](
     let mut request = take q
     let owner = owner_number(mut hd, request.identity, mut request.seed)
     note_port(mut hd.ports, owner, to, request.lease)
-    let fenced = !activation_serves(hd.r, request.activation)
+    let ordered_ok = match view request.origin {
+        Ordered(
+            route,
+        ) => route.local
+            && route.position == request.id
+            && store.queue_session_matches(hd.db, route.owner, request.caller, owner)?
+            && route.digest == Some(store.request_digest(request.key, request.arg))
+            && (
+                entry_recovery(hd.r, request.key) == Some(Unrecovered)
+                    || entry_recovery(hd.r, request.key) == Some(Participating)
+                    || option.is_none(registered_ordinal(hd.r, request.key))
+            ),
+        _ => true,
+    }
+    if !ordered_ok {
+        if let Ordered(mut route) = request.origin {
+            route.decision = RetireSend
+        }
+    }
+    // The Head owns Db through the body and its commit, including H6 and event bodies.
+    let fenced = !ordered_ok || !activation_serves(hd.r, request.activation)
     let LocalRequest(
         dispatch_ns,
         id: id,
@@ -509,6 +566,7 @@ fn execute_local[G: send, H: shareable + inert + send](
         hd.last = Some(written)
     }
     let answer = match take origin {
+        Ordered(take recipient) => ordered_answer(take recipient, Immediate(take outcome)),
         Wire(
             take credit,
         ) => CallAnswer(owner, LocalDelivery(id, Immediate(take outcome), take credit)),
@@ -634,6 +692,13 @@ fn publish_reply_with_expiry[G: send, H: shareable + inert + send](
         replayed,
         expires,
     )
+    publish_selected_answer(mut hd, take answer)
+}
+
+fn publish_selected_answer[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take answer: CallAnswer,
+) -> Result[(), store.Error] waits {
     if hd.r.event_width != 0u64 && option.is_some(hd.last) && held_events(hd.held) != 0u64 {
         close_group(mut hd)?
     }
@@ -691,7 +756,7 @@ fn joins_worker(busy: Map[Bytes, Worker], incoming: HeadIn) -> bool {
     let Requested(q) = view incoming else {
         return false
     }
-    if option.is_some(q.claim) {
+    if option.is_some(q.claim) || is_queue_origin(q.origin) {
         return false
     }
     let Some(w) = map.get(busy, q.stream) else {
@@ -780,4 +845,197 @@ fn refuse_parked[G: send, H: shareable + inert + send](
     commitless(mut hd, take req, Refused(Overloaded))?
     end_call(hd.tel.t, take span, facts, Refused, 2, 0)
     Ok(())
+}
+
+fn ordered_route_current(db: store.Db, q: Request) -> Result[bool, store.Error] {
+    let Ordered(route) = view q.origin else {
+        return Ok(true)
+    }
+    Ok(
+        option.is_none(q.claim)
+            && !route.local
+            && route.position == q.p
+            && route.digest == Some(q.digest)
+            && store.stream_record_matches(
+                q.stream,
+                store.StreamKey(caller: clone(q.caller), id: q.stream_id),
+            )
+            && store.queue_matches(db, route.owner, q.stream, latest.read(q.identity).number)?,
+    )
+}
+
+fn same_worker_route(left: Origin, right: Origin) -> bool {
+    match view left {
+        Ordered(a) => match view right {
+            Ordered(b) => !a.local && !b.local && a.owner == b.owner,
+            _ => false,
+        },
+        _ => !is_queue_origin(right),
+    }
+}
+
+fn capture_queue_issue(db: store.Db, mut q: Request) -> Result[(), store.Error] {
+    if let Ordered(mut route) = q.origin {
+        route.decision = SelectedIssue(store.queue_issue(db, route.owner, q.p)?)
+    }
+    Ok(())
+}
+
+fn begin_ordered[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take incoming: Request,
+    maximum: u64,
+) -> Result[(), store.Error] waits {
+    let mut q = take incoming
+    if option.is_some(registered_ordinal(hd.r, q.key))
+        && entry_recovery(hd.r, q.key) != Some(Recovered) {
+        return retire_wrong_queue(mut hd, take q)
+    }
+    let (owner, bound): (store.QueueOwner, u64) = match view q.origin {
+        Ordered(route) => (clone(route.owner), int.widen(route.writer.reply_max)),
+        _ => fail("runner: ordered admission without a queue"),
+    }
+    if maximum + DONE_POSITION_BYTES > bound {
+        return commitless(mut hd, take q, Refused(Overloaded))
+    }
+    let admission = store.admit_queue(mut hd.db, owner, q.p, q.digest, q.key, maximum)?
+    match take admission {
+        QueueRun(take complete) => {
+            if host.mono_ns(store.claim_clock(hd.db)) >= q.deadline {
+                return commitless(mut hd, take q, Refused(Deadline))
+            }
+            execute(mut hd, take q, take complete)
+        },
+        QueueDuplicate(_, take exact) => {
+            if list.len(exact) + DONE_POSITION_BYTES > bound {
+                return commitless(mut hd, take q, Refused(Overloaded))
+            }
+            capture_queue_issue(hd.db, mut q)?
+            let Request(origin: Ordered(take recipient), ..) = take q else {
+                fail("runner: missing queue recipient")
+            }
+            publish_selected_answer(
+                mut hd,
+                ordered_answer(take recipient, EncodedOutcome(take exact)),
+            )
+        },
+        QueueSettled(cursor) => {
+            if let Ordered(mut target) = q.origin {
+                target.decision = SettledThrough(cursor)
+            }
+            let Request(origin: Ordered(take recipient), ..) = take q else {
+                fail("runner: missing queue recipient")
+            }
+            publish_selected_answer(mut hd, ordered_queue_bytes(take recipient, list.new()))
+        },
+        QueueLost => commitless(mut hd, take q, Refused(NotAllowed)),
+        QueueMismatch => commitless(mut hd, take q, Refused(RequestMismatch)),
+        QueueBusy => commitless(mut hd, take q, Refused(Overloaded)),
+        QueueGap(_) | QueueJoined => {
+            list.push(mut hd.waiting, Waiting(req: take q, parked: true, held_by_pause: false))
+            Ok(())
+        },
+    }
+}
+
+fn is_queue_origin(origin: Origin) -> bool noalloc {
+    if let Ordered(_) = origin {
+        true
+    } else {
+        false
+    }
+}
+
+fn retire_wrong_queue[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take incoming: Request,
+) -> Result[(), store.Error] waits {
+    let mut q = take incoming
+    if let Ordered(mut route) = q.origin {
+        route.decision = RetireSend
+    }
+    commitless(mut hd, take q, Refused(NotAllowed))
+}
+
+// A numbered worker's decision is already in Store's logical prefix. Keep
+// its exact reply in this group so that the next position can execute before
+// the group syncs. Equal sends that waited on its parked body share this ticket.
+fn stage_queue_worker[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take q: Request,
+    take value: DeliveryOutcome,
+    ticket: store.Ticket,
+    version: u64,
+) -> Result[(), store.Error] {
+    let owner = match view q.origin {
+        Ordered(recipient) => clone(recipient.owner),
+        _ => fail("runner: expected queue worker"),
+    }
+    let stream = clone(q.stream)
+    let p = q.p
+    let digest = q.digest
+    let issue = store.queue_issue(hd.db, owner, p)?
+    store.record_wait_call(hd.db, version, ticket, q.flight.dispatched)
+    flight_complete(mut hd.ports.recorder, q.flight, q.deadline, true, false)
+    let Request(origin: Ordered(take recipient), ..) = take q else {
+        fail("runner: missing queue recipient")
+    }
+    let mut first = box.unbox(take recipient)
+    first.decision = SelectedIssue(clone(issue))
+    let mut last = box.new(take first)
+    let mut i = 0u64
+    while i < list.len(hd.waiting) {
+        let join = {
+            let item = view hd.waiting[i].req
+            match view item.origin {
+                Ordered(
+                    route,
+                ) => !route.local
+                    && !hd.waiting[i].held_by_pause
+                    && latest.read(item.live).active
+                    && ordered_route_current(hd.db, item)?
+                    && activation_serves(hd.r, item.activation)
+                    && item.stream == stream
+                    && item.p == p
+                    && item.digest == digest
+                    && owner == route.owner,
+                _ => false,
+            }
+        }
+        if !join {
+            i += 1u64;
+            continue
+        }
+        let Waiting(req: take waiting, ..) = list.remove(mut hd.waiting, i)
+        let Request(origin: Ordered(take recipient), ..) = take waiting else {
+            fail("runner: missing queue join")
+        }
+        let mut joined = box.unbox(take recipient)
+        joined.decision = SelectedIssue(clone(issue))
+        let previous = replace(mut last, box.new(take joined))
+        list.push(mut hd.group, LocalReply(ordered_answer(take previous, clone(value))))
+    }
+    list.push(mut hd.group, LocalReply(ordered_answer(take last, take value)))
+    hd.last = Some(ticket)
+    Ok(())
+}
+
+fn conflicting_parked_queue[G: send, H: shareable + inert + send](
+    hd: Head[G, H],
+    q: Request,
+) -> bool {
+    for parked in hd.parked {
+        let held = view parked.req
+        if held.stream == q.stream && held.p == q.p && same_worker_route(held.origin, q.origin) {
+            return held.digest != q.digest
+        }
+    }
+    false
+}
+
+fn queue_park_live(db: store.Db, q: Request, parked: store.Parked) -> Result[bool, store.Error] {
+    match view q.origin {
+        Ordered(route) => store.queue_parked_active(db, parked, route.owner, q.p, q.digest, q.key),
+        _ => Ok(true),
+    }
 }

@@ -28,6 +28,7 @@ type Origin: send =
     Wire(Option[CreditPart])
     | Hooked(Box[(Option[CreditPart], SessionWork)])
     | Relayed(RelayRecipient)
+    | Ordered(Box[QueueRecipient])
 
 // The head's record of a session's port, by owner number, from the session's first batch
 // until its lease ends.
@@ -37,6 +38,7 @@ type Port: send {
 }
 
 type HeadPorts: send {
+    queue_claims: Map[Bytes, LiveQueueClaim],
     hub_catalog: Option[Sender[HubPlacesTurn]],
     hub_flights: List[Receiver[()]],
     recorder: Option[FlightRecorder],
@@ -53,6 +55,7 @@ type HeadPorts: send {
 
 fn head_ports() -> HeadPorts {
     HeadPorts(
+        queue_claims: map.new(),
         hub_catalog: None,
         hub_flights: list.new(),
         recorder: None,
@@ -110,15 +113,16 @@ type Span: send {
 type Owed: send {
     spans: List[Span],
     outcomes: List[DeliveryRow],
-    relay: List[RelayDone]
+    relay: List[RelayDone],
+    queued: List[QueueDelivery]
 }
 
 fn no_owed() -> Owed {
-    Owed(spans: list.new(), outcomes: list.new(), relay: list.new())
+    Owed(spans: list.new(), outcomes: list.new(), relay: list.new(), queued: list.new())
 }
 
 fn owed_rows(owed: Owed) -> u64 {
-    list.len(owed.outcomes) + list.len(owed.relay)
+    list.len(owed.outcomes) + list.len(owed.relay) + list.len(owed.queued)
 }
 
 // The row joins the last span when it is the same session's, and opens a span otherwise.
@@ -146,6 +150,7 @@ fn owe_answer(mut owed: Owed, ports: HeadPorts, take answer: CallAnswer) {
             }
         },
         RelayAnswer(take done) => list.push(mut owed.relay, take done),
+        OrderedAnswer(take done) => list.push(mut owed.queued, take done),
     }
 }
 
@@ -193,7 +198,12 @@ type RelayDone: send {
 
 // These are Head/session port values. The session keeps the writer half of each
 // funded send through staging, handoff and any bounce of its content.
-type QueueOutputPosition: send = Numbered(store.QueueIssue) | Unnumbered(store.QueueOwner, u64)
+type QueueOutputPosition: send =
+    Numbered(store.QueueIssue)
+    | Unnumbered(store.QueueOwner, u64)
+    | QueueStatus(store.QueueOwner, u64)
+    | AlreadySettled(store.QueueOwner, u64, u64)
+    | InvalidQueueSend
 
 type QueueStaged: send {
     position: QueueOutputPosition,
@@ -260,7 +270,10 @@ fn queue_writer_handoff(
 ) -> Result[QueueHandoff, store.Error] {
     let status: store.QueueIssueStatus = match view row.position {
         Numbered(issue) => store.queue_issue_status(mut db, issue)?,
-        Unnumbered(owner, _) => if store.queue_owner_active(db, owner)? {
+        InvalidQueueSend => OwnerLost,
+        Unnumbered(owner, _)
+            | QueueStatus(owner, _)
+            | AlreadySettled(owner, _, _) => if store.queue_owner_active(db, owner)? {
             Issued
         } else {
             OwnerLost
@@ -275,4 +288,363 @@ fn queue_writer_handoff(
             Ok(WriteQueueUnit(QueueRevoked(id, take credit)))
         },
     }
+}
+
+type QueueDecision: send =
+    AwaitQueueDecision
+    | SelectedIssue(store.QueueIssue)
+    | SettledThrough(u64)
+    | RetireSend
+
+type QueueRecipient: send {
+    owner: store.QueueOwner,
+    local: bool,
+    decision: QueueDecision,
+    session: Option[SessionWork],
+    digest: Option[store.RequestDigest],
+    position: u64,
+    head: CreditPart,
+    writer: CreditPart,
+    to: Sender[QueueStaged]
+}
+
+type QueueDelivery: send {
+    to: Sender[QueueStaged],
+    row: QueueStaged
+}
+
+fn queue_origin(
+    take owner: store.QueueOwner,
+    local: bool,
+    position: u64,
+    take parts: CreditParts,
+    take to: Sender[QueueStaged],
+) -> Origin {
+    let CreditParts(owner: take writer, head: take head, digest) = take parts
+    Ordered(box
+        .new(QueueRecipient(
+        owner: take owner,
+        local,
+        decision: AwaitQueueDecision,
+        session: None,
+        digest,
+        position,
+        head: take head,
+        writer: take writer,
+        to: take to,
+    )))
+}
+
+fn ordered_answer(
+    take recipient: Box[QueueRecipient],
+    take outcome: DeliveryOutcome,
+) -> CallAnswer {
+    let raw = match take outcome {
+        EncodedOutcome(take value) => take value,
+        Immediate(value) => result.unwrap(encode_runner_reply(value)),
+    }
+    ordered_queue_bytes(take recipient, take raw)
+}
+
+fn ordered_queue_bytes(take recipient: Box[QueueRecipient], take raw: Bytes) -> CallAnswer {
+    let QueueRecipient(
+        owner: take owner,
+        local,
+        decision: take decision,
+        position,
+        writer: take writer,
+        to: take to,
+        ..,
+    ) = box.unbox(take recipient)
+    let selected = match take decision {
+        RetireSend => InvalidQueueSend,
+        SettledThrough(c) => AlreadySettled(take owner, position, c),
+        SelectedIssue(take issued) => Numbered(take issued),
+        AwaitQueueDecision if local => Unnumbered(take owner, position),
+        AwaitQueueDecision => QueueStatus(take owner, position),
+    }
+    OrderedAnswer(QueueDelivery(
+        to: take to,
+        row: QueueStaged(
+            position: take selected,
+            version: 0u64,
+            payload: take raw,
+            credit: take writer,
+        ),
+    ))
+}
+
+fn queue_publish(mut queued: List[QueueDelivery], version: u64) {
+    for take answer in replace(mut queued, list.new()) {
+        let QueueDelivery(to: take to, row: take staged) = take answer
+        let mut row = take staged
+        row.version = version
+        // try_send-drop-ok: each funded send owns one publication slot; closure is departure
+        let _ = channel.try_send(to, take row)
+    }
+}
+
+pub opaque type QueueClaim: send {
+    name: store.StreamKey,
+    binding: store.format.QueueBinding,
+    epoch: u64,
+    settled: Option[u64],
+    allocated: Option[u64],
+    genesis: bool,
+    live: Latest[HeadLife],
+    identity: Latest[OwnerNumber],
+    seed: Option[Arc[OwnerNumber]],
+    to: Sender[store.QueueResume]
+}
+
+// Take Caller and claim from the authenticated session and its Head lease.
+fn wire_queue_claim[G: send](
+    s: WireSession[G],
+    mut work: WireWork,
+    stream: StreamId,
+    binding: store.format.QueueBinding,
+    epoch: u64,
+    settled: Option[u64],
+    allocated: Option[u64],
+    genesis: bool,
+    take to: Sender[store.QueueResume],
+) -> Result[HeadInput, u16] {
+    let Open(caller: caller, ..) = view s.seat.handshake else {
+        return Error(1008u16)
+    }
+    wire_require_head(mut work.state.retained.head, s.head) ?=> |_| 1013u16
+    let PostedHead(lease) = view work.state.retained.head else {
+        return Error(1013u16)
+    }
+    let seed = owner_seed(lease) ?=> |_| 1013u16
+    Ok(ClaimOrderedQueue(box
+        .new(QueueClaim(
+        name: store.StreamKey(caller: clone(caller), id: stream),
+        binding,
+        epoch,
+        settled,
+        allocated,
+        genesis,
+        live: latest.handle(lease.live),
+        identity: latest.handle(lease.identity),
+        seed: take seed,
+        to: take to,
+    ))))
+}
+
+type LiveQueueClaim: send {
+    owner: store.QueueOwner,
+    live: Latest[HeadLife],
+    session: u64,
+}
+
+fn reclaim_queue_claims(
+    mut db: store.Db,
+    mut claims: Map[Bytes, LiveQueueClaim],
+    ended: Option[u64],
+) -> Result[(), store.Error] {
+    let mut departed: List[Bytes] = list.new()
+    for (name, claim) in claims {
+        if ended == Some(claim.session)
+            || !latest.read(claim.live).active
+            || !store.queue_owner_active(db, claim.owner)? {
+            list.push(mut departed, clone(name))
+        }
+    }
+    for name in departed {
+        let retired = option.unwrap(map.remove(mut claims, name))
+        store.depart_queue(mut db, retired.owner)
+    }
+    Ok(())
+}
+
+fn claim_ordered_queue[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take request: QueueClaim,
+    closed: bool,
+) -> Result[(), store.Error] waits {
+    let mut claim = take request
+    reclaim_queue_claims(mut hd.db, mut hd.ports.queue_claims, None)?
+    if !latest.read(claim.live).active {
+        // try_send-drop-ok: claim reply belongs to the departed session
+        let _ = channel.try_send(claim.to, QueueFenced)
+        return Ok(())
+    }
+    let id = owner_number(mut hd, claim.identity, mut claim.seed)
+    see_anonymous(mut hd.anonymous, claim.name.caller)
+    let before = store.main_commit_version(hd.db)
+    let ready: store.QueueResume = if closed {
+        QueueFull
+    } else {
+        close_group(mut hd)?
+        store.resume_queue(
+            mut hd.db,
+            claim.name,
+            claim.binding,
+            claim.epoch,
+            id,
+            claim.settled,
+            claim.allocated,
+            claim.genesis,
+        )?
+    }
+    if store.main_commit_version(hd.db) != before {
+        release_held(mut hd, false)?
+        upkeep_release(mut hd)?
+    }
+    if let QueueReady(owner, _, _) = view ready {
+        let key = result.unwrap(store.stream_key_bytes(claim.name))
+        map.insert(
+            mut hd.ports.queue_claims,
+            take key,
+            LiveQueueClaim(owner: clone(owner), live: latest.handle(claim.live), session: id),
+        )
+    }
+    // try_send-drop-ok: each resume has a fresh reply slot; lease cleanup runs on departure
+    let _ = channel.try_send(claim.to, take ready)
+    Ok(())
+}
+
+type QueueIdentity: key + shareable + send {
+    owner: store.QueueOwner,
+    local: bool,
+    position: u64,
+}
+
+type LiveQueueSend: send {
+    digest: store.RequestDigest,
+    count: u64,
+}
+
+// One per connection. The writer retires identities here when it finishes their units.
+type QueueSendPort: send {
+    epoch: u64,
+    outstanding: Map[u64, QueueIdentity],
+    live: Map[QueueIdentity, LiveQueueSend],
+}
+
+fn queue_send_port(epoch: u64) -> QueueSendPort {
+    QueueSendPort(epoch, outstanding: map.new(), live: map.new())
+}
+
+type QueueOperation: send = QueueCall(Send) | QueueLocal(u64, LocalSend)
+
+fn queue_send(
+    mut port: QueueSendPort,
+    lease: HeadLease,
+    authority: store.QueueOwner,
+    clock: Clock,
+    take operation: QueueOperation,
+    take parts: CreditParts,
+) -> Result[(HeadIn, Receiver[QueueStaged]), u16] {
+    let (position, local, digest, maximum) = match view operation {
+        QueueCall(item) => (item.p, false, item.digest, item.reply_max),
+        QueueLocal(
+            id,
+            item,
+        ) => (id, true, store.request_digest(item.key, item.arg), item.reply_max),
+    }
+    let identity = QueueIdentity(owner: clone(authority), local, position)
+    let id = parts.owner.sequence
+    if parts.owner.epoch != port.epoch
+        || parts.digest != Some(digest)
+        || map.contains(port.outstanding, id) {
+        return Error(1008u16)
+    }
+    if int.widen(parts.owner.reply_max) < maximum {
+        return Error(1013u16)
+    }
+    let conflict = match map.get(port.live, identity) {
+        Some(held) => held.digest != digest || local,
+        None => false,
+    }
+    if conflict {
+        return Error(1008u16)
+    }
+    let seed = owner_seed(lease) ?=> |_| 1013u16
+    let (to, reply): (Sender[QueueStaged], Receiver[QueueStaged]) = channel.new(1u64)
+    let route = queue_origin(clone(authority), local, position, take parts, take to)
+    let at = host.mono_ns(clock)
+    let item = match take operation {
+        QueueCall(
+            take numbered,
+        ) => prepared_request(lease, take seed, take numbered, take route, at),
+        QueueLocal(
+            _,
+            take unnumbered,
+        ) => prepared_local_request(
+            lease,
+            clock,
+            position,
+            take seed,
+            take unnumbered,
+            take route,
+            at,
+        ),
+    }
+    if option.is_none(map.update(
+        mut port.live,
+        identity,
+        scoped fn(mut live: LiveQueueSend) {
+            live.count += 1u64
+        },
+    )) {
+        map.insert(mut port.live, clone(identity), LiveQueueSend(digest, count: 1u64))
+    }
+    map.insert(mut port.outstanding, id, take identity)
+    Ok((take item, take reply))
+}
+
+fn queue_writer_sent(mut port: QueueSendPort, take unit: QueueWriting) {
+    let (connection, id) = match view unit {
+        QueueValue(row) => (row.credit.epoch, row.credit.sequence),
+        QueueRevoked(send_id, credit) => (credit.epoch, send_id),
+    }
+    assert(port.epoch == connection)
+    let identity = option.unwrap(map.remove(mut port.outstanding, id))
+    let retired = option
+        .unwrap(map.update(
+        mut port.live,
+        identity,
+        scoped fn(mut live: LiveQueueSend) -> bool {
+            live.count -= 1u64
+            live.count == 0u64
+        },
+    ))
+    if retired {
+        let _ = map.remove(mut port.live, identity)
+    }
+}
+
+pub opaque type QueueCursorRequest: send {
+    owner: store.QueueOwner,
+    settled: Option[u64],
+    caller: Caller,
+    live: Latest[HeadLife],
+    identity: Latest[OwnerNumber],
+    to: Sender[bool],
+}
+
+fn wire_queue_cursor[G: send](
+    s: WireSession[G],
+    work: WireWork,
+    owner: store.QueueOwner,
+    settled: Option[u64],
+    take to: Sender[bool],
+) -> Result[HeadInput, u16] {
+    let Open(caller: caller, ..) = view s.seat.handshake else {
+        return Error(1008u16)
+    }
+    let PostedHead(lease) = view work.state.retained.head else {
+        return Error(1008u16)
+    }
+    Ok(QueueCursor(box
+        .new(QueueCursorRequest(
+        owner: clone(owner),
+        settled,
+        caller: clone(caller),
+        live: latest.handle(lease.live),
+        identity: latest.handle(lease.identity),
+        to: take to,
+    ))))
 }
