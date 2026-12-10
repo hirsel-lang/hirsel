@@ -487,6 +487,26 @@ pub fn bind_linked<'a, L: ProductLocations>(
     })
     .map_err(error)?;
     let mut object = debug_object(file.architecture());
+    if file.format() == object::BinaryFormat::Elf {
+        // The delivered ELF can drop its symbol table after this binding.
+        // Store linked virtual addresses in the sidecar's absolute symbols.
+        for symbol in file.symbols().filter(|symbol| {
+            symbol.kind() == object::SymbolKind::Text
+                && symbol.is_definition()
+                && symbol.size() != 0
+        }) {
+            object.add_symbol(object::write::Symbol {
+                name: symbol.name_bytes().map_err(error)?.to_vec(),
+                value: symbol.address(),
+                size: symbol.size(),
+                kind: object::SymbolKind::Text,
+                scope: object::SymbolScope::Compilation,
+                weak: false,
+                section: object::write::SymbolSection::Absolute,
+                flags: object::SymbolFlags::None,
+            });
+        }
+    }
     write_source_digests(&mut object, sources)?;
     write_remarks(
         &mut object,

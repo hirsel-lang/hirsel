@@ -44,6 +44,8 @@ build ID selects `.build-id/XX/REST.debug`, where `XX` is the first byte in
 hex. With no GNU build ID, the file is `.hirsel-debug/DIGEST.debug`, where
 `DIGEST` is the exact image byte digest. `hirsel prof` looks for that path
 relative to the executable's directory, regardless of its working directory.
+The detached ELF file also holds function names from the linked image,
+including the statically linked runtime.
 `--debug-lines on` also embeds the DWARF on ELF. On macOS, keep the
 UUID-matched `.dSYM`. Both settings emit identical native objects and preserve
 failure positions.

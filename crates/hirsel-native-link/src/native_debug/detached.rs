@@ -248,7 +248,8 @@ pub fn resolve_symbols(
     debug_path: Option<&Path>,
 ) -> io::Result<SymbolSource> {
     let file = object::File::parse(image).map_err(io::Error::other)?;
-    if has_dwarf(&file) {
+    let embedded = has_dwarf(&file);
+    if embedded && file.symbol_table().is_some() {
         return Ok(SymbolSource::EmbeddedDwarf);
     }
     let identity = Identity::of(&file, image)?;
@@ -275,14 +276,14 @@ pub fn resolve_symbols(
             return Ok(SymbolSource::DetachedDwarf(bytes));
         }
     }
-    Ok(
-        if file
-            .symbols()
-            .any(|symbol| symbol.kind() == object::SymbolKind::Text && symbol.is_definition())
-        {
-            SymbolSource::SymtabOnly
-        } else {
-            SymbolSource::OffsetsOnly
-        },
-    )
+    Ok(if embedded {
+        SymbolSource::EmbeddedDwarf
+    } else if file
+        .symbols()
+        .any(|symbol| symbol.kind() == object::SymbolKind::Text && symbol.is_definition())
+    {
+        SymbolSource::SymtabOnly
+    } else {
+        SymbolSource::OffsetsOnly
+    })
 }

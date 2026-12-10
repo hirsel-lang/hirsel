@@ -20,7 +20,7 @@ pub(crate) fn local_symbols(image: &[u8]) -> SymbolSource {
     };
     if file.section_by_name(".debug_info").is_some() {
         SymbolSource::EmbeddedDwarf
-    } else if !text_symbols(&file).is_empty() {
+    } else if !text_symbols(&file, false).is_empty() {
         SymbolSource::SymtabOnly
     } else {
         SymbolSource::OffsetsOnly
@@ -92,11 +92,13 @@ pub(crate) struct Symbolized {
 /// The image's defined code symbols by address. A Mach-O symbol carries no
 /// size and its name a leading `_`: it ends where the next symbol or its
 /// section does, and its name is the one the source gave.
-fn text_symbols(file: &object::File<'_>) -> Vec<Symbol> {
+fn text_symbols(file: &object::File<'_>, detached: bool) -> Vec<Symbol> {
     let macho = file.format() == object::BinaryFormat::MachO;
     let mut symbols = Vec::new();
     for symbol in file.symbols().chain(file.dynamic_symbols()) {
-        if !symbol.is_definition() || symbol.kind() != object::SymbolKind::Text {
+        let linked = symbol.is_definition()
+            || (detached && symbol.section() == object::SymbolSection::Absolute);
+        if !linked || symbol.kind() != object::SymbolKind::Text {
             continue;
         }
         let Ok(name) = symbol.name() else {
@@ -224,10 +226,10 @@ impl Image {
         let mut symbols = if matches!(source, SymbolSource::OffsetsOnly) {
             Vec::new()
         } else {
-            text_symbols(file)
+            text_symbols(file, false)
         };
         if let Some(debug) = &detached {
-            symbols.extend(text_symbols(debug));
+            symbols.extend(text_symbols(debug, true));
             symbols.sort_by_key(|symbol| (symbol.start, symbol.end));
         }
         let dwarf = debug_file
@@ -631,6 +633,25 @@ pub(crate) fn fiber_boundary(name: &str) -> bool {
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_debug_names_linked_native_code_without_source_rows() {
+        let linked = include_bytes!("../testdata/host-guest.debug");
+        let stripped = include_bytes!("../testdata/host-guest.elf");
+        let debug = hirsel_native_link::native_debug::bind_linked(
+            std::iter::empty::<(_, ())>(),
+            &Default::default(),
+            &[],
+            &[],
+            linked,
+        )
+        .unwrap();
+        let image = Image::parse(stripped, SymbolSource::DetachedDwarf(debug), true).unwrap();
+        let frames = image.frames(0x401004).unwrap();
+        assert_eq!(frames[0].function.as_ref().unwrap().name, "fixture_host");
+        assert!(frames[0].file.is_none());
+        assert!(image.frames(0x40100b).unwrap()[0].function.is_none());
+    }
 
     #[test]
     fn symbol_packaging_resolves_host_and_guest_source_only_for_the_matched_image() {
