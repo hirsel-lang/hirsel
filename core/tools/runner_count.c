@@ -39,8 +39,9 @@ static uint64_t place_task, phase_channel, phases;
 // A linked site is its file's start word plus the byte offset into the file
 // (hirsel_core_rt_sites.h), so the item is the top-level declaration that
 // begins before that offset. Compact positions retain byte coordinates but omit
-// declaration text, so the file is read from disk, once per file row.
-static struct { char *bytes; size_t len; int read; } *file_cache;
+// declaration text, so the file is read from disk, once per source path.
+static struct { const char *path; char *bytes; size_t len; } *file_cache;
+static size_t file_cache_len;
 static uint64_t take_uleb(const uint8_t **p, const uint8_t *end) {
     uint64_t value = 0;
     unsigned shift = 0;
@@ -127,51 +128,102 @@ static FILE *open_source_path(const char *path_data, size_t path_len) {
     filename[prefix_len + path_len] = '\0';
     return fopen(filename, "rb");
 }
+// A release ELF link passes the linked form (source_positions.rs): files_len
+// is LINKED_TABLE and files points at a header of tag, table bytes and points
+// end, then 16-byte points of site, line, column and a field-relative i32 to
+// the file record (u32 path length, 32-byte digest, path).
+#define LINKED_TABLE ((size_t)-1)
+static int linked_line(uint64_t site, const char **path, size_t *path_len, size_t *line) {
+    const uint8_t *base = (const uint8_t *)source_table->files;
+    uint64_t size = 0, end = 0;
+    memcpy(&size, base + 8, 8);
+    memcpy(&end, base + 16, 8);
+    if (end < 24 || end > size || (end - 24) % 16) return 0;
+    size_t lo = 0, hi = (size_t)(end - 24) / 16;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uint32_t at = 0;
+        memcpy(&at, base + 24 + mid * 16, 4);
+        if (at < site) lo = mid + 1;
+        else hi = mid;
+    }
+    const uint8_t *row = base + 24 + lo * 16;
+    uint32_t at = 0, row_line = 0, path_bytes = 0;
+    int32_t rel = 0;
+    if (lo == (size_t)(end - 24) / 16 || (memcpy(&at, row, 4), at != site)) return 0;
+    memcpy(&row_line, row + 4, 4);
+    memcpy(&rel, row + 12, 4);
+    const uint8_t *file = row + 12 + rel;
+    if (file < base || file + 36 > base + size) return 0;
+    memcpy(&path_bytes, file, 4);
+    if (file + 36 + path_bytes > base + size) return 0;
+    *path = (const char *)file + 36;
+    *path_len = path_bytes;
+    *line = row_line;
+    return row_line != 0;
+}
 static int source_item_named(uint64_t site, const char *name) {
     if (!source_table || !site) return 0;
-    size_t row = 0;
-    while (row < source_table->files_len && source_table->files[row].start <= site) row++;
-    if (!row--) return 0;
-    if (!file_cache) file_cache = calloc(source_table->files_len, sizeof *file_cache);
-    if (!file_cache) return 0;
-    if (!file_cache[row].read) {
-        file_cache[row].read = 1;
-        // Source names are relative to the fixture manifest or @toolchain/runner@1/.
-        HirselCoreSourceView path = source_table->files[row].path;
-        if (!path.len) return 0;
+    const char *path_data;
+    size_t path_len, target_line = 0;
+    uint64_t offset = 0;
+    if (source_table->files_len == LINKED_TABLE) {
+        if (!linked_line(site, &path_data, &path_len, &target_line)) return 0;
+    } else {
+        size_t row = 0;
+        while (row < source_table->files_len && source_table->files[row].start <= site) row++;
+        if (!row--) return 0;
         // Views are byte ranges from the start of the files allocation.
-        const char *path_data = (const char *)source_table->files + path.offset;
-        FILE *file = open_source_path(path_data, path.len);
+        HirselCoreSourceView path = source_table->files[row].path;
+        path_data = (const char *)source_table->files + path.offset;
+        path_len = path.len;
+        offset = site - source_table->files[row].start;
+        HirselCoreSourceView pos_view = source_table->files[row].source;
+        const uint8_t *pos_data = pos_view.len ? (const uint8_t *)source_table->files + pos_view.offset : NULL;
+        if (pos_data && pos_data[0] == 0xfe) {
+            target_line = point_line(pos_data, pos_view.len, (uint32_t)offset);
+            if (!target_line) return 0;
+        }
+    }
+    if (!path_len) return 0;
+    size_t cached = 0;
+    while (cached < file_cache_len && file_cache[cached].path != path_data) cached++;
+    if (cached == file_cache_len) {
+        void *grown = realloc(file_cache, (file_cache_len + 1) * sizeof *file_cache);
+        if (!grown) return 0;
+        file_cache = grown;
+        file_cache[cached].path = path_data;
+        file_cache[cached].bytes = NULL;
+        file_cache[cached].len = 0;
+        file_cache_len++;
+        // Source names are relative to the fixture manifest or @toolchain/runner@1/.
+        FILE *file = open_source_path(path_data, path_len);
         if (!file) return 0;
         if (fseek(file, 0, SEEK_END) == 0) {
             long size = ftell(file);
             char *bytes = size > 0 ? malloc((size_t)size) : NULL;
             if (bytes && fseek(file, 0, SEEK_SET) == 0
                 && fread(bytes, 1, (size_t)size, file) == (size_t)size) {
-                file_cache[row].bytes = bytes;
-                file_cache[row].len = (size_t)size;
+                file_cache[cached].bytes = bytes;
+                file_cache[cached].len = (size_t)size;
             } else {
                 free(bytes);
             }
         }
         fclose(file);
     }
-    const char *source = file_cache[row].bytes;
-    uint64_t offset = site - source_table->files[row].start;
+    const char *source = file_cache[cached].bytes;
+    size_t source_len = file_cache[cached].len;
     if (!source) return 0;
     size_t line = 0;
-    HirselCoreSourceView pos_view = source_table->files[row].source;
-    const uint8_t *pos_data = pos_view.len ? (const uint8_t *)source_table->files + pos_view.offset : NULL;
-    if (pos_data && pos_data[0] == 0xfe) {
-        size_t target_line = point_line(pos_data, pos_view.len, (uint32_t)offset);
-        if (!target_line) return 0;
+    if (target_line) {
         size_t cur_line = 1;
-        while (cur_line < target_line && line < file_cache[row].len) {
+        while (cur_line < target_line && line < source_len) {
             if (source[line++] == '\n') cur_line++;
         }
-        if (cur_line != target_line || line >= file_cache[row].len) return 0;
+        if (cur_line != target_line || line >= source_len) return 0;
     } else {
-        if (offset >= file_cache[row].len) return 0;
+        if (offset >= source_len) return 0;
         line = (size_t)offset;
     }
     // Items begin at column 0; bodies, continuations and comments do not
@@ -184,7 +236,7 @@ static int source_item_named(uint64_t site, const char *name) {
         line--;
     }
     enum { PREFIX = 32 };
-    size_t n = strlen(name), len = file_cache[row].len - line;
+    size_t n = strlen(name), len = source_len - line;
     const char *item = source + line;
     for (size_t i = 0; i + 3 < len && i < PREFIX && item[i] != '\n'; i++) {
         if (!memcmp(item + i, "fn ", 3)) {
