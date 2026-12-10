@@ -86,7 +86,7 @@ struct Derive<'a> {
 /// The version of what [`Facts`] derive (crate docs, "Roles"). A product that
 /// records [`BodyFacts`] includes it in its key, and a change to what a fact
 /// claims or how it is derived bumps it.
-pub const FACTS_SCHEMA: u32 = 4;
+pub const FACTS_SCHEMA: u32 = 5;
 
 /// One parameter's facts, as a published body records them.
 #[derive(
@@ -472,7 +472,11 @@ impl Derive<'_> {
                     Loc::Carrier(r, o.checked_add(self.constant(n)?)?)
                 }
                 (Loc::Carrier(r, o), Step::Seq(w)) => Loc::Carrier(r, o.checked_add(w.offset())?),
-                (Loc::Buffer(r), Step::Index(_) | Step::Byte(_)) => Loc::Buffer(r),
+                // A carrier's storage is entered from its `seq` field (§5.1).
+                (Loc::Carrier(r, 0), Step::Deref) => Loc::Buffer(r),
+                // A region (`field k` of columns) or an element's field stays in the
+                // buffer: a carrier's elements are plain.
+                (Loc::Buffer(r), Step::Index(_) | Step::Byte(_) | Step::Field(_)) => Loc::Buffer(r),
                 _ => return None,
             };
         }
@@ -564,13 +568,20 @@ impl<'a> Seal<'a> {
             exposed: Vec::new(),
         };
         // An address's base comes before it, so one pass in order sees every base.
+        // A `deref` from a carrier enters its buffer, which holds no pointer.
         for a in 0..b.addresses.len() {
-            let r = match b.addresses[a].base {
+            let info = &b.addresses[a];
+            let r = match info.base {
                 AddressBase::Slot(_) => None,
                 AddressBase::Address(x) => s.reach.get(x.index()).copied().flatten(),
                 AddressBase::Value(v) => s.value(v),
             };
-            s.reach.push(r);
+            let deref = info
+                .steps
+                .get(&b.pools.steps)
+                .is_some_and(|steps| steps.contains(&Step::Deref));
+            s.reach
+                .push(r.map(|(root, buffer)| (root, buffer || deref)));
         }
         s
     }

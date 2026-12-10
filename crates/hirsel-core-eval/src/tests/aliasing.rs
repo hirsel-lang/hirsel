@@ -294,7 +294,7 @@ fn roles_hold_or_stop_the_run() {
     // A caller with one carrier of length 3 in s0, lent as `&a0` to f0.
     let caller = |sig: &str, call: &str| {
         format!(
-            "sig g0 = {sig} -> (u64)\nsig g1 = () -> (u64)\ninst n0 = core@1/m/f [] []\ninst n1 = core@1/m/main [] []\n{{f0}}fn f1 = n1 g1 {{\n  slot s0 = t0\n  addr a0 = s0 : t0\n  addr a1 = s0 field 0 seq data : ptr(storage seq u8)\n  addr a2 = s0 field 0 seq len : u64\n  addr a3 = s0 field 0 seq cap : u64\nb0:\n  live s0\n  v0: u64 = const 0\n  v1: u64 = const 8\n  v2: u64 = const 16\n  v3: ptr(storage seq u8) = const 0x0\n  v4: u64 = const 3\n  address a0\n  address a1\n  address a2\n  address a3\n  store a1, v3\n  store a2, v4\n  store a3, v0\n  v5: u64 = {call}\n  dead s0\n  return v5\n}}\n"
+            "static d0 = align 1 hex 0000000000000000\nsig g0 = {sig} -> (u64)\nsig g1 = () -> (u64)\ninst n0 = core@1/m/f [] []\ninst n1 = core@1/m/main [] []\n{{f0}}fn f1 = n1 g1 {{\n  slot s0 = t0\n  addr a0 = s0 : t0\nb0:\n  live s0\n  address a0\n  carrier a0 static d0 len 3\n  v0: u64 = {call}\n  drop a0 t0\n  dead s0\n  return v0\n}}\n"
         )
     };
     // Bug: a `view` parameter gets a carrier role. Two views of one place may be
@@ -305,12 +305,12 @@ fn roles_hold_or_stop_the_run() {
     );
     assert_eq!(run(&views, 1, &[]), Ok(eval::Outcome::Returned(vec![6])));
     // Bug: the entry block's parameter keeps its parameter's role after an edge
-    // rebinds it. f0 reads the length through its parameter (3), sets its own
-    // slot's length to 7, re-enters with that slot, and reads 7 through the same
+    // rebinds it. f0 reads the length through its parameter (3), forms its own
+    // slot with length 7, re-enters with that slot, and reads 7 through the same
     // address: the parameter role would name the slot's bytes.
     let reentry = caller("(&mut t0)", "call f0 g0 (&a0)").replace(
         "{f0}",
-        "fn f0 = n0 g0 {\n  slot s0 = t0\n  addr a0 = v0 field 0 seq len : u64\n  addr a1 = s0 field 0 seq len : u64\n  addr a2 = s0 : t0\nb0(v0: ptr(place t0)):\n  v1: u64 = const 7\n  address a0\n  v2: u64 = read a0\n  v3: bool = eq v2, v1\n  branch v3, b2, b1\nb1:\n  live s0\n  address a1\n  store a1, v1\n  address a2\n  v4: ptr(place t0) = pointer a2\n  jump b0(v4)\nb2:\n  return v2\n}\n",
+        "fn f0 = n0 g0 {\n  slot s0 = t0\n  addr a0 = v0 field 0 seq len : u64\n  addr a1 = s0 : t0\nb0(v0: ptr(place t0)):\n  v1: u64 = const 7\n  address a0\n  v2: u64 = read a0\n  v3: bool = eq v2, v1\n  branch v3, b2, b1\nb1:\n  live s0\n  address a1\n  carrier a1 static d0 len 7\n  v4: ptr(place t0) = pointer a1\n  jump b0(v4)\nb2:\n  return v2\n}\n",
     );
     let reentry = parse(&format!("{list}{reentry}")).unwrap();
     let err = wf::module(&reentry).expect_err("an entry back edge cannot rebind a pointer");
@@ -323,56 +323,67 @@ fn roles_hold_or_stop_the_run() {
         Ok(eval::Outcome::Returned(vec![7]))
     );
     // Bug: each carrier's buffer gets its own role. A move hands the buffer to
-    // another carrier: element 0 is written through s0's data and read back (5)
+    // another carrier: element 0 is written through s0's storage and read back (5)
     // through s1's, the same bytes under two carriers.
     let moved = run(
-        "sig g0 = () -> (u8)\ninst n0 = core@1/m/k [] []\nfn f0 = n0 g0 {\n  slot s0 = t0\n  slot s1 = t0\n  addr a0 = s0 field 0 seq data : ptr(storage seq u8)\n  addr a1 = s0 field 0 seq len : u64\n  addr a2 = s0 field 0 seq cap : u64\n  addr a3 = v6 index v0 : u8\n  addr a4 = s1 : t0\n  addr a5 = s0 : t0\n  addr a6 = s1 field 0 seq data : ptr(storage seq u8)\n  addr a7 = v9 index v0 : u8\nb0:\n  live s0\n  live s1\n  v0: u64 = const 0\n  v1: u64 = const 8\n  v2: u64 = const 16\n  v3: u64 = const 1\n  v4: ptr(storage seq u8), v5: u64 = alloc for seq u8 capacity v1 align 8 charge v1\n  address a0\n  address a1\n  address a2\n  store a0, v4\n  store a1, v3\n  store a2, v1\n  v6: ptr(storage seq u8) = read a0\n  v7: u8 = const 5\n  address a3\n  store a3, v7\n  v8: u64 = const 24\n  address a4\n  address a5\n  copy a4, a5, whole\n  address a6\n  v9: ptr(storage seq u8) = read a6\n  address a7\n  v10: u8 = read a7\n  free v4 charge v1\n  dead s1\n  dead s0\n  return v10\n}\n",
+        "sig g0 = () -> (u8)\ninst n0 = core@1/m/k [] []\nfn f0 = n0 g0 {\n  slot s0 = t0\n  slot s1 = t0\n  addr a0 = s0 : t0\n  addr a1 = s0 field 0 deref index v0 : u8\n  addr a2 = s1 : t0\n  addr a3 = s1 field 0 seq len : u64\n  addr a4 = s1 field 0 deref index v0 : u8\nb0:\n  live s0\n  live s1\n  v0: u64 = const 0\n  v1: u64 = const 8\n  v2: u64 = const 1\n  v3: ptr(storage seq u8), v4: u64 = alloc for seq u8 capacity v1 align 8 charge v1\n  v5: ptr(storage seq u8) = const 0x0\n  v6: bool = ne v3, v5\n  branch v6, b1, b3\nb1:\n  address a0\n  carrier a0 block v3, v2, v1\n  address a1\n  v7: u8 = const 5\n  store a1, v7\n  address a2\n  copy a2, a0, whole move\n  address a3\n  v8: u64 = read a3\n  v9: bool = lt v0, v8\n  branch v9, b2, b4\nb2:\n  address a4\n  v10: u8 = read a4\n  drop a2 t0\n  dead s1\n  dead s0\n  return v10\nb3:\n  v11: u8 = const 0\n  dead s1\n  dead s0\n  return v11\nb4:\n  v12: u8 = const 0\n  drop a2 t0\n  dead s1\n  dead s0\n  return v12\n}\n",
         0,
         &[],
     );
     assert_eq!(moved, Ok(eval::Outcome::Returned(vec![5])));
 
-    // f0(&mut a, &mut b) reads a[0], runs `mid`, then reads b[0] and returns the sum.
-    // Its caller lends two carriers of length 1 whose buffers hold 5 and 6 (or, with
-    // `static`, one static byte 5 for both), and frees what it allocated.
-    let two = |head: &str, mid: &str, tail: &str, stat: bool| {
-        let (setup, fini) = if stat {
-            (
-                "  carrier a0 static d0 len 1\n  carrier a4 static d0 len 1\n",
+    // f0(&mut a, &mut b) reads a[0] (v5), runs `mid`, then `tail` reads b[0] and
+    // returns the sum; b0 leaves for block `fail` when a is empty. Its caller lends
+    // two carriers of length 1 whose buffers hold 5 and 6 (or, with `Static`, one
+    // static byte 5 for both), and drops them (or, with `Free`, frees the two
+    // blocks it allocated, for bodies wf refuses).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Setup {
+        Static,
+        Drop,
+        Free,
+    }
+    let two = |head: &str, mid: &str, tail: &str, fail: u32, setup: Setup| {
+        let (extra, setup_text, res, fini, fail_text) = match setup {
+            Setup::Static => (
                 "",
-            )
-        } else {
-            (
-                "  v4: ptr(storage seq u8), v5: u64 = alloc for seq u8 capacity v1 align 8 charge v1\n  v6: ptr(storage seq u8), v7: u64 = alloc for seq u8 capacity v1 align 8 charge v1\n  v8: u8 = const 5\n  v9: u8 = const 6\n  address a8\n  store a8, v8\n  address a9\n  store a9, v9\n  v10: u64 = const 8\n  store a1, v4\n  store a2, v3\n  store a3, v10\n  store a5, v6\n  store a6, v3\n  store a7, v10\n",
-                "  free v4 charge v1\n  free v6 charge v1\n",
-            )
+                "  carrier a0 static d0 len 1\n  carrier a1 static d0 len 1\n".to_string(),
+                "v3",
+                "  drop a0 t0\n  drop a1 t0\n",
+                "",
+            ),
+            Setup::Drop | Setup::Free => (
+                "  addr a2 = a0 field 0 deref index v0 : u8\n  addr a3 = a1 field 0 deref index v0 : u8\n",
+                "  v3: ptr(storage seq u8), v4: u64 = alloc for seq u8 capacity v1 align 8 charge v1\n  v5: ptr(storage seq u8), v6: u64 = alloc for seq u8 capacity v1 align 8 charge v1\n  v7: ptr(storage seq u8) = const 0x0\n  v8: bool = ne v3, v7\n  v9: bool = ne v5, v7\n  branch v8, b1, b3\nb1:\n  branch v9, b2, b3\nb2:\n  carrier a0 block v3, v2, v1\n  carrier a1 block v5, v2, v1\n  v10: u8 = const 5\n  v11: u8 = const 6\n  address a2\n  store a2, v10\n  address a3\n  store a3, v11\n".to_string(),
+                "v12",
+                if setup == Setup::Drop {
+                    "  drop a0 t0\n  drop a1 t0\n"
+                } else {
+                    "  free v3 charge v1\n  free v5 charge v1\n"
+                },
+                "b3:\n  v13: u8 = const 0\n  dead s1\n  dead s0\n  return v13\n",
+            ),
         };
-        let extra_addrs = if stat {
-            ""
-        } else {
-            "  addr a8 = v4 index v0 : u8\n  addr a9 = v6 index v0 : u8\n"
-        };
-        let res = if stat { "v4" } else { "v11" };
-        let text = format!(
-            "static d0 = align 1 hex 05\nsig g0 = (&mut t0, &mut t0) -> (u8)\nsig g1 = () -> (u8)\nsig g2 = (&mut t0, &mut t0) -> ()\ninst n0 = core@1/m/f [] []\ninst n1 = core@1/m/main [] []\ninst n2 = core@1/m/swap [] []\n\
-             fn f0 = n0 g0 {{\n  addr a0 = v0 field 0 seq data : ptr(storage seq u8)\n  addr a1 = v1 field 0 seq data : ptr(storage seq u8)\n  addr a2 = v3 index v2 : u8\n{head}b0(v0: ptr(place t0), v1: ptr(place t0)):\n  v2: u64 = const 0\n  address a0\n  address a1\n  v3: ptr(storage seq u8) = read a0\n  address a2\n  v4: u8 = read a2\n{mid}{tail}}}\n\
-             fn f1 = n1 g1 {{\n  slot s0 = t0\n  slot s1 = t0\n  addr a0 = s0 : t0\n  addr a1 = s0 field 0 seq data : ptr(storage seq u8)\n  addr a2 = s0 field 0 seq len : u64\n  addr a3 = s0 field 0 seq cap : u64\n  addr a4 = s1 : t0\n  addr a5 = s1 field 0 seq data : ptr(storage seq u8)\n  addr a6 = s1 field 0 seq len : u64\n  addr a7 = s1 field 0 seq cap : u64\n{extra_addrs}b0:\n  live s0\n  live s1\n  v0: u64 = const 0\n  v1: u64 = const 8\n  v2: u64 = const 16\n  v3: u64 = const 1\n  address a0\n  address a1\n  address a2\n  address a3\n  address a4\n  address a5\n  address a6\n  address a7\n{setup}  {res}: u8 = call f0 g0 (&a0, &a4)\n{fini}  dead s1\n  dead s0\n  return {res}\n}}\n\
-             fn f2 = n2 g2 {{\n  slot s0 = t0\n  addr a0 = s0 : t0\n  addr a1 = v0 : t0\n  addr a2 = v1 : t0\nb0(v0: ptr(place t0), v1: ptr(place t0)):\n  live s0\n  v2: u64 = const 24\n  address a0\n  address a1\n  address a2\n  copy a0, a1, whole\n  copy a1, a2, whole\n  copy a2, a0, whole\n  dead s0\n  return\n}}\n"
-        );
-        let r = run(&text, 1, &[]);
-        (text, r)
-    };
-    let sum = |v: u32| {
-        let (y, z) = (v + 1, v + 2);
         format!(
-            "  v{v}: ptr(storage seq u8) = read a1\n  address a3\n  v{y}: u8 = read a3\n  v{z}: u8 = add v4, v{y}\n  return v{z}\n"
+            "static d0 = align 1 hex 05\nsig g0 = (&mut t0, &mut t0) -> (u8)\nsig g1 = () -> (u8)\nsig g2 = (&mut t0, &mut t0) -> ()\ninst n0 = core@1/m/f [] []\ninst n1 = core@1/m/main [] []\ninst n2 = core@1/m/swap [] []\n\
+             fn f0 = n0 g0 {{\n  addr a0 = v0 field 0 seq len : u64\n  addr a1 = v1 field 0 seq len : u64\n  addr a2 = v0 field 0 deref index v2 : u8\n  addr a3 = v1 field 0 deref index v2 : u8\n{head}b0(v0: ptr(place t0), v1: ptr(place t0)):\n  v2: u64 = const 0\n  address a0\n  address a1\n  v3: u64 = read a0\n  v4: bool = lt v2, v3\n  branch v4, b1, b{fail}\nb1:\n  address a2\n  v5: u8 = read a2\n{mid}{tail}}}\n\
+             fn f1 = n1 g1 {{\n  slot s0 = t0\n  slot s1 = t0\n  addr a0 = s0 : t0\n  addr a1 = s1 : t0\n{extra}b0:\n  live s0\n  live s1\n  v0: u64 = const 0\n  v1: u64 = const 8\n  v2: u64 = const 1\n  address a0\n  address a1\n{setup_text}  {res}: u8 = call f0 g0 (&a0, &a1)\n{fini}  dead s1\n  dead s0\n  return {res}\n{fail_text}}}\n\
+             fn f2 = n2 g2 {{\n  slot s0 = t0\n  addr a0 = s0 : t0\n  addr a1 = v0 : t0\n  addr a2 = v1 : t0\nb0(v0: ptr(place t0), v1: ptr(place t0)):\n  live s0\n  address a0\n  address a1\n  address a2\n  copy a0, a1, whole move\n  copy a1, a2, whole move\n  copy a2, a0, whole move\n  dead s0\n  return\n}}\n"
         )
     };
-    let read_b = |v: u32| format!("  addr a3 = v{v} index v2 : u8\n");
+    // b[0] read after `mid` (whose last value is v{v-1}, last block b{b-1}) and
+    // added to a[0]; block b{b+1} is the empty-carrier exit.
+    let sum = |v: u32, b: u32| {
+        let (w, x, y, z, e) = (v + 1, v + 2, v + 3, v + 4, b + 1);
+        format!(
+            "  v{v}: u64 = read a1\n  v{w}: bool = lt v2, v{v}\n  branch v{w}, b{b}, b{e}\nb{b}:\n  address a3\n  v{x}: u8 = read a3\n  v{y}: u8 = add v5, v{x}\n  return v{y}\nb{e}:\n  v{z}: u8 = const 0\n  return v{z}\n"
+        )
+    };
+    let whole = "  addr a4 = v0 : t0\n  addr a5 = v1 : t0\n";
     // Two sealed parameters (merge's `a` and `temp`) get two buffer roles, so LLVM
     // gives them two scopes; and they may read one static literal together.
-    let (text, both) = two(&read_b(5), "", &sum(5), true);
-    assert_eq!(both, Ok(eval::Outcome::Returned(vec![10])));
+    let text = two("", "", &sum(6, 2), 3, Setup::Static);
+    assert_eq!(run(&text, 1, &[]), Ok(eval::Outcome::Returned(vec![10])));
     let m = parse(&format!("{list}{text}")).unwrap();
     let r = roles::Facts::new(&m).roles(&m, FuncId(0));
     assert_eq!(
@@ -386,13 +397,17 @@ fn roles_hold_or_stop_the_run() {
     // buffer is read again through b: 5 + 5. The swap only moves bytes, so both
     // places stay blind (a stand-in copy would swap the same way): sealed and
     // place-blind are different facts.
-    let (swap_text, swapped) = two(
-        &format!("{}  addr a4 = v0 : t0\n  addr a5 = v1 : t0\n", read_b(5)),
+    let swap_text = two(
+        whole,
         "  address a4\n  address a5\n  call f2 g2 (&a4, &a5)\n",
-        &sum(5),
-        false,
+        &sum(6, 2),
+        3,
+        Setup::Drop,
     );
-    assert_eq!(swapped, Ok(eval::Outcome::Returned(vec![10])));
+    assert_eq!(
+        run(&swap_text, 1, &[]),
+        Ok(eval::Outcome::Returned(vec![10]))
+    );
     let m = parse(&format!("{list}{swap_text}")).unwrap();
     let facts = roles::Facts::new(&m);
     assert_eq!(
@@ -413,13 +428,14 @@ fn roles_hold_or_stop_the_run() {
     );
     // A recursion lends both carriers on to itself, as merge does: each stays
     // sealed (and blind) through the lend. a[0] counts 5 down to 0, then 0 + b[0].
-    let (text, recursive) = two(
-        &format!("{}  addr a4 = v0 : t0\n  addr a5 = v1 : t0\n", read_b(10)),
-        "  v5: u8 = const 0\n  v6: bool = eq v4, v5\n  branch v6, b2, b1\nb1:\n  v7: u8 = const 1\n  v8: u8 = sub v4, v7\n  store a2, v8\n  address a4\n  address a5\n  v9: u8 = call f0 g0 (&a4, &a5)\n  return v9\nb2:\n",
-        &sum(10),
-        false,
+    let text = two(
+        whole,
+        "  v6: u8 = const 0\n  v7: bool = eq v5, v6\n  branch v7, b3, b2\nb2:\n  v8: u8 = const 1\n  v9: u8 = sub v5, v8\n  store a2, v9\n  address a4\n  address a5\n  v10: u8 = call f0 g0 (&a4, &a5)\n  return v10\nb3:\n",
+        &sum(11, 4),
+        5,
+        Setup::Drop,
     );
-    assert_eq!(recursive, Ok(eval::Outcome::Returned(vec![6])));
+    assert_eq!(run(&text, 1, &[]), Ok(eval::Outcome::Returned(vec![6])));
     let m = parse(&format!("{list}{text}")).unwrap();
     let facts = roles::Facts::new(&m);
     let r = facts.roles(&m, FuncId(0));
@@ -434,11 +450,12 @@ fn roles_hold_or_stop_the_run() {
     assert!(facts.place_blind(FuncId(0), 0), "a lend to a blind callee");
     // Bug: a body that compares its place's address with another is blind. A
     // stand-in copy changes what the comparison sees.
-    let (text, _) = two(
-        &format!("{}  addr a4 = v0 : t0\n  addr a5 = v1 : t0\n", read_b(8)),
-        "  address a4\n  address a5\n  v5: ptr(place t0) = pointer a4\n  v6: ptr(place t0) = pointer a5\n  v7: bool = eq v5, v6\n",
-        &sum(8),
-        true,
+    let text = two(
+        whole,
+        "  address a4\n  address a5\n  v6: ptr(place t0) = pointer a4\n  v7: ptr(place t0) = pointer a5\n  v8: bool = eq v6, v7\n",
+        &sum(9, 2),
+        3,
+        Setup::Static,
     );
     let m = parse(&format!("{list}{text}")).unwrap();
     let facts = roles::Facts::new(&m);
@@ -454,50 +471,75 @@ fn roles_hold_or_stop_the_run() {
         facts.sealed(FuncId(0), 0),
         "a comparison does not move a buffer"
     );
-    // Bug: a carrier copied whole stays sealed. b := a, then b[0] is a's 5.
-    let (_, copied) = two(
-        &format!("{}  addr a4 = v0 : t0\n  addr a5 = v1 : t0\n", read_b(6)),
-        "  address a4\n  address a5\n  v5: u64 = const 24\n  copy a5, a4, whole\n",
-        &sum(6),
-        false,
+    // Bug: a carrier moved whole stays sealed. b := a (b dropped first, a left
+    // empty), then b[0] is a's 5.
+    let copied = two(
+        whole,
+        "  address a4\n  address a5\n  drop a5 t0\n  copy a5, a4, whole move\n  carrier a4 empty\n",
+        &sum(6, 2),
+        3,
+        Setup::Drop,
     );
-    assert_eq!(copied, Ok(eval::Outcome::Returned(vec![10])));
+    assert_eq!(run(&copied, 1, &[]), Ok(eval::Outcome::Returned(vec![10])));
+    // A carrier's data word is written only by `carrier` or `grow`, so the next two
+    // bodies are refused; the evaluator still runs them, and no role they get may
+    // stop the run.
+    let unchecked = |text: &str| {
+        let m = parse(&format!("{list}{text}")).unwrap();
+        let err = wf::module(&m).expect_err("a raw data-word store");
+        assert!(
+            err.contains("carrier data and cap words are written only by carrier or grow"),
+            "{err}"
+        );
+        run_eval(&m, 1, &[])
+    };
+    let data = "  addr a4 = v0 field 0 seq data : ptr(storage seq u8)\n  addr a5 = v1 field 0 seq data : ptr(storage seq u8)\n";
     // Bug: a's data pointer stored into b's data word leaves either sealed.
-    let (_, escaped) = two(&read_b(5), "  store a1, v3\n", &sum(5), false);
-    assert_eq!(escaped, Ok(eval::Outcome::Returned(vec![10])));
+    let escaped = two(
+        data,
+        "  address a4\n  address a5\n  v6: ptr(storage seq u8) = read a4\n  store a5, v6\n",
+        &sum(7, 2),
+        3,
+        Setup::Free,
+    );
+    assert_eq!(unchecked(&escaped), Ok(eval::Outcome::Returned(vec![10])));
     // Bug: one fresh block installed in both data words leaves both sealed: 7 is
     // written through a's data and read through b's, 5 + 7.
-    let (_, shared) = two(
-        &format!("{}  addr a4 = v8 index v2 : u8\n", read_b(10)),
-        "  v5: u64 = const 8\n  v6: ptr(storage seq u8), v7: u64 = alloc for seq u8 capacity v5 align 8 charge v5\n  store a0, v6\n  store a1, v6\n  v8: ptr(storage seq u8) = read a0\n  address a4\n  v9: u8 = const 7\n  store a4, v9\n",
-        "  v10: ptr(storage seq u8) = read a1\n  address a3\n  v11: u8 = read a3\n  free v6 charge v5\n  v12: u8 = add v4, v11\n  return v12\n",
-        false,
+    let shared = two(
+        data,
+        "  v6: u64 = const 8\n  v7: ptr(storage seq u8), v8: u64 = alloc for seq u8 capacity v6 align 8 charge v6\n  address a4\n  address a5\n  store a4, v7\n  store a5, v7\n  address a2\n  v9: u8 = const 7\n  store a2, v9\n",
+        "  v10: u64 = read a1\n  v11: bool = lt v2, v10\n  branch v11, b2, b3\nb2:\n  address a3\n  v12: u8 = read a3\n  free v7 charge v6\n  v13: u8 = add v5, v12\n  return v13\nb3:\n  v14: u8 = const 0\n  return v14\n",
+        3,
+        Setup::Free,
     );
-    assert_eq!(shared, Ok(eval::Outcome::Returned(vec![12])));
+    assert_eq!(unchecked(&shared), Ok(eval::Outcome::Returned(vec![12])));
 }
-
 #[test]
 fn view_buffer_roles_follow_slot_kernel_access() {
-    for (mark, expected) in [
-        ("", Some(roles::Role::ViewBuffers)),
-        ("  mark a1, v4, live : u8\n", None),
-    ] {
+    // A core@1 instance may be a slot kernel, which moves elements behind a header
+    // its view can alias (crate docs, "Roles"): its view buffers claim no role.
+    for (package, expected) in [("p@0", Some(roles::Role::ViewBuffers)), ("core@1", None)] {
         let ir = format!(
             "core v1
 type t0 = own \"List[u8]\" {{ items: seq u8 }}
 sig g0 = (&view t0) -> (u8)
-inst n0 = core@1/m/read_slot [] []
+inst n0 = {package}/m/read_slot [] []
 fn f0 = n0 g0 {{
-  addr a0 = v0 field 0 seq data : ptr(storage seq u8)
-  addr a1 = v2 index v1 : u8
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v1 : u8
 b0(v0: ptr(place t0)):
   v1: u64 = const 0
   address a0
-  v2: ptr(storage seq u8) = read a0
+  v2: u64 = read a0
+  v3: bool = lt v1, v2
+  branch v3, b1, b2
+b1:
   address a1
-  v3: u8 = read a1
-  v4: u64 = const 1
-{mark}  return v3
+  v4: u8 = read a1
+  return v4
+b2:
+  v5: u8 = const 0
+  return v5
 }}\n"
         );
         let module = parse(&ir).unwrap();
