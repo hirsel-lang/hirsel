@@ -188,7 +188,7 @@ pub fn main(args: Args, clock: Clock, random: Random, tasks: Tasks, net: Net, ou
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Path(package: "store", major: 1, path: "../store", authority: [Dir, Clock, Random, Telemetry, Tasks])),
-        ("runner", Path(package: "runner", major: 1, path: "../runner", authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred, Telemetry])),
+        ("runner", Path(package: "runner", major: 1, path: "../runner", authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred, Telemetry, Places])),
     ],
 )
 "#;

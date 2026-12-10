@@ -162,7 +162,7 @@ fn ios_system_archives_carry_the_target_platform_and_floor() {
             package: "runner",
             major: 1,
             path: "../runner",
-            authority: [Dir, Net, Clock, Random, Telemetry, Stderr, Process, Tasks, Args, Secret, Cred],
+            authority: [Dir, Net, Clock, Random, Telemetry, Stderr, Process, Tasks, Args, Secret, Cred, Places],
         )),
     ],
     foreign: Some([

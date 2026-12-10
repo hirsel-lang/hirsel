@@ -31,7 +31,7 @@ PACKAGE = '''pkg_v1.Package(
             package: "runner",
             major: 1,
             path: "../runner",
-            authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred, Telemetry],
+            authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred, Telemetry, Places],
         )),
     ],
 )

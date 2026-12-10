@@ -221,9 +221,11 @@ is not the pending entry. An entry can return `store.info(mut tx).id.version` in
 To read the cut later, write the record and call `store.mark_version(mut tx, labels, id)?`
 in the same entry. A query can read the stored position with `store.fetch(tx, labels, id)?`.
 Given a Reader and Snapshot from `runner.trigger_snapshot(ctx)?`, call
-`runner.fork_at(r, s, labels, id)?`. Pass the returned `Some(at)`'s selector to
-`places.ensure_from` for the source Place. An unknown ID gives `None`. A restored
-child reading a label issued by its parent gets `Foreign`. A later write to another key
+`runner.fork_at(p, parent_key, r, s, labels, id)?`. It resolves the labelled version of
+the source Place `parent_key` to its `CutId` through the Hub; pass `Cut(id)` to
+`places.ensure_from` to fork that cut. An unknown ID gives `None`. A restored child
+reading a label issued by its parent gets `Read(Foreign)`, and a version not yet
+captured gets `Resolve(Target(..))`. A later write to another key
 leaves this cut unchanged.
 
 `client.open(..., route, lanes, ...)` opens one Wire session with 1 to 32 lanes.
