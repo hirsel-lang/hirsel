@@ -26,6 +26,7 @@ import { step } from './kernel.js';
  * @import {Completion as DriverCompletion, DriverRequest, StepEffect} from './protocol/step.js'
  */
 import { RecoveryDriver } from './recovery-driver.js';
+import { Fifo } from './fifo.js';
 import { Inbox } from './inbox.js';
 /**
  * @import {Done, Frame, Want, WindowWant} from './protocol/frame.js'
@@ -199,9 +200,9 @@ export class Session {
         });
     }
     calls = (/**
-     * @type {Set<QueuedCall>}
+     * @type {Fifo<QueuedCall>}
      */
-    (new Set()));
+    (new Fifo()));
     /**
      * @type {Queues}
      */
@@ -263,6 +264,7 @@ export class Session {
             reduce: event => this.reduce(event), record: delivery => this.publications.record(delivery),
             withdrawn: () => this.intentsChanged(),
             enqueue: fn => this.enqueue(fn), pump: () => this.schedulePump(), expired: item => this.expire(item),
+            timeout: call => this.drop(call, {}),
             leaseLost: () => this.apply({ tag: 'LeaseLost', value: this.kernel.lease ?? 0n }) });
         this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined, (cause, retried) => this.run({ tag: retried ? 'Unbound' : 'CredentialLost', cause }), work => this.enqueue(work));
         this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller, sub => bindingFor(sub.want)?.kind === 'query');
@@ -564,6 +566,12 @@ export class Session {
      * @returns {void}
      */
     schedulePump() { return absent(); }
+    /**
+     * @param {QueuedCall} _call
+     * @param {{error?: unknown}} _why
+     * @returns {Promise<void>}
+     */
+    drop(_call, _why) { return absent(); }
     /**
      * @param {Item} _item
      * @returns {Promise<void>}

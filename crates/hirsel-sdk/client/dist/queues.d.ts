@@ -1,3 +1,5 @@
+import { Fifo } from './fifo.js';
+import { Deadlines } from './deadlines.js';
 import type { Clock } from './browser.js';
 import type { KernelEvent, Transition } from './kernel.js';
 import { type Binding, type Lane, type QueuedCall, type Waiter } from './lanes.js';
@@ -11,6 +13,7 @@ export interface Item {
     readonly key: string;
     readonly queue: Queue;
     readonly call: QueuedCall;
+    slotIndex?: number;
     durable: boolean;
     withdrawn?: true;
     lane?: Lane;
@@ -19,7 +22,9 @@ export interface Item {
 export interface Queue {
     readonly token: bigint;
     lease?: Lease;
-    readonly items: Item[];
+    readonly items: Fifo<Item>;
+    records: number;
+    ownKey?: string;
     lane?: Lane;
 }
 export interface Settlement {
@@ -49,6 +54,7 @@ interface Host {
     withdrawn(): void;
     enqueue(fn: () => Promise<void>): Promise<void>;
     expired(item: Item): Promise<void>;
+    timeout(call: QueuedCall): Promise<void>;
     pump(): void;
     leaseLost(): Promise<void>;
 }
@@ -58,8 +64,7 @@ export declare class Queues {
     private readonly held;
     private readonly byKey;
     private readonly byIntent;
-    private timer?;
-    private stopped;
+    readonly deadlines: Deadlines;
     constructor(host: Host);
     token(key: string): bigint;
     submit(call: QueuedCall, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void>;
@@ -73,11 +78,12 @@ export declare class Queues {
     laneOf(call: QueuedCall): Lane | undefined;
     reserved(): Set<Lane>;
     bound(call: QueuedCall, lane: Lane): void;
+    sent(item: Item, id: bigint): void;
     dropped(lane: Lane): void;
     private expiry;
     private waiting;
+    private schedule;
     sweep(): Promise<void>;
-    private arm;
     private detach;
     detachAll(error: unknown): void;
     unwait(item: Item): void;

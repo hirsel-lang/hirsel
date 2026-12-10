@@ -5,7 +5,11 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-pub(super) fn emit(bytes: &[u8], files: &mut BTreeMap<String, String>) -> Result<(), Error> {
+pub(super) fn files(bytes: &[u8]) -> Result<BTreeMap<String, String>, Error> {
+    let mut files: BTreeMap<String, String> = BTreeMap::from([
+        ("codec.js".into(), super::RUNTIME.into()),
+        ("codec.d.ts".into(), super::DECLARATIONS.into()),
+    ]);
     let contract = ClientSchema::from_frame(bytes)?;
     let frame = &contract.frame;
     let defs = frame.definitions();
@@ -95,7 +99,7 @@ pub(super) fn emit(bytes: &[u8], files: &mut BTreeMap<String, String>) -> Result
             json!({"type":"module","clientContractDigest":digest})
         ),
     );
-    Ok(())
+    Ok(files)
 }
 
 pub(super) fn emit_http_outcome(

@@ -41,9 +41,9 @@ class Writer {
     return at;
   }
   put(bytes) {
-    const at = this.reserve(bytes.length);
+    const length = byteLength.call(bytes), at = this.reserve(length);
     if (!this.inverted) this.bytes.set(bytes, at);
-    else for (let i = 0; i < bytes.length; i++) this.bytes[at + i] = bytes[i] ^ 255;
+    else for (let i = 0; i < length; i++) this.bytes[at + i] = bytes[i] ^ 255;
   }
   count(n) {
     checkCount(n);
@@ -56,9 +56,6 @@ class Writer {
   string(value, key) { writeBytes(stringBytes(value), this, key); }
   identity(start) { return keyString(this.bytes.subarray(start, this.size)); }
   byte(n) { const at = this.reserve(1); this.bytes[at] = this.inverted ? n ^ 255 : n; }
-  finish() {
-    return this.size === this.bytes.length ? this.bytes : this.bytes.slice(0, this.size);
-  }
 }
 function checkCount(n) {
   if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new RangeError('u32 count');
@@ -460,10 +457,25 @@ function writeNode(t, defs, value, w, key) {
   if (!Array.isArray(values) || values.length !== fields.length) throw new TypeError('variant arity');
   fields.forEach((part,i) => write(part,defs,values[i],w,key));
 }
+// One scratch writer per emitted module. A getter can reenter any codec, so a
+// writer belongs exclusively to the outer encode until it returns or throws.
+let spareWriter;
+function encodeValue(root, definitions, value, key) {
+  const w = spareWriter ?? new Writer();
+  spareWriter = undefined;
+  try {
+    write(root, definitions, value, w, key);
+    return w.bytes.slice(0, w.size);
+  } finally {
+    w.size = 0;
+    w.inverted = false;
+    if (w.bytes.length <= 65536) spareWriter = w;
+  }
+}
 export function makeCodec(root, definitions = [], key = false) {
   const read = compileReader(root, definitions, key);
   return Object.freeze({
-    encode(value) { const w = new Writer(); write(root,definitions,value,w,key); return w.finish(); },
+    encode(value) { return encodeValue(root, definitions, value, key); },
     decode(bytes) { const r = new Reader(bytes); const value = read(r); r.done(); return value; }
   });
 }

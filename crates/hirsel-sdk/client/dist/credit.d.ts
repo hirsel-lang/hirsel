@@ -4,7 +4,12 @@ export declare const callHeader = 12;
 export declare const callItemBytes: (arg: Uint8Array) => number;
 export declare const localItemBytes: (arg: Uint8Array) => number;
 export declare function callBytes(calls: readonly CallItem[], local: readonly LocalItem[]): number;
-export declare function encodeCall(calls: readonly CallItem[], local: readonly LocalItem[]): Uint8Array;
+export declare class CallWriter {
+    private bytes;
+    private view;
+    private putTrace;
+    encode(calls: readonly CallItem[], local: readonly LocalItem[]): Uint8Array;
+}
 export declare class SendWindow {
     readonly epoch: bigint;
     private grant;

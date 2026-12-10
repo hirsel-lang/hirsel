@@ -50,7 +50,7 @@ type Connection = (Dormant & {
     tag: 'Ready';
     welcomedAt: number;
     version: bigint;
-    attempts: Map<number, Lane>;
+    attempts: Readonly<Record<number, readonly (Lane | undefined)[]>>;
 });
 type Loss = ({
     tag: 'ConnectDenied';
@@ -211,6 +211,9 @@ interface Transition {
 export declare const current: (phase: Phase, { epoch }: Epoch) => boolean;
 export declare const canReconnect: (phase: Phase) => phase is Reconnectable;
 export declare const credential: (phase: Phase) => Uint8Array | undefined;
+export declare const laneAttempt: (phase: Extract<Phase, {
+    tag: "Ready";
+}>, id: number) => Lane;
 export declare const ownsHttp: (phase: Phase, id: number, p: bigint) => boolean;
 export declare const laneOwed: (phase: Phase, id: number) => boolean;
 export declare function transition(phase: Phase, event: Event, ctx: StepContext): Transition;

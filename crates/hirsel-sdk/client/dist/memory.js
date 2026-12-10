@@ -1,3 +1,4 @@
+import { copyWant } from './bindings.js';
 /**
  * @import {Installation, InstallationScope, ImageIndex, Lease, QueueEdits, Storage, StreamEdits} from './persistence.js'
  */
@@ -51,27 +52,24 @@ export class MemoryStorage {
      */
     lease(name, cell) {
         /**
-         * @type {() => void}
+         * @type {(() => void) | undefined}
          */
-        let end = (/**
-         * @type {() => void}
+        let end;
+        /**
+         * @type {Promise<void> | undefined}
          */
-        ((/**
-         * @type {unknown}
-         */
-        (undefined))));
-        const lost = (/**
-         * @type {Promise<void>}
-         */
-        (new Promise(resolve => { end = resolve; })));
+        let lost;
         let released = false;
         return {
-            lost,
+            get lost() { return lost ??= released ? Promise.resolve() : (/**
+             * @type {Promise<void>}
+             */
+            (new Promise(resolve => { end = resolve; }))); },
             release: async () => {
                 if (released)
                     return;
                 released = true;
-                end();
+                end?.();
                 const next = cell.queue.shift();
                 if (next)
                     next();
@@ -105,10 +103,22 @@ export class MemoryStorage {
         const state = this.installation;
         if (!state || !matchesScope(state, scope) || !matchesRecords(state, streams))
             return false;
-        for (const [name, record] of Object.entries(streams)) {
+        // Prepare the owned queue values before changing the committed installation.
+        /**
+         * @type {Record<string, QueueEdits[string]>}
+         */
+        const writes = Object.create(null);
+        for (const key of Object.keys(queue)) {
+            const row = queue[key];
+            writes[key] = row === null ? null : { ...row, want: copyWant(row.want), args: new Uint8Array(row.args),
+                caller: row.caller && { ...row.caller, subject: new Uint8Array(row.caller.subject) },
+                ...(row.retained && { retained: structuredClone(row.retained) }) };
+        }
+        for (const name of Object.keys(streams)) {
+            const record = streams[name];
             state.streams[name] = { ...record, ...(record.pending && { pending: { ...record.pending } }) };
         }
-        applyQueue(state.queue, structuredClone(queue));
+        applyQueue(state.queue, writes);
         return true;
     }
     /**

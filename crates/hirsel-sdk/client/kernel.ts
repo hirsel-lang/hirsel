@@ -406,7 +406,7 @@ export function step(state: KernelState, input: KernelEvent): Transition {
           // call carries none.
           if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16))
             return result(state, [], [], none, some({tag: 'Malformed'}));
-          return enqueueIntent(state, {intent: intent.slice(), queue: queue.slice(), entry: copyWant(entry), arguments: args.slice(),
+          return enqueueIntent(state, {intent: intent.slice(), queue: queue.slice(), entry: copyWant(entry), arguments: new Uint8Array(args),
             order: state.order + 1n, phase: {tag: 'Queued'}}, true);
         }
         case 'Acknowledge': {

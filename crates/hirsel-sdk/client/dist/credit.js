@@ -25,49 +25,60 @@ export function callBytes(calls, local) {
     return bytes;
 }
 // The Call envelope has two counted lists, each with a fixed prefix per item.
-/**
- * @param {readonly CallItem[]} calls
- * @param {readonly LocalItem[]} local
- * @returns {Uint8Array}
- */
-export function encodeCall(calls, local) {
-    const bytes = new Uint8Array(callHeader + callBytes(calls, local)), view = new DataView(bytes.buffer);
-    view.setUint32(0, 1, true);
-    view.setUint32(4, calls.length, true);
+export class CallWriter {
+    bytes = new Uint8Array(0);
+    view = new DataView(this.bytes.buffer);
     /**
      * @param {number} at
      * @param {CallItem['trace']} trace
      * @returns {number}
      */
-    function putTrace(at, trace) {
+    putTrace(at, trace) {
+        this.view.setUint32(at, trace.tag === 'None' ? 0 : 1, true);
         if (trace.tag === 'None')
             return at + 4;
-        view.setUint32(at, 1, true);
-        bytes.set(trace.value, at + 4);
+        if (trace.value.length !== 25)
+            throw new RangeError('Call trace must contain 25 bytes');
+        this.bytes.set(trace.value, at + 4);
         return at + 29;
     }
-    let at = 8;
-    for (const { stream, p, slot, deadline_ms, arg, trace } of calls) {
-        view.setBigUint64(at, stream.t, true);
-        view.setBigUint64(at + 8, stream.n, true);
-        view.setBigUint64(at + 16, p, true);
-        view.setUint32(at + 24, slot, true);
-        view.setUint32(at + 28, deadline_ms, true);
-        view.setUint32(at + 32, arg.byteLength, true);
-        bytes.set(arg, at + 36);
-        at = putTrace(at + 36 + arg.byteLength, trace);
+    /**
+     * @param {readonly CallItem[]} calls
+     * @param {readonly LocalItem[]} local
+     * @returns {Uint8Array}
+     */
+    encode(calls, local) {
+        const size = callHeader + callBytes(calls, local);
+        if (this.bytes.length < size) {
+            this.bytes = new Uint8Array(size);
+            this.view = new DataView(this.bytes.buffer);
+        }
+        const { bytes, view } = this;
+        view.setUint32(0, 1, true);
+        view.setUint32(4, calls.length, true);
+        let at = 8;
+        for (const { stream, p, slot, deadline_ms, arg, trace } of calls) {
+            view.setBigUint64(at, stream.t, true);
+            view.setBigUint64(at + 8, stream.n, true);
+            view.setBigUint64(at + 16, p, true);
+            view.setUint32(at + 24, slot, true);
+            view.setUint32(at + 28, deadline_ms, true);
+            view.setUint32(at + 32, arg.byteLength, true);
+            bytes.set(arg, at + 36);
+            at = this.putTrace(at + 36 + arg.byteLength, trace);
+        }
+        view.setUint32(at, local.length, true);
+        at += 4;
+        for (const { id, slot, deadline_ms, arg, trace } of local) {
+            view.setBigUint64(at, id, true);
+            view.setUint32(at + 8, slot, true);
+            view.setUint32(at + 12, deadline_ms, true);
+            view.setUint32(at + 16, arg.byteLength, true);
+            bytes.set(arg, at + 20);
+            at = this.putTrace(at + 20 + arg.byteLength, trace);
+        }
+        return size === bytes.length ? bytes : bytes.subarray(0, size);
     }
-    view.setUint32(at, local.length, true);
-    at += 4;
-    for (const { id, slot, deadline_ms, arg, trace } of local) {
-        view.setBigUint64(at, id, true);
-        view.setUint32(at + 8, slot, true);
-        view.setUint32(at + 12, deadline_ms, true);
-        view.setUint32(at + 16, arg.byteLength, true);
-        bytes.set(arg, at + 20);
-        at = putTrace(at + 20 + arg.byteLength, trace);
-    }
-    return bytes;
 }
 export class SendWindow {
     epoch;

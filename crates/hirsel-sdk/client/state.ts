@@ -17,7 +17,7 @@ type LostCall = 'LocallyUnknown';
 type Connection =
   | (Dormant & {tag: 'Opening' | 'AwaitWelcome' | 'Binding'})
   | (Dormant & {tag: 'Placing'; remaining: number; welcomedAt: number})
-  | (Dormant & {tag: 'Ready'; welcomedAt: number; version: bigint; attempts: Map<number, Lane>});
+  | (Dormant & {tag: 'Ready'; welcomedAt: number; version: bigint; attempts: Readonly<Record<number, readonly (Lane | undefined)[]>>});
 type Loss = ({tag: 'ConnectDenied'} | {tag: 'BindingRevoked'} | {tag: 'Transient'} | {tag: 'Incompatible'; code: number} |
   {tag: 'CredentialLost'}) & {closeCode?: number};
 
@@ -158,25 +158,35 @@ const connected = (phase: Phase): phase is Connection =>
 
 function ready(phase: Dormant, welcomedAt: number): Transition {
   const {epoch, backoff, credential} = phase;
-  return change({tag: 'Ready', epoch, backoff, credential, welcomedAt, version: 0n, attempts: new Map()},
+  return change({tag: 'Ready', epoch, backoff, credential, welcomedAt, version: 0n, attempts: {}},
     {tag: 'State', state: 'Ready'}, {tag: 'BecomeReady', welcomedAt}, {tag: 'ContinueFrame'});
 }
 
 const idleLane: Lane = {attempt: {tag: 'Idle'}, backoff: initialBackoff};
-const lane = (phase: Extract<Phase, {tag: 'Ready'}>, id: number): Lane => phase.attempts.get(id) ?? idleLane;
+const pageSize = 32;
+export const laneAttempt = (phase: Extract<Phase, {tag: 'Ready'}>, id: number): Lane =>
+  phase.attempts[Math.floor(id / pageSize)]?.[id % pageSize] ?? idleLane;
 const owes = (attempt: Attempt) => attempt.tag === 'Preparing' || attempt.tag === 'WebSocket' || attempt.tag === 'Http';
 // Whether the place owes this lane's send an Outcome, so its answer comes by the deadline it was sent.
 export const ownsHttp = (phase: Phase, id: number, p: bigint): boolean => {
   if (phase.tag !== 'Ready') return false;
-  const {attempt} = lane(phase, id);
+  const {attempt} = laneAttempt(phase, id);
   return attempt.tag === 'Http' && attempt.p === p;
 };
-export const laneOwed = (phase: Phase, id: number): boolean => phase.tag === 'Ready' && owes(lane(phase, id).attempt);
+export const laneOwed = (phase: Phase, id: number): boolean => phase.tag === 'Ready' && owes(laneAttempt(phase, id).attempt);
 
 function setAttempt(phase: Extract<Phase, {tag: 'Ready'}>, id: number, attempt: Attempt, backoff: number,
   ...actions: Action[]): Transition {
-  const attempts = new Map(phase.attempts);
-  attempts.set(id, {attempt, backoff});
+  return updateLane(phase, id, {attempt, backoff}, actions);
+}
+
+function updateLane(phase: Extract<Phase, {tag: 'Ready'}>, id: number, value: Lane | undefined, actions: Action[]): Transition {
+  const index = Math.floor(id / pageSize);
+  const page = phase.attempts[index]?.slice() ?? [];
+  page[id % pageSize] = value;
+  const attempts = {...phase.attempts};
+  if (value || page.some(Boolean)) attempts[index] = page;
+  else delete attempts[index];
   return change({...phase, attempts}, ...actions);
 }
 
@@ -305,35 +315,33 @@ export function transition(phase: Phase, event: Event, ctx: StepContext): Transi
       break;
     case 'PrepareCall':
       if (phase.tag === 'Ready') {
-        const {attempt, backoff} = lane(phase, event.lane);
+        const {attempt, backoff} = laneAttempt(phase, event.lane);
         if (attempt.tag !== 'Idle') break;
         return setAttempt(phase, event.lane, {tag: 'Preparing'}, backoff);
       }
       break;
     case 'SendCall':
       if (phase.tag === 'Ready') {
-        const {attempt, backoff} = lane(phase, event.lane);
+        const {attempt, backoff} = laneAttempt(phase, event.lane);
         if (attempt.tag !== 'Preparing') break;
         return setAttempt(phase, event.lane, event.delivery, backoff);
       }
       break;
     case 'CallFinished':
       if (phase.tag === 'Ready') {
-        const attempts = new Map(phase.attempts);
-        attempts.delete(event.lane);
-        return change({...phase, attempts}, {tag: 'SendPending'});
+        return updateLane(phase, event.lane, undefined, [{tag: 'SendPending'}]);
       }
       break;
     case 'RetryCall':
       if (phase.tag === 'Ready') {
-        const {attempt, backoff} = lane(phase, event.lane);
+        const {attempt, backoff} = laneAttempt(phase, event.lane);
         return setAttempt(phase, event.lane, {tag: 'Retry'}, nextBackoff(backoff),
           {tag: 'ArmRetry', lane: event.lane, maxMs: backoff}, {tag: 'SendPending'});
       }
       break;
     case 'RetryElapsed':
       if (phase.tag === 'Ready') {
-        const {attempt, backoff} = lane(phase, event.lane);
+        const {attempt, backoff} = laneAttempt(phase, event.lane);
         if (attempt.tag !== 'Retry') break;
         return setAttempt(phase, event.lane, {tag: 'Idle'}, backoff, {tag: 'SendPending'});
       }

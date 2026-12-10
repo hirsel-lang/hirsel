@@ -44,7 +44,7 @@ import { Frame as protocolFrame, initialState, pendingIntents, step } from './ke
 /**
  * @import {IntentPhase, Open, PendingIntent} from './protocol/step.js'
  */
-import { callHeader, encodeCall, SendWindow } from './credit.js';
+import { callHeader, CallWriter, SendWindow } from './credit.js';
 import { LinkProbe } from './round-trip.js';
 import { subprotocol } from './protocol/frame.js';
 // Offered after `subprotocol`. A Place on another wire revision selects it, then sends Close 4405.
@@ -72,7 +72,7 @@ function base64url(bytes) {
 /**
  * @import {Binding, Completion, Lane, QueuedCall, Waiter} from './lanes.js'
  */
-import { buildCallFrame, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, queueWaiter, readInstallation, recoverLanes, rejectLaneCall, settledRecord, storedAnswers, takeCalls, takeRecovery } from './lanes.js';
+import { buildCallFrame, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, rejectLaneCall, settledRecord, storedAnswers, takeCalls, takeRecovery } from './lanes.js';
 import { Session } from './session.js';
 /**
  * @import {HttpAttempt, HttpReply} from './delivery.js'
@@ -92,6 +92,7 @@ const isError = (/**
  * @implements {EventTransport}
  */
 export class Client extends Session {
+    callWriter = new CallWriter();
     /**
      * @param {Options} options
      * @returns {Promise<Client>}
@@ -624,22 +625,7 @@ export class Client extends Session {
      * @returns {PendingCall<Outcome<R>>}
      */
     call(want, args, decode, options) {
-        /**
-         * @type {{bytes: Uint8Array; value: R} | undefined}
-         */
-        let decoded;
-        const read = (/**
-         * @param {Uint8Array} bytes
-         */
-        (bytes) => decoded?.bytes === bytes ? decoded.value : decode(bytes));
-        const work = this.queueCall(want, args, options, undefined, bytes => {
-            decoded = { bytes, value: decode(bytes) };
-        }, bytes => isError(read(bytes)));
-        return Object.assign(work.then((/**
-         * @returns {Outcome<R>}
-         */
-        (outcome) => outcome.tag === 'Returned'
-            ? { tag: 'Returned', value: read(outcome.value) } : outcome)), { intent: work.intent, domainError: () => isError(decoded?.value), stored: work.stored });
+        return this.queueCall(want, args, decode, options);
     }
     /** @internal Used by generated Subscribe bindings. */
     /**
@@ -661,35 +647,30 @@ export class Client extends Session {
     callHttp(want, request) {
         if (!this.options.http || !validHttpRequest(request))
             return Promise.reject(new ClientError('InvalidHttpRequest'));
-        const work = this.queueCall(want, new Uint8Array(), undefined, { ...request });
-        return Object.assign(work.then((/**
-         * @returns {Outcome<HttpReply>}
+        return this.queueCall(want, new Uint8Array(), bytes => (/**
+         * @type {HttpReply}
          */
-        (outcome) => outcome.tag === 'Returned'
-            ? { tag: 'Returned', value: (/**
-                 * @type {HttpReply}
-                 */
-                (JSON.parse(new TextDecoder().decode(outcome.value)))) } : outcome)), { intent: work.intent });
+        (JSON.parse(new TextDecoder().decode(bytes)))), undefined, { ...request });
     }
     /**
+     * @template R
      * @param {Want} want
      * @param {Uint8Array} args
+     * @param {(bytes: Uint8Array) => R} decode
      * @param {CallOptions} [options]
      * @param {HttpRequest} [http]
-     * @param {(bytes: Uint8Array) => unknown} [validate]
-     * @param {(bytes: Uint8Array) => boolean} [failed]
-     * @returns {PendingCall<Outcome<Uint8Array>>}
+     * @returns {PendingCall<Outcome<R>>}
      */
-    queueCall(want, args, options, http, validate, failed) {
+    queueCall(want, args, decode, options, http) {
         const { signal, queue: key = '' } = options ?? {};
         const intent = this.intentPrefix | ++this.nextIntent;
         const refuse = (/**
          * @param {unknown} error
          */
         (error) => Object.assign((/**
-         * @type {typeof Promise.reject<Outcome<Uint8Array>>}
+         * @type {typeof Promise.reject<Outcome<R>>}
          */
-        (Promise.reject))(error), { intent }));
+        (Promise.reject))(error), { intent, domainError: () => false }));
         const binding = http ? undefined : this.bindingFor(want);
         // A transact call is a stored intent: it is accepted with or without a transport.
         const stored = binding?.kind === 'transact';
@@ -704,36 +685,82 @@ export class Client extends Session {
         const deadlineMs = options?.deadlineMs ?? (stored || this.state === 'Ready' ? undefined : this.settings.deadlineMs);
         if (deadlineMs !== undefined && (!Number.isSafeInteger(deadlineMs) || deadlineMs < 0 || deadlineMs > 4294967295))
             return refuse(new ClientError('InvalidDeadline'));
-        const copied = binding ? this.wants[binding.slot] : copyWant(want), arg = new Uint8Array(args);
+        const entry = binding ? this.wants[binding.slot] : want;
         const wire = stored ? deadlineMs : deadlineMs ?? this.settings.deadlineMs;
-        const host = this.reduce({ tag: 'Host', value: { tag: 'Call', values: [intentBytes(intent), copied, arg,
+        const host = this.reduce({ tag: 'Host', value: { tag: 'Call', values: [intentBytes(intent), entry, args,
                     wire === undefined ? { tag: 'None' } : { tag: 'Some', value: wire }, stored ? intentBytes(this.queues.token(key)) : new Uint8Array()] } });
         if (host.refusal.tag === 'Some') {
             const code = host.refusal.value.tag === 'Capacity' ? 'CallQueueFull' : host.refusal.value.tag;
             return refuse(new ClientError(code));
         }
-        const fields = { want: copied, args: arg, binding, http, intent, order: host.state.order, validate };
+        /**
+         * @type {(outcome: Outcome<R>) => void}
+         */
+        let complete = (/**
+         * @type {(outcome: Outcome<R>) => void}
+         */
+        ((/**
+         * @type {unknown}
+         */
+        (undefined))));
+        /**
+         * @type {(error: unknown) => void}
+         */
+        let reject = (/**
+         * @type {(error: unknown) => void}
+         */
+        ((/**
+         * @type {unknown}
+         */
+        (undefined))));
+        /**
+         * @type {Uint8Array | undefined}
+         */
+        let decodedBytes;
+        /**
+         * @type {R}
+         */
+        let value;
+        const answer = Object.assign((/**
+         * @type {Promise<Outcome<R>>}
+         */
+        (new Promise((ok, fail) => { complete = ok; reject = fail; }))), { intent, domainError: () => isError(value) });
+        const read = (/**
+         * @param {Uint8Array} bytes
+         * @returns {R}
+         */
+        (bytes) => {
+            if (decodedBytes !== bytes) {
+                value = decode(bytes);
+                decodedBytes = bytes;
+            }
+            return value;
+        });
+        const admitted = (/**
+         * @type {PendingIntent}
+         */
+        (host.state.pending.get(intent)));
+        /**
+         * @type {QueuedCall}
+         */
+        const call = { want: admitted.entry, args: admitted.arguments, binding, http, intent, order: admitted.order,
+            validate: http ? undefined : read, failed: stored ? bytes => isError(read(bytes)) : undefined,
+            resolve: outcome => {
+                try {
+                    complete(outcome.tag === 'Returned' ? { tag: 'Returned', value: read(outcome.value) } : outcome);
+                }
+                catch (error) {
+                    reject(error);
+                }
+            }, reject };
         this.inbox.seal();
         if (stored) {
-            /**
-             * @type {QueuedCall}
-             */
-            let call = (/**
-             * @type {QueuedCall}
-             */
-            ((/**
-             * @type {unknown}
-             */
-            (undefined))));
-            const answer = (/**
-             * @type {Promise<Outcome<Uint8Array<ArrayBufferLike>>>}
-             */
-            (new Promise((resolve, reject) => { call = { ...fields, failed, resolve, reject }; })));
-            const stored = this.queues.submit(call, key, host.state.order, deadlineMs, signal);
+            const receipt = this.queues.submit(call, key, host.state.order, deadlineMs, signal);
             this.intentsChanged();
-            return Object.assign(answer, { intent, stored });
+            return Object.assign(answer, { stored: receipt });
         }
-        const [call, answer] = queueWaiter(this.clock, fields, signal, deadlineMs, (call, why) => { void this.enqueue(() => this.drop(call, why)).catch(() => { }); });
+        if (signal || deadlineMs !== undefined)
+            watchWaiter(this.clock, this.queues.deadlines, call, signal, deadlineMs, reason => { void this.enqueue(() => this.drop(call, reason)).catch(() => { }); });
         this.calls.add(call);
         this.schedulePump();
         return answer;
@@ -839,14 +866,15 @@ export class Client extends Session {
         if (this.phase.tag !== 'Ready' || !this.window)
             return;
         const { epoch } = this.phase, window = this.window;
-        await this.queues.sweep();
+        if (this.queues.deadlines.due(this.clock.now()))
+            await this.queues.sweep();
         for (const call of this.queues.heads())
             if (this.absent.has((/**
              * @type {Binding}
              */
             (call.binding)).slot))
                 await this.queues.refuse(call, gone);
-        for (const call of this.calls) {
+        for (const call of [...this.calls]) {
             if (call.deadlineAt !== undefined && expired(call, this.clock.now())) {
                 await this.drop(call, {});
             }
@@ -1143,7 +1171,7 @@ export class Client extends Session {
             const id = ++this.nextLocal;
             this.local.set(id, call);
             if (item)
-                item.local = id;
+                this.queues.sent(item, id);
             updates.push({ intent: call.intent, phase: { tag: 'Sent', value: 0n } });
             local.push({ id, slot: (/**
                  * @type {Binding}
@@ -1657,8 +1685,13 @@ export class Client extends Session {
         operation ??= this.request({ tag: 'Send', value: frame });
         try {
             const codec = this.options.frame ?? protocolFrame;
-            this.socket.send(frame.tag === 'Call' && codec === protocolFrame
-                ? encodeCall(...frame.values) : codec.encode(frame));
+            if (frame.tag === 'Call' && codec === protocolFrame) {
+                const bytes = this.callWriter.encode(...frame.values);
+                // WebSocket.send snapshots before returning. An injected socket may retain its argument.
+                this.socket.send(this.options.socket ? bytes.slice() : bytes);
+            }
+            else
+                this.socket.send(codec.encode(frame));
             void this.complete(operation, { tag: 'Done' });
         }
         catch {

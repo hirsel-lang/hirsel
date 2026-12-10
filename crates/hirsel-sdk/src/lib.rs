@@ -740,11 +740,7 @@ pub fn write_ts_protocol_as(
     out: &Path,
     format: TsOutput,
 ) -> Result<(), Error> {
-    let mut files = BTreeMap::from([
-        ("codec.js".into(), RUNTIME.into()),
-        ("codec.d.ts".into(), DECLARATIONS.into()),
-    ]);
-    protocol::emit(frame_schema, &mut files)?;
+    let mut files = protocol::files(frame_schema)?;
     if format == TsOutput::BrowserOnly {
         require_browser_output(out, &["package.json"])?;
         files.remove("package.json");

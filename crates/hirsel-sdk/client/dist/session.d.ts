@@ -8,6 +8,7 @@ import { type Event, type Phase } from './state.js';
 import { type KernelEvent, type KernelState, type SessionAction, type Transition } from './kernel.js';
 import type { Completion as DriverCompletion, DriverRequest, StepEffect } from './protocol/step.js';
 import { RecoveryDriver } from './recovery-driver.js';
+import { Fifo } from './fifo.js';
 import { Inbox } from './inbox.js';
 import type { Done, Frame, Want, WindowWant } from './protocol/frame.js';
 import { HttpWaiters, KeyedTime, type Binding, type Completion, type FindBinding, type Lane, type Leased, type QueuedCall } from './lanes.js';
@@ -56,7 +57,7 @@ export declare abstract class Session {
     protected readonly intentListeners: Set<() => void>;
     protected nextIntent: bigint;
     protected makeSubscriptions(): Subscriptions;
-    protected calls: Set<QueuedCall>;
+    protected calls: Fifo<QueuedCall>;
     protected readonly queues: Queues;
     protected readonly snapshots: Snapshots;
     protected readyResolve: () => void;
@@ -98,5 +99,8 @@ export declare abstract class Session {
     protected subscribeAll(): Promise<void>;
     protected send(_frame: Frame, _epoch: number, _operation?: bigint): Promise<void>;
     protected schedulePump(): void;
+    protected drop(_call: QueuedCall, _why: {
+        error?: unknown;
+    }): Promise<void>;
     protected expire(_item: Item): Promise<void>;
 }

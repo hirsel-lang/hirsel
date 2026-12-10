@@ -5,6 +5,9 @@
  * @import {Clock} from './browser.js'
  */
 /**
+ * @import {Deadlines} from './deadlines.js'
+ */
+/**
  * @import {EntryKind, Options} from './client-api.js'
  */
 import { ClientError } from './client-api.js';
@@ -25,9 +28,6 @@ import { callBytes, callHeader, callItemBytes, callsMax, localItemBytes } from '
 /**
  * @import {Outcome} from './outcome.js'
  */
-/**
- * @import {PendingCall} from './publication.js'
- */
 import { intentBytes } from './publication-driver.js';
 /**
  * @import {RecoveryIdentity, Scope} from './protocol/step.js'
@@ -35,6 +35,7 @@ import { intentBytes } from './publication-driver.js';
 /**
  * @import {Phase} from './state.js'
  */
+import { laneAttempt } from './state.js';
 /**
  * @typedef {{ resolve: (outcome: Outcome<Uint8Array>) => void; reject: (error: unknown) => void; intent: bigint; order: bigint; deadlineAt?: number; validate?: (bytes: Uint8Array) => unknown }} Waiter
  */
@@ -45,7 +46,7 @@ import { intentBytes } from './publication-driver.js';
  * @typedef {readonly [stream: string, lease: Lease, binding?: Binding]} Leased
  */
 /**
- * @typedef {Waiter & { want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest; queue?: string; failed?: (bytes: Uint8Array) => boolean }} QueuedCall
+ * @typedef {Waiter & { want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest; slotIndex?: number; alarmAt?: number; alarmIndex?: number; queue?: string; failed?: (bytes: Uint8Array) => boolean }} QueuedCall
  */
 /**
  * @typedef {{ readonly id: number; stream: string; record: StreamRecord; lease: Lease; call?: Waiter; binding?: Binding; abort?: AbortController; retry?: unknown; remintOnWelcome?: boolean; connectDenied?: boolean }} Lane
@@ -232,7 +233,7 @@ export function takeRecovery(lanes, window, phase) {
     let count = 0, bytes = 0;
     for (const lane of lanes) {
         const pending = lane.record.pending;
-        if (!pending || lane.connectDenied || (phase.attempts.get(lane.id)?.attempt.tag ?? 'Idle') !== 'Idle')
+        if (!pending || lane.connectDenied || laneAttempt(phase, lane.id).attempt.tag !== 'Idle')
             continue;
         if (!pending.http) {
             const cost = callItemBytes(pending.args);
@@ -281,69 +282,30 @@ export const expired = (/**
 (call, now) => call?.deadlineAt !== undefined && now >= call.deadlineAt);
 /**
  * @param {Clock} clock
- * @param {number} deadline
- * @param {() => void} expire
- * @returns {() => void}
- */
-export function armDeadline(clock, deadline, expire) {
-    /**
-     * @type {unknown}
-     */
-    let timer;
-    const check = () => {
-        const remaining = deadline - clock.now();
-        if (remaining <= 0)
-            expire();
-        else
-            timer = clock.set(check, Math.min(remaining, 2147483647));
-    };
-    check();
-    return () => { if (timer !== undefined)
-        clock.clear(timer); };
-}
-/**
- * @param {Clock} clock
- * @param {Omit<QueuedCall, 'resolve' | 'reject'>} args
+ * @param {Deadlines} deadlines
+ * @param {QueuedCall} call
  * @param {AbortSignal | undefined} signal
  * @param {number | undefined} deadlineMs
- * @param {(call: Waiter, why: {error?: unknown}) => void} drop
- * @returns {[QueuedCall, PendingCall<Outcome<Uint8Array>>]}
+ * @param {(why: {error?: unknown}) => void} drop
+ * @returns {void}
  */
-export function queueWaiter(clock, args, signal, deadlineMs, drop) {
-    /**
-     * @type {QueuedCall}
-     */
-    let call = (/**
-     * @type {QueuedCall}
-     */
-    ((/**
-     * @type {unknown}
-     */
-    (undefined))));
-    const answer = (/**
-     * @type {Promise<Outcome<Uint8Array<ArrayBufferLike>>>}
-     */
-    (new Promise((resolve, reject) => {
-        /**
-         * @type {(() => void) | undefined}
+export function watchWaiter(clock, deadlines, call, signal, deadlineMs, drop) {
+    const { resolve, reject } = call;
+    const cancel = () => drop({ error: (/**
+         * @type {AbortSignal}
          */
-        let cancelDeadline;
-        const cancel = () => drop(call, { error: (/**
-             * @type {AbortSignal}
-             */
-            (signal)).reason });
-        const done = () => {
-            cancelDeadline?.();
-            signal?.removeEventListener('abort', cancel);
-        };
-        call = { ...args, resolve: outcome => { done(); resolve(outcome); }, reject: error => { done(); reject(error); } };
-        signal?.addEventListener('abort', cancel, { once: true });
-        if (deadlineMs !== undefined) {
-            call.deadlineAt = clock.now() + deadlineMs;
-            cancelDeadline = armDeadline(clock, call.deadlineAt, () => drop(call, {}));
-        }
-    })));
-    return [call, Object.assign(answer, { intent: args.intent })];
+        (signal)).reason });
+    const done = () => {
+        deadlines.remove(call);
+        signal?.removeEventListener('abort', cancel);
+    };
+    call.resolve = outcome => { done(); resolve(outcome); };
+    call.reject = error => { done(); reject(error); };
+    signal?.addEventListener('abort', cancel, { once: true });
+    if (deadlineMs !== undefined) {
+        call.deadlineAt = clock.now() + deadlineMs;
+        deadlines.set(call, call.deadlineAt);
+    }
 }
 /**
  * @param {Want} want

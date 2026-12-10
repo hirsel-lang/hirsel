@@ -216,7 +216,7 @@ export async function loadRuntime(mutant) {
     await writeFile(join(dir,'package.json'),'{"type":"module"}');
     await cp(new URL('protocol/',source),join(dir,'protocol'),{recursive:true});
     await cp(new URL('http-subscribe.js',source),join(dir,'http-subscribe.js'));
-    for(const name of ['bindings','browser','live','client-api','credit','delivery','durable-browser','event','image','inbox','kernel','lanes','memory','node','outcome','persistence','publication','publication-driver','queues','recovery-driver','room','round-trip','session','signals','snapshots','state','subscriptions','tap','testing']) {
+    for(const name of ['bindings','browser','live','client-api','credit','deadlines','delivery','durable-browser','event','fifo','image','inbox','kernel','lanes','memory','node','outcome','persistence','publication','publication-driver','queues','recovery-driver','room','round-trip','session','signals','snapshots','state','subscriptions','tap','testing']) {
       let text=await readFile(new URL(name+'.ts',source),'utf8');
       if(mutant)text=mutant(name,text);
       await writeFile(join(dir,name+'.js'),stripTypeScriptTypes(text,{mode:'transform'}));
@@ -675,6 +675,28 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     }
   };
   tests.deadline_and_cancel_end_one_call=async()=>{
+    // Deadlines 64 ms apart collide in the same wheel slot. A cancelled middle
+    // item and repeated ring growth must leave the other calls at their own times.
+    const offline=await setup(undefined,{prepare:server=>{server.welcome=false;}});
+    const ends=[], receipts=[];
+    for (let i=0;i<48;i++) {
+      const stop=new AbortController(), deadline=4+64*(i%3);
+      const pending=offline.client.call(want,bytes(i),x=>x,{deadlineMs:deadline,signal:stop.signal});
+      pending.then(outcome=>ends.push([i,outcome.value.tag,offline.time.now()]),
+        error=>ends.push([i,error,offline.time.now()]));
+      receipts.push(pending.stored);
+      if (i===9) { await Promise.all(receipts); stop.abort('withdrawn'); }
+    }
+    await Promise.all(receipts);
+    assert.deepEqual(ends,[[9,'withdrawn',0]]);
+    for (const at of [4,68,132]) {
+      await offline.time.advance(at-offline.time.now());
+      const expected=Array.from({length:48},(_,i)=>i).filter(i=>i!==9 && 4+64*(i%3)<=at);
+      assert.deepEqual(ends.filter(row=>row[0]!==9).sort((a,b)=>a[0]-b[0]),
+        expected.map(i=>[i,'Deadline',4+64*(i%3)]));
+    }
+    assert.equal(offline.server.calls.length,0);
+    await offline.client.close();
     const key='client.call.deadline_ms';
     for (const value of [0, -1, 0.5, 2**32, NaN]) {
       await assert.rejects(setup(undefined,{settings:{[key]:value}}),/client\.call\.deadline_ms/);

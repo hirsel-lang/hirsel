@@ -26,7 +26,10 @@ function decodeReplyBatch(bytes: Uint8Array): Batch | undefined {
     const length = view.getUint32(at + 28, true), next = at + 32 + length;
     if (next > end) return;
     const stream = {t: view.getBigUint64(at, true), n: view.getBigUint64(at + 8, true)};
-    const value = new Uint8Array(bytes.buffer.slice(bytes.byteOffset + at + 32, bytes.byteOffset + next));
+    // A user-supplied result decoder can inspect or transfer its entire backing buffer.
+    // Parse in place, then isolate only the payload that crosses that boundary.
+    const value = new Uint8Array(length);
+    value.set(bytes.subarray(at + 32, next));
     done.push({stream, p: view.getBigUint64(at + 16, true),
       outcome: {tag: 'Returned', value}});
     at = next;

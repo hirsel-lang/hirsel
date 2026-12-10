@@ -15,6 +15,17 @@ function vector(codec, value, hex) {
   assert.throws(() => codec.decode(new Uint8Array([...bytes, 0])));
 }
 
+// A getter can invoke the same codec while the outer writer holds a partial frame.
+let inner;
+const outer = Frame.encode({tag:'Ping', get value() {
+  inner = Frame.encode({tag:'Pong', value:99n});
+  return 42n;
+}});
+assert.throws(() => Frame.encode({tag:'Ping', get value() { throw Error('stop'); }}), /stop/);
+Frame.encode({tag:'Ping', value:0n});
+assert.equal(Buffer.from(outer).toString('hex'), '110000002a00000000000000');
+assert.equal(Buffer.from(inner).toString('hex'), '120000006300000000000000');
+
 // Hello's one Want must carry the exact identity and u64 fingerprints of the
 // event in the v2 manifest. Session hooks add no callable Want.
 const identity = Buffer.from('\x03app@1/main/board(take u64)->u64').toString('hex');

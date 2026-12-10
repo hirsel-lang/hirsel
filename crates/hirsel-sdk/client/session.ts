@@ -10,6 +10,7 @@ import {credential, type Event, type Phase} from './state.js';
 import {step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
 import type {Completion as DriverCompletion, DriverRequest, StepEffect} from './protocol/step.js';
 import {RecoveryDriver} from './recovery-driver.js';
+import {Fifo} from './fifo.js';
 import {Inbox} from './inbox.js';
 import type {Done, Frame, Want, WindowWant} from './protocol/frame.js';
 import {HttpWaiters, owedRecoveries, storedAnswers, inspectOutcomes,
@@ -77,7 +78,7 @@ export abstract class Session {
       }
     });
   }
-  protected calls = new Set<QueuedCall>();
+  protected calls = new Fifo<QueuedCall>();
   protected readonly queues: Queues;
   protected readonly snapshots: Snapshots;
   protected readyResolve!: () => void;
@@ -98,6 +99,7 @@ export abstract class Session {
       reduce: event => this.reduce(event), record: delivery => this.publications.record(delivery),
       withdrawn: () => this.intentsChanged(),
       enqueue: fn => this.enqueue(fn), pump: () => this.schedulePump(), expired: item => this.expire(item),
+      timeout: call => this.drop(call, {}),
       leaseLost: () => this.apply({tag: 'LeaseLost', value: this.kernel.lease ?? 0n})});
     this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined,
       (cause, retried) => this.run({tag: retried ? 'Unbound' : 'CredentialLost', cause}),
@@ -249,5 +251,6 @@ export abstract class Session {
   protected subscribeAll(): Promise<void> { return absent(); }
   protected send(_frame: Frame, _epoch: number, _operation?: bigint): Promise<void> { return absent(); }
   protected schedulePump(): void { return absent(); }
+  protected drop(_call: QueuedCall, _why: {error?: unknown}): Promise<void> { return absent(); }
   protected expire(_item: Item): Promise<void> { return absent(); }
 }

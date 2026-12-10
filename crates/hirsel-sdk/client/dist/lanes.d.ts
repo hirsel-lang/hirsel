@@ -1,14 +1,14 @@
 import type { HttpReply } from './delivery.js';
 import type { Clock } from './browser.js';
+import type { Deadlines } from './deadlines.js';
 import { type EntryKind, type Options } from './client-api.js';
 import type { FindWant } from './bindings.js';
 import { type HttpRequest, type Installation, type Lease, type Pending, type Storage, type StreamId, type StreamRecord } from './persistence.js';
 import { type SendWindow } from './credit.js';
 import type { CallItem, Done, Frame, LocalDone, LocalItem, Want, WindowWant } from './protocol/frame.js';
 import type { Outcome } from './outcome.js';
-import type { PendingCall } from './publication.js';
 import type { RecoveryIdentity, Scope } from './protocol/step.js';
-import type { Phase } from './state.js';
+import { type Phase } from './state.js';
 export interface Waiter {
     resolve: (outcome: Outcome<Uint8Array>) => void;
     reject: (error: unknown) => void;
@@ -27,6 +27,9 @@ export interface QueuedCall extends Waiter {
     args: Uint8Array;
     binding?: Binding;
     http?: HttpRequest;
+    slotIndex?: number;
+    alarmAt?: number;
+    alarmIndex?: number;
     queue?: string;
     failed?: (bytes: Uint8Array) => boolean;
 }
@@ -83,10 +86,9 @@ export declare function needsRemint({ id, sent, minter }: StreamRecord, installa
 export declare function buildCallFrame(window: SendWindow, calls: CallItem[], local: LocalItem[]): Frame | undefined;
 export declare const deadlineRefused: Outcome<Uint8Array>;
 export declare const expired: (call: Waiter | undefined, now: number) => boolean;
-export declare function armDeadline(clock: Clock, deadline: number, expire: () => void): () => void;
-export declare function queueWaiter(clock: Clock, args: Omit<QueuedCall, 'resolve' | 'reject'>, signal: AbortSignal | undefined, deadlineMs: number | undefined, drop: (call: Waiter, why: {
+export declare function watchWaiter(clock: Clock, deadlines: Deadlines, call: QueuedCall, signal: AbortSignal | undefined, deadlineMs: number | undefined, drop: (why: {
     error?: unknown;
-}) => void): [QueuedCall, PendingCall<Outcome<Uint8Array>>];
+}) => void): void;
 export declare class HttpWaiters {
     private readonly pending;
     add(lane: Lane, record?: StreamRecord): void;

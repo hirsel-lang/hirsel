@@ -25,11 +25,12 @@ import type { Outcome } from './outcome.js';
 export type { Done, Entry, Fault, Frame, Group, Part, Refusal, Room, RoomUpdate, Row as SlotRow, Want } from './protocol/frame.js';
 export type { Option, Codec } from './protocol/codec.js';
 export type { Outcome, SubscriptionEnd } from './outcome.js';
-import { type Completion } from './lanes.js';
+import { type Completion, type Waiter } from './lanes.js';
 import { Session } from './session.js';
 import { type HttpReply } from './delivery.js';
 export type { HttpReply } from './delivery.js';
 export declare class Client extends Session implements EventTransport {
+    private readonly callWriter;
     static open(options: Options): Promise<Client>;
     private restore;
     /** Resolves once the stored installation, queues and retained failures are loaded. It never waits for a connection. */
@@ -72,7 +73,9 @@ export declare class Client extends Session implements EventTransport {
         readonly intent?: bigint;
     };
     private queueCall;
-    private drop;
+    protected drop(call: Waiter, why: {
+        error?: unknown;
+    }, locked?: boolean): Promise<void>;
     protected expire(item: Item): Promise<void>;
     private waiting;
     private callDemand;

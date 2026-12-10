@@ -10,12 +10,6 @@ macro_rules! browser_sources {
             ),)*
             ("http-subscribe.js", include_str!("../client/http-subscribe.js")),
             ("http-subscribe.d.ts", include_str!("../client/http-subscribe.d.ts")),
-            ("protocol/codec.js", include_str!("../client/protocol/codec.js")),
-            ("protocol/codec.d.ts", include_str!("../client/protocol/codec.d.ts")),
-            ("protocol/frame.js", include_str!("../client/protocol/frame.js")),
-            ("protocol/frame.d.ts", include_str!("../client/protocol/frame.d.ts")),
-            ("protocol/step.js", include_str!("../client/protocol/step.js")),
-            ("protocol/step.d.ts", include_str!("../client/protocol/step.d.ts")),
         ];
     };
 }
@@ -29,12 +23,16 @@ browser_sources!(
     "client-api.d.ts",
     "credit.js",
     "credit.d.ts",
+    "deadlines.js",
+    "deadlines.d.ts",
     "delivery.js",
     "delivery.d.ts",
     "durable-browser.js",
     "durable-browser.d.ts",
     "event.js",
     "event.d.ts",
+    "fifo.js",
+    "fifo.d.ts",
     "image.js",
     "image.d.ts",
     "inbox.js",
@@ -102,6 +100,13 @@ pub(super) fn write_client(parent: &Path, format: crate::TsOutput) -> Result<(),
         .filter(|(name, _)| !browser || !matches!(*name, "node.js" | "node.d.ts"))
         .map(|&(name, source)| (name.into(), source.into()))
         .collect();
+    for (name, source) in crate::protocol::files(include_bytes!(
+        "../../../core/programs/runner/frame-schema.bin"
+    ))? {
+        if name.ends_with(".js") || name.ends_with(".d.ts") {
+            files.insert(format!("protocol/{name}"), source);
+        }
+    }
     if !browser {
         files.insert("package.json".into(), crate::ESM.into());
     }

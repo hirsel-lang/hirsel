@@ -1,3 +1,4 @@
+import {copyWant} from './bindings.js';
 import {admitImage, applyQueue, matchesRecords, matchesScope, RECOVERY_VERSION, type Installation, type InstallationScope,
   type ImageIndex, type Lease, type QueueEdits, type Storage, type StreamEdits} from './persistence.js';
 
@@ -23,15 +24,14 @@ export class MemoryStorage implements Storage {
   }
 
   private lease(name: string, cell: LockCell): Lease {
-    let end!: () => void;
-    const lost = new Promise<void>(resolve => { end = resolve; });
+    let end: (() => void) | undefined, lost: Promise<void> | undefined;
     let released = false;
     return {
-      lost,
+      get lost() { return lost ??= released ? Promise.resolve() : new Promise<void>(resolve => { end = resolve; }); },
       release: async () => {
         if (released) return;
         released = true;
-        end();
+        end?.();
         const next = cell.queue.shift();
         if (next) next();
         else {
@@ -53,10 +53,19 @@ export class MemoryStorage implements Storage {
   async patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean> {
     const state = this.installation;
     if (!state || !matchesScope(state, scope) || !matchesRecords(state, streams)) return false;
-    for (const [name, record] of Object.entries(streams)) {
+    // Prepare the owned queue values before changing the committed installation.
+    const writes: Record<string, QueueEdits[string]> = Object.create(null);
+    for (const key of Object.keys(queue)) {
+      const row = queue[key];
+      writes[key] = row === null ? null : {...row, want: copyWant(row.want), args: new Uint8Array(row.args),
+        caller: row.caller && {...row.caller, subject: new Uint8Array(row.caller.subject)},
+        ...(row.retained && {retained: structuredClone(row.retained)})};
+    }
+    for (const name of Object.keys(streams)) {
+      const record = streams[name];
       state.streams[name] = {...record, ...(record.pending && {pending: {...record.pending}})};
     }
-    applyQueue(state.queue, structuredClone(queue));
+    applyQueue(state.queue, writes);
     return true;
   }
 

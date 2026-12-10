@@ -1,3 +1,5 @@
+import {Fifo} from './fifo.js';
+import {Deadlines} from './deadlines.js';
 import type {Clock} from './browser.js';
 import {ClientError} from './client-api.js';
 import type {KernelEvent, Transition} from './kernel.js';
@@ -14,13 +16,13 @@ import {intentBytes} from './publication-driver.js';
 export interface Item {
   record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall;
   // The submission write has committed. Nothing is dispatched before it.
-  durable: boolean; withdrawn?: true;
+  slotIndex?: number; durable: boolean; withdrawn?: true;
   // The lane whose stream position the intent is bound to, or the LocalItem id of its one send.
   lane?: Lane; local?: bigint;
 }
 // A queue this client owns or has adopted (CLIENT-SPEC §6 "Queues"). `items` are its unsettled
 // intents in order. `lane` is the stream it keeps while it holds one.
-export interface Queue { readonly token: bigint; lease?: Lease; readonly items: Item[]; lane?: Lane }
+export interface Queue { readonly token: bigint; lease?: Lease; readonly items: Fifo<Item>; records: number; ownKey?: string; lane?: Lane }
 export interface Settlement { readonly edits: QueueEdits; applied(): void }
 export interface Adopted { readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }
 
@@ -40,6 +42,7 @@ interface Host {
   enqueue(fn: () => Promise<void>): Promise<void>;
   // The own deadline of a dispatched, unsettled intent passed.
   expired(item: Item): Promise<void>;
+  timeout(call: QueuedCall): Promise<void>;
   pump(): void;
   leaseLost(): Promise<void>;
 }
@@ -48,7 +51,6 @@ const silent = () => {};
 const nothing: Settlement = {edits: {}, applied: silent};
 const unknown: {tag: 'LocallyUnknown'} = {tag: 'LocallyUnknown'};
 const refusal = (value: string): RetainedOutcome => ({tag: 'LocalRefusal', value});
-const timerMax = 2147483647;
 
 function fateOutcome(retained: NonNullable<Stored['retained']>): FateOutcome {
   const {outcome, deliveryVersion} = retained;
@@ -71,16 +73,17 @@ export class Queues {
   private readonly held = new Set<Queue>();
   private readonly byKey = new Map<string, Item>();
   private readonly byIntent = new Map<bigint, Item>();
-  private timer?: unknown;
-  private stopped = false;
+  readonly deadlines: Deadlines;
 
-  constructor(private readonly host: Host) {}
+  constructor(private readonly host: Host) {
+    this.deadlines = new Deadlines(host.clock, () => { void host.enqueue(() => this.sweep()).catch(silent); });
+  }
 
   // The token of the queue the host names `key`, minted at its first intent.
   token(key: string): bigint {
     let queue = this.own.get(key);
     if (!queue) {
-      this.own.set(key, queue = {token: randomGeneration(), items: []});
+      this.own.set(key, queue = {token: randomGeneration(), items: new Fifo<Item>(), records: 0, ownKey: key});
       this.held.add(queue);
     }
     return queue.token;
@@ -93,7 +96,8 @@ export class Queues {
       args: call.args, at: Math.max(0, Math.floor(this.host.clock.now())), ...(deadlineMs !== undefined && {deadlineMs})};
     const item: Item = {record, key: queueKey(queue.token, order), queue, call, durable: false};
     call.queue = item.key;
-    queue.items.push(item);
+    queue.records++;
+    queue.items.add(item);
     this.byKey.set(item.key, item);
     this.byIntent.set(record.intent, item);
     if (signal) {
@@ -111,7 +115,7 @@ export class Queues {
       });
       if (!committed) throw new ClientError('Fenced');
       item.durable = true;
-      this.arm();
+      this.schedule(item);
       this.host.pump();
     });
     stored.catch(error => { if (!item.durable) this.detach(item, error); });
@@ -146,7 +150,7 @@ export class Queues {
       if (records.some(record => { const stream = bound.get(queueKey(token, record.order)); return stream !== undefined && !leased.has(stream); })) continue;
       const lease = await this.host.storage.lock(queueLock(state, token), false);
       if (!lease) continue;
-      const queue: Queue = {token, lease, items: []};
+      const queue: Queue = {token, lease, items: new Fifo<Item>(), records: 0};
       this.held.add(queue);
       this.watch(queue, lease);
       records.sort((a, b) => a.order < b.order ? -1 : 1);
@@ -162,13 +166,13 @@ export class Queues {
         const call: QueuedCall = {want: record.want, args: record.args, intent: record.intent, order: record.order,
           binding, queue: key, resolve: silent, reject: silent};
         const item: Item = {record, key, queue, call, durable: true};
+        queue.records++;
         this.byKey.set(key, item);
         this.byIntent.set(record.intent, item);
-        if (!record.retained) queue.items.push(item);
+        if (!record.retained) { queue.items.add(item); this.schedule(item); }
         restore.push(this.pendingIntent(item, state.streams[bound.get(key) ?? '']?.pending?.p));
       }
     }
-    this.arm();
     return {edits, restore, fates};
   }
   private pendingIntent({record}: Item, p?: bigint): PendingIntent {
@@ -183,13 +187,15 @@ export class Queues {
     if (!item || item.record.retained) return false;
     item.lane = item.queue.lane = lane;
     lane.call = item.call;
+    this.schedule(item);
     return true;
   }
 
   // The head of each queue that can be dispatched now.
   heads(): QueuedCall[] {
     const heads: QueuedCall[] = [];
-    for (const {items: [head]} of this.held) {
+    for (const {items} of this.held) {
+      const head = items.first;
       if (head?.durable && !head.lane && head.local === undefined) heads.push(head.call);
     }
     return heads;
@@ -207,7 +213,11 @@ export class Queues {
   }
   bound(call: QueuedCall, lane: Lane): void {
     const item = this.item(call);
-    if (item) item.lane = item.queue.lane = lane;
+    if (item) { item.lane = item.queue.lane = lane; this.schedule(item); }
+  }
+  sent(item: Item, id: bigint): void {
+    item.local = id;
+    this.schedule(item);
   }
   dropped(lane: Lane): void {
     for (const queue of this.held) if (queue.lane === lane) queue.lane = undefined;
@@ -221,30 +231,28 @@ export class Queues {
   private waiting(item: Item): boolean {
     return item.durable && !item.lane && item.local === undefined && !item.record.retained;
   }
+  private schedule(item: Item): void {
+    const {call, record} = item;
+    const waiting = this.waiting(item);
+    const own = record.deadlineMs !== undefined && (waiting || call.resolve !== silent)
+      ? record.at + record.deadlineMs : Infinity;
+    this.deadlines.set(call, Math.min(own, waiting ? record.at + this.host.ageMs : Infinity));
+  }
   // Ends every waiting intent whose deadline or age has passed, in one write.
   async sweep(): Promise<void> {
-    const now = this.host.clock.now(), ended: Array<[Item, RetainedOutcome]> = [], late: Item[] = [];
-    for (const queue of this.held) for (const item of queue.items) {
+    const now = this.host.clock.now();
+    const due = this.deadlines.take(now);
+    due.sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : 0);
+    const ended: Array<[Item, RetainedOutcome]> = [], late: Item[] = [];
+    for (const call of due) {
+      const item = this.item(call);
+      if (!item) { await this.host.timeout(call); continue; }
       const why = this.expiry(item, now);
       if (why && this.waiting(item)) ended.push([item, refusal(why)]);
       else if (why === 'Deadline' && !item.record.retained && item.durable) late.push(item);
     }
-    await this.finish(ended);
+    if (ended.length) await this.finish(ended);
     for (const item of late) await this.host.expired(item);
-    this.arm();
-  }
-  private arm(): void {
-    if (this.timer !== undefined) this.host.clock.clear(this.timer);
-    this.timer = undefined;
-    let next = Infinity;
-    for (const queue of this.held) for (const item of queue.items) {
-      const {record, call} = item, waiting = this.waiting(item);
-      if (record.deadlineMs !== undefined && (waiting || call.resolve !== silent)) next = Math.min(next, record.at + record.deadlineMs);
-      if (waiting) next = Math.min(next, record.at + this.host.ageMs);
-    }
-    if (next === Infinity || this.stopped) return;
-    const wait = Math.min(timerMax, Math.max(0, next - this.host.clock.now()));
-    this.timer = this.host.clock.set(() => { void this.host.enqueue(() => this.sweep()).catch(silent); }, wait);
   }
 
   private detach(item: Item, error: unknown, outcome?: Outcome<Uint8Array>): void {
@@ -283,20 +291,20 @@ export class Queues {
     this.detach(item, reason);
     this.host.pump();
   }
-  private forget(item: Item): void {
-    const {queue} = item, at = queue.items.indexOf(item);
-    if (at >= 0) queue.items.splice(at, 1);
+  private forget(item: Item, remove = !item.record.retained): void {
+    const {queue} = item;
+    queue.items.delete(item);
+    this.deadlines.remove(item.call);
     item.lane = undefined;
-    if (!item.record.retained) {
+    if (remove) {
       this.byKey.delete(item.key);
-      this.byIntent.delete(item.record.intent);
+      if (this.byIntent.delete(item.record.intent)) queue.records--;
     }
-    if (queue.items.length > 0) return;
+    if (queue.items.first) return;
     queue.lane = undefined;
-    // A queue with no record left returns its lease, and its key names a new queue next time.
-    for (const other of this.byIntent.values()) if (other.queue === queue) return;
+    if (queue.records !== 0) return;
     this.held.delete(queue);
-    for (const [key, own] of this.own) if (own === queue) this.own.delete(key);
+    if (queue.ownKey !== undefined) this.own.delete(queue.ownKey);
     void queue.lease?.release();
   }
 
@@ -314,7 +322,6 @@ export class Queues {
       }
       item.local = undefined;
       this.forget(item);
-      this.arm();
     }};
   }
   private returnedError({call, record}: Item, bytes: Uint8Array): boolean {
@@ -326,7 +333,7 @@ export class Queues {
       .filter(({settlement}) => settlement !== nothing);
     if (settled.length === 0) return;
     const edits: QueueEdits = Object.assign({}, ...settled.map(({settlement}) => settlement.edits));
-    if (!await this.host.locked(() => this.host.patch({}, edits))) { this.stopped = true; return; }
+    if (!await this.host.locked(() => this.host.patch({}, edits))) return;
     for (const {item, outcome, version, settlement} of settled) {
       settlement.applied();
       const fate: Fate = item.record.retained ? fateOf(item.record)
@@ -388,8 +395,7 @@ export class Queues {
   // The session's Caller changed: this client stops serving the queues it held. Their records
   // stay in storage untouched for a later session of that Caller.
   async release(error: unknown): Promise<void> {
-    if (this.timer !== undefined) this.host.clock.clear(this.timer);
-    this.timer = undefined;
+    this.deadlines.clear();
     this.detachAll(error);
     for (const item of this.byIntent.values()) {
       if (!item.durable && !item.record.retained) this.detach(item, error);
@@ -399,16 +405,14 @@ export class Queues {
     this.held.clear(); this.own.clear(); this.byKey.clear(); this.byIntent.clear();
     for (const {lease} of held) await lease?.release();
   }
-  close(): Promise<void> { this.stopped = true; return this.release(new ClientError('Closed')); }
+  close(): Promise<void> { return this.release(new ClientError('Closed')); }
 
   // Deletes a retained intent in one write.
   async acknowledge(intent: bigint): Promise<void> {
     const item = this.byIntent.get(intent);
     if (!item?.record.retained) throw new ClientError('NotRetained');
     if (!await this.host.locked(() => this.host.patch({}, {[item.key]: null}))) throw new ClientError('Fenced');
-    this.byKey.delete(item.key);
-    this.byIntent.delete(intent);
-    this.forget(item);
+    this.forget(item, true);
     this.host.reduce({tag: 'Host', value: {tag: 'Acknowledge', value: intentBytes(intent)}});
   }
 }

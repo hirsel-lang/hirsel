@@ -1,15 +1,15 @@
 import type {HttpReply} from './delivery.js';
 import type {Clock} from './browser.js';
+import type {Deadlines} from './deadlines.js';
 import {ClientError, type EntryKind, type Options} from './client-api.js';
 import type {FindWant} from './bindings.js';
 import {CorruptState, fresh, intact, leaseStreams, maxU64, recover, sameCaller, streamHex, type Caller, type HttpRequest, type Installation, type Lease, type Pending, type Storage, type StreamId, type StreamRecord} from './persistence.js';
 import {callBytes, callHeader, callItemBytes, callsMax, localItemBytes, type SendWindow} from './credit.js';
 import type {CallItem, Done, Frame, LocalDone, LocalItem, Want, WindowWant} from './protocol/frame.js';
 import type {Outcome} from './outcome.js';
-import type {PendingCall} from './publication.js';
 import {intentBytes} from './publication-driver.js';
 import type {RecoveryIdentity, Scope} from './protocol/step.js';
-import type {Phase} from './state.js';
+import {laneAttempt, type Phase} from './state.js';
 
 // A caller waiting on one call. `deadlineAt` (client clock) bounds this call alone.
 export interface Waiter {
@@ -21,6 +21,7 @@ export type Leased = readonly [stream: string, lease: Lease, binding?: Binding];
 export interface QueuedCall extends Waiter {
   want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest;
   // A stored intent: the key of its queue record, and whether a returned Result carries `Error`.
+  slotIndex?: number; alarmAt?: number; alarmIndex?: number;
   queue?: string; failed?: (bytes: Uint8Array) => boolean;
 }
 // One leased store stream. A stream passes a position only after its reply is stored (STORE-SPEC
@@ -124,7 +125,7 @@ export function takeRecovery(lanes: Iterable<Lane>, window: SendWindow, phase: E
   let count = 0, bytes = 0;
   for (const lane of lanes) {
     const pending = lane.record.pending;
-    if (!pending || lane.connectDenied || (phase.attempts.get(lane.id)?.attempt.tag ?? 'Idle') !== 'Idle') continue;
+    if (!pending || lane.connectDenied || laneAttempt(phase, lane.id).attempt.tag !== 'Idle') continue;
     if (!pending.http) {
       const cost = callItemBytes(pending.args);
       if (count === callsMax || BigInt(count + 1) > room.calls || BigInt(bytes + cost) > room.bytes ||
@@ -152,36 +153,21 @@ export const deadlineRefused: Outcome<Uint8Array> = {tag: 'Refused', value: {tag
 export const expired = (call: Waiter | undefined, now: number): boolean =>
   call?.deadlineAt !== undefined && now >= call.deadlineAt;
 
-export function armDeadline(clock: Clock, deadline: number, expire: () => void): () => void {
-  let timer: unknown;
-  const check = () => {
-    const remaining = deadline - clock.now();
-    if (remaining <= 0) expire();
-    else timer = clock.set(check, Math.min(remaining, 2147483647));
+export function watchWaiter(clock: Clock, deadlines: Deadlines, call: QueuedCall, signal: AbortSignal | undefined,
+  deadlineMs: number | undefined, drop: (why: {error?: unknown}) => void): void {
+  const {resolve, reject} = call;
+  const cancel = () => drop({error: signal!.reason});
+  const done = () => {
+    deadlines.remove(call);
+    signal?.removeEventListener('abort', cancel);
   };
-  check();
-  return () => { if (timer !== undefined) clock.clear(timer); };
-}
-
-export function queueWaiter(clock: Clock, args: Omit<QueuedCall, 'resolve' | 'reject'>,
-  signal: AbortSignal | undefined, deadlineMs: number | undefined,
-  drop: (call: Waiter, why: {error?: unknown}) => void): [QueuedCall, PendingCall<Outcome<Uint8Array>>] {
-  let call!: QueuedCall;
-  const answer = new Promise<Outcome<Uint8Array>>((resolve, reject) => {
-    let cancelDeadline: (() => void) | undefined;
-    const cancel = () => drop(call, {error: signal!.reason});
-    const done = () => {
-      cancelDeadline?.();
-      signal?.removeEventListener('abort', cancel);
-    };
-    call = {...args, resolve: outcome => { done(); resolve(outcome); }, reject: error => { done(); reject(error); }};
-    signal?.addEventListener('abort', cancel, {once: true});
-    if (deadlineMs !== undefined) {
-      call.deadlineAt = clock.now() + deadlineMs;
-      cancelDeadline = armDeadline(clock, call.deadlineAt, () => drop(call, {}));
-    }
-  });
-  return [call, Object.assign(answer, {intent: args.intent})];
+  call.resolve = outcome => { done(); resolve(outcome); };
+  call.reject = error => { done(); reject(error); };
+  signal?.addEventListener('abort', cancel, {once: true});
+  if (deadlineMs !== undefined) {
+    call.deadlineAt = clock.now() + deadlineMs;
+    deadlines.set(call, call.deadlineAt);
+  }
 }
 
 function httpKey(want: Want, request: HttpRequest): string {
