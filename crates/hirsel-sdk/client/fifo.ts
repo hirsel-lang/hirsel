@@ -41,6 +41,12 @@ export class Fifo<T extends Slotted> {
     this.slots.fill(undefined);
     this.count = this.head = this.span = 0;
   }
+  appendTo(out: T[]): void {
+    for (let offset = 0; offset < this.span; offset++) {
+      const row = this.slots[(this.head + offset) % this.slots.length];
+      if (row) out.push(row);
+    }
+  }
   *[Symbol.iterator](): IterableIterator<T> {
     for (let offset = 0; offset < this.span; offset++) {
       const row = this.slots[(this.head + offset) % this.slots.length];

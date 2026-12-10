@@ -78,27 +78,27 @@ export class Inbox {
   }
 
   private async drain(messages: unknown[], codec: Codec<Frame>, receive: Receive): Promise<void> {
-    let adjacent: Batch[] = [];
-    const flush = async () => {
-      if (adjacent.length > 0) await receive.settle(adjacent);
-      adjacent = [];
-    };
+    let adjacent: Batch[] | undefined;
     for (const message of messages) {
       let frame: Frame;
       try {
         if (!(message instanceof ArrayBuffer) && !(message instanceof Uint8Array)) throw new Error('binary Frame required');
         const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
         frame = (codec === Frame ? decodeReplyBatch(bytes) : undefined) ?? codec.decode(bytes);
-      } catch { await flush(); await receive.invalid(); return; }
+      } catch {
+        if (adjacent) await receive.settle(adjacent);
+        await receive.invalid();
+        return;
+      }
       if (frame.tag === 'Batch' && frame.values[3].length === 0 && frame.values[5].length === 0 &&
           frame.values[4].length > 0 && frame.values[4].every(({outcome}) =>
             outcome.tag === 'Returned' || outcome.tag === 'Failed')) {
-        adjacent.push(frame);
+        (adjacent ??= []).push(frame);
       } else {
-        await flush();
+        if (adjacent) { await receive.settle(adjacent); adjacent = undefined; }
         await receive.frame(frame);
       }
     }
-    await flush();
+    if (adjacent) await receive.settle(adjacent);
   }
 }

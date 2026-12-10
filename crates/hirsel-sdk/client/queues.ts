@@ -48,7 +48,6 @@ interface Host {
 }
 
 const silent = () => {};
-const nothing: Settlement = {edits: {}, applied: silent};
 const unknown: {tag: 'LocallyUnknown'} = {tag: 'LocallyUnknown'};
 const refusal = (value: string): RetainedOutcome => ({tag: 'LocalRefusal', value});
 
@@ -127,7 +126,7 @@ export class Queues {
     try {
       const committed = await this.host.locked(async () => {
         queue.lease ??= await this.lease(queue);
-        const writes: Record<string, Stored> = {};
+        const writes: Record<string, Stored> = Object.create(null);
         for (const item of items) if (!item.withdrawn) writes[item.key] = item.record;
         return this.host.patch({}, writes);
       });
@@ -329,34 +328,34 @@ export class Queues {
     void queue.lease?.release();
   }
 
-  // The record edit that settles one intent with its Fate: a returned `Ok` deletes it, and
-  // every other outcome retains it with that outcome. `applied` runs after the write.
-  settle(key: string | undefined, outcome: Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): Settlement {
-    const item = this.byKey.get(key ?? '');
-    if (!item || item.record.retained || outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt') return nothing;
+  // Stage all outcomes in the same patch. Only commit the in-memory items after storage succeeds.
+  settle(edits: Record<string, Stored | null>, key: string | undefined, outcome: Outcome<Uint8Array> | RetainedOutcome,
+    deliveryVersion?: bigint): Item | undefined {
+    const item = key === undefined ? undefined : this.byKey.get(key);
+    if (!item || item.record.retained || outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt') return;
     const success = outcome.tag === 'Returned' && !this.returnedError(item, outcome.value);
-    const record = success ? null : {...item.record, retained: {outcome, ...(deliveryVersion !== undefined && {deliveryVersion})}};
-    return {edits: {[item.key]: record}, applied: () => {
-      if (record) {
-        item.record = record;
-        this.host.reduce({tag: 'IntentPhases', updates: [{intent: record.intent, phase: {tag: 'Retained', value: fateOutcome(record.retained)}}]});
-      }
-      item.local = undefined;
-      this.forget(item);
-    }};
+    edits[item.key] = success ? null : {...item.record, retained: {outcome, ...(deliveryVersion !== undefined && {deliveryVersion})}};
+    return item;
+  }
+  applySettlement(item: Item, edits: QueueEdits): void {
+    const record = edits[item.key];
+    if (record) {
+      item.record = record;
+      this.host.reduce({tag: 'IntentPhases', updates: [{intent: record.intent, phase: {tag: 'Retained', value: fateOutcome(record.retained!)}}]});
+    }
+    item.local = undefined;
+    this.forget(item);
   }
   private returnedError({call, record}: Item, bytes: Uint8Array): boolean {
     return call.failed ? call.failed(bytes) : this.host.returnedError?.(record.want, bytes) ?? false;
   }
   // Settles intents that hold no stream position, in one write, and publishes their Fates.
   async finish(ended: ReadonlyArray<readonly [Item, Outcome<Uint8Array> | RetainedOutcome, bigint?]>): Promise<void> {
-    const settled = ended.map(([item, outcome, version]) => ({item, outcome, version, settlement: this.settle(item.key, outcome, version)}))
-      .filter(({settlement}) => settlement !== nothing);
-    if (settled.length === 0) return;
-    const edits: QueueEdits = Object.assign({}, ...settled.map(({settlement}) => settlement.edits));
-    if (!await this.host.locked(() => this.host.patch({}, edits))) return;
-    for (const {item, outcome, version, settlement} of settled) {
-      settlement.applied();
+    const edits: Record<string, Stored | null> = Object.create(null);
+    const settled = ended.filter(([item, outcome, version]) => this.settle(edits, item.key, outcome, version));
+    if (settled.length === 0 || !await this.host.locked(() => this.host.patch({}, edits))) return;
+    for (const [item, outcome, version] of settled) {
+      this.applySettlement(item, edits);
       const fate: Fate = item.record.retained ? fateOf(item.record)
         : {intent: item.record.intent, outcome: outcome as Outcome<Uint8Array>, ...(version !== undefined && {deliveryVersion: version})};
       this.host.record({call: item.call, fate});
@@ -396,17 +395,17 @@ export class Queues {
   // One anonymous Caller replaced another: each waiting intent moves to the new Caller and
   // each dispatched, unsettled intent ends LocallyUnknown.
   move(caller: Caller): Settlement {
-    const edits: Record<string, Stored> = {}, ended: Settlement[] = [];
+    const edits: Record<string, Stored> = {}, ended: Item[] = [];
     for (const item of this.byIntent.values()) {
       if (item.record.retained || this.waiting(item) || !item.durable) edits[item.key] = {...item.record, caller};
       else {
-        const settlement = this.settle(item.key, unknown);
-        edits[item.key] = {...settlement.edits[item.key]!, caller};
-        ended.push(settlement);
+        this.settle(edits, item.key, unknown);
+        edits[item.key] = {...edits[item.key], caller};
+        ended.push(item);
       }
     }
     return {edits, applied: () => {
-      for (const {applied} of ended) applied();
+      for (const item of ended) this.applySettlement(item, edits);
       for (const [key, record] of Object.entries(edits)) {
         const item = this.byKey.get(key)!;
         item.record = item.record.retained ? {...item.record, caller} : record;

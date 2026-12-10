@@ -20,8 +20,8 @@ export function intentBytes(intent: bigint): Uint8Array {
   return bytes;
 }
 
-export function codecFate({intent, deliveryVersion, outcome, localRefusal}: Fate): CodecFate {
-  return {intent: intentBytes(intent), outcome: outcome.tag === 'LocallyUnknown' ? {tag: 'LocallyUnknown'}
+function codecFate({intent, deliveryVersion, outcome, localRefusal}: Fate, state: KernelState): CodecFate {
+  return {intent: state.pending.get(intent)?.intent ?? intentBytes(intent), outcome: outcome.tag === 'LocallyUnknown' ? {tag: 'LocallyUnknown'}
     : deliveryVersion !== undefined ? {tag: 'Runner', values: [outcome, deliveryVersion]}
     : {tag: 'LocalRefusal', value: localRefusal ?? outcome.tag}};
 }
@@ -37,7 +37,7 @@ interface Session {
   run(event: Event): Promise<void>;
   reduce(event: KernelEvent): Transition;
   inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined;
-  storedAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>): Completion[];
+  collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void;
   complete(done: readonly Completion[]): Promise<void>;
   outcomes(rows: readonly Done[], version: bigint): Promise<void>;
   finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>;
@@ -65,7 +65,7 @@ export class PublicationDriver {
 
   emit(unit: Publication, frame?: Frame, groups: Extract<CodecPublication, {tag: 'Batch'}>['value']['groups'] = [],
     owed?: RecoveryIdentity[]): void {
-    const fates = unit.tag === 'Room' || unit.tag === 'Latest' ? [] : unit.fates.map(codecFate);
+    const fates = unit.tag === 'Room' || unit.tag === 'Latest' ? [] : unit.fates.map(fate => codecFate(fate, this.session.state()));
     const version = (at?: bigint): Option<bigint> => at === undefined ? {tag: 'None'} : {tag: 'Some', value: at};
     let encoded: CodecPublication;
     switch (unit.tag) {
@@ -143,26 +143,29 @@ export class PublicationDriver {
     }
     // One driver write can settle several units. Each owns its frame's version
     // before the write and is published in receive order after it completes.
-    const byFrame: Completion[][] = [], seen = new Set<Lane>();
+    const complete: Completion[] = [], ends: number[] = [], seen = new Set<Lane>();
     let prior = phase.version;
     for (const frame of frames) {
       const [version, , , , rows] = frame.values;
       if (!frameFits(this.session.state(), frame)) {
-        await this.receiveAdjacent(frames.slice(0, byFrame.length), epoch);
+        await this.receiveAdjacent(frames.slice(0, ends.length), epoch);
         await this.capacity(frame, epoch);
         return;
       }
-      if (version < prior || !this.session.inspectOutcomes(rows, [])) {
+      try {
+        if (version < prior) throw new RangeError('decreasing delivery version');
+        this.session.collectAnswers(rows, version, seen, complete);
+      } catch {
         // These were separate frames. The valid predecessors still have to publish.
-        await this.receiveAdjacent(frames.slice(0, byFrame.length), epoch);
+        await this.receiveAdjacent(frames.slice(0, ends.length), epoch);
         await this.session.incompatible(1008, epoch);
         return;
       }
       prior = version;
-      byFrame.push(this.session.storedAnswers(rows, version, seen));
+      ends.push(complete.length);
     }
     this.deliveries = [];
-    await this.session.complete(byFrame.flat());
+    await this.session.complete(complete);
     const deliveries = this.takeDeliveries();
     if (!current(this.session.phase(), {epoch})) return;
     let cursor = 0;
@@ -170,7 +173,8 @@ export class PublicationDriver {
       const version = frame.values[0];
       await this.session.run({tag: 'PublishedVersion', epoch, version});
       this.version = version;
-      const own = deliveries.slice(cursor, cursor += byFrame[index].length);
+      const own = frames.length === 1 ? deliveries : deliveries.slice(cursor, ends[index]);
+      cursor = ends[index];
       this.publishBatch(version, [], [], own, frame);
     }
     this.subscriptions.flushRooms();

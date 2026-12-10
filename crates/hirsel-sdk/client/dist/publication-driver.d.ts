@@ -3,7 +3,7 @@ import { type KernelEvent, type KernelState, type Transition } from './kernel.js
 import type { Completion, Lane, Waiter } from './lanes.js';
 import type { Outcome } from './outcome.js';
 import type { Done, Frame, LocalDone } from './protocol/frame.js';
-import type { Fate as CodecFate, Publication as CodecPublication, RecoveryIdentity } from './protocol/step.js';
+import type { Publication as CodecPublication, RecoveryIdentity } from './protocol/step.js';
 import type { Fate, Publication } from './publication.js';
 import { type Event, type Phase } from './state.js';
 import type { Subscriptions } from './subscriptions.js';
@@ -11,7 +11,6 @@ type Update = Extract<Frame, {
     tag: 'Batch' | 'Reset' | 'Live' | 'Ended' | 'SendCredit' | 'LatestPosition';
 }>;
 export declare function intentBytes(intent: bigint): Uint8Array;
-export declare function codecFate({ intent, deliveryVersion, outcome, localRefusal }: Fate): CodecFate;
 interface Delivery {
     readonly fate: Fate;
     readonly call?: Waiter;
@@ -23,7 +22,7 @@ interface Session {
     run(event: Event): Promise<void>;
     reduce(event: KernelEvent): Transition;
     inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined;
-    storedAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>): Completion[];
+    collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void;
     complete(done: readonly Completion[]): Promise<void>;
     outcomes(rows: readonly Done[], version: bigint): Promise<void>;
     finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>;

@@ -34,7 +34,7 @@ import { Inbox } from './inbox.js';
 /**
  * @import {Binding, Completion, FindBinding, Lane, Leased, QueuedCall} from './lanes.js'
  */
-import { HttpWaiters, owedRecoveries, storedAnswers, inspectOutcomes, KeyedTime } from './lanes.js';
+import { LeasedStreams, PendingLanes, owedRecoveries, collectAnswers, inspectOutcomes, KeyedTime } from './lanes.js';
 /**
  * @import {Item} from './queues.js'
  */
@@ -98,11 +98,8 @@ export class Session {
      * @type {Map<number, Lane>}
      */
     (new Map()));
-    streams = (/**
-     * @type {Map<string, Lane>}
-     */
-    (new Map()));
-    httpPending = new HttpWaiters();
+    streams = new LeasedStreams();
+    pendingLanes = new PendingLanes();
     nextLane = 0;
     /**
      * @type {KernelState}
@@ -253,7 +250,7 @@ export class Session {
         this.generation = state.generation;
         this.installationId = state.installation;
         this.discardedStorage = options.storage.discarded;
-        this.recovery = new RecoveryDriver(options.storage, { installation: state.installation, generation: state.generation });
+        this.recovery = new RecoveryDriver(options.storage, { installation: state.installation, generation: state.generation }, () => this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' }));
         this.caller = state.caller;
         for (const [stream, lease, binding] of leased)
             this.addLeased(stream, state.streams[stream], lease, binding);
@@ -277,7 +274,7 @@ export class Session {
             run: event => this.run(event),
             reduce: input => this.reduce(input),
             inspectOutcomes: (done, local) => inspectOutcomes(this.streams, this.local, done, local),
-            storedAnswers: (rows, version, seen) => storedAnswers(this.streams, rows, version, seen),
+            collectAnswers: (rows, version, seen, out) => collectAnswers(this.streams, rows, version, seen, out, true),
             complete: done => this.completeCalls(done),
             outcomes: (rows, version) => this.outcomes(rows, version),
             finishLocal: (id, outcome, version) => this.finishLocal(id, outcome, version),
@@ -305,7 +302,7 @@ export class Session {
         const lane = { id: this.nextLane++, stream, record, lease, binding };
         this.lanes.set(lane.id, lane);
         this.streams.set(stream, lane);
-        this.httpPending.add(lane);
+        this.pendingLanes.add(lane);
         this.watchLease(lane, lease);
         return lane;
     }
@@ -459,6 +456,11 @@ export class Session {
      * @returns {Promise<void>}
      */
     run(event) {
+        if (event.tag === 'CallFinished' || event.tag === 'RetryElapsed') {
+            const lane = this.lanes.get(event.lane);
+            if (lane?.record.pending)
+                this.pendingLanes.candidates.add(lane);
+        }
         return this.apply({ tag: 'Phase', event });
     }
     /**
@@ -488,11 +490,8 @@ export class Session {
      * @param {QueueEdits} [queue]
      * @returns {Promise<boolean>}
      */
-    async patchStorage(patch, queue = {}) {
-        const committed = await this.recovery.patch(patch, queue);
-        if (!committed)
-            await this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' });
-        return committed;
+    patchStorage(patch, queue) {
+        return this.recovery.patch(patch, queue);
     }
     /**
      * @param {bigint} operation

@@ -2,7 +2,8 @@ import {copyWant} from './bindings.js';
 import {admitImage, matchesRecords, matchesScope, RECOVERY_VERSION, type Installation, type InstallationScope,
   type ImageIndex, type Lease, type QueueEdits, type Storage, type StreamEdits} from './persistence.js';
 
-interface LockCell { held: boolean; queue: Array<() => void> }
+const released = Promise.resolve();
+interface LockCell { queue?: Array<() => void> }
 
 class MemoryLease implements Lease {
   private end?: () => void;
@@ -10,18 +11,16 @@ class MemoryLease implements Lease {
   private released = false;
   constructor(private readonly locks: Map<string, LockCell>, private readonly name: string, private readonly cell: LockCell) {}
   get lost(): Promise<void> {
-    return this.loss ??= this.released ? Promise.resolve() : new Promise(resolve => { this.end = resolve; });
+    return this.loss ??= this.released ? released : new Promise(resolve => { this.end = resolve; });
   }
-  async release(): Promise<void> {
-    if (this.released) return;
+  release(): Promise<void> {
+    if (this.released) return released;
     this.released = true;
     this.end?.();
-    const next = this.cell.queue.shift();
+    const next = this.cell.queue?.shift();
     if (next) next();
-    else {
-      this.cell.held = false;
-      this.locks.delete(this.name);
-    }
+    else this.locks.delete(this.name);
+    return released;
   }
 }
 
@@ -33,15 +32,14 @@ export class MemoryStorage implements Storage {
   private index: ImageIndex = {seq: 0, entries: {}};
 
   async lock(name: string, wait: boolean): Promise<Lease | null> {
-    const existing = this.locks.get(name);
-    const cell = existing ?? {held: false, queue: []};
-    if (!existing) this.locks.set(name, cell);
-    if (!cell.held) {
-      cell.held = true;
-      return new MemoryLease(this.locks, name, cell);
+    const cell = this.locks.get(name);
+    if (!cell) {
+      const owned: LockCell = {};
+      this.locks.set(name, owned);
+      return new MemoryLease(this.locks, name, owned);
     }
     if (!wait) return null;
-    return new Promise(resolve => cell.queue.push(() => resolve(new MemoryLease(this.locks, name, cell))));
+    return new Promise(resolve => (cell.queue ??= []).push(() => resolve(new MemoryLease(this.locks, name, cell))));
   }
 
   async read(): Promise<Installation | null> {
@@ -65,7 +63,9 @@ export class MemoryStorage implements Storage {
     }
     for (const name of Object.keys(streams)) {
       const record = streams[name];
-      state.streams[name] = {...record, ...(record.pending && {pending: {...record.pending}})};
+      const owned = {...record};
+      if (record.pending) owned.pending = {...record.pending};
+      state.streams[name] = owned;
     }
     for (let i = 0; i < keys.length; i++) {
       const row = writes[i];

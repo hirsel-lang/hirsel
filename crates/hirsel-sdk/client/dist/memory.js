@@ -3,8 +3,9 @@ import { copyWant } from './bindings.js';
  * @import {Installation, InstallationScope, ImageIndex, Lease, QueueEdits, Storage, StreamEdits} from './persistence.js'
  */
 import { admitImage, matchesRecords, matchesScope, RECOVERY_VERSION } from './persistence.js';
+const released = Promise.resolve();
 /**
- * @typedef {{ held: boolean; queue: Array<() => void> }} LockCell
+ * @typedef {{ queue?: Array<() => void> }} LockCell
  */
 /**
  * @implements {Lease}
@@ -36,23 +37,22 @@ class MemoryLease {
      * @returns {Promise<void>}
      */
     get lost() {
-        return this.loss ??= this.released ? Promise.resolve() : new Promise(resolve => { this.end = resolve; });
+        return this.loss ??= this.released ? released : new Promise(resolve => { this.end = resolve; });
     }
     /**
      * @returns {Promise<void>}
      */
-    async release() {
+    release() {
         if (this.released)
-            return;
+            return released;
         this.released = true;
         this.end?.();
-        const next = this.cell.queue.shift();
+        const next = this.cell.queue?.shift();
         if (next)
             next();
-        else {
-            this.cell.held = false;
+        else
             this.locks.delete(this.name);
-        }
+        return released;
     }
 }
 /**
@@ -82,17 +82,18 @@ export class MemoryStorage {
      * @returns {Promise<Lease | null>}
      */
     async lock(name, wait) {
-        const existing = this.locks.get(name);
-        const cell = existing ?? { held: false, queue: [] };
-        if (!existing)
-            this.locks.set(name, cell);
-        if (!cell.held) {
-            cell.held = true;
-            return new MemoryLease(this.locks, name, cell);
+        const cell = this.locks.get(name);
+        if (!cell) {
+            /**
+             * @type {LockCell}
+             */
+            const owned = {};
+            this.locks.set(name, owned);
+            return new MemoryLease(this.locks, name, owned);
         }
         if (!wait)
             return null;
-        return new Promise(resolve => cell.queue.push(() => resolve(new MemoryLease(this.locks, name, cell))));
+        return new Promise(resolve => (cell.queue ??= []).push(() => resolve(new MemoryLease(this.locks, name, cell))));
     }
     /**
      * @returns {Promise<Installation | null>}
@@ -132,7 +133,10 @@ export class MemoryStorage {
         }
         for (const name of Object.keys(streams)) {
             const record = streams[name];
-            state.streams[name] = { ...record, ...(record.pending && { pending: { ...record.pending } }) };
+            const owned = { ...record };
+            if (record.pending)
+                owned.pending = { ...record.pending };
+            state.streams[name] = owned;
         }
         for (let i = 0; i < keys.length; i++) {
             const row = writes[i];

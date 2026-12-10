@@ -10,7 +10,7 @@ export { Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused } fr
 import { afterTurn, listenForBrowserWake, openBrowserSocket } from './browser.js';
 import { copyWant, indexWants } from './bindings.js';
 /**
- * @import {Caller, HttpRequest, Installation, Lease, QueueEdits, StreamId, StreamRecord} from './persistence.js'
+ * @import {Caller, HttpRequest, Installation, Lease, QueueEdits, Stored, StreamId, StreamRecord} from './persistence.js'
  */
 import { applyQueue, claimStream, leaseIdleStream, leaseStreams, sameCaller, emptyStream, fresh, hex, maxU64, randomGeneration, streamHex, replaceStream, RECOVERY_VERSION, u64, validCaller, validHttpRequest } from './persistence.js';
 export { CorruptState, RECOVERY_VERSION, intact, validCaller, validHttpRequest } from './persistence.js';
@@ -72,7 +72,7 @@ function base64url(bytes) {
 /**
  * @import {Binding, Completion, Lane, QueuedCall, Waiter} from './lanes.js'
  */
-import { buildCallFrame, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, rejectLaneCall, settledRecord, storedAnswers, takeCalls, takeRecovery, TypedCall } from './lanes.js';
+import { buildCallFrame, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, rejectLaneCall, settledRecord, collectAnswers, takeCalls, takeRecovery, TypedCall } from './lanes.js';
 import { Session } from './session.js';
 /**
  * @import {HttpAttempt, HttpReply} from './delivery.js'
@@ -502,7 +502,7 @@ export class Client extends Session {
                             this.finish(lane, { tag: 'LocallyUnknown' });
                     for (const lane of rest)
                         await this.dropLane(lane);
-                    this.httpPending.replace(first, record);
+                    this.pendingLanes.replace(first, record);
                 }
                 else {
                     for (const lane of lanes)
@@ -513,7 +513,7 @@ export class Client extends Session {
                     await this.writeStorage(state);
                     bound.applied();
                     for (const lane of lanes)
-                        this.httpPending.replace(lane, state.streams[lane.stream]);
+                        this.pendingLanes.replace(lane, state.streams[lane.stream]);
                 }
                 this.caller = caller;
             });
@@ -618,6 +618,8 @@ export class Client extends Session {
      */
     async startSession(epoch) {
         for (const lane of [...this.lanes.values()]) {
+            if (lane.record.pending)
+                this.pendingLanes.candidates.add(lane);
             // A recovered call whose entry the loaded bindings no longer name has no known kind, so
             // neither its re-send nor its position can be decided: report it unknown and retire its stream.
             const pending = lane.record.pending;
@@ -774,11 +776,17 @@ export class Client extends Session {
         const pending = lane.record.pending, stored = this.queues.item(call);
         if (!owed && pending && !pending.inflight && pending.untouched) {
             // The Place has not admitted this position, so a stored intent ends here with the refusal.
-            const settled = this.queues.settle(pending.queue, { tag: 'LocalRefusal', value: 'Deadline' });
-            await this.edit(lane, record => { delete record.pending; }, locked, settled.edits);
+            /**
+             * @type {Record<string, Stored | null>}
+             */
+            const edits = Object.create(null);
+            const settled = this.queues.settle(edits, pending.queue, { tag: 'LocalRefusal', value: 'Deadline' });
+            if (!await this.edit(lane, record => { delete record.pending; }, locked, edits))
+                return;
             if (lane.call !== call)
                 return;
-            settled.applied();
+            if (settled)
+                this.queues.applySettlement(settled, edits);
             lane.call = undefined;
             lane.binding = undefined;
             await this.run({ tag: 'CallFinished', epoch: this.phase.epoch, lane: lane.id });
@@ -801,8 +809,15 @@ export class Client extends Session {
         else
             this.queues.unwait(item);
     }
-    waiting = () => [...this.queues.heads(), ...this.calls];
-    callDemand = () => callDemand(this.lanes.values(), this.local.values(), this.waiting());
+    /**
+     * @returns {QueuedCall[]}
+     */
+    waiting() {
+        const waiting = this.queues.heads();
+        this.calls.appendTo(waiting);
+        return waiting;
+    }
+    callDemand = () => callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), this.waiting());
     /**
      * @param {bigint} wireEpoch
      * @param {number} head
@@ -853,7 +868,7 @@ export class Client extends Session {
                 this.publications.record({ fate: { intent: call.intent, outcome: gone }, call });
             }
             else if (call.http) {
-                const recovered = this.httpPending.find(call.want, call.http);
+                const recovered = this.pendingLanes.find(call.want, call.http);
                 if (!recovered)
                     continue;
                 this.calls.delete(call);
@@ -871,7 +886,8 @@ export class Client extends Session {
         }
         if (!current(this.phase, { epoch }) || this.phase.tag !== 'Ready')
             return;
-        const { ready, count, bytes } = takeRecovery(this.lanes.values(), window, this.phase);
+        const { ready, count, bytes } = takeRecovery(this.pendingLanes.candidates.size > 1
+            ? this.lanes.values() : this.pendingLanes.candidates, window, this.phase);
         const { stored: take, local } = takeCalls(this.waiting(), window, count, bytes);
         // The one send of an unrecovered intent is recorded before it leaves.
         if (local.some(call => call.queue) && !await this.installationLock(() => this.queues.sending(local)))
@@ -988,7 +1004,7 @@ export class Client extends Session {
                 lane.call = call;
                 lane.binding = call.binding;
                 this.queues.bound(call, lane);
-                this.httpPending.replace(lane, (state?.streams ?? edits)[lane.stream]);
+                this.pendingLanes.replace(lane, (state?.streams ?? edits)[lane.stream]);
             }
             this.reduce({ tag: 'IntentPhases', updates: used.map(({ record: { pending } }) => ({ intent: (/**
                      * @type {import("./persistence.js").Pending}
@@ -1086,7 +1102,7 @@ export class Client extends Session {
              * @type {StreamId}
              */
             (record.id));
-            this.httpPending.replace(lane, record);
+            this.pendingLanes.replace(lane, record);
             updates.push({ intent: pending.intent, phase: { tag: 'Sent', value: pending.p } });
             const delivery = pending.http ? (/**
              * @type {const}
@@ -1103,6 +1119,7 @@ export class Client extends Session {
                 await send;
             if (!current(this.phase, { epoch }))
                 continue;
+            this.pendingLanes.candidates.delete(lane);
             if (pending.http)
                 this.startHttp(lane, pending.http, id, pending.p, (/**
                  * @type {Caller}
@@ -1201,7 +1218,7 @@ export class Client extends Session {
             fn(record);
             if (!await this.patchStorage({ [lane.stream]: record }, queue))
                 return false;
-            this.httpPending.replace(lane, record);
+            this.pendingLanes.replace(lane, record);
             return true;
         };
         return locked ? write() : this.installationLock(write);
@@ -1267,7 +1284,7 @@ export class Client extends Session {
             if (!await this.patchStorage(edits))
                 return;
             for (const lane of lost)
-                this.httpPending.replace(lane, edits[lane.stream]);
+                this.pendingLanes.replace(lane, edits[lane.stream]);
             for (const lane of granted)
                 this.finish(lane, { tag: 'LocallyUnknown' });
         });
@@ -1291,7 +1308,7 @@ export class Client extends Session {
                 pending: { ...pending, p: 0n, inflight: false, remintsLeft: 0 },
             };
             await this.moveStream(lane, state, streamHex(id), record);
-            this.httpPending.replace(lane, record);
+            this.pendingLanes.replace(lane, record);
             await this.run({ tag: 'CallFinished', epoch: this.phase.epoch, lane: lane.id });
         });
     }
@@ -1394,17 +1411,28 @@ export class Client extends Session {
              */
             const edits = {};
             // The stream advance and the intent's deletion or retention are one write.
-            const settled = done.map(completion => {
-                edits[completion.lane.stream] = settledRecord(completion);
-                return this.queues.settle(completion.lane.record.pending?.queue, completion.outcome, completion.deliveryVersion);
-            });
-            if (!await this.patchStorage(edits, Object.assign({}, ...settled.map(({ edits }) => edits))))
+            /**
+             * @type {Record<string, Stored | null>}
+             */
+            const queue = Object.create(null);
+            /**
+             * @type {Item[]}
+             */
+            const settled = [];
+            for (const completion of done) {
+                const { lane, outcome, deliveryVersion } = completion;
+                edits[lane.stream] = settledRecord(completion);
+                const item = this.queues.settle(queue, lane.record.pending?.queue, outcome, deliveryVersion);
+                if (item)
+                    settled.push(item);
+            }
+            if (!await this.patchStorage(edits, queue))
                 return;
-            for (const { applied } of settled)
-                applied();
+            for (const item of settled)
+                this.queues.applySettlement(item, queue);
             for (const { lane, outcome, deliveryVersion } of done) {
                 const intent = lane.record.pending?.intent;
-                this.httpPending.replace(lane, edits[lane.stream]);
+                this.pendingLanes.replace(lane, edits[lane.stream]);
                 this.finish(lane, outcome, deliveryVersion, intent);
                 if (lane.record.retired)
                     await this.dropLane(lane);
@@ -1432,7 +1460,12 @@ export class Client extends Session {
      * @returns {Promise<void>}
      */
     async outcomes(rows, deliveryVersion) {
-        await this.completeCalls(storedAnswers(this.streams, rows, deliveryVersion));
+        /**
+         * @type {Completion[]}
+         */
+        const complete = [];
+        collectAnswers(this.streams, rows, deliveryVersion, new Set(), complete, false);
+        await this.completeCalls(complete);
         for (const row of rows) {
             const lane = owner(this.streams, row);
             if (!lane)
@@ -1515,14 +1548,19 @@ export class Client extends Session {
      * @returns {Promise<void>}
      */
     async retire(lane, outcome) {
-        const settled = this.queues.settle(lane.record.pending?.queue, { tag: outcome });
+        /**
+         * @type {Record<string, Stored | null>}
+         */
+        const edits = Object.create(null);
+        const settled = this.queues.settle(edits, lane.record.pending?.queue, { tag: outcome });
         if (!await this.edit(lane, record => {
             record.retired = true;
             if (record.pending)
                 record.pending = { ...record.pending, inflight: false, untouched: false };
-        }, false, settled.edits))
+        }, false, edits))
             return;
-        settled.applied();
+        if (settled)
+            this.queues.applySettlement(settled, edits);
         this.finish(lane, { tag: outcome });
         await this.dropLane(lane);
     }
@@ -1533,7 +1571,7 @@ export class Client extends Session {
     async dropLane(lane) {
         this.lanes.delete(lane.id);
         this.streams.delete(lane.stream);
-        this.httpPending.remove(lane);
+        this.pendingLanes.remove(lane);
         this.queues.dropped(lane);
         if (lane.retry !== undefined)
             this.clock.clear(lane.retry);
@@ -1556,7 +1594,7 @@ export class Client extends Session {
             if (lane?.record.pending && outcome === 'RequestMismatch') {
                 this.finish(lane, { tag: 'Refused', value: { tag: 'RequestMismatch' } }, deliveryVersion);
                 const { pending, ...record } = lane.record;
-                this.httpPending.replace(lane, record);
+                this.pendingLanes.replace(lane, record);
             }
             await this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' });
         });

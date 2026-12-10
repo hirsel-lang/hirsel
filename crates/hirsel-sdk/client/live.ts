@@ -5,7 +5,7 @@ export type {EntryKind, EventTransport, Identity, Options, State, Transport} fro
 import {afterTurn, listenForBrowserWake, openBrowserSocket, type Socket} from './browser.js';
 import {copyWant, indexWants} from './bindings.js';
 import {applyQueue, claimStream, leaseIdleStream, leaseStreams, sameCaller, emptyStream, fresh, hex, maxU64, randomGeneration, streamHex,
-  replaceStream, RECOVERY_VERSION, u64, validCaller, validHttpRequest, type Caller, type HttpRequest, type Installation, type Lease, type QueueEdits, type StreamId, type StreamRecord} from './persistence.js';
+  replaceStream, RECOVERY_VERSION, u64, validCaller, validHttpRequest, type Caller, type HttpRequest, type Installation, type Lease, type QueueEdits, type Stored, type StreamId, type StreamRecord} from './persistence.js';
 export {CorruptState, RECOVERY_VERSION, intact, validCaller, validHttpRequest} from './persistence.js';
 export type {Clock, Socket} from './browser.js';
 export type {Caller, HttpRequest, Installation, Lease, Pending, QueueEdits, RetainedOutcome, Storage, Stored, StreamId, StreamRecord} from './persistence.js';
@@ -46,7 +46,7 @@ export type {Done, Entry, Fault, Frame, Group, Part, Refusal, Room, RoomUpdate, 
 export type {Option, Codec} from './protocol/codec.js';
 export type {Outcome, SubscriptionEnd} from './outcome.js';
 import {buildCallFrame, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation,
-  recoverLanes, rejectLaneCall, settledRecord, storedAnswers, takeCalls, takeRecovery, TypedCall, type Binding, type Completion, type Lane, type QueuedCall, type Waiter} from './lanes.js';
+  recoverLanes, rejectLaneCall, settledRecord, collectAnswers, takeCalls, takeRecovery, TypedCall, type Binding, type Completion, type Lane, type QueuedCall, type Waiter} from './lanes.js';
 import {Session} from './session.js';
 import {credentialUsable, httpVerdict, recordHttpRefusal, sendHttp, type HttpAttempt, type HttpReply} from './delivery.js';
 export type {HttpReply} from './delivery.js';
@@ -310,7 +310,7 @@ export class Client extends Session implements EventTransport {
           // Publish the committed stream even if the transport went away during the write.
           for (const lane of lanes) if (lane.record.pending) this.finish(lane, {tag: 'LocallyUnknown'});
           for (const lane of rest) await this.dropLane(lane);
-          this.httpPending.replace(first, record);
+          this.pendingLanes.replace(first, record);
         } else {
           for (const lane of lanes) state.streams[lane.stream] = {...lane.record, caller};
           const bound = this.queues.bind(caller);
@@ -318,7 +318,7 @@ export class Client extends Session implements EventTransport {
           this.caller = caller;
           await this.writeStorage(state);
           bound.applied();
-          for (const lane of lanes) this.httpPending.replace(lane, state.streams[lane.stream]);
+          for (const lane of lanes) this.pendingLanes.replace(lane, state.streams[lane.stream]);
         }
         this.caller = caller;
       });
@@ -386,6 +386,7 @@ export class Client extends Session implements EventTransport {
 
   private async startSession(epoch: number): Promise<void> {
     for (const lane of [...this.lanes.values()]) {
+      if (lane.record.pending) this.pendingLanes.candidates.add(lane);
       // A recovered call whose entry the loaded bindings no longer name has no known kind, so
       // neither its re-send nor its position can be decided: report it unknown and retire its stream.
       const pending = lane.record.pending;
@@ -475,10 +476,11 @@ export class Client extends Session implements EventTransport {
     const pending = lane.record.pending, stored = this.queues.item(call);
     if (!owed && pending && !pending.inflight && pending.untouched) {
       // The Place has not admitted this position, so a stored intent ends here with the refusal.
-      const settled = this.queues.settle(pending.queue, {tag: 'LocalRefusal', value: 'Deadline'});
-      await this.edit(lane, record => { delete record.pending; }, locked, settled.edits);
+      const edits: Record<string, Stored | null> = Object.create(null);
+      const settled = this.queues.settle(edits, pending.queue, {tag: 'LocalRefusal', value: 'Deadline'});
+      if (!await this.edit(lane, record => { delete record.pending; }, locked, edits)) return;
       if (lane.call !== call) return;
-      settled.applied();
+      if (settled) this.queues.applySettlement(settled, edits);
       lane.call = undefined;
       lane.binding = undefined;
       await this.run({tag: 'CallFinished', epoch: this.phase.epoch, lane: lane.id});
@@ -492,8 +494,12 @@ export class Client extends Session implements EventTransport {
   protected async expire(item: Item): Promise<void> {
     if (item.lane) await this.drop(item.call, {}); else this.queues.unwait(item);
   }
-  private waiting = () => [...this.queues.heads(), ...this.calls];
-  private callDemand = () => callDemand(this.lanes.values(), this.local.values(), this.waiting());
+  private waiting(): QueuedCall[] {
+    const waiting = this.queues.heads();
+    this.calls.appendTo(waiting);
+    return waiting;
+  }
+  private callDemand = () => callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), this.waiting());
   private async refuseWindow(wireEpoch: bigint, head: number, max: number): Promise<void> {
     if (wireEpoch !== this.window?.epoch || this.callDemand().head_bytes !== head) return;
     this.window.refused();
@@ -522,7 +528,7 @@ export class Client extends Session implements EventTransport {
         this.calls.delete(call);
         this.publications.record({fate: {intent: call.intent, outcome: gone}, call});
       } else if (call.http) {
-        const recovered = this.httpPending.find(call.want, call.http);
+        const recovered = this.pendingLanes.find(call.want, call.http);
         if (!recovered) continue;
         this.calls.delete(call);
         if (recovered.call) this.publications.reject(call, new ClientError('AlreadySending'));
@@ -536,7 +542,8 @@ export class Client extends Session implements EventTransport {
       if (lane.call?.deadlineAt !== undefined && expired(lane.call, this.clock.now())) await this.drop(lane.call, {});
     }
     if (!current(this.phase, {epoch}) || this.phase.tag !== 'Ready') return;
-    const {ready, count, bytes} = takeRecovery(this.lanes.values(), window, this.phase);
+    const {ready, count, bytes} = takeRecovery(this.pendingLanes.candidates.size > 1
+      ? this.lanes.values() : this.pendingLanes.candidates, window, this.phase);
     const {stored: take, local} = takeCalls(this.waiting(), window, count, bytes);
     // The one send of an unrecovered intent is recorded before it leaves.
     if (local.some(call => call.queue) && !await this.installationLock(() => this.queues.sending(local))) return;
@@ -605,7 +612,7 @@ export class Client extends Session implements EventTransport {
         lane.call = call;
         lane.binding = call.binding;
         this.queues.bound(call, lane);
-        this.httpPending.replace(lane, (state?.streams ?? edits)[lane.stream]);
+        this.pendingLanes.replace(lane, (state?.streams ?? edits)[lane.stream]);
       }
       this.reduce({tag: 'IntentPhases', updates: used.map(({record: {pending}}) =>
         ({intent: pending!.intent, phase: {tag: 'Persisted', value: pending!.p}}))});
@@ -649,7 +656,7 @@ export class Client extends Session implements EventTransport {
     const updates: Array<{intent: bigint; phase: IntentPhase}> = [];
     for (const lane of prepared) {
       const record = edits[lane.stream], pending = record.pending!, id = record.id!;
-      this.httpPending.replace(lane, record);
+      this.pendingLanes.replace(lane, record);
       updates.push({intent: pending.intent, phase: {tag: 'Sent', value: pending.p}});
       const delivery = pending.http ? {tag: 'Http', p: pending.p} as const : {tag: 'WebSocket'} as const;
       // Each send carries its own call's remaining time, so the place refuses or abandons it alone.
@@ -658,6 +665,7 @@ export class Client extends Session implements EventTransport {
       const send = this.advance({tag: 'Phase', event: {tag: 'SendCall', epoch, lane: lane.id, delivery}});
       if (send) await send;
       if (!current(this.phase, {epoch})) continue;
+      this.pendingLanes.candidates.delete(lane);
       if (pending.http) this.startHttp(lane, pending.http, id, pending.p, record.caller!, epoch);
       else calls.push({stream: id, p: pending.p, slot: pending.slot,
         deadline_ms: Math.max(1, Math.min(wire, left)), arg: pending.args, trace: {tag: 'None'}});
@@ -707,7 +715,7 @@ export class Client extends Session implements EventTransport {
       const record = {...lane.record};
       fn(record);
       if (!await this.patchStorage({[lane.stream]: record}, queue)) return false;
-      this.httpPending.replace(lane, record);
+      this.pendingLanes.replace(lane, record);
       return true;
     };
     return locked ? write() : this.installationLock(write);
@@ -741,7 +749,7 @@ export class Client extends Session implements EventTransport {
         edits[lane.stream] = record;
       }
       if (!await this.patchStorage(edits)) return;
-      for (const lane of lost) this.httpPending.replace(lane, edits[lane.stream]);
+      for (const lane of lost) this.pendingLanes.replace(lane, edits[lane.stream]);
       for (const lane of granted) this.finish(lane, {tag: 'LocallyUnknown'});
     });
   }
@@ -755,7 +763,7 @@ export class Client extends Session implements EventTransport {
         pending: {...pending, p: 0n, inflight: false, remintsLeft: 0},
       };
       await this.moveStream(lane, state, streamHex(id), record);
-      this.httpPending.replace(lane, record);
+      this.pendingLanes.replace(lane, record);
       await this.run({tag: 'CallFinished', epoch: this.phase.epoch, lane: lane.id});
     });
   }
@@ -808,15 +816,19 @@ export class Client extends Session implements EventTransport {
     if (done.length === 0) return;
     await this.installationLock(async () => {
       // The stream advance and the intent's deletion or retention are one write.
-      const edits: Record<string, StreamRecord> = {}, settled = done.map(completion => {
-        edits[completion.lane.stream] = settledRecord(completion);
-        return this.queues.settle(completion.lane.record.pending?.queue, completion.outcome, completion.deliveryVersion);
-      });
-      if (!await this.patchStorage(edits, Object.assign({}, ...settled.map(({edits}) => edits)))) return;
-      for (const {applied} of settled) applied();
+      const edits: Record<string, StreamRecord> = {}, queue: Record<string, Stored | null> = Object.create(null);
+      const settled: Item[] = [];
+      for (const completion of done) {
+        const {lane, outcome, deliveryVersion} = completion;
+        edits[lane.stream] = settledRecord(completion);
+        const item = this.queues.settle(queue, lane.record.pending?.queue, outcome, deliveryVersion);
+        if (item) settled.push(item);
+      }
+      if (!await this.patchStorage(edits, queue)) return;
+      for (const item of settled) this.queues.applySettlement(item, queue);
       for (const {lane, outcome, deliveryVersion} of done) {
         const intent = lane.record.pending?.intent;
-        this.httpPending.replace(lane, edits[lane.stream]);
+        this.pendingLanes.replace(lane, edits[lane.stream]);
         this.finish(lane, outcome, deliveryVersion, intent);
         if (lane.record.retired) await this.dropLane(lane);
       }
@@ -827,7 +839,9 @@ export class Client extends Session implements EventTransport {
     else await this.retire(lane, 'LocallyUnknown');
   }
   protected async outcomes(rows: readonly Done[], deliveryVersion: bigint): Promise<void> {
-    await this.completeCalls(storedAnswers(this.streams, rows, deliveryVersion));
+    const complete: Completion[] = [];
+    collectAnswers(this.streams, rows, deliveryVersion, new Set(), complete, false);
+    await this.completeCalls(complete);
     for (const row of rows) {
       const lane = owner(this.streams, row);
       if (!lane) continue;
@@ -873,19 +887,20 @@ export class Client extends Session implements EventTransport {
   }
   // A stream whose history is gone ends its own call and lane; the client and other lanes go on.
   private async retire(lane: Lane, outcome: 'LocallyUnknown'): Promise<void> {
-    const settled = this.queues.settle(lane.record.pending?.queue, {tag: outcome});
+    const edits: Record<string, Stored | null> = Object.create(null);
+    const settled = this.queues.settle(edits, lane.record.pending?.queue, {tag: outcome});
     if (!await this.edit(lane, record => {
       record.retired = true;
       if (record.pending) record.pending = {...record.pending, inflight: false, untouched: false};
-    }, false, settled.edits)) return;
-    settled.applied();
+    }, false, edits)) return;
+    if (settled) this.queues.applySettlement(settled, edits);
     this.finish(lane, {tag: outcome});
     await this.dropLane(lane);
   }
   private async dropLane(lane: Lane): Promise<void> {
     this.lanes.delete(lane.id);
     this.streams.delete(lane.stream);
-    this.httpPending.remove(lane);
+    this.pendingLanes.remove(lane);
     this.queues.dropped(lane);
     if (lane.retry !== undefined) this.clock.clear(lane.retry);
     lane.abort?.abort();
@@ -900,7 +915,7 @@ export class Client extends Session implements EventTransport {
       if (lane?.record.pending && outcome === 'RequestMismatch') {
         this.finish(lane, {tag: 'Refused', value: {tag: 'RequestMismatch'}}, deliveryVersion);
         const {pending, ...record} = lane.record;
-        this.httpPending.replace(lane, record);
+        this.pendingLanes.replace(lane, record);
       }
       await this.run({tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown'});
     });

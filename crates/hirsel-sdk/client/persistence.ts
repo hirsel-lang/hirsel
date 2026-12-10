@@ -132,9 +132,13 @@ export function admitImage(index: ImageIndex, key: string, bytes: number, bytesM
 export const matchesScope = (state: InstallationScope, scope: InstallationScope) =>
   state.installation === scope.installation && state.generation === scope.generation;
 
-export const matchesRecords = (state: Installation, edits: StreamEdits) =>
-  Object.entries(edits).every(([name, record]) =>
-    Object.hasOwn(state.streams, name) && sameCaller(state.streams[name].caller, record.caller));
+export function matchesRecords(state: Installation, edits: StreamEdits): boolean {
+  for (const name in edits) {
+    if (Object.hasOwn(edits, name) && (!Object.hasOwn(state.streams, name) ||
+        !sameCaller(state.streams[name].caller, edits[name].caller))) return false;
+  }
+  return true;
+}
 
 export const fresh = (installation = randomGeneration()): Installation => ({
   version: RECOVERY_VERSION, installation, generation: randomGeneration(), caller: null, directory: [], streams: {}, queue: {},
@@ -399,7 +403,7 @@ export async function replaceStream(storage: Storage, state: Installation, previ
 }
 
 export async function leaseIdleStream(storage: Storage, state: Installation, caller: Caller | null,
-  held: ReadonlyMap<string, unknown>): Promise<[string, Lease]> {
+  held: {has(name: string): boolean}): Promise<[string, Lease]> {
   for (const name of state.directory) {
     const record = state.streams[name];
     if (held.has(name) || record.retired || record.pending || !sameCaller(record.caller, caller)) continue;

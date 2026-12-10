@@ -13,7 +13,7 @@ import {RecoveryDriver} from './recovery-driver.js';
 import {Fifo} from './fifo.js';
 import {Inbox} from './inbox.js';
 import type {Done, Frame, Want, WindowWant} from './protocol/frame.js';
-import {HttpWaiters, owedRecoveries, storedAnswers, inspectOutcomes,
+import {LeasedStreams, PendingLanes, owedRecoveries, collectAnswers, inspectOutcomes,
   KeyedTime, type Binding, type Completion, type FindBinding, type Lane, type Leased, type QueuedCall} from './lanes.js';
 import {Queues, type Item} from './queues.js';
 import {credentialUsable, HttpAuthority} from './delivery.js';
@@ -38,8 +38,8 @@ export abstract class Session {
   protected readonly httpAuthority: HttpAuthority;
   protected caller: Caller | null;
   protected lanes = new Map<number, Lane>();
-  protected readonly streams = new Map<string, Lane>();
-  protected readonly httpPending = new HttpWaiters();
+  protected readonly streams = new LeasedStreams();
+  protected readonly pendingLanes = new PendingLanes();
   protected nextLane = 0;
   protected readonly kernel: KernelState;
   protected get phase(): Phase { return this.kernel.phase; }
@@ -89,7 +89,8 @@ export abstract class Session {
     protected readonly bindingFor: FindBinding, leased: readonly Leased[], protected readonly settings: BoundSettings, opened: KernelState) {
     this.generation = state.generation; this.installationId = state.installation;
     this.discardedStorage = options.storage.discarded;
-    this.recovery = new RecoveryDriver(options.storage, {installation: state.installation, generation: state.generation});
+    this.recovery = new RecoveryDriver(options.storage, {installation: state.installation, generation: state.generation},
+      () => this.run({tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown'}));
     this.caller = state.caller;
     for (const [stream, lease, binding] of leased) this.addLeased(stream, state.streams[stream], lease, binding);
     this.clock = options.clock ?? defaultClock;
@@ -115,7 +116,7 @@ export abstract class Session {
       run: event => this.run(event),
       reduce: input => this.reduce(input),
       inspectOutcomes: (done, local) => inspectOutcomes(this.streams, this.local, done, local),
-      storedAnswers: (rows, version, seen) => storedAnswers(this.streams, rows, version, seen),
+      collectAnswers: (rows, version, seen, out) => collectAnswers(this.streams, rows, version, seen, out, true),
       complete: done => this.completeCalls(done),
       outcomes: (rows, version) => this.outcomes(rows, version),
       finishLocal: (id, outcome, version) => this.finishLocal(id, outcome, version),
@@ -132,7 +133,7 @@ export abstract class Session {
     const lane: Lane = {id: this.nextLane++, stream, record, lease, binding};
     this.lanes.set(lane.id, lane);
     this.streams.set(stream, lane);
-    this.httpPending.add(lane);
+    this.pendingLanes.add(lane);
     this.watchLease(lane, lease);
     return lane;
   }
@@ -212,6 +213,10 @@ export abstract class Session {
     return this.advance(input) ?? completed;
   }
   protected run(event: Event): Promise<void> {
+    if (event.tag === 'CallFinished' || event.tag === 'RetryElapsed') {
+      const lane = this.lanes.get(event.lane);
+      if (lane?.record.pending) this.pendingLanes.candidates.add(lane);
+    }
     return this.apply({tag: 'Phase', event});
   }
   protected effect(request: DriverRequest): StepEffect {
@@ -225,10 +230,8 @@ export abstract class Session {
       streams: this.recovery.streams(this.lanes.values(), state.streams, this.caller),
       issue: request => this.effect(request), complete: (id, value) => this.complete(id, value)});
   }
-  protected async patchStorage(patch: StreamEdits, queue: QueueEdits = {}): Promise<boolean> {
-    const committed = await this.recovery.patch(patch, queue);
-    if (!committed) await this.run({tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown'});
-    return committed;
+  protected patchStorage(patch: StreamEdits, queue?: QueueEdits): Promise<boolean> {
+    return this.recovery.patch(patch, queue);
   }
   protected complete(operation: bigint, completion: DriverCompletion): Promise<void> {
     return this.apply({tag: 'Completed', values: [operation, completion]});

@@ -45,10 +45,6 @@ import { intentBytes } from './publication-driver.js';
  */
 const silent = () => { };
 /**
- * @type {Settlement}
- */
-const nothing = { edits: {}, applied: silent };
-/**
  * @type {{tag: 'LocallyUnknown'}}
  */
 const unknown = { tag: 'LocallyUnknown' };
@@ -201,7 +197,7 @@ export class Queues {
                 /**
                  * @type {Record<string, Stored>}
                  */
-                const writes = {};
+                const writes = Object.create(null);
                 for (const item of items)
                     if (!item.withdrawn)
                         writes[item.key] = item.record;
@@ -593,28 +589,38 @@ export class Queues {
             this.own.delete(queue.ownKey);
         void queue.lease?.release();
     }
-    // The record edit that settles one intent with its Fate: a returned `Ok` deletes it, and
-    // every other outcome retains it with that outcome. `applied` runs after the write.
+    // Stage all outcomes in the same patch. Only commit the in-memory items after storage succeeds.
     /**
+     * @param {Record<string, Stored | null>} edits
      * @param {string | undefined} key
      * @param {Outcome<Uint8Array> | RetainedOutcome} outcome
      * @param {bigint} [deliveryVersion]
-     * @returns {Settlement}
+     * @returns {Item | undefined}
      */
-    settle(key, outcome, deliveryVersion) {
-        const item = this.byKey.get(key ?? '');
+    settle(edits, key, outcome, deliveryVersion) {
+        const item = key === undefined ? undefined : this.byKey.get(key);
         if (!item || item.record.retained || outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt')
-            return nothing;
+            return;
         const success = outcome.tag === 'Returned' && !this.returnedError(item, outcome.value);
-        const record = success ? null : { ...item.record, retained: { outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) } };
-        return { edits: { [item.key]: record }, applied: () => {
-                if (record) {
-                    item.record = record;
-                    this.host.reduce({ tag: 'IntentPhases', updates: [{ intent: record.intent, phase: { tag: 'Retained', value: fateOutcome(record.retained) } }] });
-                }
-                item.local = undefined;
-                this.forget(item);
-            } };
+        edits[item.key] = success ? null : { ...item.record, retained: { outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) } };
+        return item;
+    }
+    /**
+     * @param {Item} item
+     * @param {QueueEdits} edits
+     * @returns {void}
+     */
+    applySettlement(item, edits) {
+        const record = edits[item.key];
+        if (record) {
+            item.record = record;
+            this.host.reduce({ tag: 'IntentPhases', updates: [{ intent: record.intent, phase: { tag: 'Retained', value: fateOutcome((/**
+                             * @type {{ readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint; }}
+                             */
+                            (record.retained))) } }] });
+        }
+        item.local = undefined;
+        this.forget(item);
     }
     /**
      * @param {Item} arg0
@@ -630,18 +636,15 @@ export class Queues {
      * @returns {Promise<void>}
      */
     async finish(ended) {
-        const settled = ended.map(([item, outcome, version]) => ({ item, outcome, version, settlement: this.settle(item.key, outcome, version) }))
-            .filter(({ settlement }) => settlement !== nothing);
-        if (settled.length === 0)
-            return;
         /**
-         * @type {QueueEdits}
+         * @type {Record<string, Stored | null>}
          */
-        const edits = Object.assign({}, ...settled.map(({ settlement }) => settlement.edits));
-        if (!await this.host.locked(() => this.host.patch({}, edits)))
+        const edits = Object.create(null);
+        const settled = ended.filter(([item, outcome, version]) => this.settle(edits, item.key, outcome, version));
+        if (settled.length === 0 || !await this.host.locked(() => this.host.patch({}, edits)))
             return;
-        for (const { item, outcome, version, settlement } of settled) {
-            settlement.applied();
+        for (const [item, outcome, version] of settled) {
+            this.applySettlement(item, edits);
             /**
              * @type {Fate}
              */
@@ -729,24 +732,21 @@ export class Queues {
          */
         const edits = {};
         /**
-         * @type {Settlement[]}
+         * @type {Item[]}
          */
         const ended = [];
         for (const item of this.byIntent.values()) {
             if (item.record.retained || this.waiting(item) || !item.durable)
                 edits[item.key] = { ...item.record, caller };
             else {
-                const settlement = this.settle(item.key, unknown);
-                edits[item.key] = { ...(/**
-                     * @type {Stored}
-                     */
-                    (settlement.edits[item.key])), caller };
-                ended.push(settlement);
+                this.settle(edits, item.key, unknown);
+                edits[item.key] = { ...edits[item.key], caller };
+                ended.push(item);
             }
         }
         return { edits, applied: () => {
-                for (const { applied } of ended)
-                    applied();
+                for (const item of ended)
+                    this.applySettlement(item, edits);
                 for (const [key, record] of Object.entries(edits)) {
                     const item = (/**
                      * @type {Item}

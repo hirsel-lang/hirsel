@@ -274,11 +274,11 @@ function compileReader(root, definitions, key, bounded = false, borrow = false) 
     } else if (d.kind === 0) {
       const fields = d.body.filter(field => !field.removed)
         .map(field => ({name: field.name, read: compile(field.type)}));
+      // Each declared name is an own data property, including "__proto__".
+      const shape = Object.fromEntries(fields.map(field => [field.name, undefined]));
       read = r => {
-        const out = {};
-        for (const field of fields) {
-          Object.defineProperty(out, field.name, {value: field.read(r), enumerable: true, writable: true, configurable: true});
-        }
+        const out = {...shape};
+        for (const field of fields) out[field.name] = field.read(r);
         return out;
       };
     } else {

@@ -120,14 +120,9 @@ export class Inbox {
      */
     async drain(messages, codec, receive) {
         /**
-         * @type {Batch[]}
+         * @type {Batch[] | undefined}
          */
-        let adjacent = [];
-        const flush = async () => {
-            if (adjacent.length > 0)
-                await receive.settle(adjacent);
-            adjacent = [];
-        };
+        let adjacent;
         for (const message of messages) {
             /**
              * @type {Frame}
@@ -140,19 +135,24 @@ export class Inbox {
                 frame = (codec === Frame ? decodeReplyBatch(bytes) : undefined) ?? codec.decode(bytes);
             }
             catch {
-                await flush();
+                if (adjacent)
+                    await receive.settle(adjacent);
                 await receive.invalid();
                 return;
             }
             if (frame.tag === 'Batch' && frame.values[3].length === 0 && frame.values[5].length === 0 &&
                 frame.values[4].length > 0 && frame.values[4].every(({ outcome }) => outcome.tag === 'Returned' || outcome.tag === 'Failed')) {
-                adjacent.push(frame);
+                (adjacent ??= []).push(frame);
             }
             else {
-                await flush();
+                if (adjacent) {
+                    await receive.settle(adjacent);
+                    adjacent = undefined;
+                }
                 await receive.frame(frame);
             }
         }
-        await flush();
+        if (adjacent)
+            await receive.settle(adjacent);
     }
 }

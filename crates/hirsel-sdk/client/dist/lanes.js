@@ -17,7 +17,7 @@ import { ClientError } from './client-api.js';
 /**
  * @import {Caller, HttpRequest, Installation, Lease, Pending, Storage, StreamId, StreamRecord} from './persistence.js'
  */
-import { CorruptState, fresh, intact, leaseStreams, maxU64, recover, streamHex } from './persistence.js';
+import { CorruptState, fresh, intact, leaseStreams, maxU64, recover } from './persistence.js';
 /**
  * @import {SendWindow} from './credit.js'
  */
@@ -284,23 +284,22 @@ export const callSize = (/**
  */
 (call) => unrecovered(call.want) ? localItemBytes(call.args) : callItemBytes(call.args));
 /**
+ * @param {PendingLanes} pending
  * @param {Iterable<Lane>} lanes
  * @param {Iterable<QueuedCall>} local
  * @param {Iterable<QueuedCall>} queue
  * @returns {WindowWant}
  */
-export function callDemand(lanes, local, queue) {
-    let calls = 0, bytes = 0, head = 0;
-    for (const lane of lanes) {
-        const pending = lane.record.pending;
-        if (!pending || pending.http)
-            continue;
-        calls++;
-        const size = callItemBytes(pending.args);
-        bytes += size;
-        if (head === 0 && !pending.inflight)
-            head = size;
-    }
+export function callDemand(pending, lanes, local, queue) {
+    let calls = pending.wireCalls, bytes = pending.wireBytes, head = 0;
+    if (pending.unsent)
+        for (const lane of lanes) {
+            const row = lane.record.pending;
+            if (row && !row.http && !row.inflight) {
+                head = callItemBytes(row.args);
+                break;
+            }
+        }
     for (const call of local) {
         calls++;
         bytes += localItemBytes(call.args);
@@ -446,7 +445,15 @@ function httpKey(want, request) {
     return JSON.stringify([want.args_fp.toString(), want.result_fp.toString(), Array.from(want.identity),
         want.recovery.tag === 'Some' ? want.recovery.value.tag : null, request.path, request.body, request.contentType]);
 }
-export class HttpWaiters {
+export class PendingLanes {
+    wireCalls = 0;
+    wireBytes = 0;
+    unsent = 0;
+    // A lane leaves this set on send and re-enters on retry or a new connection.
+    candidates = (/**
+     * @type {Set<Lane>}
+     */
+    (new Set()));
     pending = (/**
      * @type {Map<string, Set<Lane>>}
      */
@@ -457,8 +464,16 @@ export class HttpWaiters {
      */
     add(lane, record = lane.record) {
         const pending = record.pending;
-        if (!pending?.http)
+        if (!pending)
             return;
+        this.candidates.add(lane);
+        if (!pending.http) {
+            this.wireCalls++;
+            this.wireBytes += callItemBytes(pending.args);
+            if (!pending.inflight)
+                this.unsent++;
+            return;
+        }
         const key = httpKey(pending.want, pending.http);
         let lanes = this.pending.get(key);
         if (!lanes)
@@ -471,8 +486,16 @@ export class HttpWaiters {
      */
     remove(lane) {
         const pending = lane.record.pending;
-        if (!pending?.http)
+        if (!pending)
             return;
+        this.candidates.delete(lane);
+        if (!pending.http) {
+            this.wireCalls--;
+            this.wireBytes -= callItemBytes(pending.args);
+            if (!pending.inflight)
+                this.unsent--;
+            return;
+        }
         const key = httpKey(pending.want, pending.http), lanes = (/**
          * @type {Set<Lane>}
          */
@@ -487,7 +510,7 @@ export class HttpWaiters {
      * @returns {void}
      */
     replace(lane, record) {
-        if (lane.record.pending?.http !== record.pending?.http) {
+        if (lane.record.pending !== record.pending) {
             this.remove(lane);
             this.add(lane, record);
         }
@@ -521,14 +544,48 @@ export function owedRecoveries(lanes, scope) {
     }
     return owed;
 }
+// A minted stream's storage name is its two u64 fields in hex. Parse it at
+// lease acquisition; incoming Done rows already carry the two integers.
+export class LeasedStreams {
+    lanes = (/**
+     * @type {Map<string | bigint, Lane>}
+     */
+    (new Map()));
+    /**
+     * @param {string} name
+     * @returns {string | bigint}
+     */
+    key(name) { return name.startsWith('pending-') ? name : BigInt('0x' + name); }
+    /**
+     * @param {string} name
+     * @returns {boolean}
+     */
+    has(name) { return this.lanes.has(this.key(name)); }
+    /**
+     * @param {string} name
+     * @param {Lane} lane
+     * @returns {void}
+     */
+    set(name, lane) { this.lanes.set(this.key(name), lane); }
+    /**
+     * @param {string} name
+     * @returns {void}
+     */
+    delete(name) { this.lanes.delete(this.key(name)); }
+    /**
+     * @param {StreamId} id
+     * @returns {Lane | undefined}
+     */
+    get(id) { return this.lanes.get((id.t << 64n) | id.n); }
+}
 // The lane whose in-flight WebSocket send this row answers.
 /**
- * @param {ReadonlyMap<string, Lane>} lanes
+ * @param {LeasedStreams} lanes
  * @param {Done} row
  * @returns {Lane | undefined}
  */
 export function owner(lanes, row) {
-    const lane = lanes.get(streamHex(row.stream));
+    const lane = lanes.get(row.stream);
     const pending = lane?.record.pending;
     if (pending?.inflight && !pending.http && pending.p === row.p)
         return lane;
@@ -561,7 +618,7 @@ export function settledRecord({ lane, advance, retire }) {
     return record;
 }
 /**
- * @param {ReadonlyMap<string, Lane>} lanes
+ * @param {LeasedStreams} lanes
  * @param {ReadonlyMap<bigint, QueuedCall>} local
  * @param {readonly Done[]} done
  * @param {readonly LocalDone[]} replies
@@ -601,30 +658,27 @@ export function inspectOutcomes(lanes, local, done, replies) {
     }
 }
 /**
- * @param {ReadonlyMap<string, Lane>} lanes
+ * @param {LeasedStreams} lanes
  * @param {readonly Done[]} rows
  * @param {bigint} deliveryVersion
- * @returns {Completion[]}
+ * @param {Set<Lane>} seen
+ * @param {Completion[]} complete
+ * @param {boolean} validate
+ * @returns {void}
  */
-export function storedAnswers(lanes, rows, deliveryVersion, seen = (/**
- * @type {Set<Lane>}
- */
-(new Set()))) {
-    /**
-     * @type {Completion[]}
-     */
-    const complete = [];
+export function collectAnswers(lanes, rows, deliveryVersion, seen, complete, validate) {
     for (const row of rows) {
         const lane = owner(lanes, row);
-        if (!lane || seen.has(lane))
+        if (!lane)
             continue;
         const { outcome } = row;
-        if (outcome.tag === 'Returned' || outcome.tag === 'Failed') {
+        if (validate && outcome.tag === 'Returned')
+            lane.call?.validate?.(outcome.value);
+        if (!seen.has(lane) && (outcome.tag === 'Returned' || outcome.tag === 'Failed')) {
             seen.add(lane);
             complete.push({ lane, outcome, deliveryVersion, advance: lane.binding?.kind === 'transact' });
         }
     }
-    return complete;
 }
 // The Place's keyed time: its last sample, advanced by the local clock since.
 export class KeyedTime {

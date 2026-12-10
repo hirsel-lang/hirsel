@@ -8,7 +8,8 @@ import type {Lane} from './lanes.js';
 import type {Completion, DriverRequest, StepEffect, StreamState} from './protocol/step.js';
 
 export class RecoveryDriver {
-  constructor(private readonly storage: Storage, private readonly scope: InstallationScope) {}
+  constructor(private readonly storage: Storage, private readonly scope: InstallationScope,
+    private readonly fence: () => Promise<void>) {}
 
   acquire(wait: boolean): Promise<Lease | null> {
     return this.storage.lock('install', wait);
@@ -60,11 +61,12 @@ export class RecoveryDriver {
     }
   }
   async patch(streams: StreamEdits, queue: QueueEdits = {}): Promise<boolean> {
-    try { return await this.storage.patch(this.scope, streams, queue); }
+    try { if (await this.storage.patch(this.scope, streams, queue)) return true; }
     catch (error) {
       if (!(error instanceof CorruptState)) throw error;
       await this.storage.write(fresh(this.scope.installation));
-      return false;
     }
+    await this.fence();
+    return false;
   }
 }

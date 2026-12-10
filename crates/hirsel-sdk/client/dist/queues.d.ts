@@ -93,7 +93,8 @@ export declare class Queues {
     deadlineAt(call: Waiter | undefined): number | undefined;
     private withdraw;
     private forget;
-    settle(key: string | undefined, outcome: Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): Settlement;
+    settle(edits: Record<string, Stored | null>, key: string | undefined, outcome: Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): Item | undefined;
+    applySettlement(item: Item, edits: QueueEdits): void;
     private returnedError;
     finish(ended: ReadonlyArray<readonly [Item, Outcome<Uint8Array> | RetainedOutcome, bigint?]>): Promise<void>;
     refuse(call: QueuedCall, why: string | Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): Promise<void>;

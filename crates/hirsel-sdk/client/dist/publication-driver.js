@@ -47,10 +47,11 @@ export function intentBytes(intent) {
 }
 /**
  * @param {Fate} arg0
+ * @param {KernelState} state
  * @returns {CodecFate}
  */
-export function codecFate({ intent, deliveryVersion, outcome, localRefusal }) {
-    return { intent: intentBytes(intent), outcome: outcome.tag === 'LocallyUnknown' ? { tag: 'LocallyUnknown' }
+function codecFate({ intent, deliveryVersion, outcome, localRefusal }, state) {
+    return { intent: state.pending.get(intent)?.intent ?? intentBytes(intent), outcome: outcome.tag === 'LocallyUnknown' ? { tag: 'LocallyUnknown' }
             : deliveryVersion !== undefined ? { tag: 'Runner', values: [outcome, deliveryVersion] }
                 : { tag: 'LocalRefusal', value: localRefusal ?? outcome.tag } };
 }
@@ -58,7 +59,7 @@ export function codecFate({ intent, deliveryVersion, outcome, localRefusal }) {
  * @typedef {{ readonly fate: Fate; readonly call?: Waiter }} Delivery
  */
 /**
- * @typedef {{ phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; storedAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>): Completion[]; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>; incompatible(code: number, epoch: number): Promise<void>; resubscribe(): Promise<void>; pump(): void; published(subs: readonly Sub[]): void }} Session
+ * @typedef {{ phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>; incompatible(code: number, epoch: number): Promise<void>; resubscribe(): Promise<void>; pump(): void; published(subs: readonly Sub[]): void }} Session
  */
 export class PublicationDriver {
     subscriptions;
@@ -102,7 +103,7 @@ export class PublicationDriver {
      * @returns {void}
      */
     emit(unit, frame, groups = [], owed) {
-        const fates = unit.tag === 'Room' || unit.tag === 'Latest' ? [] : unit.fates.map(codecFate);
+        const fates = unit.tag === 'Room' || unit.tag === 'Latest' ? [] : unit.fates.map(fate => codecFate(fate, this.session.state()));
         const version = (/**
          * @param {bigint} [at]
          * @returns {Option<bigint>}
@@ -231,9 +232,15 @@ export class PublicationDriver {
         // One driver write can settle several units. Each owns its frame's version
         // before the write and is published in receive order after it completes.
         /**
-         * @type {Completion[][]}
+         * @type {Completion[]}
          */
-        const byFrame = [];
+        const complete = [];
+        // One driver write can settle several units. Each owns its frame's version
+        // before the write and is published in receive order after it completes.
+        /**
+         * @type {number[]}
+         */
+        const ends = [];
         // One driver write can settle several units. Each owns its frame's version
         // before the write and is published in receive order after it completes.
         const seen = (/**
@@ -244,21 +251,26 @@ export class PublicationDriver {
         for (const frame of frames) {
             const [version, , , , rows] = frame.values;
             if (!frameFits(this.session.state(), frame)) {
-                await this.receiveAdjacent(frames.slice(0, byFrame.length), epoch);
+                await this.receiveAdjacent(frames.slice(0, ends.length), epoch);
                 await this.capacity(frame, epoch);
                 return;
             }
-            if (version < prior || !this.session.inspectOutcomes(rows, [])) {
+            try {
+                if (version < prior)
+                    throw new RangeError('decreasing delivery version');
+                this.session.collectAnswers(rows, version, seen, complete);
+            }
+            catch {
                 // These were separate frames. The valid predecessors still have to publish.
-                await this.receiveAdjacent(frames.slice(0, byFrame.length), epoch);
+                await this.receiveAdjacent(frames.slice(0, ends.length), epoch);
                 await this.session.incompatible(1008, epoch);
                 return;
             }
             prior = version;
-            byFrame.push(this.session.storedAnswers(rows, version, seen));
+            ends.push(complete.length);
         }
         this.deliveries = [];
-        await this.session.complete(byFrame.flat());
+        await this.session.complete(complete);
         const deliveries = this.takeDeliveries();
         if (!current(this.session.phase(), { epoch }))
             return;
@@ -267,7 +279,8 @@ export class PublicationDriver {
             const version = frame.values[0];
             await this.session.run({ tag: 'PublishedVersion', epoch, version });
             this.version = version;
-            const own = deliveries.slice(cursor, cursor += byFrame[index].length);
+            const own = frames.length === 1 ? deliveries : deliveries.slice(cursor, ends[index]);
+            cursor = ends[index];
             this.publishBatch(version, [], [], own, frame);
         }
         this.subscriptions.flushRooms();

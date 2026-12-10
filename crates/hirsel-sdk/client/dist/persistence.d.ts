@@ -101,7 +101,7 @@ export declare function admitImage(index: ImageIndex, key: string, bytes: number
     evict: string[];
 };
 export declare const matchesScope: (state: InstallationScope, scope: InstallationScope) => boolean;
-export declare const matchesRecords: (state: Installation, edits: StreamEdits) => boolean;
+export declare function matchesRecords(state: Installation, edits: StreamEdits): boolean;
 export declare const fresh: (installation?: bigint) => Installation;
 export declare const emptyStream: (caller?: Caller | null) => StreamRecord;
 export declare const maxU64 = 18446744073709551615n;
@@ -136,7 +136,9 @@ export declare function applyPatch(state: Installation, text: string): void;
 export declare const decimalU64: (value: string | null) => bigint | undefined;
 export declare function claimStream(storage: Storage, state: Installation, previous: string | undefined, stream: string, record: StreamRecord, keepOld: boolean): Promise<Lease>;
 export declare function replaceStream(storage: Storage, state: Installation, previous: string, stream: string, record: StreamRecord, keepOld: boolean): Promise<Lease>;
-export declare function leaseIdleStream(storage: Storage, state: Installation, caller: Caller | null, held: ReadonlyMap<string, unknown>): Promise<[string, Lease]>;
+export declare function leaseIdleStream(storage: Storage, state: Installation, caller: Caller | null, held: {
+    has(name: string): boolean;
+}): Promise<[string, Lease]>;
 export declare const sameCaller: (a: Caller | null, b: Caller | null) => boolean;
 export declare function leaseStreams(storage: Storage, state: Installation): Promise<Array<[string, Lease]>>;
 export declare function recover(state: Installation, stream: string, granted: boolean, onLost: (intent: bigint) => void): boolean;

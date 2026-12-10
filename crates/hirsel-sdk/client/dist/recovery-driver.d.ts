@@ -5,7 +5,8 @@ import type { Completion, DriverRequest, StepEffect, StreamState } from './proto
 export declare class RecoveryDriver {
     private readonly storage;
     private readonly scope;
-    constructor(storage: Storage, scope: InstallationScope);
+    private readonly fence;
+    constructor(storage: Storage, scope: InstallationScope, fence: () => Promise<void>);
     acquire(wait: boolean): Promise<Lease | null>;
     current(streams: Iterable<string>, caller: Caller | null): Promise<Installation | undefined>;
     streams(lanes: Iterable<Lane>, records: StreamEdits, caller: Caller | null): StreamState[];

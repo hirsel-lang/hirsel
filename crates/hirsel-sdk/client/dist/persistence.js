@@ -168,11 +168,19 @@ export const matchesScope = (/**
  * @param {InstallationScope} scope
  */
 (state, scope) => state.installation === scope.installation && state.generation === scope.generation);
-export const matchesRecords = (/**
+/**
  * @param {Installation} state
  * @param {StreamEdits} edits
+ * @returns {boolean}
  */
-(state, edits) => Object.entries(edits).every(([name, record]) => Object.hasOwn(state.streams, name) && sameCaller(state.streams[name].caller, record.caller)));
+export function matchesRecords(state, edits) {
+    for (const name in edits) {
+        if (Object.hasOwn(edits, name) && (!Object.hasOwn(state.streams, name) ||
+            !sameCaller(state.streams[name].caller, edits[name].caller)))
+            return false;
+    }
+    return true;
+}
 export const fresh = (/**
  * @returns {Installation}
  */
@@ -673,7 +681,7 @@ export async function replaceStream(storage, state, previous, stream, record, ke
  * @param {Storage} storage
  * @param {Installation} state
  * @param {Caller | null} caller
- * @param {ReadonlyMap<string, unknown>} held
+ * @param {{has(name: string): boolean}} held
  * @returns {Promise<[string, Lease]>}
  */
 export async function leaseIdleStream(storage, state, caller, held) {

@@ -15,13 +15,16 @@ import { intentBytes } from './publication-driver.js';
 export class RecoveryDriver {
     storage;
     scope;
+    fence;
     /**
      * @param {Storage} storage
      * @param {InstallationScope} scope
+     * @param {() => Promise<void>} fence
      */
-    constructor(storage, scope) {
+    constructor(storage, scope, fence) {
         this.storage = storage;
         this.scope = scope;
+        this.fence = fence;
     }
     /**
      * @param {boolean} wait
@@ -108,13 +111,15 @@ export class RecoveryDriver {
      */
     async patch(streams, queue = {}) {
         try {
-            return await this.storage.patch(this.scope, streams, queue);
+            if (await this.storage.patch(this.scope, streams, queue))
+                return true;
         }
         catch (error) {
             if (!(error instanceof CorruptState))
                 throw error;
             await this.storage.write(fresh(this.scope.installation));
-            return false;
         }
+        await this.fence();
+        return false;
     }
 }

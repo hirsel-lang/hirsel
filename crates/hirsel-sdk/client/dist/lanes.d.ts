@@ -90,7 +90,7 @@ export declare function recoverLanes(state: Installation, leased: readonly Lease
 };
 export declare const unrecovered: (w: Want) => boolean;
 export declare const callSize: (call: QueuedCall) => number;
-export declare function callDemand(lanes: Iterable<Lane>, local: Iterable<QueuedCall>, queue: Iterable<QueuedCall>): WindowWant;
+export declare function callDemand(pending: PendingLanes, lanes: Iterable<Lane>, local: Iterable<QueuedCall>, queue: Iterable<QueuedCall>): WindowWant;
 export declare function takeCalls(calls: Iterable<QueuedCall>, window: SendWindow, count: number, bytes: number): {
     stored: QueuedCall[];
     local: QueuedCall[];
@@ -109,7 +109,11 @@ export declare const expired: (call: Waiter | undefined, now: number) => boolean
 export declare function watchWaiter(clock: Clock, deadlines: Deadlines, call: QueuedCall, signal: AbortSignal | undefined, deadlineMs: number | undefined, drop: (why: {
     error?: unknown;
 }) => void): void;
-export declare class HttpWaiters {
+export declare class PendingLanes {
+    wireCalls: number;
+    wireBytes: number;
+    unsent: number;
+    readonly candidates: Set<Lane>;
     private readonly pending;
     add(lane: Lane, record?: StreamRecord): void;
     remove(lane: Lane): void;
@@ -117,11 +121,19 @@ export declare class HttpWaiters {
     find(want: Want, request: HttpRequest): Lane | undefined;
 }
 export declare function owedRecoveries(lanes: Iterable<Lane>, scope: Scope | undefined): RecoveryIdentity[];
-export declare function owner(lanes: ReadonlyMap<string, Lane>, row: Done): Lane | undefined;
+export declare class LeasedStreams {
+    private readonly lanes;
+    private key;
+    has(name: string): boolean;
+    set(name: string, lane: Lane): void;
+    delete(name: string): void;
+    get(id: StreamId): Lane | undefined;
+}
+export declare function owner(lanes: LeasedStreams, row: Done): Lane | undefined;
 export declare const pendingFor: (record: StreamRecord, call: QueuedCall, installation: bigint) => Pending;
 export declare function settledRecord({ lane, advance, retire }: Completion): StreamRecord;
-export declare function inspectOutcomes(lanes: ReadonlyMap<string, Lane>, local: ReadonlyMap<bigint, QueuedCall>, done: readonly Done[], replies: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined;
-export declare function storedAnswers(lanes: ReadonlyMap<string, Lane>, rows: readonly Done[], deliveryVersion: bigint, seen?: Set<Lane>): Completion[];
+export declare function inspectOutcomes(lanes: LeasedStreams, local: ReadonlyMap<bigint, QueuedCall>, done: readonly Done[], replies: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined;
+export declare function collectAnswers(lanes: LeasedStreams, rows: readonly Done[], deliveryVersion: bigint, seen: Set<Lane>, complete: Completion[], validate: boolean): void;
 export declare class KeyedTime {
     private readonly clock;
     at: bigint;

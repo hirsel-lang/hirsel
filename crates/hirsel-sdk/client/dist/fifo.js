@@ -68,6 +68,17 @@ export class Fifo {
         this.count = this.head = this.span = 0;
     }
     /**
+     * @param {T[]} out
+     * @returns {void}
+     */
+    appendTo(out) {
+        for (let offset = 0; offset < this.span; offset++) {
+            const row = this.slots[(this.head + offset) % this.slots.length];
+            if (row)
+                out.push(row);
+        }
+    }
+    /**
      * @returns {IterableIterator<T>}
      */
     *[Symbol.iterator]() {
