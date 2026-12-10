@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from perf_board import output, wire
-from perf_board.nightly import CORE_STD, CROSS_PLACE_ROWS, OUTCOMES, row_metrics
+from perf_board.nightly import CORE_STD, CROSS_PLACE_ARMS, CROSS_PLACE_ROWS, OUTCOMES, row_metrics
 
 CORE_STD_CASES = Path(__file__).resolve().parents[2] / "bench/core-std/cases.json"
 
@@ -77,17 +77,18 @@ def nightly(state):
 
 def cross_place(results):
     wire.object_fields(results, set(), CROSS_PLACE_ROWS)
-    lines = ["| Workload | Disk p50 / p99 | Streamed Bucket p50 / p99 |", "| --- | ---: | ---: |"]
+    lines = ["| Workload | Tier 0 link p50 / p99 | Tier 1 link p50 / p99 | Public route p50 / p99 |",
+             "| --- | ---: | ---: | ---: |"]
     for row, name in CROSS_PLACE_ROWS.items():
         metrics = results.get(row)
         if metrics is None:
-            lines.append(f"| {name} | Awaiting qualified measurement | Awaiting qualified measurement |")
+            lines.append(f"| {name} | Awaiting qualified measurement | Awaiting qualified measurement | Awaiting qualified measurement |")
             continue
         wire.object_fields(metrics, row_metrics(row))
-        def display(backing):
-            p50, p99 = (wire.count(metrics[f"{backing}_p{p}_ns"], "cross-Place latency") for p in (50, 99))
+        def display(arm):
+            p50, p99 = (wire.count(metrics[f"{arm}_p{p}_ns"], "cross-Place latency") for p in (50, 99))
             return f"{p50 / 1000:,.1f} / {p99 / 1000:,.1f} µs"
-        lines.append(f"| {name} | {display('disk')} | {display('bucket')} |")
+        lines.append(f"| {name} | " + " | ".join(display(arm) for arm in CROSS_PLACE_ARMS) + " |")
     return "\n".join(lines)
 
 

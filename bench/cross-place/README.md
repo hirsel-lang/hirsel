@@ -1,11 +1,22 @@
 # Cross-Place calls
 
-The nightly board runs two workloads on Directory and on a Fleet Bucket with a
-host journal stream. The worker launcher hosts two Places in one PackHost,
-each with a distinct Store ID. The caller opens ordinary Wire through the
-launcher's loopback Front. The Bucket uses a private loopback S3 fixture.
-The Place recipes use Cranelift from the release toolchain to reduce cold
-assembly time before each measured window.
+The nightly board runs two workloads over three carriers. The caller is a Hub
+Place that holds two classes of the callee Template: `near` children share the
+caller's pack host, and `apart` children run in their own process. The probe
+drives the caller over ordinary Wire through its loopback listener, which the
+deploy binds on a concrete port. The caller then calls its callee:
+
+- `tier0` opens a `places.wire` link to the `near` child (a Tier 0 carrier).
+- `tier1` opens a `places.wire` link to the `apart` child (a Tier 1 carrier).
+- `public` dials the `near` child's `Reach.base` with `route()`, the control.
+
+Each Place keeps a Directory Store. The Place recipes use Cranelift from the
+release toolchain to reduce cold assembly time before each measured window.
+
+The compiler has a known memory regression during deployment. A standalone
+`pack_host --describe` for the packed `near` callee peaked at 1,853,804 KiB
+(1.77 GiB RSS). A 2 GiB limit shared with the launcher can therefore kill
+Describe before sampling starts. The per-call timings begin after deployment.
 
 - `cross-place/read-only` measures a warm unrecovered transaction that reads a
   u64 cell. The probe checks the returned value and the stable callee version.
@@ -14,6 +25,12 @@ assembly time before each measured window.
   recovered Wire entry. The probe checks the two caller commits, the one
   callee commit and the final cell value. Trigger scheduling and settlement
   are outside the timed interval.
+
+A call is refused as a sample when its session's carrier is not the arm's:
+a link arm whose session fell to the public route, or a public arm that rode a
+link. The launcher logs the carrier it mints for each link, and the receipt
+records it. A `tier0` or `tier1` run fails unless the launcher minted exactly
+that carrier, and a `public` run fails if it minted any.
 
 The receipt keeps the caller's start and fold intervals and the callee Wire
 interval, which includes the callee's durability fence. The read-only median
@@ -24,9 +41,8 @@ per-call timestamps in addition to the p50 and p99 metrics.
 Build the pinned kit with `root//bench/perf-canary:board-cross-place` on
 `//tools/buck2:release`. For a private local integration smoke, run
 `python3 bench/cross-place/cross_place_bench.py smoke KIT OUTPUT`. It runs
-two warmup and three measured calls per workload and backing. A Bucket smoke
-also checks the journal batch count after the workload. The smoke needs local
-loopback sockets, OpenSSL and a disk-backed temporary directory.
+two warmup and three measured calls per workload and arm. The smoke needs
+local loopback sockets and a disk-backed temporary directory.
 
 The rows follow the same A/A admission and A/B receipt rules as the existing
 nightly workloads. The first HEAD with the new kit uses the existing rebase

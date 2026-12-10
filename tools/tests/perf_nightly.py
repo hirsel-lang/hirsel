@@ -118,7 +118,7 @@ def cross_place_kit(kit, commit):
     for image in images:
         executable(image, commit)
     recipes = kit / "recipes.json"
-    recipes.write_text(json.dumps({"disk": "4" * 64, "bucket": "5" * 64}))
+    recipes.write_text(json.dumps({"caller": "4" * 64, "callee": "5" * 64}))
     manifest = {"suite": "cross-place", "peers": {}, "identities": cross_place_bench.METHOD,
                 "files": {p.relative_to(kit).as_posix(): digest_file(p) for p in [*images, recipes]}}
     (kit / "kit.json").write_text(json.dumps(manifest))
@@ -276,7 +276,7 @@ class CrossPlaceTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 cross_place_bench.parse(bad, 2, 1)
 
-    def test_cross_place_receipts_render_both_backings_beside_existing_rows(self):
+    def test_cross_place_receipts_render_every_carrier_beside_existing_rows(self):
         read, write = "cross-place/read-only", "cross-place/recovered-write"
         lines = cross_place_bench.parse(self.trace(), 2, 1)
         self.assertEqual(lines[read], {"p50_ns": 2000, "p99_ns": 3000})
@@ -285,9 +285,9 @@ class CrossPlaceTest(unittest.TestCase):
             "callee_wire_p50_ns": 3000, "caller_fold_p50_ns": 3000,
             "transport_p50_ns": 2000, "durable_path_p50_ns": 6000,
         })
-        bucket_lines = {row: {name: val * 2 for name, val in parts.items()} for row, parts in lines.items()}
+        scaled = [{row: {name: val * k for name, val in parts.items()} for row, parts in lines.items()} for k in (2, 3)]
         with (tempfile.TemporaryDirectory() as output,
-              mock.patch.object(cross_place_bench, "session", side_effect=[lines, bucket_lines])):
+              mock.patch.object(cross_place_bench, "session", side_effect=[lines, *scaled])):
             observed = cross_place_bench.observe(None, Path(output) / "raw", {})
         metrics = {row: value["metrics"] for row, value in observed.items()}
         metrics.update({ROW: RATIO, COUNTED: {"over": 0, "missed_arrivals": 0}})
@@ -302,13 +302,14 @@ class CrossPlaceTest(unittest.TestCase):
         self.assertEqual(record["cross_place"], {read: metrics[read], write: metrics[write]})
         page = render.nightly(night.state)
         self.assertIn("Frames 1/1 paired, 0 over budget", page)
-        self.assertIn("| Cross-Place read-only call | 2.0 / 3.0 µs | 4.0 / 6.0 µs |", page)
-        self.assertIn("| Cross-Place recovered write | 8.0 / 11.0 µs | 16.0 / 22.0 µs |", page)
+        self.assertIn("| Cross-Place read-only call | 2.0 / 3.0 µs | 4.0 / 6.0 µs | 6.0 / 9.0 µs |", page)
+        self.assertIn("| Cross-Place recovered write | 8.0 / 11.0 µs | 16.0 / 22.0 µs | 24.0 / 33.0 µs |", page)
 
-    def test_cross_place_admission_requires_valid_windows_for_both_backings(self):
+    def test_cross_place_admission_requires_valid_windows_for_every_carrier(self):
         night = Night(self, {})
         row = "cross-place/read-only"
-        reading = {"disk_p50_ns": 2000, "disk_p99_ns": 3000, "bucket_p50_ns": 4000, "bucket_p99_ns": 6000}
+        reading = {"tier0_p50_ns": 2000, "tier0_p99_ns": 3000, "tier1_p50_ns": 3000, "tier1_p99_ns": 4000,
+                   "public_p50_ns": 4000, "public_p99_ns": 6000}
         samples = {row: sample(C1, reading)}
         for index in range(nightly.QUALIFY_COUNT):
             control = receipt(index, samples, samples)
@@ -317,12 +318,12 @@ class CrossPlaceTest(unittest.TestCase):
             path = night.state / f"control-{index}.json"
             path.write_bytes(wire.canonical(control))
             night.files.append(path)
-        reading["bucket_p99_ns"] = 3999
+        reading["public_p99_ns"] = 3999
         path.write_bytes(wire.canonical(control))
         with self.assertRaisesRegex(ValueError, "p99 is below p50"):
             nightly.admit(night.state, row, planner.bounds(row), night.files)
         self.assertEqual(night.admitted(), {})
-        reading["bucket_p99_ns"] = 6000
+        reading["public_p99_ns"] = 6000
         path.write_bytes(wire.canonical(control))
         admission = nightly.admit(night.state, row, planner.bounds(row), night.files)
         self.assertEqual(admission["spreads"], dict.fromkeys(reading, 0.0))

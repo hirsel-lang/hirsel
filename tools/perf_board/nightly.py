@@ -28,7 +28,7 @@ CROSS_PLACE_ROWS = {
     "cross-place/read-only": "Cross-Place read-only call",
     "cross-place/recovered-write": "Cross-Place recovered write",
 }
-CROSS_PLACE_BACKINGS = ("disk", "bucket")
+CROSS_PLACE_ARMS = ("tier0", "tier1", "public")
 # Core & stdlib rows time a Hirsel arm and a SOTA Rust arm in one sample: `wall` is their ratio.
 CORE_STD = "core-std/"
 
@@ -47,7 +47,7 @@ def row_metrics(row):
         if row == "cross-place/recovered-write":
             names += ["caller_started_p50_ns", "callee_wire_p50_ns", "caller_fold_p50_ns",
                       "transport_p50_ns", "durable_path_p50_ns"]
-        return {f"{backing}_{name}": RATIO for backing in CROSS_PLACE_BACKINGS for name in names}
+        return {f"{arm}_{name}": RATIO for arm in CROSS_PLACE_ARMS for name in names}
     if row.startswith(CORE_STD):
         return {"wall": RATIO, "hirsel_ns": RATIO, "sota_ns": RATIO}
     if row.startswith("frames/"):
@@ -138,12 +138,12 @@ def pair_document(raw):
                              and (metric == "wall" or type(value) is int), "invalid physical measurement")
             if row in CROSS_PLACE_ROWS:
                 metrics = sample["metrics"]
-                for backing in CROSS_PLACE_BACKINGS:
-                    p50 = metrics[f"{backing}_p50_ns"]
-                    wire.require(metrics[f"{backing}_p99_ns"] >= p50, "cross-Place p99 is below p50")
+                for arm in CROSS_PLACE_ARMS:
+                    p50 = metrics[f"{arm}_p50_ns"]
+                    wire.require(metrics[f"{arm}_p99_ns"] >= p50, "cross-Place p99 is below p50")
                     if row == "cross-place/recovered-write":
-                        transport = metrics[f"{backing}_transport_p50_ns"]
-                        durable = metrics[f"{backing}_durable_path_p50_ns"]
+                        transport = metrics[f"{arm}_transport_p50_ns"]
+                        durable = metrics[f"{arm}_durable_path_p50_ns"]
                         wire.require(transport + durable == p50, "cross-Place latency split does not match p50")
     if is_control:
         wire.require(len({arm["kit_sha256"] for arm in receipt["arms"].values()}) == 1,

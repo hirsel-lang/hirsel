@@ -836,10 +836,22 @@ impl ChildSupervisor {
         let same = self
             .process_of(caller)
             .is_some_and(|p| Some(p) == self.process_of(&holder));
-        match self.places_of(&holder) {
+        let minted = match self.places_of(&holder) {
             Some(stream) => stream.offer_link(registration, same, source),
             None => Minted::Refused(UNAVAILABLE),
+        };
+        // The operator's record of which carrier each link got; the cross-Place bench
+        // checks it against the tier it reports.
+        match &minted {
+            Minted::Tier0(_) => {
+                eprintln!("hirsel host: link to registration {registration}: Tier 0")
+            }
+            Minted::Tier1(_) => {
+                eprintln!("hirsel host: link to registration {registration}: Tier 1")
+            }
+            Minted::Refused(_) => {}
         }
+        minted
     }
 
     /// The OS process a child runs in: a packed child shares its pack host's.

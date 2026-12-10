@@ -1,4 +1,5 @@
-"""Measure serial calls between two packed Places through ordinary Wire."""
+"""Measure serial calls from a Hub Place to its class child over a Tier 0 link, a Tier 1
+link and the public route."""
 
 import argparse
 from contextlib import ExitStack, nullcontext
@@ -7,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,23 +23,22 @@ from perf_producer import digest
 from scratch_xdg import scratch_xdg
 
 ROWS = nightly.CROSS_PLACE_ROWS
-BACKINGS = nightly.CROSS_PLACE_BACKINGS
-POOL = "cross-place"
+ARMS = nightly.CROSS_PLACE_ARMS
+TENANT = "cross-place"
 WARMUP = 16
 SAMPLES = 128
 N_PLACE = 1048576
 BUILD_LIMIT = 2147483648
 NETWORK = "Net=Listen 127.0.0.0/8 0-65535;Connect 127.0.0.0/8 1024-65535"
-JOURNAL = ('store.StreamPlan(sid: HostStreamId(hi: 5443, lo: 1), prefix: "journals", '
-           'batching: Batching(max_wait_ms: Some(0), max_batch_bytes: Some(16781392)), '
-           'stream: StreamSettings(max_slots: Some(4), max_pins: Some(4), hold_ms: Some(20000), '
-           'idle_poll_ms: Some(250), index_every: Some(10000), pin_ttl_s: Some(0), '
-           'slot_bytes: Some(131072), max_parked: Some(64)), '
-           'pool: StreamPool(lanes: Some(2), reserve: Some(1)))')
+SOURCES = ("hirsel.hcfg", "place.hirsel", "probe.hirsel", "workload.hirsel")
+# The carrier each arm's launcher must mint for the caller's one link; the public arm mints none.
+MINTED = {"tier0": "Tier 0", "tier1": "Tier 1", "public": None}
+MINT = re.compile(r"^hirsel host: link to registration \d+: (Tier [01])$")
 METHOD = {
-    "version": 1, "warmup": WARMUP, "samples": SAMPLES, "placement": "two Places in one PackHost",
-    "transport": "serial warm Wire over loopback TCP", "bucket": "stream journal over loopback S3 fixture",
-    "bucket_plan": JOURNAL, "disk": "Directory", "place_backend": "cranelift",
+    "version": 2, "warmup": WARMUP, "samples": SAMPLES,
+    "placement": "Hub caller; callee a class child, packed beside it (tier0, public) or in its own process (tier1)",
+    "transport": "serial warm Wire over a places.wire link (tier0, tier1) or the public loopback route (public)",
+    "disk": "Directory", "place_backend": "cranelift",
     "value": "seeded u64 cell", "probe_poll_ms": 10,
     "durability": "durable caller step, recovered callee write, durable caller fold",
 }
@@ -64,25 +65,26 @@ def prepare(toolchain, kit):
         work = Path(scratch)
         source = work / "source"
         source.mkdir()
-        for name in ("hirsel.hcfg", "place.hirsel", "probe.hirsel", "workload.hirsel"):
+        for name in SOURCES:
             shutil.copyfile(HERE / name, source / name)
         env = os.environ | {"HIRSEL_JOBS": "2", "HIRSEL_MEMORY_LIMIT": "2G", "HIRSEL_NO_RESIDENT": "1",
                             "XDG_CONFIG_HOME": str(work / "config")}
         if "HIRSEL_CACHE_DIR" not in env:
             env |= scratch_xdg(work / "cache", work / "state")
-        common = [hirsel, "build", source, "--release",
-                  "--set", f"build.root_limit={BUILD_LIMIT}", "--grant", NETWORK,
+        common = [hirsel, "build", source, "--release", "--set", f"build.root_limit={BUILD_LIMIT}",
                   "--grant", "Clock", "--grant", "Random", "--grant", "Tasks"]
-        recipes = {}
-        for backend in BACKINGS:
-            extra = ["--dir", "live"] if backend == "disk" else []
-            command = [*common, "--backend", METHOD["place_backend"], "--entry", f"local/cross_place@1/place/{backend}",
-                       "--emit", "recipe", "--code-store", code, "--set", f"place.n_place={N_PLACE}",
-                       "--grant", "Telemetry", "--grant", "Process", "--grant", "Stderr", *extra]
-            recipes[backend] = subprocess.check_output(command, cwd=work, env=env, text=True).strip()
-            wire.digest(recipes[backend], f"{backend} recipe")
-        subprocess.run([*common, "--backend", "llvm", "--entry", "local/cross_place@1/probe/main", "--grant", "Stdout",
-                        "-o", kit / "probe"], cwd=work, env=env, check=True)
+        place = [*common, "--backend", METHOD["place_backend"], "--emit", "recipe", "--code-store", code,
+                 "--set", f"place.n_place={N_PLACE}", "--dir", "."]
+        recipes = {
+            "caller": [*place, "--entry", "local/cross_place@1/place/caller", "--grant", NETWORK,
+                       "--grant", "Telemetry", "--grant", "Process", "--grant", "Stderr"],
+            "callee": [*place, "--entry", "local/cross_place@1/place/callee"],
+        }
+        for name, command in recipes.items():
+            recipes[name] = subprocess.check_output(command, cwd=work, env=env, text=True).strip()
+            wire.digest(recipes[name], f"{name} recipe")
+        subprocess.run([*common, "--grant", NETWORK, "--backend", "llvm", "--entry", "local/cross_place@1/probe/main",
+                        "--grant", "Stdout", "-o", kit / "probe"], cwd=work, env=env, check=True)
     write_json(meta, recipes)
     files = {path.relative_to(kit).as_posix(): hash_file(path)
              for path in (hirsel, kit / "probe", meta)}
@@ -98,99 +100,91 @@ def inputs(kit, locked):
     for image in ("toolchain/hirsel", "probe"):
         wire.require(os.access(kit / image, os.X_OK) and image in locked["files"], f"missing {image}")
     recipes = wire.decode((kit / "recipes.json").read_bytes())
-    wire.object_fields(recipes, set(BACKINGS))
+    wire.object_fields(recipes, {"caller", "callee"})
     wire.require("recipes.json" in locked["files"], "recipes are not locked")
-    for backing, recipe in recipes.items():
-        wire.digest(recipe, f"{backing} recipe")
+    for name, recipe in recipes.items():
+        wire.digest(recipe, f"{name} recipe")
     return {row: (digest((row, METHOD)), None) for row in ROWS}
 
 
-def publish_places(hirsel, state, work, env, recipe, code, fleet):
-    from operator_fixture import deploy_fixture, pin_host, submit_fixture
-    from tools.tests.fleet_deploy_delivery import address, place_host, register_catalog_group, until
+def stack(recipes):
+    """The Hub caller and the callee Template its two classes pin: `near` births share the
+    caller's tenant pool, `apart` births run in their own process."""
+    package = ('name: "local/cross_place", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, '
+               'sources: [("place.hirsel", "place"), ("probe.hirsel", "probe"), ("workload.hirsel", "workload")], '
+               'dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])), '
+               '("store", Toolchain(package: "store", major: 1, authority: [])), '
+               '("runner", Toolchain(package: "runner", major: 1, authority: []))]')
+    classes = ", ".join(
+        f'Class(param: "{param}", code: Pinned("callee"), children: 1, retire: Keep{room})'
+        for param, room in (("near", ""), ("apart", ", room: Some(Process)")))
+    return (f'pkg_v1.Stack(members: [\n'
+            f'("caller", StackMember(role: Root, recipe: Some("{recipes["caller"]}"), tenant: Some("{TENANT}"), '
+            f'trusted: Some(true), package: Package({package}, program: Some(Program()), '
+            f'deploy: Some(Deploy(places: [{classes}], tenant: Some("{TENANT}"), trusted: Some(true)))))),\n'
+            f'("callee", StackMember(role: Template, recipe: Some("{recipes["callee"]}"), '
+            f'package: Package({package}, program: Some(Program(grants: Some([Dir("."), Clock, Random, Tasks]))), '
+            f'deploy: Some(Deploy(places: []))))),\n])\n')
+
+
+def deploy(hirsel, state, work, env, recipes, code):
+    """Deploy the Stack and wait for the caller to serve; returns its Wire port."""
+    from operator_fixture import pin_host
+    from tools.tests.fleet_deploy_delivery import address, until
 
     pin = work / "context.hcfg"
     pin_host(state, pin)
-    ports = {}
-    for number, name in enumerate(("caller", "callee"), 1):
-        addr = address()
-        ports[name] = int(addr.rsplit(":", 1)[1])
-        bindings = deploy_fixture(work / name, name, addr, tenant=POOL)
-        submit_fixture([str(hirsel), "deploy", "--recipe", recipe, "--code-store", str(code),
-                        "--context", str(pin), *bindings, "--wait", "--json"], env=env, placed=fleet is None,
-                       timeout=300)
-        if fleet is not None:
-            register_catalog_group(hirsel, fleet[0], work / f"catalog-{name}", name, recipe, code, env, tenant=POOL)
-            place_host(*fleet, name, number)
+    manifest = work / "stack.hcfg"
+    manifest.write_text(stack(recipes))
+    addr = address()
+    command = [hirsel, "deploy", manifest, "--code-store", code, "--context", pin,
+               "--set", f"deploy.listen.caller={addr}", "--wait", "--json"]
+    done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
+    wire.require(done.returncode in (0, 75), f"the Stack deploy failed: {done.stdout} {done.stderr}")
+    # The caller's creation, then its first admission, wait on the operator's approval.
+    for row in json.loads(done.stdout)["result"]["roots"]:
+        while row["outcome"]["kind"] == "AwaitDecision":
+            stage = row["result"]["facts"]["stage"]
+            wire.require(stage in ("creation", "admission"), f"unexpected hold: {row}")
+            doc = f'host_v1.Decision(plan_digest: "{row["result"]["plan_digest"]}", verdict: Approve, entries: [])'
+            decided = subprocess.run([hirsel, "op", "decide", row["operation"]["id"] if isinstance(row["operation"], dict)
+                                      else row["operation"], "--context", pin, "--decision", "-", "--wait", "--json"],
+                                     input=doc, env=env, capture_output=True, text=True, timeout=1800)
+            wire.require(decided.returncode in (0, 75), f"the {stage} decision failed: {decided.stdout} {decided.stderr}")
+            row = json.loads(decided.stdout)
+        wire.require(row["outcome"]["kind"] == "Completed", f"the caller did not install: {row}")
 
-    def serving(name):
-        got = subprocess.check_output([hirsel, "status", "--group", name, "--context", pin, "--json"],
+    def serving():
+        got = subprocess.check_output([hirsel, "status", "--group", "caller", "--context", pin, "--json"],
                                       env=env, timeout=15)
-        status = json.loads(got)["result"]
-        return status["store_id"] if status["health"] == "Serving" else None
+        return json.loads(got)["result"]["health"] == "Serving"
 
-    stores = {name: until(f"{name} did not reach Serving", lambda: serving(name)) for name in ports}
-    wire.require(stores["caller"] != stores["callee"], "the caller and callee share a Store")
-    return ports, stores
+    until("the caller did not reach Serving", serving)
+    return int(addr.rsplit(":", 1)[1])
 
 
-def start_fleet(stack, hirsel, work, state, env, settings):
-    from tools.tests.fleet_deploy_delivery import (
-        SeatHandler, address, assignment_key, controlling_host, enroll_host, link_identity, process,
-        redeem_host, seal_writer,
-    )
-    from store_object_server import ObjectServer
-
-    fixture = work / "objects.json"
-    fixture.write_text("{}")
-    control = work / "controlling"
-    control.mkdir(mode=0o700)
-    identity = control / "identity"
-    link_identity(identity, "controller")
-    assignment_key(identity)
-    link_identity(state / "fleet", "host")
-    seal_writer(hirsel, control, env)
-
-    bucket = stack.enter_context(ObjectServer(fixture))
-    class LoopbackSeat(SeatHandler):
-        disable_nagle_algorithm = True
-
-    bucket.RequestHandlerClass = LoopbackSeat
-    bucket.uploads = {}
-    bucket.conditions, bucket.controller_reads, bucket.writer_responses = [], [], []
-    control_env = env | {
-        "HIRSEL_FLEET_BUCKET_ENDPOINT": f"http://127.0.0.1:{bucket.server_port}",
-        "HIRSEL_FLEET_BUCKET_REGION": "us-east-1",
-        "HIRSEL_FLEET_BUCKET_NAME": "drill",
-        "HIRSEL_FLEET_BUCKET_PREFIX": "fleet/",
-    }
-    catalog = stack.enter_context(controlling_host(hirsel, control, env))
-    stack.enter_context(process([hirsel, "fleet", "control", "--state", control,
-                                 "--listen", address(), "--founder"], control_env, control / "fleet.sock"))
-    host_addr = address()
-    receipt = redeem_host(hirsel, state, control, host_addr, env, settings=tuple(settings))
-    settings.extend((
-        "--set", f"host.fleet.listen={host_addr}", "--set", f"host.journal={JOURNAL}",
-        "--set", "host.journal.op_ms=5000", "--set", "host.journal.lanes=1,1048576",
-        "--set", "host.journal.janitor_share=2147483648", "--set", "host.bucket.cred=sealed:fleet_bucket",
-    ))
-    return bucket, (control, catalog), lambda: enroll_host(state, receipt)
-
-
-def pack_pid(host):
+def placement(host, arm):
+    """The pack host, with the callee beside the caller, or in its own process for tier1."""
     from tools.tests.fleet_deploy_delivery import descendants, serving
 
     packs = [pid for pid, argv in descendants(host.pid) if Path(argv[0]).name == "pack_host"]
-    wire.require(len(packs) == 1 and not serving(host), "expected both Places in one packed executor")
-    return packs[0]
+    own = serving(host)
+    wire.require(len(packs) == 1 and len(own) == (arm == "tier1"),
+                 f"{arm} expected one pack host and {int(arm == 'tier1')} dedicated callee, "
+                 f"found {len(packs)} and {len(own)}")
+    return packs[0], own
 
 
-def session(kit, output, backing, warmup, samples, env, disk_root, place_cpu, activity):
+def minted(log):
+    """The carriers the launcher minted, in order."""
+    return [m.group(1) for line in log.splitlines() if (m := MINT.match(line))]
+
+
+def session(kit, output, arm, warmup, samples, env, disk_root, place_cpu, activity):
     from tools.tests.fleet_deploy_delivery import process
 
-    if backing == "disk":
-        filesystem = subprocess.check_output(["stat", "-f", "-c", "%T", disk_root], text=True).strip()
-        wire.require(filesystem not in ("tmpfs", "ramfs"), "Disk requires a disk-backed scratch directory")
+    filesystem = subprocess.check_output(["stat", "-f", "-c", "%T", disk_root], text=True).strip()
+    wire.require(filesystem not in ("tmpfs", "ramfs"), "Disk requires a disk-backed scratch directory")
     output.mkdir()
     with tempfile.TemporaryDirectory(prefix="hirsel-xp-", dir=disk_root) as scratch, ExitStack() as stack:
         work = Path(scratch)
@@ -198,37 +192,29 @@ def session(kit, output, backing, warmup, samples, env, disk_root, place_cpu, ac
         state.mkdir(mode=0o700)
         env = env | {"XDG_CONFIG_HOME": str(work / "config"), "HIRSEL_NO_RESIDENT": "1"}
         hirsel = kit / "toolchain/hirsel"
-        code = kit / "code"
         recipes = wire.decode((kit / "recipes.json").read_bytes())
-        settings = ["--set", "host.max_places=4", "--set", "host.idle_ms=120000"]
-        if backing == "bucket":
-            bucket, fleet, enroll = start_fleet(stack, hirsel, work, state, env, settings)
-        else:
-            bucket, fleet = None, None
         command = [hirsel, "dev", "launcher", "--control", state / "launcher.sock", "--state", state,
-                   "--operator-listen", state / "operator.sock", *settings]
-        log = stack.enter_context((output / "launcher.log").open("wb"))
+                   "--operator-listen", state / "operator.sock",
+                   "--set", "host.max_places=4", "--set", "host.idle_ms=120000"]
+        log_path = output / "launcher.log"
+        log = stack.enter_context(log_path.open("wb"))
         if place_cpu is not None:
             command = ["taskset", "-c", str(place_cpu), *command]
         host = stack.enter_context(process(command, env, state / "operator.sock", stderr=log))
-        if fleet is not None:
-            enroll()
-        ports, stores = publish_places(hirsel, state, work, env, recipes[backing], code, fleet)
-        packed = pack_pid(host)
-        prior_batches = set() if bucket is None else set(bucket.objects.copy())
+        port = deploy(hirsel, state, work, env, recipes, kit / "code")
         with (output / "stdout").open("wb") as out, (output / "stderr").open("wb") as err:
-            with activity(backing) if activity else nullcontext():
-                subprocess.run([kit / "probe", str(ports["caller"]), str(ports["callee"]),
-                                str(warmup), str(samples)], cwd=work, env=env,
-                               stdout=out, stderr=err, timeout=90, check=True)
-        wire.require(pack_pid(host) == packed, "the packed executor restarted during measurement")
-        batches = set() if bucket is None else {key for key in bucket.objects.copy() if "/b-" in key} - prior_batches
-        wire.require(bucket is None or len(batches) >= 3 * (1 + warmup + samples),
-                     "the Bucket run lacks a streamed journal batch for each serial durability fence")
+            with activity(arm) if activity else nullcontext():
+                subprocess.run([kit / "probe", str(port), arm, str(warmup), str(samples)], cwd=work, env=env,
+                               stdout=out, stderr=err, timeout=120, check=True)
+        packed, own = placement(host, arm)
+        log.flush()
+        carriers = minted(log_path.read_text(errors="replace"))
+        expected = [] if MINTED[arm] is None else [MINTED[arm]]
+        wire.require(carriers == expected, f"{arm} minted {carriers}, expected {expected}")
         metrics = parse((output / "stdout").read_text(), samples, warmup)
-        write_json(output / "receipt.json", {"backing": backing, "stores": stores, "pack_pid": packed,
-                                            "place_cpu": place_cpu, "warmup": warmup, "samples": samples,
-                                            "journal_batches": len(batches), "metrics": metrics})
+        write_json(output / "receipt.json", {"arm": arm, "minted": carriers, "pack_pid": packed,
+                                            "callee_pids": [int(pid) for pid in own], "place_cpu": place_cpu,
+                                            "warmup": warmup, "samples": samples, "metrics": metrics})
         return metrics
 
 
@@ -281,14 +267,14 @@ def observe(kit, output, env, *, disk_root=Path("/var/tmp"), warmup=WARMUP, samp
     output.mkdir(parents=True)
     rows = {row: {"outcome": "ok", "metrics": {}} for row in ROWS}
     try:
-        for backing in BACKINGS:
-            results = session(kit, output / backing, backing, warmup, samples, env, disk_root, place_cpu, activity)
+        for arm in ARMS:
+            results = session(kit, output / arm, arm, warmup, samples, env, disk_root, place_cpu, activity)
             for row, metrics in results.items():
-                rows[row]["metrics"].update({f"{backing}_{name}": val for name, val in metrics.items()})
+                rows[row]["metrics"].update({f"{arm}_{name}": val for name, val in metrics.items()})
     except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as error:
         outcome = "timeout" if isinstance(error, subprocess.TimeoutExpired) else "invalid-oracle"
         reason = " ".join(str(error).split()) or type(error).__name__
-        return {row: {"outcome": outcome, "reason": f"{backing} run failed. {reason}"} for row in ROWS}
+        return {row: {"outcome": outcome, "reason": f"{arm} run failed. {reason}"} for row in ROWS}
     return rows
 
 

@@ -1,8 +1,9 @@
 const N_PLACE: u64 = 1048576u64
 
-type Backing = Directory(Dir) | Bucket
-
-pub fn disk(
+/// The Hub Place: the caller, which holds the two classes its callee is born in. `near`
+/// children share the caller's pack host (Tier 0 links); `apart` children run in their
+/// own process (Tier 1 links).
+pub fn caller(
     d: Dir,
     n: Net,
     c: Clock,
@@ -12,6 +13,8 @@ pub fn disk(
     process: Process,
     errors: Stderr,
     telemetry: Telemetry,
+    near: places.Places,
+    apart: places.Places,
 ) -> Result[(), Exit] waits {
     let Some(
         _,
@@ -19,75 +22,83 @@ pub fn disk(
         c,
         code.describe(workload.register),
         code.describe(workload.schema),
-        code.describe(serve_disk),
+        code.describe(serve),
     )? else {
         return Ok(())
     }
-    prepare(Directory(d), n, c, r, tasks, a, process, errors, telemetry)
+    prepare(d, n, c, r, tasks, a, process, errors, telemetry)
 }
 
-pub fn bucket(
-    n: Net,
-    c: Clock,
-    r: Random,
+/// The class child: the callee, which serves the cell's read and recovered write.
+pub fn callee(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
     tasks: Tasks,
-    a: Args,
-    process: Process,
-    errors: Stderr,
-    telemetry: Telemetry,
+    args: Args,
 ) -> Result[(), Exit] waits {
     let Some(
         _,
     ) = runner.launch_factory(
-        c,
+        clock,
         code.describe(workload.register),
         code.describe(workload.schema),
-        code.describe(serve_bucket),
+        code.describe(serve_callee),
     )? else {
         return Ok(())
     }
-    prepare(Bucket, n, c, r, tasks, a, process, errors, telemetry)
+    runner.store_hosted(callee_setup(dir, clock, random, tasks, args)?)
 }
 
-fn seat() -> runner.Backing {
-    runner
-        .seat(runner.SeatTuning(
-        lanes: s3.LaneConfig(requested_lanes: 1u64, lane_bytes: 1048576u64),
-        level: runner.FLEET_BUCKET_LEVEL,
-        op_ms: 3750u64,
-        cache: None,
+fn serve_callee(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    args: Args,
+) -> Result[(), Exit] waits {
+    runner.serve_hosted(args, callee_setup(dir, clock, random, tasks, args)?)
+}
+
+fn session_config() -> runner.WireConfig {
+    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    session.n_granted = 131072u64
+    take session
+}
+
+fn callee_setup(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    args: Args,
+) -> Result[runner.HostedConfig[workload.Seed, workload.Tables, (), ()], Exit] {
+    Ok(runner.HostedConfig(
+        directory: dir,
+        sizes: store.default_settings(),
+        selection: runner.launch_selection(args)?,
+        place: code.describe(workload.register),
+        n_place: N_PLACE,
+        schema: code.describe(workload.schema),
+        session: session_config(),
+        max_sessions: 4u64,
+        proxies: list.new(),
+        publisher_bytes: Some(67108864u64),
+        tasks,
+        clock,
+        random,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 2000u64),
+        wire: None,
+        grants: None,
+        triggers: None,
+        idle: None,
+        http: None,
+        members: None,
     ))
 }
 
-fn serve_disk(
-    d: Dir,
-    n: Net,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-    a: Args,
-    process: Process,
-    errors: Stderr,
-    telemetry: Telemetry,
-) -> Result[(), Exit] waits {
-    serve(Directory(d), n, c, r, tasks, a, process, errors, telemetry)
-}
-
-fn serve_bucket(
-    n: Net,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-    a: Args,
-    process: Process,
-    errors: Stderr,
-    telemetry: Telemetry,
-) -> Result[(), Exit] waits {
-    serve(Bucket, n, c, r, tasks, a, process, errors, telemetry)
-}
-
 fn settings(
-    backing: Backing,
+    d: Dir,
     n: Net,
     c: Clock,
     r: Random,
@@ -95,20 +106,15 @@ fn settings(
     a: Args,
     t: Telemetry,
 ) -> Result[runner.PlaceSetup[workload.Seed, workload.Tables, ()], runner.MainError] {
-    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
-    session.n_granted = 131072u64
     Ok(runner.PlaceSetup(
         startup: None,
-        backing: match backing {
-            Directory(d) => runner.disk_backing(d),
-            Bucket => seat(),
-        },
+        backing: runner.disk_backing(d),
         sizes: store.default_settings(),
         selection: runner.launch_selection(a) ?=> Usage,
         place: code.describe(workload.register),
         n_place: N_PLACE,
         schema: code.describe(workload.schema),
-        session: take session,
+        session: session_config(),
         max_sessions: 4u64,
         proxies: list.new(),
         publisher_bytes: Some(67108864u64),
@@ -127,7 +133,7 @@ fn settings(
 }
 
 fn prepare(
-    backing: Backing,
+    d: Dir,
     n: Net,
     c: Clock,
     r: Random,
@@ -145,7 +151,7 @@ fn prepare(
             runner.PlaceSetup[workload.Seed, workload.Tables, ()],
             runner.MainError,
         ] {
-            settings(backing, n, c, r, tasks, a, t)
+            settings(d, n, c, r, tasks, a, t)
         },
     )
 }
@@ -178,7 +184,7 @@ fn attempt_mint(
 }
 
 fn serve(
-    backing: Backing,
+    d: Dir,
     n: Net,
     c: Clock,
     r: Random,
@@ -187,16 +193,18 @@ fn serve(
     process: Process,
     errors: Stderr,
     t: Telemetry,
+    near: places.Places,
+    apart: places.Places,
 ) -> Result[(), Exit] waits {
     let (to, inbox): (Sender[workload.Request], Receiver[workload.Request]) = channel.new(1u64)
-    let worker = workload.Worker(inbox: take inbox, tasks, net: n, clock: c, random: r)
+    let worker = workload.Worker(inbox: take inbox, tasks, net: n, clock: c, random: r, near, apart)
     let running = task.spawn(tasks, bytes 16777216u64, take worker, workload.exchange)
     let result = runner.serve_main(
         process,
         errors,
         tasks,
         scoped fn(take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
-            let setup = settings(backing, n, c, r, tasks, a, t)?
+            let setup = settings(d, n, c, r, tasks, a, t)?
             let mut entries = runner.triggers.empty_entries()
             result
                 .unwrap(runner.triggers.allow(

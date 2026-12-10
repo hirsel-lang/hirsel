@@ -202,7 +202,7 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
         cross_siblings = sibling_cpus((cpu, place_cpu))
         observed = cross_place_bench.observe(
             cross_kit, output / "cross-place", env, place_cpu=place_cpu,
-            activity=lambda backing: smt_activity(cross_siblings, f"cross-place/{backing}"))
+            activity=lambda arm: smt_activity(cross_siblings, f"cross-place/{arm}"))
         samples |= {row: {"contract": contract} | observed[row] for row, contract in cross_place.items()}
         observed = core_std_bench.observe(request_kit(plan, request["arms"][name], "core-std"), output / "core-std")
         samples |= {row: {"contract": contract} | observed[row] for row, contract in core_std.items()}
