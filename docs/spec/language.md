@@ -424,11 +424,11 @@ A call has exactly one argument per parameter, in order; a missing argument is r
 the call's closing parenthesis, and an extra one at the first extra argument. A call
 finds its type parameters and regions from its signature, expected result and arguments:
 
-1. The expected result type, where there is one, fixes what it can and leaves the rest as
-   **holes**.
+1. The checker unifies the call's declared result with its expected type before checking
+   its arguments. The known parts fix type parameters and leave the rest as **holes**.
 2. Arguments contribute type information in source order. A hole constrains nothing.
-   Calls use the known parts of their expected result type. Tuples, record constructions
-   and bracket literals pass the known parts of their expected type to their components.
+   Each argument receives the known parts of its instantiated parameter type. Tuples,
+   record constructions and bracket literals pass those parts to their components.
    If an argument needs more context, the call uses the types it can find in the other
    arguments before checking that argument fully. Newly fixed types can supply context
    to further arguments. This applies through nested calls, so both `f(of(), x)` and
@@ -916,9 +916,9 @@ on the error edge before it leaves any scope, so an arm sees the locals `e` coul
 exit then stages `Error(m(x))` as its pending result and cleans the exited scopes
 ([FAIL-9](failure.md#fail-9-pending-results)).
 
-Which exit `?` or `?=>` takes is chosen from its operand's type, so nothing gives the operand an expected error type: an expected
-type `T` of `e?` reaches `e` only as its payload; whether `e` is a `Result` or an `Option`,
-and its error type, are found from `e` alone, and neither the function's result type nor a mapper is an expected type of `e`.
+The operand's type determines which exit `?` or `?=>` takes. The known parts of the
+expected type of `e?` reach `e` as its success payload. The operand determines its own
+`Result` or `Option` shape and its error type.
 A type argument that only the error would fix is refused by
 [LANG-12](#lang-12-generics) at its call; the error type is written on a binding or an
 ascription, `(receipt() : Result[u64, ParseError])?`. An expression statement whose

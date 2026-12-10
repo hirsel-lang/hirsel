@@ -19,7 +19,6 @@ pub(in crate::body) struct DiscoveryState {
 pub(in crate::body) enum OpenDiscoveryKey {
     ExprNone(NodeId),
     ExprHinted(NodeId, Want),
-    CallHinted(NodeId, TyId),
 }
 
 #[derive(Clone, Copy)]
@@ -551,7 +550,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             OpenDiscoveryKey::ExprHinted(e, hint.borrowing_bytes(borrow))
         } else if borrow && let Some(bytes) = self.byte_literal_ty() {
             OpenDiscoveryKey::ExprHinted(e, Want::new(bytes).borrowing_bytes(true))
-        } else if self.structured_argument(e, pt)
+        } else if self.contextual_argument(e, pt)
             || matches!(self.kind(e), NodeKind::Closure | NodeKind::ScopedClosure)
             || self.kind(e) == NodeKind::Path
                 && matches!(self.p.target(self.at, e), Some(Target::Definition(id))
@@ -559,9 +558,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         {
             let ty = self.partial_rooted(pt, found, roots);
             OpenDiscoveryKey::ExprHinted(e, Want::new(ty))
-        } else if self.kind(e) == NodeKind::Call {
-            let ty = self.partial_rooted(pt, found, roots);
-            OpenDiscoveryKey::CallHinted(e, ty)
         } else {
             OpenDiscoveryKey::ExprNone(e)
         }
@@ -571,10 +567,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         match key {
             OpenDiscoveryKey::ExprNone(e) => self.expr(e, None),
             OpenDiscoveryKey::ExprHinted(e, want) => self.expr_hinted(e, Some(want)),
-            OpenDiscoveryKey::CallHinted(e, ty) => {
-                self.out.counts.nodes += 1;
-                self.call(e, expect(ty))
-            }
         }
     }
 
@@ -696,13 +688,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
 }
 
 impl Cx<'_, '_, '_> {
-    /// A partial type can guide a structured value or a parenthesized call.
-    pub(in crate::body) fn structured_argument(&self, n: NodeId, ty: TyId) -> bool {
+    /// Expressions that can use the known parts of an open parameter or field type.
+    pub(in crate::body) fn contextual_argument(&self, n: NodeId, ty: TyId) -> bool {
         let mut inner = n;
         while self.kind(inner) == NodeKind::Group {
             inner = self.kids(inner)[0];
         }
-        (inner != n && self.kind(inner) == NodeKind::Call)
+        matches!(self.kind(inner), NodeKind::Call | NodeKind::Try)
             || matches!(self.kind(inner), NodeKind::Array | NodeKind::RepeatArray)
                 && self.list_literal_item(ty).is_some()
             || matches!(

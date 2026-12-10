@@ -1,6 +1,27 @@
 use super::{root, run_case};
 
 #[test]
+fn expected_call_arguments() {
+    let mut failures = vec![];
+    for case in [
+        "own-19-txrows-result-mapping",
+        "inference-cross-argument",
+        "inference-cross-argument-refused",
+        "inference-cross-argument-codec",
+        "call-order",
+        "inference-assignment",
+    ] {
+        let path = root().join(format!("cases/body/{case}.hirsel"));
+        failures.extend(
+            run_case(&path)
+                .into_iter()
+                .map(|error| format!("{case}: {error}")),
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn explicit_generic_calls_evaluate_and_refuse() {
     let mut failures = run_case(&root().join("cases/body/explicit-generic-calls.hirsel"));
     failures.extend(run_case(

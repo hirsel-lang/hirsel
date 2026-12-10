@@ -89,10 +89,10 @@ fn origin() -> Point { Point(x: 0, y: 0) }
 ```
 
 A record is built with every field labelled, in order, and `match` is exhaustive.
-Every top-level function writes its whole signature. Inside a body a type flows only
-forward, from a written type, a parameter or the result type — never backward from a later
-use. An unsuffixed literal needs an expected type, and a generic call needs its type
-parameters fixed by that one call:
+Every top-level function writes its whole signature. A call's expected result type
+can fix its type parameters before its arguments are checked. Expected types reach
+nested calls, including through `?`. Inference is local to the expression. Unsuffixed
+literals need an expected type:
 
 ```hirsel
 fn total(xs: List[u64]) -> u64 {
@@ -110,8 +110,8 @@ fn f() -> u64 { let x = 7; x }                            // refused: LANG-11, 7
 fn g() -> u64 { list.len(list.new()) }                    // refused: LANG-12, element type T is unknown
 ```
 
-Type arguments are never written at a call. Fix them with a binding type
-(`let xs: List[u64] = list.new()`) or an ascription `(e : T)`. An ascription is not a cast.
+Use a binding type, an ascription `(e : T)`, or explicit type arguments `f::[T](https://github.com/hirsel-lang/hirsel/blob/main/docs/x)`
+to fix otherwise open type parameters. An ascription checks the written type.
 
 Tuples, records and sequences compare lexicographically, so order by two keys
 with one comparison rather than nested `if`s:

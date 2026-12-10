@@ -1453,7 +1453,7 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         self.broken = true;
         self.cur = None;
     }
-    /// `t` where `w` is expected: equal, or Never, or an already refused type.
+    /// Project the part of `ty` constrained by the expectation.
     fn expected_part(&self, mut ty: TyId, want: Want) -> Option<TyId> {
         for _ in 0..want.payload {
             ty = self.result_parts(ty)?.1;
@@ -2220,7 +2220,7 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         if self.out.resource_refusal.is_some() {
             return (ERROR, None);
         }
-        let want = want.filter(|w| w.payload != 0 || self.fixed_want(*w));
+        let want = want.filter(|w| !has_hole(&self.t, w.ty));
         // A concrete expression already carrying its expected non-view type
         // needs no payload projection, callable conversion or view load.
         if let Some(w) = want

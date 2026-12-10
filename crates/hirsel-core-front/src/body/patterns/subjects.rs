@@ -51,7 +51,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             } else {
                 self.emit_place(at, n)
             };
-            if let Some(w) = want {
+            if let Some(w) = want.filter(|w| !has_hole(&self.t, w.ty)) {
                 let actual = if borrowed && !matches!(self.t.kind(at.ty), TyKind::View(_)) {
                     self.t.mk(TyKind::View(at.ty))
                 } else {
