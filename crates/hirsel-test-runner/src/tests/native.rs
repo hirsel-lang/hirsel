@@ -375,8 +375,9 @@ fn prog4_pass_cache(backend: Backend) {
         Backend::Cranelift => Backend::Llvm,
         Backend::Llvm => Backend::Cranelift,
     };
-    // Debug lines embed DWARF and change no object (profiling.md), so the pass
-    // recorded without them is the same program's; the others change its code.
+    // Debug lines change the linked image and have their own pass key.
+    let mut with_debug_lines = limited.clone();
+    with_debug_lines.debug_lines = true;
     for (label, options, identity, expected) in [
         (
             "backend",
@@ -400,14 +401,11 @@ fn prog4_pass_cache(backend: Backend) {
         ),
         (
             "debug lines",
-            {
-                let mut configured = limited.clone();
-                configured.debug_lines = true;
-                configured
-            },
+            with_debug_lines.clone(),
             None,
-            Source::Cached,
+            Source::Executed,
         ),
+        ("same debug lines", with_debug_lines, None, Source::Cached),
         (
             "compiler",
             limited.clone(),
@@ -523,6 +521,7 @@ fn prog4_pass_cache(backend: Backend) {
 fn prog4_cache_damage(product: &CheckProduct, options: &NativeOptions, dir: &Path) {
     use crate::test_run::{Runner, Source, TestCache};
     use hirsel_core_driver::remote::verdict::{Blob, Record};
+    use hirsel_store::{hpack, kind};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     let run = |name, cache: &TestCache, expected| {
@@ -538,18 +537,35 @@ fn prog4_cache_damage(product: &CheckProduct, options: &NativeOptions, dir: &Pat
         run("good", &cache, Source::Executed);
         run("good", &cache, Source::Cached);
     };
-    let pack = |root: &Path| {
+    let pass_key = |name| {
+        let test = DefPath::from_full(&format!("app@1/main/{name}")).unwrap();
+        TestProduct(product)
+            .checked_test_launch(&test, options, None, false)
+            .unwrap()
+            .plan(product, &test, &Runner::Native, false, false, None)
+            .unwrap()
+            .key(None)
+            .unwrap()
+    };
+    let seal = hpack::Key::user().unwrap();
+    let pack = |root: &Path, key: ContentHash| {
         let packs: Vec<_> = fs::read_dir(root.join("packs/g0"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|file| file.extension().is_some_and(|ext| ext == "hpack"))
+            .filter(|path| {
+                let file = hpack::open(path).unwrap();
+                let pack = hpack::Pack::open(&file, path, &seal).unwrap().unwrap();
+                pack.find(kind::RECORD, &key.0, |_| true).is_some()
+            })
             .collect();
         let [pack]: [PathBuf; 1] = packs.try_into().unwrap();
         pack
     };
+    let key = pass_key("good");
     let root = dir.join("damage-truncated");
     prime(&root);
-    let path = pack(&root);
+    let path = pack(&root, key);
     fs::OpenOptions::new()
         .write(true)
         .open(&path)
@@ -566,29 +582,20 @@ fn prog4_cache_damage(product: &CheckProduct, options: &NativeOptions, dir: &Pat
     );
     let root = dir.join("damage-replaced");
     prime(&root);
-    fs::copy(pack(&other_root), pack(&root)).unwrap();
+    fs::copy(pack(&other_root, pass_key("own_success")), pack(&root, key)).unwrap();
     prime(&root);
 
     // SAFETY: geteuid takes no arguments and reads the process identity.
     if unsafe { libc::geteuid() } != 0 {
         let root = dir.join("damage-unreadable");
         prime(&root);
-        let path = pack(&root);
+        let path = pack(&root, key);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         run("good", &TestCache::open(&root).unwrap(), Source::Executed);
         fs::remove_file(path).unwrap();
-        run("good", &TestCache::open(&root).unwrap(), Source::Cached);
+        prime(&root);
     }
 
-    let test = DefPath::from_full("app@1/main/good").unwrap();
-    let launch = TestProduct(product)
-        .checked_test_launch(&test, options, None, false)
-        .unwrap();
-    let key = launch
-        .plan(product, &test, &Runner::Native, false, false, None)
-        .unwrap()
-        .key(None)
-        .unwrap();
     let reference = dir.join("reference");
     prime(&reference);
     let payload = Store::flat_reader(&reference).get(key).unwrap().unwrap();
@@ -609,7 +616,7 @@ fn prog4_cache_damage(product: &CheckProduct, options: &NativeOptions, dir: &Pat
         let root = dir.join(name);
         prime(&root);
         let store = Store::flat_reader(&root);
-        store.put_keyed(key, &payload).unwrap();
+        store.put_mutable(key, &payload).unwrap();
         store.commit().unwrap();
         drop(store);
         prime(&root);
