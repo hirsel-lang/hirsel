@@ -43,6 +43,12 @@ pub const ALLOWLISTED_GUIDES: &[(&str, &str, &str, &str)] = &[
     ),
     ("guide/why", "Why Hirsel", "docs/WHY.md", "guides/why.md"),
     (
+        "guide/with-agents",
+        "Build With Your Coding Agent",
+        "docs/WITH-AGENTS.md",
+        "guides/with-agents.md",
+    ),
+    (
         "guide/places",
         "Hirsel Places",
         "docs/PLACES.md",

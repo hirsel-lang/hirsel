@@ -27,7 +27,17 @@ fn repo_root() -> PathBuf {
         .to_owned()
 }
 
-const IMPORTED_GUIDES: [(&str, &str, &str); 6] = [
+const IMPORTED_GUIDES: [(&str, &str, &str); 8] = [
+    (
+        "guide/why",
+        "WHY.md",
+        include_str!("../../../../docs/WHY.md"),
+    ),
+    (
+        "guide/with-agents",
+        "WITH-AGENTS.md",
+        include_str!("../../../../docs/WITH-AGENTS.md"),
+    ),
     (
         "guide/place-store",
         "place-store.md",
