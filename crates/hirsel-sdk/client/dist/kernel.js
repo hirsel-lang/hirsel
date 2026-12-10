@@ -51,7 +51,7 @@ const valid = (/**
  */
 (budget) => budget.bytes >= 0n && budget.bytes <= maxU64 && budget.work >= 0n && budget.work <= maxU64);
 /**
- * @typedef {{ slotIndex?: number; readonly unit: Publication; readonly cost: Budget }} Head
+ * @typedef {{ slotIndex?: number; readonly unit: Publication; readonly cost: Budget; readonly fates?: readonly {intent: bigint}[] }} Head
  */
 /**
  * @typedef {{ readonly request: DriverRequest; readonly epoch: number }} Operation
@@ -164,7 +164,7 @@ export function initialState(bindings, capabilities, wants = [], identity = { pl
   // Intents that leave `pending` with no Fate: withdrawn before dispatch, or every intent when
   // the session's Caller changes.
   | {tag: 'Forget'; intents?: readonly bigint[]}
-  | {tag: 'Offer'; unit: Publication; frame?: Frame; owed?: RecoveryIdentity[]}
+  | {tag: 'Offer'; unit: Publication; fates?: readonly {intent: bigint}[]; frame?: Frame; owed?: RecoveryIdentity[]}
   | {tag: 'Overflow'; required: Budget; owed?: RecoveryIdentity[]}} KernelEvent
  */
 /**
@@ -439,10 +439,10 @@ export function pendingIntents(state, includeArguments) {
  * @param {KernelState} state
  * @param {PendingIntent} intent
  * @param {boolean} bounded
+ * @param {IntentKey} [key]
  * @returns {Transition}
  */
-function enqueueIntent(state, intent, bounded) {
-    const key = intentKey(intent.intent);
+function enqueueIntent(state, intent, bounded, key = intentKey(intent.intent)) {
     if (!state.open || state.ended || state.pending.get(key))
         return result(state, [], [], none, some({ tag: 'Malformed' }));
     const order = intent.order > state.order ? intent.order : state.order;
@@ -516,7 +516,7 @@ const fatesOf = (/**
  * @param {Extract<KernelEvent, {tag: 'Offer'}>} arg1
  * @returns {Transition}
  */
-function offer(state, { unit, frame, owed }) {
+function offer(state, { unit, fates, frame, owed }) {
     if (!state.open || state.ended)
         return result(state);
     const cost = frame ? frameCost(frame) : { bytes: 0n, work: BigInt(fatesOf(unit).length) };
@@ -527,7 +527,7 @@ function offer(state, { unit, frame, owed }) {
     const charged = add(state.charged, cost);
     if (!fits(charged, capacity))
         return result(state, [], [], some({ tag: 'NeedBudget', value: cost }));
-    state.queue.add({ unit, cost });
+    state.queue.add({ unit, fates, cost });
     state.charged = charged;
     if (unit.tag === 'Latest')
         state.latest = undefined;
@@ -549,8 +549,8 @@ function pull(state, budget) {
     const id = ++state.page;
     state.queue.delete(head);
     state.held.set(id, head.cost);
-    for (const fate of fatesOf(head.unit)) {
-        const key = intentKey(fate.intent);
+    for (const fate of head.fates ?? fatesOf(head.unit)) {
+        const key = typeof fate.intent === 'bigint' ? fate.intent : intentKey(fate.intent);
         if (state.pending.get(key)?.phase.tag !== 'Retained')
             forget(state, key);
     }
@@ -606,9 +606,10 @@ export function openRefusal(capabilities, { required, hard, reserve }) {
 /**
  * @param {KernelState} state
  * @param {KernelEvent} input
+ * @param {bigint} [callKey]
  * @returns {Transition}
  */
-export function step(state, input) {
+export function step(state, input, callKey) {
     switch (input.tag) {
         case 'Phase': return advance(state, input.event);
         case 'Request': return issue(state, input.request);
@@ -671,8 +672,8 @@ export function step(state, input) {
                     // call carries none.
                     if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16))
                         return result(state, [], [], none, some({ tag: 'Malformed' }));
-                    return enqueueIntent(state, { intent: intent.slice(), queue: queue.slice(), entry: copyWant(entry), arguments: new Uint8Array(args),
-                        order: state.order + 1n, phase: { tag: 'Queued' } }, true);
+                    return enqueueIntent(state, { intent: callKey === undefined ? intent.slice() : intent, queue: callKey === undefined ? queue.slice() : queue, entry: copyWant(entry), arguments: new Uint8Array(args),
+                        order: state.order + 1n, phase: { tag: 'Queued' } }, true, callKey);
                 }
                 case 'Acknowledge': {
                     const key = intentKey(command.value);

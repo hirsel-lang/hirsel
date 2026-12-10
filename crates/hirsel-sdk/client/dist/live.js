@@ -711,7 +711,7 @@ export class Client extends Session {
         const entry = binding ? this.wants[binding.slot] : want;
         const wire = stored ? deadlineMs : deadlineMs ?? this.settings.deadlineMs;
         const host = this.reduce({ tag: 'Host', value: { tag: 'Call', values: [intentBytes(intent), entry, args,
-                    wire === undefined ? { tag: 'None' } : { tag: 'Some', value: wire }, stored ? intentBytes(this.queues.token(key)) : emptyBytes] } });
+                    wire === undefined ? { tag: 'None' } : { tag: 'Some', value: wire }, stored ? intentBytes(this.queues.token(key)) : emptyBytes] } }, intent);
         if (host.refusal.tag === 'Some') {
             const code = host.refusal.value.tag === 'Capacity' ? 'CallQueueFull' : host.refusal.value.tag;
             return (/**
@@ -859,7 +859,12 @@ export class Client extends Session {
              */
             (call.binding)).slot))
                 await this.queues.refuse(call, gone);
-        for (const call of [...this.calls]) {
+        /**
+         * @type {QueuedCall[]}
+         */
+        const queued = [];
+        this.calls.appendTo(queued);
+        for (const call of queued) {
             if (call.deadlineAt !== undefined && expired(call, this.clock.now())) {
                 await this.drop(call, {});
             }
@@ -909,12 +914,8 @@ export class Client extends Session {
              * @param {Installation} [state]
              */
             async (state) => {
-                if (take.length > 0) {
-                    const dispatched = await this.dispatch(take, free, state);
-                    if (!dispatched)
-                        return;
-                    ready.push(...dispatched);
-                }
+                if (take.length && !await this.dispatch(take, free, ready, state))
+                    return;
                 if (current(this.phase, { epoch }))
                     await this.prepareLanes(ready, local, epoch, now, refresh, state);
             });
@@ -947,10 +948,11 @@ export class Client extends Session {
     /**
      * @param {readonly QueuedCall[]} take
      * @param {readonly (Lane | undefined)[]} free
+     * @param {Lane[]} ready
      * @param {Installation} [state]
-     * @returns {Promise<Lane[] | undefined>}
+     * @returns {Promise<boolean | undefined>}
      */
-    async dispatch(take, free, state) {
+    async dispatch(take, free, ready, state) {
         if (this.phase.tag !== 'Ready')
             return;
         for (const call of take)
@@ -961,15 +963,13 @@ export class Client extends Session {
          */
         const claimed = [];
         try {
-            /**
-             * @type {Lane[]}
-             */
-            const used = [];
+            const start = ready.length;
             /**
              * @type {Record<string, StreamRecord>}
              */
             const edits = {};
-            for (const [index, call] of take.entries()) {
+            for (let index = 0; index < take.length; ++index) {
+                const call = take[index];
                 const lane = free[index] ?? await this.addLane((/**
                  * @type {Installation}
                  */
@@ -986,7 +986,7 @@ export class Client extends Session {
                 }
                 else
                     edits[lane.stream] = { ...before, pending: pendingFor(before, call, this.installationId) };
-                used.push(lane);
+                ready.push(lane);
             }
             if (state) {
                 Object.assign(state.streams, edits);
@@ -997,23 +997,27 @@ export class Client extends Session {
                     this.publications.reject(call, new ClientError('Fenced'));
                 return;
             }
-            for (const { lane, stream, lease } of claimed.splice(0))
+            for (const { lane, stream, lease } of claimed)
                 await this.swapLease(lane, stream, lease);
-            for (const [index, lane] of used.entries()) {
-                const call = take[index];
+            claimed.length = 0;
+            /**
+             * @type {Array<{intent: bigint; phase: IntentPhase}>}
+             */
+            const updates = [];
+            for (let index = 0; index < take.length; ++index) {
+                const lane = ready[start + index], call = take[index];
                 lane.call = call;
                 lane.binding = call.binding;
                 this.queues.bound(call, lane);
-                this.pendingLanes.replace(lane, (state?.streams ?? edits)[lane.stream]);
-            }
-            this.reduce({ tag: 'IntentPhases', updates: used.map(({ record: { pending } }) => ({ intent: (/**
-                     * @type {import("./persistence.js").Pending}
-                     */
-                    (pending)).intent, phase: { tag: 'Persisted', value: (/**
+                const record = (state?.streams ?? edits)[lane.stream];
+                this.pendingLanes.replace(lane, record);
+                updates.push({ intent: call.intent, phase: { tag: 'Persisted', value: (/**
                          * @type {import("./persistence.js").Pending}
                          */
-                        (pending)).p } })) });
-            return used;
+                        (record.pending)).p } });
+            }
+            this.reduce({ tag: 'IntentPhases', updates });
+            return true;
         }
         catch (error) {
             for (const { lease } of claimed)
@@ -1046,10 +1050,7 @@ export class Client extends Session {
          * @type {Record<string, StreamRecord>}
          */
         const edits = {};
-        /**
-         * @type {Lane[]}
-         */
-        const prepared = [];
+        let prepared = 0;
         for (const lane of lanes) {
             if (lane.call?.deadlineAt !== undefined && expired(lane.call, this.clock.now())) {
                 await this.drop(lane.call, {}, true);
@@ -1082,9 +1083,9 @@ export class Client extends Session {
             (lane.binding)).slot;
             edits[lane.stream] = { ...record, sent: true,
                 pending: { ...pending, slot, inflight: true, untouched: pending.untouched && !pending.inflight } };
-            prepared.push(lane);
+            prepared++;
         }
-        if (prepared.length > 0 && !await this.patchStorage(edits))
+        if (prepared > 0 && !await this.patchStorage(edits))
             return;
         /**
          * @type {CallItem[]}
@@ -1094,8 +1095,11 @@ export class Client extends Session {
          * @type {Array<{intent: bigint; phase: IntentPhase}>}
          */
         const updates = [];
-        for (const lane of prepared) {
-            const record = edits[lane.stream], pending = (/**
+        for (const lane of lanes) {
+            const record = edits[lane.stream];
+            if (!record)
+                continue;
+            const pending = (/**
              * @type {import("./persistence.js").Pending}
              */
             (record.pending)), id = (/**

@@ -36,6 +36,9 @@ export declare class PublicationDriver {
     private readonly session;
     private readonly observers;
     private deliveries?;
+    private readonly completions;
+    private readonly batchEnds;
+    private readonly seen;
     private version?;
     private terminal;
     private cleared;
@@ -50,6 +53,7 @@ export declare class PublicationDriver {
     private capacity;
     rawCapacity(bytes: bigint, epoch: number): Promise<void>;
     receiveAdjacent(frames: readonly BatchFrame[], epoch: number): Promise<void>;
+    private publishAdjacent;
     receive(frame: Update, epoch: number): Promise<void>;
     record(delivery: Delivery): void;
     reject(call: Waiter, error: unknown): void;

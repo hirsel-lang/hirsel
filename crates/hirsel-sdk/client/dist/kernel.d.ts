@@ -10,6 +10,9 @@ interface Head {
     slotIndex?: number;
     readonly unit: Publication;
     readonly cost: Budget;
+    readonly fates?: readonly {
+        intent: bigint;
+    }[];
 }
 interface Operation {
     readonly request: DriverRequest;
@@ -90,6 +93,9 @@ export type KernelEvent = StepInput | {
 } | {
     tag: 'Offer';
     unit: Publication;
+    fates?: readonly {
+        intent: bigint;
+    }[];
     frame?: Frame;
     owed?: RecoveryIdentity[];
 } | {
@@ -126,4 +132,4 @@ export declare function pendingIntents(state: KernelState, includeArguments: boo
 })[];
 export declare function openRefusal(capabilities: KernelState['capabilities'], { required, hard, reserve }: Open): EndReason | undefined;
 /** Advance the owned session in place. Effects and publications outlive the step. */
-export declare function step(state: KernelState, input: KernelEvent): Transition;
+export declare function step(state: KernelState, input: KernelEvent, callKey?: bigint): Transition;

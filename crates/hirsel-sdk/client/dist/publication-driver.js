@@ -73,6 +73,18 @@ export class PublicationDriver {
      */
     deliveries;
     /**
+     * @type {Completion[]}
+     */
+    completions = [];
+    /**
+     * @type {number[]}
+     */
+    batchEnds = [];
+    seen = (/**
+     * @type {Set<Lane>}
+     */
+    (new Set()));
+    /**
      * @type {(bigint) | undefined}
      */
     version;
@@ -139,7 +151,7 @@ export class PublicationDriver {
                 break;
             }
         }
-        this.session.reduce({ tag: 'Offer', unit: encoded, frame, owed });
+        this.session.reduce({ tag: 'Offer', unit: encoded, fates: 'fates' in unit ? unit.fates : undefined, frame, owed });
         this.publishPage(unit);
     }
     /**
@@ -231,51 +243,60 @@ export class PublicationDriver {
         }
         // One driver write can settle several units. Each owns its frame's version
         // before the write and is published in receive order after it completes.
-        /**
-         * @type {Completion[]}
-         */
-        const complete = [];
-        // One driver write can settle several units. Each owns its frame's version
-        // before the write and is published in receive order after it completes.
-        /**
-         * @type {number[]}
-         */
-        const ends = [];
-        // One driver write can settle several units. Each owns its frame's version
-        // before the write and is published in receive order after it completes.
-        const seen = (/**
-         * @type {Set<Lane>}
-         */
-        (new Set()));
-        let prior = phase.version;
-        for (const frame of frames) {
-            const [version, , , , rows] = frame.values;
-            if (!frameFits(this.session.state(), frame)) {
-                await this.receiveAdjacent(frames.slice(0, ends.length), epoch);
-                await this.capacity(frame, epoch);
-                return;
+        const complete = this.completions, ends = this.batchEnds, seen = this.seen;
+        try {
+            let prior = phase.version;
+            /**
+             * @type {BatchFrame | undefined}
+             */
+            let overflow;
+            for (const frame of frames) {
+                const [version, , , , rows] = frame.values;
+                if (!frameFits(this.session.state(), frame)) {
+                    overflow = frame;
+                    break;
+                }
+                try {
+                    if (version < prior)
+                        break;
+                    this.session.collectAnswers(rows, version, seen, complete);
+                }
+                catch {
+                    // A malformed frame can follow valid frames and contain valid leading rows.
+                    complete.length = ends.at(-1) ?? 0;
+                    break;
+                }
+                prior = version;
+                ends.push(complete.length);
             }
-            try {
-                if (version < prior)
-                    throw new RangeError('decreasing delivery version');
-                this.session.collectAnswers(rows, version, seen, complete);
-            }
-            catch {
-                // These were separate frames. The valid predecessors still have to publish.
-                await this.receiveAdjacent(frames.slice(0, ends.length), epoch);
+            if (ends.length)
+                await this.publishAdjacent(frames, ends, complete, epoch);
+            if (overflow)
+                await this.capacity(overflow, epoch);
+            else if (ends.length < frames.length)
                 await this.session.incompatible(1008, epoch);
-                return;
-            }
-            prior = version;
-            ends.push(complete.length);
         }
+        finally {
+            complete.length = ends.length = 0;
+            seen.clear();
+        }
+    }
+    /**
+     * @param {readonly BatchFrame[]} frames
+     * @param {readonly number[]} ends
+     * @param {Completion[]} complete
+     * @param {number} epoch
+     * @returns {Promise<void>}
+     */
+    async publishAdjacent(frames, ends, complete, epoch) {
         this.deliveries = [];
         await this.session.complete(complete);
         const deliveries = this.takeDeliveries();
         if (!current(this.session.phase(), { epoch }))
             return;
         let cursor = 0;
-        for (const [index, frame] of frames.entries()) {
+        for (let index = 0; index < ends.length; ++index) {
+            const frame = frames[index];
             const version = frame.values[0];
             await this.session.run({ tag: 'PublishedVersion', epoch, version });
             this.version = version;

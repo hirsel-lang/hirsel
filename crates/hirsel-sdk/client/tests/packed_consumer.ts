@@ -241,14 +241,20 @@ try {
 
     // Raw wire calls own their input bytes on submission.
     const captured: SentCall[] = [];
+    const shared = new MemoryStorage();
     const raw = await Client.open({
       url: 'ws://scripted', frame: Frame, wants: want, kinds: kind, identity,
-      socket: () => openSocket(captured), storage: new MemoryStorage(),
+      socket: () => openSocket(captured), storage: shared,
     });
     await raw.whenReady();
+    const lease = (await shared.lock('install', false))!;
     const input = Buffer.from([7]);
     const result = raw.call(want[3], input, bytes => bytes);
     input[0] = 99;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual((await shared.read())!.queue, {}, 'a competing installation lease blocks admission');
+    assert.equal(captured.length, 0);
+    await lease.release();
     assert.equal((await result).tag, 'Returned');
     assert.deepEqual(captured[0]?.args, new Uint8Array([7]), 'mutating submitted args must not alter the wire request');
     await raw.close();
@@ -258,32 +264,25 @@ try {
     const inner = new MemoryStorage();
     let armed = false, writes = 0;
     let committed: Installation | null = null;
-    const failing: Storage = {
-      version: inner.version,
-      lock: (name, wait) => inner.lock(name, wait),
-      image: key => inner.image(key),
-      putImage: (key, snapshot, bytesMax) => inner.putImage(key, snapshot, bytesMax),
-      clearImages: () => inner.clearImages(),
-      read: () => inner.read(),
-      write: async state => {
-        if (!armed) return inner.write(state);
-        writes++;
-        if (writes === 2) throw new Error('abort write');
-        await inner.write(state);
-        if (writes === 1) committed = await inner.read();
-      },
-      patch: async (scope, edits, queue) => {
-        if (!armed) return inner.patch(scope, edits, queue);
-        writes++;
-        if (writes === 2) throw new Error('abort write');
-        const result = await inner.patch(scope, edits, queue);
-        if (writes === 1) committed = await inner.read();
-        return result;
-      },
+    const write = inner.write.bind(inner), patch = inner.patch.bind(inner);
+    inner.write = async state => {
+      if (!armed) return write(state);
+      writes++;
+      if (writes === 2) throw new Error('abort write');
+      await write(state);
+      if (writes === 1) committed = await inner.read();
+    };
+    inner.patch = async (scope, edits, queue) => {
+      if (!armed) return patch(scope, edits, queue);
+      writes++;
+      if (writes === 2) throw new Error('abort write');
+      const result = await patch(scope, edits, queue);
+      if (writes === 1) committed = await inner.read();
+      return result;
     };
     const aborted = await Client.open({
       url: 'ws://scripted', frame: Frame, wants: want, kinds: kind, identity,
-      socket: () => openSocket(), storage: failing,
+      socket: () => openSocket(), storage: inner,
     });
     await aborted.whenReady();
     armed = true;
@@ -291,6 +290,9 @@ try {
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.ok(committed, 'the first dispatch write should commit before the aborted write');
     assert.deepEqual(await inner.read(), committed, 'aborted write must not expose partial mutations');
+    const afterFailure = await inner.lock('install', false);
+    assert.ok(afterFailure, 'an aborted commit releases its installation lease');
+    await afterFailure.release();
     await aborted.close();
     assert.deepEqual(tables.map(({name, id, owner, kind}) => [name, id, owner, kind]),
       [['items', 1, 0, 'table'], ['by_id', 2, 1, 'index']]);

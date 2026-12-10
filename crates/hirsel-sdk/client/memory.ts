@@ -1,9 +1,15 @@
 import {copyWant} from './bindings.js';
-import {admitImage, matchesRecords, matchesScope, RECOVERY_VERSION, type Installation, type InstallationScope,
+import {admitImage, matchesRecords, matchesScope, RECOVERY_VERSION, runMemoryInstallation, type Installation, type InstallationScope,
   type ImageIndex, type Lease, type QueueEdits, type Storage, type StreamEdits} from './persistence.js';
 
 const released = Promise.resolve();
 interface LockCell { queue?: Array<() => void> }
+
+function unlock(locks: Map<string, LockCell>, name: string, cell: LockCell): void {
+  const next = cell.queue?.shift();
+  if (next) next();
+  else locks.delete(name);
+}
 
 class MemoryLease implements Lease {
   private end?: () => void;
@@ -17,9 +23,7 @@ class MemoryLease implements Lease {
     if (this.released) return released;
     this.released = true;
     this.end?.();
-    const next = this.cell.queue?.shift();
-    if (next) next();
-    else this.locks.delete(this.name);
+    unlock(this.locks, this.name, this.cell);
     return released;
   }
 }
@@ -30,6 +34,19 @@ export class MemoryStorage implements Storage {
   private readonly locks = new Map<string, LockCell>();
   private readonly images = new Map<string, Uint8Array>();
   private index: ImageIndex = {seq: 0, entries: {}};
+
+  private readonly fastCell: LockCell = {};
+
+  [runMemoryInstallation]<T>(work: () => Promise<T>): Promise<T> | undefined {
+    if (this.lock !== MemoryStorage.prototype.lock || this.locks.has('install')) return;
+    this.locks.set('install', this.fastCell);
+    return this.runOwned(work);
+  }
+
+  private async runOwned<T>(work: () => Promise<T>): Promise<T> {
+    try { return await work(); }
+    finally { unlock(this.locks, 'install', this.fastCell); }
+  }
 
   async lock(name: string, wait: boolean): Promise<Lease | null> {
     const cell = this.locks.get(name);
@@ -63,9 +80,14 @@ export class MemoryStorage implements Storage {
     }
     for (const name of Object.keys(streams)) {
       const record = streams[name];
-      const owned = {...record};
-      if (record.pending) owned.pending = {...record.pending};
-      state.streams[name] = owned;
+      const owned = state.streams[name];
+      const previous = owned.pending;
+      Object.assign(owned, record);
+      if (record.pending) owned.pending = previous && previous.intent === record.pending.intent
+        && previous.queue === record.pending.queue && previous.http === record.pending.http
+        ? Object.assign(previous, record.pending) : {...record.pending};
+      else if (!Object.hasOwn(record, 'pending')) delete owned.pending;
+      if (!Object.hasOwn(record, 'id')) Reflect.deleteProperty(owned, 'id');
     }
     for (let i = 0; i < keys.length; i++) {
       const row = writes[i];

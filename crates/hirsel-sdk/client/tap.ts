@@ -492,8 +492,8 @@ export function exportRepro(recording: Recording, evidence: Evidence = {}): Repr
 const taps = new WeakMap<Options, Tap>();
 
 class TappedClient extends Client {
-  protected override reduce(input: KernelEvent): Transition {
-    const result = super.reduce(input);
+  protected override reduce(input: KernelEvent, callKey?: bigint): Transition {
+    const result = super.reduce(input, callKey);
     taps.get(this.options)!.record(input, result);
     return result;
   }

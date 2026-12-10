@@ -9,7 +9,7 @@ import { defaultClock } from './browser.js';
 /**
  * @import {Caller, Installation, Lease, QueueEdits, StreamEdits, StreamId, StreamRecord} from './persistence.js'
  */
-import { maxU64, randomGeneration } from './persistence.js';
+import { runMemoryInstallation, maxU64, randomGeneration } from './persistence.js';
 import { Subscriptions } from './subscriptions.js';
 import { Snapshots } from './snapshots.js';
 import { eventCallback } from './event.js';
@@ -413,7 +413,15 @@ export class Session {
      * @param {() => Promise<T>} fn
      * @returns {Promise<T>}
      */
-    async installationLock(fn) {
+    installationLock(fn) {
+        return this.options.storage[runMemoryInstallation]?.(fn) ?? this.waitForInstallation(fn);
+    }
+    /**
+     * @template T
+     * @param {() => Promise<T>} fn
+     * @returns {Promise<T>}
+     */
+    async waitForInstallation(fn) {
         const lock = await this.recovery.acquire(true);
         if (!lock) {
             const error = new ClientError('StorageUnavailable');
@@ -430,10 +438,11 @@ export class Session {
     /** Every kernel input passes through here. The Tap build overrides it; this build has no other seam. */
     /**
      * @param {KernelEvent} input
+     * @param {bigint} [callKey]
      * @returns {Transition}
      */
-    reduce(input) {
-        return step(this.kernel, input);
+    reduce(input, callKey) {
+        return step(this.kernel, input, callKey);
     }
     /**
      * @param {KernelEvent} input

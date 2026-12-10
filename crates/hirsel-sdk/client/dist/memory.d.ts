@@ -1,10 +1,13 @@
-import { type Installation, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits } from './persistence.js';
+import { runMemoryInstallation, type Installation, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits } from './persistence.js';
 export declare class MemoryStorage implements Storage {
     readonly version = 7;
     private installation;
     private readonly locks;
     private readonly images;
     private index;
+    private readonly fastCell;
+    [runMemoryInstallation]<T>(work: () => Promise<T>): Promise<T> | undefined;
+    private runOwned;
     lock(name: string, wait: boolean): Promise<Lease | null>;
     read(): Promise<Installation | null>;
     write(state: Installation): Promise<void>;

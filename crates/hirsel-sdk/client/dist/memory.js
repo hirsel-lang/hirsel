@@ -2,11 +2,24 @@ import { copyWant } from './bindings.js';
 /**
  * @import {Installation, InstallationScope, ImageIndex, Lease, QueueEdits, Storage, StreamEdits} from './persistence.js'
  */
-import { admitImage, matchesRecords, matchesScope, RECOVERY_VERSION } from './persistence.js';
+import { admitImage, matchesRecords, matchesScope, RECOVERY_VERSION, runMemoryInstallation } from './persistence.js';
 const released = Promise.resolve();
 /**
  * @typedef {{ queue?: Array<() => void> }} LockCell
  */
+/**
+ * @param {Map<string, LockCell>} locks
+ * @param {string} name
+ * @param {LockCell} cell
+ * @returns {void}
+ */
+function unlock(locks, name, cell) {
+    const next = cell.queue?.shift();
+    if (next)
+        next();
+    else
+        locks.delete(name);
+}
 /**
  * @implements {Lease}
  */
@@ -47,11 +60,7 @@ class MemoryLease {
             return released;
         this.released = true;
         this.end?.();
-        const next = this.cell.queue?.shift();
-        if (next)
-            next();
-        else
-            this.locks.delete(this.name);
+        unlock(this.locks, this.name, this.cell);
         return released;
     }
 }
@@ -76,6 +85,34 @@ export class MemoryStorage {
      * @type {ImageIndex}
      */
     index = { seq: 0, entries: {} };
+    /**
+     * @type {LockCell}
+     */
+    fastCell = {};
+    /**
+     * @template T
+     * @param {() => Promise<T>} work
+     * @returns {Promise<T> | undefined}
+     */
+    [runMemoryInstallation](work) {
+        if (this.lock !== MemoryStorage.prototype.lock || this.locks.has('install'))
+            return;
+        this.locks.set('install', this.fastCell);
+        return this.runOwned(work);
+    }
+    /**
+     * @template T
+     * @param {() => Promise<T>} work
+     * @returns {Promise<T>}
+     */
+    async runOwned(work) {
+        try {
+            return await work();
+        }
+        finally {
+            unlock(this.locks, 'install', this.fastCell);
+        }
+    }
     /**
      * @param {string} name
      * @param {boolean} wait
@@ -133,10 +170,17 @@ export class MemoryStorage {
         }
         for (const name of Object.keys(streams)) {
             const record = streams[name];
-            const owned = { ...record };
+            const owned = state.streams[name];
+            const previous = owned.pending;
+            Object.assign(owned, record);
             if (record.pending)
-                owned.pending = { ...record.pending };
-            state.streams[name] = owned;
+                owned.pending = previous && previous.intent === record.pending.intent
+                    && previous.queue === record.pending.queue && previous.http === record.pending.http
+                    ? Object.assign(previous, record.pending) : { ...record.pending };
+            else if (!Object.hasOwn(record, 'pending'))
+                delete owned.pending;
+            if (!Object.hasOwn(record, 'id'))
+                Reflect.deleteProperty(owned, 'id');
         }
         for (let i = 0; i < keys.length; i++) {
             const row = writes[i];

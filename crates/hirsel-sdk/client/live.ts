@@ -437,7 +437,7 @@ export class Client extends Session implements EventTransport {
     const entry = binding ? this.wants[binding.slot] : want;
     const wire = stored ? deadlineMs : deadlineMs ?? this.settings.deadlineMs;
     const host = this.reduce({tag: 'Host', value: {tag: 'Call', values: [intentBytes(intent), entry, args,
-      wire === undefined ? {tag: 'None'} : {tag: 'Some', value: wire}, stored ? intentBytes(this.queues.token(key)) : emptyBytes]}});
+      wire === undefined ? {tag: 'None'} : {tag: 'Some', value: wire}, stored ? intentBytes(this.queues.token(key)) : emptyBytes]}}, intent);
     if (host.refusal.tag === 'Some') {
       const code = host.refusal.value.tag === 'Capacity' ? 'CallQueueFull' : host.refusal.value.tag;
       return refused<R>(intent, new ClientError(code));
@@ -521,7 +521,9 @@ export class Client extends Session implements EventTransport {
     const {epoch} = this.phase, window = this.window;
     if (this.queues.deadlines.due(this.clock.now())) await this.queues.sweep();
     for (const call of this.queues.heads()) if (this.absent.has(call.binding!.slot)) await this.queues.refuse(call, gone);
-    for (const call of [...this.calls]) {
+    const queued: QueuedCall[] = [];
+    this.calls.appendTo(queued);
+    for (const call of queued) {
       if (call.deadlineAt !== undefined && expired(call, this.clock.now())) {
         await this.drop(call, {});
       } else if (call.binding && this.absent.has(call.binding.slot)) {
@@ -557,11 +559,7 @@ export class Client extends Session implements EventTransport {
       const refresh = (lane: Lane) => needsRemint(lane.record, this.installationId, now, age);
       const needsDirectory = free.some(lane => !lane?.record.id || refresh(lane)) || ready.some(refresh);
       const send = async (state?: Installation) => {
-        if (take.length > 0) {
-          const dispatched = await this.dispatch(take, free, state);
-          if (!dispatched) return;
-          ready.push(...dispatched);
-        }
+        if (take.length && !await this.dispatch(take, free, ready, state)) return;
         if (current(this.phase, {epoch})) await this.prepareLanes(ready, local, epoch, now, refresh, state);
       };
       if (needsDirectory) await this.installation(send);
@@ -581,14 +579,15 @@ export class Client extends Session implements EventTransport {
   }
   private readonly enqueuePump = () => { void this.enqueue(this.runPump).catch(ignore); };
   private readonly runPump = () => { this.pumpQueued = false; return this.pump(); };
-  private async dispatch(take: readonly QueuedCall[], free: readonly (Lane | undefined)[], state?: Installation): Promise<Lane[] | undefined> {
+  private async dispatch(take: readonly QueuedCall[], free: readonly (Lane | undefined)[], ready: Lane[], state?: Installation): Promise<boolean | undefined> {
     if (this.phase.tag !== 'Ready') return;
     for (const call of take) this.calls.delete(call);
     this.reduce({tag: 'IntentPhases', updates: take.map(({intent}) => ({intent, phase: {tag: 'Preparing'}}))});
     const claimed: Array<{lane: Lane; stream: string; lease: Lease}> = [];
     try {
-      const used: Lane[] = [], edits: Record<string, StreamRecord> = {};
-      for (const [index, call] of take.entries()) {
+      const start = ready.length, edits: Record<string, StreamRecord> = {};
+      for (let index = 0; index < take.length; ++index) {
+        const call = take[index];
         const lane = free[index] ?? await this.addLane(state!);
         const before = state?.streams[lane.stream] ?? lane.record;
         if (before.id === undefined) {
@@ -597,7 +596,7 @@ export class Client extends Session implements EventTransport {
           record.pending = pendingFor(record, call, this.installationId);
           claimed.push({lane, stream, lease: await claimStream(this.options.storage, state!, lane.stream, stream, record, false)});
         } else edits[lane.stream] = {...before, pending: pendingFor(before, call, this.installationId)};
-        used.push(lane);
+        ready.push(lane);
       }
       if (state) {
         Object.assign(state.streams, edits);
@@ -606,17 +605,20 @@ export class Client extends Session implements EventTransport {
         for (const call of take) this.publications.reject(call, new ClientError('Fenced'));
         return;
       }
-      for (const {lane, stream, lease} of claimed.splice(0)) await this.swapLease(lane, stream, lease);
-      for (const [index, lane] of used.entries()) {
-        const call = take[index];
+      for (const {lane, stream, lease} of claimed) await this.swapLease(lane, stream, lease);
+      claimed.length = 0;
+      const updates: Array<{intent: bigint; phase: IntentPhase}> = [];
+      for (let index = 0; index < take.length; ++index) {
+        const lane = ready[start + index], call = take[index];
         lane.call = call;
         lane.binding = call.binding;
         this.queues.bound(call, lane);
-        this.pendingLanes.replace(lane, (state?.streams ?? edits)[lane.stream]);
+        const record = (state?.streams ?? edits)[lane.stream];
+        this.pendingLanes.replace(lane, record);
+        updates.push({intent: call.intent, phase: {tag: 'Persisted', value: record.pending!.p}});
       }
-      this.reduce({tag: 'IntentPhases', updates: used.map(({record: {pending}}) =>
-        ({intent: pending!.intent, phase: {tag: 'Persisted', value: pending!.p}}))});
-      return used;
+      this.reduce({tag: 'IntentPhases', updates});
+      return true;
     } catch (error) {
       for (const {lease} of claimed) await lease.release();
       for (const call of take) call.reject(error);
@@ -629,7 +631,8 @@ export class Client extends Session implements EventTransport {
   }
   private async prepareLanes(lanes: readonly Lane[], local: readonly QueuedCall[], epoch: number,
     now: bigint, refresh: (lane: Lane) => boolean, state?: Installation): Promise<void> {
-    const wire = this.settings.deadlineMs, edits: Record<string, StreamRecord> = {}, prepared: Lane[] = [];
+    const wire = this.settings.deadlineMs, edits: Record<string, StreamRecord> = {};
+    let prepared = 0;
     for (const lane of lanes) {
       if (lane.call?.deadlineAt !== undefined && expired(lane.call, this.clock.now())) {
         await this.drop(lane.call, {}, true);
@@ -649,13 +652,15 @@ export class Client extends Session implements EventTransport {
       const slot = pending.http ? pending.slot : lane.binding!.slot;
       edits[lane.stream] = {...record, sent: true,
         pending: {...pending, slot, inflight: true, untouched: pending.untouched && !pending.inflight}};
-      prepared.push(lane);
+      prepared++;
     }
-    if (prepared.length > 0 && !await this.patchStorage(edits)) return;
+    if (prepared > 0 && !await this.patchStorage(edits)) return;
     const calls: CallItem[] = [];
     const updates: Array<{intent: bigint; phase: IntentPhase}> = [];
-    for (const lane of prepared) {
-      const record = edits[lane.stream], pending = record.pending!, id = record.id!;
+    for (const lane of lanes) {
+      const record = edits[lane.stream];
+      if (!record) continue;
+      const pending = record.pending!, id = record.id!;
       this.pendingLanes.replace(lane, record);
       updates.push({intent: pending.intent, phase: {tag: 'Sent', value: pending.p}});
       const delivery = pending.http ? {tag: 'Http', p: pending.p} as const : {tag: 'WebSocket'} as const;

@@ -79,8 +79,9 @@ export declare abstract class Session {
     protected unavailable(error: unknown): Promise<void>;
     protected installation<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
     protected installationLock<T>(fn: () => Promise<T>): Promise<T>;
+    private waitForInstallation;
     /** Every kernel input passes through here. The Tap build overrides it; this build has no other seam. */
-    protected reduce(input: KernelEvent): Transition;
+    protected reduce(input: KernelEvent, callKey?: bigint): Transition;
     protected advance(input: KernelEvent): Promise<void> | undefined;
     protected apply(input: KernelEvent): Promise<void>;
     protected run(event: Event): Promise<void>;

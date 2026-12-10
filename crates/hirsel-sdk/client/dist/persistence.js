@@ -37,8 +37,12 @@ export const RECOVERY_VERSION = 7;
 /**
  * @typedef {Readonly<Record<string, Stored | null>>} QueueEdits
  */
+// The installation shell, directory, stream records and pending records are mutable working
+// state between read and write. Nested caller, want, args, http and stream id are immutable once stored.
+// Hold the installation lease across a read/modify/write sequence.
+export const runMemoryInstallation = Symbol('runMemoryInstallation');
 /**
- * @typedef {{ readonly version: number; readonly durability?: 'crash'; readonly discarded?: number; lock(name: string, wait: boolean): Promise<Lease | null>; read(): Promise<Installation | null>; write(state: Installation): Promise<void>; patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>; image(key: string): Promise<Uint8Array | null>; putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void>; clearImages(): Promise<void> }} Storage
+ * @typedef {{ [runMemoryInstallation]?<T>(work: () => Promise<T>): Promise<T> | undefined; readonly version: number; readonly durability?: 'crash'; readonly discarded?: number; lock(name: string, wait: boolean): Promise<Lease | null>; read(): Promise<Installation | null>; write(state: Installation): Promise<void>; patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>; image(key: string): Promise<Uint8Array | null>; putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void>; clearImages(): Promise<void> }} Storage
  */
 /**
  * @typedef {{ readonly slot: number; readonly key: Uint8Array; readonly value: Uint8Array }} SnapshotRow

@@ -68,7 +68,9 @@ export interface Lease {
 export type InstallationScope = Pick<Installation, 'installation' | 'generation'>;
 export type StreamEdits = Readonly<Record<string, StreamRecord>>;
 export type QueueEdits = Readonly<Record<string, Stored | null>>;
+export declare const runMemoryInstallation: unique symbol;
 export interface Storage {
+    [runMemoryInstallation]?<T>(work: () => Promise<T>): Promise<T> | undefined;
     readonly version: number;
     readonly durability?: 'crash';
     readonly discarded?: number;

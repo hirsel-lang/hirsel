@@ -1,6 +1,6 @@
 import {ClientError, connectionError, type BoundSettings, type Options, type State} from './client-api.js';
 import {defaultClock, type Clock, type Socket} from './browser.js';
-import {maxU64, randomGeneration, type Caller, type Installation,
+import {runMemoryInstallation, maxU64, randomGeneration, type Caller, type Installation,
   type Lease, type QueueEdits, type StreamEdits, type StreamId, type StreamRecord} from './persistence.js';
 import {Subscriptions} from './subscriptions.js';
 import {Snapshots} from './snapshots.js';
@@ -192,7 +192,10 @@ export abstract class Session {
       return fn(state);
     });
   }
-  protected async installationLock<T>(fn: () => Promise<T>): Promise<T> {
+  protected installationLock<T>(fn: () => Promise<T>): Promise<T> {
+    return this.options.storage[runMemoryInstallation]?.(fn) ?? this.waitForInstallation(fn);
+  }
+  private async waitForInstallation<T>(fn: () => Promise<T>): Promise<T> {
     const lock = await this.recovery.acquire(true);
     if (!lock) {
       const error = new ClientError('StorageUnavailable');
@@ -202,8 +205,8 @@ export abstract class Session {
     try { return await fn(); } finally { await lock.release(); }
   }
   /** Every kernel input passes through here. The Tap build overrides it; this build has no other seam. */
-  protected reduce(input: KernelEvent): Transition {
-    return step(this.kernel, input);
+  protected reduce(input: KernelEvent, callKey?: bigint): Transition {
+    return step(this.kernel, input, callKey);
   }
   protected advance(input: KernelEvent): Promise<void> | undefined {
     const {state, actions} = this.reduce(input);

@@ -28,6 +28,7 @@ interface Head {
   slotIndex?: number;
   readonly unit: Publication;
   readonly cost: Budget;
+  readonly fates?: readonly {intent: bigint}[];
 }
 interface Operation {
   readonly request: DriverRequest;
@@ -129,7 +130,7 @@ export type KernelEvent =
   // Intents that leave `pending` with no Fate: withdrawn before dispatch, or every intent when
   // the session's Caller changes.
   | {tag: 'Forget'; intents?: readonly bigint[]}
-  | {tag: 'Offer'; unit: Publication; frame?: Frame; owed?: RecoveryIdentity[]}
+  | {tag: 'Offer'; unit: Publication; fates?: readonly {intent: bigint}[]; frame?: Frame; owed?: RecoveryIdentity[]}
   | {tag: 'Overflow'; required: Budget; owed?: RecoveryIdentity[]};
 
 export type SessionAction = (Action & {readonly effect?: StepEffect}) | {tag: 'ReadWelcomeClock'; effect: StepEffect};
@@ -307,8 +308,7 @@ export function pendingIntents(state: KernelState, includeArguments: boolean) {
 }
 
 // `bounded` is false for an intent restored from storage: it was accepted when it was submitted.
-function enqueueIntent(state: KernelState, intent: PendingIntent, bounded: boolean): Transition {
-  const key = intentKey(intent.intent);
+function enqueueIntent(state: KernelState, intent: PendingIntent, bounded: boolean, key: IntentKey = intentKey(intent.intent)): Transition {
   if (!state.open || state.ended || state.pending.get(key)) return result(state, [], [], none, some({tag: 'Malformed'}));
   const order = intent.order > state.order ? intent.order : state.order;
   if (isStored(intent)) {
@@ -351,7 +351,7 @@ function capacityEnd(state: KernelState, required: Budget, owed?: RecoveryIdenti
 // `Room` and `Latest` units carry no Fate.
 const fatesOf = (unit: Publication) => unit.tag === 'Room' || unit.tag === 'Latest' ? [] : unit.value.fates;
 
-function offer(state: KernelState, {unit, frame, owed}: Extract<KernelEvent, {tag: 'Offer'}>): Transition {
+function offer(state: KernelState, {unit, fates, frame, owed}: Extract<KernelEvent, {tag: 'Offer'}>): Transition {
   if (!state.open || state.ended) return result(state);
   const cost = frame ? frameCost(frame) : {bytes: 0n, work: BigInt(fatesOf(unit).length)};
   const {hard, reserve} = state.open;
@@ -359,7 +359,7 @@ function offer(state: KernelState, {unit, frame, owed}: Extract<KernelEvent, {ta
   if (!fits(cost, capacity)) return capacityEnd(state, cost, owed);
   const charged = add(state.charged, cost);
   if (!fits(charged, capacity)) return result(state, [], [], some({tag: 'NeedBudget', value: cost}));
-  state.queue.add({unit, cost});
+  state.queue.add({unit, fates, cost});
   state.charged = charged;
   if (unit.tag === 'Latest') state.latest = undefined;
   return result(state);
@@ -373,8 +373,8 @@ function pull(state: KernelState, budget: Budget): Transition {
   const id = ++state.page;
   state.queue.delete(head);
   state.held.set(id, head.cost);
-  for (const fate of fatesOf(head.unit)) {
-    const key = intentKey(fate.intent);
+  for (const fate of head.fates ?? fatesOf(head.unit)) {
+    const key = typeof fate.intent === 'bigint' ? fate.intent : intentKey(fate.intent);
     if (state.pending.get(key)?.phase.tag !== 'Retained') forget(state, key);
   }
   return result(state, [], [], some({tag: 'Page', value: {id, unit: head.unit}}));
@@ -406,7 +406,7 @@ export function openRefusal(capabilities: KernelState['capabilities'], {required
 }
 
 /** Advance the owned session in place. Effects and publications outlive the step. */
-export function step(state: KernelState, input: KernelEvent): Transition {
+export function step(state: KernelState, input: KernelEvent, callKey?: bigint): Transition {
   switch (input.tag) {
     case 'Phase': return advance(state, input.event);
     case 'Request': return issue(state, input.request);
@@ -460,8 +460,8 @@ export function step(state: KernelState, input: KernelEvent): Transition {
           // call carries none.
           if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16))
             return result(state, [], [], none, some({tag: 'Malformed'}));
-          return enqueueIntent(state, {intent: intent.slice(), queue: queue.slice(), entry: copyWant(entry), arguments: new Uint8Array(args),
-            order: state.order + 1n, phase: {tag: 'Queued'}}, true);
+          return enqueueIntent(state, {intent: callKey === undefined ? intent.slice() : intent, queue: callKey === undefined ? queue.slice() : queue, entry: copyWant(entry), arguments: new Uint8Array(args),
+            order: state.order + 1n, phase: {tag: 'Queued'}}, true, callKey);
         }
         case 'Acknowledge': {
           const key = intentKey(command.value);

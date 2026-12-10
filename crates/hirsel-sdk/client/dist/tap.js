@@ -461,8 +461,8 @@ export function exportRepro(recording, evidence = {}) {
 }
 const taps = new WeakMap();
 class TappedClient extends Client {
-    reduce(input) {
-        const result = super.reduce(input);
+    reduce(input, callKey) {
+        const result = super.reduce(input, callKey);
         taps.get(this.options).record(input, result);
         return result;
     }
