@@ -11,25 +11,17 @@
 
 use super::*;
 
-/// Project an exact must-fact `Pl` (with `(8, v, 0)` / `(9, lo, hi)` index steps)
-/// back to the coarse `Pl` form that `static_carriers` stores.
-fn coarsen_pl(pl: &Pl) -> Pl {
-    let mut out = Pl {
-        root: pl.root,
-        steps: Vec::new(),
-        cut: false,
-    };
-    for &(k, a, b) in &pl.steps {
-        match k {
-            6 | 7 => enter(&mut out, a),
-            8 | 9 => out.cut = true,
-            _ if out.cut => {}
-            _ if out.steps.len() >= DEEP => out.cut = true,
-            _ => out.steps.push((k, a, b)),
-        }
+/// A constant index names the same element on every visit to a loop. A variable
+/// index can change, so its prefix represents every element for a may-fact.
+fn static_place(pl: &Pl) -> std::borrow::Cow<'_, Pl> {
+    match pl.steps.iter().position(|&(k, ..)| k == 8) {
+        Some(i) => std::borrow::Cow::Owned(Pl {
+            root: pl.root,
+            steps: pl.steps[..i].to_vec(),
+            cut: true,
+        }),
+        None => std::borrow::Cow::Borrowed(pl),
     }
-    out.cut |= pl.cut;
-    out
 }
 
 /// The storage of carrier `c` may be the storage of static carrier `t` or lie
@@ -53,14 +45,23 @@ fn within(outer: &Pl, inner: &Pl) -> bool {
 
 impl<'a> Analysis<'a> {
     fn tainted(&self, st: &State, pl: &Pl) -> bool {
-        st.mem.static_carriers.keys().any(|t| within(t, pl))
+        st.mem.static_carriers.keys().any(|t| may_reach(t, pl))
+    }
+
+    fn mark_static(st: &mut State, place: Pl, strict: bool) {
+        let taint = st.mem.static_carriers.entry(place).or_insert(Taint {
+            grown: None,
+            strict,
+        });
+        taint.grown = None;
+        taint.strict |= strict;
     }
 
     /// Track which carriers may hold static storage across `inst`.
     pub(super) fn step_static(&self, st: &mut State, inst: &Inst) {
         match *inst {
             Inst::Carrier { to, kind } => {
-                let c = self.addr_pl[to.index()].clone();
+                let c = static_place(&self.exact_pl[to.index()]);
                 // `Some(strict)` when `c` may now hold static storage.
                 let from_static = match kind {
                     CarrierKind::Static { .. }
@@ -80,47 +81,55 @@ impl<'a> Analysis<'a> {
                     CarrierKind::Slice { from, .. }
                     | CarrierKind::Column { from, .. }
                     | CarrierKind::FrozenView { from } => self
-                        .tainted(st, &self.addr_pl[from.index()])
+                        .tainted(st, &static_place(&self.exact_pl[from.index()]))
                         .then_some(true),
                     _ => None,
                 };
                 st.mem.static_carriers.retain(|k, _| !within(&c, k));
                 if let Some(strict) = from_static {
-                    let grown = None;
-                    st.mem.static_carriers.insert(c, Taint { grown, strict });
+                    Self::mark_static(st, c.into_owned(), strict);
                 }
             }
             Inst::Copy { to, from, len, .. } | Inst::Move { to, from, len } => {
-                let to_pl = &self.addr_pl[to.index()];
-                let from_pl = &self.addr_pl[from.index()];
+                // A range may reach elements after its starting index.
+                let places = if len == CopyLen::Whole {
+                    &self.exact_pl
+                } else {
+                    &self.addr_pl
+                };
+                let to_pl = static_place(&places[to.index()]);
+                let from_pl = static_place(&places[from.index()]);
                 let from_ty = self.b.addresses[from.index()].ty;
                 let mut made: Vec<(Pl, bool)> = Vec::new();
                 for (t, taint) in &st.mem.static_carriers {
-                    if within(from_pl, t) {
-                        let mut moved = to_pl.clone();
-                        moved
-                            .steps
-                            .extend_from_slice(&t.steps[from_pl.steps.len()..]);
+                    if within(&from_pl, t) {
+                        let mut moved = (*to_pl).clone();
+                        if !moved.cut {
+                            moved
+                                .steps
+                                .extend_from_slice(&t.steps[from_pl.steps.len()..]);
+                        }
                         moved.cut |= t.cut;
                         made.push((moved, taint.strict));
-                    } else if within(t, from_pl) && type_may_contain_carrier(self.m, from_ty) {
+                    } else if may_reach(t, &from_pl) && type_may_contain_carrier(self.m, from_ty) {
                         // Carriers read out of static storage: their words are unknown.
-                        made.push((to_pl.clone(), true));
+                        made.push(((*to_pl).clone(), true));
                     }
                 }
                 if matches!(len, CopyLen::Whole) {
-                    st.mem.static_carriers.retain(|k, _| !within(to_pl, k));
+                    st.mem.static_carriers.retain(|k, _| !within(&to_pl, k));
                 }
                 for (g, strict) in made {
-                    let grown = None;
-                    st.mem.static_carriers.insert(g, Taint { grown, strict });
+                    Self::mark_static(st, g, strict);
                 }
             }
             Inst::Grow {
                 result, carrier, ..
             } => {
-                let c = &self.addr_pl[carrier.index()];
-                if let Some(o) = st.mem.static_carriers.get_mut(c) {
+                let c = &self.exact_pl[carrier.index()];
+                if !c.cut
+                    && let Some(o) = st.mem.static_carriers.get_mut(c)
+                {
                     o.grown = Some(result.0);
                 }
             }
@@ -241,11 +250,11 @@ impl<'a> Analysis<'a> {
                     | StorageAccess::MapGroups { carrier, .. } => carrier,
                     StorageAccess::DirectMapGroups => return false,
                 };
-                let coarse = coarsen_pl(carrier);
+                let place = static_place(carrier);
                 st.mem.static_carriers.iter().any(|(t, taint)| {
                     // A carrier inside static storage has unknown words.
-                    let strict = taint.strict || t != &coarse || coarse.cut;
-                    may_reach(t, &coarse) && (strict || !self.within_capacity(st, s, range))
+                    let strict = taint.strict || t != place.as_ref() || place.cut;
+                    may_reach(t, &place) && (strict || !self.within_capacity(st, s, range))
                 })
             });
             need(!hit, || {
