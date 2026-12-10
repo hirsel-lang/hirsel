@@ -515,10 +515,10 @@ fn roles_hold_or_stop_the_run() {
     assert_eq!(unchecked(&shared), Ok(eval::Outcome::Returned(vec![12])));
 }
 #[test]
-fn view_buffer_roles_follow_slot_kernel_access() {
-    // A core@1 instance may be a slot kernel, which moves elements behind a header
-    // its view can alias (crate docs, "Roles"): its view buffers claim no role.
-    for (package, expected) in [("p@0", Some(roles::Role::ViewBuffers)), ("core@1", None)] {
+fn view_buffer_roles_ignore_the_instance_package() {
+    // No instance is a slot kernel: a core@1 view's buffers claim their role like any
+    // other module's.
+    for package in ["p@0", "core@1"] {
         let ir = format!(
             "core v1
 type t0 = own \"List[u8]\" {{ items: seq u8 }}
@@ -545,6 +545,6 @@ b2:
         let module = parse(&ir).unwrap();
         wf::module(&module).unwrap();
         let roles = roles::Facts::new(&module).roles(&module, FuncId(0));
-        assert_eq!(roles[1], expected);
+        assert_eq!(roles[1], Some(roles::Role::ViewBuffers), "{package}");
     }
 }
