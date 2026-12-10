@@ -399,6 +399,32 @@ mod tests {
     }
 
     #[test]
+    fn summary_degrades_only_above_the_truncation_limit() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE run_meta(key TEXT PRIMARY KEY, value);
+             INSERT INTO run_meta VALUES ('samples_total', 200), ('samples_lost', 0),
+                ('unresolved_samples', 0), ('unwind_failed', 0),
+                ('host_root_samples', 0), ('stacks_truncated', 1);",
+        )
+        .unwrap();
+        for (total, verdict, warnings) in [
+            (200, "healthy", serde_json::json!([])),
+            (199, "degraded", serde_json::json!(["truncated_stacks"])),
+        ] {
+            db.execute(
+                "UPDATE run_meta SET value = ?1 WHERE key = 'samples_total'",
+                [total],
+            )
+            .unwrap();
+            let quality = crate::query::quality(&db).unwrap();
+            assert_eq!(quality["stacks_truncated"], 1);
+            assert_eq!(quality["verdict"], verdict);
+            assert_eq!(quality["warnings"], warnings);
+        }
+    }
+
+    #[test]
     fn sample_schema_requires_one_event_and_one_exact_unsigned_period() {
         use rusqlite::types::Value;
 

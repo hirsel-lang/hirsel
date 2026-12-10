@@ -33,6 +33,7 @@ pub(crate) struct Image {
     pub(crate) digest: String,
     pub(crate) unwind: UnwindInfo,
     iplt: Vec<Range<u64>>,
+    popped_fp_epilogues: Vec<u64>,
     pub(crate) main: bool,
     /// A Mach-O image's `LC_MAIN` entry, which dyld calls.
     entry: Option<u64>,
@@ -288,6 +289,31 @@ impl Image {
             file.section_by_name(".text").map_or(0, |s| s.address()),
             file.section_by_name(".got").map_or(0, |s| s.address()),
         );
+        let mut popped_fp_epilogues = Vec::new();
+        if file.format() == object::BinaryFormat::Elf
+            && file.architecture() == object::Architecture::X86_64
+        {
+            for section in file
+                .sections()
+                .filter(|s| s.kind() == object::SectionKind::Text)
+            {
+                for (offset, bytes) in section.data()?.windows(3).enumerate() {
+                    // A plain pop rbp followed by ret or a direct jump. A
+                    // possible operand-size or REX.B prefix is ambiguous.
+                    let [prior, 0x5d, 0xc3 | 0xe9 | 0xeb] = bytes else {
+                        continue;
+                    };
+                    if *prior == 0x66 || prior & 0xf1 == 0x41 {
+                        continue;
+                    }
+                    // CFI must confirm the stack change at this PC.
+                    if let Some(pc) = section.address().checked_add(offset as u64 + 2) {
+                        popped_fp_epilogues.push(pc);
+                    }
+                }
+            }
+            popped_fp_epilogues.sort_unstable();
+        }
         let mut symbols = if matches!(source, SymbolSource::OffsetsOnly) {
             Vec::new()
         } else {
@@ -366,6 +392,7 @@ impl Image {
             digest: hirsel_core_ids::hex::encode(&Sha256::digest(bytes)),
             unwind,
             iplt: jumps.into_iter().map(|(range, _)| range).collect(),
+            popped_fp_epilogues,
             main,
             entry,
             dwarf,
@@ -384,6 +411,7 @@ impl Image {
             digest: hirsel_core_ids::hex::encode(&Sha256::digest(script)),
             unwind: UnwindInfo::new(None, None, None, 0, 0),
             iplt: Vec::new(),
+            popped_fp_epilogues: Vec::new(),
             main: false,
             entry: None,
             remarks: Vec::new(),
@@ -474,8 +502,12 @@ impl Image {
         context: &mut gimli::UnwindContext<usize>,
         registers: &Registers,
         stack: &Stack<'_>,
+        sampled_pc: bool,
     ) -> Step {
-        let step = self.unwind.step(address, context, registers, stack);
+        let popped_fp = sampled_pc && self.popped_fp_epilogues.binary_search(&address).is_ok();
+        let step = self
+            .unwind
+            .step(address, context, registers, stack, popped_fp);
         if !matches!(step, Step::MissingCfi | Step::FramePointerFallback(_))
             || !self.iplt.iter().any(|jump| jump.contains(&address))
         {
@@ -749,6 +781,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sampled_x86_return_uses_the_restored_frame_pointer() {
+        let elf = include_bytes!("../testdata/host-guest.elf");
+        // Replace the `ret` and its alignment padding with a jump to fixture_guest.
+        let mut tail_jump = elf.to_vec();
+        tail_jump[0x100a..0x100f].copy_from_slice(&[0xe9, 1, 0, 0, 0]);
+        let pc = 0x40100a;
+        let return_address = 0x40101au64;
+        let registers = Registers::new(pc, 0x8000, 0x9000, pc);
+        let bytes = return_address.to_le_bytes();
+        let stack = Stack {
+            base: registers.sp,
+            bytes: &bytes,
+        };
+        for bytes in [elf.as_slice(), tail_jump.as_slice()] {
+            let image = Image::parse(bytes, SymbolSource::SymtabOnly, true).unwrap();
+            let mut context = gimli::UnwindContext::new();
+            let Step::Caller(caller) =
+                image.unwind_step(pc, &mut context, &registers, &stack, true)
+            else {
+                panic!("the sampled epilogue must unwind after RBP has already been popped");
+            };
+            assert_eq!(
+                (caller.pc, caller.sp, caller.fp),
+                (return_address, 0x8008, Some(0x9000))
+            );
+            assert!(matches!(
+                image.unwind_step(pc, &mut context, &registers, &stack, false),
+                Step::Truncated
+            ));
+        }
+    }
+
+    #[test]
     fn static_ifunc_jump_names_the_resolver_and_unwinds_to_the_call() {
         let elf = include_bytes!("../testdata/iplt.elf");
         let image = Image::parse(elf, SymbolSource::SymtabOnly, true).unwrap();
@@ -766,12 +831,13 @@ mod tests {
             image.frames(pc).unwrap()[0].function.as_ref().unwrap().name,
             "pick@iplt"
         );
-        let Step::Caller(next) = image.unwind_step(pc, &mut context, &registers, &stack) else {
+        let Step::Caller(next) = image.unwind_step(pc, &mut context, &registers, &stack, true)
+        else {
             panic!("the indirect jump keeps the caller's return address at RSP");
         };
         assert_eq!((next.pc, next.sp, next.fp), (caller, 0x8008, Some(0x9000)));
         assert!(matches!(
-            image.unwind_step(pc + 6, &mut context, &registers, &stack),
+            image.unwind_step(pc + 6, &mut context, &registers, &stack, true),
             Step::MissingCfi
         ));
     }

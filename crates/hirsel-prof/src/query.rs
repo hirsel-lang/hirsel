@@ -142,14 +142,19 @@ pub(crate) fn quality(db: &Connection) -> Result<Value> {
     let lost = count("samples_lost")?;
     let unresolved = count("unresolved_samples")?;
     let host = count("host_root_samples")?;
+    const TRUNCATION_LIMIT_RECIPROCAL: u64 = 200; // 0.5% of received CPU samples
+    let truncated = count("stacks_truncated")?;
     let mut warnings = Vec::new();
-    for (key, label) in [
-        ("samples_lost", "lost_samples"),
-        ("stacks_truncated", "truncated_stacks"),
-        ("unwind_failed", "unwind_failures"),
-        ("unresolved_samples", "unresolved_symbols"),
+    for (warn, label) in [
+        (lost != 0, "lost_samples"),
+        (
+            truncated > total / TRUNCATION_LIMIT_RECIPROCAL,
+            "truncated_stacks",
+        ),
+        (count("unwind_failed")? != 0, "unwind_failures"),
+        (unresolved != 0, "unresolved_symbols"),
     ] {
-        if count(key)? != 0 {
+        if warn {
             warnings.push(label);
         }
     }

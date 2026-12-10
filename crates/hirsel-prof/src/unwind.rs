@@ -48,6 +48,7 @@ impl<S: UnwindSection<Reader>> Indexed<S> {
         pc: u64,
         context: &mut UnwindContext<usize>,
         snapshot: Option<(&Registers, &Stack<'_>)>,
+        popped_fp: bool,
     ) -> Option<Step> {
         let count = self
             .fdes
@@ -109,7 +110,33 @@ impl<S: UnwindSection<Reader>> Indexed<S> {
         if matches!(ra_rule, RegisterRule::Undefined) {
             return Some(Step::Root);
         }
-        let pc = match evaluate(ra_register, ra_rule, registers, stack, cfa) {
+        let bp_rule = if popped_fp
+            && row.start_address() == pc
+            && register == SP
+            && offset == 8
+            && ra_register == RA
+            && matches!(ra_rule, RegisterRule::Offset(-8))
+            && matches!(bp_rule, RegisterRule::Offset(-16))
+            && pc.checked_sub(1).is_some_and(|pop| {
+                entry
+                    .unwind_info_for_address(&self.section, &self.bases, context, pop)
+                    .is_ok_and(|previous| {
+                        matches!(
+                            previous.cfa(),
+                            CfaRule::RegisterAndOffset {
+                                register: FP | SP,
+                                offset: 16,
+                            }
+                        ) && matches!(previous.register(FP), Some(RegisterRule::Offset(-16)))
+                    })
+            }) {
+            // LLVM moved the CFA past the saved RBP slot without changing
+            // its rule. At this sampled PC the pop has restored the register.
+            RegisterRule::SameValue
+        } else {
+            bp_rule
+        };
+        let caller_pc = match evaluate(ra_register, ra_rule, registers, stack, cfa) {
             Ok(Some(pc)) if pc != 0 => pc,
             Ok(_) => return Some(Step::EvalError),
             Err(error) => return Some(error),
@@ -118,14 +145,14 @@ impl<S: UnwindSection<Reader>> Indexed<S> {
             Ok(fp) => fp,
             Err(error) => return Some(error),
         };
-        if cfa < registers.sp || (cfa == registers.sp && pc == registers.pc) {
+        if cfa < registers.sp || (cfa == registers.sp && caller_pc == registers.pc) {
             return Some(Step::EvalError);
         }
         Some(Step::Caller(Registers {
-            pc,
+            pc: caller_pc,
             sp: cfa,
             fp,
-            link: Some(pc),
+            link: Some(caller_pc),
         }))
     }
 }
@@ -163,9 +190,10 @@ impl UnwindInfo {
         context: &mut UnwindContext<usize>,
         registers: &Registers,
         stack: &Stack<'_>,
+        popped_fp: bool,
     ) -> Step {
         let step = self
-            .dwarf_step(pc, context, Some((registers, stack)))
+            .dwarf_step(pc, context, Some((registers, stack)), popped_fp)
             .or_else(|| {
                 self.compact
                     .as_ref()
@@ -181,7 +209,7 @@ impl UnwindInfo {
     }
 
     pub(crate) fn frame_record_step(&self, pc: u64, context: &mut UnwindContext<usize>) -> Step {
-        self.dwarf_step(pc, context, None)
+        self.dwarf_step(pc, context, None, false)
             .unwrap_or(Step::Truncated)
     }
 
@@ -190,14 +218,15 @@ impl UnwindInfo {
         pc: u64,
         context: &mut UnwindContext<usize>,
         snapshot: Option<(&Registers, &Stack<'_>)>,
+        popped_fp: bool,
     ) -> Option<Step> {
         self.eh
             .as_ref()
-            .and_then(|eh| eh.step(pc, context, snapshot))
+            .and_then(|eh| eh.step(pc, context, snapshot, popped_fp))
             .or_else(|| {
                 self.debug
                     .as_ref()
-                    .and_then(|debug| debug.step(pc, context, snapshot))
+                    .and_then(|debug| debug.step(pc, context, snapshot, popped_fp))
             })
     }
 }
@@ -400,11 +429,11 @@ mod tests {
             bytes: &bytes[..8],
         };
         assert!(matches!(
-            info.step(regs.pc, &mut context, &regs, &stack),
+            info.step(regs.pc, &mut context, &regs, &stack, false),
             Step::Truncated
         ));
         stack.bytes = &bytes;
-        let Step::Caller(caller) = info.step(regs.pc, &mut context, &regs, &stack) else {
+        let Step::Caller(caller) = info.step(regs.pc, &mut context, &regs, &stack, false) else {
             panic!("the complete stack copy must unwind");
         };
         assert_eq!((caller.pc, caller.fp), (0x3000, Some(0x4000)));
@@ -454,22 +483,23 @@ mod tests {
             bytes: &stack_bytes,
         };
         assert!(matches!(
-            info.step(0x1000, &mut context, &rs, &stack),
+            info.step(0x1000, &mut context, &rs, &stack, false),
             Step::EvalError
         ));
-        let Step::FramePointerFallback(caller) = info.step(0x1010, &mut context, &rs, &stack)
+        let Step::FramePointerFallback(caller) =
+            info.step(0x1010, &mut context, &rs, &stack, false)
         else {
             panic!("frame pointer recovery must retain its own outcome");
         };
         assert_eq!((caller.pc, caller.sp), (0x1010, 0x2010));
         for pc in [0x3000 + first as u64, 0x3000 + last as u64 - 1] {
             assert!(matches!(
-                info.step(pc, &mut context, &rs, &stack),
+                info.step(pc, &mut context, &rs, &stack, false),
                 Step::EvalError
             ));
         }
         assert!(matches!(
-            info.step(0x4000, &mut context, &rs, &stack),
+            info.step(0x4000, &mut context, &rs, &stack, false),
             Step::Root
         ));
         let empty = Stack {
@@ -477,7 +507,7 @@ mod tests {
             bytes: &[],
         };
         assert!(matches!(
-            info.step(0x1010, &mut context, &rs, &empty),
+            info.step(0x1010, &mut context, &rs, &empty, false),
             Step::MissingCfi
         ));
     }

@@ -181,9 +181,14 @@ Missing CFI may permit frame-pointer recovery, but the sample retains
 `missing_cfi` and a `failed` root. An x86-64 ELF `.iplt` jump through an
 IFUNC relocation leaves the return address at RSP. The unwinder uses that
 rule for the jump instruction and names it after the resolver when its
-symbol is available. Expression rules for the return address
-or frame pointer, and CFA rules that require uncaptured registers, such as
-a stack-probe scratch register, produce `eval_error` with a `failed` root.
+symbol is available. On x86-64 ELF, CFI can still name the saved RBP slot
+at CFA−16 after `pop rbp` has moved that slot below the sampled stack copy.
+At a sampled return or direct jump immediately after the pop, the unwinder
+checks the instruction bytes and the CFI transition and recovers RBP from
+the sampled register. The return address still comes from CFI. Expression
+rules for the return address or frame pointer, and CFA rules that require
+uncaptured registers such as a stack-probe scratch register, produce
+`eval_error` with a `failed` root.
 Rules for other registers do not affect the walk, except that AArch64's
 `RA_SIGN_STATE` must be the literal zero Cranelift emits (an unsigned return
 address).
@@ -311,6 +316,10 @@ unwind, whether it ends at a native thread's root or at a host stack
 boundary. Its share describes how much of the capture reached host roots.
 A share is null when no samples were captured. Query results encode
 unsigned integers above 2^53 as decimal strings.
+The `truncated_stacks` warning applies when more than 0.5% of received CPU
+samples have truncated stacks (`stacks_truncated` divided by `samples_total`).
+Every truncated stack remains in the count. Any quality warning makes the
+verdict `degraded`.
 
 ### Summary and schema
 

@@ -608,7 +608,8 @@ impl<'a> Import<'a> {
                 if !visited.insert((pc, regs.sp)) {
                     break ("failed", "eval_error");
                 }
-                let step = image.unwind_step(address, &mut self.context, &regs, &stack);
+                let step =
+                    image.unwind_step(address, &mut self.context, &regs, &stack, pc == regs.pc);
                 match &step {
                     Step::Caller(next) | Step::FramePointerFallback(next) => {
                         // A frameless callee can leave FP untouched. Consume a perf
