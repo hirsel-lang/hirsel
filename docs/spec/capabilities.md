@@ -248,7 +248,7 @@ pub type Reach: codec + send { place: PlaceKey, base: String }
 pub type Child: codec + send { key: Bytes, reach: Reach }
 pub type Ensured: codec + send = Created(Reach) | Exists(Reach)
 pub type Limit: codec + send = Class(u32) | Tenant(u64) | KeyBytes(u32) | SeedBytes(u32) | Templates(u32) | SourceBytes(u64) | ImageBytes(u64) | Memory(u64) | BuildMemory(u64) | TenantBytes(u64) | Cpu | Wall | Rate | Pools(u32)
-pub type Refused: codec + send = Full(Limit) | Conflict | Gone | Denied | Unavailable | Unpublished
+pub type Refused: codec + send = Full(Limit) | Conflict | Gone | Denied | Unavailable | Unpublished | Busy | InDoubt | RequestTooLarge
 pub type CutBoundary: codec + key + shareable + send { source_kind: u8, base_ordinal: u64, base_digest: u64, unit: u64, epoch: u64, unit_digest: u64, frame_end: u64 }
 pub type CutId: codec + key + shareable + send { store_hi: u64, store_lo: u64, branch: u32, boundary: CutBoundary, root: Inline[u8, 32] }
 pub type Forked: codec + send { ensured: Ensured, cut: CutId }
@@ -291,7 +291,11 @@ constructor: a program gets one only inside a `Reach` or from its own `Seed`
 grant, a store path, a listener, a tenant or a memory size, so a `Places` reaches only
 children of its own class. `Denied` means the grant was narrowed past this call
 ([CAP-7](#cap-7-attenuation)). `Unavailable` means the host gave no answer. The call changed
-the catalog or it did not, and calling again with the same arguments is safe.
+the catalog or it did not, and calling again with the same arguments is safe. `InDoubt`
+means the same for a call the owning Hub forwarded and whose answer was lost
+([Child calls to the Hub](launch.md#child-calls-to-the-hub)). `Busy` means the host
+refused the call for now, and `RequestTooLarge` that the request exceeds the frame the
+`places` stream carries.
 
 ### CAP-6: No ambient input
 
