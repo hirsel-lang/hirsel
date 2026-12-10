@@ -721,3 +721,271 @@ fn test_dropped_keeps_outcomes(tasks: Tasks, clock: Clock, random: Random) -> Re
         Error(())
     }
 }
+
+fn queue_law_handoff(mut rig: W3cRig, reset: bool, take staged: QueueStaged) -> QueueHandoff waits {
+    let (to, writer): (Sender[List[QueueHandoff]], Receiver[List[QueueHandoff]]) = channel.new(1u64)
+    let (head, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let rows: List[QueueStaged] = [take staged]
+    result
+        .unwrap(channel.try_send(
+        head,
+        CheckQueueWrite(box.new(QueueWriteRequest(reset, rows: take rows, writer: take to))),
+    ))
+    let _ = take head
+    let mut tables: Option[triggers.Tables] = None
+    let mut failed: Option[(SessionId, CloseCause)] = None
+    let _ = result
+        .unwrap(serve_head(mut rig.head, take inbox, place_order(), None, mut tables, mut failed))
+    let mut handed = result.unwrap(channel.try_receive(writer))
+    if reset {
+        let BeginQueueReset = list.remove(mut handed, 0u64) else {
+            fail("retirement overtook Reset")
+        }
+    }
+    assert(list.len(handed) == 1u64)
+    option.unwrap(list.pop(mut handed))
+}
+
+@test
+fn queue_writer_retires_fenced_sends(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, trace_sink)
+    let name = store.StreamKey(caller: group_caller(rig), id: w3c_stream(rig, 0u32))
+    see_anonymous(mut rig.head.anonymous, name.caller)
+    let binding = store.queue_binding([1u8; 16], [2u8; 16])
+    let (release, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(8u64)
+    let (take owned_row, take shared_state, _) = digest_law_seat(mut rig, 1u64, 1u64)
+    let mut shared = take shared_state
+    let amount = CreditAmount(calls: 1u64, byte_count: 40u64)
+    shared.ledger = place_credit(amount, 1u64, WIRE_SESSION_CEILING, WIRE_SESSION_CEILING)
+    let connection = credit_join(
+        mut shared.ledger,
+        b"caller",
+        WindowWant(calls: 1u32, byte_count: 40u64, head_bytes: 40u32),
+        one_reply_bound(128u64),
+    )
+    let _ = credit_raises(mut shared.ledger)
+    let mut prior: Option[u64] = None
+    for cut in 0 .. 3u64 {
+        let epoch = 1u64 + cut
+        let owner = match result
+            .unwrap(store.resume_queue(
+            mut rig.head.db,
+            name,
+            binding,
+            epoch,
+            7u64,
+            None,
+            prior,
+            cut == 0u64,
+        )) {
+            QueueReady(take handle, _, _) => take handle,
+            _ => return Error("the owner could not take the queue"),
+        }
+        let expected = b"first"
+        let digest = store.request_digest(b"entry", b"args")
+        let answer = match result
+            .unwrap(store.admit_queue(mut rig.head.db, owner, 0u64, digest, b"entry", 128u64)) {
+            QueueRun(take reservation) => {
+                let Committed(
+                    take receipt,
+                ) = result
+                    .unwrap(store.conclude(
+                    mut rig.head.db,
+                    store.untried(take reservation),
+                    clone(expected),
+                    Resident,
+                )) else {
+                    return Error("the first position did not commit")
+                }
+                result.unwrap(store.durable(mut rig.head.db, receipt.ticket))
+                clone(receipt.reply)
+            },
+            QueueDuplicate(_, take exact) => take exact,
+            _ => return Error("the retained position did not replay"),
+        }
+        if cut == 0u64 {
+            assert(credit_arrived(mut shared.ledger, connection, amount))
+            let CreditParts(
+                owner: take first_writer,
+                ..,
+            ) = credit_parts(release, connection, 0u64, 40u64, 128u64, Some(digest))
+            let first = QueueStaged(
+                position: Numbered(result.unwrap(store.queue_issue(rig.head.db, owner, 0u64))),
+                version: store.main_commit_version(rig.head.db),
+                payload: clone(answer),
+                credit: take first_writer,
+            )
+            let WriteQueueUnit(
+                QueueValue(take live),
+            ) = queue_law_handoff(mut rig, false, take first) else {
+                return Error("first position was never handed off")
+            }
+            assert(live.payload == expected)
+            let _ = take live
+            let h = result.unwrap(channel.try_receive(returned))
+            let w = result.unwrap(channel.try_receive(returned))
+            shared_released(mut shared, [take h, take w])
+            let QueueDuplicate(
+                _,
+                replay,
+            ) = result
+                .unwrap(store.admit_queue(
+                mut rig.head.db,
+                owner,
+                0u64,
+                digest,
+                b"entry",
+                128u64,
+            )) else {
+                return Error("late retry started another worker")
+            }
+            assert(replay == expected)
+        }
+        assert(answer == expected)
+        prior = Some(0u64)
+        assert(credit_available(shared.ledger, connection) == amount)
+        assert(credit_arrived(mut shared.ledger, connection, amount))
+        let CreditParts(
+            owner: take writer,
+            ..,
+        ) = credit_parts(release, connection, cut + 1u64, 40u64, 128u64, Some(digest))
+        let pending = if cut == 2u64 {
+            QueueStaged(
+                position: Unnumbered(clone(owner), cut),
+                version: store.main_commit_version(rig.head.db),
+                payload: take answer,
+                credit: take writer,
+            )
+        } else {
+            let issue = result.unwrap(store.queue_issue(rig.head.db, owner, 0u64))
+            QueueStaged(
+                position: Numbered(take issue),
+                version: store.main_commit_version(rig.head.db),
+                payload: take answer,
+                credit: take writer,
+            )
+        }
+        let Ok(CallReleased(retired)) = channel.try_receive(returned) else {
+            return Error("the head kept a completed send")
+        }
+        assert(retired.epoch == connection && retired.sequence == cut + 1u64)
+        shared_released(mut shared, [CallReleased(take retired)])
+        assert(credit_available(shared.ledger, connection) == NO_CREDIT)
+        let mut staged = Some(take pending)
+        let mut handed: Option[QueueWriting] = None
+        if cut != 2u64 {
+            let WriteQueueUnit(
+                take written,
+            ) = queue_law_handoff(mut rig, false, option.unwrap(replace(mut staged, None))) else {
+                return Error("durable first blocked")
+            }
+            if let QueueValue(row) = view written {
+                assert(row.payload == expected)
+            } else {
+                return Error("the current owner did not receive its bytes")
+            }
+            if cut == 0u64 {
+                let QueueValue(take row) = take written else {
+                    return Error("missing bounced row")
+                }
+                staged = Some(take row)
+            } else {
+                handed = Some(take written)
+            }
+        }
+        let QueueReady(
+            successor,
+            _,
+            _,
+        ) = result
+            .unwrap(store.resume_queue(
+            mut rig.head.db,
+            name,
+            binding,
+            epoch + 1u64,
+            7u64,
+            None,
+            prior,
+            false,
+        )) else {
+            return Error("the connection could not rotate its queue owner")
+        }
+        if let Some(take held) = replace(mut staged, None) {
+            let WriteQueueUnit(
+                take revoked,
+            ) = queue_law_handoff(mut rig, cut == 0u64, take held) else {
+                return Error("fenced send blocked behind its prefix")
+            }
+            if let QueueRevoked(send_id, _) = view revoked {
+                assert(send_id == cut + 1u64)
+            } else {
+                return Error("stale outcome reached the writer")
+            }
+            handed = Some(take revoked)
+        }
+        if let Error(Empty) = channel.try_receive(returned) {} else {
+            return Error("a bounce or fence released writer credit")
+        }
+        let _ = option.unwrap(replace(mut handed, None))
+        let Ok(CallReleased(sent)) = channel.try_receive(returned) else {
+            return Error("writer completion lost its send credit")
+        }
+        assert(sent.epoch == connection && sent.sequence == cut + 1u64)
+        shared_released(mut shared, [CallReleased(take sent)])
+        let total = option.unwrap(seat_value(shared.ledger.peers, connection)).window.returned.calls
+        assert(total == cut + 2u64 && map.len(shared.settling) == 0u64)
+        if cut == 2u64 {
+            assert(credit_available(shared.ledger, connection) == amount)
+            assert(credit_arrived(mut shared.ledger, connection, amount))
+            let QueueRun(
+                take reservation,
+            ) = result
+                .unwrap(store.admit_queue(
+                mut rig.head.db,
+                successor,
+                1u64,
+                digest,
+                b"entry",
+                128u64,
+            )) else {
+                return Error("the successor could not spend its regrant")
+            }
+            let Committed(
+                receipt,
+            ) = result
+                .unwrap(store.conclude(
+                mut rig.head.db,
+                store.untried(take reservation),
+                b"successor",
+                Resident,
+            )) else {
+                return Error("the successor did not decide p1")
+            }
+            result.unwrap(store.durable(mut rig.head.db, receipt.ticket))
+            assert(receipt.reply == b"successor")
+            let CreditParts(
+                owner: take last,
+                ..,
+            ) = credit_parts(release, connection, cut + 2u64, 40u64, 128u64, Some(digest))
+            let _ = take last
+            shared_released(
+                mut shared,
+                [
+                    result.unwrap(channel.try_receive(returned)),
+                    result.unwrap(channel.try_receive(returned)),
+                ],
+            )
+        }
+    }
+    if let Error(Empty) = channel.try_receive(returned) {} else {
+        return Error("extra send credit")
+    }
+    digest_law_restore(mut rig, take owned_row, take shared)
+    w3c_close(take rig)
+    Ok(())
+}

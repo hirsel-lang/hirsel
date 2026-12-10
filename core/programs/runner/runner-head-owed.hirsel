@@ -190,3 +190,89 @@ type RelayDone: send {
     replayed: bool,
     expires: Option[u64]
 }
+
+// These are Head/session port values. The session keeps the writer half of each
+// funded send through staging, handoff and any bounce of its content.
+type QueueOutputPosition: send = Numbered(store.QueueIssue) | Unnumbered(store.QueueOwner, u64)
+
+type QueueStaged: send {
+    position: QueueOutputPosition,
+    version: u64,
+    payload: Bytes,
+    credit: CreditPart
+}
+
+type QueueWriting: send = QueueValue(QueueStaged) | QueueRevoked(u64, CreditPart)
+
+type QueueHandoff: send =
+    WriteQueueUnit(QueueWriting)
+    | AwaitQueuePrefix(QueueStaged)
+    | BeginQueueReset
+
+pub opaque type QueueWriteRequest: send {
+    reset: bool,
+    rows: List[QueueStaged],
+    writer: Sender[List[QueueHandoff]]
+}
+
+// A writer takes one frame's rows in a single Head turn. The one-shot reply
+// channel belongs to that writer until completion or connection departure.
+fn take_queue_output(
+    head: Sender[HeadInput],
+    reset: bool,
+    take rows: List[QueueStaged],
+) -> Result[List[QueueHandoff], ()] waits {
+    let (to, writer): (Sender[List[QueueHandoff]], Receiver[List[QueueHandoff]]) = channel.new(1u64)
+    channel.send(
+        head,
+        CheckQueueWrite(box.new(QueueWriteRequest(reset, rows: take rows, writer: take to))),
+    )
+        ?=> |_| ()
+    Ok(channel.receive(writer) ?=> |_| ())
+}
+
+fn check_queue_write(mut db: store.Db, take request: QueueWriteRequest) -> Result[(), store.Error] {
+    let QueueWriteRequest(reset, rows: take rows, writer: take to) = take request
+    let mut batch: List[QueueHandoff] = list.with_capacity(
+        list.len(rows)
+            + (
+                if reset {
+                    1u64
+                } else {
+                    0u64
+                }
+            ),
+    )
+    if reset {
+        list.push(mut batch, BeginQueueReset)
+    }
+    for take row in rows {
+        list.push(mut batch, queue_writer_handoff(mut db, take row)?)
+    }
+    // try_send-drop-ok: take_queue_output owns a fresh one-slot channel for this handoff
+    let _ = channel.try_send(to, take batch)
+    Ok(())
+}
+
+fn queue_writer_handoff(
+    mut db: store.Db,
+    take row: QueueStaged,
+) -> Result[QueueHandoff, store.Error] {
+    let status: store.QueueIssueStatus = match view row.position {
+        Numbered(issue) => store.queue_issue_status(mut db, issue)?,
+        Unnumbered(owner, _) => if store.queue_owner_active(db, owner)? {
+            Issued
+        } else {
+            OwnerLost
+        },
+    }
+    match status {
+        Issued => Ok(WriteQueueUnit(QueueValue(take row))),
+        NotYetIssued => Ok(AwaitQueuePrefix(take row)),
+        OwnerLost => {
+            let id = row.credit.sequence
+            let QueueStaged(credit: take credit, ..) = take row
+            Ok(WriteQueueUnit(QueueRevoked(id, take credit)))
+        },
+    }
+}
