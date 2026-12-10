@@ -365,9 +365,9 @@ impl<'a> Import<'a> {
         if mapping.path == Path::new("[vdso]") {
             if self.vdso.is_none() {
                 let bytes = host::vdso(self.pid, mapping).ok()?;
-                self.vdso = Some(Rc::new(
-                    Image::parse(&bytes, image::local_symbols(&bytes), false).ok()?,
-                ));
+                let symbols = host::mapped_debug(self.pid, &mapping.path, &bytes)
+                    .unwrap_or_else(|| image::local_symbols(&bytes));
+                self.vdso = Some(Rc::new(Image::parse(&bytes, symbols, false).ok()?));
             }
             return self.vdso.clone();
         }

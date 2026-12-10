@@ -130,6 +130,21 @@ pub(crate) fn mapped_debug(pid: u32, path: &Path, image: &[u8]) -> Option<Symbol
     Some(SymbolSource::DetachedDwarf(debug))
 }
 
+#[cfg(target_arch = "x86_64")]
+const VDSO_FILE: &str = "vdso64.so";
+#[cfg(target_arch = "aarch64")]
+const VDSO_FILE: &str = "vdso.so";
+
+fn kernel_vdso(root: &Path) -> Option<PathBuf> {
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    Some(
+        root.join("lib/modules")
+            .join(release.trim())
+            .join("vdso")
+            .join(VDSO_FILE),
+    )
+}
+
 fn detached_debug(root: &Path, path: &Path, image: &[u8]) -> Option<Vec<u8>> {
     let file = object::File::parse(image).ok()?;
     let directory = path.parent()?;
@@ -154,6 +169,14 @@ fn detached_debug(root: &Path, path: &Path, image: &[u8]) -> Option<Vec<u8>> {
         if let Some(bytes) = read(candidate, &|debug, _| {
             debug.build_id().is_ok_and(|actual| actual == Some(id))
         }) {
+            return Some(bytes);
+        }
+        if path == Path::new("[vdso]")
+            && let Some(candidate) = kernel_vdso(root)
+            && let Some(bytes) = read(candidate, &|debug, _| {
+                debug.build_id().is_ok_and(|actual| actual == Some(id))
+            })
+        {
             return Some(bytes);
         }
     }
@@ -229,6 +252,22 @@ mod tests {
     use crate::image::Image;
     use crate::import::Import;
     use crate::record::{CPU_CLOCK, Kind, Record, Sample};
+
+    #[test]
+    fn mapped_vdso_resolves_local_kernel_functions_from_matching_debug_image() {
+        let image = include_bytes!("../../../testdata/host-guest.elf");
+        let debug = include_bytes!("../../../testdata/host-guest.debug");
+        let root = tempfile::tempdir().unwrap();
+        let path = kernel_vdso(root.path()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, debug).unwrap();
+        let symbols = detached_debug(root.path(), Path::new("[vdso]"), image).unwrap();
+        let mapped = Image::parse(image, SymbolSource::DetachedDwarf(symbols), false).unwrap();
+        assert_eq!(mapped.physical_name(0x401004), Some("fixture_host"));
+
+        fs::write(&path, include_bytes!("../../../testdata/llvm-inline.debug")).unwrap();
+        assert!(detached_debug(root.path(), Path::new("[vdso]"), image).is_none());
+    }
 
     #[test]
     fn mapped_libc_names_ifunc_implementations_at_saved_pcs() {
