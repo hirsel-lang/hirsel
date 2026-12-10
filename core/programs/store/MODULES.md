@@ -883,7 +883,7 @@ Each step of the split:
 - **Stays.** `disk_cut_state` and `begin_scrub` (public) stay at the root, and so does `raise_materialized_pin`. The pure `fill_cut_manifest` and `cut_participants` bodies use the root-built `manifest.CutInput`. `cut_retirement` (which builds `DiskRemovals`) lands with `journal` at L6. `ExportLease` and `pack_leased` come down into `manifest` here (§3.5). Page recovery returns neutral `LoadedPackInventory` over `PackObjectRef`.
 - **State.** `packs: manifest.PackDiskState`.
 - **Rebase** on the Format 11 layout.
-- **Laws.** `store_manifest_page_laws`(`_2`), `store_locations_disk_laws`, `store_packs_disk_laws`, `store_scrub_laws`, `tiered_lineage_laws`; O1; O4.
+- **Laws.** `store_manifest_page_laws`(`_2`), `store_locations_disk_laws`, `store_packs_disk_laws`, `store_scrub_laws`, `store_check_laws`, `tiered_lineage_laws`; O1; O4.
 
 ### L5 — `pager`
 - **Move.** The 25 `store-tiered*.hirsel` pager files (privates). `READER_PIN_MIN`, `Residency` and `set_residency` stay public at the root. The park records from `store-mux.hirsel` (`ParkEntry`, `ParkQueue`, `empty_park_queue`, `park_slot`, `revoke_entry`, `first_unsent`, `parked_in_flight`) also move.
