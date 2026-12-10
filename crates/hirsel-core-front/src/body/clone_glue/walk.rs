@@ -487,29 +487,14 @@ impl Derive<'_> {
                 AllocSize::Capacity(len),
                 m.unwind,
             );
+            // The copy's length counts the items pushed so far (G1).
             c.inst(Inst::Carrier {
                 to: y,
                 kind: CarrierKind::Block {
                     block,
-                    len,
+                    len: zero,
                     capacity: len,
                 },
-            });
-            let src_len = c.read_seq_word(x, SeqWord::Len, u);
-            let in_bounds = c.compare(CompareOp::Le, len, src_len);
-            let (copy_ok, trap) = (c.block(&[]), c.block(&[]));
-            c.branch(in_bounds, copy_ok, trap);
-            c.start(trap);
-            c.end(Terminator::Unreachable);
-            c.start(copy_ok);
-            let place = field_place_ty(self.module, &mut self.recipes, item)?;
-            let src = c.sub_addr(x, &[Step::Deref, Step::Index(zero)], place);
-            let dst = c.sub_addr(y, &[Step::Deref, Step::Index(zero)], place);
-            c.inst(Inst::Copy {
-                to: dst,
-                from: src,
-                len: CopyLen::Elements(len),
-                transfer: Transfer::Lend,
             });
         }
         let xw = c.sub_addr(x, &[], PlaceTy::Declared(wrap));
@@ -536,19 +521,37 @@ impl Derive<'_> {
         } else {
             let len_x = c.read_seq_word(ax, SeqWord::Len, u);
             let more_x = c.compare(CompareOp::Lt, i, len_x);
-            let check_y = c.block(&[]);
-            c.branch(more_x, check_y, m.dispatch);
-            c.start(check_y);
+            let push = c.block(&[]);
+            c.branch(more_x, push, m.dispatch);
+            c.start(push);
+            // Item i goes in as the original's bytes, then is replaced in place:
+            // the copy was made with the original's length in capacity.
+            let place = field_place_ty(self.module, &mut self.recipes, item)?;
+            let px_raw = c.sub_addr(ax, &[Step::Deref, Step::Index(i)], place);
+            let px_ptr = c.pointer_of(self.module, px_raw);
+            let px = c.address(px_ptr, place);
+            let (slot, whole, lent) = self.item_slot(c, item)?;
+            copy_addr(c, lent, px);
+            let len_y = c.read_seq_word(ay, SeqWord::Len, u);
+            let cap_y = c.read_seq_word(ay, SeqWord::Cap, u);
+            let room = c.compare(CompareOp::Lt, len_y, cap_y);
+            let (pushed, full) = (c.block(&[]), c.block(&[]));
+            c.branch(room, pushed, full);
+            c.start(full);
+            c.end(Terminator::Unreachable);
+            c.start(pushed);
+            c.inst(Inst::SeqPush {
+                carrier: ay,
+                from: whole,
+            });
+            c.inst(Inst::StorageDead { slot });
             let len_y = c.read_seq_word(ay, SeqWord::Len, u);
             let more_y = c.compare(CompareOp::Lt, i, len_y);
             c.branch(more_y, body, m.dispatch);
             c.start(body);
-            let place = field_place_ty(self.module, &mut self.recipes, item)?;
-            let px_raw = c.sub_addr(ax, &[Step::Deref, Step::Index(i)], place);
             let py_raw = c.sub_addr(ay, &[Step::Deref, Step::Index(i)], place);
-            let px_ptr = c.pointer_of(self.module, px_raw);
             let py_ptr = c.pointer_of(self.module, py_raw);
-            (c.address(px_ptr, place), c.address(py_ptr, place))
+            (px, c.address(py_ptr, place))
         };
         let undo = Undo::Items {
             field: field.clone(),
@@ -685,40 +688,46 @@ impl Derive<'_> {
                         let charge = c.constant(self.box_charge(TypeId(t.0)));
                         Self::free_replaced(c, old, block, charge);
                     }
-                    self.drop_items(c, item, ay, &[Step::Field(0)], Some(n), i)?;
+                    self.drop_items(c, item, ay, &[Step::Field(0)], n, i)?;
                     c.jump(join, &[]);
                     c.start(join);
                 } else {
+                    // The last item pushed is the one in progress: what it replaced
+                    // the walk below has already undone but a box node of its own,
+                    // so it is popped and left as the original's bytes.
+                    let len_y = c.read_seq_word(ay, SeqWord::Len, u);
+                    let zero = c.constant(0);
+                    let pushed = c.compare(CompareOp::Lt, zero, len_y);
+                    let (pop, join) = (c.block(&[]), c.block(&[]));
+                    c.branch(pushed, pop, join);
+                    c.start(pop);
+                    let (slot, whole, lent) = self.item_slot(c, item)?;
+                    c.inst(Inst::SeqPop {
+                        carrier: ay,
+                        to: whole,
+                    });
                     if let FieldTy::Box(t) = item {
                         let len_x = c.read_seq_word(ax, SeqWord::Len, u);
                         let ok_x = c.compare(CompareOp::Lt, i, len_x);
-                        let check_y = c.block(&[]);
                         let yes = c.block(&[]);
-                        let join = c.block(&[]);
-                        c.branch(ok_x, check_y, join);
-                        c.start(check_y);
-                        let len_y = c.read_seq_word(ay, SeqWord::Len, u);
-                        let ok_y = c.compare(CompareOp::Lt, i, len_y);
-                        c.branch(ok_y, yes, join);
+                        let done = c.block(&[]);
+                        c.branch(ok_x, yes, done);
                         c.start(yes);
                         let place = field_place_ty(self.module, &mut self.recipes, item)?;
                         let px = c.sub_addr(ax, &[Step::Deref, Step::Index(i)], place);
-                        let py = c.sub_addr(ay, &[Step::Deref, Step::Index(i)], place);
                         let nty = node_ptr(self.module, item.clone());
                         let old = c.read_at(px, nty);
-                        let block = c.take_at(py, nty);
+                        let block = c.take_at(lent, nty);
                         let charge = c.constant(self.box_charge(TypeId(t.0)));
                         Self::free_replaced(c, old, block, charge);
-                        c.jump(join, &[]);
-                        c.start(join);
+                        c.jump(done, &[]);
+                        c.start(done);
                     }
-                    self.drop_items(c, item, ay, &[Step::Deref], None, i)?;
-                    let data_ty = storage_ptr(self.module, field.clone());
-                    let cap = c.read_seq_word(ay, SeqWord::Cap, u);
-                    let data = c.seq_word(ay, SeqWord::Data, data_ty);
-                    let block = c.take_at(data, data_ty);
-                    let charge = self.seq_charge(c, item, cap);
-                    c.inst(Inst::Free { block, charge });
+                    c.inst(Inst::StorageDead { slot });
+                    c.jump(join, &[]);
+                    c.start(join);
+                    // The items before it are complete: the copy is dropped whole.
+                    self.drop_field(c, field, ay)?;
                 }
                 Ok(())
             }

@@ -1,5 +1,5 @@
 use super::*;
-use templates::dispatch::ORDERED_SORT_INTEGER;
+use templates::dispatch::{ORDERED_SORT_INTEGER, STABLE_SORT_OWNING};
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
     pub(in crate::body) fn emit_call(
@@ -28,6 +28,19 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 return None;
             };
             return self.emit_call(integer, types, vals, result, n);
+        }
+        let stable_sort = flags & crate::FN_CORE_SORT_STABLE != 0;
+        if stable_sort && self.element_cleans(types[0])? {
+            let Some(owning) = self
+                .p
+                .fns
+                .iter()
+                .position(|f| f.path.is_core(STABLE_SORT_OWNING))
+            else {
+                self.gap(n, "the owning stable sort body is missing from core");
+                return None;
+            };
+            return self.emit_call(owning, types, vals, result, n);
         }
         if flags & crate::FN_CORE_STRING_FROM != 0
             && let Some(&(_, len)) = self
@@ -87,6 +100,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         if ordered_sort && let Some(call) = self.e.generic_calls.get_mut(&func) {
             call.operation = Some(CallOperation::OrderedSort);
+        }
+        if stable_sort && let Some(call) = self.e.generic_calls.get_mut(&func) {
+            call.operation = Some(CallOperation::StableSort);
         }
         if codec || ordered {
             // `of` at a type parameter P: the instance's P chooses the maker (9.1).

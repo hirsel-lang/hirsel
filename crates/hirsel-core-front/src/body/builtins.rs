@@ -16,11 +16,9 @@ pub(super) struct AssertCapture {
 // with these operand layouts even after the call has passed type checking.
 fn builtin_arity(module: &str, name: &str) -> Option<(usize, usize)> {
     Some(match (module, name) {
-        ("list", "slots_empty") => (1, 0),
-        ("list", "slots_new" | "slots_free" | "slots_finish_list") => (1, 1),
-        ("list", "slots_take" | "slots_view" | "slots_list_view") => (1, 2),
-        ("list", "slots_put" | "slots_shift") => (1, 3),
-        ("list", "slots_move" | "slots_list_move") => (1, 5),
+        ("list", "slots_new") => (1, 1),
+        ("list", "slots_list_view") => (1, 2),
+        ("list", "slots_list_move") => (1, 5),
         (
             "int" | "string" | "list" | "deque" | "log" | "compiler" | "hashbank" | "crc32"
             | "crc32c" | "crc64nvme",

@@ -758,7 +758,7 @@ impl Substitution<'_> {
         };
         let mut key = self.call_key(key, call);
         match call.operation {
-            Some(CallOperation::OrderedSort) => dispatch::sort_ordered(self.module, &mut key),
+            Some(op) if op.is_sort() => dispatch::sort(op, self.module, &mut key),
             Some(CallOperation::Key(op, ty)) => {
                 self.signature(function.signature);
                 let ty = self.ty(ty);

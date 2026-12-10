@@ -21,12 +21,14 @@ use hirsel_core_ids::work_steps::table;
 use hirsel_core_ir::CopyLen;
 use hirsel_core_layout::{Body as ShapeBody, FieldTy};
 
+mod drops;
 mod walk;
 pub(super) use walk::owned_edges;
 
 impl Derive<'_> {
-    // Slot kernels describe their live set outside the structural fields. The
-    // core clone hook must own that walk, including inside a containing value.
+    // A sort's `Slots` scratch and an own row with a finalizer keep their live set
+    // outside their structural fields, so only a declared clone body may copy them,
+    // including inside a containing value.
     fn structural_clone_allowed(&self, ty: TypeId, allow_hooks: bool) -> Result<(), &'static str> {
         fn row(
             types: &[hirsel_core_layout::Row],
@@ -521,6 +523,18 @@ impl Derive<'_> {
                     c.store_at(meta, length);
                     let cap = c.word_field_addr(to, 2, PlaceTy::Value(u));
                     c.store_at(cap, len);
+                } else if self.owns(item, &mut vec![]) {
+                    // The copy's length counts the elements it holds: each is cloned
+                    // in a slot and pushed, so a refusal cleans exactly those (G1).
+                    c.inst(Inst::Carrier {
+                        to,
+                        kind: CarrierKind::Block {
+                            block,
+                            len: zero,
+                            capacity: len,
+                        },
+                    });
+                    self.push_clones(c, field, item, from, to, fail)?;
                 } else {
                     c.inst(Inst::Carrier {
                         to,
@@ -546,10 +560,6 @@ impl Derive<'_> {
                         len: CopyLen::Elements(len),
                         transfer: Transfer::Lend,
                     });
-                    if self.owns(item, &mut vec![]) {
-                        // A refusal inside drops the elements already copied, then the block.
-                        self.each(c, item, from, to, true, None, Some((block, charge)), fail)?;
-                    }
                 }
                 c.jump(done, &[]);
                 c.start(done);
@@ -618,7 +628,7 @@ impl Derive<'_> {
                 c.start(done);
             }
             FieldTy::Array(item, n) => {
-                self.each(c, item, from, to, false, Some(*n), None, fail)?;
+                self.each(c, item, from, to, *n, fail)?;
             }
             FieldTy::Map(..) => return Err("a clone of a Map is not built"),
             FieldTy::OwnFn(_) => return Err("a clone of an owning closure is not built"),
@@ -626,19 +636,53 @@ impl Derive<'_> {
         }
         Ok(())
     }
-    /// Clone each of `len` items at `from` into `to`; a refusal at item i drops items
-    /// i-1 down to 0, frees the block `to` charged `free` when it is new, and goes on
-    /// to the cleanup `undo`.
-    #[allow(clippy::too_many_arguments)]
-    fn each(
+    /// A slot for one `item` out of a list: the slot's place is an element of a
+    /// `seq` of `item`, and the second address is the item's own place in it.
+    fn item_slot(
         &mut self,
         c: &mut Code,
         item: &FieldTy,
+    ) -> Result<(SlotId, AddressId, AddressId), &'static str> {
+        let place = field_place_ty(self.module, &mut self.recipes, item)?;
+        let row = match place {
+            PlaceTy::Declared(t) => t,
+            PlaceTy::Value(_) => seq_wrapper_row(self.module, &mut self.recipes, item)?,
+        };
+        let slot = SlotId(c.body.slots.len() as u32);
+        c.body.slots.push(PlaceTy::Declared(row));
+        c.inst(Inst::StorageLive { slot });
+        let whole = c.addr_at(AddressBase::Slot(slot), &[], PlaceTy::Declared(row));
+        let inner = if place == PlaceTy::Declared(row) {
+            whole
+        } else {
+            c.sub_addr(whole, &[Step::Field(0)], place)
+        };
+        Ok((slot, whole, inner))
+    }
+    /// Whether [`Self::clone_field`] writes all of a fresh `to` itself, so the slot
+    /// it clones into takes no lent copy of the original first.
+    fn fills(&self, item: &FieldTy) -> bool {
+        match item {
+            FieldTy::Seq(_) => !hirsel_core_layout::storage_free(&self.module.types, item),
+            FieldTy::Inline(_)
+            | FieldTy::Box(_)
+            | FieldTy::Rc(_)
+            | FieldTy::Arc(_)
+            | FieldTy::FrozenBytes
+            | FieldTy::Columns(_) => true,
+            _ => false,
+        }
+    }
+    /// Clone each element of the list at `from` into a slot and push it onto the
+    /// empty list `to` of `from`'s length in capacity; a refusal at element i
+    /// cleans the i elements `to` holds and its block, then goes on to `undo`.
+    fn push_clones(
+        &mut self,
+        c: &mut Code,
+        field: &FieldTy,
+        item: &FieldTy,
         from: AddressId,
         to: AddressId,
-        is_seq: bool,
-        fixed_len: Option<u64>,
-        free: Option<(ValueId, ValueId)>,
         undo: BlockId,
     ) -> Result<(), &'static str> {
         let u = Ty::Scalar(Scalar::U64);
@@ -649,211 +693,79 @@ impl Derive<'_> {
         c.jump(head, &[zero]);
         c.start(head);
         let i = c.params(head)[0];
-        let (x, y) = if is_seq {
-            let len_from = c.read_seq_word(from, SeqWord::Len, u);
-            let on_from = c.compare(CompareOp::Lt, i, len_from);
-            let check_to = c.block(&[]);
-            c.branch(on_from, check_to, done);
-            c.start(check_to);
-            let len_to = c.read_seq_word(to, SeqWord::Len, u);
-            let on_to = c.compare(CompareOp::Lt, i, len_to);
-            c.branch(on_to, body, done);
-            c.start(body);
-            let place = field_place_ty(self.module, &mut self.recipes, item)?;
-            let x_raw = c.sub_addr(from, &[Step::Deref, Step::Index(i)], place);
-            let y_raw = c.sub_addr(to, &[Step::Deref, Step::Index(i)], place);
-            let x_ptr = c.pointer_of(self.module, x_raw);
-            let y_ptr = c.pointer_of(self.module, y_raw);
-            (c.address(x_ptr, place), c.address(y_ptr, place))
-        } else {
-            let len = c.constant(fixed_len.unwrap());
-            let on = c.compare(CompareOp::Lt, i, len);
-            c.branch(on, body, done);
-            c.start(body);
-            let place = field_place_ty(self.module, &mut self.recipes, item)?;
-            (
-                c.sub_addr(from, &[Step::Index(i)], place),
-                c.sub_addr(to, &[Step::Index(i)], place),
-            )
-        };
+        let len_from = c.read_seq_word(from, SeqWord::Len, u);
+        let on = c.compare(CompareOp::Lt, i, len_from);
+        c.branch(on, body, done);
+        c.start(body);
+        let place = field_place_ty(self.module, &mut self.recipes, item)?;
+        let x_raw = c.sub_addr(from, &[Step::Deref, Step::Index(i)], place);
+        let x_ptr = c.pointer_of(self.module, x_raw);
+        let x = c.address(x_ptr, place);
+        let (slot, whole, y) = self.item_slot(c, item)?;
+        if !self.fills(item) {
+            copy_addr(c, y, x);
+        }
+        let fail = c.block(&[]);
+        self.clone_field(c, item, x, y, fail)?;
+        // `to` was made with `from`'s length in capacity and holds i elements.
+        let len_to = c.read_seq_word(to, SeqWord::Len, u);
+        let cap_to = c.read_seq_word(to, SeqWord::Cap, u);
+        let room = c.compare(CompareOp::Lt, len_to, cap_to);
+        let (push, full) = (c.block(&[]), c.block(&[]));
+        c.branch(room, push, full);
+        c.start(full);
+        c.end(Terminator::Unreachable);
+        c.start(push);
+        c.inst(Inst::SeqPush {
+            carrier: to,
+            from: whole,
+        });
+        c.inst(Inst::StorageDead { slot });
+        let one = c.constant(1);
+        let next = c.binary(BinaryOp::Add, i, one);
+        c.jump(head, &[next]);
+        c.start(fail);
+        c.inst(Inst::StorageDead { slot });
+        self.drop_field(c, field, to)?;
+        c.jump(undo, &[]);
+        c.start(done);
+        Ok(())
+    }
+    /// Clone each of the `n` items of the array at `from` into `to`; a refusal at
+    /// item i drops items i-1 down to 0 and goes on to the cleanup `undo`.
+    fn each(
+        &mut self,
+        c: &mut Code,
+        item: &FieldTy,
+        from: AddressId,
+        to: AddressId,
+        n: u64,
+        undo: BlockId,
+    ) -> Result<(), &'static str> {
+        let u = Ty::Scalar(Scalar::U64);
+        let zero = c.constant(0);
+        let head = c.block(&[u]);
+        let body = c.block(&[]);
+        let done = c.block(&[]);
+        c.jump(head, &[zero]);
+        c.start(head);
+        let i = c.params(head)[0];
+        let len = c.constant(n);
+        let on = c.compare(CompareOp::Lt, i, len);
+        c.branch(on, body, done);
+        c.start(body);
+        let place = field_place_ty(self.module, &mut self.recipes, item)?;
+        let x = c.sub_addr(from, &[Step::Index(i)], place);
+        let y = c.sub_addr(to, &[Step::Index(i)], place);
         let fail = c.block(&[]);
         self.clone_field(c, item, x, y, fail)?;
         let one = c.constant(1);
         let next = c.binary(BinaryOp::Add, i, one);
         c.jump(head, &[next]);
         c.start(fail);
-        let prefix: &[Step] = if is_seq { &[Step::Deref] } else { &[] };
-        self.drop_items(c, item, to, prefix, fixed_len, i)?;
-        if let Some((block, charge)) = free {
-            c.inst(Inst::Free { block, charge });
-        }
+        self.drop_items(c, item, to, &[], n, i)?;
         c.jump(undo, &[]);
         c.start(done);
-        Ok(())
-    }
-    /// Drop the first `count` items at `at`, last first.
-    fn drop_items(
-        &mut self,
-        c: &mut Code,
-        item: &FieldTy,
-        at: AddressId,
-        prefix: &[Step],
-        fixed_len: Option<u64>,
-        count: ValueId,
-    ) -> Result<(), &'static str> {
-        let u = Ty::Scalar(Scalar::U64);
-        let head = c.block(&[u]);
-        let step = c.block(&[]);
-        let body = c.block(&[]);
-        let done = c.block(&[]);
-        c.jump(head, &[count]);
-        c.start(head);
-        let i = c.params(head)[0];
-        let zero = c.constant(0);
-        let on = c.compare(CompareOp::Gt, i, zero);
-        c.branch(on, step, done);
-        c.start(step);
-        let one = c.constant(1);
-        let j = c.binary(BinaryOp::Sub, i, one);
-        let bound = match fixed_len {
-            Some(n) => c.constant(n),
-            None => c.read_seq_word(at, SeqWord::Len, u),
-        };
-        let ok = c.compare(CompareOp::Lt, j, bound);
-        c.branch(ok, body, done);
-        c.start(body);
-        let place = field_place_ty(self.module, &mut self.recipes, item)?;
-        let mut steps = prefix.to_vec();
-        steps.push(Step::Index(j));
-        let p_raw = c.sub_addr(at, &steps, place);
-        // A holder word is taken where the walk names it: through a pointer to the
-        // element it is a bare pointer word, which owns nothing.
-        let p = if matches!(
-            item,
-            FieldTy::Box(_) | FieldTy::Rc(_) | FieldTy::Arc(_) | FieldTy::Shared(_)
-        ) {
-            p_raw
-        } else {
-            let p_ptr = c.pointer_of(self.module, p_raw);
-            c.address(p_ptr, place)
-        };
-        self.drop_field(c, item, p)?;
-        c.jump(head, &[j]);
-        c.start(done);
-        Ok(())
-    }
-    /// Clean a complete copy of `field` at `at`.
-    fn drop_field(
-        &mut self,
-        c: &mut Code,
-        field: &FieldTy,
-        at: AddressId,
-    ) -> Result<(), &'static str> {
-        match field {
-            FieldTy::Inline(t) => {
-                c.inst(Inst::Drop {
-                    address: at,
-                    ty: TypeId(t.0),
-                    fail: None,
-                });
-            }
-            FieldTy::Box(t) => {
-                let t = TypeId(t.0);
-                let nty = node_ptr(self.module, field.clone());
-                let block = c.take_at(at, nty);
-                let address = c.address(block, PlaceTy::Declared(t));
-                c.inst(Inst::Drop {
-                    address,
-                    ty: t,
-                    fail: None,
-                });
-                let charge = c.constant(self.box_charge(t));
-                c.inst(Inst::Free { block, charge });
-            }
-            FieldTy::Shared(t) => {
-                let nty = node_ptr(self.module, field.clone());
-                let node = c.take_at(at, nty);
-                self.runtime(
-                    c,
-                    hirsel_core_ir::RtOp::SharedRelease { item: TypeId(t.0) },
-                    &[node],
-                );
-            }
-            FieldTy::Rc(t) | FieldTy::Arc(t) => {
-                let nty = node_ptr(self.module, field.clone());
-                let node = c.take_at(at, nty);
-                c.inst(Inst::Release {
-                    node,
-                    kind: counted(field),
-                    ty: TypeId(t.0),
-                });
-            }
-            FieldTy::Seq(_) if hirsel_core_layout::storage_free(&self.module.types, field) => {}
-            FieldTy::Seq(_) | FieldTy::FrozenBytes => {
-                // A completed FrozenBytes clone owns heap backing.
-                let is_frozen = matches!(field, FieldTy::FrozenBytes);
-                let byte = FieldTy::Scalar(Scalar::U8);
-                let item = if let FieldTy::Seq(item) = field {
-                    &**item
-                } else {
-                    &byte
-                };
-                let u = Ty::Scalar(Scalar::U64);
-                let data_ty = if is_frozen {
-                    byte_storage_ptr(self.module)
-                } else {
-                    storage_ptr(self.module, field.clone())
-                };
-                let (data, cap) = if is_frozen {
-                    let b = c.word_field_addr(at, 0, PlaceTy::Value(data_ty));
-                    let cp = c.word_field_addr(at, 2, PlaceTy::Value(u));
-                    (b, c.read_at(cp, u))
-                } else {
-                    (
-                        c.seq_word(at, SeqWord::Data, data_ty),
-                        c.read_seq_word(at, SeqWord::Cap, u),
-                    )
-                };
-                let zero = c.constant(0);
-                let held = c.compare(CompareOp::Ne, cap, zero);
-                let (yes, done) = (c.block(&[]), c.block(&[]));
-                c.branch(held, yes, done);
-                c.start(yes);
-                if self.owns(item, &mut vec![]) {
-                    let len = c.read_seq_word(at, SeqWord::Len, u);
-                    self.drop_items(c, item, at, &[Step::Deref], None, len)?;
-                }
-                // The elements are gone; the data word's block is taken last.
-                let block = c.take_at(data, data_ty);
-                let charge = self.seq_charge(c, item, cap);
-                c.inst(Inst::Free { block, charge });
-                c.jump(done, &[]);
-                c.start(done);
-            }
-            FieldTy::Columns(row) if self.owns(row, &mut vec![]) => {
-                return Err("a clone of a Columns whose rows own storage is not built");
-            }
-            FieldTy::Columns(row) => {
-                let data_ty = storage_ptr(self.module, field.clone());
-                let cap = c.read_seq_word(at, SeqWord::Cap, Ty::Scalar(Scalar::U64));
-                let zero = c.constant(0);
-                let held = c.compare(CompareOp::Ne, cap, zero);
-                let (yes, done) = (c.block(&[]), c.block(&[]));
-                c.branch(held, yes, done);
-                c.start(yes);
-                let data = c.seq_word(at, SeqWord::Data, data_ty);
-                let block = c.take_at(data, data_ty);
-                let charge = self.seq_charge(c, row, cap);
-                c.inst(Inst::Free { block, charge });
-                c.jump(done, &[]);
-                c.start(done);
-            }
-            FieldTy::Array(item, n) => {
-                let len = c.constant(*n);
-                self.drop_items(c, item, at, &[], Some(*n), len)?;
-            }
-            _ => {}
-        }
         Ok(())
     }
     /// Call `$clone`; its failure frees `block` (when the copy was going into a new

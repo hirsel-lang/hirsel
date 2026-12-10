@@ -1,16 +1,13 @@
-//! Core-private uninhabited storage over the shared List admission/carrier.
-//! Slots is the nominal single-field record { raw: List[T] }. Its header's
-//! length counts live slots; locations of holes remain core's responsibility.
+//! Core-private scratch over the shared List admission/carrier: `sort_stable`'s
+//! Slots, the nominal single-field record { raw: List[T] }, and the aliases that
+//! move elements between it and the sorted List. Neither header's length moves
+//! while elements are out, so the scratch holds no live prefix: the element ledger
+//! holds no such carrier, and Slots holds only elements whose cleaning does nothing.
 use super::*;
 
 use hirsel_core_ir::{ArithMode, ArithOp};
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
-    fn publish_slot(&mut self, header: ValueId, n: NodeId) -> Option<()> {
-        let one = self.konst(Ty::Scalar(Scalar::U64), 1, n)?;
-        self.slots_count(header, true, one, n)
-    }
-
     pub(super) fn slots_value(
         &mut self,
         name: &str,
@@ -19,74 +16,35 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         result: TyId,
         n: NodeId,
     ) -> Option<Option<ValueId>> {
+        if self.element_cleans(item)? {
+            self.gap(n, "a Slots of elements that clean is not built");
+            return Some(None);
+        }
         match name {
             // list_with_capacity writes the payload's three carrier words by
             // byte offset. Slots' sole raw field has exactly those same words.
             "slots_new" => Some(self.slots_new(item, vals[0]?, result, n)),
-            "slots_empty" => Some(self.empty_list(result, n)),
-            // Slot liveness is the kernels' own count (slice 7 rewrites them):
-            // these hand-offs emit nothing.
-            "slots_finish_list" => Some(None),
-            "slots_put" => {
-                let header = vals[0]?;
-                let index = vals[1]?;
-                let (at, _) = self.slots_at(item, header, index, n)?;
-                let rep = self.rep_at(item, n)?;
-                self.install(at, rep, vals[2], n);
-                self.consume(vals[2], n);
-                self.publish_slot(header, n)?;
-                Some(None)
-            }
-            "slots_take" => {
-                let header = vals[0]?;
-                let index = vals[1]?;
-                let (at, _) = self.slots_at(item, header, index, n)?;
-                let value = self.read_carried(at, item, n);
-                let saved = self.slot(item, value, n)?;
-                let one = self.konst(Ty::Scalar(Scalar::U64), 1, n)?;
-                self.slots_count(header, false, one, n)?;
-                let value = self.read_carried(saved, item, n);
-                self.temp(result, value);
-                Some(value)
-            }
-            "slots_view" | "slots_list_view" => {
+            "slots_list_view" => {
                 let (at, _) = self.slots_at(item, vals[0]?, vals[1]?, n)?;
                 Some(self.read_carried(at, item, n))
             }
-            "slots_move" | "slots_shift" | "slots_list_move" => {
-                let source_header = vals[0]?;
-                let (target_header, to) = if name == "slots_shift" {
-                    (source_header, vals[2]?)
-                } else {
-                    (vals[2]?, vals[3]?)
-                };
+            "slots_list_move" => {
+                let (source, from, target, to, count) =
+                    (vals[0]?, vals[1]?, vals[2]?, vals[3]?, vals[4]?);
                 // FORM #90: a move between distinct blocks is a run of `count`
-                // slots, one copy; a shift is one slot.
-                let count = if name == "slots_shift" {
-                    self.konst(Ty::Scalar(Scalar::U64), 1, n)?
-                } else {
-                    vals[4]?
-                };
-                // A run of none may leave an empty ring, whose `data` is null: its
-                // slots are formed only once the run holds one.
-                let done = if name == "slots_shift" {
-                    None
-                } else {
-                    let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
-                    let some = self.list_compare(CompareOp::Ne, count, zero, n);
-                    let (run, done) = (self.new_block(&[]), self.new_block(&[]));
-                    self.list_branch(some, run, done, n);
-                    self.start(run);
-                    Some(done)
-                };
-                let (_, ty) = self.slots_at(item, source_header, vals[1]?, n)?;
-                self.slots_at(item, target_header, to, n)?;
-                let src_cap =
-                    self.read_sequence_word(source_header, 16, Ty::Scalar(Scalar::U64), n);
-                let dst_cap =
-                    self.read_sequence_word(target_header, 16, Ty::Scalar(Scalar::U64), n);
+                // slots, one copy. A run of none may leave an empty ring, whose
+                // `data` is null: its slots are formed only once the run holds one.
+                let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
+                let some = self.list_compare(CompareOp::Ne, count, zero, n);
+                let (run, done) = (self.new_block(&[]), self.new_block(&[]));
+                self.list_branch(some, run, done, n);
+                self.start(run);
+                let (_, ty) = self.slots_at(item, source, from, n)?;
+                self.slots_at(item, target, to, n)?;
+                let src_cap = self.read_sequence_word(source, 16, Ty::Scalar(Scalar::U64), n);
+                let dst_cap = self.read_sequence_word(target, 16, Ty::Scalar(Scalar::U64), n);
                 let (src_end, src_over) =
-                    self.list_arith(ArithOp::Add, ArithMode::Checked, vals[1]?, count, n);
+                    self.list_arith(ArithOp::Add, ArithMode::Checked, from, count, n);
                 let (dst_end, dst_over) =
                     self.list_arith(ArithOp::Add, ArithMode::Checked, to, count, n);
                 let src_no_over = self.emit_unary(UnaryOp::Not, BOOL, src_over, n)?;
@@ -99,9 +57,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 self.require_invariant(both_ok, n);
                 let carrier = self.list_carrier(item, n)?;
                 let emit_copy = |cx: &mut Self| {
-                    let source_copy =
-                        cx.carrier_deref_index(source_header, carrier, vals[1].unwrap(), ty, n);
-                    let target_copy = cx.carrier_deref_index(target_header, carrier, to, ty, n);
+                    let source_copy = cx.carrier_deref_index(source, carrier, from, ty, n);
+                    let target_copy = cx.carrier_deref_index(target, carrier, to, ty, n);
                     cx.inst(
                         Inst::Copy {
                             to: target_copy,
@@ -129,22 +86,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         }
                     }
                 }
-                if let Some(done) = done {
-                    self.jump(done, &[], n);
-                    self.start(done);
-                }
-                // General transfers count both live sets. A shift keeps the
-                // count and permits self-moves without two mutable borrows.
-                // Sort's aliases leave both headers fixed: Hole tracks its exact live set and restores
-                // xs before the zero-length scratch's structural free.
-                if name == "slots_move" {
-                    self.slots_count(source_header, false, count, n)?;
-                    self.slots_count(target_header, true, count, n)?;
-                }
-                Some(None)
-            }
-            "slots_free" => {
-                self.slots_free(item, vals[0]?, n)?;
+                self.jump(done, &[], n);
+                self.start(done);
                 Some(None)
             }
             _ => None,
@@ -264,71 +207,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.require_invariant(in_cap, n);
         let at = self.element_address(item, header, carrier, index, place, n)?;
         Some((at, place))
-    }
-
-    fn slots_count(&mut self, header: ValueId, add: bool, by: ValueId, n: NodeId) -> Option<()> {
-        let count = self.read_sequence_word(header, 8, Ty::Scalar(Scalar::U64), n);
-        let next = if add {
-            let cap = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
-            let (next, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, count, by, n);
-            let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
-            let within = self.list_compare(CompareOp::Le, next, cap, n);
-            let ok = self.list_bool(BinaryOp::BitAnd, no_over, within, n);
-            self.require_invariant(ok, n);
-            next
-        } else {
-            let (next, over) = self.list_arith(ArithOp::Sub, ArithMode::Checked, count, by, n);
-            let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
-            let within = self.list_compare(CompareOp::Le, next, count, n);
-            let ok = self.list_bool(BinaryOp::BitAnd, no_over, within, n);
-            self.require_invariant(ok, n);
-            next
-        };
-        self.sequence_word(header, 8, Ty::Scalar(Scalar::U64), next, n);
-        Some(())
-    }
-
-    fn slots_free(&mut self, item: TyId, header: ValueId, n: NodeId) -> Option<()> {
-        let edge = self.edge_field(item, n)?;
-        let storage_ty = self.e.storage_ptr(FieldTy::Seq(Box::new(edge)));
-        let capacity = self.read_sequence_word(header, 16, Ty::Scalar(Scalar::U64), n);
-        let data = self.take_sequence_data(header, storage_ty, n);
-        let plan = self.list_plan(item, capacity, None, n)?;
-        let null = self.konst(storage_ty, 0, n)?;
-        let nonnull = self.value(Ty::Scalar(Scalar::Bool));
-        self.inst(
-            Inst::Compare {
-                result: nonnull,
-                op: CompareOp::Ne,
-                left: data,
-                right: null,
-            },
-            n,
-        );
-        let free = self.new_block(&[]);
-        let done = self.new_block(&[]);
-        let yes = self.edge(free, &[]);
-        let no = self.edge(done, &[]);
-        self.end(
-            Terminator::Branch {
-                condition: nonnull,
-                yes,
-                no,
-            },
-            Some(n),
-        );
-        self.start(free);
-        self.inst(
-            Inst::Free {
-                block: data,
-                charge: plan.charge,
-            },
-            n,
-        );
-        self.jump(done, &[], n);
-        self.start(done);
-        self.consume(Some(header), n);
-        Some(())
     }
 }
 

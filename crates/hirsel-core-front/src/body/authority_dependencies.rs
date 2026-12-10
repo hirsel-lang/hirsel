@@ -117,6 +117,8 @@ impl<'a> CallInterner<'a> {
 
 static ORDERED_SORT_INTEGER_PATH: LazyLock<DefPath> =
     LazyLock::new(|| DefPath::core(super::templates::dispatch::ORDERED_SORT_INTEGER));
+static STABLE_SORT_OWNING_PATH: LazyLock<DefPath> =
+    LazyLock::new(|| DefPath::core(super::templates::dispatch::STABLE_SORT_OWNING));
 
 #[derive(Default)]
 struct AuthScratch {
@@ -386,7 +388,7 @@ impl<'a> Source<'a> {
                 types_queue,
                 scratch,
             ),
-            Some(CallOperation::OrderedSort) => {
+            Some(operation @ (CallOperation::OrderedSort | CallOperation::StableSort)) => {
                 self.instance(
                     key,
                     links,
@@ -397,7 +399,11 @@ impl<'a> Source<'a> {
                     scratch,
                 );
                 Self::call(
-                    &ORDERED_SORT_INTEGER_PATH,
+                    if matches!(operation, CallOperation::OrderedSort) {
+                        &ORDERED_SORT_INTEGER_PATH
+                    } else {
+                        &STABLE_SORT_OWNING_PATH
+                    },
                     &key.arguments,
                     links,
                     interner,
