@@ -153,6 +153,7 @@ impl<S: UnwindSection<Reader>> Indexed<S> {
             sp: cfa,
             fp,
             link: Some(caller_pc),
+            probe: None,
         }))
     }
 }
@@ -237,6 +238,8 @@ pub(crate) struct Registers {
     pub(crate) sp: u64,
     pub(crate) fp: Option<u64>,
     pub(crate) link: Option<u64>,
+    /// The caller-saved stack-probe register from the sampled frame.
+    pub(crate) probe: Option<u64>,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -245,6 +248,8 @@ const FP: Register = gimli::X86_64::RBP;
 const SP: Register = gimli::X86_64::RSP;
 #[cfg(target_arch = "x86_64")]
 const RA: Register = gimli::X86_64::RA;
+#[cfg(target_arch = "x86_64")]
+const PROBE: Register = gimli::X86_64::R11;
 #[cfg(target_arch = "x86_64")]
 const DEFAULT_RA: RegisterRule<usize> = RegisterRule::Undefined;
 #[cfg(target_arch = "x86_64")]
@@ -257,6 +262,8 @@ const SP: Register = gimli::AArch64::SP;
 #[cfg(target_arch = "aarch64")]
 const RA: Register = gimli::AArch64::X30;
 #[cfg(target_arch = "aarch64")]
+const PROBE: Register = gimli::AArch64::X9;
+#[cfg(target_arch = "aarch64")]
 const DEFAULT_RA: RegisterRule<usize> = RegisterRule::SameValue;
 #[cfg(target_arch = "aarch64")]
 const RA_SIGN_STATE: Option<Register> = Some(gimli::AArch64::RA_SIGN_STATE);
@@ -268,6 +275,7 @@ impl Registers {
             sp,
             fp: Some(fp),
             link: Some(link),
+            probe: None,
         }
     }
 
@@ -276,6 +284,7 @@ impl Registers {
             SP => Some(self.sp),
             FP => self.fp,
             RA => self.link,
+            PROBE => self.probe,
             _ => None,
         }
     }
@@ -363,6 +372,7 @@ fn frame_pointer(registers: &Registers, stack: &Stack<'_>) -> Option<Registers> 
         sp: fp.checked_add(16)?,
         fp: Some(previous),
         link: Some(pc),
+        probe: None,
     })
 }
 
@@ -460,7 +470,7 @@ mod tests {
         let fde = FrameDescriptionEntry::new(Address::Constant(0x1000), 16);
         table.add_fde(cie, fde);
         #[cfg(target_arch = "x86_64")]
-        let (scratch, first, last, offset) = (gimli::X86_64::R11, 0xa, 0x25, 61_448);
+        let (scratch, first, last, offset) = (gimli::X86_64::R11, 0xa, 0x25, 61_488);
         #[cfg(target_arch = "aarch64")]
         let (scratch, first, last, offset) = (gimli::AArch64::X9, 0x8, 0x18, 65_552);
         let mut probe = FrameDescriptionEntry::new(Address::Constant(0x3000), 64);
@@ -497,6 +507,29 @@ mod tests {
                 info.step(pc, &mut context, &rs, &stack, false),
                 Step::EvalError
             ));
+
+            let sp = 0x8000u64;
+            let probe = sp - 0x1000;
+            let cfa = probe + u64::try_from(offset).unwrap();
+            let mut bytes = vec![0; usize::try_from(cfa - sp).unwrap()];
+            let saved = bytes.last_chunk_mut::<8>().unwrap();
+            *saved = 0x4001u64.to_le_bytes();
+            let sampled = Registers {
+                probe: Some(probe),
+                ..Registers::new(pc, sp, 0x9000, pc)
+            };
+            let probe_stack = Stack {
+                base: sp,
+                bytes: &bytes,
+            };
+            let Step::Caller(caller) = info.step(pc, &mut context, &sampled, &probe_stack, false)
+            else {
+                panic!("the sampled stack-probe register supplies the CFA");
+            };
+            assert_eq!(
+                (caller.pc, caller.sp, caller.fp, caller.probe),
+                (0x4001, cfa, Some(0x9000), None)
+            );
         }
         assert!(matches!(
             info.step(0x4000, &mut context, &rs, &stack, false),

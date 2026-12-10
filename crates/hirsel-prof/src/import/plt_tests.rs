@@ -45,7 +45,7 @@ fn dynamic_plt_jump_imports_a_healthy_stack() {
                 cpu: Some(0),
                 period: 42,
                 event: CPU_CLOCK,
-                registers: Some((0x8000, 0x8000, 0x13d0)),
+                registers: Some(Registers::new(0x13d0, 0x8000, 0x8000, 0x13d0)),
                 // RBP is a scratch register, not a physical frame record.
                 stack: [0x13b1u64.to_le_bytes(), 0x1000u64.to_le_bytes()].concat(),
                 callers: vec![],

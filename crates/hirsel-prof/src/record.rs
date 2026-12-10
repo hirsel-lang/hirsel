@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::profile::Result;
+use crate::unwind::Registers;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Event {
@@ -63,7 +64,7 @@ pub(crate) struct Sample {
     pub(crate) cpu: Option<u32>,
     pub(crate) period: u64,
     pub(crate) event: Event,
-    pub(crate) registers: Option<(u64, u64, u64)>,
+    pub(crate) registers: Option<Registers>,
     pub(crate) stack: Vec<u8>,
     /// User return addresses read by perf from the interrupted frame-pointer chain.
     pub(crate) callers: Vec<u64>,

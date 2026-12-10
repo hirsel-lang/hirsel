@@ -464,6 +464,7 @@ impl Image {
             pc,
             sp,
             link: Some(pc),
+            probe: None,
             ..*registers
         })
     }

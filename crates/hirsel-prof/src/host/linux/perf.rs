@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::profile::Result;
 pub(crate) use crate::record::{CPU_CLOCK, Event, Kind, Mapping, RUNTIME, Record, Sample};
+use crate::unwind::Registers;
 
 const RECORD_ID: u64 = (1 << 1) | (1 << 2) | (1 << 7); // TID, TIME, CPU
 const SAMPLE_FIELDS: u64 = RECORD_ID | (1 << 0) // IP
@@ -23,9 +24,9 @@ const PERF_RECORD_MISC_CPUMODE_MASK: u16 = 7;
 const PERF_RECORD_MISC_KERNEL: u16 = 1;
 
 #[cfg(target_arch = "x86_64")]
-const REGISTERS: u64 = (1 << 6) | (1 << 7) | (1 << 8); // BP, SP, IP
+const REGISTERS: u64 = (1 << 6) | (1 << 7) | (1 << 8) | (1 << 19); // BP, SP, IP, R11
 #[cfg(target_arch = "aarch64")]
-const REGISTERS: u64 = (1 << 29) | (1 << 30) | (1 << 31) | (1 << 32); // X29, LR, SP, PC
+const REGISTERS: u64 = (1 << 9) | (1 << 29) | (1 << 30) | (1 << 31) | (1 << 32); // X9, X29, LR, SP, PC
 
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
 const PERF_ENABLE: libc::c_ulong = 0x2400;
@@ -698,9 +699,13 @@ pub(super) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result
         let registers = if abi == 0 {
             None
         } else {
+            #[cfg(target_arch = "aarch64")]
+            let probe = payload.u64()?;
             let bp = payload.u64()?;
             let second = payload.u64()?;
             let third = payload.u64()?;
+            #[cfg(target_arch = "x86_64")]
+            let probe = payload.u64()?;
             #[cfg(target_arch = "x86_64")]
             let (sp, pc_or_lr) = (second, third);
             #[cfg(target_arch = "aarch64")]
@@ -708,7 +713,10 @@ pub(super) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result
                 payload.u64()?; // PC is also the unadjusted PERF_SAMPLE_IP.
                 (third, second)
             };
-            (abi == 2).then_some((sp, bp, pc_or_lr))
+            (abi == 2).then_some(Registers {
+                probe: Some(probe),
+                ..Registers::new(pc, sp, bp, pc_or_lr)
+            })
         };
         let saved = usize::try_from(payload.u64()?)?;
         let stack = if saved > 0 {
@@ -827,6 +835,34 @@ pub(super) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_the_probe_register_and_the_following_stack_bytes() {
+        #[cfg(target_arch = "x86_64")]
+        let regs = [0x8000, 0x7000, 0x2000, 0x6000];
+        #[cfg(target_arch = "aarch64")]
+        let regs = [0x6000, 0x8000, 0x3000, 0x7000, 0x2000];
+        let pid_tid = (1u64 << 32) | 1;
+        let payload: Vec<u8> = [0x2000, pid_tid, 1, 0, 17, 0, 2]
+            .into_iter()
+            .chain(regs)
+            .chain([8, 0xaaff, 8])
+            .flat_map(u64::to_ne_bytes)
+            .collect();
+        let Kind::Sample(sample) = decode(9, 2, &payload, CPU_CLOCK).unwrap().unwrap().kind else {
+            panic!("expected a CPU sample");
+        };
+        let registers = sample.registers.unwrap();
+        assert_eq!(
+            (registers.pc, registers.sp, registers.fp, registers.probe),
+            (0x2000, 0x7000, Some(0x8000), Some(0x6000))
+        );
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(registers.link, Some(0x2000));
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(registers.link, Some(0x3000));
+        assert_eq!(sample.stack, 0xaaffu64.to_ne_bytes());
+    }
 
     #[test]
     fn perf_permission_errors_include_host_settings_for_a_blocked_syscall() {

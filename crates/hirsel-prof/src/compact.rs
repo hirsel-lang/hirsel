@@ -158,6 +158,7 @@ impl CompactUnwind {
                         sp: fp + 16,
                         fp: Some(previous & ADDRESS),
                         link: None,
+                        probe: None,
                     }),
                 }
             }
@@ -171,6 +172,7 @@ impl CompactUnwind {
                         sp,
                         fp: registers.fp,
                         link: None,
+                        probe: None,
                     }),
                     _ => Step::EvalError,
                 }

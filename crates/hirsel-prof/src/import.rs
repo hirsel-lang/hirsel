@@ -520,7 +520,8 @@ impl<'a> Import<'a> {
             .chunks_exact(8)
             .map(|word| u64::from_le_bytes(word.try_into().unwrap()));
         let pc = words.next().unwrap();
-        let regs = Some((
+        let regs = Some(Registers::new(
+            pc,
             words.next().unwrap(),
             words.next().unwrap(),
             words.next().unwrap(),
@@ -569,12 +570,12 @@ impl<'a> Import<'a> {
     fn stack(
         &mut self,
         mut pc: u64,
-        captured: Option<(u64, u64, u64)>,
+        captured: Option<Registers>,
         bytes: &[u8],
         mut callers: &[u64],
     ) -> Result<(Vec<FrameKey>, &'static str, &'static str)> {
         let mut frames = Vec::new();
-        let mut registers = captured.map(|(sp, bp, link)| Registers::new(pc, sp, bp, link));
+        let mut registers = captured;
         let stack = Stack {
             base: registers.map_or(0, |r| r.sp),
             bytes,

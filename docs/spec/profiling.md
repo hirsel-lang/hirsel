@@ -168,7 +168,9 @@ encoding from LR and its stack size, and a function without an encoding
 falls back to frame pointers as missing CFI does. It leaves the sampled
 instruction pointer intact and subtracts one byte once from caller return
 addresses. x86-64 captures IP, SP and BP. AArch64 captures PC, LR, SP and
-X29.
+X29. Linux also samples R11 on x86-64 and X9 on AArch64 so CFI can recover
+the caller while the interrupted frame probes its stack. The probe register
+value applies only to the interrupted frame.
 
 `stack_root` is `fiber`, `host`, `truncated`, `failed` or `kernel`. A host stack
 can contain a Foreign or OS operation whose calling fiber is unreachable.
@@ -186,9 +188,8 @@ at CFA−16 after `pop rbp` has moved that slot below the sampled stack copy.
 At a sampled return or direct jump immediately after the pop, the unwinder
 checks the instruction bytes and the CFI transition and recovers RBP from
 the sampled register. The return address still comes from CFI. Expression
-rules for the return address or frame pointer, and CFA rules that require
-uncaptured registers such as a stack-probe scratch register, produce
-`eval_error` with a `failed` root.
+rules for the return address or frame pointer and CFA rules that require
+uncaptured registers produce `eval_error` with a `failed` root.
 Rules for other registers do not affect the walk, except that AArch64's
 `RA_SIGN_STATE` must be the literal zero Cranelift emits (an unsigned return
 address).
