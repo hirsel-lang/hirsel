@@ -1,6 +1,6 @@
 use super::*;
 
-fn apply_and_check(source: &str) -> Module {
+pub(in crate::returnable) fn apply_and_check(source: &str) -> Module {
     let mut module = crate::text::parse(source).unwrap();
     crate::wf::module(&module).unwrap_or_else(|e| panic!("input ill-formed: {e}"));
     let applied = crate::returnable::apply(&mut module);

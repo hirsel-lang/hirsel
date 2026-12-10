@@ -270,19 +270,18 @@ pub(super) fn build(
     };
     let zero = b.konst(u64_, 0);
     // A homed slot is a place in the record; the others stay slots of the frame.
-    // Unescaped whole-slot `bool` homes (drop flags) stay in local `bool` slots
-    // and sync with their record fields across parks and resumes so `wf::own`
-    // retains drop-flag tracking on promoted slots.
-    let shadowed = slot_checks::shadowed_bool_slots(old, &s.slot_at, &s.site_slots);
-    let mut shadow_addrs: HashMap<usize, (AddressId, AddressId)> = HashMap::new();
-    let shadow_false = shadowed
-        .iter()
-        .any(|&x| x)
-        .then(|| b.konst(Ty::Scalar(Scalar::Bool), 0));
+    // Unescaped whole-slot scalar homes (drop flags, loop indices) stay in local
+    // slots and sync with their record fields across parks and resumes, so the
+    // checker keeps what it knows of them (`slot_checks::shadowed_scalar_slots`).
+    let shadowed = slot_checks::shadowed_scalar_slots(old, &s.slot_at, &s.site_slots);
+    let mut shadow_addrs: HashMap<usize, (AddressId, AddressId, Ty)> = HashMap::new();
     let mut slot_base = Vec::with_capacity(s.slot_at.len());
     for (k, off) in s.slot_at.iter().enumerate() {
         slot_base.push(match *off {
             Some(off) if shadowed[k] => {
+                let PlaceTy::Value(ty) = old.slots[k] else {
+                    unreachable!("only scalar value slots are shadowed")
+                };
                 b.n.slots.push(old.slots[k]);
                 let local_slot = SlotId(b.n.slots.len() as u32 - 1);
                 let local_addr = b.address(AddressBase::Slot(local_slot), &[], old.slots[k]);
@@ -290,9 +289,10 @@ pub(super) fn build(
                     address: local_addr,
                     fail: None,
                 });
+                let zero = b.konst(ty, 0);
                 b.emit(Inst::Store {
                     address: local_addr,
-                    value: shadow_false.unwrap(),
+                    value: zero,
                 });
                 let rec_ptr = b.at_place(pointees, row, rec, off, old.slots[k]);
                 let rec_addr = b.address(AddressBase::Value(rec_ptr), &[], old.slots[k]);
@@ -300,7 +300,7 @@ pub(super) fn build(
                     address: rec_addr,
                     fail: None,
                 });
-                shadow_addrs.insert(k, (local_addr, rec_addr));
+                shadow_addrs.insert(k, (local_addr, rec_addr, ty));
                 AddressBase::Slot(local_slot)
             }
             Some(off) => AddressBase::Value(b.at_place(pointees, row, rec, off, old.slots[k])),
@@ -418,13 +418,13 @@ pub(super) fn build(
             });
         }
         for &slot_idx in s.site_slots.get(&k).into_iter().flatten() {
-            if let Some(&(local_addr, rec_addr)) = shadow_addrs.get(&slot_idx) {
+            if let Some(&(local_addr, rec_addr, ty)) = shadow_addrs.get(&slot_idx) {
                 let (from, to) = if to_record {
                     (local_addr, rec_addr)
                 } else {
                     (rec_addr, local_addr)
                 };
-                let x = b.value(Ty::Scalar(Scalar::Bool));
+                let x = b.value(ty);
                 b.emit(Inst::Read {
                     result: x,
                     address: from,

@@ -2,21 +2,23 @@
 
 use super::*;
 
-/// Homed `bool` slots whose address never escapes and is only read/stored whole
-/// (notably compiler-generated drop flags). Keeping them in local `bool` slots
-/// and syncing with their record fields across parks/resumes preserves
-/// `wf::own`'s `whole_flag` drop-flag tracking on promoted variant slots.
-pub(super) fn shadowed_bool_slots(
+/// Homed scalar slots whose address never escapes and is only read/stored whole:
+/// compiler-generated drop flags and scalar locals such as loop indices. Keeping
+/// them in local slots synced with their record fields across parks/resumes
+/// preserves what the checker knows about a private slot on promoted variant
+/// slots: `wf::own`'s `whole_flag` drop-flag tracking, and `wf::facts`' equality
+/// between reads of a `u64` slot, which a bound the planner already proved
+/// (a slice `i..len` under `i < len`) rests on.
+pub(super) fn shadowed_scalar_slots(
     old: &Body,
     slot_at: &[Option<u64>],
     site_slots: &BTreeMap<usize, Vec<usize>>,
 ) -> Vec<bool> {
-    let bool_place = PlaceTy::Value(Ty::Scalar(Scalar::Bool));
     let mut eligible: Vec<bool> = old
         .slots
         .iter()
         .zip(slot_at)
-        .map(|(&ty, off)| off.is_some() && ty == bool_place)
+        .map(|(&ty, off)| off.is_some() && matches!(ty, PlaceTy::Value(Ty::Scalar(_))))
         .collect();
     if !eligible.iter().any(|&e| e) {
         return eligible;
@@ -38,7 +40,7 @@ pub(super) fn shadowed_bool_slots(
                     .get(&old.pools.steps)
                     .unwrap_or_default()
                     .is_empty()
-                && info.ty == bool_place;
+                && info.ty == old.slots[s];
             if !direct {
                 eligible[s] = false;
             }
@@ -616,3 +618,7 @@ pub(super) fn homed_slot_needs_storage_live(module: &Module, body: &Body, homed:
     }
     false
 }
+
+#[cfg(test)]
+#[path = "slot_checks_tests.rs"]
+mod tests;

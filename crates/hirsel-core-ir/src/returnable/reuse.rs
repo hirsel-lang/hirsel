@@ -878,4 +878,4 @@ pub(super) fn reuse_demoted_values(pointees: &[Pointee], body: &mut Body, homes:
 
 #[cfg(test)]
 #[path = "reuse_tests.rs"]
-mod tests;
+pub(super) mod tests;
