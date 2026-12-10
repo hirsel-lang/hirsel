@@ -166,7 +166,10 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
                 parts.append(f"simulator Place replies: {place_replies[-12:]}")
             log = work / "launcher.log"
             if log.is_file():
-                parts.append(f"launcher.log:\n{log.read_text(errors='replace')[-4000:]}")
+                output = log.read_text(errors="replace")
+                refusals = [line for line in output.splitlines() if "fork " in line and " refused " in line]
+                parts.extend(refusals[-8:])
+                parts.append(f"launcher.log:\n{output[-4000:]}")
             return "\n".join(parts)
 
         wait_ready(addr, on_fail=diag)
@@ -191,6 +194,19 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
 
         def read(url):
             return ws_query(hirsel, env, module, url, "main/read_kv", "key")["value"]
+
+        if is_bucket and not recorded:
+            from fleet_deploy_delivery import exchange, field
+
+            # The first items class in this Hub has incarnation 1. Its source must
+            # install a Fleet-signed history revision before its first retained cut.
+            scope = (struct.pack("<I", 1) + field(b"hub") + struct.pack("<Q", int(hub["incarnation"]))
+                     + field(b"items") + struct.pack("<Q", 1))
+            decision = struct.pack("<I", 10) + field(scope) + struct.pack("<IIQ", 1, 1, 1)
+            reply = exchange(state / "fleet.sock", decision)
+            assert reply.startswith(struct.pack("<IIQ", 21, 1, 1)), ("DecideHorizonPolicy", reply[:8].hex())
+            fleet_len, = struct.unpack_from("<I", reply, 16)
+            assert fleet_len == 32 and reply[20 + fleet_len:].startswith(field(scope) + struct.pack("<QI", 1, 1))
 
         initial = route("spawn", Key="source", Seed="parent-seed")
         assert initial["status"] == "created", initial
@@ -225,20 +241,28 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
             try:
                 rows = run_json(hirsel, env, "store", "rows", state / "catalog", "platform." + table,
                                 "--limit", "4", "--json")["result"]["rows"]
-                fields = ("destination", "holder", "issued", "refusal", "place", "busy")
-                return [{key: value for key, value in row["value"].items() if key in fields} for row in rows]
+                projected = []
+                for row in rows:
+                    value = row["value"]
+                    fields = ("destination", "holder", "issued", "refusal", "place", "failed")
+                    kept = {key: value[key] for key in fields if key in value}
+                    for key in ("settled", "pinned", "keys", "founded", "seat", "order"):
+                        if key in value:
+                            kept[key] = value[key] is not None
+                    projected.append(kept)
+                return projected
             except (AssertionError, AttributeError, KeyError, TypeError) as exc:
                 return str(exc)[-400:]
 
         def observe_fork_source():
             if is_bucket:
-                row = fork_rows("bucket_fork_sources")
-                if row and row not in observations:
-                    observations.append(row)
+                snapshot = {name: fork_rows(name) for name in ("fork_jobs", "bucket_fork_sources")}
+                if snapshot not in observations:
+                    observations.append(snapshot)
 
         def fork_stages():
             tables = ("fork_jobs", "bucket_fork_sources", "bucket_founders", "fork_numbers", "bucket_fork_readers")
-            return {**{table: fork_rows(table) for table in tables}, "source_observations": observations}
+            return {**{table: fork_rows(table) for table in tables}, "observations": observations}
 
         if recorded:
             blobs_dir = state / "bucket/blobs"
@@ -255,7 +279,7 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
                 result = until("recorded fork returned only Busy", terminal_fork_result)
                 assert result == {"refused": UNSUPPORTED_REFUSAL_HEX}, result
             except AssertionError as err:
-                raise AssertionError(f"{err}; Catalog rows: {fork_stages()}") from err
+                raise AssertionError(f"{err}; Catalog rows: {fork_stages()}\n{diag()}") from err
             assert [row["key"] for row in http_json(f"{http}/children")] == ["source"]
             if (state / "forks").is_dir():
                 assert not any((state / "forks").glob("bucket-*"))
@@ -277,7 +301,7 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
             try:
                 until("fork remained pending after the caller left", published)
             except AssertionError as err:
-                raise AssertionError(f"{err}; Catalog rows: {fork_stages()}") from err
+                raise AssertionError(f"{err}; Catalog rows: {fork_stages()}\n{diag()}") from err
             result = route("fork", **args)
             assert result.get("status") == "exists", result
         else:
