@@ -408,8 +408,8 @@ pub fn digest(root: &Path, crate_dir: &str) -> io::Result<([u8; 32], Vec<PathBuf
 #[cfg(test)]
 mod tests {
     /// What decides the compiler's output is in its source digest: the LLVM
-    /// and kit pins, a dependency crate's sources, hirsel-llvm's bridge. A
-    /// crate's tests and a Buck build file are not.
+    /// and kit pins, a dependency crate's sources, and the shared LLVM bridge
+    /// and lowering. A crate's tests and a Buck build file are not.
     #[test]
     fn the_source_digest_covers_the_pins_and_the_closure() {
         let dir = tempfile::tempdir().unwrap();
@@ -434,6 +434,10 @@ mod tests {
         write("crates/b/Cargo.toml", "");
         write("crates/b/build.rs", "b");
         write("crates/hirsel-llvm/bridge/pass.cpp", "pass");
+        write(
+            "crates/hirsel-llvm/src/core/partition/project.rs",
+            "lowering",
+        );
         write("tools/native-toolchain/darwin/Foundation.symbols", "base");
         let digest = || super::digest(root, "crates/hirsel-core-driver").unwrap().0;
         let first = digest();
@@ -444,6 +448,10 @@ mod tests {
             ("crates/a/src/lib.rs", "a2"),
             ("crates/b/build.rs", "b2"),
             ("crates/hirsel-llvm/bridge/pass.cpp", "pass2"),
+            (
+                "crates/hirsel-llvm/src/core/partition/project.rs",
+                "changed lowering",
+            ),
             (
                 "tools/native-toolchain/darwin/Foundation.symbols",
                 "SDK exports",
@@ -458,6 +466,7 @@ mod tests {
         let last = *seen.last().unwrap();
         for path in [
             "crates/a/tests/law.rs",
+            "crates/hirsel-llvm/src/core/tests/law.rs",
             "crates/a/src/BUCK",
             "crates/t/src/lib.rs",
         ] {
