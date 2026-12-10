@@ -69,10 +69,12 @@ fn file_limit_bounds_flush_copy_forward_and_merge() {
     }
     assert!(writer.stamps(0).unwrap().len() >= MERGE, "puts flush early");
     writer.commit().unwrap();
-    // A 752-byte payload makes a 1020-byte pack. One more byte needs
+    // A one-row local pack spends 284 bytes on HEAD (24), TAIL (72),
+    // MAC AUTH (88), LOCAL (32), FANO (4) and its row (64), so a
+    // 736-byte payload makes a 1020-byte pack. One more byte needs
     // eight more bytes on disk because the payload is padded.
-    let exact = sample(1, 0, 752);
-    let oversized = sample(1, 1, 753);
+    let exact = sample(1, 0, 736);
+    let oversized = sample(1, 1, 737);
     put(&mut writer, &exact);
     put(&mut writer, &oversized);
     writer.commit().unwrap();
