@@ -3,9 +3,10 @@
 The inode version model of `sim.fs` and the power-cut rule for a pending
 durable write. `sim.fs` is the only intended caller; tests read `SECTOR`.
 
-A `Version` holds a file's intended bytes and, while it carries write
-damage, the bytes the disk presents. `write` applies one write and its
-fault to both. `visible` is what reads see.
+File versions share a sparse tree of 4 KiB pages. A write copies the
+pages it touches and their paths to the root. Unwritten ranges read as
+zeros. Each version tracks the intended and presented lengths, and only
+pages with write damage store separate presented bytes.
 
 `tear` decides what a power cut keeps of one `Pending` write. Its
 candidates are the write's `SECTOR`-byte sectors that differ from the bytes

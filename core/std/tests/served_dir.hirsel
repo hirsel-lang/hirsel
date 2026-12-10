@@ -975,3 +975,163 @@ fn sim_torn_writes_past_64(tasks: Tasks) -> bool waits {
     let _ = result.unwrap(task.join(take reader))
     n == size && got == want
 }
+
+fn serve_counted(take mount: Mount) -> sim.fs.Fs waits {
+    let Mount(fs: take image, port: take port, clock) = take mount
+    let mut fs = take image
+    let mut plan = sim.world.plan(0)
+    sim.fs.serve(mut fs, mut plan, clock, take port)
+    // Keep every unsynced version live while the task allocator counts the
+    // charge. Of the 8 MiB server limit, at least 2 MiB must still be free.
+    result.unwrap(task.give_back(bytes 2097152))
+    take fs
+}
+
+fn overwrite_file(tasks: Tasks, size: u64) -> bool waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (dir, port) = provide.dir(bytes 65536)
+    let server = task.spawn(
+        tasks,
+        bytes 8388608,
+        Mount(fs: sim.fs.new(), port: take port, clock),
+        serve_counted,
+    )
+    let mut created = result.unwrap(host.open(dir, "large", CreateNew))
+    let mut initial: Bytes = list.with_capacity(size)
+    list.fill(mut initial, size, b'a')
+    result.unwrap(host.write(mut created, initial))
+    result.unwrap(host.sync(mut created))
+    result.unwrap(host.close(take created))
+    let mut file = result.unwrap(host.open(dir, "large", ReadWrite))
+    for i in 0u64 .. 128 {
+        let marker: u8 = int.narrow(i)
+        result.unwrap(host.write_at(mut file, 4094, [marker, b'b', b'c', marker]))
+    }
+    let mut edge: Bytes = list.with_capacity(6)
+    assert(result.unwrap(host.read_at(mut file, 4093, mut edge)) == 6)
+    assert(edge == [b'a', 127u8, b'b', b'c', 127u8, b'a'])
+    list.clear(mut edge)
+    assert(result.unwrap(host.read_at(mut file, size - 1, mut edge)) == 1)
+    assert(edge == [b'a'])
+    drop(take file)
+    drop(take dir)
+    let _ = result.unwrap(task.join(take server))
+    true
+}
+
+// The same 512 written bytes on a two-page file and a 2 MiB file fit the
+// same server cap. Full snapshots would retain 256 MiB on the large file.
+// expect: run sim_fs_small_writes_have_bounded_charge(tasks) = true
+fn sim_fs_small_writes_have_bounded_charge(tasks: Tasks) -> bool waits {
+    overwrite_file(tasks, 8192) && overwrite_file(tasks, 2097152)
+}
+
+fn truncate_crossing_write(dir: Dir, sync: bool) waits {
+    let mut file = result.unwrap(host.open(dir, "j", Write))
+    assert(result.unwrap(host.stat_file(mut file)).size == 0)
+    result.unwrap(host.write_at(mut file, 4094, string.as_bytes("wxyz")))
+    if sync {
+        result.unwrap(host.sync(mut file))
+    }
+}
+
+fn assert_file_window(dir: Dir, at: u64, size: u64, want: Bytes) waits {
+    let mut file = result.unwrap(host.open(dir, "j", Read))
+    assert(result.unwrap(host.stat_file(mut file)).size == size)
+    let mut got: Bytes = list.with_capacity(8)
+    assert(result.unwrap(host.read_at(mut file, at, mut got)) == list.len(want))
+    assert(got == want)
+}
+
+fn zero_cut() -> sim.world.Plan {
+    sim.world.plan_from(sim.world.Script(tail: None, streams: list.new()), 0)
+}
+
+// Dropping the unsynced truncate restores the old tail, including an
+// overwrite that crosses a page. A synced truncate leaves a zero-filled
+// hole and only the new bytes, even under the same zero cut.
+// expect: run sim_fs_truncate_and_overwrite_across_pages(tasks) = true
+fn sim_fs_truncate_and_overwrite_across_pages(tasks: Tasks) -> bool waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (dir, server) = sim.fs.mount(tasks, clock, sim.fs.new(), 65536, bytes 1048576)
+    let mut file = result.unwrap(host.open(dir, "j", CreateNew))
+    result.unwrap(host.write(mut file, blocks((b'a', b'b', 0, 0), 2)))
+    result.unwrap(host.write_at(mut file, 4094, string.as_bytes("lost")))
+    result.unwrap(host.write_at(mut file, 4095, string.as_bytes("R")))
+    result.unwrap(host.sync(mut file))
+    result.unwrap(host.sync_dir(dir))
+    result.unwrap(host.close(take file))
+
+    truncate_crossing_write(dir, false)
+    drop(take dir)
+    let image = result.unwrap(sim.fs.power_cut(take server, zero_cut()))
+    let (dir, server) = sim.fs.mount(tasks, clock, take image, 65536, bytes 1048576)
+    assert_file_window(dir, 4093, 8192, string.as_bytes("alRstbbb"))
+
+    truncate_crossing_write(dir, true)
+    drop(take dir)
+    let image = result.unwrap(sim.fs.power_cut(take server, zero_cut()))
+    let (dir, server) = sim.fs.mount(tasks, clock, take image, 65536, bytes 1048576)
+    assert_file_window(dir, 4093, 4098, [0u8, b'w', b'x', b'y', b'z'])
+    drop(take dir)
+    let _ = result.unwrap(task.join(take server))
+    true
+}
+
+fn serve_page_faults(take mount: Mount) -> sim.fs.Fs waits {
+    let Mount(fs: take image, port: take port, clock) = take mount
+    let mut fs = take image
+    let high = 0xffffffffffffffffu64
+    let mut plan = sim.world.plan_from(
+        sim.world.Script(tail: None, streams: [[high, high, high]]),
+        0,
+    )
+    sim.world.script(mut plan, 4, LostWrite)
+    sim.world.script(mut plan, 6, Corrupt)
+    sim.world.script(mut plan, 8, Misdirect)
+    sim.fs.serve(mut fs, mut plan, clock, take port)
+    take fs
+}
+
+fn assert_page_bytes(mut file: HostFile, at: u64, want: Bytes) waits {
+    let mut got: Bytes = list.with_capacity(list.len(want))
+    assert(result.unwrap(host.read_at(mut file, at, mut got)) == list.len(want))
+    assert(got == want)
+}
+
+// A clean overwrite repairs the corrupted page without repairing a
+// separate misdirected write. Its presented bytes and EOF survive sync.
+// expect: run sim_fs_write_faults_across_pages(tasks) = true
+fn sim_fs_write_faults_across_pages(tasks: Tasks) -> bool waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (dir, port) = provide.dir(bytes 65536)
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        Mount(fs: sim.fs.new(), port: take port, clock),
+        serve_page_faults,
+    )
+    let mut created = result.unwrap(host.open(dir, "j", CreateNew))
+    result.unwrap(host.write(mut created, blocks((b'a', b'b', 0, 0), 2)))
+    result.unwrap(host.close(take created))
+    let mut file = result.unwrap(host.open(dir, "j", ReadWrite))
+    result.unwrap(host.write_at(mut file, 4094, string.as_bytes("wxyz")))
+    assert_page_bytes(mut file, 4093, string.as_bytes("aaabbb"))
+    result.unwrap(host.write_at(mut file, 4094, string.as_bytes("wxyz")))
+    assert_page_bytes(mut file, 4093, [b'a', b'w', b'x', b'y', b'z' ^ 128u8, b'b'])
+    result.unwrap(host.write_at(mut file, 8190, string.as_bytes("klmn")))
+    let tail: Bytes = [b'b', b'b', b'b', 0u8, 0u8, b'k', b'l', b'm']
+    assert_page_bytes(mut file, 8189, tail)
+    result.unwrap(host.write_at(mut file, 4094, string.as_bytes("wxyz")))
+    assert_page_bytes(mut file, 4093, string.as_bytes("awxyzb"))
+    result.unwrap(host.sync(mut file))
+    result.unwrap(host.sync_dir(dir))
+    drop(take file)
+    drop(take dir)
+    let image = result.unwrap(sim.fs.power_cut(take server, zero_cut()))
+    let (dir, server) = sim.fs.mount(tasks, clock, take image, 65536, bytes 1048576)
+    assert_file_window(dir, 8189, 8198, tail)
+    drop(take dir)
+    let _ = result.unwrap(task.join(take server))
+    true
+}

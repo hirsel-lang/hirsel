@@ -14,49 +14,302 @@ pub type Pending: send {
     len: u64
 }
 
-/// One version of a simulated inode: a file's intended bytes and, while it
-/// holds write damage, the bytes the disk presents (`overlay`), or a
-/// directory's names. `sequence` is the image operation that made it.
+const PAGE_BYTES: u64 = 4096
+
+type Page: shareable + send {
+    data: Bytes,
+    disk: Option[Bytes]
+}
+
+type Node: shareable + send = Leaf(Page) | Branch(Children)
+
+type Children: shareable + send {
+    left: Option[Arc[Node]],
+    right: Option[Arc[Node]],
+    damaged: bool
+}
+
+// A persistent sparse radix tree of pages. A version shares its root with
+// its predecessor. Replacing a page copies at most 52 branch nodes (one
+// per bit in a u64 page index), regardless of the file's logical length.
+pub opaque type Image: send {
+    root: Option[Arc[Node]],
+    height: u64,
+    size: u64,
+    disk_size: u64
+}
+
+/// One version of a simulated inode. File data and directory entries have
+/// separate durability histories. `sequence` is the operation that made it.
 pub type Version: send {
     sequence: u64,
     modified: i64,
-    data: Bytes,
-    overlay: Option[Bytes],
+    image: Image,
     names: Map[Bytes, u64]
 }
 
 pub fn empty() -> Version noalloc {
-    Version(sequence: 0, modified: 0, data: list.new(), overlay: None, names: map.new())
+    Version(
+        sequence: 0,
+        modified: 0,
+        image: Image(root: None, height: 0, size: 0, disk_size: 0),
+        names: map.new(),
+    )
 }
 
-/// A copy of `v` made by operation `seq`.
+/// A new version sharing the old file's pages.
 pub fn revised(v: Version, seq: u64, modified: i64) -> Version {
     Version(
         sequence: seq,
         modified: modified,
-        data: clone(v.data),
-        overlay: clone(v.overlay),
+        image: Image(
+            root: share_root(v.image.root),
+            height: v.image.height,
+            size: v.image.size,
+            disk_size: v.image.disk_size,
+        ),
         names: clone(v.names),
     )
 }
 
-/// The bytes reads and stats see.
-pub fn visible(v: Version) -> View[Bytes] in v noalloc {
-    match v.overlay {
-        Some(data) => view data,
-        None => view v.data,
+fn share_root(root: Option[Arc[Node]]) -> Option[Arc[Node]] noalloc {
+    match root {
+        Some(node) => Some(arc.share(node)),
+        None => None
     }
 }
 
-/// Copies `data` to `dst` at `at`, filling any gap before it with zeros.
-pub fn place(mut dst: Bytes, at: u64, data: Bytes) {
+fn has_damage(root: Option[Arc[Node]]) -> bool noalloc {
+    match root {
+        Some(node) => match node {
+            Leaf(page) => option.is_some(page.disk),
+            Branch(kids) => kids.damaged,
+        },
+        None => false,
+    }
+}
+
+pub fn damaged(v: Version) -> bool noalloc {
+    v.image.size != v.image.disk_size || has_damage(v.image.root)
+}
+
+pub fn size(v: Version, disk: bool) -> u64 noalloc {
+    if disk {
+        v.image.disk_size
+    } else {
+        v.image.size
+    }
+}
+
+fn find(node: Arc[Node], index: u64, height: u64) -> Option[View[Page]] in node noalloc {
+    match node {
+        Leaf(page) => Some(view page),
+        Branch(kids) => {
+            let below = height - 1
+            let side = if (index >> below) & 1 == 0 {
+                view kids.left
+            } else {
+                view kids.right
+            }
+            match side {
+                Some(child) => find(child, index, below),
+                None => None,
+            }
+        },
+    }
+}
+
+fn page_at(image: Image, index: u64) -> Option[View[Page]] in image noalloc {
+    if index >> image.height != 0 {
+        return None
+    }
+    match image.root {
+        Some(root) => find(root, index, image.height),
+        None => None,
+    }
+}
+
+fn page_bytes(page: Page, disk: bool) -> View[Bytes] in page noalloc {
+    if disk {
+        if let Some(contents) = page.disk {
+            return view contents
+        }
+    }
+    view page.data
+}
+
+pub fn byte(v: Version, at: u64) -> u8 noalloc {
+    if let Some(page) = page_at(v.image, at / PAGE_BYTES) {
+        let contents = page_bytes(page, true)
+        let offset = at % PAGE_BYTES
+        if offset < list.len(contents) {
+            return contents[offset]
+        }
+    }
+    0
+}
+
+pub fn window(v: Version, at: u64, len: u64, disk: bool) -> Option[View[Bytes]] in v noalloc {
+    if let Some(page) = page_at(v.image, at / PAGE_BYTES) {
+        let contents = page_bytes(page, disk)
+        let offset = at % PAGE_BYTES
+        if offset <= list.len(contents) && len <= list.len(contents) - offset {
+            return Some(list.slice(contents, offset, offset + len))
+        }
+    }
+    None
+}
+
+pub fn differs(v: Version, at: u64, contents: Bytes) -> bool {
+    if !has_damage(v.image.root) {
+        return false
+    }
+    let n = list.len(contents)
+    if let Some(intended) = window(v, at, n, false) {
+        return contents != intended
+    }
+    contents != read(v, at, n, false)
+}
+
+pub fn read(v: Version, at: u64, len: u64, disk: bool) -> Bytes {
+    let mut left = order.min(len, int.saturating_sub(size(v, disk), at))
+    let mut out: Bytes = list.with_capacity(left)
+    let mut pos = at
+    while left != 0 {
+        let offset = pos % PAGE_BYTES
+        let n = order.min(left, PAGE_BYTES - offset)
+        let before = list.len(out)
+        if let Some(page) = page_at(v.image, pos / PAGE_BYTES) {
+            let contents = page_bytes(page, disk)
+            let stop = order.min(offset + n, list.len(contents))
+            if offset < stop {
+                list.append(mut out, list.slice(contents, offset, stop))
+            }
+        }
+        list.fill(mut out, before + n - list.len(out), 0u8)
+        pos += n
+        left -= n
+    }
+    // A tear can request an intended sector beyond the presented EOF.
+    // Keep the exact-slice Bounds failure for that case.
+    {
+        let _ = list.slice(out, len, len)
+    }
+    take out
+}
+
+fn branch(take left: Option[Arc[Node]], take right: Option[Arc[Node]]) -> Arc[Node] {
+    let damaged = has_damage(left) || has_damage(right)
+    arc.new(Branch(Children(left: take left, right: take right, damaged)))
+}
+
+fn put(root: Option[Arc[Node]], index: u64, height: u64, take page: Page) -> Arc[Node] {
+    if height == 0 {
+        return arc.new(Leaf(take page))
+    }
+    let mut left: Option[Arc[Node]] = None
+    let mut right: Option[Arc[Node]] = None
+    if let Some(node) = root {
+        match node {
+            Branch(kids) => {
+                left = share_root(kids.left)
+                right = share_root(kids.right)
+            },
+            Leaf(_) => (),
+        }
+    }
+    let below = height - 1
+    if (index >> below) & 1 == 0 {
+        left = Some(put(left, index, below, take page))
+    } else {
+        right = Some(put(right, index, below, take page))
+    }
+    branch(take left, take right)
+}
+
+fn set_page(mut image: Image, index: u64, take page: Page) {
+    let height: u64 = 64 - int.widen(int.leading_zeros(index))
+    if let None = image.root {
+        image.height = height
+    }
+    let mut root = replace(mut image.root, None)
+    while image.height < height {
+        let grown = branch(take root, None)
+        root = Some(take grown)
+        image.height += 1
+    }
+    image.root = Some(put(root, index, image.height, take page))
+}
+
+type Plane: key = Both | Intended | Presented
+
+fn place(mut dst: Bytes, at: u64, data: Bytes) {
     let end = at + list.len(data)
     list.fill(mut dst, int.saturating_sub(end, list.len(dst)), 0u8)
     list.copy_from_slice(mut dst, at, data)
 }
 
-/// Applies one write to a version's intended bytes and, under a write
-/// fault, to the bytes its disk presents. Returns where the bytes landed.
+fn patch_page(old: Option[View[Page]], offset: u64, input: Bytes, plane: Plane) -> Page {
+    if offset == 0 && list.len(input) == PAGE_BYTES && plane == Both {
+        return Page(data: clone(input), disk: None)
+    }
+    let (take before, take overlay) = match old {
+        Some(page) => (clone(page.data), clone(page.disk)),
+        None => (list.new(), None),
+    }
+    let mut data = take before
+    let mut disk = take overlay
+    if disk == None && plane != Both {
+        disk = Some(clone(data))
+    }
+    if plane != Presented {
+        place(mut data, offset, input)
+    }
+    let repaired = match disk {
+        Some(mut contents) => {
+            if plane != Intended {
+                place(mut contents, offset, input)
+            }
+            // Padding is implicit in the page and independent of either EOF.
+            let width = order.max(list.len(data), list.len(contents))
+            list.fill(mut data, width - list.len(data), 0u8)
+            list.fill(mut contents, width - list.len(contents), 0u8)
+            contents == data
+        },
+        None => false,
+    }
+    if repaired {
+        disk = None
+    }
+    Page(data: take data, disk: take disk)
+}
+
+fn patch(mut image: Image, at: u64, input: Bytes, plane: Plane) {
+    let len = list.len(input)
+    if len == 0 {
+        return
+    }
+    let end = at + len
+    let mut pos = at
+    while pos < end {
+        let index = pos / PAGE_BYTES
+        let offset = pos % PAGE_BYTES
+        let n = order.min(end - pos, PAGE_BYTES - offset)
+        let chunk = list.slice(input, pos - at, pos - at + n)
+        let page = patch_page(page_at(image, index), offset, chunk, plane)
+        set_page(mut image, index, take page)
+        pos += n
+    }
+    if plane != Presented {
+        image.size = order.max(image.size, end)
+    }
+    if plane != Intended {
+        image.disk_size = order.max(image.disk_size, end)
+    }
+}
+
+/// Applies one write to the intended and presented bytes. Returns where
+/// the disk presented the write, which can differ under a write fault.
 pub fn write(
     mut v: Version,
     at: u64,
@@ -64,66 +317,37 @@ pub fn write(
     fault: Option[sim.world.Fault],
     mut plan: sim.world.Plan,
 ) -> u64 {
+    let n = list.len(input)
     let mut landed = at
-    if let Some(_) = fault {
-        if let None = v.overlay {
-            v.overlay = Some(clone(v.data))
-        }
-    }
-    if let Some(mut disk) = v.overlay {
-        let n = list.len(input)
-        match fault {
-            Some(Corrupt) => {
-                place(mut disk, at, input)
-                let byte = at + sim.world.pick(mut plan, n)
-                let bit: u8 = int.truncate(sim.world.pick(mut plan, 8))
-                disk[byte] = disk[byte] ^ (1u8 << bit)
-            },
-            Some(Misdirect) => {
-                // One adjacent, disjoint range in the same file. Moving by
-                // exactly the write length preserves direct I/O alignment.
-                let after = int.checked_add(at + n, n)
-                if at >= n && (after == None || sim.world.pick(mut plan, 2) == 0) {
-                    landed = at - n
-                    place(mut disk, at - n, input)
-                } else if after != None {
-                    landed = at + n
-                    place(mut disk, at + n, input)
-                }
-            },
-            Some(LostWrite) => (),
-            _ => place(mut disk, at, input),
-        }
-    }
-    place(mut v.data, at, input)
-    let repaired = match v.overlay {
-        Some(disk) => disk == v.data,
-        None => false,
-    }
-    if repaired {
-        v.overlay = None
+    match fault {
+        Some(Corrupt) => {
+            patch(mut v.image, at, input, Both)
+            let offset = sim.world.pick(mut plan, n)
+            let bit: u8 = int.truncate(sim.world.pick(mut plan, 8))
+            patch(mut v.image, at + offset, [input[offset] ^ (1u8 << bit)], Presented)
+        },
+        Some(Misdirect) => {
+            patch(mut v.image, at, input, Intended)
+            let after = int.checked_add(at + n, n)
+            // One adjacent, disjoint range, preserving direct I/O alignment.
+            if at >= n && (after == None || sim.world.pick(mut plan, 2) == 0) {
+                landed = at - n
+                patch(mut v.image, landed, input, Presented)
+            } else if after != None {
+                landed = at + n
+                patch(mut v.image, landed, input, Presented)
+            }
+        },
+        Some(LostWrite) => patch(mut v.image, at, input, Intended),
+        _ => patch(mut v.image, at, input, Both),
     }
     landed
 }
 
-/// Flips bit `bit` of the byte the disk presents at `at`, if that byte is
-/// still `old`. A version that has rewritten the byte keeps its own.
+/// Flips bit `bit` of the byte the disk presents at `at` if it is still `old`.
 pub fn rot(mut v: Version, at: u64, old: u8, bit: u8) {
-    if at >= list.len(visible(v)) || visible(v)[at] != old {
-        return
-    }
-    if let None = v.overlay {
-        v.overlay = Some(clone(v.data))
-    }
-    if let Some(mut disk) = v.overlay {
-        disk[at] = old ^ (1u8 << bit)
-    }
-    let repaired = match v.overlay {
-        Some(disk) => disk == v.data,
-        None => false,
-    }
-    if repaired {
-        v.overlay = None
+    if at < size(v, true) && byte(v, at) == old {
+        patch(mut v.image, at, [old ^ (1u8 << bit)], Presented)
     }
 }
 
@@ -140,17 +364,18 @@ fn extend(mut runs: List[(u64, u64)], at: u64, len: u64) {
 
 // Decides what a power cut keeps of a write of `[at, at + len)` that turned
 // a file's bytes from `old` into `new`.
-fn cut(old: Bytes, new: Bytes, at: u64, len: u64, mut plan: sim.world.Plan) -> sim.world.Tear {
+fn cut(old: Version, new: Version, at: u64, len: u64, mut plan: sim.world.Plan) -> sim.world.Tear {
     let mut candidates: List[(u64, u64)] = list.new()
     let mut sectors: List[(u64, u64)] = list.new()
     let mut s = at - at % SECTOR
     while s < at + len {
-        let stop = order.min(s + SECTOR, list.len(new))
-        if stop > list.len(old) || list.slice(old, s, stop) != list.slice(new, s, stop) {
+        let stop = order.min(int.saturating_add(s, SECTOR), size(new, false))
+        if stop > size(old, false)
+            || read(old, s, stop - s, false) != read(new, s, stop - s, false) {
             extend(mut candidates, s, stop - s)
             list.push(mut sectors, (s, stop - s))
         }
-        s += SECTOR
+        s = int.saturating_add(s, SECTOR)
     }
     let mut kept: List[(u64, u64)] = list.new()
     if list.len(sectors) != 0 {
@@ -162,14 +387,6 @@ fn cut(old: Bytes, new: Bytes, at: u64, len: u64, mut plan: sim.world.Plan) -> s
         }
     }
     sim.world.Tear(candidates: take candidates, kept: take kept)
-}
-
-// Copies the kept runs of `new` onto `image`. A run past the image's end
-// extends it, and a hole before the run reads as zeros.
-fn land(mut image: Bytes, new: Bytes, kept: List[(u64, u64)]) {
-    for (at, n) in kept {
-        place(mut image, at, list.slice(new, at, at + n))
-    }
 }
 
 /// A power cut reaches pending write `p` of the inode with this `history`,
@@ -198,14 +415,20 @@ pub fn tear(
         return None
     }
     at = order.min(at, j - 1)
-    let t = cut(history[j - 1].data, history[j].data, p.at, p.len, mut plan)
-    let mut base = replace(mut history[at], empty())
-    if base.overlay == None && history[j].overlay != None {
-        base.overlay = Some(clone(base.data))
-    }
-    land(mut base.data, history[j].data, t.kept)
-    if let Some(mut disk) = base.overlay {
-        land(mut disk, visible(history[j]), t.kept)
+    let t = cut(history[j - 1], history[j], p.at, p.len, mut plan)
+    let mut base = list.set(mut history, at, empty())
+    {
+        let source = history[j]
+        let split = damaged(source)
+        for (start, n) in t.kept {
+            let data = read(source, start, n, false)
+            if split {
+                patch(mut base.image, start, data, Intended)
+                patch(mut base.image, start, read(source, start, n, true), Presented)
+            } else {
+                patch(mut base.image, start, data, Both)
+            }
+        }
     }
     history[at] = take base
     Some(take t)
