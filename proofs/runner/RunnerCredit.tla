@@ -158,8 +158,10 @@ VARIABLES
     bypass,     \* ghost: the last step raised a younger connection past the oldest waiting head
     withdrew    \* ghost: how floors left live connections ("delay", "giveback")
 
-vars == <<live, q, lastWant, S, seen, adv, refused, inb, bound, msg, G, A, R, wantK, pend, fifo,
+VARIABLE writer
+creditVars == <<live, q, lastWant, S, seen, adv, refused, inb, bound, msg, G, A, R, wantK, pend, fifo,
           ages, keepSent, cut, reclaimHead, timer, floor, fq, bypass, withdrew>>
+vars == <<creditVars, writer>>
 floors == <<floor, fq, withdrew>>
 client == <<q, lastWant, S, seen, adv, inb>>
 
@@ -343,7 +345,7 @@ Settle(lv, w, a, r, p, fl0, wq0) ==
 
 \* ---------------------------------------------------------------------------
 
-Init ==
+CreditInit ==
     /\ live = [c \in Conns |-> TRUE]
     /\ q = Queue
     /\ lastWant = [c \in Conns |-> NoWant]
@@ -365,6 +367,8 @@ Init ==
     /\ fq = <<>>
     /\ bypass = FALSE
     /\ withdrew = {}
+
+Init == CreditInit /\ writer = "aggregate"
 
 Fits(c) == q[c] # <<>> /\ Le(Item(Head(q[c])), Sub(seen[c], S[c]))
 
@@ -478,11 +482,13 @@ Expire(c) == live[c] /\ timer[c] /\ End(c)
 \* The write deadline of a blocked socket.
 WriteDeadline(c) == live[c] /\ c \in Stalled /\ pend[c] # <<>> /\ End(c)
 
-Next ==
+CreditNext ==
     \E c \in Conns :
         \/ SendItem(c) \/ SendWindow(c) \/ Abandon(c) \/ TakeRefusal(c) \/ Close(c)
         \/ InstallBound(c) \/ Deliver(c) \/ Arrive(c) \/ Return(c) \/ Expire(c)
         \/ WriteDeadline(c) \/ Withdraw(c)
+
+Next == CreditNext /\ UNCHANGED writer
 
 Fairness ==
     \A c \in Conns :
@@ -491,6 +497,79 @@ Fairness ==
         /\ WF_vars(Return(c)) /\ WF_vars(Expire(c)) /\ WF_vars(WriteDeadline(c))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
+
+\* One connection, one grant, three spends. Send 1 is the first p0,
+\* send 2 its late retry (or U), send 3 the successor. Each step uses the
+\* same cumulative grant, Bound, arrival and Return actions as the allocator.
+FenceCaller == <<1>>
+FenceQueue == <<<<1, 1, 1>>>>
+FenceInit ==
+    /\ CreditInit
+    /\ writer \in {[cut |-> boundary, epoch |-> 1, phase |-> "idle", id |-> 0,
+                    owner |-> 0, reset |-> FALSE, revoked |-> FALSE,
+                    forfeited |-> Zero, sent |-> <<>>, fates |-> <<>>] : boundary \in {"bounce", "handed", "unsent U"}}
+
+FenceFlow ==
+    \/ /\ SendItem(1) \/ SendWindow(1) \/ InstallBound(1) \/ Deliver(1)
+       /\ UNCHANGED writer
+    \/ /\ inb[1] # <<>> /\ Head(inb[1]).t = "win" /\ Arrive(1)
+       /\ writer' = [writer EXCEPT !.forfeited = Add(@, Sub(Head(inb[1]).s, A[1]))]
+
+FenceArrive ==
+    /\ writer.phase = "idle" /\ inb[1] # <<>> /\ Head(inb[1]).t = "call"
+    /\ Arrive(1)
+    /\ writer' = [writer EXCEPT !.phase = "head", !.id = @ + 1,
+                                 !.owner = writer.epoch, !.revoked = FALSE]
+
+FenceRetireHead ==
+    /\ writer.phase = "head"
+    /\ writer' = [writer EXCEPT !.phase = "staged"]
+    /\ UNCHANGED creditVars
+
+FenceRotate ==
+    /\ writer.id = 2 /\ writer.epoch = 1
+    /\ CASE writer.cut = "bounce" -> writer.reset
+         [] writer.cut = "handed" -> writer.phase = "writing"
+         [] OTHER -> writer.phase = "staged"
+    /\ writer' = [writer EXCEPT !.epoch = 2]
+    /\ UNCHANGED creditVars
+
+FenceHandOff ==
+    /\ writer.phase = "staged" /\ ~writer.reset
+    /\ ~(writer.id = 2 /\ writer.cut = "unsent U" /\ writer.epoch = 1)
+    /\ writer' = [writer EXCEPT !.phase = "writing", !.revoked = writer.owner # writer.epoch]
+    /\ UNCHANGED creditVars
+
+FenceBounce ==
+    /\ writer.id = 2 /\ writer.cut = "bounce" /\ writer.epoch = 1 /\ writer.phase = "writing"
+    /\ writer' = [writer EXCEPT !.phase = "staged", !.reset = TRUE]
+    /\ UNCHANGED creditVars
+
+FenceReset ==
+    /\ writer.reset /\ writer.epoch = 2
+    /\ writer' = [writer EXCEPT !.reset = FALSE]
+    /\ UNCHANGED creditVars
+
+FenceSent ==
+    /\ writer.phase = "writing" /\ (writer.id # 2 \/ writer.epoch = 2)
+    /\ Return(1)
+    /\ writer' = [writer EXCEPT !.phase = "idle", !.sent = Append(@, writer.id),
+         !.fates = IF writer.revoked \/ writer.owner # writer.epoch THEN @ ELSE Append(@, writer.id)]
+
+FenceNext == FenceFlow \/ FenceArrive \/ FenceRetireHead \/ FenceRotate \/ FenceHandOff
+             \/ FenceBounce \/ FenceReset \/ FenceSent
+FenceSpec == FenceInit /\ [][FenceNext]_vars /\ WF_vars(FenceNext)
+
+FenceAccounting ==
+    /\ writer.sent = SubSeq(<<1, 2, 3>>, 1, Len(writer.sent))
+    /\ R[1] = Add(writer.forfeited, <<Len(writer.sent), Len(writer.sent)>>)
+    /\ A[1] = Add(writer.forfeited, <<writer.id, writer.id>>)
+    /\ writer.id = Len(writer.sent) + (IF writer.phase = "idle" THEN 0 ELSE 1)
+    /\ writer.fates = SelectSeq(writer.sent, LAMBDA id : id # 2)
+    /\ (writer.id = 2 /\ writer.epoch = 2 /\ writer.phase = "writing"
+        /\ writer.cut # "handed") => writer.revoked
+
+FenceProgress == <>(writer.sent = <<1, 2, 3>> /\ writer.fates = <<1, 3>>)
 
 \* ---------------------------------------------------------------------------
 \* Bounds (check_proofs.py substitutes these for Caller and Queue). Two

@@ -51,7 +51,7 @@ VARIABLES
     held,     \* closed groups not yet released, oldest first: [from, upto, rows]
     out,      \* every row that left the process, in order
     cur,      \* the position each stream's client is working on
-    inbox,    \* sends at the head: (stream, position) -> count
+    inbox,    \* sends at the head: (stream, position) -> FIFO of request digests
     sends,    \* client sends so far
     nextr,    \* the next execution's reply
     crashes
@@ -66,13 +66,14 @@ Of(m, s) == {k \in 1..Len(m) : m[k].s = s}
 Latest(m, s) == IF Of(m, s) = {} THEN 0
                 ELSE CHOOSE p \in Positions : (\E k \in Of(m, s) : m[k].p = p)
                                               /\ \A k \in Of(m, s) : m[k].p <= p
-Stored(m, s, p) == LET k == CHOOSE k \in Of(m, s) : m[k].p = p IN m[k].r
+Record(m, s, p) == m[CHOOSE k \in Of(m, s) : m[k].p = p]
+Digest(s, p) == Head(inbox[s][p])
 
 \* A row: the answer to one send. `dep` is the commit it depends on: its own
 \* for a commit's reply (c), `seen` for a commitless answer. `safe` is set as
 \* the row leaves: the device held `dep` at that moment.
 Row(s, p, r, dep, c) ==
-    [s |-> s, p |-> p, r |-> r, dep |-> dep, c |-> c, ep |-> crashes, safe |-> FALSE, covered |-> FALSE]
+    [s |-> s, p |-> p, digest |-> Digest(s, p), r |-> r, dep |-> dep, c |-> c, ep |-> crashes, safe |-> FALSE, covered |-> FALSE]
 Leave(rows) == [i \in DOMAIN rows |-> [rows[i] EXCEPT !.safe = rows[i].dep <= Len(disk),
                                         !.covered = rows[i].dep <= front]]
 
@@ -87,26 +88,28 @@ Busy(s) ==
          ELSE 0
 
 \* A join's row follows its worker's, so a group's rows stay in commit order.
-After(rows, s) ==
+After(rows, s, p) ==
     LET i == CHOOSE i \in Workers(rows, s) : \A j \in Workers(rows, s) : j <= i
-    IN SubSeq(rows, 1, i) \o <<rows[i]>> \o SubSeq(rows, i + 1, Len(rows))
+    IN SubSeq(rows, 1, i) \o <<[rows[i] EXCEPT !.digest = Digest(s, p)]>> \o SubSeq(rows, i + 1, Len(rows))
 
 Init ==
     /\ up = TRUE /\ mem = <<>> /\ disk = <<>>
     /\ sealed = 0 /\ flight = 0 /\ acks = <<>> /\ acked = 0 /\ front = 0 /\ closed = 0
     /\ open = <<>> /\ held = <<>> /\ out = <<>>
     /\ cur = [s \in Streams |-> 1]
-    /\ inbox = [s \in Streams |-> [p \in Positions |-> 0]]
+    /\ inbox = [s \in Streams |-> [p \in Positions |-> <<>>]]
     /\ sends = 0 /\ nextr = 1 /\ crashes = 0
 
 \* The client sends its current position again until it has a reply for it
 \* (the liveness premise), and moves on once it has one.
-Resend(s) ==
-    /\ up /\ sends < MaxSend /\ inbox[s][cur[s]] < 2
-    /\ inbox' = [inbox EXCEPT ![s][cur[s]] = @ + 1]
+Send(s, p, digest) ==
+    /\ up /\ sends < MaxSend /\ Len(inbox[s][p]) < 2
+    /\ inbox' = [inbox EXCEPT ![s][p] = Append(@, digest)]
     /\ sends' = sends + 1
     /\ UNCHANGED <<front, up, mem, disk, sealed, flight, acks, acked, closed, open, held, out, cur, nextr,
                    crashes>>
+
+Resend(s) == Send(s, cur[s], 1)
 
 Advance(s) ==
     /\ cur[s] < MaxPos
@@ -115,31 +118,33 @@ Advance(s) ==
     /\ UNCHANGED <<front, up, mem, disk, sealed, flight, acks, acked, closed, open, held, out, inbox, sends,
                    nextr, crashes>>
 
-Take(s, p) == inbox' = [inbox EXCEPT ![s][p] = @ - 1]
+Take(s, p) == inbox' = [inbox EXCEPT ![s][p] = Tail(@)]
 
 \* H2 Admitted: a fresh execution commits its effect and its reply together.
 Fresh(s, p) ==
     /\ Busy(s) = 0 /\ p = Latest(mem, s) + 1
-    /\ mem' = Append(mem, [s |-> s, p |-> p, r |-> nextr])
+    /\ mem' = Append(mem, [s |-> s, p |-> p, r |-> nextr, digest |-> Digest(s, p)])
     /\ open' = Append(open, Row(s, p, nextr, Len(mem) + 1, TRUE))
     /\ nextr' = nextr + 1
     /\ UNCHANGED <<held, out>>
 
 \* H1, V2: a send of the worker's position is owed the worker's answer.
 Join(s, p) ==
-    /\ Busy(s) = p
+    /\ Busy(s) = p /\ Record(mem, s, p).digest = Digest(s, p)
     /\ IF Workers(open, s) # {}
-       THEN open' = After(open, s) /\ UNCHANGED held
+       THEN open' = After(open, s, p) /\ UNCHANGED held
        ELSE LET g == CHOOSE g \in HeldAt(s) : TRUE
-            IN held' = [held EXCEPT ![g].rows = After(@, s)] /\ UNCHANGED open
+            IN held' = [held EXCEPT ![g].rows = After(@, s, p)] /\ UNCHANGED open
     /\ UNCHANGED <<mem, out, nextr>>
 
 \* V3: Duplicate with the stored reply at the latest position, HistoryUnavailable
 \* below it. Nothing is committed. The answer carries seen = Len(mem), and goes
 \* at once only when nothing is unreleased.
 Commitless(s, p) ==
-    /\ Busy(s) = 0 /\ p <= Latest(mem, s)
-    /\ LET r == IF p = Latest(mem, s) THEN Stored(mem, s, p) ELSE 0
+    /\ p <= Latest(mem, s)
+    /\ Busy(s) = 0 \/ (Busy(s) = p /\ Record(mem, s, p).digest # Digest(s, p))
+    /\ LET r == IF p = Latest(mem, s) /\ Digest(s, p) = Record(mem, s, p).digest
+                THEN Record(mem, s, p).r ELSE 0
            row == Row(s, p, r, Len(mem), FALSE)
        IN IF Mutant = "commitless_at_once" \/ (open = <<>> /\ held = <<>> /\ front >= Len(mem))
           THEN out' = out \o Leave(<<row>>) /\ UNCHANGED open
@@ -147,7 +152,7 @@ Commitless(s, p) ==
     /\ UNCHANGED <<mem, held, nextr>>
 
 Execute(s, p) ==
-    /\ up /\ inbox[s][p] > 0
+    /\ up /\ inbox[s][p] # <<>>
     /\ Take(s, p)
     /\ Fresh(s, p) \/ Join(s, p) \/ Commitless(s, p)
     /\ UNCHANGED <<front, up, disk, sealed, flight, acks, acked, closed, cur, sends, crashes>>
@@ -225,7 +230,7 @@ Crash ==
     /\ up' = FALSE /\ crashes' = crashes + 1
     /\ mem' = <<>> /\ sealed' = 0 /\ flight' = 0 /\ acks' = <<>> /\ acked' = 0 /\ front' = 0 /\ closed' = 0
     /\ open' = <<>> /\ held' = <<>>
-    /\ inbox' = [s \in Streams |-> [p \in Positions |-> 0]]
+    /\ inbox' = [s \in Streams |-> [p \in Positions |-> <<>>]]
     /\ UNCHANGED <<out, cur, sends, nextr>>
 
 \* H4: the head starts from the recovered prefix, all of it durable.
@@ -241,6 +246,14 @@ Next ==
     \/ Seal \/ Close \/ WriteDone \/ Ack \/ FrontObserve \/ Release \/ Crash \/ Reopen
     \/ \E k \in 1..(NStreams * MaxPos) : Cap(k)
 
+\* A transport retry can arrive for an earlier position after its first answer.
+\* A distinct key/argument digest may arrive while the first group is held.
+RetryNext == Next \/ \E s \in Streams : \E p \in 1..cur[s], d \in {1, 2} : Send(s, p, d)
+RetrySpec == Init /\ [][RetryNext]_vars
+
+DigestAtRelease ==
+    \A i \in DOMAIN out : out[i].r # 0 =>
+        \E k \in DOMAIN disk : disk[k].r = out[i].r /\ disk[k].digest = out[i].digest
 Spec == Init /\ [][Next]_vars
 
 ----------------------------------------------------------------------------
