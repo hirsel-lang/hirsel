@@ -218,12 +218,12 @@ fn a_prebuilt_image_compiles_no_plain_library_object() {
     assert_eq!(compiled, reached, "other options compile their own objects");
 }
 
-/// Law: a pack published for a consumer's libLLVM (a cross-target bundle
-/// packed by the build host's compiler) serves the release std to a compiler
-/// that loads that file, whatever engine the producer itself loaded.
+/// Law: a development build over a registered platform pack compiles none of
+/// the library objects the pack holds and links the executable a build without
+/// it links; a pack whose payloads were damaged is refused.
 #[test]
 #[ignore = "explicit native integration target"]
-fn prebuilt_package_release_is_reproducible_and_refuses_a_damaged_pack() {
+fn a_platform_pack_supplies_dev_objects_and_refuses_a_damaged_pack() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let compiler = hirsel_compiler_id::IDENTITY;
@@ -270,18 +270,9 @@ fn prebuilt_package_release_is_reproducible_and_refuses_a_damaged_pack() {
     let (library, _) = prebuild_check(&image, &root.join("producer"), vec![], None);
     let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x5a; 32]).unwrap();
     let options = dev("publish");
-    // The consumer's engine stands in for the shipped libLLVM of another host.
-    let consumer = root.join("libLLVM-consumer.so");
-    std::fs::write(&consumer, [0x5a, 0x5a, 0x5a, 0xc0]).unwrap();
-    let selection = hirsel_core_driver::installation::PlatformPack::publish(
-        root,
-        &library,
-        &options,
-        Some(&consumer),
-        &signer,
-    )
-    .unwrap();
-    crate::tool_inputs::LLVM_LIBRARY.set(Some(consumer));
+    let selection =
+        hirsel_core_driver::installation::PlatformPack::publish(root, &library, &options, &signer)
+            .unwrap();
     let path = hirsel_core_driver::installation::PlatformPack::path(root, &selection);
     let open = |selected| {
         hirsel_core_driver::installation::PlatformPack::open(
@@ -292,23 +283,14 @@ fn prebuilt_package_release_is_reproducible_and_refuses_a_damaged_pack() {
         )
     };
     let pack = open(&selection).unwrap();
-    let release = |cas: &str| {
-        configured(
-            standalone_options(Backend::Llvm, &root.join(cas)),
-            |options| {
-                options.codegen = hirsel_core_ids::CodegenProfile::Speed;
-                options.platform = Some(pack.clone());
-            },
-        )
-    };
-    let cold = release("cold");
     let (checked, entry) = prebuild_check(
         &image,
         &root.join("check"),
         vec![app],
         Some("app@1/main/main"),
     );
-    let (reached, compiled) = plain_library_objects(&checked, &entry, &dev("source-dev"));
+    let source_dev = dev("source-dev");
+    let (reached, compiled) = plain_library_objects(&checked, &entry, &source_dev);
     assert!(reached > 0 && compiled > 0);
     let mut packed_dev = dev("packed-dev");
     packed_dev.platform = Some(pack.clone());
@@ -317,26 +299,15 @@ fn prebuilt_package_release_is_reproducible_and_refuses_a_damaged_pack() {
         (reached, 0)
     );
     let entry = entry.unwrap();
-    let code = crate::code_store::CodeStore::new(root.join("code"));
-    let reached = checked.reachable(&entry, cold.instance_limit).unwrap();
-    let publication = checked
-        .publish_release(&entry, &reached, &cold, &code, 16 << 20)
-        .unwrap();
-    let side = std_side(&publication, &cold, None).unwrap().unwrap();
-    assert!(side.roots.contains(&Identity::plain(
-        DefPath::from_full("runner@1/leaf/tag").unwrap()
-    )));
-    let built = checked.build(&entry, &cold).unwrap();
-    assert!(built.linked);
-    assert_eq!(built.reach.std_lowered, 0);
-    let status = Command::new(&built.executable).status().unwrap();
+    let packed = checked.build(&entry, &packed_dev).unwrap();
+    assert!(packed.linked);
+    let status = Command::new(&packed.executable).status().unwrap();
     assert_eq!(status.code(), Some(7));
-    let bytes = std::fs::read(&built.executable).unwrap();
-    let warm = checked.build(&entry, &cold).unwrap();
-    let independent = checked.build(&entry, &release("independent")).unwrap();
-    assert!(!warm.linked && independent.linked);
-    assert!(bytes == std::fs::read(warm.executable).unwrap());
-    assert!(bytes == std::fs::read(independent.executable).unwrap());
+    let compiled = checked.build(&entry, &source_dev).unwrap();
+    assert!(
+        std::fs::read(packed.executable).unwrap() == std::fs::read(compiled.executable).unwrap(),
+        "the executable a build without the pack links"
+    );
 
     let mut substitute = selection.clone();
     substitute.public = [0; 32];
@@ -348,7 +319,7 @@ fn prebuilt_package_release_is_reproducible_and_refuses_a_damaged_pack() {
         *byte ^= 1;
     }
     std::fs::write(&path, &bytes).unwrap();
-    let mut damaged = release("damaged");
+    let mut damaged = dev("damaged");
     damaged.platform = Some(pack);
     let error = checked.build(&entry, &damaged).err().unwrap().to_string();
     assert!(error.contains("damaged signed package entry"), "{error}");
@@ -358,5 +329,4 @@ fn prebuilt_package_release_is_reproducible_and_refuses_a_damaged_pack() {
         open(&selection).err().unwrap().kind(),
         std::io::ErrorKind::InvalidData
     );
-    crate::tool_inputs::LLVM_LIBRARY.set(None);
 }

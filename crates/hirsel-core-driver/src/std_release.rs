@@ -6,8 +6,8 @@
 //!   whole, less the held roots, in several modules with
 //!   their dependencies. It runs the full optimizer on each and generates every
 //!   part's machine code into the image's own store ([`PREBUILT`]), once per
-//!   toolchain and target. A registered platform pack supplies these parts for
-//!   its checked libraries when their units agree with the program.
+//!   toolchain and target. A build over that image whose units agree with the
+//!   side's takes it, and lowers and generates none of it.
 //! - reached: any other build lowers the plain roots its own closure reaches
 //!   into its side of the content store, keeping in the program the plain roots its
 //!   helpers and specialised library instances call, so their call chains
@@ -266,17 +266,14 @@ impl NativeOptions {
         if self.codegen != hirsel_core_ids::CodegenProfile::Size {
             return Ok(());
         }
-        let store = if let Some(pack) = &self.platform {
-            pack.release_store()
-        } else if let Some(image) = image {
-            let root = image.store_root().join(PREBUILT);
-            if !root.is_dir() {
-                return Err(io::Error::other(MISSING_SIZE_STD));
-            }
-            Store::cas_artifact(&root)?
-        } else {
+        let Some(image) = image else {
             return Ok(());
         };
+        let root = image.store_root().join(PREBUILT);
+        if !root.is_dir() {
+            return Err(io::Error::other(MISSING_SIZE_STD));
+        }
+        let store = Store::cas_artifact(&root)?;
         let kin = Generator::of(self).kin(crate::tool_inputs::llvm_library()?)?;
         installed_record(&store, kin)?.ok_or_else(|| io::Error::other(MISSING_SIZE_STD))?;
         Ok(())
@@ -306,18 +303,13 @@ fn prebuilt_side(
     rows: &[SourceRow],
     options: &NativeOptions,
 ) -> Result<Option<StdSide>, NativeStop> {
-    let store = if let Some(pack) = &options.platform {
-        // A registered pack is the sole source of shipped machine code.
-        pack.release_store()
-    } else {
-        let Some(path) = library
-            .map(|root| root.join(PREBUILT))
-            .filter(|path| path.is_dir())
-        else {
-            return Ok(None);
-        };
-        Store::cas_artifact(&path)?
+    let Some(path) = library
+        .map(|root| root.join(PREBUILT))
+        .filter(|path| path.is_dir())
+    else {
+        return Ok(None);
     };
+    let store = Store::cas_artifact(&path)?;
     let Some((key, mut record)) = installed_record(&store, kin)? else {
         if options.codegen == hirsel_core_ids::CodegenProfile::Size {
             return Err(NativeStop::Entry(MISSING_SIZE_STD.into()));

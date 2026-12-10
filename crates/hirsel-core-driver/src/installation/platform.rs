@@ -1,5 +1,7 @@
-//! Native code for a checked package closure. The installation selects the
-//! signed index and key. Each read checks the bytes against that index.
+//! Development native code for a checked package closure, built for the one
+//! target the installation ships for. The installation selects the signed index and key.
+//! Each read checks the bytes against that index. Release builds take their
+//! library code from the image's prebuilt release std instead.
 use super::{Flavour, Installed, Meter};
 use crate::native::{Link, NativeOptions};
 use crate::{CheckProduct, CheckRequest, CorpusManifest, Driver, LibraryInput, Store};
@@ -18,7 +20,6 @@ pub struct PlatformPack {
     pub(crate) root: ContentHash,
     file: Arc<hpack::SignedFile>,
     dev: ContentHash,
-    release: ContentHash,
 }
 
 fn scope(
@@ -38,10 +39,6 @@ impl PlatformPack {
         cache.over_signed(self.file.clone(), self.dev)
     }
 
-    pub(crate) fn release_store(&self) -> Store {
-        Store::signed_package(self.file.clone(), self.release)
-    }
-
     pub fn open(
         path: &Path,
         compiler: CompilerIdentity,
@@ -55,32 +52,24 @@ impl PlatformPack {
             &selection.root.0,
         )?;
         let dev = scope(compiler, target, selection.image, b"dev");
-        let release = scope(compiler, target, selection.image, b"release");
-        for key in [dev, release] {
-            if file.get(kind::SELECTION, &key.0, &key.0)?.as_deref() != Some(&key.0[..]) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "platform pack target or compiler differs",
-                ));
-            }
+        if file.get(kind::SELECTION, &dev.0, &dev.0)?.as_deref() != Some(&dev.0[..]) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "platform pack target or compiler differs",
+            ));
         }
         Ok(Self {
             root: selection.root,
             file: Arc::new(file),
             dev,
-            release,
         })
     }
 
     /// Build in private stores, then publish the complete container atomically.
-    /// `consumer_llvm` is the libLLVM file the installation's compiler loads,
-    /// when it is not this process's: a cross-target pack keys its release
-    /// side for the shipped engine, as `std-product --consumer-llvm` does.
     pub fn publish(
         directory: &Path,
         checked: &CheckProduct,
         options: &NativeOptions,
-        consumer_llvm: Option<&Path>,
         signer: &Ed25519KeyPair,
     ) -> io::Result<PlatformSelection> {
         let public = signer
@@ -88,21 +77,15 @@ impl PlatformPack {
             .as_ref()
             .try_into()
             .expect("Ed25519 public key");
-        Self::produce(
-            directory,
-            checked,
-            options,
-            consumer_llvm,
-            public,
-            &|message| Ok(signer.sign(message).as_ref().to_vec()),
-        )
+        Self::produce(directory, checked, options, public, &|message| {
+            Ok(signer.sign(message).as_ref().to_vec())
+        })
     }
 
     fn produce(
         directory: &Path,
         checked: &CheckProduct,
         options: &NativeOptions,
-        consumer_llvm: Option<&Path>,
         public: [u8; 32],
         sign: &dyn Fn(&[u8]) -> io::Result<Vec<u8>>,
     ) -> io::Result<PlatformSelection> {
@@ -113,7 +96,6 @@ impl PlatformPack {
         std::fs::create_dir_all(directory)?;
         let scratch = tempfile::tempdir_in(directory)?;
         let dev = Store::cas_artifact(&scratch.path().join("dev"))?;
-        let release = Store::cas_artifact(&scratch.path().join("release"))?;
         let roots = checked
             .fixed_library_roots(|id| {
                 id.version == "1"
@@ -122,10 +104,6 @@ impl PlatformPack {
                         "core" | "std" | "store" | "runner" | "platform" | "hirsel.ai/auth"
                     )
             })
-            .map_err(io::Error::other)?;
-        checked
-            .prebuilt_std_into(&options.target, release.clone(), roots.clone())
-            .and_then(|side| side.lower(consumer_llvm))
             .map_err(io::Error::other)?;
         let mut instances = 0;
         // Development objects are individually keyed. Release decoded IR and
@@ -144,30 +122,26 @@ impl PlatformPack {
             ));
         }
         let image = image.content()?;
-        let mut entries = Vec::new();
-        for (engine, store) in [(b"dev".as_slice(), dev), (b"release".as_slice(), release)] {
-            let origin = scope(options.compiler, &options.target, image, engine).0;
-            entries.push(hpack::Put {
-                kind: kind::SELECTION,
-                name: origin,
-                origin,
-                revision: None,
-                bytes: hirsel_store::Entry::Pending(origin.as_slice().into()),
-            });
-            store.commit()?;
-            for kind in [kind::RECORD, kind::BLOB] {
-                for key in store.keys(kind)? {
-                    let bytes = store
-                        .entry(kind, key)?
-                        .ok_or_else(|| io::Error::other("missing compiled package entry"))?;
-                    entries.push(hpack::Put {
-                        kind,
-                        name: key.0,
-                        origin,
-                        revision: None,
-                        bytes,
-                    });
-                }
+        let origin = scope(options.compiler, &options.target, image, b"dev").0;
+        let mut entries = vec![hpack::Put {
+            kind: kind::SELECTION,
+            name: origin,
+            origin,
+            revision: None,
+            bytes: hirsel_store::Entry::Pending(origin.as_slice().into()),
+        }];
+        for kind in [kind::RECORD, kind::BLOB] {
+            for key in dev.keys(kind)? {
+                let bytes = dev
+                    .entry(kind, key)?
+                    .ok_or_else(|| io::Error::other("missing compiled package entry"))?;
+                entries.push(hpack::Put {
+                    kind,
+                    name: key.0,
+                    origin,
+                    revision: None,
+                    bytes,
+                });
             }
         }
         let mut staged = tempfile::NamedTempFile::new_in(directory)?;
@@ -234,15 +208,17 @@ impl Installed {
             .transpose()
     }
 
+    /// Pack `target`, the one target the installation's archive ships for.
+    /// Any other target's build compiles the closure itself.
     pub fn publish_platform(
         compiler: CompilerIdentity,
         root: &Path,
         inputs: &Path,
-        consumer_llvm: Option<&Path>,
+        target: &str,
         signer: &Ed25519KeyPair,
     ) -> io::Result<()> {
-        Self::produce_platform(compiler, root, inputs, |dir, checked, options| {
-            PlatformPack::publish(dir, checked, options, consumer_llvm, signer)
+        Self::produce_platform(compiler, root, inputs, target, |dir, checked, options| {
+            PlatformPack::publish(dir, checked, options, signer)
         })
     }
 
@@ -250,23 +226,18 @@ impl Installed {
         compiler: CompilerIdentity,
         root: &Path,
         inputs: &Path,
-        consumer_llvm: Option<&Path>,
+        target: &str,
         seals: &Path,
     ) -> io::Result<()> {
         let selections: BTreeMap<String, PlatformSelection> =
             serde_json::from_slice(&std::fs::read(seals)?).map_err(io::Error::other)?;
-        Self::produce_platform(compiler, root, inputs, |dir, checked, options| {
+        Self::produce_platform(compiler, root, inputs, target, |dir, checked, options| {
             let published = selections.get(&options.target).ok_or_else(|| {
                 io::Error::other("missing published platform signature for target")
             })?;
-            PlatformPack::produce(
-                dir,
-                checked,
-                options,
-                consumer_llvm,
-                published.public,
-                &|_| Ok(published.signature.clone()),
-            )
+            PlatformPack::produce(dir, checked, options, published.public, &|_| {
+                Ok(published.signature.clone())
+            })
         })
     }
 
@@ -274,6 +245,7 @@ impl Installed {
         compiler: CompilerIdentity,
         root: &Path,
         inputs: &Path,
+        target: &str,
         publish: impl Fn(&Path, &CheckProduct, &NativeOptions) -> io::Result<PlatformSelection>,
     ) -> io::Result<()> {
         let _lock = super::profiles::lock(root)?;
@@ -324,32 +296,26 @@ impl Installed {
                 product.diagnostics, product.incomplete
             )));
         }
-        let targets = installed
-            .runtimes()
-            .filter(|(flavour, _, _)| *flavour == Flavour::PLAIN)
-            .map(|(_, target, _)| target.to_owned())
-            .collect::<Vec<_>>();
-        if targets.is_empty() {
-            return Err(io::Error::other(
-                "platform pack requires an installed executable runtime",
-            ));
-        }
-        for target in targets {
-            let options = NativeOptions::development(
-                compiler,
-                target.clone(),
-                installed.runtime(&target, Flavour::PLAIN).unwrap(),
-                Link::Installed(
-                    installed
-                        .link(&target)
-                        .ok_or_else(|| io::Error::other("missing platform link recipe"))?,
-                ),
-                scratch.path().join("program"),
-                crate::store::collect::user()?,
-            );
-            let selection = publish(&cache.join("platform"), &product, &options)?;
-            installed.registration.platform.insert(target, selection);
-        }
+        let runtime = installed.runtime(target, Flavour::PLAIN).ok_or_else(|| {
+            io::Error::other("platform pack requires the target's executable runtime")
+        })?;
+        let options = NativeOptions::development(
+            compiler,
+            target.to_owned(),
+            runtime,
+            Link::Installed(
+                installed
+                    .link(target)
+                    .ok_or_else(|| io::Error::other("missing platform link recipe"))?,
+            ),
+            scratch.path().join("program"),
+            crate::store::collect::user()?,
+        );
+        let selection = publish(&cache.join("platform"), &product, &options)?;
+        installed
+            .registration
+            .platform
+            .insert(target.to_owned(), selection);
         installed.registration.write(root)
     }
 }

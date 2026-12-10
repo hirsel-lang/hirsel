@@ -40,9 +40,7 @@ class BuildRecordTest(unittest.TestCase):
                 compiler = output / 'hirsel'
                 compiler.write_bytes(EMPTY)
                 builder = Path(host) / 'hirsel' if cross else None
-                engine = output / 'lib/libLLVM.so.23.1'
-                engine.parent.mkdir()
-                engine.write_bytes(b'aarch64 engine')
+                target = 'aarch64-unknown-linux-gnu' if cross else build.HOST_TARGET
                 record_path = output / 'hirsel-build.json'
                 docs = output / 'share/hirsel/docs/manifest.v1'
                 pack = output / 'core-packages/platform/release.hpack'
@@ -53,8 +51,8 @@ class BuildRecordTest(unittest.TestCase):
                     executable, command, prefix, *rest = arguments
                     self.assertEqual((executable, prefix), (builder or compiler, output))
                     if command == 'platform-pack':
-                        consumer = rest[1:3] == ['--consumer-llvm', engine]
-                        self.assertEqual(consumer, cross, rest)
+                        # The pack is the bundle's target's, whichever compiler builds it.
+                        self.assertEqual(rest[1:3], ['--target', target], rest)
                     version = compiler.read_bytes()[len(MAGIC):].rstrip(b'\0').decode('ascii')
                     self.assertEqual(version, '0.0.0-local')
                     self.assertEqual(json.loads(record_path.read_text())['version'], version)
@@ -79,7 +77,7 @@ class BuildRecordTest(unittest.TestCase):
                       patch.object(build, 'inventory_at', return_value={}),
                       patch.object(build.notices, 'collect', side_effect=collect)):
                     build.manifest(output, 'v0.0.0-local', 'off', None, linux_only=True,
-                                   target='aarch64-unknown-linux-gnu' if cross else build.HOST_TARGET,
+                                   target=target,
                                    builder=builder,
                                    docs_signing_key=output / 'signing-key' if signed_docs else None)
 

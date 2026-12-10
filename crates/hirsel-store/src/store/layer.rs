@@ -50,19 +50,6 @@ impl Store {
         }
     }
 
-    /// A read-only view with no local records underneath its signed package.
-    pub fn signed_package(pack: Arc<hpack::SignedFile>, scope: ContentHash) -> Self {
-        Self {
-            root: Default::default(),
-            own: None,
-            shipped: Some(Shipped::Signed(pack, scope)),
-            records: None,
-            image: false,
-            origin: hpack::LOCAL,
-            lock: None,
-        }
-    }
-
     /// Read the authenticated package before the build's writable cache.
     pub fn over_signed(mut self, pack: Arc<hpack::SignedFile>, scope: ContentHash) -> Self {
         self.shipped = Some(Shipped::Signed(pack, scope));
