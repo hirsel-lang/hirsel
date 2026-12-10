@@ -73,7 +73,7 @@ impl Wire for Launch {
         w.strings(&self.args);
         self.mode.put(w);
         w.option(&self.recording, |w, recording| w.bytes(&recording.id));
-        w.option(&self.assets, |w, assets| w.bytes(assets));
+        w.0.extend_from_slice(&self.generation);
         w.option(&self.place, |w, &(place, incarnation)| {
             w.u64(place);
             w.u64(incarnation);
@@ -99,7 +99,7 @@ impl Wire for Launch {
                     capture: None,
                 })
             })?,
-            assets: r.option(|r| r.bytes())?,
+            generation: r.fixed()?,
             place: r.option(|r| Ok((r.u64()?, r.u64()?)))?,
             seat: r.option(|r| Ok((Seat::get(r)?, r.string()?)))?,
             memory: r.option(|r| r.u64())?,

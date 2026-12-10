@@ -96,7 +96,7 @@ fn incident_retain_refuses_wrong_build_and_defers_admission() {
             id: id.to_vec(),
             capture: None,
         }),
-        assets: None,
+        generation: [0; 32],
         place: None,
         seat: None,
         memory: None,

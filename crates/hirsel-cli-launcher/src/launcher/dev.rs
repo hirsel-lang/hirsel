@@ -862,6 +862,7 @@ impl Packed {
         let digest = image.digest;
         self.images.insert(image);
         let command = HostCommand::Stage {
+            generation: [0; 32],
             revision,
             digest: digest.to_vec(),
             target,

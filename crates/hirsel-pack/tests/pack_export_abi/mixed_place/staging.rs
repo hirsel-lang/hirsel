@@ -159,6 +159,7 @@ impl Host {
         }
         bytes(&mut w, predecessor);
         w.extend_from_slice(&PAUSE_MS.to_le_bytes());
+        w.extend_from_slice(&[0; 32]); // No release tree.
         self.send(&w);
     }
 }

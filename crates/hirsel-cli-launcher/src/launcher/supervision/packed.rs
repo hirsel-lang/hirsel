@@ -8,7 +8,7 @@
 //! A candidate the head refuses is abandoned at once. A replacement whose grants
 //! differ from its head's is replaced cold: the head is stopped, and the new
 //! release starts under the child's identity once the head has ended.
-use super::super::pack_host::{Notice, Order, Stage, Start, Unstaged, WorkspaceSettings};
+use super::super::pack_host::{Notice, Order, Start, Unstaged, WorkspaceSettings};
 use super::super::ready::{READ, WRITE};
 use super::super::secret_rights::SecretDelivery;
 use super::super::store_open::ServingOpen;
@@ -299,6 +299,15 @@ impl PackHost {
 
     pub(super) fn holds(&self, child: &Child) -> bool {
         self.starting.contains_key(child) || self.serving.contains(child)
+    }
+
+    pub(super) fn replacement_generations(&self) -> impl Iterator<Item = [u8; 32]> {
+        self.relays
+            .iter()
+            .filter_map(|relay| relay.cold.as_ref())
+            .chain(self.cold.values())
+            .map(|launch| launch.generation)
+            .filter(|generation| *generation != [0; 32])
     }
 
     /// The relay the pack host answered for `child`: the oldest one asked.
@@ -753,52 +762,6 @@ impl ChildSupervisor {
             .ok()
     }
 
-    /// Order the step `command` names from the pack host: for Stage, the
-    /// registration of `image` on the child's Execution; for Published, its
-    /// publication. The command reaches the child when the host reports the step.
-    pub(in crate::launcher) fn relay_packed(
-        &mut self,
-        child: &Child,
-        command: &HostCommand,
-        image: Option<&Image>,
-    ) -> Result<(), String> {
-        let pack = self.pack_for_child(child).ok_or("the pack host was lost")?;
-        let (order, cold) = match image {
-            Some(image) => {
-                let packed = image
-                    .place()
-                    .ok_or("the staged release serves in a dedicated process")?;
-                let order = Order::Stage(Box::new(Stage {
-                    child: child.clone(),
-                    code: packed.code.clone(),
-                    root: packed.root,
-                    decoded_bytes: packed.decoded_bytes,
-                    module: packed.module.clone(),
-                    digest: image.digest,
-                    n_place: image.n_place,
-                }));
-                (
-                    order,
-                    pack.launches
-                        .get(child)
-                        .filter(|_| pack.config.dev_workdir.is_none())
-                        .map(|head| cold_launch(head, command, image)),
-                )
-            }
-            None => (Order::Publish(child.clone()), None),
-        };
-        let running = pack.running.as_mut().ok_or("the pack host was lost")?;
-        if let Err(error) = running.order(&order, vec![]) {
-            return Err(format!("the pack host was lost: {error}"));
-        }
-        pack.relays.push_back(Relay {
-            child: child.clone(),
-            command: command.clone(),
-            cold,
-        });
-        Ok(())
-    }
-
     /// The Place's head answered a staged candidate with `accepted`. A refused
     /// candidate is given up now rather than at the next Stage.
     pub(super) fn answer_packed(&mut self, child: &Child, accepted: bool) {
@@ -975,22 +938,8 @@ impl ChildSupervisor {
     }
 }
 
-/// The launch that replaces the Place `head` launched cold with the release of
-/// `image`, which the host session's Stage `command` named: the same child,
-/// Store and serving record, under the Stage's activation.
-// Hirsel gap: the Stage names no asset generation, so the replacement keeps the head's
-// tree (`launch.assets`) rather than NEW's.
-fn cold_launch(head: &Launch, command: &HostCommand, image: &Image) -> Launch {
-    let mut launch = head.clone();
-    launch.assembly = image.assembly.to_vec();
-    if let (Mode::Serving(_, serve), HostCommand::Stage { activation, .. }) =
-        (&mut launch.mode, command)
-    {
-        serve.activation = *activation;
-        serve.recipe = image.recipe;
-    }
-    launch
-}
+#[path = "packed_replacement.rs"]
+mod replacement;
 
 #[cfg(test)]
 #[path = "packed_memory_law.rs"]

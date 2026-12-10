@@ -850,8 +850,8 @@ change its class declaration. Changing an existing group binding requires a new
 group.
 
 A `Deploy` or `StackMember` (for `Root` or `Job` roles; not `Template`) may declare
-`assets: Some([Asset(from: "web/build", to: "web")])` to stage local static-asset
-directories before release admission. The host builds them into an immutable
+`assets: Some([Asset(from: "web/build", to: "web")])` to stage local directories of immutable release files, including
+lookup tables, templates and web content, before release admission. The host builds them into an immutable
 generation named by the manifest's SHA-256. Each start of that release receives the
 generation's tree as a directory descriptor. A read-only directory grant whose first
 component the generation holds opens only in that tree, so a path the generation does

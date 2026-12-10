@@ -39,10 +39,15 @@ def quiet():
 # An empty Room can release its process between these Starts.
 while True:
     tag, body, fds = order()
-    assert tag == 1 and len(fds) == 5 and child[:-12] in body
+    assert tag == 1 and child[:-12] in body
     if os.path.exists("replacement-stopped"):
+        assert len(fds) == 5
         break
     cold = os.path.exists("head-stopped")
+    assert len(fds) == 6
+    marker = os.open("web/release", os.O_RDONLY, dir_fd=fds[4])
+    assert os.read(marker, 16) == (b"new" if cold else b"old")
+    os.close(marker)
     if cold:
         assert struct.pack("<I", 32) + bytes([2] * 32) in body
     tell(struct.pack("<I", 1) + child)
@@ -262,7 +267,13 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
         work.clone(),
     );
 
-    rig.ask(launch(0, Mode::Serving(3, serve(0, None))));
+    let old = stage_assets(&mut rig, 11, &[("web/release", b"old")]);
+    let new = stage_assets(&mut rig, 12, &[("web/release", b"new")]);
+    let Request::Start(mut head) = launch(0, Mode::Serving(3, serve(0, None))) else {
+        unreachable!()
+    };
+    head.generation = old.as_slice().try_into().unwrap();
+    rig.ask(Request::Start(head));
     rig.until(|events| {
         events
             .iter()
@@ -273,6 +284,10 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
         "a packed Place ran as a process"
     );
     let stage = |image: u8| HostCommand::Stage {
+        generation: (if image == 2 { &new } else { &old })
+            .as_slice()
+            .try_into()
+            .unwrap(),
         revision: vec![7],
         digest: vec![image; 32],
         target: "t".into(),
@@ -374,6 +389,11 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
         refusal,
         Some(Refusal::Spawn("the pack host was lost".into()))
     );
+    assert_eq!(rig.ask(Request::CollectBegin), [Event::Fenced]);
+    assert!(matches!(
+        rig.ask(Request::Collect(Vec::new())).as_slice(),
+        [Event::Collected(_)]
+    ));
 }
 
 /// Stand-in pack host that mirrors `pack_host.rs`: checks that the third right and the last (the
@@ -687,7 +707,7 @@ fn a_packed_place_keeps_its_asset_generation_while_held() {
     let Request::Start(mut start) = launch(0, Mode::Serving(3, serve(0, None))) else {
         unreachable!("launch builds a Start")
     };
-    start.assets = Some(generation);
+    start.generation = generation.try_into().unwrap();
     rig.ask(Request::Start(start));
     let end = Instant::now() + Duration::from_secs(10);
     while !work.join("ordered").exists() {

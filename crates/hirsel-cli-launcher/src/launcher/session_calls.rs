@@ -181,10 +181,6 @@ pub enum PinResult {
     Live(Option<[u8; 32]>),
 }
 
-fn fixed<const N: usize>(r: &mut Reader<'_>) -> io::Result<[u8; N]> {
-    Ok(r.take(N)?.try_into().expect("exact width"))
-}
-
 impl Wire for CallScope {
     fn put(&self, w: &mut Writer) {
         w.bytes(self.class_name.as_bytes());
@@ -195,7 +191,7 @@ impl Wire for CallScope {
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         Ok(Self {
             class_name: r.string()?,
-            tag: fixed(r)?,
+            tag: r.fixed()?,
             fence: r.bytes()?,
             incarnation: r.u64()?,
         })
@@ -218,7 +214,7 @@ impl Wire for CallExecution {
             store: (r.u64()?, r.u64()?),
             generation: r.u64()?,
             activation: r.u64()?,
-            assembly: fixed(r)?,
+            assembly: r.fixed()?,
         })
     }
 }
@@ -237,7 +233,7 @@ impl Wire for OwnerStamp {
             class: CallScope::get(r)?,
             birth: r.string()?,
             slot: r.u32()?,
-            catalog: fixed(r)?,
+            catalog: r.fixed()?,
         })
     }
 }
@@ -257,7 +253,7 @@ impl Wire for ChildCall {
             ticket: HubTicket::get(r)?,
             stamp: OwnerStamp::get(r)?,
             target: CallExecution::get(r)?,
-            template: r.option(fixed)?,
+            template: r.option(Reader::fixed)?,
             row: r.u32()?,
             end_ns: r.u64()?,
             arg: {
@@ -287,7 +283,7 @@ impl Wire for PinResult {
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         Ok(match r.u32()? {
             0 => Self::No(r.u8()?),
-            1 => Self::Live(r.option(fixed)?),
+            1 => Self::Live(r.option(Reader::fixed)?),
             _ => return Err(malformed("pin result tag")),
         })
     }

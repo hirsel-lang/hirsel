@@ -328,7 +328,7 @@ fn collection_allows_only_the_adjacent_bind_and_joins_before_session_replacement
         args: vec!["app".into()],
         mode: Mode::Serving(1, serve(1, None)),
         recording: None,
-        assets: None,
+        generation: [0; 32],
         place: None,
         seat: None,
         memory: None,
@@ -642,7 +642,7 @@ fn a_dedicated_child_reads_its_tree_and_keeps_its_generation_while_held() {
     let Request::Start(mut start) = launch(0, Mode::Serving(3, serve(0, None))) else {
         unreachable!("launch builds a Start")
     };
-    start.assets = Some(digest);
+    start.generation = digest.try_into().unwrap();
     rig.ask(Request::Start(start));
     let read = work.join("asset-read");
     let end = Instant::now() + Duration::from_secs(10);
@@ -681,7 +681,7 @@ fn a_preparing_child_takes_no_tree() {
     let Request::Start(mut start) = launch(0, prepare) else {
         unreachable!("launch builds a Start")
     };
-    start.assets = Some(digest);
+    start.generation = digest.try_into().unwrap();
     rig.ask(Request::Start(start));
     let preparing = role(Role::Prepare(attempt(2)));
     rig.until(|e| ended(e, &preparing));
@@ -702,7 +702,7 @@ fn a_start_waiting_on_its_journal_decision_keeps_its_generation() {
     let Request::Start(mut start) = launch(0, Mode::Serving(3, serve(0, None))) else {
         unreachable!("launch builds a Start")
     };
-    start.assets = Some(digest);
+    start.generation = digest.try_into().unwrap();
     let program = super::supervision::ChildProgram::StoreControl;
     rig.launcher.journal.queue_for_law(start, program);
 

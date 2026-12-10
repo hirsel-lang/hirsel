@@ -323,7 +323,7 @@ fn children_inherit_only_their_allowlist() {
             },
         ),
         recording: None,
-        assets: None,
+        generation: [0; 32],
         place: None,
         seat: None,
         memory: None,

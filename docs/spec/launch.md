@@ -3664,8 +3664,9 @@ host's memory (the smaller of `MemTotal` and the cgroup's `memory.max`), in whol
 and never under 4 GiB. A development pack host keeps 4 GiB. The limit counts private
 writable memory whether or not it is resident, and a Store-backed Place holds about
 16 MiB of it beyond its heap. Every other helper keeps the 4 GiB default.
-A replacement stages in its head's execution only when its launch plan names the
-grants that execution was opened with, because the grant table is fixed when an
+A template and its launch name the release tree by its 32-byte generation digest.
+An all-zero digest selects no tree. A replacement stages in its head's execution only when it selects the same immutable
+release tree and its launch plan names the grants that execution was opened with, because the grant table is fixed when an
 execution opens. The pool refuses any other replacement at Stage, and the launcher
 replaces that Place cold: it stops the head and, after the head's end, starts the new
 release under the same child. A candidate the head refuses is given up at once, which
@@ -3831,7 +3832,7 @@ read it from the same serving record. Fleet's claim protocol is specified in
      and answers `CollectFailed`, never `Collected`; the launcher writes the error to its
      standard error, and the host's next interval starts a fresh collection.
 
-  The same collection removes staged static-asset generations: each `deploy.assets` staging
+  The same collection removes generations of immutable release files: each `deploy.assets` staging
   ([hcfg](hcfg.md)) is an immutable generation `STATE/assets/generations/<digest>`, copied
   from content-addressed blobs in `STATE/assets/blobs`. `Collect(roots)` names the generation each root release was staged with:
   the group's current release and, while a deploy is Preparing, ColdInstalling, Pending or

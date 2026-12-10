@@ -357,7 +357,7 @@ fn switch(install: &Path, work: &Path) {
             args: vec!["--origin".into(), "http://127.0.0.1:1".into()],
             mode: Mode::Serving(1, serve),
             recording: None,
-            assets: None,
+            generation: [0; 32],
             place: None,
             seat: None,
             memory: None,
@@ -434,6 +434,7 @@ fn switch(install: &Path, work: &Path) {
             let mut predecessor = ready.read[20..52].to_vec();
             let stage = |child: &Child, release: &Release| {
                 Order::Stage(Box::new(Stage {
+                    generation: [0; 32],
                     child: child.clone(),
                     code: release.code.clone(),
                     root: release.root,
@@ -443,6 +444,16 @@ fn switch(install: &Path, work: &Path) {
                     n_place: N_PLACE,
                 }))
             };
+
+            let Order::Stage(mut changed) = stage(&child, &next) else {
+                unreachable!()
+            };
+            changed.generation = [1; 32];
+            order(&mut host, runtime, Order::Stage(changed), &[]);
+            assert_eq!(
+                notice(&mut launcher),
+                Notice::Unstaged(child.clone(), Unstaged::Grants)
+            );
 
             let route = status_route(&mut ingress);
             let capacity = |child: &Child| {
@@ -509,6 +520,7 @@ fn switch(install: &Path, work: &Path) {
             for (switch, (release, draining)) in [(&next, 1), (&later, 3)].into_iter().enumerate() {
                 let activation = ready.version + switch as u64;
                 let request = |predecessor| HostCommand::Stage {
+                    generation: [0; 32],
                     revision: release.revision.to_vec(),
                     digest: release.digest.to_vec(),
                     target: release.target.clone(),
@@ -605,6 +617,7 @@ fn switch(install: &Path, work: &Path) {
             send(
                 &mut other_head,
                 HostCommand::Stage {
+                    generation: [0; 32],
                     revision: later.revision.to_vec(),
                     digest: later.digest.to_vec(),
                     target: later.target.clone(),

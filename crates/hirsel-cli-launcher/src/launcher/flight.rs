@@ -203,7 +203,7 @@ mod laws {
             args: vec!["app-option".into(), format!("{ARGUMENT}=15,20")],
             mode: Mode::Serving(1, serve_fixture(0, None)),
             recording: None,
-            assets: None,
+            generation: [0; 32],
             place: None,
             seat: None,
             memory: None,

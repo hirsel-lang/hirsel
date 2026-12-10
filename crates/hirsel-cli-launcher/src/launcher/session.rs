@@ -54,8 +54,8 @@ pub struct Launch {
     pub recording: Option<Recording>,
     /// The asset generation (`STATE/assets/generations/<digest>`) whose tree the launcher
     /// opens and hands the child, so its read-only grants open there before the group directory;
-    /// `None` hands no tree.
-    pub assets: Option<Vec<u8>>,
+    /// an all-zero digest hands no tree.
+    pub generation: [u8; 32],
     /// The Fleet Place and its seat incarnation; `None` for a group with no Fleet seat.
     pub place: Option<(u64, u64)>,
     /// The Bucket the launch's Store opens on.
@@ -114,6 +114,7 @@ pub enum HostCommand {
     Backup(Vec<u8>),
     /// Stage the registration the host leased on the resident Execution.
     Stage {
+        generation: [u8; 32],
         revision: Vec<u8>,
         digest: Vec<u8>,
         target: String,
@@ -485,7 +486,7 @@ pub enum Event {
     RestoreResult(u64, Vec<u8>),
     SeatStoreDeleted(u64, u64, Vec<u8>),
     AssetsNeed(Attempt, Vec<Vec<u8>>, bool),
-    /// The staged asset generation's digest: `Launch.assets` names it.
+    /// The staged asset generation's digest: `Launch.generation` names it.
     AssetsStaged(Attempt, Vec<u8>),
     AssetsFailed(Attempt, String),
     CapturePart(Attempt, u64, Vec<u8>, bool),
@@ -558,6 +559,9 @@ impl<'a> Reader<'a> {
         let out = &self.bytes[self.at..end];
         self.at = end;
         Ok(out)
+    }
+    pub fn fixed<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        Ok(self.take(N)?.try_into().expect("exact width"))
     }
     pub fn u8(&mut self) -> io::Result<u8> {
         Ok(self.take(1)?[0])

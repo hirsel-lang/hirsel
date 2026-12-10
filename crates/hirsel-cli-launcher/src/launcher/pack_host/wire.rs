@@ -54,6 +54,7 @@ impl Wire for Order {
                 w.bytes(text(&stage.module));
                 w.bytes(&stage.digest);
                 w.u64(stage.n_place);
+                w.0.extend_from_slice(&stage.generation);
             }
             Self::Publish(child) => {
                 w.u32(5);
@@ -110,6 +111,7 @@ impl Wire for Order {
                 module: path(r)?,
                 digest: hash(r)?,
                 n_place: r.u64()?,
+                generation: r.fixed()?,
             })),
             5 => Self::Publish(Child::get(r)?),
             6 => Self::Abandon(Child::get(r)?),

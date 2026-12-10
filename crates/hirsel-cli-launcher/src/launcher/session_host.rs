@@ -269,6 +269,7 @@ impl Wire for HostCommand {
                 w.bytes(a);
             }
             Self::Stage {
+                generation,
                 revision,
                 digest,
                 target,
@@ -286,6 +287,7 @@ impl Wire for HostCommand {
                 w.u64(*activation);
                 w.bytes(predecessor);
                 w.u64(*max_pause_ms);
+                w.0.extend_from_slice(generation);
             }
             Self::Published => w.u32(7),
             Self::Snapshot => w.u32(8),
@@ -455,6 +457,7 @@ impl Wire for HostCommand {
                 activation: r.u64()?,
                 predecessor: r.bytes()?,
                 max_pause_ms: r.u64()?,
+                generation: r.fixed()?,
             },
             7 => Self::Published,
             8 => Self::Snapshot,

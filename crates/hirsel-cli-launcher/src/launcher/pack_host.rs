@@ -193,6 +193,7 @@ pub(super) struct Start {
 /// One replacement: the Place it replaces, and where the launcher keeps the
 /// admitted release and its assembled Place module.
 pub(super) struct Stage {
+    pub(super) generation: [u8; 32],
     pub(super) child: Child,
     pub(super) code: PathBuf,
     pub(super) root: hirsel_core_ir::release_recipe::ObjectRef,
@@ -331,6 +332,7 @@ fn program_arguments(launch: &Launch, activation: u64) -> Vec<Vec<u8>> {
 /// What this thread holds for a live Place until its end has been seen.
 /// Each registration pins its own image.
 struct Held {
+    generation: [u8; 32],
     /// The candidate the last Stage order registered, until it is published.
     staged: Option<StagedPlace>,
     /// The root generation's table, until its Runner retires it.
@@ -639,6 +641,7 @@ impl Host<'_> {
                 static NEXT_TAIL_SOURCE: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(1);
                 let held = Held {
+                    generation: start.launch.generation,
                     staged: None,
                     root,
                     published: Vec::new(),
@@ -655,10 +658,6 @@ impl Host<'_> {
         Ok(())
     }
 
-    // Hirsel gap: a Stage names no asset generation, so a staged release keeps the tree its
-    // head was started with, whether it serves hot here or the launcher replaces the Place
-    // cold (`cold_launch` copies the head's launch); a new generation reaches a packed Place
-    // only through a Start that names it.
     fn stage(&mut self, runtime: &mut ContainedWorker, stage: &Stage) -> Result<(), Unstaged> {
         let failed = |error: Error| Unstaged::Failed(error.to_string());
         if !self.places.contains_key(&stage.child) {
@@ -674,7 +673,7 @@ impl Host<'_> {
             )
             .map_err(failed)?;
         let held = self.places.get_mut(&stage.child).expect("checked above");
-        if !same_grants(&held.plan, &plan) {
+        if held.generation != stage.generation || !same_grants(&held.plan, &plan) {
             return Err(Unstaged::Grants);
         }
         Self::abandon(runtime, held).map_err(failed)?;

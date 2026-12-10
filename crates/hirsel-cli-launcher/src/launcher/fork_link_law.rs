@@ -71,7 +71,7 @@ fn fork_dispatch_unsupported_before_any_offer() {
         args: vec!["app".into()],
         mode: Mode::Serving(1, serve(1, None)),
         recording: None,
-        assets: None,
+        generation: [0; 32],
         place: None,
         seat: None,
         memory: None,

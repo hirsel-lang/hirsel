@@ -123,7 +123,11 @@ impl ChildSupervisor {
         for child in gone {
             self.linked.remove(&child);
         }
-        self.linked.values().copied().collect()
+        self.linked
+            .values()
+            .copied()
+            .chain(self.packs().flat_map(|pack| pack.replacement_generations()))
+            .collect()
     }
 
     pub(in crate::launcher) fn check_start(
@@ -335,17 +339,15 @@ impl ChildSupervisor {
                 // The child is handed its own generation's tree, which its read-only Dir
                 // grants open in first. A describing or previewing child binds no grant, and
                 // a preparing child serves nothing, so none of them takes a tree.
-                let assets = match (&launch.mode, &launch.assets) {
-                    (Mode::Describe(_) | Mode::Preview(..) | Mode::Prepare(..), _) | (_, None) => {
-                        None
-                    }
-                    (_, Some(digest)) => {
+                let assets = match &launch.mode {
+                    Mode::Describe(_) | Mode::Preview(..) | Mode::Prepare(..) => None,
+                    _ if launch.generation == [0; 32] => None,
+                    _ => {
                         let state = self.scratch.parent().expect("host state contains scratch");
-                        match crate::launcher::assets::open_tree(state, digest) {
+                        match crate::launcher::assets::open_tree(state, &launch.generation) {
                             Ok(tree) => {
                                 // A collection keeps the generation while this child is held.
-                                let generation = digest[..].try_into().expect("a SHA-256 digest");
-                                self.linked.insert(launch.child(), generation);
+                                self.linked.insert(launch.child(), launch.generation);
                                 Some(tree)
                             }
                             Err(why) => return Some(Err(io::Error::other(why))),

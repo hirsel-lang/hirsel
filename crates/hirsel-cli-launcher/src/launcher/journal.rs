@@ -286,7 +286,8 @@ impl Journal {
         let in_flight = self.in_flight.values().map(|offer| &offer.launch);
         waiting
             .chain(in_flight)
-            .filter_map(|launch| launch.assets.as_deref()?.try_into().ok())
+            .map(|launch| launch.generation)
+            .filter(|generation| *generation != [0; 32])
     }
 
     /// Queue `launch` as an offer waiting on its journal decision, without a helper: a law
