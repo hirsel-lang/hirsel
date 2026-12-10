@@ -115,10 +115,10 @@ ROWS = (
       (MANIFEST, 'PAGE_LIMIT + 16'), (MANIFEST, 'PACK_INDEX_LIMIT + 32'),
       (MANIFEST, 'BLOB_LIMIT + 16'),
       ('core/programs/store/store-tiered-fold.hirsel', 'CUT_PIN_BYTES')]),
-    (SPEC, 'a pack object smaller than {} and a frame larger than {}. Every bucket GET is at '
-           'least {} bytes or the whole object, and at most {} bytes',
-     [('core/programs/store/store-tiered-ranges.hirsel', name)
-      for name in ('TIERED_GET_MIN', 'TIERED_GET_MAX', 'TIERED_GET_MIN', 'TIERED_GET_MAX')]),
+    (SPEC, 'for `T = get_min = {}`', [('core/programs/store/store-tiered-ranges.hirsel', 'TIERED_GET_MIN')]),
+    (SPEC, 'one warm GET ({} bytes)', [('core/programs/store/store-tiered-ranges.hirsel', 'TIERED_WARM_GET_MAX')]),
+    (SPEC, 'when the gap is at most {} bytes and the combined span is at most {} bytes',
+     [('core/programs/store/store-tiered-ranges.hirsel', name) for name in ('GET_MERGE_GAP', 'GET_MERGE_SPAN')]),
 
 )
 
