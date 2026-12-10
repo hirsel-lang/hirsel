@@ -235,6 +235,7 @@ impl<'a> Supervisor<'a> {
             && let Packing::Refused(HostReply::Current(current, read)) = &opened
             && let Ok(found) = CurrentStore::read(read)
             && store.is_none_or(|store| store == found.id)
+            && (expected == UNREPORTED || found.binding == expected)
         {
             let (current, id) = (*current, found.id);
             let host = self.launch_image(image)?;
@@ -245,7 +246,7 @@ impl<'a> Supervisor<'a> {
                 check(Some(current), Some(id)),
                 stopped,
             )?;
-            // A Store bound to another release keeps its first answer: dev installs over it.
+            // Keep the first refusal if the probe cannot prove the binding it opened.
             if !matches!(reopened, Packing::Refused(_)) {
                 opened = reopened;
             }
