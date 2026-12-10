@@ -11,7 +11,7 @@ pub(super) fn valid_fork_refusal(tag: u8, body: &[u8]) -> bool {
         FULL => valid_full(body),
         15 => matches!(body, [0..=5]),
         // 20 = CutMismatch, 21 = CutExpired, 22 = Full(CutBudget) (G-124 §1.5).
-        2..=6 | 10 | 13 | 14 | 16..=22 => body.is_empty(),
+        2..=6 | 10 | 13 | 14 | 16..=24 => body.is_empty(),
         _ => false,
     }
 }
@@ -121,7 +121,7 @@ pub fn check_management_reply_shapes() -> std::io::Result<()> {
         (UPGRADE, full(12, 0), true),
         (UPGRADE, full(12, 0)[..9].to_vec(), false),
         // G-124 §1.3–§1.5: `ENSURE_FROM` OK appends 101 B CutId; `RESOLVE_CUT` (tag 7)
-        // OK carries 101 B CutId; fork refusals admit 20, 21 and 22 with empty body.
+        // OK carries 101 B CutId. Fork refusals 20 through 24 have an empty body.
         (ENSURE_FROM, fork_ok(&[0x42; CUT_ID_BYTES]), true),
         (ENSURE_FROM, fork_ok(&[]), false),
         (ENSURE_FROM, fork_ok(&[0x42; CUT_ID_BYTES - 1]), false),
@@ -133,12 +133,18 @@ pub fn check_management_reply_shapes() -> std::io::Result<()> {
         (RESOLVE_CUT, vec![21], true),
         (RESOLVE_CUT, vec![22], true),
         (RESOLVE_CUT, vec![22, 0], false),
-        (RESOLVE_CUT, vec![23], false),
+        (RESOLVE_CUT, vec![23], true),
+        (RESOLVE_CUT, vec![24], true),
+        (RESOLVE_CUT, vec![24, 0], false),
+        (RESOLVE_CUT, vec![25], false),
         (ENSURE_FROM, vec![20], true),
         (ENSURE_FROM, vec![21], true),
         (ENSURE_FROM, vec![22], true),
         (ENSURE_FROM, vec![22, 0], false),
-        (ENSURE_FROM, vec![23], false),
+        (ENSURE_FROM, vec![23], true),
+        (ENSURE_FROM, vec![24], true),
+        (ENSURE_FROM, vec![24, 0], false),
+        (ENSURE_FROM, vec![25], false),
     ] {
         let (mut client, mut registry) = UnixStream::pair()?;
         registry.write_all(&(payload.len() as u64).to_le_bytes())?;

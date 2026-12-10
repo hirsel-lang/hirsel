@@ -59,11 +59,11 @@ READ_RESULT_FP = crc64(
 # definition (its path, 0 type arguments, opcode 0 record, the field count, then per field
 # opcode 0, its name and its type), then the root List (14) of definition reference 19, 0.
 U32, U64, BYTES = b'\x05', b'\x06', b'\x0e\x03'
+GENERATION = b'\x10\x12' + u32(32) + b'\x03' * 32
 EXPORT_STAMP = (('attempt', BYTES), ('store_hi', U64), ('store_lo', U64), ('opened', U64), ('branch', U32), ('head', U64),
-                ('next_table', U32), ('activation', U64), ('binding', BYTES), ('recipe', BYTES), ('terminal', U64), ('end', U64))
+                ('next_table', U32), ('activation', U64), ('binding', BYTES), ('generation', GENERATION), ('recipe', BYTES), ('terminal', U64), ('end', U64))
 STAMPS_ARGS_FP = crc64(b'\x03' + u32(1) + blob(b'store.store.ExportStamp') + u32(0) + b'\x00' + u32(len(EXPORT_STAMP))
                        + b''.join(b'\x00' + blob(name.encode()) + t for name, t in EXPORT_STAMP) + b'\x0e\x13' + u32(0))
-
 # Recovery tag 0 (Recovered) of Option[Recovery]: transact_recovered entries' Want choice.
 RECOVERED = 0
 

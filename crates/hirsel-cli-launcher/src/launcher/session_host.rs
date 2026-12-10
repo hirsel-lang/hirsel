@@ -248,7 +248,7 @@ impl Wire for HostCommand {
                 w.bytes(digest);
                 w.bytes(fates);
             }
-            Self::Cutover(a, digest, pause, retry, horizon, recipe) => {
+            Self::Cutover(a, digest, pause, retry, horizon, recipe, generation) => {
                 w.u32(2);
                 w.bytes(a);
                 w.bytes(digest);
@@ -256,6 +256,7 @@ impl Wire for HostCommand {
                 w.bool(*retry);
                 put_horizon(w, horizon);
                 put_recipe(w, recipe);
+                w.0.extend_from_slice(generation);
             }
             Self::Abort(a, previous) => {
                 w.u32(3);
@@ -445,6 +446,7 @@ impl Wire for HostCommand {
                 r.bool()?,
                 get_horizon(r)?,
                 get_recipe(r)?,
+                r.fixed()?,
             ),
             3 => Self::Abort(r.bytes()?, r.option(Reader::bytes)?),
             4 => Self::StoreAccepted,

@@ -585,6 +585,7 @@ fn recovery_evidence_escapes_group_name_leaf() {
             main_at_ms: 1000,
             activation: 1,
             release_binding: "00".repeat(32),
+            generation: "00".repeat(32),
             attempt: "11".repeat(16),
             assembly: None,
             bucket: None,

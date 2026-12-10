@@ -44,7 +44,7 @@ pub(super) fn evidence(p: &Recovery, group: &str) -> Value {
     json!({"destination":destination,"child":format!("{:016x}{:016x}",p.child.hi,p.child.lo),"parent":format!("{:016x}{:016x}",p.parent.hi,p.parent.lo),
         "boundary":p.boundary,"branch":p.branch.to_string(),"version":p.cut.to_string(),"at_ms":p.at_ms.to_string(),
         "main_version":p.main_version.to_string(),"main_at_ms":p.main_at_ms.to_string(),"activation":p.activation.to_string(),
-        "release_binding":p.release_binding,"attempt":p.attempt,"assembly":p.assembly.as_ref().map(|a|hex::encode(a)),
+        "release_binding":p.release_binding,"generation":p.generation,"attempt":p.attempt,"assembly":p.assembly.as_ref().map(|a|hex::encode(a)),
         "code":p.code.as_ref().map(|c|json!({"recipe":hex::encode(&c.recipe),"profile":c.profile}))})
 }
 // The receipt's recovery facts, and the Directory it restored into when it names one; a Bucket
@@ -131,6 +131,13 @@ fn read(
         }
         Ok(directory.to_owned())
     };
+    let generation = field("generation")?;
+    if !hex::decode(generation).is_some_and(|bytes| bytes.len() == 32) {
+        return Err(Failure::input(
+            "receipt",
+            "expected a 32-byte generation digest",
+        ));
+    }
     let recovery = Recovery {
         parent,
         child,
@@ -142,6 +149,7 @@ fn read(
         main_at_ms: counter("main_at_ms")?,
         activation,
         release_binding: field("release_binding")?.to_owned(),
+        generation: generation.to_owned(),
         attempt: attempt.to_owned(),
         assembly,
         bucket: None,

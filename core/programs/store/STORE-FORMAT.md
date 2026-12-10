@@ -48,11 +48,11 @@ All integers are little-endian unless marked BE. "str" means a u16 length follow
 | 0x0040 | CLAIM | CLAIM entry after LINK | 1 | 24 |
 | 0x0070 | FENCE | MANIFEST | 1 | 4 |
 | 0x0071 | RESTORE_ORIGIN | Restored MANIFEST | 1 | §15.3 |
-| 0x0072 | HORIZON | MANIFEST of a Place with a window | 1 | 11,417 (STORE-SPEC §12.6) |
-| 0x0073 | BASES | Base-index chunk, role 18 | 1 | 5,505,032 |
+| 0x0072 | HORIZON | MANIFEST of a Place with a window | 1 | 11,978 (STORE-SPEC §12.6) |
+| 0x0073 | BASES | Base-index chunk, role 18 | 1 | 6,586,376 |
 | 0x0074 | RETIRED | Retirement receipt, role 19 | 1 | 6,144 minus the HEADER and frame envelope |
 | 0x0075 | BASE_SIG | Signed Place base MANIFEST (§15.3) | 1 | 1,024 |
-| 0x0080 | Export stamp | EXPORT | 1 | 164 |
+| 0x0080 | Export stamp | EXPORT | 1 | 200 |
 | 0x0081 | Preparation metadata | PREPARED | 1 | 1,048,832 (AP1b) |
 | 0x0082 | Catalog delta | PREPARED | 1 | 2,097,480 |
 | 0x0083 | Inventory | PREPARED | 1 | 20 |

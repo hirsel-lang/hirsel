@@ -531,7 +531,12 @@ impl Host<'_> {
             .with_store_id(serve.store_id)
             .with_witness(serve.witness)
             .with_move_envelope(serve.move_envelope.clone())
-            .with_retention(start.launch.mode.retention_delivery())
+            .with_retention(
+                start
+                    .launch
+                    .mode
+                    .retention_delivery(&start.launch.generation),
+            )
             .with_hub_binding_bytes(serve.hub_bindings.clone())
             .with_classes(
                 serve

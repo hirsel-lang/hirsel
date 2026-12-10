@@ -108,6 +108,7 @@ pub enum HostCommand {
         bool,
         Vec<SignedHorizonPolicy>,
         Option<[u8; 32]>,
+        [u8; 32],
     ),
     Abort(Vec<u8>, Option<Vec<u8>>),
     StoreAccepted,

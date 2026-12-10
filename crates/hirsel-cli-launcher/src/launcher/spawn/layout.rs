@@ -77,12 +77,13 @@ impl Destination for RawFd {
 pub(super) fn launch_files(
     command: &mut Command,
     slots: &mut Vec<(OwnedFd, Application)>,
-    mode: &crate::launcher::session::Mode,
+    launch: &crate::launcher::session::Launch,
 ) -> io::Result<()> {
+    let mode = &launch.mode;
     designate_file(
         command,
         slots,
-        &mode.retention_delivery(),
+        &mode.retention_delivery(&launch.generation),
         Application::Retention,
         hirsel_core_ids::launch::RETENTION_ENV,
     )?;

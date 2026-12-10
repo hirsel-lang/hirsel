@@ -186,7 +186,6 @@ print("connected prepare endpoint")
             hirsel_host_tools::compiler_executable().unwrap().display()
         )]
     );
-
     use super::session::{HorizonPolicy, SignedHorizonPolicy};
     let horizon = [9, 0]
         .into_iter()
@@ -223,6 +222,7 @@ print("connected prepare endpoint")
         want.extend(1u32.to_le_bytes());
         want.extend(32u32.to_le_bytes());
         want.extend([recipe; 32]);
+        want.extend([0; 32]);
         want
     };
     assert!(!work.join("retention-install").exists());
@@ -246,7 +246,6 @@ print("connected prepare endpoint")
         fs::read(work.join("retention-install")).unwrap(),
         delivery(4)
     );
-
     let mut selected = serve(5, None);
     let bindings = b"installed Hub descriptor";
     selected.hub_bindings = bindings.to_vec();
@@ -418,6 +417,7 @@ fn launch_place_and_seat_carrier_invariants() {
                 horizon: Vec::new(),
                 recipe: None,
                 opening_recipe: None,
+                opening_generation: [0; 32],
             },
         )
     };
@@ -867,6 +867,7 @@ with open("control-ok", "w") as f:
                 horizon: Vec::new(),
                 recipe: None,
                 opening_recipe: None,
+                opening_generation: [0; 32],
             },
         ),
         recording: None,

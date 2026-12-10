@@ -87,13 +87,15 @@ pub(super) fn put_recipe(w: &mut Writer, recipe: &Option<[u8; 32]>) {
 pub(in crate::launcher) fn retention_delivery(
     horizon: &[SignedHorizonPolicy],
     recipe: &Option<[u8; 32]>,
+    generation: &[u8; 32],
 ) -> Vec<u8> {
-    if horizon.is_empty() {
+    if horizon.is_empty() && recipe.is_none() && *generation == [0; 32] {
         return Vec::new();
     }
     let mut out = Writer(Vec::new());
     put_horizon(&mut out, horizon);
     put_recipe(&mut out, recipe);
+    out.0.extend_from_slice(generation);
     out.0
 }
 
@@ -300,6 +302,7 @@ pub struct StoreControl {
     pub horizon: Vec<SignedHorizonPolicy>,
     pub recipe: Option<[u8; 32]>,
     pub(crate) opening_recipe: Option<[u8; 32]>,
+    pub(crate) opening_generation: [u8; 32],
 }
 
 impl Wire for StoreControl {
@@ -315,6 +318,7 @@ impl Wire for StoreControl {
         put_horizon(w, &self.horizon);
         put_recipe(w, &self.recipe);
         put_recipe(w, &self.opening_recipe);
+        w.0.extend_from_slice(&self.opening_generation);
     }
 
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
@@ -332,6 +336,7 @@ impl Wire for StoreControl {
             horizon: get_horizon(r)?,
             recipe: get_recipe(r)?,
             opening_recipe: get_recipe(r)?,
+            opening_generation: r.fixed()?,
         })
     }
 }
@@ -367,16 +372,19 @@ impl Mode {
         }
     }
 
-    pub(in crate::launcher) fn retention_delivery(&self) -> Vec<u8> {
+    pub(in crate::launcher) fn retention_delivery(&self, generation: &[u8; 32]) -> Vec<u8> {
         match self {
-            Self::Serving(_, serve) => retention_delivery(&serve.horizon, &serve.recipe),
+            Self::Serving(_, serve) => {
+                retention_delivery(&serve.horizon, &serve.recipe, generation)
+            }
             Self::Install(
                 _,
                 InstallKind::Class {
                     horizon, recipe, ..
                 },
                 _,
-            ) => retention_delivery(horizon, recipe),
+            ) => retention_delivery(horizon, recipe, generation),
+            Self::Install(..) => retention_delivery(&[], &None, generation),
             _ => Vec::new(),
         }
     }

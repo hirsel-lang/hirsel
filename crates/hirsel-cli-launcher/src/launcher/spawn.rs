@@ -511,7 +511,7 @@ pub(super) fn spawn_child(
         command.arg(format!("--hirsel-caller={}", launch.group.name));
     }
     move_envelope(&mut command, launch.mode.move_envelope());
-    layout::launch_files(&mut command, &mut slots, &launch.mode)?;
+    layout::launch_files(&mut command, &mut slots, launch)?;
     // Every child that binds the program's grants (install, prepare and serving; launch.md
     // "Child modes") gets its own `places` stream, relayed alike (RUNNER-SPEC §14.5). None
     // of these modes has an inherited slot, so the stream takes the first. Describe and

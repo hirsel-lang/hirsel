@@ -15,11 +15,11 @@ pub const RETIRED_OBJECT_LIMIT: u64 = 6144
 
 pub const RETIRED_PAYLOAD_LIMIT: u64 = RETIRED_OBJECT_LIMIT - 72 - 16
 
-pub const HORIZON_PAYLOAD_LIMIT: u64 = 11417
+pub const HORIZON_PAYLOAD_LIMIT: u64 = 11978
 
 pub const HORIZON_FRAME: u64 = 16 + HORIZON_PAYLOAD_LIMIT
 
-pub const BASES_PAYLOAD_LIMIT: u64 = 5505032
+pub const BASES_PAYLOAD_LIMIT: u64 = 6586376
 
 pub const HORIZON_TAIL_ROWS: u64 = 16
 
@@ -31,27 +31,37 @@ pub const HORIZON_RESIDUALS: u64 = 8
 
 pub const HORIZON_SCOPE_BYTES: u64 = 254
 
+const HORIZON_CODE_GENERATION: u64 = 256
+
+const BASES_CODE_GENERATION: u32 = 2147483648
+
 pub const HORIZON_SWEEPS: u64 = 4
 
 pub const BASE_ROW_BYTES: u64 = 96
 
-pub const ACTIVATION_CODE_BYTES: u64 = 72
+pub const ACTIVATION_CODE_BYTES: u64 = 105
+
+const LEGACY_ACTIVATION_CODE_BYTES: u64 = 72
 
 pub const DAY_MS: u64 = 86400000
 
-// `activation u64 ‖ identity [32] ‖ recipe [32]` (§12.6 "Activation code").
+// `activation u64 ‖ identity [32] ‖ present u8 ‖ generation [32] ‖ recipe [32]` (§12.6 "Activation code").
 pub type ActivationCode: shareable + send {
     activation: u64,
     identity: Inline[u8, 32],
+    generation: Option[Inline[u8, 32]],
     recipe: Inline[u8, 32]
 }
 
 pub fn activation_code_zero() -> ActivationCode {
-    ActivationCode(activation: 0, identity: [0; 32], recipe: [0; 32])
+    ActivationCode(activation: 0, identity: [0; 32], generation: Some([0; 32]), recipe: [0; 32])
 }
 
 pub fn same_activation_code(a: ActivationCode, b: ActivationCode) -> bool {
-    a.activation == b.activation && a.identity == b.identity && a.recipe == b.recipe
+    a.activation == b.activation
+        && a.identity == b.identity
+        && a.generation == b.generation
+        && a.recipe == b.recipe
 }
 
 // One base-index row: the base's CHECKPOINT entry and MANIFEST, its time, main's
@@ -143,6 +153,19 @@ pub fn put_activation_code(mut body: Bytes, code: ActivationCode) {
     for i in 0u64 .. 32 {
         list.push(mut body, code.identity[i])
     }
+    let generation = match code.generation {
+        Some(selected) => {
+            list.push(mut body, 1u8)
+            selected
+        },
+        None => {
+            list.push(mut body, 0u8)
+            [0u8; 32]
+        },
+    }
+    for byte in generation {
+        list.push(mut body, byte)
+    }
     for i in 0u64 .. 32 {
         list.push(mut body, code.recipe[i])
     }
@@ -163,14 +186,32 @@ pub fn put_base_row(mut body: Bytes, row: BaseRow) {
     list.put_word_le(mut body, row.activation)
 }
 
-pub fn read_activation_code(p: Bytes, at: u64) -> ActivationCode {
+fn read_activation_code(p: Bytes, at: u64, width: u64) -> Option[ActivationCode] {
     let mut identity: Inline[u8, 32] = [0; 32]
+    let mut generation: Inline[u8, 32] = [0; 32]
     let mut recipe: Inline[u8, 32] = [0; 32]
     for i in 0u64 .. 32 {
         identity[i] = p[at + 8 + i]
-        recipe[i] = p[at + 40 + i]
+        recipe[i] = p[at + width - 32 + i]
     }
-    ActivationCode(activation: format.read_le(p, at, 8), identity, recipe)
+    let activation = format.read_le(p, at, 8)
+    let selected = if width == LEGACY_ACTIVATION_CODE_BYTES {
+        if activation == 0 {
+            Some(generation)
+        } else {
+            None
+        }
+    } else {
+        for i in 0u64 .. 32 {
+            generation[i] = p[at + 41 + i]
+        }
+        match p[at + 40] {
+            0u8 if generation == [0u8; 32] => None,
+            1u8 => Some(generation),
+            _ => return None,
+        }
+    }
+    Some(ActivationCode(activation, identity, generation: selected, recipe))
 }
 
 pub fn read_base_row(p: Bytes, at: u64) -> BaseRow {
@@ -207,7 +248,7 @@ pub fn horizon_payload(r: HorizonRecord) -> Result[Bytes, types.Failure] {
     let mut body: Bytes = list.new()
     types.capacity(list.try_reserve(mut body, horizon_payload_bytes(r)))?
     list.append(mut body, r.fleet)
-    let scope_len: u16 = int.truncate(list.len(r.scope))
+    let scope_len: u16 = int.truncate(HORIZON_CODE_GENERATION + list.len(r.scope))
     list.put_word_le(mut body, scope_len)
     list.append(mut body, r.scope)
     list.put_word_le(mut body, r.revision)
@@ -302,8 +343,13 @@ pub fn decode_horizon_record(
     horizon_need(path, 0, size, 34)?
     let mut fleet: Bytes = list.with_capacity(32)
     list.append(mut fleet, list.slice(p, 0, 32))
-    let scope_len = format.read_le(p, 32, 2)
-    if scope_len > HORIZON_SCOPE_BYTES {
+    let scope_wire = format.read_le(p, 32, 2)
+    let (scope_len, code_width) = if scope_wire <= HORIZON_SCOPE_BYTES {
+        (scope_wire, LEGACY_ACTIVATION_CODE_BYTES)
+    } else if scope_wire >= HORIZON_CODE_GENERATION
+        && scope_wire <= HORIZON_CODE_GENERATION + HORIZON_SCOPE_BYTES {
+        (scope_wire - HORIZON_CODE_GENERATION, ACTIVATION_CODE_BYTES)
+    } else {
         return Error(format.disk_fault(path, at, Malformed))
     }
     horizon_need(path, 34, size, scope_len + 21)?
@@ -318,7 +364,12 @@ pub fn decode_horizon_record(
     if revision == 0 || residual_count > HORIZON_RESIDUALS {
         return Error(format.disk_fault(path, at, Malformed))
     }
-    horizon_need(path, cursor, size, 12 * residual_count + 24 + 24 * HORIZON_SWEEPS + 72 + 2)?
+    horizon_need(
+        path,
+        cursor,
+        size,
+        12 * residual_count + 24 + 24 * HORIZON_SWEEPS + code_width + 2,
+    )?
     let mut residuals: List[Residual] = list.with_capacity(residual_count)
     for i in 0 .. residual_count {
         let q = cursor + 12 * i
@@ -348,8 +399,9 @@ pub fn decode_horizon_record(
         )
     }
     cursor += 24 * HORIZON_SWEEPS
-    let current = read_activation_code(p, cursor)
-    cursor += 72
+    let current = read_activation_code(p, cursor, code_width)
+        ?=> |_| format.disk_fault(path, at, Malformed)
+    cursor += code_width
     let chunk_count = format.read_le(p, cursor, 2)
     cursor += 2
     if chunk_count > HORIZON_CHUNKS {
@@ -388,12 +440,14 @@ pub fn decode_horizon_record(
     cursor += BASE_ROW_BYTES * tail_count
     let code_count = format.read_le(p, cursor, 1)
     cursor += 1
-    if code_count > HORIZON_TAIL_ROWS || size - cursor != ACTIVATION_CODE_BYTES * code_count {
+    if code_count > HORIZON_TAIL_ROWS || size - cursor != code_width * code_count {
         return Error(format.disk_fault(path, at, Malformed))
     }
     let mut codes: List[ActivationCode] = list.with_capacity(code_count)
     for i in 0 .. code_count {
-        list.push(mut codes, read_activation_code(p, cursor + ACTIVATION_CODE_BYTES * i))
+        let code = read_activation_code(p, cursor + code_width * i, code_width)
+            ?=> |_| format.disk_fault(path, at, Malformed)
+        list.push(mut codes, code)
     }
     check_rows_and_codes(path, at, tail, codes)?
     if tail_count != 0 && chunk_count != 0 && tail[0].entry.seq <= prior_first {
@@ -440,7 +494,7 @@ pub fn bases_chunk_bytes(
     let row_count: u32 = int.truncate(list.len(rows))
     let code_count: u32 = int.truncate(list.len(codes))
     list.put_word_le(mut raw, row_count)
-    list.put_word_le(mut raw, code_count)
+    list.put_word_le(mut raw, code_count | BASES_CODE_GENERATION)
     for row in rows {
         put_base_row(mut raw, row)
     }
@@ -472,11 +526,17 @@ pub fn decode_bases_chunk(
     let size = list.len(p)
     horizon_need(path, 72, size, 8)?
     let row_count = format.read_le(p, 0, 4)
-    let code_count = format.read_le(p, 4, 4)
+    let code_wire = format.read_le(p, 4, 4)
+    let version: u64 = int.widen(BASES_CODE_GENERATION)
+    let (code_count, code_width) = if code_wire < version {
+        (code_wire, LEGACY_ACTIVATION_CODE_BYTES)
+    } else {
+        (code_wire - version, ACTIVATION_CODE_BYTES)
+    }
     if row_count == 0
         || row_count > BASES_CHUNK_ROWS
         || code_count > row_count
-        || size != 8 + BASE_ROW_BYTES * row_count + ACTIVATION_CODE_BYTES * code_count {
+        || size != 8 + BASE_ROW_BYTES * row_count + code_width * code_count {
         return Error(format.disk_fault(path, 72, Malformed))
     }
     let mut rows: List[BaseRow] = list.with_capacity(row_count)
@@ -486,7 +546,9 @@ pub fn decode_bases_chunk(
     let codes_at = 8 + BASE_ROW_BYTES * row_count
     let mut codes: List[ActivationCode] = list.with_capacity(code_count)
     for i in 0 .. code_count {
-        list.push(mut codes, read_activation_code(p, codes_at + ACTIVATION_CODE_BYTES * i))
+        let code = read_activation_code(p, codes_at + code_width * i, code_width)
+            ?=> |_| format.disk_fault(path, 72, Malformed)
+        list.push(mut codes, code)
     }
     check_rows_and_codes(path, 72, rows, codes)?
     if rows[0].entry.seq != reference.seq {

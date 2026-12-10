@@ -128,6 +128,7 @@ pub(super) fn inspect(
         plan.main_at_ms.to_string(),
         plan.activation.to_string(),
         plan.release_binding.clone(),
+        plan.generation.clone(),
         format!("{:016x}{:016x}", plan.child.hi, plan.child.lo),
     ];
     if let Some(restored) = &plan.bucket {
