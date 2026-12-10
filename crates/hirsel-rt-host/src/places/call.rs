@@ -305,9 +305,11 @@ pub(super) unsafe fn abort_call(row: &mut Request) -> Outcome {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0
             .take();
+        let designation = unsafe { &*(row.handle as *const Designation) };
         if let Some(id) = id {
-            let designation = unsafe { &*(row.handle as *const Designation) };
             designation.service.link.cancel(id);
+        } else {
+            designation.service.link.cancel_management(&pending);
         }
     }
     Outcome::CANCELLED

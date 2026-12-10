@@ -248,3 +248,137 @@ fn retired_child_ignores_its_held_lookup_reply(c: Clock, rnd: Random) -> Result[
     let _ = result.unwrap(store.close(take hub_db))
     Ok(())
 }
+
+type EnsureHttp: shareable + send {
+    clock: Clock,
+    children: places.Places,
+}
+
+fn ensure_http_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    state: EnsureHttp,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let (status, take body) = match places.ensure(state.children, b"actor", b"seed") {
+        Ok(
+            Created(reach),
+        ) => (201u16, string.into_bytes(string.from(places.key_text(reach.place)))),
+        Ok(Exists(reach)) => (200u16, string.into_bytes(string.from(places.key_text(reach.place)))),
+        Error(_) => (500u16, std.http.copy_bytes(b"ensure refused")),
+    }
+    if let Some(value) = std.http.field(req, b"x-hold-result") {
+        if value == b"1" {
+            // The registry has answered, but the client has yet to see that answer.
+            host.sleep_until(state.clock, std.http.handler_deadline(req) + 5000000000u64)
+        }
+    }
+    Ok(Reply(std.http.response(status, take body, true)?))
+}
+
+fn serve_ensure_http(take job: (Listener, Clock, Tasks, places.Places, Receiver[u64])) waits {
+    let (take listener, c, tasks, children, take stop) = take job
+    let mut routes: std.router.Builder[EnsureHttp] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "POST", "/actor", std.router.raw(ensure_http_route)))
+    let (errors, _) = provide.stderr(bytes 0, None)
+    let mut cfg = std.http.defaults()
+    cfg.sockets_max = 2u64
+    cfg.http_max = 2u64
+    cfg.conns_max = 2u64
+    cfg.ip_sockets_max = 2u64
+    cfg.refuse_max = 0u64
+    cfg.handler_ms = 1000u64
+    cfg.linger_ms = 5u64
+    result
+        .unwrap(std.http.serve_with_stop(
+        Listeners([take listener], None),
+        c,
+        tasks,
+        errors,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        EnsureHttp(clock: c, children),
+        take stop,
+    ))
+}
+
+fn ensure_http_exchange(
+    n: Net,
+    c: Clock,
+    addr: Addr,
+    request: Bytes,
+) -> Result[(u16, Bytes), String] waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 3000u64))
+    let (take in_half, take out_half) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut input = take in_half
+    let mut output = take out_half
+    match host.send_pair(mut output, request, b"", until) {
+        Ok(sent) if sent == list.len(request) => (),
+        _ => return Error("could not send POST /actor"),
+    }
+    let mut wire: Bytes = list.with_capacity(512u64)
+    loop {
+        let room = list.capacity(wire) - list.len(wire)
+        if room == 0u64 {
+            return Error("oversized POST /actor response")
+        }
+        match host.recv_bounded(mut input, mut wire, room, until) {
+            Ok(0) => break,
+            Ok(_) => (),
+            Error(
+                _,
+            ) => return Error("POST /actor did not refuse while the handler was still waiting"),
+        }
+    }
+    let mut head = std.http1.head()
+    if std.http1.response(wire, mut head) != Complete {
+        return Error("POST /actor closed before a response head")
+    }
+    Ok((head.status, std.http.copy_bytes(list.slice(wire, head.end, list.len(wire)))))
+}
+
+@test
+fn public_ensure_handler_timeout_keeps_one_child(
+    c: Clock,
+    n: Net,
+    tasks: Tasks,
+    children: places.Places,
+) -> Result[(), String] waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0u16), 8u16))
+    let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        (take listener, c, tasks, children, take ending),
+        serve_ensure_http,
+    )
+    let expired = ensure_http_exchange(
+        n,
+        c,
+        addr,
+        b"POST /actor HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\nConnection: close\r\nx-hold-result: 1\r\n\r\n",
+    )?
+    if expired != (503u16, b"") {
+        return Error("expired POST /actor did not answer an empty 503")
+    }
+    let first = result.unwrap(places.list(children, None, 2u32))
+    if list.len(first) != 1u64 || first[0u64].key != b"actor" {
+        return Error("expired request did not leave exactly one registered child")
+    }
+    let retry = ensure_http_exchange(
+        n,
+        c,
+        addr,
+        b"POST /actor HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )?
+    if retry.0 != 200u16 || retry.1 != string.as_bytes(places.key_text(first[0u64].reach.place)) {
+        return Error("retry did not return Exists for the original child")
+    }
+    let last = result.unwrap(places.list(children, None, 2u32))
+    if list.len(last) != 1u64 || last[0u64].reach.place != first[0u64].reach.place {
+        return Error("retry changed the child registry")
+    }
+    result.unwrap(channel.send(stop, host.mono_ns(c)))
+    result.unwrap(task.join(take server))
+    Ok(())
+}

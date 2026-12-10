@@ -1278,7 +1278,7 @@ fn handle[S: send, E: send, P: shareable + send](
     } else {
         task.try_spawn(tasks, bytes bytes_left, take job, run)
     }
-    let child = match take started {
+    let mut child = match take started {
         Ok(take child) => take child,
         Error((cap, _)) => {
             note = Some(Selected(arc.share(entry.name), entry.route.steps, WorkerAdmission(cap)));
@@ -1288,7 +1288,28 @@ fn handle[S: send, E: send, P: shareable + send](
     // There is only one request sender. Its mechanical drop also wakes this loop on failure.
     let mut rendered: Option[Step] = None
     let mut permit: Option[ReadPermit] = None
-    while let Ok(take command) = channel.receive(commands) {
+    let mut timed_out = false
+    let mut timed_out_by_handler = false
+    let mut timed_out_at = 0u64
+    loop {
+        let next = if option.is_some(rendered) {
+            channel.receive_until(commands, Never)
+        } else {
+            let end = clamp_deadline(b.stop, b.handler_deadline)
+            channel.receive_until(commands, At(b.clock, end))
+        }
+        let command = match take next {
+            Ok(take command) => take command,
+            Error(Empty) => {
+                let end = clamp_deadline(b.stop, b.handler_deadline)
+                timed_out = true
+                timed_out_at = host.mono_ns(b.clock)
+                timed_out_by_handler = end == b.handler_deadline
+                task.cancel(mut child)
+                break
+            },
+            Error(_) => break,
+        }
         match take command {
             LendBody(take boxed) => {
                 let BodyLoan(
@@ -1304,12 +1325,29 @@ fn handle[S: send, E: send, P: shareable + send](
                     let _ = channel.try_send(to, Error(e))
                     continue
                 }
+                let loan_clock = b.clock
+                let loan_stop = share_signal(b.stop)
+                let loan_deadline = b.handler_deadline
                 let mut source = take loan
                 source.body = Some(take b)
                 // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
                 let _ = channel.try_send(to, Ok(take source))
-                b = result.unwrap(channel.receive(restored))
+                let loan_end = clamp_deadline(loan_stop, loan_deadline)
+                b = match channel.receive_until(restored, At(loan_clock, loan_end)) {
+                    Ok(take back) => take back,
+                    Error(Empty) => {
+                        timed_out = true
+                        timed_out_at = host.mono_ns(loan_clock)
+                        timed_out_by_handler = loan_end == loan_deadline
+                        task.cancel(mut child)
+                        result.unwrap(channel.receive(restored))
+                    },
+                    Error(_) => result.unwrap(channel.receive(restored)),
+                }
                 b.abandoned_upload = b.abandoned_upload || b.decoder.state != Finished
+                if timed_out {
+                    break
+                }
             },
             WatchTrailers(take capture) => {
                 let watched = attach_trailers(mut b.decoder, b.input, head, take capture)
@@ -1364,6 +1402,31 @@ fn handle[S: send, E: send, P: shareable + send](
         }
     }
     let joined = task.join(take child)
+    if timed_out {
+        if let Ok((take back, _, binding)) = take joined {
+            b.binding = binding
+            state = Some(take back)
+        }
+        if let Some(take held) = take permit {
+            let mut active_permit = take held
+            active_permit.mark = None
+            if let Some(hook) = entry.finished {
+                if let Some(active) = state {
+                    notify(hook, active)
+                }
+            }
+            read_done(take active_permit)
+        }
+        if timed_out_by_handler {
+            let reason: http_diagnostics.HandlerBudget = HandlerTime(int.saturating_add(
+                cfg.handler_ms,
+                int.saturating_sub(timed_out_at, b.handler_deadline) / 1000000,
+            ))
+            note = Some(Selected(arc.share(entry.name), entry.route.steps, Refused(reason)))
+            return (BudgetRefused(reason), take b)
+        }
+        return (reject(mut b, 503), take b)
+    }
     let answer = match take joined {
         Ok((take back, take answer, binding)) => {
             b.binding = binding

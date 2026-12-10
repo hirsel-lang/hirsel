@@ -305,6 +305,11 @@ fn numbered_places_answers_route_by_id_within_the_window() -> std::io::Result<()
 }
 
 #[test]
+fn cancelled_management_withdraws_unsent_and_drains_in_flight() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_cancelled_management_withdraws_unsent_and_drains_in_flight()
+}
+
+#[test]
 fn link_answers_and_offers_carry_their_carriers() -> std::io::Result<()> {
     hirsel_rt_host::places::check_link_carriers()
 }

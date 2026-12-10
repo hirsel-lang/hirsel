@@ -33,6 +33,16 @@ pub(super) struct Waiter {
 }
 
 impl Waiter {
+    /// Whether the issuing task is still waiting for this answer.
+    pub(super) fn is_armed(&self) -> bool {
+        self.completion
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .is_some()
+    }
+
     pub(super) fn finish(self, answer: Answer) {
         self.finish_carrying(answer, None);
     }
@@ -214,6 +224,16 @@ impl Link {
         Ok(())
     }
 
+    /// Withdraw an unsent management request whose caller stopped waiting. A request
+    /// already on the wire (`awaiting`) stays there until its reply drains so management
+    /// framing stays ordered.
+    pub(super) fn cancel_management(&self, completion: &Arc<Completion>) {
+        let mut state = self.lock();
+        state
+            .management
+            .retain(|job| !Arc::ptr_eq(&job.waiter.completion, completion));
+    }
+
     /// Mint the next id and queue the issue, or refuse it without writing anything.
     pub(super) fn issue(&self, issue: Issue<'_>, waiter: Waiter) -> Result<NonZeroU64, u8> {
         let mut state = self.lock();
@@ -358,14 +378,17 @@ impl Link {
                 }
                 return Some(frame);
             }
-            if state.awaiting.is_none()
-                && let Some(job) = state.management.pop_front()
-            {
-                let mut frame = Vec::with_capacity(8 + job.frame.len());
-                frame.extend((job.frame.len() as u64).to_le_bytes());
-                frame.extend_from_slice(&job.frame);
-                state.awaiting = Some(job);
-                return Some(frame);
+            if state.awaiting.is_none() {
+                while let Some(job) = state.management.pop_front() {
+                    if !job.waiter.is_armed() {
+                        continue;
+                    }
+                    let mut frame = Vec::with_capacity(8 + job.frame.len());
+                    frame.extend((job.frame.len() as u64).to_le_bytes());
+                    frame.extend_from_slice(&job.frame);
+                    state.awaiting = Some(job);
+                    return Some(frame);
+                }
             }
             let next = state
                 .flights

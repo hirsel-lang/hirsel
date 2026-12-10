@@ -597,3 +597,69 @@ pub fn check_dropped_tier0_offer_answers_gone() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+/// Cancelling a queued unsent management request withdraws it before it hits the wire,
+/// while cancelling an already-sent (`awaiting`) management request drains its reply
+/// cleanly so subsequent management requests keep ordered framing.
+#[expect(
+    clippy::unwrap_used,
+    reason = "a unit check stops at the first broken exchange"
+)]
+pub fn check_cancelled_management_withdraws_unsent_and_drains_in_flight() -> std::io::Result<()> {
+    use exchange::SourceWindow;
+    use std::time::Duration;
+    let (client, mut peer) = UnixStream::pair()?;
+    let link = link::Link::start(client, SourceWindow::DEFAULT, None)?;
+    let waiter = |completion: &Arc<Completion>| link::Waiter {
+        completion: completion.clone(),
+        token: 0,
+    };
+    let read_mgmt = |peer: &mut UnixStream| -> std::io::Result<Vec<u8>> {
+        let mut word = [0; 8];
+        peer.read_exact(&mut word)?;
+        let mut body = vec![0; u64::from_le_bytes(word) as usize];
+        peer.read_exact(&mut body)?;
+        Ok(body)
+    };
+    let write_reply = |peer: &mut UnixStream, body: &[u8]| -> std::io::Result<()> {
+        peer.write_all(&(body.len() as u64).to_le_bytes())?;
+        peer.write_all(body)
+    };
+    let wait = |completion: &Completion| -> Option<Answer> {
+        for _ in 0..500 {
+            if let Some(answer) = completion.0.lock().unwrap().1.take() {
+                return Some(answer);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    };
+
+    let first = Completion::new();
+    link.manage(b"\x01first".to_vec(), waiter(&first)).unwrap();
+    assert_eq!(read_mgmt(&mut peer)?, b"\x01first");
+
+    let dropped = Completion::new();
+    link.manage(b"\x01drop".to_vec(), waiter(&dropped)).unwrap();
+    let third = Completion::new();
+    link.manage(b"\x01third".to_vec(), waiter(&third)).unwrap();
+
+    // Cancel the unsent queued request and the already-sent in-flight request.
+    dropped.0.lock().unwrap().0.take();
+    link.cancel_management(&dropped);
+    first.0.lock().unwrap().0.take();
+    link.cancel_management(&first);
+
+    // Answer the in-flight request; the writer must skip the withdrawn request and send `third`.
+    write_reply(&mut peer, b"\x00one")?;
+    assert_eq!(
+        read_mgmt(&mut peer)?,
+        b"\x01third",
+        "cancelled unsent management request reached the wire"
+    );
+    write_reply(&mut peer, b"\x00three")?;
+    assert_eq!(wait(&third), Some((0, b"three".to_vec())));
+    assert_eq!(first.0.lock().unwrap().1, None);
+    assert_eq!(dropped.0.lock().unwrap().1, None);
+    Ok(())
+}

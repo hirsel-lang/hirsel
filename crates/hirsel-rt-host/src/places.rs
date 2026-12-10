@@ -79,6 +79,7 @@ pub use fork::check_cut_recording_refusal;
 pub use fork::check_management_reply_shapes;
 #[cfg(feature = "unit-check")]
 pub use link_check::{
+    check_cancelled_management_withdraws_unsent_and_drains_in_flight,
     check_dropped_tier0_offer_answers_gone, check_link_carriers, check_numbered_exchanges,
 };
 #[cfg(feature = "unit-check")]

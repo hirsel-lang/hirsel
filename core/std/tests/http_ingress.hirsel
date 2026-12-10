@@ -358,24 +358,20 @@ fn serve_read_slot_race(take server: ReadSlotRaceServer) waits {
 }
 
 fn race_expire_handler(
-    req: http.Request,
+    _req: http.Request,
     _region: Region,
     mut body: http.Responder,
     state: ReadSlotConnState,
 ) -> Result[http.Outcome, http.HandlerError] waits {
-    // Wait until handler_deadline so clock.alarm delivers ReadExpired immediately
-    // on the shared reply channel while ReadSlot is queued for the supervisor.
-    host.sleep_until(state.clock, http.handler_deadline(req))
-    let got_none = match http.read_slot(body, state.tasks) {
-        None => true,
-        Some(take permit) => {
-            drop(take permit)
-            false
-        },
+    // Acquire the sole read slot and hold it past handler_deadline so handler
+    // cancellation must unwind ReadPermit and free reads_max without stranding it.
+    let Some(take permit) = http.read_slot(body, state.tasks) else {
+        let _ = channel.send(state.expired_got_none, false)
+        return http.empty_reply(503, true)
     }
-    let _ = channel.send(state.expired_got_none, got_none)
-    // Stay in the handler so our HttpSlot remains live while the peer probes reads_max.
+    let _ = channel.send(state.expired_got_none, true)
     let _ = channel.receive(state.gate)
+    drop(take permit)
     http.empty_reply(503, true)
 }
 
@@ -492,9 +488,9 @@ fn start_race_server(
     (take server, addr, take expired_rx, take got_rx, take gates_rx, take halt)
 }
 
-// V-B4(a): When ReadExpired races a supervisor ReadSlot grant on a keep-alive
-// connection, held.reading must not strand true; the sole read slot remains free
-// for subsequent keep-alive requests.
+// V-B4(a): When handler_deadline cancels a keep-alive request holding the sole
+// read slot, held.reading must not strand true; the request answers 503 and the
+// read slot remains free for subsequent keep-alive requests.
 // expect: run read_slot_expired_grant_does_not_strand_keep_alive(tasks) = true
 fn read_slot_expired_grant_does_not_strand_keep_alive(tasks: Tasks) -> bool waits {
     let (c, take clock_hand) = provide.clock(1000u64, 0u64)
@@ -512,19 +508,19 @@ fn read_slot_expired_grant_does_not_strand_keep_alive(tasks: Tasks) -> bool wait
     let (take r1, take w1) = net.split(result.unwrap(host.connect(n, addr, Never)))
     let mut in1 = take r1
     let mut out1 = take w1
-    let gate1 = result.unwrap(channel.receive(gates_rx))
+    let _gate1 = result.unwrap(channel.receive(gates_rx))
     // First keep-alive request succeeds and releases the read slot.
     result.unwrap(net.send_all(mut out1, b"GET /acquire HTTP/1.1\r\nHost: a\r\n\r\n", b"", Never))
     assert(read_status(mut in1, Never) == 204)
-    // Second keep-alive request on the same connection hits ReadExpired at handler_deadline.
+    // Second keep-alive request holds the sole read slot across handler_deadline.
     result.unwrap(net.send_all(mut out1, b"GET /expire HTTP/1.1\r\nHost: a\r\n\r\n", b"", Never))
+    assert(result.unwrap(channel.receive(expired_rx)))
     let Some(at) = clock.idle(mut hand) else {
         return false
     }
     clock.advance_to(mut hand, at)
-    assert(result.unwrap(channel.receive(expired_rx)))
-    // While connection 1's HttpSlot is still live, reads_max = 1 must still admit
-    // two keep-alive /acquire requests on connection 2.
+    assert(read_status(mut in1, Never) == 503)
+    // Cancellation freed reads_max = 1 so connection 2 admits two keep-alive /acquire requests.
     let (take r2, take w2) = net.split(result.unwrap(host.connect(n, addr, Never)))
     let mut in2 = take r2
     let mut out2 = take w2
@@ -538,8 +534,6 @@ fn read_slot_expired_grant_does_not_strand_keep_alive(tasks: Tasks) -> bool wait
         Never,
     ))
     let second = read_status(mut in2, Never)
-    let _ = channel.send(gate1, ())
-    let _ = read_status(mut in1, Never)
     result.unwrap(channel.send(halt, host.mono_ns(c)))
     result.unwrap(task.join(take server))
     let _ = task.cancel_join(take net_task)
@@ -592,4 +586,117 @@ fn read_permit_drop_with_full_inbox_frees_slot_and_keeps_alive(tasks: Tasks) -> 
     result.unwrap(task.join(take server))
     let _ = task.cancel_join(take net_task)
     first == 204 && filler == 204 && second == 204
+}
+
+fn slow_handler_route(
+    req: http.Request,
+    _scratch: Region,
+    mut _body: http.Responder,
+    clock: Clock,
+) -> Result[http.Outcome, http.HandlerError] waits {
+    host.sleep_until(clock, http.handler_deadline(req) + 5000000000u64)
+    http.empty_reply(200, true)
+}
+
+fn fast_handler_route(
+    _req: http.Request,
+    _scratch: Region,
+    mut _body: http.Responder,
+    _clock: Clock,
+) -> Result[http.Outcome, http.HandlerError] {
+    http.empty_reply(204, true)
+}
+
+fn drive_timeout_world(take world: sim.world.World) waits {
+    let mut driver = take world
+    sim.world.run(mut driver)
+}
+
+fn serve_timeout_http(
+    take job: (Listener, Clock, Tasks, Stderr, http.Config, router.Router[Clock], Receiver[u64]),
+) waits {
+    let (take listener, c, tasks, errors, take cfg, take routes, take stop) = take job
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    result
+        .unwrap(http.serve_with_stop(
+        Listeners(take listeners, None),
+        c,
+        tasks,
+        errors,
+        take cfg,
+        take routes,
+        c,
+        take stop,
+    ))
+}
+
+fn read_all_response(n: Net, c: Clock, addr: Addr, wire: Bytes) -> Bytes waits {
+    let until = At(c, clock.deadline_after_ms(host.mono_ns(c), 1000))
+    let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut input = take r
+    let mut output = take w
+    result.unwrap(net.send_all(mut output, wire, b"", until))
+    let mut received: Bytes = list.with_capacity(512)
+    while result.unwrap(host.recv_bounded(mut input, mut received, 512, until)) != 0 {}
+    take received
+}
+
+// HTTP-5: a handler waiting past handler_ms is cancelled at its deadline,
+// answers empty 503 with the handler_ms diagnostic, and leaves the server healthy.
+// expect: run http_handler_deadline_cancels_waiting_handler(tasks) = true
+fn http_handler_deadline_cancels_waiting_handler(tasks: Tasks) -> bool waits {
+    let (take world, c) = sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive_timeout_world)
+    let net_task = task.spawn(tasks, bytes 4194304, (take port, c, tasks, n), sim_net_worker)
+    let (errors, collector) = sim.io.start_capture_stderr(tasks, bytes 65536, 4096, None)
+    let mut cfg = ingress_config()
+    cfg.refuse_max = 0
+    cfg.handler_ms = 50
+    let mut routes: router.Builder[Clock] = router.builder()
+    result.unwrap(router.add(mut routes, "GET", "/slow", router.raw(slow_handler_route)))
+    result.unwrap(router.add(mut routes, "GET", "/ok", router.raw(fast_handler_route)))
+    let (take listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        (
+            take listener,
+            c,
+            tasks,
+            errors,
+            take cfg,
+            result.unwrap(router.build(take routes)),
+            take stop,
+        ),
+        serve_timeout_http,
+    )
+    let started = host.mono_ns(c)
+    let expired = read_all_response(
+        n,
+        c,
+        addr,
+        b"GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    )
+    let elapsed_ms = (host.mono_ns(c) - started) / 1000000u64
+    let mut h1 = http1.head()
+    assert(http1.response(expired, mut h1) == Complete)
+    assert(h1.status == 503 && h1.end == list.len(expired))
+    assert(elapsed_ms >= 50 && elapsed_ms < 500)
+    let healthy = read_all_response(
+        n,
+        c,
+        addr,
+        b"GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    )
+    let mut h2 = http1.head()
+    assert(http1.response(healthy, mut h2) == Complete && h2.status == 204)
+    result.unwrap(channel.send(halt, host.mono_ns(c)))
+    result.unwrap(task.join(take server))
+    let _ = task.cancel_join(take net_task)
+    let _ = task.cancel_join(take driver)
+    let text = result.unwrap(string.from_utf8(result.unwrap(task.join(take collector))))
+    string.contains(text, "GET /slow knob=handler_ms limit=50 amount=")
 }
