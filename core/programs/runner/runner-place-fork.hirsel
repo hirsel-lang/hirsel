@@ -240,6 +240,7 @@ type HubResolveCutRequest: send {
     mode: places.CutMode,
     param: u64,
     prefixes: List[Bytes],
+    template: Option[Bytes],
     partition: Option[Bytes],
 }
 
@@ -259,23 +260,37 @@ fn hub_resolve_cut_request(frame: Bytes) -> Option[HubResolveCutRequest] {
         1u8 => Promotable(hub_places_word(frame, mut pos)?, hub_places_word(frame, mut pos)?),
         _ => return None,
     }
-    let (param, take prefixes, _, take partition) = hub_parse_tail(frame, mut pos)?
+    let (param, take prefixes, take template, take partition) = hub_parse_tail(frame, mut pos)?
     Some(HubResolveCutRequest(
         source: take source,
         at,
         mode,
         param,
         prefixes: take prefixes,
+        template: take template,
         partition: take partition,
     ))
 }
 
-// The Hub admits a resolve as it admits a fork of the same parent. `Promotable` pins
-// arrive with Slice 3's Fleet GC and are refused `Unsupported` until then. An
-// `EvaluateOnly` resolve runs the fork planners with no child; until the Catalog has
-// that no-child selection leg it is refused `Unsupported` too. The Hub never answers a
-// cut from its own rows or with a root it did not verify.
-fn hub_resolve_cut_frame(frame: Bytes, classes: List[PlaceClassBound]) -> Bytes {
+// The Catalog's half of a resolve: the parent's PlaceKey, its application key, and the
+// selector. The Catalog runs the fork planners against that Place with no child.
+pub type CutResolveAsk: codec + send {
+    source: String,
+    parent_key: Bytes,
+    at: places.ForkAt,
+}
+
+// The Hub admits a resolve as it admits a fork of the same parent, maps the parent key
+// to its PlaceKey, and relays the resolve to the Catalog (private frame 0x82), which
+// answers `Busy` until its no-child selection ends. `Promotable` pins arrive with the
+// Fleet's cut staging and are refused `Unsupported` until then. The Hub never answers a
+// cut from its own rows: the only `CutId` it returns is the Catalog's, checked for shape.
+fn hub_resolve_cut_frame(
+    head: Sender[HeadInput],
+    frame: Bytes,
+    classes: List[PlaceClassBound],
+    up: HubUpstream,
+) -> Bytes waits {
     let Some(request) = hub_resolve_cut_request(frame) else {
         return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
     }
@@ -293,10 +308,127 @@ fn hub_resolve_cut_frame(frame: Bytes, classes: List[PlaceClassBound]) -> Bytes 
     if list.len(request.source) > class.key_bytes {
         return hub_place_full(2u8, class.key_bytes)
     }
-    match request.mode {
-        Promotable(_, _) => fork_refused_reply(Unsupported),
-        EvaluateOnly => fork_refused_reply(Unsupported),
+    if let Promotable(_, _) = request.mode {
+        return fork_refused_reply(Unsupported)
     }
+    let partition: Option[Partition] = match clone(request.partition) {
+        Some(take raw) => match string.from_utf8(take raw) {
+            Ok(text) => Some(Chosen(text)),
+            Error(_) => return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE),
+        },
+        None => None,
+    }
+    let looked = host_head(
+        head,
+        scoped fn(
+            take done: Sender[Result[Option[String], store.Error]],
+        ) -> Result[HeadInput, Capacity] {
+            Ok(PlaceRegistryCommand(box
+                .new(RegistryCutSourceOp(
+                clone(class),
+                clone(request.source),
+                clone(request.template),
+                clone(partition),
+                take done,
+            ))))
+        },
+    )
+    let source = match take looked {
+        Some(Ok(Some(take place))) => take place,
+        Some(Ok(None)) => return fork_refused_reply(SourceMissing),
+        _ => return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE),
+    }
+    let ask = CutResolveAsk(source, parent_key: clone(request.source), at: clone(request.at))
+    let mut body: Bytes = list.new()
+    if let Error(_) = std.codec.encode(std.codec.of(), mut body, ask) {
+        return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
+    }
+    let mut resolve: Bytes = b"\x82"
+    hub_put_bytes(mut resolve, class.tag)
+    hub_put_bytes(mut resolve, class.fence)
+    hub_put_bytes(mut resolve, body)
+    list.put_word_le(mut resolve, (int.widen(class.param) : u64))
+    list.put_word_le(mut resolve, 0u64)
+    match view request.template {
+        None => list.put_word_le(mut resolve, 0u64),
+        Some(template) => {
+            list.put_word_le(mut resolve, 1u64)
+            hub_put_bytes(mut resolve, template)
+        },
+    }
+    match view partition {
+        Some(Chosen(label)) => {
+            list.push(mut resolve, 1u8)
+            hub_put_bytes(mut resolve, string.as_bytes(label))
+        },
+        _ => list.push(mut resolve, 0u8),
+    }
+    let Some(take answer) = hub_exchange_upstream(up, resolve) else {
+        return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
+    }
+    hub_cut_answer(take answer)
+}
+
+// Only the Catalog's `[0] ‖ CutId`, `Busy` or a fork refusal leaves the Hub; anything
+// else from upstream is `Unavailable`.
+fn hub_cut_answer(take answer: Bytes) -> Bytes {
+    if list.len(answer) == 102u64 && answer[0u64] == 0u8 {
+        if let Ok(_) = places.cut_id_of_bytes(list.slice(answer, 1u64, 102u64)) {
+            return take answer
+        }
+        return hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
+    }
+    if answer == b"\x03"
+        || answer == b"\x04"
+        || answer == b"\x0a"
+        || answer == b"\x12"
+        || definitive_fork_refusal(answer) {
+        return take answer
+    }
+    hub_place_tag_reply(PLACE_REPLY_UNAVAILABLE)
+}
+
+// The parent's PlaceKey when `parent` names a live birth of `class` that the handle's
+// partition reaches and whose template is `template`. Read-only: a resolve never
+// reserves a Hub row.
+fn hub_cut_source(
+    db: store.Db,
+    class: PlaceClassBound,
+    parent: Bytes,
+    template: Option[Bytes],
+    partition: Option[Partition],
+) -> Result[Option[String], store.Error] waits {
+    let (classes, kids) = place_registry(db)?
+    let names = store.place_names(db)?
+    let rd = store.reader(db)?
+    let snap = store.snapshot(db)
+    let number = place_class_number(class.tag)
+    let Some(record) = store.get(rd, snap, classes, number)? else {
+        return Ok(None)
+    }
+    if record.store != store.identity(db) || record.fence != class.fence {
+        return Ok(None)
+    }
+    let Some(birth) = store.get(rd, snap, names, (number, clone(parent)))? else {
+        return Ok(None)
+    }
+    let src = place_key_from(class.tag, record.secret, birth, parent)
+    let Some(row) = store.get(rd, snap, kids, src)? else {
+        return Ok(None)
+    }
+    let want = narrowed_room(class, store.identity(db), partition)
+    let Live(_) = view row.fate else {
+        return Ok(None)
+    }
+    if row.class != number || row.template != template || !room_reachable(want, row.room) {
+        return Ok(None)
+    }
+    if let ScopedPool(..) = view class.room {
+        if option.is_none(want) {
+            return Ok(None)
+        }
+    }
+    Ok(Some(take src))
 }
 
 // Selector 3's 101-byte `CutId` (G-124 §1.1 D-2). A body that is short or names a

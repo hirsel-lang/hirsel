@@ -96,7 +96,7 @@ fn current_source_query(
     }
     let rd = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
-    let job = st(store.get(rd, snap, h.t.fork_jobs, saved.destination))? ?=> |_| Unknown
+    let (job, _) = selection_job(rd, snap, h.t, saved.destination)?
     let w = view job.handoff
     let source = st(store.get(rd, snap, h.t.groups, w.intent.source))? ?=> |_| Unknown
     let seat = st(store.get(rd, snap, h.t.assignments, w.intent.source))? ?=> |_| Unknown
@@ -376,7 +376,7 @@ fn bucket_selection(
     }
     let rd = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
-    let job = st(store.get(rd, snap, h.t.fork_jobs, work.destination))? ?=> |_| Unknown
+    let (job, _) = selection_job(rd, snap, h.t, work.destination)?
     let line = st(store.get(rd, snap, h.t.classes, work.class))? ?=> |_| Retiring
     let assembly = match view job.handoff.grant.template {
         Some(recipe) => {
@@ -467,6 +467,7 @@ fn pin_bucket_point(
         std.codec.decode(co, list.slice(raw, 32, list.len(raw))) ?=> |_| Unknown
     }
     let mut work = take saved
+    let mut resolved: Option[places.CutId] = None
     match take outcome {
         SettleAgain => {
             work.settled = None
@@ -487,33 +488,54 @@ fn pin_bucket_point(
                 || point.token.boundary.source_kind != store.format.RESTORE_SOURCE_PLACE {
                 return Ok(false)
             }
-            let job = st(store.get(rd, store.snapshot(h.db), h.t.fork_jobs, work.destination))?
-                ?=> |_| Unknown
+            let (job, resolving) = selection_job(rd, store.snapshot(h.db), h.t, work.destination)?
             let line = st(store.get(rd, store.snapshot(h.db), h.t.classes, work.class))?
                 ?=> |_| Retiring
             if point.activation == 0 {
                 work.refusal = Some(b"\x0e")
             } else if !approved_fork_point(line, job, point) {
                 work.refusal = Some(b"\x0d")
-            } else if let Error(why) = runner.fork_point_cut(job.handoff.intent.at, point) {
-                // The founder check: a point that is not the named cut never pins.
-                work.refusal = Some(runner.fork_refused_reply(why))
             } else {
-                let child = st(store.fork_restore_identity(h.random, select.source))?
-                work
-                    .pinned = Some(store.ForkRestorePlan(
-                    point: take point,
-                    child,
-                    attempt: select.attempt,
-                ))
+                match runner.fork_point_cut(job.handoff.intent.at, point) {
+                    // The founder check: a point that is not the named cut never pins.
+                    Error(why) => {
+                        work.refusal = Some(runner.fork_refused_reply(why))
+                    },
+                    // A resolve ends at its cut: no child identity, no founder.
+                    Ok(cut) if resolving => {
+                        resolved = Some(cut)
+                    },
+                    Ok(_) => {
+                        let child = st(store.fork_restore_identity(h.random, select.source))?
+                        work
+                            .pinned = Some(store.ForkRestorePlan(
+                            point: take point,
+                            child,
+                            attempt: select.attempt,
+                        ))
+                    },
+                }
             }
         },
     }
     let saved = store.run(
         mut h.db,
         None,
-        (store.copy_env(h.t), clone(tag), take work),
-        fn(mut tx: store.Tx, e: (Tables, Bytes, BucketForkSource)) -> Result[bool, Refused] {
+        (store.copy_env(h.t), clone(tag), take work, take resolved),
+        fn(
+            mut tx: store.Tx,
+            e: (Tables, Bytes, BucketForkSource, Option[places.CutId]),
+        ) -> Result[bool, Refused] {
+            if let Some(cut) = view e.3 {
+                let Some(take open) = st(store.fetch(tx, e.0.cut_resolves, e.2.destination))? else {
+                    return Ok(false)
+                }
+                let mut done = take open
+                done.cut = Some(clone(cut))
+                st(store.put(mut tx, e.0.cut_resolves, e.2.destination, take done))?
+                let _ = st(store.delete(mut tx, e.0.bucket_fork_sources, e.1))?
+                return Ok(false)
+            }
             st(store.put(mut tx, e.0.bucket_fork_sources, e.1, clone(e.2)))?
             if option.is_none(e.2.pinned) {
                 return Ok(false)

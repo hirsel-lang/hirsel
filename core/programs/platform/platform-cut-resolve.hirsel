@@ -1,0 +1,274 @@
+// A no-child resolve (G-124 D-29, Hub tag 7): the Bucket fork planners select a point
+// of a live parent and the Catalog answers its `CutId` instead of founding a child.
+// The row owns one fork worker and one job's capture charge from the first ask until an
+// answer or the class's retirement releases it, so the tenant's fork budget bounds how
+// many resolves are open. Its name has a class child's PlaceKey shape, so the launcher's
+// point read checks it as it checks a fork destination; no group is ever made for it.
+type CutResolve: codec + send {
+    job: ForkJob,
+    cut: Option[places.CutId],
+}
+
+// One name per class line grant and resolve ask: a repeated ask finds the open row.
+fn resolve_name(ask: runner.CutResolveAsk, grant: runner.ForkGrant) -> String {
+    let mut key = plan_bytes(ask)
+    list.append(mut key, plan_bytes(grant))
+    runner.place_key_from(grant.class_tag, b"hirsel.cut.resolve", 0, key)
+}
+
+// The fork job a Bucket fork source selects for: a fork's queued job, or a resolve's.
+fn selection_job(
+    rd: store.Reader,
+    snap: store.Snapshot,
+    t: Tables,
+    name: String,
+) -> Result[(ForkJob, bool), Refused] waits {
+    if let Some(take job) = st(store.get(rd, snap, t.fork_jobs, name))? {
+        return Ok((take job, false))
+    }
+    let open = st(store.get(rd, snap, t.cut_resolves, name))? ?=> |_| Unknown
+    Ok((clone(open.job), true))
+}
+
+// The private `0x82` resolve a Hub relays after admitting tag 7 as a fork of the same
+// parent. The answer is `[0] ‖ CutId` once the selection pinned a point, its refusal
+// once it refused, and `Busy` until then. Either end releases the row.
+fn resolve_cut_asked(
+    mut h: Host,
+    child: launcher.Child,
+    hub: GroupRow,
+    class: ClassId,
+    f: PlaceFrame,
+    tag: PlaceField,
+    fence: PlaceField,
+    body: PlaceField,
+) -> Bytes waits {
+    let co: std.codec.Codec[runner.CutResolveAsk] = std.codec.of()
+    let Ok(ask) = std.codec.decode(co, field_bytes(f.raw, body)) else {
+        return place_tag(PLACE_DENIED)
+    }
+    let approval = match current_fork_approval(
+        h,
+        child,
+        hub,
+        class,
+        f,
+        field_bytes(f.raw, tag),
+        field_bytes(f.raw, fence),
+    ) {
+        Ok(take a) => take a,
+        Error(take why) => return take why,
+    }
+    if runner.place_key_tag(ask.source) != Some(clone(approval.grant.class_tag))
+        || !in_scope(ask.parent_key, f) {
+        return place_tag(PLACE_DENIED)
+    }
+    // A Directory home forks through its holder's capture, which has no no-child leg.
+    let Some((node, fleet)) = (
+        match h.node.enrolled {
+            Some(e) => Some((e.node, clone(e.seed.fleet_key))),
+            None => None,
+        }
+    ) else {
+        return b"\x12"
+    }
+    let name = resolve_name(ask, approval.grant)
+    let handoff = runner.ForkHandoff(
+        grant: clone(approval.grant),
+        destination: clone(name),
+        birth: 0,
+        key: b"",
+        seed: b"",
+        intent: runner.ForkIntent(
+            parent_key: clone(ask.parent_key),
+            at: clone(ask.at),
+            seed_digest: b"",
+            requested_template: clone(approval.grant.template),
+            source: clone(ask.source),
+            attempt: runner.fork_attempt(name),
+        ),
+    )
+    let made = store.run(
+        mut h.db,
+        None,
+        (
+            store.copy_env(h.t),
+            store.copy_env(class),
+            store.copy_env(handoff),
+            approval.withdrawal,
+            node,
+            take fleet,
+        ),
+        fn(
+            mut tx: store.Tx,
+            e: (Tables, ClassId, runner.ForkHandoff, u64, u64, Bytes),
+        ) -> Result[Bytes, Refused] {
+            let t = view e.0
+            let w = view e.2
+            let g = view w.grant
+            let Some(line) = st(store.fetch(tx, t.classes, e.1))? else {
+                return Error(Retiring)
+            }
+            if line.fork_withdrawal != e.3
+                || line.retirement_revision != g.revision
+                || line.incarnation != g.class_incarnation
+                || line.fork != Some(true)
+                || option.is_some(line.ending) {
+                return Error(Retiring)
+            }
+            let nonce = bytebuf.view_inline(w.intent.attempt, 0, 16)
+            if let Some(open) = st(store.fetch(tx, t.cut_resolves, w.destination))? {
+                if plan_bytes(open.job.handoff) != plan_bytes(w) {
+                    return Error(Exists)
+                }
+                let mut answer: Bytes = b"\x00"
+                if let Some(cut) = view open.cut {
+                    list.append(mut answer, places.cut_id_bytes(cut))
+                } else {
+                    let Some(source) = st(store.fetch(tx, t.bucket_fork_sources, nonce))? else {
+                        release_cut_resolve(mut tx, t, w.destination)?
+                        return Ok(place_unavailable())
+                    }
+                    let Some(why) = view source.refusal else {
+                        // A parent retired mid-selection leaves no query to observe.
+                        let live = match st(store.fetch(tx, t.groups, w.intent.source))? {
+                            Some(
+                                g,
+                            ) => fork_source_eligible(g, e.1, w)
+                                && g.incarnation == open.job.source_incarnation,
+                            None => false,
+                        }
+                        if live {
+                            return Ok(b"\x0a")
+                        }
+                        release_cut_resolve(mut tx, t, w.destination)?
+                        return Ok(b"\x0d")
+                    }
+                    answer = clone(why)
+                }
+                release_cut_resolve(mut tx, t, w.destination)?
+                return Ok(take answer)
+            }
+            // The last answered resolve of this name is still draining its reader.
+            if option.is_some(st(store.fetch(tx, t.fork_cleanup, nonce))?) {
+                return Ok(b"\x0a")
+            }
+            let Some(source) = st(store.fetch(tx, t.groups, w.intent.source))? else {
+                return Error(Unknown)
+            }
+            if !fork_source_eligible(source, e.1, w) {
+                return Error(Unknown)
+            }
+            let Some((hi, lo)) = source.store_id else {
+                return Error(Missing("source Store"))
+            }
+            if source.activation == 0 {
+                return Error(Missing("source activation"))
+            }
+            let mut u = usage_of(tx, t, g.tenant)?
+            let Some(q) = quota_of(tx, t, g.tenant)? else {
+                return Error(Busy(0))
+            }
+            let Some(budget) = q.fork else {
+                return Error(Busy(0))
+            }
+            let capture = int.checked_add(u.fork_capture_bytes, budget.job_capture_bytes)
+                ?=> |_| Busy(0)
+            if u.fork_workers >= budget.workers || capture > budget.capture_bytes {
+                return Error(Busy(0))
+            }
+            u.fork_workers += 1
+            u.fork_capture_bytes = capture
+            let mut meta = meta_of(tx, t)?
+            let job = ForkJob(
+                handoff: clone(w),
+                source_incarnation: source.incarnation,
+                source_store: store.StoreId(hi, lo),
+                incarnation: meta.next_incarnation,
+                capture_bytes: budget.job_capture_bytes,
+                reseal_bytes: 0,
+                refusal: None,
+            )
+            queue_fork_source(mut tx, t, e.1, job, e.4, e.5)?
+            meta.next_incarnation = int.checked_add(meta.next_incarnation, 1u64) ?=> |_| Busy(0u64)
+            st(store.put(mut tx, t.meta, 0u64, take meta))?
+            st(store.put(mut tx, t.usage, g.tenant, take u))?
+            st(store.put(
+                mut tx,
+                t.cut_resolves,
+                w.destination,
+                CutResolve(job: take job, cut: None),
+            ))?
+            Ok(b"\x0a")
+        },
+    )
+    match decided(mut h, take made) {
+        Ok(take answer) => take answer,
+        Error(Unknown) => b"\x0d",
+        Error(Missing("source Store")) | Error(Missing("source activation")) => b"\x0e",
+        Error(Busy(_)) => b"\x0a",
+        Error(Retiring) => b"\x03",
+        _ => place_unavailable(),
+    }
+}
+
+// Ends a resolve: its source row goes, and its charges are released, or handed to a
+// fenced reader drain when a point read may still be running.
+fn release_cut_resolve(mut tx: store.Tx, t: Tables, name: String) -> Result[(), Refused] {
+    let Some(open) = st(store.fetch(tx, t.cut_resolves, name))? else {
+        return Ok(())
+    }
+    let job = view open.job
+    let tenant = view job.handoff.grant.tenant
+    let nonce = bytebuf.view_inline(job.handoff.intent.attempt, 0, 16)
+    let _ = st(store.delete(mut tx, t.bucket_fork_sources, nonce))?
+    if let Some(holder) = st(store.fetch(tx, t.bucket_readers, nonce))? {
+        st(store.put(
+            mut tx,
+            t.fork_cleanup,
+            nonce,
+            ForkCleanup(
+                tenant: string.from(tenant),
+                source: clone(holder),
+                target: group_of(name, job.incarnation),
+                expected: job.source_store,
+                capture: job.capture_bytes,
+                reseal: job.reseal_bytes,
+                fenced: true,
+                discard_destination: false,
+            ),
+        ))?
+    } else {
+        let mut u = usage_of(tx, t, tenant)?
+        u.fork_workers -= 1
+        u.fork_capture_bytes -= job.capture_bytes
+        st(store.put(mut tx, t.usage, tenant, take u))?
+    }
+    let _ = st(store.delete(mut tx, t.cut_resolves, name))?
+    Ok(())
+}
+
+// A retiring class line ends its open resolves with its queued forks.
+fn retire_cut_resolves(
+    mut tx: store.Tx,
+    t: Tables,
+    class_tag: Bytes,
+    limit: u64,
+) -> Result[u64, Refused] {
+    let mut names: List[String] = list.new()
+    {
+        let mut open = store.range(tx, t.cut_resolves, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while list.len(names) < limit {
+            let Some((name, row)) = st(store.next_in(tx, mut open))? else {
+                break
+            }
+            if row.job.handoff.grant.class_tag == class_tag {
+                list.push(mut names, take name)
+            }
+        }
+    }
+    for name in names {
+        release_cut_resolve(mut tx, t, name)?
+    }
+    Ok(list.len(names))
+}
