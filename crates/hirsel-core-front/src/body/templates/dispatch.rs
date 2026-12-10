@@ -63,17 +63,12 @@ impl Cx<'_, '_, '_> {
     }
 }
 
-impl CallOperation {
-    pub(super) fn is_sort(self) -> bool {
-        matches!(self, Self::OrderedSort | Self::StableSort)
-    }
-}
-
 /// A sort call's body at its concrete element type.
 pub(super) fn sort(op: CallOperation, module: &Module, key: &mut InstanceKey) {
     match op {
+        CallOperation::OrderedSort => sort_ordered(module, key),
         CallOperation::StableSort => sort_stable(module, key),
-        _ => sort_ordered(module, key),
+        CallOperation::Key(..) | CallOperation::CodecOf(_) | CallOperation::KeyCodecOf(_) => {}
     }
 }
 

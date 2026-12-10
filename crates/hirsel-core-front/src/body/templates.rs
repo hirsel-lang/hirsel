@@ -758,7 +758,6 @@ impl Substitution<'_> {
         };
         let mut key = self.call_key(key, call);
         match call.operation {
-            Some(op) if op.is_sort() => dispatch::sort(op, self.module, &mut key),
             Some(CallOperation::Key(op, ty)) => {
                 self.signature(function.signature);
                 let ty = self.ty(ty);
@@ -786,6 +785,7 @@ impl Substitution<'_> {
                     }
                 };
             }
+            Some(op) => dispatch::sort(op, self.module, &mut key),
             None => {}
         }
         if let Some(id) = self
