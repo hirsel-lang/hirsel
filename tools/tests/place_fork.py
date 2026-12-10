@@ -37,10 +37,14 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
     is_bucket = backing in ("local_bucket", "fleet_bucket")
     state = work / "host"
     state.mkdir(mode=0o700)
+    config_home = work / "config"
+    config_home.mkdir(mode=0o700)
+    state_home = work / "operator"
+    state_home.mkdir(mode=0o700)
     env = dict(
         os.environ,
-        XDG_CONFIG_HOME=str(work / "config"),
-        XDG_STATE_HOME=str(work / "operator"),
+        XDG_CONFIG_HOME=str(config_home),
+        XDG_STATE_HOME=str(state_home),
         XDG_CACHE_HOME=str(work / "operator-cache"),
     )
     specs = [
