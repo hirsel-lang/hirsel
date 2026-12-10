@@ -756,7 +756,7 @@ impl CheckProduct {
                     Some(rows) => self.source_map(rows),
                     None => self.source_map(&rows()?),
                 };
-                Ok((std::sync::Arc::new(map?), None))
+                Ok((recipe_build::binding::Sources::Ready(Arc::new(map?)), None))
             },
             inputs.toolchain.image,
             link,

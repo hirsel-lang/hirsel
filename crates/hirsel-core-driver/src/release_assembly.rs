@@ -202,7 +202,7 @@ impl Publication {
             recipe,
             archives,
             &export,
-            |code| source.read_body(code),
+            source,
         )
     }
 
@@ -268,7 +268,7 @@ impl Publication {
         lease: &crate::code_admission::ReleaseLease<'_>,
         decoded_bytes: u64,
     ) -> Result<Self, AdmissionError> {
-        let source = lease.body_source(&release.recipe.packs);
+        let source = Arc::new(lease.body_source(&release.recipe.packs));
         Self::from_closure(
             (
                 release.root(),
@@ -278,59 +278,8 @@ impl Publication {
             release.recipe,
             release.link_archives,
             &release.closure.export,
-            |code| source.read_body(code),
+            source,
         )
-    }
-
-    fn from_closure(
-        (root, recipe_len, decoded_bytes): (ContentHash, u64, u64),
-        recipe: Recipe,
-        link_archives: LinkArchives,
-        export: &crate::code_admission::ExportClosure<()>,
-        body: impl Fn(&BodyRef) -> Result<Vec<u8>, AdmissionError>,
-    ) -> Result<Self, AdmissionError> {
-        let entry = &recipe.serve().expect("verified main").identity;
-        let mut ordered: Vec<_> = export.units.iter().collect();
-        ordered.sort_by_key(|(_, unit)| unit.code.pack);
-        let units = ordered
-            .into_iter()
-            .map(|(identity, unit)| {
-                let bytes = Arc::from(body(&unit.code)?);
-                let values: crate::instances::Bindings = (!unit.values.is_empty()).then(|| {
-                    unit.values
-                        .iter()
-                        .map(|(path, v)| (path.clone(), v.as_ref().clone()))
-                        .collect()
-                });
-                let mut module = UnitModule::Encoded(bytes, values.clone());
-                if identity == entry {
-                    module.decode(&mut Default::default());
-                }
-                Ok((
-                    identity.clone(),
-                    Unit {
-                        code: unit.code,
-                        module,
-                        values,
-                        annex: Arc::clone(unit.annex.shared()),
-                        builtins: unit.builtins.clone(),
-                        memo: None,
-                        coverage: None,
-                    },
-                ))
-            })
-            .collect::<Result<_, AdmissionError>>()?;
-        Ok(Self {
-            root,
-            recipe_len,
-            decoded_bytes,
-            recipe,
-            units,
-            memos: BTreeMap::new(),
-            index: None,
-            addresses: export.addresses.clone(),
-            link_archives,
-        })
     }
 }
 
@@ -864,7 +813,7 @@ impl Publication {
             None,
             &options,
             sources_digest,
-            || Ok((sources.finish(), sources_key)),
+            || Ok((sources, sources_key)),
             image,
             link,
             closed_image,

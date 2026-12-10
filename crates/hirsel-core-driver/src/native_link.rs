@@ -423,7 +423,7 @@ pub(super) fn load_debug_rows(
 /// Emit an embedded ELF debug object next to `entry.o` when `--debug-lines` is enabled.
 pub(super) fn emit_debug_object(
     rows: &[Arc<hirsel_core_ir::source::NativeDebug>],
-    sources: &hirsel_core_ir::source::SourceMap,
+    sources: &dyn hirsel_native_link::native_debug::SourceBindings,
     entry_plan: &crate::native_entry::Plan<'_>,
     target: &str,
     dir: &Path,
@@ -497,7 +497,7 @@ pub(super) fn finalize_image<'a>(
     assembling: bool,
     bytes: Arc<Vec<u8>>,
     rows: impl IntoIterator<Item = &'a Arc<hirsel_core_ir::source::NativeDebug>>,
-    sources: &hirsel_core_ir::source::SourceMap,
+    sources: &dyn hirsel_native_link::native_debug::SourceBindings,
     sources_key: Option<ContentHash>,
     release_debug_sites: &[hirsel_core_ir::source::ReleaseSite],
     remarks: &[hirsel_core_ir::source::CodegenRemark],

@@ -89,8 +89,7 @@ pub(crate) struct Contribution<'a> {
 pub(crate) struct SourcePlan {
     files: Vec<SourceFile>,
     points: BTreeMap<String, Vec<(u32, u32)>>,
-    owners: Vec<String>,
-    anchors: Vec<(usize, u32, ItemSource)>,
+    anchors: BTreeMap<String, Vec<(u32, ItemSource)>>,
 }
 
 /// Assign files and positions in the source map's exact order. The plan holds
@@ -102,8 +101,7 @@ pub(crate) fn prepare<'a>(
     let mut plan = SourcePlan {
         files: Vec::with_capacity(points.len()),
         points: BTreeMap::new(),
-        owners: Vec::new(),
-        anchors: Vec::new(),
+        anchors: BTreeMap::new(),
     };
     for (path, (digest, points)) in points {
         u32::try_from(plan.files.len()).map_err(|_| "source file table exceeds u32".to_owned())?;
@@ -127,16 +125,14 @@ pub(crate) fn prepare<'a>(
         if anchored.is_empty() {
             continue;
         }
-        let owner = plan.owners.len();
-        plan.owners.push(symbol);
+        let rows = plan.anchors.entry(symbol).or_default();
         for &(index, point) in anchored {
             let (file, line, column) = &sites[point as usize];
             let (file, points) = files[file.as_str()];
             let file_offset = points
                 .binary_search(&(*line, *column))
                 .expect("the unit's points were added to the source map");
-            plan.anchors.push((
-                owner,
+            rows.push((
                 index,
                 ItemSource {
                     file,
@@ -144,6 +140,9 @@ pub(crate) fn prepare<'a>(
                 },
             ));
         }
+    }
+    for rows in plan.anchors.values_mut() {
+        rows.sort_by_key(|&(index, _)| index);
     }
     Ok(plan)
 }
@@ -153,47 +152,94 @@ impl SourcePlan {
         !self.anchors.is_empty() || self.points.values().any(|points| !points.is_empty())
     }
 
-    pub(crate) fn finish(self, keep: impl Fn(&DefPath) -> bool) -> SourceMap {
-        let Self {
-            files,
-            points,
-            owners,
-            anchors,
-        } = self;
-        // Site items differ only by their file and name. The files are
-        // ordered already, so each file's name order builds one sorted run.
-        let mut items = Vec::new();
-        for (file, source) in files.iter().enumerate() {
-            let first = items.len();
-            for (file_offset, &(line, column)) in points[&source.path].iter().enumerate() {
+    pub(crate) fn finish(self) -> SourceMap {
+        let items = self.items(|_| true);
+        SourceMap {
+            files: self.files,
+            points: self.points,
+            items,
+        }
+    }
+
+    pub(crate) fn project(&self, keep: impl Fn(&DefPath) -> bool) -> SourceMap {
+        SourceMap {
+            files: self.files.clone(),
+            points: self.points.clone(),
+            items: self.items(keep),
+        }
+    }
+
+    fn items(&self, keep: impl Fn(&DefPath) -> bool) -> BTreeMap<DefPath, ItemSource> {
+        let mut items = BTreeMap::new();
+        for (file, source) in self.files.iter().enumerate() {
+            for (file_offset, &(line, column)) in self.points[&source.path].iter().enumerate() {
                 let item = site_item(&source.path, line, column);
                 if keep(&item) {
-                    items.push((
+                    items.insert(
                         item,
                         ItemSource {
                             file: file as u32,
                             file_offset: file_offset as u32,
                         },
-                    ));
+                    );
                 }
             }
-            items[first..].sort_unstable_by(|(a, _), (b, _)| a.0.name.cmp(&b.0.name));
         }
-        // Stable so the last binding of a repeated name wins, as in the
-        // resident map assembly.
-        let mut units = anchors
-            .into_iter()
-            .filter_map(|(owner, index, at)| {
-                let item = unit_item(&owners[owner], index.to_string());
-                keep(&item).then_some((item, at))
-            })
-            .collect::<Vec<_>>();
-        units.sort_by(|(a, _), (b, _)| a.cmp(b));
-        items.extend(units);
-        SourceMap {
-            files,
-            items: items.into_iter().collect(),
-            points,
+        for (owner, rows) in &self.anchors {
+            let keep_unit = keep(&source_item(vec!["unit".into()], owner.clone()));
+            for &(index, at) in rows {
+                let item = unit_item(owner, index.to_string());
+                if keep_unit || keep(&item) {
+                    items.insert(item, at);
+                }
+            }
+        }
+        crate::meter::trace::count("source items retained", items.len() as u64);
+        items
+    }
+}
+
+impl hirsel_native_link::native_debug::SourceBindings for SourcePlan {
+    fn files(&self) -> &[SourceFile] {
+        &self.files
+    }
+
+    fn points(&self, file: &str) -> Option<&[(u32, u32)]> {
+        self.points.get(file).map(Vec::as_slice)
+    }
+
+    fn item(&self, item: &DefPath) -> Option<ItemSource> {
+        let item = &item.0;
+        if item.package.name != "source" || item.package.version != "1" {
+            return None;
+        }
+        let decimal = |name: &str| {
+            if matches!(name.as_bytes(), [b'0', _, ..]) || !name.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            name.parse::<u32>().ok()
+        };
+        match item.modules.as_slice() {
+            [file] => {
+                let (line, column) = item.name.split_once('_')?;
+                let file_index = self.files.binary_search_by(|row| row.path.cmp(file)).ok()?;
+                let file_offset = self.points[file]
+                    .binary_search(&(decimal(line)?, decimal(column)?))
+                    .ok()?;
+                Some(ItemSource {
+                    file: file_index as u32,
+                    file_offset: file_offset as u32,
+                })
+            }
+            [unit, owner] if unit == "unit" => {
+                let index = decimal(&item.name)?;
+                let rows = self.anchors.get(owner)?;
+                let past = rows.partition_point(|&(row, _)| row <= index);
+                let &(row, binding) = rows.get(past.checked_sub(1)?)?;
+                (row == index).then_some(binding)
+            }
+            _ => None,
         }
     }
 }

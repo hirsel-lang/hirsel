@@ -1,13 +1,13 @@
 use crate::source_delta::Uses;
 use hirsel_core_ids::ContentHash;
-use hirsel_core_ir::source::{CodegenRemark, NativeDebug, NativeLocation, ReleaseSite, SourceMap};
-use hirsel_native_link::native_debug::{Located, ProductLocations};
+use hirsel_core_ir::source::{CodegenRemark, NativeDebug, NativeLocation, ReleaseSite};
+use hirsel_native_link::native_debug::{Located, ProductLocations, SourceBindings};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 pub(crate) fn bind_detached<'a>(
     products: impl IntoIterator<Item = &'a Arc<NativeDebug>>,
-    sources: &SourceMap,
+    sources: &dyn SourceBindings,
     map: Option<ContentHash>,
     release: &[ReleaseSite],
     remarks: &[CodegenRemark],

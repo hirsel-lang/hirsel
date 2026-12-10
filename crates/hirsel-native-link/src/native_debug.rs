@@ -12,4 +12,4 @@ pub use dsym::file as dsym;
 pub use macho::{executable_uuid, macho_structure};
 #[cfg(any(test, feature = "test-dwarf"))]
 pub use positions::source_positions;
-pub use side::{Located, ProductLocations, bind, bind_linked};
+pub use side::{Located, ProductLocations, SourceBindings, bind, bind_linked};

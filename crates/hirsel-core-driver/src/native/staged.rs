@@ -538,7 +538,7 @@ impl StagedObjectBuild {
             self.inputs.library.as_ref(),
             &self.options,
             self.sources_digest,
-            || Ok((sources, None)),
+            || Ok((recipe_build::binding::Sources::Ready(sources), None)),
             self.inputs.toolchain.image,
             link,
             false,

@@ -1,3 +1,4 @@
+use super::recipe_build::binding::Sources;
 use super::*;
 
 pub enum Linked {
@@ -9,7 +10,7 @@ pub enum Linked {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn link_objects(
+pub(super) fn link_objects(
     entry_plan: &crate::native_entry::Plan<'_>,
     module_exports: &[&crate::PackExportDecl],
     objects: Vec<ObjectProduct>,
@@ -17,10 +18,7 @@ pub fn link_objects(
     image: Option<&Store>,
     options: &NativeOptions,
     sources_digest: ContentHash,
-    sources: impl FnOnce() -> io::Result<(
-        std::sync::Arc<hirsel_core_ir::source::SourceMap>,
-        Option<ContentHash>,
-    )>,
+    sources: impl FnOnce() -> io::Result<(Sources, Option<ContentHash>)>,
     toolchain: ContentHash,
     recipe: crate::tool_inputs::LinkRecipe,
     closed_image: bool,
@@ -97,7 +95,7 @@ pub fn link_objects(
             module_exports,
             objects,
             options,
-            sources,
+            || sources().map(|(sources, key)| (sources.finish(), key)),
             build,
             &store,
             counters,
@@ -112,7 +110,7 @@ pub fn link_objects(
             link_archives,
             options,
             sources_digest,
-            sources,
+            || sources().map(|(sources, key)| (sources.finish(), key)),
             build,
             link_key,
             &store,
@@ -147,13 +145,13 @@ pub fn link_objects(
         let _timing = crate::meter::law_report::span("link");
         let compiled = objects.iter().filter(|o| o.compiled).count();
         let ids = (sources_digest, address, build);
-        let (sources, revisions) = (sources()?, revisions()?);
+        let ((sources, sources_key), revisions) = (sources()?, revisions()?);
         let script = match slab::link(
             prefix,
             entry_plan,
             objects,
             options,
-            sources,
+            (sources.finish(), sources_key),
             revisions,
             ids,
             &mut counters,
@@ -263,7 +261,8 @@ pub fn link_objects(
             .chain(separate.iter().map(|o| (o.identity, o.check)))
             .collect();
         let (runtime_sources, uses) =
-            crate::native_entry::runtime_sources(&sources, sources_key, &members, &keys)?;
+            sources.runtime(sources_key, &keys, |index| Ok(&members[index]))?;
+        let sources = sources.debug();
         let linked_sites = elf && options.codegen.optimized();
         let write_entry = || -> Result<Vec<u8>, NativeStop> {
             let _phase = crate::meter::trace::span("entry object");
@@ -284,7 +283,7 @@ pub fn link_objects(
         if let Some(debug_rows) = rows.as_deref() {
             inputs.push(link::emit_debug_object(
                 debug_rows,
-                &sources,
+                sources,
                 entry_plan,
                 &options.target,
                 temp.path(),
@@ -419,6 +418,7 @@ pub fn link_objects(
             Some(patched) => patched,
             None => Arc::new(std::fs::read(output)?),
         };
+        drop(runtime_sources);
         crate::native_entry::check_linked_sites(&bytes).map_err(NativeStop::Link)?;
         let rows = match rows.take() {
             Some(rows) => rows,
@@ -433,7 +433,7 @@ pub fn link_objects(
             assembly.is_some(),
             bytes,
             &rows,
-            &sources,
+            sources,
             sources_key,
             entry_plan.release_debug_sites,
             entry_plan.remarks,

@@ -71,7 +71,7 @@ pub(crate) fn runtime_sources_checked<B: AsRef<[u8]>>(
 
 /// Bind only the planned source items used by the cold link.
 pub(crate) fn runtime_sources_planned<B: AsRef<[u8]>>(
-    plan: crate::source_delta::SourcePlan,
+    plan: &crate::source_delta::SourcePlan,
     map: Option<hirsel_core_ids::ContentHash>,
     keys: &[(hirsel_core_ids::ContentHash, u64)],
     read: impl FnMut(usize) -> std::io::Result<B>,
@@ -82,13 +82,7 @@ pub(crate) fn runtime_sources_planned<B: AsRef<[u8]>>(
         let uses = runtime_uses(&scans);
         let has_items = plan.has_items();
         let names = names(&scans);
-        let mut sources = plan.finish(|item| {
-            names.contains(site_symbol(item).as_bytes())
-                || hirsel_core_ir::source::numbers_unit_sites(item)
-                    && names.contains(
-                        site_symbol(&hirsel_core_ir::source::release_site_owner(item)).as_bytes(),
-                    )
-        });
+        let mut sources = plan.project(|item| names.contains(site_symbol(item).as_bytes()));
         if has_items {
             keep_used_files(&mut sources);
         }
@@ -597,16 +591,22 @@ mod tests {
                 "b.hirsel".into(),
                 (digest, BTreeSet::from([(3, 1), (4, 1)])),
             ),
-            ("c.hirsel".into(), (digest, BTreeSet::from([(5, 1)]))),
+            (
+                "c.hirsel".into(),
+                (digest, (5..4101).map(|line| (line, 1)).collect()),
+            ),
         ]);
         let original = [("a.hirsel".into(), 1, 1)];
         let relocated = [("b.hirsel".into(), 4, 1), ("b.hirsel".into(), 3, 1)];
+        let unused: Vec<_> = (5..4101).map(|line| ("c.hirsel".into(), line, 1)).collect();
+        let unused_anchors: Vec<_> = (0..4096).map(|index| (index, index)).collect();
         let make_plan = || {
             prepare(
                 points.clone(),
                 [
                     ("main".into(), &original[..], &[(0, 0)][..]),
                     ("main".into(), &relocated[..], &[(0, 0), (12, 1)][..]),
+                    ("unused".into(), &unused[..], &unused_anchors[..]),
                 ]
                 .into_iter(),
             )
@@ -656,10 +656,23 @@ mod tests {
             crate::store::checksum(&bytes),
         )];
         let members = [std::sync::Arc::from(bytes)];
+        let plan = make_plan();
+        use crate::meter::trace;
+        trace::begin();
         let (actual, _) =
-            runtime_sources_planned(make_plan(), None, &keys, |index| Ok(&members[index])).unwrap();
-        let (prior, _) =
-            runtime_sources(&make_plan().finish(|_| true), None, &members, &keys).unwrap();
+            runtime_sources_planned(&plan, None, &keys, |index| Ok(&members[index])).unwrap();
+        let retained = trace::work("source items retained");
+        trace::finish();
+        assert_eq!(retained, 3);
+
+        let eager = make_plan().finish();
+        assert_eq!(eager.items.len(), 8198);
+        use hirsel_native_link::native_debug::SourceBindings;
+        for (item, binding) in &eager.items {
+            assert_eq!(plan.item(item), Some(*binding));
+        }
+        assert_eq!(plan.item(&unit_item("unused", "040".into())), None);
+        let (prior, _) = runtime_sources(&eager, None, &members, &keys).unwrap();
         assert_eq!(actual.files, prior.files);
         assert_eq!(actual.points, prior.points);
         assert_eq!(actual.items, prior.items);

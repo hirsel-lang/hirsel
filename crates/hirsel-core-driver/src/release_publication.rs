@@ -33,7 +33,7 @@ mod foreign;
 mod replay_dispatch;
 pub use foreign::{display_grants, foreign_grant_lines, foreign_grant_refusal, unapproved_foreign};
 #[path = "recipe_binding.rs"]
-mod binding;
+pub(in crate::native) mod binding;
 use binding::{Bindings, bind_module, source_bindings};
 pub(super) use binding::{Sources, bind_annexes, source_rows, std_sources};
 #[path = "recipe_unit.rs"]

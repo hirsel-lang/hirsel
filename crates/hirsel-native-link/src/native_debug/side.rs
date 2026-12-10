@@ -81,14 +81,35 @@ impl ProductLocations for () {
     fn finish(self) {}
 }
 
+/// Resolve the files and item bindings used by native debug records.
+pub trait SourceBindings {
+    fn files(&self) -> &[SourceFile];
+    fn points(&self, file: &str) -> Option<&[(u32, u32)]>;
+    fn item(&self, item: &DefPath) -> Option<ItemSource>;
+}
+
+impl SourceBindings for SourceMap {
+    fn files(&self) -> &[SourceFile] {
+        &self.files
+    }
+
+    fn points(&self, file: &str) -> Option<&[(u32, u32)]> {
+        self.points.get(file).map(Vec::as_slice)
+    }
+
+    fn item(&self, item: &DefPath) -> Option<ItemSource> {
+        self.items.get(item).copied()
+    }
+}
+
 struct Sources<'a> {
-    map: &'a SourceMap,
+    map: &'a dyn SourceBindings,
     files: FxHashMap<u32, File<'a>>,
     ids: FxHashMap<u32, FileId>,
     release: FxHashMap<DefPath, Vec<Option<(ItemSource, u32)>>>,
 }
 impl<'a> Sources<'a> {
-    fn new(map: &'a SourceMap, release: &[ReleaseSite]) -> Self {
+    fn new(map: &'a dyn SourceBindings, release: &[ReleaseSite]) -> Self {
         let mut sources = Self {
             map,
             files: FxHashMap::default(),
@@ -96,7 +117,7 @@ impl<'a> Sources<'a> {
             release: FxHashMap::default(),
         };
         for binding in release {
-            let item = sources.map.items.get(&binding.item).copied();
+            let item = sources.map.item(&binding.item);
             let rows = sources
                 .release
                 .entry(release_debug_owner(&binding.item, binding.partition))
@@ -108,7 +129,7 @@ impl<'a> Sources<'a> {
     }
 
     fn resolve(&self, owner: &DefPath, start: u32) -> Option<(ItemSource, u32)> {
-        if let Some(&item) = self.map.items.get(owner) {
+        if let Some(item) = self.map.item(owner) {
             Some((item, start))
         } else {
             self.release
@@ -130,7 +151,7 @@ impl<'a> Sources<'a> {
         let resolved = location.and_then(|location| {
             let index = location.item as usize;
             let map = self.map;
-            match *owners[index].get_or_insert_with(|| map.items.get(&items[index]).copied()) {
+            match *owners[index].get_or_insert_with(|| map.item(&items[index])) {
                 Some(item) => Some((item, location.start)),
                 None => self
                     .release
@@ -154,9 +175,9 @@ impl<'a> Sources<'a> {
 
     fn coordinates(&mut self, item: ItemSource, start: u32) -> Option<(u64, u64)> {
         let map = self.map;
-        let source = &map.files[item.file as usize];
+        let source = &map.files()[item.file as usize];
         let file = self.files.entry(item.file).or_insert_with(|| File {
-            points: map.points.get(&source.path).map(Vec::as_slice),
+            points: map.points(&source.path),
             index: None,
         });
         let offset = item.file_offset as usize + start as usize;
@@ -180,7 +201,7 @@ impl<'a> Sources<'a> {
         let map = self.map;
         let id = *self.ids.entry(file).or_insert_with(|| {
             lines.add_file(
-                LineString::String(map.files[file as usize].path.as_bytes().to_vec()),
+                LineString::String(map.files()[file as usize].path.as_bytes().to_vec()),
                 lines.default_directory(),
                 None,
             )
@@ -210,7 +231,7 @@ impl<'a> Sources<'a> {
 fn write_remarks(
     object: &mut object::write::Object<'_>,
     lines: &mut LineProgram,
-    sources: &SourceMap,
+    sources: &dyn SourceBindings,
     release: &[ReleaseSite],
     remarks: &[CodegenRemark],
 ) -> Result<(), String> {
@@ -226,7 +247,7 @@ fn write_remarks(
         let Some(pos) = sources.position_at(item, start, lines) else {
             continue;
         };
-        let file = &sources.map.files[item.file as usize].path;
+        let file = &sources.map.files()[item.file as usize].path;
         *counts
             .entry((
                 &remark.definition,
@@ -349,7 +370,7 @@ fn range(
 
 pub fn bind<'a>(
     products: impl IntoIterator<Item = &'a NativeDebug>,
-    sources: &SourceMap,
+    sources: &dyn SourceBindings,
     release: &[ReleaseSite],
     remarks: &[CodegenRemark],
     target: &str,
@@ -417,10 +438,10 @@ fn debug_object(architecture: object::Architecture) -> object::write::Object<'st
 
 fn write_source_digests(
     object: &mut object::write::Object<'_>,
-    sources: &SourceMap,
+    sources: &dyn SourceBindings,
 ) -> Result<(), String> {
     let files: std::collections::BTreeMap<_, _> = sources
-        .files
+        .files()
         .iter()
         .filter(|file| file.digest.0 != [0; 32])
         .map(|file| (&file.path, file.digest))
@@ -441,7 +462,7 @@ fn write_source_digests(
 /// Bind each product's rows to the linked image using the caller's location lookup.
 pub fn bind_linked<'a, L: ProductLocations>(
     products: impl IntoIterator<Item = (&'a NativeDebug, L)>,
-    sources: &SourceMap,
+    sources: &dyn SourceBindings,
     release: &[ReleaseSite],
     remarks: &[CodegenRemark],
     image: &[u8],
@@ -537,7 +558,7 @@ pub fn bind_linked<'a, L: ProductLocations>(
 
 fn unit<'a, L: ProductLocations>(
     products: impl IntoIterator<Item = (&'a NativeDebug, L)>,
-    sources: &SourceMap,
+    sources: &dyn SourceBindings,
     release: &[ReleaseSite],
     mut section_address: impl FnMut(&CodeSection) -> Option<Address>,
 ) -> write::Result<(write::DwarfUnit, lines::Rows)> {

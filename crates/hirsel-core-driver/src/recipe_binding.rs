@@ -191,7 +191,7 @@ pub(in crate::native) fn bind_annexes(
             extra,
             files,
             &contributions,
-            || Ok::<_, NativeStop>(prepare()?.finish(|_| true)),
+            || Ok::<_, NativeStop>(prepare()?.finish()),
         )?;
         (Sources::Ready(sources), made)
     } else {
@@ -224,7 +224,7 @@ pub(in crate::native) fn std_sources(
         &BTreeMap::new(),
         &FilePoints::new(),
     )?
-    .finish(|_| true))
+    .finish())
 }
 
 /// Assemble the source map after emitting and releasing the projected bodies,
@@ -237,7 +237,7 @@ pub(super) fn projected_sources(
         .values()
         .flat_map(|row| row.points.iter())
         .map(|(file, line, column)| (file.as_str(), *line, *column));
-    Ok(source_plan(points, files, bound, &BTreeMap::new(), &BTreeMap::new())?.finish(|_| true))
+    Ok(source_plan(points, files, bound, &BTreeMap::new(), &BTreeMap::new())?.finish())
 }
 
 /// The map of `bound`'s sites, for their positions only: an annex resolved
@@ -277,10 +277,33 @@ pub(in crate::native) enum Sources {
 }
 
 impl Sources {
+    pub(in crate::native) fn debug(&self) -> &dyn hirsel_native_link::native_debug::SourceBindings {
+        match self {
+            Self::Ready(sources) => sources.as_ref(),
+            Self::Pending(plan) => plan,
+        }
+    }
+
+    pub(in crate::native) fn runtime<B: AsRef<[u8]>>(
+        &self,
+        key: Option<ContentHash>,
+        members: &[(ContentHash, u64)],
+        read: impl FnMut(usize) -> std::io::Result<B>,
+    ) -> std::io::Result<(Arc<SourceMap>, crate::native_entry::RuntimeUses)> {
+        match self {
+            Self::Ready(map) => {
+                crate::native_entry::runtime_sources_checked(map, key, members, read)
+            }
+            Self::Pending(plan) => {
+                crate::native_entry::runtime_sources_planned(plan, key, members, read)
+            }
+        }
+    }
+
     pub(in crate::native) fn finish(self) -> Arc<SourceMap> {
         match self {
             Self::Ready(sources) => sources,
-            Self::Pending(plan) => Arc::new(plan.finish(|_| true)),
+            Self::Pending(plan) => Arc::new(plan.finish()),
         }
     }
 }

@@ -3,7 +3,7 @@ use super::*;
 pub use super::ImageUnitRead;
 pub use super::entry_binding::{EntryAbi, entry_record};
 pub use super::link::{command, direct_link};
-pub use super::link_objects::{Linked, link_objects};
+pub use super::link_objects::Linked;
 pub use super::options::{emit_unit, environment};
 pub use super::{AFTER_CHECK, SEPARATE_IMAGE, UNIT};
 pub use hirsel_core_ir::normal::EntryParameter;
@@ -26,6 +26,45 @@ pub mod options {
 }
 pub mod glue {
     pub use super::super::glue::Transient;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn link_objects(
+    entry: &crate::native_entry::Plan<'_>,
+    exports: &[&crate::PackExportDecl],
+    objects: Vec<ObjectProduct>,
+    archives: &crate::foreign_archive::LinkArchives,
+    image: Option<&Store>,
+    options: &NativeOptions,
+    sources_digest: ContentHash,
+    sources: impl FnOnce() -> io::Result<(Arc<hirsel_core_ir::source::SourceMap>, Option<ContentHash>)>,
+    toolchain: ContentHash,
+    recipe: crate::tool_inputs::LinkRecipe,
+    closed_image: bool,
+    counters: crate::reach::ReachCounters,
+    record: impl FnOnce(ContentHash) -> io::Result<u64>,
+    address: ContentHash,
+    revisions: impl FnOnce() -> Result<BTreeMap<Identity, ContentHash>, NativeStop>,
+    assembly: Option<link::Assembly>,
+) -> Result<Linked, NativeStop> {
+    super::link_objects(
+        entry,
+        exports,
+        objects,
+        archives,
+        image,
+        options,
+        sources_digest,
+        || sources().map(|(map, key)| (recipe_build::binding::Sources::Ready(map), key)),
+        toolchain,
+        recipe,
+        closed_image,
+        counters,
+        record,
+        address,
+        revisions,
+        assembly,
+    )
 }
 
 pub fn native_inputs(

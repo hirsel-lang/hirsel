@@ -597,21 +597,15 @@ fn assemble_place_closure(
             ranges.push(object.range.expect("a staged release object"));
         }
         let read = |index: usize| ranges[index].read();
-        let (sources, _) = match sources {
-            binding::Sources::Ready(map) => {
-                crate::native_entry::runtime_sources_checked(&map, sources_key, &keys, read)
-            }
-            binding::Sources::Pending(plan) => {
-                crate::native_entry::runtime_sources_planned(plan, sources_key, &keys, read)
-            }
-        }?;
+        let (runtime_sources, _) = sources.runtime(sources_key, &keys, read)?;
+        drop(sources);
         drop(phase);
         let phase = crate::meter::trace::span("Place carriers and sites");
-        let sites = crate::native_entry::encode_module_sources(&sources)
+        let sites = crate::native_entry::encode_module_sources(&runtime_sources)
             .map_err(|e| NativeStop::Module(e.to_string()))?;
         let symbols = crate::native_entry::emit_module_support_with_sites(
             target,
-            &sources,
+            &runtime_sources,
             &emitted.release_sites,
             &[],
         )

@@ -244,6 +244,65 @@ fn unit(body: normal::EncodedBody, annex: Annex, module: Module) -> Unit {
 }
 
 impl Publication {
+    pub(super) fn from_closure(
+        (root, recipe_len, decoded_bytes): (ContentHash, u64, u64),
+        recipe: Recipe,
+        link_archives: LinkArchives,
+        export: &crate::code_admission::ExportClosure<()>,
+        source: Arc<crate::code_admission::BodySource>,
+    ) -> Result<Self, AdmissionError> {
+        let entry = &recipe.serve().expect("verified main").identity;
+        let units = export
+            .units
+            .iter()
+            .map(|(identity, unit)| {
+                let values: crate::instances::Bindings = (!unit.values.is_empty()).then(|| {
+                    unit.values
+                        .iter()
+                        .map(|(path, v)| (path.clone(), v.as_ref().clone()))
+                        .collect()
+                });
+                let module = if identity == entry {
+                    let mut module = source.read_module(&unit.code)?;
+                    crate::instances::bind_values(
+                        &mut module,
+                        values.as_deref().unwrap_or_default(),
+                    );
+                    UnitModule::Decoded(Box::new(module))
+                } else {
+                    UnitModule::Admitted(Arc::new(crate::code_admission::AdmittedModule::new(
+                        Arc::clone(&source),
+                        unit.code,
+                        unit.values.clone(),
+                    )))
+                };
+                Ok((
+                    identity.clone(),
+                    Unit {
+                        code: unit.code,
+                        module,
+                        values,
+                        annex: Arc::clone(unit.annex.shared()),
+                        builtins: unit.builtins.clone(),
+                        memo: None,
+                        coverage: None,
+                    },
+                ))
+            })
+            .collect::<Result<_, AdmissionError>>()?;
+        Ok(Self {
+            root,
+            recipe_len,
+            decoded_bytes,
+            recipe,
+            units,
+            memos: BTreeMap::new(),
+            index: None,
+            addresses: export.addresses.clone(),
+            link_archives,
+        })
+    }
+
     /// The options the recipe's launch fixes over `options`, and its entry's
     /// declaration.
     pub(super) fn launch(
