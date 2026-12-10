@@ -183,7 +183,7 @@ struct Supervisor<'a> {
     telemetry: telemetry::Session,
     compiler: Arc<std::sync::Mutex<Option<compiler::Compiler>>>,
     link: Option<SocketAddr>,
-    /// The session's `places` harness, started for the first image that needs it.
+    /// The session's `places` harness, started for the first image with Places grants.
     places: std::cell::OnceCell<hirsel_launch::places::Harness>,
     /// Verified facts of the last admitted Place release, so the next generation's
     /// admission replays its unchanged bodies and packs.
@@ -191,9 +191,9 @@ struct Supervisor<'a> {
 }
 
 impl<'a> Supervisor<'a> {
-    /// The session's harness when `executable` needs the `places` stream.
+    /// The session's harness when `executable` has Places grants.
     fn places(&self, executable: &Path) -> Result<Option<&hirsel_launch::places::Harness>, Error> {
-        if !hirsel_launch::services(executable)?.needs_places() {
+        if !hirsel_launch::services(executable)?.has_places_grants() {
             return Ok(None);
         }
         if self.places.get().is_none() {

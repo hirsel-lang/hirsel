@@ -59,9 +59,7 @@ pub struct PlacesService {
 pub struct Services {
     pub resolver: resolver::Ceiling,
     pub compiler: bool,
-    /// The run's `places` stream: present when it has a `Places` or `places.Seed`
-    /// parameter, with each `Places` parameter's position among the entry parameters and
-    /// its name, which names the parameter's class on a platform host.
+    /// The run's `places` stream, present for link acceptance or Places grants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub places: Option<PlacesService>,
 }
@@ -85,9 +83,16 @@ impl Services {
         Ok(())
     }
 
-    /// Whether the run needs the `places` stream.
+    /// Whether the image requests the `places` stream.
     pub fn needs_places(&self) -> bool {
         self.places.is_some()
+    }
+
+    /// Whether the run has manager, called or Seed grants on the `places` stream.
+    pub fn has_places_grants(&self) -> bool {
+        self.places.as_ref().is_some_and(|places| {
+            !places.params.is_empty() || !places.called.is_empty() || places.seed
+        })
     }
 
     /// The name of the run's `Places` parameter at `position`.

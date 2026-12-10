@@ -156,10 +156,9 @@ impl super::Image {
 }
 
 pub fn dev_pack_service_refusal(services: &hirsel_launch::Services) -> Option<&'static str> {
-    if services.needs_places() {
-        return Some("the Place takes the places stream");
-    }
-    None
+    services
+        .has_places_grants()
+        .then_some("the Place has places grants")
 }
 
 /// The pack host's end of the launcher's order stream.
@@ -205,8 +204,8 @@ pub(super) struct Stage {
 
 pub(super) enum Order {
     /// Comes with the Place's lifecycle stream, Front stream, working directory and
-    /// stderr pipe, in that order, then its `places` stream when its release has a
-    /// `Places` or `places.Seed` parameter (launch.md "Serving executor").
+    /// stderr pipe, in that order, then its `places` stream when its release uses it
+    /// (launch.md "Serving executor").
     Start(Box<Start>),
     /// The ordinary drain: the Place's Process grant is asked to stop.
     Stop(Child),

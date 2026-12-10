@@ -10,6 +10,45 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+#[test]
+fn dev_pack_refuses_only_places_grants() {
+    use hirsel_launch::{CallSource, CalledSlot, PlacesService, Services};
+
+    let services = |places| Services {
+        places: Some(places),
+        ..Services::default()
+    };
+    assert_eq!(dev_pack_service_refusal(&Services::default()), None);
+    assert_eq!(
+        dev_pack_service_refusal(&services(PlacesService::default())),
+        None
+    );
+
+    for places in [
+        PlacesService {
+            params: vec![(0, "items".into())],
+            ..PlacesService::default()
+        },
+        PlacesService {
+            called: vec![CalledSlot {
+                position: 0,
+                name: "hub".into(),
+                source: CallSource::ClassChild,
+            }],
+            ..PlacesService::default()
+        },
+        PlacesService {
+            seed: true,
+            ..PlacesService::default()
+        },
+    ] {
+        assert_eq!(
+            dev_pack_service_refusal(&services(places)),
+            Some("the Place has places grants")
+        );
+    }
+}
+
 /// Invariant C (VN-04): a launcher that stops reading notices does not freeze
 /// the host under `board`. Once more notices wait than the socket and the
 /// backlog hold, the host closes with `NoticesStalled` at its next order.
