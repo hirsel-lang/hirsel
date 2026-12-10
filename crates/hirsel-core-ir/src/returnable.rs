@@ -519,8 +519,8 @@ struct Shape {
     /// into the record and the resume copies them back; between waits they
     /// live in frame slots, so a wait that does not park touches no record.
     kept: BTreeMap<usize, Vec<ValueId>>,
-    /// Record offset of each site's kept values: sites share the cells of a
-    /// value type, as only one site's values are in the record at a time.
+    /// Record offset of each site's kept values. A pointer's field belongs to
+    /// that value. Sites can share scalar and vector fields of the same type.
     kept_at: BTreeMap<(usize, ValueId), u64>,
     /// Record offset of each callee's record in the child area.
     child_at: BTreeMap<FuncId, u64>,

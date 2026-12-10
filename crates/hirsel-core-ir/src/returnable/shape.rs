@@ -266,15 +266,25 @@ pub(super) fn shape(
         *offset = at;
         at += 8;
     }
-    // Only one site's values are in the record at a time, so sites share the
-    // cells of a value type: a site's `j`th value of a type is in that type's
-    // `j`th cell.
+    // A resumed pointer keeps the origins of every pointer stored in its
+    // field. Give each pointer value its own field so a later wait cannot
+    // lend its origins to an earlier one. Bits can share fields by type.
+    let mut pointer_cells = BTreeMap::new();
     let mut cells: Vec<(Ty, Vec<u64>)> = vec![];
     let mut kept_at = BTreeMap::new();
     for (&k, values) in &kept {
         let mut used: Vec<(Ty, usize)> = vec![];
         for &v in values {
             let t = body.values[v.index()];
+            if matches!(t, Ty::Ptr(_)) {
+                let offset = pointer_cells.entry(v).or_insert_with(|| {
+                    let offset = at;
+                    at += cell_size(t);
+                    offset
+                });
+                kept_at.insert((k, v), *offset);
+                continue;
+            }
             let j = match used.iter_mut().find(|(u, _)| *u == t) {
                 Some((_, n)) => {
                     *n += 1;
