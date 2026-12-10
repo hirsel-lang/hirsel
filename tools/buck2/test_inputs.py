@@ -228,6 +228,7 @@ TEST_DATA = {
         "crates/hirsel-config-schema/schemas/**", "crates/hirsel-config-schema/fixtures/**",
         "docs/spec/**",
     ],
+    "hirsel-core-program-tests-test-front_lowering": ["core/front/cases/**", "core/core/**", "core/std/**"],
     "hirsel-core-program-tests-test-cranelift_source": ["core/front/**", "core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"],
     "hirsel-core-program-tests-test-cranelift_source_aarch64": [
         "core/front/**", "core/core/**", "core/std/**", "core/programs/wasm_laws/**", "core/programs/checkbox_rules/**", "core/programs/wasm_numbers/**",
