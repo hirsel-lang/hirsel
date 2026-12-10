@@ -16,9 +16,11 @@ pub type CheckpointVerify: codec + key + shareable + send {
 }
 
 /// Serving Bucket Place as a restore source (§15.3 "A Place as a source").
+/// `pool` is the pool root the Place's pin names (G-124 v1.3 §5.3), or `None`.
 pub type PlaceSource {
     place: s3.Client,
     code: s3.Client,
+    pool: Option[String],
     checkpoint: CheckpointVerify,
     op_ms: u64
 }
@@ -28,6 +30,7 @@ pub type PlaceSource {
 pub type RetiredPlaceSource {
     place: s3.Client,
     code: s3.Client,
+    pool: Option[String],
     pair: Claim,
     receipt_digest: u64,
     receipt_len: u64,
@@ -40,6 +43,8 @@ pub type RetiredPlaceSource {
 pub type PlaceBasePlan {
     store: StoreId,
     head: history.HistoryHead,
+    // The admitted pack home (`place_source_home`).
+    home: pager.PackHome,
     floor: RestoreToken,
     point: RestorePoint,
     base: manifest.BaseRow,
@@ -161,13 +166,15 @@ pub fn plan_settled_fork(
     restore_spend(mut room, restore_head_workspace())?
     restore_require_client_prefix(mut source.place)?
     restore_require_client_prefix(mut source.code)?
-    let head = read_place_head(mut source.place, source.op_ms)?
+    let (head, recorded) = read_place_capture(mut source.place, source.op_ms)?
     if fork_observation(head) != observed {
         return Error(Store(Undecided))
     }
+    let home = place_source_home(recorded, clone(source.pool), source.checkpoint)?
     let found = match plan_place_bounded(
         mut source.place,
         head,
+        home,
         None,
         source.checkpoint,
         target,
@@ -216,6 +223,36 @@ fn read_place_head(
     mut place: s3.Client,
     op_ms: u64,
 ) -> Result[history.HistoryHead, DeployError] waits {
+    let (take head, _) = read_place_capture(mut place, op_ms)?
+    Ok(take head)
+}
+
+// G-124 v1.3 §5.3: a source whose recorded home is `Own` is read `Own` (a given
+// pool is unused); one recorded `Pool(r)` only when the given pool is `r` and `r`
+// is the checkpoint custody's own root. Anything else is another custody's Place.
+fn place_source_home(
+    recorded: pager.PackHome,
+    pool: Option[String],
+    verify: CheckpointVerify,
+) -> Result[pager.PackHome, DeployError] {
+    let Pool(root) = recorded else {
+        return Ok(Own)
+    }
+    let Some(given) = pool else {
+        return Error(Store(Foreign))
+    }
+    let tag = pack_pool_tag(verify) ?=> |_| Store(Foreign)
+    if given != root || !pack_pool_owned(root, tag) {
+        return Error(Store(Foreign))
+    }
+    Ok(Pool(clone(root)))
+}
+
+// The serving head and its recorded pack home.
+fn read_place_capture(
+    mut place: s3.Client,
+    op_ms: u64,
+) -> Result[(history.HistoryHead, pager.PackHome), DeployError] waits {
     let mut raw = deploy_result(failure_result_from_rep(manifest.disk_read_buffer(
         history.HISTORY_HEAD_ROOM,
     )))?
@@ -238,7 +275,7 @@ fn read_place_head(
         _,
     ) = deploy_result(failure_result_from_rep(history.history_decode_head_attach(raw)))?
     deploy_result(failure_result_from_rep(history.history_check_namespace(capture, place)))?
-    Ok(capture.head)
+    Ok((clone(capture.head), clone(capture.config.home)))
 }
 
 fn claim_matches_pair(pair: Claim, actual: history.HistoryPair) -> bool {
@@ -264,7 +301,7 @@ fn read_retired_place_head(
     receipt_digest: u64,
     receipt_len: u64,
     op_ms: u64,
-) -> Result[(history.HistoryHead, format.SignedRetirement), DeployError] waits {
+) -> Result[(history.HistoryHead, pager.PackHome, format.SignedRetirement), DeployError] waits {
     let mut head_raw = deploy_result(failure_result_from_rep(manifest.disk_read_buffer(
         history.HISTORY_HEAD_ROOM,
     )))?
@@ -316,7 +353,7 @@ fn read_retired_place_head(
         receipt.head_bytes,
     )))?
     deploy_result(failure_result_from_rep(history.history_check_namespace(captured, place)))?
-    Ok((captured.head, clone(receipt.retirement)))
+    Ok((clone(captured.head), clone(captured.config.home), clone(receipt.retirement)))
 }
 
 fn find_activation_code(
@@ -703,6 +740,7 @@ fn scan_place_entries(
 fn plan_place_once(
     mut place: s3.Client,
     head: history.HistoryHead,
+    home: pager.PackHome,
     retirement: Option[format.SignedRetirement],
     verify: CheckpointVerify,
     target: RestoreTarget,
@@ -713,6 +751,7 @@ fn plan_place_once(
     plan_place_bounded(
         mut place,
         head,
+        home,
         retirement,
         verify,
         target,
@@ -726,6 +765,7 @@ fn plan_place_once(
 fn plan_place_bounded(
     mut place: s3.Client,
     head: history.HistoryHead,
+    home: pager.PackHome,
     retirement: Option[format.SignedRetirement],
     verify: CheckpointVerify,
     target: RestoreTarget,
@@ -895,6 +935,7 @@ fn plan_place_bounded(
             Ok(MountPresent(PlaceBasePlan(
                 store: parent,
                 head,
+                home: clone(home),
                 floor: floor_token,
                 point,
                 base: item.row,
@@ -914,11 +955,14 @@ fn plan_serving_place_internal(
     target: RestoreTarget,
     want_mount: bool,
 ) -> Result[PlaceMountResolution, DeployError] waits {
-    let mut head = read_place_head(mut source.place, source.op_ms)?
+    let (first, recorded) = read_place_capture(mut source.place, source.op_ms)?
+    let mut head = first
+    let home = place_source_home(recorded, clone(source.pool), source.checkpoint)?
     for _ in 0 .. PLACE_RESTORE_RETRIES {
         match plan_place_once(
             mut source.place,
             head,
+            home,
             None,
             source.checkpoint,
             target,
@@ -967,6 +1011,7 @@ fn plan_retired_place_internal(
 ) -> Result[PlaceMountResolution, DeployError] waits {
     let (
         head,
+        recorded,
         retirement,
     ) = read_retired_place_head(
         mut source.place,
@@ -975,9 +1020,11 @@ fn plan_retired_place_internal(
         source.receipt_len,
         source.op_ms,
     )?
+    let home = place_source_home(recorded, clone(source.pool), source.checkpoint)?
     match plan_place_once(
         mut source.place,
         head,
+        home,
         Some(retirement),
         source.checkpoint,
         target,

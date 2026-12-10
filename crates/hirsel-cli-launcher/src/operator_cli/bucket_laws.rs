@@ -46,6 +46,7 @@ pub(crate) fn launch_bucket_probe(
             checkpoint_signer: "00".repeat(32),
             checkpoint_deployment: "test-deployment".to_owned(),
             checkpoint_tenant: "test-tenant".to_owned(),
+            pool: None,
             retired: None,
         }
         .answer_directory(command, "--exact", &args)

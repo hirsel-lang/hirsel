@@ -1,0 +1,118 @@
+// G-124 v1.3 §5.3: a Place restore reads a pooled source's packs from the pool
+// its pin names, and from no other custody's pool.
+
+// A B6 Place at `prefix` whose packs live under the pool `root`.
+fn pool_place_open(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+    host_id: u64,
+    prefix: String,
+    root: String,
+    take policies: List[format.SignedHorizonPolicy],
+) -> Result[Db, Error] waits {
+    let client = stream_service_client(sim, tasks, host_id, prefix, "us-east-1")?
+    let signed = with_checkpoint_signer(
+        object_authority(take client, "bucket", DF_OP_MS),
+        b6_checkpoint_sign(b6_rfc8032_test1()),
+    )
+    let auth = with_pack_pool(take signed, root)?
+    let mut supplied = default_settings()
+    supplied.create = Some(true)
+    supplied.group_bytes = Some(65536)
+    supplied.group_commits = Some(1)
+    supplied.head_poll_ms = Some(10000)
+    supplied.retained_checkpoints = Some(8)
+    supplied.compact_permille = Some(0)
+    let mut options = writer_opening(Bucket(Lanes(bucket_law_lanes(0))), 2147483648, take supplied)
+    options.horizon = Some(HorizonOpen(policies: take policies, code: None))
+    match open_authority(tasks, take auth, sim.time, r, options) {
+        Ok(take db) => Ok(take db),
+        Error(Refusal(error: take problem, ..)) => Error(take problem),
+    }
+}
+
+fn pool_place_source(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    host_id: u64,
+    prefix: String,
+    take pool: Option[String],
+) -> Result[RestoreSource, Error] waits {
+    let mut source = b6_place_source(
+        sim,
+        tasks,
+        host_id,
+        prefix,
+        "code/",
+        b6_checkpoint_verify(b6_rfc8032_test1()),
+    )?
+    source.pool = take pool
+    Ok(Place(take source))
+}
+
+/// bug: a restore reads a pooled Place's packs under its own prefix or from whatever pool it is given, so it fails to find them, or reads another custody's pool.
+/// oracle: G-124 v1.3 §5.3. The pool roots are D-31's, built from the checkpoint key's tag (custody A) and from a second tag (custody B). A Place recorded `Pool(A)` given no pool or root B is `Foreign`; given A it restores its one row. A Place recorded `Pool(B)` given B is `Foreign` under custody A's key.
+@test
+fn test_place_restore_reads_only_its_pinned_pool(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), DeployError] waits {
+    let fleet = b6_rfc8032_test2()
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(305124))
+    let base = deploy_result(pack_pool_base("", clone(fleet.pubkey)))?
+    let tag = deploy_result(pack_pool_tag(b6_checkpoint_verify(b6_rfc8032_test1())))?
+    let root = deploy_result(pack_pool_root(base, tag))?
+    let other = deploy_result(pack_pool_root(base, [0x5au8; 16]))?
+    let mut policies: List[format.SignedHorizonPolicy] = list.new()
+    list.push(mut policies, b6_sign_policy(fleet, r, B6_SCOPE, 1, 2, B6_T0))
+    let mut db = deploy_result(pool_place_open(sim, tasks, r, 10, "pA/", root, clone(policies)))?
+    let rows = deploy_result(bucket_law_rows_table(mut db))?
+    deploy_result(b6_put_at(mut db, rows, 1, b"pooled", B6_T0 + 1000))?
+    deploy_result(bucket_law_checkpoint(mut db))?
+    let scan = deploy_result(b6_capture_scan(db, rows))?
+    deploy_result(close(take db))?
+    let mut theirs = deploy_result(pool_place_open(sim, tasks, r, 12, "pB/", other, take policies))?
+    let their_rows = deploy_result(bucket_law_rows_table(mut theirs))?
+    deploy_result(b6_put_at(mut theirs, their_rows, 1, b"theirs", B6_T0 + 1000))?
+    deploy_result(bucket_law_checkpoint(mut theirs))?
+    deploy_result(close(take theirs))?
+    let opts = b6_restore_opening()
+    let wrong: List[
+        (String, Option[String]),
+    ] = [
+        (string.from("pA/"), None),
+        (string.from("pA/"), Some(clone(other))),
+        (string.from("pB/"), Some(clone(other))),
+    ]
+    let mut host = 20u64
+    for (prefix, pool) in wrong {
+        let mut source = deploy_result(pool_place_source(sim, tasks, host, prefix, clone(pool)))?
+        host += 2
+        match restore_from_source(
+            tasks,
+            mut source,
+            disk_test_directory(d),
+            c,
+            r,
+            opts,
+            Latest,
+            [4; 16],
+        ) {
+            Error(Store(Foreign)) => (),
+            Ok(_) => fail("a Place restore read a pool its source does not record as its own"),
+            Error(take e) => return Error(take e),
+        }
+        drop(take source)
+    }
+    let mut source = deploy_result(pool_place_source(sim, tasks, 30, "pA/", Some(clone(root))))?
+    let dir = disk_test_directory(d)
+    let child = restore_from_source(tasks, mut source, dir, c, r, opts, Latest, [5; 16])?
+    let empty = pages.HistoryRef(seq: 0, epoch: 0, len: 0, digest: 0)
+    b6_check_dir_child_scan(dir, c, r, tasks, child.child, scan, empty)?
+    drop(take source)
+    let _ = bucket_law_finish(take sim)
+    Ok(())
+}

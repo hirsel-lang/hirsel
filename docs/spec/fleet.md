@@ -1025,10 +1025,12 @@ post-send stall.
   approve; (4)
   `certs@1`'s prefix holds serving keys and account keys only as wrap blobs under the
   edge KEK (FLT-9), so bucket read access alone yields no key; (5) a restore of Place P
-  reads `PREFIX/place/<P>/` and the code prefix and nothing else (9431 SPEC §3.5, condition
-  2): its own read-only principal holds `s3:GetObject` on `PREFIX/place/<P>/*` and
-  `PREFIX/code/*` and `s3:ListBucket` only under `PREFIX/place/<P>/`, with no write or
-  delete anywhere, and `hirsel fleet restore-source --place P` prints that policy. A code
+  reads `PREFIX/place/<P>/`, the code prefix and its pinned pool and nothing else (9431 SPEC
+  §3.5, condition 2; G-124 D-35): its own read-only principal holds `s3:GetObject` on
+  `PREFIX/place/<P>/*` and `PREFIX/code/*`, and on `<pool root>*` when P's pin names a pool
+  (the root built from the pin under this Fleet's base, and no other custody's pool), and
+  `s3:ListBucket` only under `PREFIX/place/<P>/`, with no write or delete anywhere, and
+  `hirsel fleet restore-source --place P` prints that policy and the pool root. A code
   object the restore cannot read is `Corrupt`. A retired Place's tombstone pair and its
   receipt's name, digest and length come from its `Retained` removal row and nowhere else;
   the same command prints them from the row, with no bucket request and no LIST; (6) a

@@ -88,14 +88,40 @@ fn clear_staging_dir(dir: Dir, mut room: u64) -> Result[(), DeployError] waits {
 // Stream one objects@1 pack from `place` into `private_dir/p-<seq>`,
 // translating its 72-byte object HEADER to a Directory HEADER and verifying
 // its exact length and whole-object XXH3 digest.
+// Copies one LOCATE pack, named in the source's pack `home`.
 fn place_stage_copy_pack(
     mut place: s3.Client,
     dir: Dir,
     parent: StoreId,
+    home: pager.PackHome,
+    reference: pages.PackRef,
+    op_ms: u64,
+) -> Result[(), PlaceMissingError] waits {
+    let key = pager.pack_key(home, store_key_to_rep(parent), reference) ?=> place_from_failure
+    pager.at_pack_home(
+        mut place,
+        home,
+        scoped fn(mut at: s3.Client) -> Result[(), PlaceMissingError] waits {
+            place_stage_copy_object(
+                mut at,
+                dir,
+                parent,
+                key,
+                pages.pack_history_ref(reference),
+                op_ms,
+            )
+        },
+    )
+}
+
+fn place_stage_copy_object(
+    mut place: s3.Client,
+    dir: Dir,
+    parent: StoreId,
+    key: String,
     pack: pages.HistoryRef,
     op_ms: u64,
 ) -> Result[(), PlaceMissingError] waits {
-    let key = history.history_read_key("p-", pack) ?=> place_from_failure
     let path = manifest.paged_pack_path(pack.seq) ?=> place_from_failure
     let mut output = manifest.disk_io(host.open(dir, path, Write)) ?=> place_from_failure
     let mut pos = 0u64
@@ -130,7 +156,7 @@ fn place_stage_copy_pack(
             },
             Error(NotFound) => {
                 let _ = host.close(take output)
-                return Error(PlaceMoved(key))
+                return Error(PlaceMoved(string.from(key)))
             },
             Error(take problem) => {
                 let _ = host.close(take output)
@@ -236,6 +262,7 @@ fn stage_place_once(
     mut place: s3.Client,
     mut code: s3.Client,
     head: history.HistoryHead,
+    home: pager.PackHome,
     retirement: Option[format.SignedRetirement],
     verify: CheckpointVerify,
     private_dir: Dir,
@@ -331,7 +358,7 @@ fn stage_place_once(
         mark,
         eraw,
         EachRequest(op_ms),
-        Own,
+        clone(home),
         scoped fn(size: u64) -> Result[(), types.Failure] {
             if let Error(_) = restore_spend(mut room, size) {
                 locator_full = true
@@ -347,13 +374,7 @@ fn stage_place_once(
     for (_, pack_ref) in history.locator_rows(locator) {
         restore_spend(mut room, pack_ref.len) ?=> PlaceDeploy
         restore_spend(mut room, order.min(PLACE_PACK_CHUNK, pack_ref.len)) ?=> PlaceDeploy
-        place_stage_copy_pack(
-            mut place,
-            private_dir,
-            parent,
-            pages.pack_history_ref(pack_ref),
-            op_ms,
-        )?
+        place_stage_copy_pack(mut place, private_dir, parent, home, pack_ref, op_ms)?
     }
     let (
         terminal,
@@ -387,13 +408,15 @@ fn stage_place_once(
             let dref = pages.pack_history_ref(dpack)
             let need = int.saturating_add(dref.len, format.round8(dref.len))
             restore_direct_debit(direct_room, exhausted, need)?
-            let dkey = failure_result_from_rep(history.history_read_key("p-", dref))?
-            match history.history_read_object(
+            let dkey = failure_result_from_rep(pager.pack_key(home, head.store, dpack))?
+            let read = pager.at_pack_home(
                 mut place,
-                dkey,
-                dref,
-                s3.deadline_after_ms(place, op_ms),
-            ) {
+                home,
+                scoped fn(mut at: s3.Client) -> Result[Bytes, types.Failure] waits {
+                    history.history_read_object(mut at, dkey, dref, s3.deadline_after_ms(at, op_ms))
+                },
+            )
+            match take read {
                 Ok(take raw) => Ok(take raw),
                 Error(Remote(NotFound)) | Error(HistoryMissing(_, _)) => {
                     direct_missing = Some(dkey)
@@ -454,12 +477,15 @@ fn restore_stage_serving_place(
     let mut room = budget
     restore_spend(mut room, 2 * restore_request_workspace())?
     restore_spend(mut room, restore_head_workspace())?
-    let mut head = read_place_head(mut source.place, source.op_ms)?
+    let (first, recorded) = read_place_capture(mut source.place, source.op_ms)?
+    let mut head = first
+    let home = place_source_home(recorded, clone(source.pool), source.checkpoint)?
     for _ in 0 .. PLACE_RESTORE_RETRIES {
         match stage_place_once(
             mut source.place,
             mut source.code,
             head,
+            home,
             None,
             source.checkpoint,
             private_dir,
@@ -492,6 +518,7 @@ fn restore_stage_retired_place(
     let mut room = budget
     let (
         head,
+        recorded,
         retirement,
     ) = read_retired_place_head(
         mut source.place,
@@ -500,10 +527,12 @@ fn restore_stage_retired_place(
         source.receipt_len,
         source.op_ms,
     )?
+    let home = place_source_home(recorded, clone(source.pool), source.checkpoint)?
     match stage_place_once(
         mut source.place,
         mut source.code,
         head,
+        home,
         Some(retirement),
         source.checkpoint,
         private_dir,

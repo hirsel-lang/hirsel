@@ -253,6 +253,9 @@ pub(super) struct PlaceSourceProfile {
     pub checkpoint_signer: String,
     pub checkpoint_deployment: String,
     pub checkpoint_tenant: String,
+    /// The pool root of a Place pinned to a custody pool, where its packs live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired: Option<RetiredSourceProfile>,
 }
@@ -287,6 +290,13 @@ impl PlaceSourceProfile {
                 "expected a 32-byte hex checkpoint signer",
             ));
         }
+        if profile
+            .pool
+            .as_ref()
+            .is_some_and(|root| root.is_empty() || !root.ends_with('/'))
+        {
+            return Err(Failure::input("from", "expected a pool root ending in '/'"));
+        }
         if let Some(retired) = &profile.retired {
             if retired.epoch < 2 || !hex::decode(&retired.holder).is_some_and(|b| b.len() == 16) {
                 return Err(Failure::input(
@@ -319,7 +329,8 @@ impl PlaceSourceProfile {
                 "BUCKET_TOOL_CHECKPOINT_DEPLOYMENT",
                 &self.checkpoint_deployment,
             )
-            .env("BUCKET_TOOL_CHECKPOINT_TENANT", &self.checkpoint_tenant);
+            .env("BUCKET_TOOL_CHECKPOINT_TENANT", &self.checkpoint_tenant)
+            .env("BUCKET_TOOL_PLACE_POOL", self.pool.as_deref().unwrap_or(""));
         if let Some(retired) = &self.retired {
             cmd.env("BUCKET_TOOL_RETIRED_EPOCH", retired.epoch.to_string())
                 .env("BUCKET_TOOL_RETIRED_HOLDER", &retired.holder)

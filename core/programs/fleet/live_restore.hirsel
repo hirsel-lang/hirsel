@@ -15,11 +15,14 @@ pub type RetiredSource: codec + send {
 
 /// What a restore of `place` reads: `place_prefix` and `code_prefix` in `bucket`, through a
 /// principal granted `policy` and nothing else. `retired` is present for a `Retained` Place.
+/// `pool` is the pool root of a Place pinned to a custody pool (G-124 v1.3 §5.3), where its
+/// packs live; an unpinned or `Own` Place has none.
 pub type RestoreSource: codec + send {
     place: u64,
     bucket: platform.operator.BucketCoordinates,
     place_prefix: String,
     code_prefix: String,
+    pool: Option[String],
     policy: String,
     retired: Option[RetiredSource]
 }
@@ -74,14 +77,18 @@ fn policy_list(
 
 /// The restore principal's IAM policy for `place` in `bucket` under `prefix` (fleet.md
 /// FLT-6, 9431 SPEC §3.5): `s3:GetObject` on `PREFIX/place/<P>/*` and `PREFIX/code/*`, and
-/// `s3:ListBucket` only for keys under `PREFIX/place/<P>/`. No write, no delete, and no
-/// other Place.
-pub fn restore_policy(bucket: String, prefix: String, place: u64) -> String {
+/// `s3:ListBucket` only for keys under `PREFIX/place/<P>/`, and for a Place pinned to a
+/// pool `s3:GetObject` on `<pool root>*` with no list (G-124 v1.3 D-35). No write, no
+/// delete, no other Place and no other custody's pool.
+pub fn restore_policy(bucket: String, prefix: String, place: u64, pool: Option[String]) -> String {
     let own = place_prefix(prefix, place)
     let mut own_keys = string.from(own)
     string.push(mut own_keys, "*")
     let code_keys = prefixed(prefix, "code/*")
-    let read: List[String] = [object_arn(bucket, own_keys), object_arn(bucket, code_keys)]
+    let mut read: List[String] = [object_arn(bucket, own_keys), object_arn(bucket, code_keys)]
+    if let Some(root) = pool {
+        list.push(mut read, object_arn(bucket, prefixed(root, "*")))
+    }
     let listed: List[String] = [clone(own_keys)]
     let mut doc = string.new()
     std.json.write(
@@ -200,31 +207,58 @@ pub fn retired_source(row: Removal) -> Result[RetiredSource, NoSource] {
     Ok(RetiredSource(pair: clone(retained.pair), receipt, receipt_digest, receipt_len))
 }
 
+// The pool root of a pin (G-124 v1.3 D-34) under the Fleet's own base: none for an
+// unpinned or `Own` (empty) pin.
+fn pinned_pool_root(
+    prefix: String,
+    fleet: Bytes,
+    pin: Option[Bytes],
+) -> Result[Option[String], NoSource] {
+    let Some(tag) = pin else {
+        return Ok(None)
+    }
+    if list.len(tag) == 0 {
+        return Ok(None)
+    }
+    let base = store.pack_pool_base(string.from(prefix), fleet) ?=> |_| SourceStorage
+    let root = store.pack_pool_root(base, tag) ?=> |_| SourceStorage
+    Ok(Some(take root))
+}
+
 /// Place `place` as a restore source, read from the control Store's rows alone: the
-/// controller sends no bucket request for it.
+/// controller sends no bucket request for it. Its pool is the Place row's pin, or the
+/// removal row's, under the base of `fleet`, the Fleet's assignment key.
 pub fn restore_source(
     c: Control,
     db: store.Db,
+    fleet: Bytes,
     place: u64,
 ) -> Result[RestoreSource, NoSource] waits {
     let bucket = view c.bucket
     let reader = store.reader(db) ?=> |_| SourceStorage
     let snap = store.snapshot(db)
-    let retired = match store.get(reader, snap, c.tables.removals, place) ?=> |_| SourceStorage {
-        Some(row) => Some(retired_source(row)?),
+    let (
+        retired,
+        pin,
+    ) = match store.get(reader, snap, c.tables.removals, place) ?=> |_| SourceStorage {
+        Some(row) => (Some(retired_source(row)?), clone(row.pool)),
         None => {
-            if store.get(reader, snap, c.tables.places, place) ?=> |_| SourceStorage == None {
+            let Some(
+                row,
+            ) = store.get(reader, snap, c.tables.places, place) ?=> |_| SourceStorage else {
                 return Error(NotPlaced)
             }
-            None
+            (None, clone(row.pool))
         },
     }
+    let pool = pinned_pool_root(bucket.prefix, fleet, pin)?
     Ok(RestoreSource(
         place,
         bucket: clone(bucket),
         place_prefix: place_prefix(bucket.prefix, place),
         code_prefix: prefixed(bucket.prefix, "code/"),
-        policy: restore_policy(bucket.name, bucket.prefix, place),
+        policy: restore_policy(bucket.name, bucket.prefix, place, clone(pool)),
+        pool,
         retired,
     ))
 }
@@ -234,12 +268,13 @@ pub fn restore_answer(
     c: Control,
     db: store.Db,
     hub: host_links.HostLinks,
+    fleet: Bytes,
     place: u64,
 ) -> OperatorAnswer waits {
     if !host_links.can_configure(hub) {
         return NotController
     }
-    match restore_source(c, db, place) {
+    match restore_source(c, db, fleet, place) {
         Ok(take source) => RestoreSourceRecord(take source),
         Error(why) => NoRestoreSource(why),
     }
