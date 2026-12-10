@@ -294,7 +294,7 @@ must be inside `DIR`, and opens no manifest above `DIR`. Without `--version` the
 required, and a checkout without one exits 2. With both, `--version` wins and the pin is still
 reported. The command verifies the release as any selection does and retains the signed
 decision in `$HIRSEL_HOME`. `--catalog DIR` reads the signed statements from a directory laid
-out as [the site publishes them](release-statements.md#promote-v044-pre-and-later-releases)
+out as [the site publishes them](release-statements.md#promote-tagged-releases)
 instead of the network: `keys.json`, `records/<digest>.json`, `tags/<tag>.json`,
 `channels.json`, `series/<major.minor>.json`, `rolling/<class>.json` and `commits/<oid>.json`. Its bytes are
 untrusted and pass the same verification, so it seeds an empty offline home.
@@ -1832,7 +1832,6 @@ tape needs `HIRSEL_TAPE_KEY_FILE`. `MOMENT` is `UNIT@N+K` or `TAPE-ID:UNIT@N+K`
 | `hirsel debug find TAPE QUESTION [--from MOMENT] [--to MOMENT] [--probe EXPR] --json`<!-- doc-ref: planned --> | Prints every moment that answers `QUESTION`, in unit order. `--probe EXPR`<!-- doc-ref: planned --> adds the value of a pure expression at each. |
 | `hirsel debug diff TAPE (--candidate DIR|BUNDLE | TAPE-B) [--json]`<!-- doc-ref: planned --> | Replays the tape on a candidate revision beside the recorded one, or aligns two tapes frame by frame. Prints the first moment either run enters changed code and the diverging frame of each. The kind and position agree with `hirsel tape replay --candidate`. `--candidate IMAGE` is refused and names that command. |
 | `hirsel debug note TAPE MOMENT TEXT`<!-- doc-ref: planned --> | Appends the moment and one line of text to the tape's notes file. |
-| `hirsel debug bundle [PACKAGE] --out FILE`<!-- doc-ref: planned --> | Writes the debug bundle of the package's code revision from a checkout. |
 | `hirsel debug anchors TAPE [--unit NAME] [--out DIR]`<!-- doc-ref: planned --> | Replays the unit on a capture build and writes its [anchors](../recording.md#native-fast-forward) to `DIR`. |
 | `hirsel test --debug` | Runs the selected tests on a recording build and keeps the tape of each failing determined run ([test debugging](#test-debugging)). |
 
@@ -2534,9 +2533,9 @@ its own to read one package-relative source file.
 
 ## Adding a dependency
 
-`hirsel add SOURCE [--as ALIAS] [--allow KIND,...] [--root sha256:HEX] [--workspace] [--plan] [--package-store DIR] [--libraries ROOT] [--json]`<!-- doc-ref: planned -->
+`hirsel add SOURCE [--as ALIAS] [--allow KIND,...] [--root sha256:HEX] [--workspace] [--plan] [--package-store DIR] [--libraries ROOT] [--json]`
 binds one dependency in the nearest package manifest and updates `hirsel.lock`. The row's key
-is the alias, the last component of the package name unless `--as`<!-- doc-ref: planned --> gives another; the row
+is the alias, the last component of the package name unless `--as` gives another; the row
 holds the package's scoped name, major, root and source. `SOURCE` is an
 `https://` URL (one archive), a git source `git+https://HOST/PATH[?dir=DIR][#REF]` or its
 shorthand `github:OWNER/REPO[/DIR][@REF]` (a commit, bound by `git` and `rev`; untagged, the
@@ -2556,7 +2555,7 @@ copies remain usable in `--frozen` mode without the token file.
 New dependency rows use the `hirsel fmt --data` layout. Rebinding an existing row
 preserves the bytes outside the edited values ([HCFG editing](hcfg.md#editing)).
 `add` never moves a root already
-bound to the same source; that is `hirsel update`<!-- doc-ref: planned -->. `--workspace` declares it in the root's
+bound to the same source; that is `hirsel update`. `--workspace` declares it in the root's
 workspace's dependency table and binds the member with `Inherit`. It verifies any archive and
 resolves the workspace before publishing the manifest. `--plan` reports the proposed bindings,
 file hashes, root and version changes, and export differences. The row's authority ceiling
@@ -2570,7 +2569,7 @@ needs `--allow`, and 75 means the edit is blocked. [Packages](packages.md#adding
 
 ## Updating dependencies
 
-`hirsel update [ALIAS|ID[@VERSION]] [--plan] [--package-store DIR] [--libraries ROOT] [--json]`<!-- doc-ref: planned -->
+`hirsel update [ALIAS|ID[@VERSION]] [--plan] [--package-store DIR] [--libraries ROOT] [--json]`
 re-reads the named dependency rows' sources (a git row's `ref`, a URL or archive's bytes),
 rebinds rows whose source now yields another root, and, for every identity whose edges do not
 agree on one root, selects the highest root every edge accepts and writes it to the root
@@ -2583,7 +2582,7 @@ set by [`host.registry.min_age_s`](../launch-settings.md#host-registry-min-age-s
 version bypasses age only. A retired pin whose sole fix is younger blocks update and reports the
 exact upgrade command. An edit that expands reachable authority within the declared ceiling
 requires a decision. Save its JSON receipt to pass it to
-`hirsel op decide @RECEIPT.json --decision FILE`<!-- doc-ref: planned -->.
+`hirsel op decide @RECEIPT.json --decision FILE`.
 Update refuses `--locked` and `--frozen`, takes `--offline`, and its exit statuses are
 `add`'s except 4. [Packages](packages.md#updating-dependencies)
 

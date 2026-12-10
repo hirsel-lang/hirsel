@@ -712,7 +712,7 @@ state is `Waiting`, so no attempt stays current:
 **There is no default.** An activation that finds a held row with no fate, or an
 `entries` path that names no pending row and no entry of OLD or NEW, is refused
 `Unsettled` before it publishes a cut. Nothing changes: a hosted deploy is held for
-the operator's decision with OLD still serving (`hirsel decide`), and a standalone
+the operator's decision with OLD still serving (`hirsel op decide`), and a standalone
 install exits 1 with the report on stderr. An
 activation with no held row needs no fate.
 

@@ -40,6 +40,10 @@ If dev refuses a schema edit after you remove a table, declare the removal in `s
 
 A query's covered tables need named slots. For each name passed to `runner.cover`, register a matching `runner.slot` bound to the table and pass the slots to `runner.query`. If a subscription ends before the first result, check the Dev terminal for a missing slot or a schema refusal. Set `hirsel dev --port 8080` if you need a stable loopback address. After saving a compiled edit, `hirsel dev wait .` exits 0 when that edit activates.
 
+## Extend the Place and its Store
+
+See the [Place Store guide](place-store.md) to add a recovered transaction, serve static files, or look up storage backends, durability, indexes, projectors and forks.
+
 ## Add a Room or a scheduled job
 
 Use `runner.room` when sessions need to exchange presence or messages. Members with the same room entry and argument join the same Room. Its admission view determines what each caller may do. Keep notes in Store so they outlive a membership. See [Room behavior](../core/programs/runner/RUNNER-SPEC.md#4-subscriptions).

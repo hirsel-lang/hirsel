@@ -80,7 +80,7 @@ hirsel audit
 hirsel test
 ```
 
-The built-in route resolves this package through the preview registry. An exact version takes a release before the registry's automatic-selection wait has passed. Commit both `hirsel.hcfg` and `hirsel.lock` with the change.
+Hirsel resolves this package through the preview registry. Naming an exact version lets you select a release before the registry's automatic-selection wait ends. Commit both `hirsel.hcfg` and `hirsel.lock` with the change.
 
 ### Add a test-only dependency
 
@@ -99,7 +99,7 @@ Open the loopback sign-in link that dev prints and add a note. Dev generates the
 web SDK, rebuilds as you save edits and keeps the last working build serving if
 an edit fails. If dev refuses a schema edit or a query stops returning results,
 see [Change a table or query](PLACES.md#change-a-table-or-query). Press Ctrl-C in
-the dev terminal to stop it.
+the dev terminal to stop it. To extend the starter, [add a recovered transaction](place-store.md#add-a-recovered-transaction).
 
 ## Deploy a Place
 
@@ -119,6 +119,8 @@ Read the installed guides offline with `hirsel docs show guide/first-day` and
 or `hirsel explain cookbook`.
 
 ## Publish a library
+
+To share an archive or prepare a dependency closure for guest compilation, see [Pack a library offline](packages.md#pack-a-library-offline).
 
 Create a library with `hirsel new mylib --lib`, enter `mylib`, and set a scoped package name in `hirsel.hcfg`. For an enrolled scope, make your publisher or owner key available to the CLI.
 

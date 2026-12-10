@@ -722,8 +722,8 @@ loads one and continues.
 - A unit shorter than one anchor interval is replayed from its entry on the evaluator and
   uses no capture build.
 
-`hirsel debug anchors` writes a unit's anchors ahead of a session, and `--anchors DIR` reads
-them.
+`hirsel debug anchors`<!-- doc-ref: planned --> writes a unit's anchors ahead of a session,
+and `--anchors DIR`<!-- doc-ref: planned --> reads them.
 
 ### Values and expressions
 

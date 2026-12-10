@@ -601,6 +601,8 @@ directory `STATE/groups/<leaf>`, except a describe or preview of such a group: i
 and holds no Store, so it runs in the launch's scratch and creates no group directory. A recipe that moves to another host therefore resolves its
 relative paths against that host's Place or group directory.
 
+<a id="group-directories"></a>
+
 **Group directories.** No request names a path the launcher opens, creates or deletes. The
 launcher opens `STATE/groups` once and derives each group's directory beneath it from the
 group's name alone. The leaf keeps each of `a-z`, `0-9`, `-` and `_` and writes every other

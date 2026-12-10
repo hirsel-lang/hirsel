@@ -245,7 +245,7 @@ fn save_note(
 
 Inside `register`, add this call alongside the existing registrations (the last two arguments set the entry's byte and step budgets):
 
-```hirsel
+```text
 runner.transact_recovered(
     mut entries,
     code.describe(save_note),
