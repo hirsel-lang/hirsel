@@ -95,7 +95,7 @@ class Queue:
     def lock(self, name):
         with (self.directory / (name + ".lock")).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            yield lock.fileno()
+            yield
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", self.repository, *args], text=True).strip()

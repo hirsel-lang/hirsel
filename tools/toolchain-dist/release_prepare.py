@@ -26,14 +26,13 @@ def available_memory():
     raise ValueError("no MemAvailable in /proc/meminfo")
 
 
-def run_in(checkout, lock, *args, **kwargs):
-    # A surviving command still owns the warm worktree after an interrupted coordinator.
+def run_in(checkout, *args, **kwargs):
     inherited = kwargs.pop("env", os.environ)
     env = {name: value for name, value in inherited.items()
            if not name.startswith(("AWS_", "CLOUDFLARE_", "HIRSEL_CONFIG_"))
            and name not in ("GH_TOKEN", "GITHUB_TOKEN")}
     kwargs.setdefault("check", True)
-    return subprocess.run(args, cwd=checkout, pass_fds=(lock,), env=env, **kwargs)
+    return subprocess.run(args, cwd=checkout, env=env, **kwargs)
 
 
 def checkout_at(queue, name, commit):
@@ -47,7 +46,7 @@ def checkout_at(queue, name, commit):
     return path
 
 
-def gates(directory, request, checkout, lock):
+def gates(directory, request, checkout):
     """Run the release gates at the candidate's commit; canary and prerelease share this fast gate."""
     gate_path = directory / "gates.json"
     if result := read_json(gate_path):
@@ -55,7 +54,7 @@ def gates(directory, request, checkout, lock):
     started = time.monotonic()
     failure = directory / "gate-failure.json"
     try:
-        run_in(checkout, lock, DIST / "release-gates", "--tag", request["tag"], "--work", directory, "--failure", failure)
+        run_in(checkout, DIST / "release-gates", "--tag", request["tag"], "--work", directory, "--failure", failure)
     except subprocess.CalledProcessError as error:
         if request["kind"] == "canary" and (reported := read_json(failure)):
             remember(directory / "failure-gates.json", checkout, request["commit"],
@@ -66,12 +65,12 @@ def gates(directory, request, checkout, lock):
     return result
 
 
-def build_one(directory, request, checkout, target, lock, cache, *, docs_signing_key=None):
+def build_one(directory, request, checkout, target, cache, *, docs_signing_key=None):
     finished = directory / target
     if finished.is_dir():
         return read_json(finished / "build.json")
     start = time.monotonic()
-    run = partial(run_in, checkout, lock)
+    run = partial(run_in, checkout)
     if target == ARM:
         # The ARM sysroot is needed before the distribution build starts.
         run(sys.executable, "tools/buck2/prepare.py")
@@ -104,7 +103,7 @@ def build_one(directory, request, checkout, target, lock, cache, *, docs_signing
         return result
 
 
-def seal(directory, request, checkout, lock, timed):
+def seal(directory, request, checkout, timed):
     with TemporaryDirectory(prefix=".qualify-", dir=directory) as raw:
         work = Path(raw)
         release = work / "release"
@@ -122,7 +121,7 @@ def seal(directory, request, checkout, lock, timed):
         start = time.monotonic()
         candidate = linux_cut.qualify(checkout, linux_cut.TARGETS, request["tag"], request["commit"],
                                       work, release, rolling=request["kind"] == "canary",
-                                      invoke=partial(run_in, checkout, lock), asset_digests=assets)
+                                      invoke=partial(run_in, checkout), asset_digests=assets)
         candidate_body = (candidate / "candidate.json").read_bytes()
         sealed = decode(candidate_body)
         sync_files(release)
@@ -136,7 +135,7 @@ def seal(directory, request, checkout, lock, timed):
                     install_run_seconds=round(time.monotonic() - start, 3), **timed)
 
 
-def prepare(queue, directory, request, lock, *, docs_signing_key=None):
+def prepare(queue, directory, request, *, docs_signing_key=None):
     if ready := read_json(directory / "ready.json"):
         return ready
     status = directory / "preparation.json"
@@ -144,9 +143,9 @@ def prepare(queue, directory, request, lock, *, docs_signing_key=None):
     write_json(status, {"started_at": started, "result": "running"})
     try:
         if docs_signing_key is not None:
-            ready = build_candidate(queue, directory, request, lock, docs_signing_key=docs_signing_key)
+            ready = build_candidate(queue, directory, request, docs_signing_key=docs_signing_key)
         else:
-            ready = build_candidate(queue, directory, request, lock)
+            ready = build_candidate(queue, directory, request)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         write_json(status, {"started_at": started, "finished_at": time.time(),
                             "result": "failed", "reason": str(error)})
@@ -156,7 +155,7 @@ def prepare(queue, directory, request, lock, *, docs_signing_key=None):
     return ready
 
 
-def build_candidate(queue, directory, request, lock, *, docs_signing_key=None):
+def build_candidate(queue, directory, request, *, docs_signing_key=None):
     check(available_memory() >= MEMORY_FLOOR, "release builder is short of memory")
     check(shutil.disk_usage(directory).free >= 12 * 1024**3, "release builder needs 12 GiB free")
     for scratch in directory.iterdir():
@@ -168,19 +167,19 @@ def build_candidate(queue, directory, request, lock, *, docs_signing_key=None):
     x86 = checkout_at(queue, "checkout-x86-64", source)
     arm = checkout_at(queue, "checkout-arm64", source)
     started = time.monotonic()
-    proven = gates(directory, request, x86, lock)
+    proven = gates(directory, request, x86)
     cache = queue.directory / "archives"
     if (directory / X86).is_dir():
         # A resumed generation may have retained outputs while its checkout
         # moved on. The sealer still needs projections for this exact source.
-        run_in(x86, lock, sys.executable, "tools/buck2/prepare.py")
+        run_in(x86, sys.executable, "tools/buck2/prepare.py")
     with ThreadPoolExecutor(max_workers=2) as pool:
-        x86_build = pool.submit(build_one, directory, request, x86, X86, lock, cache,
+        x86_build = pool.submit(build_one, directory, request, x86, X86, cache,
                                 docs_signing_key=docs_signing_key)
-        arm_build = pool.submit(build_one, directory, request, arm, ARM, lock, cache,
+        arm_build = pool.submit(build_one, directory, request, arm, ARM, cache,
                                 docs_signing_key=docs_signing_key)
         builds = {X86: x86_build.result(), ARM: arm_build.result()}
-    ready = seal(directory, request, x86, lock, {"gates": proven, "builds": builds})
+    ready = seal(directory, request, x86, {"gates": proven, "builds": builds})
     ready["attempt_seconds"] = round(time.monotonic() - started, 3)
     return ready
 

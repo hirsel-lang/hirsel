@@ -8,6 +8,7 @@ import runpy
 import subprocess
 import sys
 import tarfile
+import threading
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
@@ -84,7 +85,7 @@ class ReadyCutTest(unittest.TestCase):
         tag = self.tag(self.first)
         calls = []
 
-        def interrupt(queue, directory, request, lock):
+        def interrupt(queue, directory, request):
             calls.append(request)
             self.assertEqual(read_json(directory / "request.json"), request)
             raise KeyboardInterrupt
@@ -115,7 +116,7 @@ class ReadyCutTest(unittest.TestCase):
         later = self.commit("pending", "current")
         builds = []
 
-        def finish(queue, directory, request, lock):
+        def finish(queue, directory, request):
             builds.append(request["commit"])
             write_json(directory / "ready.json", {"candidate": request})
             return {"candidate": request}
@@ -140,7 +141,7 @@ class ReadyCutTest(unittest.TestCase):
         self.first = self.commit("compiler/front.rs", "broken")
         built = []
 
-        def build(queue, directory, request, lock):
+        def build(queue, directory, request):
             built.append(request["commit"])
             if len(built) == 1:
                 release_failure.remember(directory / "failure-gates.json", self.origin, request["commit"],
@@ -209,7 +210,7 @@ class ReadyCutTest(unittest.TestCase):
         checkout.mkdir()
         verdicts = iter([1, 0])
 
-        def run(where, lock, *args, **kwargs):
+        def run(where, *args, **kwargs):
             if args[0] == "tools/ci-dispatch":
                 self.assertEqual(args[1:], ("release.yml", tag, "--push-tag"))
                 self.assertEqual(self.git("-C", where, "rev-parse", "HEAD"), self.first)
@@ -218,8 +219,8 @@ class ReadyCutTest(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, args)
             return SimpleNamespace(stdout="")
 
-        def build(queue, directory, request, lock):
-            gates = release_prepare.gates(directory, request, checkout, lock)
+        def build(queue, directory, request):
+            gates = release_prepare.gates(directory, request, checkout)
             release, candidate = directory / "release", directory / "candidate"
             release.mkdir(exist_ok=True)
             candidate.mkdir(exist_ok=True)
@@ -236,6 +237,46 @@ class ReadyCutTest(unittest.TestCase):
             self.assertEqual(self.git("ls-remote", "--tags", "origin", f"refs/tags/{tag}*"), "")
             self.main("pre", tag, "--commit", self.first)
         self.assertEqual(self.git("ls-remote", "--tags", "origin", f"refs/tags/{tag}^{{}}").split()[0], self.first)
+
+    def test_a_builder_daemon_outliving_the_build_lock_does_not_hold_it(self):
+        # buck2 started under the build lock leaves its daemon running after the block.
+        tag = "v0.4.5-pre"
+        checkout, pidfile = self.root / "checkout", self.root / "daemon.pid"
+        dispatch = checkout / "tools/ci-dispatch"
+        dispatch.parent.mkdir(parents=True)
+        dispatch.write_text(f"#!/bin/sh\n"
+                            f"git -C '{self.origin}' -c user.name=Fixture -c user.email=fixture@example.invalid "
+                            f"tag -a \"$2\" -m \"$2\" {self.first}\n"
+                            f"sleep 60 </dev/null >/dev/null 2>&1 &\n"
+                            f"echo $! > '{pidfile}'\n")
+        dispatch.chmod(0o755)
+
+        def stop_daemon():
+            pid = pidfile.read_text().strip()
+            if subprocess.run(["ps", "-o", "comm=", "-p", pid], capture_output=True, text=True).stdout.strip() == "sleep":
+                os.kill(int(pid), 15)
+        self.addCleanup(stop_daemon)
+
+        directory = self.root / "candidate-dir"
+        (directory / "release").mkdir(parents=True)
+        (directory / "candidate").mkdir()
+        (directory / "release/SHA256SUMS").write_bytes(b"fixture")
+        request = dict(kind="pre", tag=tag, commit=self.first)
+        record = dict(request, sums_sha256=sha(directory / "release/SHA256SUMS"))
+        del record["kind"]
+        record["class"] = "pre"
+        write_json(directory / "candidate/candidate.json", record)
+        write_json(directory / "ready.json", {"candidate": record, "gates": {"release_gates": "passed"}})
+        with patch.object(release_prepare, "checkout_at", return_value=checkout):
+            self.controller["push_tag"](self.queue, directory, request)
+
+        def relock():
+            with self.queue.lock("build"):
+                pass
+        later = threading.Thread(target=relock, daemon=True)
+        later.start()
+        later.join(timeout=5)
+        self.assertFalse(later.is_alive(), "the builder daemon still holds build.lock")
 
     def test_changed_inventory_blocks_promotion_before_signing(self):
         directory, request = self.ready()
