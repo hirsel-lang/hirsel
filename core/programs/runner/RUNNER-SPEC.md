@@ -1536,7 +1536,9 @@ So an idle stop never cuts a run, a hold or a lease that started before it was d
 **Hosted Places.** A factory passes a `runner.HostedConfig` to `runner.serve_hosted`
 and serves over the Front stream the launcher supplied. Its executable uses
 `runner.store_hosted` for install, preview and prepare. These entries can run with
-the Place's own Directory, Clock, Random and Tasks. An absent telemetry sink
+the Place's own Directory, Clock, Random and Tasks. They open the Store
+`runner.group_store_target` names: the Fleet seat when the launcher delivered one,
+and the Directory otherwise. An absent telemetry sink
 suppresses Runner records, and startup refusals still go over the lifecycle stream.
 Standalone TCP listening requires a Net grant. Outbound calls still require their
 own explicit authority. A packed Place without Process receives the launcher's
