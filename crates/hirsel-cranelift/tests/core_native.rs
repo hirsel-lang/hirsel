@@ -217,59 +217,7 @@ fn integer_modes_and_float_conversion_boundaries_match_evaluator() {
 
 #[test]
 fn memory_growth_region_and_capacity_refusal_match_evaluator() {
-    let source = r#"core v1
-sig g0 = (u64) -> (u64, u64)
-sig g1 = () -> (bool, u64)
-inst n0 = test@0/memory/growth [] []
-inst n1 = test@0/memory/region [] []
-inst n2 = test@0/memory/refusal [] []
-fn f0 = n0 g0 {
-  addr a0 = v2 : u64
-  addr a1 = v7 : u64
-b0(v0: u64):
-  v1: u64 = const 8
-  v14: u64 = const 1
-  v2: ptr(storage seq u64), v3: u64 = alloc for seq u64 capacity v14 align 8 charge v1
-  address a0
-  store a0, v0
-  v4: u64 = const 16
-  v5: bool, v6: u64 = limit_enter v4
-  v13: u64 = const 2
-  v7: ptr(storage seq u64), v8: u64 = alloc for seq u64 capacity v13 align 8 charge v4 like v2
-  address a1
-  copy a1, a0, whole
-  free v2 charge v1
-  limit_exit
-  v9: u64 = read a1
-  free v7 charge v4
-  v10: u64 = const 101
-  v11: bool, v12: u64 = limit_enter v10
-  return v9, v12
-}
-fn f1 = n1 g0 {
-  addr a0 = v3 : u64
-b0(v0: u64):
-  v1: ptr(token region) = region_open
-  v2: u64 = const 8
-  v3: ptr(storage seq u8), v4: u64 = alloc region v2 align 8 charge v2 in v1
-  address a0
-  store a0, v0
-  v5: u64 = const 128
-  v6: bool, v7: u64 = limit_enter v5
-  v8: u64 = read a0
-  region_close v1
-  return v8, v7
-}
-fn f2 = n2 g1 {
-b0:
-  v0: u64 = const 200
-  v5: u64 = const 8
-  v1: ptr(storage seq u8), v2: u64 = alloc for seq u8 capacity v5 align 8 charge v0
-  v3: ptr(storage seq u8) = const 0x0
-  v4: bool = ne v1, v3
-  return v4, v2
-}
-"#;
+    let source = include_str!("support/memory-growth.core");
     let module = text::parse(source).unwrap();
     wf::module(&module).unwrap();
     execute_limit(
