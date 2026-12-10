@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+import hashlib
 import json
 import os
 import shutil
@@ -19,7 +20,10 @@ HELPERS = {
     '//:hirsel-distribution-example-fault-worker': 'fault-worker',
     '//:hirsel-distribution-bin-hirsel-release': 'hirsel-release',
 }
-SMOKE_IMAGE = 'ubuntu:24.04'
+# A stock Ubuntu host with its system CA roots: the installer refuses an empty trust store.
+SMOKE_RECIPE = '''FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+'''
 
 
 def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, archive_cache=None,
@@ -139,8 +143,17 @@ def public_smoke(checkout, target, tag, archive_sha256, worker, *, rolling):
           [f'--volume={worker}:/worker:ro'], f'/worker install --no-modify-path {select}')
 
 
+def smoke_image(invoke, platform):
+    """Build the smoke image for one platform once; later calls hit the build cache."""
+    image = f"hirsel-smoke:{hashlib.sha256(SMOKE_RECIPE.encode()).hexdigest()[:16]}-{platform.split('/')[1]}"
+    invoke('docker', 'build', '--quiet', '--platform', platform, '--tag', image, '-',
+           input=SMOKE_RECIPE.encode(), stdout=subprocess.DEVNULL)
+    return image
+
+
 def smoke(checkout, target, tag, archive_sha256, invoke, options, install):
     platform = 'linux/arm64' if target.startswith('aarch64-') else 'linux/amd64'
+    image = smoke_image(invoke, platform)
     script = """
         packages=$(dpkg-query -W -f='${Package} ${Status}\n')
         if printf '%s\\n' "$packages" | grep -Eq '^(libc6-dev|libgcc-[0-9]+-dev) install ok installed$'; then
@@ -157,4 +170,4 @@ def smoke(checkout, target, tag, archive_sha256, invoke, options, install):
                     *options,
                     f'--env=SMOKE_TARGET={target}', f'--env=SMOKE_ARCHIVE={archive_sha256}',
                     f'--env=HIRSEL_VERSION={tag.removeprefix("v")}',
-                    SMOKE_IMAGE, 'dash', '-ec', script)
+                    image, 'dash', '-ec', script)
