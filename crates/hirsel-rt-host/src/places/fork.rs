@@ -248,6 +248,7 @@ pub fn check_cut_recording_refusal(
         vec![(0, Slot::Manager)],
         false,
         exchange::SourceWindow::DEFAULT,
+        None,
     )
     .map_err(std::io::Error::other)?;
     let handle = binding.places[0].handle();

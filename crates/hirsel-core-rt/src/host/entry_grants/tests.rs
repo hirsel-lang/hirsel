@@ -256,6 +256,11 @@ fn link_ops_225_to_228_translate_frame_gate_and_sequence_ordinals() -> std::io::
 }
 
 #[test]
+fn split_hub_tier1_carriers_cross_the_relay_and_unclaimed_ones_close() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_split_hub_tier1_relay()
+}
+
+#[test]
 fn link_send_parks_wakes_rejects_second_and_cancels_cleanly() -> std::io::Result<()> {
     hirsel_rt_host::places::check_link_send_parking_and_cancel()
 }

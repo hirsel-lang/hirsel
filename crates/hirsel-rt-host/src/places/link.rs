@@ -6,7 +6,8 @@
 //!
 //! A `0c` link open is numbered like a call. Its `80` answer may carry one descriptor,
 //! and the launcher's `81` offers of inbound links may too; every read takes descriptors,
-//! and one on any other frame breaks the stream.
+//! and one on any other frame breaks the stream. On a split Hub pair the Runner relays
+//! answers as bytes, so a Tier 1 carrier is claimed from the pair's relay instead.
 use super::{Answer, Completion, REPLY_LIMIT, UNAVAILABLE};
 use hirsel_core_ids::launch::exchange::{self, Exchange, LinkKind, LinkSource, Message};
 use std::{
@@ -149,6 +150,8 @@ pub(super) struct Link {
     state: Mutex<State>,
     ready: Condvar,
     window: usize,
+    /// The split Hub pair whose relay holds this link's Tier 1 carriers.
+    relay: Option<u64>,
 }
 
 /// A numbered issue before its id is minted: a call or a link open.
@@ -162,6 +165,7 @@ impl Link {
     pub(super) fn start(
         stream: UnixStream,
         window: exchange::SourceWindow,
+        relay: Option<u64>,
     ) -> std::io::Result<Arc<Self>> {
         let reader = stream.try_clone()?;
         let link = Arc::new(Self {
@@ -178,6 +182,7 @@ impl Link {
             }),
             ready: Condvar::new(),
             window: window.get() as usize,
+            relay,
         });
         let writer = link.clone();
         std::thread::Builder::new()
@@ -240,6 +245,9 @@ impl Link {
                 link,
             },
         );
+        if link && let Some(pair) = self.relay {
+            super::carrier::relay_expect(pair, id.get());
+        }
         state.sending.push_back((Some(id), frame));
         self.ready.notify_all();
         Ok(id)
@@ -253,6 +261,11 @@ impl Link {
             return;
         };
         flight.waiter = None;
+        if flight.link
+            && let Some(pair) = self.relay
+        {
+            super::carrier::relay_release(pair, Some(id.get()));
+        }
         if !flight.sent {
             state.flights.remove(&id.get());
             state.sending.retain(|(issued, _)| *issued != Some(id));
@@ -303,7 +316,7 @@ impl Link {
 
     /// Answer every waiter whose cutoff passed: `Deadline` when its issue never left or
     /// is a link open, which has no effect, and `InDoubt` when a call may have left.
-    fn sweep(state: &mut State, now: Instant) {
+    fn sweep(state: &mut State, now: Instant, relay: Option<u64>) {
         let mut unsent = Vec::new();
         for (&id, flight) in &mut state.flights {
             if flight.end > now {
@@ -319,7 +332,12 @@ impl Link {
             }
         }
         for id in unsent {
-            state.flights.remove(&id);
+            if let Some(flight) = state.flights.remove(&id)
+                && flight.link
+                && let Some(pair) = relay
+            {
+                super::carrier::relay_release(pair, Some(id));
+            }
             state
                 .sending
                 .retain(|(issued, _)| issued.is_none_or(|i| i.get() != id));
@@ -333,7 +351,7 @@ impl Link {
                 return None;
             }
             let now = Instant::now();
-            Self::sweep(&mut state, now);
+            Self::sweep(&mut state, now, self.relay);
             if let Some((id, frame)) = state.sending.pop_front() {
                 if let Some(flight) = id.and_then(|id| state.flights.get_mut(&id.get())) {
                     flight.sent = true;
@@ -500,13 +518,29 @@ impl Link {
                 return None;
             }
             let tier1 = matches!(reply, [0, 2, ..]);
-            if flight.link {
-                if !exchange::valid_link_reply(reply) || tier1 != fd.is_some() {
-                    return None;
-                }
-            } else if fd.is_some() {
+            if flight.link && !exchange::valid_link_reply(reply) || !flight.link && fd.is_some() {
                 return None;
             }
+            let fd = match self.relay {
+                Some(pair) if flight.link => {
+                    if fd.is_some() {
+                        return None;
+                    }
+                    let claimed = super::carrier::relay_claim(pair, id.get());
+                    match (claimed, reply) {
+                        (Some((parked, fd)), [0, 2, registration @ ..])
+                            if registration == parked.to_le_bytes() =>
+                        {
+                            Some(fd)
+                        }
+                        // A carrier for a cancelled flight closes; a live waiter must get one.
+                        _ if tier1 && flight.waiter.is_some() => return None,
+                        _ => None,
+                    }
+                }
+                _ if flight.link && tier1 != fd.is_some() => return None,
+                _ => fd,
+            };
             let flight = state.flights.remove(&id.get())?;
             let delivered = flight
                 .waiter
@@ -546,6 +580,9 @@ impl Link {
     pub(super) fn close(&self) {
         let mut state = self.lock();
         state.open = false;
+        if let Some(pair) = self.relay {
+            super::carrier::relay_release(pair, None);
+        }
         state.sending.clear();
         if let Some(acceptor) = state.acceptor.take() {
             acceptor.finish((0, Vec::new()));

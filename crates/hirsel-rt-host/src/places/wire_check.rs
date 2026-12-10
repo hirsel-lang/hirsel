@@ -207,6 +207,7 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
         vec![(0, Slot::Manager), (1, Slot::Hub { serving: true })],
         false,
         SourceWindow::DEFAULT,
+        None,
     )
     .map_err(std::io::Error::other)?;
     let net_grant = NetGrant::parse([
@@ -266,14 +267,14 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
     let ws_denied_port = b"ws://127.0.0.1:9090/place/x/hirsel";
     let wss_ok = b"wss://example.com:8443/place/x/hirsel";
     let wss_no_tls = b"wss://other.example:8443/place/x/hirsel";
-    let http_bad = b"http://127.0.0.1:8080/place/x/hirsel";
+    let ftp_bad = b"ftp://127.0.0.1:8080/place/x/hirsel";
 
     // --- Op 225 local refusal checks (must not write any frame) ---
     for (places_grant, place_bytes, base_bytes) in [
         (3u64, &birth[..], &ws_ok[..]),       // Slot::Hub cannot open links
         (1, &b"short"[..], &ws_ok[..]),       // wrong birth length
         (1, &bad_birth[..], &ws_ok[..]),      // invalid birth prefix
-        (1, &birth[..], &http_bad[..]),       // non-ws scheme
+        (1, &birth[..], &ftp_bad[..]),        // non-ws scheme
         (1, &birth[..], &ws_denied_port[..]), // Connect rule denies port 9090
         (1, &birth[..], &wss_no_tls[..]),     // Tls rule denies other.example
     ] {
@@ -645,6 +646,7 @@ pub fn check_link_ops_recording_refusal(taped: Provider) -> std::io::Result<()> 
         vec![(0, Slot::Manager)],
         false,
         SourceWindow::DEFAULT,
+        None,
     )
     .map_err(std::io::Error::other)?;
     let net_grant = NetGrant::parse(["Connect 127.0.0.1/32 8080-8080"]).unwrap();

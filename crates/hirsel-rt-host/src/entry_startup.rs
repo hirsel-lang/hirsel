@@ -445,6 +445,7 @@ pub struct PlacesOperations {
     /// Starts the client over the received stream.
     pub(crate) start: fn(
         OwnedFd,
+        Option<OwnedFd>,
         &[Requirement],
         &hirsel_core_ids::launch::Metadata,
     ) -> Result<crate::places::Started, &'static str>,

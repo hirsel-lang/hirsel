@@ -425,16 +425,20 @@ impl OsProcess {
                 host_front.is_some(),
                 &launch,
             )?;
-            // Only the installed places operations receive a stream.
-            let places = app_places
+            // Only the installed places operations receive a stream; a split Hub's launcher
+            // stream goes to their relay, and the Runner takes the relay's end.
+            let mut places = app_places
                 .map(|stream| match ops.places_ops.as_ref() {
-                    Some(places_ops) => (places_ops.start)(stream, requirements, &launch),
+                    Some(places_ops) => {
+                        (places_ops.start)(stream, places_upstream, requirements, &launch)
+                    }
                     None => Err("a places stream, but no places operations"),
                 })
                 .transpose()
                 .map_err(|detail| {
                     StartupError::Malformed(startup::LauncherService::Places, detail)
                 })?;
+            let places_upstream = places.as_mut().and_then(|p| p.upstream.take());
             let mut metadata = Vec::new();
             let mut secrets = Bindings::default();
             let mut creds = Bindings::default();

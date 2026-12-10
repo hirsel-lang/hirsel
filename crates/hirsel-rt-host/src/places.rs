@@ -60,6 +60,9 @@ mod fork;
 mod link;
 #[cfg(feature = "unit-check")]
 mod link_check;
+mod relay;
+#[cfg(feature = "unit-check")]
+mod relay_check;
 mod wire;
 #[cfg(feature = "unit-check")]
 mod wire_check;
@@ -77,6 +80,8 @@ pub use fork::check_management_reply_shapes;
 pub use link_check::{
     check_dropped_tier0_offer_answers_gone, check_link_carriers, check_numbered_exchanges,
 };
+#[cfg(feature = "unit-check")]
+pub use relay_check::check_split_hub_tier1_relay;
 pub use wire::{
     hirsel_core_place_link_accept, hirsel_core_place_link_close, hirsel_core_place_link_open,
     hirsel_core_place_link_recv, hirsel_core_place_link_send,
@@ -411,12 +416,17 @@ impl Seed {
 pub(crate) struct Started {
     pub(crate) handles: Vec<u64>,
     pub(crate) attachment: u64,
+    /// The Runner's end of a split Hub's launcher stream, behind the relay.
+    pub(crate) upstream: Option<std::os::fd::OwnedFd>,
     _owner: Box<dyn Send + Sync>,
 }
 
-/// Start the client over the launcher's stream for a run with `requirements`.
+/// Start the client over the launcher's stream for a run with `requirements`. A split
+/// Hub (`split_hub_places`) passes its launcher stream as `upstream`: the relay takes it,
+/// and the Runner's end comes back in [`Started::upstream`].
 pub(crate) fn start(
     stream: std::os::fd::OwnedFd,
+    upstream: Option<std::os::fd::OwnedFd>,
     requirements: &[hirsel_rt_kernel::entry::Requirement],
     launch: &hirsel_core_ids::launch::Metadata,
 ) -> Result<Started, &'static str> {
@@ -470,7 +480,15 @@ pub(crate) fn start(
             Some((n as u64, slot))
         })
         .collect();
-    let binding = Binding::start(stream.into(), params, seed, launch.source_window)?;
+    let relayed = upstream
+        .map(|upstream| {
+            let pair = carrier::relay_pair();
+            relay::start(upstream, pair).map(|runner| (pair, runner))
+        })
+        .transpose()
+        .map_err(|_| "the places relay did not start")?;
+    let (pair, upstream) = relayed.unzip();
+    let binding = Binding::start(stream.into(), params, seed, launch.source_window, pair)?;
     let mut roots = binding.places.iter();
     #[expect(
         clippy::unwrap_used,
@@ -494,6 +512,7 @@ pub(crate) fn start(
     Ok(Started {
         handles,
         attachment,
+        upstream,
         _owner: Box::new(binding),
     })
 }
@@ -514,6 +533,7 @@ impl Binding {
         params: Vec<(u64, Slot)>,
         seed: bool,
         window: hirsel_core_ids::launch::exchange::SourceWindow,
+        relay: Option<u64>,
     ) -> Result<Self, &'static str> {
         let mut stream = stream;
         let seed = if seed {
@@ -549,7 +569,8 @@ impl Binding {
             None
         };
         let service = Arc::new(Service::new(
-            link::Link::start(stream, window).map_err(|_| "the places helpers did not start")?,
+            link::Link::start(stream, window, relay)
+                .map_err(|_| "the places helpers did not start")?,
         ));
         let (places, accept) = if params.is_empty() {
             (

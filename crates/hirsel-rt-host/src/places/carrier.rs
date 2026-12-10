@@ -13,7 +13,7 @@ use std::{
     },
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -403,6 +403,76 @@ pub(super) fn abandon(token: [u8; 16]) {
         toward_opener.close();
         toward_holder.close();
     }
+}
+
+/// One `0c` flight of a split Hub pair (`split_hub_places`), from its issue until the
+/// Hub's link settles it, and the Tier 1 carrier the pair's relay read for it, if any.
+struct Relayed {
+    pair: u64,
+    id: u64,
+    carrier: Option<(u64, OwnedFd)>,
+}
+
+/// Tier 1 carriers of split Hub pairs, process-wide beside [`MEETINGS`], keyed by pair
+/// and flight id. A link registers each `0c` before it can be written and releases it at
+/// its answer, cancel, cutoff or close; the relay parks a carrier only into a registered,
+/// empty entry, before it forwards the answer's bytes.
+static RELAYED: Mutex<Vec<Relayed>> = Mutex::new(Vec::new());
+static RELAY_PAIRS: AtomicU64 = AtomicU64::new(1);
+
+fn relayed() -> MutexGuard<'static, Vec<Relayed>> {
+    RELAYED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A fresh pair key: flight ids restart at 1 on every link.
+pub(super) fn relay_pair() -> u64 {
+    RELAY_PAIRS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The link on `pair` issued `0c` flight `id`.
+pub(super) fn relay_expect(pair: u64, id: u64) {
+    relayed().push(Relayed {
+        pair,
+        id,
+        carrier: None,
+    });
+}
+
+/// The relay read Tier 1 carrier `fd` for `registration` on answer `id`. It is parked
+/// for the link's claim, or handed back to be closed when no flight waits for one.
+pub(super) fn relay_park(pair: u64, id: u64, registration: u64, fd: OwnedFd) -> Option<OwnedFd> {
+    let mut table = relayed();
+    match table
+        .iter_mut()
+        .find(|r| r.pair == pair && r.id == id && r.carrier.is_none())
+    {
+        Some(entry) => {
+            entry.carrier = Some((registration, fd));
+            None
+        }
+        None => Some(fd),
+    }
+}
+
+/// Settle flight `id` at its answer: its parked carrier and the registration it was
+/// parked for.
+pub(super) fn relay_claim(pair: u64, id: u64) -> Option<(u64, OwnedFd)> {
+    let mut table = relayed();
+    let at = table.iter().position(|r| r.pair == pair && r.id == id)?;
+    table.swap_remove(at).carrier
+}
+
+/// Settle flight `id`, or every flight of `pair`, without an answer; their carriers close.
+pub(super) fn relay_release(pair: u64, id: Option<u64>) {
+    let mut dropped = Vec::new();
+    relayed().retain_mut(|r| {
+        let gone = r.pair == pair && id.is_none_or(|id| r.id == id);
+        if gone {
+            dropped.push(r.carrier.take());
+        }
+        !gone
+    });
+    drop(dropped);
 }
 
 fn side(opener: bool, toward_opener: Arc<Queue>, toward_holder: Arc<Queue>) -> Endpoint {

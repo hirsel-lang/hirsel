@@ -12,7 +12,7 @@ pub fn check_numbered_exchanges() -> std::io::Result<()> {
     use exchange::{Exchange, Message, SourceWindow};
     use std::time::Duration;
     let (client, mut peer) = UnixStream::pair()?;
-    let link = link::Link::start(client, SourceWindow::from_installed(2).unwrap())?;
+    let link = link::Link::start(client, SourceWindow::from_installed(2).unwrap(), None)?;
     let far = Instant::now() + Duration::from_secs(60);
     let call = |arg: &[u8]| {
         let completion = Completion::new();
@@ -180,7 +180,7 @@ pub fn check_link_carriers() -> std::io::Result<()> {
 
     // A Tier 1 answer hands its socket to the opener, which pumps frames over it.
     let (client, mut peer) = UnixStream::pair()?;
-    let link = link::Link::start(client, SourceWindow::DEFAULT)?;
+    let link = link::Link::start(client, SourceWindow::DEFAULT, None)?;
     let (opened, id) = open(&link);
     assert_eq!(skip(&mut peer)?, exchange::LINK);
     let (ours, mut theirs) = UnixStream::pair()?;
@@ -456,7 +456,7 @@ pub fn check_dropped_tier0_offer_answers_gone() -> std::io::Result<()> {
 
     // Case 1 & 2: overflow past `SourceWindow::DEFAULT` drops the offer.
     let (client, mut peer) = UnixStream::pair()?;
-    let link = link::Link::start(client, SourceWindow::DEFAULT)?;
+    let link = link::Link::start(client, SourceWindow::DEFAULT, None)?;
     for n in 1..=window {
         peer.write_all(&encode(n, offer([0xa0 + (n as u8 % 32); 16])))?;
     }
@@ -525,7 +525,7 @@ pub fn check_dropped_tier0_offer_answers_gone() -> std::io::Result<()> {
 
     // Case 3: offer is queued inside `Link`, then `Link` is dropped without accepting.
     let (client, mut peer) = UnixStream::pair()?;
-    let link = link::Link::start(client, SourceWindow::DEFAULT)?;
+    let link = link::Link::start(client, SourceWindow::DEFAULT, None)?;
     let token_on_drop = *b"drop-on-link-end";
     peer.write_all(&encode(1, offer(token_on_drop)))?;
     let sync = Completion::new();

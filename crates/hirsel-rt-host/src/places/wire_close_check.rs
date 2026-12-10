@@ -30,6 +30,7 @@ fn close_harness(
         vec![(0, Slot::Manager)],
         false,
         SourceWindow::DEFAULT,
+        None,
     )
     .map_err(std::io::Error::other)?;
     let grants = [Grant {

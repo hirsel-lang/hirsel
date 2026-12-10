@@ -105,7 +105,8 @@ impl ServingStartup {
     }
 
     /// Splits a local UnixStream pair for a hosted Hub with approved classes so application code
-    /// talks to Runner while Runner retains the upstream launcher stream (9424 §11.3).
+    /// talks to Runner while Runner keeps the upstream launcher stream (9424 §11.3), through
+    /// the places relay that carries Tier 1 descriptors to the app's link.
     pub(crate) fn split_hub_places(
         places: Option<OwnedFd>,
         describe_mode: bool,
@@ -126,12 +127,10 @@ impl ServingStartup {
         }
         let (app_end, runner_end) = crate::host::inherited::hub_places_pair()?;
         runner_end.set_nonblocking(true)?;
-        let upstream_stream = std::os::unix::net::UnixStream::from(upstream);
-        upstream_stream.set_nonblocking(true)?;
         Ok((
             Some(OwnedFd::from(app_end)),
             Some(OwnedFd::from(runner_end)),
-            Some(OwnedFd::from(upstream_stream)),
+            Some(upstream),
         ))
     }
 
