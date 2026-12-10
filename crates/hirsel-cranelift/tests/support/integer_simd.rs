@@ -11,8 +11,8 @@ fn integer_simd_chains_preserve_lanes_within_the_native_frame() {
          inst n0 = p@0/m/integer_chain [] []\n\
          fn f0 = n0 g0 {{\n\
            slot s0 = t0\n\
-           addr a0 = s0 field 0 element v2 : u8\n\
-           addr a1 = s0 field 0 element v3 : u8\n\
+           addr a0 = s0 field 0 index v2 : u8\n\
+           addr a1 = s0 field 0 index v3 : u8\n\
          b0(v0: u8, v1: u8):\n\
            v2: u64 = const 0\n\
            v3: u64 = const 15\n\
