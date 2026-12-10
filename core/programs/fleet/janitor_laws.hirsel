@@ -437,3 +437,209 @@ fn fleet_janitor_retry_obeys_settled_list_ceiling(
     }
     Ok(())
 }
+
+// The Fleet key the cut-pin laws use, and a tenant tag and root of their own.
+fn gc_fleet() -> Bytes {
+    let mut key: Bytes = list.new()
+    list.fill(mut key, 32u64, 7u8)
+    take key
+}
+
+fn gc_tag(fill: u8, len: u64) -> Bytes {
+    let mut tag: Bytes = list.new()
+    list.fill(mut tag, len, fill)
+    take tag
+}
+
+// A client at one cut generation's directory, as its stager writes it.
+fn cut_stager(
+    law: JanitorLaw,
+    tasks: Tasks,
+    random: Random,
+    at: live.CutGeneration,
+) -> s3.Client waits {
+    let mut prefix = result.unwrap(store.cut_pool_base("", gc_fleet()))
+    string.push(mut prefix, live.cut_dir(at.tenant, at.key, at.generation))
+    janitor_client(law.objects, tasks, random, take prefix)
+}
+
+fn cut_names() -> List[String] {
+    let mut names: List[String] = list.new()
+    list.push(mut names, string.from("leaf"))
+    list.push(mut names, string.from("manifest"))
+    take names
+}
+
+fn cut_row(law: JanitorLaw, at: live.CutGeneration) -> Option[live.CutPin] waits {
+    let reader = result.unwrap(store.reader(law.db))
+    result
+        .unwrap(store.get(
+        reader,
+        store.snapshot(law.db),
+        law.control.tables.cut_pins,
+        (clone(at.tenant), clone(at.key)),
+    ))
+}
+
+/// bug: The GC binds a grace no longer than the staging deadline, so a stager still inside its
+/// deadline has its objects swept as rowless.
+/// oracle: Arroyo C4/OC8: binding needs `grace_ms > staging_deadline_ms`. Grace 60 000 and
+/// 59 999 against a 60 000 ms deadline are refused; 60 001 binds.
+@test
+fn fleet_gc_config_refuses_grace_within_staging_deadline() -> Result[(), ()] {
+    assert(!(result.is_ok(live.pack_gc_config(60000, 60000, 32, 1024))))
+    assert(!(result.is_ok(live.pack_gc_config(59999, 60000, 32, 1024))))
+    let Ok(bound) = live.pack_gc_config(60001, 60000, 32, 1024) else {
+        fail("a grace past the staging deadline was refused")
+    }
+    assert(bound.grace_ms == 60001 && bound.staging_deadline_ms == 60000)
+    Ok(())
+}
+
+/// bug: A stager that wakes after `created_ms + staging_deadline_ms` flips its cut to `Pinned`
+/// and roots objects the GC already treats as a dead stager's.
+/// oracle: Arroyo C4: the flip transaction needs `now_ms < created_ms + staging_deadline_ms`,
+/// 60 000 ms by default. Cut A, staged at t0 with both objects written, is refused at
+/// t0 + 60 000 and its row stays `Staging`; cut B, staged at t0 the same way, flips at
+/// t0 + 59 999 with `staged_bytes` 3, the hand-summed sizes 1 + 2.
+@test
+fn fleet_gc_late_stager_cannot_pin(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9512))
+    let t0 = 1000000u64
+    let deadline = law.control.pack_gc.staging_deadline_ms
+    assert(deadline == 60000)
+    let tenant = gc_tag(3u8, 16)
+    let mut cuts: List[live.CutGeneration] = list.new()
+    for fill in [1u8, 2u8] {
+        let Ok(
+            at,
+        ) = live.cut_pin_stage(
+            law.control,
+            mut law.db,
+            clone(tenant),
+            gc_tag(fill, 32),
+            64,
+            t0 + 600000,
+            t0,
+        ) else {
+            fail("a cut within its tenant's quota was not staged")
+        }
+        let mut stager = cut_stager(law, tasks, random, at)
+        law_store(mut stager, "leaf", [1u8])
+        law_store(mut stager, "manifest", [1u8, 2u8])
+        list.push(mut cuts, take at)
+    }
+    let names = cut_names()
+    let late = live.cut_pin_flip(
+        mut law.control,
+        mut law.db,
+        gc_fleet(),
+        cuts[0],
+        names,
+        t0 + deadline,
+    )
+    assert(!(result.is_ok(late)))
+    let Some(still) = cut_row(law, cuts[0]) else {
+        fail("a refused flip lost its Staging row")
+    }
+    assert(still.state == Staging)
+    let names = cut_names()
+    let Ok(
+        (),
+    ) = live.cut_pin_flip(
+        mut law.control,
+        mut law.db,
+        gc_fleet(),
+        cuts[1],
+        names,
+        t0 + deadline - 1,
+    ) else {
+        fail("a stager inside its deadline could not pin")
+    }
+    let Some(pinned) = cut_row(law, cuts[1]) else {
+        fail("a flipped cut lost its row")
+    }
+    assert(pinned.state == Pinned && pinned.staged_bytes == 3)
+    let _ = janitor_report(take law)
+    Ok(())
+}
+
+/// bug: The delete of an expired cut removes the objects a newer `Staging` row of the same
+/// `cut_key` (the reused first 16 bytes of the same root) owns.
+/// oracle: G-124 §3.5 and Arroyo C4. Cut generation 1 is pinned until t0 + 1000 and expires
+/// there, its row going first. The same root is staged again at t0 + 1000 as generation 2 and
+/// writes the same names before generation 1's delete runs. That delete sends 2 DELETEs, both
+/// generation 1's; generation 2's objects survive with their bytes, and its row is `Staging`.
+@test
+fn fleet_gc_cut_delete_spares_a_newer_stage_of_its_key(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9512))
+    let t0 = 1000000u64
+    let tenant = gc_tag(4u8, 16)
+    let root = gc_tag(9u8, 32)
+    let Ok(
+        old,
+    ) = live.cut_pin_stage(
+        law.control,
+        mut law.db,
+        clone(tenant),
+        clone(root),
+        64,
+        t0 + 1000,
+        t0,
+    ) else {
+        fail("generation 1 was not staged")
+    }
+    assert(old.generation == 1)
+    let mut first = cut_stager(law, tasks, random, old)
+    law_store(mut first, "leaf", [1u8])
+    law_store(mut first, "manifest", [1u8])
+    let names = cut_names()
+    let Ok(
+        (),
+    ) = live.cut_pin_flip(mut law.control, mut law.db, gc_fleet(), old, names, t0 + 1) else {
+        fail("generation 1 did not pin")
+    }
+    let doomed = result.unwrap(live.cut_pins_expire(law.control, mut law.db, t0 + 1000))
+    assert(list.len(doomed) == 1 && doomed[0].generation == 1)
+    assert(option.is_none(cut_row(law, old)))
+    let Ok(
+        new,
+    ) = live.cut_pin_stage(
+        law.control,
+        mut law.db,
+        clone(tenant),
+        clone(root),
+        64,
+        t0 + 9000,
+        t0 + 1000,
+    ) else {
+        fail("a reused cut_key was not staged after its row expired")
+    }
+    assert(new.generation == 2 && new.key == old.key)
+    let mut second = cut_stager(law, tasks, random, new)
+    law_store(mut second, "leaf", [2u8])
+    law_store(mut second, "manifest", [2u8])
+    let sent = result.unwrap(live.cut_pins_erase(mut law.control, gc_fleet(), take doomed))
+    assert(sent == 2)
+    assert(law_fetch(mut first, "leaf") == None && law_fetch(mut first, "manifest") == None)
+    assert(law_fetch(mut second, "leaf") == Some([2u8]))
+    assert(law_fetch(mut second, "manifest") == Some([2u8]))
+    let Some(row) = cut_row(law, new) else {
+        fail("the newer stage lost its row")
+    }
+    assert(row.state == Staging && row.generation == 2)
+    drop(take first)
+    drop(take second)
+    let _ = janitor_report(take law)
+    Ok(())
+}

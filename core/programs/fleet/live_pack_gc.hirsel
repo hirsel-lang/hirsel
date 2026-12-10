@@ -1,0 +1,403 @@
+// The Fleet's pack-pool GC and its cut pins (G-124 §3.5, v1.3 §9 and D-31, Arroyo C4 with
+// the OC8 guard). A cut pin is a `fleet.cut_pins` row keyed by `(tenant_tag, cut_key)`, with
+// `cut_key` the first 16 bytes of the cut's root. Its objects live under
+//   <fleet_prefix>cuts/<fleet_tag>/<tenant_tag>/<cut_key>/<generation>/
+// where `generation` comes from `fleet.cut_generation` and is never reused: a `cut_key` is
+// reused after its row expires, and the generation keeps an old row's delete off the objects a
+// newer row of the same key owns.
+
+/// Default `fleet.gc.grace_ms`: an unmarked object is deleted only once two sightings at
+/// least this far apart agree (G-124 D-13).
+pub const PACK_GC_GRACE_MS: u64 = 900000
+
+/// Default `fleet.gc.staging_deadline_ms`: a `Staging` cut pin flips to `Pinned` only
+/// before `created_ms` plus this (Arroyo C4).
+pub const CUT_STAGING_DEADLINE_MS: u64 = 60000
+
+/// Default `fleet.gc.max_deletes`: the DELETEs one GC round may issue (Arroyo C4 uses 32).
+pub const PACK_GC_MAX_DELETES: u64 = 32
+
+/// Default `fleet.gc.cut_quota_bytes`: the budget bytes one tenant's cut pins may charge.
+pub const CUT_QUOTA_BYTES: u64 = 1073741824
+
+/// The longest a cut may stay pinned (G-124 D-8): 30 days.
+pub const MAX_PIN_MS: u64 = 2592000000
+
+const CUT_TAG_BYTES: u64 = 16
+
+const CUT_ROOT_BYTES: u64 = 32
+
+/// The GC's bound settings. `pack_gc_config` is the only way to make one.
+pub type PackGcConfig {
+    grace_ms: u64,
+    staging_deadline_ms: u64,
+    max_deletes: u64,
+    cut_quota_bytes: u64
+}
+
+/// Bind the GC settings, refusing a grace no longer than the staging deadline: a dead
+/// stager's objects would be swept as rowless while its row could still flip (Arroyo OC8).
+pub fn pack_gc_config(
+    grace_ms: u64,
+    staging_deadline_ms: u64,
+    max_deletes: u64,
+    cut_quota_bytes: u64,
+) -> Result[PackGcConfig, MoveError] {
+    if grace_ms <= staging_deadline_ms {
+        return Error(MoveSetting("fleet.gc.grace_ms must exceed fleet.gc.staging_deadline_ms"))
+    }
+    if max_deletes == 0 {
+        return Error(MoveSetting("fleet.gc.max_deletes must be at least 1"))
+    }
+    Ok(PackGcConfig(grace_ms, staging_deadline_ms, max_deletes, cut_quota_bytes))
+}
+
+pub type CutState: codec + key + send = Staging | Pinned
+
+/// One cut pin (G-124 §3.5 `cut_pins`). `Staging` charges its tenant but roots nothing;
+/// `Pinned` roots the cut until `until_ms`.
+pub type CutPin: codec + send {
+    // The 16-byte tenant tag (v1.3 D-30).
+    tenant: Bytes,
+    root: Bytes,
+    state: CutState,
+    generation: u64,
+    created_ms: u64,
+    until_ms: u64,
+    budget_bytes: u64,
+    staged_bytes: u64
+}
+
+pub type CutRefusal: send =
+// Over the tenant's cut quota: `Full(CutBudget)` (G-124 tag 22).
+    CutBudget
+    // A row of this `cut_key` is live.
+    | CutBusy
+    | CutShape
+    | CutExpired
+    | CutMissing
+    | CutStorage
+
+/// One generation of a cut pin's `(tenant_tag, cut_key)`.
+pub type CutGeneration: codec + key + send {
+    tenant: Bytes,
+    key: Bytes,
+    generation: u64
+}
+
+fn cut_key_of(root: Bytes) -> Bytes {
+    let mut key: Bytes = list.with_capacity(CUT_TAG_BYTES)
+    for i in 0u64 .. CUT_TAG_BYTES {
+        list.push(mut key, root[i])
+    }
+    take key
+}
+
+/// `<tenant_tag>/<cut_key>/<generation>/`, relative to the Fleet's `cuts/` base.
+pub fn cut_dir(tenant: Bytes, key: Bytes, generation: u64) -> String {
+    let mut dir = string.with_capacity(4 * CUT_TAG_BYTES + 24)
+    std.hex.encode(mut dir, tenant)
+    string.push_char(mut dir, '/')
+    std.hex.encode(mut dir, key)
+    string.push_char(mut dir, '/')
+    string.push_u64(mut dir, generation)
+    string.push_char(mut dir, '/')
+    take dir
+}
+
+/// The turn client with its prefix at the Fleet's `cuts/<fleet_tag>/`.
+fn cut_client(mut c: Control, fleet: Bytes) -> Option[s3.Client] waits {
+    let root = clone(c.heads.root)?
+    let Ok(base) = store.cut_pool_base(root.prefix, fleet) else {
+        return None
+    }
+    let mut client = match replace(mut c.heads.turn, None) {
+        Some(take held) => take held,
+        None => start_root_client(c)?,
+    }
+    let _ = s3.set_prefix(mut client, take base)
+    Some(take client)
+}
+
+/// Write the `Staging` row of a cut, charged to its tenant, before any of its objects. The
+/// stager writes them under the generation's `cut_dir`, then calls `cut_pin_flip`.
+pub fn cut_pin_stage(
+    c: Control,
+    mut db: store.Db,
+    tenant: Bytes,
+    root: Bytes,
+    budget_bytes: u64,
+    until_ms: u64,
+    now_ms: u64,
+) -> Result[CutGeneration, CutRefusal] waits {
+    if list.len(tenant) != CUT_TAG_BYTES
+        || list.len(root) != CUT_ROOT_BYTES
+        || until_ms <= now_ms
+        || until_ms - now_ms > MAX_PIN_MS {
+        return Error(CutShape)
+    }
+    let key = cut_key_of(root)
+    let row = CutPin(
+        tenant: clone(tenant),
+        root: clone(root),
+        state: Staging,
+        generation: 0,
+        created_ms: now_ms,
+        until_ms,
+        budget_bytes,
+        staged_bytes: 0,
+    )
+    let ran = store.run(
+        mut db,
+        None,
+        (
+            (
+                store.copy_env(c.tables.cut_pins),
+                store.copy_env(c.tables.cut_charges),
+                store.copy_env(c.tables.cut_generation),
+            ),
+            (clone(tenant), clone(key)),
+            take row,
+            c.pack_gc.cut_quota_bytes,
+        ),
+        fn(
+            mut tx: store.Tx,
+            e: (
+                (store.Table[(Bytes, Bytes), CutPin], store.Table[Bytes, u64], store.Cell[u64]),
+                (Bytes, Bytes),
+                CutPin,
+                u64,
+            ),
+        ) -> Result[Result[u64, CutRefusal], store.Error] {
+            if option.is_some(store.fetch(tx, e.0.0, e.1)?) {
+                return Ok(Error(CutBusy))
+            }
+            let charged = option.unwrap_or(store.fetch(tx, e.0.1, e.1.0)?, 0u64)
+            let after = int.saturating_add(charged, e.2.budget_bytes)
+            if after > e.3 {
+                return Ok(Error(CutBudget))
+            }
+            let generation = option.unwrap_or(store.cell_fetch(tx, e.0.2)?, 0u64) + 1
+            store.cell_set(mut tx, e.0.2, generation)?
+            store.put(mut tx, e.0.1, clone(e.1.0), after)?
+            let mut row = clone(e.2)
+            row.generation = generation
+            store.put(mut tx, e.0.0, clone(e.1), take row)?
+            Ok(Ok(generation))
+        },
+    )
+        ?=> |_| CutStorage
+    let Committed(store.Done(value: take staged, ticket, ..)) = take ran else {
+        return Error(CutStorage)
+    }
+    let generation = match take staged {
+        Ok(g) => g,
+        Error(why) => return Error(why),
+    }
+    let _ = store.durable(mut db, ticket) ?=> |_| CutStorage
+    Ok(CutGeneration(tenant: clone(tenant), key: take key, generation))
+}
+
+/// Flip a `Staging` cut to `Pinned` once every one of `names` exists under its directory.
+/// The transaction refuses unless the row is still this generation's `Staging` row and
+/// `now_ms < created_ms + staging_deadline_ms`, so a stager that wakes past its deadline
+/// cannot root objects the GC may already treat as rowless.
+pub fn cut_pin_flip(
+    mut c: Control,
+    mut db: store.Db,
+    fleet: Bytes,
+    staged: CutGeneration,
+    names: List[String],
+    now_ms: u64,
+) -> Result[(), CutRefusal] waits {
+    let Some(take held) = cut_client(mut c, fleet) else {
+        return Error(CutStorage)
+    }
+    let mut client = take held
+    let dir = cut_dir(staged.tenant, staged.key, staged.generation)
+    let listed = cut_list(mut client, dir)
+    return_turn_client(mut c, take client)
+    let found = listed ?=> |_| CutStorage
+    let mut total = 0u64
+    for name in names {
+        let mut full = clone(dir)
+        string.push(mut full, name)
+        let Some(size) = option.copied(map.get(found, full)) else {
+            return Error(CutMissing)
+        }
+        total = int.saturating_add(total, size)
+    }
+    let ran = store.run(
+        mut db,
+        None,
+        (
+            store.copy_env(c.tables.cut_pins),
+            (clone(staged.tenant), clone(staged.key)),
+            (staged.generation, total, now_ms, c.pack_gc.staging_deadline_ms),
+        ),
+        fn(
+            mut tx: store.Tx,
+            e: (store.Table[(Bytes, Bytes), CutPin], (Bytes, Bytes), (u64, u64, u64, u64)),
+        ) -> Result[Result[(), CutRefusal], store.Error] {
+            let Some(row) = store.fetch(tx, e.0, e.1)? else {
+                return Ok(Error(CutExpired))
+            }
+            let (generation, total, now, deadline) = e.2
+            if row.generation != generation || row.state != Staging {
+                return Ok(Error(CutExpired))
+            }
+            if now >= int.saturating_add(row.created_ms, deadline) {
+                return Ok(Error(CutExpired))
+            }
+            if total > row.budget_bytes {
+                return Ok(Error(CutBudget))
+            }
+            let mut pinned = clone(row)
+            pinned.state = Pinned
+            pinned.staged_bytes = total
+            store.put(mut tx, e.0, clone(e.1), take pinned)?
+            Ok(Ok(()))
+        },
+    )
+        ?=> |_| CutStorage
+    let Committed(store.Done(value: take flipped, ticket, ..)) = take ran else {
+        return Error(CutStorage)
+    }
+    if let Error(why) = take flipped {
+        return Error(why)
+    }
+    let _ = store.durable(mut db, ticket) ?=> |_| CutStorage
+    Ok(())
+}
+
+// Every object under `dir` (relative to the client's prefix) and its size.
+fn cut_list(mut client: s3.Client, dir: String) -> Result[Map[String, u64], s3.Error] waits {
+    let mut found: Map[String, u64] = map.new()
+    let mut after = string.new()
+    loop {
+        let mut page: List[s3.Entry] = list.new()
+        let got = s3.list(
+            mut client,
+            mut page,
+            dir,
+            after,
+            1000u32,
+            s3.deadline_after_ms(client, HEAD_OP_MS),
+        )?
+        for item in page {
+            let mut name = string.new()
+            s3.push_key(mut name, item.key)
+            map.insert(mut found, take name, item.size)
+        }
+        if !got.truncated {
+            return Ok(take found)
+        }
+        after = string.new()
+        s3.push_key(mut after, got.after)
+    }
+}
+
+/// Delete the rows of cut pins past their end at `now_ms`, releasing their charge: a
+/// `Staging` row past `created_ms + staging_deadline_ms` (a dead stager) or a `Pinned` row
+/// past `until_ms`. Rows go before objects; the returned generations are then
+/// `cut_pins_erase`'s to delete.
+pub fn cut_pins_expire(
+    c: Control,
+    mut db: store.Db,
+    now_ms: u64,
+) -> Result[List[CutGeneration], MoveError] waits {
+    let deadline = c.pack_gc.staging_deadline_ms
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let mut rows = store.scan(reader, snap, c.tables.cut_pins, Unbounded, Unbounded) ?=> |_| Storage
+    let mut due: List[CutGeneration] = list.new()
+    while let Some(((tenant, key), row)) = store.next(reader, mut rows) ?=> |_| Storage {
+        if cut_pin_ended(row, deadline, now_ms) {
+            list.push(
+                mut due,
+                CutGeneration(tenant: clone(tenant), key: clone(key), generation: row.generation),
+            )
+        }
+    }
+    if list.len(due) == 0 {
+        return Ok(take due)
+    }
+    let ran = store.run(
+        mut db,
+        None,
+        (
+            (store.copy_env(c.tables.cut_pins), store.copy_env(c.tables.cut_charges)),
+            take due,
+            (deadline, now_ms),
+        ),
+        fn(mut tx, e) -> Result[List[CutGeneration], store.Error] {
+            let mut gone: List[CutGeneration] = list.new()
+            for d in e.1 {
+                let at = (clone(d.tenant), clone(d.key))
+                let Some(row) = store.fetch(tx, e.0.0, at)? else {
+                    continue
+                }
+                if row.generation != d.generation || !cut_pin_ended(row, e.2.0, e.2.1) {
+                    continue
+                }
+                let _ = store.delete(mut tx, e.0.0, at)?
+                let charged = option.unwrap_or(store.fetch(tx, e.0.1, d.tenant)?, 0u64)
+                let left = int.saturating_sub(charged, row.budget_bytes)
+                if left == 0 {
+                    let _ = store.delete(mut tx, e.0.1, d.tenant)?
+                } else {
+                    store.put(mut tx, e.0.1, clone(d.tenant), left)?
+                }
+                list.push(mut gone, clone(d))
+            }
+            Ok(take gone)
+        },
+    )
+        ?=> |_| Storage
+    let Committed(store.Done(value: take gone, ticket, ..)) = take ran else {
+        return Error(Storage)
+    }
+    let _ = store.durable(mut db, ticket) ?=> |_| Storage
+    Ok(take gone)
+}
+
+fn cut_pin_ended(row: CutPin, deadline_ms: u64, now_ms: u64) -> bool {
+    match row.state {
+        Staging => now_ms >= int.saturating_add(row.created_ms, deadline_ms),
+        Pinned => now_ms >= row.until_ms,
+    }
+}
+
+/// Delete the objects of rowless cut generations, at most `max_deletes` of them. Each
+/// delete stays inside its own generation's directory, so a newer row of the same
+/// `cut_key` keeps its objects. What is left falls to the rowless sweep. The DELETEs sent.
+pub fn cut_pins_erase(
+    mut c: Control,
+    fleet: Bytes,
+    doomed: List[CutGeneration],
+) -> Result[u64, MoveError] waits {
+    let Some(take held) = cut_client(mut c, fleet) else {
+        return Ok(0u64)
+    }
+    let mut client = take held
+    let budget = c.pack_gc.max_deletes
+    let mut sent = 0u64
+    for d in doomed {
+        if sent >= budget {
+            break
+        }
+        let dir = cut_dir(d.tenant, d.key, d.generation)
+        let Ok(found) = cut_list(mut client, dir) else {
+            continue
+        }
+        for (name, _) in found {
+            if sent >= budget {
+                break
+            }
+            sent += 1
+            let _ = s3.erase(mut client, name, s3.deadline_after_ms(client, HEAD_OP_MS))
+        }
+    }
+    return_turn_client(mut c, take client)
+    Ok(sent)
+}
