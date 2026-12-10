@@ -1,52 +1,35 @@
-"""STORE-SPEC v2.24 request-identity model: section 1.8, `admit` with a request digest.
+"""S7 stream recovery. Raw clients retain P1-P3 and one latest answer.
 
-One stream, one client, and the store's v2.24 admit table as the server. `admit` now takes the request digest and
-the stream value is (p, digest, Admitted | Replied(reply)). At an equal p the store compares the digest before
-answering Duplicate or Abandoned (a mismatch is RequestMismatch, nothing committed, nothing run); below latest it
-answers HistoryUnavailable (terminal; the client retires the stream).
-
-Store: latest position, its bound digest and its state; the open number that admitted it; per-position history of
-the request that ran (for the oracle only). A delivered send is refused before admission (a choice per delivery,
-nothing recorded) or goes to `admit`. Admitted attempts reply later only while the stream is Admitted(p) with
-their own digest (else Missing("reply")), or fault. One server reopen: running attempts die, the stream state
-stays, and an Admitted position of the earlier open answers Abandoned with a re-commit (digest compared first, kept).
-Client: requests 0..R-1 with distinct bytes; durable pending (p, request, sends so far); at most S sends per request;
-one client crash. Every send carries a new deadline and slot (the send counter); the digest covers only the
-request's bytes (entry Key and args), so a retry of the same request has the same digest.
-
-Client configurations. `correct` is the client of section 1.8 (P1). The other three are the v2.23 client mutants,
-here run as BUGGY CLIENTS: under v2.23 law I caught each of them; under v2.24 the store must keep law I true for
-them anyway, which is the request-identity guarantee. `advance_on_refusal` breaks law H (a hole), which no store check can repair.
-  reuse_while_live    after a refusal, p is reused for the next request while an earlier send may still be admitted
-  recover_new_bytes   after a crash, the next request is sent at the committed p
-  no_directory        after losing its durable state, the client starts again at p = 0 on the same stream
-  advance_on_refusal  p advances after a pre-admission refusal (H)
-
-Laws (oracle: the rule text of section 1.8 v2.24):
-  H  no hole: a client never sends p > latest + 1 (a client law; only advance_on_refusal breaks it).
-     Sends that reach the store after their client moved on (stale) may get HistoryUnavailable; that answer
-     goes to no pending request, as v2.23's Superseded did.
-  I  identity: every reply any client accepts for request r at p is the reply of a run of r's own bytes at p.
-  B  binding: while p is the stream's latest, the digest bound at p never changes, through reply, typed error,
-     reopen and Abandoned re-commit; no answer but Admitted (p = latest + 1, or a new stream) binds a digest.
-  M  no false mismatch: a send whose request is the one bound at p never gets RequestMismatch, whatever its
-     deadline or slot.
-  Q  the correct client never sees RequestMismatch or HistoryUnavailable (they are for buggy or lost clients).
-Store mutants (each must be caught under some client configuration):
-  compare_after_duplicate  at p = latest with a reply, Duplicate is answered before the digest is compared
-  compare_after_abandoned  at p = latest admitted and unreplied, Abandoned is answered before comparing
-  digest_includes_deadline the digest covers the send's deadline too (M: a retry mismatches)
-  digest_dropped_on_reply  the reply writes the stream value without the digest (B), and an absent digest matches
-  mismatch_mutates         a mismatch answers RequestMismatch but re-binds the stream to the new digest (B)
-  readmit_rebinds          the Abandoned re-commit of an earlier open binds the sender's digest without comparing (B)
-  superseded_below_latest  below latest answers Rejected(latest) as v2.23 did, read by the client as Superseded (I);
-                           exported as the stored reply of the request that ran at p
+The ordered window below uses the same admission decision. Its client can
+allocate and send a suffix while the journal is empty. Only publication adds
+a position. A volatile reservation disappears when its open ends.
 """
+from collections import deque
+from dataclasses import dataclass, replace
 import sys
 
 sys.setrecursionlimit(200000)
 
 R, S, CRASHES, REOPENS = 3, 2, 1, 1
+
+
+def admission(mutant, latest, cursor, retained, worker, p, digest, *, bound=True, room=True):
+    """retained maps p to (stored digest, exact reply); worker is (p, digest)."""
+    if p <= cursor:
+        return ('Rejected', latest) if mutant == 'superseded_below_latest' else ('HistoryUnavailable',)
+    if p in retained:
+        expected, reply = retained[p]
+        if expected == digest or mutant == 'compare_after_duplicate' or (
+                expected is None and mutant == 'digest_dropped_on_reply'):
+            return ('Duplicate', reply)
+        return ('RequestMismatch',)
+    if p != (0 if latest is None else latest + 1):
+        return ('Rejected', latest) if bound else ('HistoryUnavailable',)
+    if worker:
+        if digest != worker[1] and mutant != 'unchecked_join':
+            return ('RequestMismatch',)
+        return ('Joined',)
+    return ('Admitted',) if room else ('Full',)
 
 
 def explore(store_mut, client, machine=False):
@@ -64,45 +47,19 @@ def explore(store_mut, client, machine=False):
     def digest(r, deadline):
         return (r, deadline) if store_mut == 'digest_includes_deadline' else (r,)
 
-    def admit_table(st, p, d):
-        lat, s, bound = st['latest'], st['sstate'], st['digest']
-        if lat is None:
-            return ('Admitted',) if p == 0 else ('Rejected', 0)
-        if p == lat + 1:
-            return ('Admitted',) if s[0] == 'R' else ('Rejected', lat)
-        if p > lat + 1:
-            return ('Rejected', lat)
-        if p < lat:
-            return ('Rejected', lat) if store_mut == 'superseded_below_latest' else ('HistoryUnavailable',)
-        # p == lat
-        same = bound is None or bound == d if store_mut == 'digest_dropped_on_reply' else bound == d
-        if s[0] == 'R':
-            if store_mut == 'compare_after_duplicate' or same:
-                return ('Duplicate', s[1])
-            return ('RequestMismatch',)
-        earlier = st['aopen'] != st['open']
-        if store_mut == 'readmit_rebinds' and earlier:
-            return ('Abandoned', 'rebind')
-        if store_mut == 'compare_after_abandoned' or same:
-            return ('Abandoned', 'earlier' if earlier else 'same')
-        return ('RequestMismatch',)
-
     def admit(st, p, d):
-        answer = admit_table(st, p, d)
-        earlier = answer[0] == 'Abandoned' and st['aopen'] != st['open']
-        if store_mut == 'never_abandon_after_reopen' and earlier:
-            return ('Full',)
-        if not st.get('room', True) and (answer[0] == 'Admitted' or earlier):
-            return ('Full',)
-        return answer
+        latest = st['latest']
+        retained = {} if latest is None else {latest: (st['digest'], st['hist'][str(latest)])}
+        return admission(store_mut, latest, -1 if latest is None else latest - 1, retained,
+                         st['worker'], p, d, bound=latest is not None, room=st.get('room', True))
 
     def key(st):
-        return (st['latest'], st['sstate'], st['digest'], st['bound_r'], st['aopen'], st['open'], st['net'], st['running'],
+        return (st['latest'], st['digest'], st['bound_r'], st['open'], st['net'], st['worker'], st['waiters'],
                 tuple(sorted(st['resp'], key=repr)), st['p'], st['i'], st['sends'], st['crashes'], st['done'],
                 st['lost'], tuple(sorted(st['hist'].items())))
 
     def bind_ok(st, st2, trace, why):
-        if machine is True and store_mut in ('digest_dropped_on_reply', 'mismatch_mutates', 'readmit_rebinds'):
+        if machine is True and store_mut in ('digest_dropped_on_reply', 'mismatch_mutates'):
             return True  # Extend B's counterexample to its first client-visible consequence.
         # law B: while latest stays, its digest stays
         if st['latest'] is not None and st2['latest'] == st['latest'] and st2['digest'] != st['digest']:
@@ -114,9 +71,10 @@ def explore(store_mut, client, machine=False):
         fails.clear()
         succ = []
         if st['i'] < R and st['sends'] < S and st['lost'] is not True:
-            if True:
-                if st['latest'] is not None and st['p'] > st['latest'] + 1 or st['latest'] is None and st['p'] > 0:
-                    fail('H', 'client sends p%d over latest %s' % (st['p'], st['latest']), trace); return
+            next_raw = 0 if st['latest'] is None else st['latest'] + 1
+            if st['p'] > next_raw:
+                fail('H', 'raw client sends p%d over latest %s' % (st['p'], st['latest']), trace)
+                return
             succ.append(('send p%d r%d dl%d' % (st['p'], st['i'], st['sends']),
                          dict(st, net=st['net'] + ((st['p'], st['i'], st['sends']),), sends=st['sends'] + 1)))
         for n, (p, r, dl) in enumerate(st['net']):
@@ -127,26 +85,18 @@ def explore(store_mut, client, machine=False):
             a = admit(st, p, d)
             if a[0] == 'RequestMismatch' and st['latest'] == p and st['bound_r'] == r:
                 fail('M', 'r%d at p%d (deadline %d) mismatched its own binding %s' % (r, p, dl, st['digest']), trace); return
-            if a[0] == 'Admitted' or a[0] == 'Abandoned':
-                kind = a[1] if a[0] == 'Abandoned' else 'new'
-                hit('Abandoned (%s open)' % kind if a[0] == 'Abandoned' else 'Admitted')
-                if kind == 'same':
-                    nxt = dict(st, net=rest, running=st['running'] + ((p, r, st['digest']),))
-                else:
-                    nd = st['digest'] if kind == 'earlier' else d
-                    br = st['bound_r'] if kind == 'earlier' else r
-                    nxt = dict(st, net=rest, latest=p, sstate=('A',), digest=nd, bound_r=br, aopen=st['open'],
-                               running=st['running'] + ((p, r, nd),))
-                    if kind == 'rebind' and not bind_ok(st, nxt, trace + ['readmit p%d r%d' % (p, r)], 'readmit'):
-                        return
-                succ.append(('admit p%d r%d %s' % (p, r, kind), nxt))
+            if a[0] in ('Admitted', 'Joined'):
+                hit(a[0])
+                worker = st['worker'] or (p, d, r)
+                nxt = dict(st, net=rest, worker=worker, waiters=st['waiters'] + (r,))
+                succ.append(('reserve p%d r%d %s' % (p, r, a[0]), nxt))
             elif a[0] == 'Duplicate':
                 hit('Duplicate')
                 succ.append(('dup p%d r%d' % (p, r), dict(st, net=rest, resp=st['resp'] + ((p, r, ('Returned', a[1])),))))
             elif a[0] == 'RequestMismatch':
                 hit('RequestMismatch')
                 nxt = dict(st, net=rest, resp=st['resp'] + ((p, r, ('RequestMismatch',)),))
-                if store_mut == 'mismatch_mutates':
+                if store_mut == 'mismatch_mutates' and st['latest'] == p:
                     nxt = dict(nxt, digest=d, bound_r=r)
                     if not bind_ok(st, nxt, trace + ['mismatch p%d r%d' % (p, r)], 'mismatch'):
                         return
@@ -161,20 +111,18 @@ def explore(store_mut, client, machine=False):
                 l = a[1]
                 ans = ('Superseded', l) if p < l else ('Rejected', l)
                 succ.append(('rej p%d r%d' % (p, r), dict(st, net=rest, resp=st['resp'] + ((p, r, ans),))))
-        for n, (p, r, d) in enumerate(st['running']):
-            rest = st['running'][:n] + st['running'][n + 1:]
-            if st['latest'] == p and st['sstate'] == ('A',) and st['digest'] == d:
-                hit('reply committed')
-                nd = None if store_mut == 'digest_dropped_on_reply' else st['digest']
-                nxt = dict(st, running=rest, sstate=('R', r), digest=nd, hist=dict(st['hist'], **{str(p): r}),
-                           resp=st['resp'] + ((p, r, ('Returned', r)),))
-                if not bind_ok(st, nxt, trace + ['reply p%d r%d' % (p, r)], 'reply'):
-                    return
-                succ.append(('run p%d r%d' % (p, r), nxt))
-            else:
-                hit('Missing("reply")')
-                succ.append(('late p%d r%d' % (p, r), dict(st, running=rest)))
-            succ.append(('fault p%d r%d' % (p, r), dict(st, running=rest)))
+        if st['worker']:
+            p, d, r = st['worker']
+            nd = None if store_mut == 'digest_dropped_on_reply' else d
+            responses = tuple((p, waiter, ('Returned', r)) for waiter in st['waiters'])
+            nxt = dict(st, latest=p, worker=None, waiters=(), digest=nd, bound_r=r,
+                       hist=dict(st['hist'], **{str(p): r}), resp=st['resp'] + responses)
+            if nd != d and machine is not True:
+                fail('B', f'commit p{p} discarded its request digest', trace)
+                return
+            hit('reply committed')
+            succ.append(('run p%d r%d' % (p, r), nxt))
+            succ.append(('release p%d r%d' % (p, r), dict(st, worker=None, waiters=())))
         for n, (p, r, ans) in enumerate(st['resp']):
             rest = st['resp'][:n] + st['resp'][n + 1:]
             base = dict(st, resp=rest)
@@ -220,9 +168,14 @@ def explore(store_mut, client, machine=False):
             else:
                 l = dict(st, resp=(), lost=True, i=R)
             succ.append(('lose state', l))
-        # server reopen: running attempts die; stream state (with its digest) is what the journal replays
         if st['open'] < REOPENS:
-            succ.append(('reopen', dict(st, running=(), open=st['open'] + 1)))
+            nxt = dict(st, worker=None, waiters=(), open=st['open'] + 1)
+            if store_mut == 'reservation_survives_reopen':
+                nxt['worker'] = st['worker']
+            if nxt['worker']:
+                fail('S7', 'reopen retained a volatile reservation', trace + ['reopen'])
+                return
+            succ.append(('reopen', nxt))
         return succ
 
     def step(st, trace):
@@ -233,7 +186,7 @@ def explore(store_mut, client, machine=False):
         for name, s2 in successors(st, trace) or ():
             step(s2, trace + [name])
 
-    st0 = dict(latest=None, sstate=None, digest=None, bound_r=None, aopen=0, open=0, net=(), running=(), resp=(),
+    st0 = dict(latest=None, digest=None, bound_r=None, open=0, net=(), worker=None, waiters=(), resp=(),
                p=0, i=0, sends=0, crashes=0, done=(), hist={}, lost=False)
     if machine:
         return dict(init=st0, successors=successors, failures=fails, key=key, admit=admit)
@@ -242,8 +195,152 @@ def explore(store_mut, client, machine=False):
 
 
 CLIENTS = ('correct', 'reuse_while_live', 'recover_new_bytes', 'no_directory', 'advance_on_refusal')
-STORE_MUTANTS = ('compare_after_duplicate', 'compare_after_abandoned', 'digest_includes_deadline',
-                 'digest_dropped_on_reply', 'mismatch_mutates', 'readmit_rebinds', 'superseded_below_latest')
+STORE_MUTANTS = ('compare_after_duplicate', 'unchecked_join', 'digest_includes_deadline',
+                 'digest_dropped_on_reply', 'mismatch_mutates', 'reservation_survives_reopen', 'superseded_below_latest')
+
+
+@dataclass(frozen=True)
+class Prefix:
+    allocated: int = 0
+    sent: int = 0
+    worker: tuple | None = None
+    # Each terminal ticket contains its exact row, effect and the trim it installs.
+    journal: tuple = ()
+    durable: int = 0
+    released: tuple = ()
+    settled: tuple = ()
+    published: tuple = ()
+    staged_trim: int = -1
+
+
+def identity(p):
+    return (b'entry-' + bytes([p]), b'args-' + bytes([p]))
+
+
+def terminal(p, request):
+    disposition = ('ok', 'error', 'gone')[p]
+    reply = (disposition, request[1])
+    effect = request if disposition == 'ok' else None
+    return p, request, reply, effect
+
+
+# Serial results of the three distinguishable bodies. Only the first succeeds.
+SERIAL = (
+    (0, (b'entry-\x00', b'args-\x00'), ('ok', b'args-\x00'), (b'entry-\x00', b'args-\x00')),
+    (1, (b'entry-\x01', b'args-\x01'), ('error', b'args-\x01'), None),
+    (2, (b'entry-\x02', b'args-\x02'), ('gone', b'args-\x02'), None),
+)
+
+
+def ordered_steps(st, mutant):
+    journal = st.journal
+    q = len(journal) - 1
+    c = journal[-1][1] if journal else -1
+    oracle = SERIAL[:st.allocated]
+    rows = tuple(row for row, trim in journal)
+    durable_rows = rows[:st.durable]
+    assert rows == oracle[:len(rows)], 'commit is not a serial prefix'
+    assert st.settled == oracle[:len(st.settled)], 'settlement reordered a Fate'
+    assert st.published == st.settled[:len(st.published)], 'first publication skipped settlement'
+    assert st.released == durable_rows[:len(st.released)], 'H3 released a nondurable or reordered reply'
+    assert len(st.settled) <= len(st.released) <= st.durable <= len(rows) <= st.allocated
+    assert c <= len(st.settled) - 1
+    assert all(-1 <= trim <= p - 1 for p, (_, trim) in enumerate(journal))
+    assert all(a[1] <= b[1] for a, b in zip(journal, journal[1:]))
+
+    retained = {p: (request, reply) for p, request, reply, _ in rows[c + 1:]}
+    latest = q if journal else None
+    for p in range(q + 2):
+        key, args = identity(p)
+        for request in ((key, args), (key + b'x', args), (key, args + b'x')):
+            decision = admission(mutant, latest, c, retained, st.worker, p, request)
+            if p <= c:
+                assert decision == ('HistoryUnavailable',), 'trimmed history was served'
+            elif p <= q:
+                expected = ('Duplicate', oracle[p][2]) if request == identity(p) else ('RequestMismatch',)
+                assert decision == expected, f'wrong retained answer at {p} for {request}'
+            elif st.worker:
+                expected = ('Joined',) if request == st.worker[1] else ('RequestMismatch',)
+                assert decision == expected, f'wrong reservation join at {p} for {request}'
+
+    if st.allocated < R:
+        yield 'allocate', replace(st, allocated=st.allocated + 1)
+    if st.sent < st.allocated:
+        yield 'send', replace(st, sent=st.sent + 1)
+    for p in range(q + 1, st.sent):
+        decision = admission(mutant, latest, c, retained, st.worker, p, identity(p))
+        if p > q + 1:
+            assert decision == ('Rejected', latest), 'gap did not wait for its predecessor'
+        if decision == ('Admitted',):
+            yield f'reserve {p}', replace(st, worker=(p, identity(p)))
+    if st.worker:
+        p, request = st.worker
+        yield 'release reservation', replace(st, worker=None)
+        ticket = (terminal(p, request), max(c, st.staged_trim))
+        yield f'commit {p}', replace(st, journal=journal + (ticket,), worker=None)
+    if st.durable < len(journal):
+        yield 'sync ticket', replace(st, durable=st.durable + 1)
+    issued = len(st.released)
+    limit = len(journal) if mutant == 'release_before_sync' else st.durable
+    if issued < min(limit, st.sent):
+        yield 'H3', replace(st, released=st.released + (rows[issued],))
+    if len(st.settled) < issued:
+        yield 'settle', replace(st, settled=st.settled + (st.released[len(st.settled)],))
+    if len(st.published) < len(st.settled):
+        yield 'host handoff', replace(st, published=st.published + (st.settled[len(st.published)],))
+    if st.staged_trim < len(st.settled) - 1:
+        yield 'cursor', replace(st, staged_trim=len(st.settled) - 1)
+
+    # The client keeps its allocation patch, settlements and owed host deliveries.
+    # Losing every answer permits retransmission starting at the first unsettled p.
+    yield 'client crash', replace(st, sent=len(st.settled), released=st.settled)
+    surviving = journal[:st.durable]
+    trim = surviving[-1][1] if surviving else -1
+    reopened = replace(st, journal=surviving, worker=None, staged_trim=trim, released=st.settled)
+    yield 'reopen', reopened
+
+
+def ordered(mutant='none'):
+    first = Prefix()
+    parent = {first: None}
+    todo = deque([first])
+    coverage = set()
+    while todo:
+        state = todo.popleft()
+        if state.sent >= 2 and not state.journal:
+            coverage.add('pipelined sends')
+        if state.published == SERIAL:
+            coverage.add('published full prefix')
+        if len(state.journal) == R:
+            coverage.add(('crash cut', state.durable))
+            if state.journal[-1][1] >= 0:
+                coverage.add('folded trim')
+        try:
+            for label, nxt in ordered_steps(state, mutant):
+                if nxt not in parent:
+                    parent[nxt] = (state, label)
+                    todo.append(nxt)
+        except AssertionError as error:
+            trace = []
+            while parent[state]:
+                state, label = parent[state]
+                trace.append(label)
+            return len(parent), f'{" -> ".join(reversed(trace))}: {error}'
+    required = {'pipelined sends', 'published full prefix', 'folded trim'}
+    required.update(('crash cut', cut) for cut in range(R + 1))
+    if required - coverage:
+        raise ValueError(f'unreached ordered states: {required - coverage}')
+    return len(parent), None
+
+
+def check_ordered():
+    reports = []
+    for mutant in ('none', 'compare_after_duplicate', 'unchecked_join', 'release_before_sync'):
+        count, counterexample = ordered(mutant)
+        if (counterexample is None) != (mutant == 'none'):
+            raise ValueError(f'ordered {mutant}: {counterexample or "no counterexample"}')
+        reports.append(f'[ordered {mutant}] states={count} {counterexample or "passed"}')
+    return reports
 
 
 def main():
@@ -254,7 +351,7 @@ def main():
         laws = sorted({f.split(':')[0] for f in fails})
         good = (bool(fails) and laws == ['H']) if want_fail else not fails
         ok &= good
-        rows.append('[store v2.24, client %s] states=%d failures=%d %s%s' % (
+        rows.append('[S7 raw client %s] states=%d failures=%d %s%s' % (
             c, n, len(fails), 'laws=' + ','.join(laws) if fails else '', '' if good else '  UNEXPECTED'))
         rows.extend('    ' + f[:400] for f in fails[:1])
         rows.append('    answers reached: ' + ', '.join('%s %d' % kv for kv in sorted(hits.items())))
@@ -268,6 +365,7 @@ def main():
         rows.append('[%s] %s' % (m, ('CAUGHT under %s' % ', '.join(c for c, _ in caught)) if caught else 'NOT CAUGHT'))
         if caught:
             rows.append('    ' + caught[0][1][:400])
+    rows.extend(check_ordered())
     print('\n'.join(rows))
     return 0 if ok else 1
 
@@ -279,4 +377,5 @@ if __name__ == '__main__':
 def export_obs(path):
     """Export counterexamples and 200 seeded maximal histories in the shared Obs vocabulary."""
     from export import export_store
+    print('\n'.join(check_ordered()))
     return export_store(path)

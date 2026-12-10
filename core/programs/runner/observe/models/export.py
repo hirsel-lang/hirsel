@@ -81,7 +81,7 @@ def sample(machine, seed):
     return result
 
 
-def witness(machine):
+def witness(machine, law=None):
     """BFS to the original model oracle, retaining concrete transitions for export."""
     key = machine.get('key', lambda x: x)
     first = key(machine['init'])
@@ -92,6 +92,8 @@ def witness(machine):
         state = seen[k][0]
         choices, why, complete = options(machine, state)
         if why is not None:
+            if law and not str(why).startswith(law + ":"):
+                continue
             path, cur = [], k
             while seen[cur][1] is not None:
                 nxt, prev, label = seen[cur]
@@ -106,43 +108,6 @@ def witness(machine):
                 seen[nk] = (nxt, k, label)
                 queue.append(nk)
     return None
-
-
-def visible_readmit():
-    """Keep an original retry in flight until the bad cross-open rebind answers it."""
-    machine = store.explore('readmit_rebinds', 'recover_new_bytes', machine=True)
-    key = machine['key']
-    first = key(machine['init'])
-    seen = {first: (machine['init'], None, None)}
-    queue = deque([first])
-    while queue:
-        k = queue.popleft()
-        state = seen[k][0]
-        choices, _, _ = options(machine, state)
-        for label, nxt in choices:
-            if (state['latest'] is not None and state['latest'] == nxt['latest']
-                    and state['digest'] != nxt['digest'] and label.endswith('rebind')):
-                p, r = state['latest'], state['bound_r']
-                mismatches, _, _ = options(machine, nxt)
-                for ml, mismatched in mismatches:
-                    if ml != f'mismatch p{p} r{r}':
-                        continue
-                    deliveries, _, _ = options(machine, mismatched)
-                    for dl, delivered in deliveries:
-                        if dl != f'stale p{p} r{r}':
-                            continue
-                        path, cur = [], k
-                        while seen[cur][1] is not None:
-                            after, prev, lab = seen[cur]
-                            path.append((seen[prev][0], lab, after))
-                            cur = prev
-                        path = list(reversed(path)) + [(state, label, nxt), (nxt, ml, mismatched), (mismatched, dl, delivered)]
-                        return path, delivered, f'M: r{r} at p{p} got RequestMismatch after readmit changed its original binding (B)', False
-            nk = key(nxt)
-            if nk not in seen:
-                seen[nk] = (nxt, k, label)
-                queue.append(nk)
-    raise ValueError('readmit_rebinds has no retained-retry consequence')
 
 
 def calls_trace(history, machine):
@@ -186,12 +151,11 @@ def store_trace(history):
     for old, label, new in path:
         if label.startswith('send '):
             events.append(sent(old['i'], 0, old['p'], (old['i'],)))
-        if label.startswith(('admit ', 'run ')):
+        if label.startswith('run '):
             version += 1
             if new['latest'] is not None and new['digest'] is not None:
-                events.append(dict(kind='Pos', stream=word(0), latest=new['latest'], state=1 if new['sstate'][0] == 'A' else 2,
+                events.append(dict(kind='Pos', stream=word(0), latest=new['latest'], state=2,
                                    digest=[new['bound_r']]))
-        if label.startswith('run '):
             p, r = map(int, re.search(r'p(\d+) r(\d+)', label).groups())
             events.append(dict(kind='Ran', stream=word(0), p=p, digest=[r], version=version))
         if label.startswith('recv '):
@@ -415,13 +379,9 @@ def export_store(path):
     counterexamples = []
     for mutant in (*store.STORE_MUTANTS, 'advance_on_refusal'):
         found = None
-        if mutant == 'readmit_rebinds':
-            found = ('recover_new_bytes', visible_readmit())
         for client in (('advance_on_refusal',) if mutant == 'advance_on_refusal' else store.CLIENTS[:4]):
-            if found is not None:
-                break
             machine = store.explore('none' if mutant == 'advance_on_refusal' else mutant, client, machine=True)
-            history = witness(machine)
+            history = witness(machine, "M" if mutant == "digest_includes_deadline" else None)
             if history is not None:
                 found = (client, history)
                 break
@@ -440,7 +400,7 @@ def export_store(path):
         law = str(history[2]).split(':', 1)[0]
         clause = law if law in ('H', 'I', 'M') else None
         counterexamples.append(dict(mutant=mutant, client=client, why=history[2], clause=clause,
-                                    internal=None if clause else 'binding-only; the bounded client has no H/I/M consequence',
+                                    internal=None if clause else 'the violated invariant reads internal Store state',
                                     trace=store_trace(history)))
     return save(path, 'store-v224', samples, counterexamples)
 

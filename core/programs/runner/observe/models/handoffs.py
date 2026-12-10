@@ -12,8 +12,7 @@ import model_v224_client as store
 
 
 ALLOWED = {
-    'admit': {'Admitted', 'Duplicate.same', 'Abandoned.same-open.same',
-              'Abandoned.earlier-open.same', 'RequestMismatch.other',
+    'admit': {'Admitted', 'Duplicate.same', 'Joined.same', 'RequestMismatch.other',
               'HistoryUnavailable', 'Rejected', 'Full'},
     # AH2 withdraws Superseded. It is not an allowed reply class.
     'reply': {'Returned', 'typed error', 'Failed(Gone)'},
@@ -26,7 +25,7 @@ ALLOWED = {
 }
 
 PAIRS = {
-    'admit': ('compare_after_abandoned', 'never_abandon_after_reopen'),
+    'admit': ('unchecked_join', 'refuse_joins'),
     'reply': ('digest_dropped_on_reply', None),
     'join': ('join_without_digest', 'no_join'),
     'publication': ('reset_keeps_sub', 'no_reset'),
@@ -38,8 +37,7 @@ PAIRS = {
 # capacity distinctions are kept in the model-only inventory.
 PROJECTION = {
     'admit': {'Admitted': None, 'Duplicate.same': 'Returned',
-              'Abandoned.same-open.same': 'Abandoned',
-              'Abandoned.earlier-open.same': 'Abandoned',
+              'Joined.same': None,
               'RequestMismatch.other': 'RequestMismatch',
               'HistoryUnavailable': 'HistoryUnavailable', 'Rejected': None,
               'Full': 'Overloaded'},
@@ -57,23 +55,23 @@ PROJECTION = {
 
 def admit(mutant):
     machine = store.explore(mutant, 'correct', machine=True)
-    for latest, state, opened, admitted, room, p, digest in product(
-            (None, 0, 1), ('A', 'R'), (0, 1), (0, 1), (False, True), range(3), ((0,), (1,))):
-        if admitted > opened:
-            continue
-        st = dict(machine['init'], latest=latest, sstate=(state, 0) if state == 'R' else ('A',),
-                  digest=(0,), bound_r=0, open=opened, aopen=admitted, room=room)
+    for latest, reserved, room, p, digest in product(
+            (None, 0, 1), (False, True), (False, True), range(3), ((0,), (1,))):
+        next_p = 0 if latest is None else latest + 1
+        worker = (next_p, (0,), 0) if reserved else None
+        st = dict(machine['init'], latest=latest, digest=(0,), bound_r=0, room=room, worker=worker,
+                  hist={} if latest is None else {str(latest): 0})
         answer = machine['admit'](st, p, digest)
-        yield dict(answer=answer, digest=digest, bound=st['digest'], earlier=opened != admitted)
+        if mutant == 'refuse_joins' and answer == ('Joined',):
+            answer = ('Full',)
+        yield dict(answer=answer, digest=digest, bound=(0,))
 
 
 def classify_admit(e):
     answer = e['answer'][0]
     relation = 'same' if e['digest'] == e['bound'] else 'other'
-    if answer == 'Duplicate':
-        return 'Duplicate.' + relation
-    if answer == 'Abandoned':
-        return 'Abandoned.' + ('earlier-open' if e['earlier'] else 'same-open') + '.' + relation
+    if answer in ('Duplicate', 'Joined'):
+        return answer + '.' + relation
     if answer == 'RequestMismatch':
         return answer + '.' + relation
     return answer
@@ -82,7 +80,7 @@ def classify_admit(e):
 def reply(mutant):
     machine = store.explore(mutant, 'correct', machine=True)
     for result, sent in product(('ok', 'error', 'gone'), (0, 1)):
-        st = dict(machine['init'], latest=0, sstate=('R', 0), digest=(0,), bound_r=0)
+        st = dict(machine['init'], latest=0, digest=(0,), bound_r=0, hist={'0': 0})
         if mutant == 'digest_dropped_on_reply':
             st['digest'] = None
         a = machine['admit'](st, 0, (sent,))
@@ -225,8 +223,6 @@ def record_visible(trace, observed):
                     value = {2: 'Overloaded', 6: 'RequestMismatch', 7: 'HistoryUnavailable'}.get(outcome['payload'][0])
                     if value:
                         observed['admit'].add(value)
-                elif outcome['kind'] == 'Abandoned':
-                    observed['admit'].add('Abandoned')
         elif kind == 'Closed':
             if e['code'] == 1008:
                 observed['join'].add('Close1008')
@@ -307,7 +303,7 @@ def boundary_traces(model):
             result.append(dict(name=label, clause=None, observer='joins',
                                trace=export.observed(events, digest=True, ran=True)))
         machine = store.explore('digest_includes_deadline', 'correct', machine=True)
-        history = export.witness(machine)
+        history = export.witness(machine, "M")
         result.append(dict(name='join_false_mismatch', clause='J6', observer='joins', trace=export.store_trace(history)))
         result.append(dict(name='join_unbound_mismatch', clause='J6', observer='joins',
                            trace=export.observed([export.sent(0, 0, 0, (0,)), export.got(0, 0, 0, 0, export.answer('RequestMismatch'))], digest=True, ran=True)))
@@ -324,7 +320,7 @@ def boundary_traces(model):
                                trace=export.observed(events)))
     if model == 'store-v224':
         machine = store.explore('none', 'no_directory', machine=True)
-        st = dict(machine['init'], latest=1, sstate=('R', 1), digest=(1,), bound_r=1)
+        st = dict(machine['init'], latest=1, digest=(1,), bound_r=1, hist={'0': 0, '1': 1})
         old = machine['admit'](st, 0, (0,))
         if old[0] != 'HistoryUnavailable':
             raise ValueError('the history coverage driver must reach the handoff table')
