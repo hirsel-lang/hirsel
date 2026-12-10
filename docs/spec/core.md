@@ -522,7 +522,10 @@ Outcome: success.
   boundary ([CONC-15](tasks.md#conc-15-units)).
 - **Deques and heaps.** `deque.push_back` and `deque.push_front` add at either end of a
   `Deque[T]`, and `heap.push` adds to a `Heap[T]`; a refused growth leaves the collection
-  unchanged and `x` untaken. `deque.pop_front`, `deque.pop_back` and `heap.pop` remove and
+  unchanged and `x` untaken. `deque.push_back_within(mut d, take x)` uses the existing
+  capacity and returns `Error(x)` when the deque is full. Its element type must satisfy
+  `noalloc_drop`. `deque.is_empty` checks the
+  element count. Both are `noalloc`. `deque.pop_front`, `deque.pop_back` and `heap.pop` remove and
   return an element, `None` when empty. The deque pops are `noalloc`; `heap.pop` admits only
   what comparing its elements admits and returns a least element by `<`
   ([SEM-7](semantics.md#sem-7-equality-and-order)), and `heap.peek` views the
@@ -664,6 +667,11 @@ Outcome: success.
   ([MEM-30](budgets.md#mem-30-step-bounds)), whatever the count. `int.abs(a)` is `a` on an unsigned type; on a signed type it is `-a`<!-- doc-ref: external --> for
   a negative `a` and `a` otherwise, so `int.abs(MIN)` fails with `Overflow` at the call, as `-MIN` does. `checked_div` returns `None` for a zero divisor and for `MIN /
   -1`. `int.mul_wide(a, b)` returns the high and low halves of the exact 128-bit product.
+  `int.add_carry(a, b, carry)` and `int.sub_borrow(a, b, borrow)` take two unsigned
+  words and one boolean bit. They return the low word and the outgoing carry or
+  borrow bit. `int.div_wide(hi, lo, divisor)` returns `Some((quotient, remainder))`
+  for the unsigned numerator with high word `hi` and low word `lo`. It returns
+  `None` if the divisor is zero or the quotient exceeds a word. All three are `noalloc`.
   `int.ilog2(x)` accepts only an unsigned `T` and returns `None` for 0, otherwise `Some` of
   floor(log2(x)) as a `u32`; it neither fails nor admits bytes and takes one Step. `int.parse` reads ASCII decimal digits, with one leading `-` for a signed `T` and no other
   sign, space or underscore. It checks the whole grammar before the range: it returns

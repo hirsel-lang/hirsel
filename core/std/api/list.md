@@ -17,7 +17,15 @@ value for inline recovery. Plain elements may be passed as `x` without `take`.
 `list.find_byte2`, `list.find_byte3` and `list.find_byte4` accept several byte values.
 `list.count_byte` counts every occurrence of a byte in a checked range.
 `list.starts_with` compares the list with a prefix of the same element type.
-Both allocate nothing.
+`list.ends_with` compares a suffix. `list.find_slice` finds the first contiguous
+match and returns its element index. The empty needle matches at index zero.
+These searches allocate nothing.
+
+`list.is_empty` checks the length. `list.filled(n, x)` admits room for n plain
+elements and initializes each to x. `list.partition_point(xs, ctx, before)`
+finds the first false element in a true prefix followed by a false suffix.
+It calls the supplied non-capturing function with the element and context
+O(log len) times. It returns the length when every element satisfies the predicate.
 
 `list.sort` sorts in place without preserving the order of equal keys. It runs
 in O(len) on nondecreasing or strictly descending input and O(len log len) in

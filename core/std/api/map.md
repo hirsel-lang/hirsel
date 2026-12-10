@@ -9,6 +9,10 @@ The per-run hash seed is not exposed. Iteration returns views and freezes the ma
 `map.update` lends a present value after one lookup; `map.insert` inserts an absent
 key, or replaces a present key's value without allocating or moving its key. See also [Set](set.md).
 
+`map.put` uses the insertion and replacement rules of `map.insert`.
+`map.is_empty` checks for live entries. `map.clear` drops all entries and
+releases the backing allocation.
+
 ## Index sets
 
 `map.index_set(source)` creates an empty set that borrows a list of keys.

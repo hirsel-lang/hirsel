@@ -8,3 +8,4 @@ a wrong identity returns WrongPool and a removed generation returns Removed.
 Vacant slots form an intrusive free list, so removal allocates nothing.
 Removal increments the generation; a slot at the maximum generation is retired.
 Cleaning the pool cleans its live values. Pool itself cannot be cloned.
+`is_empty` checks the live count even when the pool has reusable slots.

@@ -11,6 +11,11 @@ The parsers take O(input length) time and skip per-digit overflow checks when
 the decimal digit count guarantees that the value fits. They and the ASCII
 helpers declare `noalloc`.
 
+Core's `int.add_carry` and `int.sub_borrow` return a wrapping word and a
+boolean carry or borrow. `int.div_wide` divides a high and low word by a
+single word and returns the quotient and remainder if the quotient fits.
+See the [core integer contracts](../../../docs/spec/core.md).
+
 Core `int.ilog2(x)` is floor(log2(x)) for an unsigned `x`, as a `u32`; a signed
 `T` is refused. It returns `Option[u32]`, `None` for 0. The unprefixed partial
 operations (`int.narrow`, `int.abs`) fail with `Overflow`, but 0 overflows
