@@ -553,12 +553,15 @@ fn law_local_node(node: u64, incarnation: u64) -> platform.operator.Node {
 
 type LocalWantCatalog: send {
     listener: UnixListener,
+    attestation: Bytes,
     wants: List[(u64, platform.operator.PlaceWant)],
     asks: Sender[u64],
     grants: Sender[platform.operator.StreamGrant],
     refusals: Sender[platform.operator.PlaceRefusal],
     assigns: Sender[(u64, u64)],
     assign_replies: Receiver[platform.operator.Answer],
+    registrations: Receiver[platform.operator.RegistrationRow],
+    registered: Sender[u64],
 }
 
 fn serve_local_want_catalog(take cat: LocalWantCatalog) waits {
@@ -575,6 +578,21 @@ fn serve_local_want_catalog(take cat: LocalWantCatalog) waits {
         }
         let answer: platform.operator.Answer = match platform.operator.decode_ask(body) {
             Some(NodeAsk) => NodeAnswer(law_local_node(0, 5)),
+            Some(CatalogAttestationAsk) => CatalogAttestationAnswer(clone(c.attestation)),
+            Some(EnrollAsk(0, take seed, _, _)) => {
+                let mut node = law_local_node(0, 5)
+                node.seed = Some(take seed)
+                NodeAnswer(take node)
+            },
+            Some(RegistrationDueAsk(0)) => match channel.try_receive(c.registrations) {
+                Ok(take row) => RegistrationDueAnswer(Some((31u64, take row))),
+                Error(_) => RegistrationDueAnswer(None),
+            },
+            Some(RegistrationDoneAsk(seq)) => {
+                let _ = channel.send(c.registered, seq)
+                NodeAnswer(law_local_node(0, 5))
+            },
+            Some(RegistrationAsk(_)) => RegistrationAnswer(None),
             Some(PlaceNeedAsk(after)) => {
                 let _ = channel.send(c.asks, after)
                 let mut found: Option[(u64, platform.operator.PlaceWant)] = None
@@ -627,12 +645,65 @@ fn fleet_local_catalog_wants_and_order_refusal(
     random: Random,
     tasks: Tasks,
 ) -> Result[(), ()] waits {
+    local_catalog_law(network, clock, random, tasks, false)
+}
+
+/// bug: Fleet never registers the founder Catalog's class seat, so bucket forks cannot find the source.
+/// oracle: the local Catalog supplies a signed seat from the founder's placement, which Fleet
+/// must durably register under the assigned Place and acknowledge to the Catalog.
+@test
+fn fleet_founder_registers_its_local_class_seat(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    local_catalog_law(network, clock, random, tasks, true)
+}
+
+fn start_cluster_controller(mut cl: MoveCluster) waits {
+    let mut endpoint = string.from("http://127.0.0.1:")
+    string.push_u64(mut endpoint, int.widen(cl.port))
+    cl
+        .control = result
+        .unwrap(live.control_start(
+        cl.db,
+        0,
+        clone(cl.control.tables),
+        fleet_kernel.move_kernel.Settings(
+            max_outbox: None,
+            max_history: None,
+            barrier_window_ms: None,
+        ),
+        live.FleetBucket(
+            net: cl.network,
+            bucket: fleet_root(take endpoint),
+            access: "AKIAFLEETMOVE",
+            key: secret.share(cl.key),
+            session_token: "",
+        ),
+        cl.tasks,
+        cl.clock,
+        cl.random,
+    ))
+}
+
+fn local_catalog_law(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    check_registration: bool,
+) -> Result[(), ()] waits {
     let mut cl = move_cluster(network, clock, random, tasks)
+    if !check_registration {
+        start_cluster_controller(mut cl)
+    }
     cl.pump_wants = false
     cl.pump_moves = false
     let mut public0: Bytes = list.with_capacity(32)
     let key0 = law_attestation(random, mut public0)
-    law_enroll_catalog(mut cl, 0, take public0)
+    law_enroll_catalog(mut cl, 0, clone(public0))
     cl.control.founder = Some((5, 4))
     cl.control.place_batch = 2
     cl.control.place_host_max = 1
@@ -665,17 +736,28 @@ fn fleet_local_catalog_wants_and_order_refusal(
         replies_tx,
         replies_rx,
     ): (Sender[platform.operator.Answer], Receiver[platform.operator.Answer]) = channel.new(8u64)
+    let (
+        to_catalog,
+        registrations,
+    ): (
+        Sender[platform.operator.RegistrationRow],
+        Receiver[platform.operator.RegistrationRow],
+    ) = channel.new(1)
+    let (registered, acknowledgments): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(
         tasks,
         bytes 4194304u64,
         LocalWantCatalog(
             listener: take listener,
+            attestation: take public0,
             wants: take wants,
             asks: take asks_tx,
             grants: take grants_tx,
             refusals: take refusals_tx,
             assigns: take assigns_tx,
             assign_replies: take replies_rx,
+            registrations: take registrations,
+            registered: take registered,
         ),
         serve_local_want_catalog,
     )
@@ -733,6 +815,11 @@ fn fleet_local_catalog_wants_and_order_refusal(
         || issued_rows(cl, KID_0B_PLACE) != (false, false)
         || held_count_of(cl, 0) != 1 {
         fail("local round did not issue kid-0a and leave kid-0b unwritten")
+    }
+    if check_registration {
+        check_local_class_seat(mut cl, clock, random, key0, to_catalog, acknowledgments)
+        let _ = task.cancel_join(take server)
+        return move_done(take cl)
     }
     // Candidate 3: `delivery_pump`'s local `ErrorAnswer` branch.
     // Transient BusyClass leaves the Order pending and writes no removal.
@@ -794,14 +881,14 @@ fn fleet_local_catalog_wants_and_order_refusal(
         fail("delivery_pump resent kid-0a after final DeniedClass removal")
     }
     // Operator-placed Place 1 on node 0 is NOT removed on local DeniedClass.
-    if live.place_command(
+    let placed = live.place_command(
         mut cl.control,
         mut cl.deliveries,
         mut cl.db,
         cl.root.hub,
         placement(9, 1, Some(0), "op1", false),
     )
-        != Ok((0, 5)) {
+    if placed != Ok((0, 5)) {
         fail("fixture: operator placement of Place 1 on founder node 0 failed")
     }
     let _ = channel.send(replies_tx, ErrorAnswer(DeniedClass, "denied"))
@@ -824,6 +911,72 @@ fn fleet_local_catalog_wants_and_order_refusal(
     }
     let _ = task.cancel_join(take server)
     move_done(take cl)
+}
+
+fn check_local_class_seat(
+    mut cl: MoveCluster,
+    clock: Clock,
+    random: Random,
+    key: Secret,
+    to_catalog: Sender[platform.operator.RegistrationRow],
+    acknowledgments: Receiver[u64],
+) waits {
+    // The founder has no link to relay its Catalog's signed class seat. Its
+    // local pump must make that seat durable before acknowledging the due row.
+    let order = option.unwrap(live.delivery(cl.deliveries, cl.db, KID_0A_PLACE))
+    let binding = platform.operator.ClassSeatBinding(
+        place: KID_0A_PLACE,
+        catalog: 0,
+        incarnation: 5,
+        generation: order.order.generation,
+        hub: "hub",
+        param: "p",
+        child: "kid-0a",
+        group_incarnation: 1,
+        revision: 1,
+        delete: false,
+    )
+    let mut signature: Bytes = list.with_capacity(64)
+    let _ = result
+        .unwrap(secret.sign(
+        key,
+        Ed25519,
+        random,
+        platform.operator.class_seat_message(binding),
+        mut signature,
+    ))
+    let seat = platform.operator.SignedClassSeat(
+        binding,
+        assignment_signature: clone(order.signature),
+        signature: take signature,
+        retirement: None,
+    )
+    let registration = platform.operator.RegistrationRow(
+        at: GroupRegistration("kid-0a"),
+        version: 1,
+        facts: Some(RegisteredGroup(
+            1,
+            Some(platform.operator.RegisteredParent(hub: "hub", param: "p")),
+        )),
+        class_seat: Some(clone(seat)),
+    )
+    let _ = channel.send(to_catalog, take registration)
+    host.sleep_until(clock, host.mono_ns(clock) + 60000000u64)
+    result.unwrap(live.place_pump(mut cl.deliveries, mut cl.control, mut cl.db, cl.root.hub, clock))
+    let Ok(31u64) = channel.try_receive(acknowledgments) else {
+        fail("founder did not acknowledge the due registration")
+    }
+    let reader = result.unwrap(store.reader(cl.db))
+    assert(
+        result
+            .unwrap(store.get(
+            reader,
+            store.snapshot(cl.db),
+            cl.control.tables.class_seats,
+            KID_0A_PLACE,
+        ))
+            == Some(seat),
+    )
 }
 
 // Place 2 recorded as host 1's request, holding one of node 1's `fleet.place.host_max`
