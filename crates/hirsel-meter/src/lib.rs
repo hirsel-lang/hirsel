@@ -1,8 +1,5 @@
 //! Exclusive counters for the serial request. No work is inferred from elapsed time.
 
-#[cfg(test)]
-hirsel_guard::install!();
-
 use hirsel_intern::instructions::InstructionCounter;
 use serde::Serialize;
 use std::cell::{Cell, RefCell};

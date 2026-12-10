@@ -1,6 +1,4 @@
 //! Bounded verification of a typed release closure, independent of how the host obtains its bytes.
-#[cfg(test)]
-hirsel_guard::install!();
 
 mod archives;
 mod closure;

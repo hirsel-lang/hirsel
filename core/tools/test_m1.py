@@ -93,7 +93,7 @@ if args[:2] == ['config', 'export']:
     assert args[3:] == ['--json']
     assert manifest.name == 'hirsel.hcfg' and manifest.is_file()
     print(json.dumps({'version': 1, 'root': 'pkg_v1.Package', 'value': {
-        'sources': [], 'dependencies': [], 'program': {'case': 'None'},
+        'sources': [], 'dependencies': [], 'comptime': {'case': 'None'}, 'program': {'case': 'None'},
         'tests': {'case': 'Some', 'fields': [{'sources': [], 'grants': []}]},
     }}))
     raise SystemExit(0)
@@ -148,7 +148,7 @@ if args[:2] == ['config', 'export']:
         print('hirsel: No such file or directory (os error 2)', file=sys.stderr)
         raise SystemExit(2)
     print(json.dumps({'version': 1, 'root': 'pkg_v1.Package', 'value': {
-        'sources': [], 'dependencies': [], 'program': {'case': 'None'},
+        'sources': [], 'dependencies': [], 'comptime': {'case': 'None'}, 'program': {'case': 'None'},
         'tests': {'case': 'Some', 'fields': [{'sources': [], 'grants': []}]},
     }}))
     raise SystemExit(0)
