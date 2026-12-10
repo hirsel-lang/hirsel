@@ -426,6 +426,10 @@ def distribution_gates(out, call, Raw, reads, slots):
     out.append("\n" + call("hirsel_script_test", name="query-replay", script="tools/tests/replay.py", host=True,
                             data=Raw('glob(["tools/tests/fixtures/replay/*"])'),
                             files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
+    if "-linux-" in host:
+        out.append("\n" + call("hirsel_script_test", name="hirsel-prof-toolchain", script="tools/tests/prof_toolchain.py",
+                                host=True, needs_llvm=False, data=[],
+                                files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
     # Plan Tier A: the shipped CLI publishes, adds, fetches and checks against the registry's
     # local-boot release on loopback (tools/tests/pkg_e2e_local.py).
     out.append("\n" + call("hirsel_script_test", name="pkg-e2e-local", script="tools/tests/pkg_e2e_local.py", host=True,
