@@ -148,7 +148,7 @@ impl Derive<'_> {
             let u = m.members[i];
             self.clone_node(c, &mut m, u, a, b)?;
         }
-        self.finish_glue_frame(m.frame_ty, &m.cases, true)?;
+        self.finish_glue_frame(m.frame_ty, &m.cases)?;
         let finish = c.block(&[]);
         c.start(m.dispatch);
         let resumes = m.resumes.clone();
@@ -157,7 +157,6 @@ impl Derive<'_> {
             m.frame_ty,
             m.frame_addr,
             &m.cases,
-            true,
             mark,
             &resumes,
             finish,
@@ -172,16 +171,7 @@ impl Derive<'_> {
                 c.block(&[pty, pty, Ty::Scalar(Scalar::U64)])
             })
             .collect();
-        self.pop_glue_frame(
-            c,
-            m.frame_ty,
-            m.frame_addr,
-            &m.cases,
-            true,
-            mark,
-            &arms,
-            fail,
-        );
+        self.pop_glue_frame(c, m.frame_ty, m.frame_addr, &m.cases, mark, &arms, fail);
         let undos = std::mem::take(&mut m.undos);
         for (undo, &arm) in undos.iter().zip(&arms) {
             c.start(arm);
@@ -395,7 +385,7 @@ impl Derive<'_> {
             m.frame_addr,
             case_idx,
             words[0],
-            Some(words[1]),
+            words[1],
             words[2],
         );
         r

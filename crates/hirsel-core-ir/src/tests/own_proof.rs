@@ -287,11 +287,6 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         "replacing_a_frame_view_ends_its_old_borrow",
         own_windows::replacing_a_frame_view_ends_its_old_borrow,
     ),
-    (
-        "own_windows",
-        "a_rows_borrow_words_are_proven_apart_where_they_are_filled",
-        own_windows::a_rows_borrow_words_are_proven_apart_where_they_are_filled,
-    ),
 ];
 
 /// The `#[test]` functions of each own test file, read off its source.

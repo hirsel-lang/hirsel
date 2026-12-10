@@ -6090,10 +6090,6 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `replacing_a_frame_view_ends_its_old_borrow/stale_2`: names byte windows; the model's places overlap by prefix only
 * `replacing_a_frame_view_ends_its_old_borrow/stale_3`: names byte windows; the model's places overlap by prefix only
 * `replacing_a_frame_view_ends_its_old_borrow/stale_4`: names byte windows; the model's places overlap by prefix only
-* `a_rows_borrow_words_are_proven_apart_where_they_are_filled/apart`: more than one function checks its borrows
-* `a_rows_borrow_words_are_proven_apart_where_they_are_filled/one`: refused before the analysis has tables: b1: v3: the row's borrow words [(0, 0, 0)] and [(0, 1, 0)] may point at one place
-* `a_rows_borrow_words_are_proven_apart_where_they_are_filled/apart_2`: more than one function checks its borrows
-* `a_rows_borrow_words_are_proven_apart_where_they_are_filled/one_2`: refused before the analysis has tables: b1: v3: the row's borrow words [(0, 0, 0)] and [(0, 1, 0)] may point at one place
 -/
 
 /-! ## Each fault, reached alone -/

@@ -208,11 +208,9 @@ and for each value the block it owns, null, or nothing (`Store.heap`, `Store.val
 
 **Checks of the pass that are not modelled.** `Act::CopyToDest` and the `dest_escaped`
 bit (`apply`), the checks at a `return` (`solve`, its `step_block`),
-`check_moves`, `check_call`, the row check of `own_names/rows.rs`, `local_owned_slots`
-and the scratch budget. They guard against what the machine
+`check_moves`, `check_call`, `local_owned_slots` and the scratch budget. They guard against what the machine
 cannot express: a value that changes owner through a `move`, two `mut` or dest
-arguments of a call that are one place, two borrow words of a row that leaves its
-body pointing at one place, and a pointer or view of a local that outlives
+arguments of a call that are one place, and a pointer or view of a local that outlives
 the body. The theorems say nothing about those faults. The checks change no state the
 seven modelled faults depend on, which is why the model can leave them out.
 
@@ -238,7 +236,7 @@ each body `wf::own` decides, the `Prog` holds the acts and tables `prepare` buil
 
 `Fixture.verdicts` is every verdict, and `OwnSoundness.lean` checks its axioms. A body
 the model does not decide is listed at the end of `ProgFixture.lean` with the reason:
-one that tracks no place, one a check before the analysis refuses (`names` and its row check, `check_moves`,
+one that tracks no place, one a check before the analysis refuses (`names`, `check_moves`,
 `check_call`), one refused by a check at a `return`, and one that names byte windows,
 whose overlap the model's prefix-only places do not express. `exec` looks for a fault at
 the place an act reaches and at each tracked place inside it (`spoiled`), so a run it
