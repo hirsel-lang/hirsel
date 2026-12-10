@@ -163,7 +163,7 @@ impl Derive<'_> {
             let u = m.members[i];
             self.walk_type(c, &mut m, u, a, b)?;
         }
-        self.finish_glue_frame(m.frame_ty, &m.cases)?;
+        self.finish_glue_frame(m.frame_ty, &m.cases, m.walk != Walk::Fold)?;
         c.start(dispatch);
         if m.resumes.is_empty() {
             c.jump(finish, &[]);
@@ -173,6 +173,7 @@ impl Derive<'_> {
                 m.frame_ty,
                 m.frame_addr,
                 &m.cases,
+                m.walk != Walk::Fold,
                 mark,
                 &m.resumes,
                 finish,
@@ -227,10 +228,15 @@ impl Derive<'_> {
         id
     }
 
+    /// Lay out the frame row: per resume case, the walk's cursor `a`, the second
+    /// cursor `b` when the walk carries two (`pair`), and the index `i`. A walk of
+    /// one value (a hash fold) keeps one cursor, so the frame holds no two pointer
+    /// words to one place.
     pub(in crate::body) fn finish_glue_frame(
         &mut self,
         frame_ty: TypeId,
         cases: &[PtId],
+        pair: bool,
     ) -> Result<(), &'static str> {
         let name = self.module.types[frame_ty.index()].name.clone();
         let body = if cases.is_empty() {
@@ -245,20 +251,17 @@ impl Derive<'_> {
                     .enumerate()
                     .map(|(k, pt)| hirsel_core_layout::Case {
                         name: format!("c{k}"),
-                        fields: vec![
-                            hirsel_core_layout::Field {
-                                name: "a".into(),
+                        fields: ["a", "b"][..1 + pair as usize]
+                            .iter()
+                            .map(|name| hirsel_core_layout::Field {
+                                name: (*name).into(),
                                 ty: FieldTy::Ptr(hirsel_core_layout::PtRef(pt.0)),
-                            },
-                            hirsel_core_layout::Field {
-                                name: "b".into(),
-                                ty: FieldTy::Ptr(hirsel_core_layout::PtRef(pt.0)),
-                            },
-                            hirsel_core_layout::Field {
+                            })
+                            .chain([hirsel_core_layout::Field {
                                 name: "i".into(),
                                 ty: FieldTy::Scalar(Scalar::U64),
-                            },
-                        ],
+                            }])
+                            .collect(),
                     })
                     .collect(),
             )
@@ -290,6 +293,7 @@ impl Derive<'_> {
         frame_ty: TypeId,
         frame_addr: AddressId,
         cases: &[PtId],
+        pair: bool,
         mark: ValueId,
         arms: &[BlockId],
         empty: BlockId,
@@ -343,15 +347,22 @@ impl Derive<'_> {
                 PlaceTy::Value(pty),
             );
             let w0 = c.read_at(a0, pty);
-            let a1 = c.sub_addr(
-                frame_addr,
-                &[Step::CaseField { case: k, field: 1 }],
-                PlaceTy::Value(pty),
-            );
-            let w1 = c.read_at(a1, pty);
+            let w1 = if pair {
+                let a1 = c.sub_addr(
+                    frame_addr,
+                    &[Step::CaseField { case: k, field: 1 }],
+                    PlaceTy::Value(pty),
+                );
+                c.read_at(a1, pty)
+            } else {
+                w0
+            };
             let a2 = c.sub_addr(
                 frame_addr,
-                &[Step::CaseField { case: k, field: 2 }],
+                &[Step::CaseField {
+                    case: k,
+                    field: 1 + pair as u32,
+                }],
                 PlaceTy::Value(Ty::Scalar(Scalar::U64)),
             );
             let w2 = c.read_at(a2, Ty::Scalar(Scalar::U64));
@@ -366,7 +377,7 @@ impl Derive<'_> {
         frame_addr: AddressId,
         case_idx: u32,
         a: ValueId,
-        b: ValueId,
+        b: Option<ValueId>,
         i: ValueId,
     ) {
         let pty = c.body.values[a.index()];
@@ -383,20 +394,22 @@ impl Derive<'_> {
             PlaceTy::Value(pty),
         );
         c.store_at(f0, a);
-        let f1 = c.sub_addr(
-            frame_addr,
-            &[Step::CaseField {
-                case: case_idx,
-                field: 1,
-            }],
-            PlaceTy::Value(pty),
-        );
-        c.store_at(f1, b);
+        if let Some(b) = b {
+            let f1 = c.sub_addr(
+                frame_addr,
+                &[Step::CaseField {
+                    case: case_idx,
+                    field: 1,
+                }],
+                PlaceTy::Value(pty),
+            );
+            c.store_at(f1, b);
+        }
         let f2 = c.sub_addr(
             frame_addr,
             &[Step::CaseField {
                 case: case_idx,
-                field: 2,
+                field: 1 + b.is_some() as u32,
             }],
             PlaceTy::Value(Ty::Scalar(Scalar::U64)),
         );
@@ -688,6 +701,7 @@ impl Derive<'_> {
         m.cases.push(pt);
         let r = c.block(&[pty, pty, Ty::Scalar(Scalar::U64)]);
         m.resumes.push(r);
+        let b = (m.walk != Walk::Fold).then_some(b);
         self.push_glue_frame(c, m.frame_ty, m.frame_addr, case_idx, a, b, i);
         r
     }

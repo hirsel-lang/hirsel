@@ -3,6 +3,7 @@ use super::{Refusal, RefusalKind as Kind, refuse};
 use crate::decode::Debit;
 
 mod origins;
+mod rows;
 pub(super) use origins::check_call;
 use origins::origins;
 
@@ -600,7 +601,8 @@ fn holders(m: &Module, b: &Body, scratch: &Debit<'_>) -> Result<Holders, Error> 
     })
 }
 
-/// The loan view, for [`check_call`] alone (crate docs, "Loans"). A `deref` is a
+/// The loan view, for [`check_call`] alone (crate docs, "Loans"), once the body's
+/// rows are checked to leave it with their borrow words apart ([`rows`]). A `deref` is a
 /// step, so `a deref field k` and a walk from a pointer read out of `a`'s word are
 /// one place, through any number of block parameters. A `pointer` result names its
 /// address's place, a pointer read from a holder word that word's place and its
@@ -681,8 +683,22 @@ pub(super) fn loans(
         None
     };
     let mut n = spread(b, vals, true, &edges, &spans, Some(&holders), scratch)?;
-    n.origins = origins(m, b, fine.as_ref().unwrap_or(&n), scratch)?;
+    let view = fine.as_ref().unwrap_or(&n);
+    let (found, fills) = origins(m, b, view, scratch)?;
+    rows::check(m, b, view, &found, &fills, scratch)?;
+    drop(fills);
+    n.origins = found;
     Ok(n)
+}
+
+/// Whether a row of the body may leave it with words it filled ([`loans`] checks
+/// them): it stores a pointer or copies.
+pub(super) fn fills_rows(b: &Body) -> bool {
+    b.insts.iter().any(|i| match *i {
+        Inst::Store { value, .. } => matches!(b.values[value.index()], Ty::Ptr(_)),
+        Inst::Copy { .. } => true,
+        _ => false,
+    })
 }
 
 /// Each address's [`Span`]; none when no address has a constant `byte` step.

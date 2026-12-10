@@ -114,6 +114,28 @@ fn loans_stop_producer_aliasing() {
         shared.contains("overlaps another argument's place"),
         "got `{shared}`"
     );
+    // Two borrow words of one row (COREIR-OWNERSHIP R5): f0 stores one slot's
+    // address into both words of a row and hands the row to f1, which lends both
+    // words `mut` to f2, as a `scoped fn`'s code lends its environment's words. wf
+    // refuses f0; run unchecked, the evaluator stops f1's call. Apart, f2's write
+    // of 7 through one leaves the 5 it reads through the other.
+    let words = |second: &str| {
+        format!(
+            "core v1\ntype t0 = scoped \"Env\" {{ c0: ptr p0, c1: ptr p0 }}\npointee p0 = place u64\npointee p1 = place t0\nsig g0 = () -> (u64)\nsig g1 = (borrow view p1) -> (u64)\nsig g2 = (&mut u64, &mut u64) -> (u64)\ninst n0 = p@0/m/fill [] []\ninst n1 = p@0/m/body [] []\ninst n2 = p@0/m/write [] []\nfn f0 = n0 g0 {{\n  slot s0 = u64\n  slot s1 = u64\n  slot s2 = t0\n  addr a0 = s0 : u64\n  addr a1 = s1 : u64\n  addr a2 = s2 : t0\n  addr a3 = a2 field 0 : ptr p0\n  addr a4 = a2 field 1 : ptr p0\nb0:\n  live s0\n  live s1\n  live s2\n  address a0\n  address a1\n  v0: u64 = const 5\n  store a0, v0\n  store a1, v0\n  v1: ptr p0 = pointer a0\n  v2: ptr p0 = pointer {second}\n  address a2\n  address a3\n  address a4\n  store a3, v1\n  store a4, v2\n  v3: ptr p1 = pointer a2\n  jump b1\nb1:\n  v4: u64 = call f1 g1 (v3)\n  dead s2\n  dead s1\n  dead s0\n  return v4\n}}\nfn f1 = n1 g1 {{\n  addr a0 = v0 field 0 : ptr p0\n  addr a1 = v0 field 1 : ptr p0\n  addr a2 = v1 : u64\n  addr a3 = v2 : u64\nb0(v0: ptr p1):\n  address a0\n  v1: ptr p0 = read a0\n  address a1\n  v2: ptr p0 = read a1\n  address a2\n  address a3\n  v3: u64 = call f2 g2 (&a2, &a3)\n  return v3\n}}\nfn f2 = n2 g2 {{\n  addr a0 = v0 : u64\n  addr a1 = v1 : u64\nb0(v0: ptr p0, v1: ptr p0):\n  address a0\n  address a1\n  v2: u64 = const 7\n  store a0, v2\n  v3: u64 = read a1\n  return v3\n}}\n"
+        )
+    };
+    let m = parse(&words("a1")).unwrap();
+    wf::module(&m).unwrap();
+    let (report, _) = eval::run_nans(&m, FuncId(0), &[], u64::MAX, eval::Nans::Canonical);
+    assert_eq!(report.outcome, eval::Outcome::Returned(vec![5]));
+    let aliased = words("a0");
+    let err = wf_err(&aliased);
+    assert!(err.contains("f0: b1: "), "got `{err}`");
+    let shared = eval_only(&aliased).unwrap_err();
+    assert!(
+        shared.contains("overlaps another argument's place"),
+        "got `{shared}`"
+    );
     // wf: a body writes its own take parameter's incoming place
     let err = wf_err(&module("", &write("g5", "v0")));
     assert!(

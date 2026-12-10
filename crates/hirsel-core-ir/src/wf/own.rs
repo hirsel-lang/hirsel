@@ -59,8 +59,8 @@ pub(super) use acts::Act;
 
 use super::own_flow::cleaning;
 use super::own_names::{
-    DEEP, Layouts, Names, Pl, check_call, check_moves, covers, loans, local_owned_slots, names,
-    overlap, ptr_args,
+    DEEP, Layouts, Names, Pl, check_call, check_moves, covers, fills_rows, loans,
+    local_owned_slots, names, overlap, ptr_args,
 };
 pub(super) use super::own_names::{anchors, is_flag_slot};
 use super::*;
@@ -547,7 +547,7 @@ pub(super) fn prepare<'a>(
     // The one loan check: every call's `mut` places against its other arguments
     // in the loan view, whose bytes go back before the flow is built.
     let stale = stale::wanted(m, b, &views);
-    let l = if b.calls.is_empty() && !stale {
+    let l = if b.calls.is_empty() && !stale && !fills_rows(b) {
         None
     } else {
         Some(loans(m, b, layouts, scratch)?)
