@@ -125,7 +125,8 @@ def main():
             self.assertEqual(explained.returncode, 0, explained.stderr)
             policy = json.loads(explained.stdout)['result']
             self.assertEqual((policy['default_dev'], policy['default_release']), ('off', 'off'))
-            self.assertIn('always enabled', policy['statement'])
+            self.assertIn('Native executable builds write detached DWARF.', policy['statement'])
+            self.assertIn('--debug-lines on also embeds it.', policy['statement'])
 
         def test_native_link_uses_objects_without_c_compilation(self):
             runtime = Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve()
@@ -408,7 +409,7 @@ def main():
                     '''pkg_v1.Package(
     name: "local/call",
     version: "1.0.0",
-    min_hirsel: "0.4.4",
+    min_hirsel: "0.5.0",
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [
@@ -538,29 +539,32 @@ def main():
                                     and row['rule'] == 'LANG-11' for row in diagnostics),
                                 diagnostics)
 
-        def test_primer_file_http_and_simulated_clock_examples(self):
+        def test_documented_file_http_and_simulated_clock_examples(self):
             runtime = Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve()
-            primer = (ROOT / 'docs/PRIMER.md').read_text()
 
-            def examples(title):
-                section = primer.split(title + '\n', 1)[1].split('\n## ', 1)[0]
-                source = re.search(r'^```hirsel\n(.*?)^```$', section, re.M | re.S).group(1)
+            def examples(document, title):
+                text = (ROOT / 'docs' / document).read_text()
+                _, heading, tail = text.partition('\n' + title + '\n')
+                self.assertTrue(heading, f'{document}: missing heading {title}')
+                section = re.split(r'\n#{1,3} ', tail, maxsplit=1)[0]
+                source = re.search(r'^```hirsel\n(.*?)^```$', section, re.M | re.S)
+                self.assertIsNotNone(source, f'{document}: missing Hirsel example under {title}')
                 table = re.search(r'^```hcfg\n(tests:.*?)^```$', section, re.M | re.S)
-                return source, table.group(1).strip() if table else None
+                return source.group(1), table.group(1).strip() if table else None
 
             samples = [
-                ('## 11. A command that reads a file', 'main.hirsel', 'reads_utf8'),
-                ('## 12. An HTTP server and client test', 'main.hirsel', 'get_hello'),
-                ('## 13. A test with a simulated clock', 'tests.hirsel', 'wakes_at_the_deadline'),
+                ('FIRST-DAY.md', '## Read a file', 'main.hirsel', 'reads_utf8'),
+                ('COOKBOOK.md', '### An HTTP server and client test', 'main.hirsel', 'get_hello'),
+                ('COOKBOOK.md', '### A test with a simulated clock', 'tests.hirsel', 'wakes_at_the_deadline'),
             ]
             with tempfile.TemporaryDirectory(prefix='hirsel-primer-') as temporary:
-                for title, filename, test in samples:
+                for document, title, filename, test in samples:
                     with self.subTest(example=title):
                         app = Path(temporary) / test
                         created = self.progress.run([str(compiler), 'new', str(app)], cwd=ROOT,
                                                     capture_output=True, text=True)
                         self.assertEqual(created.returncode, 0, created.stderr)
-                        source, settings = examples(title)
+                        source, settings = examples(document, title)
                         (app / filename).write_text(source)
                         if filename == 'main.hirsel':
                             (app / 'tests.hirsel').write_text('')
