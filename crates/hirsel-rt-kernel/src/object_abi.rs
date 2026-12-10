@@ -556,11 +556,13 @@ pub unsafe extern "C" fn hirsel_core_raise_unwrap(
 /// (PROG-3); `op` numbers `== != < <= > >=` from 0.
 /// # Safety
 /// The emitter pins both initialized operands matching the trusted static Show
-/// program, and the context has its unused obligation cell.
+/// program, transfers ownership of the initialized String carrier's buffer,
+/// and supplies a context with its unused obligation cell.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_raise_assert(
+pub unsafe extern "C" fn hirsel_core_raise_assert_message(
     context: *mut Context,
     site: u64,
+    text: *const crate::cause::StringMessage,
     left: *const u8,
     right: *const u8,
     program: *const u8,
@@ -575,9 +577,10 @@ pub unsafe extern "C" fn hirsel_core_raise_assert(
             unsafe { std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len()) };
         }
     }
-    // SAFETY: the inputs remain valid for the synchronous render.
+    // SAFETY: the inputs remain valid for the synchronous render and the String transfers.
     unsafe {
-        causes::record_assert(&mut *context, site, |bytes| {
+        let cause = crate::cause::Cause::fail(text.read(), site);
+        causes::record_with_detail(&mut *context, cause, |bytes| {
             render_assert_into(
                 bytes,
                 std::slice::from_raw_parts(program, len),

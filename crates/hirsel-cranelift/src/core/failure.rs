@@ -150,12 +150,17 @@ impl Function<'_, '_, '_> {
         Ok(())
     }
 
-    /// A failed `assert(l OP r)`: `Fail("assert")` with both operands rendered.
-    pub fn record_assert(
-        &mut self,
-        [left, right]: [AddressId; 2],
-        op: hirsel_core_ir::CompareOp,
-    ) -> Result<()> {
+    /// A failed comparison assertion with both operands rendered.
+    pub fn record_assert(&mut self, cause: c::RaiseCause) -> Result<()> {
+        let c::RaiseCause::Assert {
+            text,
+            left,
+            right,
+            op,
+        } = cause
+        else {
+            unreachable!("an assert's raise")
+        };
         let program = c::assert_program(
             left,
             self.body,
@@ -174,14 +179,15 @@ impl Function<'_, '_, '_> {
         let global = self.object.declare_data_in_func(id, self.b.func);
         let program = self.b.ins().symbol_value(types::I64, global);
         let site = self.site()?;
+        let text = self.addr(text);
         let (left, right) = (self.addr(left), self.addr(right));
         let op = self.b.ins().iconst(types::I64, i64::from(c::assert_op(op)));
         let u = Ty::Scalar(Scalar::U64);
         self.c_call(
-            hirsel_core_raise_assert,
-            &[RAW_PTR, u, RAW_PTR, RAW_PTR, RAW_PTR, u, u],
+            hirsel_core_raise_assert_message,
+            &[RAW_PTR, u, RAW_PTR, RAW_PTR, RAW_PTR, RAW_PTR, u, u],
             &[],
-            &[self.context, site, left, right, program, len, op],
+            &[self.context, site, text, left, right, program, len, op],
         )?;
         Ok(())
     }

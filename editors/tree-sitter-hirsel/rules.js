@@ -257,9 +257,9 @@ module.exports = (name, entry, data = false) => grammar({
     tuple_index: _ => /[0-9]+/,
     try_expression: $ => prec.left(seq(field('value', $._postfix), '?')),
     try_map_expression: $ => seq(
-      field('value', $._postfix), '?=>', field('mapper', choice($.mapper_path, $.mapper_arm)),
+      field('value', $._postfix), '?=>', field('mapper', choice(data ? $.mapper_path : $._prefix, $.mapper_arm)),
     ),
-    mapper_path: $ => prec.right(seq($.identifier, repeat(seq('.', $.identifier)))),
+    ...(data ? {mapper_path: $ => prec.right(seq($.identifier, repeat(seq('.', $.identifier))))} : {}),
     mapper_arm: $ => seq('|', field('pattern', $._pattern_atom), '|', field('value', $._prefix)),
 
     _primary: $ => choice(

@@ -552,3 +552,16 @@ fn frozen_cursor_preserves_the_failure_index_and_written_prefix() {
         check_native_reports(checked, &sites, &cases, native, true);
     }
 }
+
+#[test]
+fn lazy_failure_expressions() {
+    let source = include_str!("../../../../core/front/cases/body/lazy-failure-expressions.hirsel");
+    let (program, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
+    let cases: Vec<_> = source
+        .lines()
+        .filter_map(|line| line.strip_prefix("// expect: run "))
+        .map(|run| front_case(&program, &names, run))
+        .collect();
+    assert_eq!(cases.len(), 11);
+    agree_cases(&program, &cases, true);
+}

@@ -11,7 +11,7 @@ pub enum RaiseCause {
     /// `fail(msg)`: takes the `String` at the address.
     Fail(AddressId),
     /// A failed `assert(l OP r)`: `Fail` of the static `String` at `text`
-    /// (`"assert"`), whose PROG-3 line adds the still-live operands at `left` and
+    /// (the assertion message), whose PROG-3 line adds the still-live operands at `left` and
     /// `right`, both of one type (TESTING-2).
     Assert {
         text: AddressId,

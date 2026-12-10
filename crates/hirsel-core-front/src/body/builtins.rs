@@ -7,8 +7,8 @@ use hirsel_core_ir::RtOp;
 pub(super) struct AssertCapture {
     /// Comparisons that are the whole argument of a `core.assert` call, not yet lowered.
     pub(super) pending: Vec<NodeId>,
-    /// Lowered such comparisons: each one's node, operands' places and operator.
-    pub(super) shown: Vec<(NodeId, [AddressId; 2], CompareOp)>,
+    /// Lowered comparisons whose operands can be shown on the failure edge.
+    pub(super) shown: Vec<(NodeId, TyId, [ValueId; 2], CompareOp)>,
 }
 
 // Arity of the compiler kernels below, including the delegated collection kernels.
@@ -350,7 +350,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 "replace" => return Some(self.replace_value(types[0], vals[0], vals[1], n)),
                 "unknown_site" => return Some(self.konst(Ty::Scalar(Scalar::U64), 0, n)),
                 "site_word" => return Some(vals[0]),
-                "assert" => return Some(self.assert_value(vals[0], n)),
+                "assert" => {
+                    self.assert_value(vals[0], None, n);
+                    return Some(None);
+                }
                 _ => {}
             }
         }
@@ -717,7 +720,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     /// `core.assert`, before the argument is lowered.
     pub(super) fn mark_assert(&mut self, f: usize, args: &[NodeId]) {
         if self.p.fns[f].path.is_core("core.assert")
-            && let [argument] = args
+            && let [argument] | [argument, _] = args
             && let Some(comparison) = self.assert_comparison(*argument)
         {
             self.asserts.pending.push(comparison);
@@ -740,19 +743,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     /// evaluated once each: a scalar spilled to a slot, a place named where it is.
     /// A type the shared renderer has no program for (a generic or numeric-family
     /// parameter, a word carried as an identity) shows none.
-    pub(super) fn assert_places(
+    fn assert_places(
         &mut self,
         t: TyId,
-        l: Option<ValueId>,
-        r: Option<ValueId>,
+        values: [ValueId; 2],
         n: NodeId,
     ) -> Option<[AddressId; 2]> {
-        let (l, r) = (l?, r?);
-        if !self.live()
-            || has_param(&self.t, t)
-            || self.numeric_family(t).is_some()
-            || self.word_like(t)
-        {
+        if has_param(&self.t, t) || self.numeric_family(t).is_some() || self.word_like(t) {
             return None;
         }
         let t = match self.t.kind(t) {
@@ -760,7 +757,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             _ => t,
         };
         match self.rep(t).ok()? {
-            Rep::Scalar(ty @ Ty::Scalar(_)) => Some([l, r].map(|value| {
+            Rep::Scalar(ty @ Ty::Scalar(_)) => Some(values.map(|value| {
                 let slot = self.new_slot(PlaceTy::Value(ty), n);
                 self.inst(
                     Inst::Store {
@@ -772,17 +769,28 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 slot
             })),
             Rep::Place(id) => Some(
-                [l, r].map(|v| self.address(AddressBase::Value(v), &[], PlaceTy::Declared(id), n)),
+                values.map(|v| self.address(AddressBase::Value(v), &[], PlaceTy::Declared(id), n)),
             ),
             Rep::Scalar(_) | Rep::None => None,
         }
     }
 
-    /// `assert(cond)`: a compare and a cold edge to `Fail("assert")`, raised at the
-    /// call, which FAIL-2 makes the nearest non-core caller's site. When `cond` is
-    /// the comparison `l OP r`, the cause also shows both operands (PROG-3).
-    fn assert_value(&mut self, cond: Option<ValueId>, n: NodeId) -> Option<ValueId> {
-        let cond = cond?;
+    pub(super) fn assert_message(
+        &mut self,
+        cond: NodeId,
+        message: NodeId,
+        n: NodeId,
+    ) -> (TyId, Option<ValueId>) {
+        let (ty, value) = self.expr(cond, expect(BOOL));
+        self.assert_value(value, Some(message), n);
+        (if ty == NEVER { NEVER } else { UNIT }, None)
+    }
+
+    /// FAIL-2's false edge owns the message and the comparison's operand display.
+    fn assert_value(&mut self, cond: Option<ValueId>, message: Option<NodeId>, n: NodeId) {
+        if message.is_none() && (cond.is_none() || !self.live()) {
+            return;
+        }
         let operands = self
             .kids(n)
             .get(1)
@@ -793,46 +801,70 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     .shown
                     .iter()
                     .position(|&(c, ..)| c == comparison)?;
-                let (_, places, op) = self.asserts.shown.swap_remove(i);
-                Some((places, op))
+                let (_, ty, values, op) = self.asserts.shown.swap_remove(i);
+                Some((ty, values, op))
             });
-        if !self.live() {
-            return None;
-        }
         let Some(string) = self.p.core_decl("String") else {
             self.gap(n, "assert without the prelude's String is not built");
-            return None;
+            return;
         };
         let string = self.t.mk(TyKind::Adt(string, vec![]));
-        let yes = self.new_block(&[]);
-        let no = self.new_block(&[]);
-        let ye = self.edge(yes, &[]);
-        let ne = self.edge(no, &[]);
-        self.b.edges[ne.index()].cold = true;
-        self.end(
-            Terminator::Branch {
-                condition: cond,
-                yes: ye,
-                no: ne,
-            },
-            Some(n),
+        let yes = cond.filter(|_| self.live()).map(|condition| {
+            let yes = self.new_block(&[]);
+            let no = self.new_block(&[]);
+            let ye = self.edge(yes, &[]);
+            let ne = self.edge(no, &[]);
+            self.b.edges[ne.index()].cold = true;
+            self.end(
+                Terminator::Branch {
+                    condition,
+                    yes: ye,
+                    no: ne,
+                },
+                Some(n),
+            );
+            self.start(no);
+            yes
+        });
+        let (was_dead, mark, holds, owners) = (
+            self.dead,
+            self.log.len(),
+            self.freezes.len(),
+            self.owner_mark(),
         );
-        self.start(no);
-        let id = self.place_row(string, "assert's text without a place is not built", n)?;
-        let text = self.static_string(b"assert", string, true, n)?;
-        let address = self.address(AddressBase::Value(text), &[], PlaceTy::Declared(id), n);
-        let cause = match operands {
-            Some(([left, right], op)) => hirsel_core_ir::RaiseCause::Assert {
-                text: address,
-                left,
-                right,
-                op,
-            },
-            None => hirsel_core_ir::RaiseCause::Fail(address),
+        let operands = yes.and(operands).and_then(|(ty, values, op)| {
+            self.assert_places(ty, values, n).map(|places| (places, op))
+        });
+        let text = match message {
+            Some(msg) => self.expr(msg, expect(string)).1,
+            None if yes.is_some() => self.static_string(b"assert", string, true, n),
+            None => None,
         };
-        let cleanup = self.fail_to(n);
-        self.end(Terminator::Raise { cause, cleanup }, Some(n));
-        self.start(yes);
-        None
+        if let Some(yes) = yes {
+            if self.live()
+                && let Some(text) = text
+                && let Some(id) =
+                    self.place_row(string, "assert's text without a place is not built", n)
+            {
+                let address = self.address(AddressBase::Value(text), &[], PlaceTy::Declared(id), n);
+                let cause = match operands {
+                    Some(([left, right], op)) => hirsel_core_ir::RaiseCause::Assert {
+                        text: address,
+                        left,
+                        right,
+                        op,
+                    },
+                    None => hirsel_core_ir::RaiseCause::Fail(address),
+                };
+                self.consume(Some(text), n);
+                let cleanup = self.fail_to(n);
+                self.end(Terminator::Raise { cause, cleanup }, Some(n));
+            }
+            self.undo(mark);
+            self.unfreeze(holds, |_| None);
+            self.owners.truncate(owners);
+            self.dead = was_dead;
+            self.start(yes);
+        }
     }
 }

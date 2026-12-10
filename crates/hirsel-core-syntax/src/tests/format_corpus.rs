@@ -69,3 +69,14 @@ fn formatter_keeps_take_mut_inside_mapper_pipes() {
         "fn f() {\n    a ?=> |Ok(take mut x)| g(x)\n}\n"
     );
 }
+
+#[test]
+fn formatter_keeps_lazy_failure_expressions() {
+    assert_eq!(
+        formatted(
+            r#"fn f(){assert(ok(),"bad");a?=>Code(n);b?=> "missing";c?=>(x+1)}"#,
+            ParseMode::Source
+        ),
+        "fn f() {\n    assert(ok(), \"bad\");\n    a ?=> Code(n);\n    b ?=> \"missing\";\n    c ?=> (x + 1)\n}\n"
+    );
+}

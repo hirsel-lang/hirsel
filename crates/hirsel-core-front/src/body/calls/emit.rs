@@ -2,6 +2,22 @@ use super::*;
 use templates::dispatch::{ORDERED_SORT_INTEGER, STABLE_SORT_OWNING};
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
+    /// Evaluating `n` writes no place: it calls nothing and runs no statement.
+    pub(super) fn writes_nothing(&self, n: NodeId) -> bool {
+        match self.kind(n) {
+            NodeKind::Path | NodeKind::Literal | NodeKind::Unit => true,
+            NodeKind::Unary if matches!(self.token_text(n), "mut" | "take") => false,
+            NodeKind::Ascription => self.writes_nothing(self.kids(n)[0]),
+            NodeKind::Group
+            | NodeKind::Unary
+            | NodeKind::Binary
+            | NodeKind::Index
+            | NodeKind::Projection
+            | NodeKind::BytesArgument => self.kids(n).iter().all(|&k| self.writes_nothing(k)),
+            _ => false,
+        }
+    }
+
     /// A bare place passed for an unmarked parameter: its address, or its word
     /// where the signature carries the value as a pointer word (a `Writer`'s frame).
     pub(super) fn viewed_place(&mut self, at: At, n: NodeId) -> Option<ValueId> {

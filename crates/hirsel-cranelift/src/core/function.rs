@@ -548,9 +548,7 @@ pub(super) fn emit(
                     RaiseCause::Unwrap(address) => f.record_unwrap(*address)?,
                     RaiseCause::Bounds => f.record_failure(1)?,
                     RaiseCause::Fail(address) => f.record_string(*address)?,
-                    RaiseCause::Assert {
-                        left, right, op, ..
-                    } => f.record_assert([*left, *right], *op)?,
+                    assert @ RaiseCause::Assert { .. } => f.record_assert(*assert)?,
                     RaiseCause::Capacity {
                         requested,
                         available,

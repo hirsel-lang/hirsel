@@ -932,7 +932,7 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
         }
         Ok(left)
     }
-    /// LANG-18's mapper: a path, or an inline arm `|p| v` over the error payload.
+    /// LANG-18's mapper expression or inline arm over the error payload.
     fn mapper(&mut self) -> Parsed<NodeId> {
         let s = self.pos;
         if self.eat(sym::PIPE) {
@@ -941,13 +941,7 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             let value = self.required(|p| p.expr(11))?;
             return self.node(s, NodeKind::Arm, None, &[pattern, value]);
         }
-        if self.token(0).kind == TokenKind::Ident {
-            return self.path_inner(NodeKind::Path, true);
-        }
-        self.fail(
-            "LANG-5",
-            "a `?=>` mapper is a variant or callable path, or an arm `|p| v`",
-        )
+        self.expr(11)
     }
     #[inline(always)]
     fn primary(&mut self) -> Parsed<NodeId> {

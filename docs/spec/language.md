@@ -900,23 +900,26 @@ body; no bound or region scope stops it.
 
 A different error type is converted at the exit with a **mapping propagate**, `e ?=> m`,
 or with `match`. The enclosing function returns `Result[_, F]`. For a `Result[T, E]`
-operand, `e ?=> m` consumes `e` and transfers the `Ok` payload. On `Error(x)` it applies
-`m` to `x` and exits with `Error` of the mapped value. For an `Option[T]` operand it
-transfers the `Some` payload. On `None` it applies the mapper to `()` and exits with
-`Error` of the mapped value. The mapper input `E` in this case is `()`. The **mapper** `m` is one of:
+operand, `e ?=> m` consumes `e` and transfers the `Ok` payload. For an `Option[T]`
+operand it consumes `e` and transfers the `Some` payload. Only on `Error(x)` or
+`None` does it evaluate the mapper and exit with `Error` of the mapped value. The
+input to the mapper is the error payload `x: E` or `(): ()`, respectively.
+The **mapper** `m` is one of:
 
 - a path naming a variant of `F` whose one payload has type `E`, as `?=> Io`;
 - a path naming a callable, a function or a local, that applied as `m(take x)` has result
   type `F`, as `?=> json.wrap`;
+- an expression of type `F`, as `?=> Invalid` or `?=> Short(n)`. The error payload
+  is discarded as with `|_|`. Parentheses make a callable path a value expression;
 - an inline arm `|p| v`: `p` an irrefutable pattern over `E`, binding `x` as `let p =
   take x` would, and `v` an expression of type `F`, as `?=> |(c, _)| Full(c)` or
   `?=> |_| Invalid`. The arm is code of the enclosing function, not a closure: it captures
   nothing, may name the function's locals, and its own `?` exits that function.
 
-`m` is checked against the expected type `fn(take E) -> F`, which a variant, callable or arm
-must fit; nothing global converts errors, and there is no conversion trait. The mapper runs
-on the error edge before it leaves any scope, so an arm sees the locals `e` could see; the
-exit then stages `Error(m(x))` as its pending result and cleans the exited scopes
+The enclosing result supplies the expected type `F`. A payload-taking variant or callable
+path is applied with `take E`. A value expression or inline arm can use the enclosing
+locals and its own `?` exits that function. The mapper runs before leaving any scope.
+The exit then stages the mapped `Error` as its pending result and cleans the exited scopes
 ([FAIL-9](failure.md#fail-9-pending-results)).
 
 The operand's type determines which exit `?` or `?=>` takes. The known parts of the
@@ -947,7 +950,7 @@ fn f() -> Result[u64, ParseError] { let n: u64 = receipt()?; Ok(n) }   // refuse
 type ReadError = Parse(ParseError) | Short(u64)
 fn half(n: u64) -> Result[u64, ParseError] { Ok(n / 2) }
 fn read(n: u64) -> Result[u64, ReadError] { let h = half(n) ?=> Parse; Ok(h) }
-fn mark(n: u64) -> Result[u64, ReadError] { Ok(half(n) ?=> |_| Short(n)) }
+fn mark(n: u64) -> Result[u64, ReadError] { Ok(half(n) ?=> Short(n)) }
 ```
 ```hirsel
 fn half(n: u64) -> Result[u64, ParseError] { Ok(n / 2) }

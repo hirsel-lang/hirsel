@@ -94,7 +94,7 @@ impl Cell {
             let message = &self.cause.message;
             // SAFETY: the live cause pins the initialized UTF-8 prefix it published.
             unsafe { std::slice::from_raw_parts(message.data, message.len as usize) }
-        } else if self.cause.is_assert() {
+        } else if self.cause.kind() == crate::cause::FAIL {
             assert_bytes(self)
         } else {
             &[]
@@ -107,6 +107,7 @@ impl Cell {
 
     /// # Safety
     /// `cell` must be live, exclusively owned and pinned until dropped.
+    /// For `Fail`, the detail has at most `ASSERT_DETAIL_BYTES` bytes.
     pub unsafe fn set_detail(cell: *mut Self, detail: hirsel_core_layout::show::AbortDetail) {
         let bytes = detail.as_str().as_bytes();
         // SAFETY: this slot and its prepaid diagnostic have the same lifetime.
@@ -117,7 +118,7 @@ impl Cell {
             };
             if (*cell).cause.kind() == crate::cause::UNWRAP {
                 Self::write_unwrap_detail(cell, |payload| write(payload.cast()));
-            } else if (*cell).cause.is_assert() {
+            } else if (*cell).cause.kind() == crate::cause::FAIL {
                 Self::write_assert_detail(cell, write);
             }
         }
@@ -142,7 +143,7 @@ impl Cell {
         }
     }
 
-    /// `cell` is exclusively owned and pinned and its cause is an `assert`.
+    /// `cell` is exclusively owned and pinned and its cause is a `Fail`.
     /// `write` initializes at most `ASSERT_DETAIL_BYTES` and returns the length
     /// of that prefix; the payload's first byte holds the length.
     pub(super) unsafe fn write_assert_detail(
@@ -160,7 +161,7 @@ impl Cell {
 }
 
 fn assert_bytes(cell: &Cell) -> &[u8] {
-    // SAFETY: an assert cause's cell wrote the length byte and that prefix when
+    // SAFETY: a Fail cause's cell wrote the length byte and that prefix when
     // it recorded the cause (`write_assert_detail`).
     unsafe {
         let payload = Cells::payload(NonNull::from(cell)).cast::<u8>();
@@ -173,7 +174,7 @@ fn assert_bytes(cell: &Cell) -> &[u8] {
 /// `cause` is the cause of a live [`Cell`].
 #[expect(clippy::expect_used, reason = "a cell holds UTF-8 detail")]
 pub unsafe fn assert_detail(cause: &crate::cause::Cause) -> &str {
-    if !cause.is_assert() {
+    if cause.kind() != crate::cause::FAIL {
         return "";
     }
     // SAFETY: a cell's cause is at its start, and the caller's cause is a cell's.

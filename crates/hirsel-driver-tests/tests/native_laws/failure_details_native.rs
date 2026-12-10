@@ -75,6 +75,26 @@ pub fn main() -> Result[(), Exit] {
         "differ: 1 vs 0",
         false,
     ));
+    programs.push((
+        r#"fn message(n: i64) -> String {
+    if n > 0 { fail("the passing assertion evaluated its message") }
+    "expected positive, got \(n)"
+}
+fn require(n: i64) {
+    assert(n > 0, message(n))
+}
+pub fn main() -> Result[(), Exit] {
+    require(1)
+    require(0 - 3)
+    Ok(())
+}
+"#
+        .into(),
+        "assert(n > 0, message(n))",
+        "Fail(\"expected positive, got -3\")",
+        "left = -3, right = 0",
+        false,
+    ));
     // The first difference inside a record names its path: field `items`, element 1.
     const ITEMS: &str = r#"fn items(first: u64, last: u64, more: bool) -> List[u64] {
     let mut xs: List[u64] = list.new()
@@ -241,7 +261,14 @@ pub fn main() -> Result[(), Exit] {
             hirsel_core_materialize::join(&units.modules().unwrap(), &root).unwrap();
         let grants: &[u64] = if directory { &[0] } else { &[] };
         let report = eval::run(&module, function, grants, 1 << 20);
-        assert_eq!(report.outcome, Outcome::Failed(vec![cause.into()]));
+        let kind = cause.split_once('(').map_or(cause, |(kind, _)| kind);
+        let head = if cause == "Fail" {
+            "Fail(\"assert\")"
+        } else {
+            cause
+        };
+        assert_eq!(report.outcome, Outcome::Failed(vec![kind.into()]));
+        assert_eq!(report.heads, [head]);
         let detail = (!want.is_empty()).then(|| want.to_owned());
         assert_eq!(report.details, [detail], "{source}");
         let line = source
@@ -259,12 +286,10 @@ pub fn main() -> Result[(), Exit] {
             let built = product.build(&entry, &options).unwrap();
             let output = Command::new(&built.executable).output().unwrap();
             assert_eq!(output.status.code(), Some(101), "{backend:?}: {output:?}");
-            let expected = match cause {
-                "Unwrap" => format!("Unwrap at app@1/main.hirsel:{line}:{column}: {want}\n"),
-                _ if want.is_empty() => {
-                    format!("Fail(\"assert\") at app@1/main.hirsel:{line}:{column}\n")
-                }
-                _ => format!("Fail(\"assert\") at app@1/main.hirsel:{line}:{column}: {want}\n"),
+            let expected = if want.is_empty() {
+                format!("{head} at app@1/main.hirsel:{line}:{column}\n")
+            } else {
+                format!("{head} at app@1/main.hirsel:{line}:{column}: {want}\n")
             };
             assert_eq!(
                 String::from_utf8(output.stderr).unwrap(),

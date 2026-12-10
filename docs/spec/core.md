@@ -198,13 +198,14 @@ operations it names; nothing else about them may be inferred from an implementat
   `Fail("assert")` at the call ([FAIL-2](failure.md#fail-2-causes)), whose site is the
   assertion's own. The check is part of the program in every build
   ([PROG-6](programs.md#prog-6-one-meaning)); the compiler may remove only a check it proves
-  true. It takes no step beyond the call's. The text is fixed: no message
-  and no expression text, since the site names the assertion. A computed message is
-  `fail(text)`, and a check on constants is `const _` ([LANG-20](language.md#lang-20-constants)).
+  true. A direct call `assert(cond, msg)` evaluates the `String` expression `msg` only
+  when `cond` is false and moves that string into `Fail(msg)`. Evaluating `msg` in a
+  `noalloc` body obeys that body's usual rules. A check on constants is `const _`
+  ([LANG-20](language.md#lang-20-constants)).
   When `cond` is one comparison `l OP r`, each operand is evaluated once and the failure's
   line also shows both of them, or the first place they differ
-  ([PROG-3](programs.md#prog-3-entry)). That display is outside the cause, which stays
-  `Fail("assert")`. Here `main`'s assertion holds and the one in `half` fails at its own
+  ([PROG-3](programs.md#prog-3-entry)). That display is outside the `Fail` cause.
+  Here `main`'s assertion holds and the one in `half` fails at its own
   call, not inside core, and its line ends `: differ: 1 vs 0`:
 
 ```hirsel run

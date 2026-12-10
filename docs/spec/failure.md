@@ -37,11 +37,14 @@ through the value, and where the function was named is not recorded: with `fn ap
 fn(take Option[u64]) -> u64, take x: Option[u64]) -> u64 { f(take x) }`, `apply(option.unwrap,
 None)` fails with `Unwrap` at `apply`'s `f(take x)`.
 
-The run captures the failed unwrap operand's bounded display before running cleanup, and
-for a failed `assert(l OP r)` the display of both compared operands. Either display is
-outside the cause: the cause of a failed `assert` is `Fail("assert")` whatever its
-operands, and `isolate` delivers it without them. [PROG-3](programs.md#prog-3-entry)
-specifies the diagnostic's text.
+A direct `assert(cond, msg)` evaluates `cond` once. When false, it evaluates the
+`String` expression `msg` and raises `Fail(msg)` at the call. The single-argument
+form uses the message `"assert"`.
+
+The run captures the failed unwrap operand's bounded display before running cleanup.
+For a failed comparison assertion it captures the display of both compared operands.
+The display is outside the cause, so `isolate` delivers the cause alone.
+[PROG-3](programs.md#prog-3-entry) specifies the diagnostic text.
 
 ```hirsel
 fn mean(xs: List[i64]) -> i64 { list.sum(xs) / int.narrow(list.len(xs)) }   // Division when xs is empty

@@ -65,8 +65,8 @@ pub unsafe fn format_cause(cause: &cause::Cause) -> String {
 }
 
 /// # Safety
-/// Same pinned Cause/message contract as format_cause; an `assert` cause is a
-/// live cell's (`causes::assert_detail`).
+/// Same pinned Cause/message contract as format_cause. A `Fail` cause must
+/// belong to a live cell (`causes::assert_detail`).
 #[cold]
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub(crate) unsafe fn format_cause_at(

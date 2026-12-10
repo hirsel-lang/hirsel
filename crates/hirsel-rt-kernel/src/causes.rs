@@ -107,6 +107,10 @@ impl Cell {
     /// disposed of any previous message in the cell.
     pub unsafe fn set_cause(&mut self, cause: Cause) {
         self.cause = cause;
+        if self.cause.kind() == FAIL {
+            // SAFETY: this live slot is exclusively owned.
+            unsafe { Self::write_assert_detail(self, |_| 0) };
+        }
     }
 
     #[cfg(feature = "unit-check")]
@@ -504,7 +508,19 @@ pub fn task_start(context: &mut Context) -> Result<(), Capacity> {
 /// `cause` transfers its message to the current task/resource's unused prepaid
 /// cell. The emitter abandons the failing body and never records into that
 /// obligation again. A non-finalizer failure requires a started task.
-pub unsafe fn record(context: &mut Context, mut cause: Cause) {
+pub unsafe fn record(context: &mut Context, cause: Cause) {
+    // SAFETY: the caller passes the unused cell's cause and transfers its backing.
+    unsafe { record_with_detail(context, cause, |_| 0) };
+}
+
+/// Record a cause and render its comparison operands if it is a `Fail`.
+/// # Safety
+/// As for [`record`]. The renderer writes at most `ASSERT_DETAIL_BYTES` bytes of UTF-8.
+pub(crate) unsafe fn record_with_detail(
+    context: &mut Context,
+    mut cause: Cause,
+    render: impl FnOnce(*mut u8) -> usize,
+) {
     let site_owner = if cause.site == 0 {
         ptr::null()
     } else {
@@ -543,9 +559,8 @@ pub unsafe fn record(context: &mut Context, mut cause: Cause) {
     unsafe {
         take_message_storage(&cause);
         (*raw).cause = cause;
-        if (*raw).cause.is_assert() {
-            // A program raising a delivered `assert` message has no operands.
-            Cell::write_assert_detail(raw, |_| 0);
+        if (*raw).cause.kind() == FAIL {
+            Cell::write_assert_detail(raw, render);
         }
         Cell::install_owners(raw, site_owner, literal_owner, false, literal_retained);
     }
@@ -583,7 +598,7 @@ pub unsafe fn record_with_owners(
     unsafe {
         take_message_storage(&cause);
         (*raw).cause = cause;
-        if (*raw).cause.is_assert() {
+        if (*raw).cause.kind() == FAIL {
             Cell::write_assert_detail(raw, |_| 0);
         }
         Cell::install_owners(raw, site_owner, literal_owner, false, false);
@@ -657,39 +672,6 @@ pub unsafe fn record_unwrap(
     unsafe {
         (*raw).cause = Cause::new(crate::cause::UNWRAP, site);
         Cell::write_unwrap_detail(raw, render);
-        Cell::install_owners(raw, site_owner, ptr::null(), false, false);
-    }
-    context.causes.append(cell);
-}
-
-/// Render a failed `assert(l OP r)`'s operands into the current unused obligation
-/// cell and record `Fail("assert")` (PROG-3).
-/// # Safety
-/// As for [`record_unwrap`]; `render` writes at most `ASSERT_DETAIL_BYTES` bytes.
-pub unsafe fn record_assert(
-    context: &mut Context,
-    site: u64,
-    render: impl FnOnce(*mut u8) -> usize,
-) {
-    let site_owner = if site == 0 {
-        ptr::null()
-    } else {
-        context.site_owner
-    };
-    let cell = take_cell(context);
-    let raw = cell.as_ptr();
-    // SAFETY: the freshly taken cell is pinned and `site_owner` is live; the
-    // message is process-lived static text.
-    unsafe {
-        (*raw).cause = Cause::fail(
-            StringMessage {
-                data: crate::cause::ASSERT.as_ptr().cast_mut(),
-                len: crate::cause::ASSERT.len() as u64,
-                capacity: 0,
-            },
-            site,
-        );
-        Cell::write_assert_detail(raw, render);
         Cell::install_owners(raw, site_owner, ptr::null(), false, false);
     }
     context.causes.append(cell);

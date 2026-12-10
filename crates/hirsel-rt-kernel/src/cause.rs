@@ -16,11 +16,16 @@ pub const STACK: u8 = 8;
 /// that String's niche (FORM #75): every other kind is a capacity at or above 2^63
 /// ([`hirsel_core_layout::abi_layout::cause_kind_word`]), so the chain owns a message buffer
 /// exactly when the capacity is nonzero and below 2^63.
-#[derive(Default)]
 #[repr(C)]
 pub struct Cause {
     pub message: StringMessage,
     pub site: u64,
+}
+impl Default for Cause {
+    fn default() -> Self {
+        // A prepaid cell has no message or initialized diagnostic.
+        Self::new(OVERFLOW, 0)
+    }
 }
 impl Cause {
     /// A cause of `kind`, which is not [`FAIL`] (a failure has a message).
@@ -58,15 +63,7 @@ impl Cause {
     pub fn message(&self) -> Option<&StringMessage> {
         (self.kind() == FAIL).then_some(&self.message)
     }
-    /// A failed `assert(l OP r)` (PROG-3): its message is [`ASSERT`], and its cell
-    /// holds the operand detail out of band.
-    pub fn is_assert(&self) -> bool {
-        self.kind() == FAIL && std::ptr::eq(self.message.data.cast_const(), ASSERT.as_ptr())
-    }
 }
-
-/// The message of every recorded `assert` failure; `Cause::is_assert` tells it by address.
-pub static ASSERT: [u8; 6] = *b"assert";
 
 /// An owned String carrier retained in a prepaid cause cell. The buffer keeps
 /// its original payer until the delivered chain is consumed.

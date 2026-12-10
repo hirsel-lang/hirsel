@@ -587,10 +587,13 @@ impl FunctionEmitter<'_> {
         );
     }
 
-    /// A failed `assert(l OP r)`: `Fail("assert")` with both operands rendered.
+    /// A failed comparison assertion with both operands rendered.
     pub(super) fn record_assert(&mut self, cause: RaiseCause) {
         let RaiseCause::Assert {
-            left, right, op, ..
+            text,
+            left,
+            right,
+            op,
         } = cause
         else {
             unreachable!("an assert's raise")
@@ -604,13 +607,15 @@ impl FunctionEmitter<'_> {
         );
         let (name, len) = self.show_program("assert", bytes);
         let site = self.site_word();
+        let text = self.address(text);
         let (left, right) = (self.address(left), self.address(right));
         self.intrinsic(
-            hirsel_core_raise_assert.name(),
+            hirsel_core_raise_assert_message.name(),
             Type::Void,
             &[
                 ptr(CONTEXT),
                 word(site),
+                ptr(text),
                 ptr(left),
                 ptr(right),
                 ptr(Value::global(name)),

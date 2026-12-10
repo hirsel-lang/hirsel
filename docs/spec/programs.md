@@ -142,8 +142,8 @@ part of what remains after the prefix, visits at most five nested values, and en
 where it is cut. The detail is identical in every build and from every engine. Wasm32
 compute writes no assert detail. A comparison of a generic or numeric-family parameter
 type, or of a `Unique`, `Site` or static function word, writes no detail, nor does an
-`assert` whose argument is anything other than one comparison, possibly parenthesized,
-such as `a == b && c`, or an `assert` called through a function value. The cause is still `Fail("assert")`
+`assert` whose condition is anything other than one comparison, possibly parenthesized,
+such as `a == b && c`, or an `assert` called through a function value. The cause is `Fail` with its message
 ([FAIL-2](failure.md#fail-2-causes)): the detail is outside it, so `isolate` and `Causes`
 never carry it, and only this line and the test runner's report show it.
 

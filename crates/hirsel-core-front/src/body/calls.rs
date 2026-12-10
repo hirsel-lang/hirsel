@@ -186,6 +186,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             self.halt();
             return (ERROR, None);
         }
+        if flags & crate::FN_CORE_ASSERT != 0
+            && let [cond, message] = *args
+        {
+            self.builtin_use(f, n);
+            return self.assert_message(cond, message, n);
+        }
         // MEM-4: `emit(take w, x)` writes the literal `x` in place; it is a form.
         if flags & crate::FN_CORE_EMIT != 0 {
             self.builtin_use(f, n);
@@ -900,21 +906,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 }
                 true
             }
-            _ => false,
-        }
-    }
-    /// Evaluating `n` writes no place: it calls nothing and runs no statement.
-    fn writes_nothing(&self, n: NodeId) -> bool {
-        match self.kind(n) {
-            NodeKind::Path | NodeKind::Literal | NodeKind::Unit => true,
-            NodeKind::Unary if matches!(self.token_text(n), "mut" | "take") => false,
-            NodeKind::Ascription => self.writes_nothing(self.kids(n)[0]),
-            NodeKind::Group
-            | NodeKind::Unary
-            | NodeKind::Binary
-            | NodeKind::Index
-            | NodeKind::Projection
-            | NodeKind::BytesArgument => self.kids(n).iter().all(|&k| self.writes_nothing(k)),
             _ => false,
         }
     }

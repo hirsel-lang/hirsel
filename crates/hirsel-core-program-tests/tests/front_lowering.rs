@@ -6,6 +6,31 @@ hirsel_guard::install!();
 include!("support/front_cases.rs");
 
 #[test]
+fn lazy_failure_expressions() {
+    let source = include_str!("../../../core/front/cases/body/lazy-failure-expressions.hirsel");
+    let (program, names) = SourceProgram::lower(source, None);
+    for (name, arg, value) in [
+        ("asserted", 2, 2),
+        ("owned_message", 0, 3),
+        ("result_value", 0, 501),
+        ("result_value", 1, 17),
+        ("option_value", 0, 501),
+        ("option_value", 1, 19),
+        ("option_nullary", 1, 29),
+        ("owned_variant", 0, 5),
+        ("owned_variant", 1, 23),
+    ] {
+        let report = hirsel_core_eval::run(&program, names[name], &[arg], 1_000_000);
+        assert_eq!(
+            report.outcome,
+            hirsel_core_eval::Outcome::Returned(vec![value]),
+            "{name}({arg})"
+        );
+        assert_eq!(report.used, 0, "{name}({arg})");
+    }
+}
+
+#[test]
 fn every_front_run_case_lowers_checked() {
     let repo = hirsel_core_program_tests::repo();
     let paths = front_run_paths();
