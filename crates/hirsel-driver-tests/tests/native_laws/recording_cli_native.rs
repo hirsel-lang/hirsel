@@ -351,6 +351,7 @@ pub fn spare() -> u64 { 0u64 }
                 {"definition": "local/counter@2/counter/count", "name": "count", "kind": "function", "signature": "pub fn count() -> u64"},
                 {"definition": "local/counter@2/counter/spare", "name": "spare", "kind": "function", "signature": "pub fn spare() -> u64"}
             ]}],
+            "min_hirsel": "0.4.4",
         })
     );
     assert_eq!(inspect(&["--unused"]), "local/counter@2/counter/spare\n");

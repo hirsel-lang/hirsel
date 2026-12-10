@@ -540,7 +540,11 @@ fn http_request_spans_settle_at_the_front() {
                 "--link-only",
                 "--runtime",
             ])
-            .arg(root.join(std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").unwrap()))
+            .arg(
+                root.join(std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").unwrap())
+                    .canonicalize()
+                    .unwrap(),
+            )
             .arg("-o")
             .arg(&images)
             .output()
@@ -660,10 +664,13 @@ fn telemetry_export_preserves_journal_and_checkpoint_bytes() {
     let work = tempfile::tempdir().unwrap();
     let app = work.path().join("app");
     std::fs::create_dir(&app).unwrap();
-    for member in ["store", "claim_rule"] {
-        let copy = work.path().join(member);
-        std::fs::create_dir(&copy).unwrap();
-        for entry in std::fs::read_dir(root.join("core/programs").join(member)).unwrap() {
+    // A member's sources, plus the `refusals/` files its manifest names under
+    // `tests.refusals`, which a build checks exist.
+    for (member, directory) in [("store", ""), ("store", "refusals"), ("claim_rule", "")] {
+        let copy = work.path().join(member).join(directory);
+        std::fs::create_dir_all(&copy).unwrap();
+        let source = root.join("core/programs").join(member).join(directory);
+        for entry in std::fs::read_dir(source).unwrap() {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_file() {
                 std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
@@ -681,7 +688,7 @@ fn telemetry_export_preserves_journal_and_checkpoint_bytes() {
     )
     .unwrap();
     std::fs::write(app.join("hirsel.hcfg"), r#"pkg_v1.Package(
-        name: "local/telemetry_persistence", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1,
+        name: "local/telemetry_persistence", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1,
         sources: [("main.hirsel", "main")], dependencies: [
             ("std", Toolchain(package: "std", major: 1, authority: [])),
             ("store", Path(package: "store", major: 1, path: "../store", authority: [Dir, Clock, Random, Tasks, Telemetry])),

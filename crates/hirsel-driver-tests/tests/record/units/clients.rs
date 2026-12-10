@@ -218,7 +218,10 @@ fn u5_clients_cross_and_drop_in_another_unit() {
             (
                 Some(2),
                 "",
-                "replay: refused: a client arriving in a replay of another revision\n"
+                // Another build of another revision says so (replay.rs), then refuses
+                // the client that arrives in it.
+                "replay: build differs\nreplay: revision differs\n\
+                 replay: refused: a client arriving in a replay of another revision\n"
             ),
             "{backend:?} across"
         );
