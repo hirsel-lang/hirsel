@@ -804,9 +804,16 @@ Root and Job members require a recipe. A Template may omit it only if every
 reference to it uses `Published`. An unreferenced Template still requires a recipe.
 
 ```hcfg
-Class(param: "boards", code: Pinned("board"), children: 4000, retire: Keep)
-Class(param: "apps", code: Published("app", 256), children: 16000,
-      memory_bytes: Some(33554432), retire: Delete, room: Some(Process))
+pkg_v1.Package(
+    name: "local/hub", version: "1.0.0", min_hirsel: "0.4.4",
+    charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [],
+    program: Some(Program()),
+    deploy: Some(Deploy(places: [
+        Class(param: "boards", code: Pinned("board"), children: 4000, retire: Keep),
+        Class(param: "apps", code: Published("app", 256), children: 16000,
+              memory_bytes: Some(33554432), retire: Delete, room: Some(Process)),
+    ])),
+)
 ```
 
 The `code` member name is explicit. Both classes use the Template member's

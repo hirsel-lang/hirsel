@@ -257,7 +257,8 @@ fn equals[T: inert + key](take x: T) -> own fn(T) -> bool { fn(y: T) -> bool { y
 fn same[T: codec + key](take x: T) -> own fn(T) -> bool { fn(y: T) -> bool { y == x } }
 ```
 ```hirsel
-type Tagged: inert { n: u64 }                             // refused: OWN-4, inert is computed
+type Tagged: inert { n: u64 }                             // a true assertion: Tagged's summary is inert
+type Authority: inert { dir: Dir }                        // refused: OWN-4, at inert: Authority may hold a capability
 ```
 ```hirsel
 type DoorWire: codec { n: u64 }
