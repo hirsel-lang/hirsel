@@ -16,6 +16,8 @@ DISK_PLACE = ['Dir', 'Net', 'Clock', 'Random', 'Stderr', 'Process', 'Tasks', 'Ar
 BACKINGS = {
     'memory_backing': ['Random'],
     'disk_backing': LOCAL,
+    # The traced open takes the same Tasks, Dir, Clock and Random as `store.open`; WaitOutput holds no authority.
+    'disk_backing_wait_trace': LOCAL,
     'temp_backing': LOCAL,
     'sim_backing': LOCAL,
     'bucket_backing': BUCKET,
@@ -225,7 +227,7 @@ def audit(work):
         shutil.copyfile(Path('bench/place-density') / file, disk / file)
     (work / 'hirsel.hcfg').write_text(f'''pkg_v1.Workspace(
         members: ["probe", "disk"], root_package: Some(Package(
-        name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")],
+        name: "local/app", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, sources: [("main.hirsel", "main")],
         dependencies: [("probe", Path(package: "local/probe", major: 1, path: "probe",
                                      authority: [{", ".join([*BUCKET, "Env"])}])),
                        ("disk", Path(package: "local/place_density", major: 1, path: "disk",
