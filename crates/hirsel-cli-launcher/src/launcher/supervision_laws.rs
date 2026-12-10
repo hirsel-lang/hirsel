@@ -613,7 +613,7 @@ fn duplicate_start_and_hello_while_pending_never_double_started() {
     };
     assert!(cold.is_empty() && attempts.is_empty());
     assert!(
-        matches!(children.as_slice(), [state] if state.child == c1 && state.phase == Phase::Pending && state.selection == Some(super::session::Selection::new(1, vec![0; 32])) && !state.store_accepted)
+        matches!(children.as_slice(), [state] if state.child == c1 && state.phase == Phase::Pending && state.selection == Some(super::session::Selection::new(1, vec![0; 32], [0; 32])) && !state.store_accepted)
     );
 
     // Wait past the 80ms delay and verify exactly ONE Launched(_, Phase::Started).

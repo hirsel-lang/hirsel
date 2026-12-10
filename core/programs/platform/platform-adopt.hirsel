@@ -36,6 +36,7 @@ fn check_restored_peers(
 }
 
 type AdoptedLaunch: send {
+    parent: store.StoreId,
     child: store.StoreId,
     intent: RestoredLaunch,
     bucket: Option[(launcher.Seat, store.Claim, store.StoreId)],
@@ -118,7 +119,41 @@ fn prepare_adopted_launch(
     } else {
         None
     }
-    Ok(Some(AdoptedLaunch(child: child, intent: take intent, bucket: take bucket)))
+    Ok(Some(AdoptedLaunch(
+        parent: token.parent,
+        child: child,
+        intent: take intent,
+        bucket: take bucket,
+    )))
+}
+
+// A local parent still holds its selected release. Compare the Store, activation,
+// assembly and binding in the transaction that installs the adopted group.
+fn local_restored_assets(
+    tx: store.Tx,
+    t: Tables,
+    tenant: String,
+    adopted: AdoptedLaunch,
+) -> Result[Option[Bytes], Refused] {
+    let mut groups = store.range(tx, t.groups, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((_, parent)) = st(store.next_in(tx, mut groups))? {
+        if parent.store_id != Some((adopted.parent.hi, adopted.parent.lo)) {
+            continue
+        }
+        if parent.tenant != tenant
+            || parent.activation != adopted.intent.activation
+            || parent.assembly != adopted.intent.assembly {
+            return Error(Denied("the Catalog does not hold the restored release"))
+        }
+        let Some(binding) = view parent.open_binding else {
+            return Error(Denied("the Catalog has no restored release binding"))
+        }
+        if binding.identity != adopted.intent.binding.identity {
+            return Error(Denied("restored parent release binding"))
+        }
+        return Ok(clone(parent.assets))
+    }
+    Ok(None)
 }
 
 fn install_first(
@@ -191,15 +226,8 @@ fn install_first(
                 }
                 let mut g = found
                 g.assembly = clone(call_env.3)
-                // A fresh release serves the generation its request staged. An adopted one
-                // was not staged here and serves none.
-                // Hirsel gap: a moved or restored group is handed no asset tree until a
-                // deploy stages one (a generation does not travel with the Store), so a
-                // read-only grant on a staged root opens in the workdir: it refuses the
-                // start when that directory is absent and serves whatever it holds,
-                // possibly an older tree, when present.
                 g.assets = match call_env.6 {
-                    Some(_) => None,
+                    Some(adopted) => local_restored_assets(tx, call_env.5, g.tenant, adopted)?,
                     None => match st(store.fetch(tx, call_env.5.requests, call_env.1.request))? {
                         Some(row) => clone(row.assets),
                         None => None,
@@ -261,4 +289,56 @@ fn install_first(
         },
         Error(e) => fail_request(mut h, d.request, class_of(e), refused_text(e)),
     }
+}
+
+fn check_restored_launch(
+    h: Host,
+    g: GroupRow,
+    ready: runner.PlaceReady,
+    current_gen: bool,
+) -> Result[bool, Refused] waits {
+    let Some(
+        intent,
+    ) = st(store.get(
+        st(store.reader(h.db))?,
+        store.snapshot(h.db),
+        h.t.restored_groups,
+        g.incarnation,
+    ))? else {
+        return Ok(false)
+    }
+    if intent.accepted
+        && (!current_gen || g.activation != intent.activation || g.assembly != intent.assembly) {
+        return Ok(false)
+    }
+    let Some(read) = read_place(ready.read) else {
+        return Error(Denied("missing restored release evidence"))
+    }
+    if !current_gen
+        || g.assembly != intent.assembly
+        || ready.version == 0
+        || (intent.activation != 0 && ready.version != intent.activation)
+        || (g.activation != 0 && g.activation != ready.version)
+        || ready.release != intent.release
+        || digest_of(ready.describe) != intent.describe_digest
+        || read.binding != intent.binding.identity
+        || read.n_place != Some(intent.binding.n_place)
+        || read.store_hi != ready.store_hi
+        || read.store_lo != ready.store_lo {
+        return Error(Denied("restored release mismatch"))
+    }
+    if !intent.accepted {
+        if let Some((_, (epoch, _))) = g.store_claim {
+            let Some(claim) = view read.claim else {
+                return Error(Denied("restored Bucket open has no claim"))
+            }
+            if epoch == 18446744073709551615u64
+                || claim.epoch != epoch + 1u64
+                || claim.attempt != g.claim_attempt
+                || list.len(claim.holder) != 16u64 {
+                return Error(Denied("restored Bucket claim mismatch"))
+            }
+        }
+    }
+    Ok(!intent.accepted)
 }

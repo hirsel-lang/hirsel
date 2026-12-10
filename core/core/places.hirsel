@@ -367,6 +367,7 @@ pub type Limit: codec + send =
     | Wall
     | Rate
     | Pools(u32)
+    | AssetBytes(u64)
 
 pub type Refused: codec + send =
     Full(Limit)
@@ -492,10 +493,128 @@ pub fn cut_id_of_bytes(raw: Bytes) -> Result[CutId, ForkRefused] {
     Ok(CutId(store_hi, store_lo, branch, boundary, root))
 }
 
-// An open class's template (launch.md "Open classes"): the 32-byte hash of a recipe the
-// host admitted. A program gets one only from `publish`.
+// The 32-byte selector of a checked recipe and its release files. The Catalog issues it on publish.
 pub opaque type Template: codec + key + send {
     hash: Bytes
+}
+
+// A completed immutable generation. The Catalog checks the issuing class and lease at attach.
+pub opaque type AssetSet: codec + send {
+    handle: Bytes
+}
+
+pub opaque type AssetUpload: codec + send {
+    handle: Bytes
+}
+
+pub type AssetFile: codec + send {
+    path: String,
+    digest: Inline[u8, 32],
+    len: u64
+}
+
+pub type AssetManifest: codec + send {
+    roots: List[String],
+    files: List[AssetFile]
+}
+
+pub type AssetPage: codec + send {
+    digests: List[Inline[u8, 32]],
+    next: Option[u64]
+}
+
+fn asset_call(p: Places, body: Bytes) -> Result[Bytes, PublishRefused] waits {
+    let mut request: Bytes = [14u8]
+    put_bytes(mut request, body)
+    let mut reply: Bytes = list.new()
+    let tag = call(p, request, mut reply)
+    if tag != 0 {
+        return Error(publish_refusal(tag, reply))
+    }
+    Ok(take reply)
+}
+
+pub fn begin_assets(
+    p: Places,
+    manifest: AssetManifest,
+) -> Result[AssetUpload, PublishRefused] waits {
+    let mut body: Bytes = [0u8]
+    list.put_word_le(mut body, list.len(manifest.roots))
+    for root in manifest.roots {
+        put_text(mut body, root)
+    }
+    list.put_word_le(mut body, list.len(manifest.files))
+    for f in manifest.files {
+        put_text(mut body, f.path)
+        list.append(mut body, bytebuf.view_inline(f.digest, 0, 32))
+        list.put_word_le(mut body, f.len)
+    }
+    let handle = asset_call(p, body)?
+    if list.len(handle) != 16u64 {
+        return Error(Unavailable)
+    }
+    Ok(AssetUpload(handle: take handle))
+}
+
+pub fn need(
+    p: Places,
+    upload: AssetUpload,
+    cursor: u64,
+) -> Result[AssetPage, PublishRefused] waits {
+    let mut body: Bytes = [1u8]
+    list.append(mut body, upload.handle)
+    list.put_word_le(mut body, cursor)
+    let reply = asset_call(p, body)?
+    if list.len(reply) < 1u64 || reply[0u64] > 1u8 || (list.len(reply) - 1u64) % 32u64 != 0 {
+        return Error(Unavailable)
+    }
+    let count = (list.len(reply) - 1u64) / 32u64
+    let mut digests: List[Inline[u8, 32]] = list.with_capacity(count)
+    for i in 0 .. count {
+        let mut digest: Inline[u8, 32] = [0u8; 32]
+        for j in 0 .. 32u64 {
+            digest[j] = reply[1u64 + i * 32u64 + j]
+        }
+        list.push(mut digests, digest)
+    }
+    let next = if reply[0u64] == 1u8 {
+        if count == 0u64 {
+            return Error(Unavailable)
+        }
+        Some(int.checked_add(cursor, count) ?=> |_| Unavailable)
+    } else {
+        None
+    }
+    Ok(AssetPage(digests: take digests, next: next))
+}
+
+pub fn put(
+    p: Places,
+    upload: AssetUpload,
+    digest: Inline[u8, 32],
+    offset: u64,
+    chunk: Bytes,
+) -> Result[(), PublishRefused] waits {
+    let mut body: Bytes = [2u8]
+    list.append(mut body, upload.handle)
+    list.append(mut body, bytebuf.view_inline(digest, 0, 32))
+    list.put_word_le(mut body, offset)
+    list.append(mut body, chunk)
+    let reply = asset_call(p, body)?
+    if list.len(reply) != 0u64 {
+        return Error(Unavailable)
+    }
+    Ok(())
+}
+
+pub fn finish_assets(p: Places, upload: AssetUpload) -> Result[AssetSet, PublishRefused] waits {
+    let mut body: Bytes = [3u8]
+    list.append(mut body, upload.handle)
+    let handle = asset_call(p, body)?
+    if list.len(handle) != 16u64 {
+        return Error(Unavailable)
+    }
+    Ok(AssetSet(handle: take handle))
 }
 
 // Source a Hub publishes: the files of a workspace whose root holds its `hirsel.hcfg` and
@@ -505,7 +624,8 @@ pub opaque type Template: codec + key + send {
 pub type Tree: codec + send {
     package: String,
     grants: List[String],
-    files: List[TreeFile]
+    files: List[TreeFile],
+    assets: Option[AssetSet] = None
 }
 
 pub type TreeFile: codec + send {
@@ -809,6 +929,10 @@ pub fn publish(p: Places, tree: Tree) -> Result[Published, PublishRefused] waits
     let mut request: Bytes = list.new()
     list.push(mut request, 5u8)
     let mut body: Bytes = list.new()
+    match tree.assets {
+        Some(set) => put_bytes(mut body, set.handle),
+        None => put_bytes(mut body, b""),
+    }
     put_text(mut body, tree.package)
     list.put_word_le(mut body, list.len(tree.grants))
     for g in tree.grants {
@@ -823,29 +947,34 @@ pub fn publish(p: Places, tree: Tree) -> Result[Published, PublishRefused] waits
     let mut reply: Bytes = list.new()
     let tag = call(p, request, mut reply)
     let mut at: u64 = 0
+    if tag != 0 {
+        return Error(publish_refusal(tag, reply))
+    }
+    let hash = read_bytes(reply, mut at)
+    let describe = read_bytes(reply, mut at)
+    Ok(Published(template: Template(hash: take hash), describe: take describe))
+}
+
+fn publish_refusal(tag: u64, reply: Bytes) -> PublishRefused {
+    let mut at = 0u64
     match tag {
-        0 => {
-            let hash = read_bytes(reply, mut at)
-            let describe = read_bytes(reply, mut at)
-            Ok(Published(template: Template(hash: take hash), describe: take describe))
-        },
         1 => match full_limit(reply) {
-            Some(limit) => Error(Full(limit)),
-            None => Error(Unavailable),
+            Some(limit) => Full(limit),
+            None => Unavailable,
         },
-        4 => Error(Denied(text_or_empty(reply))),
-        7 => Error(Uncompiled(read_text(reply, mut at))),
+        4 => Denied(text_or_empty(reply)),
+        7 => Uncompiled(read_text(reply, mut at)),
         8 => {
             let n = word(reply, mut at)
             let mut rows: List[String] = list.with_capacity(n)
             for _ in 0 .. n {
                 list.push(mut rows, read_text(reply, mut at))
             }
-            Error(Red(take rows))
+            Red(take rows)
         },
-        9 => Error(Invalid(read_text(reply, mut at))),
-        10 => Error(Busy),
-        _ => Error(Unavailable),
+        9 => Invalid(read_text(reply, mut at)),
+        10 => Busy,
+        _ => Unavailable,
     }
 }
 
@@ -963,6 +1092,7 @@ fn full_limit(reply: Bytes) -> Option[Limit] noalloc {
         11u8 => Some(Wall),
         12u8 => Some(Rate),
         13u8 => Some(Pools(int.narrow(n))),
+        14u8 => Some(AssetBytes(n)),
         _ => None,
     }
 }

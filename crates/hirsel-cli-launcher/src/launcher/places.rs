@@ -19,8 +19,9 @@ pub enum InstallRefusal {
 }
 
 impl session::Selection {
-    pub(super) fn new(activation: u64, assembly: Vec<u8>) -> Self {
+    pub(super) fn new(activation: u64, assembly: Vec<u8>, generation: [u8; 32]) -> Self {
         Self {
+            generation,
             activation,
             assembly,
         }

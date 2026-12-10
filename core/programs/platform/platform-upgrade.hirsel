@@ -1,6 +1,8 @@
 pub type OperatorIdentity: codec + send = Uid(u32) | Key(Bytes)
 
-pub type RequestPrincipal: codec + send = OperatorPrincipal(OperatorIdentity) | Hub(ClassId, Bytes)
+pub type RequestPrincipal: codec + send =
+    OperatorPrincipal(OperatorIdentity)
+    | Hub(ClassId, Bytes, Bytes)
 
 type UpgradeStart: send = MoveCurrent | MoveJoin(Bytes) | MoveBegin(Bytes, launcher.Group)
 
@@ -53,25 +55,22 @@ fn upgrade_id(group: launcher.Group, recipe: Bytes) -> Bytes {
 }
 
 fn upgrade_target(row: RequestRow) -> Option[(ClassId, Bytes)] {
-    match (view row.principal, view row.input) {
-        (Hub(class, _), PublicationInput(recipe)) => Some((clone(class), clone(recipe))),
+    match view row.principal {
+        Hub(class, _, recipe) => Some((clone(class), clone(recipe))),
         _ => None,
     }
 }
 
 fn upgrade_check(tx: store.Tx, t: Tables, row: RequestRow, control: bool) -> Result[(), Refused] {
-    let Hub(class, previous) = view row.principal else {
+    let Hub(class, previous, recipe) = view row.principal else {
         return Ok(())
-    }
-    let PublicationInput(recipe) = view row.input else {
-        return Error(Denied("the upgrade has no target template"))
     }
     if let Some(line) = st(store.fetch(tx, t.classes, class))? {
         if let Published(roots, _) = view line.code {
             if option.is_none(line.ending)
                 && (control || option.is_some(held_template(line, previous))) {
                 if let Some(i) = held_template(line, recipe) {
-                    if template_allowed(line.published[i], line.ceiling, roots) {
+                    if template_allowed(line.published[i], line.asset_bytes, line.ceiling, roots) {
                         return Ok(())
                     }
                 }
@@ -94,7 +93,7 @@ fn check_narrowing_cutovers(
     }
     let mut recipes: Map[Bytes, ()] = map.new()
     for template in dropped {
-        map.insert(mut recipes, clone(template.recipe), ())
+        map.insert(mut recipes, clone(template.selector), ())
     }
     let mut groups = store.range(tx, t.groups, Unbounded, Unbounded) ?=> |e| Store(take e)
     while let Some((name, g)) = st(store.next_in(tx, mut groups))? {
@@ -118,11 +117,9 @@ fn check_narrowing_cutovers(
         let Some(request) = st(store.fetch(tx, t.requests, d))? else {
             continue
         }
-        if let Hub(_, previous) = view request.principal {
-            if let PublicationInput(target) = view request.input {
-                if map.contains(recipes, previous) || map.contains(recipes, target) {
-                    return Error(Busy(deploy.candidate))
-                }
+        if let Hub(_, previous, target) = view request.principal {
+            if map.contains(recipes, previous) || map.contains(recipes, target) {
+                return Error(Busy(deploy.candidate))
             }
         }
     }
@@ -185,7 +182,7 @@ fn upgrade_begin(
         return Error(MoveBusy)
     }
     if let Some(prior) = st(store.fetch(tx, t.requests, d)) ?=> |_| MoveStore {
-        let Hub(prior_class, _) = view prior.principal else {
+        let Hub(prior_class, ..) = view prior.principal else {
             return Error(MoveBusy)
         }
         if !same_class(prior_class, class)
@@ -198,10 +195,10 @@ fn upgrade_begin(
     let mut grants = launcher.no_grants()
     grants.added = clone(held.grants)
     let wanted = RequestRow(
-        principal: Hub(clone(class), clone(previous)),
+        principal: Hub(clone(class), clone(previous), clone(recipe)),
         begin: list.new(),
         group: clone(group),
-        input: PublicationInput(clone(recipe)),
+        input: PublicationInput(clone(held.recipe)),
         attempt: fresh_attempt(mut tx, t) ?=> |_| MoveStore,
         deadline_ms: 0u64,
         status: Open,
@@ -363,7 +360,7 @@ fn active_upgrade(h: Host, name: String) -> Option[(Bytes, RequestRow)] waits {
     let Ok(Some(r)) = request_row(h, d) else {
         return None
     }
-    if let Hub(_, _) = r.principal {
+    if let Hub(..) = r.principal {
         if let Open = r.status {
             return Some((clone(d), clone(r)))
         }
@@ -488,7 +485,8 @@ fn control_target_held(h: Host, name: String, assembly: Bytes) -> bool waits {
     }
     option.is_none(line.ending)
         && line.published[i].assembly == assembly
-        && template_allowed(line.published[i], line.ceiling, roots)
+        && line.published[i].generation == launch_generation(request.assets)
+        && template_allowed(line.published[i], line.asset_bytes, line.ceiling, roots)
 }
 
 // Delivered Fleet-signed horizon policies for a Place's pinned `scope` (9431 SPEC §4.3, D6).
@@ -607,11 +605,10 @@ fn control_selection(
         claim: start_claim(group),
         horizon: list.new(),
         recipe: take recipe,
-        // An open-class child records its installed recipe in `class_template`.
-        opening_recipe: match view group.class_template {
-            Some(template) if list.len(template) == 32u64 => Some(clone(template)),
-            None if list.len(group.recipe) == 32u64 => Some(clone(group.recipe)),
-            _ => None,
+        opening_recipe: if list.len(group.recipe) == 32u64 {
+            Some(clone(group.recipe))
+        } else {
+            None
         },
     ))
 }
@@ -711,7 +708,11 @@ fn control_witness(
     d: DeployRow,
     mut out: List[launcher.Request],
 ) waits {
-    let selection = launcher.Selection(activation: g.activation, assembly: clone(g.assembly))
+    let selection = launcher.Selection(
+        generation: launch_generation(g.assets),
+        activation: g.activation,
+        assembly: clone(g.assembly),
+    )
     match reply {
         PlaceCurrent(at, raw) => {
             if let Some(read) = read_place(raw) {
@@ -885,11 +886,8 @@ fn select_upgrade(
     let Some(row) = st(store.fetch(tx, t.requests, d))? else {
         return Ok(())
     }
-    let Hub(class, previous) = view row.principal else {
+    let Hub(class, previous, target) = view row.principal else {
         return Ok(())
-    }
-    let PublicationInput(target) = view row.input else {
-        return Error(Missing("upgrade target"))
     }
     let recipe: Bytes = if new {
         clone(target)
@@ -918,7 +916,7 @@ fn interrupt_unstarted_upgrades(mut h: Host) waits {
     let mut interrupted_ids: List[Bytes] = list.new()
     let mut active = take scanned
     while let Ok(Some((name, d))) = store.next(reader, mut active) {
-        if let Ok(Some(RequestRow(principal: Hub(_, _), status: Open, ..))) = request_row(h, d) {
+        if let Ok(Some(RequestRow(principal: Hub(..), status: Open, ..))) = request_row(h, d) {
             if option.is_none(deploy_of(h, name, d)) {
                 list.push(mut interrupted_ids, clone(d))
             }

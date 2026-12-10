@@ -36,6 +36,7 @@ type PlaceAsk: send =
     AskKeyed(PlaceField, KeyedAsk)
     | AskList(Option[PlaceField], u64)
     | AskSeed
+    | AskAssets(PlaceField)
     | AskPublish(PlaceField)
     | CheckForkGrant(PlaceField, PlaceField)
     | StartFork(PlaceField, u64)
@@ -145,6 +146,7 @@ pub fn place_frame(take frame: Bytes) -> Option[PlaceFrame] noalloc {
         },
         4u8 => AskSeed,
         5u8 => AskPublish(place_field(frame, mut at)?),
+        14u8 => AskAssets(place_field(frame, mut at)?),
         6u8 => {
             let key = place_field(frame, mut at)?
             let fates = place_field(frame, mut at)?
@@ -466,6 +468,14 @@ fn places_asked(
                     place_retire(mut h, class, string.from(place_view), handed, mut out)
                 },
                 AskKeyed(_, KeyEnsure(_)) => ensure_admission(h, class, f),
+                AskAssets(field) => {
+                    let Some(
+                        take reply,
+                    ) = class_assets_asked(mut h, class, row, c, n, f, field, mut out) else {
+                        return
+                    }
+                    take reply
+                },
                 AskPublish(tree) => {
                     let Some(
                         take reply,
@@ -475,7 +485,8 @@ fn places_asked(
                         row,
                         c,
                         n,
-                        field_bytes(f.raw, tree),
+                        f,
+                        tree,
                         frame_claims(f),
                         mut out,
                     ) else {
@@ -730,12 +741,21 @@ pub fn harness_publish(
     if option.is_some(row.ending) || option.is_some(hub.retiring) {
         return place_denied("the class is ending")
     }
+    let mut at = 0u64
+    let Some(ref_field) = place_field(raw, mut at) else {
+        return place_unavailable()
+    }
+    if ref_field.end != ref_field.start {
+        return place_denied("no staged set in the harness")
+    }
+    let raw = list.slice(raw, at, list.len(raw))
+    let assets = empty_release_files()
     let tree = match publish_tree(raw, h.policy) {
         Ok(tree) => tree,
         Error(take why) => return take why,
     }
     let hash = digest_of(raw)
-    match cached_publication(mut h, class, row, hash) {
+    match cached_publication(mut h, class, hub, row, hash, assets, claimed) {
         Ok(Some(take reply)) => {
             if let Error(_) = synced(mut h) {
                 return place_unavailable()
@@ -777,6 +797,9 @@ pub fn harness_publish(
     }
     let held = HeldTemplate(
         generation: [0u8; 32],
+        asset_bytes: 0u64,
+        asset_roots: list.new(),
+        selector: clone(hash),
         recipe: clone(hash),
         assembly: clone(hash),
         source: clone(hash),
@@ -909,6 +932,9 @@ fn harness_describe(digest: Bytes) -> Bytes {
 // receipt for this source's every lock pin.
 pub type HeldTemplate: codec + send {
     generation: Inline[u8, 32],
+    asset_bytes: u64,
+    asset_roots: List[String],
+    selector: Bytes,
     recipe: Bytes,
     assembly: Bytes,
     source: Bytes,
@@ -937,6 +963,8 @@ type ClassPublication {
     line: Bytes,
     retirement_revision: u64,
     tree: Bytes,
+    assets: ClassAssetSelection,
+    toolchain: Bytes,
     stage: PublishStage,
     calls: List[PlaceCaller],
     deadline: u64,
@@ -957,9 +985,19 @@ fn publish_full(kind: u8, maximum: u64) -> Bytes {
     out
 }
 
+fn release_selector(recipe: Bytes, generation: Inline[u8, 32]) -> Bytes {
+    if generation == [0u8; 32] {
+        return clone(recipe)
+    }
+    let mut subject = clone(b"hirsel.places.template.v1")
+    list.append(mut subject, recipe)
+    list.append(mut subject, bytebuf.view_inline(generation, 0, 32))
+    digest_of(subject)
+}
+
 fn publish_reply(row: HeldTemplate) -> Bytes {
     let mut out = place_tag(PLACE_OK)
-    put_place_bytes(mut out, row.recipe)
+    put_place_bytes(mut out, row.selector)
     put_place_bytes(mut out, row.describe)
     out
 }
@@ -1107,7 +1145,7 @@ fn publish_expire(mut h: Host, now: u64, mut out: List[launcher.Request]) {
 
 fn held_template(row: ClassRow, recipe: Bytes) -> Option[u64] {
     for i in 0 .. list.len(row.published) {
-        if row.published[i].recipe == recipe {
+        if row.published[i].selector == recipe {
             return Some(i)
         }
     }
@@ -1146,10 +1184,20 @@ fn evidence_bound(t: HeldTemplate) -> bool {
 // fit the class.
 fn template_allowed(
     template: HeldTemplate,
+    asset_bytes: u64,
     ceiling: List[operator.CeilingBinding],
     roots: List[Bytes],
 ) -> bool {
     evidence_bound(template)
+        && (
+            template.generation == [0u8; 32]
+                || (
+                    asset_bytes > 0u64
+                        && template.asset_bytes <= asset_bytes
+                        && class_release_roots(template.asset_roots, ceiling)
+                        && release_bindings(template.asset_roots, template.bindings)
+                )
+        )
         && option.is_none(unapproved_binding(ceiling, template.bindings))
         && list.all(
             template.evidence.rows,
@@ -1212,38 +1260,83 @@ fn charge_deploy(mut h: Host, tenant: String) -> Result[(), Refused] waits {
 fn cached_publication(
     mut h: Host,
     class: ClassId,
+    hub: GroupRow,
     row: ClassRow,
-    tree: Bytes,
+    source: Bytes,
+    assets: ClassAssetSelection,
+    claimed: List[Bytes],
 ) -> Result[Option[Bytes], Refused] waits {
-    let Published(roots, _) = view row.code else {
-        return Ok(None)
-    }
-    for i in 0 .. list.len(row.published) {
-        let template = row.published[i]
-        // A cache hit is a reuse: the class's current roots and ceiling still decide it.
-        if template.source != tree
-            || template.gate.toolchain != h.toolchain
-            || !template_allowed(template, row.ceiling, roots) {
+    for prior in row.published {
+        if prior.source != source || prior.gate.toolchain != h.toolchain {
             continue
         }
-        let reply = publish_reply(template)
-        let mut saved: ClassRow = clone(row)
-        template_touch(mut saved, i)
-        let made = {
-            let t = view h.t
-            store.run(
-                mut h.db,
-                None,
-                (store.copy_env(t), store.copy_env(class), store.copy_env(saved)),
-                fn(mut tx, env) -> Result[(), Refused] {
-                    st(store.put(mut tx, env.0.classes, env.1, clone(env.2)))
-                },
-            )
+        let mut selected = clone(prior)
+        selected.selector = release_selector(prior.recipe, assets.generation)
+        if option.is_none(held_template(row, selected.selector)) {
+            charge_deploy(mut h, hub.tenant)?
         }
-        decided(mut h, take made)?
+        selected.generation = assets.generation
+        selected.asset_roots = clone(assets.roots)
+        selected.asset_bytes = assets.bytes
+        let reply = record_selection(mut h, class, hub, row, selected, claimed)?
         return Ok(Some(take reply))
     }
     Ok(None)
+}
+
+fn record_selection(
+    mut h: Host,
+    class: ClassId,
+    hub: GroupRow,
+    row: ClassRow,
+    held: HeldTemplate,
+    claimed: List[Bytes],
+) -> Result[Bytes, Refused] waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(t),
+                store.copy_env(class),
+                store.copy_env(hub.incarnation),
+                store.copy_env(row.incarnation),
+                store.copy_env(row.retirement_revision),
+                store.copy_env(held),
+                store.copy_env(claimed),
+                store.copy_env(h.toolchain),
+            ),
+            fn(mut tx, e) -> Result[Bytes, Refused] {
+                let group = st(store.fetch(tx, e.0.groups, e.1.hub))? ?=> |_| Unknown
+                let current = st(store.fetch(tx, e.0.classes, e.1))? ?=> |_| Unknown
+                {
+                    let Published(roots, _) = view current.code else {
+                        return Error(Denied("the class pins its code"))
+                    }
+                    if group.incarnation != e.2
+                        || option.is_some(group.retiring)
+                        || current.incarnation != e.3
+                        || current.retirement_revision != e.4
+                        || option.is_some(current.ending) {
+                        return Error(Denied("the class line changed"))
+                    }
+                    if e.5.gate.toolchain != e.7
+                        || !template_allowed(e.5, current.asset_bytes, current.ceiling, roots)
+                        || !valid_called_exports(group.open_binding, e.5.bindings) {
+                        return Error(Denied("the template exceeds the class line"))
+                    }
+                    if let Some(maximum) = current.memory {
+                        if e.5.root_limit > maximum {
+                            return Error(Denied("the template exceeds the class memory"))
+                        }
+                    }
+                }
+                publish_record(mut tx, e.0, e.1, group.tenant, take current, clone(e.5), e.6)
+            },
+        )
+    }
+    decided(mut h, take made)
 }
 
 fn publish_ask(
@@ -1252,7 +1345,8 @@ fn publish_ask(
     hub: GroupRow,
     child: launcher.Child,
     n: u64,
-    raw: Bytes,
+    f: PlaceFrame,
+    field: PlaceField,
     claimed: List[Bytes],
     mut out: List[launcher.Request],
 ) -> Option[Bytes] waits {
@@ -1265,12 +1359,39 @@ fn publish_ask(
     if option.is_some(row.ending) || option.is_some(hub.retiring) {
         return Some(place_denied("the class is ending"))
     }
+    if option.is_some(f.partition) || int.widen(row.slot) != f.param {
+        return Some(place_tag(PLACE_DENIED))
+    }
+    let envelope = field_bytes(f.raw, field)
+    let mut pos = 0u64
+    let Some(ref_field) = place_field(envelope, mut pos) else {
+        return Some(publish_text(9u8, "malformed release selection"))
+    }
+    let handle = field_bytes(envelope, ref_field)
+    let assets = if list.len(handle) == 0u64 {
+        empty_release_files()
+    } else {
+        let Serving(gen) = child.role else {
+            return Some(place_tag(PLACE_DENIED))
+        }
+        if serving_ready(h, class.hub) != Some(gen) {
+            return Some(place_tag(PLACE_DENIED))
+        }
+        let Some(i) = asset_owner_upload(h, class, row, child, asset_scope(f, field), handle) else {
+            return Some(place_tag(PLACE_DENIED))
+        }
+        let Finished = h.asset_uploads[i].step else {
+            return Some(place_tag(PLACE_DENIED))
+        }
+        clone(h.asset_uploads[i].selected)
+    }
+    let raw = list.slice(envelope, pos, list.len(envelope))
     let tree = match publish_tree(raw, h.policy) {
         Ok(tree) => tree,
         Error(take why) => return Some(take why),
     }
     let hash = digest_of(raw)
-    match cached_publication(mut h, class, row, hash) {
+    match cached_publication(mut h, class, hub, row, hash, assets, claimed) {
         Ok(Some(take reply)) => return Some(take reply),
         Error(why) => return Some(publish_stop(why)),
         Ok(None) => (),
@@ -1278,7 +1399,10 @@ fn publish_ask(
     if let Some(i) = publish_for(h, class) {
         {
             let flight = view h.publishes[i]
-            if flight.tree != hash || flight.retirement_revision != row.retirement_revision {
+            if flight.tree != hash
+                || flight.assets.generation != assets.generation
+                || flight.toolchain != h.toolchain
+                || flight.retirement_revision != row.retirement_revision {
                 return Some(place_tag(10u8))
             }
         }
@@ -1320,6 +1444,8 @@ fn publish_ask(
             line: publication_class_bytes(class, row),
             retirement_revision: row.retirement_revision,
             tree: hash,
+            assets: take assets,
+            toolchain: clone(h.toolchain),
             stage: Checking,
             calls: take calls,
             deadline: deadline,
@@ -1356,7 +1482,16 @@ fn checked_publish_row(h: Host, p: ClassPublication) -> Option[(GroupRow, ClassR
     let Ok(Some(row)) = class_catalog_row(h, p.class) else {
         return None
     }
-    if hub.incarnation != p.incarnation
+    if p.assets.generation != [0u8; 32] {
+        let Serving(gen) = p.calls[0u64].child.role else {
+            return None
+        }
+        if serving_ready(h, p.class.hub) != Some(gen) {
+            return None
+        }
+    }
+    if p.toolchain != h.toolchain
+        || hub.incarnation != p.incarnation
         || option.is_some(hub.retiring)
         || option.is_some(row.ending)
         || row.retirement_revision != p.retirement_revision
@@ -1412,7 +1547,10 @@ fn publish_admitted(
         return
     }
     let held = HeldTemplate(
-        generation: [0u8; 32],
+        generation: p.assets.generation,
+        asset_bytes: p.assets.bytes,
+        asset_roots: clone(p.assets.roots),
+        selector: release_selector(recipe, p.assets.generation),
         recipe: clone(recipe),
         assembly: list.new(),
         source: clone(p.tree),
@@ -1432,9 +1570,24 @@ fn publish_admitted(
         publish_finish(mut h, i, place_unavailable(), mut out)
         return
     }
-    if !template_allowed(held, row.ceiling, approved_roots) {
+    if !template_allowed(held, row.asset_bytes, row.ceiling, approved_roots) {
         publish_finish(mut h, i, place_denied("the template exceeds the class line"), mut out)
         return
+    }
+    h.publishes[i].stage = Building(take held)
+    for cached in row.published {
+        if cached.recipe == recipe && cached.gate.toolchain == h.toolchain {
+            publish_assembled(
+                mut h,
+                a,
+                cached.assembly,
+                cached.image_bytes,
+                cached.recipe_bytes,
+                cached.describe,
+                mut out,
+            )
+            return
+        }
     }
     let mut prior: List[Bytes] = list.new()
     let mut j = list.len(row.published)
@@ -1442,7 +1595,6 @@ fn publish_admitted(
         j -= 1u64
         list.push(mut prior, clone(row.published[j].assembly))
     }
-    h.publishes[i].stage = Building(take held)
     list.push(mut out, Assemble(a, code_prefix(h, take prior)))
 }
 
@@ -1477,7 +1629,7 @@ fn template_evictable(
     }
     let mut oldest: Option[u64] = None
     for i in 0 .. list.len(row.published) {
-        if let None = map.get(claimed, row.published[i].recipe) {
+        if let None = map.get(claimed, row.published[i].selector) {
             if let Some(prior) = oldest {
                 if row.published[prior].used <= row.published[i].used {
                     continue
@@ -1503,7 +1655,7 @@ fn publish_record(
         Published(_, templates) => templates,
         Pinned(_) => return Error(Denied("the class pins its code")),
     }
-    if let Some(at) = held_template(updated, candidate.recipe) {
+    if let Some(at) = held_template(updated, candidate.selector) {
         template_touch(mut updated, at)
         let reply = publish_reply(updated.published[at])
         st(store.put(mut tx, t.classes, class, take updated))?
@@ -1514,7 +1666,10 @@ fn publish_record(
     if list.len(updated.published) >= int.widen(slots) {
         let at = template_evictable(tx, t, class, updated, held_by_children)?
             ?=> |_| Full(Templates(slots))
-        u.template_bytes -= updated.published[at].image_bytes + updated.published[at].recipe_bytes
+        u
+            .template_bytes -= updated.published[at].image_bytes
+            + updated.published[at].recipe_bytes
+            + updated.published[at].asset_bytes
         updated.published[at] = take added
         template_touch(mut updated, at)
         return commit_template(mut tx, t, class, tenant, take updated, u, at)
@@ -1540,7 +1695,12 @@ fn commit_template(
         Some(Quota(template_bytes: Some(n), ..)) => n,
         _ => 18446744073709551615u64,
     }
-    let charge = row.published[at].image_bytes + row.published[at].recipe_bytes
+    let charge = {
+        let item = view row.published[at]
+        let code = int.checked_add(item.image_bytes, item.recipe_bytes)
+            ?=> |_| Full(TenantStorage(maximum))
+        int.checked_add(code, item.asset_bytes) ?=> |_| Full(TenantStorage(maximum))
+    }
     let Some(n) = int.checked_add(u.template_bytes, charge) else {
         return Error(Full(TenantStorage(maximum)))
     }
@@ -1604,25 +1764,7 @@ fn publish_assembled(
     saved.image_bytes = image_bytes
     saved.recipe_bytes = recipe_bytes
     saved.describe = clone(describe)
-    let made = {
-        let t = view h.t
-        store.run(
-            mut h.db,
-            None,
-            (
-                store.copy_env(t),
-                store.copy_env(p.class),
-                store.copy_env(hub.tenant),
-                store.copy_env(class_row),
-                store.copy_env(saved),
-                store.copy_env(p.claimed),
-            ),
-            fn(mut tx, env) -> Result[Bytes, Refused] {
-                publish_record(mut tx, env.0, env.1, env.2, clone(env.3), clone(env.4), env.5)
-            },
-        )
-    }
-    let reply = match decided(mut h, take made) {
+    let reply = match record_selection(mut h, p.class, hub, class_row, saved, p.claimed) {
         Ok(take body) => take body,
         Error(why) => publish_stop(why),
     }
@@ -1640,7 +1782,7 @@ fn template_release_bytes(
     }
     let mut used = usage_of(tx, t, tenant)?
     for item in removed {
-        used.template_bytes -= item.image_bytes + item.recipe_bytes
+        used.template_bytes -= item.image_bytes + item.recipe_bytes + item.asset_bytes
     }
     st(store.put(mut tx, t.usage, tenant, take used))
 }
@@ -1654,13 +1796,15 @@ fn class_keep_templates(
     mut row: ClassRow,
 ) -> Result[(), Refused] {
     let Published(roots, templates) = view row.code else {
-        return Ok(())
+        check_narrowing_cutovers(tx, t, class, old.published)?
+        return template_release_bytes(mut tx, t, tenant, old.published)
     }
     let mut removed: List[HeldTemplate] = list.new()
     let room = class_room(row_line(class.param, row), tenant, class.hub)
     let prior = class_room(row_line(class.param, old), tenant, class.hub)
     for template in old.published {
-        if plan_bytes(room) == plan_bytes(prior) && template_allowed(template, row.ceiling, roots) {
+        if plan_bytes(room) == plan_bytes(prior)
+            && template_allowed(template, row.asset_bytes, row.ceiling, roots) {
             list.push(mut row.published, clone(template))
         } else {
             list.push(mut removed, clone(template))

@@ -113,10 +113,11 @@ pub fn check_management_reply_shapes() -> std::io::Result<()> {
         (ENSURE, vec![0x18], true),
         (ENSURE, vec![0x18, 0], false),
         (LIST, vec![0x18], false),
-        // `Full(Pools(n))` is limit 13 with a u32 bound; no later kind exists.
+        // `Full(Pools(n))` is limit 13 with a u32 bound. AssetBytes is a u64.
         (ENSURE, full(13, u64::from(u32::MAX)), true),
         (ENSURE, full(13, 1 << 32), false),
-        (ENSURE, full(14, 0), false),
+        (ENSURE, full(14, u64::MAX), true),
+        (ENSURE, full(15, 0), false),
         (UPGRADE, full(12, 0), true),
         (UPGRADE, full(12, 0)[..9].to_vec(), false),
         // G-124 §1.3–§1.5: `ENSURE_FROM` OK appends 101 B CutId; `RESOLVE_CUT` (tag 7)

@@ -92,6 +92,15 @@ fn open_publish_tree(source: String, grants: List[String]) -> Bytes {
 // A publish of `source` as the Hub's runner relays it, naming `held` as the templates the
 // Hub's registered children hold.
 fn open_publish_held(source: String, grants: List[String], held: List[Bytes]) -> Bytes {
+    open_release_request(source, grants, held, b"")
+}
+
+fn open_release_request(
+    source: String,
+    grants: List[String],
+    held: List[Bytes],
+    handle: Bytes,
+) -> Bytes {
     let mut tree: Bytes = list.new()
     frame_field(mut tree, ".")
     list.put_word_le(mut tree, list.len(grants))
@@ -105,7 +114,8 @@ fn open_publish_held(source: String, grants: List[String], held: List[Bytes]) ->
     frame_field(mut tree, "pkg_v1.Lock(packages: [])\n")
     let mut request: Bytes = list.new()
     list.push(mut request, 5u8)
-    list.put_word_le(mut request, list.len(tree))
+    list.put_word_le(mut request, 8u64 + list.len(handle) + list.len(tree))
+    put_place_bytes(mut request, handle)
     list.append(mut request, tree)
     let mut relayed = place_request(take request, list.new())
     list.put_word_le(mut relayed, list.len(held))
@@ -121,6 +131,10 @@ fn open_upgrade_request(key: String, recipe: u8, all: u8) -> Bytes {
 }
 
 fn open_upgrade_held(key: String, recipe: u8, all: u8, previous: Bytes) -> Bytes {
+    open_upgrade_selector(key, bytes_of(32u64, recipe), all, previous)
+}
+
+fn open_upgrade_selector(key: String, selector: Bytes, all: u8, previous: Bytes) -> Bytes {
     let mut body: Bytes = list.new()
     list.push(mut body, 6u8)
     frame_field(mut body, key)
@@ -131,7 +145,7 @@ fn open_upgrade_held(key: String, recipe: u8, all: u8, previous: Bytes) -> Bytes
     list.put_word_le(mut body, 0u64)
     list.put_word_le(mut body, 1u64)
     list.put_word_le(mut body, 32u64)
-    list.append(mut body, bytes_of(32u64, recipe))
+    list.append(mut body, selector)
     list.push(mut body, 0u8)
     put_place_bytes(mut body, previous)
     body
@@ -314,4 +328,229 @@ fn finish_open_publish_with(
 // `row` alone.
 fn finish_pinned(mut r: Rig, recipe: u8, take row: launcher.PinRow) waits {
     finish_open_publish_with(mut r, recipe, 20u64, launcher.no_grants(), [], [take row])
+}
+
+fn law_release_manifest(marker: Bytes) -> Bytes {
+    let mut body: Bytes = [0u8]
+    list.put_word_le(mut body, 1u64)
+    frame_field(mut body, "files")
+    list.put_word_le(mut body, 2u64)
+    for (name, data) in [("files/shared", b"shared"), ("files/version", clone(marker))] {
+        frame_field(mut body, name)
+        list.append(mut body, digest_of(data))
+        list.put_word_le(mut body, list.len(data))
+    }
+    body
+}
+
+fn law_asset_frame(body: Bytes, prefixes: List[String]) -> Bytes {
+    let mut frame: Bytes = [14u8]
+    put_place_bytes(mut frame, body)
+    place_request(take frame, prefixes)
+}
+
+fn stage_class_release(
+    mut r: Rig,
+    hub: launcher.Child,
+    n: u64,
+    marker: Bytes,
+    prior: Option[Bytes],
+) -> Bytes waits {
+    let start = list.len(r.asked)
+    open_place_ask(mut r, hub, n, law_asset_frame(law_release_manifest(marker), []))
+    let mut stage: Option[launcher.Attempt] = None
+    for i in start .. list.len(r.asked) {
+        if let StageAssets(_, attempt, _, _, _, Some(scope)) = r.asked[i] {
+            if let Some(first) = prior {
+                expect(
+                    list.contains(scope.generations, hash_of(first)),
+                    "first generation unavailable for reuse",
+                )
+            } else {
+                expect(
+                    list.len(scope.generations) == 0u64,
+                    "another class leaked into reuse authority",
+                )
+            }
+            stage = Some(attempt)
+        }
+    }
+    let a = option.unwrap(stage)
+    let mut needs: List[Bytes] = list.new()
+    let mut bodies: List[Bytes] = list.new()
+    if option.is_none(prior) {
+        list.push(mut bodies, b"shared")
+    }
+    list.push(mut bodies, clone(marker))
+    for data in bodies {
+        list.push(mut needs, digest_of(data))
+    }
+    feed(mut r, [AssetsNeed(a, clone(needs), true)])
+    let answer = option.unwrap(open_place_answer(r, hub, n))
+    expect(list.len(answer) == 17u64 && answer[0] == 0u8, "begin did not return an upload")
+    let handle = clone(list.slice(answer, 1, 17))
+    let mut page: Bytes = [1u8]
+    list.append(mut page, handle)
+    list.put_word_le(mut page, 0u64)
+    open_place_ask(mut r, hub, n + 1u64, law_asset_frame(page, []))
+    let mut expected: Bytes = [0u8, 0u8]
+    for digest in needs {
+        list.append(mut expected, digest)
+    }
+    expect(open_place_answer(r, hub, n + 1u64) == Some(expected), "wrong class-local Need page")
+    for i in 0 .. list.len(bodies) {
+        let mut part: Bytes = [2u8]
+        list.append(mut part, handle)
+        list.append(mut part, needs[i])
+        list.put_word_le(mut part, 0u64)
+        list.append(mut part, bodies[i])
+        open_place_ask(mut r, hub, n + 2u64 + i, law_asset_frame(part, []))
+        expect(
+            option.is_none(open_place_answer(r, hub, n + 2u64 + i)),
+            "put acknowledged before verification",
+        )
+        feed(mut r, [AssetsAccepted(a)])
+        expect(answered_tag(r, hub, n + 2u64 + i, 0u8), "missing verified chunk acknowledgement")
+        let retry = n + 100u64 + i
+        let sent = list.len(r.asked)
+        open_place_ask(mut r, hub, retry, law_asset_frame(part, []))
+        expect(
+            answered_tag(r, hub, retry, PLACE_OK) && list.len(r.asked) == sent + 1u64,
+            "a lost put reply transferred the chunk twice",
+        )
+        part[list.len(part) - 1u64] = 0xffu8
+        open_place_ask(mut r, hub, retry + 100u64, law_asset_frame(part, []))
+        expect(
+            open_place_answer(r, hub, retry + 100u64)
+                == Some(publish_text(9u8, "conflicting asset chunk retry"))
+                && list.len(r.asked) == sent + 2u64,
+            "a conflicting put replay changed staged bytes",
+        )
+    }
+    let mut finish: Bytes = [3u8]
+    list.append(mut finish, handle)
+    open_place_ask(mut r, hub, n + 4u64, law_asset_frame(finish, []))
+    feed(mut r, [AssetsStaged(a, digest_of(marker))])
+    expect(open_place_answer(r, hub, n + 4u64) == Some(clone(answer)), "finish lost its lease")
+    let sent = list.len(r.asked)
+    open_place_ask(mut r, hub, n + 300u64, law_asset_frame(finish, []))
+    expect(
+        open_place_answer(r, hub, n + 300u64) == Some(answer) && list.len(r.asked) == sent + 1u64,
+        "a lost finish reply materialized the generation again",
+    )
+    handle
+}
+
+@test
+fn same_backend_publishes_two_class_owned_release_trees(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4u64)
+    let hub = open_publish_hub(mut r, 2u32)
+    answer_opened(mut r, "hub", 1u64)
+    let mut line = open_class(2u32)
+    let dir = bound(Dir, 0u32, "files", [result.unwrap(string.from_utf8(b"\x00ro:files"))], None)
+    line.ceiling = ceiling_of([clone(dir)])
+    let manifest = law_release_manifest(b"old")
+    open_place_ask(mut r, hub, 1u64, law_asset_frame(manifest, []))
+    expect(
+        open_place_answer(r, hub, 1u64) == Some(publish_full(14u8, 0u64)),
+        "zero ceiling accepted staging",
+    )
+    line.asset_bytes = 8u64
+    must(class_approve(mut r.h, repos(), approved_line(line)), "approve byte bound")
+    open_place_ask(mut r, hub, 2u64, law_asset_frame(manifest, []))
+    expect(
+        open_place_answer(r, hub, 2u64) == Some(publish_full(14u8, 8u64)),
+        "logical bytes exceeded ceiling",
+    )
+    line.asset_bytes = 9u64
+    must(class_approve(mut r.h, repos(), approved_line(line)), "allow two paths")
+    let old = stage_class_release(mut r, hub, 10u64, b"old", None)
+    live_open_hub(mut r, "peer")
+    let peer_class = ClassId(hub: "peer", param: "repos")
+    must(class_approve(mut r.h, peer_class, approved_line(line)), "approve peer")
+    op_wake(mut r, "peer")
+    let peer = last(r, "peer")
+    answer_opened(mut r, "peer", 1u64)
+    let mut copied: Bytes = [1u8]
+    list.append(mut copied, old)
+    list.put_word_le(mut copied, 0u64)
+    let before_peer = catalog_version(r)
+    let calls = list.len(r.asked)
+    open_place_ask(mut r, peer, 6u64, law_asset_frame(copied, []))
+    expect(
+        answered_tag(r, peer, 6u64, PLACE_DENIED)
+            && catalog_version(r) == before_peer
+            && list.len(r.asked) == calls + 1u64,
+        "another serving Hub used a copied upload",
+    )
+    open_place_ask(mut r, hub, 15u64, open_release_request("same", [], [], old))
+    finish_open_publish_with(mut r, 33u8, 20u64, launcher.no_grants(), [clone(dir)], [])
+    let before = admits(r)
+    let newer = stage_class_release(mut r, hub, 20u64, b"new", Some(digest_of(b"old")))
+    must(set_quota(mut r.h, "t", workload_quota(10, 4, Some(57u64), None), r.now), "tenant ceiling")
+    open_place_ask(mut r, hub, 27u64, open_release_request("same", [], [], newer))
+    expect(
+        open_place_answer(r, hub, 27u64) == Some(publish_full(9u8, 57u64)),
+        "cached backend let the logical file bytes exceed the tenant ceiling",
+    )
+    let quota = workload_quota(
+        10,
+        4,
+        Some(58u64),
+        Some(DeployRate(calls: 1u64, window_ms: 1000u64)),
+    )
+    must(set_quota(mut r.h, "t", quota, r.now), "admit one more selection")
+    open_place_ask(mut r, hub, 25u64, open_release_request("same", [], [], newer))
+    open_place_ask(mut r, hub, 26u64, open_publish_request("same"))
+    expect(
+        open_place_answer(r, hub, 26u64) == Some(publish_full(12u8, 0u64)),
+        "a new selection from a cached backend bypassed the deploy rate",
+    )
+    let one = option.unwrap(open_place_answer(r, hub, 15u64))
+    let two = option.unwrap(open_place_answer(r, hub, 25u64))
+    expect(
+        one[0] == 0u8 && two[0] == 0u8 && one != two && admits(r) == before,
+        "an asset-only change lost its selector or recompiled the backend",
+    )
+    let saved = option.unwrap(must(class_catalog_row(r.h, repos()), "read held templates"))
+    expect(
+        list.len(saved.published) == 2
+            && saved.published[0].recipe == saved.published[1].recipe
+            && saved.published[0].generation != saved.published[1].generation,
+        "release selection was not retained",
+    )
+    at_wall(mut r, r.now.wall_ms + r.h.policy.admission_ms + 1u64)
+    expect(
+        catalog_roots_hold(r, digest_of(b"old")) && catalog_roots_hold(r, digest_of(b"new")),
+        "held releases lost a generation after upload expiry",
+    )
+    {
+        let reader = result.unwrap(store.reader(r.h.db))
+        let usage = option
+            .unwrap(result.unwrap(store.get(reader, store.snapshot(r.h.db), r.h.t.usage, "t")))
+        expect(usage.template_bytes == 58u64, "both logical path sets must be charged")
+    }
+    open_place_ask(mut r, hub, 30u64, law_asset_frame(manifest, []))
+    let pending = r.h.asset_uploads[0].attempt
+    line.asset_bytes = 8u64
+    must(class_approve(mut r.h, repos(), approved_line(line)), "narrow the class while staging")
+    let before_narrow = catalog_version(r)
+    feed(mut r, [AssetsNeed(pending, [digest_of(b"shared")], true)])
+    expect(
+        open_place_answer(r, hub, 30u64) == Some(place_tag(PLACE_DENIED))
+            && catalog_version(r) == before_narrow,
+        "a stale Need disclosed retained bytes after narrowing",
+    )
+    expect(
+        !catalog_roots_hold(r, digest_of(b"old")) && !catalog_roots_hold(r, digest_of(b"new")),
+        "dropping both last holders kept unselected generations",
+    )
+    let reader = result.unwrap(store.reader(r.h.db))
+    let usage = option
+        .unwrap(result.unwrap(store.get(reader, store.snapshot(r.h.db), r.h.t.usage, "t")))
+    expect(usage.template_bytes == 0u64, "dropping the last holders did not refund logical bytes")
+    Ok(())
 }

@@ -19,7 +19,7 @@
 //! no kept generation or pending staging names. It deletes beneath the open `generations/`
 //! and `blobs/` directories without following a link, and an entry of any kind under a
 //! digest's name goes like a generation or blob would.
-use super::session::{Attempt, Event, Group, ManifestFile};
+use super::session::{Attempt, ClassAssetReuse, Event, ManifestFile};
 use hirsel_core_ids::hex;
 use hirsel_durable_publish::durable_publish;
 use sha2::{Digest, Sha256};
@@ -65,6 +65,7 @@ struct PendingStage {
     roots: Vec<String>,
     files: Vec<(String, [u8; 32], u64)>,
     missing: Vec<MissingBlob>,
+    acknowledge_data: bool,
     at: usize,
     active: Option<ActiveWrite>,
 }
@@ -111,14 +112,13 @@ impl AssetStager {
 
     pub fn start(
         &mut self,
-        _group: Group,
         attempt: Attempt,
         roots: Vec<String>,
         files: Vec<ManifestFile>,
-        _deadline_ms: u64,
+        reuse: Option<ClassAssetReuse>,
     ) -> Vec<Event> {
         self.cancel(attempt);
-        match self.start_inner(attempt, roots, files) {
+        match self.start_inner(attempt, roots, files, reuse) {
             Ok(events) => events,
             Err(why) => vec![Event::AssetsFailed(attempt, why)],
         }
@@ -129,7 +129,15 @@ impl AssetStager {
         attempt: Attempt,
         roots: Vec<String>,
         files: Vec<ManifestFile>,
+        reuse: Option<ClassAssetReuse>,
     ) -> Result<Vec<Event>, String> {
+        let limit = reuse.as_ref().map_or(MAX_ASSET_BYTES, |scope| {
+            scope.byte_limit.min(MAX_ASSET_BYTES)
+        });
+        if limit == 0 {
+            return Err("class asset staging is disabled".into());
+        }
+        let acknowledge_data = reuse.is_some();
         validate_roots(&roots)?;
         if files.len() > MAX_ASSET_FILES {
             return Err(format!(
@@ -137,11 +145,29 @@ impl AssetStager {
                 files.len()
             ));
         }
+        let visible = reuse
+            .map(|scope| {
+                let requested: BTreeSet<&[u8]> =
+                    files.iter().map(|file| file.digest.as_slice()).collect();
+                let mut retained = BTreeSet::new();
+                for digest in scope.generations {
+                    let path = self.generations_dir.join(hex::encode(&digest));
+                    let blobs = generation::blobs_of(&path, &digest)
+                        .ok_or("held generation unavailable")?;
+                    retained.extend(
+                        blobs
+                            .into_iter()
+                            .filter(|blob| requested.contains(blob.as_slice())),
+                    );
+                }
+                Ok::<_, String>(retained)
+            })
+            .transpose()?;
         let mut parsed_files = Vec::with_capacity(files.len());
         let mut seen_paths = BTreeSet::new();
         let mut total_bytes: u64 = 0;
         let mut missing = Vec::new();
-        let mut missing_digests = BTreeSet::new();
+        let mut lengths = std::collections::BTreeMap::new();
 
         fs::create_dir_all(&self.blobs_dir).map_err(|e| format!("create asset blob cache: {e}"))?;
 
@@ -170,16 +196,23 @@ impl AssetStager {
                 return Err(format!("empty asset file `{}` has invalid digest", f.path));
             }
             let amount = u128::from(total_bytes) + u128::from(f.len);
-            if amount > u128::from(MAX_ASSET_BYTES) {
+            if amount > u128::from(limit) {
                 return Err(format!(
-                    "asset bundle exceeds maximum size ({MAX_ASSET_BYTES} bytes), requested {amount} bytes"
+                    "asset bundle exceeds maximum size ({limit} bytes), requested {amount} bytes"
                 ));
             }
             total_bytes = amount as u64;
             seen_paths.insert(f.path.as_str());
+            let previous = lengths.insert(digest, f.len);
+            if previous.is_some_and(|len| len != f.len) {
+                return Err("a blob digest has conflicting lengths".into());
+            }
             if f.len > 0
-                && missing_digests.insert(digest)
-                && !cached_blob_intact(&self.blob_path(&digest), &digest, f.len)
+                && previous.is_none()
+                && (visible
+                    .as_ref()
+                    .is_some_and(|blobs| !blobs.contains(&digest))
+                    || !cached_blob_intact(&self.blob_path(&digest), &digest, f.len))
             {
                 missing.push(MissingBlob {
                     path: f.path.clone(),
@@ -221,6 +254,7 @@ impl AssetStager {
                 roots,
                 files: parsed_files,
                 missing,
+                acknowledge_data,
                 at: 0,
                 active: None,
             },
@@ -233,6 +267,12 @@ impl AssetStager {
         if let Err(why) = res {
             self.cancel(attempt);
             vec![Event::AssetsFailed(attempt, why)]
+        } else if self
+            .pending
+            .get(&attempt)
+            .is_some_and(|p| p.acknowledge_data)
+        {
+            vec![Event::AssetsAccepted(attempt)]
         } else {
             Vec::new()
         }
@@ -479,13 +519,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut stager = AssetStager::new(directory.path());
         let attempt = Attempt { hi: 0, lo: 1 };
-        let group = Group {
-            name: "test".into(),
-            incarnation: 1,
-        };
         let amount = MAX_ASSET_BYTES + 9;
         let events = stager.start(
-            group,
             attempt,
             vec!["web".into()],
             vec![ManifestFile {
@@ -493,7 +528,7 @@ mod tests {
                 digest: vec![1; 32],
                 len: amount,
             }],
-            10_000,
+            None,
         );
         assert_eq!(
             events,
@@ -529,18 +564,8 @@ mod tests {
             digest: digest.to_vec(),
             len: body.len() as u64,
         }];
-        let group = Group {
-            name: "hub".into(),
-            incarnation: 1,
-        };
         let stage = |stager: &mut AssetStager, attempt: Attempt| {
-            stager.start(
-                group.clone(),
-                attempt,
-                vec!["web".into()],
-                files.clone(),
-                10_000,
-            )
+            stager.start(attempt, vec!["web".into()], files.clone(), None)
         };
         let a1 = Attempt { hi: 0, lo: 1 };
         assert_eq!(
@@ -576,12 +601,8 @@ mod tests {
         let mut stager = AssetStager::new(&state);
         let body = b"<h1>whole</h1>";
         let files = manifest_of(&[("web/index.html", body)]);
-        let group = Group {
-            name: "hub".into(),
-            incarnation: 1,
-        };
         let a1 = Attempt { hi: 0, lo: 1 };
-        stager.start(group.clone(), a1, vec!["web".into()], files.clone(), 10_000);
+        stager.start(a1, vec!["web".into()], files.clone(), None);
         assert!(stager.data(a1, body).is_empty());
         let digest = staged_digest(stager.end(a1), a1);
         let generation = generations_dir(&state).join(hex::encode(&digest));
@@ -596,7 +617,7 @@ mod tests {
             "a half-removed generation was handed out"
         );
         let a2 = Attempt { hi: 0, lo: 2 };
-        let restaged = stager.start(group.clone(), a2, vec!["web".into()], files.clone(), 10_000);
+        let restaged = stager.start(a2, vec!["web".into()], files.clone(), None);
         assert_eq!(restaged, [Event::AssetsStaged(a2, digest.clone())]);
         assert_eq!(
             fs::read(tree_of(&state, &digest).join("web/index.html")).unwrap(),
@@ -613,7 +634,7 @@ mod tests {
             "a linked generation was handed out"
         );
         let a3 = Attempt { hi: 0, lo: 3 };
-        let restaged = stager.start(group, a3, vec!["web".into()], files, 10_000);
+        let restaged = stager.start(a3, vec!["web".into()], files, None);
         assert_eq!(restaged, [Event::AssetsStaged(a3, digest.clone())]);
         assert!(
             !fs::symlink_metadata(&generation)
@@ -672,18 +693,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("state");
         let mut stager = AssetStager::new(&state);
-        let group = Group {
-            name: "hub".into(),
-            incarnation: 1,
-        };
         let stage = |stager: &mut AssetStager, attempt: Attempt, files: &[(&str, &[u8])]| {
-            let events = stager.start(
-                group.clone(),
-                attempt,
-                vec!["web".into()],
-                manifest_of(files),
-                10_000,
-            );
+            let events = stager.start(attempt, vec!["web".into()], manifest_of(files), None);
             let [Event::AssetsNeed(_, digests, true)] = events.as_slice() else {
                 return events;
             };
@@ -767,12 +778,8 @@ mod tests {
             },
         ];
 
-        let group = Group {
-            name: "hub".into(),
-            incarnation: 1,
-        };
         let a1 = Attempt { hi: 0, lo: 1 };
-        let events = stager.start(group.clone(), a1, vec!["web".into()], files.clone(), 10_000);
+        let events = stager.start(a1, vec!["web".into()], files.clone(), None);
         assert_eq!(
             events,
             vec![Event::AssetsNeed(a1, vec![h1.to_vec(), h2.to_vec()], true)]
@@ -806,12 +813,12 @@ mod tests {
 
         // Second deploy with same blobs hits cache and completes immediately with 0 AssetsNeed.
         let a2 = Attempt { hi: 0, lo: 2 };
-        let events2 = stager.start(group.clone(), a2, vec!["web".into()], files, 20_000);
+        let events2 = stager.start(a2, vec!["web".into()], files, None);
         assert_eq!(events2, vec![Event::AssetsStaged(a2, digest)]);
 
         // Negative control: path traversal refused.
         let a4 = Attempt { hi: 0, lo: 4 };
-        let events4 = stager.start(group, a4, vec!["../escape".into()], vec![], 40_000);
+        let events4 = stager.start(a4, vec!["../escape".into()], vec![], None);
         assert!(
             matches!(events4.as_slice(), [Event::AssetsFailed(a, _)] if *a == a4),
             "expected traversal refusal, got {events4:?}"

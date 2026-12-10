@@ -94,7 +94,7 @@ exec sleep 30"#;
     let live = ChildState {
         child: serving(1),
         phase: Phase::Started,
-        selection: Some(Selection::new(1, vec![0; 32])),
+        selection: Some(Selection::new(1, vec![0; 32], [0; 32])),
         store_accepted: false,
         answer: None,
     };

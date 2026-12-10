@@ -603,6 +603,7 @@ impl Declaration {
                 room,
                 fork,
                 origin,
+                asset_bytes,
             } = class;
             let name = match &code {
                 h::Code::Pinned(name) | h::Code::Published(name, _) => name,
@@ -647,6 +648,7 @@ impl Declaration {
                 fork,
                 origin: origin
                     .map(|h::ClassOrigin::Suffix(name)| crate::operator::ClassOrigin::Suffix(name)),
+                asset_bytes: asset_bytes.unwrap_or(0),
             });
         }
         let spread = deploy.spread.map(|h::Spread::Regions(regions)| regions);

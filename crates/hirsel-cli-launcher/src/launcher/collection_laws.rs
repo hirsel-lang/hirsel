@@ -513,6 +513,7 @@ fn stage_assets<I: Images>(rig: &mut Rig<I>, n: u64, files: &[(&str, &[u8])]) ->
         roots,
         manifest,
         10_000,
+        None,
     ));
     let mut bytes = Vec::new();
     for event in needed {
@@ -532,6 +533,63 @@ fn stage_assets<I: Images>(rig: &mut Rig<I>, n: u64, files: &[(&str, &[u8])]) ->
         [Event::AssetsStaged(a, generation)] if *a == staging => generation.clone(),
         other => panic!("expected AssetsStaged, got {other:?}"),
     }
+}
+
+#[test]
+fn class_staging_discloses_only_retained_bytes_and_charges_every_path() {
+    use super::session::ClassAssetReuse;
+    use sha2::Digest as _;
+    let mut rig = rig(&[""]);
+    rig.bind();
+    let bytes = b"lookup table";
+    let digest = sha2::Sha256::digest(bytes).to_vec();
+    let files = vec![ManifestFile {
+        path: "web/table.bin".into(),
+        digest: digest.clone(),
+        len: bytes.len() as u64,
+    }];
+    let ask = |rig: &mut Rig<_>, n, bound, held: Vec<[u8; 32]>, files: Vec<ManifestFile>| {
+        rig.ask(Request::StageAssets(
+            group(),
+            attempt(n),
+            vec!["web".into()],
+            files,
+            10_000,
+            Some(ClassAssetReuse {
+                byte_limit: bound,
+                generations: held,
+            }),
+        ))
+    };
+    let need = |n| vec![Event::AssetsNeed(attempt(n), vec![digest.clone()], true)];
+    let cap = bytes.len() as u64;
+    assert_eq!(ask(&mut rig, 1, cap, vec![], files.clone()), need(1));
+    rig.ask(Request::StageAssetsData(attempt(1), bytes.to_vec()));
+    let [Event::AssetsStaged(_, generation)] = &rig.ask(Request::StageAssetsEnd(attempt(1)))[..]
+    else {
+        panic!("no generation after verified upload")
+    };
+    let held = vec![generation.as_slice().try_into().unwrap()];
+    assert_eq!(ask(&mut rig, 2, cap, vec![], files.clone()), need(2));
+    assert!(
+        matches!(rig.ask(Request::StageAssetsData(attempt(2), vec![0; bytes.len()])).as_slice(),
+        [Event::AssetsFailed(a, why)] if *a == attempt(2) && why.contains("SHA-256"))
+    );
+    assert_eq!(
+        ask(&mut rig, 3, cap, held.clone(), files.clone()),
+        vec![Event::AssetsStaged(attempt(3), generation.clone())]
+    );
+    let mut repeated = files.clone();
+    repeated.push(ManifestFile {
+        path: "web/table2.bin".into(),
+        ..files[0].clone()
+    });
+    assert!(
+        matches!(ask(&mut rig, 4, cap, held.clone(), repeated).as_slice(),
+        [Event::AssetsFailed(a, why)] if *a == attempt(4) && why.contains("maximum size"))
+    );
+    assert!(matches!(ask(&mut rig, 5, 0, held, vec![]).as_slice(),
+        [Event::AssetsFailed(a, why)] if *a == attempt(5) && why == "class asset staging is disabled"));
 }
 
 /// Every entry beneath `dir`, relative to it.
@@ -667,6 +725,21 @@ fn a_dedicated_child_reads_its_tree_and_keeps_its_generation_while_held() {
         "a collection kept an ended child's generation: {collected:?}, linked {:?}",
         rig.launcher.supervisor.linked_generations()
     );
+    let next = stage_assets(&mut rig, 2, &[("web/page.txt", b"changed")]);
+    let Request::Start(mut replacement) = launch(0, Mode::Serving(4, serve(0, None))) else {
+        unreachable!("launch builds a Start")
+    };
+    fs::remove_file(&read).unwrap();
+    replacement.generation = next.try_into().unwrap();
+    rig.ask(Request::Start(replacement));
+    let end = Instant::now() + Duration::from_secs(10);
+    while fs::read(&read).map_or(true, |bytes| bytes.is_empty()) {
+        assert!(Instant::now() < end, "replacement never read its tree");
+        rig.launcher.turn(Duration::from_millis(20)).unwrap();
+    }
+    assert_eq!(fs::read(&read).unwrap(), b"changed");
+    rig.ask(Request::Kill(serving(4)));
+    rig.until(|events| ended(events, &serving(4)));
 }
 
 /// A preparing child binds the program's grants but serves nothing: a Prepare naming a staged
@@ -719,5 +792,68 @@ fn a_start_waiting_on_its_journal_decision_keeps_its_generation() {
     assert!(
         !held.exists(),
         "a collection kept the generation of a start the journal released"
+    );
+}
+
+#[test]
+fn fifty_class_releases_transfer_each_retained_blob_once() {
+    use super::session::ClassAssetReuse;
+    use sha2::{Digest, Sha256};
+    let mut rig = rig(&[""]);
+    rig.bind();
+    let common = [
+        ("web/app.js", b"script".as_slice()),
+        ("web/base.css", b"styles"),
+        ("web/lib.wasm", b"wasm"),
+    ];
+    let mut held = Vec::new();
+    let mut sent = 0;
+    for n in 0u8..50 {
+        let marker = [n];
+        let mut rows = common.to_vec();
+        rows.push(("web/marker", &marker));
+        let manifest = rows
+            .iter()
+            .map(|(path, body)| ManifestFile {
+                path: (*path).into(),
+                digest: Sha256::digest(body).to_vec(),
+                len: body.len() as u64,
+            })
+            .collect();
+        let a = attempt(u64::from(n) + 10);
+        let stage = rig.ask(Request::StageAssets(
+            group(),
+            a,
+            vec!["web".into()],
+            manifest,
+            10_000,
+            Some(ClassAssetReuse {
+                byte_limit: 64,
+                generations: held.clone(),
+            }),
+        ));
+        let [Event::AssetsNeed(_, digests, true)] = stage.as_slice() else {
+            panic!("unexpected Need: {stage:?}")
+        };
+        for digest in digests {
+            let (_, blob) = rows
+                .iter()
+                .find(|(_, b)| Sha256::digest(b).as_slice() == digest.as_slice())
+                .unwrap();
+            let reply = rig.ask(Request::StageAssetsData(a, blob.to_vec()));
+            assert_eq!(reply, [Event::AssetsAccepted(a)]);
+            sent += blob.len();
+        }
+        let finish = rig.ask(Request::StageAssetsEnd(a));
+        let [Event::AssetsStaged(_, raw)] = finish.as_slice() else {
+            panic!("unexpected finish: {finish:?}")
+        };
+        let generation: [u8; 32] = raw.as_slice().try_into().unwrap();
+        assert!(!held.contains(&generation));
+        held.push(generation);
+    }
+    assert_eq!(
+        sent,
+        50 + common.iter().map(|(_, blob)| blob.len()).sum::<usize>()
     );
 }

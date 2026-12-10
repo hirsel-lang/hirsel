@@ -41,6 +41,7 @@ const REMOVE: u8 = 2;
 const LIST: u8 = 3;
 const SEED: u8 = 4;
 const PUBLISH: u8 = 5;
+const STAGE_ASSETS: u8 = 14;
 const UPGRADE: u8 = 6;
 const RESOLVE_CUT: u8 = 7;
 const ENSURE_FROM: u8 = 8;
@@ -241,10 +242,10 @@ fn valid_management_reply(request: Option<u8>, tag: u8, reply: &[u8]) -> bool {
     }
 }
 
-/// A `Full` payload: a `places.Limit` kind, `Class` 0 through `Pools` 13, then its bound,
+/// A `Full` payload: a `places.Limit` kind, `Class` 0 through `AssetBytes` 14, then its bound,
 /// which fits a u32 for `Class`, `KeyBytes`, `SeedBytes`, `Templates` and `Pools`.
 fn valid_full(body: &[u8]) -> bool {
-    let [kind @ 0..=13, bound @ ..] = body else {
+    let [kind @ 0..=14, bound @ ..] = body else {
         return false;
     };
     let Ok(word) = <[u8; 8]>::try_from(bound) else {
@@ -328,7 +329,9 @@ impl Designation {
         let keyed = |key: &[u8]| self.prefixes.iter().all(|p| key.starts_with(p));
         match self.partition {
             Partition::Contradicted => return false,
-            Partition::Label(_) if request.first() == Some(&PUBLISH) => return false,
+            Partition::Label(_) if matches!(request.first(), Some(&PUBLISH | &STAGE_ASSETS)) => {
+                return false;
+            }
             _ => {}
         }
         match request {

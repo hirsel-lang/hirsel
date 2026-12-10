@@ -269,10 +269,12 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
 
     let old = stage_assets(&mut rig, 11, &[("web/release", b"old")]);
     let new = stage_assets(&mut rig, 12, &[("web/release", b"new")]);
+    let old = old.try_into().unwrap();
+    let new = new.try_into().unwrap();
     let Request::Start(mut head) = launch(0, Mode::Serving(3, serve(0, None))) else {
         unreachable!()
     };
-    head.generation = old.as_slice().try_into().unwrap();
+    head.generation = old;
     rig.ask(Request::Start(head));
     rig.until(|events| {
         events
@@ -283,11 +285,8 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
         !work.join("ran-0").exists(),
         "a packed Place ran as a process"
     );
-    let stage = |image: u8| HostCommand::Stage {
-        generation: (if image == 2 { &new } else { &old })
-            .as_slice()
-            .try_into()
-            .unwrap(),
+    let stage = |image: u8, generation| HostCommand::Stage {
+        generation,
         revision: vec![7],
         digest: vec![image; 32],
         target: "t".into(),
@@ -303,7 +302,15 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
         })
     };
     let refusal = |events: &[Event]| refused(events.to_vec()).is_some();
-    rig.ask(Request::Command(packed.clone(), stage(0)));
+    let missing = stage(2, [0x99; 32]);
+    let answer = rig.ask(Request::Command(packed.clone(), missing));
+    let missing_name = hex::encode(&[0x99; 32]);
+    assert!(
+        matches!(answer.as_slice(), [Event::Placed(c, HostReply::Refused(why))]
+        if c == &packed && why.contains(&missing_name) && why.contains("not staged"))
+    );
+    assert!(!work.join("relayed").exists());
+    rig.ask(Request::Command(packed.clone(), stage(0, old)));
     let end = Instant::now() + Duration::from_secs(10);
     while !work.join("relayed").exists() {
         assert!(
@@ -313,14 +320,14 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
         rig.launcher.turn(Duration::from_millis(20)).unwrap();
     }
     let mut relayed = Vec::new();
-    write_frame(&mut relayed, &stage(0)).unwrap();
+    write_frame(&mut relayed, &stage(0, old)).unwrap();
     assert_eq!(fs::read(work.join("relayed")).unwrap(), relayed);
     rig.until(|events| {
         events
             .iter()
             .any(|e| matches!(e, Event::Placed(c, HostReply::InstallRefused(_)) if c == &packed))
     });
-    let mut events = rig.ask(Request::Command(packed.clone(), stage(0)));
+    let mut events = rig.ask(Request::Command(packed.clone(), stage(0, old)));
     if !refusal(&events) {
         events.extend(rig.until(refusal));
     }
@@ -330,7 +337,7 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
         refused(rig.until(refusal)).as_deref(),
         Some("no replacement is staged")
     );
-    let mut events = rig.ask(Request::Command(packed.clone(), stage(1)));
+    let mut events = rig.ask(Request::Command(packed.clone(), stage(1, old)));
     events.extend(rig.until(|seen| refusal(&events) || refusal(seen)));
     assert_eq!(
         refused(events).as_deref(),
@@ -346,7 +353,7 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
                 .any(|e| matches!(e, Event::Placed(c, HostReply::Opened(_)) if c == &packed))
         })
     };
-    let mut events = rig.ask(Request::Command(packed.clone(), stage(2)));
+    let mut events = rig.ask(Request::Command(packed.clone(), stage(2, new)));
     let seen = events.clone();
     events.extend(rig.until(|more| reopened(&[seen.as_slice(), more].concat())));
     assert_eq!(

@@ -59,8 +59,9 @@ impl ChildSupervisor {
             Mode::StoreControl(_, selected) => Some(selected.activation),
             _ => None,
         };
-        let selection = activation
-            .map(|a| crate::launcher::session::Selection::new(a, launch.assembly.clone()));
+        let selection = activation.map(|a| {
+            crate::launcher::session::Selection::new(a, launch.assembly.clone(), launch.generation)
+        });
         self.control
             .record(control::Change::Reserved(&child, selection));
         let signal = pending_signal.map_or(control::Signal::None, control::Signal::requested);

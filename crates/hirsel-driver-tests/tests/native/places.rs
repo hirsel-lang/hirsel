@@ -17,6 +17,15 @@ use std::process::Command;
 /// oracle: CAP-7 and launch.md "Open classes", by hand.
 #[test]
 fn narrowing_denies_before_the_service() {
+    check_narrowing(Backend::Cranelift);
+}
+
+#[test]
+fn narrowing_denies_before_the_service_llvm() {
+    check_narrowing(Backend::Llvm);
+}
+
+fn check_narrowing(backend: Backend) {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
@@ -45,8 +54,21 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         Ok(children) if list.len(children) == 1 => {},
         _ => return Error(Exit(status: 15)),
     }
-    let tree = places.Tree(package: ".", grants: list.new(), files: list.new())
-    let Ok(a) = places.publish(hub, tree) else {
+    let tree = places.Tree(package: ".", grants: list.new(), files: list.new(), assets: None)
+    let digest: Inline[u8, 32] = [9u8; 32]
+    let manifest = places.AssetManifest(roots: ["web"], files: [
+        places.AssetFile(path: "web/file", digest: digest, len: 3u64),
+    ])
+    let Error(Denied(..)) = places.begin_assets(places.in_pool(hub, "p"), manifest) else {
+        return Error(Exit(status: 41))
+    }
+    let Ok(upload) = places.begin_assets(hub, manifest) else { return Error(Exit(status: 42)) }
+    let Ok(page) = places.need(hub, upload, 0) else { return Error(Exit(status: 43)) }
+    if page.digests != [digest] || option.is_some(page.next) { return Error(Exit(status: 44)) }
+    let Ok(()) = places.put(hub, upload, digest, 0, b"abc") else { return Error(Exit(status: 45)) }
+    let Ok(assets) = places.finish_assets(hub, upload) else { return Error(Exit(status: 46)) }
+    let release = places.Tree(package: ".", grants: list.new(), files: list.new(), assets: Some(assets))
+    let Ok(a) = places.publish(hub, release) else {
         return Error(Exit(status: 16))
     }
     let Ok(b) = places.publish(hub, tree) else {
@@ -199,7 +221,7 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
         product.incomplete
     );
     let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let mut options = native_options(Backend::Cranelift, dir.path());
+    let mut options = native_options(backend, dir.path());
     options.grant_mask = 1 << grant_kind("Places").unwrap();
     let built = product.build(&entry, &options).unwrap();
 
@@ -265,6 +287,15 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
                     field(&mut reply, b"p1");
                     field(&mut reply, b"/place/p1/hirsel");
                 }
+                14 => match frame[9] {
+                    0 | 3 => reply.extend_from_slice(&[7; 16]),
+                    1 => {
+                        reply.push(0);
+                        reply.extend_from_slice(&[9; 32]);
+                    }
+                    2 => {}
+                    subtag => panic!("unexpected staging subtag {subtag}"),
+                },
                 // Two templates, then a red gate.
                 5 => {
                     publishes += 1;
@@ -354,11 +385,41 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     listing.extend_from_slice(&suffix(Some(b"a/"), None));
     let mut publish = vec![5];
     let mut tree = Vec::new();
+    field(&mut tree, b"");
     field(&mut tree, b".");
     tree.extend_from_slice(&0u64.to_le_bytes());
     tree.extend_from_slice(&0u64.to_le_bytes());
     field(&mut publish, &tree);
     publish.extend_from_slice(&suffix(None, None));
+    let stage = |body: &[u8]| {
+        let mut frame = vec![14];
+        field(&mut frame, body);
+        frame.extend_from_slice(&suffix(None, None));
+        frame
+    };
+    let mut manifest = vec![0];
+    manifest.extend_from_slice(&1u64.to_le_bytes());
+    field(&mut manifest, b"web");
+    manifest.extend_from_slice(&1u64.to_le_bytes());
+    field(&mut manifest, b"web/file");
+    manifest.extend_from_slice(&[9; 32]);
+    manifest.extend_from_slice(&3u64.to_le_bytes());
+    let mut need = vec![1];
+    need.extend_from_slice(&[7; 16]);
+    need.extend_from_slice(&0u64.to_le_bytes());
+    let mut put = vec![2];
+    put.extend_from_slice(&[7; 16]);
+    put.extend_from_slice(&[9; 32]);
+    put.extend_from_slice(&0u64.to_le_bytes());
+    put.extend_from_slice(b"abc");
+    let mut finish = vec![3];
+    finish.extend_from_slice(&[7; 16]);
+    let mut release = vec![5];
+    let mut selected = Vec::new();
+    field(&mut selected, &[7; 16]);
+    selected.extend_from_slice(&tree[8..]);
+    field(&mut release, &selected);
+    release.extend_from_slice(&suffix(None, None));
     let mut upgrade = vec![6];
     field(&mut upgrade, b"a/x");
     field(&mut upgrade, b"p1");
@@ -390,7 +451,11 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
     let mut expected = vec![
         ensure,
         listing,
-        publish.clone(),
+        stage(&manifest),
+        stage(&need),
+        stage(&put),
+        stage(&finish),
+        release,
         publish.clone(),
         publish,
         upgrade,

@@ -668,8 +668,8 @@ impl<I: Images> Launcher<I> {
                 self.session.extend(failed);
             }
             Request::EdgeRoutes(table) => self.supervisor.set_edge_routes(table),
-            Request::StageAssets(group, attempt, roots, files, deadline_ms) => {
-                let events = self.assets.start(group, attempt, roots, files, deadline_ms);
+            Request::StageAssets(_, attempt, roots, files, _, reuse) => {
+                let events = self.assets.start(attempt, roots, files, reuse);
                 self.session.extend(events);
             }
             Request::StageAssetsData(attempt, bytes) => {

@@ -300,6 +300,13 @@ pub struct Origin {
 pub(crate) const EDGE_ROUTES_MAX: usize = 262_144;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassAssetReuse {
+    pub byte_limit: u64,
+    /// Generations the authorizing Catalog retains for this class.
+    pub generations: Vec<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestFile {
     pub path: String,
     pub digest: Vec<u8>,
@@ -373,7 +380,14 @@ pub enum Request {
     SuspendServing(Child),
     RestoreOperation(u64, Vec<u8>),
     EraseSeat(u64, u64, Seat, Vec<u8>),
-    StageAssets(Group, Attempt, Vec<String>, Vec<ManifestFile>, u64),
+    StageAssets(
+        Group,
+        Attempt,
+        Vec<String>,
+        Vec<ManifestFile>,
+        u64,
+        Option<ClassAssetReuse>,
+    ),
     StageAssetsData(Attempt, Vec<u8>),
     StageAssetsEnd(Attempt),
     StartCapture(Launch, Attempt, Vec<u8>),
@@ -419,6 +433,7 @@ impl Finding {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
+    pub generation: [u8; 32],
     pub activation: u64,
     pub assembly: Vec<u8>,
 }
@@ -512,6 +527,7 @@ pub enum Event {
     /// The child cancelled the numbered call it sent as `PlacesAsked` request `n`.
     PlacesCancelled(Child, u64),
     TelemetryTailed(u64, TailOutcome),
+    AssetsAccepted(Attempt),
     /// Fork transfer T's helper ends went to the journal helper for (attempt, generation,
     /// Place); the launcher holds the worker's ends. The closure names the assembly's code
     /// objects, empty for a found.
@@ -846,7 +862,7 @@ session_wire!(Request, "request tag", w, r;
     26 => SuspendServing(child) { child.put(w); } => Self::SuspendServing(Child::get(r)?),
     27 => RestoreOperation(conn, ask) { w.u64(*conn); w.bytes(ask); } => Self::RestoreOperation(r.u64()?, r.bytes()?),
     28 => EraseSeat(place, generation, seat, claim) { w.u64(*place); w.u64(*generation); seat.put(w); w.bytes(claim); } => Self::EraseSeat(r.u64()?, r.u64()?, Seat::get(r)?, r.bytes()?),
-    29 => StageAssets(g, a, roots, files, deadline_ms) {
+    29 => StageAssets(g, a, roots, files, deadline_ms, reuse) {
         g.put(w);
         a.put(w);
         w.strings(roots);
@@ -855,13 +871,25 @@ session_wire!(Request, "request tag", w, r;
             f.put(w);
         }
         w.u64(*deadline_ms);
+        w.option(reuse, |w, scope| {
+            w.u64(scope.byte_limit);
+            w.len(scope.generations.len());
+            for digest in &scope.generations { w.0.extend_from_slice(digest); }
+        });
     } => {
         let g = Group::get(r)?;
         let a = Attempt::get(r)?;
         let roots = r.strings()?;
         let n = r.count(16)?;
         let files = (0..n).map(|_| ManifestFile::get(r)).collect::<io::Result<_>>()?;
-        Self::StageAssets(g, a, roots, files, r.u64()?)
+        let deadline = r.u64()?;
+        let reuse = r.option(|r| {
+            let byte_limit = r.u64()?;
+            let n = r.count(32)?;
+            let generations = (0..n).map(|_| r.fixed()).collect::<io::Result<_>>()?;
+            Ok(ClassAssetReuse { byte_limit, generations })
+        })?;
+        Self::StageAssets(g, a, roots, files, deadline, reuse)
     },
     30 => StageAssetsData(a, bytes) {
         a.put(w);

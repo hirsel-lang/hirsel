@@ -1,0 +1,565 @@
+// The Catalog owns every upload. The Hub presents an opaque handle on each call.
+// Only the Catalog can name held generations on the launcher session.
+type ClassAssetSelection: codec + send {
+    generation: Inline[u8, 32],
+    bytes: u64,
+    roots: List[String],
+}
+
+type ChunkReceipt {
+    digest: Bytes,
+    offset: u64,
+    hash: Bytes,
+    width: u64,
+}
+
+type AssetStep = Beginning | Ready | Writing(ChunkReceipt) | Finishing | Finished
+
+type ClassAssetUpload {
+    class: ClassId,
+    publisher: launcher.Child,
+    scope: Bytes,
+    incarnation: u64,
+    revision: u64,
+    handle: Bytes,
+    attempt: launcher.Attempt,
+    deadline: u64,
+    selected: ClassAssetSelection,
+    lengths: Map[Bytes, u64],
+    needed: List[Bytes],
+    index: u64,
+    offset: u64,
+    chunks: Map[Bytes, Bytes],
+    step: AssetStep,
+    caller: Option[u64],
+}
+
+fn empty_release_files() -> ClassAssetSelection {
+    ClassAssetSelection(generation: [0u8; 32], bytes: 0u64, roots: list.new())
+}
+
+fn directory_first(path: Bytes) -> View[Bytes] in path noalloc {
+    let mut at = 0u64
+    while at < list.len(path) && path[at] != b'/' {
+        at += 1u64
+    }
+    list.slice(path, 0, at)
+}
+
+fn class_release_roots(roots: List[String], ceiling: List[operator.CeilingBinding]) -> bool {
+    for root in roots {
+        let root_path = string.as_bytes(root)
+        let mut allowed = false
+        for binding in ceiling {
+            if binding.kind != Dir {
+                continue
+            }
+            for value in binding.values {
+                let slot = string.as_bytes(value)
+                let ro = list.len(slot) >= 4u64 && list.slice(slot, 0, 4) == b"\x00ro:"
+                let path = list.slice(
+                    slot,
+                    if ro {
+                        4u64
+                    } else {
+                        0u64
+                    },
+                    list.len(slot),
+                )
+                if ro && path == root_path {
+                    allowed = true
+                } else if directory_first(path) == directory_first(root_path) {
+                    let shared = ro
+                        && list.any(
+                            roots,
+                            fn(other: String) -> bool {
+                                string.as_bytes(other) == path
+                            },
+                        )
+                    if !shared {
+                        return false
+                    }
+                }
+            }
+        }
+        if !allowed {
+            return false
+        }
+    }
+    true
+}
+
+fn release_bindings(roots: List[String], bindings: List[launcher.Binding]) -> bool {
+    for root in roots {
+        let path = string.as_bytes(root)
+        let mut found = false
+        for binding in bindings {
+            if binding.kind == Dir {
+                for text in binding.values {
+                    let slot = string.as_bytes(text)
+                    if list.len(slot) == 4u64 + list.len(path)
+                        && list.slice(slot, 0, 4) == b"\x00ro:"
+                        && list.slice(slot, 4, list.len(slot)) == path {
+                        found = true
+                    }
+                }
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+fn read_class_manifest(
+    body: Bytes,
+    byte_limit: u64,
+    ceiling: List[operator.CeilingBinding],
+) -> Result[(operator.AssetManifest, u64), Bytes] {
+    let bad = "malformed release file manifest"
+    let mut at = 1u64
+    let count = place_word(body, mut at) ?=> |_| publish_text(9u8, bad)
+    if count > (list.len(body) - at) / 9u64 {
+        return Error(publish_text(9u8, bad))
+    }
+    let mut slots = 0u64
+    for binding in ceiling {
+        if binding.kind == Dir {
+            slots += list.len(binding.values)
+        }
+    }
+    if count > slots {
+        return Error(place_denied("unapproved release directory"))
+    }
+    let mut roots: List[String] = list.new()
+    for _ in 0 .. count {
+        let path = publish_field_text(body, mut at) ?=> |_| publish_text(9u8, bad)
+        if list.len(roots) != 0u64 && order.compare(roots[list.len(roots) - 1u64], path) != Less {
+            return Error(publish_text(9u8, "release roots must be sorted and unique"))
+        }
+        list.push(mut roots, string.from(path))
+    }
+    if !class_release_roots(roots, ceiling) {
+        return Error(place_denied("unapproved release directory"))
+    }
+    let files_count = place_word(body, mut at) ?=> |_| publish_text(9u8, bad)
+    if files_count > (list.len(body) - at) / 49u64 || files_count > 65536u64 {
+        return Error(publish_text(9u8, bad))
+    }
+    let mut total = 0u64
+    let mut files: List[operator.AssetFile] = list.with_capacity(files_count)
+    for _ in 0 .. files_count {
+        let path = publish_field_text(body, mut at) ?=> |_| publish_text(9u8, bad)
+        if list.len(body) - at < 40u64 {
+            return Error(publish_text(9u8, bad))
+        }
+        let digest = clone(list.slice(body, at, at + 32u64))
+        at += 32u64
+        let len = place_word(body, mut at) ?=> |_| publish_text(9u8, bad)
+        if len > byte_limit - total {
+            return Error(publish_full(14u8, byte_limit))
+        }
+        total += len
+        list.push(mut files, operator.AssetFile(path: string.from(path), digest: take digest, len))
+    }
+    if at != list.len(body) {
+        return Error(publish_text(9u8, bad))
+    }
+    let manifest = operator.AssetManifest(roots: take roots, files: take files)
+    if let Some(why) = valid_asset_manifest(manifest) {
+        return Error(publish_text(9u8, why))
+    }
+    Ok((take manifest, total))
+}
+
+fn asset_owner_upload(
+    h: Host,
+    class: ClassId,
+    row: ClassRow,
+    child: launcher.Child,
+    scope: Bytes,
+    handle: Bytes,
+) -> Option[u64] {
+    for i in 0 .. list.len(h.asset_uploads) {
+        let u = view h.asset_uploads[i]
+        if u.handle == handle
+            && same_class(u.class, class)
+            && launcher.same_child(u.publisher, child)
+            && u.scope == scope
+            && u.incarnation == row.incarnation
+            && u.revision == row.retirement_revision
+            && u.deadline > h.observed_ms {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn upload_for_attempt(h: Host, a: launcher.Attempt) -> Option[u64] {
+    for i in 0 .. list.len(h.asset_uploads) {
+        if same_attempt(h.asset_uploads[i].attempt, a) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn asset_scope(f: PlaceFrame, field: PlaceField) -> Bytes {
+    let end = match f.ask {
+        AskPublish(_) => f.claims_start - 8u64,
+        _ => f.claims_start,
+    }
+    digest_of(list.slice(f.raw, field.end, end))
+}
+
+fn begin_class_assets(
+    mut h: Host,
+    class: ClassId,
+    row: ClassRow,
+    child: launcher.Child,
+    n: u64,
+    scope: Bytes,
+    body: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[(), Bytes] {
+    if list.len(body) > h.policy.manifest_bytes {
+        return Error(publish_text(9u8, "release file manifest exceeds the host limit"))
+    }
+    if list.len(h.asset_uploads) >= h.policy.place_publish_slots {
+        return Error(place_tag(10u8))
+    }
+    let (manifest, total) = read_class_manifest(body, row.asset_bytes, row.ceiling)?
+    let mut available = h.policy.place_workspace_bytes
+    let mut held: List[Inline[u8, 32]] = list.new()
+    for u in h.asset_uploads {
+        if u.selected.bytes > available {
+            return Error(place_tag(10u8))
+        }
+        available -= u.selected.bytes
+        if same_class(u.class, class)
+            && u.incarnation == row.incarnation
+            && u.revision == row.retirement_revision
+            && u.deadline > h.observed_ms
+            && u.selected.generation != [0u8; 32] {
+            if !list.contains(held, u.selected.generation) {
+                list.push(mut held, u.selected.generation)
+            }
+        }
+    }
+    if total > available {
+        return Error(place_tag(10u8))
+    }
+    for t in row.published {
+        if t.generation != [0u8; 32] && !list.contains(held, t.generation) {
+            list.push(mut held, t.generation)
+        }
+    }
+    let attempt = launcher.Attempt(hi: h.node.incarnation, lo: h.next_publish)
+    let deadline = int.saturating_add(h.observed_ms, h.policy.admission_ms)
+    let mut lengths: Map[Bytes, u64] = map.new()
+    let mut files: List[launcher.ManifestFile] = list.with_capacity(list.len(manifest.files))
+    for f in manifest.files {
+        map.insert(mut lengths, clone(f.digest), f.len)
+        list.push(
+            mut files,
+            launcher.ManifestFile(path: string.from(f.path), digest: clone(f.digest), len: f.len),
+        )
+    }
+    let req: launcher.Request = StageAssets(
+        clone(child.group),
+        attempt,
+        clone(manifest.roots),
+        take files,
+        deadline,
+        Some(launcher.ClassAssetReuse(byte_limit: row.asset_bytes, generations: take held)),
+    )
+    let codec: std.codec.Codec[launcher.Request] = std.codec.of()
+    let Ok(size) = std.codec.encoded_len(codec, req) else {
+        return Error(place_unavailable())
+    }
+    if size > launcher.MAX_FRAME {
+        return Error(publish_text(9u8, "release manifest exceeds launcher frame"))
+    }
+    h.next_publish += 1u64
+    let handle = fresh_claim_attempt(h)
+    list.push(
+        mut h.asset_uploads,
+        ClassAssetUpload(
+            class: clone(class),
+            publisher: clone(child),
+            scope: clone(scope),
+            incarnation: row.incarnation,
+            revision: row.retirement_revision,
+            handle: take handle,
+            attempt,
+            deadline,
+            selected: ClassAssetSelection(
+                generation: [0u8; 32],
+                bytes: total,
+                roots: clone(manifest.roots),
+            ),
+            lengths: take lengths,
+            needed: list.new(),
+            index: 0u64,
+            offset: 0u64,
+            chunks: map.new(),
+            step: Beginning,
+            caller: Some(n),
+        ),
+    )
+    list.push(mut out, take req)
+    Ok(())
+}
+
+fn asset_page(u: ClassAssetUpload, cursor: u64) -> Bytes {
+    if let Beginning = u.step {
+        return place_tag(10u8)
+    }
+    if cursor > list.len(u.needed) {
+        return publish_text(9u8, "invalid asset cursor")
+    }
+    let end = order.min(list.len(u.needed), cursor + 256u64)
+    let mut reply = place_tag(PLACE_OK)
+    list.push(
+        mut reply,
+        if end < list.len(u.needed) {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    for i in cursor .. end {
+        list.append(mut reply, u.needed[i])
+    }
+    reply
+}
+
+fn chunk_key(digest: Bytes, offset: u64) -> Bytes {
+    let mut key = clone(digest)
+    list.put_word_le(mut key, offset)
+    key
+}
+
+fn put_class_chunk(
+    mut u: ClassAssetUpload,
+    n: u64,
+    body: Bytes,
+    mut out: List[launcher.Request],
+) -> Option[Bytes] {
+    if list.len(body) <= 57u64 || list.len(body) > 57u64 + 65536u64 {
+        return Some(publish_text(9u8, "invalid asset chunk size"))
+    }
+    let digest = list.slice(body, 17u64, 49u64)
+    let offset: u64 = list.word_le(body, 49u64)
+    let chunk = list.slice(body, 57u64, list.len(body))
+    let hash = digest_of(chunk)
+    let key = chunk_key(digest, offset)
+    if let Some(previous) = map.get(u.chunks, key) {
+        if previous == hash {
+            return Some(place_tag(PLACE_OK))
+        }
+        return Some(publish_text(9u8, "conflicting asset chunk retry"))
+    }
+    let Ready = view u.step else {
+        return Some(place_tag(10u8))
+    }
+    if u.index >= list.len(u.needed) || u.needed[u.index] != digest || u.offset != offset {
+        return Some(publish_text(9u8, "unexpected blob or offset"))
+    }
+    let length = option.unwrap(map.get(u.lengths, digest))
+    if list.len(chunk) != order.min(length - offset, 65536u64) {
+        return Some(publish_text(9u8, "expected a full chunk or the blob's final bytes"))
+    }
+    u
+        .step = Writing(ChunkReceipt(
+        digest: clone(digest),
+        offset,
+        hash: take hash,
+        width: list.len(chunk),
+    ))
+    u.caller = Some(n)
+    list.push(mut out, StageAssetsData(u.attempt, clone(chunk)))
+    None
+}
+
+fn class_assets_asked(
+    mut h: Host,
+    class: ClassId,
+    hub: GroupRow,
+    child: launcher.Child,
+    n: u64,
+    f: PlaceFrame,
+    field: PlaceField,
+    mut out: List[launcher.Request],
+) -> Option[Bytes] waits {
+    let Ok(Some(row)) = class_catalog_row(h, class) else {
+        return Some(place_tag(PLACE_DENIED))
+    }
+    let Serving(gen) = child.role else {
+        return Some(place_tag(PLACE_DENIED))
+    }
+    if serving_ready(h, class.hub) != Some(gen)
+        || option.is_some(hub.retiring)
+        || option.is_some(hub.class)
+        || option.is_some(row.ending)
+        || !is_published(row.code)
+        || int.widen(row.slot) != f.param
+        || option.is_some(f.partition) {
+        return Some(place_tag(PLACE_DENIED))
+    }
+    if row.asset_bytes == 0u64 {
+        return Some(publish_full(14u8, 0u64))
+    }
+    let scope = asset_scope(f, field)
+    let body = field_bytes(f.raw, field)
+    if list.len(body) == 0u64 {
+        return Some(publish_text(9u8, "missing staging operation"))
+    }
+    if body[0] == 0u8 {
+        return match begin_class_assets(mut h, class, row, child, n, scope, body, mut out) {
+            Ok(()) => None,
+            Error(take why) => Some(take why),
+        }
+    }
+    if list.len(body) < 17u64 {
+        return Some(place_tag(PLACE_DENIED))
+    }
+    let Some(i) = asset_owner_upload(h, class, row, child, scope, list.slice(body, 1, 17)) else {
+        return Some(place_tag(PLACE_DENIED))
+    }
+    match body[0] {
+        1u8 if list.len(body)
+            == 25u64 => Some(asset_page(h.asset_uploads[i], list.word_le(body, 17))),
+        2u8 => put_class_chunk(mut h.asset_uploads[i], n, body, mut out),
+        3u8 if list.len(body) == 17u64 => {
+            match clone(h.asset_uploads[i].step) {
+                Finished => Some(asset_handle_reply(h.asset_uploads[i].handle)),
+                Ready if h.asset_uploads[i].index == list.len(h.asset_uploads[i].needed) => {
+                    let attempt = h.asset_uploads[i].attempt
+                    h.asset_uploads[i].step = Finishing
+                    h.asset_uploads[i].caller = Some(n)
+                    list.push(mut out, StageAssetsEnd(attempt))
+                    None
+                },
+                _ => Some(publish_text(9u8, "asset upload is incomplete")),
+            }
+        },
+        _ => Some(publish_text(9u8, "invalid staging operation")),
+    }
+}
+
+fn asset_handle_reply(handle: Bytes) -> Bytes {
+    let mut reply = place_tag(PLACE_OK)
+    list.append(mut reply, handle)
+    reply
+}
+
+fn answer_asset_call(mut u: ClassAssetUpload, reply: Bytes, mut out: List[launcher.Request]) {
+    if let Some(n) = replace(mut u.caller, None) {
+        list.push(mut out, PlacesAnswered(clone(u.publisher), n, clone(reply)))
+    }
+}
+
+fn remove_asset_upload(mut h: Host, i: u64, why: Bytes, mut out: List[launcher.Request]) {
+    answer_asset_call(mut h.asset_uploads[i], why, mut out)
+    list.push(mut out, Release(h.asset_uploads[i].attempt))
+    let tail = option.unwrap(list.pop(mut h.asset_uploads))
+    if i < list.len(h.asset_uploads) {
+        h.asset_uploads[i] = take tail
+    }
+}
+
+fn expire_asset_uploads(mut h: Host, now: u64, mut out: List[launcher.Request]) {
+    let mut i = 0u64
+    while i < list.len(h.asset_uploads) {
+        if h.asset_uploads[i].deadline <= now {
+            remove_asset_upload(mut h, i, publish_full(11u8, 0u64), mut out)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+fn class_assets_event(
+    mut h: Host,
+    a: launcher.Attempt,
+    ev: launcher.Event,
+    mut out: List[launcher.Request],
+) -> bool waits {
+    let Some(i) = upload_for_attempt(h, a) else {
+        return false
+    }
+    let valid = {
+        let u = view h.asset_uploads[i]
+        let publisher_serves = match (view u.publisher.role, group_row(h, u.class.hub)) {
+            (
+                Serving(gen),
+                Ok(Some(hub)),
+            ) => serving_ready(h, u.class.hub) == Some(gen)
+                && hub.incarnation == u.publisher.group.incarnation
+                && option.is_none(hub.retiring),
+            _ => false,
+        }
+        match class_catalog_row(h, u.class) {
+            Ok(
+                Some(row),
+            ) => publisher_serves
+                && row.incarnation == u.incarnation
+                && row.retirement_revision == u.revision
+                && option.is_none(row.ending)
+                && u.deadline > h.observed_ms,
+            _ => false,
+        }
+    }
+    if !valid {
+        remove_asset_upload(mut h, i, place_tag(PLACE_DENIED), mut out)
+        return true
+    }
+    match ev {
+        AssetsNeed(_, parts, done) => {
+            let Beginning = h.asset_uploads[i].step else {
+                return true
+            }
+            for part in parts {
+                list.push(mut h.asset_uploads[i].needed, clone(part))
+            }
+            if done {
+                let reply = asset_handle_reply(h.asset_uploads[i].handle)
+                h.asset_uploads[i].step = Ready
+                answer_asset_call(mut h.asset_uploads[i], reply, mut out)
+            }
+        },
+        AssetsAccepted(_) => {
+            let Writing(take chunk) = clone(h.asset_uploads[i].step) else {
+                return true
+            }
+            let key = chunk_key(chunk.digest, chunk.offset)
+            let hash = clone(chunk.hash)
+            let at = chunk.offset + chunk.width
+            let length: u64 = clone(option
+                .unwrap(map.get(h.asset_uploads[i].lengths, chunk.digest)))
+            if at == length {
+                h.asset_uploads[i].index += 1u64
+                h.asset_uploads[i].offset = 0u64
+            } else {
+                h.asset_uploads[i].offset = at
+            }
+            map.insert(mut h.asset_uploads[i].chunks, take key, take hash)
+            h.asset_uploads[i].step = Ready
+            answer_asset_call(mut h.asset_uploads[i], place_tag(PLACE_OK), mut out)
+        },
+        AssetsStaged(_, raw) => {
+            let Some(generation) = inline_hash(raw) else {
+                fail("missing staged generation digest")
+            }
+            let reply = asset_handle_reply(h.asset_uploads[i].handle)
+            h.asset_uploads[i].selected.generation = generation
+            h.asset_uploads[i].step = Finished
+            answer_asset_call(mut h.asset_uploads[i], reply, mut out)
+        },
+        AssetsFailed(_, why) => remove_asset_upload(mut h, i, publish_text(9u8, why), mut out),
+        _ => (),
+    }
+    true
+}

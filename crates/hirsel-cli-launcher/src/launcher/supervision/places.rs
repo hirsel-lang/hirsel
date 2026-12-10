@@ -663,7 +663,7 @@ fn request_param(body: &[u8]) -> Option<Option<u64>> {
             field(&mut at)?;
             field(&mut at)?;
         }
-        2 | 5 => field(&mut at)?,
+        2 | 5 | 14 => field(&mut at)?,
         // A private BeginFork carries the Hub handoff and the withdrawal serial
         // sampled before the Hub read its pending birth.
         129 => {

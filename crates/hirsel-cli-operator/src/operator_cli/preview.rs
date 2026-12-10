@@ -89,6 +89,7 @@ pub(super) fn class_json(
         "room": room,
         "warnings": warnings,
         "fork": class.fork.unwrap_or(false),
+        "asset_bytes": if string_counts { json!(class.asset_bytes.to_string()) } else { json!(class.asset_bytes) },
         "children": if string_counts { json!(class.children.to_string()) } else { json!(class.children) },
         "memory_bytes": class.memory.map(|v| v.to_string()),
         "retire": disposal_name(class.retire),

@@ -2272,6 +2272,8 @@ describing it. The Catalog checks the assembly against the restored release
 binding and requires the parent Store to have completed retirement if it was
 registered. Standalone Bucket adoption requires a dedicated assembly. Admission
 refuses a restored release bound to a packed assembly before installing the group.
+When the Catalog still holds the parent Store's activation, adoption checks its
+tenant, assembly and release binding and installs its file generation with the child.
 The standalone seat and expected genesis claim commit with the new
 StoreId. The first serving open uses that claim as its conditional predecessor.
 Routing waits for the matching `PlaceOpened`. A Fleet-managed seat requires a
@@ -2950,6 +2952,7 @@ round a request outside coverage to a retained boundary. Every branch, pin and c
 row is restored from the *same* boundary. The child runs the still-approved historical
 release with its **own** key, seed and route, without running genesis or rewriting
 application data. Its Store and later reclamation are independent of the parent.
+A restore point that attests only the code cannot select a held template with release files.
 `Created` means the child is durably registered with a verified seat, not that it is warm.
 
 The destination name identifies one intent: creation kind, parent key, tagged selector,
@@ -3293,28 +3296,43 @@ operator changes a class line, the deploy holds for approval before admitting co
 
 ```text
 pub opaque type Template: codec + key + send
-pub type Tree: codec + send { package: String, grants: List[String], files: List[TreeFile] }
+pub type Tree: codec + send { package: String, grants: List[String], files: List[TreeFile], assets: Option[AssetSet] = None }
 pub type TreeFile: codec + send { path: String, content: Bytes }
 pub type Published: codec + send { template: Template, describe: Bytes }
 pub type PublishRefused: codec + send = Uncompiled(String) | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
 pub type Moved: codec + send = Moved | Current
 pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable
 
+pub fn begin_assets(p: Places, manifest: AssetManifest) -> Result[AssetUpload, PublishRefused] waits
+pub fn need(p: Places, upload: AssetUpload, cursor: u64) -> Result[AssetPage, PublishRefused] waits
+pub fn put(p: Places, upload: AssetUpload, digest: Inline[u8, 32], offset: u64, chunk: Bytes) -> Result[(), PublishRefused] waits
+pub fn finish_assets(p: Places, upload: AssetUpload) -> Result[AssetSet, PublishRefused] waits
 pub fn publish(p: Places, tree: Tree) -> Result[Published, PublishRefused] waits
 pub fn on(p: Places, template: Template) -> Places
 pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, fates: Fates) -> Result[Moved, MoveRefused] waits
 ```
 
-A `Template` is the 32-byte hash of an admitted recipe, the value selected by a Pinned member's recipe, and a program gets one only from `publish`. `Tree` is `launcher.Tree`
-without its `dirs` and required entries, and `TreeFile` is the launcher's own file type.
+An assetless `Template` names its admitted recipe's 32-byte digest. A template with files
+names SHA-256 of `"hirsel.places.template.v1" ‖ recipe ‖ generation`. Both digests are
+32 raw bytes. The generation identifies the complete immutable file manifest.
+
+The Hub passes sorted release roots and file rows (path, SHA-256, byte length) to
+`begin_assets`. Each root needs a read-only directory binding and must preserve the
+other bindings' path resolution. `need` starts at cursor zero and returns at most 256
+missing digests plus the next cursor. Reuse requires possession by this class. For each
+requested blob the Hub sends ordered 64 KiB chunks, with a shorter final chunk where
+needed. The launcher checks the digest. `finish_assets` returns the opaque set that
+the same Hub and class can attach to `Tree.assets`. Temporary sets expire. Each file
+counts against the class's `asset_bytes` limit even if two paths share its content.
+
 `Uncompiled` and `Red` carry the launcher's report of a refused check and of a red gate,
 as its admission `Failure` does. `Fates` is the fates value of a deploy (RUNNER-SPEC §14.6
 "The activation fate"), declared in core's `places` module so that a Hub names it without
 the runner. `Limit` gains
 `Templates(u32)`, `SourceBytes(u64)`, `ImageBytes(u64)`, `Memory(u64)`, `BuildMemory(u64)`, `TenantBytes(u64)`,
-`Cpu`, `Wall`, `Rate` and `Pools(u32)`, and `Refused` gains `Unpublished`. A `Full` reply
-is `01 ‖ kind ‖ u64le(bound)` with kinds 0–13 in declaration order (`Pools` is 13, a
-`ScopedPool` class's distinct registered partitions); the host refuses any other kind.
+`Cpu`, `Wall`, `Rate`, `Pools(u32)` and `AssetBytes(u64)`, and `Refused` gains `Unpublished`. A `Full` reply
+is `01 ‖ kind ‖ u64le(bound)` with kinds 0–14 in declaration order (`Pools` is 13, a
+`ScopedPool` class's distinct registered partitions, and `AssetBytes` is 14); the host refuses any other kind.
 
 `on(p, template)` narrows the grant to one template
 ([CAP-7](capabilities.md#cap-7-attenuation)). It asks the host nothing. Through the
@@ -3328,7 +3346,7 @@ templates, as `within` keeps both prefixes: through `on` of two different templa
 `upgrade` through a grant with no template. `within` limits the key of `upgrade` as it
 limits `ensure`'s.
 
-**`publish`.** The Hub supplies source and nothing else. It never supplies a recipe, a
+**`publish`.** The Hub supplies source and an optional staged file set. It never supplies a recipe, a
 code object, an image or a verdict ("What an untrusted author submits"), and the grant
 list in its tree is a request the host checks, never a statement the host trusts. One
 `publish` is one admission. Every step below reads bytes the launcher built or the host
@@ -3364,11 +3382,11 @@ computed, a refusal at any step records nothing, and nothing holds for a person:
    process-group wall clock limits. It returns the same typed limit answers as build and gate.
 6. **The record.** One commit of the catalog adds the template to the class row: R's
    hash, its assembly record, its grant bindings, its lock roots, the gate's
-   `Green(tree, H, toolchain)` and its image bytes. The same commit charges those bytes
+   `Green(tree, H, toolchain)` and its file generation. The same commit charges recipe bytes, image bytes and logical file bytes
    to the Hub's tenant, or answers `Error(Full(TenantBytes(n)))`.
 
 `publish` answers `Ok(Published(template, describe))`, with the describe answer's codec
-bytes ("Describe launch"). One tree gives one `Template` under one toolchain identity. A
+bytes ("Describe launch"). An asset-only change can reuse the checked backend. The Catalog rechecks the class line, binding approvals, toolchain and tenant quota at commit. A
 tree whose template the class already holds answers from the class row and compiles
 nothing. Concurrent calls for one tree share one admission.
 
@@ -3382,7 +3400,7 @@ collection ("Collect") beside `groups`, `deploys` and `pins`.
 
 **`ensure`.** Through `on(p, template)`, `ensure` is the transaction of "`ensure`" with
 one more row: a template the class does not hold answers `Error(Unpublished)` and changes
-nothing. The child's group row names that template's assembly record. A template is no
+nothing. The child's group row names the template's assembly and file generation. An upgrade that changes the generation starts a replacement with its own directory descriptor, including in a pool. A template is no
 part of a child's identity: `ensure` of an existing key answers `Exists` whatever
 template the child runs, and never moves it.
 
@@ -3462,7 +3480,7 @@ in the clearing check.
 | source of one publish | `host.operator.source_bytes` | the request | `Full(SourceBytes(n))` |
 | processor, memory and wall time of each build, gate and describe child | [`host.places.publish.cpu_seconds`](../launch-settings.md#host-places-publish-cpu-seconds), [`host.places.publish.memory_bytes`](../launch-settings.md#host-places-publish-memory-bytes), [`host.places.publish.wall_ms`](../launch-settings.md#host-places-publish-wall-ms), enforced as the caps of a `Compiler` worker are ([PACK-3](packing.md#worker-seats-and-caps)), inside `host.operator.admission_ms` | the request | `Full(Cpu)`, `Full(BuildMemory(n))`, `Full(Wall)` |
 | publishes at once | [`host.places.publish.slots`](../launch-settings.md#host-places-publish-slots), fewer than the launcher's admission slots, so one slot is never a Hub's | the host | `Busy`, with no queue |
-| publishes and upgrades over time | the tenant's deploy rate (`quotas`); a `publish` answered from the class row is not counted | the Hub's tenant | `Full(Rate)` |
+| publishes and upgrades over time | the tenant's deploy rate (`quotas`); publishing a selector the class already holds is free, while a new selector counts even when it reuses a checked backend | the Hub's tenant | `Full(Rate)` |
 | one image | [`host.places.image_bytes`](../launch-settings.md#host-places-image-bytes) | the request | `Full(ImageBytes(n))` |
 | templates held | the line's `templates` | the class | `Full(Templates(n))` |
 | stored recipes and images | the tenant's byte quota (`quotas`) | the Hub's tenant | `Full(TenantBytes(n))` |

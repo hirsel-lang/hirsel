@@ -280,6 +280,7 @@ fn group_requests_touch_only_their_own_directory() {
                             vec!["web".into()],
                             Vec::new(),
                             10_000,
+                            None,
                         ));
                         assert_eq!(at(&leaf), before, "{case}: the leaf changed");
                     }

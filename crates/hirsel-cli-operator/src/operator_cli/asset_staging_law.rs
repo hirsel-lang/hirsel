@@ -270,10 +270,6 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
         );
 
         let mut stager = AssetStager::new(&state_server);
-        let group = Group {
-            name: registration.name.clone(),
-            incarnation: 1,
-        };
         let attempt = Attempt { hi: 0, lo: 1 };
         let mfiles: Vec<ManifestFile> = manifest
             .files
@@ -284,13 +280,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
                 len: f.len,
             })
             .collect();
-        let events = stager.start(
-            group.clone(),
-            attempt,
-            manifest.roots.clone(),
-            mfiles,
-            60_000,
-        );
+        let events = stager.start(attempt, manifest.roots.clone(), mfiles, None);
         let [Event::AssetsNeed(got_a, digests, true)] = events.as_slice() else {
             panic!("expected single AssetsNeed, got {events:?}");
         };
@@ -329,7 +319,10 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
                         Answer::State(
                             op_id.clone(),
                             Principal::Uid(0),
-                            group.clone(),
+                            Group {
+                                name: registration.name.clone(),
+                                incarnation: 1,
+                            },
                             Input::Publication(recipe_hash_bytes.clone()),
                             Phase::Installed(
                                 1,

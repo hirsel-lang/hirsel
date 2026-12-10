@@ -125,11 +125,13 @@ impl Wire for Selection {
     fn put(&self, w: &mut Writer) {
         w.u64(self.activation);
         w.bytes(&self.assembly);
+        w.0.extend_from_slice(&self.generation);
     }
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         Ok(Self {
             activation: r.u64()?,
             assembly: r.bytes()?,
+            generation: r.fixed()?,
         })
     }
 }
@@ -417,6 +419,7 @@ session_wire!(Event, "event tag", w, r;
         => Self::BucketForkFounded(Attempt::get(r)?, r.u64()?, r.u64()?, r.bytes()?),
     50 => PlacesCancelled(child, n) { child.put(w); w.u64(*n); }
         => Self::PlacesCancelled(Child::get(r)?, r.u64()?),
+    53 => AssetsAccepted(a) { a.put(w); } => Self::AssetsAccepted(Attempt::get(r)?),
     51 => TelemetryTailed(conn, outcome) { w.u64(*conn); outcome.put(w); }
         => Self::TelemetryTailed(r.u64()?, TailOutcome::get(r)?),
     52 => ForkLinkOffered(transfer, a, g, p, closure) {

@@ -44,7 +44,7 @@ fn deploy_assets_stage_before_release_admission(c: Clock, rnd: Random) -> Result
     expect(admits(r) == 0u64, "B10: Admit opened before StageAssets completed")
     let mut stage_attempt: Option[launcher.Attempt] = None
     for req in r.asked {
-        if let StageAssets(g, a, roots, files, _) = req {
+        if let StageAssets(g, a, roots, files, _, None) = req {
             if g.name == "web" {
                 expect(
                     list.len(roots) == 1u64
@@ -373,7 +373,7 @@ fn one_asset() -> operator.AssetManifest {
 
 fn staging_attempt(r: Rig) -> launcher.Attempt {
     for req in r.asked {
-        if let StageAssets(_, a, _, _, _) = req {
+        if let StageAssets(_, a, ..) = req {
             return a
         }
     }
@@ -460,4 +460,159 @@ fn only_deploy_holds(mut r: Rig, d: Bytes, take outcome: DeployOutcome) waits {
         )
     }
     must(decided(mut r.h, take made), "V-04: rewrite the deploy row")
+}
+
+@test
+fn asset_only_upgrade_selects_the_new_generation(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    for dedicated in [false, true] {
+        let mut r = rig(c, rnd, 4u64)
+        let hub = open_publish_hub(mut r, 2u32)
+        answer_opened(mut r, "hub", 1u64)
+        let mut line = open_class(2u32)
+        line.room = if dedicated {
+            Some(Process)
+        } else {
+            Some(Pool("assets"))
+        }
+        let dir = bound(
+            Dir,
+            0u32,
+            "files",
+            [result.unwrap(string.from_utf8(b"\x00ro:files"))],
+            None,
+        )
+        line.ceiling = ceiling_of([clone(dir)])
+        line.asset_bytes = 9u64
+        must(class_approve(mut r.h, repos(), approved_line(line)), "approve release files")
+        let old_handle = stage_class_release(mut r, hub, 10u64, b"old", None)
+        open_place_ask(mut r, hub, 15u64, open_release_request("same", [], [], old_handle))
+        finish_open_publish_with(mut r, 33u8, 20u64, launcher.no_grants(), [clone(dir)], [])
+        let new_handle = stage_class_release(mut r, hub, 20u64, b"new", Some(digest_of(b"old")))
+        open_place_ask(mut r, hub, 25u64, open_release_request("same", [], [], new_handle))
+        let old_reply = option.unwrap(open_place_answer(r, hub, 15u64))
+        let new_reply = option.unwrap(open_place_answer(r, hub, 25u64))
+        let old_selector = clone(list.slice(old_reply, 9u64, 41u64))
+        let new_selector = clone(list.slice(new_reply, 9u64, 41u64))
+        let name = must(fill_selected_child(mut r, "child", old_selector), "fill OLD")
+        op_wake(mut r, name)
+        expect(last_serving_assets(r) == Some(digest_of(b"old")), "birth launched the wrong tree")
+        answer_opened(mut r, name, 1u64)
+        let head = last(r, name)
+        open_place_ask(
+            mut r,
+            hub,
+            40u64,
+            open_upgrade_selector(name, new_selector, 1u8, old_selector),
+        )
+        let prepared = open_to_import(mut r, head, trigger_report_of(Some(Release)))
+        let deploy = option.unwrap(must(class_deploy_row(r.h, name), "prepared upgrade"))
+        expect(
+            deploy.old_assembly == deploy.assembly
+                && deploy.old_assets == Some(digest_of(b"old"))
+                && deploy.assets == Some(digest_of(b"new")),
+            "prepare lost the asset-only change",
+        )
+        open_install(mut r, head, prepared)
+        expect(
+            open_place_answer(r, hub, 40u64) == Some(bytes_of(2u64, 0u8))
+                && group_assets(r, name) == Some(digest_of(b"new"))
+                && last_serving_assets(r) == Some(digest_of(b"new")),
+            "asset-only upgrade did not start and commit NEW",
+        )
+        unplug(mut r)
+    }
+    Ok(())
+}
+
+@test
+fn adopting_a_local_restore_keeps_its_generation(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    for version in [1u64, 2u64] {
+        let mut r = rig(c, rnd, 4u64)
+        add(mut r, "parent", "t")
+        let desc = describe_of(image())
+        let generation = digest_of(b"parent release")
+        let binding = option.unwrap(binding_of(desc))
+        let made = {
+            let t = view r.h.t
+            store.run(
+                mut r.h.db,
+                None,
+                (store.copy_env(t), store.copy_env(binding), store.copy_env(generation)),
+                fn(mut tx, e) -> Result[(), Refused] {
+                    let mut g = option.unwrap(st(store.fetch(tx, e.0.groups, "parent"))?)
+                    g.assets = Some(clone(e.2))
+                    g.open_binding = Some(clone(e.1))
+                    g.store_id = Some((11u64, 12u64))
+                    st(store.put(mut tx, e.0.groups, "parent", g))
+                },
+            )
+        }
+        must(decided(mut r.h, take made), "local parent")
+        let token = store.RestoreToken(
+            parent: store.StoreId(hi: 11u64, lo: 12u64),
+            capture_attempt: [5u8; 16],
+            boundary: places.CutBoundary(
+                source_kind: 0u8,
+                base_ordinal: 1u64,
+                base_digest: 7u64,
+                unit: 2u64,
+                epoch: 1u64,
+                unit_digest: 11u64,
+                frame_end: 3u64,
+            ),
+        )
+        let mut binding_text = string.new()
+        std.hex.encode(mut binding_text, binding.identity)
+        let recovered = operator.Recovery(
+            parent: operator.CatalogStore(hi: 11u64, lo: 12u64),
+            child: operator.CatalogStore(hi: 13u64, lo: 14u64),
+            boundary: result.unwrap(store.encode_restore_token(token)),
+            branch: 0u64,
+            cut: 9u64,
+            at_ms: 10u64,
+            main_version: 9u64,
+            main_at_ms: 10u64,
+            activation: version,
+            release_binding: take binding_text,
+            attempt: "07070707070707070707070707070707",
+            assembly: Some(image()),
+            bucket: None,
+            code: None,
+        )
+        let mut spec = registration("restored")
+        spec.listen = "127.0.0.1:8026"
+        let d = request_id(71u64)
+        let _ = register_input_as(mut r, d, take spec, RecoveredInput(take recovered))
+        let a = r.a
+        feed(
+            mut r,
+            [
+                Admitted(a, image(), summary_of(1u64, 0u64, launcher.no_grants()), ""),
+                RecoveredAssembly(
+                    a,
+                    image(),
+                    image(),
+                    5u64,
+                    6u64,
+                    result.unwrap(runner.encode_describe(desc)),
+                ),
+            ],
+        )
+        if version == 1u64 {
+            expect(
+                serving_at(r, "restored", 1u64, image())
+                    && group_assets(r, "restored") == Some(clone(generation))
+                    && last_serving_assets(r) == Some(clone(generation)),
+                "a local restore lost the parent's held generation",
+            )
+        } else {
+            expect(
+                is_failed(status_of(mut r, d), DeniedClass)
+                    && list.len(gens(r, "restored")) == 0u64,
+                "a restore at another activation used the current parent's tree",
+            )
+        }
+        unplug(mut r)
+    }
+    Ok(())
 }
