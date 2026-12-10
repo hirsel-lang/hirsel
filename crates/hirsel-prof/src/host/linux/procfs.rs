@@ -331,6 +331,7 @@ mod tests {
                         event: CPU_CLOCK,
                         registers: None,
                         stack: vec![],
+                        callers: vec![],
                     }),
                 })
                 .unwrap();

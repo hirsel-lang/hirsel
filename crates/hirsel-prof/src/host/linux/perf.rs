@@ -14,6 +14,7 @@ pub(crate) use crate::record::{CPU_CLOCK, Event, Kind, Mapping, RUNTIME, Record,
 
 const RECORD_ID: u64 = (1 << 1) | (1 << 2) | (1 << 7); // TID, TIME, CPU
 const SAMPLE_FIELDS: u64 = RECORD_ID | (1 << 0) // IP
+    | (1 << 5) // CALLCHAIN
     | (1 << 8) // PERIOD
     | (1 << 12) // REGS_USER
     | (1 << 13); // STACK_USER
@@ -220,7 +221,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn record_bytes(record: &Record) -> usize {
     size_of::<Record>()
         + match &record.kind {
-            Kind::Sample(sample) => sample.stack.len(),
+            Kind::Sample(sample) => sample.stack.len() + size_of_val(sample.callers.as_slice()),
             _ => 0,
         }
 }
@@ -353,7 +354,7 @@ impl PerfGroup {
         }
         let (freq, sample_type, sample_regs_user, sample_stack_user) =
             if let Some(settings) = settings {
-                flags |= 1 << 10; // Frequency, rather than a fixed period.
+                flags |= (1 << 10) | (1 << 21); // Frequency mode, user callchain only.
                 if settings.enable_on_exec {
                     flags |= 1 << 12;
                     if cpu != -1 {
@@ -675,6 +676,24 @@ pub(super) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result
         let cpu = payload.u32()?;
         payload.u32()?; // reserved
         let period = payload.u64()?;
+        let count = usize::try_from(payload.u64()?)?;
+        let chain = payload.read(
+            count
+                .checked_mul(8)
+                .ok_or("perf callchain length overflow")?,
+        )?;
+        let mut ips = chain
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_ne_bytes);
+        // PERF_CONTEXT_USER begins the user segment with the interrupted PC.
+        let callers = if ips.any(|ip| ip == (-512i64) as u64) && ips.next() == Some(pc) {
+            ips.take_while(|ip| *ip < (-4095i64) as u64).collect()
+        } else {
+            Vec::new()
+        };
         let abi = payload.u64()?;
         let registers = if abi == 0 {
             None
@@ -713,6 +732,7 @@ pub(super) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result
                 event,
                 registers,
                 stack,
+                callers,
             }),
         }));
     }

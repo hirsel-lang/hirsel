@@ -65,6 +65,8 @@ pub(crate) struct Sample {
     pub(crate) event: Event,
     pub(crate) registers: Option<(u64, u64, u64)>,
     pub(crate) stack: Vec<u8>,
+    /// User return addresses read by perf from the interrupted frame-pointer chain.
+    pub(crate) callers: Vec<u64>,
 }
 
 /// The executable mappings of `/proc/PID/maps` text, the form both hosts'

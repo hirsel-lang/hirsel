@@ -31,7 +31,7 @@ pub(crate) fn local_symbols(image: &[u8]) -> SymbolSource {
 pub(crate) struct Image {
     pub(crate) build_id: Option<String>,
     pub(crate) digest: String,
-    unwind: UnwindInfo,
+    pub(crate) unwind: UnwindInfo,
     iplt: Vec<Range<u64>>,
     pub(crate) main: bool,
     /// A Mach-O image's `LC_MAIN` entry, which dyld calls.

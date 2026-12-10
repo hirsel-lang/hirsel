@@ -431,7 +431,7 @@ impl<'a> Import<'a> {
                 "not_attempted",
             )
         } else {
-            self.stack(sample.pc, sample.registers, &sample.stack)?
+            self.stack(sample.pc, sample.registers, &sample.stack, &sample.callers)?
         };
         let site = self.callsite(frames)?;
         self.db.execute(
@@ -525,7 +525,7 @@ impl<'a> Import<'a> {
             words.next().unwrap(),
             words.next().unwrap(),
         ));
-        let (mut frames, _, status) = self.stack(pc, regs, bytes)?;
+        let (mut frames, _, status) = self.stack(pc, regs, bytes, &[])?;
         if let Some(source) = frames.iter().position(|f| {
             f.symbol
                 .function
@@ -571,6 +571,7 @@ impl<'a> Import<'a> {
         mut pc: u64,
         captured: Option<(u64, u64, u64)>,
         bytes: &[u8],
+        mut callers: &[u64],
     ) -> Result<(Vec<FrameKey>, &'static str, &'static str)> {
         let mut frames = Vec::new();
         let mut registers = captured.map(|(sp, bp, link)| Registers::new(pc, sp, bp, link));
@@ -601,15 +602,49 @@ impl<'a> Import<'a> {
             let Some((image, address)) = resolved else {
                 break ("failed", "unknown_mapping");
             };
-            let Some(regs) = registers else {
-                break ("failed", "eval_error");
-            };
-            if !visited.insert((pc, regs.sp)) {
-                break ("failed", "eval_error");
-            }
             let physical_name = image.physical_name(address);
             host |= image.main && physical_name.is_some_and(image::host_fiber_invocation);
-            match image.unwind_step(address, &mut self.context, &regs, &stack) {
+            let step = if let Some(regs) = registers {
+                if !visited.insert((pc, regs.sp)) {
+                    break ("failed", "eval_error");
+                }
+                let step = image.unwind_step(address, &mut self.context, &regs, &stack);
+                match &step {
+                    Step::Caller(next) | Step::FramePointerFallback(next) => {
+                        // A frameless callee can leave FP untouched. Consume a perf
+                        // entry only when the DWARF walk pops that same frame record.
+                        if next.fp != regs.fp {
+                            callers = stack.after_frame_record(&regs, next, callers);
+                        }
+                        step
+                    }
+                    Step::Truncated
+                        if !callers.is_empty()
+                            && regs
+                                .fp
+                                .is_some_and(|fp| fp >= regs.sp && fp.is_multiple_of(8)) =>
+                    {
+                        image.unwind.frame_record_step(address, &mut self.context)
+                    }
+                    _ => step,
+                }
+            } else if captured.is_some() {
+                image.unwind.frame_record_step(address, &mut self.context)
+            } else {
+                break ("failed", "eval_error");
+            };
+            match step {
+                Step::FrameRecord => {
+                    let Some((&ip, rest)) = callers.split_first() else {
+                        break ("truncated", "truncated_stack");
+                    };
+                    if ip == 0 {
+                        break ("failed", "eval_error");
+                    }
+                    pc = ip - 1;
+                    callers = rest;
+                    registers = None;
+                }
                 // dyld calls a Mach-O entry from the shared cache, which has
                 // no image file to unwind: the entry is the thread's root.
                 Step::Caller(caller)

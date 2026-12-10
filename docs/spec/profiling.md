@@ -188,6 +188,13 @@ Rules for other registers do not affect the walk, except that AArch64's
 `RA_SIGN_STATE` must be the literal zero Cranelift emits (an unsigned return
 address).
 
+Linux also records the user frame-pointer callchain at the sample interrupt.
+As DWARF restores each frame pointer from the stack copy, the importer checks
+its saved pointer and return address against the frame record and the perf
+callchain. If the stack copy ends, the importer can follow the remaining
+return addresses where CFI places both saved words in the frame record.
+Reaching the end of the callchain before a CFI root leaves the stack truncated.
+
 A sample marked as kernel by perf, or with a kernel-range IP outside user
 mappings, has a single kernel leaf and `unwind_status = 'not_attempted'`.
 It contributes to `kernel_samples` without contributing to unknown user

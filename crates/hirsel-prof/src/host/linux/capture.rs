@@ -253,6 +253,20 @@ mod tests {
 
     #[test]
     fn launch_samples_dwarf_through_a_twenty_kib_frame() {
+        check_recursive_capture(1, false, false);
+    }
+
+    #[test]
+    fn launch_captures_every_recursive_caller_beyond_the_perf_copy_limit() {
+        check_recursive_capture(6, true, false);
+    }
+
+    #[test]
+    fn launch_crosses_an_unreadable_page_between_live_frame_records() {
+        check_recursive_capture(2, true, true);
+    }
+
+    fn check_recursive_capture(depth: u32, frame_pointers: bool, hole: bool) {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("fixture.c");
         let executable = dir.path().join("fixture");
@@ -261,6 +275,9 @@ mod tests {
             &source,
             r#"
 #include <stdint.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <time.h>
 
 __attribute__((noinline)) static unsigned long hot_leaf(void) {
@@ -275,17 +292,29 @@ __attribute__((noinline)) static unsigned long hot_leaf(void) {
     return value;
 }
 
-__attribute__((noinline)) static unsigned long large_frame(void) {
+__attribute__((noinline)) static unsigned long large_frame(unsigned depth) {
+#if HOLE
+    long page = sysconf(_SC_PAGESIZE);
+    volatile unsigned char frame[3 * page];
+#else
     volatile unsigned char frame[20 * 1024];
+#endif
     frame[0] = 1;
     frame[sizeof(frame) - 1] = 2;
     __asm__ volatile("" : : "r"(&frame) : "memory");
-    unsigned long value = hot_leaf();
+#if HOLE
+    void *inside = (void *)(((uintptr_t)&frame[0] + page - 1) & -(uintptr_t)page);
+    if (mprotect(inside, page, PROT_NONE)) abort();
+#endif
+    unsigned long value = depth == 1 ? hot_leaf() : large_frame(depth - 1);
+#if HOLE
+    if (mprotect(inside, page, PROT_READ | PROT_WRITE)) abort();
+#endif
     return value + frame[0] + frame[sizeof(frame) - 1];
 }
 
 int main(void) {
-    return large_frame() == 7 ? 9 : 0;
+    return large_frame(DEPTH) == 7 ? 9 : 0;
 }
 "#,
         )
@@ -294,10 +323,16 @@ int main(void) {
             .args([
                 "-O2",
                 "-g",
-                "-fomit-frame-pointer",
+                if frame_pointers {
+                    "-fno-omit-frame-pointer"
+                } else {
+                    "-fomit-frame-pointer"
+                },
                 "-fasynchronous-unwind-tables",
                 "-fno-optimize-sibling-calls",
             ])
+            .arg(format!("-DDEPTH={depth}"))
+            .arg(format!("-DHOLE={}", u8::from(hole)))
             .arg(&source)
             .arg("-o")
             .arg(&executable)
@@ -321,7 +356,7 @@ int main(void) {
                 freq: 997,
                 pmu: Some("cpu-clock"),
                 kernel: false,
-                stack_bytes: None,
+                stack_bytes: frame_pointers.then_some(65408),
             },
             |_, bytes| Ok(local_symbols(bytes)),
         )
@@ -339,27 +374,29 @@ int main(void) {
             "SELECT s.sample_count FROM fn_cpu_summary s JOIN function f ON f.id=s.function_id WHERE f.name='hot_leaf'",
             [], |r| r.get(0)
         ).unwrap();
-        // The only sustained CPU work is in hot_leaf. Its caller and main sit
-        // above large_frame's 20 KiB array, beyond a short stack snapshot.
-        let deep: i64 = db
+        let complete: i64 = db
             .query_row(
                 "WITH RECURSIVE chain(sample_id,callsite_id) AS (
-               SELECT id,callsite_id FROM cpu_sample
-               UNION ALL
-               SELECT sample_id,c.parent_id FROM chain JOIN callsite c ON c.id=chain.callsite_id
-               WHERE c.parent_id IS NOT NULL
-             )
-             SELECT count(DISTINCT sample_id) FROM chain a JOIN callsite c ON c.id=a.callsite_id
-             JOIN frame r ON r.id=c.frame_id JOIN function f ON f.id=r.function_id
-             WHERE f.name='main'",
-                [],
+                   SELECT s.id,s.callsite_id FROM cpu_sample s
+                   JOIN callsite c ON c.id=s.callsite_id JOIN frame r ON r.id=c.frame_id
+                   JOIN function f ON f.id=r.function_id WHERE f.name='hot_leaf'
+                   UNION ALL
+                   SELECT sample_id,c.parent_id FROM chain JOIN callsite c ON c.id=chain.callsite_id
+                   WHERE c.parent_id IS NOT NULL
+                 )
+                 SELECT count(*) FROM (
+                   SELECT sample_id FROM chain JOIN callsite c ON c.id=chain.callsite_id
+                   JOIN frame r ON r.id=c.frame_id JOIN function f ON f.id=r.function_id
+                   GROUP BY sample_id HAVING sum(f.name='main')=1 AND sum(f.name='large_frame')=?1
+                 )",
+                [depth],
                 |r| r.get(0),
             )
             .unwrap();
         assert!(hot > samples / 2, "hot_leaf={hot}, samples={samples}");
         assert!(
-            deep > samples / 2,
-            "unwound to main={deep}, samples={samples}"
+            complete > samples / 2,
+            "hot_leaf through all {depth} recursive frames to main={complete}, samples={samples}"
         );
         let retained: i64 = db.query_row(
             "SELECT count(*) FROM source_snippet WHERE file LIKE '%fixture.c' AND text LIKE '%value%'",
@@ -395,7 +432,7 @@ int main(void) {
             (0x20, 2, 13),
         ] {
             let pid_tid = (1u64 << 32) | 1;
-            let payload: Vec<u8> = [pc, pid_tid, 1, 0, period, 0, 0]
+            let payload: Vec<u8> = [pc, pid_tid, 1, 0, period, 0, 0, 0]
                 .into_iter()
                 .flat_map(u64::to_ne_bytes)
                 .collect();

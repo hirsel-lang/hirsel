@@ -47,8 +47,7 @@ impl<S: UnwindSection<Reader>> Indexed<S> {
         &self,
         pc: u64,
         context: &mut UnwindContext<usize>,
-        registers: &Registers,
-        stack: &Stack<'_>,
+        snapshot: Option<(&Registers, &Stack<'_>)>,
     ) -> Option<Step> {
         let count = self
             .fdes
@@ -82,18 +81,31 @@ impl<S: UnwindSection<Reader>> Indexed<S> {
         }) {
             return Some(Step::EvalError);
         }
-        let cfa = match *row.cfa() {
-            CfaRule::RegisterAndOffset { register, offset } => registers
-                .get(register)
-                .and_then(|value| value.checked_add_signed(offset)),
-            _ => None,
-        };
-        let Some(cfa) = cfa else {
-            return Some(Step::EvalError);
-        };
-
         let ra_rule = row.register(ra_register).unwrap_or(DEFAULT_RA);
         let bp_rule = row.register(FP).unwrap_or(RegisterRule::SameValue);
+        let CfaRule::RegisterAndOffset { register, offset } = *row.cfa() else {
+            return Some(Step::EvalError);
+        };
+        let Some((registers, stack)) = snapshot else {
+            // With no more copied words, only a physical FP record can supply
+            // both saved registers. An explicit CFI root consumes no words.
+            return Some(if matches!(ra_rule, RegisterRule::Undefined) {
+                Step::Root
+            } else if register == FP
+                && matches!(ra_rule, RegisterRule::Offset(n) if offset.checked_add(n) == Some(8))
+                && matches!(bp_rule, RegisterRule::Offset(n) if offset.checked_add(n) == Some(0))
+            {
+                Step::FrameRecord
+            } else {
+                Step::Truncated
+            });
+        };
+        let Some(cfa) = registers
+            .get(register)
+            .and_then(|value| value.checked_add_signed(offset))
+        else {
+            return Some(Step::EvalError);
+        };
         if matches!(ra_rule, RegisterRule::Undefined) {
             return Some(Step::Root);
         }
@@ -153,14 +165,7 @@ impl UnwindInfo {
         stack: &Stack<'_>,
     ) -> Step {
         let step = self
-            .eh
-            .as_ref()
-            .and_then(|eh| eh.step(pc, context, registers, stack))
-            .or_else(|| {
-                self.debug
-                    .as_ref()
-                    .and_then(|debug| debug.step(pc, context, registers, stack))
-            })
+            .dwarf_step(pc, context, Some((registers, stack)))
             .or_else(|| {
                 self.compact
                     .as_ref()
@@ -173,6 +178,27 @@ impl UnwindInfo {
                 frame_pointer(registers, stack).map_or(Step::MissingCfi, Step::FramePointerFallback)
             }
         }
+    }
+
+    pub(crate) fn frame_record_step(&self, pc: u64, context: &mut UnwindContext<usize>) -> Step {
+        self.dwarf_step(pc, context, None)
+            .unwrap_or(Step::Truncated)
+    }
+
+    fn dwarf_step(
+        &self,
+        pc: u64,
+        context: &mut UnwindContext<usize>,
+        snapshot: Option<(&Registers, &Stack<'_>)>,
+    ) -> Option<Step> {
+        self.eh
+            .as_ref()
+            .and_then(|eh| eh.step(pc, context, snapshot))
+            .or_else(|| {
+                self.debug
+                    .as_ref()
+                    .and_then(|debug| debug.step(pc, context, snapshot))
+            })
     }
 }
 
@@ -237,9 +263,33 @@ impl Stack<'_> {
         let (word, _) = self.bytes.get(offset..)?.split_first_chunk::<8>()?;
         Some(u64::from_le_bytes(*word))
     }
+
+    /// Keep the kernel and DWARF walks at the same physical frame. A callee
+    /// that used FP as a general register can restore it from an unrelated slot.
+    pub(crate) fn after_frame_record<'a>(
+        &self,
+        regs: &Registers,
+        caller: &Registers,
+        ips: &'a [u64],
+    ) -> &'a [u64] {
+        let (Some(fp), Some(previous), Some((&ip, rest))) = (regs.fp, caller.fp, ips.split_first())
+        else {
+            return &[];
+        };
+        if fp >= regs.sp
+            && self.word(fp) == Some(previous)
+            && ip == caller.pc
+            && fp.checked_add(8).and_then(|ra| self.word(ra)) == Some(ip)
+        {
+            rest
+        } else {
+            &[]
+        }
+    }
 }
 
 pub(crate) enum Step {
+    FrameRecord,
     Caller(Registers),
     Root,
     Truncated,
@@ -295,6 +345,28 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn matching_return_addresses_do_not_establish_a_shared_frame_record() {
+        let regs = Registers::new(0x1000, 0x2000, 0x2000, 0);
+        let caller = Registers::new(0x3000, 0x2010, 0x4000, 0);
+        let ips = [caller.pc, 0x5000];
+        for (saved_fp, saved_ra, matches) in [
+            (0x4000u64, 0x3000u64, true),
+            (0x4008, 0x3000, false),
+            (0x4000, 0x3008, false),
+        ] {
+            let bytes = [saved_fp.to_le_bytes(), saved_ra.to_le_bytes()].concat();
+            let stack = Stack {
+                base: regs.sp,
+                bytes: &bytes,
+            };
+            assert_eq!(
+                stack.after_frame_record(&regs, &caller, &ips),
+                if matches { &ips[1..] } else { &[] }
+            );
+        }
+    }
 
     #[test]
     fn a_short_copy_can_lose_the_saved_frame_pointer_after_the_return_address() {
