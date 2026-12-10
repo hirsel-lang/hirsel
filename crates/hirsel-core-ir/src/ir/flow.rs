@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) mod scc;
+
 impl Inst {
     /// Whether the instruction can fail; it may name a failure block exactly then.
     pub fn can_fail(&self, b: &Body) -> bool {

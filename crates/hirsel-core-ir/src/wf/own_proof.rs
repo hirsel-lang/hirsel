@@ -224,7 +224,7 @@ fn lower(module: &Module) -> Result<Lowered, String> {
         });
     };
     let mut start = Vec::new();
-    let solved = own.solve(module, width, &budget, &mut start);
+    let solved = own.solve(module, width, &budget, Some(&mut start));
     let ledger = ledger.filter(crate::wf::facts::Ledger::any);
     let projection = Projection::new(module, &own, ledger.as_ref())?;
     // `wf.rs` runs the ledger after the flow, so its refusal stands only where the

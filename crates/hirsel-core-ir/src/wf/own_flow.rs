@@ -3,6 +3,7 @@ use super::own_names::{DEEP, Layouts, Pl, covers, overlap, ptr_args};
 use super::*;
 use super::{Refusal, RefusalKind as Kind, refuse};
 use crate::decode::Debit;
+use crate::ir::BodyComponents;
 
 #[cfg(test)]
 #[path = "own_proof.rs"]
@@ -18,7 +19,7 @@ pub(super) fn check(
 ) -> Result<(), Error> {
     let scratch = budget.scratch();
     if let Some((own, width)) = prepare(m, sig, b, ats, layouts, &scratch)? {
-        own.solve(m, width, &scratch, &mut Vec::new())?;
+        own.solve(m, width, &scratch, None)?;
     }
     Ok(())
 }
@@ -98,18 +99,22 @@ impl Own<'_> {
             }
         }
     }
-    /// Run the analysis to its fixed point, leaving each block's start state in `start`
-    /// (`None` where none reaches it), then check every reached block from its start.
+    /// Converge and check one component at a time. The proof fixture can keep
+    /// the start states of reached blocks after they have been checked.
     pub(super) fn solve(
         &self,
         m: &Module,
         width: usize,
         scratch: &Debit<'_>,
-        start: &mut Vec<Option<Vec<u8>>>,
+        proof_states: Option<&mut Vec<Option<Vec<u8>>>>,
     ) -> Result<(), Error> {
         let b = self.b;
         let insts = |bi: usize| b.blocks[bi].insts.get(&b.insts).unwrap_or_default();
         let blocks = b.blocks.len();
+        let BodyComponents { groups, group_of } = BodyComponents::new(b, scratch)?;
+        let keep_states = proof_states.is_some();
+        let mut states = Vec::new();
+        let start = proof_states.unwrap_or(&mut states);
         start.clear();
         scratch.reserve(start, blocks)?;
         start.resize_with(blocks, || None);
@@ -138,10 +143,6 @@ impl Own<'_> {
         queued.resize(blocks, false);
         let mut work = Vec::new();
         scratch.reserve(&mut work, blocks)?;
-        if blocks > 0 {
-            work.push(0usize);
-            queued[0] = true;
-        }
         let mut seen = Vec::new();
         scratch.reserve(&mut seen, self.tracked.len())?;
         let mut acts = Vec::new();
@@ -161,6 +162,7 @@ impl Own<'_> {
         let send = |start: &mut Vec<Option<Vec<u8>>>,
                     queued: &mut [bool],
                     work: &mut Vec<usize>,
+                    bi: usize,
                     t: usize,
                     s: &[u8]|
          -> Result<(), Error> {
@@ -180,7 +182,7 @@ impl Own<'_> {
                 start[t] = Some(next);
                 true
             };
-            if changed && !queued[t] {
+            if changed && group_of[bi] == group_of[t] && !queued[t] {
                 queued[t] = true;
                 work.push(t);
             }
@@ -205,14 +207,14 @@ impl Own<'_> {
                         self.apply(m, &mut now, a, false, &mut seen)
                             .map_err(|e| Error::Own(e.in_block(bi)))?;
                     }
-                    send(start, queued, work, f.index(), &now)?;
+                    send(start, queued, work, bi, f.index(), &now)?;
                 }
                 for a in &acts {
                     self.apply(m, &mut now, a, check, &mut seen)
                         .map_err(|e| Error::Own(e.in_block(bi)))?;
                 }
                 if !check && let (Some(f), true) = (fail, matches!(i, Inst::Drop { .. })) {
-                    send(start, queued, work, f.index(), &now)?;
+                    send(start, queued, work, bi, f.index(), &now)?;
                 }
             }
             let edge = |e: &EdgeId| b.edges[e.index()].target.index();
@@ -232,8 +234,8 @@ impl Own<'_> {
                     }
                     self.transfer(&mut edge_buf, *yes);
                     self.transfer(&mut now, *no);
-                    send(start, queued, work, edge(yes), &edge_buf)?;
-                    send(start, queued, work, edge(no), &now)?;
+                    send(start, queued, work, bi, edge(yes), &edge_buf)?;
+                    send(start, queued, work, bi, edge(no), &now)?;
                 }
             } else {
                 if let Terminator::Raise { cause, .. } = b.terminators[bi] {
@@ -303,28 +305,53 @@ impl Own<'_> {
                     };
                     if edges.is_empty() {
                         for t in successors_of_terminator(b, bi) {
-                            send(start, queued, work, t, &now)?;
+                            send(start, queued, work, bi, t, &now)?;
                         }
                     }
                     for e in edges {
                         edge_buf.copy_from_slice(&now);
                         self.transfer(&mut edge_buf, e);
-                        send(start, queued, work, edge(&e), &edge_buf)?;
+                        send(start, queued, work, bi, edge(&e), &edge_buf)?;
                     }
                 }
             }
             Ok(())
         };
-        while let Some(bi) = work.pop() {
-            queued[bi] = false;
-            step_block(start, &mut queued, &mut work, false, bi)?;
-        }
-        for bi in 0..blocks {
-            if start[bi].is_some() {
-                step_block(start, &mut queued, &mut work, true, bi)?;
+        // Keep the first refusal in block order, independent of graph order.
+        let mut first_refusal: Option<(usize, Error)> = None;
+        for component in groups.into_iter().rev() {
+            scratch.check()?;
+            for &bi in &component {
+                if start[bi].is_some() {
+                    queued[bi] = true;
+                    work.push(bi);
+                }
+            }
+            while let Some(bi) = work.pop() {
+                queued[bi] = false;
+                step_block(start, &mut queued, &mut work, false, bi)?;
+            }
+            for bi in component {
+                if start[bi].is_none() {
+                    continue;
+                }
+                if first_refusal
+                    .as_ref()
+                    .is_none_or(|(earlier, _)| bi < *earlier)
+                {
+                    match step_block(start, &mut queued, &mut work, true, bi) {
+                        Ok(()) => {}
+                        Err(error @ Error::Own(_)) => first_refusal = Some((bi, error)),
+                        Err(error) => return Err(error),
+                    }
+                }
+                if !keep_states {
+                    drop(start[bi].take());
+                    scratch.refund(width);
+                }
             }
         }
-        Ok(())
+        first_refusal.map_or(Ok(()), |(_, error)| Err(error))
     }
     /// A direct drop of `q` reaches join place `t` only if every flag pairing
     /// allows that binding on the current path. Moving `q` into the join

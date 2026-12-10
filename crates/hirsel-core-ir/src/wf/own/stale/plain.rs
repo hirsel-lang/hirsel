@@ -14,15 +14,15 @@ impl Stale {
             }
         };
         for x in self.addrs.values() {
-            let cased = x.cased.iter().map(|&(_, b)| b);
+            mark(&mut x.full.iter().chain(&x.clear).copied());
+        }
+        for x in &self.writes {
             mark(
                 &mut x
-                    .full
+                    .deep
                     .iter()
-                    .chain(&x.deep)
-                    .chain(&x.clear)
                     .copied()
-                    .chain(cased),
+                    .chain(x.cased.iter().map(|&(_, b)| b)),
             );
         }
         for x in self.begins.values().chain(self.escapes.values()) {

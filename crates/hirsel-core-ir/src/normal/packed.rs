@@ -2,6 +2,7 @@
 //! pointee, and instance tables. Unpacking any entry reconstructs its exact canonical
 //! `HIRBODY` bytes, preserving PROG-10 content hashes bit-for-bit.
 use super::*;
+use crate::ir::tarjan_sccs;
 use hirsel_core_layout::{FuncRef, PtRef, RefMap, RefVisit, Shape, SigRef, TypeRef};
 use std::collections::{HashMap, HashSet};
 
@@ -192,7 +193,9 @@ impl PackedClosureBuilder {
                 out: &mut edges[nt + ns + p],
             });
         }
-        let sccs = tarjan_sccs(&edges);
+        // unbounded-ok: this graph describes rows already built in memory.
+        let budget = crate::decode::DecodeBudget::built();
+        let sccs = tarjan_sccs(&edges, &budget.debit()).expect("built SCC graph fits");
         let mut local_type_to_pool = vec![0u32; nt];
         let mut local_sig_to_pool = vec![0u32; ns];
         let mut local_pt_to_pool = vec![0u32; np];
@@ -1202,10 +1205,6 @@ fn remap_signature_checked(
     }
     true
 }
-
-#[path = "packed/scc.rs"]
-mod scc;
-use scc::tarjan_sccs;
 
 #[cfg(test)]
 #[path = "packed/tests.rs"]

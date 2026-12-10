@@ -78,15 +78,18 @@ impl Own<'_> {
                         unique(now, x.payload.as_deref(), &|| format!("a{}", a.0))?;
                     }
                     set(now, &x.clear, 0);
-                    set(now, &x.deep, 1);
                     set(now, &x.arm, 1);
-                    let kept = match *act {
-                        Act::Retag(_, case) => Some(case),
-                        _ => None,
-                    };
-                    for &(c, b) in &x.cased {
-                        if kept != Some(c) {
-                            now[at + b as usize] = 1;
+                    if let Some(i) = x.write {
+                        let write = &s.writes[i];
+                        set(now, &write.deep, 1);
+                        let kept = match *act {
+                            Act::Retag(_, case) => Some(case),
+                            _ => None,
+                        };
+                        for &(c, b) in &write.cased {
+                            if kept != Some(c) {
+                                now[at + b as usize] = 1;
+                            }
                         }
                     }
                 }

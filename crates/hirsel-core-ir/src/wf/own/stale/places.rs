@@ -3,6 +3,44 @@
 
 use super::*;
 
+/// Borrows and holds that a write over a place makes stale.
+pub(super) struct WriteOver<I> {
+    pub(super) deep: Vec<I>,
+    /// Writing a case's own tag leaves its payload live.
+    pub(super) cased: Vec<(u32, I)>,
+}
+
+impl<I> Default for WriteOver<I> {
+    fn default() -> Self {
+        Self {
+            deep: Vec::new(),
+            cased: Vec::new(),
+        }
+    }
+}
+
+impl WriteOver<Id> {
+    pub(super) fn record(&mut self, o: &Pl, p: &Pl, id: Id, single_place: bool) {
+        let Some(&(1, case, _)) = o.steps.get(p.steps.len()) else {
+            push(&mut self.deep, id);
+            return;
+        };
+        let seen = if single_place {
+            // Each root index yields the entries for one borrow or hold together.
+            self.cased
+                .iter()
+                .rev()
+                .take_while(|(_, previous)| *previous == id)
+                .any(|&(tag, _)| tag == case)
+        } else {
+            self.cased.contains(&(case, id))
+        };
+        if !seen {
+            self.cased.push((case, id));
+        }
+    }
+}
+
 /// `base` and then `steps`.
 pub(super) fn extend(base: &Pl, steps: &[(u8, u32, u32)], cut: bool) -> Pl {
     let mut p = base.clone();

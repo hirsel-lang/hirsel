@@ -9,6 +9,7 @@ use super::places::{self, At, Walked};
 use super::roots::Roots;
 use super::{Error, need};
 use crate::decode::Debit;
+use crate::ir::BodyComponents;
 use crate::*;
 use hirsel_core_layout::{Body as RowBody, FieldTy, Layout, RecipeRow, Repr};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -346,158 +347,167 @@ impl State {
     }
 }
 
-fn solve_entry_states(
+/// Visit each reachable block after the incoming facts for its component have converged.
+/// Once a component is done, no later component can send facts back to its blocks.
+fn visit_entry_states(
     analysis: &Analysis<'_>,
     b: &Body,
     scratch: &Debit<'_>,
-) -> Result<Vec<Option<State>>, Error> {
+    mut visit: impl FnMut(usize, State) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let blocks = b.blocks.len();
+    let BodyComponents { groups, group_of } = BodyComponents::new(b, scratch)?;
+
     let mut entry: Vec<Option<State>> = Vec::new();
-    scratch.reserve(&mut entry, b.blocks.len())?;
-    entry.resize(b.blocks.len(), None);
+    scratch.reserve(&mut entry, blocks)?;
+    entry.resize(blocks, None);
     entry[0] = Some(State::default());
 
-    let mut queue = VecDeque::new();
-    let mut in_queue = vec![false; b.blocks.len()];
-    queue.push_back(0usize);
-    in_queue[0] = true;
-
-    let propagate = |target: usize,
-                     edge_state: State,
-                     entry: &mut [Option<State>],
-                     queue: &mut VecDeque<usize>,
-                     in_queue: &mut [bool]| {
-        let changed = match &mut entry[target] {
-            None => {
-                entry[target] = Some(edge_state);
-                true
+    let mut in_queue = Vec::new();
+    scratch.reserve(&mut in_queue, blocks)?;
+    in_queue.resize(blocks, false);
+    scratch.allocation::<usize>(blocks)?;
+    let mut queue = VecDeque::with_capacity(blocks);
+    let mut first_invalid: Option<(usize, Error)> = None;
+    for (index, component) in groups.into_iter().enumerate().rev() {
+        for &block in &component {
+            if entry[block].is_some() {
+                queue.push_back(block);
+                in_queue[block] = true;
             }
-            Some(cur) => cur.intersect(&edge_state),
-        };
-        if changed && !in_queue[target] {
-            in_queue[target] = true;
-            queue.push_back(target);
         }
-    };
-
-    while let Some(bi) = queue.pop_front() {
-        scratch.check()?;
-        in_queue[bi] = false;
-        let Some(mut st) = entry[bi].clone() else {
-            continue;
-        };
-        let insts = b.blocks[bi].insts.get(&b.insts).unwrap_or_default();
-        for inst in insts {
+        while let Some(block) = queue.pop_front() {
             scratch.check()?;
-            if let Some(fail) = inst.fail(b) {
-                let mut fail_st = st.clone();
-                if matches!(inst, Inst::Call { .. } | Inst::Drop { .. }) {
-                    analysis.step_inst(&mut fail_st, inst);
+            in_queue[block] = false;
+            let state = entry[block].clone().expect("queued block has entry facts");
+            propagate_block(analysis, b, block, state, scratch, |target, state| {
+                let changed = match &mut entry[target] {
+                    None => {
+                        entry[target] = Some(state);
+                        true
+                    }
+                    Some(current) => current.intersect(&state),
+                };
+                if changed && group_of[target] == index && !in_queue[target] {
+                    in_queue[target] = true;
+                    queue.push_back(target);
                 }
-                propagate(fail.index(), fail_st, &mut entry, &mut queue, &mut in_queue);
-            }
-            analysis.step_inst(&mut st, inst);
+            })?;
         }
-        match &b.terminators[bi] {
-            Terminator::Jump(e) => {
-                let edge = &b.edges[e.index()];
-                let mut next = st;
-                if edge.args.len != 0 {
-                    close_lemmas(&mut next.val, &analysis.adds, &analysis.subs);
-                }
-                apply_edge_params(b, edge, &mut next);
-                propagate(
-                    edge.target.index(),
-                    next,
-                    &mut entry,
-                    &mut queue,
-                    &mut in_queue,
-                );
-            }
-            Terminator::Branch { condition, yes, no } => {
-                for (edge_id, truth) in [(*yes, true), (*no, false)] {
-                    let edge = &b.edges[edge_id.index()];
-                    let mut next = st.clone();
-                    analysis.apply_bool(&mut next, *condition, truth, 8);
-                    if next.val.is_contradictory() {
-                        continue;
-                    }
-                    close_lemmas(&mut next.val, &analysis.adds, &analysis.subs);
-                    if next.val.is_contradictory() {
-                        continue;
-                    }
-                    analysis.deduce_cases(&mut next);
-                    if edge.args.len != 0 {
-                        apply_edge_params(b, edge, &mut next);
-                        close_lemmas(&mut next.val, &analysis.adds, &analysis.subs);
-                    }
-                    propagate(
-                        edge.target.index(),
-                        next,
-                        &mut entry,
-                        &mut queue,
-                        &mut in_queue,
-                    );
+        for block in component {
+            scratch.check()?;
+            if let Some(state) = entry[block].take()
+                && first_invalid
+                    .as_ref()
+                    .is_none_or(|(earlier, _)| block < *earlier)
+            {
+                match visit(block, state) {
+                    Ok(()) => {}
+                    Err(error @ Error::Invalid(_)) => first_invalid = Some((block, error)),
+                    Err(error) => return Err(error),
                 }
             }
-            Terminator::Switch {
-                value,
-                arms,
-                otherwise,
-            } => {
-                let arms = arms.get(&b.pools.arms).unwrap_or_default();
-                for arm in arms {
-                    let edge = &b.edges[arm.edge.index()];
-                    let mut next = st.clone();
-                    next.val.add_const(value.0, arm.value);
-                    if next.val.is_contradictory() {
-                        continue;
-                    }
-                    close_lemmas(&mut next.val, &analysis.adds, &analysis.subs);
-                    if next.val.is_contradictory() {
-                        continue;
-                    }
-                    analysis.deduce_cases(&mut next);
-                    apply_edge_params(b, edge, &mut next);
-                    propagate(
-                        edge.target.index(),
-                        next,
-                        &mut entry,
-                        &mut queue,
-                        &mut in_queue,
-                    );
-                }
-                let edge = &b.edges[otherwise.index()];
-                let mut next = st;
-                for arm in arms {
-                    next.val.add_ne(Term::Val(value.0), Term::Const(arm.value));
-                }
-                if !next.val.is_contradictory() {
-                    close_lemmas(&mut next.val, &analysis.adds, &analysis.subs);
-                    if !next.val.is_contradictory() {
-                        analysis.deduce_cases(&mut next);
-                        apply_edge_params(b, edge, &mut next);
-                        propagate(
-                            edge.target.index(),
-                            next,
-                            &mut entry,
-                            &mut queue,
-                            &mut in_queue,
-                        );
-                    }
-                }
-            }
-            Terminator::Raise {
-                cleanup: Some(c), ..
-            } => {
-                propagate(c.index(), st, &mut entry, &mut queue, &mut in_queue);
-            }
-            Terminator::Return(_)
-            | Terminator::Raise { cleanup: None, .. }
-            | Terminator::Propagate
-            | Terminator::Unreachable => {}
         }
     }
-    Ok(entry)
+    first_invalid.map_or(Ok(()), |(_, error)| Err(error))
+}
+
+fn propagate_block(
+    analysis: &Analysis<'_>,
+    body: &Body,
+    bi: usize,
+    mut st: State,
+    scratch: &Debit<'_>,
+    mut propagate: impl FnMut(usize, State),
+) -> Result<(), Error> {
+    let insts = body.blocks[bi].insts.get(&body.insts).unwrap_or_default();
+    for inst in insts {
+        scratch.check()?;
+        if let Some(fail) = inst.fail(body) {
+            let mut fail_st = st.clone();
+            if matches!(inst, Inst::Call { .. } | Inst::Drop { .. }) {
+                analysis.step_inst(&mut fail_st, inst);
+            }
+            propagate(fail.index(), fail_st);
+        }
+        analysis.step_inst(&mut st, inst);
+    }
+    match &body.terminators[bi] {
+        Terminator::Jump(e) => {
+            let edge = &body.edges[e.index()];
+            let mut next = st;
+            if edge.args.len != 0 {
+                close_lemmas(&mut next.val, &analysis.adds, &analysis.subs);
+            }
+            apply_edge_params(body, edge, &mut next);
+            propagate(edge.target.index(), next);
+        }
+        Terminator::Branch { condition, yes, no } => {
+            for (edge_id, truth) in [(*yes, true), (*no, false)] {
+                let edge = &body.edges[edge_id.index()];
+                let mut next = st.clone();
+                analysis.apply_bool(&mut next, *condition, truth, 8);
+                if next.val.is_contradictory() {
+                    continue;
+                }
+                close_lemmas(&mut next.val, &analysis.adds, &analysis.subs);
+                if next.val.is_contradictory() {
+                    continue;
+                }
+                analysis.deduce_cases(&mut next);
+                if edge.args.len != 0 {
+                    apply_edge_params(body, edge, &mut next);
+                    close_lemmas(&mut next.val, &analysis.adds, &analysis.subs);
+                }
+                propagate(edge.target.index(), next);
+            }
+        }
+        Terminator::Switch {
+            value,
+            arms,
+            otherwise,
+        } => {
+            let arms = arms.get(&body.pools.arms).unwrap_or_default();
+            for arm in arms {
+                let edge = &body.edges[arm.edge.index()];
+                let mut next = st.clone();
+                next.val.add_const(value.0, arm.value);
+                if next.val.is_contradictory() {
+                    continue;
+                }
+                close_lemmas(&mut next.val, &analysis.adds, &analysis.subs);
+                if next.val.is_contradictory() {
+                    continue;
+                }
+                analysis.deduce_cases(&mut next);
+                apply_edge_params(body, edge, &mut next);
+                propagate(edge.target.index(), next);
+            }
+            let edge = &body.edges[otherwise.index()];
+            let mut next = st;
+            for arm in arms {
+                next.val.add_ne(Term::Val(value.0), Term::Const(arm.value));
+            }
+            if !next.val.is_contradictory() {
+                close_lemmas(&mut next.val, &analysis.adds, &analysis.subs);
+                if !next.val.is_contradictory() {
+                    analysis.deduce_cases(&mut next);
+                    apply_edge_params(body, edge, &mut next);
+                    propagate(edge.target.index(), next);
+                }
+            }
+        }
+        Terminator::Raise {
+            cleanup: Some(c), ..
+        } => {
+            propagate(c.index(), st);
+        }
+        Terminator::Return(_)
+        | Terminator::Raise { cleanup: None, .. }
+        | Terminator::Propagate
+        | Terminator::Unreachable => {}
+    }
+    Ok(())
 }
 
 /// Whether installing `kind` into an owning carrier has a length precondition. An
@@ -578,7 +588,6 @@ pub(super) fn check(
     let scratch = budget.scratch();
     scratch.check()?;
     let analysis = Analysis::new(m, sig, b, ats, roots, recipes, &scratch)?;
-    let entry = solve_entry_states(&analysis, b, &scratch)?;
     let mut ledger = Ledger::default();
     for (a, acc) in analysis.addr_storage.iter().enumerate() {
         let pl = &analysis.exact_pl[a];
@@ -591,19 +600,14 @@ pub(super) fn check(
             .push(acc.entry.clone().filter(|(e, _)| !e.cut && !pl.cut));
     }
 
-    // Verification pass over all reachable blocks using converged entry states.
-    for (bi, state_opt) in entry.into_iter().enumerate() {
-        scratch.check()?;
-        let Some(mut st) = state_opt else {
-            continue;
-        };
+    visit_entry_states(&analysis, b, &scratch, |bi, mut st| {
         let insts = b.blocks[bi].insts.get(&b.insts).unwrap_or_default();
         let first = b.blocks[bi].insts.start as usize;
         let needs_verify = insts
             .iter()
             .any(|i| needs_fact_verify(i) || analysis.length_bound(i) || analysis.touches_entry(i));
         if !needs_verify {
-            continue;
+            return Ok(());
         }
         close_lemmas(&mut st.val, &analysis.adds, &analysis.subs);
         analysis.deduce_cases(&mut st);
@@ -636,7 +640,8 @@ pub(super) fn check(
             }
             analysis.step_inst(&mut st, inst);
         }
-    }
+        Ok(())
+    })?;
     Ok(ledger)
 }
 
@@ -700,24 +705,18 @@ pub(crate) fn proven_element_addresses(
     let Ok(analysis) = Analysis::new(m, sig, b, &ats, &roots, recipes, &scratch) else {
         return BTreeSet::new();
     };
-    let Ok(entry) = solve_entry_states(&analysis, b, &scratch) else {
-        return BTreeSet::new();
-    };
     let mut proven: BTreeSet<AddressId> = element_info
         .iter()
         .enumerate()
         .filter_map(|(i, e)| e.map(|_| AddressId(i as u32)))
         .collect();
-    for (bi, state_opt) in entry.into_iter().enumerate() {
-        let Some(mut st) = state_opt else {
-            continue;
-        };
+    let solved = visit_entry_states(&analysis, b, &scratch, |bi, mut st| {
         let insts = b.blocks[bi].insts.get(&b.insts).unwrap_or_default();
         if !insts
             .iter()
             .any(|i| matches!(i, Inst::Address { address, .. } if proven.contains(address)))
         {
-            continue;
+            return Ok(());
         }
         close_lemmas(&mut st.val, &analysis.adds, &analysis.subs);
         for inst in insts {
@@ -736,6 +735,10 @@ pub(crate) fn proven_element_addresses(
             }
             analysis.step_inst(&mut st, inst);
         }
+        Ok(())
+    });
+    if solved.is_err() {
+        return BTreeSet::new();
     }
     proven
 }

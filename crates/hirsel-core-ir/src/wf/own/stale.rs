@@ -62,11 +62,8 @@ enum Id {
 struct At<I> {
     /// A drop, take or move of it sets these.
     full: Vec<I>,
-    /// A write over it sets these and clears `clear`.
-    deep: Vec<I>,
-    /// What lies in the payload of a case, by case: a write over it sets these,
-    /// but a `set_case` of that case writes only the tag and leaves them.
-    cased: Vec<(u32, I)>,
+    /// The borrows and holds that a write over this address makes stale.
+    write: Option<usize>,
     clear: Vec<I>,
     /// A use of it is refused when one of these holds is set and armed (an
     /// armed bit `NONE` is always set).
@@ -88,8 +85,7 @@ impl<I> Default for At<I> {
     fn default() -> Self {
         At {
             full: Vec::new(),
-            deep: Vec::new(),
-            cased: Vec::new(),
+            write: None,
             clear: Vec::new(),
             hold: Vec::new(),
             arm: Vec::new(),
@@ -114,6 +110,7 @@ pub(in crate::wf) struct Stale {
     /// Per value: whether it is a fresh node, with one holder when defined.
     fresh: Vec<bool>,
     addrs: HashMap<usize, At<u32>>,
+    writes: Vec<WriteOver<u32>>,
     /// Per consumed value, per slot: the bits its consume, `dead` sets.
     consumes: HashMap<usize, Vec<u32>>,
     deads: HashMap<usize, Vec<u32>>,
@@ -467,17 +464,9 @@ impl Stale {
             (p.root < slots || params.contains(&p.root))
                 && !p.steps.iter().any(|&(k, ..)| matches!(k, 6 | 7))
         };
-        // A write of `p` ends what lies under it; what lies in a case's payload,
-        // a `set_case` of another case ends too.
-        let deep = |x: &mut At<Id>, o: &Pl, p: &Pl, id: Id| match o.steps.get(p.steps.len()) {
-            Some(&(1, case, _)) => {
-                if !x.cased.contains(&(case, id)) {
-                    x.cased.push((case, id));
-                }
-            }
-            _ => push(&mut x.deep, id),
-        };
         let mut at: HashMap<usize, At<Id>> = HashMap::new();
+        let mut writes: Vec<WriteOver<Id>> = Vec::new();
+        let mut write_by_place: HashMap<(&[Pl], Option<Id>), usize> = HashMap::new();
         // Each dropped place some borrow overlaps without being freed by its drop,
         // by index: its `Walk` bit, and per borrow its `Through` bit.
         let mut wplaces: Vec<Pl> = Vec::new();
@@ -492,9 +481,23 @@ impl Stale {
             // The borrow the walk starts from points at the place it reaches, so it
             // lies in no part of it, whichever of its places each is on this path.
             let walk = modes.base[a].map(|v| Id::Val(v.0));
-            for p in &l.addrs[a] {
+            let places = &l.addrs[a][..];
+            // Distinct address instructions can write the same place through the
+            // same borrow. Compute and keep their invalidations once.
+            let mut write = None;
+            if written[a] {
+                let i = *write_by_place.entry((places, walk)).or_insert(writes.len());
+                if i == writes.len() {
+                    scratch.reserve(&mut writes, 1)?;
+                    writes.push(WriteOver::default());
+                    write = writes.last_mut();
+                }
+                x.write = Some(i);
+            }
+            let checks_place = dropped[a] || write.is_some();
+            for p in places {
                 let mut walkers = Vec::new();
-                for (o, id) in vals.at(p.root) {
+                for (o, id) in vals.at(p.root).filter(|_| checks_place) {
                     let other = walk != Some(*id);
                     if dropped[a] && freed(o, p) {
                         if other {
@@ -503,17 +506,23 @@ impl Stale {
                     } else if dropped[a] && !p.cut && !named(p) && overlap(o, p) {
                         push(&mut walkers, *id);
                     }
-                    if written[a] && other && under(o, p) {
-                        deep(&mut x, o, p, *id);
+                    if let Some(write) = write.as_deref_mut()
+                        && other
+                        && under(o, p)
+                    {
+                        write.record(o, p, *id, places.len() == 1);
                     }
                 }
-                for (o, (e, lend)) in held.at(p.root) {
+                for (o, (e, lend)) in held.at(p.root).filter(|_| checks_place) {
                     let hit = if *lend { overlap(o, p) } else { freed(o, p) };
                     if dropped[a] && hit {
                         push(&mut x.full, Id::Hold(*e));
                     }
-                    if written[a] && !lend && under(o, p) {
-                        deep(&mut x, o, p, Id::Hold(*e));
+                    if let Some(write) = write.as_deref_mut()
+                        && !lend
+                        && under(o, p)
+                    {
+                        write.record(o, p, Id::Hold(*e), places.len() == 1);
                     }
                 }
                 for (t, e) in targets.at(p.root) {
@@ -585,11 +594,10 @@ impl Stale {
                     });
             }
             let y = at.entry(a).or_default();
-            y.full.extend(x.full);
-            y.deep.extend(x.deep);
-            y.cased.extend(x.cased);
-            y.hold.extend(x.hold);
-            y.through.extend(x.through);
+            y.full = x.full;
+            y.write = x.write;
+            y.hold = x.hold;
+            y.through = x.through;
             y.shared = x.shared;
         }
         // A write of one place that covers a dropped place, or its slot's `live`,
@@ -774,13 +782,11 @@ impl Stale {
         // dropped place's where some act sets it and some use checks it.
         let mut set: std::collections::HashSet<Id> = Default::default();
         let mut checked: std::collections::HashSet<Id> = Default::default();
+        for x in &writes {
+            set.extend(x.deep.iter().chain(x.cased.iter().map(|(_, id)| id)));
+        }
         for x in at.values() {
-            set.extend(
-                x.full
-                    .iter()
-                    .chain(&x.deep)
-                    .chain(x.cased.iter().map(|(_, id)| id)),
-            );
+            set.extend(&x.full);
             set.extend(&x.arm);
             checked.extend(
                 (x.hold.iter().chain(&x.through))
@@ -852,15 +858,23 @@ impl Stale {
         let map = |ids: &[Id]| -> Vec<u32> {
             ids.iter().filter_map(|id| bits.get(id).copied()).collect()
         };
-        for (a, x) in at {
-            let y = At {
-                full: map(&x.full),
+        st.writes = writes
+            .into_iter()
+            .map(|x| WriteOver {
                 deep: map(&x.deep),
                 cased: x
                     .cased
-                    .iter()
-                    .filter_map(|&(c, id)| Some((c, *bits.get(&id)?)))
+                    .into_iter()
+                    .filter_map(|(c, id)| Some((c, *bits.get(&id)?)))
                     .collect(),
+            })
+            .collect();
+        for (a, x) in at {
+            let y = At {
+                full: map(&x.full),
+                write: x
+                    .write
+                    .filter(|&i| !st.writes[i].deep.is_empty() || !st.writes[i].cased.is_empty()),
                 clear: map(&x.clear),
                 hold: x
                     .hold
@@ -882,8 +896,7 @@ impl Stale {
                 shared: x.shared,
             };
             let empty = y.full.is_empty()
-                && y.deep.is_empty()
-                && y.cased.is_empty()
+                && y.write.is_none()
                 && y.clear.is_empty()
                 && y.hold.is_empty()
                 && y.arm.is_empty()
