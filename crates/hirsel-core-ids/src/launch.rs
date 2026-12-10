@@ -78,65 +78,27 @@ pub const HUB_BINDINGS_ENV: &str = "HIRSEL_HUB_BINDINGS";
 pub const HUB_BINDINGS_FD: i32 = 16;
 pub const MAX_HUB_BINDINGS: u64 = 1 << 20;
 pub const MAX_RETENTION_DELIVERY: u64 = 16 << 20;
-/// CAP-4 grant names in runtime ABI order.
-pub const GRANT_NAMES: [&str; 23] = [
-    "Dir",
-    "Net",
-    "Clock",
-    "Random",
-    "Stdout",
-    "Stderr",
-    "Stdin",
-    "Env",
-    "Process",
-    "Tasks",
-    "Args",
-    "Secret",
-    "Foreign",
-    "Exec",
-    "Cred",
-    "Compiler",
-    "Loader",
-    "Places",
-    "Seed",
-    "Telemetry",
-    "TelemetrySource",
-    "Hub",
-    "ChildCall",
-];
+macro_rules! grant_kinds {
+    ($($kind:ident),+) => {
+        /// CAP-4 grant names in runtime ABI order.
+        pub const GRANT_NAMES: [&str; GrantKind::KINDS.len()] = [$(stringify!($kind)),+];
 
-/// The CAP-4 grant kinds; the discriminant is the runtime ABI byte.
-#[derive(
-    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[repr(u8)]
-pub enum GrantKind {
-    Dir = 0,
-    Net = 1,
-    Clock = 2,
-    Random = 3,
-    Stdout = 4,
-    Stderr = 5,
-    Stdin = 6,
-    Env = 7,
-    Process = 8,
-    Tasks = 9,
-    Args = 10,
-    Secret = 11,
-    Foreign = 12,
-    Exec = 13,
-    Cred = 14,
-    Compiler = 15,
-    Loader = 16,
-    Places = 17,
-    Seed = 18,
-    Telemetry = 19,
-    /// The read side of every sink. No configuration names it: the host supplies it to
-    /// the Telemetry Unit, the only entry that may declare it (CAP-11).
-    TelemetrySource = 20,
-    Hub = 21,
-    ChildCall = 22,
+        /// The CAP-4 grant kinds. The discriminant is the runtime ABI byte.
+        #[derive(
+            Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+        )]
+        #[repr(u8)]
+        pub enum GrantKind {
+            $($kind),+
+        }
+
+        impl GrantKind {
+            const KINDS: &'static [Self] = &[$(Self::$kind),+];
+        }
+    };
 }
+
+include!(concat!(env!("OUT_DIR"), "/grant_kinds.rs"));
 
 impl GrantKind {
     /// The kinds a launch grants from its `grant_mask` alone, one provider grant each.
@@ -152,32 +114,6 @@ impl GrantKind {
         Self::Tasks,
         Self::Compiler,
         Self::Telemetry,
-    ];
-
-    const KINDS: [Self; 23] = [
-        Self::Dir,
-        Self::Net,
-        Self::Clock,
-        Self::Random,
-        Self::Stdout,
-        Self::Stderr,
-        Self::Stdin,
-        Self::Env,
-        Self::Process,
-        Self::Tasks,
-        Self::Args,
-        Self::Secret,
-        Self::Foreign,
-        Self::Exec,
-        Self::Cred,
-        Self::Compiler,
-        Self::Loader,
-        Self::Places,
-        Self::Seed,
-        Self::Telemetry,
-        Self::TelemetrySource,
-        Self::Hub,
-        Self::ChildCall,
     ];
 
     pub fn from_tag(tag: u8) -> Option<Self> {

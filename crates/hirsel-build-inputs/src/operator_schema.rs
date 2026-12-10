@@ -187,7 +187,7 @@ impl<'a> Schema<'a> {
                     "launcher.Group" => "Group".into(),
                     "launcher.Status" => "crate::launcher::session::Status".into(),
                     "launcher.Grants" => "Grants".into(),
-                    "launcher.GrantKind" => "hirsel_core_ids::launch::GrantKind".into(),
+                    "launch_grant.GrantKind" => "hirsel_core_ids::launch::GrantKind".into(),
                     "launcher.Binding" => {
                         "hirsel_core_driver::native::recipe_grants::EntryBinding".into()
                     }
