@@ -643,11 +643,7 @@ fn function(raw: &str, name: &str, definition: Option<&str>, hirsel_unit: bool) 
             .is_some_and(|digest| digest.iter().all(u8::is_ascii_hexdigit));
     let kind = if is_hirsel {
         "hirsel"
-    } else if raw.starts_with("hirsel_")
-        || name.contains("hirsel_core_rt::")
-        || name.contains("hirsel_rt_kernel::")
-        || name.contains("hirsel_stack::")
-    {
+    } else if crate::runtime_names::is_runtime(raw) {
         "runtime"
     } else {
         "foreign"
@@ -848,7 +844,7 @@ mod tests {
         let stripped = include_bytes!("../testdata/host-guest.elf");
         let debug = hirsel_native_link::native_debug::bind_linked(
             std::iter::empty::<(_, ())>(),
-            &Default::default(),
+            &hirsel_core_ir::source::SourceMap::default(),
             &[],
             &[],
             linked,
@@ -929,3 +925,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod linked_debug_tests;

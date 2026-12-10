@@ -241,7 +241,7 @@ fn read_symbols(path: &Path) -> io::Result<Vec<u8>> {
 
 /// Resolve standard ELF DWARF by GNU build ID or the exact image digest.
 /// `image` is the sampled mapping's ELF file, even if its path has been replaced.
-/// A supplied `debug_path` takes the place of the default detached-file search.
+/// A supplied `debug_path` names a detached file, bundle, or directory of matching files.
 pub fn resolve_symbols(
     image_path: &Path,
     image: &[u8],
@@ -254,7 +254,22 @@ pub fn resolve_symbols(
     }
     let identity = Identity::of(&file, image)?;
     let candidates = if let Some(path) = debug_path {
-        vec![path.to_owned()]
+        if path.is_dir() {
+            match identity {
+                Identity::BuildId(id) => vec![
+                    path.join(build_id_path(id)),
+                    path.join(format!("{}.debug", hex::encode(id))),
+                ],
+                Identity::ImageDigest(hash) => vec![path.join(format!("{hash}.debug"))],
+                Identity::Uuid(_) => image_path
+                    .file_name()
+                    .map(|name| path.join("Contents/Resources/DWARF").join(name))
+                    .into_iter()
+                    .collect(),
+            }
+        } else {
+            vec![path.to_owned()]
+        }
     } else {
         let mut paths = vec![identity.path(image_path)];
         if let Identity::BuildId(id) = identity {

@@ -12,6 +12,7 @@ mod pprof;
 mod profile;
 mod query;
 mod record;
+mod runtime_names;
 mod tail;
 mod unwind;
 
