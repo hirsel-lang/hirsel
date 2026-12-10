@@ -76,6 +76,7 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
         (format!("vendor/packages/{}/{}", &hex[..2], &hex[2..]), bytes),
         ("hirsel.hcfg".into(), include_str!("../testdata/hosted_open_place/hirsel.hcfg")
             .replace("Dir(\".\"), Clock, Random, Tasks", "Clock")
+            .replace("    program:", "    tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [], runs: [])),\n    program:")
             .replace("dependencies: [", &format!(r#"dependencies: [("offset", Published(package:"guest.test/offset",major:1,root:"{root}",locator:Store,authority:[])),"#)).into_bytes()),
         ("main.hirsel".into(), include_str!("../testdata/packed_describe.hirsel").replace("value + 1u64", "value + offset.api.increment").into_bytes()),
     ]);
