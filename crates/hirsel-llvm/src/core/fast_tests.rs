@@ -202,11 +202,15 @@ fn byte_scope_partition_key_tracks_the_consumed_callee_proof() {
 fn region_bumps_refill_and_fully_trimmed_entries_keep_the_original_payer() {
     let module = text::parse(
         r#"core v1
+type t0 = scoped "Blob" { data: view seq u8 }
 sig g0 = (u64, bool) -> (u64)
 inst n0 = tests@0/region/main [] []
 fn f0 = n0 g0 {
-  addr a0 = v10 : u64
+  slot s0 = t0
+  addr a0 = s0 : t0
+  addr a1 = a0 field 0 deref byte v3 : u64
 b0(v0: u64, v1: bool):
+  live s0
   v2: ptr(token region) = region_open
   v3: u64 = const 0
   v4: u64 = const 1
@@ -225,8 +229,10 @@ b3:
   branch v13, b4, b7
 b4:
   address a0
-  store a0, v7
-  v14: u64 = read a0
+  carrier a0 block v10, v5, v5
+  address a1
+  store a1, v7
+  v14: u64 = read a1
   branch v1, b5, b6
 b5:
   trim v10 in v2 entry v12 from v5 charge v3
@@ -241,6 +247,7 @@ b7:
   jump b8
 b8:
   region_close v2
+  dead s0
   return v8
 }
 "#,
@@ -383,22 +390,32 @@ fn counted_hot_paths_are_inline_and_last_release_is_cold() {
 fn list_push_without_growth_uses_only_compare_store_and_increment() {
     let module = text::parse(
         r#"core v1
-sig g0 = (borrow mut(storage seq u64), u64, u64, u64) -> (u64)
+type t0 = own "List[u64]" { items: seq u64 }
+sig g0 = (&mut t0, u64) -> (u64)
 inst n0 = tests@0/push/main [] []
 inst n1 = tests@0/push/grow [] []
 fn f0 = n0 g0 {
-  addr a0 = v0 index v1 : u64
-b0(v0: ptr(storage seq u64), v1: u64, v2: u64, v3: u64):
-  v5: u64 = const 1
-  v6: u64 = wrapping_add v1, v5
-  v4: bool = le v6, v2
+  addr a0 = v0 : t0
+  addr a1 = a0 field 0 seq len : u64
+  addr a2 = a0 field 0 seq cap : u64
+  addr a3 = a0 field 0 deref index v2 : u64
+b0(v0: ptr(place t0), v1: u64):
+  address a0
+  address a1
+  address a2
+  v2: u64 = read a1
+  v3: u64 = read a2
+  v4: bool = lt v2, v3
   branch v4, b1, b2
 b1:
-  address a0
-  store a0, v3
+  address a3
+  store a3, v1
+  v5: u64 = const 1
+  v6: u64 = wrapping_add v2, v5
+  store a1, v6
   return v6
 b2:
-  v7: u64 = call f1 g0 (v0, v1, v2, v3)
+  v7: u64 = call f1 g0 (&a0, v1)
   return v7
 }
 fn f1 = n1 g0 extern

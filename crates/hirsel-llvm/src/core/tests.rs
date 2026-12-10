@@ -2,6 +2,7 @@ use super::*;
 mod alignment;
 mod cancel_fixture;
 mod clang_abi;
+mod cleared;
 mod float_intrinsics;
 mod foreign_attrs;
 mod host_abi;
@@ -16,53 +17,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "../../../hirsel-core-rt/testdata/host_memory.rs"]
 mod host_memory;
-
-#[test]
-fn cleared_scalar_carriers_do_not_drop_saved_storage_but_keep_finalizers() {
-    let module = text::parse(include_str!(
-        "../../tests/core_runtime/cleared-carrier.core"
-    ))
-    .unwrap();
-    wf::module(&module).unwrap();
-    let mut cases = Vec::new();
-    for value in [0, 7, 255] {
-        for limit in [0, 8] {
-            cases.push(Case {
-                function: FuncId(1),
-                args: vec![value],
-                limit,
-                injection: None,
-            });
-        }
-    }
-    cases.push(Case {
-        function: FuncId(1),
-        args: vec![7],
-        limit: 8,
-        injection: Some((1, false)),
-    });
-    cases.push(Case {
-        function: FuncId(2),
-        args: vec![],
-        limit: 8,
-        injection: None,
-    });
-    for optimization in [Optimization::None, Optimization::Speed] {
-        let got = execute_optimized(&module, &cases, "", "", optimization);
-        for (case, actual) in cases.iter().zip(got) {
-            let expected = eval::run_injected(
-                &module,
-                case.function,
-                &case.args,
-                case.limit,
-                case.injection,
-            );
-            assert_eq!(actual.outcome, expected.outcome);
-            assert_eq!(actual.used, expected.used);
-            assert_eq!(actual.admissions, expected.admissions);
-        }
-    }
-}
 
 /// A carrier shadow's storage begins on an emitter temporary; scoped slot
 /// homes (`%s…`) carry markers of their own.
@@ -175,8 +129,8 @@ fn storage_roles_keep_moved_buffers_in_one_scope() {
     )
     .unwrap();
     assert_eq!(
-        scopes.access(&[AddressId(3)]),
-        scopes.access(&[AddressId(7)]),
+        scopes.access(&[AddressId(1)]),
+        scopes.access(&[AddressId(4)]),
         "a move changes the carrier, not the buffer role"
     );
     let on = emit_ir_with_facts(&module, false, true).unwrap();
@@ -906,40 +860,39 @@ inst n0 = samples@1/twin/empty [] []
 inst n1 = samples@1/twin/entry [] []
 fn f0 = n0 g0 {
   addr a0 = v0 : t0
-  addr a1 = a0 field 0 seq data : ptr(storage seq u64)
+  addr a1 = a0 field 0 deref index v1 : u64
   addr a2 = a0 field 0 seq len : u64
   addr a3 = a0 field 0 seq cap : u64
-  addr a4 = v4 byte v1 : u64
 b0(v0: ptr(place t0)):
   v1: u64 = const 0
-  v2: u64 = const 8
-  v3: u64 = const 16
   address a0
-  address a1
   address a2
   address a3
-  v4: ptr(storage seq u64) = read a1
-  v5: u64 = read a2
-  v6: u64 = read a3
-  address a4
-  v7: u64 = read a4
+  v2: u64 = read a2
+  v3: u64 = read a3
+  v4: bool = lt v1, v2
+  branch v4, b1, b2
+b1:
+  address a1
+  v5: u64 = read a1
   store a2, v1
-  return v5, v6, v7
+  return v2, v3, v5
+b2:
+  return v2, v3, v1
 }
 fn f1 = n1 g1 {
   slot s0 = t0
   addr a0 = s0 : t0
-  addr a1 = s0 field 0 seq data : ptr(storage seq u64)
-  addr a2 = s0 field 0 seq len : u64
-  addr a3 = s0 field 0 seq cap : u64
-  addr a4 = v4 byte v0 : u64
-  addr a5 = v4 byte v1 : u64
+  addr a1 = a0 field 0 deref index v0 : u64
+  addr a2 = a0 field 0 deref index v25 : u64
+  addr a3 = s0 field 0 seq len : u64
 b0:
   v0: u64 = const 0
   v1: u64 = const 8
   v2: u64 = const 16
   v3: u64 = const 32
   v11: u64 = const 4
+  v25: u64 = const 1
   v4: ptr(storage seq u64), v5: u64 = alloc for seq u64 capacity v11 align 8 charge v3
   v6: ptr(storage seq u64) = const 0x0
   v7: bool = ne v4, v6
@@ -947,21 +900,17 @@ b0:
 b1:
   live s0
   address a0
+  v10: u64 = const 2
+  carrier a0 block v4, v10, v11
   address a1
   address a2
-  address a3
-  address a4
-  address a5
   v8: u64 = const 5
   v9: u64 = const 6
-  store a4, v8
-  store a5, v9
-  v10: u64 = const 2
-  store a1, v4
-  store a2, v10
-  store a3, v11
+  store a1, v8
+  store a2, v9
   v12: u64, v13: u64, v14: u64 = call f0 g0 (&a0)
-  v15: u64 = read a2
+  address a3
+  v15: u64 = read a3
   v16: u64 = const 10
   v17: u64 = const 100
   v18: u64 = const 1000
@@ -1352,8 +1301,8 @@ fn counted_frames_recover_the_block_from_the_record() {
 #[test]
 fn counted_strings_release_their_dynamic_byte_buffer() {
     let source = include_str!("../../tests/core_runtime/callable.core")
-        .replace("  addr a6 = v4 byte v1 : u8", "  addr a6 = v4 byte v1 : u8\n  addr a7 = v10 field 1 : t1")
-        .replace("  raise fail a0", "  v9: u64 = const 32\n  v10: ptr(node rc t1), v11: u64 = alloc for rc t1 v9 align 8 charge v9\n  address a7\n  v12: u64 = const 24\n  copy a7, a0, whole\n  release v10 rc t1\n  return");
+        .replace("  addr a3 = a0 field 0 deref index v1 : u8", "  addr a3 = a0 field 0 deref index v1 : u8\n  addr a4 = v13 field 1 : t1")
+        .replace("  raise fail a0", "  v12: u64 = const 32\n  v13: ptr(node rc t1), v14: u64 = alloc for rc t1 v12 align 8 charge v12\n  address a4\n  v15: u64 = const 24\n  copy a4, a0, whole move\n  release v13 rc t1\n  return");
     let module = text::parse(&source).unwrap();
     wf::module(&module).unwrap();
     agree_cases(
