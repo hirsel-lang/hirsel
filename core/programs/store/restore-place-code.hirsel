@@ -20,6 +20,10 @@ type CodeMember {
     len: u64
 }
 
+// Allow the old and new storage to overlap when the dedup map and list grow.
+const CODE_MEMBER_WORKSPACE_BYTES: u64 = 4
+    * (bytes[(CodeObjectKind, Inline[u8, 32])] + bytes[u64] + 16 + bytes[CodeMember])
+
 fn code_kind_name(kind: CodeObjectKind) -> String {
     match kind {
         CodeGroup => "group",
@@ -131,23 +135,27 @@ fn code_obsolete_recipe_version(raw: Bytes, expected: Inline[u8, 32]) -> Option[
     }
 }
 
-fn code_read_u8(raw: Bytes, mut at: u64, key: String) -> Result[u8, Error] {
+fn code_recipe_fault(key: String, at: u64, why: types.WhyRep) -> DeployError {
+    Store(failure_from_rep(format.disk_fault(key, at, why)))
+}
+
+fn code_read_u8(raw: Bytes, mut at: u64, key: String) -> Result[u8, DeployError] {
     if at >= list.len(raw) {
-        return Error(failure_from_rep(format.disk_fault(key, at, Truncated)))
+        return Error(code_recipe_fault(key, at, Truncated))
     }
     let b = raw[at]
     at += 1
     Ok(b)
 }
 
-fn code_read_uleb(raw: Bytes, mut at: u64, key: String) -> Result[u64, Error] {
+fn code_read_uleb(raw: Bytes, mut at: u64, key: String) -> Result[u64, DeployError] {
     let mut value = 0u64
     let mut shift = 0u64
     loop limit 10 {
         let byte = code_read_u8(raw, mut at, key)?
         let part: u64 = int.widen(byte & 0x7fu8)
         if shift == 63 && part > 1 {
-            return Error(failure_from_rep(format.disk_fault(key, at, Malformed)))
+            return Error(code_recipe_fault(key, at, Malformed))
         }
         value = value | (part << shift)
         if (byte & 0x80u8) == 0 {
@@ -155,25 +163,25 @@ fn code_read_uleb(raw: Bytes, mut at: u64, key: String) -> Result[u64, Error] {
         }
         shift += 7
     }
-    Error(failure_from_rep(format.disk_fault(key, at, Malformed)))
+    Error(code_recipe_fault(key, at, Malformed))
 }
 
-fn code_skip(raw: Bytes, mut at: u64, n: u64, key: String) -> Result[(), Error] {
+fn code_skip(raw: Bytes, mut at: u64, n: u64, key: String) -> Result[(), DeployError] {
     if at > list.len(raw) || list.len(raw) - at < n {
-        return Error(failure_from_rep(format.disk_fault(key, at, Truncated)))
+        return Error(code_recipe_fault(key, at, Truncated))
     }
     at += n
     Ok(())
 }
 
-fn code_skip_text(raw: Bytes, mut at: u64, key: String) -> Result[(), Error] {
+fn code_skip_text(raw: Bytes, mut at: u64, key: String) -> Result[(), DeployError] {
     let n = code_read_uleb(raw, mut at, key)?
     code_skip(raw, mut at, n, key)
 }
 
-fn code_read_hash(raw: Bytes, mut at: u64, key: String) -> Result[Inline[u8, 32], Error] {
+fn code_read_hash(raw: Bytes, mut at: u64, key: String) -> Result[Inline[u8, 32], DeployError] {
     if at > list.len(raw) || list.len(raw) - at < 32 {
-        return Error(failure_from_rep(format.disk_fault(key, at, Truncated)))
+        return Error(code_recipe_fault(key, at, Truncated))
     }
     let mut out: Inline[u8, 32] = [0; 32]
     for i in 0u64 .. 32 {
@@ -187,13 +195,13 @@ fn code_read_object_ref(
     raw: Bytes,
     mut at: u64,
     key: String,
-) -> Result[(Inline[u8, 32], u64), Error] {
+) -> Result[(Inline[u8, 32], u64), DeployError] {
     let hash = code_read_hash(raw, mut at, key)?
     let len = code_read_uleb(raw, mut at, key)?
     Ok((hash, len))
 }
 
-fn code_skip_identity(raw: Bytes, mut at: u64, key: String) -> Result[(), Error] {
+fn code_skip_identity(raw: Bytes, mut at: u64, key: String) -> Result[(), DeployError] {
     code_skip_text(raw, mut at, key)?
     let dicts = code_read_uleb(raw, mut at, key)?
     for _ in 0 .. dicts {
@@ -201,12 +209,12 @@ fn code_skip_identity(raw: Bytes, mut at: u64, key: String) -> Result[(), Error]
     }
     let closures = code_read_uleb(raw, mut at, key)?
     let Some(bytes_len) = int.checked_mul(closures, 32) else {
-        return Error(failure_from_rep(format.disk_fault(key, at, Malformed)))
+        return Error(code_recipe_fault(key, at, Malformed))
     }
     code_skip(raw, mut at, bytes_len, key)
 }
 
-fn code_skip_role(raw: Bytes, mut at: u64, key: String) -> Result[(), Error] {
+fn code_skip_role(raw: Bytes, mut at: u64, key: String) -> Result[(), DeployError] {
     let tag = code_read_u8(raw, mut at, key)?
     if tag == 0 {
         let serve_kind = code_read_u8(raw, mut at, key)?
@@ -220,15 +228,15 @@ fn code_skip_role(raw: Bytes, mut at: u64, key: String) -> Result[(), Error] {
             }
             return Ok(())
         }
-        return Error(Unsupported(int.widen(serve_kind)))
+        return Error(Store(Unsupported(int.widen(serve_kind))))
     }
     if tag == 1 || tag == 2 {
         return Ok(())
     }
-    Error(Unsupported(int.widen(tag)))
+    Error(Store(Unsupported(int.widen(tag))))
 }
 
-fn code_skip_binding(raw: Bytes, mut at: u64, key: String) -> Result[(), Error] {
+fn code_skip_binding(raw: Bytes, mut at: u64, key: String) -> Result[(), DeployError] {
     let tag = code_read_u8(raw, mut at, key)?
     match tag {
         0u8 => {
@@ -238,27 +246,28 @@ fn code_skip_binding(raw: Bytes, mut at: u64, key: String) -> Result[(), Error] 
         1u8 => code_skip(raw, mut at, 32, key),
         2u8 => code_skip(raw, mut at, 4, key),
         3u8 => code_skip(raw, mut at, 32, key),
-        _ => Error(failure_from_rep(format.disk_fault(key, at, Malformed))),
+        _ => Error(code_recipe_fault(key, at, Malformed)),
     }
 }
 
 fn code_record_member(
     mut seen: Map[(CodeObjectKind, Inline[u8, 32]), u64],
     mut out: List[CodeMember],
-    kind: CodeObjectKind,
-    hash: Inline[u8, 32],
-    len: u64,
+    mut room: u64,
+    take member: CodeMember,
     key: String,
     at: u64,
-) -> Result[(), Error] {
-    match map.get(seen, (kind, hash)) {
-        Some(existing) if existing == len => Ok(()),
-        Some(_) => Error(failure_from_rep(format.disk_fault(key, at, Malformed))),
+) -> Result[(), DeployError] {
+    let identity = (member.kind, member.hash)
+    match map.get(seen, identity) {
+        Some(existing) if existing == member.len => Ok(()),
+        Some(_) => Error(code_recipe_fault(key, at, Malformed)),
         None => {
-            failure_result_from_rep(types.capacity(map.try_reserve(mut seen, 1)))?
-            failure_result_from_rep(types.capacity(list.try_reserve(mut out, 1)))?
-            map.insert(mut seen, (kind, hash), len)
-            list.push(mut out, CodeMember(kind, hash, len))
+            restore_spend(mut room, CODE_MEMBER_WORKSPACE_BYTES)?
+            deploy_result(failure_result_from_rep(types.capacity(map.try_reserve(mut seen, 1))))?
+            deploy_result(failure_result_from_rep(types.capacity(list.try_reserve(mut out, 1))))?
+            map.insert(mut seen, identity, member.len)
+            list.push(mut out, take member)
             Ok(())
         },
     }
@@ -266,14 +275,20 @@ fn code_record_member(
 
 // Parse a v15 Recipe frame and collect every listed member object in order
 // (crates/hirsel-core-driver/src/code_admission/mod.rs `listed_objects`).
-fn decode_recipe_members(raw: Bytes, key: String) -> Result[List[CodeMember], Error] {
+fn decode_recipe_members(
+    raw: Bytes,
+    key: String,
+    mut room: u64,
+) -> Result[List[CodeMember], DeployError] {
     if list.len(raw) < 13 || list.slice(raw, 0, 11) != b"HIRRECIP\x00\x0f\x00" {
-        return Error(failure_from_rep(format.disk_fault(key, 0, Malformed)))
+        return Error(code_recipe_fault(key, 0, Malformed))
     }
     let normal_form: u16 = list.word_le(raw, 11)
     if normal_form != CODE_RECIPE_NORMAL_FORM {
-        return Error(Unsupported(int.widen(normal_form)))
+        return Error(Store(Unsupported(int.widen(normal_form))))
     }
+    // The map's first index group and allocation rounding have a fixed cost.
+    restore_spend(mut room, 1024)?
     let mut at = 13u64
     let mut seen: Map[(CodeObjectKind, Inline[u8, 32]), u64] = map.new()
     let mut out: List[CodeMember] = list.new()
@@ -289,7 +304,14 @@ fn decode_recipe_members(raw: Bytes, key: String) -> Result[List[CodeMember], Er
     let group_count = code_read_uleb(raw, mut at, key)?
     for _ in 0 .. group_count {
         let (h, l) = code_read_object_ref(raw, mut at, key)?
-        code_record_member(mut seen, mut out, CodeGroup, h, l, key, at)?
+        code_record_member(
+            mut seen,
+            mut out,
+            mut room,
+            CodeMember(kind: CodeGroup, hash: h, len: l),
+            key,
+            at,
+        )?
     }
     // inline_groups
     let inline_count = code_read_uleb(raw, mut at, key)?
@@ -304,7 +326,14 @@ fn decode_recipe_members(raw: Bytes, key: String) -> Result[List[CodeMember], Er
     let pack_count = code_read_uleb(raw, mut at, key)?
     for _ in 0 .. pack_count {
         let (h, l) = code_read_object_ref(raw, mut at, key)?
-        code_record_member(mut seen, mut out, CodeBody, h, l, key, at)?
+        code_record_member(
+            mut seen,
+            mut out,
+            mut room,
+            CodeMember(kind: CodeBody, hash: h, len: l),
+            key,
+            at,
+        )?
     }
     // bodies (loose body + annex when raw_pack == 0)
     let body_count = code_read_uleb(raw, mut at, key)?
@@ -313,10 +342,24 @@ fn decode_recipe_members(raw: Bytes, key: String) -> Result[List[CodeMember], Er
         let (ah, al) = code_read_object_ref(raw, mut at, key)?
         let raw_pack = code_read_uleb(raw, mut at, key)?
         if raw_pack == 0 {
-            code_record_member(mut seen, mut out, CodeBody, bh, bl, key, at)?
-            code_record_member(mut seen, mut out, CodeAnnex, ah, al, key, at)?
+            code_record_member(
+                mut seen,
+                mut out,
+                mut room,
+                CodeMember(kind: CodeBody, hash: bh, len: bl),
+                key,
+                at,
+            )?
+            code_record_member(
+                mut seen,
+                mut out,
+                mut room,
+                CodeMember(kind: CodeAnnex, hash: ah, len: al),
+                key,
+                at,
+            )?
         } else if raw_pack - 1 >= pack_count {
-            return Error(failure_from_rep(format.disk_fault(key, at, Malformed)))
+            return Error(code_recipe_fault(key, at, Malformed))
         }
     }
     // sources
@@ -329,7 +372,14 @@ fn decode_recipe_members(raw: Bytes, key: String) -> Result[List[CodeMember], Er
     let value_count = code_read_uleb(raw, mut at, key)?
     for _ in 0 .. value_count {
         let (h, l) = code_read_object_ref(raw, mut at, key)?
-        code_record_member(mut seen, mut out, CodeValue, h, l, key, at)?
+        code_record_member(
+            mut seen,
+            mut out,
+            mut room,
+            CodeMember(kind: CodeValue, hash: h, len: l),
+            key,
+            at,
+        )?
     }
     // foreign_modules
     let foreign_count = code_read_uleb(raw, mut at, key)?
@@ -351,7 +401,7 @@ fn decode_recipe_members(raw: Bytes, key: String) -> Result[List[CodeMember], Er
         } else if containment == 1 {
             let _ = code_read_object_ref(raw, mut at, key)?
         } else {
-            return Error(failure_from_rep(format.disk_fault(key, at, Malformed)))
+            return Error(code_recipe_fault(key, at, Malformed))
         }
         let fn_count = code_read_uleb(raw, mut at, key)?
         for _ in 0 .. fn_count {
@@ -363,7 +413,14 @@ fn decode_recipe_members(raw: Bytes, key: String) -> Result[List[CodeMember], Er
     let archive_count = code_read_uleb(raw, mut at, key)?
     for _ in 0 .. archive_count {
         let (h, l) = code_read_object_ref(raw, mut at, key)?
-        code_record_member(mut seen, mut out, CodeArchive, h, l, key, at)?
+        code_record_member(
+            mut seen,
+            mut out,
+            mut room,
+            CodeMember(kind: CodeArchive, hash: h, len: l),
+            key,
+            at,
+        )?
     }
     // toolchain
     let tc_count = code_read_uleb(raw, mut at, key)?
@@ -374,13 +431,13 @@ fn decode_recipe_members(raw: Bytes, key: String) -> Result[List[CodeMember], Er
     // prepared
     let prep_count = code_read_uleb(raw, mut at, key)?
     let Some(prep_bytes) = int.checked_mul(prep_count, 32) else {
-        return Error(failure_from_rep(format.disk_fault(key, at, Malformed)))
+        return Error(code_recipe_fault(key, at, Malformed))
     }
     code_skip(raw, mut at, prep_bytes, key)?
     // launch
     let backend = code_read_u8(raw, mut at, key)?
     if backend > 1 {
-        return Error(failure_from_rep(format.disk_fault(key, at, Malformed)))
+        return Error(code_recipe_fault(key, at, Malformed))
     }
     code_skip_text(raw, mut at, key)?
     code_skip(raw, mut at, 18, key)?
@@ -392,7 +449,7 @@ fn decode_recipe_members(raw: Bytes, key: String) -> Result[List[CodeMember], Er
         let _ = code_read_uleb(raw, mut at, key)?
         grant_word[0] = code_read_u8(raw, mut at, key)?
         let Ok(kind) = std.codec.decode(grant_codec, grant_word) else {
-            return Error(failure_from_rep(format.disk_fault(key, at, Malformed)))
+            return Error(code_recipe_fault(key, at, Malformed))
         }
         let val_count = code_read_uleb(raw, mut at, key)?
         for _ in 0 .. val_count {
@@ -403,7 +460,7 @@ fn decode_recipe_members(raw: Bytes, key: String) -> Result[List[CodeMember], Er
             if archive == 1 {
                 let _ = code_read_object_ref(raw, mut at, key)?
             } else if archive != 0 {
-                return Error(failure_from_rep(format.disk_fault(key, at, Malformed)))
+                return Error(code_recipe_fault(key, at, Malformed))
             }
         }
         if kind == launch_grant.Exec && val_count > 0 {
@@ -415,10 +472,10 @@ fn decode_recipe_members(raw: Bytes, key: String) -> Result[List[CodeMember], Er
         let sizing_len = code_read_uleb(raw, mut at, key)?
         code_skip(raw, mut at, sizing_len, key)?
     } else if has_sizing != 0 {
-        return Error(failure_from_rep(format.disk_fault(key, at, Malformed)))
+        return Error(code_recipe_fault(key, at, Malformed))
     }
     if at != list.len(raw) {
-        return Error(failure_from_rep(format.disk_fault(key, at, Malformed)))
+        return Error(code_recipe_fault(key, at, Malformed))
     }
     Ok(take out)
 }
@@ -593,19 +650,10 @@ fn verify_place_code_bounded(
     if code_recipe_hash(raw) != recipe {
         return Error(Store(failure_from_rep(format.disk_fault(key, 0, Checksum))))
     }
-    // The smallest encoded member is a 32-byte hash and one-byte length.
-    // Fund the dedup map and member list, including their doubling overlap.
-    let encoded_slots = list.len(raw) / 33
-    restore_spend(
-        mut room,
-        encoded_slots
-            * 4
-            * (bytes[(CodeObjectKind, Inline[u8, 32])] + bytes[u64] + 16 + bytes[CodeMember]),
-    )?
     // Small replies can all be in flight while preparing a large object's
     // sequential hash window. Request, reply, and key storage stay bounded.
     restore_spend(mut room, CODE_STREAM_CHUNK + RESTORE_IO_LANES * 1024)?
-    let members = deploy_result(decode_recipe_members(raw, key))?
+    let members = decode_recipe_members(raw, key, mut room)?
     let lanes = RESTORE_IO_LANES
     let mut pending: List[CodeMember] = list.with_capacity(lanes)
     for member in members {

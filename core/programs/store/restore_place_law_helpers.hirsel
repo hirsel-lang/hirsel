@@ -1,4 +1,4 @@
-// Shared fixtures, RFC 8032 §7.1 test-vector signers, v13 Recipe builder, and
+// Shared fixtures, RFC 8032 §7.1 test-vector signers, v15 Recipe builder, and
 // oracle scan helpers for the B6 Place-restore laws in `restore-laws.hirsel`
 // (STORE-SPEC §15.3, G-92, G-94). Never holds or generates any real key.
 
@@ -362,10 +362,14 @@ type B6CodeFixture {
 // `hirsel.code-body.v11`) with one group, one loose body+annex, and one value
 // object, matching ReleaseRecipe::encode exactly.
 fn b6_build_code_fixture() -> B6CodeFixture {
-    b6_build_code_fixture_at(11, "hirsel.code-body.v11")
+    b6_build_code_fixture_at(11, "hirsel.code-body.v11", 0)
 }
 
-fn b6_build_code_fixture_at(normal_form: u64, body_domain: String) -> B6CodeFixture {
+fn b6_build_code_fixture_at(
+    normal_form: u64,
+    body_domain: String,
+    packed_bodies: u64,
+) -> B6CodeFixture {
     let group_bytes = string.into_bytes(string.from("b6-group-bytes"))
     let body_bytes = string.into_bytes(string.from("b6-body-bytes"))
     let annex_bytes = string.into_bytes(string.from("b6-annex-bytes"))
@@ -384,13 +388,27 @@ fn b6_build_code_fixture_at(normal_form: u64, body_domain: String) -> B6CodeFixt
     b6_push_obj_ref(mut raw, group_hash, list.len(group_bytes))
     // inline_groups = 0
     b6_push_uleb(mut raw, 0)
-    // packs = 0
-    b6_push_uleb(mut raw, 0)
-    // bodies = 1 (loose: raw_pack = 0)
-    b6_push_uleb(mut raw, 1)
-    b6_push_obj_ref(mut raw, body_hash, list.len(body_bytes))
-    b6_push_obj_ref(mut raw, annex_hash, list.len(annex_bytes))
-    b6_push_uleb(mut raw, 0)
+    if packed_bodies == 0 {
+        // No packs, one loose body and annex.
+        b6_push_uleb(mut raw, 0)
+        b6_push_uleb(mut raw, 1)
+        b6_push_obj_ref(mut raw, body_hash, list.len(body_bytes))
+        b6_push_obj_ref(mut raw, annex_hash, list.len(annex_bytes))
+        b6_push_uleb(mut raw, 0)
+    } else {
+        // One pack shared by all body rows, in body-hash order.
+        b6_push_uleb(mut raw, 1)
+        b6_push_obj_ref(mut raw, body_hash, list.len(body_bytes))
+        b6_push_uleb(mut raw, packed_bodies)
+        for i in 0 .. packed_bodies {
+            let mut packed_hash: Inline[u8, 32] = [0; 32]
+            packed_hash[0u64] = int.truncate(i >> 8)
+            packed_hash[1u64] = int.truncate(i)
+            b6_push_obj_ref(mut raw, packed_hash, list.len(body_bytes))
+            b6_push_obj_ref(mut raw, annex_hash, list.len(annex_bytes))
+            b6_push_uleb(mut raw, 1)
+        }
+    }
     // sources = 0
     b6_push_uleb(mut raw, 0)
     // values = 1
@@ -470,6 +488,106 @@ fn b6_count_requests(report: s3.sim.Report, method: String, key: String) -> u64 
         }
     }
     n
+}
+
+@test
+fn test_place_fork_capture_charges_shared_code_once(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), DeployError] waits {
+    let ck = b6_rfc8032_test1()
+    let fleet = b6_rfc8032_test2()
+    let fx = b6_build_code_fixture_at(11, "hirsel.code-body.v11", 16384)
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(30626))
+    let mut code = deploy_result(stream_service_client(sim, tasks, 22, "code/", "us-east-1"))?
+    deploy_result(b6_upload_code_fixture(mut code, fx))?
+    drop(take code)
+    let mut policies: List[format.SignedHorizonPolicy] = list.new()
+    list.push(mut policies, b6_sign_policy(fleet, r, B6_SCOPE, 1, 2, B6_T0))
+    let mut db = deploy_result(b6_open_place(
+        sim,
+        tasks,
+        r,
+        10,
+        "pA/",
+        true,
+        8,
+        Some(b6_checkpoint_sign(ck)),
+        Some(HorizonOpen(policies: take policies, code: None)),
+        None,
+        None,
+    ))?
+    let rows = deploy_result(bucket_law_rows_table(mut db))?
+    let binding: Inline[u8, 32] = [0x42u8; 32]
+    let _ = deploy_result(offer_horizon(
+        db,
+        manifest.HorizonOffer(
+            fleet: clone(fleet.pubkey),
+            scope: b6_bytes(B6_SCOPE),
+            policies: list.new(),
+            time: None,
+            requested_at: horizon_ticket(db),
+            code: Some(manifest.ActivationCode(
+                activation: 2,
+                identity: binding,
+                recipe: fx.recipe_hash,
+            )),
+        ),
+    ))?
+    let mut staged = deploy_result(stage_migration(db))?
+    deploy_result(stage_activation(mut staged, 2, None, b"release 2", std.codec.of_u64(), 2u64))?
+    let mut binding_bytes: Bytes = list.with_capacity(32)
+    list.fill(mut binding_bytes, 32, 0x42u8)
+    deploy_result(install_bound_activation(mut db, take staged, 2, take binding_bytes))?
+    deploy_result(l96_put_bytes(mut db, rows, 1, b"packed"))?
+    deploy_result(bucket_law_checkpoint(mut db))?
+    deploy_result(close(take db))?
+
+    let mut source = deploy_result(b6_place_source(
+        sim,
+        tasks,
+        24,
+        "pA/",
+        "code/",
+        b6_checkpoint_verify(ck),
+    ))?
+    let observed = fork_observation(read_place_head(mut source.place, DF_OP_MS)?)
+    let monitor = s3.request_monitor(source.code)
+    let reads = s3.request_counts(monitor, ObjectRequest(S3FetchRange)).jobs
+    let Error(
+        ForkPhysicalBytes,
+    ) = plan_settled_fork(
+        mut source,
+        observed,
+        Latest,
+        b6_bytes(B6_SCOPE),
+        clone(fleet.pubkey),
+        2097152,
+    ) else {
+        fail("Place fork admitted a recipe extent beyond its capture allowance")
+    }
+    assert(s3.request_counts(monitor, ObjectRequest(S3FetchRange)).jobs == reads + 1)
+
+    let RestorePresent(
+        point,
+    ) = plan_settled_fork(
+        mut source,
+        observed,
+        Latest,
+        b6_bytes(B6_SCOPE),
+        clone(fleet.pubkey),
+        4194304,
+    )? else {
+        fail("Place fork did not select the captured point")
+    }
+    assert(point.recipe == fx.recipe_hash)
+    drop(take source)
+    let report = bucket_law_finish(take sim)
+    let mut pack_key = string.from("code/")
+    string.push(mut pack_key, code_object_path("body", fx.body_hash))
+    assert(b6_count_requests(report, "GET", pack_key) == 1)
+    Ok(())
 }
 
 type B6MovePlanJob: send {
