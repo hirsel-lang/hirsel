@@ -247,7 +247,7 @@ pub opaque type PlaceKey: codec + key + send
 pub type Reach: codec + send { place: PlaceKey, base: String }
 pub type Child: codec + send { key: Bytes, reach: Reach }
 pub type Ensured: codec + send = Created(Reach) | Exists(Reach)
-pub type Limit: codec + send = Class(u32) | Tenant(u64) | KeyBytes(u32) | SeedBytes(u32) | Templates(u32) | SourceBytes(u64) | ImageBytes(u64) | Memory(u64) | BuildMemory(u64) | TenantBytes(u64) | Cpu | Wall | Rate | Pools(u32)
+pub type Limit: codec + send = Class(u32) | Tenant(u64) | KeyBytes(u32) | SeedBytes(u32) | Templates(u32) | SourceBytes(u64) | ImageBytes(u64) | Memory(u64) | BuildMemory(u64) | TenantBytes(u64) | Cpu | Wall | Rate | Pools(u32) | AssetBytes(u64)
 pub type Refused: codec + send = Full(Limit) | Conflict | Gone | Denied | Unavailable | Unpublished | Busy | InDoubt | RequestTooLarge
 pub type CutBoundary: codec + key + shareable + send { source_kind: u8, base_ordinal: u64, base_digest: u64, unit: u64, epoch: u64, unit_digest: u64, frame_end: u64 }
 pub type CutId: codec + key + shareable + send { store_hi: u64, store_lo: u64, branch: u32, boundary: CutBoundary, root: Inline[u8, 32] }
@@ -258,7 +258,7 @@ pub type TargetMiss: codec + send = Past | Future | NoData | InGap | BelowFloor 
 pub type ForkLimit: codec + send = Limit(Limit) | ForkPhysicalBytes | CutBudget
 pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied | Unpublished | Busy | Unavailable | SourceMissing | NoHistory | Target(TargetMiss) | Unverified | Damaged | Unsupported | CutMismatch | CutExpired
 pub opaque type Template: codec + key + send
-pub type Tree: codec + send { package: String, grants: List[String], files: List[TreeFile] }
+pub type Tree: codec + send { package: String, grants: List[String], files: List[TreeFile], assets: Option[AssetSet] = None }
 pub type TreeFile: codec + send { path: String, content: Bytes }
 pub type Published: codec + send { template: Template, describe: Bytes }
 pub type PublishRefused: codec + send = Uncompiled(String) | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable
