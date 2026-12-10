@@ -110,6 +110,12 @@ fn indirect_law_callee(module: &Module, signature: &Signature) -> Option<u64> {
     match (dest, config) {
         (Some("std@1/prop/AllOutcome"), 0) => Some(law::ALL),
         (Some("std@1/prop/Outcome"), 0) => Some(law::SEARCH),
+        (_, 0)
+            if matches!(signature.params.get(3), Some(Param::Address { place: PlaceTy::Declared(ty), .. })
+                if module.types[ty.index()].name == "core@1/core/String") =>
+        {
+            Some(law::CHECK_COVERAGE)
+        }
         (_, 0) => Some(law::CHECK),
         (_, 1) => Some(law::CHECK_TASKS),
         (_, 2) => Some(law::CHECK_CORPUS),

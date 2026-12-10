@@ -30,6 +30,16 @@ def ledger(directory):
 
 
 class SimCampaignTest(unittest.TestCase):
+    def test_seed_keeps_case_coverage_and_raw_witnesses(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = law(Path(scratch), "observed", r'''
+printf 'hirsel-laws-observation 4\nwitness\t100\t6465707468\ncase-coverage\t1\t100\t73697465\t6465707468\nend\n' > "$HIRSEL_LAWS"
+''')
+            row = campaign["run_seed"](binary, 1, sample=True)
+            self.assertTrue(row["_sample_complete"])
+            self.assertEqual(row["witnesses"], {"depth": 100})
+            self.assertEqual(row["case_coverage"], [{"site": "site", "label": "depth", "hits": 1, "cases": 100}])
+
     def test_ranges_are_contiguous_from_the_first_seed_and_split_without_overlap(self):
         ranges = campaign["contiguous"](5, [2, 3, 1])
         self.assertEqual(ranges, [(5, 7), (7, 10), (10, 11)])

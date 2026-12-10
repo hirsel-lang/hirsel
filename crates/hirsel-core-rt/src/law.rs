@@ -9,6 +9,7 @@ use std::{
     sync::Mutex,
 };
 
+mod coverage;
 mod model;
 
 static ACTIVE: Mutex<Option<Observation>> = Mutex::new(None);
@@ -17,6 +18,8 @@ struct Observation {
     calls: BTreeMap<usize, ActiveCall>,
     rows: Vec<Row>,
     witnesses: BTreeMap<String, u64>,
+    coverage: coverage::Rows,
+    fresh: bool,
 }
 
 struct ActiveCall {
@@ -25,6 +28,7 @@ struct ActiveCall {
     callee: u64,
     site: u64,
     bounds: [u64; 4],
+    coverage: Vec<coverage::Frame>,
 }
 
 struct Row {
@@ -61,6 +65,7 @@ impl Run {
     /// The launcher pins the source table through the returned guard.
     pub(crate) unsafe fn start(
         sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
+        fresh: bool,
     ) -> Option<Self> {
         let path = std::env::var_os("HIRSEL_LAWS");
         // SAFETY: caller starts observation at single-threaded process entry.
@@ -72,6 +77,8 @@ impl Run {
             calls: BTreeMap::new(),
             rows: Vec::new(),
             witnesses: BTreeMap::new(),
+            coverage: coverage::Rows::new(),
+            fresh,
         });
         Some(Self(path.into(), sources))
     }
@@ -122,6 +129,18 @@ impl Run {
             write_hex(&mut output, label)?;
             writeln!(output)?;
         }
+        for ((site, label), [hits, cases]) in &observation.coverage {
+            // SAFETY: startup pins the source table until this guard finishes.
+            let Some(location) = (unsafe { hirsel_rt_host::abi_sites::format_site(*site, self.1) })
+            else {
+                continue;
+            };
+            write!(output, "case-coverage\t{hits}\t{cases}\t")?;
+            write_hex(&mut output, &location)?;
+            write!(output, "\t")?;
+            write_hex(&mut output, label)?;
+            writeln!(output)?;
+        }
         // Every site of the build, a site no test reached included (`docs/laws.md`).
         for (key, hits, fails) in crate::law_reach::rows() {
             writeln!(output, "reach\t{key}\t{hits}\t{fails}")?;
@@ -156,7 +175,11 @@ impl Drop for Run {
 /// # Safety
 /// `label` borrows an initialized String carrier and its UTF-8 bytes through the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_law_witness(label: *const u8, cond: u8) {
+pub unsafe extern "C" fn hirsel_core_law_witness(
+    label: *const u8,
+    cond: u8,
+    context: *const hirsel_rt_kernel::Context,
+) {
     let mut active = ACTIVE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -165,6 +188,14 @@ pub unsafe extern "C" fn hirsel_core_law_witness(label: *const u8, cond: u8) {
     };
     // SAFETY: the caller lends a live String through this hook.
     let label = unsafe { string_bytes(label) };
+    if cond != 0
+        && let Some(frame) = observation
+            .calls
+            .get_mut(&(context as usize))
+            .and_then(ActiveCall::coverage)
+    {
+        frame.hit(label);
+    }
     if let Some(count) = observation.witnesses.get_mut(label) {
         if let Some(next) = count.checked_add(u64::from(cond != 0)) {
             *count = next;
@@ -175,6 +206,14 @@ pub unsafe extern "C" fn hirsel_core_law_witness(label: *const u8, cond: u8) {
         observation
             .witnesses
             .insert(label.to_owned(), u64::from(cond != 0));
+    }
+}
+
+impl ActiveCall {
+    fn coverage(&mut self) -> Option<&mut coverage::Frame> {
+        self.coverage
+            .last_mut()
+            .filter(|frame| frame.depth == self.depth)
     }
 }
 
@@ -216,6 +255,7 @@ fn failure(read: &impl Fn(u64, u64) -> u64, base: u64, fields: &[u64]) -> (u64, 
 /// For entry or outcome hooks `words` pins `len` compiler-generated descriptor
 /// words, and each offset of the active variant points to initialized bytes in
 /// `value`. Both borrows end on return. The context pointer is an identity only.
+/// A coverage declaration lends a live String carrier as `value` instead.
 #[unsafe(no_mangle)]
 #[expect(
     clippy::unreachable,
@@ -240,9 +280,31 @@ pub unsafe extern "C" fn hirsel_core_law_observe(
     let context = context as usize;
     if operation == LEAVE {
         let call = observation.calls.get_mut(&context).unwrap();
+        if call.coverage().is_some()
+            && let Some(frame) = call.coverage.pop()
+        {
+            frame.finish(&mut observation.coverage);
+        }
         call.depth -= 1;
         if call.depth == 0 {
             observation.calls.remove(&context);
+        }
+        return;
+    }
+    if operation == COVERAGE {
+        if let Some(frame) = observation
+            .calls
+            .get_mut(&context)
+            .and_then(ActiveCall::coverage)
+        {
+            match callee {
+                // SAFETY: the compiler borrows the String through the declaration.
+                COVERAGE_DECLARE => frame.declare(unsafe { string_bytes(value) }),
+                COVERAGE_START => frame.start(),
+                COVERAGE_DISCARD => frame.end(false),
+                COVERAGE_PASS => frame.end(true),
+                _ => {}
+            }
         }
         return;
     }
@@ -269,7 +331,7 @@ pub unsafe extern "C" fn hirsel_core_law_observe(
         u64::from_le_bytes(bytes)
     };
     if operation == ENTER {
-        observation
+        let call = observation
             .calls
             .entry(context)
             .and_modify(|call| call.depth += 1)
@@ -279,7 +341,11 @@ pub unsafe extern "C" fn hirsel_core_law_observe(
                 callee,
                 site,
                 bounds: std::array::from_fn(|i| read(words[i], 8)),
+                coverage: Vec::new(),
             });
+        if callee == CHECK_COVERAGE && observation.fresh {
+            call.coverage.push(coverage::Frame::new(call.depth, site));
+        }
         return;
     }
     let Some(call) = observation.calls.get(&context) else {

@@ -122,41 +122,46 @@ impl FunctionEmitter<'_> {
         hook: Option<&hirsel_core_ir::law::Hook>,
     ) {
         use hirsel_core_layout::law;
-        if let Some(hook) = hook
-            && let Some(predicate) = hook.predicate
+        if operation == law::WITNESS
+            && let Some(hook) = hook
+            && let Some(predicate) = hook.scalar
         {
             let label = self.numeric(hook.value);
             let predicate = self.numeric(predicate);
             self.runtime_void(
                 hirsel_core_law_witness,
-                &[ptr(label), arg(Type::I8, predicate)],
+                &[ptr(label), arg(Type::I8, predicate), ptr(CONTEXT)],
             );
             return;
         }
         let (value, descriptor, len) = if let Some(hook) = hook {
-            let name = format!("hirsel.law.{}.{operation}", self.function.unwrap().0);
-            self.items.global(Global {
-                name: name.clone().into(),
-                linkage: Linkage::Private,
-                constant: true,
-                externally_initialized: false,
-                ty: Type::bytes(8 * hook.words.len() as u64),
-                init: Some(Value::Bytes(
-                    hook.words
-                        .iter()
-                        .copied()
-                        .flat_map(u64::to_le_bytes)
-                        .collect(),
-                )),
-                align: 8,
-                absolute_symbol: false,
-                section: None,
-            });
-            (
-                self.numeric(hook.value),
-                Value::global(name),
-                hook.words.len() as u64,
-            )
+            if hook.words.is_empty() {
+                (self.numeric(hook.value), Value::Null, 0)
+            } else {
+                let name = format!("hirsel.law.{}.{operation}", self.function.unwrap().0);
+                self.items.global(Global {
+                    name: name.clone().into(),
+                    linkage: Linkage::Private,
+                    constant: true,
+                    externally_initialized: false,
+                    ty: Type::bytes(8 * hook.words.len() as u64),
+                    init: Some(Value::Bytes(
+                        hook.words
+                            .iter()
+                            .copied()
+                            .flat_map(u64::to_le_bytes)
+                            .collect(),
+                    )),
+                    align: 8,
+                    absolute_symbol: false,
+                    section: None,
+                });
+                (
+                    self.numeric(hook.value),
+                    Value::global(name),
+                    hook.words.len() as u64,
+                )
+            }
         } else {
             (Value::Null, Value::Null, 0)
         };
@@ -165,13 +170,17 @@ impl FunctionEmitter<'_> {
         } else {
             int(0)
         };
+        let callee = hook.and_then(|hook| hook.scalar).map_or_else(
+            || int(callee.unwrap_or(law::ABSENT)),
+            |event| self.numeric(event),
+        );
         let word = |value| (Type::I64.into(), value);
         self.runtime_void(
             hirsel_core_law_observe,
             &[
                 ptr(CONTEXT),
                 word(int(operation)),
-                word(int(callee.unwrap_or(law::ABSENT))),
+                word(callee),
                 word(site),
                 ptr(value),
                 ptr(descriptor),

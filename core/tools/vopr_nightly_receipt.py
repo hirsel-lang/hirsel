@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import fcntl
 import json
+from math import sqrt
 import os
 from pathlib import Path
 import sys
@@ -24,6 +25,36 @@ STORE_CRASH_PROBES = {
     "crash before the rename": "power-cut-before-rename",
     "crash after the rename": "power-cut-after-rename",
 }
+# The Store generator continues each command with probability 0.99, giving
+# about 53% at depth 64. Use a 40% floor for this pilot.
+CASE_COVERAGE_FLOORS = {("store@1/store/test_model", "64 or more commands"): 0.40}
+
+
+def coverage_decision(hits, cases, floor):
+    if not cases:
+        return "insufficient-evidence"
+    z = 1.959963984540054  # Two-sided 95% Wilson score interval.
+    rate = hits / cases
+    correction = z * z / cases
+    center = (rate + correction / 2) / (1 + correction)
+    radius = z * sqrt((rate * (1 - rate) + correction / 4) / cases) / (1 + correction)
+    if center - radius >= floor:
+        return "met"
+    if center + radius < floor:
+        return "insufficient"
+    return "insufficient-evidence"
+
+
+def case_coverage_evidence(totals, laws):
+    evidence = []
+    for (law, label), floor in CASE_COVERAGE_FLOORS.items():
+        if law not in laws:
+            continue
+        sites = totals[law, label]
+        for site, (hits, cases) in sorted(sites.items()) or [(None, (0, 0))]:
+            evidence.append(dict(law=law, site=site, label=label, hits=hits, cases=cases,
+                                 floor=floor, decision=coverage_decision(hits, cases, floor)))
+    return evidence
 
 
 def frequency_missed(hits, runs):
@@ -75,6 +106,7 @@ def summarize(run, manifest, commit):
     runs = Counter()
     observed_runs = Counter()
     probes = defaultdict(Counter)
+    case_coverage = defaultdict(lambda: defaultdict(lambda: [0, 0]))
     declarations = run / "probe-declarations.json"
     declared = {}
     if declarations.exists():
@@ -120,6 +152,12 @@ def summarize(run, manifest, commit):
                 if script := row.get("script"):
                     first_red["script"] = script["script"]
             runs[law] += 1
+            for coverage in row.get("case_coverage", []):
+                label = coverage["label"]
+                if (law, label) in CASE_COVERAGE_FLOORS:
+                    total = case_coverage[law, label][coverage["site"]]
+                    total[0] += coverage["hits"]
+                    total[1] += coverage["cases"]
             if (witnesses := row.get("witnesses")) is not None:
                 observed_runs[law] += 1
                 for label, calls in witnesses.items():
@@ -204,6 +242,7 @@ def summarize(run, manifest, commit):
         "replays_diverged": counts["replays_diverged"],
         "probes": frequencies,
         "probes_missed": sorted(misses),
+        "case_coverage": case_coverage_evidence(case_coverage, prepared.keys() | unprepared.keys()),
         "fault_classes_sampled": sorted(faults),
         "canary_red": canary_red,
         "negative_controls": [
@@ -242,6 +281,17 @@ def append_once(path, receipt):
         log.flush()
         os.fsync(log.fileno())
     return receipt["status"]
+
+
+def write_coverage_summary(path, evidence):
+    if not evidence:
+        return
+    with path.open("a") as summary:
+        print("\n| Property | Evidence (R28) |\n| --- | --- |", file=summary)
+        for row in evidence:
+            site = row["site"] or row["law"]
+            print(f"| `{site}` · {row['label']} | {row['hits']}/{row['cases']} passing random cases, "
+                  f"{row['decision']} at {row['floor']:.0%} |", file=summary)
 
 
 def finish(run, manifest, commit, phase, status, scratch=None):
@@ -298,7 +348,10 @@ def finish(run, manifest, commit, phase, status, scratch=None):
         "not_covered": NOT_COVERED,
         **evidence,
     }
-    return append_once(run.parent / "receipts.ndjson", receipt)
+    status = append_once(run.parent / "receipts.ndjson", receipt)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        write_coverage_summary(Path(summary), evidence["case_coverage"])
+    return status
 
 
 if __name__ == "__main__":

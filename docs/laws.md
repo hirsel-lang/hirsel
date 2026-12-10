@@ -44,6 +44,14 @@ and rows and comparisons are runner output, never failures.
 |---|---|---|---|
 | **Verdict strength and reach** (`hirsel test --laws`) | the tests, in the law build | the tests' own cost; nothing outside a law build | the lane's one test for the laws it touched, and the nightly board for the rest; a red is routed to an owner and is not a pre-push gate |
 
+The VOPR nightly receipt and its Evidence (R28) column report Store depth-64
+coverage by property call site. The numerator counts passing random cases that
+reached depth 64 at least once. The denominator counts all passing random cases
+at that site. With a fixed case cap, a 95% Wilson interval entirely at or above
+the 40% floor gives `met`, and an interval entirely below gives `insufficient`.
+An overlapping interval or zero eligible cases gives `insufficient-evidence`.
+The decision does not change the law or campaign verdict.
+
 `hirsel test --locked` keeps its meaning: it requires a current workspace lock
 ([packages](spec/packages.md)). Nothing in this document adds to it.
 

@@ -11,6 +11,13 @@ pub const LEAVE: u64 = 3;
 pub const CORPUS_FAILURE: u64 = 4;
 pub const DELEGATE: u64 = 5;
 pub const WITNESS: u64 = 6;
+pub const COVERAGE: u64 = 7;
+
+// Events emitted by std.prop.coverage_event.
+pub const COVERAGE_DECLARE: u64 = 0;
+pub const COVERAGE_START: u64 = 1;
+pub const COVERAGE_DISCARD: u64 = 2;
+pub const COVERAGE_PASS: u64 = 3;
 
 pub const ALL: u64 = 0;
 pub const SEARCH: u64 = 1;
@@ -23,7 +30,8 @@ pub const MODEL_CHECK: u64 = 7;
 pub const MODEL_CONFORMS: u64 = 8;
 pub const MODEL_CONFORMS_CHECK: u64 = 9;
 pub const CAMPAIGN: u64 = 10;
-pub const CALLEES: [&str; 11] = [
+pub const CHECK_COVERAGE: u64 = 11;
+pub const CALLEES: [&str; 12] = [
     "all",
     "search",
     "check",
@@ -35,6 +43,7 @@ pub const CALLEES: [&str; 11] = [
     "model.conforms",
     "model.conforms_check",
     "sim.world.campaign",
+    "check_coverage",
 ];
 
 pub fn model_engine(callee: u64) -> Option<u64> {

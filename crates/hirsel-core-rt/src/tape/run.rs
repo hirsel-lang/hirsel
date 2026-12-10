@@ -674,8 +674,9 @@ unsafe fn run_recording<const UNITS: bool>(
 ) -> u8 {
     // SAFETY: process startup is single-threaded before any task or grant snapshot.
     unsafe {
-        let _laws = crate::law::Run::start(sources);
-        if let Some((path, mode, unit)) = pinned_replay(&*input) {
+        let replay = pinned_replay(&*input);
+        let _laws = crate::law::Run::start(sources, replay.is_none());
+        if let Some((path, mode, unit)) = replay {
             if !start::telemetry() {
                 return NOT_STARTED;
             }

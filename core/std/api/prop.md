@@ -149,12 +149,18 @@ pub type Outcome = Passed(u64) | GaveUp(u64, u64) | Falsified(Found)
 pub opaque type Found
 pub fn search[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String]) -> Outcome
 pub fn check[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String]) -> Result[(), ()]
+pub fn check_coverage[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String], label: String) -> Result[(), ()]
 pub fn report(f: Found, mut out: String)
 pub fn token(f: Found, mut out: String)
 ```
 
 `Passed(cases)` counts valid cases, and `GaveUp(cases, rejected)` also counts
 discarded cases.
+
+`check_coverage` has the same verdict and case cap as `check`. A recording build
+can report how many passing fresh random cases at that call site had at least
+one true `sometimes(label, ...)` call during generation or evaluation. Edge
+attempts, discards, shrinking and replay do not count toward either total.
 
 ```hirsel
 pub type Case[T: send, C: send + plain]: send { value: T, index: u64, world_seed: u64, tasks: Tasks, context: C }

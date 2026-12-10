@@ -122,8 +122,9 @@ impl Function<'_, '_, '_> {
         hook: Option<&c::law::Hook>,
     ) -> Result<()> {
         use hirsel_core_layout::law;
-        if let Some(hook) = hook
-            && let Some(predicate) = hook.predicate
+        if operation == law::WITNESS
+            && let Some(hook) = hook
+            && let Some(predicate) = hook.scalar
         {
             let label = self.get(hook.value);
             let predicate = self.get(predicate);
@@ -131,34 +132,41 @@ impl Function<'_, '_, '_> {
                 self.object,
                 &mut self.b,
                 hirsel_core_law_witness,
-                &[RAW_PTR, Ty::Scalar(Scalar::Bool)],
+                &[RAW_PTR, Ty::Scalar(Scalar::Bool), RAW_PTR],
                 &[],
-                &[label, predicate],
+                &[label, predicate, self.context],
             )?;
             return Ok(());
         }
-        let callee = self
-            .b
-            .ins()
-            .iconst(types::I64, callee.unwrap_or(law::ABSENT) as i64);
+        let callee = if let Some(event) = hook.and_then(|hook| hook.scalar) {
+            self.get(event)
+        } else {
+            self.b
+                .ins()
+                .iconst(types::I64, callee.unwrap_or(law::ABSENT) as i64)
+        };
         let (value, descriptor, len) = if let Some(hook) = hook {
-            let mut data = DataDescription::new();
-            data.define(
-                hook.words
-                    .iter()
-                    .copied()
-                    .flat_map(u64::to_le_bytes)
-                    .collect(),
-            );
-            data.set_align(8);
-            let id = self
-                .object
-                .declare_anonymous_data(false, false)
-                .map_err(error)?;
-            self.object.define_data(id, &data).map_err(error)?;
-            let global = self.object.declare_data_in_func(id, self.b.func);
-            let descriptor = self.b.ins().symbol_value(types::I64, global);
-            (self.get(hook.value), descriptor, hook.words.len() as i64)
+            if hook.words.is_empty() {
+                (self.get(hook.value), self.b.ins().iconst(types::I64, 0), 0)
+            } else {
+                let mut data = DataDescription::new();
+                data.define(
+                    hook.words
+                        .iter()
+                        .copied()
+                        .flat_map(u64::to_le_bytes)
+                        .collect(),
+                );
+                data.set_align(8);
+                let id = self
+                    .object
+                    .declare_anonymous_data(false, false)
+                    .map_err(error)?;
+                self.object.define_data(id, &data).map_err(error)?;
+                let global = self.object.declare_data_in_func(id, self.b.func);
+                let descriptor = self.b.ins().symbol_value(types::I64, global);
+                (self.get(hook.value), descriptor, hook.words.len() as i64)
+            }
         } else {
             let null = self.b.ins().iconst(types::I64, 0);
             (null, null, 0)

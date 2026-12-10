@@ -200,6 +200,50 @@ class NightlyReceipt(unittest.TestCase):
                              [("extra", 1, 4), ("never", 0, 0), ("rare", 1, 1), ("repeat", 2, 12)])
             self.assertTrue(all(probe["runs"] == 4 and probe["observed_runs"] == 3 for probe in probes))
 
+    def test_case_coverage_is_site_evidence_even_when_the_campaign_passes(self):
+        from unittest.mock import patch
+
+        from vopr_nightly_receipt import finish
+
+        law = "store@1/store/test_model"
+        label = "64 or more commands"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "night"
+            run.mkdir()
+            (run / "focused").touch()
+            manifest = run / "manifest.json"
+            manifest.write_text(json.dumps([
+                {"build": "commit", "law": name, "code_revision": revisions("01" + "00" * 31)}
+                for name in (law, CANARY)
+            ]))
+            sites = [("burst", 1, 100), ("spread", 100, 100), ("edges", 0, 0), ("unclear", 4, 10)]
+            sample = [{"site": site, "label": label, "hits": hits, "cases": cases}
+                      for site, hits, cases in sites]
+            replay = [{"site": "burst", "label": label, "hits": 99, "cases": 99}]
+            with gzip.open(run / "night-001.jsonl.gz", "wt") as stream:
+                for row in [
+                    {"law": law, "seed": 0, "status": 0, "case_coverage": replay},
+                    {"law": law, "seed": 3, "status": 0, "case_coverage": sample,
+                     "tape_replay": {"case_coverage": replay}, "witnesses": {label: 200}},
+                    {"law": CANARY, "seed": 1, "status": 1, "stderr": "error: ()\n", "tape_replay": {"status": 0}},
+                    {"law": CANARY, "seed": 2, "status": 0, "tape_replay": {"status": 0}},
+                ]:
+                    print(json.dumps({"build": "commit", "stdout": "", "stderr": "", **row}), file=stream)
+            summary = root / "summary.md"
+            with patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": str(summary)}):
+                self.assertEqual(finish(run, manifest, "commit", "finished", 0), 0)
+            receipt = json.loads((root / "receipts.ndjson").read_text())
+            self.assertEqual([(r["site"], r["hits"], r["cases"], r["decision"])
+                              for r in receipt["case_coverage"]], [
+                ("burst", 1, 100, "insufficient"), ("edges", 0, 0, "insufficient-evidence"),
+                ("spread", 100, 100, "met"), ("unclear", 4, 10, "insufficient-evidence"),
+            ])
+            probe, = receipt["probes"]
+            self.assertEqual((probe["hits"], probe["true_calls"], probe["runs"]), (1, 200, 1))
+            self.assertIn("| Property | Evidence (R28) |", summary.read_text())
+            self.assertIn("1/100 passing random cases, insufficient at 40%", summary.read_text())
+
     def test_receipt_preserves_red_nights_and_executable_revisions(self):
         tool = Path(__file__).with_name("vopr_nightly_receipt.py")
         with tempfile.TemporaryDirectory() as directory:

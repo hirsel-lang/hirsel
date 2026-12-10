@@ -253,6 +253,14 @@ fn parse_line(
 ) -> Option<()> {
     let mut fields = line.split('\t');
     let row = match fields.next()? {
+        // VOPR reads these counts separately from the law's verdict and strength.
+        "case-coverage" => {
+            let hits = fields.next()?.parse::<u64>().ok()?;
+            let cases = fields.next()?.parse::<u64>().ok()?;
+            let site = unhex(fields.next()?)?;
+            let _label = unhex(fields.next()?)?;
+            return (hits <= cases && !site.is_empty() && fields.next().is_none()).then_some(());
+        }
         "reach" => {
             let key = fields.next()?.to_owned();
             let mut count = || fields.next()?.parse::<u64>().ok();

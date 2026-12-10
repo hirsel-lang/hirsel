@@ -1,4 +1,105 @@
 #[test]
+fn property_coverage_counts_passing_random_cases_at_each_site() {
+    let law = PackageLaw::property_example();
+    law.write(
+        "app/main.hirsel",
+        r#"
+fn burst(mut s: std.prop.Source) -> u64 {
+    let mut first = std.rand.new(0, 0)
+    let word = std.prop.word(mut s)
+    if word == std.rand.next(mut first) {
+        for _ in 0u64 .. 100 {
+            let _ = std.prop.sometimes("depth", true)
+            let _ = std.prop.sometimes("burst raw", true)
+        }
+    }
+    word
+}
+
+fn spread(mut s: std.prop.Source) -> u64 {
+    let _ = std.prop.sometimes("depth", true)
+    let _ = std.prop.sometimes("spread raw", true)
+    std.prop.word(mut s)
+}
+
+fn edge(mut s: std.prop.Source) -> u64 {
+    let _ = std.prop.sometimes("depth", true)
+    std.prop.draw(mut s, std.prop.u64_in(0, 7))
+}
+
+fn show(n: u64, mut out: String) {
+    string.push_u64(mut out, n)
+}
+
+fn ok(n: u64) -> Result[(), String] { Ok(()) }
+
+@test
+fn per_case() -> Result[(), ()] {
+    let mut c = std.prop.config()
+    c.edge_cases = 0
+    std.prop.check_coverage(c, std.prop.make(burst, show), ok, "depth")?
+    std.prop.check_coverage(c, std.prop.make(spread, show), ok, "depth")?
+    c.cases = 4
+    c.edge_cases = 4
+    std.prop.check_coverage(c, std.prop.make(edge, show), ok, "depth")
+}
+"#,
+    );
+    for backend in ["cranelift", "llvm"] {
+        let output = law.path(backend);
+        PackageLaw::pass(law.run(&[
+            "test",
+            "app",
+            "--laws",
+            "--backend",
+            backend,
+            "--rerun",
+            "-o",
+            output.to_str().unwrap(),
+        ]));
+        let executable =
+            output.join(ContentHash::of_bytes(b"local/app@1/main/per_case").to_string());
+        let observation = law.path(&format!("{backend}.laws"));
+        let ran = Command::new(executable)
+            .current_dir(law.dir.path())
+            .env("HIRSEL_LAWS", &observation)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{backend}: {ran:?}");
+        let observed = std::fs::read_to_string(observation).unwrap();
+        let coverage = observed
+            .lines()
+            .filter_map(|line| line.strip_prefix("case-coverage\t"))
+            .map(|line| line.split('\t').collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(coverage.len(), 3, "{backend}: {coverage:?}");
+        let sites = coverage.iter().map(|row| row[2]).collect::<BTreeSet<_>>();
+        assert_eq!(sites.len(), 3, "{backend}: {coverage:?}");
+        let counts = coverage
+            .iter()
+            .map(|row| (row[0], row[1], row[3]))
+            .collect::<Vec<_>>();
+        // The linked sites are in call order within per_case.
+        assert_eq!(
+            counts,
+            [
+                ("1", "100", "6465707468"),
+                ("100", "100", "6465707468"),
+                ("0", "0", "6465707468")
+            ],
+            "{backend}"
+        );
+        for raw in [
+            "witness\t100\t627572737420726177",
+            "witness\t100\t73707265616420726177",
+            "witness\t204\t6465707468",
+        ] {
+            assert!(observed.lines().any(|line| line == raw), "{backend}: {raw}");
+        }
+    }
+}
+
+#[test]
 fn resumed_property_records_returned_error() {
     let law = PackageLaw::new();
     law.app("app", "dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))], tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [Clock, Tasks], runs: [])),");
