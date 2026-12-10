@@ -206,7 +206,7 @@ The test saves a note and waits until it is on disk, cuts power to a simulated d
 
 ### Know what a dependency can reach
 
-`hirsel audit` lists the kinds of authority each non-toolchain dependency can reach. All reported kinds for `hirsel.ai/decimal@1.0.0` are empty, so this audit reports `pure`. Use the report to review dependency authority.
+`hirsel audit` lists the kinds of authority each non-toolchain dependency can reach. All reported kinds for `hirsel.ai/decimal@1.0.2` are empty, so this audit reports `pure`. Use the report to review dependency authority.
 
 ```text
   carried authority

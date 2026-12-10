@@ -33,7 +33,7 @@ With `v0.4.6-pre`, `hirsel check` reports CAP-4 when a declared test suite or pe
 From `hello`, add the decimal library and review the resulting authority.
 
 ```sh
-hirsel add hirsel.ai/decimal@1.0.0
+hirsel add hirsel.ai/decimal@1.0.2
 hirsel audit
 hirsel test
 ```
