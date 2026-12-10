@@ -32,12 +32,22 @@ pub fn valid_journal_stream_value(key: Bytes, value: Bytes) -> bool {
     if list.len(key) < 2u64 {
         return false
     }
+    if stream_entry_index(key) {
+        return if stream_entry_part(key) == 0 {
+            valid_window_entry(value)
+        } else {
+            list.len(value) != 0 && list.len(value) <= STREAM_CHUNK_BYTES
+        }
+    }
     let subject_size: u64 = int.widen(key[1u64])
     if subject_size > SUBJECT_MAX {
         return false
     }
     let prefix = 2u64 + subject_size
     if list.len(key) == prefix + 16u64 {
+        if list.len(value) != 0 && value[0u64] == QUEUE_HEADER_TAG {
+            return result.is_ok(read_queue_window(value))
+        }
         return valid_stream_reply(value)
     }
     if list.len(key) != prefix {
@@ -48,10 +58,155 @@ pub fn valid_journal_stream_value(key: Bytes, value: Bytes) -> bool {
 }
 
 pub fn valid_stream_reply(raw: Bytes) -> bool {
-    if list.len(raw) < STREAM_REPLY_HEADER {
+    list.len(raw) >= STREAM_REPLY_HEADER
+        && raw[0u64] < QUEUE_HEADER_TAG
+        && valid_entry_fields(raw, 9u64)
+}
+
+pub const STREAM_CHUNK_BYTES: u64 = 65536u64
+
+pub const WINDOW_ENTRY_HEADER: u64 = 49u64
+
+pub fn valid_window_entry(raw: Bytes) -> bool {
+    if list.len(raw) < WINDOW_ENTRY_HEADER || raw[0u64] >= QUEUE_HEADER_TAG {
         return false
     }
-    let entry_size = read_le(raw, 48, 4)
-    let remaining = list.len(raw) - STREAM_REPLY_HEADER
-    entry_size <= remaining && remaining - entry_size <= read_le(raw, 40, 8)
+    let key_size = read_le(raw, 41, 4)
+    let reply_size = read_le(raw, 45, 4)
+    let bound = read_le(raw, 33, 8)
+    bound <= types.FORMAT_VALUE_MAX
+        && reply_size <= bound
+        && key_size <= 1048576u64 - WINDOW_ENTRY_HEADER - order.min(bound, STREAM_CHUNK_BYTES)
+        && list.len(raw)
+            == WINDOW_ENTRY_HEADER + key_size + order.min(reply_size, STREAM_CHUNK_BYTES)
+}
+
+pub fn stream_entry_part(key: Bytes) -> u32 noalloc {
+    list.word_be(key, list.len(key) - 4)
+}
+
+fn valid_entry_fields(raw: Bytes, digest_at: u64) -> bool {
+    let start = digest_at + 44
+    if list.len(raw) < start {
+        return false
+    }
+    let entry_size = read_le(raw, digest_at + 40, 4)
+    let remaining = list.len(raw) - start
+    entry_size <= remaining && remaining - entry_size <= read_le(raw, digest_at + 32, 8)
+}
+
+// Stream chunks live after all Caller ranges. The second byte of an ordinary
+// key is a subject length, at most 64. The suffix orders chunks by position.
+pub fn stream_entry_key(stream: Bytes, p: u64, part: u32) -> Bytes {
+    let mut key: Bytes = list.with_capacity(2 + list.len(stream) + 12)
+    list.push(mut key, 255u8)
+    list.push(mut key, 255u8)
+    list.append(mut key, stream)
+    list.put_word_be(mut key, p)
+    list.put_word_be(mut key, part)
+    take key
+}
+
+pub fn stream_entry_index(key: Bytes) -> bool noalloc {
+    if list.len(key) < 32 || key[0u64] != 255u8 || key[1u64] != 255u8 {
+        return false
+    }
+    let subject: u64 = int.widen(key[3u64])
+    subject <= SUBJECT_MAX && list.len(key) == subject + 32
+}
+
+pub type QueueBinding: codec + key + shareable + send {
+    generation: Inline[u8, 16],
+    token: Inline[u8, 16]
+}
+
+pub type QueueWindow: codec + shareable + send {
+    binding: QueueBinding,
+    epoch: u64,
+    cursor: Option[u64],
+    latest: Option[(u64, Inline[u8, 32])],
+    retained_bytes: u64
+}
+
+pub fn retained_positions(window: QueueWindow) -> Option[u64] {
+    match (window.cursor, window.latest) {
+        (None, None) => Some(0u64),
+        (None, Some((q, _))) => int.checked_add(q, 1u64),
+        (Some(c), Some((q, _))) => int.checked_sub(q, c),
+        _ => None,
+    }
+}
+
+// The tag precedes the complete queue header. A raw stream has a compact
+// single-entry row and never has an ownership epoch.
+pub const QUEUE_HEADER_TAG: u8 = 3u8
+
+type WindowFields: codec {
+    binding: QueueBinding,
+    epoch: u64,
+    has_cursor: bool,
+    cursor: u64,
+    has_latest: bool,
+    position: u64,
+    digest: Inline[u8, 32],
+    retained_bytes: u64
+}
+
+pub fn queue_window_bytes(window: QueueWindow) -> Result[Bytes, types.Failure] {
+    let (p, digest) = match window.latest {
+        Some(pair) => pair,
+        None => (0u64, [0u8; 32]),
+    }
+    let fields = WindowFields(
+        binding: window.binding,
+        epoch: window.epoch,
+        has_cursor: option.is_some(window.cursor),
+        cursor: match window.cursor {
+            Some(c) => c,
+            None => 0u64
+        },
+        has_latest: option.is_some(window.latest),
+        position: p,
+        digest: digest,
+        retained_bytes: window.retained_bytes,
+    )
+    let mut raw: Bytes = list.new()
+    list.push(mut raw, QUEUE_HEADER_TAG)
+    let codec: std.codec.Codec[WindowFields] = std.codec.of()
+    std.codec.encode(codec, mut raw, fields) ?=> |_| Limit(Value)
+    Ok(take raw)
+}
+
+pub fn read_queue_window(raw: Bytes) -> Result[QueueWindow, types.Failure] {
+    if list.len(raw) == 0 || raw[0u64] != QUEUE_HEADER_TAG {
+        return Error(Decode(Invalid(0)))
+    }
+    let codec: std.codec.Codec[WindowFields] = std.codec.of()
+    let fields = std.codec.decode_at(codec, raw, 1u64) ?=> Decode
+    if (!fields.has_cursor && fields.cursor != 0)
+        || (!fields.has_latest && (fields.position != 0 || fields.digest != [0u8; 32])) {
+        return Error(Decode(Invalid(0)))
+    }
+    let window = QueueWindow(
+        binding: fields.binding,
+        epoch: fields.epoch,
+        cursor: if fields.has_cursor {
+            Some(fields.cursor)
+        } else {
+            None
+        },
+        latest: if fields.has_latest {
+            Some((fields.position, fields.digest))
+        } else {
+            None
+        },
+        retained_bytes: fields.retained_bytes,
+    )
+    let Some(count) = retained_positions(window) else {
+        return Error(Decode(Invalid(0)))
+    }
+    if (count == 0) != (window.retained_bytes == 0) {
+        return Error(Decode(Invalid(0)))
+    }
+    Ok(window)
 }

@@ -15,6 +15,17 @@ fn registered_completion(db: Db, complete: Completion) -> Result[(), ServeError]
     }
     if let Some(active) = map.get(db.call_streams.admits, complete.stream) {
         if active.reservation == complete.reservation && active.p == complete.p {
+            if let Some(grant) = view complete.window {
+                let header = serve_before(failure_result_from_rep(txn.header_in(
+                    pages.holder_heads(db.holders)[0].roots.streams,
+                    complete.stream,
+                )))?
+                if header.binding != grant.binding
+                    || header.epoch != grant.epoch
+                    || txn.latest_position(header) != grant.predecessor {
+                    return Error(Before(Foreign, None))
+                }
+            }
             return Ok(())
         }
     }
@@ -39,6 +50,7 @@ fn save_reply(
     mut tx: Tx,
     complete: Completion,
     output: Bytes,
+    disposition: u8,
     credit: Option[format.KeyedCredit],
     streams_max: u64,
 ) -> Result[(), Error] {
@@ -56,6 +68,19 @@ fn save_reply(
             remaining,
         )
     }
+    if let Some(grant) = view complete.window {
+        return failure_result_from_rep(txn.append_window(
+            mut tx.inner,
+            complete.stream,
+            grant,
+            complete.p,
+            complete.request.b,
+            complete.entry,
+            complete.reply_max,
+            disposition,
+            output,
+        ))
+    }
     if let Some(insert) = view complete.insert {
         failure_result_from_rep(txn.write_reserved_stream_changes(
             mut tx.inner,
@@ -70,6 +95,7 @@ fn save_reply(
         complete.request.b,
         complete.entry,
         complete.reply_max,
+        disposition,
         output,
     ))
 }
@@ -126,7 +152,12 @@ fn save_staged_reply(
             available: reply_max,
         ))))
     }
-    match save_reply(mut tx, complete, output, credit, streams_max) {
+    let disposition = if success {
+        0u8
+    } else {
+        1u8
+    }
+    match save_reply(mut tx, complete, output, disposition, credit, streams_max) {
         Ok(()) => (),
         Error(Full(Allocation(problem))) => return Error(BodyStop(OutOfBytes(problem))),
         Error(take problem) => return Error(StoreFailure(take problem)),
@@ -136,4 +167,38 @@ fn save_staged_reply(
     } else {
         Error(KeptReply(take output))
     }
+}
+
+fn stage_conclusion(mut db: Db, complete: Completion, output: Bytes) -> Stage[Bytes, ServeReply] {
+    let now = host.wall_ms(db.clock)
+    let keep: Option[fn(ServeReply) -> bool] = None
+    // Saving a reply reads no Tiered row, so it carries no attempt record.
+    let attempt: Option[core.Cell[pager.TieredTouchSet]] = None
+    let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
+    let credit = keyed_completion_credit(db, complete)
+    let streams_max = db.call_streams.streams_max
+    stage_with(
+        mut db,
+        0,
+        now,
+        None,
+        keep,
+        false,
+        attempt,
+        no_pins,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, ServeReply] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[Bytes, ServeReply] {
+                    let saved: Bytes = clone(output)
+                    match save_reply(mut tx, complete, output, 2u8, credit, streams_max) {
+                        Ok(()) => Ok(take saved),
+                        Error(Full(Allocation(problem))) => Error(BodyStop(OutOfBytes(problem))),
+                        Error(take problem) => Error(StoreFailure(take problem)),
+                    }
+                },
+            )
+        },
+    )
 }

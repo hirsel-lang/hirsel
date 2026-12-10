@@ -1,0 +1,128 @@
+// Stream chunk keys for one row form a contiguous range in the streams tree.
+fn chunk_range(tree: PageTree, stream: Bytes) -> (u64, u64) {
+    let first = format.stream_entry_key(stream, 0, 0)
+    let stop = format.stream_entry_key(stream, 18446744073709551615u64, 0xffffffffu32)
+    let rows = page_layout.rank(tree.root, stop, true) - page_layout.rank(tree.root, first, false)
+    (rows, page_layout.charge_before(tree.root, stop) - page_layout.charge_before(tree.root, first))
+}
+
+pub fn validate_stream_window(tree: PageTree, stream: Bytes) -> Result[(), types.Failure] {
+    let (rows, charge) = chunk_range(tree, stream)
+    let Some(raw) = get_page_row(tree, stream) else {
+        return if rows == 0 {
+            Ok(())
+        } else {
+            Error(malformed(0))
+        }
+    }
+    if list.len(raw) == 0 || raw[0u64] != format.QUEUE_HEADER_TAG {
+        return if rows == 0 && format.valid_stream_reply(raw) {
+            Ok(())
+        } else {
+            Error(malformed(0))
+        }
+    }
+    let header = format.read_queue_window(raw) ?=> |_| malformed(0)
+    let count = option.unwrap(format.retained_positions(header))
+    if count > rows || charge != header.retained_bytes {
+        return Error(malformed(0))
+    }
+    let mut parts = 0u64
+    for i in 0 .. count {
+        let p = match header.cursor {
+            Some(c) => c + 1 + i,
+            None => i
+        }
+        let key = format.stream_entry_key(stream, p, 0)
+        let Some(head) = get_page_row(tree, key) else {
+            return Error(malformed(0))
+        }
+        if !format.valid_window_entry(head) {
+            return Error(malformed(0))
+        }
+        if let Some((q, digest)) = header.latest {
+            if p == q && list.slice(head, 1, 33) != bytebuf.view_inline(digest, 0, 32) {
+                return Error(malformed(0))
+            }
+        }
+        let len = format.read_le(head, 45, 4)
+        let n = if len == 0 {
+            1u64
+        } else {
+            1 + (len - 1) / format.STREAM_CHUNK_BYTES
+        }
+        parts += n
+        if parts > rows {
+            return Error(malformed(0))
+        }
+        for part in 1 .. n {
+            let k = format.stream_entry_key(stream, p, int.truncate(part))
+            let Some(chunk) = get_page_row(tree, k) else {
+                return Error(malformed(0))
+            }
+            if list.len(chunk)
+                != order.min(format.STREAM_CHUNK_BYTES, len - part * format.STREAM_CHUNK_BYTES) {
+                return Error(malformed(0))
+            }
+        }
+    }
+    if parts != rows {
+        return Error(malformed(0))
+    }
+    Ok(())
+}
+
+pub fn check_window_inventory(tree: PageTree) -> Result[(), types.Failure] {
+    let mut cursor = page_layout.cursor_open(tree.root, None, true, false)
+    let mut total = 0u64
+    let mut owed = 0u64
+    let mut declared = 0u64
+    let mut prefix: Bytes = list.new()
+    // Unbounded: consumes the checkpoint's stream rows once.
+    while let Some(row) = page_layout.cursor_next(mut cursor) forever {
+        let key = view row.key
+        let value = view row.value
+        if list.len(key) == 0 {
+            if (list.len(value) != 17 && list.len(value) != 25)
+                || value[16u64]
+                    != (
+                        if list.len(value) == 17 {
+                            0u8
+                        } else {
+                            1u8
+                        }
+                    ) {
+                return Error(malformed(0))
+            }
+            declared = format.read_le(value, 8, 8)
+            if declared > format.read_le(value, 0, 8) {
+                return Error(malformed(0))
+            }
+        } else if format.stream_entry_index(key) {
+            let owner = list.slice(key, 2, list.len(key) - 12)
+            let Some(header) = get_page_row(tree, owner) else {
+                return Error(malformed(0))
+            }
+            if list.len(header) == 0 || header[0u64] != format.QUEUE_HEADER_TAG {
+                return Error(malformed(0))
+            }
+        } else if let Some(_) = format.parse_stream_key(key) {
+            if owed == 0 || prefix != list.slice(key, 0, list.len(key) - 16) {
+                return Error(malformed(0))
+            }
+            owed -= 1
+            total += 1
+            validate_stream_window(tree, key)?
+        } else {
+            if owed != 0 || !format.valid_journal_stream_value(key, value) {
+                return Error(malformed(0))
+            }
+            prefix = clone(key)
+            owed = format.read_le(value, 0, 8)
+        }
+    }
+    if owed != 0 || total != declared {
+        return Error(malformed(0))
+    }
+    Ok(())
+}

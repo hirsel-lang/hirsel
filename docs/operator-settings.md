@@ -452,6 +452,30 @@ Store binds this `u64` at open. Bucket and sim holders. Defaults to 300000 milli
 
 Store binds this `u64` at open. Bucket and sim holders. Defaults to 8 generations. Requires a positive count. Capturing another generation first expires the oldest if necessary.
 
+<a id="store-stream-window-count"></a>
+
+## `store.stream_window_count`
+
+Store binds this `u64` at open. Maximum retained ordered calls per stream. Defaults to 64.
+
+<a id="store-stream-window-bytes"></a>
+
+## `store.stream_window_bytes`
+
+Store binds this `u64` at open. Maximum charged bytes in one ordered reply window. The default funds one maximum reply and its metadata.
+
+<a id="store-stream-caller-bytes"></a>
+
+## `store.stream_caller_bytes`
+
+Store binds this `u64` at open. Aggregate charged stream bytes per Caller. Defaults to the writer resident limit.
+
+<a id="store-stream-place-bytes"></a>
+
+## `store.stream_place_bytes`
+
+Store binds this `u64` at open. Aggregate charged stream bytes per Place. Defaults to the writer resident limit.
+
 <a id="store-stream-retention-ms"></a>
 
 ## `store.stream_retention_ms`

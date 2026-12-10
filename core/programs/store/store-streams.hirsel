@@ -52,16 +52,20 @@ fn admit_stream(
         }
     }
     let existing = match pages.get_page_row(pages.holder_heads(db.holders)[0].roots.streams, key) {
-        Some(
-            raw,
-        ) => Some((
-            failure_result_from_rep(txn.stream_position(raw))?,
-            list.slice(raw, 8, 40) == bytebuf.view_inline(digest.b, 0, 32),
-        )),
+        Some(raw) => {
+            if list.len(raw) != 0 && raw[0u64] == format.QUEUE_HEADER_TAG {
+                let _ = failure_result_from_rep(format.read_queue_window(raw))?
+                return Ok(HistoryUnavailable)
+            }
+            Some((
+                failure_result_from_rep(txn.stream_position(raw))?,
+                list.slice(raw, 9, 41) == bytebuf.view_inline(digest.b, 0, 32),
+            ))
+        },
         None => None,
     }
-    if let Some((latest, same_request)) = existing {
-        return admit_existing(mut db, take key, p, digest, latest, same_request)
+    if let Some((latest, same)) = existing {
+        return admit_existing(mut db, take key, p, digest, latest, same)
     }
     if p != 0u64 {
         return Ok(HistoryUnavailable)
@@ -137,7 +141,7 @@ fn reclaim_front(
         let Some(name) = optional_stream_key_from_rep(format.parse_stream_key(key)) else {
             return Error(failure_from_rep(pages.malformed(0)))
         }
-        let busy = stream_admit_held(db, key) || protected(name)
+        let busy = stream_protected(db, key) || protected(name)
         if reclaimed == 2u64 || !txn.stream_at_or_below(name.id.t, age) || busy {
             return Ok(Some((take key, name.id, busy)))
         }
@@ -176,7 +180,7 @@ pub fn reclaim_streams(mut db: Db, caller: Caller) -> Result[u64, Error] waits {
             _,
         ) = failure_result_from_rep(catalog.next_page_range(mut rows))?
             ?=> |_| failure_from_rep(pages.malformed(0))
-        if stream_admit_held(db, key) {
+        if stream_protected(db, key) {
             return Error(Held)
         }
         list.push(mut deletes, take key)
@@ -192,12 +196,7 @@ pub fn reclaim_streams(mut db: Db, caller: Caller) -> Result[u64, Error] waits {
         no_reply,
         scoped fn(mut tx: Tx) -> Result[(), Error] {
             for key in deletes {
-                failure_result_from_rep(txn.stream_edit(
-                    mut tx.inner,
-                    failure_result_from_rep(types.copied(key))?,
-                    None,
-                    0u64,
-                ))?
+                failure_result_from_rep(txn.remove_stream(mut tx.inner, key))?
             }
             failure_result_from_rep(txn.stream_edit(
                 mut tx.inner,
@@ -306,6 +305,10 @@ pub fn sweep_streams(
             after = None;
             break
         }
+        if format.stream_entry_index(key) {
+            after = None
+            break
+        }
         if list.len(key) == 0u64 {
             continue
         }
@@ -359,7 +362,7 @@ pub fn sweep_streams(
             return Error(failure_from_rep(pages.malformed(0)))
         }
         let expired = txn.stream_at_or_below(name.id.t, age)
-        if !expired || stream_admit_held(db, key) || protected(name) {
+        if !expired || stream_protected(db, key) || protected(name) {
             // Held or protected expired rows are due now; the rest of this Caller sorts after.
             earliest = if expired {
                 0u64
@@ -417,12 +420,7 @@ pub fn sweep_streams(
         no_reply,
         scoped fn(mut tx: Tx) -> Result[(), Error] {
             for key in deletes {
-                failure_result_from_rep(txn.stream_edit(
-                    mut tx.inner,
-                    failure_result_from_rep(types.copied(key))?,
-                    None,
-                    0u64,
-                ))?
+                failure_result_from_rep(txn.remove_stream(mut tx.inner, key))?
             }
             for edit in edits {
                 let key = failure_result_from_rep(types.copied(edit.caller_prefix))?
@@ -482,6 +480,7 @@ pub opaque type Completion {
     insert: Option[Arc[txn.StreamInsert]],
     entry: Bytes,
     reply_max: u64,
+    window: Option[Arc[txn.WindowGrant]],
     keyed: Option[KeyedRun]
 }
 
@@ -493,6 +492,10 @@ pub type Admission =
     | HistoryUnavailable
     | StreamFuture(u64)
     | StreamOverloaded
+
+fn stream_protected(db: Db, key: Bytes) -> bool {
+    stream_admit_held(db, key) || map.contains(db.call_streams.queues, key) || queue_pinned(db, key)
+}
 
 fn stream_admit_held(db: Db, key: Bytes) -> bool {
     map.contains(db.call_streams.admits, key) || map.contains(db.call_streams.victims, key)
@@ -571,7 +574,9 @@ fn free_stream_reservation(mut db: Db, key: Bytes, p: u64, id: Option[u64]) {
 
 pub fn release_stream_admit(mut db: Db, name: StreamKey, p: u64) -> Result[(), Error] {
     let key = failure_result_from_rep(types.capacity(stream_key_bytes(name)))?
-    free_stream_reservation(mut db, key, p, None)
+    if !map.contains(db.call_streams.queues, key) {
+        free_stream_reservation(mut db, key, p, None)
+    }
     Ok(())
 }
 
@@ -634,8 +639,17 @@ pub fn stream_latest(db: Db, stream: StreamKey) -> Result[Option[(u64, RequestDi
     let Some(raw) = pages.get_page_row(pages.holder_heads(db.holders)[0].roots.streams, key) else {
         return Ok(None)
     }
+    if list.len(raw) != 0 && raw[0u64] == format.QUEUE_HEADER_TAG {
+        let header = failure_result_from_rep(format.read_queue_window(raw))?
+        return Ok(
+            match header.latest {
+                Some((q, digest)) => Some((q, RequestDigest(b: digest))),
+                None => None,
+            },
+        )
+    }
     let p = failure_result_from_rep(txn.stream_position(raw))?
-    Ok(Some((p, option.unwrap(read_request_digest(raw, 8u64)))))
+    Ok(Some((p, option.unwrap(read_request_digest(raw, 9u64)))))
 }
 
 pub fn admit(
@@ -744,7 +758,7 @@ fn reserve_stream(
     map.insert(
         mut db.call_streams.admits,
         take stream,
-        txn.OpenAdmit(reservation, p, lease: arc.share(lease), insert: take held),
+        txn.OpenAdmit(reservation, p, lease: arc.share(lease), window: None, insert: take held),
     )
     Ok(Admitted(Completion(
         store,
@@ -757,6 +771,7 @@ fn reserve_stream(
         insert: take insert,
         entry: list.new(),
         reply_max: 0,
+        window: None,
         keyed: None,
     )))
 }
@@ -862,22 +877,40 @@ pub fn assess_replies(db: Db, declarations: Map[Bytes, u64]) -> Result[ReplyAsse
     let mut rows = page_layout.cursor_open(roots.streams.root, None, true, false)
     // Unbounded: walks a cursor until its rows run out.
     while let Some(row) = page_layout.cursor_next(mut rows) forever {
-        let Some(name) = format.parse_stream_key(row.key) else {
+        let chunk = format.stream_entry_index(row.key)
+        if chunk && format.stream_entry_part(row.key) != 0 {
+            continue
+        }
+        let name_key = if chunk {
+            list.slice(row.key, 2, list.len(row.key) - 12)
+        } else {
+            view row.key
+        }
+        let Some(name) = format.parse_stream_key(name_key) else {
             continue
         }
         if txn.stream_at_or_below(name.id.t, floor) {
             continue
         }
         let raw = view row.value
-        if !format.valid_stream_reply(raw) {
-            return Error(failure_from_rep(pages.malformed(0)))
+        let (start, width, owed) = if chunk {
+            if !format.valid_window_entry(raw) {
+                return Error(failure_from_rep(pages.malformed(0)))
+            }
+            (format.WINDOW_ENTRY_HEADER, format.read_le(raw, 41, 4), format.read_le(raw, 33, 8))
+        } else {
+            if list.len(raw) != 0 && raw[0u64] == format.QUEUE_HEADER_TAG {
+                continue
+            }
+            if !format.valid_stream_reply(raw) {
+                return Error(failure_from_rep(pages.malformed(0)))
+            }
+            (format.STREAM_REPLY_HEADER, format.read_le(raw, 49, 4), format.read_le(raw, 41, 8))
         }
-        let key_end = format.STREAM_REPLY_HEADER + format.read_le(raw, 48, 4)
-        let entry_key = list.slice(raw, format.STREAM_REPLY_HEADER, key_end)
+        let entry_key = list.slice(raw, start, start + width)
         let Some(proposed) = map.get(declarations, entry_key) else {
             continue
         }
-        let owed = format.read_le(raw, 40, 8)
         if proposed >= owed {
             continue
         }

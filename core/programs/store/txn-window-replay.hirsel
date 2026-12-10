@@ -1,0 +1,158 @@
+fn owned_header(raw: Option[View[Bytes]]) -> Result[Option[format.QueueWindow], types.Failure] {
+    if let Some(value) = raw {
+        if list.len(value) != 0 && value[0u64] == format.QUEUE_HEADER_TAG {
+            return Ok(Some(format.read_queue_window(value)?))
+        }
+    }
+    Ok(None)
+}
+
+// Check the transition against the previous journal prefix. Structural
+// checks on the final tree alone cannot distinguish replacement of a reply
+// from a valid append.
+fn check_window_edits(
+    before: pages.PageTree,
+    after: pages.PageTree,
+    streams: List[format.JournalStream],
+) -> Result[(), types.Failure] {
+    let mut keys: Map[Bytes, u64] = map.new()
+    let mut owners: Map[Bytes, ()] = map.new()
+    let mut call_count = 0u64
+    for edit in streams {
+        let n = match map.get(keys, edit.key) {
+            Some(prior) => prior + 1,
+            None => 1u64
+        }
+        map.insert(mut keys, clone(edit.key), n)
+        if format.stream_entry_index(edit.key) {
+            let stream = list.slice(edit.key, 2, list.len(edit.key) - 12)
+            let p: u64 = list.word_be(edit.key, list.len(edit.key) - 12)
+            let old = owned_header(pages.get_page_row(before, stream))?
+            let new = owned_header(pages.get_page_row(after, stream))?
+            let existed = option.is_some(pages.get_page_row(before, edit.key))
+            match view edit.edit {
+                JournalPut(_) => {
+                    let Some(header) = new else {
+                        return Error(pages.malformed(0))
+                    }
+                    let Some(base) = old else {
+                        return Error(pages.malformed(0))
+                    }
+                    if existed
+                        || next_position(latest_position(base)) != Some(p)
+                        || latest_position(header) != Some(p) {
+                        return Error(pages.malformed(0))
+                    }
+                },
+                JournalDelete => {
+                    if !existed || option.is_none(old) {
+                        return Error(pages.malformed(0))
+                    }
+                    if let Some(header) = new {
+                        if prefix_below(header.cursor, Some(p)) {
+                            return Error(pages.malformed(0))
+                        }
+                    }
+                },
+            }
+            map.insert(mut owners, clone(stream), ())
+        } else if let Some(_) = format.parse_stream_key(edit.key) {
+            let old = owned_header(pages.get_page_row(before, edit.key))?
+            let new = owned_header(pages.get_page_row(after, edit.key))?
+            if option.is_none(old) && option.is_none(new) {
+                continue
+            }
+            map.insert(mut owners, clone(edit.key), ())
+            match (old, new) {
+                (Some(base), Some(header)) => {
+                    if base.binding != header.binding
+                        || header.epoch < base.epoch
+                        || prefix_below(header.cursor, base.cursor)
+                        || prefix_below(latest_position(base), header.cursor) {
+                        return Error(pages.malformed(0))
+                    }
+                    if header.latest != base.latest {
+                        if header.epoch != base.epoch
+                            || next_position(latest_position(base)) != latest_position(header) {
+                            return Error(pages.malformed(0))
+                        }
+                        call_count += 1
+                    }
+                },
+                (None, Some(header)) => {
+                    if option.is_some(header.latest)
+                        || option.is_some(pages.get_page_row(before, edit.key)) {
+                        return Error(pages.malformed(0))
+                    }
+                },
+                (Some(_), None) => {
+                    if option.is_some(pages.get_page_row(after, edit.key)) {
+                        return Error(pages.malformed(0))
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    if call_count > 1 {
+        return Error(pages.malformed(0))
+    }
+    for (key, _) in owners {
+        if !map.contains(keys, key) {
+            return Error(pages.malformed(0))
+        }
+        pages.validate_stream_window(after, key)?
+    }
+    let old_count = recorded_count(before)?
+    let mut added = 0u64
+    let mut removed = 0u64
+    for (key, seen) in keys {
+        if format.stream_entry_index(key) || map.contains(owners, key) {
+            if seen != 1 {
+                return Error(pages.malformed(0))
+            }
+        }
+        if let Some(_) = format.parse_stream_key(key) {
+            let present = option.is_some(pages.get_page_row(after, key))
+            let prior = option.is_some(pages.get_page_row(before, key))
+            if present != prior {
+                if present {
+                    added += 1
+                } else {
+                    removed += 1
+                }
+                check_caller_count(after, list.slice(key, 0, list.len(key) - 16))?
+            }
+        } else if list.len(key) >= 2 && list.len(key) == 2 + int.widen(key[1u64]) {
+            check_caller_count(after, key)?
+        }
+    }
+    let count = int.checked_sub(old_count, removed) ?=> |_| pages.malformed(0)
+    if int.checked_add(count, added) != Some(recorded_count(after)?) {
+        return Error(pages.malformed(0))
+    }
+    Ok(())
+}
+
+fn recorded_count(tree: pages.PageTree) -> Result[u64, types.Failure] {
+    match pages.get_page_row(tree, b"") {
+        Some(raw) => Ok(decode_stream_control(raw)?.count),
+        None => Ok(0u64),
+    }
+}
+
+fn check_caller_count(tree: pages.PageTree, prefix: Bytes) -> Result[(), types.Failure] {
+    let count = caller_streams(tree, prefix)?.count
+    let start = page_layout.rank(tree.root, prefix, true)
+    let end = match stream_prefix_end(prefix) {
+        Some(next) => page_layout.rank(tree.root, next, false),
+        None => {
+            let (rows, _) = page_layout.totals(tree.root);
+            rows
+        },
+    }
+    if end - start != count {
+        return Error(pages.malformed(0))
+    }
+    Ok(())
+}

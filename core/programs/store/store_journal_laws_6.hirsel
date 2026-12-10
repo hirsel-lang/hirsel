@@ -683,3 +683,743 @@ fn journal_late_read(
     close(take db)?
     Ok(true)
 }
+
+@test
+fn ordered_one_slot(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), u64] waits {
+    let dir = disk_test_directory(d)
+    let options = journal_crash_options()
+    let mut db = result.unwrap(open_funded(tasks, dir, c, r, options))
+    let a = law_stream_name(b"window", keyed_time(db))
+    let b = StreamKey(caller: clone(a.caller), id: StreamId(t: a.id.t, n: 1))
+    let binding = queue_binding([1u8; 16], [2u8; 16])
+    let other = queue_binding([1u8; 16], [3u8; 16])
+    let QueueReady(
+        first,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut db, a, binding, 1, 1, None, None, true)) else {
+        return Error(1)
+    }
+    let QueueReady(
+        second,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut db, b, other, 1, 2, None, None, true)) else {
+        return Error(2)
+    }
+    let entry = b"0123456789abcdef0123456789abcdef"
+    let digest = request_digest(entry, b"A")
+    let wrong = request_digest(entry, b"B")
+    let (_, charged) = page_layout.totals(pages.holder_heads(db.holders)[0].roots.streams.root)
+    db
+        .call_streams
+        .window_limits
+        .place = charged + txn.window_entry_charge(first.stream, list.len(entry), 8)
+    let start = db.frame_seq
+    for i in 0 .. 8u64 {
+        let journal_before = accounts(db).journal
+        let p = i / 2
+        let owner = if i % 2 == 0 {
+            view first
+        } else {
+            view second
+        }
+        let peer = if i % 2 == 0 {
+            view second
+        } else {
+            view first
+        }
+        let QueueRun(
+            take token,
+        ) = result.unwrap(admit_queue(mut db, owner, p, digest, entry, 8)) else {
+            return Error(3)
+        }
+        let peer_p = (i + 1) / 2
+        if let QueueBusy = result
+            .unwrap(admit_queue(mut db, peer, peer_p, digest, entry, 8)) {} else {
+            return Error(4)
+        }
+        if let QueueMismatch = result
+            .unwrap(admit_queue(mut db, owner, p, wrong, entry, 8)) {} else {
+            return Error(5)
+        }
+        let ticket = law_settle_reply(mut db, take token, types.key_word(i))
+        result.unwrap(durable(mut db, ticket))
+        if result.unwrap(queue_cursor(mut db, owner, Some(p))) {
+            return Error(6)
+        }
+        let issue = result.unwrap(queue_issue(db, owner, p))
+        if !result.unwrap(queue_issued(mut db, issue)) {
+            return Error(7)
+        }
+        if !result.unwrap(queue_cursor(mut db, owner, Some(p))) {
+            return Error(8)
+        }
+        match result.unwrap(admit_queue(mut db, owner, p, digest, entry, 8)) {
+            QueueDuplicate(2u8, saved) if saved == types.key_word(i) => (),
+            _ => return Error(9),
+        }
+        if db.frame_seq != start + i + 1 {
+            return Error(10)
+        }
+        let delta = accounts(db).journal - journal_before
+        let expected = if i == 0 {
+            310u64
+        } else {
+            485u64
+        }
+        if delta != expected {
+            return Error(delta)
+        }
+    }
+    result.unwrap(close(take db))
+    let mut opened = result.unwrap(open_funded(tasks, dir, c, r, options))
+    let QueueReady(
+        now,
+        Some(2u64),
+        Some(3u64),
+    ) = result
+        .unwrap(resume_queue(mut opened, b, other, 2, 3, Some(2u64), Some(3u64), false)) else {
+        return Error(11)
+    }
+    match result.unwrap(admit_queue(mut opened, now, 3, digest, entry, 8)) {
+        QueueDuplicate(2u8, saved) if saved == types.key_word(7) => (),
+        _ => return Error(12),
+    }
+    result.unwrap(close(take opened))
+    Ok(())
+}
+
+@test
+fn ordered_owner_fence(c: Clock) -> Result[(), u64] waits {
+    let mut db = raw_test_db(c, 1073741824u64)
+    let name = law_stream_name(b"fence", keyed_time(db))
+    let binding = queue_binding([1u8; 16], [1u8; 16])
+    let key = b"0123456789abcdef0123456789abcdef"
+    let digest = request_digest(key, b"")
+    if let QueueUnavailable = result
+        .unwrap(resume_queue(mut db, name, binding, 1, 1, None, None, false)) {} else {
+        return Error(1)
+    }
+    let QueueReady(
+        a,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut db, name, binding, 1, 1, None, None, true)) else {
+        return Error(2)
+    }
+    if let QueueGap(None) = result.unwrap(admit_queue(mut db, a, 1, digest, key, 8)) {} else {
+        return Error(3)
+    }
+    let QueueRun(take old) = result.unwrap(admit_queue(mut db, a, 0, digest, key, 8)) else {
+        return Error(4)
+    }
+    if let QueueBadCursor = result
+        .unwrap(resume_queue(mut db, name, binding, 2, 2, Some(0u64), Some(0u64), false)) {} else {
+        return Error(5)
+    }
+    let QueueReady(
+        b,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut db, name, binding, 2, 2, None, Some(0u64), false)) else {
+        return Error(6)
+    }
+    let base = pages.holder_heads(db.holders)[0].head
+    if let Error(
+        Before(Missing("reply"), _),
+    ) = conclude(mut db, untried(take old), clone(b"old"), Resident) {} else {
+        return Error(7)
+    }
+    if let Error(
+        Foreign,
+    ) = run_queue_barrier(
+        mut db,
+        a,
+        None,
+        fn(mut _: BodyDraft, _: WriteIndexes) -> Result[(), ()] {
+            fail("old barrier ran")
+        },
+    ) {} else {
+        return Error(8)
+    }
+    if result.unwrap(queue_cursor(mut db, a, None))
+        || pages.holder_heads(db.holders)[0].head != base {
+        return Error(9)
+    }
+    if let HistoryUnavailable = result.unwrap(admit(mut db, name, 0, digest)) {} else {
+        return Error(10)
+    }
+    let QueueRun(take fresh) = result.unwrap(admit_queue(mut db, b, 0, digest, key, 8)) else {
+        return Error(11)
+    }
+    let _ = law_settle_reply(mut db, take fresh, b"new")
+    match result.unwrap(stream_latest(db, name)) {
+        Some((0u64, saved)) if saved == digest => Ok(()),
+        _ => Error(12),
+    }
+}
+
+@test
+fn ordered_journal_prefix(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), u64] waits {
+    let source = disk_test_directory(d)
+    let options = journal_crash_options()
+    let mut db = result.unwrap(open_funded(tasks, source, c, r, options))
+    result.unwrap(law_table(mut db, "effects", std.codec.key_u64(), std.codec.of_u64()))
+    let name = law_stream_name(b"crash", keyed_time(db))
+    let binding = queue_binding([4u8; 16], [5u8; 16])
+    let QueueReady(
+        owner,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut db, name, binding, 1, 1, None, None, true)) else {
+        return Error(1)
+    }
+    let file = result.unwrap(manifest.journal_path(file_seq(db), ""))
+    let genesis = disk_test_directory(d)
+    result.unwrap(l89s_copy_dir(source, genesis))
+    let start = file_end(db)
+    let mut ends: List[u64] = [start]
+    let wanted = b"registry.v1/example/entry/key/return-schema"
+    for p in 0 .. 3u64 {
+        let dig = request_digest(wanted, types.key_word(p))
+        let QueueRun(
+            take token,
+        ) = result.unwrap(admit_queue(mut db, owner, p, dig, wanted, 8)) else {
+            return Error(2)
+        }
+        let ticket = count_stream_effect(mut db, take token, p)
+        list.push(mut ends, file_end(db))
+        if p == 2 {
+            result.unwrap(durable(mut db, ticket))
+        }
+    }
+    let wal = result.unwrap(manifest.disk_read_file(source, file, 1048576u64))
+    for p in 0 .. 3u64 {
+        let offset = ends[p]
+        if list.len(wal) < ends[p + 1]
+            || format.read_le(wal, offset, 2) != 0x11
+            || offset + 16 + format.read_le(wal, offset + 4, 4) != ends[p + 1] {
+            return Error(3)
+        }
+    }
+    // A group can reach media up to any completed ticket. A torn next frame
+    // has the same surviving prefix. None of the three replies was received.
+    for cut in 0 .. 7u64 {
+        let kept = cut / 2
+        let image = disk_test_directory(d)
+        result.unwrap(l89s_copy_dir(genesis, image))
+        let stop = if cut % 2 == 0 {
+            ends[kept]
+        } else {
+            ends[kept + 1] - 1
+        }
+        result.unwrap(manifest.disk_write_synced(image, file, list.slice(wal, 0, stop)))
+        let mut opened = result.unwrap(open_funded(tasks, image, c, r, options))
+        let QueueReady(
+            now,
+            None,
+            last,
+        ) = result
+            .unwrap(resume_queue(mut opened, name, binding, 2, 2, None, Some(2u64), false)) else {
+            return Error(4)
+        }
+        if txn.next_position(last) != Some(kept) {
+            return Error(5)
+        }
+        for p in 0 .. 3u64 {
+            let args = types.key_word(p)
+            let key = result.unwrap(catalog.logical_key(1u32, args))
+            let effect = match pages.get_page_row(
+                pages.holder_heads(opened.holders)[0].roots.collections,
+                key,
+            ) {
+                Some(raw) => decode_word(raw),
+                None => 0u64,
+            }
+            if effect
+                != (
+                    if p < kept {
+                        1u64
+                    } else {
+                        0u64
+                    }
+                ) {
+                return Error(6)
+            }
+            let dig = request_digest(wanted, args)
+            if p < kept {
+                match result.unwrap(admit_queue(mut opened, now, p, dig, wanted, 8)) {
+                    QueueDuplicate(0u8, raw) if raw == args => (),
+                    _ => return Error(7),
+                }
+                if let QueueMismatch = result
+                    .unwrap(admit_queue(
+                    mut opened,
+                    now,
+                    p,
+                    request_digest(b"different", args),
+                    b"different",
+                    8,
+                )) {} else {
+                    return Error(8)
+                }
+            } else {
+                let QueueRun(
+                    take token,
+                ) = result.unwrap(admit_queue(mut opened, now, p, dig, wanted, 8)) else {
+                    return Error(9)
+                }
+                let _ = count_stream_effect(mut opened, take token, p)
+            }
+        }
+        let _ = result.unwrap(checkpoint(mut opened))
+        result.unwrap(close(take opened))
+        let mut packed = result.unwrap(open_funded(tasks, image, c, r, options))
+        let QueueReady(
+            next,
+            None,
+            Some(2u64),
+        ) = result
+            .unwrap(resume_queue(mut packed, name, binding, 3, 3, None, Some(2u64), false)) else {
+            return Error(10)
+        }
+        for p in 0 .. 3u64 {
+            let args = types.key_word(p)
+            let key = result.unwrap(catalog.logical_key(1u32, args))
+            {
+                let Some(
+                    row,
+                ) = pages.get_page_row(
+                    pages.holder_heads(packed.holders)[0].roots.collections,
+                    key,
+                ) else {
+                    return Error(11)
+                }
+                if decode_word(row) != 1 {
+                    return Error(12)
+                }
+            }
+            match result
+                .unwrap(admit_queue(mut packed, next, p, request_digest(wanted, args), wanted, 8)) {
+                QueueDuplicate(0u8, raw) if raw == args => (),
+                _ => return Error(13),
+            }
+        }
+        result.unwrap(close(take packed))
+    }
+    result.unwrap(close(take db))
+    Ok(())
+}
+
+@test
+fn ordered_retirement(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), u64] waits {
+    let dir = disk_test_directory(d)
+    let mut options = journal_crash_options()
+    options.streams_per_caller_max = 1
+    options.streams_max = Some(1u64)
+    options.stream_window_count = 1
+    options.pack_bytes = 1048576
+    let mut db = result.unwrap(open_funded(tasks, dir, c, r, options))
+    let first = law_stream_name(b"retire", keyed_time(db))
+    let second = StreamKey(caller: clone(first.caller), id: StreamId(t: first.id.t, n: 1))
+    let binding = queue_binding([2u8; 16], [3u8; 16])
+    let QueueReady(
+        _,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut db, first, binding, 1, 1, None, None, true)) else {
+        return Error(1)
+    }
+    result.unwrap(close(take db))
+    let mut live = result.unwrap(open_funded(tasks, dir, c, r, options))
+    // Lost genesis Ready. Existing binding is required even if it is empty.
+    let foreign = queue_binding([2u8; 16], [9u8; 16])
+    if let QueueFenced = result
+        .unwrap(resume_queue(mut live, first, foreign, 2, 2, None, None, true)) {} else {
+        return Error(2)
+    }
+    let QueueReady(
+        a,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut live, first, binding, 2, 2, None, None, true)) else {
+        return Error(3)
+    }
+    let key = b"contract"
+    let digest = request_digest(key, b"args")
+    let mut data: Bytes = list.new()
+    list.fill(mut data, 65545u64, 0x7fu8)
+    data[65536u64] = 0xffu8
+    let QueueRun(
+        take token,
+    ) = result.unwrap(admit_queue(mut live, a, 0, digest, key, list.len(data))) else {
+        return Error(4)
+    }
+    let _ = law_settle_reply(mut live, take token, data)
+    if let QueueBusy = result.unwrap(admit_queue(mut live, a, 1, digest, key, 0)) {} else {
+        return Error(5)
+    }
+    if let QueueFull = result
+        .unwrap(resume_queue(mut live, second, foreign, 1, 3, None, None, true)) {} else {
+        return Error(6)
+    }
+    let _ = result.unwrap(checkpoint(mut live))
+    result.unwrap(close(take live))
+    let mut packed = result.unwrap(open_funded(tasks, dir, c, r, options))
+    let QueueReady(
+        again,
+        None,
+        Some(0u64),
+    ) = result
+        .unwrap(resume_queue(mut packed, first, binding, 3, 4, None, Some(0u64), false)) else {
+        return Error(7)
+    }
+    match result.unwrap(admit_queue(mut packed, again, 0, digest, key, 8)) {
+        QueueDuplicate(2u8, raw) if raw == data => (),
+        _ => return Error(8),
+    }
+    depart_queue(mut packed, again)
+    let QueueReady(
+        b,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut packed, second, foreign, 1, 5, None, None, true)) else {
+        return Error(9)
+    }
+    depart_queue(mut packed, b)
+    result.unwrap(close(take packed))
+    let mut evicted = result.unwrap(open_funded(tasks, dir, c, r, options))
+    if let QueueUnavailable = result
+        .unwrap(resume_queue(mut evicted, first, binding, 4, 6, None, None, true)) {} else {
+        return Error(10)
+    }
+    if result.unwrap(stream_control(evicted)).count != 1 {
+        return Error(11)
+    }
+    options.stream_retention_ms = 0
+    result.unwrap(close(take evicted))
+    let mut sweep = result.unwrap(open_funded(tasks, dir, c, r, options))
+    for _ in 0 .. 3u64 {
+        result.unwrap(sweep_streams(
+            mut sweep,
+            fn(_: StreamKey) -> bool {
+                false
+            },
+        ))
+    }
+    let control = result.unwrap(stream_control(sweep))
+    if control.count != 0 || !txn.stream_at_or_below(first.id.t, control.expiry_floor) {
+        return Error(12)
+    }
+    result.unwrap(close(take sweep))
+    options.stream_retention_ms = 86400000
+    let mut reopened = result.unwrap(open_funded(tasks, dir, c, r, options))
+    if let QueueUnavailable = result
+        .unwrap(resume_queue(mut reopened, first, binding, 4, 7, None, None, true)) {} else {
+        return Error(13)
+    }
+    if let QueueUnavailable = result
+        .unwrap(resume_queue(mut reopened, second, foreign, 2, 7, None, None, true)) {} else {
+        return Error(14)
+    }
+    result.unwrap(close(take reopened))
+    Ok(())
+}
+
+@test
+fn ordered_reclaim_poison(c: Clock, r: Random, tasks: Tasks) -> Result[(), u64] waits {
+    for survived in [false, true] {
+        let (
+            tap,
+            _receipts,
+        ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(8)
+        let (
+            gates,
+            gated,
+        ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(2)
+        let counter = latest
+            .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+        let (
+            root,
+            server,
+        ) = sim_disk_mount_tapped_gated(
+            tasks,
+            c,
+            std.sim.fs.new(),
+            std.sim.world.plan(13),
+            8388608,
+            take tap,
+            take gated,
+            latest.handle(counter),
+        )
+        let opts = journal_crash_options()
+        let mut db = result.unwrap(open_funded(tasks, root, c, r, opts))
+        result.unwrap(law_table(mut db, "effects", std.codec.key_u64(), std.codec.of_u64()))
+        let effects = result
+            .unwrap(table(mut db, "effects", std.codec.key_u64(), std.codec.of_u64()))
+        let a = law_stream_name(b"reclaim", keyed_time(db))
+        let b = StreamKey(caller: clone(a.caller), id: StreamId(t: a.id.t, n: 1))
+        let bind = queue_binding([1u8; 16], [2u8; 16])
+        let other = queue_binding([1u8; 16], [3u8; 16])
+        let QueueReady(
+            first,
+            None,
+            None,
+        ) = result.unwrap(resume_queue(mut db, a, bind, 1, 1, None, None, true)) else {
+            return Error(1)
+        }
+        let QueueReady(
+            second,
+            None,
+            None,
+        ) = result.unwrap(resume_queue(mut db, b, other, 1, 2, None, None, true)) else {
+            return Error(2)
+        }
+        let key = b"key"
+        let digest = request_digest(key, b"A")
+        let dig_b = request_digest(key, b"B")
+        let QueueRun(
+            take token,
+        ) = result.unwrap(admit_queue(mut db, first, 0, digest, key, 8)) else {
+            return Error(3)
+        }
+        let ticket = count_stream_effect(mut db, take token, 1)
+        result.unwrap(durable(mut db, ticket))
+        let room = result.unwrap(queue_room(db, first.stream))
+        db.call_streams.window_limits.caller -= room.0
+        let sent = result.unwrap(queue_issue(db, first, 0))
+        if !result.unwrap(queue_issued(mut db, sent))
+            || !result.unwrap(queue_cursor(mut db, first, Some(0u64))) {
+            return Error(4)
+        }
+        let QueueRun(
+            take reserved,
+        ) = result.unwrap(admit_queue(mut db, second, 0, dig_b, key, 8)) else {
+            return Error(5)
+        }
+        let QueueReady(
+            next,
+            None,
+            Some(0u64),
+        ) = result.unwrap(resume_queue(mut db, a, bind, 2, 3, None, Some(0u64), false)) else {
+            return Error(6)
+        }
+        if let Error(
+            Before(Missing("reply"), _),
+        ) = conclude(mut db, untried(take reserved), clone(b"revoked"), Resident) {} else {
+            return Error(7)
+        }
+        let issued = result.unwrap(queue_issue(db, next, 0))
+        if !result.unwrap(queue_issued(mut db, issued))
+            || !result.unwrap(queue_cursor(mut db, next, Some(0u64))) {
+            return Error(8)
+        }
+        let QueueRun(
+            take fresh,
+        ) = result.unwrap(admit_queue(mut db, second, 0, dig_b, key, 8)) else {
+            return Error(9)
+        }
+        let (fired, stopped): (Sender[bool], Receiver[bool]) = channel.new(1)
+        if survived {
+            let committed = count_stream_effect(mut db, take fresh, 2)
+            result.unwrap(durable(mut db, committed))
+            result
+                .unwrap(channel.send(
+                gates,
+                ArmStop(after: 0, scope: WriteOrBarrier, fired: take fired),
+            ))
+            let failure = journal_put_ticket(mut db, effects, 3)
+            match take failure {
+                Ok(ticket) => match durable(mut db, ticket) {
+                    Error(Poisoned(Closed)) => (),
+                    _ => return Error(10)
+                },
+                Error(Poisoned(Closed)) => (),
+                _ => return Error(11),
+            }
+        } else {
+            result
+                .unwrap(channel.send(
+                gates,
+                ArmStop(after: 0, scope: WriteOrBarrier, fired: take fired),
+            ))
+            let ticket_b = count_stream_effect(mut db, take fresh, 2)
+            match durable(mut db, ticket_b) {
+                Error(Poisoned(Closed)) => (),
+                _ => return Error(12)
+            }
+        }
+        if let Ok(true) = channel.try_receive(stopped) {} else {
+            return Error(13)
+        }
+        match queue_cursor(mut db, next, None) {
+            Error(Poisoned(Closed)) => (),
+            _ => return Error(14)
+        }
+        trust_opt_out("crash-sim/fault", mut db)
+        drop(take db)
+        let mut image = sim_disk_unmount(take root, take server)
+        let mut cut = ss_cut(false)
+        std.sim.fs.crash(mut image, mut cut)
+        let (
+            after,
+            restarted,
+        ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(14), 8388608)
+        let mut reopened = result.unwrap(open_funded(tasks, after, c, r, opts))
+        {
+            let tree = pages.holder_heads(reopened.holders)[0].roots.streams
+            let donor = result.unwrap(txn.header_in(tree, next.stream))
+            let consumer = result.unwrap(txn.header_in(tree, second.stream))
+            // The key is 39 bytes and part zero carries 49 + 3 + 8 bytes.
+            let expected = 62u64 + 40 + 64
+            if donor.retained_bytes
+                != (
+                    if survived {
+                        0u64
+                    } else {
+                        expected
+                    }
+                )
+                || consumer.retained_bytes
+                    != (
+                        if survived {
+                            expected
+                        } else {
+                            0u64
+                        }
+                    )
+                || option.is_some(donor.cursor) != survived {
+                return Error(24)
+            }
+        }
+        let QueueReady(
+            owner,
+            cursor,
+            Some(0u64),
+        ) = result.unwrap(resume_queue(
+            mut reopened,
+            a,
+            bind,
+            3,
+            4,
+            if survived {
+                Some(0u64)
+            } else {
+                None
+            },
+            Some(0u64),
+            false,
+        )) else {
+            return Error(15)
+        }
+        let QueueReady(
+            recipient,
+            None,
+            position,
+        ) = result
+            .unwrap(resume_queue(mut reopened, b, other, 2, 5, None, Some(0u64), false)) else {
+            return Error(16)
+        }
+        let source_key = result.unwrap(catalog.logical_key(1u32, types.key_word(1)))
+        let target_key = result.unwrap(catalog.logical_key(1u32, types.key_word(2)))
+        {
+            let rows = pages.holder_heads(reopened.holders)[0].roots.collections
+            let Some(source) = pages.get_page_row(rows, source_key) else {
+                return Error(17)
+            }
+            if decode_word(source) != 1 {
+                return Error(17)
+            }
+            let target = pages.get_page_row(rows, target_key)
+            match target {
+                Some(raw) if survived && decode_word(raw) == 1 => (),
+                None if !survived => (),
+                _ => return Error(18),
+            }
+        }
+        if survived {
+            if cursor != Some(0u64) || position != Some(0u64) {
+                return Error(19)
+            }
+            if let QueueSettled(
+                0u64,
+            ) = result.unwrap(admit_queue(mut reopened, owner, 0, digest, key, 8)) {} else {
+                return Error(20)
+            }
+            match result.unwrap(admit_queue(mut reopened, recipient, 0, dig_b, key, 8)) {
+                QueueDuplicate(0u8, raw) if raw == types.key_word(2) => (),
+                _ => return Error(21),
+            }
+        } else {
+            if cursor != None || position != None {
+                return Error(22)
+            }
+            match result.unwrap(admit_queue(mut reopened, owner, 0, digest, key, 8)) {
+                QueueDuplicate(0u8, raw) if raw == types.key_word(1) => (),
+                _ => return Error(23),
+            }
+        }
+        result.unwrap(close(take reopened))
+        let _ = sim_disk_unmount(take after, take restarted)
+    }
+    Ok(())
+}
+
+@test
+fn ordered_corrupt_delta(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), u64] waits {
+    let source = disk_test_directory(d)
+    let options = journal_crash_options()
+    let mut db = result.unwrap(open_funded(tasks, source, c, r, options))
+    let name = law_stream_name(b"check", keyed_time(db))
+    let binding = queue_binding([4u8; 16], [6u8; 16])
+    let QueueReady(
+        a,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut db, name, binding, 1, 1, None, None, true)) else {
+        return Error(1)
+    }
+    let file = result.unwrap(manifest.journal_path(file_seq(db), ""))
+    let ctx = format.DiskContext(store: store_key_to_rep(db.store), role: 2, seq: file_seq(db))
+    let start = file_end(db)
+    let key = b"immutable"
+    let QueueRun(
+        take token,
+    ) = result.unwrap(admit_queue(mut db, a, 0, request_digest(key, b"args"), key, 8)) else {
+        return Error(2)
+    }
+    let ticket = law_settle_reply(mut db, take token, b"body")
+    result.unwrap(durable(mut db, ticket))
+    let end = file_end(db)
+    result.unwrap(close(take db))
+    let wal = result.unwrap(manifest.disk_read_file(source, file, 1048576))
+    let body = list.slice(wal, start + 16, end)
+    if body[21u64] != 1 || format.read_le(body, 22, 4) != 2 || body[26u64] != 1 {
+        return Error(3)
+    }
+    let hdr = 35u64 + list.len(a.stream)
+    let part = hdr + 99 + 9 + list.len(a.stream) + 14
+    if body[hdr] != 3 || body[part] != 2 || body[hdr + 50] != 1 {
+        return Error(4)
+    }
+    // Each case keeps the frame checksum, size and END valid. Only the
+    // selected delta field disagrees with the preceding or resulting row.
+    for offset in [hdr + 33, hdr + 51, hdr + 59, hdr + 91, part + 41, part + 45] {
+        let image = disk_test_directory(d)
+        result.unwrap(l89s_copy_dir(source, image))
+        let mut payload: Bytes = clone(body)
+        payload[offset] = payload[offset] ^ 1u8
+        let sealed = result.unwrap(format.disk_seal(ctx, start, 0x11, 1, payload))
+        let mut damaged: Bytes = clone(wal)
+        for i in 0 .. list.len(sealed) {
+            damaged[start + i] = sealed[i]
+        }
+        result.unwrap(manifest.disk_write_synced(image, file, damaged))
+        match open_funded(tasks, image, c, r, options) {
+            Error(Corrupt(Fault(why: Malformed, ..))) => (),
+            _ => return Error(offset),
+        }
+    }
+    Ok(())
+}

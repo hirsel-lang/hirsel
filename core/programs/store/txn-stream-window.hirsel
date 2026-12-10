@@ -1,0 +1,246 @@
+pub fn next_position(last: Option[u64]) -> Option[u64] {
+    match last {
+        None => Some(0u64),
+        Some(p) => int.checked_add(p, 1u64),
+    }
+}
+
+pub fn prefix_below(left: Option[u64], right: Option[u64]) -> bool {
+    match (left, right) {
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => a < b,
+        _ => false,
+    }
+}
+
+pub fn latest_position(window: format.QueueWindow) -> Option[u64] {
+    match window.latest {
+        Some((p, _)) => Some(p),
+        None => None,
+    }
+}
+
+pub fn header_in(tree: pages.PageTree, stream: Bytes) -> Result[format.QueueWindow, types.Failure] {
+    let Some(raw) = pages.get_page_row(tree, stream) else {
+        return Error(Missing("queue"))
+    }
+    Ok(format.read_queue_window(raw) ?=> |_| pages.malformed(0))
+}
+
+fn draft_window[Event: inert + shareable + send](
+    tx: TxState[Event],
+    stream: Bytes,
+) -> Result[format.QueueWindow, types.Failure] {
+    let Some(raw) = transaction_stream(tx, stream) else {
+        return Error(Missing("queue"))
+    }
+    Ok(format.read_queue_window(raw) ?=> |_| pages.malformed(0))
+}
+
+pub fn window_write[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    stream: Bytes,
+    window: format.QueueWindow,
+) -> Result[(), types.Failure] {
+    stream_write(mut tx, types.copied(stream)?, format.queue_window_bytes(window)?, 0)
+}
+
+pub fn entry_parts(reply_size: u64) -> u64 {
+    if reply_size == 0 {
+        1u64
+    } else {
+        1 + (reply_size - 1) / format.STREAM_CHUNK_BYTES
+    }
+}
+
+pub fn window_entry_charge(stream: Bytes, key_size: u64, reply_size: u64) -> u64 {
+    let width = list.len(stream) + 14
+    let head = format.WINDOW_ENTRY_HEADER + key_size
+    let first = order.min(reply_size, format.STREAM_CHUNK_BYTES)
+    let rest = reply_size - first
+    let tail = rest % format.STREAM_CHUNK_BYTES
+    let full = rest / format.STREAM_CHUNK_BYTES
+    let last = if tail == 0 {
+        0u64
+    } else {
+        capture.stored_row_charge(width, tail)
+    }
+    capture.stored_row_charge(width, head + first)
+        + full * capture.stored_row_charge(width, format.STREAM_CHUNK_BYTES)
+        + last
+}
+
+fn write_window_entry[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    stream: Bytes,
+    p: u64,
+    digest: Inline[u8, 32],
+    entry_key: Bytes,
+    bound: u64,
+    disposition: u8,
+    reply: Bytes,
+) -> Result[(), types.Failure] {
+    let size = list.len(reply)
+    if list.len(entry_key)
+        > 1048576u64 - format.WINDOW_ENTRY_HEADER - order.min(size, format.STREAM_CHUNK_BYTES)
+        || size > bound
+        || size > types.FORMAT_VALUE_MAX
+        || disposition >= format.QUEUE_HEADER_TAG {
+        return Error(Limit(Value))
+    }
+    let first = order.min(size, format.STREAM_CHUNK_BYTES)
+    let mut head: Bytes = list.with_capacity(
+        format.WINDOW_ENTRY_HEADER + list.len(entry_key) + first,
+    )
+    list.push(mut head, disposition)
+    let _ = bytebuf.append_inline(mut head, digest, 0, 32)
+    list.put_word_le(mut head, bound)
+    std.codec.put_u32(mut head, int.truncate(list.len(entry_key)))
+    std.codec.put_u32(mut head, int.truncate(size))
+    list.append(mut head, entry_key)
+    list.append(mut head, list.slice(reply, 0, first))
+    stream_write(mut tx, format.stream_entry_key(stream, p, 0), take head, 0)?
+    for part in 1 .. entry_parts(size) {
+        let start = part * format.STREAM_CHUNK_BYTES
+        let end = order.min(size, start + format.STREAM_CHUNK_BYTES)
+        stream_write(
+            mut tx,
+            format.stream_entry_key(stream, p, int.truncate(part)),
+            types.copied(list.slice(reply, start, end))?,
+            0,
+        )?
+    }
+    Ok(())
+}
+
+pub fn window_reply(
+    tree: pages.PageTree,
+    stream: Bytes,
+    p: u64,
+    digest: Inline[u8, 32],
+) -> Result[Option[(u8, Bytes)], types.Failure] {
+    let head_key = format.stream_entry_key(stream, p, 0)
+    let Some(head) = pages.get_page_row(tree, head_key) else {
+        return Error(pages.malformed(0))
+    }
+    if !format.valid_window_entry(head) {
+        return Error(pages.malformed(0))
+    }
+    if list.slice(head, 1, 33) != bytebuf.view_inline(digest, 0, 32) {
+        return Ok(None)
+    }
+    let size = format.read_le(head, 45, 4)
+    if size > types.FORMAT_VALUE_MAX {
+        return Error(pages.malformed(0))
+    }
+    let kind = head[0u64]
+    let mut out: Bytes = list.new()
+    types.capacity(list.try_reserve(mut out, size))?
+    list.append(
+        mut out,
+        list.slice(head, format.WINDOW_ENTRY_HEADER + format.read_le(head, 41, 4), list.len(head)),
+    )
+    for part in 1 .. entry_parts(size) {
+        let key = format.stream_entry_key(stream, p, int.truncate(part))
+        let Some(raw) = pages.get_page_row(tree, key) else {
+            return Error(pages.malformed(0))
+        }
+        if list.len(raw) != order.min(size - list.len(out), format.STREAM_CHUNK_BYTES) {
+            return Error(pages.malformed(0))
+        }
+        list.append(mut out, raw)
+    }
+    Ok(Some((kind, take out)))
+}
+
+pub fn trim_window[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    stream: Bytes,
+    mut window: format.QueueWindow,
+    through: u64,
+) -> Result[u64, types.Failure] {
+    if !prefix_below(window.cursor, Some(through))
+        || prefix_below(latest_position(window), Some(through)) {
+        return Error(Missing("queue cursor"))
+    }
+    let first = option.unwrap(next_position(window.cursor))
+    let mut debit = 0u64
+    for i in 0 .. through - first + 1 {
+        let p = first + i
+        let head_key = format.stream_entry_key(stream, p, 0)
+        let (size, width) = {
+            let Some(head) = transaction_stream(tx, head_key) else {
+                return Error(pages.malformed(0))
+            }
+            if !format.valid_window_entry(head) {
+                return Error(pages.malformed(0))
+            }
+            (format.read_le(head, 45, 4), format.read_le(head, 41, 4))
+        }
+        for part in 0 .. entry_parts(size) {
+            stream_edit(mut tx, format.stream_entry_key(stream, p, int.truncate(part)), None, 0)?
+        }
+        debit += window_entry_charge(stream, width, size)
+    }
+    let Some(remaining) = int.checked_sub(window.retained_bytes, debit) else {
+        return Error(pages.malformed(0))
+    }
+    window.retained_bytes = remaining
+    window.cursor = Some(through)
+    Ok(debit)
+}
+
+pub fn append_window[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    stream: Bytes,
+    grant: WindowGrant,
+    p: u64,
+    digest: Inline[u8, 32],
+    entry_key: Bytes,
+    bound: u64,
+    disposition: u8,
+    reply: Bytes,
+) -> Result[(), types.Failure] {
+    for trim in grant.trims {
+        let mut donor = draft_window(tx, trim.stream)?
+        if donor.epoch != trim.epoch || donor.cursor != trim.base {
+            return Error(Missing("queue reservation"))
+        }
+        if trim_window(mut tx, trim.stream, mut donor, trim.through)? != trim.charge {
+            return Error(pages.malformed(0))
+        }
+        window_write(mut tx, trim.stream, donor)?
+    }
+    let mut header = draft_window(tx, stream)?
+    if header.binding != grant.binding
+        || header.epoch != grant.epoch
+        || latest_position(header) != grant.predecessor
+        || next_position(grant.predecessor) != Some(p) {
+        return Error(Missing("queue reservation"))
+    }
+    write_window_entry(mut tx, stream, p, digest, entry_key, bound, disposition, reply)?
+    header.latest = Some((p, digest))
+    header.retained_bytes += window_entry_charge(stream, list.len(entry_key), list.len(reply))
+    window_write(mut tx, stream, header)
+}
+
+pub fn remove_stream[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    stream: Bytes,
+) -> Result[(), types.Failure] {
+    let owned = match transaction_stream(tx, stream) {
+        Some(
+            raw,
+        ) if list.len(raw) != 0
+            && raw[0u64] == format.QUEUE_HEADER_TAG => Some(format.read_queue_window(raw)?),
+        _ => None,
+    }
+    if let Some(saved) = owned {
+        let mut window = saved
+        let q = latest_position(window)
+        if prefix_below(window.cursor, q) {
+            let _ = trim_window(mut tx, stream, mut window, option.unwrap(q))?
+        }
+    }
+    stream_edit(mut tx, types.copied(stream)?, None, 0)
+}

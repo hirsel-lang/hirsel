@@ -21,7 +21,7 @@ class Projections(unittest.TestCase):
                       fixtures.native_rows("qpack"))
 
     def test_owner_constants_are_current(self):
-        for stem in ('json', 'jwt', 'store-format24'):
+        for stem in ('json', 'jwt', 'store-format25'):
             with self.subTest(stem):
                 fixtures.check_projection(stem, fixtures.ROOT / fixtures.NATIVE[stem]['source'])
 

@@ -1,0 +1,623 @@
+pub fn queue_binding(generation: Inline[u8, 16], token: Inline[u8, 16]) -> format.QueueBinding {
+    format.QueueBinding(generation, token)
+}
+
+pub opaque type QueueOwner: shareable + send {
+    store: StoreId,
+    opened: u64,
+    stream: Bytes,
+    epoch: u64,
+    claim: u64,
+    binding: format.QueueBinding
+}
+
+pub type QueueResume =
+    QueueReady(QueueOwner, Option[u64], Option[u64])
+    | QueueFenced
+    | QueueUnavailable
+    | QueueBadCursor
+    | QueueFull
+    | QueueTooEarly(u64)
+
+pub type QueueAdmission =
+    QueueRun(Completion)
+    | QueueDuplicate(u8, Bytes)
+    | QueueMismatch
+    | QueueSettled(u64)
+    | QueueGap(Option[u64])
+    | QueueJoined
+    | QueueBusy
+    | QueueLost
+
+fn queue_is_current(db: Db, owner: QueueOwner) -> bool {
+    if db.store != owner.store || open_number(db) != owner.opened {
+        return false
+    }
+    let Some(live) = map.get(db.call_streams.queues, owner.stream) else {
+        return false
+    }
+    live.epoch == owner.epoch && live.claim == owner.claim
+}
+
+fn queue_owner(
+    db: Db,
+    stream: Bytes,
+    epoch: u64,
+    claim: u64,
+    binding: format.QueueBinding,
+) -> QueueOwner {
+    QueueOwner(
+        store: db.store,
+        opened: open_number(db),
+        stream: clone(stream),
+        epoch,
+        claim,
+        binding,
+    )
+}
+
+fn drop_queue_reservations(mut db: Db, stream: Bytes) {
+    let mut keys: List[Bytes] = list.new()
+    for (key, active) in db.call_streams.admits {
+        let Some(grant) = view active.window else {
+            continue
+        }
+        if key == stream {
+            list.push(mut keys, clone(key))
+        } else {
+            for donor in grant.trims {
+                if donor.stream == stream {
+                    list.push(mut keys, clone(key))
+                    break
+                }
+            }
+        }
+    }
+    for key in keys {
+        let _ = map.remove(mut db.call_streams.admits, key)
+    }
+}
+
+pub fn depart_queue(mut db: Db, owner: QueueOwner) {
+    if queue_is_current(db, owner) {
+        drop_queue_reservations(mut db, owner.stream)
+        let _ = map.remove(mut db.call_streams.queues, owner.stream)
+    }
+}
+
+fn current_journal(db: Db) -> Ticket {
+    Ticket(
+        store: db.store,
+        open: open_number(db),
+        mark: Journal(db.frame_seq, 0, pages.holder_heads(db.holders)[0].head),
+    )
+}
+
+pub fn resume_queue(
+    mut db: Db,
+    name: StreamKey,
+    binding: format.QueueBinding,
+    epoch: u64,
+    claim: u64,
+    settled: Option[u64],
+    allocated: Option[u64],
+    genesis: bool,
+) -> Result[QueueResume, Error] waits {
+    journal_poll(mut db)?
+    healthy(db)?
+    collect_released_streams(mut db)
+    let stream = failure_result_from_rep(types.capacity(stream_key_bytes(name)))?
+    let at = keyed_time(db)
+    if name.id.t > at && name.id.t - at > STREAM_FUTURE_SLACK_MS {
+        return Ok(QueueTooEarly(at))
+    }
+    let control = stream_control(db)?
+    if txn.stream_at_or_below(name.id.t, control.expiry_floor) {
+        return Ok(QueueUnavailable)
+    }
+    let aged = txn.age_floor(at, db.call_streams.stream_retention_ms)
+    if txn.stream_at_or_below(name.id.t, aged) {
+        let _ = admit_stream(
+            mut db,
+            name,
+            clone(stream),
+            0,
+            RequestDigest(b: [0u8; 32]),
+            at,
+            fn(_: StreamKey) -> bool {
+                false
+            },
+        )?
+        return Ok(QueueUnavailable)
+    }
+    if map.contains(db.call_streams.victims, stream) {
+        return Ok(QueueFull)
+    }
+    let prior = match pages.get_page_row(pages.holder_heads(db.holders)[0].roots.streams, stream) {
+        Some(raw) => {
+            if list.len(raw) == 0 || raw[0u64] != format.QUEUE_HEADER_TAG {
+                return Ok(QueueFenced)
+            }
+            Some(failure_result_from_rep(format.read_queue_window(raw))?)
+        },
+        None => None,
+    }
+    let mut header = match prior {
+        Some(held) => {
+            if held.binding != binding || epoch < held.epoch {
+                return Ok(QueueFenced)
+            }
+            let q = txn.latest_position(held)
+            if txn.prefix_below(settled, held.cursor)
+                || txn.prefix_below(q, settled)
+                || txn.prefix_below(allocated, q)
+                || txn.prefix_below(allocated, settled) {
+                return Ok(QueueBadCursor)
+            }
+            if epoch == held.epoch {
+                let owner = queue_owner(db, stream, epoch, claim, binding)
+                if !queue_is_current(db, owner) {
+                    return Ok(QueueFenced)
+                }
+                let prefix = current_journal(db)
+                durable(mut db, prefix)?
+                return Ok(QueueReady(take owner, held.cursor, q))
+            }
+            if txn.prefix_below(held.cursor, settled) {
+                let prefix = current_journal(db)
+                durable(mut db, prefix)?
+            }
+            held
+        },
+        None => {
+            if !genesis {
+                return Ok(QueueUnavailable)
+            }
+            if settled != None || allocated != None {
+                return Ok(QueueBadCursor)
+            }
+            format.QueueWindow(binding, epoch, cursor: None, latest: None, retained_bytes: 0)
+        },
+    }
+    let insert = if option.is_none(prior) {
+        let encoded = failure_result_from_rep(format.queue_window_bytes(header))?
+        let (caller, place) = queue_room(db, stream)?
+        let proposed = match admit_stream(
+            mut db,
+            name,
+            clone(stream),
+            0,
+            RequestDigest(b: [0u8; 32]),
+            at,
+            fn(_: StreamKey) -> bool {
+                false
+            },
+        )? {
+            Admitted(take token) => take token,
+            HistoryUnavailable => return Ok(QueueUnavailable),
+            StreamFuture(now) => return Ok(QueueTooEarly(now)),
+            _ => return Ok(QueueFull),
+        }
+        {
+            let Some(added) = view proposed.insert else {
+                return Error(Missing("queue insert"))
+            }
+            let tree = pages.holder_heads(db.holders)[0].roots.streams
+            let caller_key = view added.caller_prefix
+            let old_index = match pages.get_page_row(tree, caller_key) {
+                Some(raw) => txn.entry(caller_key, raw),
+                None => 0u64,
+            }
+            let metadata = failure_result_from_rep(txn.caller_streams(tree, caller_key))?
+            let index_len = if option.is_some(added.caller_floor)
+                || option.is_some(metadata.floor) {
+                25u64
+            } else {
+                9u64
+            }
+            let mut need = txn.entry(stream, encoded)
+                + capture.stored_row_charge(list.len(caller_key), index_len) -
+                old_index
+            for victim in added.deletes {
+                let Some(raw) = pages.get_page_row(tree, victim) else {
+                    return Error(Missing("queue victim"))
+                }
+                need = int.saturating_sub(need, txn.entry(victim, raw))
+                if list.len(raw) != 0 && raw[0u64] == format.QUEUE_HEADER_TAG {
+                    let prior_window = failure_result_from_rep(format.read_queue_window(raw))?
+                    need = int.saturating_sub(need, prior_window.retained_bytes)
+                }
+            }
+            let old_control = match pages.get_page_row(tree, b"") {
+                Some(raw) => txn.entry(b"", raw),
+                None => 0u64,
+            }
+            let control_len = if option.is_some(control.expiry_floor)
+                || option.is_some(added.expiry_floor) {
+                25u64
+            } else {
+                17u64
+            }
+            let extra = int.saturating_sub(capture.stored_row_charge(0, control_len), old_control)
+            if need > caller || int.saturating_add(need, extra) > place {
+                return Ok(QueueFull)
+            }
+        }
+        Some(take proposed)
+    } else {
+        None
+    }
+    header.epoch = epoch
+    failure_result_from_rep(types.capacity(map.try_reserve(mut db.call_streams.queues, 1)))?
+    let max_streams = db.call_streams.streams_max
+    let no_reply: Option[fn(Error) -> bool] = None
+    let outcome = store_body_at(
+        mut db,
+        0,
+        at,
+        None,
+        no_reply,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            if let Some(token) = view insert {
+                if let Some(added) = view token.insert {
+                    failure_result_from_rep(txn.write_reserved_stream_changes(
+                        mut tx.inner,
+                        added,
+                        max_streams,
+                    ))?
+                }
+            }
+            let mut next = header
+            if txn.prefix_below(next.cursor, settled) {
+                let _ = failure_result_from_rep(txn.trim_window(
+                    mut tx.inner,
+                    stream,
+                    mut next,
+                    option.unwrap(settled),
+                ))?
+            }
+            failure_result_from_rep(txn.window_write(mut tx.inner, stream, next))
+        },
+    )?
+    match take outcome {
+        Committed(done) => durable(mut db, done.ticket)?,
+        Refused(c) => return Error(Full(c)),
+        Aborted(Undone(value: take problem, ..)) => return Error(take problem),
+        _ => return Error(Missing("queue transfer")),
+    }
+    if let Some(token) = view insert {
+        free_stream_reservation(mut db, stream, 0, Some(token.reservation))
+    }
+    drop_queue_reservations(mut db, stream)
+    map.insert(
+        mut db.call_streams.queues,
+        clone(stream),
+        txn.LiveQueue(claim, epoch, issued: settled, acknowledged: settled),
+    )
+    Ok(QueueReady(
+        queue_owner(db, stream, epoch, claim, binding),
+        settled,
+        txn.latest_position(header),
+    ))
+}
+
+pub fn queue_cursor(mut db: Db, owner: QueueOwner, settled: Option[u64]) -> Result[bool, Error] {
+    healthy(db)?
+    if !queue_is_current(db, owner) {
+        return Ok(false)
+    }
+    Ok(option
+        .unwrap(map.update(
+        mut db.call_streams.queues,
+        owner.stream,
+        scoped fn(mut live: txn.LiveQueue) -> bool {
+            if txn.prefix_below(settled, live.acknowledged)
+                || txn.prefix_below(live.issued, settled) {
+                return false
+            }
+            live.acknowledged = settled
+            true
+        },
+    )))
+}
+
+pub opaque type QueueIssue: shareable + send {
+    owner: QueueOwner,
+    position: u64,
+    ticket: Ticket
+}
+
+// Stage an output dependency while the selected reply is part of this head.
+// H3 may wait on the newest ticket for a whole group.
+pub fn queue_issue(db: Db, owner: QueueOwner, p: u64) -> Result[QueueIssue, Error] {
+    healthy(db)?
+    if !queue_is_current(db, owner) {
+        return Error(Foreign)
+    }
+    let header = failure_result_from_rep(txn.header_in(
+        pages.holder_heads(db.holders)[0].roots.streams,
+        owner.stream,
+    ))?
+    if header.epoch != owner.epoch
+        || header.binding != owner.binding
+        || txn.prefix_below(txn.latest_position(header), Some(p)) {
+        return Error(Foreign)
+    }
+    Ok(QueueIssue(owner: clone(owner), position: p, ticket: current_journal(db)))
+}
+
+pub fn queue_issued(mut db: Db, issue: QueueIssue) -> Result[bool, Error] {
+    healthy(db)?
+    if !queue_is_current(db, issue.owner) || !ticket_acknowledged(db, issue.ticket)? {
+        return Ok(false)
+    }
+    let p = issue.position
+    Ok(option
+        .unwrap(map.update(
+        mut db.call_streams.queues,
+        issue.owner.stream,
+        scoped fn(mut live: txn.LiveQueue) -> bool {
+            if !txn.prefix_below(live.issued, Some(p)) {
+                return true
+            }
+            if txn.next_position(live.issued) != Some(p) {
+                return false
+            }
+            live.issued = Some(p)
+            true
+        },
+    )))
+}
+
+fn same_queue_caller(left: Bytes, right: Bytes) -> bool {
+    let n = list.len(left) - 16u64
+    list.len(right) == n + 16u64 && list.slice(left, 0, n) == list.slice(right, 0, n)
+}
+
+fn queue_range_charge(root: Arc[page_layout.Page], prefix: Bytes) -> u64 {
+    let end = match txn.stream_prefix_end(prefix) {
+        Some(next) => page_layout.charge_before(root, next),
+        None => {
+            let (_, charge) = page_layout.totals(root);
+            charge
+        },
+    }
+    end - page_layout.charge_before(root, prefix)
+}
+
+fn queue_room(db: Db, stream: Bytes) -> Result[(u64, u64), Error] {
+    let root = pages.holder_heads(db.holders)[0].roots.streams.root
+    let caller = list.slice(stream, 0, list.len(stream) - 16)
+    let mut chunks: Bytes = clone(b"\xff\xff")
+    list.append(mut chunks, caller)
+    let mut caller_used = queue_range_charge(root, caller) + queue_range_charge(root, chunks)
+    let (_, total) = page_layout.totals(root)
+    let mut place_used = total
+    for (key, active) in db.call_streams.admits {
+        if let Some(grant) = view active.window {
+            place_used = int.saturating_add(place_used, grant.place_debit)
+            if same_queue_caller(stream, key) {
+                caller_used = int.saturating_add(caller_used, grant.caller_debit)
+            }
+        }
+    }
+    let limits = db.call_streams.window_limits
+    Ok((
+        int.saturating_sub(limits.caller, caller_used),
+        int.saturating_sub(limits.place, place_used),
+    ))
+}
+
+fn queue_pinned(db: Db, stream: Bytes) -> bool {
+    for (_, active) in db.call_streams.admits {
+        if let Some(grant) = view active.window {
+            for trim in grant.trims {
+                if trim.stream == stream {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn eligible_trim(
+    db: Db,
+    stream: Bytes,
+    live: txn.LiveQueue,
+) -> Result[Option[txn.StreamTrim], Error] {
+    let Some(through) = live.acknowledged else {
+        return Ok(None)
+    }
+    if stream_admit_held(db, stream) || queue_pinned(db, stream) {
+        return Ok(None)
+    }
+    let tree = pages.holder_heads(db.holders)[0].roots.streams
+    let header = failure_result_from_rep(txn.header_in(tree, stream))?
+    if header.epoch != live.epoch || !txn.prefix_below(header.cursor, Some(through)) {
+        return Ok(None)
+    }
+    let first = option.unwrap(txn.next_position(header.cursor))
+    let start = format.stream_entry_key(stream, first, 0)
+    let last = format.stream_entry_key(stream, through, 0xffffffffu32)
+    let charge = page_layout.charge_before(tree.root, last) -
+        page_layout.charge_before(tree.root, start)
+    Ok(Some(txn.StreamTrim(
+        stream: clone(stream),
+        epoch: live.epoch,
+        base: header.cursor,
+        through,
+        charge,
+    )))
+}
+
+pub fn admit_queue(
+    mut db: Db,
+    owner: QueueOwner,
+    p: u64,
+    digest: RequestDigest,
+    entry: Bytes,
+    bound: u64,
+) -> Result[QueueAdmission, Error] waits {
+    journal_poll(mut db)?
+    healthy(db)?
+    collect_released_streams(mut db)
+    if !queue_is_current(db, owner) {
+        return Ok(QueueLost)
+    }
+    let stream = view owner.stream
+    let name = option.unwrap(optional_stream_key_from_rep(format.parse_stream_key(stream)))
+    let time = keyed_time(db)
+    if txn.stream_at_or_below(name.id.t, stream_control(db)?.expiry_floor)
+        || txn.stream_at_or_below(
+            name.id.t,
+            txn.age_floor(time, db.call_streams.stream_retention_ms),
+        ) {
+        let _ = admit_stream(
+            mut db,
+            name,
+            clone(stream),
+            p,
+            digest,
+            time,
+            fn(_: StreamKey) -> bool {
+                false
+            },
+        )?
+        depart_queue(mut db, owner)
+        return Ok(QueueLost)
+    }
+    let header = failure_result_from_rep(txn.header_in(
+        pages.holder_heads(db.holders)[0].roots.streams,
+        stream,
+    ))?
+    if header.epoch != owner.epoch || header.binding != owner.binding {
+        return Ok(QueueLost)
+    }
+    if let Some(c) = header.cursor {
+        if p <= c {
+            return Ok(QueueSettled(c))
+        }
+    }
+    let q = txn.latest_position(header)
+    if !txn.prefix_below(q, Some(p)) {
+        return Ok(
+            match failure_result_from_rep(txn.window_reply(
+                pages.holder_heads(db.holders)[0].roots.streams,
+                stream,
+                p,
+                digest.b,
+            ))? {
+                Some((kind, take reply)) => QueueDuplicate(kind, take reply),
+                None => QueueMismatch,
+            },
+        )
+    }
+    if txn.next_position(q) != Some(p) {
+        return Ok(QueueGap(q))
+    }
+    if let Some(active) = map.get(db.call_streams.admits, stream) {
+        if let Some(grant) = view active.window {
+            if grant.digest != digest.b {
+                return Ok(QueueMismatch)
+            }
+            return Ok(QueueJoined)
+        }
+        return Ok(QueueBusy)
+    }
+    if bound > types.FORMAT_VALUE_MAX
+        || list.len(entry)
+            > 1048576u64 - format.WINDOW_ENTRY_HEADER - order.min(bound, format.STREAM_CHUNK_BYTES)
+        || queue_pinned(db, stream) {
+        return Ok(QueueBusy)
+    }
+    let maximum = txn.window_entry_charge(stream, list.len(entry), bound)
+    let limits = db.call_streams.window_limits
+    let mut trims: List[txn.StreamTrim] = list.new()
+    let mut cursor = header.cursor
+    let mut caller_trim = 0u64
+    let mut place_trim = 0u64
+    let live = clone(option.unwrap(map.get(db.call_streams.queues, stream)))
+    if let Some(take own) = eligible_trim(db, stream, live)? {
+        cursor = Some(own.through)
+        caller_trim = own.charge
+        place_trim = own.charge
+        list.push(mut trims, take own)
+    }
+    let first = option.unwrap(txn.next_position(cursor))
+    if p - first >= limits.count
+        || int.saturating_add(header.retained_bytes - caller_trim, maximum) > limits.bytes {
+        return Ok(QueueBusy)
+    }
+    let (caller_room, place_room) = queue_room(db, stream)?
+    for (other, donor) in db.call_streams.queues {
+        if int.saturating_sub(maximum, caller_trim) <= caller_room
+            && int.saturating_sub(maximum, place_trim) <= place_room {
+            break
+        }
+        let same = same_queue_caller(other, stream)
+        if other == stream || (!same && int.saturating_sub(maximum, place_trim) <= place_room) {
+            continue
+        }
+        if let Some(take trim) = eligible_trim(db, other, donor)? {
+            if same {
+                caller_trim += trim.charge
+            }
+            place_trim += trim.charge
+            list.push(mut trims, take trim)
+        }
+    }
+    let caller_debit = int.saturating_sub(maximum, caller_trim)
+    let place_debit = int.saturating_sub(maximum, place_trim)
+    if caller_debit > caller_room || place_debit > place_room {
+        return Ok(QueueBusy)
+    }
+    let grant = arc
+        .new(txn.WindowGrant(
+        binding: header.binding,
+        epoch: owner.epoch,
+        digest: digest.b,
+        predecessor: q,
+        caller_debit,
+        place_debit,
+        trims: take trims,
+    ))
+    let Admitted(take token) = reserve_stream(mut db, clone(stream), p, digest, None)? else {
+        return Ok(QueueBusy)
+    }
+    let mut complete = take token
+    complete.entry = clone(entry)
+    complete.reply_max = bound
+    complete.window = Some(arc.share(grant))
+    let _ = map.update(
+        mut db.call_streams.admits,
+        stream,
+        scoped fn(mut active: txn.OpenAdmit) {
+            active.window = Some(arc.share(grant))
+        },
+    )
+    Ok(QueueRun(take complete))
+}
+
+// B barriers hold the same exclusive main-head borrow from the epoch check
+// through the decision. Re-entering with a parked or delayed handle validates
+// it again. The transaction contains only the body's own edits.
+pub fn run_queue_barrier[R, A](
+    mut db: Db,
+    owner: QueueOwner,
+    steps: Option[u64],
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Result[Outcome[R, A], Error] waits {
+    healthy(db)?
+    if !queue_is_current(db, owner) {
+        return Error(Foreign)
+    }
+    let header = failure_result_from_rep(txn.header_in(
+        pages.holder_heads(db.holders)[0].roots.streams,
+        owner.stream,
+    ))?
+    if header.epoch != owner.epoch || header.binding != owner.binding {
+        return Error(Foreign)
+    }
+    run_draft_scoped(mut db, steps, body)
+}
