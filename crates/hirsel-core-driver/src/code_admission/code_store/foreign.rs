@@ -159,7 +159,6 @@ fn foreign_archive_objects_follow_grant_inventory_and_raw_pins() {
                 let mut connection = ControlConnection::accept(&harness.control).unwrap();
                 let limits = limits();
                 let admitted = harness.store.admit_for_runtime(
-                    COMPILER,
                     &mut connection,
                     &limits,
                     deadline(&limits).unwrap(),
@@ -169,7 +168,7 @@ fn foreign_archive_objects_follow_grant_inventory_and_raw_pins() {
                     None,
                     None,
                     None,
-                    &Verdicts::default(),
+                    &Verdicts::new(COMPILER),
                 );
                 assert!(
                     matches!(admitted, Err(AdmissionError::Refused(reason))

@@ -37,7 +37,7 @@ use std::time::Duration;
 pub use types::BodySummary;
 pub use types::bind_module_constants;
 pub use types::{AdmissionError, Limit, LimitContext, SlotContract};
-pub use verify_core::VerifyCore;
+pub use verify_core::{BodyVerdicts, VerifyCore};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ObjectKey {
@@ -155,7 +155,7 @@ pub fn verify_release<A>(
     drop(groups_phase);
     let decode = hirsel_meter::trace::span("admission stream-verify bodies and contracts");
     let trusted = match verify_core {
-        VerifyCore::Admission | VerifyCore::Dev { .. } => prepared,
+        VerifyCore::Admission | VerifyCore::Runtime(_) | VerifyCore::Dev { .. } => prepared,
         VerifyCore::Strict => None,
     };
     let mut first_engine_err: Option<AdmissionError> = None;

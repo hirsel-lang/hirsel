@@ -76,7 +76,7 @@ pub struct Admission {
     diagnostics_bytes: u64,
     publish_limits: PublishLimits,
     store: AdmissionStore,
-    passes: Mutex<Arc<Verdicts>>,
+    passes: Verdicts,
     code: CodeStore,
     records: Arc<Records>,
     state: PathBuf,
@@ -129,7 +129,7 @@ impl Admission {
                 memory_bytes: policy.place_publish_memory_bytes,
                 wall_ms: policy.place_publish_wall_ms,
             },
-            passes: Mutex::new(Arc::new(Verdicts::default())),
+            passes: Verdicts::new(identity),
             store: AdmissionStore::open(&code, staging)?,
             code: CodeStore::new(code),
             records,
@@ -147,11 +147,8 @@ impl Admission {
         self
     }
 
-    /// Drop any cached verification closure and return freed allocator pages to the OS
-    /// after an admission attempt finishes, so a long-lived launcher does not retain
-    /// peak admission/assembly RSS while idle.
+    /// Return freed admission and assembly pages to the OS after an attempt.
     fn release_memory(&self) {
-        *self.passes.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(Verdicts::default());
         hirsel_core_driver::working_sets::release_unused_pages();
         #[cfg(target_env = "gnu")]
         // SAFETY: glibc `malloc_trim(0)` returns free heap arenas to the OS and takes no pointers.
@@ -758,9 +755,7 @@ fn work(
                 _ => send_release_until(&mut local, &ad.code, root, &ad.limits, deadline),
             })
         });
-        let passes = ad.passes.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut admitted = ad.store.admit_for_runtime(
-            ad.identity,
             &mut connection,
             &ad.limits,
             deadline,
@@ -770,7 +765,7 @@ fn work(
             Some((&exec, policy_dir)),
             attested,
             restored.and_then(Release::retained_link),
-            &passes,
+            &ad.passes,
         );
         match &admitted {
             Err(AdmissionError::RecordingForeign(reason) | AdmissionError::Refused(reason)) => {

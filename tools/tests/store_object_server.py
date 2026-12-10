@@ -11,7 +11,7 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 
 
 KEYS = {"reader": b"reader-fixture-secret", "expiry": b"expiry-fixture-secret", "child": b"child-fixture-secret",
-        "control": b"control-fixture-secret"}
+        "control": b"control-fixture-secret", "seat-founder": b"seat-founder-fixture-secret"}
 
 
 def etag(body):

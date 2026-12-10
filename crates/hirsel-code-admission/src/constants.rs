@@ -150,7 +150,13 @@ pub(super) fn bind_constant_slots(
                     hirsel_core_ir::static_data::bound_static(ty, value.as_ref().clone());
             }
         }
-        match verify_core.check(pair, &decoded, prepared, &budget.scratch()) {
+        match verify_core.check(
+            pair,
+            &decoded,
+            fact.as_ref().map(|f| f.1.as_slice()),
+            prepared,
+            &budget.scratch(),
+        ) {
             Ok(()) => {
                 if let Some(fact) = fact {
                     frames.record_bound(fact);

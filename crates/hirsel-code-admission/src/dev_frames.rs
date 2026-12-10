@@ -480,7 +480,7 @@ impl<'a> Frames<'a> {
         let mut wf_ok = true;
         if constant_slots.is_empty() && !self.verified_core(pair, prepared) {
             let wf_scratch = budget.scratch();
-            match verify_core.check(pair, &decoded, prepared, &wf_scratch) {
+            match verify_core.check(pair, &decoded, None, prepared, &wf_scratch) {
                 Ok(()) => {}
                 Err(err @ AdmissionError::Limit(..)) => {
                     return Err(err.with_limit_context(

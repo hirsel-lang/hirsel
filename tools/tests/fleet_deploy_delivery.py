@@ -355,7 +355,7 @@ class SeatHandler(ObjectHandler):
             return False
         if self.role == "control":
             return key.startswith("fleet/control/")
-        return self.role == "expiry" and key.startswith(("fleet/place/", "fleet/code/"))
+        return self.role in ("expiry", "seat-founder") and key.startswith(("fleet/place/", "fleet/code/"))
 
     def multipart(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -418,7 +418,12 @@ class SeatHandler(ObjectHandler):
     do_POST = multipart
 
 
-def seal_writer(hirsel, state, env):
+def bucket_credential(role):
+    return json.dumps(dict(AccessKeyId=role, SecretAccessKey=KEYS[role].decode(),
+                           Token="session" * 250, Expiration="2099-01-01T00:00:00Z")).encode()
+
+
+def seal_writer(hirsel, state, env, role="expiry"):
     def secret(*args, data=None, check=True):
         return subprocess.run([hirsel, "secret", *args], input=data, capture_output=True,
                               env=env, check=check)
@@ -426,15 +431,14 @@ def seal_writer(hirsel, state, env):
     recovery = secret("recovery-public", data=os.urandom(32)).stdout.decode().strip()
     secret("init", "--state", state, "--recovery-recipient", recovery)
     # An envelope addressed to a different recipient must never become launchable.
-    credential = json.dumps(dict(AccessKeyId="expiry", SecretAccessKey=KEYS["expiry"].decode(),
-                                 Token="session" * 250, Expiration="2099-01-01T00:00:00Z")).encode()
+    credential = bucket_credential(role)
     foreign = secret("encrypt", "fleet_bucket", "--recipient", recovery, "--generation", "1",
                      data=credential).stdout
     refused = secret("set", "fleet_bucket", "--state", state, "--encrypted", data=foreign, check=False)
     assert refused.returncode and b"HostSealRefused" in refused.stderr
     assert not (state / "sealed/values/fleet_bucket").exists()
     secret("set", "fleet_bucket", "--state", state, data=credential)
-    assert KEYS["expiry"] not in (state / "sealed/values/fleet_bucket").read_bytes()
+    assert KEYS[role] not in (state / "sealed/values/fleet_bucket").read_bytes()
     control = json.dumps(dict(AccessKeyId="control", SecretAccessKey=KEYS["control"].decode(),
                               Token="", Expiration="never")).encode()
     secret("set", "fleet_control_write", "--state", state, data=control)
@@ -491,7 +495,7 @@ def drill(hirsel, work, recipe, code, credentials=True):
     control_addr, host_addr, group_addr, api_addr = address(), address(), address(), address()
     launcher = [hirsel, "dev", "launcher", "--control", state / "launcher.sock", "--state", state, "--operator-listen", state / "operator.sock", "--set", "host.max_places=4",
                 "--set", "host.idle_ms=2000", "--set", f"host.fleet.listen={host_addr}"]
-    seal_writer(hirsel, control, env)
+    seal_writer(hirsel, control, env, role="expiry" if credentials else "seat-founder")
     if credentials:
         launcher.extend(["--set", "host.bucket.cred=sealed:fleet_bucket"])
     fixture = work / "objects.json"
@@ -504,6 +508,11 @@ def drill(hirsel, work, recipe, code, credentials=True):
         catalog = stack.enter_context(controlling_host(hirsel, control, env))
         controller = [hirsel, "fleet", "control", "--state", control, "--listen", control_addr, "--founder"]
         stack.enter_context(process(controller, external_bucket_env(env, objects), control / "fleet.sock"))
+        if not credentials:
+            # The founder keeps its startup credential. Redemption seals the current
+            # generation, so only the worker can sign a request as "expiry".
+            subprocess.run([hirsel, "secret", "rotate", "fleet_bucket", "--state", control],
+                           input=bucket_credential("expiry"), env=env, check=True, capture_output=True)
         receipt = redeem_host(hirsel, state, control, host_addr, env,
                               settings=("--set", "host.max_places=4", "--set", "host.idle_ms=2000"))
         host = stack.enter_context(process(launcher, env, state / "operator.sock"))
@@ -523,11 +532,14 @@ def drill(hirsel, work, recipe, code, credentials=True):
             (group_dir(state, name) / "proof").mkdir(parents=True, exist_ok=True)
             binding.extend(["--set", f"deploy.arguments={json.dumps(words)}"])
             deploy = ["deploy", "--recipe", recipe, "--code-store", str(code), *binding, "--json"]
+            started = time.monotonic()
             admitted = submit_fixture([str(hirsel), *deploy, "--context", str(pin), "--wait"],
                                       env=env, placed=not credentials, exit=exit)
             if credentials:
                 # The controller Catalog stamps Placement with the incarnation of its own group row.
                 register_catalog_group(hirsel, control, work / f"catalog-{name}", name, recipe, code, env)
+            role = "credentialed" if credentials else "no-credentials"
+            print(f"fleet registration {role}/{name}: {time.monotonic() - started:.1f} s", flush=True)
             return admitted
 
         incarnation = enroll()
@@ -537,7 +549,8 @@ def drill(hirsel, work, recipe, code, credentials=True):
             assert refused["result"]["class"] == "store" and "NoCredentials" in refused["result"]["detail"], refused
             assert run("host", "show", "--context", pin, "--json")["result"]["assignments"] == []
             assert all(key.startswith("fleet/control/") for key in objects.objects)
-            assert all(role != "expiry" for role, *_ in objects.requests)
+            worker_requests = [r for r in objects.requests + objects.denied if r[0] == "expiry"]
+            assert not worker_requests, worker_requests
             return
         register("web", group_addr, [f"127.0.0.1:{objects.server_port}"])
         row = run("status", "--group", "web", "--context", pin, "--json")["result"]

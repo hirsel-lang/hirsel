@@ -424,8 +424,21 @@ pub(crate) struct RuntimePlace {
 }
 
 /// A pass is scoped to this launcher's immutable verifier. Eviction costs a verification.
-#[derive(Default)]
-pub struct Verdicts(Mutex<Option<Arc<ServingClosure>>>);
+pub struct Verdicts {
+    compiler: CompilerIdentity,
+    bodies: hirsel_code_admission::BodyVerdicts,
+    live: Mutex<std::sync::Weak<ServingClosure>>,
+}
+
+impl Verdicts {
+    pub fn new(compiler: CompilerIdentity) -> Self {
+        Self {
+            compiler,
+            bodies: Default::default(),
+            live: Mutex::default(),
+        }
+    }
+}
 
 pub struct RuntimeRelease {
     pub(crate) closure: Arc<ServingClosure>,
@@ -458,7 +471,6 @@ impl RuntimeRelease {
 impl AdmissionStore {
     pub fn admit_for_runtime(
         &self,
-        compiler: CompilerIdentity,
         connection: &mut ControlConnection,
         limits: &AdmissionLimits,
         deadline: Instant,
@@ -470,6 +482,7 @@ impl AdmissionStore {
         retained_link: Option<ContentHash>,
         passes: &Verdicts,
     ) -> Result<AdmittedRelease<'_, RuntimeRelease>, AdmissionError> {
+        let compiler = passes.compiler;
         self.admit_exchange(
             connection,
             HostInstallation::Current(compiler),
@@ -488,12 +501,11 @@ impl AdmissionStore {
             },
             |root, recipe_bytes, recipe, reservation, held| {
                 let hit = passes
-                    .0
+                    .live
                     .lock()
                     .unwrap()
-                    .as_ref()
-                    .filter(|pass| pass.root == root && pass.limits == *limits)
-                    .cloned();
+                    .upgrade()
+                    .filter(|pass| pass.root == root && pass.limits == *limits);
                 let load = |kind, object: &ObjectRef, budget: &Debit<'_>| {
                     reservation.read(kind, object, budget)
                 };
@@ -538,7 +550,7 @@ impl AdmissionStore {
                         &reservation.objects,
                         held,
                         &observed,
-                        VerifyCore::Admission,
+                        VerifyCore::Runtime(&passes.bodies),
                         reservation.prepared.as_ref(),
                         source,
                         load,
@@ -558,7 +570,7 @@ impl AdmissionStore {
                         link_archives: verified.link_archives,
                     };
                     held.check()?;
-                    *passes.0.lock().unwrap() = Some(pass);
+                    *passes.live.lock().unwrap() = Arc::downgrade(&pass);
                     release
                 };
                 Ok(release)

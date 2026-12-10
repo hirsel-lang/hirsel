@@ -31,7 +31,7 @@ pub(super) fn verify_packs<'a>(
     slots: &mut [Option<BodySummary>],
     load: &mut impl FnMut(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
 ) -> Result<Vec<PendingPack<'a>>, AdmissionError> {
-    if !matches!(verifier, VerifyCore::Admission | VerifyCore::Dev { .. }) || pending.len() < 2 {
+    if matches!(verifier, VerifyCore::Strict) || pending.len() < 2 {
         return Ok(pending);
     }
     let jobs = hirsel_guard::jobs();
@@ -153,7 +153,7 @@ pub(super) fn verify_packs<'a>(
                             tags.push(tag);
                             true
                         },
-                        &VerifyCore::Admission,
+                        verifier,
                         prepared,
                         prepared,
                         &mut local_seen,
@@ -286,7 +286,7 @@ pub(super) fn verify_chunk(
     entry: &mut Option<(usize, DecodedBody, Arc<Annex>)>,
     slots: &mut [Option<BodySummary>],
 ) -> Result<bool, AdmissionError> {
-    if !matches!(verifier, VerifyCore::Admission | VerifyCore::Dev { .. }) || members.len() < 2 {
+    if matches!(verifier, VerifyCore::Strict) || members.len() < 2 {
         return Ok(false);
     }
     let jobs = hirsel_guard::jobs();
@@ -355,7 +355,7 @@ pub(super) fn verify_chunk(
                         tags.push(tag);
                         true
                     },
-                    &VerifyCore::Admission,
+                    verifier,
                     prepared,
                     prepared,
                     &mut local_seen,

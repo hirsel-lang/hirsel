@@ -145,7 +145,6 @@ pub fn main(f: Foreign[laws.Laws]) -> Result[(), Exit] {
             let admission = AdmissionStore::open(&code, 1 << 20).unwrap();
             let mut peer = ControlConnection::local(peer);
             match admission.admit_for_runtime(
-                hirsel_compiler_id::IDENTITY,
                 &mut peer,
                 &limits,
                 deadline,
@@ -155,7 +154,7 @@ pub fn main(f: Foreign[laws.Laws]) -> Result[(), Exit] {
                 None,
                 None,
                 None,
-                &Default::default(),
+                &hirsel_core_driver::code_admission::Verdicts::new(hirsel_compiler_id::IDENTITY),
             ) {
                 Err(AdmissionError::RecordingForeign(reason)) => {
                     assert_eq!(reason, REFUSAL);

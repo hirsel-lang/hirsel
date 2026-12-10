@@ -214,7 +214,6 @@ mod tests {
                     scope.spawn(move || relay(&mut client, source, root, &limits, deadline));
                 let mut connection = ControlConnection::local(server);
                 let admitted = store.admit_for_runtime(
-                    hirsel_compiler_id::IDENTITY,
                     &mut connection,
                     &limits,
                     deadline,
@@ -224,7 +223,7 @@ mod tests {
                     None,
                     Some(root),
                     None,
-                    &Verdicts::default(),
+                    &Verdicts::new(hirsel_compiler_id::IDENTITY),
                 );
                 drop(connection);
                 let fetched = fetch.join().unwrap();

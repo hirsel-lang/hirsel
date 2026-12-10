@@ -450,7 +450,7 @@ fn admitted_recipe_rereads_after_the_envelope_is_lowered() {
 fn recorded_closure_requires_the_current_annex() {
     let harness = Harness::new(LARGE);
     let fixture = Fixture::leaf();
-    let passes = Verdicts::default();
+    let passes = Verdicts::new(COMPILER);
     let admit = |fixture: &Fixture| {
         thread::scope(|scope| {
             let host = scope.spawn(|| {
@@ -459,7 +459,6 @@ fn recorded_closure_requires_the_current_annex() {
                 harness
                     .store
                     .admit_for_runtime(
-                        COMPILER,
                         &mut connection,
                         &limits,
                         deadline(&limits).unwrap(),
@@ -498,5 +497,146 @@ fn admission_refuses_a_substituted_prepared_library_digest() {
     assert!(
         matches!(error, AdmissionError::Binding("prepared library digest")),
         "{error}"
+    );
+}
+
+fn registered_wf_checks(
+    harness: &Harness,
+    passes: &Verdicts,
+    fixture: &Fixture,
+) -> Result<u64, AdmissionError> {
+    thread::scope(|scope| {
+        let host = scope.spawn(|| {
+            let mut connection = ControlConnection::accept(&harness.control).unwrap();
+            let limits = limits();
+            crate::meter::trace::begin();
+            let admitted = harness.store.admit_for_runtime(
+                &mut connection,
+                &limits,
+                deadline(&limits).unwrap(),
+                &NativeSemantics,
+                false,
+                None,
+                None,
+                None,
+                None,
+                passes,
+            )?;
+            assert_eq!(
+                admitted.release().root(),
+                Recipe::hash(&fixture.recipe.encode())
+            );
+            Ok(crate::meter::trace::work("admission body WF checks"))
+        });
+        fixture.send(&mut UnixStream::connect(harness.root.path().join("control")).unwrap());
+        host.join().unwrap()
+    })
+}
+
+/// Drive the runtime socket twice with the same pack, then repack one changed
+/// byte. Dropping each release also drops its assembly input between requests.
+#[test]
+fn runtime_reuses_wf_for_authenticated_packed_bodies() {
+    fn packed(literal: u8) -> (Fixture, Vec<u8>) {
+        let mut fixture = Fixture::new("entry");
+        let leaf = fixture.body(
+            "leaf",
+            "()",
+            "",
+            &format!("v0: u64 = const {literal}\nreturn"),
+        );
+        let target = fixture.group(&[(leaf, vec![])], 0);
+        let entry = fixture.body("entry", "()", &uses("leaf"), "call f1 g0 ()\nreturn");
+        fixture.recipe.exports[0].address =
+            fixture.group(&[(entry, vec![Binding::External(target)])], 0);
+        let bytes = |kind, hash| &fixture.objects[&ObjectKey { kind, hash }];
+        let leaf_bytes = bytes(ObjectKind::Body, leaf.body.hash).clone();
+        let mut builder = hirsel_core_ir::normal::PackedClosureBuilder::default();
+        for pair in &fixture.recipe.bodies {
+            builder
+                .add_body(
+                    pair.body.hash,
+                    bytes(ObjectKind::Body, pair.body.hash),
+                    bytes(ObjectKind::Annex, pair.annex.hash),
+                )
+                .unwrap();
+        }
+        let pack = fixture.object(
+            ObjectKind::Body,
+            packed::compress_pack(&builder.encode()).unwrap(),
+        );
+        fixture.recipe.packs.push(pack);
+        for pair in &mut fixture.recipe.bodies {
+            pair.pack = Some(0);
+        }
+        (fixture, leaf_bytes)
+    }
+    let harness = Harness::new(LARGE);
+    let passes = Verdicts::new(COMPILER);
+    let register = |fixture: &Fixture| registered_wf_checks(&harness, &passes, fixture).unwrap();
+    let (mut original, before) = packed(1);
+    let (changed, after) = packed(2);
+    assert_eq!(before.len(), after.len());
+    assert_eq!(
+        before.iter().zip(after).filter(|(a, b)| **a != *b).count(),
+        1
+    );
+    assert_eq!(register(&original), 2);
+    assert_eq!(register(&original), 0);
+    original.recipe.launch.root_limit += 1;
+    assert_eq!(register(&original), 0);
+    assert_eq!(register(&changed), 1);
+}
+
+#[test]
+fn runtime_rechecks_wf_when_a_constant_binding_changes() {
+    use hirsel_core_ir::{Static, StaticValue, static_data};
+    let fixture = |bits, claimed: Option<ContentHash>| {
+        let module = hirsel_core_ir::text::parse("core v1\nstatic d0 = computed u64 app@1/main/limit\nsig g0 = () -> ()\ninst n0 = app@1/main/entry [] []\nfn f0 = n0 g0 {\nb0:\n v0: ptr(static d0) = static d0\n return\n}").unwrap();
+        let Static::Computed { ty, .. } = &module.statics[0] else {
+            unreachable!()
+        };
+        let value = StaticValue::Bits(bits);
+        let claim = claimed.unwrap_or_else(|| {
+            static_data::value_hash(
+                static_data::value_closure(&module, ty).unwrap(),
+                ty,
+                &value,
+                &module.types,
+                &hirsel_core_layout::compute(&module.types).unwrap(),
+            )
+        });
+        let mut fixture = Fixture::new("entry");
+        let body = fixture.module_body("entry", module, Vec::new());
+        let object = fixture.object(
+            ObjectKind::Value,
+            static_data::encode_value_object(claim, &value),
+        );
+        fixture.recipe.values.push(object);
+        fixture.recipe.exports[0].address =
+            fixture.group(&[(body, vec![Binding::Value(claim)])], 0);
+        (fixture, claim)
+    };
+    let harness = Harness::new(LARGE);
+    let passes = Verdicts::new(COMPILER);
+    let register = |fixture: &Fixture| registered_wf_checks(&harness, &passes, fixture);
+    let (first, original_claim) = fixture(5, None);
+    assert_eq!(register(&first).unwrap(), 1);
+    assert_eq!(register(&first).unwrap(), 0);
+    let (changed, _) = fixture(6, None);
+    assert_eq!(first.recipe.bodies, changed.recipe.bodies);
+    assert_eq!(register(&changed).unwrap(), 1);
+    let (wrong_value, _) = fixture(6, Some(original_claim));
+    assert!(matches!(
+        register(&wrong_value),
+        Err(AdmissionError::Binding(
+            "a value object differs from the value its slot binds"
+        ))
+    ));
+    assert_staging_empty(&harness.root());
+    let restarted = Verdicts::new(COMPILER);
+    assert_eq!(
+        registered_wf_checks(&harness, &restarted, &first).unwrap(),
+        1
     );
 }
