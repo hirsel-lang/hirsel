@@ -1,4 +1,5 @@
 //! Writing a pack into a generation.
+use super::super::hpack::verified::{self, FileId};
 use super::super::hpack::{Pack, Put};
 use super::{Entry, Listed, Packs, SUFFIX, TMP, make_dir, stamp};
 use std::fs;
@@ -50,17 +51,20 @@ impl Packs {
         let staged = self.root.join(TMP).join(format!("{stamp}{SUFFIX}"));
         let mut pack = None;
         let written: io::Result<u64> = (|| {
-            let allocated = {
-                let mut file = fs::File::create_new(&staged)?;
-                super::super::commit_work::write_pack(&mut file, &self.key, entries)?;
-                hirsel_host_tools::drop_page_cache(&file);
-                if map {
-                    pack = Pack::open(&file, &staged, &self.key)?;
-                }
-                std::os::unix::fs::MetadataExt::blocks(&file.metadata()?) * 512
-            };
+            let mut file = fs::File::create_new(&staged)?;
+            super::super::commit_work::write_pack(&mut file, &self.key, entries)?;
+            hirsel_host_tools::drop_page_cache(&file);
+            if map {
+                pack = Pack::open(&file, &staged, &self.key)?;
+            }
+            let allocated = std::os::unix::fs::MetadataExt::blocks(&file.metadata()?) * 512;
+            let target = self.path(generation, stamp);
             #[expect(clippy::disallowed_methods, reason = "checksummed cache pack")]
-            fs::rename(&staged, self.path(generation, stamp))?;
+            fs::rename(&staged, &target)?;
+            if pack.is_some() {
+                let file = FileId::of(&file.metadata()?);
+                verified::renamed(&staged, &target, file, &self.key);
+            }
             Ok(allocated)
         })();
         match written {

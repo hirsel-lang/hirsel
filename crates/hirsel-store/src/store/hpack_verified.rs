@@ -116,6 +116,22 @@ pub(super) fn remember(path: &Path, file: FileId, key: &Key, index: Option<Index
     }
 }
 
+/// Carry the verdict this process reached on the file it checked at `from`
+/// over to `to`, its name once renamed in: a rename moves the change time and
+/// the path, not the bytes. `file` is the renamed file's own metadata, so the
+/// verdict stays bound to the inode it checked.
+pub(in crate::store) fn renamed(from: &Path, to: &Path, file: FileId, key: &Key) {
+    let mut table = VERIFIED.lock().unwrap();
+    if let Some(verdict) = table.by_file.get_mut(&(file.dev, file.ino, key.address()))
+        && verdict.path == from
+        && verdict.file.len == file.len
+        && verdict.file.mtime == file.mtime
+    {
+        verdict.path = to.to_owned();
+        verdict.file = file;
+    }
+}
+
 #[cfg(any(test, feature = "test-internals"))]
 pub mod tests {
     use super::FileId;
