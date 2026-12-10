@@ -1,0 +1,329 @@
+// A Front session's seating, its traffic from the Front and its removal from the serve's
+// owner table (split from runner-wire-listener.hirsel).
+
+fn seat_wire_row[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut shared: WireShared[C],
+    id: u64,
+    front_fence: FrontFence,
+    closing_now: bool,
+    hooked: bool,
+    one_read: bool,
+    lifecycle: Option[ServeDrain],
+    pub_to: PublisherPost,
+    config: WireConfig,
+    window: operator.Window,
+    time: Clock,
+    tasks: Tasks,
+    to: Sender[ServeInput],
+    park_service: scoped[view] fn(mut WireRow[C]) -> S,
+    mut due: ServeDeadlines,
+    mut effects: Deque[ServeInput],
+    mut ready: Deque[u64],
+) waits {
+    let Some(i) = seat_position(owners, id) else {
+        return
+    }
+    let Some(front) = owners.rows[i].1.front else {
+        return
+    }
+    let Some(take held_seat) = replace(mut owners.rows[i].1.opening, None) else {
+        return
+    }
+    let OpeningSeat(handshake: take handshake, service: take held) = box.unbox(take held_seat)
+    let WireOpening(
+        source,
+        credential: take offered,
+        pending: take pending,
+        socket: take stream,
+        ..,
+    ) = take handshake
+    let output = channel.sender(front_fence.responses)
+    let ws = view config.socket
+    let framed = Framed(front, ws.max_frame, ws.close_ms, ws.assembly_ms)
+    deadline_remove(mut due, id)
+    if closing_now || !queue_front_output(output, framed) {
+        deque.push_back(mut effects, RowEnded(id, 0u64))
+        return
+    }
+    let _ = take stream
+    let managed = owner_control(lifecycle, id, to)
+    let read_window = if hooked || one_read {
+        1u64
+    } else {
+        SESSION_OUTPUT_C
+    }
+    let front_gen = match lifecycle {
+        Some(_) => front_fence.generation,
+        None => 0u64,
+    }
+    let opened = wire_row_open(
+        WireOwner(
+            source,
+            credential: take offered,
+            timers: std.wsock.timers(config.socket, host.mono_ns(time)),
+            pending: take pending,
+            service: take held,
+            publisher: share_post(pub_to),
+            config: clone(config),
+            reclaim_ns: window.reclaim_ns,
+            clock: time,
+            tasks: tasks,
+            managed: take managed,
+            port: front_row_port(front, output, front_gen),
+            to: row_port(id, to),
+            read_window,
+        ),
+        id,
+        hooked,
+        mut shared,
+    )
+    match take opened {
+        Ok(take opened_row) => {
+            let mut row = take opened_row
+            let parked_service = park_service(mut row)
+            owners.rows[i].1.seated = true
+            owners.rows[i].1.row = Some((park_wire_row(take row), take parked_service))
+            deque.push_back(mut ready, id)
+        },
+        Error(_) => {
+            let _ = queue_front_output(output, Close(front, 0u16))
+            deque.push_back(mut effects, RowEnded(id, 0u64))
+        },
+    }
+}
+
+fn remove_wire_owner[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    id: u64,
+) -> Option[(Option[u64], Option[WireRetirement])] {
+    let SessionTask(front, retirement: take retirement, ..) = seat_remove(mut owners, id)?
+    Some((front, take retirement))
+}
+
+fn front_closed_wire_row[C: send, S: send](
+    owners: SeatTable[u64, SessionTask[C, S]],
+    id: u64,
+    why: CloseCause,
+    close_code: Option[u16],
+    mut effects: Deque[ServeInput],
+) {
+    let Some(closed_task) = seat_value(owners, id) else {
+        return
+    }
+    if !closed_task.seated {
+        if option.is_some(closed_task.opening) || option.is_some(closed_task.link) {
+            deque.push_back(mut effects, RowEnded(id, 0u64))
+        }
+    } else {
+        let ended = match close_code {
+            Some(code) => ReadClosed(why, wire_close_control(code)),
+            None => FrontGone(why),
+        }
+        deque.push_back(mut effects, RowEvent(id, box.new(wire_event(take ended))))
+    }
+}
+
+fn serve_rows_front_traffic(
+    take frame: Box[FrontIn],
+    front_taken: Sender[()],
+    front_fence: FrontFence,
+    lifecycle: Option[ServeDrain],
+    seats: Map[u64, u64],
+    mut session_owners: Option[SessionOwners],
+    mut left: Option[u64],
+    mut ending: Map[u64, bool],
+    mut retiring: bool,
+    mut due: ServeDeadlines,
+    mut wall_due: ServeDeadlines,
+    mut effects: Deque[ServeInput],
+    mut ready: Deque[u64],
+    step_ops: scoped fn(
+        FrontFence,
+        take ServeRowOp,
+        mut ServeDeadlines,
+        mut ServeDeadlines,
+        mut Deque[ServeInput],
+        mut Deque[u64],
+    ) -> Result[ServeRowReply, std.wsock.Error] waits,
+) -> Result[(), std.wsock.Error] waits {
+    match take_front_traffic(take frame, front_taken) {
+        ReaderHoldFrom(caller, take request) => {
+            if let ReaderRoute = caller.role {
+                if let Some(control) = lifecycle {
+                    let _ = channel.try_send( // try_send-drop-ok: tail_release resends the hold
+                        control.head,
+                        HoldReaderCapture(box.new(ReaderHoldAdmission(request: take request))),
+                    )
+                }
+            }
+        },
+        Chunk(take spans, take data) => {
+            let mut at = 0u64
+            for (front, count) in spans {
+                if count > list.len(data) - at {
+                    return Error(Network(Reset))
+                }
+                let offset = at
+                at += count
+                let Some(id) = map.get(seats, front) else {
+                    continue
+                }
+                if !serve_row_flag(
+                    step_ops(
+                        front_fence,
+                        HasOwner(id),
+                        mut due,
+                        mut wall_due,
+                        mut effects,
+                        mut ready,
+                    )?,
+                ) {
+                    continue
+                }
+                let mut part: Bytes = list.with_capacity(count)
+                list.append(mut part, list.slice(data, offset, at))
+                let _ = step_ops(
+                    front_fence,
+                    OpeningChunk(id, front, take part),
+                    mut due,
+                    mut wall_due,
+                    mut effects,
+                    mut ready,
+                )?
+            }
+            if at != list.len(data) {
+                return Error(Network(Reset))
+            }
+        },
+        Written(front, count) => if let Some(id) = map.get(seats, front) {
+            if serve_row_flag(
+                step_ops(front_fence, HasOwner(id), mut due, mut wall_due, mut effects, mut ready)?,
+            ) {
+                let _ = step_ops(
+                    front_fence,
+                    OpeningWritten(id, front, count),
+                    mut due,
+                    mut wall_due,
+                    mut effects,
+                    mut ready,
+                )?
+            }
+        },
+        Messages(take spans, take data) => {
+            let mut at = 0u64
+            for (session, count) in spans {
+                if count > list.len(data) - at {
+                    return Error(Network(Reset))
+                }
+                let from = at
+                at += count
+                let Some(id) = map.get(seats, session) else {
+                    continue
+                }
+                if !serve_row_flag(
+                    step_ops(
+                        front_fence,
+                        HasOwner(id),
+                        mut due,
+                        mut wall_due,
+                        mut effects,
+                        mut ready,
+                    )?,
+                ) {
+                    continue
+                }
+                let mut whole: Bytes = list.with_capacity(count)
+                list.append(mut whole, list.slice(data, from, from + count))
+                let _ = step_ops(
+                    front_fence,
+                    FrontMessage(id, take whole),
+                    mut due,
+                    mut wall_due,
+                    mut effects,
+                    mut ready,
+                )?
+            }
+        },
+        Control(session, kind, take payload) => {
+            let Some(id) = map.get(seats, session) else {
+                return Ok(())
+            }
+            if !serve_row_flag(
+                step_ops(front_fence, HasOwner(id), mut due, mut wall_due, mut effects, mut ready)?,
+            ) {
+                return Ok(())
+            }
+            let _ = step_ops(
+                front_fence,
+                FrontControl(id, kind, take payload),
+                mut due,
+                mut wall_due,
+                mut effects,
+                mut ready,
+            )?
+        },
+        GuardProbe(session) => {
+            let Some(id) = map.get(seats, session) else {
+                return Ok(())
+            }
+            if !serve_row_flag(
+                step_ops(front_fence, HasOwner(id), mut due, mut wall_due, mut effects, mut ready)?,
+            ) {
+                return Ok(())
+            }
+            let _ = step_ops(
+                front_fence,
+                FrontGuardProbe(id),
+                mut due,
+                mut wall_due,
+                mut effects,
+                mut ready,
+            )?
+        },
+        Sent(session) => if let Some(id) = map.get(seats, session) {
+            deque.push_back(mut effects, RowNudge(id, Written))
+        },
+        // The peer closed and its connection went before the row's Close: the
+        // row stops waiting for a Sent that cannot come.
+        Gone(session) => if let Some(id) = map.get(seats, session) {
+            deque.push_back(mut effects, RowNudge(id, Gone))
+        },
+        Closed(session, take cause) => {
+            // The cause is latched here, before the row's own end can be read as
+            // a drain. A peer's Close reaches the row as its read side's end: it
+            // writes what it owes, and its Close is the echo the Front writes.
+            let why = wire_front_cause(cause)
+            if let Some(id) = map.get(seats, session) {
+                if let Some(mut tracked) = session_owners {
+                    if option.is_some(seat_position(tracked.admissions, id))
+                        && !map.contains(tracked.reasons, id) {
+                        map.insert(mut tracked.reasons, id, why)
+                    }
+                }
+                let close_code = match cause {
+                    PeerClose(code) => Some(code),
+                    _ => None,
+                }
+                let _ = step_ops(
+                    front_fence,
+                    FrontClosed(id, why, close_code),
+                    mut due,
+                    mut wall_due,
+                    mut effects,
+                    mut ready,
+                )?
+            }
+            if let Some(n) = left {
+                if let Some(false) = map.remove(mut ending, session) {
+                    left = Some(int.saturating_sub(n, 1u64))
+                    retiring = retiring || n <= 1u64
+                } else {
+                    map.insert(mut ending, session, true)
+                }
+            }
+        },
+        _ => (),
+    }
+    Ok(())
+}

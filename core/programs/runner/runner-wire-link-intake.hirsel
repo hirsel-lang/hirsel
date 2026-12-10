@@ -1,0 +1,314 @@
+// G-131 HC-6 D-3: a managed serve's same-host links. One accept task per serve hands
+// each link to the session task; each admitted link runs one reader and one writer task.
+
+// An accepted link waiting for admission. Dropping it closes the link.
+type LinkOpening: send {
+    input: places.WireIn,
+    output: places.WireOut,
+}
+
+type LinkAccept: send {
+    args: Args,
+    to: Sender[ServeInput],
+    taken: Receiver[()],
+    clock: Clock,
+}
+
+// What a link's two tasks cost the serve's task pool; a link they do not fit is refused.
+const LINK_TASK_BYTES: u64 = 8192u64
+
+// A linked row's LinkOut queue: its units in flight (the output credit) and the controls
+// of a turn. A row that finds it full ends, as a Front row ends on a stalled Front.
+const LINK_OUT_SLOTS: u64 = SESSION_OUTPUT_C + 27u64
+
+const LINK_GRANT_SLOTS: u64 = 32u64
+
+// The accept task (D-3.1, D-8). It holds one arrival at a time and waits for the session
+// task to take it before the next accept, which is the backpressure. A lifecycle link is
+// dropped, which closes it. Any accept error ends the task quietly: a run without links
+// answers Denied or Unavailable.
+fn accept_links(take job: LinkAccept) -> () waits {
+    loop {
+        let Ok(take inbound) = places.accept(job.args) else {
+            return
+        }
+        let places.Inbound(wire: take wire, kind, ..) = take inbound
+        if let LifecycleLink = kind {
+            continue
+        }
+        let (take input, take output) = places.split(take wire)
+        let arrived = LinkArrived(
+            box.new(LinkOpening(input: take input, output: take output)),
+            host.mono_ns(job.clock),
+        )
+        if let Error(_) = channel.send(job.to, take arrived) {
+            return
+        }
+        if let Error(_) = channel.receive(job.taken) {
+            return
+        }
+    }
+}
+
+// The opening record (D-5.2): `00`, or `01` and the dial's Authorization value. Anything
+// else refuses the link.
+fn link_record_credential(take record: Bytes) -> Option[Option[Bytes]] {
+    if list.len(record) == 1u64 && record[0u64] == 0u8 {
+        return Some(None)
+    }
+    if list.len(record) < 2u64 || record[0u64] != 1u8 {
+        return None
+    }
+    let mut value: Bytes = list.with_capacity(list.len(record) - 1u64)
+    list.append(mut value, list.slice(record, 1u64, list.len(record)))
+    Some(Some(take value))
+}
+
+type LinkReading: send {
+    input: places.WireIn,
+    grants: Receiver[LinkGrant],
+    to: Sender[ServeInput],
+    id: u64,
+}
+
+// The reader task of one admitted link. Its first receive is the opening record, which
+// takes no read grant; every later frame goes through link_reader.
+fn read_link_row(take job: LinkReading) -> () waits {
+    let LinkReading(input: take input, grants: take grants, to: take to, id) = take job
+    let opened = match places.recv_in(input) {
+        Ok(take record) => LinkRecord(id, box.new(take record)),
+        Error(_) => LinkTraffic(id, box.new(LinkEnded(None))),
+    }
+    let ended = if let LinkTraffic(..) = opened {
+        true
+    } else {
+        false
+    }
+    if let Error(_) = channel.send(to, take opened) {
+        return
+    }
+    if ended {
+        return
+    }
+    link_reader(
+        grants,
+        scoped fn() -> Option[Bytes] waits {
+            match places.recv_in(input) {
+                Ok(take frame) => Some(take frame),
+                Error(_) => None,
+            }
+        },
+        scoped fn(take event: LinkEvent) -> bool waits {
+            result.is_ok(channel.send(to, LinkTraffic(id, box.new(take event))))
+        },
+    )
+}
+
+type LinkWriting: send {
+    output: places.WireOut,
+    rx: Receiver[LinkOut],
+    grants: Sender[LinkGrant],
+    released: Latest[u64],
+    clock: Clock,
+    to: Sender[ServeInput],
+    id: u64,
+}
+
+// The writer task of one admitted link. Its end, after every unit it owed, drops the
+// link's out half and tells the session task, which joins it.
+fn write_link_row(take job: LinkWriting) -> () waits {
+    let LinkWriting(
+        output: take output,
+        rx: take rx,
+        grants: take grants,
+        released: take released,
+        clock,
+        to: take to,
+        id,
+    ) = take job
+    link_writer(
+        rx,
+        grants,
+        released,
+        clock,
+        scoped fn(frame: Bytes) -> bool waits {
+            result.is_ok(places.send_out(output, frame))
+        },
+        scoped fn(take event: LinkEvent) -> bool waits {
+            result.is_ok(channel.send(to, LinkTraffic(id, box.new(take event))))
+        },
+    )
+    drop(take output)
+    let _ = channel.send(to, LinkWriterEnded(id))
+}
+
+// A linked session waiting for its opening record: its admitted slot and service, and the
+// row's end of its writer's queue.
+type LinkSeat[C: send] {
+    pending: std.wsock.Pending,
+    service: Box[Service[C]],
+    out: Sender[LinkOut],
+}
+
+// One admitted link's tasks. The reader is cancelled when the row ends; the writer ends
+// on its own after what it owes and is joined then.
+type LinkTasks {
+    reader: Option[Task[()]],
+    writer: Option[Task[()]],
+}
+
+// Starts an admitted link's reader and writer. None when the pool cannot fund them.
+fn start_link_tasks(
+    tasks: Tasks,
+    take opening: Box[LinkOpening],
+    released: Latest[u64],
+    clock: Clock,
+    to: Sender[ServeInput],
+    id: u64,
+) -> Option[(LinkTasks, Sender[LinkOut])] waits {
+    let LinkOpening(input: take input, output: take output) = box.unbox(take opening)
+    let (out_tx, out_rx): (Sender[LinkOut], Receiver[LinkOut]) = channel.new(LINK_OUT_SLOTS)
+    let (
+        grant_tx,
+        grant_rx,
+    ): (Sender[LinkGrant], Receiver[LinkGrant]) = channel.new(LINK_GRANT_SLOTS)
+    let reading = LinkReading(input: take input, grants: take grant_rx, to: channel.sender(to), id)
+    let read: fn(take LinkReading) -> () waits = read_link_row
+    let reader = match task.try_spawn(tasks, bytes LINK_TASK_BYTES, take reading, read) {
+        Ok(take spawned) => take spawned,
+        Error(_) => return None,
+    }
+    let writing = LinkWriting(
+        output: take output,
+        rx: take out_rx,
+        grants: take grant_tx,
+        released: latest.handle(released),
+        clock,
+        to: channel.sender(to),
+        id,
+    )
+    let write: fn(take LinkWriting) -> () waits = write_link_row
+    let writer = match task.try_spawn(tasks, bytes LINK_TASK_BYTES, take writing, write) {
+        Ok(take spawned) => take spawned,
+        Error(_) => {
+            let _ = task.cancel_join(take reader)
+            return None
+        },
+    }
+    Some((LinkTasks(reader: Some(take reader), writer: Some(take writer)), take out_tx))
+}
+
+// The row ended: its reader stops now. Its writer still sends what it owes.
+fn stop_link_reader(mut links: Map[u64, LinkTasks], id: u64) waits {
+    let Some(take entry) = map.remove(mut links, id) else {
+        return
+    }
+    let LinkTasks(reader: take reader, writer: take writer) = take entry
+    if let Some(take r) = take reader {
+        let _ = task.cancel_join(take r)
+    }
+    map.insert(mut links, id, LinkTasks(reader: None, writer: take writer))
+}
+
+fn join_link_writer(mut links: Map[u64, LinkTasks], id: u64) waits {
+    let Some(take entry) = map.remove(mut links, id) else {
+        return
+    }
+    let LinkTasks(reader: take reader, writer: take writer) = take entry
+    if let Some(take r) = take reader {
+        let _ = task.cancel_join(take r)
+    }
+    if let Some(take w) = take writer {
+        let _ = task.join(take w)
+    }
+}
+
+// The serve ends: every link task stops.
+fn stop_links(take links: Map[u64, LinkTasks]) waits {
+    for take (_, take entry) in take links {
+        let LinkTasks(reader: take reader, writer: take writer) = take entry
+        if let Some(take r) = take reader {
+            let _ = task.cancel_join(take r)
+        }
+        if let Some(take w) = take writer {
+            let _ = task.cancel_join(take w)
+        }
+    }
+}
+
+// Seats a link whose opening record arrived (G-131 D-3.4): no Framed and no upgrade. The
+// row's source is the loopback address a local dial is given, and its credential is the
+// record's.
+fn seat_link_row[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut shared: WireShared[C],
+    id: u64,
+    take credential: Option[Bytes],
+    closing_now: bool,
+    hooked: bool,
+    one_read: bool,
+    lifecycle: Option[ServeDrain],
+    pub_to: PublisherPost,
+    config: WireConfig,
+    window: operator.Window,
+    time: Clock,
+    tasks: Tasks,
+    to: Sender[ServeInput],
+    park_service: scoped[view] fn(mut WireRow[C]) -> S,
+    mut due: ServeDeadlines,
+    mut effects: Deque[ServeInput],
+    mut ready: Deque[u64],
+) waits {
+    let Some(i) = seat_position(owners, id) else {
+        return
+    }
+    let Some(take held_seat) = replace(mut owners.rows[i].1.link, None) else {
+        return
+    }
+    let LinkSeat(
+        pending: take pending,
+        service: take held,
+        out: take out,
+    ) = box.unbox(take held_seat)
+    deadline_remove(mut due, id)
+    if closing_now {
+        deque.push_back(mut effects, RowEnded(id, 0u64))
+        return
+    }
+    let read_window = if hooked || one_read {
+        1u64
+    } else {
+        SESSION_OUTPUT_C
+    }
+    let opened = wire_row_open(
+        WireOwner(
+            source: std.net.LOCALHOST_V4,
+            credential: take credential,
+            timers: std.wsock.timers(config.socket, host.mono_ns(time)),
+            pending: take pending,
+            service: take held,
+            publisher: share_post(pub_to),
+            config: clone(config),
+            reclaim_ns: window.reclaim_ns,
+            clock: time,
+            tasks: tasks,
+            managed: owner_control(lifecycle, id, to),
+            port: Linked(LinkPort(out: take out)),
+            to: row_port(id, to),
+            read_window,
+        ),
+        id,
+        hooked,
+        mut shared,
+    )
+    match take opened {
+        Ok(take opened_row) => {
+            let mut row = take opened_row
+            let parked_service = park_service(mut row)
+            owners.rows[i].1.seated = true
+            owners.rows[i].1.row = Some((park_wire_row(take row), take parked_service))
+            deque.push_back(mut ready, id)
+        },
+        Error(_) => deque.push_back(mut effects, RowEnded(id, 0u64)),
+    }
+}

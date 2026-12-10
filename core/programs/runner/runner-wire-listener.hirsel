@@ -40,6 +40,12 @@ type ServeInput: send =
     | HttpReserve(Box[HttpReservation])
     | FrontTraffic(Box[FrontIn])
     | MeasureServe(Sender[ServeChargeSample])
+    // A same-host link the accept task took, and when (G-131 D-3).
+    | LinkArrived(Box[LinkOpening], u64)
+    // An admitted link's first frame, its opening record.
+    | LinkRecord(u64, Box[Bytes])
+    | LinkTraffic(u64, Box[LinkEvent])
+    | LinkWriterEnded(u64)
 
 type ServeChargeSample = (u64, Inline[u64, 5], u64, bool)
 
@@ -83,8 +89,11 @@ type OpeningSeat[C: send] {
 }
 
 type SessionTask[C: send, S: send] {
-    front: u64,
+    // The Front session; None for a linked row, which the Front never sees.
+    front: Option[u64],
     opening: Option[Box[OpeningSeat[C]]],
+    // A link waiting for its opening record.
+    link: Option[Box[LinkSeat[C]]],
     retirement: Option[WireRetirement],
     row: Option[(ParkedWireRow[C], S)],
     seated: bool,
@@ -227,6 +236,10 @@ type ServeDrain {
     report: Option[Stderr],
     wake_phase: Option[ServeWakePhase],
     measure_charge: bool,
+    // The run's own launch, which accepts its same-host links (G-131 D-3); None without.
+    links: Option[Args],
+    // The head's release watermark, which a link's writer holds each unit behind.
+    released: Latest[u64],
 }
 
 fn serve_closing(lifecycle: Option[ServeDrain], clock: Clock) -> bool {
@@ -292,6 +305,8 @@ type ServeRowOp =
     | StoreOpeningSite(u64, u64, bool)
     | StoreOpeningWeb(u64, u64, bool, Box[std.http.Exchange], std.wsock.Pending, u64)
     | StoreOpeningDial(u64, u64, bool, Box[FrontLocalExchange], std.wsock.Pending, u64)
+    | StoreOpeningLink(u64, std.wsock.Pending, Sender[LinkOut])
+    | SeatLink(u64, Option[Bytes], bool)
 
 type ServeRowReply =
     RowDone
@@ -299,7 +314,7 @@ type ServeRowReply =
     | RowFlag(bool)
     | RowMeasured(u64, bool)
     | RowIds(List[u64])
-    | RowRemoved(Option[(u64, Option[WireRetirement])])
+    | RowRemoved(Option[(Option[u64], Option[WireRetirement])])
     | RowRegenerated(Option[(u64, Map[u64, ()], Option[SiteResponder])])
 
 fn serve_row_count(take reply: ServeRowReply) -> u64 {
@@ -330,7 +345,7 @@ fn serve_row_ids(take reply: ServeRowReply) -> List[u64] {
     take ids
 }
 
-fn serve_row_removed(take reply: ServeRowReply) -> Option[(u64, Option[WireRetirement])] {
+fn serve_row_removed(take reply: ServeRowReply) -> Option[(Option[u64], Option[WireRetirement])] {
     let RowRemoved(take removed) = take reply else {
         fail("runner: unexpected row op reply")
     }
@@ -413,331 +428,6 @@ fn step_ready_row[C: send, S: send](
             deque.push_back(mut effects, RowEnded(id, count))
         },
     }
-}
-
-fn seat_wire_row[C: send, S: send](
-    mut owners: SeatTable[u64, SessionTask[C, S]],
-    mut shared: WireShared[C],
-    id: u64,
-    front_fence: FrontFence,
-    closing_now: bool,
-    hooked: bool,
-    one_read: bool,
-    lifecycle: Option[ServeDrain],
-    pub_to: PublisherPost,
-    config: WireConfig,
-    window: operator.Window,
-    time: Clock,
-    tasks: Tasks,
-    to: Sender[ServeInput],
-    park_service: scoped[view] fn(mut WireRow[C]) -> S,
-    mut due: ServeDeadlines,
-    mut effects: Deque[ServeInput],
-    mut ready: Deque[u64],
-) waits {
-    let Some(i) = seat_position(owners, id) else {
-        return
-    }
-    let front = owners.rows[i].1.front
-    let Some(take held_seat) = replace(mut owners.rows[i].1.opening, None) else {
-        return
-    }
-    let OpeningSeat(handshake: take handshake, service: take held) = box.unbox(take held_seat)
-    let WireOpening(
-        source,
-        credential: take offered,
-        pending: take pending,
-        socket: take stream,
-        ..,
-    ) = take handshake
-    let output = channel.sender(front_fence.responses)
-    let ws = view config.socket
-    let framed = Framed(front, ws.max_frame, ws.close_ms, ws.assembly_ms)
-    deadline_remove(mut due, id)
-    if closing_now || !queue_front_output(output, framed) {
-        deque.push_back(mut effects, RowEnded(id, 0u64))
-        return
-    }
-    let _ = take stream
-    let managed = owner_control(lifecycle, id, to)
-    let read_window = if hooked || one_read {
-        1u64
-    } else {
-        SESSION_OUTPUT_C
-    }
-    let front_gen = match lifecycle {
-        Some(_) => front_fence.generation,
-        None => 0u64,
-    }
-    let opened = wire_row_open(
-        WireOwner(
-            source,
-            credential: take offered,
-            timers: std.wsock.timers(config.socket, host.mono_ns(time)),
-            pending: take pending,
-            service: take held,
-            publisher: share_post(pub_to),
-            config: clone(config),
-            reclaim_ns: window.reclaim_ns,
-            clock: time,
-            tasks: tasks,
-            managed: take managed,
-            port: front_row_port(front, output, front_gen),
-            to: row_port(id, to),
-            read_window,
-        ),
-        id,
-        hooked,
-        mut shared,
-    )
-    match take opened {
-        Ok(take opened_row) => {
-            let mut row = take opened_row
-            let parked_service = park_service(mut row)
-            owners.rows[i].1.seated = true
-            owners.rows[i].1.row = Some((park_wire_row(take row), take parked_service))
-            deque.push_back(mut ready, id)
-        },
-        Error(_) => {
-            let _ = queue_front_output(output, Close(front, 0u16))
-            deque.push_back(mut effects, RowEnded(id, 0u64))
-        },
-    }
-}
-
-fn remove_wire_owner[C: send, S: send](
-    mut owners: SeatTable[u64, SessionTask[C, S]],
-    id: u64,
-) -> Option[(u64, Option[WireRetirement])] {
-    let SessionTask(front, retirement: take retirement, ..) = seat_remove(mut owners, id)?
-    Some((front, take retirement))
-}
-
-fn front_closed_wire_row[C: send, S: send](
-    owners: SeatTable[u64, SessionTask[C, S]],
-    id: u64,
-    why: CloseCause,
-    close_code: Option[u16],
-    mut effects: Deque[ServeInput],
-) {
-    let Some(closed_task) = seat_value(owners, id) else {
-        return
-    }
-    if !closed_task.seated {
-        if option.is_some(closed_task.opening) {
-            deque.push_back(mut effects, RowEnded(id, 0u64))
-        }
-    } else {
-        let ended = match close_code {
-            Some(code) => ReadClosed(why, wire_close_control(code)),
-            None => FrontGone(why),
-        }
-        deque.push_back(mut effects, RowEvent(id, box.new(wire_event(take ended))))
-    }
-}
-
-fn serve_rows_front_traffic(
-    take frame: Box[FrontIn],
-    front_taken: Sender[()],
-    front_fence: FrontFence,
-    lifecycle: Option[ServeDrain],
-    seats: Map[u64, u64],
-    mut session_owners: Option[SessionOwners],
-    mut left: Option[u64],
-    mut ending: Map[u64, bool],
-    mut retiring: bool,
-    mut due: ServeDeadlines,
-    mut wall_due: ServeDeadlines,
-    mut effects: Deque[ServeInput],
-    mut ready: Deque[u64],
-    step_ops: scoped fn(
-        FrontFence,
-        take ServeRowOp,
-        mut ServeDeadlines,
-        mut ServeDeadlines,
-        mut Deque[ServeInput],
-        mut Deque[u64],
-    ) -> Result[ServeRowReply, std.wsock.Error] waits,
-) -> Result[(), std.wsock.Error] waits {
-    match take_front_traffic(take frame, front_taken) {
-        ReaderHoldFrom(caller, take request) => {
-            if let ReaderRoute = caller.role {
-                if let Some(control) = lifecycle {
-                    let _ = channel.try_send( // try_send-drop-ok: tail_release resends the hold
-                        control.head,
-                        HoldReaderCapture(box.new(ReaderHoldAdmission(request: take request))),
-                    )
-                }
-            }
-        },
-        Chunk(take spans, take data) => {
-            let mut at = 0u64
-            for (front, count) in spans {
-                if count > list.len(data) - at {
-                    return Error(Network(Reset))
-                }
-                let offset = at
-                at += count
-                let Some(id) = map.get(seats, front) else {
-                    continue
-                }
-                if !serve_row_flag(
-                    step_ops(
-                        front_fence,
-                        HasOwner(id),
-                        mut due,
-                        mut wall_due,
-                        mut effects,
-                        mut ready,
-                    )?,
-                ) {
-                    continue
-                }
-                let mut part: Bytes = list.with_capacity(count)
-                list.append(mut part, list.slice(data, offset, at))
-                let _ = step_ops(
-                    front_fence,
-                    OpeningChunk(id, front, take part),
-                    mut due,
-                    mut wall_due,
-                    mut effects,
-                    mut ready,
-                )?
-            }
-            if at != list.len(data) {
-                return Error(Network(Reset))
-            }
-        },
-        Written(front, count) => if let Some(id) = map.get(seats, front) {
-            if serve_row_flag(
-                step_ops(front_fence, HasOwner(id), mut due, mut wall_due, mut effects, mut ready)?,
-            ) {
-                let _ = step_ops(
-                    front_fence,
-                    OpeningWritten(id, front, count),
-                    mut due,
-                    mut wall_due,
-                    mut effects,
-                    mut ready,
-                )?
-            }
-        },
-        Messages(take spans, take data) => {
-            let mut at = 0u64
-            for (session, count) in spans {
-                if count > list.len(data) - at {
-                    return Error(Network(Reset))
-                }
-                let from = at
-                at += count
-                let Some(id) = map.get(seats, session) else {
-                    continue
-                }
-                if !serve_row_flag(
-                    step_ops(
-                        front_fence,
-                        HasOwner(id),
-                        mut due,
-                        mut wall_due,
-                        mut effects,
-                        mut ready,
-                    )?,
-                ) {
-                    continue
-                }
-                let mut whole: Bytes = list.with_capacity(count)
-                list.append(mut whole, list.slice(data, from, from + count))
-                let _ = step_ops(
-                    front_fence,
-                    FrontMessage(id, take whole),
-                    mut due,
-                    mut wall_due,
-                    mut effects,
-                    mut ready,
-                )?
-            }
-        },
-        Control(session, kind, take payload) => {
-            let Some(id) = map.get(seats, session) else {
-                return Ok(())
-            }
-            if !serve_row_flag(
-                step_ops(front_fence, HasOwner(id), mut due, mut wall_due, mut effects, mut ready)?,
-            ) {
-                return Ok(())
-            }
-            let _ = step_ops(
-                front_fence,
-                FrontControl(id, kind, take payload),
-                mut due,
-                mut wall_due,
-                mut effects,
-                mut ready,
-            )?
-        },
-        GuardProbe(session) => {
-            let Some(id) = map.get(seats, session) else {
-                return Ok(())
-            }
-            if !serve_row_flag(
-                step_ops(front_fence, HasOwner(id), mut due, mut wall_due, mut effects, mut ready)?,
-            ) {
-                return Ok(())
-            }
-            let _ = step_ops(
-                front_fence,
-                FrontGuardProbe(id),
-                mut due,
-                mut wall_due,
-                mut effects,
-                mut ready,
-            )?
-        },
-        Sent(session) => if let Some(id) = map.get(seats, session) {
-            deque.push_back(mut effects, RowNudge(id, Written))
-        },
-        // The peer closed and its connection went before the row's Close: the
-        // row stops waiting for a Sent that cannot come.
-        Gone(session) => if let Some(id) = map.get(seats, session) {
-            deque.push_back(mut effects, RowNudge(id, Gone))
-        },
-        Closed(session, take cause) => {
-            // The cause is latched here, before the row's own end can be read as
-            // a drain. A peer's Close reaches the row as its read side's end: it
-            // writes what it owes, and its Close is the echo the Front writes.
-            let why = wire_front_cause(cause)
-            if let Some(id) = map.get(seats, session) {
-                if let Some(mut tracked) = session_owners {
-                    if option.is_some(seat_position(tracked.admissions, id))
-                        && !map.contains(tracked.reasons, id) {
-                        map.insert(mut tracked.reasons, id, why)
-                    }
-                }
-                let close_code = match cause {
-                    PeerClose(code) => Some(code),
-                    _ => None,
-                }
-                let _ = step_ops(
-                    front_fence,
-                    FrontClosed(id, why, close_code),
-                    mut due,
-                    mut wall_due,
-                    mut effects,
-                    mut ready,
-                )?
-            }
-            if let Some(n) = left {
-                if let Some(false) = map.remove(mut ending, session) {
-                    left = Some(int.saturating_sub(n, 1u64))
-                    retiring = retiring || n <= 1u64
-                } else {
-                    map.insert(mut ending, session, true)
-                }
-            }
-        },
-        _ => (),
-    }
-    Ok(())
 }
 
 fn serve_rows_loop(
@@ -942,6 +632,19 @@ fn serve_rows_loop(
     let mut parked: Option[(WireArrival, u64)] = None
     // The Place has opened: its installed workers start now, never before.
     let _ = step_ops(front_fence, FrontOpened, mut due, mut wall_due, mut effects, mut ready)?
+    // G-131 D-3: a managed serve takes its same-host links from here, one at a time.
+    let mut link_tasks: Map[u64, LinkTasks] = map.new()
+    let (link_ack, link_wait): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let link_accept = match lifecycle {
+        Some(
+            ServeDrain(links: Some(args), ..),
+        ) => Some(LinkAccept(args, to: channel.sender(to), taken: take link_wait, clock: time)),
+        _ => None,
+    }
+    let mut linking: Option[Task[()]] = match take link_accept {
+        Some(take job) => Some(task.spawn(tasks, bytes LINK_TASK_BYTES, take job, accept_links)),
+        None => None,
+    }
     loop {
         // The Place's retire and replacement front (RUNNER-SPEC invariant A), read each turn.
         if let Some(control) = lifecycle {
@@ -1033,6 +736,9 @@ fn serve_rows_loop(
             }
         }
         if retiring || serve_closing(lifecycle, time) {
+            if let Some(take accepting_links) = replace(mut linking, None) {
+                let _ = task.cancel_join(take accepting_links)
+            }
             // The forwarder also carries each framed session's end, so it runs until
             // the last owner is gone; an arrival it brings now is dropped below.
             if !cut_asked {
@@ -1067,11 +773,14 @@ fn serve_rows_loop(
                             mut ready,
                         )?,
                     ) {
-                        let _ = map.remove(mut seats, front)
+                        if let Some(session) = front {
+                            let _ = map.remove(mut seats, session)
+                        }
                         deadline_remove(mut due, id)
                         let _ = map.remove(mut site_workers, id)
                         wire_retire(take retirement)
                     }
+                    stop_link_reader(mut link_tasks, id)
                     if let Some(mut tracked) = session_owners {
                         finish_session_owner(mut tracked, id, Draining, to)
                     }
@@ -1084,6 +793,7 @@ fn serve_rows_loop(
                             // Wake owners awaiting admission. Surviving obligations now
                             // belong to recovery. Owners still report abandoned calls.
                             session_owners = None
+                            stop_links(replace(mut link_tasks, map.new()))
                         }
                     }
                 }
@@ -1095,7 +805,8 @@ fn serve_rows_loop(
             let remaining = serve_row_count(
                 step_ops(front_fence, OwnersCount, mut due, mut wall_due, mut effects, mut ready)?,
             )
-            if remaining == 0u64 && settled {
+            // A link's writer still sends what its ended row owed; its end wakes this loop.
+            if remaining == 0u64 && settled && map.len(link_tasks) == 0u64 {
                 if let Some(take accept_task) = replace(mut accepting, None) {
                     let _ = task.cancel_join(take accept_task)
                 }
@@ -1460,7 +1171,9 @@ fn serve_rows_loop(
                         mut ready,
                     )?,
                 ) {
-                    let _ = map.remove(mut seats, front)
+                    if let Some(session) = front {
+                        let _ = map.remove(mut seats, session)
+                    }
                     deadline_remove(mut due, id)
                     if let Some(take site_job) = map.remove(mut site_workers, id) {
                         if can_replace && option.is_none(accepting) {
@@ -1470,12 +1183,13 @@ fn serve_rows_loop(
                         }
                     }
                     wire_retire(take retirement)
-                    if let Some(n) = left {
-                        if let Some(true) = map.remove(mut ending, front) {
+                    // Linked rows are not Front sessions, so `only` never counts them.
+                    if let (Some(n), Some(session)) = (left, front) {
+                        if let Some(true) = map.remove(mut ending, session) {
                             left = Some(int.saturating_sub(n, 1u64))
                             retiring = retiring || n <= 1u64
                         } else {
-                            map.insert(mut ending, front, false)
+                            map.insert(mut ending, session, false)
                         }
                     }
                     if let Some(mut tracked) = session_owners {
@@ -1496,8 +1210,203 @@ fn serve_rows_loop(
                 if let Some(take handle) = map.remove(mut refusing, id) {
                     let _ = task.join(take handle)
                 }
+                stop_link_reader(mut link_tasks, id)
                 renew_settle(mut renewing, Some(id))
             },
+            // G-131 D-3.3: a link is admitted as a local dial is, but a refusal only closes
+            // it, and a full place closes it rather than parking it.
+            LinkArrived(take opening, at) => {
+                let _ = channel.try_send(link_ack, ()) // try_send-drop-ok: one arrival in flight
+                let Some(control) = view lifecycle else {
+                    continue
+                }
+                if retiring || serve_closing(lifecycle, time) {
+                    if let Some(tracked) = session_owners {
+                        note_admission_refusal(tracked.telemetry, LocalDial, Some(Stopped))
+                    }
+                    continue
+                }
+                let count_now = serve_row_count(
+                    step_ops(
+                        front_fence,
+                        OwnersCount,
+                        mut due,
+                        mut wall_due,
+                        mut effects,
+                        mut ready,
+                    )?,
+                )
+                if count_now >= limit {
+                    if let Some(tracked) = session_owners {
+                        note_admission_refusal(tracked.telemetry, LocalDial, None)
+                    }
+                    continue
+                }
+                if idle {
+                    idle = false
+                    let _ = channel.send(control.events, ServeIdle(false))
+                }
+                let id = serial
+                serial += 1u64
+                let reservation = match session_owners {
+                    Some(
+                        tracked,
+                    ) => match session_reserve(tracked.limits, LocalDial, tracked.telemetry) {
+                        Ok(take capacity) => Some(take capacity),
+                        Error(_) => continue,
+                    },
+                    None => None,
+                }
+                let wire_slot = match std.wsock.acquire(pool) {
+                    Ok(Some(take slot)) => take slot,
+                    _ => {
+                        if let (Some(_), Some(tracked)) = (view reservation, view session_owners) {
+                            note_admission_refusal(tracked.telemetry, LocalDial, None)
+                        }
+                        continue
+                    },
+                }
+                if !serve_row_flag(
+                    step_ops(
+                        front_fence,
+                        PrepareService(false),
+                        mut due,
+                        mut wall_due,
+                        mut effects,
+                        mut ready,
+                    )?,
+                ) {
+                    if let (Some(_), Some(tracked)) = (view reservation, view session_owners) {
+                        note_admission_refusal(tracked.telemetry, LocalDial, None)
+                    }
+                    continue
+                }
+                let Some(
+                    (take started, take out),
+                ) = start_link_tasks(tasks, take opening, control.released, time, to, id) else {
+                    let _ = step_ops(
+                        front_fence,
+                        DropPreparedService,
+                        mut due,
+                        mut wall_due,
+                        mut effects,
+                        mut ready,
+                    )?
+                    if let (Some(_), Some(tracked)) = (view reservation, view session_owners) {
+                        note_admission_refusal(tracked.telemetry, LocalDial, None)
+                    }
+                    continue
+                }
+                let _ = step_ops(
+                    front_fence,
+                    StoreOpeningLink(id, take wire_slot, take out),
+                    mut due,
+                    mut wall_due,
+                    mut effects,
+                    mut ready,
+                )?
+                if let Some(take capacity) = take reservation {
+                    if let Some(mut tracked) = session_owners {
+                        seat_store(mut tracked.admissions, id, AwaitBind)
+                        seat_store(mut tracked.capacity, id, take capacity)
+                    }
+                }
+                // The opening record is due within the upgrade time, as a dial's head is.
+                deadline_set(mut due, id, std.clock.deadline_after_ms(at, config.socket.upgrade_ms))
+                map.insert(mut link_tasks, id, take started)
+            },
+            LinkRecord(
+                id,
+                take record,
+            ) => if serve_row_flag(
+                step_ops(
+                    front_fence,
+                    HasOpening(id),
+                    mut due,
+                    mut wall_due,
+                    mut effects,
+                    mut ready,
+                )?,
+            ) {
+                match link_record_credential(box.unbox(take record)) {
+                    Some(take credential) => {
+                        let _ = step_ops(
+                            front_fence,
+                            SeatLink(id, take credential, drain_told),
+                            mut due,
+                            mut wall_due,
+                            mut effects,
+                            mut ready,
+                        )?
+                    },
+                    None => deque.push_back(mut effects, RowEnded(id, 0u64)),
+                }
+            },
+            LinkTraffic(id, take event) => match box.unbox(take event) {
+                LinkWritten => deque.push_back(mut effects, RowNudge(id, Written)),
+                LinkProbe => if serve_row_flag(
+                    step_ops(
+                        front_fence,
+                        HasOwner(id),
+                        mut due,
+                        mut wall_due,
+                        mut effects,
+                        mut ready,
+                    )?,
+                ) {
+                    let _ = step_ops(
+                        front_fence,
+                        FrontGuardProbe(id),
+                        mut due,
+                        mut wall_due,
+                        mut effects,
+                        mut ready,
+                    )?
+                },
+                LinkMessage(
+                    take whole,
+                ) => if serve_row_flag(
+                    step_ops(
+                        front_fence,
+                        HasOwner(id),
+                        mut due,
+                        mut wall_due,
+                        mut effects,
+                        mut ready,
+                    )?,
+                ) {
+                    let _ = step_ops(
+                        front_fence,
+                        FrontMessage(id, take whole),
+                        mut due,
+                        mut wall_due,
+                        mut effects,
+                        mut ready,
+                    )?
+                },
+                // A link has no close code: its end is loss, or the pre-check's violation.
+                LinkEnded(violation) => {
+                    let why: CloseCause = match violation {
+                        Some(_) => Protocol,
+                        None => PeerLost,
+                    }
+                    if let Some(mut tracked) = session_owners {
+                        if option.is_some(seat_position(tracked.admissions, id))
+                            && !map.contains(tracked.reasons, id) {
+                            map.insert(mut tracked.reasons, id, why)
+                        }
+                    }
+                    let _ = step_ops(
+                        front_fence,
+                        FrontClosed(id, why, None),
+                        mut due,
+                        mut wall_due,
+                        mut effects,
+                        mut ready,
+                    )?
+                },
+            },
+            LinkWriterEnded(id) => join_link_writer(mut link_tasks, id),
             Arrived(take envelope, at, acknowledge) => {
                 if let Some(ServeWakePhase(sink, note)) = first_dispatch {
                     note(sink, DIAG_PHASE_FIRST_DISPATCH)
@@ -1828,13 +1737,11 @@ fn serve_rows[C: send, S: send](
             },
             OwnersCount => Ok(RowCount(list.len(owners.rows))),
             HasOwner(id) => Ok(RowFlag(option.is_some(seat_position(owners, id)))),
-            HasOpening(
-                id,
-            ) => Ok(RowFlag(
-                if let Some(SessionTask(opening: Some(_), ..)) = seat_value(owners, id) {
-                    true
-                } else {
-                    false
+            HasOpening(id) => Ok(RowFlag(
+                match seat_value(owners, id) {
+                    Some(SessionTask(opening: Some(_), ..)) => true,
+                    Some(SessionTask(link: Some(_), ..)) => true,
+                    _ => false,
                 },
             )),
             PassingHeld => Ok(RowFlag(passing_held(owners))),
@@ -2107,8 +2014,9 @@ fn serve_rows[C: send, S: send](
                     mut owners,
                     id,
                     SessionTask(
-                        front,
+                        front: Some(front),
                         opening: None,
+                        link: None,
                         retirement: take retirement,
                         row: None,
                         seated: false,
@@ -2136,8 +2044,9 @@ fn serve_rows[C: send, S: send](
                     mut owners,
                     id,
                     SessionTask(
-                        front,
+                        front: Some(front),
                         opening: take opening,
+                        link: None,
                         retirement: take retirement,
                         row: None,
                         seated: false,
@@ -2174,14 +2083,64 @@ fn serve_rows[C: send, S: send](
                     mut owners,
                     id,
                     SessionTask(
-                        front,
+                        front: Some(front),
                         opening: take opening,
+                        link: None,
                         retirement: take retirement,
                         row: None,
                         seated: false,
                         in_message_batch: false,
                         passing: brief,
                     ),
+                )
+                Ok(RowDone)
+            },
+            StoreOpeningLink(id, take wire_slot, take out) => {
+                let (
+                    take boxed,
+                    take retirement,
+                ) = option.unwrap(replace(mut prepared_service, None))
+                seat_store(
+                    mut owners,
+                    id,
+                    SessionTask(
+                        front: None,
+                        opening: None,
+                        link: Some(box
+                            .new(LinkSeat(
+                            pending: take wire_slot,
+                            service: take boxed,
+                            out: take out,
+                        ))),
+                        retirement: take retirement,
+                        row: None,
+                        seated: false,
+                        in_message_batch: false,
+                        passing: false,
+                    ),
+                )
+                Ok(RowDone)
+            },
+            SeatLink(id, take credential, closing_now) => {
+                seat_link_row(
+                    mut owners,
+                    mut shared,
+                    id,
+                    take credential,
+                    closing_now,
+                    hooked,
+                    one_read,
+                    lifecycle,
+                    pub_to,
+                    config,
+                    window,
+                    time,
+                    tasks,
+                    to,
+                    park_service,
+                    mut due,
+                    mut effects,
+                    mut ready,
                 )
                 Ok(RowDone)
             },
