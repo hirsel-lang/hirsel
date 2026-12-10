@@ -25,8 +25,6 @@ pub const MAX_PIN_MS: u64 = 2592000000
 
 const CUT_TAG_BYTES: u64 = 16
 
-const CUT_ROOT_BYTES: u64 = 32
-
 /// The GC's bound settings. `pack_gc_config` is the only way to make one.
 pub type PackGcConfig {
     grace_ms: u64,
@@ -55,11 +53,15 @@ pub fn pack_gc_config(
 pub type CutState: codec + key + send = Staging | Pinned
 
 /// One cut pin (G-124 §3.5 `cut_pins`). `Staging` charges its tenant but roots nothing;
-/// `Pinned` roots the cut until `until_ms`.
+/// `Pinned` roots the cut until `until_ms`. The cut's id is `store.restore_point_cut(point)`,
+/// and the point carries the code references a founder needs (ruling §2.2).
 pub type CutPin: codec + send {
     // The 16-byte tenant tag (v1.3 D-30).
     tenant: Bytes,
-    root: Bytes,
+    point: store.RestorePoint,
+    // The Stage's nonce, and the parent Place the stager copies from.
+    request: Inline[u8, 16],
+    place: u64,
     state: CutState,
     generation: u64,
     created_ms: u64,
@@ -69,14 +71,27 @@ pub type CutPin: codec + send {
 }
 
 pub type CutRefusal: send =
-// Over the tenant's cut quota: `Full(CutBudget)` (G-124 tag 22).
+// Over the tenant's cut quota, `budget_bytes` or the object cap: `Full(CutBudget)` (tag 22).
     CutBudget
     // A row of this `cut_key` is live.
     | CutBusy
-    | CutShape
+    // `until_ms <= now_ms`: `Target(Past)`.
+    | CutPast
+    // `until_ms` past `now_ms + MAX_PIN_MS`, or past a live pin's: `Target(Future)`.
+    | CutFuture
+    // No cut derivable from the point, or bytes that disagree with its root.
+    | CutDamaged
+    // An `Own` parent: no tenant pool to pin in.
+    | CutUnsupported
     | CutExpired
     | CutMissing
     | CutStorage
+
+/// A pin that lapsed at `until_ms`, kept so a `Find` of its id answers 21 (ruling §3.4).
+pub type CutLapse: codec + send {
+    cut: places.CutId,
+    lapsed_ms: u64
+}
 
 /// One generation of a cut pin's `(tenant_tag, cut_key)`.
 pub type CutGeneration: codec + key + send {
@@ -85,10 +100,11 @@ pub type CutGeneration: codec + key + send {
     generation: u64
 }
 
-fn cut_key_of(root: Bytes) -> Bytes {
+/// The first 16 bytes of a cut's root: its pin's `cut_key`.
+pub fn cut_key_of(id: places.CutId) -> Bytes {
     let mut key: Bytes = list.with_capacity(CUT_TAG_BYTES)
     for i in 0u64 .. CUT_TAG_BYTES {
-        list.push(mut key, root[i])
+        list.push(mut key, id.root[i])
     }
     take key
 }
@@ -119,27 +135,38 @@ fn cut_client(mut c: Control, fleet: Bytes) -> Option[s3.Client] waits {
     Some(take client)
 }
 
-/// Write the `Staging` row of a cut, charged to its tenant, before any of its objects. The
-/// stager writes them under the generation's `cut_dir`, then calls `cut_pin_flip`.
+/// Write the `Staging` row of the cut `point` names, charged to its tenant, before any of
+/// its objects. The stager copies them under the generation's `cut_dir`, then calls
+/// `cut_pin_flip`.
 pub fn cut_pin_stage(
     c: Control,
     mut db: store.Db,
     tenant: Bytes,
-    root: Bytes,
+    point: store.RestorePoint,
+    request: Inline[u8, 16],
+    place: u64,
     budget_bytes: u64,
     until_ms: u64,
     now_ms: u64,
 ) -> Result[CutGeneration, CutRefusal] waits {
-    if list.len(tenant) != CUT_TAG_BYTES
-        || list.len(root) != CUT_ROOT_BYTES
-        || until_ms <= now_ms
-        || until_ms - now_ms > MAX_PIN_MS {
-        return Error(CutShape)
+    if list.len(tenant) != CUT_TAG_BYTES {
+        return Error(CutUnsupported)
     }
-    let key = cut_key_of(root)
+    if until_ms <= now_ms {
+        return Error(CutPast)
+    }
+    if until_ms - now_ms > MAX_PIN_MS {
+        return Error(CutFuture)
+    }
+    let Some(id) = store.restore_point_cut(point) else {
+        return Error(CutDamaged)
+    }
+    let key = cut_key_of(id)
     let row = CutPin(
         tenant: clone(tenant),
-        root: clone(root),
+        point: clone(point),
+        request,
+        place,
         state: Staging,
         generation: 0,
         created_ms: now_ms,
@@ -231,15 +258,19 @@ pub fn cut_pin_flip(
         mut db,
         None,
         (
-            store.copy_env(c.tables.cut_pins),
+            (store.copy_env(c.tables.cut_pins), store.copy_env(c.tables.cut_lapses)),
             (clone(staged.tenant), clone(staged.key)),
             (staged.generation, total, now_ms, c.pack_gc.staging_deadline_ms),
         ),
         fn(
             mut tx: store.Tx,
-            e: (store.Table[(Bytes, Bytes), CutPin], (Bytes, Bytes), (u64, u64, u64, u64)),
+            e: (
+                (store.Table[(Bytes, Bytes), CutPin], store.Table[(Bytes, Bytes), CutLapse]),
+                (Bytes, Bytes),
+                (u64, u64, u64, u64),
+            ),
         ) -> Result[Result[(), CutRefusal], store.Error] {
-            let Some(row) = store.fetch(tx, e.0, e.1)? else {
+            let Some(row) = store.fetch(tx, e.0.0, e.1)? else {
                 return Ok(Error(CutExpired))
             }
             let (generation, total, now, deadline) = e.2
@@ -255,7 +286,9 @@ pub fn cut_pin_flip(
             let mut pinned = clone(row)
             pinned.state = Pinned
             pinned.staged_bytes = total
-            store.put(mut tx, e.0, clone(e.1), take pinned)?
+            store.put(mut tx, e.0.0, clone(e.1), take pinned)?
+            // A repin of a lapsed key is live again: its `Find` must not answer 21.
+            let _ = store.delete(mut tx, e.0.1, e.1)?
             Ok(Ok(()))
         },
     )
@@ -299,8 +332,8 @@ fn cut_list(mut client: s3.Client, dir: String) -> Result[Map[String, u64], s3.E
 
 /// Delete the rows of cut pins past their end at `now_ms`, releasing their charge: a
 /// `Staging` row past `created_ms + staging_deadline_ms` (a dead stager) or a `Pinned` row
-/// past `until_ms`. Rows go before objects; the returned generations are then
-/// `cut_pins_erase`'s to delete.
+/// past `until_ms`, which leaves a lapse in the same transaction. Rows go before objects;
+/// the returned generations are then `cut_pins_erase`'s to delete.
 pub fn cut_pins_expire(
     c: Control,
     mut db: store.Db,
@@ -326,7 +359,11 @@ pub fn cut_pins_expire(
         mut db,
         None,
         (
-            (store.copy_env(c.tables.cut_pins), store.copy_env(c.tables.cut_charges)),
+            (
+                store.copy_env(c.tables.cut_pins),
+                store.copy_env(c.tables.cut_charges),
+                store.copy_env(c.tables.cut_lapses),
+            ),
             take due,
             (deadline, now_ms),
         ),
@@ -340,13 +377,16 @@ pub fn cut_pins_expire(
                 if row.generation != d.generation || !cut_pin_ended(row, e.2.0, e.2.1) {
                     continue
                 }
-                let _ = store.delete(mut tx, e.0.0, at)?
-                let charged = option.unwrap_or(store.fetch(tx, e.0.1, d.tenant)?, 0u64)
-                let left = int.saturating_sub(charged, row.budget_bytes)
-                if left == 0 {
-                    let _ = store.delete(mut tx, e.0.1, d.tenant)?
-                } else {
-                    store.put(mut tx, e.0.1, clone(d.tenant), left)?
+                cut_pin_drop(mut tx, e.0.0, e.0.1, clone(at), row.budget_bytes)?
+                if row.state == Pinned {
+                    if let Some(cut) = store.restore_point_cut(row.point) {
+                        cut_lapse_put(
+                            mut tx,
+                            e.0.2,
+                            clone(at),
+                            CutLapse(cut: take cut, lapsed_ms: e.2.1),
+                        )?
+                    }
                 }
                 list.push(mut gone, clone(d))
             }

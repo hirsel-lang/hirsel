@@ -451,6 +451,55 @@ fn gc_tag(fill: u8, len: u64) -> Bytes {
     take tag
 }
 
+// A restore point whose base manifest digest is `fill` repeated: its cut root, and so its
+// `cut_key`, differs for each fill.
+fn cut_point(fill: u8) -> store.RestorePoint {
+    store.RestorePoint(
+        token: store.RestoreToken(
+            parent: store.StoreId(hi: 1, lo: 2),
+            capture_attempt: [0u8; 16],
+            boundary: places.CutBoundary(
+                source_kind: 1,
+                base_ordinal: 4,
+                base_digest: 5,
+                unit: 6,
+                epoch: 1,
+                unit_digest: 7,
+                frame_end: 0,
+            ),
+        ),
+        branch: 0,
+        version: 1,
+        at: 1,
+        main_version: 1,
+        main_at: 1,
+        activation: 0,
+        binding: [0u8; 32],
+        recipe: [0u8; 32],
+        base_manifest_digest: [fill; 48],
+    )
+}
+
+fn cut_stage(
+    mut law: JanitorLaw,
+    tenant: Bytes,
+    fill: u8,
+    until_ms: u64,
+    now_ms: u64,
+) -> Result[live.CutGeneration, live.CutRefusal] waits {
+    live.cut_pin_stage(
+        law.control,
+        mut law.db,
+        tenant,
+        cut_point(fill),
+        [fill; 16],
+        1,
+        64,
+        until_ms,
+        now_ms,
+    )
+}
+
 // A client at one cut generation's directory, as its stager writes it.
 fn cut_stager(
     law: JanitorLaw,
@@ -516,17 +565,7 @@ fn fleet_gc_late_stager_cannot_pin(
     let tenant = gc_tag(3u8, 16)
     let mut cuts: List[live.CutGeneration] = list.new()
     for fill in [1u8, 2u8] {
-        let Ok(
-            at,
-        ) = live.cut_pin_stage(
-            law.control,
-            mut law.db,
-            clone(tenant),
-            gc_tag(fill, 32),
-            64,
-            t0 + 600000,
-            t0,
-        ) else {
+        let Ok(at) = cut_stage(mut law, clone(tenant), fill, t0 + 600000, t0) else {
             fail("a cut within its tenant's quota was not staged")
         }
         let mut stager = cut_stager(law, tasks, random, at)
@@ -585,18 +624,7 @@ fn fleet_gc_cut_delete_spares_a_newer_stage_of_its_key(
     let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9512))
     let t0 = 1000000u64
     let tenant = gc_tag(4u8, 16)
-    let root = gc_tag(9u8, 32)
-    let Ok(
-        old,
-    ) = live.cut_pin_stage(
-        law.control,
-        mut law.db,
-        clone(tenant),
-        clone(root),
-        64,
-        t0 + 1000,
-        t0,
-    ) else {
+    let Ok(old) = cut_stage(mut law, clone(tenant), 9u8, t0 + 1000, t0) else {
         fail("generation 1 was not staged")
     }
     assert(old.generation == 1)
@@ -612,17 +640,7 @@ fn fleet_gc_cut_delete_spares_a_newer_stage_of_its_key(
     let doomed = result.unwrap(live.cut_pins_expire(law.control, mut law.db, t0 + 1000))
     assert(list.len(doomed) == 1 && doomed[0].generation == 1)
     assert(option.is_none(cut_row(law, old)))
-    let Ok(
-        new,
-    ) = live.cut_pin_stage(
-        law.control,
-        mut law.db,
-        clone(tenant),
-        clone(root),
-        64,
-        t0 + 9000,
-        t0 + 1000,
-    ) else {
+    let Ok(new) = cut_stage(mut law, clone(tenant), 9u8, t0 + 9000, t0 + 1000) else {
         fail("a reused cut_key was not staged after its row expired")
     }
     assert(new.generation == 2 && new.key == old.key)
@@ -833,5 +851,167 @@ fn fleet_gc_round_keeps_to_its_delete_bound(
         list.push(mut sent, deletes)
     }
     assert(sent == [2u64, 2u64, 1u64])
+    Ok(())
+}
+
+// Stage the cut of `cut_point(fill)` for `tenant`, write its two objects and pin it at
+// `now_ms + 1`.
+fn cut_pinned(
+    mut law: JanitorLaw,
+    tasks: Tasks,
+    random: Random,
+    tenant: Bytes,
+    fill: u8,
+    until_ms: u64,
+    now_ms: u64,
+) -> live.CutGeneration waits {
+    let Ok(at) = cut_stage(mut law, tenant, fill, until_ms, now_ms) else {
+        fail("a cut within its tenant's quota was not staged")
+    }
+    let mut stager = cut_stager(law, tasks, random, at)
+    law_store(mut stager, "leaf", [1u8])
+    law_store(mut stager, "manifest", [1u8])
+    drop(take stager)
+    let names = cut_names()
+    let Ok(
+        (),
+    ) = live.cut_pin_flip(mut law.control, mut law.db, gc_fleet(), at, names, now_ms + 1) else {
+        fail("a staged cut with every object did not pin")
+    }
+    take at
+}
+
+fn cut_id_of(fill: u8) -> places.CutId {
+    let Some(id) = store.restore_point_cut(cut_point(fill)) else {
+        fail("a point with a nonzero base manifest digest named no cut")
+    }
+    id
+}
+
+fn cut_found(law: JanitorLaw, tenant: Bytes, fill: u8, now_ms: u64) -> u8 waits {
+    match result.unwrap(live.cut_pin_find(law.control, law.db, tenant, cut_id_of(fill), now_ms)) {
+        Pinned(_, _, _) => b'P',
+        Lapsed => b'L',
+        Absent => b'A',
+        Pending => b'p',
+        Refused(_) => b'R',
+    }
+}
+
+fn cut_lapse_rows(law: JanitorLaw, tenant: Bytes) -> u64 waits {
+    let reader = result.unwrap(store.reader(law.db))
+    let mut rows = result
+        .unwrap(store.scan(
+        reader,
+        store.snapshot(law.db),
+        law.control.tables.cut_lapses,
+        Unbounded,
+        Unbounded,
+    ))
+    let mut n = 0u64
+    while let Some(((owner, _), _)) = result.unwrap(store.next(reader, mut rows)) {
+        if owner == tenant {
+            n += 1
+        }
+    }
+    n
+}
+
+/// bug: The lapse table grows without bound, or a `Find` answers 21 for a pin that was never
+/// made, for one dropped past the bound, past 30 days, or for a key pinned again.
+/// oracle: Slice 2b ruling §3.4: at most 64 lapses a tenant, oldest dropped; a lapse older
+/// than `MAX_PIN_MS` answers `Absent`; a flip deletes the lapse at its key. Tenant A pins 65
+/// cuts (fills 10..74) until t0 + 1000 + i and each expires at its own `until_ms`: 64 rows
+/// remain, fill 10 answers `Absent`, fills 11 and 74 `Lapsed`. Tenant B's one lapse, written
+/// first, still answers `Lapsed` and keeps its row. Fill 200 was never pinned: `Absent`. Fill
+/// 11 at its lapse time plus 2 592 000 000 ms: `Absent`. Fill 74 pinned again: `Pinned`, and
+/// A holds 63 lapses.
+@test
+fn fleet_cut_lapses_stay_bounded_and_answer_only_a_lapsed_pin(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9513))
+    let t0 = 1000000u64
+    let a = gc_tag(21u8, 16)
+    let b = gc_tag(22u8, 16)
+    let _ = cut_pinned(mut law, tasks, random, clone(b), 9u8, t0 + 500, t0)
+    assert(cut_found(law, clone(b), 9u8, t0 + 1) == b'P')
+    let _ = result.unwrap(live.cut_pins_expire(law.control, mut law.db, t0 + 500))
+    for i in 0u64 .. 65u64 {
+        let fill: u8 = int.truncate(10u64 + i)
+        let _ = cut_pinned(mut law, tasks, random, clone(a), fill, t0 + 1000 + i, t0)
+    }
+    for i in 0u64 .. 65u64 {
+        let gone = result.unwrap(live.cut_pins_expire(law.control, mut law.db, t0 + 1000 + i))
+        assert(list.len(gone) == 1)
+    }
+    let now = t0 + 2000
+    assert(cut_lapse_rows(law, clone(a)) == 64)
+    assert(cut_found(law, clone(a), 10u8, now) == b'A')
+    assert(cut_found(law, clone(a), 11u8, now) == b'L')
+    assert(cut_found(law, clone(a), 74u8, now) == b'L')
+    assert(cut_found(law, clone(b), 9u8, now) == b'L')
+    assert(cut_lapse_rows(law, clone(b)) == 1)
+    assert(cut_found(law, clone(a), 200u8, now) == b'A')
+    assert(cut_found(law, clone(a), 11u8, t0 + 1001 + live.MAX_PIN_MS - 1) == b'L')
+    assert(cut_found(law, clone(a), 11u8, t0 + 1001 + live.MAX_PIN_MS) == b'A')
+    let _ = cut_pinned(mut law, tasks, random, clone(a), 74u8, now + 9000, now)
+    assert(cut_found(law, clone(a), 74u8, now + 2) == b'P')
+    assert(cut_lapse_rows(law, clone(a)) == 63)
+    let _ = janitor_report(take law)
+    Ok(())
+}
+
+/// bug: A re-resolve of a pinned cut with a later `until_ms` extends the pin (HC-3 A), or a
+/// replay of the same Stage after a lost reply stages a new generation.
+/// oracle: Slice 2b ruling §1.6 and contract §3.5 "Nothing extends a pin". Fill 3 is pinned
+/// as generation 1 until t0 + 5000. A Stage until t0 + 5000 or t0 + 4000 answers
+/// `Pinned(1, t0 + 5000)`; until t0 + 5001 answers `Refused(Future)` and the row still ends
+/// at t0 + 5000. A `Staging` row of fill 4 answers `Pending`; fill 5, with no row, None.
+@test
+fn fleet_cut_pin_never_extends_and_replays_its_generation(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9514))
+    let t0 = 1000000u64
+    let tenant = gc_tag(23u8, 16)
+    let at = cut_pinned(mut law, tasks, random, clone(tenant), 3u8, t0 + 5000, t0)
+    assert(at.generation == 1)
+    for until in [t0 + 5000, t0 + 4000] {
+        match result
+            .unwrap(live.cut_pin_held(law.control, law.db, clone(tenant), cut_id_of(3u8), until)) {
+            Some(
+                Pinned(1, end, point),
+            ) if end == t0 + 5000 && point.base_manifest_digest == ([3u8; 48]) => (),
+            _ => fail("a replayed Stage of a live pin did not answer its generation"),
+        }
+    }
+    match result
+        .unwrap(live.cut_pin_held(law.control, law.db, clone(tenant), cut_id_of(3u8), t0 + 5001)) {
+        Some(Refused(Future)) => (),
+        _ => fail("a Stage past a live pin's until_ms was not refused Future"),
+    }
+    let Some(row) = cut_row(law, at) else {
+        fail("a refused extension lost the pin's row")
+    }
+    assert(row.until_ms == t0 + 5000 && row.state == Pinned)
+    let Ok(_) = cut_stage(mut law, clone(tenant), 4u8, t0 + 5000, t0) else {
+        fail("a second cut of the tenant was not staged")
+    }
+    match result
+        .unwrap(live.cut_pin_held(law.control, law.db, clone(tenant), cut_id_of(4u8), t0 + 5000)) {
+        Some(Pending) => (),
+        _ => fail("a Staging row did not answer Pending"),
+    }
+    let missing = result
+        .unwrap(live.cut_pin_held(law.control, law.db, clone(tenant), cut_id_of(5u8), t0 + 5000))
+    assert(option.is_none(missing))
+    let _ = janitor_report(take law)
     Ok(())
 }

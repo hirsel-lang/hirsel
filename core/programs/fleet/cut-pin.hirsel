@@ -1,0 +1,200 @@
+// Fleet's side of the cut pin pair (G-124 S3b slice 2b ruling §1.6, §3.1, §3.4): the answer a
+// Stage gets from the row already at its key, a Find's answer, the lapse table that tells an
+// expired pin (21) from one never made (13), and the end of a `Staging` row whose copier
+// refused.
+
+/// The most lapses one tenant keeps (ruling §3.4). Past it the oldest is dropped, and a `Find`
+/// of its id answers `Absent`.
+pub const CUT_LAPSE_MAX: u64 = 64
+
+/// Delete the row at `at` and refund its `budget_bytes` to its tenant's charge.
+pub fn cut_pin_drop(
+    mut tx: store.Tx,
+    pins: store.Table[(Bytes, Bytes), CutPin],
+    charges: store.Table[Bytes, u64],
+    at: (Bytes, Bytes),
+    budget_bytes: u64,
+) -> Result[(), store.Error] {
+    let _ = store.delete(mut tx, pins, at)?
+    let charged = option.unwrap_or(store.fetch(tx, charges, at.0)?, 0u64)
+    let left = int.saturating_sub(charged, budget_bytes)
+    if left == 0 {
+        let _ = store.delete(mut tx, charges, at.0)?
+    } else {
+        store.put(mut tx, charges, clone(at.0), left)?
+    }
+    Ok(())
+}
+
+/// Record the lapse at `at`, keeping the tenant inside its bounds: lapses older than
+/// `MAX_PIN_MS` at `lapse.lapsed_ms` are deleted, and at `CUT_LAPSE_MAX` the oldest goes.
+pub fn cut_lapse_put(
+    mut tx: store.Tx,
+    lapses: store.Table[(Bytes, Bytes), CutLapse],
+    take at: (Bytes, Bytes),
+    take lapse: CutLapse,
+) -> Result[(), store.Error] {
+    let tenant = clone(at.0)
+    let mut aged: List[Bytes] = list.new()
+    let mut oldest: Option[(Bytes, u64)] = None
+    let mut kept = 0u64
+    {
+        let mut rows = store.range(
+            tx,
+            lapses,
+            Included((clone(tenant), [0u8; 16])),
+            Included((clone(tenant), [0xffu8; 16])),
+        )?
+        while let Some(((_, key), row)) = store.next_in(tx, mut rows)? {
+            if key == at.1 {
+                continue
+            }
+            if int.saturating_add(row.lapsed_ms, MAX_PIN_MS) <= lapse.lapsed_ms {
+                list.push(mut aged, clone(key))
+                continue
+            }
+            kept += 1
+            let older = match oldest {
+                Some((_, first)) => row.lapsed_ms < first,
+                None => true,
+            }
+            if older {
+                oldest = Some((clone(key), row.lapsed_ms))
+            }
+        }
+    }
+    for key in aged {
+        let _ = store.delete(mut tx, lapses, (clone(tenant), clone(key)))?
+    }
+    if kept >= CUT_LAPSE_MAX {
+        if let Some((key, _)) = oldest {
+            let _ = store.delete(mut tx, lapses, (clone(tenant), clone(key)))?
+        }
+    }
+    store.put(mut tx, lapses, take at, take lapse)
+}
+
+fn cut_pin_rows(
+    c: Control,
+    db: store.Db,
+    at: (Bytes, Bytes),
+) -> Result[(Option[CutPin], Option[CutLapse]), MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let row = store.get(reader, snap, c.tables.cut_pins, clone(at)) ?=> |_| Storage
+    let lapse = store.get(reader, snap, c.tables.cut_lapses, at) ?=> |_| Storage
+    Ok((take row, take lapse))
+}
+
+/// Fleet's answer to a `Find` of `id` in `tenant`'s pool at `now_ms` (ruling §3.1), compared
+/// on all 101 bytes: a `Pinned` row of `id` answers `Pinned`, a lapse of `id` inside
+/// `MAX_PIN_MS` answers `Lapsed`, and anything else, a `Staging` row included, `Absent`.
+pub fn cut_pin_find(
+    c: Control,
+    db: store.Db,
+    tenant: Bytes,
+    id: places.CutId,
+    now_ms: u64,
+) -> Result[platform.operator.CutPinState, MoveError] waits {
+    if list.len(tenant) != CUT_TAG_BYTES {
+        return Ok(Absent)
+    }
+    let (row, lapse) = cut_pin_rows(c, db, (clone(tenant), cut_key_of(id)))?
+    if let Some(pin) = row {
+        if pin.state == Pinned && store.restore_point_cut(pin.point) == Some(id) {
+            return Ok(Pinned(pin.generation, pin.until_ms, clone(pin.point)))
+        }
+    }
+    if let Some(gone) = lapse {
+        if gone.cut == id && now_ms < int.saturating_add(gone.lapsed_ms, MAX_PIN_MS) {
+            return Ok(Lapsed)
+        }
+    }
+    Ok(Absent)
+}
+
+/// The answer a Stage of `id` until `until_ms` gets from the row already at its key (ruling
+/// §1.6), or None when there is none and the caller stages. A pin never extends (HC-3 A): a
+/// later `until_ms` than a live pin's refuses `Future` and leaves the row as it is.
+pub fn cut_pin_held(
+    c: Control,
+    db: store.Db,
+    tenant: Bytes,
+    id: places.CutId,
+    until_ms: u64,
+) -> Result[Option[platform.operator.CutPinState], MoveError] waits {
+    let (row, _) = cut_pin_rows(c, db, (clone(tenant), cut_key_of(id)))?
+    let Some(pin) = row else {
+        return Ok(None)
+    }
+    if pin.state == Staging || store.restore_point_cut(pin.point) != Some(id) {
+        return Ok(Some(Pending))
+    }
+    if until_ms > pin.until_ms {
+        return Ok(Some(Refused(Future)))
+    }
+    Ok(Some(Pinned(pin.generation, pin.until_ms, clone(pin.point))))
+}
+
+/// The wire refusal a Fleet refusal answers with (ruling §1.7). A deadline that lapsed with
+/// no storage fault is `Budget`; a busy key is never a refusal (it answers `Pending`).
+pub fn cut_pin_refusal(why: CutRefusal) -> platform.operator.CutPinRefusal {
+    match why {
+        CutBudget | CutExpired | CutBusy => Budget,
+        CutPast => Past,
+        CutFuture => Future,
+        CutDamaged => Damaged,
+        CutUnsupported => Unsupported,
+        CutMissing => Missing,
+        CutStorage => Storage,
+    }
+}
+
+/// End the `Staging` row of exactly `staged` after its copier refused (ruling §1.4 step 7):
+/// the row and its charge go in one transaction, then the generation's objects, at most
+/// `max_deletes` of them; what is left is the rowless sweep's. False when the row is gone or
+/// is no longer this generation's `Staging` row.
+pub fn cut_pin_abandon(
+    mut c: Control,
+    mut db: store.Db,
+    fleet: Bytes,
+    staged: CutGeneration,
+) -> Result[bool, MoveError] waits {
+    let ran = store.run(
+        mut db,
+        None,
+        (
+            (store.copy_env(c.tables.cut_pins), store.copy_env(c.tables.cut_charges)),
+            (clone(staged.tenant), clone(staged.key)),
+            staged.generation,
+        ),
+        fn(
+            mut tx: store.Tx,
+            e: (
+                (store.Table[(Bytes, Bytes), CutPin], store.Table[Bytes, u64]),
+                (Bytes, Bytes),
+                u64,
+            ),
+        ) -> Result[bool, store.Error] {
+            let Some(row) = store.fetch(tx, e.0.0, e.1)? else {
+                return Ok(false)
+            }
+            if row.generation != e.2 || row.state != Staging {
+                return Ok(false)
+            }
+            cut_pin_drop(mut tx, e.0.0, e.0.1, clone(e.1), row.budget_bytes)?
+            Ok(true)
+        },
+    )
+        ?=> |_| Storage
+    let Committed(store.Done(value: ended, ticket, ..)) = take ran else {
+        return Error(Storage)
+    }
+    let _ = store.durable(mut db, ticket) ?=> |_| Storage
+    if ended {
+        let mut doomed: List[CutGeneration] = list.new()
+        list.push(mut doomed, clone(staged))
+        let _ = cut_pins_erase(mut c, fleet, take doomed, c.pack_gc.max_deletes)?
+    }
+    Ok(ended)
+}
