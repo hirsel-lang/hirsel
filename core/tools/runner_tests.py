@@ -6,12 +6,9 @@ fixtures. Its L4/L20 cases compare exact retained bytes across native runs.
 R1 owns calls and admission. The wire target runs the socket cases.
 Without --part, both R0 and R1 run.
 
-The package's own tests run natively under `hirsel test core/programs/runner`
-(store_tests.py). Natively this driver keeps what that cannot express: the
-generated p19 and L12 modules, the calls laws that link an event observer
-through --cc or need the scheduled runtime, retained bytes, crash cuts, the
-socket cases and the host laws.
-
+`hirsel test core/programs/runner` runs the package laws (see store_tests.py).
+This driver also generates p19/L12 modules, links event observers with --cc,
+and checks the scheduled runtime, retained bytes, crash cuts, sockets and host laws.
 """
 import argparse
 import json
@@ -650,7 +647,9 @@ def native_run(args, engine, inputs_path, store, prefix, cc=None, runtime=None, 
         command.append('--release')
     if cc or args.cc:
         command += ['--cc', str(cc or args.cc.resolve())]
-    result = run_case(f'{prefix} [{inputs_path.stem}]', engine, command, capture_output=True, text=True)
+    # Keep launcher sockets under the law's private, short work directory.
+    env = os.environ | {'TMPDIR': str(store.parent)}
+    result = run_case(f'{prefix} [{inputs_path.stem}]', engine, command, env=env, capture_output=True, text=True)
     try:
         raw = json.loads(result.stdout)
         report = raw['result'] if isinstance(raw, dict) and raw.get('v') == 2 and isinstance(raw.get('result'), dict) else raw
@@ -681,7 +680,8 @@ R0_PARTITION, R1_PARTITION = build_partitions(
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--root', type=Path, default=ROOT)
-    p.add_argument('--compiler', type=Path)
+    install = os.environ.get('HIRSEL_RUNNER_TEST_INSTALL')
+    p.add_argument('--compiler', type=Path, default=Path(install) / 'hirsel' if install else None)
     p.add_argument('--evaluator', type=Path)
     p.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     p.add_argument('--schedule-runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_SCRIPTED_ARCHIVE'))

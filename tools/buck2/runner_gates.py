@@ -93,8 +93,9 @@ RUNNER_R1_SPLITS = (
         for slug, law in (("ready", "ready_after_activation"), ("lag", "lag_window"))
     ),
     *(
-        (f"core-runner-r1-idle-stop-{eng}", "idle-stop-core", (eng,), True, True, False,
-         {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"}, ())
+        (f"core-runner-r1-idle-stop-{eng}", "idle-stop-core", (eng,), True, False, False,
+         {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+          "HIRSEL_RUNNER_TEST_INSTALL": "//:runner-places-test-install"}, ())
         for eng in ("cranelift", "llvm")
     ),
     *(
@@ -219,6 +220,11 @@ def runner_gates(out):
                             bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel"]) + ["crates/hirsel-sdk/client/package.json", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "core/programs/runner/frame-schema.bin", "core/tools/store_tests.py", "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "core/tools/case_progress.py", "tools/loopback_peer.py"]')))
+    # Idle/stop uses the launcher's installed places stream helper.
+    out.append("\n" + call("genrule", name="runner-places-test-install", out="install", remote=True,
+                            cmd='mkdir -p "$OUT/libexec/hirsel" && '
+                            'tar -m -C "$OUT" -xf "$(location //:hirsel-toolchain-base)" && '
+                            'cp "$(location //:toolchain-helpers[places_harness])/places_harness" "$OUT/libexec/hirsel/"'))
     # R1 exercises durable calls, runs-once and store refusal across the evaluator
     # and native engines. R0 includes crash cuts and memory retention laws.
     # Both split into <=5 min sub-targets, with pure evaluator/non-Dir parts on RE.
