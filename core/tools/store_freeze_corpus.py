@@ -42,16 +42,24 @@ def quote_hirsel_string(value):
 
 
 def fixture_row(name, raw):
+    # The canonical `hirsel fmt` layout: one line when it fits in 100 columns,
+    # else one argument per line with trailing commas.
     encoded = base64.b64encode(raw).decode('ascii')
-    key = f'    list.push(mut out, (string.from({quote_hirsel_string(name)}),'
-    decode = 'corpus_decode_b64('
-    literal = f'b"{encoded}")))'
-    line = f'{key} {decode}{literal}'
+    label = f'string.from({quote_hirsel_string(name)})'
+    line = f'    list.push(mut out, ({label}, corpus_decode_b64(b"{encoded}")))'
     if len(line) <= 100:
         return line
-    if len(f'{key} {decode}') <= 100:
-        return f'{key} {decode}\n        {literal}'
-    return f'{key}\n        {decode}\n        {literal}'
+    return '\n'.join([
+        '    list.push(',
+        '        mut out,',
+        '        (',
+        f'            {label},',
+        '            corpus_decode_b64(',
+        f'                b"{encoded}",',
+        '            ),',
+        '        ),',
+        '    )',
+    ])
 
 
 def render_fixture_module(fmt, dir_files, bucket_objects, dir_dump, bucket_dump):
