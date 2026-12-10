@@ -718,6 +718,69 @@ fn local_launch_or_retry(
     }
 }
 
+// An unsuccessful start (§14.5 "Failing and backoff"): retried at once the first time,
+// then after the configured doubling delay. The row stays Dirty and keeps its slot.
+fn unsuccessful(
+    mut h: Host,
+    name: String,
+    why: String,
+    retry: bool,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let mut v = vol_read(h, name)
+    v.run = None
+    v.count += 1u64
+    v.last = string.from(why)
+    v.failing = true
+    v.retry_at = None
+    let count = v.count
+    let delay = backoff_ns(h.policy, count)
+    if retry && delay > 0u64 {
+        v.retry_at = Some(int.saturating_add(now.mono_ns, delay))
+    }
+    vol_put(mut h, name, take v)
+    retry_or_report_start(mut h, name, why, retry && delay == 0u64, now, mut out)
+}
+
+fn retry_or_report_start(
+    mut h: Host,
+    name: String,
+    why: String,
+    retry_now: bool,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    if retry_now {
+        match launch_dirty(mut h, name, false, mut out) {
+            Ok(()) => return,
+            Error(err) => if retryable_store_error(err) {
+                schedule_launch_retry(mut h, name, now.mono_ns)
+            },
+        }
+    }
+    // The start is not retried at once: a request waiting for this group's Store to open
+    // ends now with the start failure instead of waiting for a later start.
+    start_failed(mut h, name, why)
+}
+
+fn clean_report(e: launcher.End) -> Option[Option[u64]] {
+    match e.status {
+        Code(0i32) => e.report,
+        _ => None
+    }
+}
+
+type RestartEnd = ReportedEnd(Option[u64]) | OrderedEnd | UnsuccessfulEnd
+
+fn restart_end(e: launcher.End, refused: bool) -> RestartEnd {
+    match clean_report(e) {
+        Some(next_due) => ReportedEnd(next_due),
+        None if e.ordered_stop && !refused => OrderedEnd,
+        None => UnsuccessfulEnd,
+    }
+}
+
 fn local_unsuccessful(
     mut h: Host,
     name: String,
@@ -852,8 +915,13 @@ fn local_apply_end(
         local_launch_or_retry(mut h, name, true, now.mono_ns, mut out)
         return
     }
-    match clean_report(e) {
-        Some(next_due) => {
+    if let Some(at) = ready_ns {
+        if now.mono_ns >= at && now.mono_ns - at >= h.policy.healthy_reset_ns {
+            v.count = 0u64
+        }
+    }
+    match restart_end(e, option.is_some(cause)) {
+        ReportedEnd(next_due) => {
             v.count = 0u64
             v.failing = false
             vol_put(mut h, name, take v)
@@ -863,14 +931,11 @@ fn local_apply_end(
             }
             local_finish_clean_end(mut h, name, gen, next_due, 0u64, now, mut out)
         },
-        None => {
-            let long = match ready_ns {
-                Some(at) => now.mono_ns >= at && now.mono_ns - at >= h.policy.healthy_reset_ns,
-                None => false
-            }
-            if long {
-                v.count = 0u64
-            }
+        OrderedEnd => {
+            vol_put(mut h, name, take v)
+            local_launch_or_retry(mut h, name, false, now.mono_ns, mut out)
+        },
+        UnsuccessfulEnd => {
             vol_put(mut h, name, take v)
             let why = match take cause {
                 Some(take said) => take said,

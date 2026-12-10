@@ -94,6 +94,7 @@ impl Link {
                         report: None,
                         readable: false,
                         oom_kills: None,
+                        ordered_stop: false,
                     },
                 ))
             }
@@ -172,6 +173,7 @@ impl Link {
                 report: None,
                 readable: false,
                 oom_kills: None,
+                ordered_stop: false,
             },
         ))
     }

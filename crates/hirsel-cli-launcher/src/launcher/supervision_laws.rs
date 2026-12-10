@@ -803,6 +803,7 @@ fn pending_kill_cannot_confirm_an_image_that_never_executed() {
         report: None,
         readable: false,
         oom_kills: None,
+        ordered_stop: false,
     };
     let reply = launcher.wait_start_reply(&child);
     assert!(launcher.take_events().is_empty());

@@ -1,3 +1,52 @@
+#[test]
+fn serving_end_keeps_ordered_stop_in_inventory() {
+    let ignoring_term = "trap '' TERM\n: > ignoring-term\nexec sleep 30";
+    let mut rig = rig(&[SINGLE, ignoring_term]);
+    rig.bind();
+    let armed = rig.work().join("ignoring-term");
+
+    for (generation, order, signal) in [
+        (1, Some(Request::SuspendServing(serving(1))), libc::SIGTERM),
+        (2, Some(Request::SuspendServing(serving(2))), libc::SIGKILL),
+        (
+            3,
+            Some(Request::Command(serving(3), HostCommand::Drain)),
+            libc::SIGKILL,
+        ),
+        (4, None, libc::SIGKILL),
+    ] {
+        let child = serving(generation);
+        let image = u8::from(signal == libc::SIGKILL);
+        rig.ask(launch(image, Mode::Serving(generation, serve(1, None))));
+        let ordered = order.is_some();
+        if let Some(order) = order {
+            if generation == 2 {
+                rig.until(|_| armed.exists());
+            }
+            rig.ask(order);
+        }
+        if signal == libc::SIGKILL {
+            rig.ask(Request::Kill(child.clone()));
+        }
+        let events = rig.until(|events| ended(events, &child));
+        let end = events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Ended(c, end) if c == child => Some(end),
+                _ => None,
+            })
+            .expect("the generation ended");
+        assert_eq!(end.status, Status::Signal(signal));
+        assert_eq!(end.ordered_stop, ordered);
+        assert!(
+            rig.inventory()
+                .0
+                .iter()
+                .any(|row| row.child == child && row.phase == Phase::Exited(end.clone()))
+        );
+    }
+}
+
 /// Three distinct ingress processes exchange data with one selected child, through
 /// slot 7 and then two live rights. Only that child holds the unlinked Store file.
 #[test]

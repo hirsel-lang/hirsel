@@ -309,10 +309,10 @@ impl PackHost {
 
     /// Send an order that carries no rights to a running pack host. A failed
     /// write marks the host lost for the launcher's next turn.
-    pub(super) fn tell(&mut self, order: &Order) {
-        if let Some(running) = &mut self.running {
-            let _ = running.order(order, vec![]);
-        }
+    pub(super) fn tell(&mut self, order: &Order) -> bool {
+        self.running
+            .as_mut()
+            .is_some_and(|running| running.order(order, vec![]).is_ok())
     }
 
     fn start(&mut self, poll: &Readiness) -> io::Result<Running> {
@@ -730,8 +730,7 @@ impl ChildSupervisor {
         } else {
             Order::Stop(child.clone())
         };
-        pack.tell(&order);
-        true
+        pack.tell(&order)
     }
 
     /// Whether the pack host serves `child`, so that it stages and publishes
@@ -884,9 +883,7 @@ impl ChildSupervisor {
                     if !pack.serving.contains(&child) {
                         continue;
                     }
-                    if !self.send_command(&child, &HostCommand::Drain) {
-                        self.signal_packed(&child, libc::SIGKILL);
-                    }
+                    self.drain(&child);
                 }
                 Notice::Tailed(conn, outcome) => {
                     super::tail::finish_pack_tail(&mut pack.tailing, conn, outcome, notices);
@@ -936,7 +933,7 @@ impl ChildSupervisor {
                     let why = match (why, relay.cold) {
                         (Unstaged::Grants, Some(launch)) => {
                             pack.cold.insert(child.clone(), launch);
-                            pack.tell(&Order::Stop(child.clone()));
+                            self.signal(&child, libc::SIGTERM);
                             "the replacement names other grants than its head; the Place is replaced cold".into()
                         }
                         (Unstaged::Grants, None) => {

@@ -148,6 +148,8 @@ pub(super) struct ChildSupervisor {
     children: FxHashMap<Child, Kept>,
     pending: FxHashMap<Child, PendingChild>,
     start_queue: FxHashMap<Child, QueuedStart>,
+    /// Stop orders kept until the serving generation leaves custody.
+    ordered_stops: BTreeSet<Child>,
     /// Catalog attachments can change while the execution that owns this table survives.
     pub(super) hub_bindings: FxHashMap<Child, InstalledCalls>,
     /// The asset generation whose tree each started child was handed ([`Self::linked_generations`]).
@@ -224,6 +226,7 @@ impl ChildSupervisor {
             children: FxHashMap::default(),
             pending: FxHashMap::default(),
             start_queue: FxHashMap::default(),
+            ordered_stops: BTreeSet::new(),
             hub_bindings: FxHashMap::default(),
             linked: FxHashMap::default(),
             group_live: FxHashMap::default(),
@@ -370,6 +373,7 @@ impl ChildSupervisor {
     }
 
     fn dec_active(&mut self, child: &Child) -> io::Result<()> {
+        self.ordered_stops.remove(child);
         self.hub_bindings.remove(child);
         self.dec_place(child);
         if let Some(count) = self.group_live.get_mut(&child.group) {
@@ -562,41 +566,6 @@ impl ChildSupervisor {
 
     pub(super) fn record_refusal(&mut self, child: &Child) {
         self.control.record(control::Change::Refused(child));
-    }
-
-    pub(super) fn signal(&mut self, child: &Child, signal: i32) {
-        if self.signal_packed(child, signal) {
-            return;
-        }
-        if let Some(kept) = self.children.get(child)
-            && let Some(process) = &kept.process
-            && let Some(running) = &process.child
-        {
-            let _ = running.signal(signal);
-            return;
-        }
-        if let Some(child) = self.draining.get(child) {
-            let _ = child.running.signal(signal);
-            return;
-        }
-        if let Some(entry) = self.pending.get(child) {
-            if let Some(control::Effect::Signal(sig)) = self.control.dispatch_until(
-                entry.op,
-                control::Input::Signalled(control::Signal::requested(signal)),
-                cgroup::drain_deadline(),
-            ) && let Some(spawn) = &entry.spawn
-            {
-                let _ = spawn.signal(sig.number().expect("signal effect"));
-            }
-            return;
-        }
-        if self.start_queue.contains_key(child) {
-            self.control.dispatch_until(
-                0,
-                control::Input::SignalQueued(child, control::Signal::requested(signal)),
-                cgroup::drain_deadline(),
-            );
-        }
     }
 
     pub(super) fn acknowledge(&mut self, child: &Child) {

@@ -347,6 +347,7 @@ impl Journal {
                         report: None,
                         readable: false,
                         oom_kills: None,
+                        ordered_stop: false,
                     },
                 ));
             }
@@ -634,6 +635,7 @@ impl Journal {
                     report: None,
                     readable: false,
                     oom_kills: None,
+                    ordered_stop: false,
                 },
             ));
             return Ok((out_events, released));

@@ -336,6 +336,7 @@ impl ChildSupervisor {
             oom_kills,
             report: None,
             readable,
+            ordered_stop: self.ordered_stops.contains(child),
         };
         self.children.insert(
             child.clone(),

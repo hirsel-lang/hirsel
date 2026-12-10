@@ -35,6 +35,7 @@ fn fleet_journal_start_wire() {
                 report: None,
                 readable: false,
                 oom_kills: None,
+                ordered_stop: false,
             },
         ),
     ] {

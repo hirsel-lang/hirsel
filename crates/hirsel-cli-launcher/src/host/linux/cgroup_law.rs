@@ -272,6 +272,7 @@ fn workload_exit_counters_survive_group_removal() {
             report: None,
             readable: false,
             oom_kills: Some(kills),
+            ordered_stop: false,
         };
         let observed = rig.until(|events| ended(events, &child));
         assert!(

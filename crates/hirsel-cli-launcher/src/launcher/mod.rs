@@ -801,13 +801,12 @@ impl<I: Images> Launcher<I> {
             }
             return;
         }
-        if self.supervisor.send_command(&child, command) {
+        if *command == HostCommand::Drain {
+            self.supervisor.drain(&child);
+        } else if self.supervisor.send_command(&child, command) {
             if cutover {
                 self.settle_cut(Cut::Forwarded(&child, command));
             }
-        } else if *command == HostCommand::Drain {
-            // The generation cannot flush its report without a live endpoint.
-            self.supervisor.signal(&child, libc::SIGKILL);
         } else if *command != HostCommand::StoreAccepted {
             self.emit(Event::Placed(child, command.missing_endpoint()));
         }

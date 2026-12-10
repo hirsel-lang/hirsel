@@ -583,6 +583,7 @@ fn end_samples_listener_before_watch() {
         report: Some(Some(2000)),
         readable: true,
         oom_kills: None,
+        ordered_stop: true,
     };
     assert_eq!(
         rig.until(|e| ended(e, &serving(1))),
@@ -645,6 +646,7 @@ exit 0"#
                 report: None,
                 readable: false,
                 oom_kills: None,
+                ordered_stop: false,
             }
         )));
     }

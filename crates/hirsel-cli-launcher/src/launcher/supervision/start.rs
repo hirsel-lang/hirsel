@@ -6,7 +6,7 @@ use super::{
 use crate::launcher::{
     Images,
     ready::WRITE,
-    session::{HostReply, InstallKind, Launch, Phase},
+    session::{HostCommand, HostReply, InstallKind, Launch, Phase},
 };
 use hirsel_core_ids::ContentHash;
 use std::{io, path::PathBuf};
@@ -39,6 +39,9 @@ impl ChildSupervisor {
             notices.push(ChildNotice::ClaimReleased(child.clone()));
             notices.push(ChildNotice::Event(Event::Refused(child, refusal)));
             return;
+        }
+        if pending_signal == Some(libc::SIGTERM) {
+            self.note_ordered_stop(&child);
         }
         if let Mode::Serving(_, serve) = &launch.mode
             && !serve.hub_bindings.is_empty()
@@ -612,6 +615,70 @@ impl ChildSupervisor {
         }
     }
 
+    pub(in crate::launcher) fn signal(&mut self, child: &Child, signal: i32) {
+        if self.deliver_signal(child, signal) && signal == libc::SIGTERM {
+            self.note_ordered_stop(child);
+        }
+    }
+
+    fn note_ordered_stop(&mut self, child: &Child) {
+        if matches!(child.role, Role::Serving(_)) {
+            self.ordered_stops.insert(child.clone());
+        }
+    }
+
+    pub(in crate::launcher) fn drain(&mut self, child: &Child) {
+        // A child without an endpoint cannot flush a report. Its forced end still follows
+        // the drain order, as does a kill after a delivered drain or TERM.
+        if self.send_command(child, &HostCommand::Drain)
+            || self.deliver_signal(child, libc::SIGKILL)
+        {
+            self.note_ordered_stop(child);
+        }
+    }
+
+    fn deliver_signal(&mut self, child: &Child, signal: i32) -> bool {
+        if self.signal_packed(child, signal) {
+            return true;
+        }
+        if let Some(kept) = self.children.get(child)
+            && let Some(process) = &kept.process
+            && let Some(running) = &process.child
+        {
+            return running.signal(signal).is_ok() && running.status.is_none();
+        }
+        if let Some(child) = self.draining.get(child) {
+            return child.running.signal(signal).is_ok() && child.running.status.is_none();
+        }
+        if let Some(entry) = self.pending.get(child) {
+            return if let Some(control::Effect::Signal(sig)) = self.control.dispatch_until(
+                entry.op,
+                control::Input::Signalled(control::Signal::requested(signal)),
+                cgroup::drain_deadline(),
+            ) {
+                let delivered = sig.number();
+                entry
+                    .spawn
+                    .as_ref()
+                    .is_none_or(|spawn| spawn.signal(delivered.expect("signal effect")).is_ok())
+                    && delivered == Some(signal)
+            } else {
+                false
+            };
+        }
+        if self.start_queue.contains_key(child) {
+            return self
+                .control
+                .dispatch_until(
+                    0,
+                    control::Input::SignalQueued(child, control::Signal::requested(signal)),
+                    cgroup::drain_deadline(),
+                )
+                .is_some();
+        }
+        false
+    }
+
     /// A child has exited: relay its endpoint's last frames, read its report and answer,
     /// sample its listener, emit its end, and only then re-arm the listener watch.
     pub(super) fn ended(
@@ -662,6 +729,7 @@ impl ChildSupervisor {
             report,
             readable: sample,
             oom_kills,
+            ordered_stop: self.ordered_stops.contains(child),
         };
         self.log_certs_exit(child, &end);
         self.control.record(control::Change::Ended(child, &end));

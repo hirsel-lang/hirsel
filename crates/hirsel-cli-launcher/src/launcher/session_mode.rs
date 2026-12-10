@@ -542,6 +542,7 @@ pub struct End {
     pub report: Option<Option<u64>>,
     pub readable: bool,
     pub(crate) oom_kills: Option<u64>,
+    pub(crate) ordered_stop: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -594,6 +595,7 @@ impl Wire for End {
         });
         w.bool(self.readable);
         self.oom_kills.put(w);
+        w.bool(self.ordered_stop);
     }
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         Ok(Self {
@@ -601,6 +603,7 @@ impl Wire for End {
             report: r.option(|r| r.option(Reader::u64))?,
             readable: r.bool()?,
             oom_kills: Wire::get(r)?,
+            ordered_stop: r.bool()?,
         })
     }
 }
