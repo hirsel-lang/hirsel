@@ -195,6 +195,7 @@ pub enum VendorOption {
 pub enum AuditOption {
     Setting(String),
     AuditSince(String),
+    AuditRelease,
     Frozen,
     Locked,
     Offline,

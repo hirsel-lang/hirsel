@@ -304,8 +304,8 @@ commands! {
         [PackageEdit] Update(UpdateOption), One: Setting as Repeatable, PackagePlan, PackageStore, Locked, Offline, Frozen, Libraries, HELP, Json;
     "remove", "remove ALIAS [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Drop a dependency binding and the lock rows only it reached.";
         [PackageEdit] Remove(RemoveOption), One: Setting as Repeatable, PackagePlan, PackageStore, Offline, Libraries, HELP, Json;
-    "audit", "audit [DIR] [--since REV] [--locked] [--offline] [--frozen] [--package-store DIR] [--libraries ROOT] [--json]", "Report the authority reached by dependencies, or what the workspace's own packages gained since a revision.";
-        [Audit] Audit(AuditOption), One: Setting as Repeatable, AuditSince as Once, PackageStore, Libraries, Locked, Offline, Frozen, HELP, Json;
+    "audit", "audit [DIR] [--since REV] [--release] [--locked] [--offline] [--frozen] [--package-store DIR] [--libraries ROOT] [--json]", "Report the authority reached by dependencies, or what the workspace's own packages gained since a revision.";
+        [Audit] Audit(AuditOption), One: Setting as Repeatable, AuditSince as Once, AuditRelease as Once, PackageStore, Libraries, Locked, Offline, Frozen, HELP, Json;
     "registry", "registry COMMAND", "Administer and inspect registry scopes.";
         Simple(NoOption), Namespace: HELP;
         exits Registry [];

@@ -322,11 +322,16 @@ pub fn stage(
         member.ceilings = ceilings;
         let store = PackageSources::with_transport(None, Transport::offline())?;
         let resolution = Resolution::resolve(workspace.with_library_root(libraries), store, true)?;
-        let checked =
-            crate::package_audit::check_with_libraries(compiler, &resolution, Some(&id), libraries)
-                .map_err(|error| {
-                    crate::package_audit::surface(error, &mut hirsel_guard::output::stderr().lock())
-                })?;
+        let checked = crate::package_audit::check_with_libraries(
+            compiler,
+            &resolution,
+            Some(&id),
+            libraries,
+            true,
+        )
+        .map_err(|error| {
+            crate::package_audit::surface(error, &mut hirsel_guard::output::stderr().lock())
+        })?;
         if !checked.authority.is_empty() {
             return Err(checked.authority.join("\n").into());
         }

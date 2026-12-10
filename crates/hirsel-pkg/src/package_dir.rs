@@ -747,14 +747,9 @@ impl ResolvedDirectory<'_> {
             let mut supplied = false;
             let (content, bindings) = if let Some(member) = self.workspace.members.get(&id) {
                 supplied = member.toolchain;
-                let test_aliases = selected_test_bindings
-                    .filter(|_| &id == selected)
-                    .into_iter()
-                    .flat_map(|bindings| &bindings.aliases);
-                let bindings = member
-                    .aliases
-                    .iter()
-                    .chain(test_aliases)
+                let bindings = self
+                    .workspace
+                    .linked_aliases(member, include_tests && &id == selected)
                     .map(|(alias, id)| (alias.as_str(), id, self.published.get(id).copied()))
                     .collect::<Vec<_>>();
                 (&member.content, bindings)

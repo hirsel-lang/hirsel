@@ -2555,7 +2555,7 @@ Update refuses `--locked` and `--frozen`, takes `--offline`, and its exit status
 
 ## Auditing dependencies
 
-`hirsel audit [DIR] [--libraries ROOT] [--json]` prints, for every package of the
+`hirsel audit [DIR] [--release] [--libraries ROOT] [--json]` prints, for every package of the
 workspace's closure but the toolchain's, its version, root, source and binding row, every edge
 whose effective root differs from the one its publisher tested, and its authority card:
 carried authority, reached kinds and verdict. It exits 2 when a row's `authority` does not
@@ -2563,6 +2563,9 @@ cover what its package reaches. For registry roots it checks both logs and repor
 takedown and active OSV advisories. Failure to verify a fresh complete status prefix refuses
 the audit. Toolchain bindings, including bundled `std`, contribute no dependency rows. An empty
 successful report is expected when the project only uses toolchain packages.
+By default audit checks the same test sources and bindings as `hirsel check` and uses the
+test lock when one is required. With `--release` it checks production sources and bindings
+using `hirsel.lock`.
 
 With `--json`, each card maps every reached kind to one witness call path, for the
 package and for each export; the package's paths are the ones the `authority exceeded` refusal
@@ -2573,7 +2576,7 @@ Audit checks the pinned releases regardless of their age. When it reports retire
 A checkpoint conflict refuses the audit with `registry_trust`. Keep the local checkpoint
 when reporting the conflict to the registry operator.
 
-`hirsel audit [DIR] --since REV [--libraries ROOT] [--json]` compares the workspace's own
+`hirsel audit [DIR] --since REV [--release] [--libraries ROOT] [--json]` compares the workspace's own
 packages with themselves at the Git revision REV, without touching the checkout. For each
 export it lists the kinds newly reached, each with its witness path, and the kinds no longer
 reached. Kinds are coarse, so a wider directory or address range under a kind already reached

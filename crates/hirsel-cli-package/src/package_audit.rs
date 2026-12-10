@@ -118,6 +118,7 @@ pub(crate) fn check(
         resolved,
         selected,
         resolved.workspace.library_root(),
+        true,
     )
 }
 
@@ -126,6 +127,7 @@ pub(crate) fn check_with_libraries(
     resolved: &Resolution,
     selected: Option<&Id>,
     libraries: Option<&Path>,
+    include_tests: bool,
 ) -> Result<Checked, Failure> {
     let mut checked = Checked::default();
     let mut driver = Driver::for_package_check(compiler).with_diagnostic_paths(
@@ -141,15 +143,13 @@ pub(crate) fn check_with_libraries(
         .collect();
     let store = hirsel_config_schema::user_config::compiler_store()?;
     let cache = hirsel_core_driver::Store::cas(&store)?;
-    for id in resolved
-        .workspace
-        .members
-        .keys()
-        .filter(|id| selected.is_none_or(|selected| *id == selected))
-    {
+    for (id, member) in &resolved.workspace.members {
+        if member.supplied() || selected.is_some_and(|selected| selected != id) {
+            continue;
+        }
         let app = resolved.package_dir(
             id,
-            true,
+            include_tests,
             hirsel_core_driver::installation::installed_packages,
         )?;
         let mut request = CheckRequest::from_app(app, libraries, &store)?;
@@ -227,32 +227,57 @@ struct BindingRow {
 }
 
 fn audited_packages<'a>(
+    resolution: &'a Resolution,
     rows: &'a BTreeMap<Id, Row>,
-    roots: impl IntoIterator<Item = &'a Id>,
+    roots: &BTreeSet<&'a Id>,
 ) -> BTreeSet<&'a Id> {
-    let mut pending: Vec<_> = roots.into_iter().collect();
+    let mut pending: Vec<_> = roots.iter().copied().collect();
     let mut packages = BTreeSet::new();
     while let Some(id) = pending.pop() {
         if let Some(row) = rows.get(id)
             && !row.is_toolchain()
             && packages.insert(id)
         {
-            pending.extend(&row.edges);
+            if let Some(member) = resolution.workspace.members.get(id) {
+                pending.extend(
+                    resolution
+                        .workspace
+                        .linked_aliases(member, roots.contains(id))
+                        .map(|(_, child)| child),
+                );
+            } else {
+                pending.extend(&row.edges);
+            }
         }
     }
     packages
 }
 
-fn bindings(resolution: &Resolution, packages: &BTreeSet<&Id>) -> BTreeMap<Id, Vec<BindingRow>> {
+fn bindings(
+    resolution: &Resolution,
+    roots: &BTreeSet<&Id>,
+    packages: &BTreeSet<&Id>,
+) -> BTreeMap<Id, Vec<BindingRow>> {
     let mut rows = BTreeMap::<_, Vec<_>>::new();
     for (id, member) in &resolution.workspace.members {
         if !packages.contains(id) {
             continue;
         }
-        for (alias, id) in &member.aliases {
-            rows.entry(id.clone()).or_default().push(BindingRow {
-                row: format!("{}: dependencies.{alias}", member.manifest_path.display()),
-                authority: member.ceilings.get(alias).map(|mask| names(*mask)),
+        for (alias, child) in resolution
+            .workspace
+            .linked_aliases(member, roots.contains(id))
+        {
+            let (field, authority) = if member.aliases.contains_key(alias) {
+                ("dependencies", member.ceilings.get(alias).copied())
+            } else {
+                (
+                    "tests.dependencies",
+                    Some(resolution.workspace.alias_allowance(member, alias, true)),
+                )
+            };
+            rows.entry(child.clone()).or_default().push(BindingRow {
+                row: format!("{}: {field}.{alias}", member.manifest_path.display()),
+                authority: authority.map(names),
             });
         }
     }
@@ -355,22 +380,58 @@ fn card_json(card: &Card) -> serde_json::Value {
     json
 }
 
+#[derive(Clone, Copy)]
+struct AuditMode {
+    lock: Mode,
+    include_tests: bool,
+}
+
+impl AuditMode {
+    fn resolve(
+        self,
+        directory: &Path,
+        store: PackageSources,
+        libraries: Option<&Path>,
+    ) -> Result<Resolution, Failure> {
+        let workspace = Workspace::discover_for(directory, false)?
+            .ok_or("audit requires a package manifest")?
+            .with_library_root(libraries);
+        let resolution = if self.include_tests {
+            Resolution::resolve_tests(workspace, store, self.lock.offline)?
+        } else {
+            Resolution::resolve(workspace, store, self.lock.offline)?
+        };
+        if self.lock.locked {
+            Lock::compare(&resolution, self.lock)?;
+        }
+        Ok(resolution)
+    }
+
+    fn check(
+        self,
+        compiler: hirsel_core_ids::CompilerIdentity,
+        resolution: &Resolution,
+    ) -> Result<Checked, Failure> {
+        check_with_libraries(
+            compiler,
+            resolution,
+            resolution.workspace.member.as_ref(),
+            resolution.workspace.library_root(),
+            self.include_tests,
+        )
+    }
+}
+
 /// The cards of the workspace's own packages at `directory`, and the rows they exceed.
 fn member_cards(
     compiler: hirsel_core_ids::CompilerIdentity,
     directory: &Path,
-    mode: Mode,
+    mode: AuditMode,
     store: PackageSources,
     libraries: Option<&Path>,
 ) -> Result<(BTreeMap<Id, Card>, Vec<String>), Failure> {
-    let workspace = Workspace::discover_for(directory, false)?
-        .ok_or("audit requires a package manifest")?
-        .with_library_root(libraries);
-    let resolution = Resolution::resolve(workspace, store, mode.offline)?;
-    if mode.locked {
-        Lock::compare(&resolution, mode)?;
-    }
-    let mut checked = check(compiler, &resolution, resolution.workspace.member.as_ref())?;
+    let resolution = mode.resolve(directory, store, libraries)?;
+    let mut checked = mode.check(compiler, &resolution)?;
     let cards = resolution
         .workspace
         .members
@@ -387,7 +448,7 @@ fn since(
     directory: &Path,
     revision: &str,
     json: bool,
-    mode: Mode,
+    mode: AuditMode,
     store: impl Fn() -> Result<PackageSources, Failure>,
     libraries: Option<&Path>,
 ) -> Result<i32, Failure> {
@@ -409,8 +470,11 @@ fn since(
         compiler,
         &captured.place(&package)?,
         // The revision's own lock is history: it is never refused as stale.
-        Mode {
-            locked: false,
+        AuditMode {
+            lock: Mode {
+                locked: false,
+                ..mode.lock
+            },
             ..mode
         },
         store()?,
@@ -570,10 +634,10 @@ pub fn run(
             _ => None,
         })
         .last();
-    let workspace = Workspace::discover_for(directory, false)?
-        .ok_or("audit requires a package manifest")?
-        .with_library_root(libraries);
-    let mode = mode(&request.options);
+    let mode = AuditMode {
+        lock: mode(&request.options),
+        include_tests: !request.options.contains(&AuditOption::AuditRelease),
+    };
     let open = || -> Result<PackageSources, Failure> {
         let mut settings = hirsel_config_schema::launch::Assignments::default();
         for option in &request.options {
@@ -582,7 +646,7 @@ pub fn run(
             }
         }
         Ok(
-            PackageSources::with_transport(path.clone(), mode.transport())?
+            PackageSources::with_transport(path.clone(), mode.lock.transport())?
                 .bind_registry(settings)?,
         )
     };
@@ -594,11 +658,9 @@ pub fn run(
     }
     let store = open()?;
     let mut registry = hirsel_pkg_registry::registry_select::Registry::new(&store)?;
-    let resolution =
-        Resolution::resolve(workspace, store, mode.offline).map_err(registry::audit_failure)?;
-    if mode.locked {
-        Lock::compare(&resolution, mode)?;
-    }
+    let resolution = mode
+        .resolve(directory, store, libraries)
+        .map_err(registry::audit_failure)?;
     let selected = resolution.workspace.member.as_ref();
     let findings = registry
         .graph(&resolution, selected)
@@ -607,24 +669,24 @@ pub fn run(
         .values()
         .any(|f| f.status != "active" || !f.advisories.is_empty());
     let retired = findings.values().any(|finding| finding.status == "retired");
-    let mut checked = check(compiler, &resolution, selected)?;
+    let mut checked = mode.check(compiler, &resolution)?;
     let rows = make_rows(&resolution);
-    let audited = audited_packages(
-        &rows,
-        resolution
-            .workspace
-            .members
-            .keys()
-            .filter(|id| selected.is_none_or(|selected| selected == *id)),
-    );
-    let minimums: Vec<_> = resolution
+    let roots: BTreeSet<_> = resolution
         .workspace
         .members
-        .keys()
-        .filter(|id| selected.is_none_or(|selected| selected == *id))
+        .iter()
+        .filter(|(id, member)| {
+            !member.supplied() && selected.is_none_or(|selected| selected == *id)
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let audited = audited_packages(&resolution, &rows, &roots);
+    let minimums: Vec<_> = roots
+        .iter()
+        .copied()
         .filter_map(|id| {
             let declared = resolution.minimum(id)?;
-            let (requires, package) = audited_packages(&rows, [id])
+            let (requires, package) = audited_packages(&resolution, &rows, &BTreeSet::from([id]))
                 .into_iter()
                 .filter(|dependency| *dependency != id)
                 .filter_map(|dependency| Some((resolution.minimum(dependency)?, dependency)))
@@ -640,7 +702,7 @@ pub fn run(
             )
         })
         .collect();
-    let mut bindings = bindings(&resolution, &audited);
+    let mut bindings = bindings(&resolution, &roots, &audited);
     let mut packages = Vec::new();
     let mut printed = false;
     for id in audited {

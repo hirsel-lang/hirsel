@@ -333,6 +333,77 @@ fn audit_since_treats_removing_public_noalloc_as_breaking() {
 }
 
 #[test]
+fn audit_checks_test_bindings_only_for_members_whose_tests_it_checks() {
+    let law = PackageLaw::new();
+    law.write(
+        "work/hirsel.hcfg",
+        r#"pkg_v1.Workspace(members: ["app", "support", "helper"])"#,
+    );
+    law.library(
+        "work/helper",
+        "fixture.test/helper",
+        "1.0.0",
+        "pub fn answer() -> u64 { 42u64 }\n",
+        "",
+    );
+    law.library(
+        "work/support",
+        "fixture.test/support",
+        "1.0.0",
+        "pub fn answer() -> u64 { 42u64 }\n",
+        r#"dependencies: [], tests: Some(Tests(
+            sources: [], root_limit: None, grants: [], runs: [],
+            dependencies: Some([("only_for_support", Path(package: "fixture.test/helper",
+                major: 1, path: "../helper", authority: []))]),
+        )),"#,
+    );
+    law.app(
+        "work/app",
+        r#"dependencies: [("helper", Path(package: "fixture.test/helper",
+            major: 1, path: "../helper", authority: []))],
+        tests: Some(Tests(
+            sources: [("answer.hirsel", "main")], root_limit: None, grants: [], runs: [],
+            dependencies: Some([("probe", Path(package: "fixture.test/support",
+                major: 1, path: "../support", authority: []))]),
+        )),"#,
+    );
+    law.write(
+        "work/app/answer.hirsel",
+        "@test\nfn answer() -> Result[(), ()] { assert(probe.answer() == 42u64); Ok(()) }\n",
+    );
+    PackageLaw::pass(law.run(&["lock", "work"]));
+    PackageLaw::pass(law.run(&["check", "work/app", "--offline"]));
+
+    let audit = |options: &[&str]| {
+        let args = ["audit", "work/app", "--frozen", "--json"];
+        let output = PackageLaw::pass(law.run(&[args.as_slice(), options].concat()));
+        let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+        report["result"]["packages"].as_array().unwrap().clone()
+    };
+    let tests = audit(&[]);
+    let [helper, support] = tests.as_slice() else {
+        panic!("expected the production and test dependencies: {tests:?}");
+    };
+    assert_eq!(helper["id"], "fixture.test/helper@1");
+    let helper_bindings = helper["bindings"].as_array().unwrap();
+    assert_eq!(helper_bindings.len(), 1, "{helper_bindings:?}");
+    assert!(
+        helper_bindings[0]["row"]
+            .as_str()
+            .unwrap()
+            .ends_with("dependencies.helper")
+    );
+    assert_eq!(support["id"], "fixture.test/support@1");
+    assert!(
+        support["bindings"][0]["row"]
+            .as_str()
+            .unwrap()
+            .ends_with("tests.dependencies.probe")
+    );
+    assert_eq!(audit(&["--release"]), [helper.clone()]);
+}
+
+#[test]
 fn audit_omits_runner_internal_packages_but_keeps_user_bindings() {
     let law = PackageLaw::new();
     let install = Path::new(env!("CARGO_MANIFEST_DIR"))

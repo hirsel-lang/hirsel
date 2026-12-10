@@ -1024,7 +1024,7 @@ effective manifests and the bindings in the published `C`s. No command ever read
 from it, so it is never a second source of truth.
 
 **Test lock.** If any workspace member declares a test dependency, commands that
-include test sources (`check`, `test`, and inspection of tests) resolve the workspace
+include test sources (`check`, `test`, `audit`, and inspection of tests) resolve the workspace
 with those edges and use `hirsel.test.lock`. The schema, canonical row ordering and
 lock flags are the same as for `hirsel.lock`; only the file name in the first-line
 comment changes. Production commands resolve without those edges and continue to use
@@ -1556,8 +1556,8 @@ packages between a Git revision and the working tree (section 12).
 | `hirsel add SOURCE` | binds one dependency in a manifest and updates the lock |
 | `hirsel update [ALIAS\|ID[@VERSION]]` | re-reads sources and selects one root per identity (below) |
 | `hirsel remove ALIAS` | drops one dependency row and the lock rows only it reached (below) |
-| `hirsel audit [DIR]` | prints each bound package's binding, tested root and card (section 11) |
-| `hirsel audit [DIR] --since REV` | prints the per-export diff of the workspace's own packages since a Git revision (below) |
+| `hirsel audit [DIR] [--release]` | prints each bound package's binding, tested root and card (section 11) |
+| `hirsel audit [DIR] --since REV [--release]` | prints the per-export diff of the workspace's own packages since a Git revision (below) |
 
 Inspect a dependency by its alias from the package that declares it.
 An archive supplies its head package and verified dependency closure.
@@ -1869,7 +1869,7 @@ Remove uses the same operator receipt and exit codes as add.
 
 ### Auditing dependencies
 
-`hirsel audit [DIR] [--libraries ROOT] [--json]` resolves the workspace as `check` does
+`hirsel audit [DIR] [--release] [--libraries ROOT] [--json]` resolves the workspace as `check` does
 and prints, for every package reached without following toolchain bindings, its identity,
 version, root and source; the row that binds it and that row's `authority`; every edge whose
 recorded root differs from the effective one, as `tested` in the lock shows it (section 8);
@@ -1877,6 +1877,9 @@ and its card (section 11). For registry sources, verify release inclusion and re
 through the witnessed head, including transitively bound roots. Report retirements,
 reinstatements, takedowns and OSV advisories as [registry §5](registry.md#5-client-selection-and-transport)
 specifies. Audit writes no manifest or lock.
+Each checked member includes its own tests and the bindings under `tests.dependencies`.
+When a member is linked as a dependency, only its production bindings are followed.
+With `--release`, audit checks only production sources and bindings and uses `hirsel.lock`.
 A package whose reached kinds exceed a row's list is reported in its card and makes the exit
 status 2, so `audit` and `check` refuse the same workspaces.
 
@@ -1884,7 +1887,7 @@ With `--json`, a card has `carried`, `reached` and `verdict`, and a `witness` ob
 each kind the package reaches to its witness path. Each export under `reached` has a `witness`
 object of the same form for the kinds that export reaches.
 
-`hirsel audit [DIR] --since REV [--libraries ROOT] [--json]` compares the workspace's own packages, not their
+`hirsel audit [DIR] --since REV [--release] [--libraries ROOT] [--json]` compares the workspace's own packages, not their
 dependencies, with themselves at the Git revision REV. It resolves and checks the working tree,
 extracts REV's tree to a temporary directory without touching the checkout, resolves and checks
 the same package directory there with the same package store and input mode. If the library

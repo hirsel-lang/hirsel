@@ -681,14 +681,15 @@ impl Registry {
         res: &Resolution,
         selected: Option<&Id>,
     ) -> Result<BTreeMap<Id, Finding>, Failure> {
-        let work = res
+        let roots: BTreeSet<_> = res
             .workspace
             .members
-            .keys()
-            .filter(|id| selected.is_none_or(|member| member == *id))
-            .map(|id| (id.clone(), None, false))
+            .iter()
+            .filter(|(id, member)| !member.supplied() && selected.is_none_or(|root| root == *id))
+            .map(|(id, _)| id)
             .collect();
-        self.walk(res, work)
+        let work = roots.iter().map(|&id| (id.clone(), None, false)).collect();
+        self.walk(res, work, &roots)
     }
 
     /// The closure of one logged registry row: rows outside it are not verified.
@@ -698,13 +699,18 @@ impl Registry {
         id: &Id,
         origin: &Origin,
     ) -> Result<BTreeMap<Id, Finding>, Failure> {
-        self.walk(res, vec![(id.clone(), Some(origin.clone()), true)])
+        self.walk(
+            res,
+            vec![(id.clone(), Some(origin.clone()), true)],
+            &BTreeSet::new(),
+        )
     }
 
     fn walk(
         &mut self,
         res: &Resolution,
         mut work: Vec<(Id, Option<Origin>, bool)>,
+        test_roots: &BTreeSet<&Id>,
     ) -> Result<BTreeMap<Id, Finding>, Failure> {
         let source = |id: &Id, declared: Option<&SourceLocation>| {
             let source = res
@@ -726,8 +732,11 @@ impl Registry {
                 continue;
             }
             if let Some(member) = res.workspace.members.get(&id) {
-                for (child, edge) in &member.edges {
-                    match edge {
+                for (_, child) in res
+                    .workspace
+                    .linked_aliases(member, test_roots.contains(&id))
+                {
+                    match &member.edges[child] {
                         Edge::Toolchain => {}
                         Edge::Member => work.push((child.clone(), None, false)),
                         Edge::Published(_, locator) => {
