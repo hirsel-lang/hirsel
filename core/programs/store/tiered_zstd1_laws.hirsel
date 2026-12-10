@@ -1,0 +1,198 @@
+// A-L4 (§5.4(d), STORE-FORMAT "Zstd1 frames"): a Zstd1 page frame whose zstd
+// header breaks the profile is refused as Malformed from its frame and block
+// headers alone, before the reader reserves its decoder or decoded output.
+// Each bomb is hand-assembled from RFC 8878 §3.1.1: eight RLE blocks of 1,000
+// bytes (3-byte block header, then the byte), so 8,000 logical bytes ride in a
+// few wire bytes, and the frame is sealed so the wire check passes.
+fn zstd1_bomb(descriptor: u8, window: bool, dict: bool, content: Option[u32]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(64)
+    list.put_word_le(mut out, 0xFD2FB528u32)
+    list.push(mut out, descriptor)
+    if window {
+        // Window_Log 21: exponent 11, mantissa 0.
+        list.push(mut out, 0x58u8)
+    }
+    if dict {
+        list.push(mut out, 7u8)
+    }
+    if let Some(size) = content {
+        list.put_word_le(mut out, size)
+    }
+    for block in 0u32 .. 8 {
+        // Block_Size 1,000, Block_Type 1 (RLE), Last_Block on the eighth.
+        let last: u32 = if block == 7 {
+            1
+        } else {
+            0
+        }
+        let header: u32 = 1000 * 8 + 2 + last
+        let low: u16 = int.truncate(header)
+        let high: u8 = int.truncate(header >> 16)
+        list.put_word_le(mut out, low)
+        list.push(mut out, high)
+        list.push(mut out, 0x41u8)
+    }
+    take out
+}
+
+fn zstd1_bomb_frame(owner: StoreId, body: Bytes) -> Bytes {
+    let size = list.len(body)
+    let mut raw: Bytes = list.with_capacity(16 + size + format.BINDING_BYTES)
+    list.put_word_le(mut raw, 0x0021u16)
+    list.put_word_le(mut raw, 3u16)
+    let wire: u32 = int.truncate(size)
+    list.put_word_le(mut raw, wire)
+    list.put_word_le(mut raw, 0u64)
+    list.append(mut raw, body)
+    let ctx = format.DiskContext(store: store_key_to_rep(owner), role: 3, seq: 8)
+    result.unwrap(format.seal_frame(mut raw, ctx, 72))
+    take raw
+}
+
+@test
+fn test_zstd1_bombs_refused_before_reserve() -> Result[(), Error] {
+    let owner = StoreId(hi: 3, lo: 4)
+    // FHD 0xA0: 4-byte Frame_Content_Size, Single_Segment; the profile's header.
+    let bombs = [
+        zstd1_bomb(0xA0u8, false, false, Some(1048576)),
+        zstd1_bomb(0x00u8, true, false, None),
+        zstd1_bomb(0x80u8, true, false, Some(8000)),
+        zstd1_bomb(0xA1u8, false, true, Some(8000)),
+        {
+            let mut checked = zstd1_bomb(0xA4u8, false, false, Some(8000))
+            list.put_word_le(mut checked, 0u32)
+            take checked
+        },
+        {
+            let mut trailed = zstd1_bomb(0xA0u8, false, false, Some(8000))
+            list.put_word_le(mut trailed, 0x184D2A50u32)
+            list.put_word_le(mut trailed, 0u32)
+            take trailed
+        },
+    ]
+    for body in bombs {
+        let raw = zstd1_bomb_frame(owner, body)
+        let ptr = page_layout.PagePtr(
+            pack: 8,
+            offset: 72,
+            len: 8000,
+            wire: int.truncate(list.len(raw) - 16),
+            checksum: 0,
+            stamp: 40,
+        )
+        let mut zstd = manifest.zstd_slot()
+        let read = bound bytes 4096 {
+            failure_result_from_rep(manifest.read_tiered_frame(
+                "p-8",
+                store_key_to_rep(owner),
+                TieredPage(ptr),
+                raw,
+                72,
+                42,
+                mut zstd,
+            ))
+        }
+        let Ok(Error(Corrupt(Fault(offset: 72, why: Malformed, ..)))) = read else {
+            fail("A-L4: a Zstd1 bomb is not refused as Malformed before its reserve")
+        }
+    }
+    Ok(())
+}
+
+// A pack of `class` holding one sealed `kind` frame at offset 72 with flags
+// MUST | Zstd1 and the profile's 8,000-byte zstd body (a BLOB's stamp first).
+fn zstd1_class_pack(owner: types.StoreKey, class: u8, kind: u16) -> Bytes {
+    let ctx = format.DiskContext(store: owner, role: 3, seq: 8)
+    let mut body: Bytes = list.with_capacity(64)
+    if kind == 0x0022 {
+        list.put_word_le(mut body, 5u64)
+    }
+    list.append(mut body, zstd1_bomb(0xA0u8, false, false, Some(8000)))
+    let mut raw = result.unwrap(format.disk_header_bytes(ctx, 0, 0, class))
+    list.reserve(mut raw, 16 + list.len(body) + format.BINDING_BYTES)
+    list.put_word_le(mut raw, kind)
+    list.put_word_le(mut raw, 3u16)
+    let size: u32 = int.truncate(list.len(body))
+    list.put_word_le(mut raw, size)
+    list.put_word_le(mut raw, 0u64)
+    list.append(mut raw, body)
+    result.unwrap(format.seal_frame_at(mut raw, 72, ctx, 72))
+    take raw
+}
+
+// A-L5 (§5.1): Zstd1 belongs to a class-3 PAGE or a class-4 BLOB alone. Each
+// pack walker takes the class from the pack (its header, or the manifest's
+// row on open) and refuses the frame as Flags in a hot class 0-2 pack:
+// restore's reseal, the open walk and capture's page read.
+@test
+fn test_zstd1_in_hot_pack_refused_as_flags(d: Dir) -> Result[(), Error] waits {
+    let owner = types.StoreKey(hi: 3, lo: 4)
+    let child = types.StoreKey(hi: 3, lo: 5)
+    let path = result.unwrap(failure_result_from_rep(manifest.paged_pack_path(8)))
+    for class in 0u8 .. 5 {
+        for kind in [0x0021u16, 0x0022u16] {
+            let eligible = (kind == 0x0021 && class == 3) || (kind == 0x0022 && class == 4)
+            let raw = zstd1_class_pack(owner, class, kind)
+            let from = disk_test_directory(d)
+            let to = disk_test_directory(d)
+            failure_result_from_rep(manifest.disk_write_synced(from, path, raw))?
+            let resealed = failure_result_from_rep(manifest.reseal_restore_pack(
+                from,
+                to,
+                owner,
+                child,
+                8,
+            ))
+            match (eligible, resealed) {
+                (true, Ok(())) => (),
+                (false, Error(Corrupt(Fault(offset: 72, why: Flags, ..)))) => (),
+                _ => fail("A-L5: reseal_restore_pack takes Zstd1 against the pack's class"),
+            }
+            if eligible {
+                continue
+            }
+            let ctx = format.DiskContext(store: owner, role: 3, seq: 8)
+            let pack = pages.PagePack(
+                class,
+                frames: 1,
+                live: 0,
+                payload_bytes: list.len(raw),
+                index: list.len(raw),
+            )
+            let Error(
+                Corrupt(Fault(offset: 72, why: Flags, ..)),
+            ) = failure_result_from_rep(manifest.index_pack_frames(
+                path,
+                ctx,
+                pack,
+                100,
+                raw,
+            )) else {
+                fail("A-L5: the open walk takes Zstd1 in a hot pack")
+            }
+            if kind == 0x0021 {
+                let mut file = result.unwrap(host.open(from, path, Read))
+                let ptr = page_layout.PagePtr(
+                    pack: 8,
+                    offset: 72,
+                    len: 8000,
+                    wire: int.truncate(list.len(raw) - 88),
+                    checksum: 0,
+                    stamp: 5,
+                )
+                let Error(
+                    Corrupt(Fault(offset: 72, why: Flags, ..)),
+                ) = failure_result_from_rep(capture.capture_read_page_wire(
+                    mut file,
+                    path,
+                    owner,
+                    ptr,
+                    class,
+                )) else {
+                    fail("A-L5: capture's page read takes Zstd1 in a hot pack")
+                }
+            }
+        }
+    }
+    Ok(())
+}
