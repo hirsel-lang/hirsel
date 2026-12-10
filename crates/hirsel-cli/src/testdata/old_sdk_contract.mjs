@@ -9,30 +9,30 @@ const token = new URLSearchParams(url.hash.slice(1)).get('dev-token');
 assert(token, 'the sign-in URL has a credential');
 globalThis.location = new URL(url.origin);
 
-const argument = 'main.compat_argument';
-const result = 'main.compat_result';
-const sibling = 'main.compat_sibling';
+const argument = 'main/compat_argument';
+const result = 'main/compat_result';
+const sibling = 'main/compat_sibling';
 const old = await import('./old-sdk/main/entries.js');
 const updated = process.env.HIRSEL_CONTRACT_PHASE === 'after';
 const serving = updated ? await import('./app/web/dist/sdk/main/entries.js') : old;
 
-function entry(sdk, name) {
-  const index = sdk.stub.findIndex(({path}) => path === name);
-  assert(index >= 0, name);
-  return sdk.want[index];
+function slotFor(sdk, key) {
+  const slot = sdk.stub.findIndex(stub => stub.key === key);
+  assert(slot >= 0, `missing export ${key}`);
+  return slot;
 }
 
 if (updated) {
   assert.notDeepEqual(serving.identity.digest, old.identity.digest);
-  const oldArgument = entry(old, argument);
-  const newArgument = entry(serving, argument);
+  const oldArgument = old.want[slotFor(old, argument)];
+  const newArgument = serving.want[slotFor(serving, argument)];
   assert.notEqual(newArgument.args_fp, oldArgument.args_fp);
   assert.deepEqual({...newArgument, args_fp: oldArgument.args_fp}, oldArgument);
-  const oldResult = entry(old, result);
-  const newResult = entry(serving, result);
+  const oldResult = old.want[slotFor(old, result)];
+  const newResult = serving.want[slotFor(serving, result)];
   assert.notEqual(newResult.result_fp, oldResult.result_fp);
   assert.deepEqual({...newResult, result_fp: oldResult.result_fp}, oldResult);
-  assert.deepEqual(entry(serving, sibling), entry(old, sibling));
+  assert.deepEqual(serving.want[slotFor(serving, sibling)], old.want[slotFor(old, sibling)]);
 }
 
 async function exercise(root, sdk, stale) {
@@ -73,8 +73,8 @@ async function exercise(root, sdk, stale) {
     assert(welcome, 'the Runner sent Welcome before placement');
     assert.deepEqual(welcome.values[5], serving.identity.digest);
     assert.deepEqual(offered, sdk.want);
-    assert.deepEqual(placements, sdk.stub.map(({path}, slot) =>
-      stale && (path === argument || path === result) ? {tag: 'Gone'} : {tag: 'Ready', value: slot}));
+    assert.deepEqual(placements, sdk.stub.map(({key}, slot) =>
+      stale && (key === argument || key === result) ? {tag: 'Gone'} : {tag: 'Ready', value: slot}));
 
     const calls = place.call.modules.main.entries;
     const gone = {tag: 'Failed', value: {tag: 'Gone'}};
@@ -86,7 +86,7 @@ async function exercise(root, sdk, stale) {
       stale ? gone : {tag: 'Returned', value: {value: current ? 18n : 18}});
     assert.deepEqual(await calls.compat_sibling(41), {tag: 'Returned', value: 42});
     const called = stale ? [sibling] : [argument, result, sibling];
-    assert.deepEqual(sentSlots, called.map(name => sdk.stub.findIndex(({path}) => path === name)));
+    assert.deepEqual(sentSlots, called.map(key => slotFor(sdk, key)));
     console.log(stale ? 'Old SDK on new Place: Gone, Gone, Ready; sibling returned 42'
       : 'Matching SDK on serving Place: all entries Ready; all three calls returned');
   } finally {
