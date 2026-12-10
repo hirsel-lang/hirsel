@@ -1853,6 +1853,14 @@ Under a launcher, a streamed Fleet seat receives its [journal slot right](../../
 
 Under a launcher the same Front stream also carries the exchanges that clients of other groups' listeners address to this Place below `/place/<key>/` ([Place routes](../../../docs/spec/launch.md)). The Place sees them as its own, with the target stripped of `/place/<key>` (`/hirsel…` for its Wire, the app route's own path otherwise), and cannot tell them apart. When the Place's stream ends the Front answers such a client with `503 {"refused":"place_stopped"}` before a response byte, or with WebSocket close 1012 `place_stopped` in an upgraded session.
 
+**The inert place relay.** `/place/<key>/` puts every Place it reaches in the browser origin of the name the client dialed, beside that name's own Place and every other relayed Place. The Front therefore makes each exchange addressed below `/place/<key>/` inert, on HTTP/1.1, HTTP/2 and HTTP/3 alike, through one rule (`front_response_headers` and `inert_relay_request` in `runner-front-policy.hirsel`, selected by `place_relay_inert`):
+
+- The request reaches the Place without any `Cookie` field. `Authorization` and `Sec-WebSocket-Protocol` pass unchanged, upgrades included: a page sends those to one Place on purpose, a browser attaches cookies to every path of the origin.
+- Every response head the Place sends, interim (`1xx`), `101` and final, reaches the client without `Set-Cookie` and without `Clear-Site-Data`.
+- A final response carries exactly one `Content-Security-Policy: sandbox` and exactly one `X-Content-Type-Options: nosniff`. They replace any value the Place sent or the name's route policy wrote; neither is merged with them.
+
+No route policy, Place or configuration turns the rule off, and it applies whether or not the dialed name has a route policy. A request head the Front cannot rewrite is refused with `400`; a response head it cannot rewrite fails the exchange as a route policy rewrite does. The rule does not apply to the dialed name's own Place, nor to a Place reached under a name bound to it, which has an origin of its own.
+
 A live destination Front that has no room for a relayed HTTP/1 exchange refuses it before sending an Open to the Place. The accepting Front attempts an empty HTTP 503 with `Retry-After: 1`, `Content-Length: 0` and `Connection: close` on the client's transport.
 
 A local WebSocket opens with peer `Local`, method `GET`, target `/hirsel` and the matched route. The same admission limiter, Hello binding, grant ledger and close rules apply to local and network sessions. Admission and drain checks precede the 101. A refused admission gets HTTP 503. A stopped generation's route answers Closed. A caller must route again to reach a new generation. The Front parks intake at an idle fence on either transport. An in-process status reader uses the lease's `Status`; the network status route is HTTP.
