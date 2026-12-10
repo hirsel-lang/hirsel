@@ -282,12 +282,26 @@ fn serve_rows_front_traffic(
             )?
         },
         Sent(session) => if let Some(id) = map.get(seats, session) {
-            deque.push_back(mut effects, RowNudge(id, Written))
+            let _ = step_ops(
+                front_fence,
+                DeliverNudge(id, Written),
+                mut due,
+                mut wall_due,
+                mut effects,
+                mut ready,
+            )?
         },
         // The peer closed and its connection went before the row's Close: the
         // row stops waiting for a Sent that cannot come.
         Gone(session) => if let Some(id) = map.get(seats, session) {
-            deque.push_back(mut effects, RowNudge(id, Gone))
+            let _ = step_ops(
+                front_fence,
+                DeliverNudge(id, Gone),
+                mut due,
+                mut wall_due,
+                mut effects,
+                mut ready,
+            )?
         },
         Closed(session, take cause) => {
             // The cause is latched here, before the row's own end can be read as
@@ -345,9 +359,63 @@ fn serve_row_flag(take reply: ServeRowReply) -> bool {
     value
 }
 
-type FrontTrafficReport: send = WriteSent(u64) | WriteGone(u64) | BoxedReport(Box[FrontIn])
+fn forward_front_admissions(
+    take source: (Receiver[FrontAdmission], Sender[ServeInput], Receiver[()]),
+) waits {
+    let (take inbox, take out, take received) = take source
+    while let Ok(take exchange) = channel.receive(inbox) {
+        let message = match take exchange {
+            HttpOpen(take opened) => {
+                let at = opened.accepted_ns
+                Arrived(box.new(Web(take opened)), at, true)
+            },
+            LocalOpen(take opened) => {
+                let at = opened.accepted_ns
+                Arrived(box.new(FrontDial(take opened)), at, true)
+            },
+            Parked(g, heads, active) => FrontParked(g, heads, active),
+            Cut(g) => FrontCut(g),
+            Traffic(take frame) => FrontTraffic(front_traffic_report(take frame)),
+        }
+        let needs_ack = match message {
+            Arrived(..) => true,
+            FrontTraffic(BoxedReport(_)) => true,
+            _ => false,
+        }
+        if let Error(_) = channel.send(out, take message) {
+            return
+        }
+        // One unbuffered envelope can draw on the reserved room at a time.
+        if needs_ack {
+            if let Error(_) = channel.receive(received) {
+                return
+            }
+        }
+    }
+    let _ = channel.send(out, AcceptEnded)
+}
+
+type FrontTrafficReport: send =
+    WriteSent(u64)
+    | WriteGone(u64)
+    | BoxedReport(Box[FrontIn])
+    | BufferedMessages(Box[(List[(u64, u64)], Bytes)])
 
 fn front_traffic_report(take frame: FrontIn) -> FrontTrafficReport {
+    if let Messages(spans, data) = view frame {
+        // Leave room for the next arrival or unbuffered report. The two copies
+        // charge their lengths to the relay and release the reader's backing.
+        let envelope = option.unwrap(charge.boxed(order.max(bytes[WireArrival], bytes[FrontIn])))
+        let room = envelope
+            + option.unwrap(charge.boxed(bytes[(List[(u64, u64)], Bytes)]))
+            + option.unwrap(charge.seq(bytes[(u64, u64)], list.len(spans)))
+            + option.unwrap(charge.seq(bytes[u8], list.len(data)))
+        if let Ok(take batch) = bound bytes room {
+            box.new((clone(spans), clone(data)))
+        } {
+            return BufferedMessages(take batch)
+        }
+    }
     match take frame {
         Sent(id) => WriteSent(id),
         Gone(id) => WriteGone(id),
@@ -359,6 +427,10 @@ fn take_front_traffic(take report: FrontTrafficReport, taken: Sender[()]) -> Fro
     match take report {
         WriteSent(id) => Sent(id),
         WriteGone(id) => Gone(id),
+        BufferedMessages(take batch) => {
+            let (take spans, take data) = box.unbox(take batch)
+            Messages(take spans, take data)
+        },
         BoxedReport(take frame) => {
             let traffic = box.unbox(take frame)
             let _ = channel.try_send(taken, ()) // try_send-drop-ok: one boxed payload in flight
